@@ -1,4 +1,6 @@
-import type { AcpAgentEntry, DiscoveredLocalAgent } from 'harnix';
+import os from 'node:os';
+import path from 'node:path';
+import type { AcpAgentEntry, DiscoveredLocalAgent, LocalAgentPreset } from 'harnix';
 
 const COMMON_RUNTIME_ENV_PASSTHROUGH: readonly string[] = [
   'USER',
@@ -20,10 +22,76 @@ const COMMON_RUNTIME_ENV_PASSTHROUGH: readonly string[] = [
   'SSL_CERT_FILE',
 ];
 
+const ANTIGRAVITY_AUTH_ENV_PASSTHROUGH: readonly string[] = [
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_LOCATION',
+];
+
 const AGENT_EXTRA_ENV_PASSTHROUGH: Readonly<Record<string, readonly string[]>> = {
   codex: ['CODEX_HOME', 'OPENAI_BASE_URL'],
   'claude-code': ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'],
+  antigravity: ANTIGRAVITY_AUTH_ENV_PASSTHROUGH,
 };
+
+export const ORC_EXTRA_BIN_DIRS: readonly string[] = [
+  '~/.gemini/antigravity-cli/bin',
+  '~/.gemini/antigravity/bin',
+];
+
+export const ORC_EXTRA_LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = [
+  {
+    id: 'antigravity',
+    name: 'Antigravity',
+    description: 'Google Antigravity CLI (agy) with native ACP mode',
+    acpCommand: 'agy',
+    acpArgs: ['acp'],
+    cliCommand: 'agy',
+    configDirs: ['~/.gemini/antigravity-cli', '~/.gemini/antigravity'],
+    defaultEnvPassthrough: ['PATH', 'HOME', 'LANG', ...ANTIGRAVITY_AUTH_ENV_PASSTHROUGH],
+    installHint: 'https://antigravity.google/docs/getting-started',
+  },
+];
+
+export function mergeLocalAgentPresets(
+  basePresets: readonly LocalAgentPreset[],
+  extraPresets: readonly LocalAgentPreset[] = ORC_EXTRA_LOCAL_AGENT_PRESETS,
+): readonly LocalAgentPreset[] {
+  const seen = new Set(basePresets.map((p) => p.id));
+  const extras = extraPresets.filter((p) => !seen.has(p.id));
+  return extras.length > 0 ? [...basePresets, ...extras] : [...basePresets];
+}
+
+function expandHomeDir(input: string, homeDir: string): string {
+  if (input === '~') return homeDir;
+  if (input.startsWith('~/') || input.startsWith(`~${path.sep}`)) {
+    return path.join(homeDir, input.slice(2));
+  }
+  return input;
+}
+
+export function mergeSearchPath(
+  basePath: string,
+  extraDirs: readonly string[] = ORC_EXTRA_BIN_DIRS,
+  homeDir: string = os.homedir(),
+): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const segment of [basePath, ...extraDirs]) {
+    for (const part of segment.split(path.delimiter)) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const expanded = expandHomeDir(trimmed, homeDir);
+      if (!seen.has(expanded)) {
+        seen.add(expanded);
+        out.push(expanded);
+      }
+    }
+  }
+  return out.join(path.delimiter);
+}
 
 /**
  * Upgrades deprecated @zed-industries/* ACP bridges (which embed stale cores and

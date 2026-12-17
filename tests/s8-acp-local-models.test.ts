@@ -1,13 +1,19 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { discoverLocalAgents } from 'harnix';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  ORC_EXTRA_LOCAL_AGENT_PRESETS,
   formatAgentErrorMessage,
+  mergeLocalAgentPresets,
+  mergeSearchPath,
   shouldRetryWithoutAcpModel,
   stripAnsiCodes,
   upgradeAcpAgentEntry,
+  upgradeDiscoveredLocalAgent,
 } from '../src/adapters/acp/acp-compat.js';
+import { LOCAL_AGENT_PRESETS } from '../src/adapters/harnix/bridge.js';
 import {
   AcpModelDiskCache,
   mergeLocalAndLiveAcpModels,
@@ -380,5 +386,119 @@ describe('Fast local-first ACP model resolution & disk cache', () => {
     const rendered = stripAnsiCodes(feed.render(72).join('\n')).replace(/\s+/gu, ' ');
     expect(rendered).toContain('newer version of Codex');
     expect(rendered).toContain('upgrade to the latest app or CLI');
+  });
+
+  it('registers Antigravity (agy acp) local preset with deduplication, search path, auth env passthrough, and live+cached model flow', async () => {
+    const home = await makeTempDir('orc-agy-home-');
+    const orcHome = await makeTempDir('orc-agy-orc-home-');
+
+    // 1. Exported LOCAL_AGENT_PRESETS includes antigravity and mergeLocalAgentPresets deduplicates by id
+    const agyPreset = LOCAL_AGENT_PRESETS.find((p) => p.id === 'antigravity');
+    expect(agyPreset).toBeDefined();
+    expect(agyPreset?.acpCommand).toBe('agy');
+    expect(agyPreset?.acpArgs).toEqual(['acp']);
+    expect(agyPreset?.cliCommand).toBe('agy');
+
+    const deduped = mergeLocalAgentPresets(LOCAL_AGENT_PRESETS, ORC_EXTRA_LOCAL_AGENT_PRESETS);
+    expect(deduped.filter((p) => p.id === 'antigravity')).toHaveLength(1);
+
+    // 2. Search path includes Antigravity bin dirs without duplicating existing entries
+    const mergedPath = mergeSearchPath('/usr/bin', undefined, home);
+    expect(mergedPath.split(path.delimiter)).toContain(path.join(home, '.gemini', 'antigravity-cli', 'bin'));
+    expect(mergedPath.split(path.delimiter)).toContain(path.join(home, '.gemini', 'antigravity', 'bin'));
+    const twiceMerged = mergeSearchPath(mergedPath, undefined, home);
+    expect(twiceMerged).toBe(mergedPath);
+
+    // 3. Discovery detects agy as ready and upgradeDiscoveredLocalAgent preserves args & enriches envPassthrough
+    const rawDiscovered = await discoverLocalAgents({
+      presets: LOCAL_AGENT_PRESETS,
+      homeDir: home,
+      pathEnv: mergedPath,
+      lookPathFn: async (cmd) => (cmd === 'agy' ? '/home/test/.local/bin/agy' : null),
+      existsFn: async (p) => p.endsWith('.gemini/antigravity-cli'),
+    });
+    const agyRaw = rawDiscovered.find((d) => d.id === 'antigravity');
+    expect(agyRaw).toBeDefined();
+    expect(agyRaw?.status).toBe('ready');
+    expect(agyRaw?.configDirFound).toBe(true);
+    const agyDiscovered = upgradeDiscoveredLocalAgent(agyRaw!);
+    expect(agyDiscovered.suggestedEntry.command).toBe('/home/test/.local/bin/agy');
+    expect(agyDiscovered.suggestedEntry.args).toEqual(['acp']);
+    expect(agyDiscovered.suggestedEntry.envPassthrough).toEqual(
+      expect.arrayContaining([
+        'PATH',
+        'HOME',
+        'HTTPS_PROXY',
+        'GEMINI_API_KEY',
+        'GOOGLE_API_KEY',
+        'GOOGLE_APPLICATION_CREDENTIALS',
+        'GOOGLE_CLOUD_PROJECT',
+        'GOOGLE_CLOUD_LOCATION',
+      ]),
+    );
+
+    // 4. Persisted manual antigravity entry gets Google/Gemini + proxy env enriched on upgrade
+    const upgradedManual = upgradeAcpAgentEntry({
+      ...agyRaw!.suggestedEntry,
+      envPassthrough: ['PATH', 'HOME'],
+    });
+    expect(upgradedManual.changed).toBe(true);
+    expect(upgradedManual.entry.envPassthrough).toContain('GOOGLE_CLOUD_PROJECT');
+    expect(upgradedManual.entry.envPassthrough).toContain('HTTPS_PROXY');
+
+    // 5. Antigravity settings.json stores human display name, so readLocalAcpAgentModels does not fabricate invalid model IDs
+    await fs.mkdir(path.join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+    await fs.writeFile(
+      path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
+      JSON.stringify({ model: 'Gemini 4 Neon (XHigh)' }),
+      'utf8',
+    );
+    expect(readLocalAcpAgentModels('antigravity', home)).toBeUndefined();
+
+    // 6. AgentService syncs discovered antigravity and resolves models via live ACP probe + disk cache
+    let liveProbes = 0;
+    const bridge = new FakeBridge();
+    bridge.discoverLocalAcpAgents = async () => [agyDiscovered];
+    bridge.probeAcpModels = async () => {
+      liveProbes += 1;
+      return {
+        currentModelId: 'gemini-4-neon',
+        availableModels: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+        source: 'config_option',
+        configId: 'model',
+      };
+    };
+
+    const app = createOrcApp({ orcHome, homeDir: home, bridge });
+    try {
+      const syncRes = await app.agents.discoverLocalAgents({ sync: true });
+      expect(syncRes.syncedIds).toEqual(['antigravity']);
+      expect(app.agents.getHarnixSettings().acp.agents['antigravity']?.args).toEqual(['acp']);
+
+      const firstModels = await app.agents.listAcpModels('antigravity');
+      expect(liveProbes).toBe(1);
+      expect(firstModels.source).toBe('config_option');
+      expect(firstModels.currentModelId).toBe('gemini-4-neon');
+      expect(firstModels.availableModels.map((m) => m.id)).toEqual(['gemini-4-neon', 'gemini-4-carbon']);
+
+      const cachedModels = await app.agents.listAcpModels('antigravity');
+      expect(liveProbes).toBe(1);
+      expect(cachedModels.source).toBe('disk_cache');
+      expect(cachedModels.availableModels.map((m) => m.id)).toEqual(['gemini-4-neon', 'gemini-4-carbon']);
+
+      // 7. Unknown model error from agy acp triggers safe fallback retry; quota error does not
+      expect(
+        shouldRetryWithoutAcpModel(
+          "RPC 'session/set_config_option' failed: Invalid params: Unknown model ID: nonexistent-model",
+        ),
+      ).toBe(true);
+      expect(shouldRetryWithoutAcpModel('RPC error -32602: Unknown model ID: foo')).toBe(true);
+      expect(shouldRetryWithoutAcpModel('quota exceeded for model gemini-4-neon')).toBe(false);
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -717,7 +717,7 @@ export class OrcTuiController {
         id: '__rescan_acp__',
         group: 'SYNC',
         label: '↻ Rescan & sync all local ACP agents',
-        description: 'Detect all installed coding agents (opencode, claude-code, codex, kimi, cursor-agent...)',
+        description: 'Detect all installed coding agents (opencode, claude-code, codex, kimi, cursor-agent, antigravity...)',
         value: '__rescan_acp__',
       });
     }
@@ -2143,8 +2143,19 @@ export class OrcTuiController {
             return;
           }
           // Convenience shorthand: `/agent opencode` -> connect local ACP agent directly
-          const discMap = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
           const settings = this.app.agents.getHarnixSettings();
+          if (!settings.acp.agents[rest] && this.discoveredAcpAgents.length === 0) {
+            this.setBusy(true, 'Scanning local ACP agents');
+            try {
+              const res = await this.app.agents.discoverLocalAgents({ sync: false });
+              this.discoveredAcpAgents = res.discovered;
+            } catch {
+              // Non-fatal; fall through to unknown agent error below
+            } finally {
+              this.setBusy(false);
+            }
+          }
+          const discMap = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
           if (settings.acp.agents[rest]) {
             await this.applyAgentSelection(`acp:${rest}`, discMap);
           } else if (discMap.has(rest) && discMap.get(rest)!.status !== 'not_found') {

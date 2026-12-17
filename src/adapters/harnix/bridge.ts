@@ -1,6 +1,6 @@
 import {
   AcpHarness,
-  LOCAL_AGENT_PRESETS,
+  LOCAL_AGENT_PRESETS as HARNIX_LOCAL_AGENT_PRESETS,
   createHarness,
   createPermissionHandlerForMode,
   createPolicyPermissionHandler,
@@ -12,6 +12,7 @@ import {
   normalizeHarnixSettings,
   probeHarness,
   redactAcpAgents,
+  resolveLoginShellPath,
   validateHarnixSettings,
   type AcpAgentEntry,
   type AcpSessionModelsState,
@@ -26,6 +27,7 @@ import {
   type HarnessProviderCredentials,
   type HarnessRunResult,
   type HarnessTool,
+  type LocalAgentPreset,
   type PermissionDecision,
   type PermissionHandler,
   type PermissionRequest,
@@ -33,6 +35,8 @@ import {
 import type { AgentBinding, PermissionMode, ProviderConfig, ReasoningEffort } from '../../domain/types.js';
 import {
   formatAgentErrorMessage,
+  mergeLocalAgentPresets,
+  mergeSearchPath,
   shouldRetryWithoutAcpModel,
   upgradeAcpAgentEntry,
   upgradeDiscoveredLocalAgent,
@@ -205,6 +209,10 @@ export function buildPermissionHandler(options: {
   };
 }
 
+const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = mergeLocalAgentPresets(
+  HARNIX_LOCAL_AGENT_PRESETS,
+);
+
 interface PooledAcpEntry {
   readonly fingerprint: string;
   readonly harness: AcpHarness;
@@ -220,7 +228,11 @@ export class HarnixBridge implements AgentExecutionPort {
   }
 
   async discoverLocalAcpAgents(): Promise<readonly DiscoveredLocalAgent[]> {
-    const raw = await discoverLocalAgents();
+    const pathEnv = mergeSearchPath(await resolveLoginShellPath());
+    const raw = await discoverLocalAgents({
+      presets: LOCAL_AGENT_PRESETS,
+      pathEnv,
+    });
     return raw.map((item) => upgradeDiscoveredLocalAgent(item));
   }
 
