@@ -1,0 +1,542 @@
+import { matchesKey, type Component } from '@mariozechner/pi-tui';
+import type { TodoTreeSnapshot } from '../../../app/todo-service.js';
+import type {
+  BoardTab,
+  Task,
+  TaskCheckpoint,
+  TodoStatus,
+  TodoTreeNode,
+  WorkerEntry,
+} from '../../../domain/types.js';
+import { fitWidth, formatDurationMs, formatRelativeTime, palette, renderPanel } from '../theme.js';
+
+export interface BoardTaskRow {
+  readonly task: Task;
+  readonly completedSubtasks: number;
+  readonly totalSubtasks: number;
+  readonly latestCheckpoint?: TaskCheckpoint;
+  readonly isActive: boolean;
+}
+
+export interface BoardTodoScopeItem {
+  readonly id: string;
+  readonly label: string;
+  readonly snapshot: TodoTreeSnapshot;
+}
+
+export interface BoardData {
+  readonly domainSlug: string;
+  readonly tasks: readonly BoardTaskRow[];
+  readonly todoScopes: readonly BoardTodoScopeItem[];
+  readonly workers: readonly WorkerEntry[];
+  readonly runningSinceBySubtaskKey: ReadonlyMap<string, number>;
+  readonly activeToolBySubtaskKey: ReadonlyMap<string, string>;
+}
+
+export type BoardAction =
+  | { readonly type: 'close' }
+  | { readonly type: 'tab_changed'; readonly tab: BoardTab }
+  | { readonly type: 'resume_task'; readonly taskCode: string }
+  | { readonly type: 'pause_task'; readonly taskCode: string }
+  | { readonly type: 'view_plan'; readonly taskCode: string }
+  | { readonly type: 'reassign_worker'; readonly taskCode: string; readonly subtaskKey: string }
+  | { readonly type: 'attach_worker'; readonly taskCode: string; readonly subtaskKey: string }
+  | { readonly type: 'retry_worker'; readonly taskCode: string; readonly subtaskKey: string };
+
+interface FlattenedTodoRow {
+  readonly node: TodoTreeNode;
+  readonly prefix: string;
+  readonly connector: string;
+  readonly isCollapsed: boolean;
+}
+
+const BOARD_TABS: readonly { readonly id: BoardTab; readonly key: string; readonly label: string }[] = [
+  { id: 'tasks', key: '1', label: '1.Tasks' },
+  { id: 'todos', key: '2', label: '2.Todos' },
+  { id: 'workers', key: '3', label: '3.Workers' },
+];
+
+function taskStatusBadge(status: Task['status']): string {
+  switch (status) {
+    case 'running':
+      return palette.warn('running');
+    case 'plan_ready':
+      return palette.task('plan_ready');
+    case 'approved':
+      return palette.info('approved');
+    case 'completed':
+      return palette.ok('done');
+    case 'failed':
+      return palette.err('failed');
+    case 'paused':
+      return palette.warn('paused');
+    default:
+      return palette.muted(status);
+  }
+}
+
+function todoIconStyled(status: TodoStatus): string {
+  switch (status) {
+    case 'completed':
+      return palette.ok('✓');
+    case 'in_progress':
+      return palette.warn('▶');
+    case 'blocked':
+      return palette.err('✗');
+    case 'cancelled':
+      return palette.subtle('⊘');
+    default:
+      return palette.muted('○');
+  }
+}
+
+function workerStatusStyled(status: WorkerEntry['status']): string {
+  switch (status) {
+    case 'completed':
+      return palette.ok('✓ done');
+    case 'running':
+      return palette.warn('▶ run');
+    case 'waiting_approval':
+      return palette.warn('▪ wait');
+    case 'failed':
+      return palette.err('✗ fail');
+    case 'paused':
+      return palette.warn('⏸ pause');
+    case 'skipped':
+      return palette.subtle('↷ skip');
+    case 'ready':
+      return palette.info('○ ready');
+    default:
+      return palette.subtle(`○ ${status}`);
+  }
+}
+
+function flattenTodoTree(
+  roots: readonly TodoTreeNode[],
+  collapsedIds: ReadonlySet<string>,
+): FlattenedTodoRow[] {
+  const rows: FlattenedTodoRow[] = [];
+  const visit = (nodes: readonly TodoTreeNode[], prefix: string): void => {
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i]!;
+      const isLast = i === nodes.length - 1;
+      const connector = node.depth === 0 ? '' : isLast ? '└─ ' : '├─ ';
+      const isCollapsed = collapsedIds.has(node.id);
+      rows.push({ node, prefix, connector, isCollapsed });
+      if (node.children.length > 0 && !isCollapsed) {
+        const nextPrefix = node.depth === 0 ? '  ' : `${prefix}${isLast ? '   ' : '│  '}`;
+        visit(node.children, nextPrefix);
+      }
+    }
+  };
+  visit(roots, '');
+  return rows;
+}
+
+/**
+ * Interactive 3-tab Mission Board overlay (`Ctrl+B` or `/switch` -> Board):
+ * - Tab 1: Tasks (lifecycle stage, subtask progress, checkpoint next action, resume/pause/plan)
+ * - Tab 2: Todos (multi-level hierarchical step tree maintained by the `todos` Agent plugin)
+ * - Tab 3: Workers (Task/Subtask ↔ Agent+Model binding & runtime status, reassign/attach/retry)
+ */
+export class BoardOverlayComponent implements Component {
+  private activeTab: BoardTab;
+  private selectedByTab: Record<BoardTab, number> = { tasks: 0, todos: 0, workers: 0 };
+  private todoScopeIdx = 0;
+  private readonly collapsedTodoIds = new Set<string>();
+  private data: BoardData;
+
+  constructor(
+    initialTab: BoardTab,
+    initialData: BoardData,
+    private readonly onAction: (action: BoardAction) => void,
+    private readonly onChange: () => void,
+  ) {
+    this.activeTab = initialTab;
+    this.data = initialData;
+  }
+
+  getActiveTab(): BoardTab {
+    return this.activeTab;
+  }
+
+  updateData(next: BoardData): void {
+    this.data = next;
+    if (this.todoScopeIdx >= this.data.todoScopes.length) {
+      this.todoScopeIdx = Math.max(0, this.data.todoScopes.length - 1);
+    }
+    this.clampSelection();
+  }
+
+  invalidate(): void {
+    // Re-rendered dynamically
+  }
+
+  private activeTodoRows(): FlattenedTodoRow[] {
+    const scope = this.data.todoScopes[this.todoScopeIdx];
+    if (!scope) return [];
+    return flattenTodoTree(scope.snapshot.roots, this.collapsedTodoIds);
+  }
+
+  private currentRowCount(): number {
+    if (this.activeTab === 'tasks') return this.data.tasks.length;
+    if (this.activeTab === 'todos') return this.activeTodoRows().length;
+    return this.data.workers.length;
+  }
+
+  private clampSelection(): void {
+    const count = this.currentRowCount();
+    if (count === 0) {
+      this.selectedByTab[this.activeTab] = 0;
+      return;
+    }
+    const cur = this.selectedByTab[this.activeTab];
+    if (cur >= count) this.selectedByTab[this.activeTab] = count - 1;
+    if (cur < 0) this.selectedByTab[this.activeTab] = 0;
+  }
+
+  private switchTab(tab: BoardTab): void {
+    if (this.activeTab === tab) return;
+    this.activeTab = tab;
+    this.clampSelection();
+    this.onAction({ type: 'tab_changed', tab });
+    this.onChange();
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, 'escape') || data === 'q' || matchesKey(data, 'ctrl+b')) {
+      this.onAction({ type: 'close' });
+      return;
+    }
+
+    if (data === '1') {
+      this.switchTab('tasks');
+      return;
+    }
+    if (data === '2') {
+      this.switchTab('todos');
+      return;
+    }
+    if (data === '3') {
+      this.switchTab('workers');
+      return;
+    }
+    if (matchesKey(data, 'left') || data === 'h') {
+      const idx = BOARD_TABS.findIndex((t) => t.id === this.activeTab);
+      const prev = BOARD_TABS[(idx - 1 + BOARD_TABS.length) % BOARD_TABS.length]!;
+      this.switchTab(prev.id);
+      return;
+    }
+    if (matchesKey(data, 'right') || data === 'l' || matchesKey(data, 'tab')) {
+      const idx = BOARD_TABS.findIndex((t) => t.id === this.activeTab);
+      const next = BOARD_TABS[(idx + 1) % BOARD_TABS.length]!;
+      this.switchTab(next.id);
+      return;
+    }
+
+    const count = this.currentRowCount();
+    if (matchesKey(data, 'up') || data === 'k') {
+      if (count > 0) {
+        this.selectedByTab[this.activeTab] = (this.selectedByTab[this.activeTab] - 1 + count) % count;
+        this.onChange();
+      }
+      return;
+    }
+    if (matchesKey(data, 'down') || data === 'j') {
+      if (count > 0) {
+        this.selectedByTab[this.activeTab] = (this.selectedByTab[this.activeTab] + 1) % count;
+        this.onChange();
+      }
+      return;
+    }
+
+    // Tab-specific actions
+    if (this.activeTab === 'tasks') {
+      const row = this.data.tasks[this.selectedByTab.tasks];
+      if (!row) return;
+      if (matchesKey(data, 'enter')) {
+        this.onAction({ type: 'resume_task', taskCode: row.task.code });
+        return;
+      }
+      if (data === 'p' || data === 'P') {
+        this.onAction({ type: 'pause_task', taskCode: row.task.code });
+        return;
+      }
+      if (data === 'v' || data === 'V') {
+        this.onAction({ type: 'view_plan', taskCode: row.task.code });
+        return;
+      }
+      return;
+    }
+
+    if (this.activeTab === 'todos') {
+      if (data === '[' && this.data.todoScopes.length > 1) {
+        this.todoScopeIdx =
+          (this.todoScopeIdx - 1 + this.data.todoScopes.length) % this.data.todoScopes.length;
+        this.selectedByTab.todos = 0;
+        this.onChange();
+        return;
+      }
+      if (data === ']' && this.data.todoScopes.length > 1) {
+        this.todoScopeIdx = (this.todoScopeIdx + 1) % this.data.todoScopes.length;
+        this.selectedByTab.todos = 0;
+        this.onChange();
+        return;
+      }
+      if (matchesKey(data, 'enter') || data === ' ') {
+        const rows = this.activeTodoRows();
+        const picked = rows[this.selectedByTab.todos];
+        if (picked && picked.node.children.length > 0) {
+          if (this.collapsedTodoIds.has(picked.node.id)) {
+            this.collapsedTodoIds.delete(picked.node.id);
+          } else {
+            this.collapsedTodoIds.add(picked.node.id);
+          }
+          this.clampSelection();
+          this.onChange();
+        }
+        return;
+      }
+      return;
+    }
+
+    if (this.activeTab === 'workers') {
+      const worker = this.data.workers[this.selectedByTab.workers];
+      if (!worker || worker.role !== 'subtask' || !worker.subtaskKey) return;
+      if (matchesKey(data, 'enter')) {
+        this.onAction({
+          type: 'reassign_worker',
+          taskCode: worker.taskCode,
+          subtaskKey: worker.subtaskKey,
+        });
+        return;
+      }
+      if (data === 'a' || data === 'A') {
+        this.onAction({
+          type: 'attach_worker',
+          taskCode: worker.taskCode,
+          subtaskKey: worker.subtaskKey,
+        });
+        return;
+      }
+      if (data === 'r' || data === 'R') {
+        this.onAction({
+          type: 'retry_worker',
+          taskCode: worker.taskCode,
+          subtaskKey: worker.subtaskKey,
+        });
+      }
+    }
+  }
+
+  private renderTabBody(innerWidth: number): { readonly lines: string[]; readonly footer: string } {
+    const maxVisible = 14;
+    const out: string[] = [];
+
+    if (this.activeTab === 'tasks') {
+      if (this.data.tasks.length === 0) {
+        out.push(palette.subtle('  No tasks in this domain yet.'));
+        out.push(
+          palette.muted('  Switch to Orchestrator mode (Ctrl+K) and describe your goal naturally.'),
+        );
+      } else {
+        const sel = this.selectedByTab.tasks;
+        const start = Math.max(
+          0,
+          Math.min(sel - Math.floor(maxVisible / 2), this.data.tasks.length - maxVisible),
+        );
+        const visible = this.data.tasks.slice(start, start + maxVisible);
+        for (let i = 0; i < visible.length; i += 1) {
+          const row = visible[i]!;
+          const absIdx = start + i;
+          const active = absIdx === sel;
+          const pointer = active ? palette.task('▸ ') : '  ';
+          const code = palette.bold(palette.task(row.task.code));
+          const activeTag = row.isActive ? ` ${palette.amberPill(' ACTIVE ')}` : '';
+          const planTag = row.task.activePlanVersion ? palette.subtle(` v${row.task.activePlanVersion}`) : '';
+          const subTag =
+            row.totalSubtasks > 0
+              ? palette.info(` [${row.completedSubtasks}/${row.totalSubtasks}]`)
+              : '';
+          const chkTag = row.latestCheckpoint
+            ? palette.subtle(` · chk:${row.latestCheckpoint.stage}`)
+            : '';
+          const nextTag = row.latestCheckpoint?.nextAction
+            ? palette.muted(` → ${row.latestCheckpoint.nextAction}`)
+            : '';
+          const line = `${pointer}${code} ${taskStatusBadge(row.task.status)}${activeTag}${planTag}${subTag} ${palette.ink(row.task.title)}${chkTag}${nextTag}`;
+          out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
+        }
+        if (this.data.tasks.length > maxVisible) {
+          out.push(fitWidth(palette.subtle(`  (${sel + 1}/${this.data.tasks.length})`), innerWidth));
+        }
+      }
+      return {
+        lines: out,
+        footer: `${palette.muted('Enter')} ${palette.ok('resume in orchestrator')}  ${palette.muted('P')} ${palette.subtle('pause')}  ${palette.muted('V')} ${palette.subtle('plan')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
+      };
+    }
+
+    if (this.activeTab === 'todos') {
+      const scope = this.data.todoScopes[this.todoScopeIdx];
+      if (!scope) {
+        out.push(palette.subtle('  No active todo scope.'));
+      } else {
+        const { summary } = scope.snapshot;
+        const scopeCounter =
+          this.data.todoScopes.length > 1
+            ? palette.subtle(` (${this.todoScopeIdx + 1}/${this.data.todoScopes.length}, [ ] switch)`)
+            : '';
+        out.push(
+          fitWidth(
+            `${palette.bold(palette.chat('Scope:'))} ${palette.ink(scope.label)}  ${palette.ok(`${summary.completed}/${summary.total} done`)}${summary.inProgress > 0 ? palette.warn(` · ${summary.inProgress} active`) : ''}${summary.blocked > 0 ? palette.err(` · ${summary.blocked} blocked`) : ''}${scopeCounter}`,
+            innerWidth,
+          ),
+        );
+        out.push(palette.border('─'.repeat(innerWidth)));
+
+        const rows = this.activeTodoRows();
+        if (rows.length === 0) {
+          out.push(palette.subtle('  No multi-level todo steps recorded for this scope yet.'));
+          out.push(
+            palette.muted('  Agents populate hierarchical steps automatically via the `todos` plugin.'),
+          );
+        } else {
+          const sel = this.selectedByTab.todos;
+          const start = Math.max(
+            0,
+            Math.min(sel - Math.floor((maxVisible - 2) / 2), rows.length - (maxVisible - 2)),
+          );
+          const visible = rows.slice(start, start + maxVisible - 2);
+          for (let i = 0; i < visible.length; i += 1) {
+            const row = visible[i]!;
+            const absIdx = start + i;
+            const active = absIdx === sel;
+            const pointer = active ? palette.chat('▸ ') : '  ';
+            const foldMark =
+              row.node.children.length > 0
+                ? row.isCollapsed
+                  ? palette.warn(`[+${row.node.children.length}] `)
+                  : palette.subtle('▾ ')
+                : '';
+            const owner = row.node.ownerSubtaskKey
+              ? ` ${palette.emeraldPill(` ${row.node.ownerSubtaskKey} `)}`
+              : '';
+            const note = row.node.note ? palette.subtle(` — ${row.node.note}`) : '';
+            const titleStyled =
+              row.node.status === 'completed'
+                ? palette.muted(row.node.title)
+                : active
+                  ? palette.bold(palette.ink(row.node.title))
+                  : palette.ink(row.node.title);
+            const line = `${pointer}${palette.faint(`${row.prefix}${row.connector}`)}${todoIconStyled(row.node.status)} ${foldMark}${titleStyled}${owner}${note}`;
+            out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
+          }
+          if (rows.length > maxVisible - 2) {
+            out.push(fitWidth(palette.subtle(`  (${sel + 1}/${rows.length})`), innerWidth));
+          }
+        }
+      }
+      return {
+        lines: out,
+        footer: `${palette.muted('Enter/Space')} ${palette.subtle('fold/unfold')}  ${palette.muted('[ ]')} ${palette.subtle('scope')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
+      };
+    }
+
+    // Workers tab: Task/Subtask ↔ Agent+Model bindings & live state
+    if (this.data.workers.length === 0) {
+      out.push(palette.subtle('  No Task/Subtask Workers bound in this domain yet.'));
+      out.push(
+        palette.muted('  Use Orchestrator mode to create a task and assign heterogeneous agents to subtasks.'),
+      );
+    } else {
+      const sel = this.selectedByTab.workers;
+      const start = Math.max(
+        0,
+        Math.min(sel - Math.floor(maxVisible / 2), this.data.workers.length - maxVisible),
+      );
+      const visible = this.data.workers.slice(start, start + maxVisible);
+      for (let i = 0; i < visible.length; i += 1) {
+        const w = visible[i]!;
+        const absIdx = start + i;
+        const active = absIdx === sel;
+        const pointer = active ? palette.subtask('▸ ') : '  ';
+        const idTag =
+          w.role === 'subtask'
+            ? palette.bold(palette.subtask(w.id))
+            : palette.bold(palette.task(w.id));
+        const agentTag = palette.info(w.effectiveAgentLabel);
+        const depsTag = w.dependsOn.length > 0 ? palette.subtle(` ←${w.dependsOn.join(',')}`) : '';
+        const startedMs = w.subtaskKey ? this.data.runningSinceBySubtaskKey.get(w.subtaskKey) : undefined;
+        const liveTool = w.subtaskKey ? this.data.activeToolBySubtaskKey.get(w.subtaskKey) : undefined;
+        const runtime =
+          w.status === 'running' && startedMs
+            ? palette.warn(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`)
+            : w.error
+              ? palette.err(` · ${w.error.slice(0, 36)}`)
+              : w.lastRun?.startedAt
+                ? palette.subtle(` · ${formatRelativeTime(w.lastRun.startedAt)}`)
+                : '';
+        const label = w.subtaskTitle ?? w.taskTitle;
+        const line = `${pointer}${idTag} ${workerStatusStyled(w.status)}  ${agentTag}${depsTag}  ${palette.ink(label)}${runtime}`;
+        out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
+      }
+      if (this.data.workers.length > maxVisible) {
+        out.push(fitWidth(palette.subtle(`  (${sel + 1}/${this.data.workers.length})`), innerWidth));
+      }
+    }
+
+    return {
+      lines: out,
+      footer: `${palette.muted('Enter')} ${palette.info('reassign agent')}  ${palette.muted('A')} ${palette.subtask('attach')}  ${palette.muted('R')} ${palette.warn('retry')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
+    };
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(58, width);
+    const innerWidth = safeWidth - 4;
+
+    const tabBar = BOARD_TABS.map((t) => {
+      const count =
+        t.id === 'tasks'
+          ? this.data.tasks.length
+          : t.id === 'todos'
+            ? (this.data.todoScopes[this.todoScopeIdx]?.snapshot.summary.total ?? 0)
+            : this.data.workers.length;
+      const text = ` ${t.label} (${count}) `;
+      if (t.id === this.activeTab) {
+        return t.id === 'tasks'
+          ? palette.amberPill(text)
+          : t.id === 'todos'
+            ? palette.activePill(text)
+            : palette.emeraldPill(text);
+      }
+      return palette.subtle(text);
+    }).join(' ');
+
+    const body = this.renderTabBody(innerWidth);
+    const panelLines: string[] = [
+      fitWidth(tabBar, innerWidth),
+      palette.border('─'.repeat(innerWidth)),
+      ...body.lines,
+    ];
+
+    const borderFn =
+      this.activeTab === 'tasks'
+        ? palette.task
+        : this.activeTab === 'todos'
+          ? palette.chat
+          : palette.subtask;
+
+    return renderPanel({
+      width: safeWidth,
+      lines: panelLines,
+      leftTitle: `${palette.bold(borderFn('◆ Mission Board'))} ${palette.subtle(`· ${this.data.domainSlug}`)}`,
+      rightTitle: palette.subtle('Ctrl+B'),
+      leftFooter: body.footer,
+      borderFn,
+      paddingX: 1,
+      opaqueBg: true,
+    });
+  }
+}

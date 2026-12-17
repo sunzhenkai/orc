@@ -1,14 +1,27 @@
 import type { Component } from '@mariozechner/pi-tui';
-import { formatBinding, type Subtask, type Task, type TaskPlan } from '../../../domain/types.js';
+import type { TodoTreeSnapshot } from '../../../app/todo-service.js';
+import {
+  formatBinding,
+  type Subtask,
+  type Task,
+  type TaskCheckpoint,
+  type TaskPlan,
+  type TodoStatus,
+  type TodoTreeNode,
+} from '../../../domain/types.js';
 import { fitWidth, formatDurationMs, getTrackStyle, palette } from '../theme.js';
 
 export interface MissionStripState {
   readonly task?: Task;
   readonly plan?: TaskPlan;
+  readonly latestCheckpoint?: TaskCheckpoint;
   readonly subtasks: readonly Subtask[];
   readonly attachedSubtaskKey?: string;
   readonly runningSinceBySubtaskKey: ReadonlyMap<string, number>;
   readonly activeToolBySubtaskKey: ReadonlyMap<string, string>;
+  readonly todoSnapshot?: TodoTreeSnapshot;
+  readonly todoScopeLabel?: string;
+  readonly expandDetails?: boolean;
 }
 
 function subtaskStatusIcon(status: Subtask['status']): string {
@@ -27,6 +40,21 @@ function subtaskStatusIcon(status: Subtask['status']): string {
       return palette.info('○');
     default:
       return palette.subtle('○');
+  }
+}
+
+function styledTodoIcon(status: TodoStatus): string {
+  switch (status) {
+    case 'completed':
+      return palette.ok('✓');
+    case 'in_progress':
+      return palette.warn('▶');
+    case 'blocked':
+      return palette.err('✗');
+    case 'cancelled':
+      return palette.subtle('⊘');
+    default:
+      return palette.muted('○');
   }
 }
 
@@ -58,21 +86,75 @@ function renderStageRail(task: Task, plan: TaskPlan | undefined, subtasks: reado
     .join(palette.faint(' ▸ '));
 }
 
-function nextActionHint(task: Task, plan: TaskPlan | undefined, subtasks: readonly Subtask[], attachedKey?: string): string {
+function nextActionHint(
+  task: Task,
+  plan: TaskPlan | undefined,
+  subtasks: readonly Subtask[],
+  attachedKey?: string,
+  checkpoint?: TaskCheckpoint,
+): string {
   if (attachedKey) return 'Attached takeover · /done [summary] · /back';
-  if (!plan) return 'Next: /plan to generate 4-section plan';
-  if (plan.status !== 'approved') return 'Next: Ctrl+P review · /revise · /approve';
-  if (subtasks.length === 0) return 'Next: /split to build subtask DAG';
+  if (checkpoint?.nextAction && (task.status === 'paused' || task.status === 'draft')) {
+    return `Checkpoint v${checkpoint.version} (${checkpoint.stage}): ${checkpoint.nextAction}`;
+  }
+  if (!plan) return 'Describe goals to Orchestrator, or run /plan · Ctrl+B board';
+  if (plan.status !== 'approved') return 'Ctrl+P review plan · /revise · /approve';
+  if (subtasks.length === 0) return 'Ask Orchestrator to split & assign, or run /split';
   const hasFailed = subtasks.some((s) => s.status === 'failed');
-  if (hasFailed) return 'Next: /retry <key> · /attach <key>';
+  if (hasFailed) return 'Next: /retry <key> · /attach <key> · Ctrl+B workers';
   const allDone = subtasks.every((s) => s.status === 'completed' || s.status === 'skipped');
-  if (allDone) return 'All subtasks done · /task exit to return to chat';
-  return 'Next: /assign <key> · /run · /attach <key>';
+  if (allDone) return 'All subtasks done · /task exit to clear focus';
+  return 'Ctrl+B board · /run · /attach <key>';
+}
+
+function renderTodoTreeRows(
+  roots: readonly TodoTreeNode[],
+  bar: string,
+  safeWidth: number,
+  maxLines: number,
+): { readonly lines: string[]; readonly totalNodes: number; readonly shownNodes: number } {
+  const lines: string[] = [];
+  let totalNodes = 0;
+  let shownNodes = 0;
+
+  const visit = (nodes: readonly TodoTreeNode[], prefix: string): void => {
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i]!;
+      totalNodes += 1;
+      const isLast = i === nodes.length - 1;
+      const connector = node.depth === 0 ? '' : isLast ? '└─ ' : '├─ ';
+      if (lines.length < maxLines) {
+        const owner = node.ownerSubtaskKey ? palette.subtask(` [${node.ownerSubtaskKey}]`) : '';
+        const title =
+          node.status === 'completed'
+            ? palette.muted(node.title)
+            : node.status === 'in_progress'
+              ? palette.bold(palette.ink(node.title))
+              : palette.ink(node.title);
+        const note = node.note ? palette.subtle(` — ${node.note}`) : '';
+        lines.push(
+          fitWidth(
+            `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTodoIcon(node.status)} ${title}${owner}${note}`,
+            safeWidth,
+          ),
+        );
+        shownNodes += 1;
+      }
+      if (node.children.length > 0) {
+        const nextPrefix = node.depth === 0 ? '  ' : `${prefix}${isLast ? '   ' : '│  '}`;
+        visit(node.children, nextPrefix);
+      }
+    }
+  };
+
+  visit(roots, '');
+  return { lines, totalNodes, shownNodes };
 }
 
 /**
  * Persistent compact Mission Strip shown above the composer whenever the user
- * is inside a structured Task or attached to a Subtask. Returns [] in pure Chat mode.
+ * is inside a structured Task, attached to a Subtask, OR when the `todos` Agent
+ * plugin has active multi-level steps for the current task/session.
  */
 export class MissionStripComponent implements Component {
   private state: MissionStripState;
@@ -90,49 +172,87 @@ export class MissionStripComponent implements Component {
   }
 
   render(width: number): string[] {
-    const { task, plan, subtasks, attachedSubtaskKey, runningSinceBySubtaskKey, activeToolBySubtaskKey } =
-      this.state;
-    if (!task) return [];
+    const {
+      task,
+      plan,
+      latestCheckpoint,
+      subtasks,
+      attachedSubtaskKey,
+      runningSinceBySubtaskKey,
+      activeToolBySubtaskKey,
+      todoSnapshot,
+      todoScopeLabel,
+      expandDetails,
+    } = this.state;
+
+    const hasTodos = Boolean(todoSnapshot && todoSnapshot.flat.length > 0);
+    if (!task && !hasTodos) return [];
 
     const safeWidth = Math.max(40, width);
-    const mode = attachedSubtaskKey ? 'subtask' : 'task';
+    const mode = attachedSubtaskKey ? 'subtask' : task ? 'task' : 'chat';
     const track = getTrackStyle(mode);
     const bar = track.border('┃');
     const lines: string[] = [];
 
-    const rail = renderStageRail(task, plan, subtasks);
-    const header = `${bar} ${track.accent(`◆ ${task.code}`)} ${palette.bold(palette.ink(task.title))}  ${rail}`;
-    lines.push(fitWidth(header, safeWidth));
+    if (task) {
+      const rail = renderStageRail(task, plan, subtasks);
+      const header = `${bar} ${track.accent(`◆ ${task.code}`)} ${palette.bold(palette.ink(task.title))}  ${rail}`;
+      lines.push(fitWidth(header, safeWidth));
 
-    if (subtasks.length > 0) {
-      for (const sub of subtasks.slice(0, 6)) {
-        const isAttached = sub.key === attachedSubtaskKey;
-        const icon = subtaskStatusIcon(sub.status);
-        const keyStr = isAttached
-          ? palette.emeraldPill(` ${sub.key} `)
-          : palette.bold(palette.ink(sub.key));
-        const depsStr = sub.dependsOn.length > 0 ? palette.subtle(` ←${sub.dependsOn.join(',')}`) : '';
-        const bindStr = palette.muted(` (${formatBinding(sub.binding)})`);
+      if (subtasks.length > 0) {
+        for (const sub of subtasks.slice(0, 6)) {
+          const isAttached = sub.key === attachedSubtaskKey;
+          const icon = subtaskStatusIcon(sub.status);
+          const keyStr = isAttached
+            ? palette.emeraldPill(` ${sub.key} `)
+            : palette.bold(palette.ink(sub.key));
+          const depsStr = sub.dependsOn.length > 0 ? palette.subtle(` ←${sub.dependsOn.join(',')}`) : '';
+          const bindStr = palette.muted(` (${formatBinding(sub.binding)})`);
 
-        const startedMs = runningSinceBySubtaskKey.get(sub.key);
-        const liveTool = activeToolBySubtaskKey.get(sub.key);
-        const runtimeNote =
-          sub.status === 'running' && startedMs
-            ? palette.warn(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`)
-            : sub.status === 'failed' && sub.error
-              ? palette.err(` · ${sub.error.slice(0, 42)}`)
-              : '';
+          const startedMs = runningSinceBySubtaskKey.get(sub.key);
+          const liveTool = activeToolBySubtaskKey.get(sub.key);
+          const runtimeNote =
+            sub.status === 'running' && startedMs
+              ? palette.warn(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`)
+              : sub.status === 'failed' && sub.error
+                ? palette.err(` · ${sub.error.slice(0, 42)}`)
+                : '';
 
-        const row = `${bar}   ${icon} ${keyStr} ${palette.ink(sub.title)}${depsStr}${bindStr}${runtimeNote}`;
-        lines.push(fitWidth(row, safeWidth));
-      }
-      if (subtasks.length > 6) {
-        lines.push(fitWidth(`${bar}   ${palette.subtle(`… +${subtasks.length - 6} more (/subtasks)`)}`, safeWidth));
+          const row = `${bar}   ${icon} ${keyStr} ${palette.ink(sub.title)}${depsStr}${bindStr}${runtimeNote}`;
+          lines.push(fitWidth(row, safeWidth));
+        }
+        if (subtasks.length > 6) {
+          lines.push(
+            fitWidth(`${bar}   ${palette.subtle(`… +${subtasks.length - 6} more (Ctrl+B workers)`)}`, safeWidth),
+          );
+        }
       }
     }
 
-    const hint = nextActionHint(task, plan, subtasks, attachedSubtaskKey);
-    lines.push(fitWidth(`${bar} ${palette.subtle('→')} ${palette.muted(hint)}`, safeWidth));
+    // Live Multi-level Todos tree (Agent plugin progress)
+    if (todoSnapshot && todoSnapshot.flat.length > 0) {
+      const { summary } = todoSnapshot;
+      const scopeNote = !task && todoScopeLabel ? ` · ${todoScopeLabel}` : '';
+      const todoHeader = `${bar} ${palette.bold(palette.chat('☑ Todos'))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.completed}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(` · ${summary.inProgress} active`) : ''}${summary.blocked > 0 ? palette.err(` · ${summary.blocked} blocked`) : ''} ${palette.subtle('· Ctrl+O expand · Ctrl+B board')}`;
+      lines.push(fitWidth(todoHeader, safeWidth));
+
+      const maxTodoRows = expandDetails ? 16 : 6;
+      const tree = renderTodoTreeRows(todoSnapshot.roots, bar, safeWidth, maxTodoRows);
+      lines.push(...tree.lines);
+      if (tree.totalNodes > tree.shownNodes) {
+        lines.push(
+          fitWidth(
+            `${bar}   ${palette.subtle(`… +${tree.totalNodes - tree.shownNodes} more steps (Ctrl+O or Ctrl+B)`)}`,
+            safeWidth,
+          ),
+        );
+      }
+    }
+
+    if (task) {
+      const hint = nextActionHint(task, plan, subtasks, attachedSubtaskKey, latestCheckpoint);
+      lines.push(fitWidth(`${bar} ${palette.subtle('→')} ${palette.muted(hint)}`, safeWidth));
+    }
     lines.push('');
     return lines;
   }

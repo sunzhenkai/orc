@@ -1,3 +1,6 @@
+import fsSync from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ProcessTerminal,
   Spacer,
@@ -16,6 +19,7 @@ import type {
 import { formatAgentErrorMessage } from '../../adapters/acp/acp-compat.js';
 import type { ResolvedAcpModelsState } from '../../adapters/acp/local-acp-models.js';
 import type { InteractivePermissionPrompt } from '../../adapters/harnix/bridge.js';
+import { OrcIpcServer } from '../../adapters/ipc/orc-ipc-server.js';
 import {
   SKILL_INVOKE_PREFIX,
   extractSkillMentionNames,
@@ -27,6 +31,8 @@ import {
   formatBinding,
   parseBindingSpec,
   type AgentBinding,
+  type BoardTab,
+  type ConversationMode,
   type Domain,
   type LlmHarnessKind,
   type PermissionMode,
@@ -34,9 +40,25 @@ import {
   type Session,
   type Subtask,
   type Task,
+  type TodoScopeType,
+  type WorkMode,
 } from '../../domain/types.js';
+import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
+import type {
+  AgentMode,
+  LiveOrcStateSnapshot,
+  OrcCommandExecutionResult,
+  OrcProcessControlPort,
+} from '../../plugins/types.js';
 import { OrcAutocompleteProvider, ORC_SLASH_COMMANDS } from './commands.js';
 import { ApprovalCardComponent } from './components/approval-card.js';
+import {
+  BoardOverlayComponent,
+  type BoardAction,
+  type BoardData,
+  type BoardTaskRow,
+  type BoardTodoScopeItem,
+} from './components/board-overlay.js';
 import { ComposerDockComponent } from './components/composer-dock.js';
 import { LaunchDeckComponent } from './components/launch-deck.js';
 import { MessageFeedComponent, type AssistantFeedItem } from './components/message-feed.js';
@@ -44,6 +66,18 @@ import { MissionStripComponent } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
 import { PlanViewerComponent } from './components/plan-viewer.js';
 import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
+
+function resolveOrcBinPath(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, '../bin.js'),
+    path.resolve(here, '../../../dist/cli/bin.js'),
+  ];
+  for (const candidate of candidates) {
+    if (fsSync.existsSync(candidate)) return candidate;
+  }
+  return candidates[0]!;
+}
 
 export interface TuiOptions {
   readonly domainSlug?: string;
@@ -72,15 +106,20 @@ export class OrcTuiController {
   private readonly autocomplete: OrcAutocompleteProvider;
 
   private domain: Domain;
+  private conversationMode: ConversationMode;
+  private lastBoardTab: BoardTab;
   private activeTask: Task | undefined;
   private attachedSubtask: Subtask | undefined;
   private chatSession: Session;
+  private orchestratorSession: Session;
   private bindingOverride: AgentBinding | undefined;
   private permissionMode: PermissionMode;
   private reasoningEffort: ReasoningEffort;
   private llmHarnessKind: LlmHarnessKind;
   private injectWorkspaceContext: boolean;
   private expandDetails: boolean;
+  private ipcServer: OrcIpcServer | undefined;
+  private activeBoardOverlay: BoardOverlayComponent | undefined;
 
   private workspaceSnapshot: WorkspaceSnapshot | undefined;
   private diagnosticsReport: DiagnosticsReport | undefined;
@@ -115,12 +154,19 @@ export class OrcTuiController {
       prefs.llmHarnessKind ?? (harnixSettings.defaultKind === 'pi' ? 'pi' : 'native');
     this.injectWorkspaceContext = prefs.injectWorkspaceContext;
     this.expandDetails = options.showThinking ? true : prefs.expandDetails;
+    this.lastBoardTab = prefs.lastBoardTab ?? 'tasks';
 
     this.domain = app.domains.resolve(options.domainSlug);
     this.activeTask = options.taskRef ? app.planner.getTask(options.taskRef) : undefined;
     if (this.activeTask) {
       const taskDomain = app.store.getDomainById(this.activeTask.domainId);
       if (taskDomain) this.domain = taskDomain;
+    }
+
+    this.conversationMode = this.activeTask ? 'orchestrator' : (prefs.workMode ?? 'chat');
+    this.orchestratorSession = app.chat.getOrCreateOrchestratorSession(this.domain, options.cwd);
+    if (this.conversationMode === 'orchestrator' && !this.activeTask && this.orchestratorSession.taskId) {
+      this.activeTask = app.store.getTaskById(this.orchestratorSession.taskId);
     }
 
     this.attachedSubtask =
@@ -131,6 +177,10 @@ export class OrcTuiController {
     this.chatSession = options.sessionId
       ? app.chat.getSession(options.sessionId)
       : app.chat.getOrCreateLatestChatSession(this.domain, options.cwd);
+    if (options.sessionId && this.chatSession.kind === 'orchestrator') {
+      this.conversationMode = 'orchestrator';
+      this.orchestratorSession = this.chatSession;
+    }
     this.bindingOverride = options.binding;
 
     const terminal = options.terminal ?? new ProcessTerminal();
@@ -159,20 +209,61 @@ export class OrcTuiController {
     this.loadActiveSessionHistory();
   }
 
+  getConversationMode(): ConversationMode {
+    return this.conversationMode;
+  }
+
+  getActiveBoardTab(): BoardTab {
+    return this.lastBoardTab;
+  }
+
   private currentCwd(): string {
-    return this.activeTask?.cwd ?? this.chatSession.cwd;
+    return (
+      this.activeTask?.cwd ??
+      (this.conversationMode === 'orchestrator' ? this.orchestratorSession.cwd : this.chatSession.cwd)
+    );
+  }
+
+  private currentAgentMode(): AgentMode {
+    if (this.attachedSubtask && this.activeTask) return 'subtask';
+    if (this.conversationMode === 'orchestrator' || this.activeTask) return 'orchestrator';
+    return 'chat';
   }
 
   private currentTrackMode(): TrackMode {
     if (this.attachedSubtask && this.activeTask) return 'subtask';
-    if (this.activeTask) return 'task';
+    if (this.conversationMode === 'orchestrator' || this.activeTask) return 'task';
     return 'chat';
+  }
+
+  private currentSession(): Session {
+    if (this.conversationMode === 'orchestrator') return this.orchestratorSession;
+    return this.chatSession;
   }
 
   private currentSessionId(): string {
     if (this.attachedSubtask) return this.attachedSubtask.sessionId;
     if (this.activeTask) return this.activeTask.orchestratorSessionId;
-    return this.chatSession.id;
+    return this.currentSession().id;
+  }
+
+  private currentTodoScope(): {
+    readonly scopeType: TodoScopeType;
+    readonly scopeId: string;
+    readonly label: string;
+  } {
+    if (this.activeTask) {
+      return {
+        scopeType: 'task',
+        scopeId: this.activeTask.id,
+        label: `${this.activeTask.code} ${this.activeTask.title}`,
+      };
+    }
+    return {
+      scopeType: 'session',
+      scopeId: this.currentSessionId(),
+      label: this.conversationMode === 'orchestrator' ? 'Orchestrator' : this.chatSession.title,
+    };
   }
 
   private resolveActiveBindingInfo(): {
@@ -216,6 +307,7 @@ export class OrcTuiController {
   private buildLaunchDeckData() {
     return {
       version: '0.1.0',
+      conversationMode: this.conversationMode,
       activeDomain: this.domain,
       domains: this.app.domains.list(),
       activeAgentLabel: this.resolveActiveAgentLabel(),
@@ -227,22 +319,33 @@ export class OrcTuiController {
   }
 
   private buildMissionStripState() {
+    const scope = this.currentTodoScope();
+    const todoSnapshot = this.app.todos.getTree(scope.scopeType, scope.scopeId);
+
     if (!this.activeTask) {
       return {
         subtasks: [] as readonly Subtask[],
         runningSinceBySubtaskKey: this.runningSinceBySubtaskKey,
         activeToolBySubtaskKey: this.activeToolBySubtaskKey,
+        todoSnapshot,
+        todoScopeLabel: scope.label,
+        expandDetails: this.expandDetails,
       };
     }
     const ov = this.app.orchestrator.getOverview(this.activeTask.id);
     this.activeTask = ov.task;
+    const latestCheckpoint = this.app.checkpoints.getLatest(ov.task.id);
     return {
       task: ov.task,
       ...(ov.plan ? { plan: ov.plan } : {}),
+      ...(latestCheckpoint ? { latestCheckpoint } : {}),
       subtasks: ov.subtasks,
       ...(this.attachedSubtask ? { attachedSubtaskKey: this.attachedSubtask.key } : {}),
       runningSinceBySubtaskKey: this.runningSinceBySubtaskKey,
       activeToolBySubtaskKey: this.activeToolBySubtaskKey,
+      todoSnapshot,
+      todoScopeLabel: scope.label,
+      expandDetails: this.expandDetails,
     };
   }
 
@@ -251,9 +354,13 @@ export class OrcTuiController {
     const contextLabel =
       mode === 'subtask' && this.activeTask && this.attachedSubtask
         ? `${this.activeTask.code}/${this.attachedSubtask.key} [attach]`
-        : mode === 'task' && this.activeTask
-          ? `${this.activeTask.code} · ${this.activeTask.status}`
-          : 'Chat';
+        : this.conversationMode === 'orchestrator'
+          ? this.activeTask
+            ? `Orchestrator · ${this.activeTask.code} · ${this.activeTask.status}`
+            : 'Orchestrator'
+          : this.activeTask
+            ? `${this.activeTask.code} · ${this.activeTask.status}`
+            : 'Chat';
 
     const usage = this.app.chat.getSessionUsageSummary(this.currentSessionId());
     const activeInfo = this.resolveActiveBindingInfo();
@@ -290,8 +397,13 @@ export class OrcTuiController {
   private buildCompletionSources() {
     const tasks = this.app.planner.listTasks(this.domain.slug);
     const subtasks = this.activeTask ? this.app.orchestrator.listSubtasks(this.activeTask.id) : [];
+    const sessions =
+      this.conversationMode === 'orchestrator'
+        ? this.app.chat.listOrchestratorSessions(this.domain.slug)
+        : this.app.chat.listChatSessions(this.domain.slug);
     return {
       cwd: this.currentCwd(),
+      activeMode: this.currentAgentMode(),
       promptTemplates: this.workspaceSnapshot?.promptTemplates ?? [],
       acpCommands: this.acpCommands,
       skills: this.workspaceSnapshot?.skills ?? [],
@@ -299,6 +411,7 @@ export class OrcTuiController {
       taskCodes: tasks.map((t) => t.code),
       subtaskKeys: subtasks.map((s) => s.key),
       providerIds: this.app.agents.listProviders().map((p) => p.id),
+      sessionIds: sessions.map((s) => s.id),
     };
   }
 
@@ -308,6 +421,9 @@ export class OrcTuiController {
     this.composer.updateStatus(this.buildComposerStatus());
     this.composer.setSkillNames((this.workspaceSnapshot?.skills ?? []).map((s) => s.name));
     this.autocomplete.update(this.buildCompletionSources());
+    if (this.activeBoardOverlay) {
+      this.activeBoardOverlay.updateData(this.buildBoardData());
+    }
     this.tui.requestRender();
   }
 
@@ -399,7 +515,12 @@ export class OrcTuiController {
       }
 
       if (matchesKey(data, 'ctrl+k')) {
-        if (!this.busy) this.openQuickSwitcher();
+        if (!this.busy) this.openModeSwitcher();
+        return { consume: true };
+      }
+
+      if (matchesKey(data, 'ctrl+b')) {
+        if (!this.busy) this.openBoardOverlay();
         return { consume: true };
       }
 
@@ -487,6 +608,7 @@ export class OrcTuiController {
   }
 
   private closeOverlay(): void {
+    this.activeBoardOverlay = undefined;
     if (this.activeOverlay) {
       this.activeOverlay.hide();
       this.activeOverlay = undefined;
@@ -506,84 +628,410 @@ export class OrcTuiController {
       });
   }
 
-  // ---- Overlays & Pickers ----
+  // ---- Mode Switcher, Board Overlay & Live Process Control ----
 
-  private openQuickSwitcher(): void {
-    const items: PickerItem<{ kind: 'domain' | 'task' | 'session' | 'subtask'; id: string }>[] = [];
-
-    for (const d of this.app.domains.list()) {
-      items.push({
-        id: `dom:${d.slug}`,
-        group: 'DOMAIN',
-        label: d.slug,
-        description: d.name,
-        ...(d.slug === this.domain.slug ? { badge: 'active' } : {}),
-        value: { kind: 'domain', id: d.slug },
+  private async ensureIpcServer(): Promise<OrcIpcServer> {
+    if (!this.ipcServer) {
+      this.ipcServer = new OrcIpcServer({
+        registry: this.app.plugins,
+        getContext: () => ({
+          mode: this.currentAgentMode(),
+          domainId: this.domain.id,
+          domainSlug: this.domain.slug,
+          sessionId: this.currentSessionId(),
+          ...(this.activeTask ? { taskId: this.activeTask.id, taskCode: this.activeTask.code } : {}),
+          ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
+          cwd: this.currentCwd(),
+          permissionMode: this.permissionMode,
+          processControl: this.buildProcessControlPort(),
+        }),
+        onAskPermission: () => this.createPermissionPrompt(),
       });
     }
-
-    for (const t of this.app.planner.listTasks(this.domain.slug)) {
-      items.push({
-        id: `tsk:${t.code}`,
-        group: 'TASK',
-        label: `${t.code} ${t.title}`,
-        description: t.status,
-        ...(this.activeTask?.id === t.id ? { badge: 'current' } : {}),
-        value: { kind: 'task', id: t.code },
-      });
+    if (!this.ipcServer.url) {
+      await this.ipcServer.start();
     }
+    return this.ipcServer;
+  }
 
-    if (this.activeTask) {
-      for (const s of this.app.orchestrator.listSubtasks(this.activeTask.id)) {
-        items.push({
-          id: `sub:${s.key}`,
-          group: 'SUBTASK',
-          label: `${this.activeTask.code}/${s.key} ${s.title}`,
-          description: `${s.status} · ${formatBinding(s.binding)}`,
-          ...(this.attachedSubtask?.key === s.key ? { badge: 'attached' } : {}),
-          value: { kind: 'subtask', id: s.key },
-        });
-      }
-    }
+  private buildProcessControlPort(): OrcProcessControlPort {
+    return {
+      getState: (): LiveOrcStateSnapshot => {
+        const todoScope = this.currentTodoScope();
+        const todoSnap = this.app.todos.getTree(todoScope.scopeType, todoScope.scopeId);
+        const activeTaskSubs = this.activeTask
+          ? this.app.orchestrator.listSubtasks(this.activeTask.id)
+          : [];
+        const latestChk = this.activeTask
+          ? this.app.checkpoints.getLatest(this.activeTask.id)
+          : undefined;
+        return {
+          workMode: this.activeBoardOverlay ? 'board' : this.conversationMode,
+          conversationMode: this.conversationMode,
+          ...(this.activeBoardOverlay ? { boardTab: this.activeBoardOverlay.getActiveTab() } : {}),
+          domain: {
+            id: this.domain.id,
+            slug: this.domain.slug,
+            name: this.domain.name,
+            cwd: this.currentCwd(),
+          },
+          domains: this.app.domains.list().map((d) => ({
+            slug: d.slug,
+            name: d.name,
+            isActive: d.slug === this.domain.slug,
+          })),
+          sessionId: this.currentSessionId(),
+          sessionTitle: this.currentSession().title,
+          ...(this.activeTask
+            ? {
+                activeTask: {
+                  id: this.activeTask.id,
+                  code: this.activeTask.code,
+                  title: this.activeTask.title,
+                  status: this.activeTask.status,
+                  activePlanVersion: this.activeTask.activePlanVersion,
+                  subtaskCount: activeTaskSubs.length,
+                  completedSubtaskCount: activeTaskSubs.filter(
+                    (s) => s.status === 'completed' || s.status === 'skipped',
+                  ).length,
+                  ...(latestChk
+                    ? {
+                        latestCheckpointVersion: latestChk.version,
+                        latestCheckpointStage: latestChk.stage,
+                        nextAction: latestChk.nextAction,
+                      }
+                    : {}),
+                },
+              }
+            : {}),
+          ...(this.attachedSubtask ? { attachedSubtaskKey: this.attachedSubtask.key } : {}),
+          activeAgentLabel: this.resolveActiveAgentLabel(),
+          permissionMode: this.permissionMode,
+          reasoningEffort: this.reasoningEffort,
+          todosSummary: {
+            scopeType: todoScope.scopeType,
+            scopeId: todoScope.scopeId,
+            total: todoSnap.summary.total,
+            completed: todoSnap.summary.completed,
+            inProgress: todoSnap.summary.inProgress,
+          },
+        };
+      },
+      isReadOnlyCommand: (cmd: string) => isReadOnlyOrcSlashCommand(cmd),
+      executeCommand: async (command: string): Promise<OrcCommandExecutionResult> => {
+        const beforeCount = this.feed.getItems().length;
+        await this.handleSlashCommand(command);
+        const items = this.feed.getItems().slice(beforeCount);
+        const noticeTexts = items
+          .filter((i): i is Extract<typeof i, { kind: 'notice' }> => i.kind === 'notice')
+          .map((n) => (n.body ? `${n.title}\n${n.body}` : n.title));
+        const hasErr = items.some((i) => i.kind === 'notice' && i.tone === 'err');
+        return {
+          ok: !hasErr,
+          output: noticeTexts.join('\n') || `Executed ${command}`,
+          stateChanged: true,
+        };
+      },
+      selectTask: (taskRef: string | null) => {
+        if (taskRef === null) {
+          this.activeTask = undefined;
+          this.attachedSubtask = undefined;
+          this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, null);
+        } else {
+          const task = this.app.planner.getTask(taskRef);
+          this.activeTask = task;
+          this.attachedSubtask = undefined;
+          this.conversationMode = 'orchestrator';
+          this.app.updateUiPreferences({ workMode: 'orchestrator' });
+          this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, task.id);
+        }
+        this.refreshUi();
+      },
+      switchMode: (mode: WorkMode, boardTab?: BoardTab) => {
+        this.switchWorkMode(mode, boardTab);
+      },
+      onTodosChanged: () => {
+        this.refreshUi();
+      },
+      onStateChanged: () => {
+        this.refreshUi();
+      },
+    };
+  }
 
-    for (const ses of this.app.chat.listChatSessions(this.domain.slug).slice(0, 12)) {
-      items.push({
-        id: `ses:${ses.id}`,
-        group: 'CHAT',
-        label: ses.title,
-        description: `${ses.id} · ${formatRelativeTime(ses.updatedAt)}`,
-        ...(!this.activeTask && ses.id === this.chatSession.id ? { badge: 'current' } : {}),
-        value: { kind: 'session', id: ses.id },
-      });
-    }
+  private openModeSwitcher(): void {
+    const items: PickerItem<WorkMode>[] = [
+      {
+        id: 'mode:chat',
+        group: 'MODE',
+        label: 'Chat',
+        description: 'Lightweight chat · Agent can invoke live orc process commands & multi-level Todos',
+        ...(this.conversationMode === 'chat' && !this.activeBoardOverlay ? { badge: 'active' } : {}),
+        value: 'chat',
+      },
+      {
+        id: 'mode:orchestrator',
+        group: 'MODE',
+        label: 'Orchestrator',
+        description: 'Sage Orchestrator · align intent, manage Tasks/Subtasks/Workers & breakpoint resume',
+        ...(this.conversationMode === 'orchestrator' && !this.activeBoardOverlay
+          ? { badge: 'active' }
+          : {}),
+        value: 'orchestrator',
+      },
+      {
+        id: 'mode:board',
+        group: 'MODE',
+        label: 'Board',
+        description: 'Interactive Mission Board · Tasks / Todos / Workers (Ctrl+B)',
+        ...(this.activeBoardOverlay ? { badge: 'active' } : {}),
+        value: 'board',
+      },
+    ];
 
-    const modal = new FuzzyPickerModal(
-      'Quick Switcher',
+    const modal = new FuzzyPickerModal<WorkMode>(
+      'Switch Mode',
       items,
       (picked) => {
         this.closeOverlay();
-        this.applyQuickSwitch(picked.value);
+        this.switchWorkMode(picked.value);
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      'Domain · Task · Subtask · Chat',
+      `Current: ${this.conversationMode === 'orchestrator' ? 'Orchestrator' : 'Chat'}`,
     );
-    this.openOverlay(modal, '80%');
+    this.openOverlay(modal, '78%');
   }
 
-  private applyQuickSwitch(target: { kind: 'domain' | 'task' | 'session' | 'subtask'; id: string }): void {
+  switchWorkMode(target: WorkMode, boardTab?: BoardTab): void {
+    if (target === 'board') {
+      this.openBoardOverlay(boardTab);
+      return;
+    }
+
+    this.closeOverlay();
+    this.attachedSubtask = undefined;
+
+    if (target === 'chat') {
+      this.conversationMode = 'chat';
+      this.activeTask = undefined;
+      this.app.updateUiPreferences({ workMode: 'chat' });
+      this.loadActiveSessionHistory();
+      this.feed.addNotice(
+        'ok',
+        'Switched mode → Chat',
+        'Agent can inspect & run live orc commands and track multi-level Todos.',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    // Orchestrator mode
+    this.conversationMode = 'orchestrator';
+    this.app.updateUiPreferences({ workMode: 'orchestrator' });
+    this.orchestratorSession = this.app.chat.getOrCreateOrchestratorSession(
+      this.domain,
+      this.options.cwd,
+    );
+    if (!this.activeTask && this.orchestratorSession.taskId) {
+      this.activeTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
+    }
+    this.loadActiveSessionHistory();
+    const taskNote = this.activeTask
+      ? `Active task: ${this.activeTask.code} (${this.activeTask.status}). Say "继续" or press Ctrl+B for Board.`
+      : 'Describe your goal naturally — Orchestrator aligns intent, creates Tasks/Workers & saves breakpoints.';
+    this.feed.addNotice('ok', 'Switched mode → Orchestrator', taskNote);
+    this.refreshUi();
+  }
+
+  private buildBoardData(): BoardData {
+    const tasks = this.app.planner.listTasks(this.domain.slug);
+    const taskRows: BoardTaskRow[] = tasks.map((task) => {
+      const subs = this.app.orchestrator.listSubtasks(task.id);
+      const completedSubtasks = subs.filter(
+        (s) => s.status === 'completed' || s.status === 'skipped',
+      ).length;
+      const latestCheckpoint = this.app.checkpoints.getLatest(task.id);
+      return {
+        task,
+        completedSubtasks,
+        totalSubtasks: subs.length,
+        ...(latestCheckpoint ? { latestCheckpoint } : {}),
+        isActive: this.activeTask?.id === task.id,
+      };
+    });
+
+    const todoScopes: BoardTodoScopeItem[] = [];
+    const seenScopeIds = new Set<string>();
+    const addScope = (scopeType: TodoScopeType, scopeId: string, label: string) => {
+      const key = `${scopeType}:${scopeId}`;
+      if (seenScopeIds.has(key)) return;
+      seenScopeIds.add(key);
+      todoScopes.push({
+        id: key,
+        label,
+        snapshot: this.app.todos.getTree(scopeType, scopeId),
+      });
+    };
+
+    const curScope = this.currentTodoScope();
+    addScope(curScope.scopeType, curScope.scopeId, curScope.label);
+    for (const row of taskRows) {
+      addScope('task', row.task.id, `${row.task.code} · ${row.task.title}`);
+    }
+    addScope('session', this.chatSession.id, `Chat · ${this.chatSession.title}`);
+
+    const workers = this.app.orchestrator.listWorkers({ domainSlug: this.domain.slug });
+
+    return {
+      domainSlug: this.domain.slug,
+      tasks: taskRows,
+      todoScopes,
+      workers,
+      runningSinceBySubtaskKey: this.runningSinceBySubtaskKey,
+      activeToolBySubtaskKey: this.activeToolBySubtaskKey,
+    };
+  }
+
+  private openBoardOverlay(initialTab?: BoardTab): void {
+    const tab = initialTab ?? this.lastBoardTab;
+    this.lastBoardTab = tab;
+    this.app.updateUiPreferences({ lastBoardTab: tab });
+    const board = new BoardOverlayComponent(
+      tab,
+      this.buildBoardData(),
+      (action) => this.handleBoardAction(action),
+      () => this.tui.requestRender(),
+    );
+    this.openOverlay(board, '90%');
+    this.activeBoardOverlay = board;
+  }
+
+  private handleBoardAction(action: BoardAction): void {
+    switch (action.type) {
+      case 'close':
+        this.closeOverlay();
+        return;
+      case 'tab_changed':
+        this.lastBoardTab = action.tab;
+        this.app.updateUiPreferences({ lastBoardTab: action.tab });
+        return;
+      case 'resume_task':
+        this.closeOverlay();
+        this.resumeTaskInUi(action.taskCode);
+        return;
+      case 'pause_task': {
+        this.pauseTaskInUi(action.taskCode);
+        this.activeBoardOverlay?.updateData(this.buildBoardData());
+        this.tui.requestRender();
+        return;
+      }
+      case 'view_plan': {
+        this.closeOverlay();
+        this.selectEntity({ kind: 'task', id: action.taskCode });
+        this.openPlanViewer();
+        return;
+      }
+      case 'reassign_worker': {
+        this.closeOverlay();
+        this.selectEntity({ kind: 'task', id: action.taskCode });
+        void this.openAgentPicker(action.subtaskKey);
+        return;
+      }
+      case 'attach_worker': {
+        this.closeOverlay();
+        this.selectEntity({ kind: 'task', id: action.taskCode });
+        this.selectEntity({ kind: 'subtask', id: action.subtaskKey });
+        return;
+      }
+      case 'retry_worker': {
+        this.closeOverlay();
+        this.selectEntity({ kind: 'task', id: action.taskCode });
+        void this.handleSlashCommand(`/retry ${action.subtaskKey}`);
+        return;
+      }
+    }
+  }
+
+  private resumeTaskInUi(taskRef: string): void {
+    try {
+      const snap = this.app.orchestrator.resumeTask(taskRef);
+      this.activeTask = snap.task;
+      this.attachedSubtask = undefined;
+      this.conversationMode = 'orchestrator';
+      this.app.updateUiPreferences({ workMode: 'orchestrator' });
+      this.orchestratorSession = this.app.chat.bindSessionTask(
+        this.orchestratorSession.id,
+        snap.task.id,
+      );
+      this.loadActiveSessionHistory();
+      const details = [
+        snap.checkpoint
+          ? `Checkpoint v${snap.checkpoint.version} (${snap.checkpoint.stage}) → ${snap.checkpoint.nextAction}`
+          : `Status: ${snap.task.status}`,
+        snap.subtasks.length > 0
+          ? `Subtasks: ${snap.completedSubtasks.length}/${snap.subtasks.length} completed (${snap.remainingSubtasks.length} remaining)`
+          : 'No subtasks split yet.',
+        ...(snap.recoveredSubtaskKeys.length > 0
+          ? [`Recovered interrupted subtask(s): ${snap.recoveredSubtaskKeys.join(', ')}`]
+          : []),
+        ...(snap.todos.flat.length > 0
+          ? [`Todos: ${snap.todos.summary.completed}/${snap.todos.summary.total} steps done`]
+          : []),
+      ].join('\n');
+      this.feed.addNotice('ok', `Resumed ${snap.task.code}: ${snap.task.title}`, details);
+      void this.refreshWorkspaceAndDiagnostics();
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private pauseTaskInUi(taskRef: string, reason?: string): void {
+    try {
+      const res = this.app.orchestrator.pauseTask(taskRef, reason);
+      if (this.activeTask?.id === res.task.id) {
+        this.activeTask = res.task;
+      }
+      this.feed.addNotice(
+        'ok',
+        `Paused ${res.task.code} (checkpoint v${res.checkpoint?.version ?? 1} saved)`,
+        reason ? `Reason: ${reason}` : 'Resume anytime via /task resume or Ctrl+B Board.',
+      );
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private selectEntity(target: { kind: 'domain' | 'task' | 'session' | 'subtask'; id: string }): void {
     try {
       if (target.kind === 'domain') {
         this.domain = this.app.domains.use(target.id);
         this.activeTask = undefined;
         this.attachedSubtask = undefined;
         this.chatSession = this.app.chat.getOrCreateLatestChatSession(this.domain, this.options.cwd);
+        this.orchestratorSession = this.app.chat.getOrCreateOrchestratorSession(
+          this.domain,
+          this.options.cwd,
+        );
+        if (this.conversationMode === 'orchestrator' && this.orchestratorSession.taskId) {
+          this.activeTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
+        }
         this.loadActiveSessionHistory();
         this.feed.addNotice('ok', `Switched to domain '${this.domain.slug}'`);
         void this.refreshWorkspaceAndDiagnostics();
       } else if (target.kind === 'task') {
         this.activeTask = this.app.planner.getTask(target.id);
         this.attachedSubtask = undefined;
+        this.conversationMode = 'orchestrator';
+        this.app.updateUiPreferences({ workMode: 'orchestrator' });
+        this.orchestratorSession = this.app.chat.bindSessionTask(
+          this.orchestratorSession.id,
+          this.activeTask.id,
+        );
         this.loadActiveSessionHistory();
         this.feed.addNotice('ok', `Entered task ${this.activeTask.code}: ${this.activeTask.title}`);
         void this.refreshWorkspaceAndDiagnostics();
@@ -599,11 +1047,20 @@ export class OrcTuiController {
           );
         }
       } else if (target.kind === 'session') {
-        this.chatSession = this.app.chat.getSession(target.id);
-        this.activeTask = undefined;
+        const ses = this.app.chat.getSession(target.id);
         this.attachedSubtask = undefined;
+        if (ses.kind === 'orchestrator') {
+          this.orchestratorSession = ses;
+          this.conversationMode = 'orchestrator';
+          this.activeTask = ses.taskId ? this.app.store.getTaskById(ses.taskId) : undefined;
+        } else {
+          this.chatSession = ses;
+          this.conversationMode = 'chat';
+          this.activeTask = undefined;
+        }
+        this.app.updateUiPreferences({ workMode: this.conversationMode });
         this.loadActiveSessionHistory();
-        this.feed.addNotice('ok', `Resumed session ${this.chatSession.id} (${this.chatSession.title})`);
+        this.feed.addNotice('ok', `Resumed session ${ses.id} (${ses.title})`);
       }
       this.refreshUi();
     } catch (err) {
@@ -930,13 +1387,6 @@ export class OrcTuiController {
           description: 'Spawn live ACP probe & merge with local config (slower)',
           value: '__refresh_acp_models__',
         },
-        {
-          id: '__open_agent_picker__',
-          group: 'AGENT',
-          label: 'Switch agent (Ctrl+G / /agent)…',
-          description: 'Switch between native, pi, and local ACP coding agents',
-          value: '__open_agent_picker__',
-        },
       ];
 
       const sourceLabel = state.detail ?? state.source;
@@ -947,10 +1397,6 @@ export class OrcTuiController {
           this.closeOverlay();
           if (picked.value === '__refresh_acp_models__') {
             void this.openModelPicker(undefined, { forceRefresh: true });
-            return;
-          }
-          if (picked.value === '__open_agent_picker__') {
-            void this.openAgentPicker();
             return;
           }
           if (picked.value === '__acp_default__') {
@@ -1019,29 +1465,13 @@ export class OrcTuiController {
       }
     }
 
-    if (!targetSubtaskKey) {
-      if (!pickerOpts?.allProviders && enabledProviders.length > 1) {
-        items.push({
-          id: '__show_all_providers__',
-          group: 'MORE',
-          label: `Show models from all ${enabledProviders.length} enabled providers…`,
-          description: 'Expand beyond active provider',
-          value: '__show_all_providers__',
-        });
-      }
+    if (!targetSubtaskKey && !pickerOpts?.allProviders && enabledProviders.length > 1) {
       items.push({
-        id: '__open_provider_hub__',
-        group: 'PROV',
-        label: 'Manage / switch provider (/provider)…',
-        description: 'Switch active provider, add from models.dev or import from senv',
-        value: '__open_provider_hub__',
-      });
-      items.push({
-        id: '__open_agent_picker__',
-        group: 'AGENT',
-        label: 'Switch agent (Ctrl+G / /agent)…',
-        description: `Currently using ${engine} · switch to pi or local ACP coding agents`,
-        value: '__open_agent_picker__',
+        id: '__show_all_providers__',
+        group: 'MORE',
+        label: `Show models from all ${enabledProviders.length} enabled providers…`,
+        description: 'Expand beyond active provider',
+        value: '__show_all_providers__',
       });
     }
 
@@ -1068,14 +1498,6 @@ export class OrcTuiController {
         this.closeOverlay();
         if (picked.value === '__show_all_providers__') {
           void this.openModelPicker(targetSubtaskKey, { allProviders: true });
-          return;
-        }
-        if (picked.value === '__open_provider_hub__') {
-          void this.openProviderHub();
-          return;
-        }
-        if (picked.value === '__open_agent_picker__') {
-          void this.openAgentPicker();
           return;
         }
         try {
@@ -1327,7 +1749,7 @@ export class OrcTuiController {
 
   private openPlanViewer(): void {
     if (!this.activeTask) {
-      this.feed.addNotice('warn', 'No active task selected. Use Ctrl+K or /task use <code>.');
+      this.feed.addNotice('warn', 'No active task selected. Use Ctrl+B Board or /task use <code>.');
       this.refreshUi();
       return;
     }
@@ -1371,7 +1793,7 @@ export class OrcTuiController {
     onPick: (subtaskKey: string) => void,
   ): void {
     if (!this.activeTask) {
-      this.feed.addNotice('warn', 'Select a task first (/task or Ctrl+K).');
+      this.feed.addNotice('warn', 'Select a task first (/task or Ctrl+B Board).');
       this.refreshUi();
       return;
     }
@@ -1588,6 +2010,21 @@ export class OrcTuiController {
     const startedAt = Date.now();
     this.setBusy(true, `Thinking (${this.reasoningEffort})`);
 
+    const activeInfo = this.resolveActiveBindingInfo();
+    let acpMcpServers: readonly unknown[] | undefined;
+    let acpEnvOverrides: Readonly<Record<string, string>> | undefined;
+    if (activeInfo.harnessKind === 'acp') {
+      try {
+        const ipc = await this.ensureIpcServer();
+        acpMcpServers = [ipc.buildMcpServerConfig(resolveOrcBinPath())];
+        acpEnvOverrides = ipc.buildEnvOverrides();
+      } catch {
+        // Non-fatal; proceed without IPC bridge if loopback bind fails
+      }
+    }
+
+    const processControl = this.buildProcessControlPort();
+
     try {
       const result =
         this.attachedSubtask && this.activeTask
@@ -1607,11 +2044,16 @@ export class OrcTuiController {
               },
             )
           : await this.app.chat.sendMessage({
-              sessionId: this.activeTask
-                ? this.activeTask.orchestratorSessionId
-                : this.chatSession.id,
+              sessionId: this.currentSessionId(),
               input: finalInput,
               displayInput: userInput,
+              agentMode: this.currentAgentMode(),
+              ...(this.activeTask
+                ? { activeTaskId: this.activeTask.id, activeTaskCode: this.activeTask.code }
+                : {}),
+              processControl,
+              ...(acpMcpServers ? { mcpServers: acpMcpServers } : {}),
+              ...(acpEnvOverrides ? { extraEnvOverrides: acpEnvOverrides } : {}),
               ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
               permissionMode: this.permissionMode,
               reasoningEffort: this.reasoningEffort,
@@ -1621,7 +2063,13 @@ export class OrcTuiController {
               onAskPermission,
             });
 
-      if (!this.activeTask) this.chatSession = result.session;
+      if (!this.activeTask) {
+        if (this.conversationMode === 'orchestrator') {
+          this.orchestratorSession = result.session;
+        } else {
+          this.chatSession = result.session;
+        }
+      }
       feedItem.agentLabel = `${result.agentRef}${result.model ? `@${result.model}` : ''}`;
       if (!feedItem.text && result.reply.content) {
         feedItem.text = result.reply.content;
@@ -1695,9 +2143,35 @@ export class OrcTuiController {
           this.refreshUi();
           return;
 
-        case 'switch':
-          this.openQuickSwitcher();
+        case 'switch': {
+          if (!rest) {
+            this.openModeSwitcher();
+            return;
+          }
+          const lower = rest.toLowerCase();
+          if (lower === 'chat' || lower === 'orchestrator' || lower === 'board') {
+            this.switchWorkMode(lower);
+            return;
+          }
+          this.feed.addNotice('warn', 'Usage: /switch [chat | orchestrator | board]');
+          this.refreshUi();
           return;
+        }
+
+        case 'board': {
+          const lower = rest.toLowerCase();
+          if (!lower) {
+            this.openBoardOverlay();
+            return;
+          }
+          if (lower === 'tasks' || lower === 'todos' || lower === 'workers') {
+            this.openBoardOverlay(lower);
+            return;
+          }
+          this.feed.addNotice('warn', 'Usage: /board [tasks | todos | workers]');
+          this.refreshUi();
+          return;
+        }
 
         case 'help': {
           const grouped = new Map<string, string[]>();
@@ -1707,7 +2181,7 @@ export class OrcTuiController {
             grouped.set(c.group, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Shift+Tab cycle thinking · Ctrl+K quick switch · Ctrl+G agent picker · Ctrl+L model picker · Ctrl+P plan viewer · Ctrl+O expand/collapse · Esc cancel · !cmd local shell · !!cmd inject shell · @path attach file',
+            'Shortcuts: Ctrl+K switch mode · Ctrl+B board (Tasks/Todos/Workers) · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab think · Esc cancel · !cmd / !!cmd shell · @path file',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -1866,22 +2340,8 @@ export class OrcTuiController {
         }
 
         case 'discover': {
-          this.setBusy(true, 'Scanning local ACP agents');
-          try {
-            const res = await this.app.agents.discoverLocalAgents({ sync: true });
-            const lines = res.discovered.map(
-              (d) =>
-                `  ${d.status === 'not_found' ? '·' : '✓'} ${d.id.padEnd(14)} ${d.status.padEnd(10)} ${d.suggestedEntry.command}`,
-            );
-            this.feed.addNotice(
-              'ok',
-              `Synced ${res.syncedIds.length} local ACP agent(s): ${res.syncedIds.join(', ') || '(none)'}`,
-              lines.join('\n'),
-            );
-          } finally {
-            this.setBusy(false);
-          }
-          await this.refreshWorkspaceAndDiagnostics();
+          // Compatibility alias for /agent discover
+          await this.handleSlashCommand('/agent discover');
           return;
         }
 
@@ -2128,6 +2588,54 @@ export class OrcTuiController {
             await this.openAgentPicker();
             return;
           }
+          const parts = rest.split(/\s+/u);
+          const sub = parts[0]!.toLowerCase();
+          if (sub === 'list') {
+            const settings = this.app.agents.getHarnixSettings();
+            const providers = this.app.agents.listProviders();
+            const acpEntries = Object.values(settings.acp.agents);
+            const lines = [
+              `Default Harness: ${settings.defaultKind}`,
+              `Providers: ${providers.map((p) => `${p.id}(${p.defaultModel})`).join(', ') || '(none)'}`,
+              `ACP Agents: ${acpEntries.map((a) => `${a.id}${a.id === settings.acp.defaultAgentId ? '*' : ''}`).join(', ') || '(none — run /agent discover)'}`,
+            ];
+            this.feed.addNotice('info', 'Configured Harnesses & Agents', lines.join('\n'));
+            this.refreshUi();
+            return;
+          }
+          if (sub === 'discover') {
+            this.setBusy(true, 'Scanning local ACP agents');
+            try {
+              const res = await this.app.agents.discoverLocalAgents({ sync: true });
+              const lines = res.discovered.map(
+                (d) =>
+                  `  ${d.status === 'not_found' ? '·' : '✓'} ${d.id.padEnd(14)} ${d.status.padEnd(10)} ${d.suggestedEntry.command}`,
+              );
+              this.feed.addNotice(
+                'ok',
+                `Synced ${res.syncedIds.length} local ACP agent(s): ${res.syncedIds.join(', ') || '(none)'}`,
+                lines.join('\n'),
+              );
+            } finally {
+              this.setBusy(false);
+            }
+            await this.refreshWorkspaceAndDiagnostics();
+            return;
+          }
+          if (sub === 'probe') {
+            const kindArg = (parts[1] || undefined) as 'native' | 'pi' | 'acp' | undefined;
+            this.setBusy(true, `Probing ${kindArg ?? 'default'} harness`);
+            try {
+              const res = await this.app.agents.probe({
+                ...(kindArg ? { kind: kindArg } : {}),
+                cwd: this.currentCwd(),
+              });
+              this.feed.addNotice(res.ok ? 'ok' : 'err', `[${res.kind}] ${res.message}`);
+            } finally {
+              this.setBusy(false);
+            }
+            return;
+          }
           const lower = rest.toLowerCase();
           if (lower === 'native' || lower === 'pi') {
             await this.applyAgentSelection(`builtin:${lower}`, new Map());
@@ -2169,31 +2677,14 @@ export class OrcTuiController {
         }
 
         case 'agents': {
-          const settings = this.app.agents.getHarnixSettings();
-          const providers = this.app.agents.listProviders();
-          const acpEntries = Object.values(settings.acp.agents);
-          const lines = [
-            `Default Harness: ${settings.defaultKind}`,
-            `Providers: ${providers.map((p) => `${p.id}(${p.defaultModel})`).join(', ') || '(none)'}`,
-            `ACP Agents: ${acpEntries.map((a) => `${a.id}${a.id === settings.acp.defaultAgentId ? '*' : ''}`).join(', ') || '(none — run /discover)'}`,
-          ];
-          this.feed.addNotice('info', 'Configured Harnesses & Agents', lines.join('\n'));
-          this.refreshUi();
+          // Compatibility alias for /agent list
+          await this.handleSlashCommand('/agent list');
           return;
         }
 
         case 'probe': {
-          const kindArg = (rest || undefined) as 'native' | 'pi' | 'acp' | undefined;
-          this.setBusy(true, `Probing ${kindArg ?? 'default'} harness`);
-          try {
-            const res = await this.app.agents.probe({
-              ...(kindArg ? { kind: kindArg } : {}),
-              cwd: this.currentCwd(),
-            });
-            this.feed.addNotice(res.ok ? 'ok' : 'err', `[${res.kind}] ${res.message}`);
-          } finally {
-            this.setBusy(false);
-          }
+          // Compatibility alias for /agent probe
+          await this.handleSlashCommand(rest ? `/agent probe ${rest}` : '/agent probe');
           return;
         }
 
@@ -2211,7 +2702,7 @@ export class OrcTuiController {
               })),
               (picked) => {
                 this.closeOverlay();
-                this.applyQuickSwitch({ kind: 'domain', id: picked.value });
+                this.selectEntity({ kind: 'domain', id: picked.value });
               },
               () => this.closeOverlay(),
               () => this.tui.requestRender(),
@@ -2230,7 +2721,7 @@ export class OrcTuiController {
               );
             this.feed.addNotice('info', 'Domains', lines.join('\n'));
           } else if (sub === 'use' && parts[1]) {
-            this.applyQuickSwitch({ kind: 'domain', id: parts[1] });
+            this.selectEntity({ kind: 'domain', id: parts[1] });
             return;
           } else if (sub === 'new' && parts[1]) {
             const slug = parts[1];
@@ -2245,54 +2736,110 @@ export class OrcTuiController {
         }
 
         case 'new': {
-          this.activeTask = undefined;
           this.attachedSubtask = undefined;
-          this.chatSession = this.app.chat.createChatSession({
-            domainSlug: this.domain.slug,
-            ...(rest ? { title: rest } : {}),
-            ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
-            ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
-          });
-          this.feed.clear();
-          this.feed.addNotice('ok', `Started new chat session ${this.chatSession.id}`);
+          if (this.conversationMode === 'orchestrator') {
+            this.activeTask = undefined;
+            this.orchestratorSession = this.app.chat.createOrchestratorSession({
+              domainSlug: this.domain.slug,
+              ...(rest ? { title: rest } : {}),
+              ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
+              ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+            });
+            this.feed.clear();
+            this.feed.addNotice('ok', `Started new Orchestrator session ${this.orchestratorSession.id}`);
+          } else {
+            this.activeTask = undefined;
+            this.chatSession = this.app.chat.createChatSession({
+              domainSlug: this.domain.slug,
+              ...(rest ? { title: rest } : {}),
+              ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
+              ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+            });
+            this.feed.clear();
+            this.feed.addNotice('ok', `Started new chat session ${this.chatSession.id}`);
+          }
+          this.refreshUi();
+          return;
+        }
+
+        case 'session': {
+          const parts = rest ? rest.split(/\s+/u) : [];
+          const sub = parts[0]?.toLowerCase();
+          const currentKind = this.conversationMode === 'orchestrator' ? 'orchestrator' : 'chat';
+          const sessions =
+            currentKind === 'orchestrator'
+              ? this.app.chat.listOrchestratorSessions(this.domain.slug)
+              : this.app.chat.listChatSessions(this.domain.slug);
+
+          if (!sub) {
+            if (sessions.length === 0) {
+              this.feed.addNotice('info', `No ${currentKind} sessions yet.`);
+              this.refreshUi();
+              return;
+            }
+            const activeId = this.currentSession().id;
+            const modal = new FuzzyPickerModal(
+              `${currentKind === 'orchestrator' ? 'Orchestrator' : 'Chat'} Sessions (${this.domain.slug})`,
+              sessions.map((s) => ({
+                id: s.id,
+                group: !this.activeTask && s.id === activeId ? 'CURRENT' : currentKind.toUpperCase(),
+                label: s.title,
+                description: `${s.id} · ${formatRelativeTime(s.updatedAt)}`,
+                value: s.id,
+              })),
+              (picked) => {
+                this.closeOverlay();
+                this.selectEntity({ kind: 'session', id: picked.value });
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+            );
+            this.openOverlay(modal, '80%');
+            return;
+          }
+          if (sub === 'list') {
+            const activeId = this.currentSession().id;
+            const body =
+              sessions.length > 0
+                ? sessions
+                    .map(
+                      (s) =>
+                        `${s.id === activeId ? '●' : '○'} ${s.id.padEnd(18)} ${s.title.slice(0, 36).padEnd(36)} ${formatRelativeTime(s.updatedAt)}`,
+                    )
+                    .join('\n')
+                : `(no ${currentKind} sessions)`;
+            this.feed.addNotice('info', `Sessions (${this.domain.slug} · ${currentKind})`, body);
+            this.refreshUi();
+            return;
+          }
+          if (sub === 'use' && parts[1]) {
+            this.selectEntity({ kind: 'session', id: parts[1] });
+            return;
+          }
+          if (sub === 'new') {
+            const title = parts.slice(1).join(' ').trim();
+            await this.handleSlashCommand(title ? `/new ${title}` : '/new');
+            return;
+          }
+          this.feed.addNotice('warn', 'Usage: /session [list | use <session-id> | new [title]]');
           this.refreshUi();
           return;
         }
 
         case 'sessions': {
-          const sessions = this.app.chat.listChatSessions(this.domain.slug);
-          if (sessions.length === 0) {
-            this.feed.addNotice('info', 'No chat sessions yet.');
-            this.refreshUi();
-            return;
-          }
-          const modal = new FuzzyPickerModal(
-            `Chat Sessions (${this.domain.slug})`,
-            sessions.map((s) => ({
-              id: s.id,
-              group: !this.activeTask && s.id === this.chatSession.id ? 'CURRENT' : 'CHAT',
-              label: s.title,
-              description: `${s.id} · ${formatRelativeTime(s.updatedAt)}`,
-              value: s.id,
-            })),
-            (picked) => {
-              this.closeOverlay();
-              this.applyQuickSwitch({ kind: 'session', id: picked.value });
-            },
-            () => this.closeOverlay(),
-            () => this.tui.requestRender(),
-          );
-          this.openOverlay(modal, '80%');
+          // Compatibility alias for /session
+          await this.handleSlashCommand('/session');
           return;
         }
 
         case 'use': {
+          // Compatibility alias for /session use <id>
           if (!rest) {
-            this.feed.addNotice('warn', 'Usage: /use <session-id> (or run /sessions)');
+            this.feed.addNotice('warn', 'Usage: /session use <session-id> (or run /session)');
             this.refreshUi();
             return;
           }
-          this.applyQuickSwitch({ kind: 'session', id: rest });
+          this.selectEntity({ kind: 'session', id: rest });
           return;
         }
 
@@ -2302,10 +2849,16 @@ export class OrcTuiController {
             ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
           });
           this.attachedSubtask = undefined;
+          this.conversationMode = 'orchestrator';
+          this.app.updateUiPreferences({ workMode: 'orchestrator' });
+          this.orchestratorSession = this.app.chat.bindSessionTask(
+            this.orchestratorSession.id,
+            this.activeTask.id,
+          );
           this.feed.addNotice(
             'ok',
             `Promoted chat → Task ${this.activeTask.code}: ${this.activeTask.title}`,
-            'Track switched to Task mode. Run /plan to generate the 4-section structured plan.',
+            'Switched to Orchestrator mode. Converse naturally or run /plan.',
           );
           this.refreshUi();
           return;
@@ -2318,7 +2871,7 @@ export class OrcTuiController {
               this.feed.addNotice(
                 'info',
                 'No tasks in this domain yet.',
-                'Use /promote to promote this chat, or /task new <title> :: <problem>.',
+                'Switch to Orchestrator mode (Ctrl+K), use /promote, or run /task new <title> :: <problem>.',
               );
               this.refreshUi();
               return;
@@ -2335,7 +2888,7 @@ export class OrcTuiController {
               })),
               (picked) => {
                 this.closeOverlay();
-                this.applyQuickSwitch({ kind: 'task', id: picked.value });
+                this.selectEntity({ kind: 'task', id: picked.value });
               },
               () => this.closeOverlay(),
               () => this.tui.requestRender(),
@@ -2358,24 +2911,51 @@ export class OrcTuiController {
           } else if (rest === 'exit') {
             this.activeTask = undefined;
             this.attachedSubtask = undefined;
+            this.orchestratorSession = this.app.chat.bindSessionTask(
+              this.orchestratorSession.id,
+              null,
+            );
             this.loadActiveSessionHistory();
-            this.feed.addNotice('ok', `Returned to Chat (${this.chatSession.id})`);
+            this.feed.addNotice(
+              'ok',
+              this.conversationMode === 'orchestrator'
+                ? 'Cleared active task focus (staying in Orchestrator).'
+                : `Returned to Chat (${this.chatSession.id})`,
+            );
           } else if (rest === 'show') {
             if (!this.activeTask) {
               this.feed.addNotice('warn', 'No active task selected.');
             } else {
               const ov = this.app.orchestrator.getOverview(this.activeTask.id);
+              const chk = this.app.checkpoints.getLatest(ov.task.id);
               this.activeTask = ov.task;
               const lines = [
                 `Status: ${ov.task.status}  |  CWD: ${ov.task.cwd}`,
                 `Problem: ${ov.task.problem}`,
                 ov.plan ? `Plan: v${ov.plan.version} (${ov.plan.status}) — press Ctrl+P to inspect` : 'Plan: none',
                 `Subtasks: ${ov.subtasks.length}`,
+                ...(chk ? [`Checkpoint: v${chk.version} (${chk.stage}) → ${chk.nextAction}`] : []),
               ];
               this.feed.addNotice('info', `${ov.task.code}: ${ov.task.title}`, lines.join('\n'));
             }
+          } else if (rest === 'resume' || rest.startsWith('resume ')) {
+            const targetRef = rest.slice(6).trim() || this.activeTask?.code;
+            if (!targetRef) {
+              this.feed.addNotice('warn', 'Usage: /task resume <code> (or pick a task in Ctrl+B Board)');
+            } else {
+              this.resumeTaskInUi(targetRef);
+              return;
+            }
+          } else if (rest === 'pause' || rest.startsWith('pause ')) {
+            if (!this.activeTask) {
+              this.feed.addNotice('warn', 'No active task to pause.');
+            } else {
+              const reason = rest.slice(5).trim() || undefined;
+              this.pauseTaskInUi(this.activeTask.code, reason);
+              return;
+            }
           } else if (rest.startsWith('use ')) {
-            this.applyQuickSwitch({ kind: 'task', id: rest.slice(4).trim() });
+            this.selectEntity({ kind: 'task', id: rest.slice(4).trim() });
             return;
           } else if (rest.startsWith('new ')) {
             const body = rest.slice(4).trim();
@@ -2390,16 +2970,22 @@ export class OrcTuiController {
               ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
             });
             this.attachedSubtask = undefined;
+            this.conversationMode = 'orchestrator';
+            this.app.updateUiPreferences({ workMode: 'orchestrator' });
+            this.orchestratorSession = this.app.chat.bindSessionTask(
+              this.orchestratorSession.id,
+              this.activeTask.id,
+            );
             this.feed.clear();
             this.feed.addNotice(
               'ok',
               `Created task ${this.activeTask.code}: ${this.activeTask.title}`,
-              'Next: run /plan to generate a structured 4-section solution plan.',
+              'Switched to Orchestrator mode. Converse naturally or run /plan.',
             );
           } else {
             this.feed.addNotice(
               'warn',
-              'Usage: /task [list | new <title> :: <problem> | use <code> | show | exit]',
+              'Usage: /task [list | new <title> :: <problem> | use <code> | show | resume [code] | pause [reason] | exit]',
             );
           }
           this.refreshUi();
@@ -2675,7 +3261,7 @@ export class OrcTuiController {
           }
           if (!rest) {
             this.openSubtaskPicker('Attach to Subtask Session', (subKey) => {
-              this.applyQuickSwitch({ kind: 'subtask', id: subKey });
+              this.selectEntity({ kind: 'subtask', id: subKey });
             });
             return;
           }
@@ -2685,7 +3271,7 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
-          this.applyQuickSwitch({ kind: 'subtask', id: sub.key });
+          this.selectEntity({ kind: 'subtask', id: sub.key });
           return;
         }
 
@@ -2696,8 +3282,17 @@ export class OrcTuiController {
             this.feed.addNotice('ok', `Returned to task ${this.activeTask?.code}`);
           } else if (this.activeTask) {
             this.activeTask = undefined;
+            this.orchestratorSession = this.app.chat.bindSessionTask(
+              this.orchestratorSession.id,
+              null,
+            );
             this.loadActiveSessionHistory();
-            this.feed.addNotice('ok', `Returned to Chat (${this.chatSession.id})`);
+            this.feed.addNotice(
+              'ok',
+              this.conversationMode === 'orchestrator'
+                ? 'Cleared active task focus (Orchestrator ready).'
+                : `Returned to Chat (${this.chatSession.id})`,
+            );
           }
           this.refreshUi();
           return;
@@ -2840,6 +3435,10 @@ export class OrcTuiController {
     if (this.spinnerTimer) {
       clearInterval(this.spinnerTimer);
       this.spinnerTimer = undefined;
+    }
+    if (this.ipcServer) {
+      void this.ipcServer.close();
+      this.ipcServer = undefined;
     }
     this.tui.terminal.setProgress(false);
     this.tui.stop();

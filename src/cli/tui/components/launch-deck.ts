@@ -1,7 +1,7 @@
 import type { Component } from '@mariozechner/pi-tui';
 import type { WorkspaceSnapshot } from '../../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../../app/diagnostics-service.js';
-import type { Domain, Session, Task } from '../../../domain/types.js';
+import type { ConversationMode, Domain, Session, Task } from '../../../domain/types.js';
 import {
   buildEmbeddedBorderLine,
   fitWidth,
@@ -12,6 +12,7 @@ import {
 
 export interface LaunchDeckData {
   readonly version: string;
+  readonly conversationMode?: ConversationMode;
   readonly activeDomain: Domain;
   readonly domains: readonly Domain[];
   readonly activeAgentLabel: string;
@@ -64,6 +65,7 @@ export class LaunchDeckComponent implements Component {
     const safeWidth = Math.max(44, width);
     const {
       version,
+      conversationMode = 'chat',
       activeDomain,
       domains,
       activeAgentLabel,
@@ -112,8 +114,12 @@ export class LaunchDeckComponent implements Component {
     const tplCount = workspace?.promptTemplates.length ?? 0;
     const ctxTok = workspace ? formatTokenCount(workspace.estimatedContextTokens) : '0';
 
+    const modeBadge =
+      conversationMode === 'orchestrator'
+        ? palette.amberPill(' ORCHESTRATOR ')
+        : palette.activePill(' CHAT ');
     const colWorkspace: string[] = [
-      palette.bold(palette.chat('WORKSPACE')),
+      `${palette.bold(palette.chat('WORKSPACE'))}  ${modeBadge}`,
       `${palette.subtle('agent ')}${palette.ink(activeAgentLabel)}`,
       `${palette.subtle('loaded ')}${palette.ok(`${ctxCount} ctx`)} ${palette.subtle('·')} ${palette.ok(`${skillCount} skills`)} ${palette.subtle('·')} ${palette.ok(`${tplCount} prompts`)}`,
       `${palette.subtle('context ')}${palette.muted(`~${ctxTok} init tok`)}`,
@@ -174,7 +180,7 @@ export class LaunchDeckComponent implements Component {
       }
     }
 
-    const shortcuts = `${palette.muted('/')} ${palette.subtle('cmds')}  ${palette.muted('@')} ${palette.subtle('files')}  ${palette.muted('!')} ${palette.subtle('shell')}  ${palette.muted('Ctrl+K')} ${palette.subtle('switch')}  ${palette.muted('Ctrl+G')} ${palette.subtle('agent')}  ${palette.muted('Ctrl+L')} ${palette.subtle('model')}  ${palette.muted('Shift+Tab')} ${palette.subtle('think')}`;
+    const shortcuts = `${palette.muted('/')} ${palette.subtle('cmds')}  ${palette.muted('@')} ${palette.subtle('files')}  ${palette.muted('!')} ${palette.subtle('shell')}  ${palette.muted('Ctrl+K')} ${palette.subtle('mode')}  ${palette.muted('Ctrl+B')} ${palette.subtle('board')}  ${palette.muted('Ctrl+G')} ${palette.subtle('agent')}  ${palette.muted('Ctrl+L')} ${palette.subtle('model')}  ${palette.muted('Shift+Tab')} ${palette.subtle('think')}`;
     lines.push(
       buildEmbeddedBorderLine({
         width: safeWidth,
