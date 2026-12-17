@@ -1,5 +1,6 @@
 import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
+import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
 import { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
 import { AgentService } from './agent-service.js';
@@ -18,6 +19,7 @@ export interface CreateOrcAppOptions {
   readonly homeDir?: string;
   readonly secrets?: SecretStore;
   readonly bridge?: AgentExecutionPort;
+  readonly senvLoader?: SenvProviderLoader;
 }
 
 export class OrcApp {
@@ -37,10 +39,15 @@ export class OrcApp {
       ...(options.dbPath ? { dbPath: options.dbPath } : {}),
       ...(options.orcHome ? { orcHome: options.orcHome } : {}),
     });
-    this.secrets = options.secrets ?? new FileSecretStore(options.orcHome);
+    const senvLoader = options.senvLoader ?? new SenvProviderLoader();
+    this.secrets =
+      options.secrets ??
+      new FileSecretStore(options.orcHome, {
+        senvResolver: (ref) => senvLoader.resolveCredentialSync(ref),
+      });
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
     this.domains = new DomainService(this.store);
-    this.agents = new AgentService(this.store, this.secrets, this.bridge);
+    this.agents = new AgentService(this.store, this.secrets, this.bridge, senvLoader);
     this.chat = new ChatService(this.store, this.domains, this.agents, this.bridge);
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
     this.orchestrator = new Orchestrator(this.store, this.agents, this.chat, this.planner);

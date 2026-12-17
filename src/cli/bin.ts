@@ -289,7 +289,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               p.kind,
               p.baseUrl,
               p.defaultModel,
-              p.apiKeyEnv ? `env:${p.apiKeyEnv}` : p.secretRef ? 'local-secret' : '(none)',
+              p.apiKeyEnv
+                ? `env:${p.apiKeyEnv}`
+                : p.secretRef?.startsWith('senv:')
+                  ? p.secretRef
+                  : p.secretRef
+                    ? 'local-secret'
+                    : '(none)',
               p.enabled ? 'yes' : 'no',
             ]),
           )}\n`,
@@ -332,6 +338,47 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(`${fmt.green(`Saved provider '${provider.id}'`)} (${provider.kind} / ${provider.defaultModel})\n`);
+      });
+    });
+
+  providerCmd
+    .command('sync-senv [aliases...]')
+    .description('Import LLM providers from `senv ai provider` (resolves credentials on demand via senv, never writes plaintext keys)')
+    .option('-k, --kind <kind>', 'Override protocol kind: openai-compatible | anthropic')
+    .option('--no-prefix', 'Store provider ids as <alias> instead of senv-<alias>')
+    .option('--json', 'Output JSON')
+    .action(async (aliases: string[], opts) => {
+      await withApp(async (app) => {
+        const kind = opts.kind as ProviderKind | undefined;
+        if (kind && kind !== 'openai-compatible' && kind !== 'anthropic') {
+          throw new Error(`Invalid kind '${kind}'. Expected 'openai-compatible' or 'anthropic'.`);
+        }
+        const res = await app.agents.syncProvidersFromSenv({
+          ...(aliases.length > 0 ? { aliases } : {}),
+          ...(kind ? { kind } : {}),
+          ...(opts.prefix === false ? { noPrefix: true } : {}),
+        });
+        if (opts.json) {
+          printJson({ synced: res.synced });
+          return;
+        }
+        if (res.synced.length === 0) {
+          process.stdout.write(`${fmt.yellow('No providers found in `senv ai provider`.')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['ID', 'Kind', 'Default Model', 'Models', 'Key Source', 'Base URL'],
+            res.synced.map((p) => [
+              p.id,
+              p.kind,
+              p.defaultModel,
+              String(p.models.length),
+              p.secretRef ?? '(none)',
+              p.baseUrl,
+            ]),
+          )}\n\n${fmt.green(`Synced ${res.synced.length} provider(s) from senv.`)}\n`,
+        );
       });
     });
 

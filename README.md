@@ -36,7 +36,10 @@ pnpm build
 # Discover & sync locally installed mature ACP coding agents
 node dist/cli/bin.js agent discover --sync
 
-# Or add an OpenAI-compatible / Anthropic provider for native & pi harnesses
+# Or import providers directly from `senv ai provider` (zero plaintext keys on disk)
+node dist/cli/bin.js provider sync-senv
+
+# Or add an OpenAI-compatible / Anthropic provider manually for native & pi harnesses
 node dist/cli/bin.js provider add openai \
   --kind openai-compatible \
   --base-url https://api.openai.com/v1 \
@@ -87,7 +90,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `/run [concurrency]` | Execute subtasks in topological order with live DAG progress & approval cards |
 | `/attach [<key>]` / `/done [summary]` / `/back` | Directly chat with & take over a subtask's agent session |
 | `/retry <key> [agentSpec]` | Retry a failed subtask (optionally with another Agent + Model) |
-| `/model [spec]` / `/discover` / `/agents` / `/probe [native\|pi\|acp]` | Pick models, sync local ACP agents, and probe harness health |
+| `/model [spec]` / `/discover` / `/senv [list\|sync [alias...]]` / `/agents` / `/probe [native\|pi\|acp]` | Pick models, sync local ACP agents or `senv` providers, and probe harness health |
 | `/think [off\|low\|medium\|high]` / `/perm [readonly\|ask\|auto]` | Switch reasoning effort and tool permission mode live |
 | `/context [list\|on\|off]` / `/prompt <name> [args]` / `/doctor` | Inspect workspace context/skills/prompts and run diagnostics |
 | `/expand` / `/logs [key]` / `/clear` / `/help` / `/exit` | Toggle detail expansion, view logs, clear feed, help, quit |

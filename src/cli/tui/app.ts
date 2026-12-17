@@ -1186,6 +1186,117 @@ export class OrcTuiController {
           return;
         }
 
+        case 'senv': {
+          const parts = rest ? rest.split(/\s+/u) : [];
+          const sub = parts[0]?.toLowerCase();
+
+          if (!sub) {
+            this.setBusy(true, 'Loading senv providers');
+            let profiles;
+            try {
+              profiles = await this.app.agents.listSenvProviders();
+            } finally {
+              this.setBusy(false);
+            }
+            if (profiles.length === 0) {
+              this.feed.addNotice(
+                'warn',
+                'No LLM providers found in `senv ai provider`.',
+                'Add one with `senv ai provider add <alias> ...` first.',
+              );
+              this.refreshUi();
+              return;
+            }
+            const pickerItems: PickerItem<string>[] = [
+              {
+                id: '__all__',
+                group: 'ALL',
+                label: 'Sync all senv providers',
+                description: `Import all ${profiles.length} provider(s) with on-demand senv credential lookup`,
+                value: '__all__',
+              },
+              ...profiles.map((p) => ({
+                id: p.alias,
+                group: 'SENV',
+                label: p.alias,
+                description: `${p.defaultModel} (${p.models.length} models) · ${p.baseUrl}`,
+                value: p.alias,
+              })),
+            ];
+            const modal = new FuzzyPickerModal(
+              'Load Provider from senv',
+              pickerItems,
+              (picked) => {
+                this.closeOverlay();
+                const cmd = picked.value === '__all__' ? '/senv sync' : `/senv sync ${picked.value}`;
+                void this.handleSlashCommand(cmd);
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+              'senv ai provider',
+            );
+            this.openOverlay(modal, '82%');
+            return;
+          }
+
+          if (sub === 'list') {
+            this.setBusy(true, 'Listing senv providers');
+            try {
+              const profiles = await this.app.agents.listSenvProviders();
+              const body =
+                profiles.length > 0
+                  ? profiles
+                      .map(
+                        (p) =>
+                          `  · ${p.alias.padEnd(14)} default=${p.defaultModel} (${p.models.length} models)  ${p.baseUrl}`,
+                      )
+                      .join('\n')
+                  : '(no senv providers found)';
+              this.feed.addNotice('info', `senv AI Providers (${profiles.length})`, body);
+            } finally {
+              this.setBusy(false);
+            }
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'sync') {
+            const aliases = parts.slice(1);
+            this.setBusy(true, aliases.length > 0 ? `Syncing senv: ${aliases.join(', ')}` : 'Syncing all senv providers');
+            try {
+              const res = await this.app.agents.syncProvidersFromSenv(
+                aliases.length > 0 ? { aliases } : undefined,
+              );
+              const body = res.synced
+                .map((p) => `  ✓ ${p.id.padEnd(18)} ${p.defaultModel} (${p.models.length} models) [${p.secretRef ?? '-'}]`)
+                .join('\n');
+              this.feed.addNotice(
+                'ok',
+                `Synced ${res.synced.length} provider(s) from senv`,
+                `${body}\n\nPress Ctrl+L to select native/pi models from the imported providers.`,
+              );
+            } finally {
+              this.setBusy(false);
+            }
+            await this.refreshWorkspaceAndDiagnostics();
+            return;
+          }
+
+          // Convenience shorthand: `/senv <alias>` directly syncs that alias
+          this.setBusy(true, `Syncing senv: ${parts.join(', ')}`);
+          try {
+            const res = await this.app.agents.syncProvidersFromSenv({ aliases: parts });
+            const body = res.synced
+              .map((p) => `  ✓ ${p.id.padEnd(18)} ${p.defaultModel} (${p.models.length} models)`)
+              .join('\n');
+            this.feed.addNotice('ok', `Synced ${res.synced.length} provider(s) from senv`, body);
+          } finally {
+            this.setBusy(false);
+          }
+          await this.refreshWorkspaceAndDiagnostics();
+          return;
+        }
+
         case 'model':
         case 'agent': {
           if (!rest) {

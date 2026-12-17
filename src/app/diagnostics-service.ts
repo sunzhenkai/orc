@@ -84,29 +84,36 @@ export class DiagnosticsService {
     let readyProviderCount = 0;
     for (const provider of providers) {
       let hasKey = false;
+      let resolveError: string | undefined;
       try {
         const key = this.secrets.resolveProviderApiKey({
           ...(provider.apiKeyEnv ? { apiKeyEnv: provider.apiKeyEnv } : {}),
           ...(provider.secretRef ? { secretRef: provider.secretRef } : {}),
         });
         hasKey = Boolean(key && key.trim().length > 0);
-      } catch {
+      } catch (err) {
         hasKey = false;
+        resolveError = err instanceof Error ? err.message : String(err);
       }
 
       if (hasKey) {
         readyProviderCount += 1;
       } else {
+        const isSenv = Boolean(provider.secretRef?.startsWith('senv:'));
         items.push({
           severity: 'warn',
           category: 'provider',
           title: `Provider '${provider.id}' is missing API credentials`,
-          detail: provider.apiKeyEnv
-            ? `Environment variable ${provider.apiKeyEnv} is not set.`
-            : 'No apiKeyEnv or local secret configured.',
-          fixHint: provider.apiKeyEnv
-            ? `Export ${provider.apiKeyEnv} or run \`orc provider add ${provider.id} ...\`.`
-            : `Run \`orc provider add ${provider.id} --api-key-env ...\`.`,
+          detail: isSenv
+            ? (resolveError ?? `Unable to resolve ${provider.secretRef} from senv.`)
+            : provider.apiKeyEnv
+              ? `Environment variable ${provider.apiKeyEnv} is not set.`
+              : 'No apiKeyEnv or local secret configured.',
+          fixHint: isSenv
+            ? 'Unlock your senv session or run /senv sync to refresh.'
+            : provider.apiKeyEnv
+              ? `Export ${provider.apiKeyEnv} or run \`orc provider add ${provider.id} ...\`.`
+              : `Run \`orc provider add ${provider.id} --api-key-env ...\`.`,
         });
       }
     }

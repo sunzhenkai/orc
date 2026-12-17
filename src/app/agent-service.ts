@@ -14,6 +14,13 @@ import {
   type AgentExecutionPort,
 } from '../adapters/harnix/bridge.js';
 import type { SecretStore } from '../adapters/secrets/secret-store.js';
+import {
+  mapSenvProfileToOrcTarget,
+  sanitizeProviderId,
+  SenvProviderLoader,
+  toOrcSenvSecretRef,
+  type SenvProviderProfile,
+} from '../adapters/senv/senv-provider-loader.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import type {
   AgentBinding,
@@ -21,6 +28,7 @@ import type {
   Domain,
   PermissionMode,
   ProviderConfig,
+  ProviderKind,
 } from '../domain/types.js';
 
 const HARNIX_SETTINGS_KEY = 'harnix_settings';
@@ -33,11 +41,16 @@ export interface ResolvedExecutionConfig {
 }
 
 export class AgentService {
+  private readonly senvLoader: SenvProviderLoader;
+
   constructor(
     private readonly store: SqliteStore,
     private readonly secrets: SecretStore,
     private readonly bridge: AgentExecutionPort,
-  ) {}
+    senvLoader?: SenvProviderLoader,
+  ) {
+    this.senvLoader = senvLoader ?? new SenvProviderLoader();
+  }
 
   listDescriptors(): readonly HarnessDescriptor[] {
     return this.bridge.listDescriptors();
@@ -141,10 +154,50 @@ export class AgentService {
 
   removeProvider(id: string): boolean {
     const existing = this.store.getProvider(id);
-    if (existing?.secretRef) {
+    if (existing?.secretRef && !existing.secretRef.startsWith('senv:')) {
       this.secrets.delete(existing.secretRef);
     }
     return this.store.deleteProvider(id);
+  }
+
+  // ---- senv Provider Integration ----
+
+  async listSenvProviders(): Promise<SenvProviderProfile[]> {
+    return this.senvLoader.loadProfiles();
+  }
+
+  async syncProvidersFromSenv(options?: {
+    readonly aliases?: readonly string[];
+    readonly kind?: ProviderKind;
+    readonly noPrefix?: boolean;
+  }): Promise<{
+    readonly synced: readonly ProviderConfig[];
+    readonly profiles: readonly SenvProviderProfile[];
+  }> {
+    const profiles = await this.senvLoader.loadProfiles(options?.aliases);
+    const synced: ProviderConfig[] = [];
+
+    for (const profile of profiles) {
+      const id = sanitizeProviderId(
+        options?.noPrefix ? profile.alias : `senv-${profile.alias}`,
+      );
+      const target = mapSenvProfileToOrcTarget(profile, options?.kind);
+      const secretRef = toOrcSenvSecretRef(profile.credentialRef);
+
+      const saved = this.store.upsertProvider({
+        id,
+        name: `senv:${profile.alias}`,
+        kind: target.kind,
+        baseUrl: target.baseUrl,
+        ...(secretRef ? { secretRef } : {}),
+        defaultModel: profile.defaultModel,
+        models: profile.models,
+        enabled: true,
+      });
+      synced.push(saved);
+    }
+
+    return { synced, profiles };
   }
 
   // ---- ACP Discovery & Probing ----

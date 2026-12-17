@@ -46,6 +46,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'agent', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Override agent + model for current session' },
   { name: 'agents', group: 'Agent', description: 'Show configured harnix harnesses, providers & ACP agents' },
   { name: 'discover', group: 'Agent', description: 'Scan and sync locally installed ACP coding agents' },
+  { name: 'senv', group: 'Agent', argumentHint: '[list|sync [alias...]]', description: 'Load LLM providers from senv ai provider (picker if no args)' },
   { name: 'probe', group: 'Agent', argumentHint: '[native|pi|acp]', description: 'Probe harness connectivity & health' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort (Shift+Tab)' },
   { name: 'perm', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
@@ -155,6 +156,12 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'list', label: 'list', description: 'Show loaded context files, skills & templates' },
         { value: 'on', label: 'on', description: 'Auto-inject workspace context files' },
         { value: 'off', label: 'off', description: 'Disable auto context injection' },
+      ]);
+    }
+    if (cmdName === 'senv') {
+      return filterItems([
+        { value: 'list', label: 'list', description: 'List available senv ai providers' },
+        { value: 'sync', label: 'sync', description: 'Import all senv ai providers into orc' },
       ]);
     }
     if (cmdName === 'probe') {

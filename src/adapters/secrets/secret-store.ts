@@ -1,6 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  SENV_SECRET_REF_PREFIX,
+  SenvProviderLoader,
+} from '../senv/senv-provider-loader.js';
+
+export type ExternalSecretResolver = (secretRef: string) => string;
 
 export interface SecretStore {
   get(ref: string): string | undefined;
@@ -23,11 +29,15 @@ export function resolveOrcHome(override?: string): string {
  */
 export class FileSecretStore implements SecretStore {
   private readonly filePath: string;
+  private readonly senvResolver: ExternalSecretResolver;
 
-  constructor(orcHome?: string) {
+  constructor(orcHome?: string, options?: { readonly senvResolver?: ExternalSecretResolver }) {
     const dir = resolveOrcHome(orcHome);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.filePath = path.join(dir, 'secrets.json');
+    const loader = new SenvProviderLoader();
+    this.senvResolver =
+      options?.senvResolver ?? ((ref: string) => loader.resolveCredentialSync(ref));
   }
 
   private readAll(): Record<string, string> {
@@ -89,6 +99,12 @@ export class FileSecretStore implements SecretStore {
       }
     }
     if (options.secretRef) {
+      if (options.secretRef.startsWith(SENV_SECRET_REF_PREFIX)) {
+        const resolved = this.senvResolver(options.secretRef);
+        if (resolved.trim().length > 0) {
+          return resolved.trim();
+        }
+      }
       const stored = this.get(options.secretRef);
       if (typeof stored === 'string' && stored.trim().length > 0) {
         return stored.trim();
@@ -100,6 +116,13 @@ export class FileSecretStore implements SecretStore {
 
 export class MemorySecretStore implements SecretStore {
   private readonly store = new Map<string, string>();
+  private readonly senvResolver?: ExternalSecretResolver;
+
+  constructor(options?: { readonly senvResolver?: ExternalSecretResolver }) {
+    if (options?.senvResolver) {
+      this.senvResolver = options.senvResolver;
+    }
+  }
 
   get(ref: string): string | undefined {
     return this.store.get(ref);
@@ -121,6 +144,10 @@ export class MemorySecretStore implements SecretStore {
       return process.env[options.apiKeyEnv]!.trim();
     }
     if (options.secretRef) {
+      if (options.secretRef.startsWith(SENV_SECRET_REF_PREFIX) && this.senvResolver) {
+        const resolved = this.senvResolver(options.secretRef);
+        if (resolved.trim().length > 0) return resolved.trim();
+      }
       return this.store.get(options.secretRef)?.trim() ?? '';
     }
     return '';
