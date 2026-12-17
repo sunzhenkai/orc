@@ -19,9 +19,14 @@ import type {
   Subtask,
   SubtaskStatus,
   Task,
+  TaskCheckpoint,
+  TaskLifecycleStage,
   TaskPlan,
   TaskPlanStatus,
   TaskStatus,
+  TodoItem,
+  TodoScopeType,
+  TodoStatus,
   UpdateDomainInput,
 } from '../../domain/types.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
@@ -51,7 +56,11 @@ function asNumber(v: unknown): number {
   return typeof v === 'number' ? v : Number(v ?? 0);
 }
 
-const MIGRATIONS: readonly { readonly version: number; readonly sql: string }[] = [
+const MIGRATIONS: readonly {
+  readonly version: number;
+  readonly disableForeignKeys?: boolean;
+  readonly sql: string;
+}[] = [
   {
     version: 1,
     sql: `
@@ -193,6 +202,66 @@ const MIGRATIONS: readonly { readonly version: number; readonly sql: string }[] 
       CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id ASC);
     `,
   },
+  {
+    version: 2,
+    disableForeignKeys: true,
+    sql: `
+      CREATE TABLE sessions_v2 (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('chat', 'orchestrator', 'task_orchestrator', 'subtask')),
+        task_id TEXT,
+        subtask_id TEXT,
+        title TEXT NOT NULL,
+        binding_json TEXT,
+        acp_session_id TEXT,
+        cwd TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO sessions_v2 (
+        id, domain_id, kind, task_id, subtask_id, title, binding_json, acp_session_id, cwd, created_at, updated_at
+      )
+      SELECT id, domain_id, kind, task_id, subtask_id, title, binding_json, acp_session_id, cwd, created_at, updated_at
+      FROM sessions;
+      DROP TABLE sessions;
+      ALTER TABLE sessions_v2 RENAME TO sessions;
+      CREATE INDEX IF NOT EXISTS idx_sessions_domain ON sessions(domain_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS task_todos (
+        id TEXT PRIMARY KEY,
+        scope_type TEXT NOT NULL CHECK (scope_type IN ('task', 'session')),
+        scope_id TEXT NOT NULL,
+        parent_id TEXT REFERENCES task_todos(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'in_progress', 'completed', 'blocked', 'cancelled')),
+        note TEXT,
+        owner_subtask_key TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_todos_scope ON task_todos(scope_type, scope_id, position ASC);
+      CREATE INDEX IF NOT EXISTS idx_task_todos_parent ON task_todos(parent_id, position ASC);
+
+      CREATE TABLE IF NOT EXISTS task_checkpoints (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        stage TEXT NOT NULL,
+        confirmed_intent TEXT,
+        criterion TEXT,
+        decisions_json TEXT NOT NULL DEFAULT '[]',
+        blockers_json TEXT NOT NULL DEFAULT '[]',
+        next_action TEXT NOT NULL DEFAULT '',
+        context_summary TEXT NOT NULL DEFAULT '',
+        active_subtask_keys_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        UNIQUE(task_id, version)
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_checkpoints_task ON task_checkpoints(task_id, version DESC);
+    `,
+  },
 ];
 
 export interface SqliteStoreOptions {
@@ -243,6 +312,9 @@ export class SqliteStore {
 
     for (const migration of MIGRATIONS) {
       if (applied.has(migration.version)) continue;
+      if (migration.disableForeignKeys) {
+        this.db.exec('PRAGMA foreign_keys = OFF;');
+      }
       this.db.exec('BEGIN;');
       try {
         this.db.exec(migration.sql);
@@ -253,6 +325,16 @@ export class SqliteStore {
       } catch (err) {
         this.db.exec('ROLLBACK;');
         throw err;
+      } finally {
+        if (migration.disableForeignKeys) {
+          this.db.exec('PRAGMA foreign_keys = ON;');
+        }
+      }
+      if (migration.disableForeignKeys) {
+        const violations = this.db.prepare('PRAGMA foreign_key_check').all();
+        if (violations.length > 0) {
+          throw new Error(`Foreign key check failed after migration v${migration.version}`);
+        }
       }
     }
   }
@@ -634,6 +716,7 @@ export class SqliteStore {
     id: string,
     patch: {
       readonly title?: string;
+      readonly taskId?: string | null;
       readonly binding?: AgentBinding | null;
       readonly acpSessionId?: string | null;
       readonly cwd?: string;
@@ -643,6 +726,12 @@ export class SqliteStore {
     if (!existing) throw new Error(`Session '${id}' not found`);
     const now = nowIso();
     const nextTitle = patch.title ?? existing.title;
+    const nextTaskId =
+      patch.taskId === null
+        ? null
+        : patch.taskId !== undefined
+          ? patch.taskId
+          : (existing.taskId ?? null);
     const nextBinding =
       patch.binding === null
         ? null
@@ -661,10 +750,10 @@ export class SqliteStore {
     this.db
       .prepare(`
         UPDATE sessions
-        SET title = ?, binding_json = ?, acp_session_id = ?, cwd = ?, updated_at = ?
+        SET title = ?, task_id = ?, binding_json = ?, acp_session_id = ?, cwd = ?, updated_at = ?
         WHERE id = ?
       `)
-      .run(nextTitle, nextBinding, nextAcp, nextCwd, now, id);
+      .run(nextTitle, nextTaskId, nextBinding, nextAcp, nextCwd, now, id);
     return this.getSession(id)!;
   }
 
@@ -1237,5 +1326,269 @@ export class SqliteStore {
       payload: parseJson<Record<string, unknown>>(row['payload_json']) ?? {},
       createdAt: asString(row['created_at']),
     }));
+  }
+
+  // ---- Multi-level Task/Session Todos (Agent Plugin Storage) ----
+
+  private mapTodo(row: Record<string, unknown>): TodoItem {
+    const parentId = asOptString(row['parent_id']);
+    const note = asOptString(row['note']);
+    const ownerSubtaskKey = asOptString(row['owner_subtask_key']);
+    return {
+      id: asString(row['id']),
+      scopeType: asString(row['scope_type']) as TodoScopeType,
+      scopeId: asString(row['scope_id']),
+      ...(parentId !== undefined ? { parentId } : {}),
+      position: asNumber(row['position']),
+      title: asString(row['title']),
+      status: asString(row['status']) as TodoStatus,
+      ...(note !== undefined ? { note } : {}),
+      ...(ownerSubtaskKey !== undefined ? { ownerSubtaskKey } : {}),
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  listTodos(scopeType: TodoScopeType, scopeId: string): TodoItem[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM task_todos WHERE scope_type = ? AND scope_id = ? ORDER BY position ASC, created_at ASC, rowid ASC',
+      )
+      .all(scopeType, scopeId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTodo(r));
+  }
+
+  getTodoById(id: string): TodoItem | undefined {
+    const row = this.db.prepare('SELECT * FROM task_todos WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapTodo(row) : undefined;
+  }
+
+  createTodo(input: {
+    readonly id?: string;
+    readonly scopeType: TodoScopeType;
+    readonly scopeId: string;
+    readonly parentId?: string;
+    readonly position?: number;
+    readonly title: string;
+    readonly status?: TodoStatus;
+    readonly note?: string;
+    readonly ownerSubtaskKey?: string;
+  }): TodoItem {
+    const id = input.id?.trim() || newId('todo');
+    const now = nowIso();
+    let position = input.position;
+    if (position === undefined) {
+      const row = input.parentId
+        ? (this.db
+            .prepare(
+              'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM task_todos WHERE scope_type = ? AND scope_id = ? AND parent_id = ?',
+            )
+            .get(input.scopeType, input.scopeId, input.parentId) as { next_pos: number })
+        : (this.db
+            .prepare(
+              'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM task_todos WHERE scope_type = ? AND scope_id = ? AND parent_id IS NULL',
+            )
+            .get(input.scopeType, input.scopeId) as { next_pos: number });
+      position = asNumber(row.next_pos);
+    }
+
+    this.db
+      .prepare(`
+        INSERT INTO task_todos (
+          id, scope_type, scope_id, parent_id, position, title, status, note, owner_subtask_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.scopeType,
+        input.scopeId,
+        input.parentId ?? null,
+        position,
+        input.title,
+        input.status ?? 'pending',
+        input.note ?? null,
+        input.ownerSubtaskKey ?? null,
+        now,
+        now,
+      );
+    return this.getTodoById(id)!;
+  }
+
+  updateTodo(
+    id: string,
+    patch: {
+      readonly parentId?: string | null;
+      readonly position?: number;
+      readonly title?: string;
+      readonly status?: TodoStatus;
+      readonly note?: string | null;
+      readonly ownerSubtaskKey?: string | null;
+    },
+  ): TodoItem {
+    const existing = this.getTodoById(id);
+    if (!existing) throw new Error(`Todo '${id}' not found`);
+    const now = nowIso();
+    const nextParentId =
+      patch.parentId === null
+        ? null
+        : patch.parentId !== undefined
+          ? patch.parentId
+          : (existing.parentId ?? null);
+    const nextNote =
+      patch.note === null ? null : patch.note !== undefined ? patch.note : (existing.note ?? null);
+    const nextOwner =
+      patch.ownerSubtaskKey === null
+        ? null
+        : patch.ownerSubtaskKey !== undefined
+          ? patch.ownerSubtaskKey
+          : (existing.ownerSubtaskKey ?? null);
+
+    this.db
+      .prepare(`
+        UPDATE task_todos
+        SET parent_id = ?, position = ?, title = ?, status = ?, note = ?, owner_subtask_key = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        nextParentId,
+        patch.position ?? existing.position,
+        patch.title ?? existing.title,
+        patch.status ?? existing.status,
+        nextNote,
+        nextOwner,
+        now,
+        id,
+      );
+    return this.getTodoById(id)!;
+  }
+
+  deleteTodo(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM task_todos WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  replaceTodosForScope(
+    scopeType: TodoScopeType,
+    scopeId: string,
+    items: readonly {
+      readonly id: string;
+      readonly parentId?: string;
+      readonly position: number;
+      readonly title: string;
+      readonly status: TodoStatus;
+      readonly note?: string;
+      readonly ownerSubtaskKey?: string;
+    }[],
+  ): TodoItem[] {
+    const now = nowIso();
+    this.db.exec('BEGIN;');
+    try {
+      this.db
+        .prepare('DELETE FROM task_todos WHERE scope_type = ? AND scope_id = ?')
+        .run(scopeType, scopeId);
+      const insert = this.db.prepare(`
+        INSERT INTO task_todos (
+          id, scope_type, scope_id, parent_id, position, title, status, note, owner_subtask_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const item of items) {
+        insert.run(
+          item.id,
+          scopeType,
+          scopeId,
+          item.parentId ?? null,
+          item.position,
+          item.title,
+          item.status,
+          item.note ?? null,
+          item.ownerSubtaskKey ?? null,
+          now,
+          now,
+        );
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+    return this.listTodos(scopeType, scopeId);
+  }
+
+  // ---- Task Checkpoints (Persistent Breakpoint Resume) ----
+
+  private mapCheckpoint(row: Record<string, unknown>): TaskCheckpoint {
+    const confirmedIntent = asOptString(row['confirmed_intent']);
+    const criterion = asOptString(row['criterion']);
+    return {
+      id: asString(row['id']),
+      taskId: asString(row['task_id']),
+      version: asNumber(row['version']),
+      stage: asString(row['stage']) as TaskLifecycleStage,
+      ...(confirmedIntent !== undefined ? { confirmedIntent } : {}),
+      ...(criterion !== undefined ? { criterion } : {}),
+      decisions: parseJson<string[]>(row['decisions_json']) ?? [],
+      blockers: parseJson<string[]>(row['blockers_json']) ?? [],
+      nextAction: asString(row['next_action']),
+      contextSummary: asString(row['context_summary']),
+      activeSubtaskKeys: parseJson<string[]>(row['active_subtask_keys_json']) ?? [],
+      createdAt: asString(row['created_at']),
+    };
+  }
+
+  createTaskCheckpoint(input: {
+    readonly taskId: string;
+    readonly stage: TaskLifecycleStage;
+    readonly confirmedIntent?: string;
+    readonly criterion?: string;
+    readonly decisions?: readonly string[];
+    readonly blockers?: readonly string[];
+    readonly nextAction: string;
+    readonly contextSummary: string;
+    readonly activeSubtaskKeys?: readonly string[];
+  }): TaskCheckpoint {
+    const latest = this.db
+      .prepare('SELECT MAX(version) AS mv FROM task_checkpoints WHERE task_id = ?')
+      .get(input.taskId) as { mv: number | null };
+    const nextVersion = (latest.mv ?? 0) + 1;
+    const id = newId('chk');
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO task_checkpoints (
+          id, task_id, version, stage, confirmed_intent, criterion,
+          decisions_json, blockers_json, next_action, context_summary, active_subtask_keys_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.taskId,
+        nextVersion,
+        input.stage,
+        input.confirmedIntent ?? null,
+        input.criterion ?? null,
+        JSON.stringify(input.decisions ?? []),
+        JSON.stringify(input.blockers ?? []),
+        input.nextAction,
+        input.contextSummary,
+        JSON.stringify(input.activeSubtaskKeys ?? []),
+        now,
+      );
+    return this.getLatestTaskCheckpoint(input.taskId)!;
+  }
+
+  getLatestTaskCheckpoint(taskId: string): TaskCheckpoint | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM task_checkpoints WHERE task_id = ? ORDER BY version DESC LIMIT 1')
+      .get(taskId) as Record<string, unknown> | undefined;
+    return row ? this.mapCheckpoint(row) : undefined;
+  }
+
+  listTaskCheckpoints(taskId: string, limit = 20): TaskCheckpoint[] {
+    const rows = this.db
+      .prepare('SELECT * FROM task_checkpoints WHERE task_id = ? ORDER BY version DESC LIMIT ?')
+      .all(taskId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCheckpoint(r));
   }
 }
