@@ -464,12 +464,19 @@ export class MessageFeedComponent implements Component {
       lines.push(fitWidth(`    ${palette.subtle('…')}`, width));
     }
 
-    // 5. Warnings & errors
+    // 5. Warnings & errors (wrap cleanly so full diagnostic reason is never clipped)
+    const msgWidth = Math.max(20, width - 6);
     for (const w of item.warnings) {
-      lines.push(fitWidth(`    ${palette.warn(`▲ ${w}`)}`, width));
+      const wrapped = wrapTextWithAnsi(palette.warn(`▲ ${w}`), msgWidth);
+      for (const wl of wrapped.slice(0, 4)) {
+        lines.push(fitWidth(`    ${wl}`, width));
+      }
     }
     if (item.errorMessage) {
-      lines.push(fitWidth(`    ${palette.err(`✖ ${item.errorMessage}`)}`, width));
+      const wrapped = wrapTextWithAnsi(palette.err(`✖ ${item.errorMessage}`), msgWidth);
+      for (const el of wrapped.slice(0, 6)) {
+        lines.push(fitWidth(`    ${el}`, width));
+      }
     }
 
     return lines;
