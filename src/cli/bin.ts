@@ -3,11 +3,14 @@ import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
+import { parseRoleAssignReference, type CouncilSeat } from '../domain/roles.js';
 import {
   formatBinding,
   parseBindingSpec,
+  type AgentBinding,
   type PermissionMode,
   type ProviderKind,
+  type ReasoningEffort,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
 import { startChatRepl, type ReplOptions } from './repl.js';
@@ -1163,27 +1166,32 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   subtaskCmd
     .command('assign <taskRef> <subtaskKey> <agentSpec>')
-    .description('Bind a specific agent + model to a subtask (or "inherit" to reset)')
+    .description('Bind a specific agent + model or specialist role (`role:<id>`) to a subtask (or "inherit" to reset)')
     .option('-m, --model <model>', 'Model id override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, subtaskKey: string, agentSpec: string, opts) => {
       await withApp(async (app) => {
-        const binding =
-          agentSpec === 'inherit'
-            ? null
-            : parseBindingSpec(agentSpec, {
-                ...(opts.model ? { model: opts.model } : {}),
-                ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
-              });
-        const updated = app.orchestrator.assignSubtask(taskRef, subtaskKey, binding);
+        const parsedRole = parseRoleAssignReference(agentSpec);
+        const updated = parsedRole
+          ? app.orchestrator.assignSubtaskRole(taskRef, subtaskKey, parsedRole)
+          : app.orchestrator.assignSubtask(
+              taskRef,
+              subtaskKey,
+              agentSpec === 'inherit'
+                ? null
+                : parseBindingSpec(agentSpec, {
+                    ...(opts.model ? { model: opts.model } : {}),
+                    ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
+                  }),
+              ...(agentSpec === 'inherit' ? [{ roleId: null }] : []),
+            );
         if (opts.json) {
           printJson(updated);
           return;
         }
-        process.stdout.write(
-          `${fmt.green(`Assigned ${updated.key}`)} -> ${formatBinding(updated.binding)}\n`,
-        );
+        const label = updated.roleId ? `role:${updated.roleId}` : formatBinding(updated.binding);
+        process.stdout.write(`${fmt.green(`Assigned ${updated.key}`)} -> ${label}\n`);
       });
     });
 
@@ -1300,6 +1308,394 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(`${fmt.green(`Marked ${sub.key} completed`)}\n`);
+      });
+    });
+
+  // ---- role (6-Role Pantheon & Council Configuration) ----
+  const roleCmd = program
+    .command('role')
+    .description('Manage the 6 specialist roles (orchestrator/explorer/oracle/council/designer/fixer) & harness+model bindings');
+
+  roleCmd
+    .command('list')
+    .description('List all 6 specialist roles and their harness+model bindings')
+    .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const roles = app.roles.listRoles(domain);
+        if (opts.json) {
+          printJson({ domain: domain.slug, roles });
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Role', 'Name', 'Policy', 'Binding / Seats', 'Summary'],
+            roles.map((r) => [
+              `@${r.id}`,
+              `${r.spec.name} (${r.spec.titleZh})`,
+              r.permissionPolicy,
+              r.effectiveLabel,
+              r.spec.summary.slice(0, 46),
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  roleCmd
+    .command('show <role>')
+    .description('Show detailed configuration for a single role')
+    .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
+    .option('--json', 'Output JSON')
+    .action(async (roleArg: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const roleId = app.roles.requireRoleId(roleArg);
+        const view = app.roles.getRoleView(roleId, domain);
+        if (opts.json) {
+          printJson(view);
+          return;
+        }
+        process.stdout.write(`${fmt.bold(`@${view.id}`)} — ${view.spec.name} (${view.spec.titleZh})\n`);
+        process.stdout.write(`  Policy:  ${view.permissionPolicy}\n`);
+        process.stdout.write(`  Binding: ${view.effectiveLabel}\n`);
+        if (view.council) {
+          process.stdout.write(`  Preset:  ${view.council.activePreset} (all: ${view.council.presetNames.join(', ')})\n`);
+          process.stdout.write(`  Master:  ${view.council.effectiveMasterLabel}\n`);
+          for (const seat of view.council.seats) {
+            process.stdout.write(
+              `  Seat [${seat.name}]: ${formatBinding(seat.binding)}${seat.focus ? ` (${seat.focus})` : ''}\n`,
+            );
+          }
+        }
+      });
+    });
+
+  roleCmd
+    .command('set <role> <spec>')
+    .description('Bind a role to `<native|pi|acp>:<id>[@model]` (or `inherit` to reset)')
+    .option('-m, --model <model>', 'Model id override')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
+    .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
+    .option('--prompt <text>', 'Optional custom role guidance')
+    .option('-d, --domain <slug>', 'Domain context for validation')
+    .option('--json', 'Output JSON')
+    .action(async (roleArg: string, spec: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const binding: AgentBinding | null =
+          spec.toLowerCase() === 'inherit'
+            ? null
+            : {
+                ...parseBindingSpec(spec, {
+                  ...(opts.model ? { model: opts.model } : {}),
+                  ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
+                }),
+                ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
+              };
+        const updated = app.roles.setRoleBinding(roleArg, binding, {
+          domain,
+          ...(opts.prompt !== undefined ? { systemPromptOverride: String(opts.prompt) } : {}),
+        });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Updated @${updated.id}`)} -> ${updated.effectiveLabel}\n`);
+      });
+    });
+
+  roleCmd
+    .command('reset <role>')
+    .description('Reset a role (or `all`) back to default inheritance')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (roleArg: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        if (roleArg.toLowerCase() === 'all') {
+          const roles = app.roles.resetAllRoles(domain);
+          if (opts.json) {
+            printJson({ roles });
+            return;
+          }
+          process.stdout.write(`${fmt.green('Reset all 6 specialist roles and Council seats.')}\n`);
+          return;
+        }
+        const updated = app.roles.resetRole(roleArg, domain);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Reset @${updated.id}`)} -> ${updated.effectiveLabel}\n`);
+      });
+    });
+
+  roleCmd
+    .command('run <role> <prompt...>')
+    .description('Invoke a specialist role one-shot with its configured harness+model & permission cap')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Working directory override')
+    .option('-p, --permission <mode>', 'Caller permission mode: readonly | ask | auto', 'ask')
+    .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
+    .option('--thinking', 'Stream thinking tokens')
+    .option('--json', 'Output structured JSON')
+    .action(async (roleArg: string, promptParts: string[], opts) => {
+      await withApp(async (app) => {
+        const roleId = app.roles.requireRoleId(roleArg);
+        const prompt = promptParts.join(' ').trim();
+        const renderer = opts.json
+          ? undefined
+          : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
+        const res = await app.delegations.runSpecialist(roleId, prompt, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          mode: 'direct',
+          permissionMode: opts.permission as PermissionMode,
+          ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
+          ...(renderer ? { onEvent: renderer.onEvent } : {}),
+        });
+        renderer?.flush();
+        if (opts.json) {
+          printJson({
+            role: roleId,
+            delegationId: res.delegation.id,
+            binding: res.bindingLabel,
+            agentRef: res.agentRef,
+            model: res.model,
+            durationMs: res.durationMs,
+            text: res.content,
+            usage: res.usage,
+            warnings: res.warnings,
+          });
+          return;
+        }
+        for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+      });
+    });
+
+  const roleCouncilCmd = roleCmd
+    .command('council')
+    .description('Configure multi-model Council master, councillor seats & presets');
+
+  roleCouncilCmd
+    .command('show')
+    .description('Show Council master, presets & seats')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const view = app.roles.getRoleView('council', domain);
+        const presets = app.roles.listCouncilPresets();
+        if (opts.json) {
+          printJson({ council: view.council, presets });
+          return;
+        }
+        process.stdout.write(`${fmt.bold('Council Master:')} ${view.council?.effectiveMasterLabel}\n`);
+        for (const p of presets) {
+          process.stdout.write(`\n${p.isActive ? '*' : ' '} Preset '${p.name}' (${p.seats.length} seats)\n`);
+          for (const seat of p.seats) {
+            process.stdout.write(
+              `    [${seat.name}] ${formatBinding(seat.binding)}${seat.focus ? ` (${seat.focus})` : ''}\n`,
+            );
+          }
+        }
+      });
+    });
+
+  roleCouncilCmd
+    .command('master <spec>')
+    .description('Set Council synthesis Master binding (`<native|pi|acp>:<id>[@model]` or `inherit`)')
+    .option('-m, --model <model>', 'Model override')
+    .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (spec: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const binding: AgentBinding | null =
+          spec.toLowerCase() === 'inherit'
+            ? null
+            : {
+                ...parseBindingSpec(spec, { ...(opts.model ? { model: opts.model } : {}) }),
+                ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
+              };
+        const updated = app.roles.setCouncilMaster(binding, { domain });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Council master -> ${updated.council?.effectiveMasterLabel}`)}\n`,
+        );
+      });
+    });
+
+  roleCouncilCmd
+    .command('add-seat <name> <spec>')
+    .description('Add or update a councillor seat (`<native|pi|acp>:<id>[@model]`)')
+    .option('-m, --model <model>', 'Model override')
+    .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
+    .option('--focus <text>', 'Optional councillor focus perspective')
+    .option('--preset <name>', 'Target preset name (defaults to active preset)')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (name: string, spec: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const binding: AgentBinding = {
+          ...parseBindingSpec(spec, { ...(opts.model ? { model: opts.model } : {}) }),
+          ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
+        };
+        const updated = app.roles.setCouncilSeat(name, binding, {
+          domain,
+          ...(opts.preset ? { preset: opts.preset } : {}),
+          ...(opts.focus ? { focus: opts.focus } : {}),
+        });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Added Council seat [${name}] -> ${formatBinding(binding)}`)}\n`,
+        );
+      });
+    });
+
+  roleCouncilCmd
+    .command('remove-seat <name>')
+    .description('Remove a councillor seat by name')
+    .option('--preset <name>', 'Target preset name')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (name: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const res = app.roles.removeCouncilSeat(name, {
+          domain,
+          ...(opts.preset ? { preset: opts.preset } : {}),
+        });
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${res.removed ? fmt.green(`Removed Council seat '${name}'`) : fmt.yellow(`Seat '${name}' not found`)}\n`,
+        );
+      });
+    });
+
+  roleCouncilCmd
+    .command('clear-seats')
+    .description('Remove all councillor seats in a preset')
+    .option('--preset <name>', 'Target preset name')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const updated = app.roles.clearCouncilSeats({
+          domain,
+          ...(opts.preset ? { preset: opts.preset } : {}),
+        });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green('Cleared Council seats.')}\n`);
+      });
+    });
+
+  roleCouncilCmd
+    .command('use-preset <name>')
+    .description('Switch (or create) the active Council preset')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (name: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const updated = app.roles.useCouncilPreset(name, domain);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Active Council preset -> '${updated.council?.activePreset}'`)}\n`,
+        );
+      });
+    });
+
+  // ---- council (Multi-model parallel consensus one-shot) ----
+  program
+    .command('council <prompt...>')
+    .description('Ask multiple models in parallel and synthesize a unified consensus answer (@council)')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Working directory override')
+    .option('--preset <name>', 'Council preset name')
+    .option('--seats <specs>', 'Comma-separated inline seat specs (e.g. native:openai@gpt-5,acp:opencode)')
+    .option('--master <spec>', 'Override Council Master binding')
+    .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
+    .option('--thinking', 'Stream master thinking tokens')
+    .option('--json', 'Output structured JSON including per-seat responses and master synthesis')
+    .action(async (promptParts: string[], opts) => {
+      await withApp(async (app) => {
+        const prompt = promptParts.join(' ').trim();
+        let seatOverrides: CouncilSeat[] | undefined;
+        if (opts.seats) {
+          const rawSpecs = String(opts.seats)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const defaultNames = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
+          seatOverrides = rawSpecs.map((spec, idx) => ({
+            name: defaultNames[idx] ?? `seat${idx + 1}`,
+            binding: parseBindingSpec(spec),
+            enabled: true,
+          }));
+        }
+        const masterOverride = opts.master ? parseBindingSpec(String(opts.master)) : undefined;
+        const renderer = opts.json
+          ? undefined
+          : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
+
+        const res = await app.delegations.runCouncil(prompt, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          ...(opts.preset ? { preset: opts.preset } : {}),
+          ...(seatOverrides ? { seatOverrides } : {}),
+          ...(masterOverride ? { masterOverride } : {}),
+          ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
+          ...(!opts.json
+            ? {
+                onSeatFinish: (s) => {
+                  process.stdout.write(
+                    `${fmt.dim(`[seat:${s.name} ${s.status} ${s.bindingLabel} ${s.durationMs}ms]`)}\n`,
+                  );
+                },
+                ...(renderer ? { onMasterEvent: renderer.onEvent } : {}),
+              }
+            : {}),
+        });
+        renderer?.flush();
+
+        if (opts.json) {
+          printJson({
+            delegationId: res.delegation.id,
+            preset: res.payload.preset,
+            master: res.payload.masterLabel,
+            masterStatus: res.payload.masterStatus,
+            seats: res.payload.seats,
+            text: res.content,
+            usage: res.usage,
+            durationMs: res.durationMs,
+            warnings: res.warnings,
+          });
+          return;
+        }
+        for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
       });
     });
 

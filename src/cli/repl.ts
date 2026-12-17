@@ -2,6 +2,8 @@ import readline from 'node:readline/promises';
 import type { PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type { OrcApp } from '../app/orc-app.js';
+import { parseRoleInvocation } from '../domain/role-mentions.js';
+import { parseRoleAssignReference } from '../domain/roles.js';
 import {
   formatBinding,
   parseBindingSpec,
@@ -153,7 +155,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  /retry <key> [kind:id[@model]]                Retry a failed subtask (optionally new agent)',
         '  /logs [key]                                   Show recent runs & events',
         '',
-        fmt.bold('Harness & Agents:'),
+        fmt.bold('Harness, Roles & Agents:'),
+        '  /role [list|set <role> <spec|inherit>|reset <role|all>|council ...]  Configure 6 specialist roles & Council seats',
+        '  /council <question> | @council <question>     Parallel multi-model consensus synthesis',
+        '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  /agent <kind:id[@model]>                      Override agent+model in this REPL',
         '  /agents                                       Show harnix engines, providers & ACP agents',
         '  /probe [native|pi|acp]                        Probe harness health',
@@ -444,9 +449,22 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             process.stdout.write(`${fmt.yellow('Usage: /assign <subtask-key> <kind:id[@model]|inherit>')}\n\n`);
             continue;
           }
+          const parsedRole = parseRoleAssignReference(spec);
+          if (parsedRole) {
+            const updated = app.orchestrator.assignSubtaskRole(activeTask.id, key, parsedRole);
+            process.stdout.write(
+              `${fmt.green(`Assigned ${updated.key}`)} -> role:${parsedRole}\n\n`,
+            );
+            continue;
+          }
           const nextBinding =
             spec === 'inherit' ? null : parseBindingSpec(spec, { permissionMode });
-          const updated = app.orchestrator.assignSubtask(activeTask.id, key, nextBinding);
+          const updated = app.orchestrator.assignSubtask(
+            activeTask.id,
+            key,
+            nextBinding,
+            ...(spec === 'inherit' ? [{ roleId: null }] : []),
+          );
           process.stdout.write(
             `${fmt.green(`Assigned ${updated.key}`)} -> ${formatBinding(updated.binding)}\n\n`,
           );
@@ -622,6 +640,145 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           process.stdout.write(
             `${res.ok ? fmt.green('OK') : fmt.red('FAIL')} [${res.kind}] ${res.message}\n\n`,
           );
+          continue;
+        }
+
+        if (trimmed.startsWith('/role') || trimmed === '/roles') {
+          const tokens = trimmed.split(/\s+/u).slice(1);
+          const sub = (tokens[0] ?? 'list').toLowerCase();
+          if (sub === 'list' || sub === 'ls') {
+            const roles = app.roles.listRoles(domain);
+            process.stdout.write(
+              `${renderTable(
+                ['Role', 'Policy', 'Binding / Seats', 'Summary'],
+                roles.map((r) => [
+                  `@${r.id}`,
+                  r.permissionPolicy,
+                  r.effectiveLabel,
+                  r.spec.titleZh,
+                ]),
+              )}\n\n`,
+            );
+          } else if (sub === 'set' && tokens[1] && tokens[2]) {
+            const binding =
+              tokens[2].toLowerCase() === 'inherit' ? null : parseBindingSpec(tokens[2]);
+            const updated = app.roles.setRoleBinding(tokens[1], binding, { domain });
+            process.stdout.write(`${fmt.green(`Role @${updated.id} -> ${updated.effectiveLabel}`)}\n\n`);
+          } else if (sub === 'reset' && tokens[1]) {
+            if (tokens[1].toLowerCase() === 'all') {
+              app.roles.resetAllRoles(domain);
+              process.stdout.write(`${fmt.green('Reset all roles to defaults')}\n\n`);
+            } else {
+              const updated = app.roles.resetRole(tokens[1], domain);
+              process.stdout.write(`${fmt.green(`Reset @${updated.id} -> ${updated.effectiveLabel}`)}\n\n`);
+            }
+          } else if (sub === 'council') {
+            const action = (tokens[1] ?? 'list').toLowerCase();
+            if (action === 'master' && tokens[2]) {
+              const binding = tokens[2].toLowerCase() === 'inherit' ? null : parseBindingSpec(tokens[2]);
+              const updated = app.roles.setCouncilMaster(binding, { domain });
+              process.stdout.write(
+                `${fmt.green(`Council master -> ${updated.council?.effectiveMasterLabel ?? 'default'}`)}\n\n`,
+              );
+            } else if ((action === 'add' || action === 'add-seat') && tokens[2] && tokens[3]) {
+              const binding = parseBindingSpec(tokens[3]);
+              app.roles.setCouncilSeat(tokens[2], binding, { domain });
+              process.stdout.write(
+                `${fmt.green(`Added Council seat [${tokens[2]}] -> ${formatBinding(binding)}`)}\n\n`,
+              );
+            } else if ((action === 'remove' || action === 'rm') && tokens[2]) {
+              const res = app.roles.removeCouncilSeat(tokens[2], { domain });
+              process.stdout.write(
+                `${res.removed ? fmt.green(`Removed seat '${tokens[2]}'`) : fmt.yellow(`Seat '${tokens[2]}' not found`)}\n\n`,
+              );
+            } else {
+              const view = app.roles.getRoleView('council', domain);
+              const c = view.council!;
+              process.stdout.write(
+                `${fmt.bold(`Council (${c.activePreset})`)} master=${c.effectiveMasterLabel}\n` +
+                  (c.seats.length > 0
+                    ? c.seats.map((s) => `  - [${s.name}] ${formatBinding(s.binding)}`).join('\n')
+                    : '  (no seats configured)') +
+                  '\n\n',
+              );
+            }
+          } else {
+            process.stdout.write(
+              `${fmt.yellow('Usage: /role [list | set <role> <spec|inherit> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
+            );
+          }
+          continue;
+        }
+
+        if (trimmed.startsWith('/council ')) {
+          const q = trimmed.slice(9).trim();
+          const renderer = createStreamRenderer({
+            ...(options.showThinking ? { showThinking: true } : {}),
+          });
+          const res = await app.delegations.runCouncil(q, {
+            domainSlug: domain.slug,
+            cwd: activeTask?.cwd ?? chatSession.cwd,
+            parentSessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
+            persistToSessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
+            displayInput: trimmed,
+            onSeatFinish: (s) => {
+              process.stdout.write(
+                `${fmt.dim(`[seat:${s.name} ${s.status} ${s.bindingLabel} ${s.durationMs}ms]`)}\n`,
+              );
+            },
+            onMasterEvent: renderer.onEvent,
+          });
+          renderer.flush();
+          for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+          process.stdout.write(
+            `${fmt.dim(`[council:${res.payload.preset} | master ${res.payload.masterLabel}]`)}\n\n`,
+          );
+          continue;
+        }
+
+        // Direct @council / @explorer / @oracle / @designer / @fixer invocations
+        const roleInvocation = parseRoleInvocation(trimmed);
+        if (roleInvocation && roleInvocation.roleId !== 'orchestrator' && roleInvocation.prompt) {
+          const renderer = createStreamRenderer({
+            ...(options.showThinking ? { showThinking: true } : {}),
+          });
+          const targetSessionId = activeTask ? activeTask.orchestratorSessionId : chatSession.id;
+          if (roleInvocation.roleId === 'council') {
+            const res = await app.delegations.runCouncil(roleInvocation.prompt, {
+              domainSlug: domain.slug,
+              cwd: activeTask?.cwd ?? chatSession.cwd,
+              parentSessionId: targetSessionId,
+              persistToSessionId: targetSessionId,
+              displayInput: trimmed,
+              ...(roleInvocation.preset ? { preset: roleInvocation.preset } : {}),
+              onSeatFinish: (s) => {
+                process.stdout.write(
+                  `${fmt.dim(`[seat:${s.name} ${s.status} ${s.bindingLabel} ${s.durationMs}ms]`)}\n`,
+                );
+              },
+              onMasterEvent: renderer.onEvent,
+            });
+            renderer.flush();
+            for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+            process.stdout.write(
+              `${fmt.dim(`[council:${res.payload.preset} | master ${res.payload.masterLabel}]`)}\n\n`,
+            );
+          } else {
+            const res = await app.delegations.runSpecialist(roleInvocation.roleId, roleInvocation.prompt, {
+              domainSlug: domain.slug,
+              cwd: activeTask?.cwd ?? chatSession.cwd,
+              parentSessionId: targetSessionId,
+              persistToSessionId: targetSessionId,
+              displayInput: trimmed,
+              mode: 'direct',
+              permissionMode,
+              onEvent: renderer.onEvent,
+              onAskPermission,
+            });
+            renderer.flush();
+            for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+            process.stdout.write(`${fmt.dim(`[@${roleInvocation.roleId} | ${res.bindingLabel}]`)}\n\n`);
+          }
           continue;
         }
 

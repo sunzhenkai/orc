@@ -7,8 +7,13 @@ import {
   type Focusable,
   type TUI,
 } from '@mariozechner/pi-tui';
+import { ROLE_MENTION_NAMES } from '../../../domain/role-mentions.js';
 import type { PermissionMode, ReasoningEffort } from '../../../domain/types.js';
-import { extractSlashTriggerContext, isSkillAutocompleteItem } from '../commands.js';
+import {
+  extractSlashTriggerContext,
+  isRoleAutocompleteItem,
+  isSkillAutocompleteItem,
+} from '../commands.js';
 import {
   buildEditorTheme,
   buildEmbeddedBorderLine,
@@ -25,6 +30,7 @@ const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', 
 // eslint-disable-next-line no-control-regex
 const ESCAPE_OR_CURSOR_REGEX = /\x1b_[^\x07]*\x07|\x1b\[7m([\s\S]*?)\x1b\[0m|\x1b\[[0-9;?]*[A-Za-z]/gu;
 const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(])(\$[A-Za-z0-9][A-Za-z0-9_.:-]*)/gu;
+const ROLE_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(@[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)/gu;
 
 interface PiEditorInternalAccess {
   autocompleteList?: { getSelectedItem?: () => AutocompleteItem | null };
@@ -39,44 +45,75 @@ interface ParsedRenderSegment {
   readonly end: number;
 }
 
-function findKnownSkillRanges(
+interface HighlightRange {
+  readonly start: number;
+  readonly end: number;
+  readonly kind: 'skill' | 'role';
+}
+
+function findTokenHighlightRanges(
   plain: string,
   knownSkillNames: ReadonlySet<string>,
-): Array<{ readonly start: number; readonly end: number }> {
-  if (knownSkillNames.size === 0 || !plain.includes('$')) return [];
-  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
-  SKILL_TOKEN_MATCH_REGEX.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = SKILL_TOKEN_MATCH_REGEX.exec(plain)) !== null) {
-    const rawToken = match[1];
-    if (!rawToken) continue;
-    const trimmed = rawToken.replace(/[),.:;!?]+$/u, '');
-    const skillName = trimmed.slice(1);
-    if (!skillName || !knownSkillNames.has(skillName)) continue;
-    const tokenStart = match.index + match[0].indexOf(rawToken);
-    ranges.push({ start: tokenStart, end: tokenStart + trimmed.length });
+): HighlightRange[] {
+  const ranges: HighlightRange[] = [];
+
+  if (knownSkillNames.size > 0 && plain.includes('$')) {
+    SKILL_TOKEN_MATCH_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = SKILL_TOKEN_MATCH_REGEX.exec(plain)) !== null) {
+      const rawToken = match[1];
+      if (!rawToken) continue;
+      const trimmed = rawToken.replace(/[),.:;!?]+$/u, '');
+      const skillName = trimmed.slice(1);
+      if (!skillName || !knownSkillNames.has(skillName)) continue;
+      const tokenStart = match.index + match[0].indexOf(rawToken);
+      ranges.push({ start: tokenStart, end: tokenStart + trimmed.length, kind: 'skill' });
+    }
   }
+
+  if (plain.includes('@')) {
+    ROLE_TOKEN_MATCH_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = ROLE_TOKEN_MATCH_REGEX.exec(plain)) !== null) {
+      const rawToken = match[1];
+      if (!rawToken) continue;
+      const trimmed = rawToken.replace(/[)）,.，。:;!?！？]+$/u, '');
+      const body = trimmed.slice(1).toLowerCase();
+      const [head, preset] = body.split(':');
+      if (!head || !ROLE_MENTION_NAMES.has(head)) continue;
+      if (preset && head !== 'council') continue;
+      const tokenStart = match.index + match[0].indexOf(rawToken);
+      ranges.push({ start: tokenStart, end: tokenStart + trimmed.length, kind: 'role' });
+    }
+  }
+
+  ranges.sort((a, b) => a.start - b.start);
   return ranges;
 }
 
+function styleTokenKind(kind: 'skill' | 'role', text: string): string {
+  return kind === 'skill' ? palette.skillToken(text) : palette.roleToken(text);
+}
+
 /**
- * Highlights known `$skill-name` tokens inside a plain (un-styled) text line.
+ * Highlights known `$skill-name` and `@role` tokens inside a plain (un-styled) text line.
  */
 export function highlightSkillTokensInPlainText(
   text: string,
   knownSkillNames: ReadonlySet<string>,
   baseColor: (s: string) => string = (s) => s,
 ): string {
-  const ranges = findKnownSkillRanges(text, knownSkillNames);
+  const ranges = findTokenHighlightRanges(text, knownSkillNames);
   if (ranges.length === 0) return baseColor(text);
 
   let out = '';
   let cursor = 0;
   for (const r of ranges) {
+    if (r.start < cursor) continue;
     if (r.start > cursor) {
       out += baseColor(text.slice(cursor, r.start));
     }
-    out += palette.skillToken(text.slice(r.start, r.end));
+    out += styleTokenKind(r.kind, text.slice(r.start, r.end));
     cursor = r.end;
   }
   if (cursor < text.length) {
@@ -86,7 +123,7 @@ export function highlightSkillTokensInPlainText(
 }
 
 /**
- * Highlights known `$skill-name` tokens in a rendered pi-tui Editor line while preserving
+ * Highlights known `$skill-name` and `@role` tokens in a rendered pi-tui Editor line while preserving
  * hardware cursor markers (APC `\x1b_pi:c\x07`), reverse-video cursor cells (`\x1b[7m...\x1b[0m`),
  * and exact visible column widths across ASCII and CJK text.
  */
@@ -94,7 +131,9 @@ export function highlightSkillTokensInEditorLine(
   renderedLine: string,
   knownSkillNames: ReadonlySet<string>,
 ): string {
-  if (knownSkillNames.size === 0 || !renderedLine.includes('$')) {
+  const hasSkill = knownSkillNames.size > 0 && renderedLine.includes('$');
+  const hasRole = renderedLine.includes('@');
+  if (!hasSkill && !hasRole) {
     return renderedLine;
   }
 
@@ -154,7 +193,7 @@ export function highlightSkillTokensInEditorLine(
     pendingEscapes = '';
   }
 
-  const ranges = findKnownSkillRanges(plain, knownSkillNames);
+  const ranges = findTokenHighlightRanges(plain, knownSkillNames);
   if (ranges.length === 0) {
     return renderedLine;
   }
@@ -162,8 +201,8 @@ export function highlightSkillTokensInEditorLine(
   let out = '';
   for (const seg of segments) {
     if (seg.isCursor) {
-      const inSkill = ranges.some((r) => seg.start < r.end && seg.end > r.start);
-      const cell = inSkill ? palette.skillToken(seg.text) : seg.text;
+      const matched = ranges.find((r) => seg.start < r.end && seg.end > r.start);
+      const cell = matched ? styleTokenKind(matched.kind, seg.text) : seg.text;
       out += `${seg.leadingEscapes}\x1b[7m${cell}\x1b[0m`;
       continue;
     }
@@ -177,7 +216,7 @@ export function highlightSkillTokensInEditorLine(
       if (overlapStart > localPos) {
         out += seg.text.slice(localPos - seg.start, overlapStart - seg.start);
       }
-      out += palette.skillToken(seg.text.slice(overlapStart - seg.start, overlapEnd - seg.start));
+      out += styleTokenKind(r.kind, seg.text.slice(overlapStart - seg.start, overlapEnd - seg.start));
       localPos = overlapEnd;
     }
     if (localPos < seg.end) {
@@ -306,7 +345,7 @@ export class ComposerDockComponent implements Component, Focusable {
     // selecting a skill replaces `/query` with `$skill-name ` and keeps focus in the editor.
     if (this.editor.isShowingAutocomplete() && getKeybindings().matches(data, 'tui.select.confirm')) {
       const selected = this.getSelectedAutocompleteItem();
-      if (isSkillAutocompleteItem(selected)) {
+      if (isSkillAutocompleteItem(selected) || isRoleAutocompleteItem(selected)) {
         this.editor.handleInput('\t');
         return;
       }
@@ -381,7 +420,7 @@ export class ComposerDockComponent implements Component, Focusable {
         let content = bodyLines[i]!;
         if (isEmpty && i === 0 && !this.status.busy) {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
-          const hint = palette.faint('Ask anything · / cmds & skills · @ file · ! shell');
+          const hint = palette.faint('Ask anything · / cmds & skills · @ role/file · ! shell');
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {
           content = highlightSkillTokensInEditorLine(content, this.skillNames);
