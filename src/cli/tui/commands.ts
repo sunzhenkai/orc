@@ -11,12 +11,15 @@ import {
   type DiscoveredSkill,
   type PromptTemplate,
 } from '../../adapters/workspace/workspace-inspector.js';
+import type { AgentMode } from '../../plugins/types.js';
 
 export interface OrcCommandMeta {
   readonly name: string;
-  readonly group: 'Chat' | 'Task' | 'DAG' | 'Agent' | 'System';
+  readonly group: 'Mode' | 'Workspace' | 'Task' | 'Agent' | 'System';
   readonly argumentHint?: string;
   readonly description: string;
+  /** When set, command only appears in `/` autocomplete in these modes (still callable directly). */
+  readonly contextualModes?: readonly AgentMode[];
 }
 
 export interface OrcAutocompleteItem extends AutocompleteItem {
@@ -63,48 +66,52 @@ export function extractSlashTriggerContext(
   };
 }
 
+/**
+ * Single-responsibility slash command catalog (converged from 31 overlapping commands):
+ * - Mode: /switch (modes only), /board (Tasks / Todos / Workers)
+ * - Workspace: /domain, /session (merges /sessions + /use), /new, /task, /back
+ * - Agent: /agent (converges /engine + /agents + /discover + /probe), /model (pure), /provider, /think, /perm
+ * - System: /context, /prompt, /doctor, /expand, /clear, /help, /exit
+ * - Contextual Task/DAG power overrides: only shown in `/` autocomplete while in orchestrator/subtask mode
+ */
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
-  // Chat & Navigation
-  { name: 'switch', group: 'Chat', description: 'Quick switcher for domains, tasks, sessions & subtasks (Ctrl+K)' },
-  { name: 'domain', group: 'Chat', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains (picker if no args)' },
-  { name: 'new', group: 'Chat', argumentHint: '[title]', description: 'Start a fresh general chat session' },
-  { name: 'sessions', group: 'Chat', description: 'Browse & resume chat sessions with history replay' },
-  { name: 'use', group: 'Chat', argumentHint: '<session-id>', description: 'Resume a specific chat session by id' },
-  { name: 'promote', group: 'Chat', argumentHint: '[title]', description: 'Promote current chat into a structured 4-section task' },
+  // Mode & Boards
+  { name: 'switch', group: 'Mode', argumentHint: '[chat|orchestrator|board]', description: 'Switch work mode: Chat, Orchestrator, or Board (Ctrl+K)' },
+  { name: 'board', group: 'Mode', argumentHint: '[tasks|todos|workers]', description: 'Open interactive Tasks / Todos / Workers board (Ctrl+B)' },
 
-  // Task & Planning
-  { name: 'task', group: 'Task', argumentHint: '[list|new <title> :: <problem>|use <code>|show|exit]', description: 'Manage structured tasks (picker if no args)' },
-  { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate 4-section plan (or open plan viewer with show / Ctrl+P)' },
-  { name: 'revise', group: 'Task', argumentHint: '<feedback>', description: 'Revise current plan into next version' },
-  { name: 'approve', group: 'Task', description: 'Approve active plan version to unlock /split' },
-
-  // Heterogeneous DAG & Takeover
-  { name: 'split', group: 'DAG', description: 'Split approved plan into a validated subtask DAG' },
-  { name: 'subtasks', group: 'DAG', description: 'Inspect subtask DAG status, dependencies & bindings' },
-  { name: 'assign', group: 'DAG', argumentHint: '[<key> <kind:id[@model]|inherit>]', description: 'Bind distinct agent + model to a subtask (interactive if no args)' },
-  { name: 'run', group: 'DAG', argumentHint: '[concurrency]', description: 'Execute subtask DAG with live progress, handoff & approval' },
-  { name: 'attach', group: 'DAG', argumentHint: '[<key>]', description: 'Take over a subtask agent session directly (picker if no args)' },
-  { name: 'done', group: 'DAG', argumentHint: '[summary]', description: 'Mark attached subtask completed and return to task' },
-  { name: 'back', group: 'DAG', description: 'Exit subtask takeover or task mode back to parent track' },
-  { name: 'retry', group: 'DAG', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed subtask (optionally switching agent/model)' },
-  { name: 'logs', group: 'DAG', argumentHint: '[key]', description: 'Inspect run logs and recorded events' },
+  // Workspace & Navigation
+  { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
+  { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
+  { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|new <title> :: <problem>|use <code>|show|resume [code]|pause [reason]|exit]', description: 'Inspect, switch, pause, or breakpoint-resume tasks' },
+  { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or clear active task focus' },
 
   // Agent & Runtime
-  { name: 'agent', group: 'Agent', argumentHint: '[native|pi|acp:<id>|kind:id[@model]]', description: 'Switch active agent (native / pi / one-click local ACP) (Ctrl+G)' },
-  { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model for the active agent (Provider or ACP models) (Ctrl+L)' },
-  { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|disable <id>]', description: 'Manage LLM providers (models.dev catalog, senv import & active switch)' },
-  { name: 'engine', group: 'Agent', argumentHint: '[native|pi|acp]', description: 'Switch active LLM loop engine (native vs pi vs acp)' },
-  { name: 'agents', group: 'Agent', description: 'Show configured harnix harnesses, providers & ACP agents' },
-  { name: 'discover', group: 'Agent', description: 'Scan and sync locally installed ACP coding agents' },
-  { name: 'probe', group: 'Agent', argumentHint: '[native|pi|acp]', description: 'Probe harness connectivity & health' },
+  { name: 'agent', group: 'Agent', argumentHint: '[native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent, list harnesses, discover ACP or probe health (Ctrl+G)' },
+  { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model for the active agent (Ctrl+L)' },
+  { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort (Shift+Tab)' },
   { name: 'perm', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
 
+  // Contextual Task / DAG manual overrides (surfaced in Orchestrator / Subtask mode)
+  { name: 'promote', group: 'Task', argumentHint: '[title]', description: 'Promote current chat into a structured task & enter Orchestrator', contextualModes: ['chat', 'orchestrator'] },
+  { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate or review 4-section plan (Ctrl+P)', contextualModes: ['orchestrator'] },
+  { name: 'revise', group: 'Task', argumentHint: '<feedback>', description: 'Revise current plan into next version', contextualModes: ['orchestrator'] },
+  { name: 'approve', group: 'Task', description: 'Approve active plan version', contextualModes: ['orchestrator'] },
+  { name: 'split', group: 'Task', description: 'Split approved plan into a validated subtask DAG', contextualModes: ['orchestrator'] },
+  { name: 'subtasks', group: 'Task', description: 'Inspect subtask DAG status, dependencies & Worker bindings', contextualModes: ['orchestrator', 'subtask'] },
+  { name: 'assign', group: 'Task', argumentHint: '[<key> <kind:id[@model]|inherit>]', description: 'Bind distinct Agent + Model Worker to a subtask', contextualModes: ['orchestrator'] },
+  { name: 'run', group: 'Task', argumentHint: '[concurrency]', description: 'Execute remaining runnable subtask DAG with handoff & approval', contextualModes: ['orchestrator'] },
+  { name: 'attach', group: 'Task', argumentHint: '[<key>]', description: 'Take over a subtask agent session directly', contextualModes: ['orchestrator', 'subtask'] },
+  { name: 'done', group: 'Task', argumentHint: '[summary]', description: 'Mark attached subtask completed and return', contextualModes: ['subtask'] },
+  { name: 'retry', group: 'Task', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed subtask (optionally switching Worker)', contextualModes: ['orchestrator'] },
+  { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['orchestrator', 'subtask'] },
+
   // Workspace & System
-  { name: 'context', group: 'System', argumentHint: '[on|off|list]', description: 'Inspect or toggle auto-loaded workspace context files & skills' },
-  { name: 'prompt', group: 'System', argumentHint: '<template> [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
+  { name: 'context', group: 'System', argumentHint: '[list|on|off]', description: 'Inspect or toggle auto-loaded workspace context files & skills' },
+  { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', description: 'Run workspace, credentials, ACP binary & skill collision diagnostics' },
-  { name: 'expand', group: 'System', description: 'Toggle collapsed thinking, tool cards & shell output (Ctrl+O)' },
+  { name: 'expand', group: 'System', description: 'Toggle collapsed thinking, tool cards & multi-level Todo tree (Ctrl+O)' },
   { name: 'clear', group: 'System', description: 'Clear visible message feed (keeps persisted history)' },
   { name: 'help', group: 'System', description: 'Show keyboard shortcuts & command reference' },
   { name: 'exit', group: 'System', description: 'Quit orc' },
@@ -112,6 +119,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
 
 export interface DynamicCompletionSources {
   readonly cwd: string;
+  readonly activeMode?: AgentMode;
   readonly promptTemplates: readonly PromptTemplate[];
   readonly acpCommands: readonly HarnessSlashCommand[];
   readonly skills?: readonly DiscoveredSkill[];
@@ -119,6 +127,7 @@ export interface DynamicCompletionSources {
   readonly taskCodes: readonly string[];
   readonly subtaskKeys: readonly string[];
   readonly providerIds: readonly string[];
+  readonly sessionIds?: readonly string[];
 }
 
 function scoreSubsequence(text: string, query: string): number {
@@ -159,7 +168,7 @@ function scoreSlashEntry(
 }
 
 /**
- * Dynamic autocomplete provider combining orc's grouped slash commands,
+ * Dynamic autocomplete provider combining orc's mode-aware slash commands,
  * workspace prompt templates, ACP-advertised slash commands, universal skills
  * (triggered via `/` at line start or inline after whitespace, replaced with `$skill-name`),
  * and `@file` path lookup.
@@ -181,7 +190,12 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
   }
 
   private buildProvider(sources: DynamicCompletionSources): CombinedAutocompleteProvider {
-    const commands: SlashCommand[] = ORC_SLASH_COMMANDS.map((cmd) => ({
+    const mode = sources.activeMode ?? 'chat';
+    const visibleCommands = ORC_SLASH_COMMANDS.filter(
+      (cmd) => !cmd.contextualModes || cmd.contextualModes.includes(mode),
+    );
+
+    const commands: SlashCommand[] = visibleCommands.map((cmd) => ({
       name: cmd.name,
       description: `[${cmd.group}] ${cmd.description}`,
       ...(cmd.argumentHint ? { argumentHint: cmd.argumentHint } : {}),
@@ -189,7 +203,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         this.getArgumentCompletions(cmd.name, argPrefix, sources),
     }));
 
-    const slashItems: OrcAutocompleteItem[] = ORC_SLASH_COMMANDS.map((cmd) => {
+    const slashItems: OrcAutocompleteItem[] = visibleCommands.map((cmd) => {
       const desc = `[${cmd.group}] ${cmd.description}`;
       const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
       return {
@@ -218,7 +232,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
 
     // Merge ACP agent advertised commands (avoid duplicating built-in orc names)
-    const builtInNames = new Set(commands.map((c) => c.name));
+    const builtInNames = new Set(ORC_SLASH_COMMANDS.map((c) => c.name));
     for (const acpCmd of sources.acpCommands) {
       const cleanName = acpCmd.name.replace(/^\/+/u, '').trim();
       if (!cleanName || builtInNames.has(cleanName)) continue;
@@ -237,7 +251,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       });
     }
 
-    // Universal skills (kept separate so inline `/` filters only skills and collisions with built-ins never drop skills)
+    // Universal skills
     const skills = [...(sources.skills ?? [])].sort((a, b) => {
       if (a.scope !== b.scope) return a.scope === 'project' ? -1 : 1;
       return a.name.localeCompare(b.name);
@@ -291,6 +305,31 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return matched.length > 0 ? matched : null;
     };
 
+    if (cmdName === 'switch') {
+      return filterItems([
+        { value: 'chat', label: 'chat', description: 'Lightweight chat with live orc process control' },
+        { value: 'orchestrator', label: 'orchestrator', description: 'Sage Orchestrator for intent, tasks, workers & breakpoint resume' },
+        { value: 'board', label: 'board', description: 'Interactive Tasks / Todos / Workers board' },
+      ]);
+    }
+    if (cmdName === 'board') {
+      return filterItems([
+        { value: 'tasks', label: 'tasks', description: 'Tasks lifecycle & breakpoint resume board' },
+        { value: 'todos', label: 'todos', description: 'Multi-level task steps (Todos plugin) board' },
+        { value: 'workers', label: 'workers', description: 'Task/Subtask ↔ Agent+Model Workers board' },
+      ]);
+    }
+    if (cmdName === 'session') {
+      return filterItems([
+        { value: 'list', label: 'list', description: 'List sessions in current domain' },
+        { value: 'new', label: 'new', description: 'Start a fresh session' },
+        ...(sources.sessionIds ?? []).slice(0, 8).map((id) => ({
+          value: `use ${id}`,
+          label: `use ${id}`,
+          description: `Resume session ${id}`,
+        })),
+      ]);
+    }
     if (cmdName === 'think') {
       return filterItems([
         { value: 'off', label: 'off', description: 'Disable extended reasoning' },
@@ -302,8 +341,8 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     if (cmdName === 'perm') {
       return filterItems([
         { value: 'readonly', label: 'readonly', description: 'Block all writes & shell execution' },
-        { value: 'ask', label: 'ask', description: 'Prompt interactively for write/exec' },
-        { value: 'auto', label: 'auto', description: 'Auto-approve workspace tool calls' },
+        { value: 'ask', label: 'ask', description: 'Prompt interactively for side-effect actions' },
+        { value: 'auto', label: 'auto', description: 'Auto-approve workspace & control calls' },
       ]);
     }
     if (cmdName === 'context') {
@@ -326,13 +365,6 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         })),
       ]);
     }
-    if (cmdName === 'engine') {
-      return filterItems([
-        { value: 'native', label: 'native', description: 'Use built-in native tool loop harness' },
-        { value: 'pi', label: 'pi', description: 'Use pi-agent-core harness' },
-        { value: 'acp', label: 'acp', description: 'Use local ACP coding agent harness' },
-      ]);
-    }
     if (cmdName === 'model') {
       return filterItems([
         { value: 'all', label: 'all', description: 'Show models across all enabled providers' },
@@ -343,13 +375,9 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return filterItems([
         { value: 'native', label: 'native', description: 'Switch to built-in native harness' },
         { value: 'pi', label: 'pi', description: 'Switch to pi-agent-core harness' },
-      ]);
-    }
-    if (cmdName === 'probe') {
-      return filterItems([
-        { value: 'native', label: 'native', description: 'Probe native LLM harness' },
-        { value: 'pi', label: 'pi', description: 'Probe pi harness' },
-        { value: 'acp', label: 'acp', description: 'Probe configured ACP coding agents' },
+        { value: 'list', label: 'list', description: 'Show configured harnesses, providers & ACP agents' },
+        { value: 'discover', label: 'discover', description: 'Scan and sync locally installed ACP coding agents' },
+        { value: 'probe', label: 'probe', description: 'Probe harness connectivity & health' },
       ]);
     }
     if (cmdName === 'prompt') {
@@ -375,11 +403,13 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return filterItems([
         { value: 'list', label: 'list', description: 'List tasks in current domain' },
         { value: 'show', label: 'show', description: 'Show active task overview' },
-        { value: 'exit', label: 'exit', description: 'Return to general chat' },
+        { value: 'resume', label: 'resume', description: 'Breakpoint-resume active or specified task' },
+        { value: 'pause', label: 'pause', description: 'Pause active task and persist checkpoint' },
+        { value: 'exit', label: 'exit', description: 'Clear active task focus' },
         ...sources.taskCodes.map((code) => ({
           value: `use ${code}`,
           label: `use ${code}`,
-          description: `Open task ${code}`,
+          description: `Focus task ${code} in Orchestrator`,
         })),
       ]);
     }
@@ -404,7 +434,6 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     const currentLine = lines[cursorLine] ?? '';
     const textBeforeCursor = currentLine.slice(0, cursorCol);
 
-    // 1. Check slash trigger (at line start: commands + templates + ACP + universal skills; inline: universal skills only)
     const slashCtx = extractSlashTriggerContext(cursorLine, textBeforeCursor);
     if (slashCtx) {
       if (slashCtx.atLineStart) {
@@ -413,14 +442,12 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         if (filtered.length === 0) return null;
         return { items: filtered, prefix: slashCtx.prefix };
       }
-      // Inline `/` (after whitespace or `(`) filters universal skills
       if (this.skillItems.length > 0) {
         const filtered = this.filterSlashEntries(this.skillItems, slashCtx.query);
         if (filtered.length > 0) {
           return { items: filtered, prefix: slashCtx.prefix };
         }
       }
-      // If user explicitly pressed Tab on a non-matching inline slash, fall through to file completion
       if (!options.force) return null;
     }
 
