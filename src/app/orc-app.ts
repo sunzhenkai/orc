@@ -6,6 +6,7 @@ import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
 import { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
+import { createOrchestratorPlugin } from '../plugins/orchestrator-plugin.js';
 import { AgentPluginRegistry } from '../plugins/registry.js';
 import { createTodosPlugin } from '../plugins/todos-plugin.js';
 import { AgentService } from './agent-service.js';
@@ -79,11 +80,18 @@ export class OrcApp {
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
     this.todos = new TodoService(this.store);
     this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
-    this.orchestrator = new Orchestrator(this.store, this.agents, this.chat, this.planner);
+    this.orchestrator = new Orchestrator(
+      this.store,
+      this.agents,
+      this.chat,
+      this.planner,
+      this.checkpoints,
+    );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 
     this.plugins.register(createOrcControlPlugin());
     this.plugins.register(createTodosPlugin(this.todos, this.planner));
+    this.plugins.register(createOrchestratorPlugin(this));
   }
 
   getUiPreferences(): UiPreferences {
