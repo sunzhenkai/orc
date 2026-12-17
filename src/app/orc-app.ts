@@ -1,3 +1,4 @@
+import { AcpModelDiskCache } from '../adapters/acp/local-acp-models.js';
 import { ModelsDevCatalog } from '../adapters/catalog/models-dev-catalog.js';
 import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
@@ -43,6 +44,7 @@ export class OrcApp {
     });
     const senvLoader = options.senvLoader ?? new SenvProviderLoader();
     const catalog = options.catalog ?? new ModelsDevCatalog(options.orcHome ? { orcHome: options.orcHome } : undefined);
+    const acpModelCache = new AcpModelDiskCache(options.orcHome ? { orcHome: options.orcHome } : undefined);
     this.secrets =
       options.secrets ??
       new FileSecretStore(options.orcHome, {
@@ -50,7 +52,10 @@ export class OrcApp {
       });
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
     this.domains = new DomainService(this.store);
-    this.agents = new AgentService(this.store, this.secrets, this.bridge, senvLoader, catalog);
+    this.agents = new AgentService(this.store, this.secrets, this.bridge, senvLoader, catalog, {
+      acpModelCache,
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    });
     this.chat = new ChatService(this.store, this.domains, this.agents, this.bridge);
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
     this.orchestrator = new Orchestrator(this.store, this.agents, this.chat, this.planner);

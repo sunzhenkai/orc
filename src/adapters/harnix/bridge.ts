@@ -79,6 +79,7 @@ export interface AgentExecutionPort {
     readonly acpAgentId: string;
     readonly cwd?: string;
     readonly signal?: AbortSignal;
+    readonly skipPoolCache?: boolean;
   }): Promise<AcpSessionModelsState>;
   execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse>;
   closeSession(sessionId: string): Promise<void>;
@@ -258,7 +259,15 @@ export class HarnixBridge implements AgentExecutionPort {
     readonly acpAgentId: string;
     readonly cwd?: string;
     readonly signal?: AbortSignal;
+    readonly skipPoolCache?: boolean;
   }): Promise<AcpSessionModelsState> {
+    if (!options.skipPoolCache) {
+      const pooled = this.acpPool.get(options.acpAgentId);
+      const cached = pooled?.harness.getCachedModels();
+      if (cached && (cached.availableModels.length > 0 || cached.currentModelId)) {
+        return cached;
+      }
+    }
     const normalized = normalizeHarnixSettings(options.settings);
     const entry = normalized.acp.agents[options.acpAgentId];
     if (!entry) {

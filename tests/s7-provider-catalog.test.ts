@@ -298,7 +298,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       },
     ];
 
-    const app = createOrcApp({ orcHome, bridge });
+    const app = createOrcApp({ orcHome, homeDir: orcHome, bridge });
     try {
       const term = makeFakeTerminal();
       const ctrl = new OrcTuiController(app, { cwd: orcHome, terminal: term });

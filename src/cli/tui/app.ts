@@ -7,13 +7,13 @@ import {
   type Terminal,
 } from '@mariozechner/pi-tui';
 import type {
-  AcpSessionModelsState,
   DiscoveredLocalAgent,
   HarnessEvent,
   HarnessKind,
   HarnessSlashCommand,
   PermissionRequest,
 } from 'harnix';
+import type { ResolvedAcpModelsState } from '../../adapters/acp/local-acp-models.js';
 import type { InteractivePermissionPrompt } from '../../adapters/harnix/bridge.js';
 import type { WorkspaceSnapshot } from '../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
@@ -80,7 +80,7 @@ export class OrcTuiController {
   private workspaceSnapshot: WorkspaceSnapshot | undefined;
   private diagnosticsReport: DiagnosticsReport | undefined;
   private discoveredAcpAgents: readonly DiscoveredLocalAgent[] = [];
-  private readonly acpModelsCache = new Map<string, AcpSessionModelsState>();
+  private readonly acpModelsCache = new Map<string, ResolvedAcpModelsState>();
   private acpCommands: readonly HarnessSlashCommand[] = [];
   private pendingShellContext: string | undefined;
 
@@ -869,25 +869,31 @@ export class OrcTuiController {
   ): Promise<void> {
     const activeInfo = this.resolveActiveBindingInfo();
 
-    // Branch A: Active agent is an ACP coding agent -> probe & list its advertised models
+    // Branch A: Active agent is an ACP coding agent -> instant local config/cache first, live ACP probe on demand
     if (!targetSubtaskKey && activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId) {
       const acpId = activeInfo.acpAgentId;
       let state = pickerOpts?.forceRefresh ? undefined : this.acpModelsCache.get(acpId);
       if (!state) {
-        this.setBusy(true, `Probing models for acp:${acpId}`);
+        if (pickerOpts?.forceRefresh) {
+          this.setBusy(true, `Probing live ACP models for ${acpId}`);
+        }
         try {
-          state = await this.app.agents.listAcpModels(acpId, this.currentCwd());
+          state = await this.app.agents.listAcpModels(acpId, this.currentCwd(), {
+            forceLiveProbe: Boolean(pickerOpts?.forceRefresh),
+          });
           this.acpModelsCache.set(acpId, state);
         } catch (err) {
           this.feed.addNotice(
             'warn',
-            `Could not probe models for acp:${acpId}`,
+            `Could not load models for acp:${acpId}`,
             `${err instanceof Error ? err.message : String(err)}\nYou can still specify a model directly via /model <modelId>, or switch agent with Ctrl+G.`,
           );
           this.refreshUi();
           return;
         } finally {
-          this.setBusy(false);
+          if (pickerOpts?.forceRefresh) {
+            this.setBusy(false);
+          }
         }
       }
 
@@ -904,7 +910,7 @@ export class OrcTuiController {
           id: m.id,
           group: 'MODEL',
           label: m.id,
-          description: [m.name, m.description].filter(Boolean).join(' · ') || `acp:${acpId}`,
+          description: [m.name !== m.id ? m.name : '', m.description].filter(Boolean).join(' · ') || `acp:${acpId}`,
           ...(activeInfo.model === m.id || (!activeInfo.model && state.currentModelId === m.id)
             ? { badge: 'active' }
             : {}),
@@ -913,8 +919,8 @@ export class OrcTuiController {
         {
           id: '__refresh_acp_models__',
           group: 'SYNC',
-          label: `↻ Refresh models from acp:${acpId}`,
-          description: 'Re-probe live model list from the ACP process',
+          label: `↻ Probe live ACP process (${acpId})`,
+          description: 'Spawn live ACP probe & merge with local config (slower)',
           value: '__refresh_acp_models__',
         },
         {
@@ -926,6 +932,7 @@ export class OrcTuiController {
         },
       ];
 
+      const sourceLabel = state.detail ?? state.source;
       const modal = new FuzzyPickerModal(
         `Select Model (acp:${acpId})`,
         items,
@@ -960,8 +967,8 @@ export class OrcTuiController {
         () => this.closeOverlay(),
         () => this.tui.requestRender(),
         state.availableModels.length > 0
-          ? `${state.availableModels.length} model(s) via ${state.source}`
-          : 'Agent did not advertise explicit model list',
+          ? `${state.availableModels.length} model(s) · ${sourceLabel}`
+          : 'No local or advertised model list found',
       );
       this.openOverlay(modal, '82%');
       return;

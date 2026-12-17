@@ -748,17 +748,20 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   agentCmd
     .command('models <acpAgentId>')
-    .description('Probe selectable models advertised by an ACP agent')
+    .description('List selectable models for an ACP agent (reads local config/cache in <2ms, or --live to probe ACP)')
+    .option('--live', 'Force spawning a live ACP probe process and merge with local models')
     .option('--json', 'Output JSON')
     .action(async (acpAgentId: string, opts) => {
       await withApp(async (app) => {
-        const state = await app.agents.listAcpModels(acpAgentId);
+        const state = await app.agents.listAcpModels(acpAgentId, undefined, {
+          forceLiveProbe: Boolean(opts.live),
+        });
         if (opts.json) {
           printJson(state);
           return;
         }
         process.stdout.write(
-          `${fmt.bold('ACP Agent:')} ${acpAgentId}  ${fmt.bold('Current:')} ${state.currentModelId ?? '(default)'}  ${fmt.bold('Source:')} ${state.source}\n`,
+          `${fmt.bold('ACP Agent:')} ${acpAgentId}  ${fmt.bold('Current:')} ${state.currentModelId ?? '(default)'}  ${fmt.bold('Source:')} ${state.source}${state.detail ? ` (${state.detail})` : ''}\n`,
         );
         if (state.availableModels.length > 0) {
           process.stdout.write(
