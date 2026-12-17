@@ -72,7 +72,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `Shift+Tab` | Cycle reasoning effort (`off` → `low` → `medium` → `high`, persisted) |
 | `Ctrl+K` | Open unified Quick Switcher (Domain / Task / Subtask / Chat session) |
 | `Ctrl+G` | Open Agent picker (`native` / `pi` / one-click auto-sync & connect local ACP agents) |
-| `Ctrl+L` | Open Model picker for the active agent (active Provider models or probed ACP models) |
+| `Ctrl+L` | Open Model picker for the active agent (active Provider models or local-first ACP models) |
 | `Ctrl+P` | Open 4-section Structured Plan reviewer (`[A]` approve / `[R]` revise) |
 | `Ctrl+O` | Expand or collapse thinking blocks, tool cards & shell outputs |
 | `Esc` | Close overlay or gracefully cancel active run (`AbortController`) |
@@ -116,7 +116,7 @@ orc domain use work
 orc agent list
 orc agent discover --sync
 orc agent probe acp --acp-agent opencode
-orc agent models opencode
+orc agent models opencode [--live]
 
 # Full structured task workflow
 orc task new "Add rate limiter" --problem "Protect /api/login with token bucket rate limiting"

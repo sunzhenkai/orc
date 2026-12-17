@@ -1,6 +1,5 @@
 import type {
   AcpAgentEntry,
-  AcpSessionModelsState,
   DiscoveredLocalAgent,
   HarnixSettings,
   HarnessDescriptor,
@@ -13,6 +12,12 @@ import {
   validateHarnixSettings,
   type AgentExecutionPort,
 } from '../adapters/harnix/bridge.js';
+import {
+  AcpModelDiskCache,
+  mergeLocalAndLiveAcpModels,
+  readLocalAcpAgentModels,
+  type ResolvedAcpModelsState,
+} from '../adapters/acp/local-acp-models.js';
 import {
   ModelsDevCatalog,
   type CatalogProviderEntry,
@@ -51,6 +56,8 @@ export interface ResolvedExecutionConfig {
 export class AgentService {
   private readonly senvLoader: SenvProviderLoader;
   readonly catalog: ModelsDevCatalog;
+  private readonly acpModelCache: AcpModelDiskCache;
+  private readonly homeDir: string | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -58,9 +65,12 @@ export class AgentService {
     private readonly bridge: AgentExecutionPort,
     senvLoader?: SenvProviderLoader,
     catalog?: ModelsDevCatalog,
+    options?: { readonly acpModelCache?: AcpModelDiskCache; readonly homeDir?: string },
   ) {
     this.senvLoader = senvLoader ?? new SenvProviderLoader();
     this.catalog = catalog ?? new ModelsDevCatalog();
+    this.acpModelCache = options?.acpModelCache ?? new AcpModelDiskCache();
+    this.homeDir = options?.homeDir;
   }
 
   listDescriptors(): readonly HarnessDescriptor[] {
@@ -530,13 +540,55 @@ export class AgentService {
     });
   }
 
-  async listAcpModels(acpAgentId: string, cwd?: string): Promise<AcpSessionModelsState> {
+  async listAcpModels(
+    acpAgentId: string,
+    cwd?: string,
+    options?: { readonly forceLiveProbe?: boolean; readonly signal?: AbortSignal },
+  ): Promise<ResolvedAcpModelsState> {
+    const local = readLocalAcpAgentModels(acpAgentId, this.homeDir);
+
+    // Fast authoritative path (< 2ms): use agent's own local config/cache unless live probe forced
+    if (!options?.forceLiveProbe) {
+      const cached = this.acpModelCache.get(acpAgentId);
+      if (local && local.availableModels.length > 0) {
+        if (local.isCompleteCatalog || !cached || cached.availableModels.length === 0) {
+          return local;
+        }
+        return mergeLocalAndLiveAcpModels(local, {
+          ...(cached.currentModelId ? { currentModelId: cached.currentModelId } : {}),
+          availableModels: cached.availableModels,
+          source: 'config_option',
+          ...(cached.configId ? { configId: cached.configId } : {}),
+        });
+      }
+      if (cached && (cached.availableModels.length > 0 || cached.currentModelId)) {
+        return local ? mergeLocalAndLiveAcpModels(local, {
+          ...(cached.currentModelId ? { currentModelId: cached.currentModelId } : {}),
+          availableModels: cached.availableModels,
+          source: 'config_option',
+          ...(cached.configId ? { configId: cached.configId } : {}),
+        }) : cached;
+      }
+    }
+
     const settings = this.getHarnixSettings();
-    return this.bridge.probeAcpModels({
+    const live = await this.bridge.probeAcpModels({
       settings,
       acpAgentId,
       ...(cwd ? { cwd } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.forceLiveProbe ? { skipPoolCache: true } : {}),
     });
+
+    if (live.availableModels.length > 0 || live.currentModelId) {
+      try {
+        this.acpModelCache.set(acpAgentId, live);
+      } catch {
+        // Non-fatal cache write error
+      }
+    }
+
+    return mergeLocalAndLiveAcpModels(local, live);
   }
 
   // ---- Binding Resolution ----
