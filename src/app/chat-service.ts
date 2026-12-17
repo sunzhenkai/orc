@@ -17,6 +17,11 @@ import {
 import type { AgentService } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
 import type { WorkspaceService } from './workspace-service.js';
+import {
+  resolveToolTierFromMap,
+  type AgentPluginRegistry,
+} from '../plugins/registry.js';
+import type { AgentMode, OrcProcessControlPort } from '../plugins/types.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 
@@ -29,6 +34,14 @@ export interface SendMessageOptions {
   readonly reasoningEffort?: ReasoningEffort;
   readonly injectWorkspaceContext?: boolean;
   readonly systemPromptOverride?: string;
+  readonly agentMode?: AgentMode;
+  readonly activeTaskId?: string;
+  readonly activeTaskCode?: string;
+  readonly subtaskKey?: string;
+  readonly processControl?: OrcProcessControlPort;
+  readonly mcpServers?: readonly unknown[];
+  readonly extraEnvOverrides?: Readonly<Record<string, string>>;
+  readonly disablePlugins?: boolean;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
@@ -79,6 +92,7 @@ export class ChatService {
     private readonly agents: AgentService,
     private readonly bridge: AgentExecutionPort,
     private readonly workspace?: WorkspaceService,
+    private readonly plugins?: AgentPluginRegistry,
   ) {}
 
   createChatSession(options?: {
@@ -220,9 +234,37 @@ export class ChatService {
       ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
     });
 
+    const effectiveAgentMode: AgentMode =
+      options.agentMode ??
+      (session.kind === 'subtask'
+        ? 'subtask'
+        : session.kind === 'orchestrator' || session.kind === 'task_orchestrator'
+          ? 'orchestrator'
+          : 'chat');
+    const resolvedTaskId = options.activeTaskId ?? session.taskId;
+    const resolvedTaskCode =
+      options.activeTaskCode ??
+      (resolvedTaskId ? this.store.getTaskById(resolvedTaskId)?.code : undefined);
+    const pluginBundle =
+      !options.disablePlugins && this.plugins
+        ? this.plugins.resolve({
+            mode: effectiveAgentMode,
+            domainId: domain.id,
+            domainSlug: domain.slug,
+            sessionId: session.id,
+            ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+            ...(resolvedTaskCode ? { taskCode: resolvedTaskCode } : {}),
+            ...(options.subtaskKey ? { subtaskKey: options.subtaskKey } : {}),
+            cwd: session.cwd,
+            permissionMode: resolved.binding.permissionMode ?? options.permissionMode ?? 'ask',
+            ...(options.processControl ? { processControl: options.processControl } : {}),
+          })
+        : undefined;
+
     const systemPromptParts = [
       domain.systemPrompt,
       workspaceSystemPrompt,
+      pluginBundle?.systemPrompt,
       options.systemPromptOverride,
     ].filter((s): s is string => Boolean(s && s.trim()));
     const systemPrompt =
@@ -239,6 +281,17 @@ export class ChatService {
         binding: resolved.binding,
         settings: resolved.settings,
         ...(resolved.provider ? { provider: resolved.provider } : {}),
+        ...(pluginBundle && pluginBundle.tools.length > 0
+          ? {
+              extraTools: pluginBundle.tools,
+              toolTierResolver: (toolName: string) =>
+                resolveToolTierFromMap(toolName, pluginBundle.toolTierByName),
+            }
+          : {}),
+        ...(options.mcpServers && options.mcpServers.length > 0
+          ? { mcpServers: options.mcpServers }
+          : {}),
+        ...(options.extraEnvOverrides ? { extraEnvOverrides: options.extraEnvOverrides } : {}),
         ...(readonlyAllowedRoots.length > 0 ? { readonlyAllowedRoots } : {}),
         ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),

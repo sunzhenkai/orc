@@ -1,0 +1,331 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import type { HarnessToolResult, PermissionRequest } from 'harnix';
+import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
+import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
+import type { AgentPluginRegistry } from '../../plugins/registry.js';
+import type { AgentPluginContext, RegisteredPluginTool } from '../../plugins/types.js';
+
+export interface AcpStdioMcpServerConfig {
+  readonly name: string;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: readonly { readonly name: string; readonly value: string }[];
+}
+
+export interface OrcIpcServerOptions {
+  readonly registry: AgentPluginRegistry;
+  readonly getContext: () => AgentPluginContext;
+  readonly onAskPermission?: () => InteractivePermissionPrompt | undefined;
+}
+
+function constantTimeTokenEquals(actual: string, expected: string): boolean {
+  const a = Buffer.from(actual, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > 2 * 1024 * 1024) {
+      throw new Error('IPC request payload too large');
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('IPC request body must be a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * Per-process loopback IPC control server (127.0.0.1 ephemeral port + random bearer token).
+ * Exposes the live AgentPluginRegistry and OrcProcessControlPort to external ACP agents
+ * via the built-in stdio MCP bridge (`orc mcp-bridge`) or `orc ctl` fallback.
+ */
+export class OrcIpcServer {
+  readonly token: string;
+  private server: http.Server | undefined;
+  private boundUrl: string | undefined;
+  private configFilePath: string | undefined;
+  private readonly sessionAllowedTiers = new Set<string>();
+
+  constructor(private readonly options: OrcIpcServerOptions) {
+    this.token = crypto.randomBytes(24).toString('hex');
+  }
+
+  get url(): string | undefined {
+    return this.boundUrl;
+  }
+
+  get configPath(): string | undefined {
+    return this.configFilePath;
+  }
+
+  async start(): Promise<string> {
+    if (this.boundUrl) return this.boundUrl;
+    const server = http.createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      throw new Error('Failed to bind orc IPC server to loopback port');
+    }
+    this.server = server;
+    this.boundUrl = `http://127.0.0.1:${addr.port}`;
+    const cfgPath = path.join(
+      os.tmpdir(),
+      `orc-ipc-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`,
+    );
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({ url: this.boundUrl, token: this.token, pid: process.pid }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    this.configFilePath = cfgPath;
+    return this.boundUrl;
+  }
+
+  async close(): Promise<void> {
+    const srv = this.server;
+    const cfgPath = this.configFilePath;
+    this.server = undefined;
+    this.boundUrl = undefined;
+    this.configFilePath = undefined;
+    if (cfgPath) {
+      await fs.rm(cfgPath, { force: true }).catch(() => {});
+    }
+    if (!srv) return;
+    await new Promise<void>((resolve) => {
+      srv.close(() => resolve());
+    });
+  }
+
+  buildMcpServerConfig(binPath: string): AcpStdioMcpServerConfig {
+    if (!this.boundUrl || !this.configFilePath) {
+      throw new Error('OrcIpcServer must be started before building MCP config.');
+    }
+    return {
+      name: 'orc',
+      command: process.execPath,
+      args: [binPath, 'mcp-bridge'],
+      env: [{ name: 'ORC_IPC_CONFIG', value: this.configFilePath }],
+    };
+  }
+
+  buildEnvOverrides(): Readonly<Record<string, string>> {
+    if (!this.configFilePath) return {};
+    return {
+      ORC_IPC_CONFIG: this.configFilePath,
+    };
+  }
+
+  private sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+    const body = JSON.stringify(payload);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body, 'utf8'),
+    });
+    res.end(body);
+  }
+
+  private authorize(req: http.IncomingMessage): boolean {
+    const header = req.headers['authorization'];
+    if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false;
+    return constantTimeTokenEquals(header.slice(7).trim(), this.token);
+  }
+
+  private async checkPermission(
+    tool: RegisteredPluginTool,
+    args: Record<string, unknown>,
+    ctx: AgentPluginContext,
+  ): Promise<{ allowed: boolean; reason?: string }> {
+    const isReadonlyExec =
+      tool.name === 'orc_exec_command' &&
+      typeof args['command'] === 'string' &&
+      (ctx.processControl?.isReadOnlyCommand?.(args['command']) ??
+        isReadOnlyOrcSlashCommand(args['command']));
+
+    if (tool.tier === 'readonly' || tool.tier === 'tracking' || isReadonlyExec) {
+      return { allowed: true };
+    }
+
+    if (ctx.permissionMode === 'readonly') {
+      return {
+        allowed: false,
+        reason: `Tool '${tool.name}' is blocked in readonly permission mode.`,
+      };
+    }
+
+    if (tool.tier === 'orchestrator_plan' || ctx.permissionMode === 'auto') {
+      return { allowed: true };
+    }
+
+    // tier === 'side_effect' && permissionMode === 'ask'
+    if (this.sessionAllowedTiers.has(tool.tier)) {
+      return { allowed: true };
+    }
+
+    const ask = this.options.onAskPermission?.();
+    if (!ask) {
+      return {
+        allowed: false,
+        reason: `Tool '${tool.name}' requires interactive approval in ask mode.`,
+      };
+    }
+
+    const permReq: PermissionRequest = {
+      requestId: `ipc_${crypto.randomUUID().slice(0, 8)}`,
+      toolName: tool.name,
+      toolKind: 'execute',
+      title:
+        tool.name === 'orc_exec_command' && typeof args['command'] === 'string'
+          ? `orc ${args['command']}`
+          : tool.name,
+      input: args,
+    };
+    const outcome = await ask(permReq, 'orc_control');
+    if (outcome === 'allow_kind') {
+      this.sessionAllowedTiers.add(tool.tier);
+      return { allowed: true };
+    }
+    if (outcome === 'allow_once') {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: `User denied '${tool.name}'.` };
+  }
+
+  private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (!this.authorize(req)) {
+      this.sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      return;
+    }
+
+    const method = req.method ?? 'GET';
+    const urlPath = (req.url ?? '/').split('?')[0] ?? '/';
+
+    try {
+      if (method === 'GET' && urlPath === '/health') {
+        this.sendJson(res, 200, { ok: true, pid: process.pid });
+        return;
+      }
+
+      if (method === 'GET' && urlPath === '/tools') {
+        const ctx = this.options.getContext();
+        const bundle = this.options.registry.resolve(ctx);
+        this.sendJson(res, 200, {
+          ok: true,
+          mode: ctx.mode,
+          tools: bundle.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            inputSchema: t.parameters,
+            tier: t.tier,
+            pluginId: t.pluginId,
+          })),
+        });
+        return;
+      }
+
+      if (method === 'POST' && urlPath === '/tools/call') {
+        const body = await readJsonBody(req);
+        const toolName = typeof body['name'] === 'string' ? body['name'].trim() : '';
+        const toolArgs =
+          body['arguments'] &&
+          typeof body['arguments'] === 'object' &&
+          !Array.isArray(body['arguments'])
+            ? (body['arguments'] as Record<string, unknown>)
+            : {};
+
+        const ctx = this.options.getContext();
+        const bundle = this.options.registry.resolve(ctx);
+        const tool = bundle.tools.find((t) => t.name === toolName);
+        if (!tool) {
+          this.sendJson(res, 404, {
+            ok: false,
+            result: {
+              content: `Tool '${toolName}' is not available in current '${ctx.mode}' mode.`,
+              isError: true,
+            } satisfies HarnessToolResult,
+          });
+          return;
+        }
+
+        const decision = await this.checkPermission(tool, toolArgs, ctx);
+        if (!decision.allowed) {
+          this.sendJson(res, 200, {
+            ok: true,
+            result: {
+              content: decision.reason ?? `Tool '${toolName}' denied.`,
+              isError: true,
+            } satisfies HarnessToolResult,
+          });
+          return;
+        }
+
+        const ac = new AbortController();
+        const result = await tool.execute(toolArgs, {
+          runId: `ipc_${crypto.randomUUID().slice(0, 8)}`,
+          sessionId: ctx.sessionId,
+          signal: ac.signal,
+        });
+        this.sendJson(res, 200, { ok: true, result });
+        return;
+      }
+
+      if (method === 'POST' && urlPath === '/command') {
+        const body = await readJsonBody(req);
+        const command = typeof body['command'] === 'string' ? body['command'].trim() : '';
+        if (!command) {
+          this.sendJson(res, 400, { ok: false, error: 'Missing command' });
+          return;
+        }
+        const ctx = this.options.getContext();
+        const bundle = this.options.registry.resolve(ctx);
+        const execTool = bundle.tools.find((t) => t.name === 'orc_exec_command');
+        if (!execTool) {
+          this.sendJson(res, 403, { ok: false, error: 'orc_exec_command not available in current mode' });
+          return;
+        }
+        const decision = await this.checkPermission(execTool, { command }, ctx);
+        if (!decision.allowed) {
+          this.sendJson(res, 403, { ok: false, error: decision.reason ?? 'Permission denied' });
+          return;
+        }
+        const ac = new AbortController();
+        const result = await execTool.execute(
+          { command },
+          { runId: `ctl_${crypto.randomUUID().slice(0, 8)}`, sessionId: ctx.sessionId, signal: ac.signal },
+        );
+        this.sendJson(res, 200, { ok: !result.isError, result });
+        return;
+      }
+
+      this.sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${method} ${urlPath}` });
+    } catch (err) {
+      this.sendJson(res, 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}

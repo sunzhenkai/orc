@@ -1,0 +1,240 @@
+import fs from 'node:fs/promises';
+import readline from 'node:readline';
+
+async function resolveIpcCredentials(options?: {
+  readonly ipcUrl?: string;
+  readonly ipcToken?: string;
+  readonly ipcConfigPath?: string;
+}): Promise<{ readonly ipcUrl: string; readonly ipcToken: string }> {
+  const explicitUrl = options?.ipcUrl ?? process.env['ORC_IPC_URL'];
+  const explicitToken = options?.ipcToken ?? process.env['ORC_IPC_TOKEN'];
+  if (explicitUrl && explicitToken) {
+    return { ipcUrl: explicitUrl, ipcToken: explicitToken };
+  }
+  const cfgPath = options?.ipcConfigPath ?? process.env['ORC_IPC_CONFIG'];
+  if (cfgPath) {
+    const raw = await fs.readFile(cfgPath, 'utf8');
+    const parsed = JSON.parse(raw) as { url?: string; token?: string };
+    if (parsed.url && parsed.token) {
+      return { ipcUrl: parsed.url, ipcToken: parsed.token };
+    }
+  }
+  throw new Error(
+    'No active orc IPC session detected (ORC_IPC_CONFIG or ORC_IPC_URL/ORC_IPC_TOKEN missing).',
+  );
+}
+
+interface JsonRpcRequest {
+  readonly jsonrpc?: string;
+  readonly id?: string | number | null;
+  readonly method?: string;
+  readonly params?: Record<string, unknown>;
+}
+
+interface IpcToolsResponse {
+  readonly ok: boolean;
+  readonly tools?: ReadonlyArray<{
+    readonly name: string;
+    readonly description: string;
+    readonly inputSchema: Record<string, unknown>;
+  }>;
+  readonly error?: string;
+}
+
+interface IpcCallResponse {
+  readonly ok: boolean;
+  readonly result?: {
+    readonly content: string;
+    readonly isError?: boolean;
+  };
+  readonly error?: string;
+}
+
+export interface McpBridgeOptions {
+  readonly ipcUrl: string;
+  readonly ipcToken: string;
+  readonly input?: NodeJS.ReadableStream;
+  readonly output?: NodeJS.WritableStream;
+}
+
+async function fetchIpcJson<T>(
+  baseUrl: string,
+  token: string,
+  pathname: string,
+  init?: { readonly method?: 'GET' | 'POST'; readonly body?: unknown },
+): Promise<T> {
+  const res = await fetch(`${baseUrl.replace(/\/+$/u, '')}${pathname}`, {
+    method: init?.method ?? 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+  });
+  return (await res.json()) as T;
+}
+
+export async function handleMcpJsonRpcMessage(
+  msg: JsonRpcRequest,
+  ipcUrl: string,
+  ipcToken: string,
+): Promise<Record<string, unknown> | null> {
+  const method = msg.method ?? '';
+  const hasId = msg.id !== undefined;
+
+  if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
+    return null;
+  }
+
+  if (method === 'initialize') {
+    const clientVer =
+      typeof msg.params?.['protocolVersion'] === 'string'
+        ? msg.params['protocolVersion']
+        : '2024-11-05';
+    return {
+      jsonrpc: '2.0',
+      id: msg.id ?? null,
+      result: {
+        protocolVersion: clientVer,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'orc', version: '0.1.0' },
+      },
+    };
+  }
+
+  if (method === 'ping') {
+    return { jsonrpc: '2.0', id: msg.id ?? null, result: {} };
+  }
+
+  if (method === 'tools/list') {
+    const data = await fetchIpcJson<IpcToolsResponse>(ipcUrl, ipcToken, '/tools');
+    if (!data.ok) {
+      return {
+        jsonrpc: '2.0',
+        id: msg.id ?? null,
+        error: { code: -32000, message: data.error ?? 'Failed to list orc tools' },
+      };
+    }
+    return {
+      jsonrpc: '2.0',
+      id: msg.id ?? null,
+      result: {
+        tools: (data.tools ?? []).map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: t.inputSchema,
+        })),
+      },
+    };
+  }
+
+  if (method === 'tools/call') {
+    const name = typeof msg.params?.['name'] === 'string' ? msg.params['name'] : '';
+    const args =
+      msg.params?.['arguments'] &&
+      typeof msg.params['arguments'] === 'object' &&
+      !Array.isArray(msg.params['arguments'])
+        ? (msg.params['arguments'] as Record<string, unknown>)
+        : {};
+    const data = await fetchIpcJson<IpcCallResponse>(ipcUrl, ipcToken, '/tools/call', {
+      method: 'POST',
+      body: { name, arguments: args },
+    });
+    if (!data.result) {
+      return {
+        jsonrpc: '2.0',
+        id: msg.id ?? null,
+        result: {
+          content: [{ type: 'text', text: data.error ?? `Failed to call tool '${name}'` }],
+          isError: true,
+        },
+      };
+    }
+    return {
+      jsonrpc: '2.0',
+      id: msg.id ?? null,
+      result: {
+        content: [{ type: 'text', text: data.result.content }],
+        isError: Boolean(data.result.isError),
+      },
+    };
+  }
+
+  if (!hasId) return null;
+  return {
+    jsonrpc: '2.0',
+    id: msg.id ?? null,
+    error: { code: -32601, message: `Method not found: ${method}` },
+  };
+}
+
+/**
+ * Runs a lightweight newline-delimited JSON-RPC 2.0 stdio MCP server forwarding
+ * `tools/list` and `tools/call` to the live parent `orc` process over loopback IPC.
+ */
+export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Promise<void> {
+  const { ipcUrl, ipcToken } = await resolveIpcCredentials(options);
+
+  const input = options?.input ?? process.stdin;
+  const output = options?.output ?? process.stdout;
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
+
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: JsonRpcRequest;
+    try {
+      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+    } catch {
+      output.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Parse error' },
+        })}\n`,
+      );
+      continue;
+    }
+
+    try {
+      const response = await handleMcpJsonRpcMessage(parsed, ipcUrl, ipcToken);
+      if (response) {
+        output.write(`${JSON.stringify(response)}\n`);
+      }
+    } catch (err) {
+      if (parsed.id !== undefined) {
+        output.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: parsed.id,
+            error: {
+              code: -32000,
+              message: err instanceof Error ? err.message : String(err),
+            },
+          })}\n`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Fallback CLI client (`orc ctl <command>`) talking to the live `orc` IPC endpoint.
+ */
+export async function callLiveOrcCommand(
+  command: string,
+  options?: { readonly ipcUrl?: string; readonly ipcToken?: string; readonly ipcConfigPath?: string },
+): Promise<{ readonly ok: boolean; readonly content: string }> {
+  const { ipcUrl, ipcToken } = await resolveIpcCredentials(options);
+  const data = await fetchIpcJson<IpcCallResponse>(ipcUrl, ipcToken, '/command', {
+    method: 'POST',
+    body: { command },
+  });
+  if (!data.result) {
+    return { ok: false, content: data.error ?? 'IPC command failed' };
+  }
+  return {
+    ok: data.ok && !data.result.isError,
+    content: data.result.content,
+  };
+}
