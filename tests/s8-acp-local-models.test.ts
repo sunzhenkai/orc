@@ -3,11 +3,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  formatAgentErrorMessage,
+  shouldRetryWithoutAcpModel,
+  stripAnsiCodes,
+  upgradeAcpAgentEntry,
+} from '../src/adapters/acp/acp-compat.js';
+import {
   AcpModelDiskCache,
   mergeLocalAndLiveAcpModels,
   readLocalAcpAgentModels,
 } from '../src/adapters/acp/local-acp-models.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -286,5 +293,92 @@ describe('Fast local-first ACP model resolution & disk cache', () => {
       { id: 'local-1', name: 'Local 1' },
       { id: 'live-2', name: 'Live 2' },
     ]);
+  });
+
+  it('upgrades deprecated @zed-industries/* and unpinned npx bridges, enriches proxy/XDG env, and migrates persisted DB settings', async () => {
+    const orcHome = await makeTempDir('orc-acp-migrate-');
+    const app = createOrcApp({ orcHome, homeDir: orcHome, bridge: new FakeBridge() });
+    try {
+      // Simulate an older persisted DB containing deprecated @zed-industries/* entries
+      app.store.setSetting('harnix_settings', {
+        ...app.agents.getHarnixSettings(),
+        acp: {
+          defaultAgentId: 'codex',
+          maxConcurrentSessions: 4,
+          defaults: { readonlyOnly: true, onUnavailable: 'error' },
+          agents: {
+            codex: {
+              id: 'codex',
+              name: 'Codex CLI',
+              enabled: true,
+              command: 'npx',
+              args: ['-y', '@zed-industries/codex-acp'],
+              envPassthrough: ['PATH', 'HOME', 'LANG', 'OPENAI_API_KEY'],
+              cwdPolicy: 'workspace',
+              initTimeoutMs: 30000,
+              promptTimeoutMs: 600000,
+              idleTimeoutMs: 120000,
+              permission: { mode: 'ask', allowRead: true, allowSearch: true, allowFetch: false, allowWrite: false, allowExecute: false },
+            },
+            'claude-code': {
+              id: 'claude-code',
+              name: 'Claude Code',
+              enabled: true,
+              command: 'npx',
+              args: ['-y', '@agentclientprotocol/claude-agent-acp'],
+              envPassthrough: ['PATH', 'HOME', 'LANG', 'ANTHROPIC_API_KEY'],
+              cwdPolicy: 'workspace',
+              initTimeoutMs: 30000,
+              promptTimeoutMs: 600000,
+              idleTimeoutMs: 120000,
+              permission: { mode: 'ask', allowRead: true, allowSearch: true, allowFetch: false, allowWrite: false, allowExecute: false },
+            },
+          },
+        },
+      });
+
+      const migrated = app.agents.getHarnixSettings();
+      expect(migrated.acp.agents['codex']?.args).toEqual(['-y', '@agentclientprotocol/codex-acp@latest']);
+      expect(migrated.acp.agents['codex']?.envPassthrough).toContain('HTTPS_PROXY');
+      expect(migrated.acp.agents['codex']?.envPassthrough).toContain('CODEX_HOME');
+      expect(migrated.acp.agents['claude-code']?.args).toEqual([
+        '-y',
+        '@agentclientprotocol/claude-agent-acp@latest',
+      ]);
+      expect(migrated.acp.agents['claude-code']?.envPassthrough).toContain('ANTHROPIC_BASE_URL');
+
+      // Explicit semver pin is respected
+      const pinned = upgradeAcpAgentEntry({
+        ...migrated.acp.agents['codex']!,
+        args: ['-y', '@agentclientprotocol/codex-acp@2.16.1'],
+      });
+      expect(pinned.entry.args).toEqual(['-y', '@agentclientprotocol/codex-acp@2.16.1']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('prevents false-positive model retry on API/version errors and extracts real error from noisy ANSI stderr dumps', () => {
+    const noisyCodexErr = [
+      "RPC 'session/prompt' failed: Internal error: ot be read, say so briefly and continue with the best fallback.\\n- How to use a skill...",
+      '\x1b[2m2026-12-17T11:51:40.385546Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mcodex_acp::thread\x1b[0m: Unhandled error during turn: {"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The \'gpt-6-astra\' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again."}} Some(Other)',
+    ].join('\n');
+
+    expect(shouldRetryWithoutAcpModel(noisyCodexErr)).toBe(false);
+    expect(shouldRetryWithoutAcpModel("RPC 'session/set_config_option' failed: Invalid value for model")).toBe(true);
+    expect(shouldRetryWithoutAcpModel("RPC 'session/set_model' failed: unknown model 'foo'")).toBe(true);
+
+    const formatted = formatAgentErrorMessage(noisyCodexErr);
+    expect(formatted).toContain("The 'gpt-6-astra' model requires a newer version of Codex");
+    expect(formatted).not.toContain('ot be read');
+
+    // MessageFeedComponent wraps long error messages across lines instead of clipping to 1 line
+    const feed = new MessageFeedComponent();
+    const item = feed.startAssistantMessage('acp:codex@gpt-6-luna');
+    item.status = 'error';
+    item.errorMessage = formatted;
+    const rendered = stripAnsiCodes(feed.render(72).join('\n')).replace(/\s+/gu, ' ');
+    expect(rendered).toContain('newer version of Codex');
+    expect(rendered).toContain('upgrade to the latest app or CLI');
   });
 });

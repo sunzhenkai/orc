@@ -13,6 +13,7 @@ import type {
   HarnessSlashCommand,
   PermissionRequest,
 } from 'harnix';
+import { formatAgentErrorMessage } from '../../adapters/acp/acp-compat.js';
 import type { ResolvedAcpModelsState } from '../../adapters/acp/local-acp-models.js';
 import type { InteractivePermissionPrompt } from '../../adapters/harnix/bridge.js';
 import type { WorkspaceSnapshot } from '../../adapters/workspace/workspace-inspector.js';
@@ -1571,9 +1572,12 @@ export class OrcTuiController {
     this.setBusy(true, `Thinking (${this.reasoningEffort})`);
 
     try {
-      const workspaceContextPrompt = this.injectWorkspaceContext
-        ? await this.app.workspace.buildContextSystemPrompt(this.currentCwd())
-        : undefined;
+      // ACP coding agents natively load AGENTS.md/CLAUDE.md from cwd; only inject for native/pi
+      const activeKind = this.resolveActiveBindingInfo().harnessKind;
+      const workspaceContextPrompt =
+        this.injectWorkspaceContext && activeKind !== 'acp'
+          ? await this.app.workspace.buildContextSystemPrompt(this.currentCwd())
+          : undefined;
 
       const result =
         this.attachedSubtask && this.activeTask
@@ -1626,7 +1630,9 @@ export class OrcTuiController {
         feedItem.status = 'cancelled';
       } else {
         feedItem.status = 'error';
-        feedItem.errorMessage = err instanceof Error ? err.message : String(err);
+        feedItem.errorMessage = formatAgentErrorMessage(
+          err instanceof Error ? err.message : String(err),
+        );
       }
     } finally {
       this.setBusy(false);

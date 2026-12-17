@@ -31,6 +31,12 @@ import {
   type PermissionRequest,
 } from 'harnix';
 import type { AgentBinding, PermissionMode, ProviderConfig, ReasoningEffort } from '../../domain/types.js';
+import {
+  formatAgentErrorMessage,
+  shouldRetryWithoutAcpModel,
+  upgradeAcpAgentEntry,
+  upgradeDiscoveredLocalAgent,
+} from '../acp/acp-compat.js';
 import type { SecretStore } from '../secrets/secret-store.js';
 import { createLocalWorkspaceTools } from '../tools/local-tools.js';
 
@@ -213,7 +219,8 @@ export class HarnixBridge implements AgentExecutionPort {
   }
 
   async discoverLocalAcpAgents(): Promise<readonly DiscoveredLocalAgent[]> {
-    return discoverLocalAgents();
+    const raw = await discoverLocalAgents();
+    return raw.map((item) => upgradeDiscoveredLocalAgent(item));
   }
 
   private resolveCredentials(
@@ -241,12 +248,26 @@ export class HarnixBridge implements AgentExecutionPort {
     readonly signal?: AbortSignal;
   }): Promise<HarnessHealthCheckResult> {
     const normalized = normalizeHarnixSettings(options.settings);
+    const targetAcpId = options.acpAgentId ?? normalized.acp.defaultAgentId;
+    const effectiveSettings =
+      options.kind === 'acp' && targetAcpId && normalized.acp.agents[targetAcpId]
+        ? {
+            ...normalized,
+            acp: {
+              ...normalized.acp,
+              agents: {
+                ...normalized.acp.agents,
+                [targetAcpId]: upgradeAcpAgentEntry(normalized.acp.agents[targetAcpId]!).entry,
+              },
+            },
+          }
+        : normalized;
     const providerCreds = options.provider
       ? this.resolveCredentials(options.provider)
       : undefined;
     return probeHarness({
       kind: options.kind,
-      settings: normalized,
+      settings: effectiveSettings,
       ...(providerCreds ? { provider: providerCreds } : {}),
       ...(options.acpAgentId ? { acpAgentId: options.acpAgentId } : {}),
       ...(options.cwd ? { cwd: options.cwd } : {}),
@@ -269,10 +290,11 @@ export class HarnixBridge implements AgentExecutionPort {
       }
     }
     const normalized = normalizeHarnixSettings(options.settings);
-    const entry = normalized.acp.agents[options.acpAgentId];
-    if (!entry) {
+    const rawEntry = normalized.acp.agents[options.acpAgentId];
+    if (!rawEntry) {
       throw new Error(`Unknown ACP agent '${options.acpAgentId}'`);
     }
+    const entry = upgradeAcpAgentEntry(rawEntry).entry;
     const probed = await listAcpAgentModels(
       {
         command: entry.command,
@@ -294,10 +316,11 @@ export class HarnixBridge implements AgentExecutionPort {
     cwd: string,
     extraEnvPassthrough?: readonly string[],
   ): { readonly harness: AcpHarness; readonly entry: AcpAgentEntry } {
-    const entry = settings.acp.agents[acpAgentId];
-    if (!entry) {
+    const rawEntry = settings.acp.agents[acpAgentId];
+    if (!rawEntry) {
       throw new Error(`ACP agent '${acpAgentId}' is not configured. Run 'orc agent discover --sync'.`);
     }
+    const entry = upgradeAcpAgentEntry(rawEntry).entry;
     if (!entry.enabled) {
       throw new Error(`ACP agent '${acpAgentId}' is disabled.`);
     }
@@ -469,29 +492,37 @@ export class HarnixBridge implements AgentExecutionPort {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (request.binding.model && /model|config_option|set_model/iu.test(msg)) {
+      if (request.binding.model && shouldRetryWithoutAcpModel(msg)) {
+        const cleanReason = formatAgentErrorMessage(msg);
         warnings.push(
-          `ACP agent '${acpAgentId}' rejected model '${request.binding.model}' (${msg}); retrying with agent default model.`,
+          `ACP agent '${acpAgentId}' rejected model '${request.binding.model}' (${cleanReason}); retrying with agent default model.`,
         );
         const fallbackMeta: Record<string, unknown> = {};
         if (request.acpSessionId) fallbackMeta['acpSessionId'] = request.acpSessionId;
-        result = await harness.run(
-          {
-            sessionId: request.sessionId,
-            cwd: request.cwd,
-            input: request.input,
-            ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
-            ...(request.history ? { history: request.history } : {}),
-            ...(Object.keys(fallbackMeta).length > 0 ? { metadata: fallbackMeta } : {}),
-          },
-          {
-            ...(request.signal ? { signal: request.signal } : {}),
-            ...(request.onEvent ? { onEvent: request.onEvent } : {}),
-            onPermission,
-          },
-        );
+        try {
+          result = await harness.run(
+            {
+              sessionId: request.sessionId,
+              cwd: request.cwd,
+              input: request.input,
+              ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+              ...(request.history ? { history: request.history } : {}),
+              ...(Object.keys(fallbackMeta).length > 0 ? { metadata: fallbackMeta } : {}),
+            },
+            {
+              ...(request.signal ? { signal: request.signal } : {}),
+              ...(request.onEvent ? { onEvent: request.onEvent } : {}),
+              onPermission,
+            },
+          );
+        } catch (retryErr) {
+          if (request.signal?.aborted) throw retryErr;
+          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          throw new Error(formatAgentErrorMessage(retryMsg));
+        }
       } else {
-        throw err;
+        if (request.signal?.aborted) throw err;
+        throw new Error(formatAgentErrorMessage(msg));
       }
     }
 

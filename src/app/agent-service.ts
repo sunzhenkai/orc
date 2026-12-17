@@ -12,6 +12,7 @@ import {
   validateHarnixSettings,
   type AgentExecutionPort,
 } from '../adapters/harnix/bridge.js';
+import { upgradeAcpAgentEntry } from '../adapters/acp/acp-compat.js';
 import {
   AcpModelDiskCache,
   mergeLocalAndLiveAcpModels,
@@ -84,7 +85,26 @@ export class AgentService {
       this.store.setSetting(HARNIX_SETTINGS_KEY, defaults);
       return defaults;
     }
-    return normalizeHarnixSettings(raw);
+    const normalized = normalizeHarnixSettings(raw);
+    let upgradedAny = false;
+    const upgradedAgents: Record<string, AcpAgentEntry> = {};
+    for (const [id, entry] of Object.entries(normalized.acp.agents)) {
+      const { entry: nextEntry, changed } = upgradeAcpAgentEntry(entry);
+      upgradedAgents[id] = nextEntry;
+      if (changed) upgradedAny = true;
+    }
+    if (upgradedAny) {
+      const migrated: HarnixSettings = {
+        ...normalized,
+        acp: {
+          ...normalized.acp,
+          agents: upgradedAgents,
+        },
+      };
+      this.store.setSetting(HARNIX_SETTINGS_KEY, migrated);
+      return migrated;
+    }
+    return normalized;
   }
 
   updateHarnixSettings(patch: {
