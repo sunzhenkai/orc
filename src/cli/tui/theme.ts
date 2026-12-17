@@ -8,20 +8,22 @@ import {
 
 export type TrackMode = 'chat' | 'task' | 'subtask';
 
-const NO_COLOR = Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb';
+function isNoColor(): boolean {
+  return Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb';
+}
 
 function fg(r: number, g: number, b: number, text: string): string {
-  if (NO_COLOR || !text) return text;
+  if (isNoColor() || !text) return text;
   return `\x1b[38;2;${r};${g};${b}m${text}\x1b[39m`;
 }
 
 function bg(r: number, g: number, b: number, text: string): string {
-  if (NO_COLOR || !text) return text;
+  if (isNoColor() || !text) return text;
   return `\x1b[48;2;${r};${g};${b}m${text}\x1b[49m`;
 }
 
 function style(code: string, reset: string, text: string): string {
-  if (NO_COLOR || !text) return text;
+  if (isNoColor() || !text) return text;
   return `\x1b[${code}m${text}\x1b[${reset}m`;
 }
 
@@ -48,6 +50,9 @@ export const palette = {
   info: (s: string) => fg(96, 165, 250, s), // #60a5fa
   thought: (s: string) => fg(167, 139, 250, s), // #a78bfa soft violet
   code: (s: string) => fg(125, 211, 252, s), // #7dd3fc
+  skill: (s: string) => fg(232, 121, 249, s), // #e879f9 vivid fuchsia for skill mentions
+  skillToken: (s: string) => style('1', '22', fg(232, 121, 249, s)), // bold vivid fuchsia for $skill
+  skillPill: (s: string) => bg(88, 28, 135, fg(245, 208, 254, s)), // #581c87 bg / #f5d0fe fg
 
   // Surfaces / pills
   modalBgCode: '\x1b[48;2;18;24;36m',
@@ -190,7 +195,7 @@ export function buildEmbeddedBorderLine(options: {
 }
 
 export function applyOpaqueBackground(line: string, bgCode: string = palette.modalBgCode): string {
-  if (NO_COLOR) return line;
+  if (isNoColor()) return line;
   // Re-apply modal background after any SGR reset or default-bg reset so overlay stays solid
   const patched = line
     .replace(/\x1b\[0m/gu, `\x1b[0m${bgCode}`)

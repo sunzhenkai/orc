@@ -16,7 +16,11 @@ import type {
 import { formatAgentErrorMessage } from '../../adapters/acp/acp-compat.js';
 import type { ResolvedAcpModelsState } from '../../adapters/acp/local-acp-models.js';
 import type { InteractivePermissionPrompt } from '../../adapters/harnix/bridge.js';
-import type { WorkspaceSnapshot } from '../../adapters/workspace/workspace-inspector.js';
+import {
+  SKILL_INVOKE_PREFIX,
+  extractSkillMentionNames,
+  type WorkspaceSnapshot,
+} from '../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
 import {
@@ -290,6 +294,7 @@ export class OrcTuiController {
       cwd: this.currentCwd(),
       promptTemplates: this.workspaceSnapshot?.promptTemplates ?? [],
       acpCommands: this.acpCommands,
+      skills: this.workspaceSnapshot?.skills ?? [],
       domainSlugs: this.app.domains.list().map((d) => d.slug),
       taskCodes: tasks.map((t) => t.code),
       subtaskKeys: subtasks.map((s) => s.key),
@@ -301,6 +306,7 @@ export class OrcTuiController {
     this.launchDeck.update(this.buildLaunchDeckData());
     this.missionStrip.update(this.buildMissionStripState());
     this.composer.updateStatus(this.buildComposerStatus());
+    this.composer.setSkillNames((this.workspaceSnapshot?.skills ?? []).map((s) => s.name));
     this.autocomplete.update(this.buildCompletionSources());
     this.tui.requestRender();
   }
@@ -1555,10 +1561,21 @@ export class OrcTuiController {
       this.pendingShellContext = undefined;
     }
 
+    const knownSkills =
+      this.workspaceSnapshot?.skills ??
+      (userInput.includes(SKILL_INVOKE_PREFIX)
+        ? await this.app.workspace.listSkills(this.currentCwd())
+        : []);
+    const mentionedSkills = extractSkillMentionNames(
+      userInput,
+      new Set(knownSkills.map((s) => s.name)),
+    );
+
     this.feed.addUserMessage(
       userInput,
       this.currentTrackMode(),
       atRes.references.map((r) => r.relPath),
+      mentionedSkills,
     );
 
     const agentLabel = this.resolveActiveAgentLabel();
@@ -1572,13 +1589,6 @@ export class OrcTuiController {
     this.setBusy(true, `Thinking (${this.reasoningEffort})`);
 
     try {
-      // ACP coding agents natively load AGENTS.md/CLAUDE.md from cwd; only inject for native/pi
-      const activeKind = this.resolveActiveBindingInfo().harnessKind;
-      const workspaceContextPrompt =
-        this.injectWorkspaceContext && activeKind !== 'acp'
-          ? await this.app.workspace.buildContextSystemPrompt(this.currentCwd())
-          : undefined;
-
       const result =
         this.attachedSubtask && this.activeTask
           ? await this.app.orchestrator.chatWithSubtask(
@@ -1586,10 +1596,11 @@ export class OrcTuiController {
               this.attachedSubtask.key,
               finalInput,
               {
+                displayInput: userInput,
                 ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
                 permissionMode: this.permissionMode,
                 reasoningEffort: this.reasoningEffort,
-                ...(workspaceContextPrompt ? { systemPromptOverride: workspaceContextPrompt } : {}),
+                injectWorkspaceContext: this.injectWorkspaceContext,
                 signal: ac.signal,
                 onEvent,
                 onAskPermission,
@@ -1600,10 +1611,11 @@ export class OrcTuiController {
                 ? this.activeTask.orchestratorSessionId
                 : this.chatSession.id,
               input: finalInput,
+              displayInput: userInput,
               ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
               permissionMode: this.permissionMode,
               reasoningEffort: this.reasoningEffort,
-              ...(workspaceContextPrompt ? { systemPromptOverride: workspaceContextPrompt } : {}),
+              injectWorkspaceContext: this.injectWorkspaceContext,
               signal: ac.signal,
               onEvent,
               onAskPermission,
@@ -1755,14 +1767,31 @@ export class OrcTuiController {
           } else {
             await this.refreshWorkspaceAndDiagnostics();
             const ws = this.workspaceSnapshot;
+            const skills = ws?.skills ?? [];
+            const shownSkills = skills.slice(0, 20);
             const lines = [
               `Auto-inject: ${this.injectWorkspaceContext ? 'ON' : 'OFF'}`,
               `Context files (${ws?.contextFiles.length ?? 0}, ~${ws?.estimatedContextTokens ?? 0} tok):`,
-              ...(ws?.contextFiles.map((f) => `  · ${f.displayPath} (~${f.estimatedTokens} tok)`) ?? ['  (none)']),
-              `Skills (${ws?.skills.length ?? 0}, collisions: ${ws?.skillCollisions.length ?? 0}):`,
-              ...(ws?.skills.slice(0, 12).map((s) => `  · [${s.scope}] ${s.name}`) ?? ['  (none)']),
+              ...(ws && ws.contextFiles.length > 0
+                ? ws.contextFiles.map(
+                    (f) => `  · [${f.scope}] ${f.displayPath} (~${f.estimatedTokens} tok)`,
+                  )
+                : ['  (none)']),
+              `Skills (${skills.length}, collisions: ${ws?.skillCollisions.length ?? 0}, trigger with / -> ${SKILL_INVOKE_PREFIX}skill):`,
+              ...(shownSkills.length > 0
+                ? [
+                    ...shownSkills.map((s) => `  · [${s.scope}] ${SKILL_INVOKE_PREFIX}${s.name} (${s.source})`),
+                    ...(skills.length > shownSkills.length
+                      ? [`  · … +${skills.length - shownSkills.length} more`]
+                      : []),
+                  ]
+                : ['  (none)']),
               `Prompt templates (${ws?.promptTemplates.length ?? 0}):`,
-              ...(ws?.promptTemplates.map((t) => `  · /prompt ${t.name} (${t.scope}) — ${t.description}`) ?? ['  (none)']),
+              ...(ws && ws.promptTemplates.length > 0
+                ? ws.promptTemplates.map(
+                    (t) => `  · /prompt ${t.name} (${t.scope}) — ${t.description}`,
+                  )
+                : ['  (none)']),
             ];
             this.feed.addNotice('info', 'Loaded Workspace Context & Assets', lines.join('\n'));
           }
@@ -2748,7 +2777,7 @@ export class OrcTuiController {
         }
 
         default: {
-          // If the command matches an ACP agent advertised slash command, forward as regular input
+          // 1. If the command matches an ACP agent advertised slash command, forward as regular input
           const isAcpCmd = this.acpCommands.some(
             (c) => c.name.replace(/^\/+/u, '').toLowerCase() === cmdName,
           );
@@ -2756,10 +2785,21 @@ export class OrcTuiController {
             await this.sendChatTurn(trimmed);
             return;
           }
+          // 2. If the user manually typed `/<skill-name> [args]`, rewrite to `$<skill-name> [args]` and run
+          const availableSkills =
+            this.workspaceSnapshot?.skills ?? (await this.app.workspace.listSkills(this.currentCwd()));
+          const matchedSkill = availableSkills.find((s) => s.name.toLowerCase() === cmdName);
+          if (matchedSkill) {
+            const rewritten = rest
+              ? `${SKILL_INVOKE_PREFIX}${matchedSkill.name} ${rest}`
+              : `${SKILL_INVOKE_PREFIX}${matchedSkill.name}`;
+            await this.sendChatTurn(rewritten);
+            return;
+          }
           this.feed.addNotice(
             'warn',
             `Unknown command '/${cmdName}'`,
-            'Type / to browse available commands or /help for full reference.',
+            'Type / to browse available commands & skills or /help for full reference.',
           );
           this.refreshUi();
         }

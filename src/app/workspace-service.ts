@@ -1,14 +1,21 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { HarnessKind } from 'harnix';
 import {
   discoverContextFiles,
   discoverPromptTemplates,
+  discoverSkills,
+  formatAvailableSkillsPrompt,
   inspectWorkspace,
   listWorkspaceFiles,
   resolveAtFileReferences,
+  resolveSkillReferences,
+  type DiscoveredContextFile,
+  type DiscoveredSkill,
   type PromptTemplate,
   type ResolveAtReferencesResult,
+  type ResolveSkillReferencesResult,
   type WorkspaceSnapshot,
 } from '../adapters/workspace/workspace-inspector.js';
 
@@ -31,6 +38,13 @@ export interface RunLocalShellOptions {
   readonly onOutput?: (chunk: string) => void;
 }
 
+export interface RuntimeWorkspaceContext {
+  readonly systemPrompt?: string;
+  readonly readonlyAllowedRoots: readonly string[];
+  readonly contextFiles: readonly DiscoveredContextFile[];
+  readonly skills: readonly DiscoveredSkill[];
+}
+
 export class WorkspaceService {
   constructor(private readonly options?: { readonly homeDir?: string }) {}
 
@@ -40,6 +54,11 @@ export class WorkspaceService {
 
   async listFiles(cwd: string, limit = 400): Promise<string[]> {
     return listWorkspaceFiles(cwd, limit);
+  }
+
+  async listSkills(cwd: string): Promise<readonly DiscoveredSkill[]> {
+    const res = await discoverSkills(cwd, this.options);
+    return res.skills;
   }
 
   async listPromptTemplates(cwd: string): Promise<PromptTemplate[]> {
@@ -67,8 +86,9 @@ export class WorkspaceService {
     return { template: target, prompt };
   }
 
-  async buildContextSystemPrompt(cwd: string): Promise<string | undefined> {
-    const files = await discoverContextFiles(cwd, this.options);
+  private async formatContextFilesSection(
+    files: readonly DiscoveredContextFile[],
+  ): Promise<string | undefined> {
     if (files.length === 0) return undefined;
 
     const parts: string[] = [];
@@ -80,17 +100,79 @@ export class WorkspaceService {
         const remaining = MAX_CONTEXT_PROMPT_BYTES - usedBytes;
         const snippet = raw.length > remaining ? `${raw.slice(0, remaining)}\n...[truncated]` : raw;
         usedBytes += snippet.length;
-        parts.push(`# Context File: ${file.displayPath}\n${snippet.trim()}`);
+        parts.push(`# Context File [${file.scope}]: ${file.displayPath}\n${snippet.trim()}`);
       } catch {
         // Ignore unreadable file
       }
     }
     if (parts.length === 0) return undefined;
-    return `Workspace Context Files (auto-loaded):\n\n${parts.join('\n\n')}`;
+    return `Workspace & Global Context Files (auto-loaded):\n\n${parts.join('\n\n')}`;
+  }
+
+  async buildContextSystemPrompt(cwd: string): Promise<string | undefined> {
+    const files = await discoverContextFiles(cwd, this.options);
+    return this.formatContextFilesSection(files);
+  }
+
+  /**
+   * Builds engine-appropriate system context (AGENTS.md / context files + universal skills index)
+   * and readonly skill directory roots for built-in native/pi file tools.
+   */
+  async buildRuntimeContext(
+    cwd: string,
+    options: {
+      readonly harnessKind: HarnessKind;
+      readonly injectWorkspaceContext?: boolean;
+      readonly skills?: readonly DiscoveredSkill[];
+    },
+  ): Promise<RuntimeWorkspaceContext> {
+    const inject = options.injectWorkspaceContext !== false;
+    const isAcp = options.harnessKind === 'acp';
+
+    const [contextFiles, skills] = await Promise.all([
+      inject && !isAcp
+        ? discoverContextFiles(cwd, this.options)
+        : Promise.resolve<DiscoveredContextFile[]>([]),
+      options.skills
+        ? Promise.resolve(options.skills)
+        : discoverSkills(cwd, this.options).then((r) => r.skills),
+    ]);
+
+    const promptSections: string[] = [];
+    if (inject) {
+      if (!isAcp) {
+        const ctxPrompt = await this.formatContextFilesSection(contextFiles);
+        if (ctxPrompt) promptSections.push(ctxPrompt);
+      }
+      const skillsPrompt = formatAvailableSkillsPrompt(skills, { forAcp: isAcp });
+      if (skillsPrompt) promptSections.push(skillsPrompt);
+    }
+
+    const readonlyAllowedRoots = isAcp
+      ? []
+      : [...new Set(skills.map((s) => path.resolve(s.dir)))];
+
+    return {
+      ...(promptSections.length > 0 ? { systemPrompt: promptSections.join('\n\n') } : {}),
+      readonlyAllowedRoots,
+      contextFiles,
+      skills,
+    };
   }
 
   async resolveAtReferences(cwd: string, input: string): Promise<ResolveAtReferencesResult> {
     return resolveAtFileReferences(cwd, input);
+  }
+
+  async resolveSkillReferences(
+    cwd: string,
+    input: string,
+    skills?: readonly DiscoveredSkill[],
+  ): Promise<ResolveSkillReferencesResult> {
+    return resolveSkillReferences(cwd, input, {
+      ...(this.options?.homeDir ? { homeDir: this.options.homeDir } : {}),
+      ...(skills ? { skills } : {}),
+    });
   }
 
   async runLocalShell(

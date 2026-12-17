@@ -4,23 +4,30 @@ import type {
   InteractivePermissionPrompt,
 } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
-import type {
-  AgentBinding,
-  Domain,
-  PermissionMode,
-  ReasoningEffort,
-  Session,
-  StoredMessage,
+import {
+  DEFAULT_UI_PREFERENCES,
+  type AgentBinding,
+  type Domain,
+  type PermissionMode,
+  type ReasoningEffort,
+  type Session,
+  type StoredMessage,
+  type UiPreferences,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
+import type { WorkspaceService } from './workspace-service.js';
+
+const UI_PREFERENCES_KEY = 'ui_preferences';
 
 export interface SendMessageOptions {
   readonly sessionId: string;
   readonly input: string;
+  readonly displayInput?: string;
   readonly overrideBinding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly injectWorkspaceContext?: boolean;
   readonly systemPromptOverride?: string;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
@@ -44,6 +51,7 @@ export interface SendMessageResult {
   readonly model?: string;
   readonly usage: HarnessUsage;
   readonly warnings: readonly string[];
+  readonly activatedSkills: readonly string[];
 }
 
 export function storedMessagesToHistory(messages: readonly StoredMessage[]): HarnessMessage[] {
@@ -70,6 +78,7 @@ export class ChatService {
     private readonly domains: DomainService,
     private readonly agents: AgentService,
     private readonly bridge: AgentExecutionPort,
+    private readonly workspace?: WorkspaceService,
   ) {}
 
   createChatSession(options?: {
@@ -139,6 +148,11 @@ export class ChatService {
     };
   }
 
+  private resolveDefaultContextInjection(): boolean {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return raw?.injectWorkspaceContext ?? DEFAULT_UI_PREFERENCES.injectWorkspaceContext;
+  }
+
   async sendMessage(options: SendMessageOptions): Promise<SendMessageResult> {
     const session = this.getSession(options.sessionId);
     const domain = this.store.getDomainById(session.domainId);
@@ -154,18 +168,47 @@ export class ChatService {
     const priorMessages = this.store.listMessages(session.id);
     const history = storedMessagesToHistory(priorMessages);
 
-    // Auto-title fresh chat sessions from the first user prompt
+    const persistedUserText = options.displayInput ?? options.input;
+    const injectWorkspaceContext =
+      options.injectWorkspaceContext ?? this.resolveDefaultContextInjection();
+
+    let workspaceSystemPrompt: string | undefined;
+    let readonlyAllowedRoots: readonly string[] = [];
+    let modelInput = options.input;
+    let activatedSkills: readonly string[] = [];
+    const preWarnings: string[] = [];
+
+    if (this.workspace) {
+      const runtimeCtx = await this.workspace.buildRuntimeContext(session.cwd, {
+        harnessKind: resolved.binding.harnessKind,
+        injectWorkspaceContext,
+      });
+      workspaceSystemPrompt = runtimeCtx.systemPrompt;
+      readonlyAllowedRoots = runtimeCtx.readonlyAllowedRoots;
+
+      const skillRes = await this.workspace.resolveSkillReferences(
+        session.cwd,
+        options.input,
+        runtimeCtx.skills,
+      );
+      modelInput = skillRes.augmentedInput;
+      activatedSkills = skillRes.references.map((r) => r.skill.name);
+      preWarnings.push(...skillRes.warnings);
+    }
+
+    // Auto-title fresh chat sessions from the first user prompt (keep clean title without expanded skill bodies)
     if (session.kind === 'chat' && priorMessages.length === 0 && session.title === 'New Chat') {
-      const compact = options.input.replace(/\s+/gu, ' ').trim().slice(0, 60);
+      const compact = persistedUserText.replace(/\s+/gu, ' ').trim().slice(0, 60);
       if (compact) {
         this.store.updateSession(session.id, { title: compact });
       }
     }
 
+    // Persist clean user input so expanded skill bodies do not bloat future history replays
     this.store.appendMessage({
       sessionId: session.id,
       role: 'user',
-      content: options.input,
+      content: persistedUserText,
     });
 
     const run = this.store.createRun({
@@ -179,6 +222,7 @@ export class ChatService {
 
     const systemPromptParts = [
       domain.systemPrompt,
+      workspaceSystemPrompt,
       options.systemPromptOverride,
     ].filter((s): s is string => Boolean(s && s.trim()));
     const systemPrompt =
@@ -189,12 +233,13 @@ export class ChatService {
         sessionId: session.id,
         ...(session.acpSessionId ? { acpSessionId: session.acpSessionId } : {}),
         cwd: session.cwd,
-        input: options.input,
+        input: modelInput,
         ...(systemPrompt ? { systemPrompt } : {}),
         history,
         binding: resolved.binding,
         settings: resolved.settings,
         ...(resolved.provider ? { provider: resolved.provider } : {}),
+        ...(readonlyAllowedRoots.length > 0 ? { readonlyAllowedRoots } : {}),
         ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
@@ -244,7 +289,8 @@ export class ChatService {
         agentRef: resolved.agentRef,
         ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
         usage: response.result.usage,
-        warnings: response.warnings,
+        warnings: [...preWarnings, ...response.warnings],
+        activatedSkills,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

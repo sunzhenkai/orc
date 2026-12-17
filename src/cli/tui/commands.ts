@@ -6,13 +6,61 @@ import {
   type SlashCommand,
 } from '@mariozechner/pi-tui';
 import type { HarnessSlashCommand } from 'harnix';
-import type { PromptTemplate } from '../../adapters/workspace/workspace-inspector.js';
+import {
+  SKILL_INVOKE_PREFIX,
+  type DiscoveredSkill,
+  type PromptTemplate,
+} from '../../adapters/workspace/workspace-inspector.js';
 
 export interface OrcCommandMeta {
   readonly name: string;
   readonly group: 'Chat' | 'Task' | 'DAG' | 'Agent' | 'System';
   readonly argumentHint?: string;
   readonly description: string;
+}
+
+export interface OrcAutocompleteItem extends AutocompleteItem {
+  readonly kind?: 'command' | 'prompt' | 'acp' | 'skill';
+  readonly skillName?: string;
+}
+
+export function isSkillAutocompleteItem(
+  item: AutocompleteItem | null | undefined,
+): item is OrcAutocompleteItem & { readonly kind: 'skill'; readonly skillName: string } {
+  return Boolean(
+    item &&
+      'kind' in item &&
+      (item as OrcAutocompleteItem).kind === 'skill' &&
+      typeof (item as OrcAutocompleteItem).skillName === 'string',
+  );
+}
+
+export interface SlashTriggerContext {
+  readonly prefix: string; // includes leading '/', e.g. '/task'
+  readonly query: string; // text after '/', e.g. 'task'
+  readonly atLineStart: boolean;
+}
+
+/**
+ * Extracts a `/` completion trigger right before cursor.
+ * Matches only at start-of-line or immediately after whitespace / `(` and rejects
+ * nested paths containing a second `/` (e.g. `/usr/bin` or `src/app`).
+ */
+export function extractSlashTriggerContext(
+  cursorLine: number,
+  textBeforeCursor: string,
+): SlashTriggerContext | null {
+  const match = /(?:^|[\s(])(\/[^\s/()]*)$/u.exec(textBeforeCursor);
+  if (!match?.[1]) return null;
+  const prefix = match[1];
+  const tokenStart = textBeforeCursor.length - prefix.length;
+  const beforeToken = textBeforeCursor.slice(0, tokenStart);
+  const atLineStart = cursorLine === 0 && beforeToken.trim() === '';
+  return {
+    prefix,
+    query: prefix.slice(1),
+    atLineStart,
+  };
 }
 
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
@@ -66,24 +114,69 @@ export interface DynamicCompletionSources {
   readonly cwd: string;
   readonly promptTemplates: readonly PromptTemplate[];
   readonly acpCommands: readonly HarnessSlashCommand[];
+  readonly skills?: readonly DiscoveredSkill[];
   readonly domainSlugs: readonly string[];
   readonly taskCodes: readonly string[];
   readonly subtaskKeys: readonly string[];
   readonly providerIds: readonly string[];
 }
 
+function scoreSubsequence(text: string, query: string): number {
+  let qi = 0;
+  let consecutive = 0;
+  let score = 0;
+  for (let ti = 0; ti < text.length && qi < query.length; ti += 1) {
+    if (text[ti] === query[qi]) {
+      qi += 1;
+      consecutive += 1;
+      score += consecutive * 4;
+    } else {
+      consecutive = 0;
+    }
+  }
+  return qi === query.length ? score : -1;
+}
+
+function scoreSlashEntry(
+  name: string,
+  description: string,
+  query: string,
+  priorityBoost = 0,
+): number {
+  if (!query) return 100 + priorityBoost;
+  const q = query.toLowerCase();
+  const n = name.toLowerCase();
+  const d = description.toLowerCase();
+
+  if (n === q) return 1000 + priorityBoost;
+  if (n.startsWith(q)) return 800 - (n.length - q.length) + priorityBoost;
+  const idx = n.indexOf(q);
+  if (idx >= 0) return 600 - idx * 2 + priorityBoost;
+  const subseq = scoreSubsequence(n, q);
+  if (subseq >= 0) return 400 + Math.min(150, subseq) + priorityBoost;
+  if (d.includes(q)) return 200 + priorityBoost;
+  return -1;
+}
+
 /**
  * Dynamic autocomplete provider combining orc's grouped slash commands,
- * workspace prompt templates, ACP-advertised slash commands, and @file path lookup.
+ * workspace prompt templates, ACP-advertised slash commands, universal skills
+ * (triggered via `/` at line start or inline after whitespace, replaced with `$skill-name`),
+ * and `@file` path lookup.
  */
 export class OrcAutocompleteProvider implements AutocompleteProvider {
   private inner: CombinedAutocompleteProvider;
+  private sources: DynamicCompletionSources;
+  private commandItems: OrcAutocompleteItem[] = [];
+  private skillItems: OrcAutocompleteItem[] = [];
 
   constructor(initial: DynamicCompletionSources) {
+    this.sources = initial;
     this.inner = this.buildProvider(initial);
   }
 
   update(sources: DynamicCompletionSources): void {
+    this.sources = sources;
     this.inner = this.buildProvider(sources);
   }
 
@@ -96,12 +189,31 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         this.getArgumentCompletions(cmd.name, argPrefix, sources),
     }));
 
-    // Add prompt templates as `/prompt:<name>` shortcuts
+    const slashItems: OrcAutocompleteItem[] = ORC_SLASH_COMMANDS.map((cmd) => {
+      const desc = `[${cmd.group}] ${cmd.description}`;
+      const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
+      return {
+        value: cmd.name,
+        label: cmd.name,
+        description: fullDesc,
+        kind: 'command',
+      };
+    });
+
+    // Add prompt templates as `/tpl:<name>` shortcuts
     for (const tpl of sources.promptTemplates) {
+      const tplName = `tpl:${tpl.name}`;
+      const desc = `[Prompt:${tpl.scope}] ${tpl.description}`;
       commands.push({
-        name: `tpl:${tpl.name}`,
-        description: `[Prompt:${tpl.scope}] ${tpl.description}`,
+        name: tplName,
+        description: desc,
         argumentHint: '[args]',
+      });
+      slashItems.push({
+        value: tplName,
+        label: tplName,
+        description: `[args] — ${desc}`,
+        kind: 'prompt',
       });
     }
 
@@ -111,14 +223,55 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       const cleanName = acpCmd.name.replace(/^\/+/u, '').trim();
       if (!cleanName || builtInNames.has(cleanName)) continue;
       builtInNames.add(cleanName);
+      const desc = `[ACP] ${acpCmd.description ?? 'Agent slash command'}`;
       commands.push({
         name: cleanName,
-        description: `[ACP] ${acpCmd.description ?? 'Agent slash command'}`,
+        description: desc,
         ...(acpCmd.inputHint ? { argumentHint: acpCmd.inputHint } : {}),
+      });
+      slashItems.push({
+        value: cleanName,
+        label: cleanName,
+        description: acpCmd.inputHint ? `${acpCmd.inputHint} — ${desc}` : desc,
+        kind: 'acp',
       });
     }
 
+    // Universal skills (kept separate so inline `/` filters only skills and collisions with built-ins never drop skills)
+    const skills = [...(sources.skills ?? [])].sort((a, b) => {
+      if (a.scope !== b.scope) return a.scope === 'project' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    this.skillItems = skills.map((skill) => {
+      const cleanDesc = skill.description.replace(/\s+/gu, ' ').trim();
+      return {
+        value: skill.name,
+        label: `${SKILL_INVOKE_PREFIX}${skill.name}`,
+        description: `[Skill:${skill.scope}] ${cleanDesc || skill.displayPath}`,
+        kind: 'skill',
+        skillName: skill.name,
+      };
+    });
+
+    this.commandItems = slashItems;
     return new CombinedAutocompleteProvider(commands, sources.cwd);
+  }
+
+  private filterSlashEntries(
+    entries: readonly OrcAutocompleteItem[],
+    query: string,
+  ): OrcAutocompleteItem[] {
+    if (!query) return [...entries];
+    const scored: Array<{ item: OrcAutocompleteItem; score: number; order: number }> = [];
+    entries.forEach((item, idx) => {
+      const boost = item.kind === 'skill' && item.description?.startsWith('[Skill:project]') ? 5 : 0;
+      const score = scoreSlashEntry(item.value, item.description ?? '', query, boost);
+      if (score >= 0) {
+        scored.push({ item, score, order: idx });
+      }
+    });
+    scored.sort((a, b) => b.score - a.score || a.order - b.order);
+    return scored.map((s) => s.item);
   }
 
   private getArgumentCompletions(
@@ -248,6 +401,29 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     cursorCol: number,
     options: { signal: AbortSignal; force?: boolean },
   ): Promise<AutocompleteSuggestions | null> {
+    const currentLine = lines[cursorLine] ?? '';
+    const textBeforeCursor = currentLine.slice(0, cursorCol);
+
+    // 1. Check slash trigger (at line start: commands + templates + ACP + universal skills; inline: universal skills only)
+    const slashCtx = extractSlashTriggerContext(cursorLine, textBeforeCursor);
+    if (slashCtx) {
+      if (slashCtx.atLineStart) {
+        const candidates = [...this.commandItems, ...this.skillItems];
+        const filtered = this.filterSlashEntries(candidates, slashCtx.query);
+        if (filtered.length === 0) return null;
+        return { items: filtered, prefix: slashCtx.prefix };
+      }
+      // Inline `/` (after whitespace or `(`) filters universal skills
+      if (this.skillItems.length > 0) {
+        const filtered = this.filterSlashEntries(this.skillItems, slashCtx.query);
+        if (filtered.length > 0) {
+          return { items: filtered, prefix: slashCtx.prefix };
+        }
+      }
+      // If user explicitly pressed Tab on a non-matching inline slash, fall through to file completion
+      if (!options.force) return null;
+    }
+
     return this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
   }
 
@@ -258,10 +434,37 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     item: AutocompleteItem,
     prefix: string,
   ): { lines: string[]; cursorLine: number; cursorCol: number } {
+    if (isSkillAutocompleteItem(item)) {
+      const currentLine = lines[cursorLine] ?? '';
+      const startCol = Math.max(0, cursorCol - prefix.length);
+      const beforePrefix = currentLine.slice(0, startCol);
+      const afterCursor = currentLine.slice(cursorCol);
+      const token = `${SKILL_INVOKE_PREFIX}${item.skillName}`;
+      const hasFollowingSpace = afterCursor.startsWith(' ');
+      const inserted = hasFollowingSpace ? token : `${token} `;
+      const newLine = `${beforePrefix}${inserted}${afterCursor}`;
+      const newLines = [...lines];
+      newLines[cursorLine] = newLine;
+      return {
+        lines: newLines,
+        cursorLine,
+        cursorCol: beforePrefix.length + token.length + 1,
+      };
+    }
+
     return this.inner.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
   }
 
   shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {
+    const currentLine = lines[cursorLine] ?? '';
+    const textBeforeCursor = currentLine.slice(0, cursorCol);
+    if (extractSlashTriggerContext(cursorLine, textBeforeCursor) && this.skillItems.length > 0) {
+      return true;
+    }
     return this.inner.shouldTriggerFileCompletion(lines, cursorLine, cursorCol);
+  }
+
+  getSkillCount(): number {
+    return this.sources.skills?.length ?? 0;
   }
 }
