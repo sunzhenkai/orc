@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { HarnessKind } from 'harnix';
+import { ROLE_MENTION_NAMES } from '../domain/role-mentions.js';
 import {
   discoverContextFiles,
   discoverPromptTemplates,
@@ -160,8 +161,14 @@ export class WorkspaceService {
     };
   }
 
-  async resolveAtReferences(cwd: string, input: string): Promise<ResolveAtReferencesResult> {
-    return resolveAtFileReferences(cwd, input);
+  async resolveAtReferences(
+    cwd: string,
+    input: string,
+    options?: { readonly ignoredTokens?: ReadonlySet<string> },
+  ): Promise<ResolveAtReferencesResult> {
+    return resolveAtFileReferences(cwd, input, {
+      ignoredTokens: options?.ignoredTokens ?? ROLE_MENTION_NAMES,
+    });
   }
 
   async resolveSkillReferences(

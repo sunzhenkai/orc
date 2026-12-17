@@ -16,6 +16,7 @@ import {
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
+import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
 import {
   resolveToolTierFromMap,
@@ -93,6 +94,7 @@ export class ChatService {
     private readonly bridge: AgentExecutionPort,
     private readonly workspace?: WorkspaceService,
     private readonly plugins?: AgentPluginRegistry,
+    private readonly roles?: RoleService,
   ) {}
 
   createChatSession(options?: {
@@ -209,9 +211,26 @@ export class ChatService {
     const domain = this.store.getDomainById(session.domainId);
     if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
 
+    const effectiveAgentMode: AgentMode =
+      options.agentMode ??
+      (session.kind === 'subtask'
+        ? 'subtask'
+        : session.kind === 'orchestrator' || session.kind === 'task_orchestrator'
+          ? 'orchestrator'
+          : 'chat');
+
+    const orchestratorRoleBinding =
+      effectiveAgentMode === 'orchestrator' && !options.overrideBinding && !session.binding
+        ? this.roles?.getRoleBinding('orchestrator')
+        : undefined;
+
     const resolved = this.agents.resolveBinding({
       domain,
-      ...(session.binding ? { sessionBinding: session.binding } : {}),
+      ...(session.binding
+        ? { sessionBinding: session.binding }
+        : orchestratorRoleBinding
+          ? { sessionBinding: orchestratorRoleBinding }
+          : {}),
       ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
       ...(options.permissionMode ? { permissionModeOverride: options.permissionMode } : {}),
     });
@@ -271,13 +290,6 @@ export class ChatService {
       ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
     });
 
-    const effectiveAgentMode: AgentMode =
-      options.agentMode ??
-      (session.kind === 'subtask'
-        ? 'subtask'
-        : session.kind === 'orchestrator' || session.kind === 'task_orchestrator'
-          ? 'orchestrator'
-          : 'chat');
     const resolvedTaskId = options.activeTaskId ?? session.taskId;
     const resolvedTaskCode =
       options.activeTaskCode ??

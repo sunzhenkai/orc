@@ -12,10 +12,12 @@ import { createTodosPlugin } from '../plugins/todos-plugin.js';
 import { AgentService } from './agent-service.js';
 import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
+import { DelegationService } from './delegation-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
 import { Orchestrator } from './orchestrator.js';
 import { PlannerService } from './planner-service.js';
+import { RoleService } from './role-service.js';
 import { TodoService } from './todo-service.js';
 import { WorkspaceService } from './workspace-service.js';
 
@@ -37,6 +39,8 @@ export class OrcApp {
   readonly bridge: AgentExecutionPort;
   readonly domains: DomainService;
   readonly agents: AgentService;
+  readonly roles: RoleService;
+  readonly delegations: DelegationService;
   readonly chat: ChatService;
   readonly planner: PlannerService;
   readonly todos: TodoService;
@@ -68,6 +72,14 @@ export class OrcApp {
     this.workspace = new WorkspaceService(
       options.homeDir ? { homeDir: options.homeDir } : undefined,
     );
+    this.roles = new RoleService(this.store, this.agents);
+    this.delegations = new DelegationService(
+      this.store,
+      this.domains,
+      this.roles,
+      this.bridge,
+      this.workspace,
+    );
     this.plugins = new AgentPluginRegistry();
     this.chat = new ChatService(
       this.store,
@@ -76,6 +88,7 @@ export class OrcApp {
       this.bridge,
       this.workspace,
       this.plugins,
+      this.roles,
     );
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
     this.todos = new TodoService(this.store);
@@ -86,6 +99,8 @@ export class OrcApp {
       this.chat,
       this.planner,
       this.checkpoints,
+      this.roles,
+      this.delegations,
     );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 
@@ -112,6 +127,7 @@ export class OrcApp {
   }
 
   async close(): Promise<void> {
+    await this.delegations.cancelAll();
     await this.bridge.closeAll();
     this.store.close();
   }

@@ -1,0 +1,1054 @@
+import crypto from 'node:crypto';
+import type { HarnessEvent, HarnessUsage } from 'harnix';
+import type {
+  AgentExecutionPort,
+  InteractivePermissionPrompt,
+} from '../adapters/harnix/bridge.js';
+import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  BUILT_IN_ROLE_SPECS,
+  type CouncilRunPayload,
+  type CouncilSeat,
+  type CouncilSeatResult,
+  type RoleDelegationMode,
+  type RoleDelegationRecord,
+  type RoleId,
+} from '../domain/roles.js';
+import {
+  formatBinding,
+  type AgentBinding,
+  type PermissionMode,
+  type ReasoningEffort,
+} from '../domain/types.js';
+import type { DomainService } from './domain-service.js';
+import type { RoleService } from './role-service.js';
+import type { WorkspaceService } from './workspace-service.js';
+
+class ConcurrencySemaphore {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve) => {
+        this.waiters.push(resolve);
+      });
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.waiters.shift();
+      if (next) next();
+    }
+  }
+}
+
+function summarizeText(text: string, maxLen = 400): string {
+  const cleaned = text.trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 3)}...`;
+}
+
+function sumUsage(usages: readonly HarnessUsage[]): HarnessUsage {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let turns = 0;
+  let toolCalls = 0;
+  for (const u of usages) {
+    const inTok = u.inputTokens ?? 0;
+    const outTok = u.outputTokens ?? 0;
+    inputTokens += inTok;
+    outputTokens += outTok;
+    totalTokens += u.totalTokens ?? inTok + outTok;
+    turns += u.turns ?? 0;
+    toolCalls += u.toolCalls ?? 0;
+  }
+  return { inputTokens, outputTokens, totalTokens, turns, toolCalls };
+}
+
+function formatCouncilFallbackOutput(
+  seats: readonly CouncilSeatResult[],
+  masterError: string,
+): string {
+  const lines: string[] = [
+    `> ⚠️ Council Master 综合失败（${masterError}），已保留全部成功席位的独立观点：`,
+    '',
+  ];
+  for (const seat of seats) {
+    if (seat.status === 'completed' && seat.content) {
+      lines.push(
+        `### [${seat.name}] ${seat.bindingLabel}${seat.focus ? ` (${seat.focus})` : ''}`,
+        seat.content.trim(),
+        '',
+      );
+    } else {
+      lines.push(
+        `### [${seat.name}] ${seat.bindingLabel} — ${seat.status.toUpperCase()}`,
+        seat.error ?? '(no output)',
+        '',
+      );
+    }
+  }
+  return lines.join('\n').trim();
+}
+
+export interface RunSpecialistOptions {
+  readonly domainSlug?: string;
+  readonly cwd?: string;
+  readonly parentSessionId?: string;
+  readonly persistToSessionId?: string;
+  readonly displayInput?: string;
+  readonly taskId?: string;
+  readonly mode?: RoleDelegationMode;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly overrideBinding?: AgentBinding;
+  readonly extraSystemPrompt?: string;
+  readonly injectWorkspaceContext?: boolean;
+  readonly signal?: AbortSignal;
+  readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
+  readonly onAskPermission?: InteractivePermissionPrompt;
+  readonly onStateChanged?: () => void;
+}
+
+export interface RunSpecialistResult {
+  readonly delegation: RoleDelegationRecord;
+  readonly content: string;
+  readonly thinking?: string;
+  readonly agentRef: string;
+  readonly model?: string;
+  readonly bindingLabel: string;
+  readonly usage: HarnessUsage;
+  readonly warnings: readonly string[];
+  readonly durationMs: number;
+}
+
+export interface CouncilCallbacks {
+  readonly onSeatStart?: (seat: CouncilSeat, bindingLabel: string) => void;
+  readonly onSeatEvent?: (seat: CouncilSeat, event: HarnessEvent) => void | Promise<void>;
+  readonly onSeatFinish?: (result: CouncilSeatResult) => void;
+  readonly onMasterStart?: (masterLabel: string, succeededCount: number, totalCount: number) => void;
+  readonly onMasterEvent?: (event: HarnessEvent) => void | Promise<void>;
+  readonly onStateChanged?: () => void;
+}
+
+export interface RunCouncilOptions extends CouncilCallbacks {
+  readonly domainSlug?: string;
+  readonly cwd?: string;
+  readonly parentSessionId?: string;
+  readonly persistToSessionId?: string;
+  readonly displayInput?: string;
+  readonly taskId?: string;
+  readonly preset?: string;
+  readonly seatOverrides?: readonly CouncilSeat[];
+  readonly masterOverride?: AgentBinding;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly injectWorkspaceContext?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface RunCouncilResult {
+  readonly delegation: RoleDelegationRecord;
+  readonly content: string;
+  readonly thinking?: string;
+  readonly payload: CouncilRunPayload;
+  readonly usage: HarnessUsage;
+  readonly warnings: readonly string[];
+  readonly durationMs: number;
+}
+
+interface ActiveBackgroundJob {
+  readonly id: string;
+  readonly roleId: RoleId;
+  readonly controller: AbortController;
+  readonly promise: Promise<void>;
+}
+
+export class DelegationService {
+  private readonly activeJobs = new Map<string, ActiveBackgroundJob>();
+  private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
+
+  constructor(
+    private readonly store: SqliteStore,
+    private readonly domains: DomainService,
+    private readonly roles: RoleService,
+    private readonly bridge: AgentExecutionPort,
+    private readonly workspace?: WorkspaceService,
+  ) {
+    // Reclaim any stale running/queued delegation rows left over from a previous crashed process
+    this.store.recoverStaleRoleDelegations();
+  }
+
+  private getAcpSemaphore(acpAgentId: string, maxConcurrentSessions: number): ConcurrencySemaphore {
+    const limit = Math.max(1, maxConcurrentSessions);
+    const existing = this.acpSemaphores.get(acpAgentId);
+    if (existing && existing.limit === limit) {
+      return existing.sem;
+    }
+    const sem = new ConcurrencySemaphore(limit);
+    this.acpSemaphores.set(acpAgentId, { limit, sem });
+    return sem;
+  }
+
+  private async preparePromptAndContext(
+    cwd: string,
+    rawPrompt: string,
+    harnessKind: 'native' | 'pi' | 'acp',
+    injectWorkspaceContext: boolean,
+  ): Promise<{
+    readonly modelInput: string;
+    readonly workspaceSystemPrompt?: string;
+    readonly readonlyAllowedRoots: readonly string[];
+    readonly warnings: string[];
+  }> {
+    const warnings: string[] = [];
+    if (!this.workspace) {
+      return { modelInput: rawPrompt, readonlyAllowedRoots: [], warnings };
+    }
+
+    const atRes = await this.workspace.resolveAtReferences(cwd, rawPrompt);
+    warnings.push(...atRes.warnings);
+
+    const runtimeCtx = await this.workspace.buildRuntimeContext(cwd, {
+      harnessKind,
+      injectWorkspaceContext,
+    });
+    const skillRes = await this.workspace.resolveSkillReferences(
+      cwd,
+      atRes.augmentedInput,
+      runtimeCtx.skills,
+    );
+    warnings.push(...skillRes.warnings);
+
+    return {
+      modelInput: skillRes.augmentedInput,
+      ...(runtimeCtx.systemPrompt ? { workspaceSystemPrompt: runtimeCtx.systemPrompt } : {}),
+      readonlyAllowedRoots: runtimeCtx.readonlyAllowedRoots,
+      warnings,
+    };
+  }
+
+  async runSpecialist(
+    roleId: RoleId,
+    prompt: string,
+    options: RunSpecialistOptions = {},
+  ): Promise<RunSpecialistResult> {
+    return this.executeSpecialist(roleId, prompt, options);
+  }
+
+  private async executeSpecialist(
+    roleId: RoleId,
+    prompt: string,
+    options: RunSpecialistOptions,
+    existingDelegationId?: string,
+  ): Promise<RunSpecialistResult> {
+    if (roleId === 'council') {
+      const councilRes = await this.executeCouncil(
+        prompt,
+        {
+          ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+          ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+          ...(options.persistToSessionId ? { persistToSessionId: options.persistToSessionId } : {}),
+          ...(options.displayInput ? { displayInput: options.displayInput } : {}),
+          ...(options.taskId ? { taskId: options.taskId } : {}),
+          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          ...(options.injectWorkspaceContext !== undefined
+            ? { injectWorkspaceContext: options.injectWorkspaceContext }
+            : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.onEvent ? { onMasterEvent: options.onEvent } : {}),
+          ...(options.onStateChanged ? { onStateChanged: options.onStateChanged } : {}),
+        },
+        existingDelegationId,
+      );
+      return {
+        delegation: councilRes.delegation,
+        content: councilRes.content,
+        ...(councilRes.thinking ? { thinking: councilRes.thinking } : {}),
+        agentRef: councilRes.payload.masterAgentRef ?? 'council',
+        ...(councilRes.payload.masterModel ? { model: councilRes.payload.masterModel } : {}),
+        bindingLabel: councilRes.delegation.bindingLabel,
+        usage: councilRes.usage,
+        warnings: councilRes.warnings,
+        durationMs: councilRes.durationMs,
+      };
+    }
+
+    const cleanPrompt = prompt.trim();
+    if (!cleanPrompt) {
+      throw new Error(`Prompt for @${roleId} cannot be empty.`);
+    }
+
+    const domain = this.domains.resolve(options.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options.cwd);
+    const resolved = this.roles.resolveRoleExecution(roleId, {
+      domain,
+      callerPermissionMode: options.permissionMode ?? 'ask',
+      ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+      ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+    });
+
+    const bindingLabel = formatBinding(resolved.binding);
+    const delegationId =
+      existingDelegationId ?? `dlg_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const ephemeralSessionId = `role_${roleId}_${delegationId}`;
+    const startedAt = Date.now();
+
+    if (!existingDelegationId) {
+      this.store.createRoleDelegation({
+        id: delegationId,
+        domainId: domain.id,
+        ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+        ...(options.taskId ? { taskId: options.taskId } : {}),
+        roleId,
+        mode: options.mode ?? 'sync',
+        prompt: cleanPrompt,
+        bindingLabel,
+        status: 'running',
+      });
+      options.onStateChanged?.();
+    }
+
+    const runSessionId = options.persistToSessionId ?? options.parentSessionId;
+    const trackedRun =
+      runSessionId && this.store.getSession(runSessionId)
+        ? this.store.createRun({
+            sessionId: runSessionId,
+            ...(options.taskId ? { taskId: options.taskId } : {}),
+            harnessKind: resolved.binding.harnessKind,
+            agentRef: resolved.agentRef,
+            ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+          })
+        : undefined;
+
+    if (options.persistToSessionId && this.store.getSession(options.persistToSessionId)) {
+      this.store.appendMessage({
+        sessionId: options.persistToSessionId,
+        role: 'user',
+        content: options.displayInput ?? `@${roleId} ${cleanPrompt}`,
+      });
+    }
+
+    try {
+      const prepared = await this.preparePromptAndContext(
+        cwd,
+        cleanPrompt,
+        resolved.binding.harnessKind,
+        options.injectWorkspaceContext ?? true,
+      );
+      const systemPrompt = [
+        domain.systemPrompt,
+        prepared.workspaceSystemPrompt,
+        resolved.roleSystemPrompt,
+        options.extraSystemPrompt,
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n');
+
+      const execFn = async () =>
+        this.bridge.execute({
+          sessionId: ephemeralSessionId,
+          cwd,
+          input: prepared.modelInput,
+          ...(systemPrompt ? { systemPrompt } : {}),
+          binding: resolved.binding,
+          settings: resolved.settings,
+          ...(resolved.provider ? { provider: resolved.provider } : {}),
+          ...(prepared.readonlyAllowedRoots.length > 0
+            ? { readonlyAllowedRoots: prepared.readonlyAllowedRoots }
+            : {}),
+          reasoningEffort: resolved.effectiveReasoningEffort,
+          ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+          ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+        });
+
+      const response =
+        resolved.binding.harnessKind === 'acp' && resolved.binding.acpAgentId
+          ? await this.getAcpSemaphore(
+              resolved.binding.acpAgentId,
+              resolved.settings.acp.maxConcurrentSessions,
+            ).run(execFn)
+          : await execFn();
+
+      const durationMs = Date.now() - startedAt;
+      const content = response.result.text;
+      const warnings = [...prepared.warnings, ...response.warnings];
+
+      if (trackedRun) {
+        this.store.finishRun(trackedRun.id, {
+          status: 'completed',
+          usage: response.result.usage,
+        });
+      }
+
+      if (options.persistToSessionId && this.store.getSession(options.persistToSessionId)) {
+        this.store.appendMessage({
+          sessionId: options.persistToSessionId,
+          role: 'assistant',
+          content: `[${resolved.spec.name} · ${bindingLabel}]\n\n${content}`,
+          ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
+          usage: response.result.usage,
+        });
+      }
+
+      const delegation = this.store.updateRoleDelegation(delegationId, {
+        status: 'completed',
+        resultSummary: summarizeText(content),
+        resultContent: content,
+        durationMs,
+        finishedAt: new Date().toISOString(),
+      });
+      options.onStateChanged?.();
+
+      return {
+        delegation,
+        content,
+        ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
+        agentRef: resolved.agentRef,
+        ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+        bindingLabel,
+        usage: response.result.usage,
+        warnings,
+        durationMs,
+      };
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      const aborted = Boolean(options.signal?.aborted);
+      const message = err instanceof Error ? err.message : String(err);
+      if (trackedRun) {
+        this.store.finishRun(trackedRun.id, {
+          status: aborted ? 'cancelled' : 'failed',
+          error: message,
+        });
+      }
+      this.store.updateRoleDelegation(delegationId, {
+        status: aborted ? 'cancelled' : 'failed',
+        error: message,
+        durationMs,
+        finishedAt: new Date().toISOString(),
+      });
+      options.onStateChanged?.();
+      throw err;
+    } finally {
+      if (resolved.binding.harnessKind === 'acp') {
+        try {
+          await this.bridge.closeSession(ephemeralSessionId);
+        } catch {
+          // Non-fatal cleanup
+        }
+      }
+    }
+  }
+
+  async runCouncil(prompt: string, options: RunCouncilOptions = {}): Promise<RunCouncilResult> {
+    return this.executeCouncil(prompt, options);
+  }
+
+  private async executeCouncil(
+    prompt: string,
+    options: RunCouncilOptions,
+    existingDelegationId?: string,
+  ): Promise<RunCouncilResult> {
+    const cleanPrompt = prompt.trim();
+    if (!cleanPrompt) {
+      throw new Error('Prompt for @council cannot be empty.');
+    }
+
+    const domain = this.domains.resolve(options.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options.cwd);
+    const plan = this.roles.resolveCouncilPlan({
+      domain,
+      ...(options.preset ? { preset: options.preset } : {}),
+      ...(options.seatOverrides ? { seatOverrides: options.seatOverrides } : {}),
+      ...(options.masterOverride ? { masterOverride: options.masterOverride } : {}),
+      ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+    });
+
+    const delegationId =
+      existingDelegationId ?? `dlg_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const bindingSummary = `council:${plan.preset} (${plan.seats.length} seats -> ${plan.master.bindingLabel})`;
+    const startedAt = Date.now();
+
+    if (!existingDelegationId) {
+      this.store.createRoleDelegation({
+        id: delegationId,
+        domainId: domain.id,
+        ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+        ...(options.taskId ? { taskId: options.taskId } : {}),
+        roleId: 'council',
+        mode: 'council',
+        prompt: cleanPrompt,
+        bindingLabel: bindingSummary,
+        status: 'running',
+      });
+      options.onStateChanged?.();
+    }
+
+    const runSessionId = options.persistToSessionId ?? options.parentSessionId;
+    const trackedRun =
+      runSessionId && this.store.getSession(runSessionId)
+        ? this.store.createRun({
+            sessionId: runSessionId,
+            ...(options.taskId ? { taskId: options.taskId } : {}),
+            harnessKind: plan.master.resolved.binding.harnessKind,
+            agentRef: `council:${plan.preset}`,
+            ...(plan.master.resolved.binding.model
+              ? { model: plan.master.resolved.binding.model }
+              : {}),
+          })
+        : undefined;
+
+    if (options.persistToSessionId && this.store.getSession(options.persistToSessionId)) {
+      this.store.appendMessage({
+        sessionId: options.persistToSessionId,
+        role: 'user',
+        content: options.displayInput ?? `@council ${cleanPrompt}`,
+      });
+    }
+
+    const allWarnings: string[] = [];
+    const allUsages: HarnessUsage[] = [];
+    const injectCtx = options.injectWorkspaceContext ?? true;
+
+    try {
+      const atRes = this.workspace
+        ? await this.workspace.resolveAtReferences(cwd, cleanPrompt)
+        : { references: [], warnings: [], augmentedInput: cleanPrompt };
+      allWarnings.push(...atRes.warnings);
+
+      const seatSettled = await Promise.allSettled(
+        plan.seats.map(async (entry, idx): Promise<CouncilSeatResult> => {
+          const seatStart = Date.now();
+          const seatSessionId = `council_${delegationId}_seat${idx}_${entry.seat.name}`;
+          options.onSeatStart?.(entry.seat, entry.bindingLabel);
+
+          try {
+            const runtimeCtx = this.workspace
+              ? await this.workspace.buildRuntimeContext(cwd, {
+                  harnessKind: entry.resolved.binding.harnessKind,
+                  injectWorkspaceContext: injectCtx,
+                })
+              : undefined;
+            const skillRes = this.workspace
+              ? await this.workspace.resolveSkillReferences(
+                  cwd,
+                  atRes.augmentedInput,
+                  runtimeCtx?.skills,
+                )
+              : undefined;
+            const seatWarnings: string[] = [...(skillRes?.warnings ?? [])];
+
+            const seatFocusBlock = entry.seat.focus
+              ? `## Your Seat Focus ([${entry.seat.name}])\n${entry.seat.focus}`
+              : `## Your Seat\nCouncillor [${entry.seat.name}]`;
+
+            const seatSystemPrompt = [
+              domain.systemPrompt,
+              runtimeCtx?.systemPrompt,
+              BUILT_IN_ROLE_SPECS.council.systemPrompt,
+              seatFocusBlock,
+            ]
+              .filter((s): s is string => Boolean(s && s.trim()))
+              .join('\n\n');
+
+            const execSeat = async () =>
+              this.bridge.execute({
+                sessionId: seatSessionId,
+                cwd,
+                input: skillRes?.augmentedInput ?? atRes.augmentedInput,
+                systemPrompt: seatSystemPrompt,
+                binding: entry.resolved.binding,
+                settings: entry.resolved.settings,
+                ...(entry.resolved.provider ? { provider: entry.resolved.provider } : {}),
+                ...(runtimeCtx && runtimeCtx.readonlyAllowedRoots.length > 0
+                  ? { readonlyAllowedRoots: runtimeCtx.readonlyAllowedRoots }
+                  : {}),
+                reasoningEffort: entry.effectiveReasoningEffort,
+                ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
+                ...(options.signal ? { signal: options.signal } : {}),
+                ...(options.onSeatEvent
+                  ? {
+                      onEvent: async (ev) => {
+                        await options.onSeatEvent?.(entry.seat, ev);
+                      },
+                    }
+                  : {}),
+              });
+
+            const response =
+              entry.resolved.binding.harnessKind === 'acp' && entry.resolved.binding.acpAgentId
+                ? await this.getAcpSemaphore(
+                    entry.resolved.binding.acpAgentId,
+                    entry.resolved.settings.acp.maxConcurrentSessions,
+                  ).run(execSeat)
+                : await execSeat();
+
+            allUsages.push(response.result.usage);
+            seatWarnings.push(...response.warnings);
+
+            const seatResult: CouncilSeatResult = {
+              name: entry.seat.name,
+              ...(entry.seat.focus ? { focus: entry.seat.focus } : {}),
+              bindingLabel: entry.bindingLabel,
+              agentRef: entry.resolved.agentRef,
+              ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
+              status: 'completed',
+              content: response.result.text,
+              durationMs: Date.now() - seatStart,
+              warnings: seatWarnings,
+            };
+            options.onSeatFinish?.(seatResult);
+            return seatResult;
+          } catch (err) {
+            const seatResult: CouncilSeatResult = {
+              name: entry.seat.name,
+              ...(entry.seat.focus ? { focus: entry.seat.focus } : {}),
+              bindingLabel: entry.bindingLabel,
+              agentRef: entry.resolved.agentRef,
+              ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
+              status: options.signal?.aborted ? 'cancelled' : 'failed',
+              error: err instanceof Error ? err.message : String(err),
+              durationMs: Date.now() - seatStart,
+              warnings: [],
+            };
+            options.onSeatFinish?.(seatResult);
+            return seatResult;
+          } finally {
+            if (entry.resolved.binding.harnessKind === 'acp') {
+              try {
+                await this.bridge.closeSession(seatSessionId);
+              } catch {
+                // Non-fatal cleanup
+              }
+            }
+          }
+        }),
+      );
+
+      const seatResults: CouncilSeatResult[] = seatSettled.map((settled, idx) => {
+        if (settled.status === 'fulfilled') return settled.value;
+        const entry = plan.seats[idx]!;
+        return {
+          name: entry.seat.name,
+          ...(entry.seat.focus ? { focus: entry.seat.focus } : {}),
+          bindingLabel: entry.bindingLabel,
+          agentRef: entry.resolved.agentRef,
+          ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
+          status: options.signal?.aborted ? 'cancelled' : 'failed',
+          error: settled.reason instanceof Error ? settled.reason.message : String(settled.reason),
+          durationMs: 0,
+          warnings: [],
+        };
+      });
+
+      for (const s of seatResults) {
+        allWarnings.push(...s.warnings);
+      }
+
+      const succeeded = seatResults.filter((s) => s.status === 'completed' && s.content !== undefined);
+      const failed = seatResults.filter((s) => s.status !== 'completed');
+
+      if (options.signal?.aborted) {
+        const abortErr = new Error('Council run cancelled.');
+        const payload: CouncilRunPayload = {
+          preset: plan.preset,
+          masterLabel: plan.master.bindingLabel,
+          masterAgentRef: plan.master.resolved.agentRef,
+          ...(plan.master.resolved.binding.model ? { masterModel: plan.master.resolved.binding.model } : {}),
+          masterStatus: 'failed',
+          masterError: abortErr.message,
+          seats: seatResults,
+        };
+        this.store.updateRoleDelegation(delegationId, {
+          status: 'cancelled',
+          councilPayload: payload,
+          error: abortErr.message,
+          durationMs: Date.now() - startedAt,
+          finishedAt: new Date().toISOString(),
+        });
+        if (trackedRun) {
+          this.store.finishRun(trackedRun.id, { status: 'cancelled', error: abortErr.message });
+        }
+        options.onStateChanged?.();
+        throw abortErr;
+      }
+
+      if (succeeded.length === 0) {
+        const failureSummary = failed
+          .map((f) => `[${f.name}] (${f.bindingLabel}): ${f.error ?? 'failed'}`)
+          .join('; ');
+        const errMsg = `All ${seatResults.length} council seats failed: ${failureSummary}`;
+        const payload: CouncilRunPayload = {
+          preset: plan.preset,
+          masterLabel: plan.master.bindingLabel,
+          masterAgentRef: plan.master.resolved.agentRef,
+          ...(plan.master.resolved.binding.model ? { masterModel: plan.master.resolved.binding.model } : {}),
+          masterStatus: 'failed',
+          masterError: errMsg,
+          seats: seatResults,
+        };
+        this.store.updateRoleDelegation(delegationId, {
+          status: 'failed',
+          councilPayload: payload,
+          error: errMsg,
+          durationMs: Date.now() - startedAt,
+          finishedAt: new Date().toISOString(),
+        });
+        if (trackedRun) {
+          this.store.finishRun(trackedRun.id, { status: 'failed', error: errMsg });
+        }
+        options.onStateChanged?.();
+        throw new Error(errMsg);
+      }
+
+      if (failed.length > 0) {
+        allWarnings.push(
+          `Council partial failure: ${failed.length}/${seatResults.length} seat(s) failed (${failed.map((f) => f.name).join(', ')}); synthesizing from ${succeeded.length} succeeded seat(s).`,
+        );
+      }
+      if (seatResults.length === 1) {
+        allWarnings.push(
+          `Council preset '${plan.preset}' has only 1 enabled seat; add more seats with '/role council add' for stronger multi-model consensus.`,
+        );
+      }
+
+      const synthesisPromptLines: string[] = [
+        '# Multi-Model Council Synthesis Request',
+        '',
+        '## Original Question',
+        atRes.augmentedInput,
+        '',
+        `## Councillor Responses (${succeeded.length}/${seatResults.length} succeeded)`,
+      ];
+      for (const s of succeeded) {
+        synthesisPromptLines.push(
+          '',
+          `### Councillor [${s.name}] (${s.bindingLabel})${s.focus ? ` — Focus: ${s.focus}` : ''}`,
+          s.content!.trim(),
+        );
+      }
+      if (failed.length > 0) {
+        synthesisPromptLines.push('', '## Unavailable / Failed Seats');
+        for (const f of failed) {
+          synthesisPromptLines.push(`- [${f.name}] (${f.bindingLabel}): ${f.error ?? f.status}`);
+        }
+      }
+      synthesisPromptLines.push(
+        '',
+        'Synthesize the perspectives above into one crisp, decisive consensus answer.',
+      );
+
+      options.onMasterStart?.(plan.master.bindingLabel, succeeded.length, seatResults.length);
+
+      const masterSessionId = `council_${delegationId}_master`;
+      let finalContent: string;
+      let masterThinking: string | undefined;
+      let masterStatus: CouncilRunPayload['masterStatus'] = 'completed';
+      let masterError: string | undefined;
+
+      try {
+        const masterSystemPrompt = [domain.systemPrompt, plan.masterSystemPrompt]
+          .filter((s): s is string => Boolean(s && s.trim()))
+          .join('\n\n');
+
+        const execMaster = async () =>
+          this.bridge.execute({
+            sessionId: masterSessionId,
+            cwd,
+            input: synthesisPromptLines.join('\n'),
+            systemPrompt: masterSystemPrompt,
+            binding: plan.master.resolved.binding,
+            settings: plan.master.resolved.settings,
+            ...(plan.master.resolved.provider ? { provider: plan.master.resolved.provider } : {}),
+            reasoningEffort: plan.master.effectiveReasoningEffort,
+            ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.onMasterEvent ? { onEvent: options.onMasterEvent } : {}),
+          });
+
+        const masterRes =
+          plan.master.resolved.binding.harnessKind === 'acp' && plan.master.resolved.binding.acpAgentId
+            ? await this.getAcpSemaphore(
+                plan.master.resolved.binding.acpAgentId,
+                plan.master.resolved.settings.acp.maxConcurrentSessions,
+              ).run(execMaster)
+            : await execMaster();
+
+        finalContent = masterRes.result.text;
+        masterThinking = masterRes.result.thinking;
+        allUsages.push(masterRes.result.usage);
+        allWarnings.push(...masterRes.warnings);
+      } catch (err) {
+        if (options.signal?.aborted) {
+          throw err;
+        }
+        masterStatus = 'fallback_raw';
+        masterError = err instanceof Error ? err.message : String(err);
+        allWarnings.push(
+          `Council Master (${plan.master.bindingLabel}) failed: ${masterError}. Returned raw councillor outputs instead.`,
+        );
+        finalContent = formatCouncilFallbackOutput(seatResults, masterError);
+      } finally {
+        if (plan.master.resolved.binding.harnessKind === 'acp') {
+          try {
+            await this.bridge.closeSession(masterSessionId);
+          } catch {
+            // Non-fatal cleanup
+          }
+        }
+      }
+
+      const durationMs = Date.now() - startedAt;
+      const totalUsage = sumUsage(allUsages);
+      const payload: CouncilRunPayload = {
+        preset: plan.preset,
+        masterLabel: plan.master.bindingLabel,
+        masterAgentRef: plan.master.resolved.agentRef,
+        ...(plan.master.resolved.binding.model ? { masterModel: plan.master.resolved.binding.model } : {}),
+        masterStatus,
+        ...(masterError ? { masterError } : {}),
+        seats: seatResults,
+      };
+
+      if (trackedRun) {
+        this.store.finishRun(trackedRun.id, { status: 'completed', usage: totalUsage });
+      }
+
+      if (options.persistToSessionId && this.store.getSession(options.persistToSessionId)) {
+        this.store.appendMessage({
+          sessionId: options.persistToSessionId,
+          role: 'assistant',
+          content: `[Council:${plan.preset} · ${succeeded.length}/${seatResults.length} seats -> ${plan.master.bindingLabel}]\n\n${finalContent}`,
+          ...(masterThinking ? { thinking: masterThinking } : {}),
+          usage: totalUsage,
+        });
+      }
+
+      const delegation = this.store.updateRoleDelegation(delegationId, {
+        status: 'completed',
+        resultSummary: summarizeText(finalContent),
+        resultContent: finalContent,
+        councilPayload: payload,
+        durationMs,
+        finishedAt: new Date().toISOString(),
+      });
+      options.onStateChanged?.();
+
+      return {
+        delegation,
+        content: finalContent,
+        ...(masterThinking ? { thinking: masterThinking } : {}),
+        payload,
+        usage: totalUsage,
+        warnings: allWarnings,
+        durationMs,
+      };
+    } catch (err) {
+      const existing = this.store.getRoleDelegation(delegationId);
+      if (existing && (existing.status === 'running' || existing.status === 'queued')) {
+        const message = err instanceof Error ? err.message : String(err);
+        const aborted = Boolean(options.signal?.aborted);
+        this.store.updateRoleDelegation(delegationId, {
+          status: aborted ? 'cancelled' : 'failed',
+          error: message,
+          durationMs: Date.now() - startedAt,
+          finishedAt: new Date().toISOString(),
+        });
+        if (trackedRun) {
+          this.store.finishRun(trackedRun.id, {
+            status: aborted ? 'cancelled' : 'failed',
+            error: message,
+          });
+        }
+        options.onStateChanged?.();
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Launches a specialist or council execution asynchronously in the background and
+   * returns the initial tracking record immediately.
+   */
+  dispatchBackground(
+    roleId: RoleId,
+    prompt: string,
+    options: Omit<RunSpecialistOptions, 'mode'> & {
+      readonly preset?: string;
+      readonly seatOverrides?: readonly CouncilSeat[];
+      readonly masterOverride?: AgentBinding;
+    } = {},
+  ): RoleDelegationRecord {
+    const cleanPrompt = prompt.trim();
+    if (!cleanPrompt) {
+      throw new Error(`Prompt for background @${roleId} cannot be empty.`);
+    }
+
+    const domain = this.domains.resolve(options.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options.cwd);
+
+    // Pre-validate synchronously so misconfigured roles/seats fail immediately
+    let initialBindingLabel: string;
+    if (roleId === 'council') {
+      const plan = this.roles.resolveCouncilPlan({
+        domain,
+        ...(options.preset ? { preset: options.preset } : {}),
+        ...(options.seatOverrides ? { seatOverrides: options.seatOverrides } : {}),
+        ...(options.masterOverride ? { masterOverride: options.masterOverride } : {}),
+        ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+      });
+      initialBindingLabel = `council:${plan.preset} (${plan.seats.length} seats -> ${plan.master.bindingLabel})`;
+    } else {
+      const resolved = this.roles.resolveRoleExecution(roleId, {
+        domain,
+        callerPermissionMode: options.permissionMode ?? 'ask',
+        ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+        ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+      });
+      initialBindingLabel = formatBinding(resolved.binding);
+    }
+
+    const delegationId = `dlg_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const initial = this.store.createRoleDelegation({
+      id: delegationId,
+      domainId: domain.id,
+      ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+      ...(options.taskId ? { taskId: options.taskId } : {}),
+      roleId,
+      mode: 'background',
+      prompt: cleanPrompt,
+      bindingLabel: initialBindingLabel,
+      status: 'running',
+    });
+    options.onStateChanged?.();
+
+    const controller = new AbortController();
+    const promise = (async () => {
+      try {
+        if (roleId === 'council') {
+          await this.executeCouncil(
+            cleanPrompt,
+            {
+              domainSlug: domain.slug,
+              cwd,
+              ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+              ...(options.taskId ? { taskId: options.taskId } : {}),
+              ...(options.preset ? { preset: options.preset } : {}),
+              ...(options.seatOverrides ? { seatOverrides: options.seatOverrides } : {}),
+              ...(options.masterOverride ? { masterOverride: options.masterOverride } : {}),
+              ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+              ...(options.injectWorkspaceContext !== undefined
+                ? { injectWorkspaceContext: options.injectWorkspaceContext }
+                : {}),
+              signal: controller.signal,
+              ...(options.onStateChanged ? { onStateChanged: options.onStateChanged } : {}),
+            },
+            delegationId,
+          );
+        } else {
+          await this.executeSpecialist(
+            roleId,
+            cleanPrompt,
+            {
+              ...options,
+              domainSlug: domain.slug,
+              cwd,
+              mode: 'background',
+              signal: controller.signal,
+            },
+            delegationId,
+          );
+        }
+      } catch {
+        // Error state already persisted on role_delegations by executeSpecialist / executeCouncil
+      } finally {
+        this.activeJobs.delete(delegationId);
+        options.onStateChanged?.();
+      }
+    })();
+
+    this.activeJobs.set(delegationId, { id: delegationId, roleId, controller, promise });
+    return initial;
+  }
+
+  getDelegation(id: string): RoleDelegationRecord | undefined {
+    return this.store.getRoleDelegation(id);
+  }
+
+  listDelegations(filter?: {
+    readonly domainSlug?: string;
+    readonly taskId?: string;
+    readonly roleId?: RoleId;
+    readonly limit?: number;
+  }): RoleDelegationRecord[] {
+    const domainId = filter?.domainSlug ? this.domains.resolve(filter.domainSlug).id : undefined;
+    return this.store.listRoleDelegations({
+      ...(domainId ? { domainId } : {}),
+      ...(filter?.taskId ? { taskId: filter.taskId } : {}),
+      ...(filter?.roleId ? { roleId: filter.roleId } : {}),
+      ...(filter?.limit !== undefined ? { limit: filter.limit } : {}),
+    });
+  }
+
+  getRunningDelegationCount(): number {
+    return this.activeJobs.size;
+  }
+
+  async waitDelegations(
+    ids?: readonly string[],
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<RoleDelegationRecord[]> {
+    const targetIds =
+      ids && ids.length > 0 ? [...ids] : [...this.activeJobs.keys()];
+    const pending = targetIds
+      .map((id) => this.activeJobs.get(id)?.promise)
+      .filter((p): p is Promise<void> => Boolean(p));
+
+    if (pending.length > 0) {
+      if (options?.signal) {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            if (options.signal!.aborted) {
+              resolve();
+              return;
+            }
+            options.signal!.addEventListener('abort', () => resolve(), { once: true });
+          }),
+        ]);
+      } else {
+        await Promise.allSettled(pending);
+      }
+    }
+
+    return targetIds
+      .map((id) => this.store.getRoleDelegation(id))
+      .filter((r): r is RoleDelegationRecord => Boolean(r));
+  }
+
+  cancelDelegation(id: string): boolean {
+    const job = this.activeJobs.get(id);
+    if (!job) return false;
+    job.controller.abort();
+    return true;
+  }
+
+  async cancelAll(): Promise<void> {
+    const jobs = [...this.activeJobs.values()];
+    for (const job of jobs) {
+      job.controller.abort();
+    }
+    if (jobs.length > 0) {
+      await Promise.allSettled(jobs.map((j) => j.promise));
+    }
+  }
+}
