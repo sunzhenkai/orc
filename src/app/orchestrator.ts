@@ -8,6 +8,11 @@ import {
   validateSubtaskDag,
 } from '../domain/dag.js';
 import {
+  isSpecialistRoleId,
+  parseRoleAssignReference,
+  type SpecialistRoleId,
+} from '../domain/roles.js';
+import {
   formatBinding,
   parseBindingSpec,
   type AgentBinding,
@@ -24,7 +29,9 @@ import {
 import type { AgentService } from './agent-service.js';
 import type { ChatService, SendMessageResult } from './chat-service.js';
 import type { CheckpointService, TaskResumeSnapshot } from './checkpoint-service.js';
+import type { DelegationService } from './delegation-service.js';
 import type { PlannerService } from './planner-service.js';
+import type { RoleService } from './role-service.js';
 
 const SplitSubtaskSchema = z.object({
   key: z.string().min(1).max(24),
@@ -32,6 +39,7 @@ const SplitSubtaskSchema = z.object({
   objective: z.string().min(1),
   acceptance: z.string().default(''),
   dependsOn: z.array(z.string()).default([]),
+  recommendedRole: z.string().optional(),
   recommendedAgent: z.string().optional(),
 });
 
@@ -43,6 +51,7 @@ export interface ManualSubtaskInput {
   readonly objective: string;
   readonly acceptance?: string;
   readonly dependsOn?: readonly string[];
+  readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
 }
 
@@ -111,6 +120,8 @@ export class Orchestrator {
     private readonly chat: ChatService,
     private readonly planner: PlannerService,
     private readonly checkpoints?: CheckpointService,
+    private readonly roles?: RoleService,
+    private readonly delegations?: DelegationService,
   ) {}
 
   getOverview(taskRef: string): TaskOverview {
@@ -175,6 +186,7 @@ export class Orchestrator {
       objective: input.objective.trim(),
       acceptance: input.acceptance?.trim() ?? '',
       dependsOn: deps,
+      ...(input.roleId ? { roleId: input.roleId } : {}),
       ...(input.binding ? { binding: input.binding } : {}),
       cwd: task.cwd,
     });
@@ -206,6 +218,7 @@ export class Orchestrator {
         objective: item.objective.trim(),
         acceptance: item.acceptance?.trim() ?? '',
         dependsOn: item.dependsOn,
+        ...(item.roleId ? { roleId: item.roleId } : {}),
         ...(item.binding ? { binding: item.binding } : {}),
         cwd: task.cwd,
       }),
@@ -258,12 +271,24 @@ export class Orchestrator {
     const parsed = SplitPayloadSchema.parse(rawJson);
 
     const inputs: ManualSubtaskInput[] = parsed.map((item) => {
+      let roleId: SpecialistRoleId | undefined;
+      if (item.recommendedRole) {
+        const cleanRole = item.recommendedRole.trim().toLowerCase().replace(/^@/u, '');
+        if (isSpecialistRoleId(cleanRole)) {
+          roleId = cleanRole;
+        }
+      }
       let binding: AgentBinding | undefined;
       if (item.recommendedAgent) {
-        try {
-          binding = parseBindingSpec(item.recommendedAgent);
-        } catch {
-          binding = undefined;
+        const parsedRole = parseRoleAssignReference(item.recommendedAgent);
+        if (parsedRole) {
+          roleId = parsedRole;
+        } else {
+          try {
+            binding = parseBindingSpec(item.recommendedAgent);
+          } catch {
+            binding = undefined;
+          }
         }
       }
       return {
@@ -272,6 +297,7 @@ export class Orchestrator {
         objective: item.objective,
         acceptance: item.acceptance,
         dependsOn: item.dependsOn,
+        ...(roleId ? { roleId } : {}),
         ...(binding ? { binding } : {}),
       };
     });
@@ -284,6 +310,7 @@ export class Orchestrator {
     taskRef: string,
     subtaskKey: string,
     binding: AgentBinding | null,
+    options?: { readonly roleId?: SpecialistRoleId | null },
   ): Subtask {
     const task = this.planner.getTask(taskRef);
     const subtask = this.store.getSubtaskByKey(task.id, subtaskKey);
@@ -301,7 +328,36 @@ export class Orchestrator {
       });
     }
 
-    return this.store.updateSubtask(subtask.id, { binding });
+    return this.store.updateSubtask(subtask.id, {
+      binding,
+      ...(options?.roleId !== undefined ? { roleId: options.roleId } : {}),
+    });
+  }
+
+  assignSubtaskRole(
+    taskRef: string,
+    subtaskKey: string,
+    roleId: SpecialistRoleId | null,
+  ): Subtask {
+    const task = this.planner.getTask(taskRef);
+    const subtask = this.store.getSubtaskByKey(task.id, subtaskKey);
+    if (!subtask) {
+      throw new Error(`Subtask '${subtaskKey}' not found in task '${task.code}'.`);
+    }
+    const domain = this.store.getDomainById(task.domainId);
+    if (!domain) throw new Error(`Domain '${task.domainId}' not found`);
+
+    if (roleId && this.roles) {
+      this.roles.resolveRoleExecution(roleId, {
+        domain,
+        callerPermissionMode: 'ask',
+      });
+    }
+
+    return this.store.updateSubtask(subtask.id, {
+      roleId,
+      binding: null,
+    });
   }
 
   private buildHandoffBrief(
@@ -385,11 +441,23 @@ export class Orchestrator {
     const allSubtasks = this.store.listSubtasks(task.id);
     const plan = this.store.getTaskPlan(task.id, task.activePlanVersion ?? undefined);
 
-    const resolved = this.agents.resolveBinding({
-      domain,
-      ...(subtask.binding ? { subtaskBinding: subtask.binding } : {}),
-      ...(options.permissionMode ? { permissionModeOverride: options.permissionMode } : {}),
-    });
+    const roleResolution =
+      subtask.roleId && this.roles
+        ? this.roles.resolveRoleExecution(subtask.roleId, {
+            domain,
+            callerPermissionMode: options.permissionMode ?? 'ask',
+            ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+            ...(subtask.binding ? { overrideBinding: subtask.binding } : {}),
+          })
+        : undefined;
+
+    const resolved =
+      roleResolution ??
+      this.agents.resolveBinding({
+        domain,
+        ...(subtask.binding ? { subtaskBinding: subtask.binding } : {}),
+        ...(options.permissionMode ? { permissionModeOverride: options.permissionMode } : {}),
+      });
 
     const started = this.store.updateSubtask(subtask.id, {
       status: 'running',
@@ -409,7 +477,14 @@ export class Orchestrator {
         input: brief,
         overrideBinding: resolved.binding,
         ...(resolved.binding.permissionMode ? { permissionMode: resolved.binding.permissionMode } : {}),
-        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(roleResolution
+          ? {
+              reasoningEffort: roleResolution.effectiveReasoningEffort,
+              systemPromptOverride: roleResolution.roleSystemPrompt,
+            }
+          : options.reasoningEffort
+            ? { reasoningEffort: options.reasoningEffort }
+            : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.callbacks?.onSubtaskEvent
           ? {
@@ -756,7 +831,19 @@ export class Orchestrator {
     for (const task of tasks) {
       const domain = this.store.getDomainById(task.domainId);
       const subtasks = this.store.listSubtasks(task.id);
-      const resolveLabel = (binding?: AgentBinding): string => {
+      const resolveLabel = (binding?: AgentBinding, roleId?: SpecialistRoleId): string => {
+        if (roleId && this.roles && domain) {
+          try {
+            const rr = this.roles.resolveRoleExecution(roleId, {
+              domain,
+              callerPermissionMode: 'ask',
+              ...(binding ? { overrideBinding: binding } : {}),
+            });
+            return `[${roleId}] ${formatBinding(rr.binding)}`;
+          } catch {
+            return `[${roleId}] ${formatBinding(binding)}`;
+          }
+        }
         if (binding) return formatBinding(binding);
         if (!domain) return '(inherited)';
         try {
@@ -769,10 +856,12 @@ export class Orchestrator {
 
       if (subtasks.length === 0) {
         const orchSession = this.store.getSession(task.orchestratorSessionId);
+        const orchBinding = orchSession?.binding ?? this.roles?.getRoleBinding('orchestrator');
         const lastRun = this.store.listRuns({ taskId: task.id, limit: 1 })[0];
         entries.push({
           id: `${task.code}/orchestrator`,
           role: 'orchestrator',
+          specialistRole: 'orchestrator',
           domainId: task.domainId,
           taskId: task.id,
           taskCode: task.code,
@@ -780,8 +869,8 @@ export class Orchestrator {
           taskStatus: task.status,
           status: task.status,
           dependsOn: [],
-          ...(orchSession?.binding ? { binding: orchSession.binding } : {}),
-          effectiveAgentLabel: resolveLabel(orchSession?.binding),
+          ...(orchBinding ? { binding: orchBinding } : {}),
+          effectiveAgentLabel: resolveLabel(orchBinding),
           attempts: lastRun ? 1 : 0,
           ...(lastRun ? { lastRun } : {}),
         });
@@ -793,6 +882,7 @@ export class Orchestrator {
         entries.push({
           id: `${task.code}/${sub.key}`,
           role: 'subtask',
+          ...(sub.roleId ? { specialistRole: sub.roleId } : {}),
           domainId: task.domainId,
           taskId: task.id,
           taskCode: task.code,
@@ -804,7 +894,7 @@ export class Orchestrator {
           status: sub.status,
           dependsOn: sub.dependsOn,
           ...(sub.binding ? { binding: sub.binding } : {}),
-          effectiveAgentLabel: resolveLabel(sub.binding),
+          effectiveAgentLabel: resolveLabel(sub.binding, sub.roleId),
           attempts: sub.attempts,
           ...(sub.error ? { error: sub.error } : {}),
           ...(sub.summary ? { summary: sub.summary } : {}),
@@ -814,6 +904,43 @@ export class Orchestrator {
         });
       }
     }
+
+    // Merge recent & active specialist / council delegations into Workers view
+    if (this.delegations) {
+      const targetTaskId = options?.taskRef ? tasks[0]?.id : undefined;
+      const dlgs = this.delegations.listDelegations({
+        ...(options?.domainSlug && !targetTaskId ? { domainSlug: options.domainSlug } : {}),
+        ...(targetTaskId ? { taskId: targetTaskId } : {}),
+        limit: 12,
+      });
+      const taskById = new Map(tasks.map((t) => [t.id, t]));
+      for (const dlg of dlgs) {
+        const linkedTask = dlg.taskId ? taskById.get(dlg.taskId) : undefined;
+        entries.push({
+          id: dlg.id,
+          role: 'delegation',
+          specialistRole: dlg.roleId,
+          delegationId: dlg.id,
+          delegationMode: dlg.mode,
+          domainId: dlg.domainId,
+          taskId: dlg.taskId ?? '',
+          taskCode: linkedTask?.code ?? `@${dlg.roleId}`,
+          taskTitle: dlg.prompt.replace(/\s+/gu, ' ').trim().slice(0, 60),
+          taskStatus: linkedTask?.status ?? 'running',
+          subtaskKey: `@${dlg.roleId}`,
+          subtaskTitle: dlg.prompt.replace(/\s+/gu, ' ').trim().slice(0, 60),
+          status: dlg.status,
+          dependsOn: [],
+          effectiveAgentLabel: dlg.bindingLabel,
+          attempts: 1,
+          ...(dlg.error ? { error: dlg.error } : {}),
+          ...(dlg.resultSummary ? { summary: dlg.resultSummary } : {}),
+          startedAt: dlg.startedAt,
+          ...(dlg.finishedAt ? { finishedAt: dlg.finishedAt } : {}),
+        });
+      }
+    }
+
     return entries;
   }
 }

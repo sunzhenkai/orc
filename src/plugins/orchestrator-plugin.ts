@@ -2,6 +2,11 @@ import type { OrcApp } from '../app/orc-app.js';
 import type { ManualSubtaskInput } from '../app/orchestrator.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
+  isSpecialistRoleId,
+  parseRoleAssignReference,
+  type SpecialistRoleId,
+} from '../domain/roles.js';
+import {
   formatBinding,
   parseBindingSpec,
   type TaskLifecycleStage,
@@ -28,17 +33,28 @@ function resolveTargetTaskRef(ctx: AgentPluginContext, rawArg?: unknown): string
 }
 
 function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): string {
+  const domain = app.store.getDomainById(ctx.domainId);
+  const roleViews = app.roles.listRoles(domain);
+  const roleLines = roleViews.map((r) => {
+    const tag = r.permissionPolicy === 'readonly' ? 'readonly' : 'workspace';
+    return `  - **${r.spec.name}** (\`${r.id}\`, ${tag}): ${r.spec.summary} → \`${r.effectiveLabel}\``;
+  });
+
   const lines: string[] = [
-    '## Orchestrator Mode (智者编排者)',
+    '## Orchestrator Mode (智者编排者 · 六角色专家调度)',
     'You are the Lead Orchestrator of `orc`. Speak like a calm, sharp sage:',
     '- **Clear & concise**: Use plain, direct language matching the user (default Simplified Chinese if user writes Chinese). Lead with conclusions and choices; never dump internal tool names, database IDs, or ceremony jargon.',
     '- **Nail intent first**: Clarify the real goal, scope boundary, and concrete acceptance criteria concisely. Inspect existing code/tasks first—never ask what you can verify yourself.',
-    '- **Own the full task lifecycle autonomously**:',
-    '  1. Create or resume a task (`orch_create_task` / `orch_resume_task`) and keep a clear multi-level step tree in the `todos` plugin (`todo_set_tree` / `todo_upsert`).',
-    '  2. For non-trivial work, write a crisp 4-section plan (`orch_save_plan`: `## 问题分析`, `## 实施步骤`, `## 风险与应对`, `## 验收标准`), align key tradeoffs with the user, then approve (`orch_approve_plan`).',
-    '  3. Split into a clean subtask DAG (`orch_set_subtasks`), inspect available agents (`orch_list_available_agents`), and assign the best Agent+Model worker (`orch_assign_worker`) to each subtask.',
-    '  4. Drive execution (`orch_run_task` / `orch_run_subtask`), handle failures/retries (`orch_retry_subtask`), and verify completion.',
-    '  5. **Always persist breakpoints** (`orch_save_checkpoint`) after intent confirmation, plan approval, subtask split, pause, blocker, or milestone completion so work resumes seamlessly across restarts without repeating finished subtasks.',
+    '- **Delegate to the 6-role Specialist Pantheon** (each bound to its own `harness+model`):',
+    ...roleLines,
+    '  - Call `orch_consult_role` (`explorer` / `oracle`, read-only, supports `background: true`) for fast codebase reconnaissance, architecture advice, debugging, or code review.',
+    '  - Call `orch_convene_council` (read-only, supports `background: true`) to ask multiple models in parallel and synthesize a consensus verdict on tough tradeoffs.',
+    '  - Call `orch_delegate_role` (`designer` / `fixer`, supports `background: true`) for scoped UI/UX or coding execution, and `orch_check_delegations` (`wait: true`) to collect parallel background results.',
+    '- **Own structured multi-step tasks autonomously**:',
+    '  1. Create or resume a task (`orch_create_task` / `orch_resume_task`) and maintain a clear step tree (`todo_set_tree` / `todo_upsert`).',
+    '  2. For non-trivial work, write a 4-section plan (`orch_save_plan`), align tradeoffs with the user, then approve (`orch_approve_plan`).',
+    '  3. Split into a subtask DAG (`orch_set_subtasks`), assign subtasks by role (`role:explorer`, `role:oracle`, `role:designer`, `role:fixer`) or explicit `harness:id@model` (`orch_assign_worker`), and run (`orch_run_task` / `orch_run_subtask`).',
+    '  4. **Always persist breakpoints** (`orch_save_checkpoint`) after intent confirmation, plan approval, subtask split, pause, blocker, or milestone completion.',
     '- Ask the user only for real decisions, tradeoffs, plan approval, or risky/irreversible actions.',
   ];
 
@@ -401,7 +417,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'orchestrator_plan',
         name: 'orch_set_subtasks',
         description:
-          'Create or replace the validated subtask DAG for a task. Each subtask can optionally include an `agentSpec` (e.g. "acp:opencode" or "native:openai@gpt-4o").',
+          'Create or replace the validated subtask DAG for a task. Each subtask can optionally include a `roleId` ("explorer" | "oracle" | "designer" | "fixer") or an `agentSpec` (e.g. "role:fixer", "acp:opencode", "native:openai@gpt-4o").',
         parameters: {
           type: 'object',
           properties: {
@@ -416,6 +432,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                   objective: { type: 'string' },
                   acceptance: { type: 'string' },
                   dependsOn: { type: 'array', items: { type: 'string' } },
+                  roleId: {
+                    type: 'string',
+                    enum: ['explorer', 'oracle', 'designer', 'fixer'],
+                    description: 'Optional specialist role to bind dynamically',
+                  },
                   agentSpec: { type: 'string' },
                 },
                 required: ['key', 'title', 'objective'],
@@ -433,10 +454,20 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             }
             const inputs: ManualSubtaskInput[] = rawList.map((raw) => {
               const item = raw as Record<string, unknown>;
-              const agentSpec = typeof item['agentSpec'] === 'string' ? item['agentSpec'].trim() : '';
-              const binding = agentSpec
-                ? parseBindingSpec(agentSpec, { permissionMode: ctx.permissionMode })
+              const rawRoleId =
+                typeof item['roleId'] === 'string' ? item['roleId'].trim().toLowerCase() : '';
+              let roleId: SpecialistRoleId | undefined = isSpecialistRoleId(rawRoleId)
+                ? rawRoleId
                 : undefined;
+              const agentSpec = typeof item['agentSpec'] === 'string' ? item['agentSpec'].trim() : '';
+              const parsedRoleFromSpec = agentSpec ? parseRoleAssignReference(agentSpec) : undefined;
+              if (parsedRoleFromSpec) {
+                roleId = parsedRoleFromSpec;
+              }
+              const binding =
+                agentSpec && !parsedRoleFromSpec
+                  ? parseBindingSpec(agentSpec, { permissionMode: ctx.permissionMode })
+                  : undefined;
               return {
                 key: String(item['key'] ?? ''),
                 title: String(item['title'] ?? ''),
@@ -445,6 +476,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 dependsOn: Array.isArray(item['dependsOn'])
                   ? item['dependsOn'].map((d) => String(d))
                   : [],
+                ...(roleId ? { roleId } : {}),
                 ...(binding ? { binding } : {}),
               };
             });
@@ -489,7 +521,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'orchestrator_plan',
         name: 'orch_assign_worker',
         description:
-          'Bind a specific Agent+Model Worker (`<native|pi|acp>:<id>[@model]` or `inherit`) to a subtask.',
+          'Bind a specific Agent+Model Worker (`<native|pi|acp>:<id>[@model]`, `role:<explorer|oracle|designer|fixer>`, or `inherit`) to a subtask.',
         parameters: {
           type: 'object',
           properties: {
@@ -497,7 +529,8 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             subtaskKey: { type: 'string' },
             agentSpec: {
               type: 'string',
-              description: 'Binding spec like "acp:opencode@claude-sonnet-4", "native:openai@gpt-4o", or "inherit"',
+              description:
+                'Binding spec like "role:fixer", "role:designer", "acp:opencode@claude-sonnet-4", "native:openai@gpt-4o", or "inherit"',
             },
           },
           required: ['subtaskKey', 'agentSpec'],
@@ -510,15 +543,28 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             if (!key || !spec) {
               return { content: 'Both subtaskKey and agentSpec are required.', isError: true };
             }
-            const binding =
-              spec.toLowerCase() === 'inherit'
-                ? null
-                : parseBindingSpec(spec, { permissionMode: ctx.permissionMode });
-            const updated = app.orchestrator.assignSubtask(ref, key, binding);
+            const parsedRole = parseRoleAssignReference(spec);
+            const updated = parsedRole
+              ? app.orchestrator.assignSubtaskRole(ref, key, parsedRole)
+              : app.orchestrator.assignSubtask(
+                  ref,
+                  key,
+                  spec.toLowerCase() === 'inherit'
+                    ? null
+                    : parseBindingSpec(spec, { permissionMode: ctx.permissionMode }),
+                  ...(spec.toLowerCase() === 'inherit' ? [{ roleId: null }] : []),
+                );
             ctx.processControl?.onStateChanged?.();
             return {
               content: JSON.stringify(
-                { ok: true, subtaskKey: updated.key, worker: formatBinding(updated.binding) },
+                {
+                  ok: true,
+                  subtaskKey: updated.key,
+                  ...(updated.roleId ? { roleId: updated.roleId } : {}),
+                  worker: updated.roleId
+                    ? `role:${updated.roleId}`
+                    : formatBinding(updated.binding),
+                },
                 null,
                 2,
               ),
@@ -860,10 +906,390 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         },
       };
 
+      const listRolesTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_list_roles',
+        description:
+          'List all 6 specialist roles (orchestrator, explorer, oracle, council, designer, fixer), their harness+model bindings, permission policies, and council seats.',
+        parameters: { type: 'object', properties: {} },
+        execute() {
+          const domain = app.store.getDomainById(ctx.domainId);
+          const roles = app.roles.listRoles(domain).map((r) => ({
+            id: r.id,
+            name: r.spec.name,
+            titleZh: r.spec.titleZh,
+            permissionPolicy: r.permissionPolicy,
+            effectiveBinding: r.effectiveLabel,
+            inherited: r.inherited,
+            ...(r.council
+              ? {
+                  council: {
+                    activePreset: r.council.activePreset,
+                    master: r.council.effectiveMasterLabel,
+                    seats: r.council.seats.map((s) => ({
+                      name: s.name,
+                      binding: formatBinding(s.binding),
+                      ...(s.focus ? { focus: s.focus } : {}),
+                      enabled: s.enabled !== false,
+                    })),
+                  },
+                }
+              : {}),
+          }));
+          return { content: JSON.stringify({ roles }, null, 2), isError: false };
+        },
+      };
+
+      const consultRoleTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_consult_role',
+        description:
+          'Consult a read-only specialist role (`explorer` for codebase reconnaissance/search, or `oracle` for architecture advice, deep debugging, or code review). Set `background: true` to run in parallel and collect via `orch_check_delegations`.',
+        parameters: {
+          type: 'object',
+          properties: {
+            role: {
+              type: 'string',
+              enum: ['explorer', 'oracle'],
+              description: 'Read-only specialist role to consult',
+            },
+            prompt: { type: 'string', description: 'Concrete reconnaissance or advisory request' },
+            background: {
+              type: 'boolean',
+              description: 'Run asynchronously in background and return delegationId immediately',
+            },
+          },
+          required: ['role', 'prompt'],
+        },
+        async execute(args, toolCtx) {
+          try {
+            const roleRaw = typeof args['role'] === 'string' ? args['role'].trim().toLowerCase() : '';
+            if (roleRaw !== 'explorer' && roleRaw !== 'oracle') {
+              return {
+                content: "orch_consult_role only accepts read-only roles: 'explorer' or 'oracle'.",
+                isError: true,
+              };
+            }
+            const prompt = typeof args['prompt'] === 'string' ? args['prompt'].trim() : '';
+            if (!prompt) {
+              return { content: 'prompt is required.', isError: true };
+            }
+            if (args['background'] === true) {
+              const dlg = app.delegations.dispatchBackground(roleRaw, prompt, {
+                domainSlug: ctx.domainSlug,
+                cwd: ctx.cwd,
+                parentSessionId: ctx.sessionId,
+                ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+                permissionMode: 'readonly',
+                onStateChanged: () => ctx.processControl?.onStateChanged?.(),
+              });
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    background: true,
+                    delegationId: dlg.id,
+                    role: dlg.roleId,
+                    binding: dlg.bindingLabel,
+                    status: dlg.status,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            }
+            const res = await app.delegations.runSpecialist(roleRaw, prompt, {
+              domainSlug: ctx.domainSlug,
+              cwd: ctx.cwd,
+              parentSessionId: ctx.sessionId,
+              ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+              mode: 'sync',
+              permissionMode: 'readonly',
+              signal: toolCtx.signal,
+              onStateChanged: () => ctx.processControl?.onStateChanged?.(),
+            });
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  delegationId: res.delegation.id,
+                  role: roleRaw,
+                  binding: res.bindingLabel,
+                  durationMs: res.durationMs,
+                  content: res.content,
+                  warnings: res.warnings,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const conveneCouncilTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_convene_council',
+        description:
+          'Convene the multi-model Council: ask all configured councillor seats in parallel (read-only) and have the Council Master synthesize a unified consensus verdict. Set `background: true` to run asynchronously.',
+        parameters: {
+          type: 'object',
+          properties: {
+            prompt: { type: 'string', description: 'Question or architecture decision to put before the Council' },
+            preset: { type: 'string', description: 'Optional council preset name (defaults to active preset)' },
+            background: { type: 'boolean', description: 'Run asynchronously in background' },
+          },
+          required: ['prompt'],
+        },
+        async execute(args, toolCtx) {
+          try {
+            const prompt = typeof args['prompt'] === 'string' ? args['prompt'].trim() : '';
+            if (!prompt) return { content: 'prompt is required.', isError: true };
+            const preset =
+              typeof args['preset'] === 'string' && args['preset'].trim()
+                ? args['preset'].trim()
+                : undefined;
+
+            if (args['background'] === true) {
+              const dlg = app.delegations.dispatchBackground('council', prompt, {
+                domainSlug: ctx.domainSlug,
+                cwd: ctx.cwd,
+                parentSessionId: ctx.sessionId,
+                ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+                ...(preset ? { preset } : {}),
+                onStateChanged: () => ctx.processControl?.onStateChanged?.(),
+              });
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    background: true,
+                    delegationId: dlg.id,
+                    role: 'council',
+                    binding: dlg.bindingLabel,
+                    status: dlg.status,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            }
+
+            const res = await app.delegations.runCouncil(prompt, {
+              domainSlug: ctx.domainSlug,
+              cwd: ctx.cwd,
+              parentSessionId: ctx.sessionId,
+              ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+              ...(preset ? { preset } : {}),
+              signal: toolCtx.signal,
+              onStateChanged: () => ctx.processControl?.onStateChanged?.(),
+            });
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  delegationId: res.delegation.id,
+                  preset: res.payload.preset,
+                  master: res.payload.masterLabel,
+                  masterStatus: res.payload.masterStatus,
+                  seats: res.payload.seats.map((s) => ({
+                    name: s.name,
+                    binding: s.bindingLabel,
+                    status: s.status,
+                    durationMs: s.durationMs,
+                    ...(s.error ? { error: s.error } : {}),
+                  })),
+                  content: res.content,
+                  warnings: res.warnings,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const delegateRoleTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'side_effect',
+        name: 'orch_delegate_role',
+        description:
+          'Delegate a scoped implementation task to a write-capable specialist (`designer` for UI/UX polish, `fixer` for bounded coding/bug fixes). Respects active permission mode (`ask`/`auto`/`readonly`). Set `background: true` for parallel background execution.',
+        parameters: {
+          type: 'object',
+          properties: {
+            role: {
+              type: 'string',
+              enum: ['designer', 'fixer'],
+              description: 'Implementation specialist role',
+            },
+            prompt: { type: 'string', description: 'Scoped implementation brief with files & acceptance criteria' },
+            background: { type: 'boolean', description: 'Run asynchronously in background' },
+          },
+          required: ['role', 'prompt'],
+        },
+        async execute(args, toolCtx) {
+          try {
+            const roleRaw = typeof args['role'] === 'string' ? args['role'].trim().toLowerCase() : '';
+            if (roleRaw !== 'designer' && roleRaw !== 'fixer') {
+              return {
+                content: "orch_delegate_role accepts 'designer' or 'fixer' (use orch_consult_role for explorer/oracle).",
+                isError: true,
+              };
+            }
+            const prompt = typeof args['prompt'] === 'string' ? args['prompt'].trim() : '';
+            if (!prompt) return { content: 'prompt is required.', isError: true };
+
+            if (args['background'] === true) {
+              const dlg = app.delegations.dispatchBackground(roleRaw, prompt, {
+                domainSlug: ctx.domainSlug,
+                cwd: ctx.cwd,
+                parentSessionId: ctx.sessionId,
+                ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+                permissionMode: ctx.permissionMode,
+                ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+                onStateChanged: () => ctx.processControl?.onStateChanged?.(),
+              });
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    background: true,
+                    delegationId: dlg.id,
+                    role: dlg.roleId,
+                    binding: dlg.bindingLabel,
+                    status: dlg.status,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            }
+
+            const res = await app.delegations.runSpecialist(roleRaw, prompt, {
+              domainSlug: ctx.domainSlug,
+              cwd: ctx.cwd,
+              parentSessionId: ctx.sessionId,
+              ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+              mode: 'sync',
+              permissionMode: ctx.permissionMode,
+              signal: toolCtx.signal,
+              ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+              onStateChanged: () => ctx.processControl?.onStateChanged?.(),
+            });
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  delegationId: res.delegation.id,
+                  role: roleRaw,
+                  binding: res.bindingLabel,
+                  durationMs: res.durationMs,
+                  content: res.content,
+                  warnings: res.warnings,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const checkDelegationsTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_check_delegations',
+        description:
+          'List recent specialist/council delegations, inspect specific `delegationIds`, or set `wait: true` to wait until background jobs finish and collect their full outputs.',
+        parameters: {
+          type: 'object',
+          properties: {
+            delegationIds: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional delegation IDs to inspect or wait for',
+            },
+            wait: {
+              type: 'boolean',
+              description: 'When true, wait for the specified (or all running) background delegations to complete',
+            },
+            limit: { type: 'number', description: 'Max recent delegations when listing (default 10)' },
+          },
+        },
+        async execute(args, toolCtx) {
+          try {
+            const ids = Array.isArray(args['delegationIds'])
+              ? args['delegationIds'].map((v) => String(v).trim()).filter(Boolean)
+              : undefined;
+            const records =
+              args['wait'] === true
+                ? await app.delegations.waitDelegations(ids, { signal: toolCtx.signal })
+                : ids && ids.length > 0
+                  ? ids
+                      .map((id) => app.delegations.getDelegation(id))
+                      .filter((r): r is NonNullable<typeof r> => Boolean(r))
+                  : app.delegations.listDelegations({
+                      domainSlug: ctx.domainSlug,
+                      limit:
+                        typeof args['limit'] === 'number' && args['limit'] > 0
+                          ? Math.min(50, Math.floor(args['limit']))
+                          : 10,
+                    });
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  runningCount: app.delegations.getRunningDelegationCount(),
+                  delegations: records.map((d) => ({
+                    id: d.id,
+                    role: d.roleId,
+                    mode: d.mode,
+                    status: d.status,
+                    binding: d.bindingLabel,
+                    durationMs: d.durationMs,
+                    summary: d.resultSummary,
+                    content: d.resultContent,
+                    ...(d.councilPayload ? { council: d.councilPayload } : {}),
+                    ...(d.error ? { error: d.error } : {}),
+                  })),
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
       return [
         listTasksTool,
         getOverviewTool,
         listAgentsTool,
+        listRolesTool,
+        consultRoleTool,
+        conveneCouncilTool,
+        delegateRoleTool,
+        checkDelegationsTool,
         createTaskTool,
         selectTaskTool,
         savePlanTool,
