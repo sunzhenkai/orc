@@ -42,10 +42,10 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'DAG', argumentHint: '[key]', description: 'Inspect run logs and recorded events' },
 
   // Agent & Runtime
+  { name: 'agent', group: 'Agent', argumentHint: '[native|pi|acp:<id>|kind:id[@model]]', description: 'Switch active agent (native / pi / one-click local ACP) (Ctrl+G)' },
+  { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model for the active agent (Provider or ACP models) (Ctrl+L)' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|disable <id>]', description: 'Manage LLM providers (models.dev catalog, senv import & active switch)' },
-  { name: 'model', group: 'Agent', argumentHint: '[all|kind:id[@model]]', description: 'Select model from active provider or ACP agents (Ctrl+L)' },
   { name: 'engine', group: 'Agent', argumentHint: '[native|pi|acp]', description: 'Switch active LLM loop engine (native vs pi vs acp)' },
-  { name: 'agent', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Override exact agent + model spec for current session' },
   { name: 'agents', group: 'Agent', description: 'Show configured harnix harnesses, providers & ACP agents' },
   { name: 'discover', group: 'Agent', description: 'Scan and sync locally installed ACP coding agents' },
   { name: 'probe', group: 'Agent', argumentHint: '[native|pi|acp]', description: 'Probe harness connectivity & health' },
@@ -183,6 +183,13 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     if (cmdName === 'model') {
       return filterItems([
         { value: 'all', label: 'all', description: 'Show models across all enabled providers' },
+        { value: 'refresh', label: 'refresh', description: 'Re-probe models advertised by active ACP agent' },
+      ]);
+    }
+    if (cmdName === 'agent') {
+      return filterItems([
+        { value: 'native', label: 'native', description: 'Switch to built-in native harness' },
+        { value: 'pi', label: 'pi', description: 'Switch to pi-agent-core harness' },
       ]);
     }
     if (cmdName === 'probe') {

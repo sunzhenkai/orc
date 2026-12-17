@@ -71,7 +71,8 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 |---|---|
 | `Shift+Tab` | Cycle reasoning effort (`off` → `low` → `medium` → `high`, persisted) |
 | `Ctrl+K` | Open unified Quick Switcher (Domain / Task / Subtask / Chat session) |
-| `Ctrl+L` | Open interactive Agent & Model picker |
+| `Ctrl+G` | Open Agent picker (`native` / `pi` / one-click auto-sync & connect local ACP agents) |
+| `Ctrl+L` | Open Model picker for the active agent (active Provider models or probed ACP models) |
 | `Ctrl+P` | Open 4-section Structured Plan reviewer (`[A]` approve / `[R]` revise) |
 | `Ctrl+O` | Expand or collapse thinking blocks, tool cards & shell outputs |
 | `Esc` | Close overlay or gracefully cancel active run (`AbortController`) |
@@ -94,8 +95,9 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `/run [concurrency]` | Execute subtasks in topological order with live DAG progress & approval cards |
 | `/attach [<key>]` / `/done [summary]` / `/back` | Directly chat with & take over a subtask's agent session |
 | `/retry <key> [agentSpec]` | Retry a failed subtask (optionally with another Agent + Model) |
-| `/provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (models.dev catalog, `senv` import & active provider) |
-| `/model [all\|spec]` / `/engine [native\|pi\|acp]` / `/discover` / `/agents` / `/probe` | Pick models for active provider (`Ctrl+L`), switch engine, sync ACP agents & probe health |
+| `/agent [native\|pi\|<acpId>]` / `/model [all\|refresh\|<id>]` | Separately pick active agent (`Ctrl+G`, auto-discovers local ACP) and active model (`Ctrl+L`) |
+| `/provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
+| `/engine [native\|pi\|acp]` / `/discover` / `/agents` / `/probe` | Switch engine, sync local ACP agents & probe harness health |
 | `/think [off\|low\|medium\|high]` / `/perm [readonly\|ask\|auto]` | Switch reasoning effort and tool permission mode live |
 | `/context [list\|on\|off]` / `/prompt <name> [args]` / `/doctor` | Inspect workspace context/skills/prompts and run diagnostics |
 | `/expand` / `/logs [key]` / `/clear` / `/help` / `/exit` | Toggle detail expansion, view logs, clear feed, help, quit |

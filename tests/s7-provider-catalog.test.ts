@@ -228,9 +228,10 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       // Unselected providers must NOT flood the picker
       expect(modalText).not.toContain('beta-1');
       expect(modalText).not.toContain('deepseek-reasoner');
-      // Single engine only: native should appear, pi should NOT duplicate every model
-      expect(modalText).toContain('NATIVE');
+      // Single engine only: MODEL entries for active provider only, zero ACP/PI duplication
+      expect(modalText).toContain('MODEL');
       expect(modalText).not.toContain('PI  alpha-1');
+      expect(modalText).not.toContain('acp:');
 
       // Switch to 3rd-party provider via `/provider add deepseek`
       ctrl.tui.hideOverlay();
@@ -262,6 +263,94 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       for (const line of lines) {
         expect(line).toContain('\x1b[48;2;18;24;36m');
       }
+    }
+  });
+
+  it('separates /agent (Ctrl+G one-click ACP connect) from /model (Ctrl+L ACP model probe)', async () => {
+    const orcHome = await makeTempDir('orc-agent-sep-');
+    const bridge = new FakeBridge();
+    bridge.discoverLocalAcpAgents = async () => [
+      {
+        id: 'opencode',
+        name: 'OpenCode',
+        status: 'ready',
+        commandPath: '/usr/local/bin/opencode',
+        suggestedEntry: {
+          id: 'opencode',
+          name: 'OpenCode',
+          enabled: true,
+          command: 'opencode',
+          args: ['acp'],
+          envPassthrough: [],
+          cwdPolicy: 'session',
+          initTimeoutMs: 10000,
+          promptTimeoutMs: 60000,
+          idleTimeoutMs: 120000,
+          permission: {
+            mode: 'ask',
+            allowRead: true,
+            allowSearch: true,
+            allowFetch: true,
+            allowWrite: false,
+            allowExecute: false,
+          },
+        },
+      },
+    ];
+
+    const app = createOrcApp({ orcHome, bridge });
+    try {
+      const term = makeFakeTerminal();
+      const ctrl = new OrcTuiController(app, { cwd: orcHome, terminal: term });
+      ctrl.tui.start();
+      await ctrl.refreshWorkspaceAndDiagnostics();
+
+      let capturedModal: FuzzyPickerModal<string> | undefined;
+      const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
+      ctrl.tui.showOverlay = ((comp, opts) => {
+        if (comp instanceof FuzzyPickerModal) {
+          capturedModal = comp as FuzzyPickerModal<string>;
+        }
+        return origShow(comp, opts);
+      }) as typeof ctrl.tui.showOverlay;
+
+      // 1. Ctrl+G opens dedicated Agent Picker showing native, pi & auto-discovered local ACP agent
+      term.send('\x07');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(capturedModal).toBeDefined();
+      const agentPickerText = stripAnsi(capturedModal!.render(100).join('\n'));
+      expect(agentPickerText).toContain('Select Agent');
+      expect(agentPickerText).toContain('BUILTIN');
+      expect(agentPickerText).toContain('native');
+      expect(agentPickerText).toContain('pi');
+      expect(agentPickerText).toContain('CONNECT');
+      expect(agentPickerText).toContain('opencode');
+      ctrl.tui.hideOverlay();
+
+      // 2. One-click connect via `/agent opencode` auto-syncs into settings & switches active agent
+      await ctrl.handleSubmit('/agent opencode');
+      const settings = app.agents.getHarnixSettings();
+      expect(settings.defaultKind).toBe('acp');
+      expect(settings.acp.agents['opencode']?.enabled).toBe(true);
+
+      // 3. Ctrl+L now opens ACP-specific Model Picker probed from opencode
+      capturedModal = undefined;
+      await ctrl.handleSubmit('/model');
+      expect(capturedModal).toBeDefined();
+      const modelPickerText = stripAnsi(capturedModal!.render(100).join('\n'));
+      expect(modelPickerText).toContain('Select Model (acp:opencode)');
+      expect(modelPickerText).toContain('fake-model-a');
+      expect(modelPickerText).toContain('fake-model-b');
+      ctrl.tui.hideOverlay();
+
+      // 4. Bare `/model fake-model-b` switches model on active acp:opencode
+      await ctrl.handleSubmit('/model fake-model-b');
+      const dockText = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(dockText).toContain('acp:opencode@fake-model-b');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
     }
   });
 });

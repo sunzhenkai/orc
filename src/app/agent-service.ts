@@ -470,6 +470,39 @@ export class AgentService {
     });
   }
 
+  /**
+   * One-click sync & optional activation for a single discovered local ACP agent.
+   */
+  syncDiscoveredAcpAgent(
+    discovered: DiscoveredLocalAgent,
+    options?: { readonly setAsDefault?: boolean; readonly enableWrite?: boolean },
+  ): AcpAgentEntry {
+    const current = this.getHarnixSettings();
+    const existing = current.acp.agents[discovered.id];
+    const suggested = discovered.suggestedEntry;
+    const allowWrite =
+      options?.enableWrite !== undefined
+        ? options.enableWrite && !current.acp.defaults.readonlyOnly
+        : existing?.permission.allowWrite ?? !current.acp.defaults.readonlyOnly;
+
+    const entry: AcpAgentEntry = {
+      ...suggested,
+      enabled: true,
+      cwdPolicy: existing?.cwdPolicy ?? suggested.cwdPolicy,
+      initTimeoutMs: existing?.initTimeoutMs ?? suggested.initTimeoutMs,
+      promptTimeoutMs: existing?.promptTimeoutMs ?? suggested.promptTimeoutMs,
+      idleTimeoutMs: existing?.idleTimeoutMs ?? suggested.idleTimeoutMs,
+      permission: existing?.permission ?? {
+        ...suggested.permission,
+        allowWrite,
+        allowExecute: allowWrite,
+      },
+    };
+
+    this.upsertAcpAgent(entry, options?.setAsDefault === true);
+    return entry;
+  }
+
   async probe(options: {
     readonly kind?: HarnessKind;
     readonly providerId?: string;
