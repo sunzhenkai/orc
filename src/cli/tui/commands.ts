@@ -1,0 +1,232 @@
+import {
+  CombinedAutocompleteProvider,
+  type AutocompleteItem,
+  type AutocompleteProvider,
+  type AutocompleteSuggestions,
+  type SlashCommand,
+} from '@mariozechner/pi-tui';
+import type { HarnessSlashCommand } from 'harnix';
+import type { PromptTemplate } from '../../adapters/workspace/workspace-inspector.js';
+
+export interface OrcCommandMeta {
+  readonly name: string;
+  readonly group: 'Chat' | 'Task' | 'DAG' | 'Agent' | 'System';
+  readonly argumentHint?: string;
+  readonly description: string;
+}
+
+export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
+  // Chat & Navigation
+  { name: 'switch', group: 'Chat', description: 'Quick switcher for domains, tasks, sessions & subtasks (Ctrl+K)' },
+  { name: 'domain', group: 'Chat', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains (picker if no args)' },
+  { name: 'new', group: 'Chat', argumentHint: '[title]', description: 'Start a fresh general chat session' },
+  { name: 'sessions', group: 'Chat', description: 'Browse & resume chat sessions with history replay' },
+  { name: 'use', group: 'Chat', argumentHint: '<session-id>', description: 'Resume a specific chat session by id' },
+  { name: 'promote', group: 'Chat', argumentHint: '[title]', description: 'Promote current chat into a structured 4-section task' },
+
+  // Task & Planning
+  { name: 'task', group: 'Task', argumentHint: '[list|new <title> :: <problem>|use <code>|show|exit]', description: 'Manage structured tasks (picker if no args)' },
+  { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate 4-section plan (or open plan viewer with show / Ctrl+P)' },
+  { name: 'revise', group: 'Task', argumentHint: '<feedback>', description: 'Revise current plan into next version' },
+  { name: 'approve', group: 'Task', description: 'Approve active plan version to unlock /split' },
+
+  // Heterogeneous DAG & Takeover
+  { name: 'split', group: 'DAG', description: 'Split approved plan into a validated subtask DAG' },
+  { name: 'subtasks', group: 'DAG', description: 'Inspect subtask DAG status, dependencies & bindings' },
+  { name: 'assign', group: 'DAG', argumentHint: '[<key> <kind:id[@model]|inherit>]', description: 'Bind distinct agent + model to a subtask (interactive if no args)' },
+  { name: 'run', group: 'DAG', argumentHint: '[concurrency]', description: 'Execute subtask DAG with live progress, handoff & approval' },
+  { name: 'attach', group: 'DAG', argumentHint: '[<key>]', description: 'Take over a subtask agent session directly (picker if no args)' },
+  { name: 'done', group: 'DAG', argumentHint: '[summary]', description: 'Mark attached subtask completed and return to task' },
+  { name: 'back', group: 'DAG', description: 'Exit subtask takeover or task mode back to parent track' },
+  { name: 'retry', group: 'DAG', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed subtask (optionally switching agent/model)' },
+  { name: 'logs', group: 'DAG', argumentHint: '[key]', description: 'Inspect run logs and recorded events' },
+
+  // Agent & Runtime
+  { name: 'model', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Interactive agent & model selector (Ctrl+M)' },
+  { name: 'agent', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Override agent + model for current session' },
+  { name: 'agents', group: 'Agent', description: 'Show configured harnix harnesses, providers & ACP agents' },
+  { name: 'discover', group: 'Agent', description: 'Scan and sync locally installed ACP coding agents' },
+  { name: 'probe', group: 'Agent', argumentHint: '[native|pi|acp]', description: 'Probe harness connectivity & health' },
+  { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort (Shift+Tab)' },
+  { name: 'perm', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
+
+  // Workspace & System
+  { name: 'context', group: 'System', argumentHint: '[on|off|list]', description: 'Inspect or toggle auto-loaded workspace context files & skills' },
+  { name: 'prompt', group: 'System', argumentHint: '<template> [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
+  { name: 'doctor', group: 'System', description: 'Run workspace, credentials, ACP binary & skill collision diagnostics' },
+  { name: 'expand', group: 'System', description: 'Toggle collapsed thinking, tool cards & shell output (Ctrl+O)' },
+  { name: 'clear', group: 'System', description: 'Clear visible message feed (keeps persisted history)' },
+  { name: 'help', group: 'System', description: 'Show keyboard shortcuts & command reference' },
+  { name: 'exit', group: 'System', description: 'Quit orc' },
+];
+
+export interface DynamicCompletionSources {
+  readonly cwd: string;
+  readonly promptTemplates: readonly PromptTemplate[];
+  readonly acpCommands: readonly HarnessSlashCommand[];
+  readonly domainSlugs: readonly string[];
+  readonly taskCodes: readonly string[];
+  readonly subtaskKeys: readonly string[];
+}
+
+/**
+ * Dynamic autocomplete provider combining orc's grouped slash commands,
+ * workspace prompt templates, ACP-advertised slash commands, and @file path lookup.
+ */
+export class OrcAutocompleteProvider implements AutocompleteProvider {
+  private inner: CombinedAutocompleteProvider;
+
+  constructor(initial: DynamicCompletionSources) {
+    this.inner = this.buildProvider(initial);
+  }
+
+  update(sources: DynamicCompletionSources): void {
+    this.inner = this.buildProvider(sources);
+  }
+
+  private buildProvider(sources: DynamicCompletionSources): CombinedAutocompleteProvider {
+    const commands: SlashCommand[] = ORC_SLASH_COMMANDS.map((cmd) => ({
+      name: cmd.name,
+      description: `[${cmd.group}] ${cmd.description}`,
+      ...(cmd.argumentHint ? { argumentHint: cmd.argumentHint } : {}),
+      getArgumentCompletions: (argPrefix: string) =>
+        this.getArgumentCompletions(cmd.name, argPrefix, sources),
+    }));
+
+    // Add prompt templates as `/prompt:<name>` shortcuts
+    for (const tpl of sources.promptTemplates) {
+      commands.push({
+        name: `tpl:${tpl.name}`,
+        description: `[Prompt:${tpl.scope}] ${tpl.description}`,
+        argumentHint: '[args]',
+      });
+    }
+
+    // Merge ACP agent advertised commands (avoid duplicating built-in orc names)
+    const builtInNames = new Set(commands.map((c) => c.name));
+    for (const acpCmd of sources.acpCommands) {
+      const cleanName = acpCmd.name.replace(/^\/+/u, '').trim();
+      if (!cleanName || builtInNames.has(cleanName)) continue;
+      builtInNames.add(cleanName);
+      commands.push({
+        name: cleanName,
+        description: `[ACP] ${acpCmd.description ?? 'Agent slash command'}`,
+        ...(acpCmd.inputHint ? { argumentHint: acpCmd.inputHint } : {}),
+      });
+    }
+
+    return new CombinedAutocompleteProvider(commands, sources.cwd);
+  }
+
+  private getArgumentCompletions(
+    cmdName: string,
+    argPrefix: string,
+    sources: DynamicCompletionSources,
+  ): AutocompleteItem[] | null {
+    const lower = argPrefix.toLowerCase();
+    const filterItems = (items: AutocompleteItem[]): AutocompleteItem[] | null => {
+      const matched = lower
+        ? items.filter(
+            (i) =>
+              i.value.toLowerCase().includes(lower) ||
+              i.label.toLowerCase().includes(lower),
+          )
+        : items;
+      return matched.length > 0 ? matched : null;
+    };
+
+    if (cmdName === 'think') {
+      return filterItems([
+        { value: 'off', label: 'off', description: 'Disable extended reasoning' },
+        { value: 'low', label: 'low', description: 'Fast minimal reasoning' },
+        { value: 'medium', label: 'medium', description: 'Balanced reasoning' },
+        { value: 'high', label: 'high', description: 'Deep reasoning effort' },
+      ]);
+    }
+    if (cmdName === 'perm') {
+      return filterItems([
+        { value: 'readonly', label: 'readonly', description: 'Block all writes & shell execution' },
+        { value: 'ask', label: 'ask', description: 'Prompt interactively for write/exec' },
+        { value: 'auto', label: 'auto', description: 'Auto-approve workspace tool calls' },
+      ]);
+    }
+    if (cmdName === 'context') {
+      return filterItems([
+        { value: 'list', label: 'list', description: 'Show loaded context files, skills & templates' },
+        { value: 'on', label: 'on', description: 'Auto-inject workspace context files' },
+        { value: 'off', label: 'off', description: 'Disable auto context injection' },
+      ]);
+    }
+    if (cmdName === 'probe') {
+      return filterItems([
+        { value: 'native', label: 'native', description: 'Probe native LLM harness' },
+        { value: 'pi', label: 'pi', description: 'Probe pi harness' },
+        { value: 'acp', label: 'acp', description: 'Probe configured ACP coding agents' },
+      ]);
+    }
+    if (cmdName === 'prompt') {
+      return filterItems(
+        sources.promptTemplates.map((t) => ({
+          value: t.name,
+          label: t.name,
+          description: `[${t.scope}] ${t.description}`,
+        })),
+      );
+    }
+    if (cmdName === 'domain') {
+      return filterItems([
+        { value: 'list', label: 'list', description: 'List all domains' },
+        ...sources.domainSlugs.map((slug) => ({
+          value: `use ${slug}`,
+          label: `use ${slug}`,
+          description: `Switch to domain '${slug}'`,
+        })),
+      ]);
+    }
+    if (cmdName === 'task') {
+      return filterItems([
+        { value: 'list', label: 'list', description: 'List tasks in current domain' },
+        { value: 'show', label: 'show', description: 'Show active task overview' },
+        { value: 'exit', label: 'exit', description: 'Return to general chat' },
+        ...sources.taskCodes.map((code) => ({
+          value: `use ${code}`,
+          label: `use ${code}`,
+          description: `Open task ${code}`,
+        })),
+      ]);
+    }
+    if (cmdName === 'attach' || cmdName === 'assign' || cmdName === 'retry' || cmdName === 'logs') {
+      return filterItems(
+        sources.subtaskKeys.map((k) => ({
+          value: k,
+          label: k,
+          description: `Subtask ${k}`,
+        })),
+      );
+    }
+    return null;
+  }
+
+  async getSuggestions(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    options: { signal: AbortSignal; force?: boolean },
+  ): Promise<AutocompleteSuggestions | null> {
+    return this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
+  }
+
+  applyCompletion(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    item: AutocompleteItem,
+    prefix: string,
+  ): { lines: string[]; cursorLine: number; cursorCol: number } {
+    return this.inner.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+  }
+
+  shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {
+    return this.inner.shouldTriggerFileCompletion(lines, cursorLine, cursorCol);
+  }
+}

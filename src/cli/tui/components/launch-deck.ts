@@ -1,0 +1,215 @@
+import type { Component } from '@mariozechner/pi-tui';
+import type { WorkspaceSnapshot } from '../../../adapters/workspace/workspace-inspector.js';
+import type { DiagnosticsReport } from '../../../app/diagnostics-service.js';
+import type { Domain, Session, Task } from '../../../domain/types.js';
+import {
+  buildEmbeddedBorderLine,
+  fitWidth,
+  formatRelativeTime,
+  formatTokenCount,
+  palette,
+} from '../theme.js';
+
+export interface LaunchDeckData {
+  readonly version: string;
+  readonly activeDomain: Domain;
+  readonly domains: readonly Domain[];
+  readonly activeAgentLabel: string;
+  readonly tasks: readonly Task[];
+  readonly recentSessions: readonly Session[];
+  readonly workspace?: WorkspaceSnapshot;
+  readonly diagnostics?: DiagnosticsReport;
+}
+
+function statusBadge(status: Task['status']): string {
+  switch (status) {
+    case 'running':
+      return palette.warn('running');
+    case 'plan_ready':
+      return palette.task('plan_ready');
+    case 'approved':
+      return palette.info('approved');
+    case 'completed':
+      return palette.ok('done');
+    case 'failed':
+      return palette.err('failed');
+    case 'paused':
+      return palette.warn('paused');
+    default:
+      return palette.muted(status);
+  }
+}
+
+/**
+ * Original 3-column Mission Deck header card tailored to orc's multi-domain,
+ * dual-track (Chat + Structured Task DAG) workflow.
+ * Automatically adapts to compact single-column layout below 96 columns.
+ */
+export class LaunchDeckComponent implements Component {
+  private data: LaunchDeckData;
+
+  constructor(data: LaunchDeckData) {
+    this.data = data;
+  }
+
+  update(data: LaunchDeckData): void {
+    this.data = data;
+  }
+
+  invalidate(): void {
+    // Recomputed per width cleanly
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(44, width);
+    const {
+      version,
+      activeDomain,
+      domains,
+      activeAgentLabel,
+      tasks,
+      recentSessions,
+      workspace,
+      diagnostics,
+    } = this.data;
+
+    // Domain strip in top border: [● personal]  work  ...
+    const domainBadges = domains
+      .slice(0, 4)
+      .map((d) =>
+        d.slug === activeDomain.slug
+          ? palette.bold(palette.chat(`[● ${d.slug}]`))
+          : palette.subtle(d.slug),
+      )
+      .join('  ');
+
+    const gitSuffix = workspace?.git
+      ? ` ${palette.subtle('(')}${palette.info(workspace.git.branch)}${
+          workspace.git.dirtyCount > 0 ? palette.warn(` *${workspace.git.dirtyCount}`) : ''
+        }${
+          workspace.git.untrackedCount > 0 ? palette.subtle(` ?${workspace.git.untrackedCount}`) : ''
+        }${palette.subtle(')')}`
+      : '';
+
+    const leftTitle = `${palette.bold(palette.chat('◈ orc'))} ${palette.subtle(`v${version}`)}  ${domainBadges}`;
+    const rightTitle = `${palette.muted(workspace?.displayCwd ?? activeDomain.defaultCwd ?? '.')}${gitSuffix}`;
+
+    const lines: string[] = [];
+    lines.push(
+      buildEmbeddedBorderLine({
+        width: safeWidth,
+        leftCorner: '╭',
+        rightCorner: '╮',
+        leftLabel: leftTitle,
+        rightLabel: rightTitle,
+        borderFn: palette.border,
+      }),
+    );
+
+    // Prepare 3 logical sections
+    const ctxCount = workspace?.contextFiles.length ?? 0;
+    const skillCount = workspace?.skills.length ?? 0;
+    const tplCount = workspace?.promptTemplates.length ?? 0;
+    const ctxTok = workspace ? formatTokenCount(workspace.estimatedContextTokens) : '0';
+
+    const colWorkspace: string[] = [
+      palette.bold(palette.subtle('WORKSPACE')),
+      `${palette.subtle('agent ')}${palette.ink(activeAgentLabel)}`,
+      `${palette.subtle('loaded ')}${palette.ok(`${ctxCount} ctx`)} ${palette.subtle('·')} ${palette.ok(`${skillCount} skills`)} ${palette.subtle('·')} ${palette.ok(`${tplCount} prompts`)}`,
+      `${palette.subtle('context ')}${palette.muted(`~${ctxTok} init tok`)}`,
+    ];
+
+    const openTasks = tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').slice(0, 3);
+    const colTasks: string[] = [palette.bold(palette.subtle('ACTIVE TASKS'))];
+    if (openTasks.length === 0) {
+      colTasks.push(palette.subtle('No active tasks in this domain'));
+      colTasks.push(`${palette.muted('/promote')} ${palette.subtle('or')} ${palette.muted('/task new')}`);
+      colTasks.push(palette.subtle('to enter 4-section plan + DAG flow'));
+    } else {
+      for (const task of openTasks) {
+        const ver = task.activePlanVersion ? palette.subtle(` v${task.activePlanVersion}`) : '';
+        colTasks.push(
+          `${palette.bold(palette.task(task.code))} ${statusBadge(task.status)}${ver} ${palette.ink(task.title)}`,
+        );
+      }
+    }
+
+    const readyAcp = diagnostics?.readyAcpCount ?? 0;
+    const readyProv = diagnostics?.readyProviderCount ?? 0;
+    const colRecent: string[] = [palette.bold(palette.subtle('RECENT & ENGINES'))];
+    if (recentSessions.length === 0) {
+      colRecent.push(palette.subtle('Fresh chat session ready'));
+    } else {
+      for (const ses of recentSessions.slice(0, 2)) {
+        colRecent.push(
+          `${palette.chat('·')} ${palette.ink(ses.title)} ${palette.subtle(`(${formatRelativeTime(ses.updatedAt)})`)}`,
+        );
+      }
+    }
+    colRecent.push(
+      `${palette.subtle('engines ')}${readyAcp > 0 ? palette.ok(`acp:${readyAcp}`) : palette.warn('acp:0')} ${palette.subtle('·')} ${readyProv > 0 ? palette.ok(`prov:${readyProv}`) : palette.subtle('prov:0')}`,
+    );
+
+    const innerWidth = safeWidth - 4; // '│ ' + content + ' │'
+    if (safeWidth >= 96) {
+      // 3-column horizontal deck separated by crisp hairlines
+      const gap = 3; // ' │ '
+      const col1W = Math.floor((innerWidth - gap * 2) * 0.34);
+      const col2W = Math.floor((innerWidth - gap * 2) * 0.36);
+      const col3W = Math.max(10, innerWidth - gap * 2 - col1W - col2W);
+      const rowCount = Math.max(colWorkspace.length, colTasks.length, colRecent.length);
+
+      for (let i = 0; i < rowCount; i += 1) {
+        const c1 = fitWidth(colWorkspace[i] ?? '', col1W);
+        const c2 = fitWidth(colTasks[i] ?? '', col2W);
+        const c3 = fitWidth(colRecent[i] ?? '', col3W);
+        lines.push(
+          `${palette.border('│')} ${c1} ${palette.border('│')} ${c2} ${palette.border('│')} ${c3} ${palette.border('│')}`,
+        );
+      }
+    } else {
+      // Compact stacked layout for narrow terminals
+      for (const row of [...colWorkspace.slice(1, 3), ...colTasks.slice(0, 3), colRecent[colRecent.length - 1]!]) {
+        lines.push(`${palette.border('│')} ${fitWidth(row, innerWidth)} ${palette.border('│')}`);
+      }
+    }
+
+    const shortcuts = `${palette.muted('/')} ${palette.subtle('cmds')}  ${palette.muted('@')} ${palette.subtle('files')}  ${palette.muted('!')} ${palette.subtle('shell')}  ${palette.muted('Ctrl+K')} ${palette.subtle('switch')}  ${palette.muted('Ctrl+M')} ${palette.subtle('model')}  ${palette.muted('Shift+Tab')} ${palette.subtle('think')}`;
+    lines.push(
+      buildEmbeddedBorderLine({
+        width: safeWidth,
+        leftCorner: '╰',
+        rightCorner: '╯',
+        leftLabel: shortcuts,
+        borderFn: palette.border,
+      }),
+    );
+
+    // Startup diagnostics strip right underneath the deck
+    if (diagnostics && diagnostics.items.length > 0) {
+      const visibleItems = diagnostics.items.slice(0, 4);
+      for (const item of visibleItems) {
+        const icon =
+          item.severity === 'error'
+            ? palette.err('✖')
+            : item.severity === 'warn'
+              ? palette.warn('▲')
+              : palette.info('●');
+        const headline =
+          item.severity === 'error' ? palette.err(item.title) : palette.warn(item.title);
+        const hint = item.fixHint ? ` ${palette.subtle('→')} ${palette.muted(item.fixHint)}` : '';
+        lines.push(fitWidth(`  ${icon} ${headline}${hint}`, safeWidth));
+      }
+      if (diagnostics.items.length > visibleItems.length) {
+        lines.push(
+          fitWidth(
+            `  ${palette.subtle(`… +${diagnostics.items.length - visibleItems.length} more — run /doctor for full report`)}`,
+            safeWidth,
+          ),
+        );
+      }
+    }
+
+    return lines;
+  }
+}

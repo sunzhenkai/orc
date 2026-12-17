@@ -9,7 +9,23 @@ import {
   type ProviderKind,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
-import { startChatRepl } from './repl.js';
+import { startChatRepl, type ReplOptions } from './repl.js';
+import { startMissionDeckTui } from './tui/app.js';
+
+async function startInteractiveConsole(
+  app: OrcApp,
+  options: ReplOptions & { readonly plain?: boolean },
+): Promise<void> {
+  const useTui =
+    !options.plain &&
+    process.env['ORC_PLAIN_REPL'] !== '1' &&
+    Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (useTui) {
+    await startMissionDeckTui(app, options);
+    return;
+  }
+  await startChatRepl(app, options);
+}
 
 export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Command {
   const program = new Command();
@@ -28,7 +44,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     }
   }
 
-  // Default command: interactive chat REPL
+  // Default command: interactive Mission Deck TUI (falls back to plain REPL when non-TTY or --plain)
   program
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('-s, --session <id>', 'Resume a chat session')
@@ -36,7 +52,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-m, --model <model>', 'Override model id')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
     .option('--cwd <dir>', 'Working directory override')
-    .option('--thinking', 'Render thinking/reasoning stream')
+    .option('--thinking', 'Expand thinking/tool details by default')
+    .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .action(async (opts) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission as PermissionMode;
@@ -46,13 +63,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               permissionMode,
             })
           : undefined;
-        await startChatRepl(app, {
+        await startInteractiveConsole(app, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           ...(opts.session ? { sessionId: opts.session } : {}),
           ...(binding ? { binding } : {}),
           permissionMode,
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(opts.thinking ? { showThinking: true } : {}),
+          ...(opts.plain ? { plain: true } : {}),
         });
       });
     });
@@ -68,6 +86,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
     .option('--cwd <dir>', 'Working directory override')
     .option('--thinking', 'Render thinking/reasoning stream')
+    .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .option('--json', 'Output structured JSON (one-shot mode)')
     .action(async (message: string | undefined, opts) => {
       await withApp(async (app) => {
@@ -80,13 +99,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           : undefined;
 
         if (!message) {
-          await startChatRepl(app, {
+          await startInteractiveConsole(app, {
             ...(opts.domain ? { domainSlug: opts.domain } : {}),
             ...(opts.session ? { sessionId: opts.session } : {}),
             ...(binding ? { binding } : {}),
             permissionMode,
             ...(opts.cwd ? { cwd: opts.cwd } : {}),
             ...(opts.thinking ? { showThinking: true } : {}),
+            ...(opts.plain ? { plain: true } : {}),
           });
           return;
         }
@@ -997,14 +1017,16 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('attach <taskRef> <subtaskKey> [message]')
     .description('Attach interactively to a subtask agent session, or send a one-shot follow-up')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .option('--json', 'Output JSON (one-shot mode)')
     .action(async (taskRef: string, subtaskKey: string, message: string | undefined, opts) => {
       await withApp(async (app) => {
         if (!message) {
-          await startChatRepl(app, {
+          await startInteractiveConsole(app, {
             taskRef,
             subtaskKey,
             permissionMode: opts.permission as PermissionMode,
+            ...(opts.plain ? { plain: true } : {}),
           });
           return;
         }

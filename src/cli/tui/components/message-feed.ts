@@ -1,0 +1,475 @@
+import { Markdown, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
+import type { HarnessPlanEntry } from 'harnix';
+import type { StoredMessage } from '../../../domain/types.js';
+import {
+  buildMarkdownTheme,
+  fitWidth,
+  formatDurationMs,
+  formatTokenCount,
+  getTrackStyle,
+  palette,
+  renderPanel,
+  type TrackMode,
+} from '../theme.js';
+
+export interface ToolCallItem {
+  readonly id: string;
+  readonly name: string;
+  title?: string;
+  input?: unknown;
+  status: 'running' | 'ok' | 'error';
+  output?: string;
+  startedAt: number;
+  durationMs?: number;
+}
+
+export interface AssistantFeedItem {
+  readonly kind: 'assistant';
+  readonly id: string;
+  agentLabel: string;
+  thinking: string;
+  text: string;
+  tools: ToolCallItem[];
+  planEntries: readonly HarnessPlanEntry[];
+  warnings: string[];
+  tokens?: number;
+  durationMs?: number;
+  status: 'streaming' | 'done' | 'cancelled' | 'error';
+  errorMessage?: string;
+}
+
+export interface UserFeedItem {
+  readonly kind: 'user';
+  readonly id: string;
+  readonly text: string;
+  readonly attachedFiles?: readonly string[];
+  readonly mode: TrackMode;
+}
+
+export interface ShellFeedItem {
+  readonly kind: 'shell';
+  readonly id: string;
+  readonly command: string;
+  readonly injected: boolean;
+  output: string;
+  exitCode?: number;
+  durationMs?: number;
+  running: boolean;
+  truncated?: boolean;
+}
+
+export interface NoticeFeedItem {
+  readonly kind: 'notice';
+  readonly id: string;
+  readonly tone: 'info' | 'ok' | 'warn' | 'err' | 'divider';
+  readonly title: string;
+  readonly body?: string;
+}
+
+export type FeedItem = UserFeedItem | AssistantFeedItem | ShellFeedItem | NoticeFeedItem;
+
+const mdTheme = buildMarkdownTheme();
+
+function formatCompactJson(value: unknown, maxLen = 120): string {
+  if (value === undefined || value === null) return '';
+  try {
+    const raw = typeof value === 'string' ? value : JSON.stringify(value);
+    const single = raw.replace(/\s+/gu, ' ').trim();
+    return single.length > maxLen ? `${single.slice(0, maxLen - 1)}…` : single;
+  } catch {
+    return String(value).slice(0, maxLen);
+  }
+}
+
+export class MessageFeedComponent implements Component {
+  private items: FeedItem[] = [];
+  private expandDetails = false;
+  private mdCache = new Map<string, { text: string; component: Markdown }>();
+  private seq = 0;
+
+  setExpandDetails(expand: boolean): void {
+    this.expandDetails = expand;
+  }
+
+  getExpandDetails(): boolean {
+    return this.expandDetails;
+  }
+
+  clear(): void {
+    this.items = [];
+    this.mdCache.clear();
+  }
+
+  getItems(): readonly FeedItem[] {
+    return this.items;
+  }
+
+  private nextId(prefix: string): string {
+    this.seq += 1;
+    return `${prefix}_${this.seq}`;
+  }
+
+  addUserMessage(text: string, mode: TrackMode, attachedFiles?: readonly string[]): UserFeedItem {
+    const item: UserFeedItem = {
+      kind: 'user',
+      id: this.nextId('usr'),
+      text,
+      mode,
+      ...(attachedFiles && attachedFiles.length > 0 ? { attachedFiles } : {}),
+    };
+    this.items.push(item);
+    return item;
+  }
+
+  startAssistantMessage(agentLabel: string): AssistantFeedItem {
+    const item: AssistantFeedItem = {
+      kind: 'assistant',
+      id: this.nextId('ast'),
+      agentLabel,
+      thinking: '',
+      text: '',
+      tools: [],
+      planEntries: [],
+      warnings: [],
+      status: 'streaming',
+    };
+    this.items.push(item);
+    return item;
+  }
+
+  startShellEntry(command: string, injected: boolean): ShellFeedItem {
+    const item: ShellFeedItem = {
+      kind: 'shell',
+      id: this.nextId('sh'),
+      command,
+      injected,
+      output: '',
+      running: true,
+    };
+    this.items.push(item);
+    return item;
+  }
+
+  addNotice(tone: NoticeFeedItem['tone'], title: string, body?: string): NoticeFeedItem {
+    const item: NoticeFeedItem = {
+      kind: 'notice',
+      id: this.nextId('ntc'),
+      tone,
+      title,
+      ...(body ? { body } : {}),
+    };
+    this.items.push(item);
+    return item;
+  }
+
+  loadHistory(messages: readonly StoredMessage[], mode: TrackMode, label?: string): void {
+    this.clear();
+    if (messages.length === 0) return;
+
+    const recent = messages.slice(-16);
+    if (messages.length > recent.length) {
+      this.addNotice(
+        'divider',
+        `Showing latest ${recent.length} of ${messages.length} messages${label ? ` (${label})` : ''}`,
+      );
+    } else {
+      this.addNotice('divider', `Session History (${recent.length} messages)${label ? ` · ${label}` : ''}`);
+    }
+
+    for (const msg of recent) {
+      if (msg.role === 'user') {
+        this.addUserMessage(msg.content, mode);
+      } else if (msg.role === 'assistant') {
+        const totalTok =
+          msg.usage?.totalTokens ??
+          ((msg.usage?.inputTokens ?? 0) + (msg.usage?.outputTokens ?? 0) || undefined);
+        const item: AssistantFeedItem = {
+          kind: 'assistant',
+          id: this.nextId('hist'),
+          agentLabel: 'assistant',
+          thinking: msg.thinking ?? '',
+          text: msg.content,
+          tools: [],
+          planEntries: [],
+          warnings: [],
+          ...(totalTok ? { tokens: totalTok } : {}),
+          status: 'done',
+        };
+        this.items.push(item);
+      }
+    }
+  }
+
+  private getMarkdownComponent(id: string, text: string): Markdown {
+    const cached = this.mdCache.get(id);
+    if (cached) {
+      if (cached.text !== text) {
+        cached.component.setText(text);
+        cached.text = text;
+      }
+      return cached.component;
+    }
+    const component = new Markdown(text, 0, 0, mdTheme, { color: palette.ink });
+    this.mdCache.set(id, { text, component });
+    return component;
+  }
+
+  invalidate(): void {
+    for (const entry of this.mdCache.values()) {
+      entry.component.invalidate();
+    }
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(40, width);
+    const out: string[] = [];
+
+    for (const item of this.items) {
+      if (item.kind === 'notice') {
+        out.push(...this.renderNotice(item, safeWidth));
+        out.push('');
+        continue;
+      }
+      if (item.kind === 'user') {
+        out.push(...this.renderUser(item, safeWidth));
+        out.push('');
+        continue;
+      }
+      if (item.kind === 'shell') {
+        out.push(...this.renderShell(item, safeWidth));
+        out.push('');
+        continue;
+      }
+      out.push(...this.renderAssistant(item, safeWidth));
+      out.push('');
+    }
+
+    return out;
+  }
+
+  private renderNotice(item: NoticeFeedItem, width: number): string[] {
+    if (item.tone === 'divider') {
+      const label = ` ${item.title} `;
+      const rem = Math.max(4, width - label.length - 4);
+      const half = Math.floor(rem / 2);
+      return [
+        fitWidth(
+          `${palette.border('─'.repeat(half))}${palette.subtle(label)}${palette.border('─'.repeat(Math.max(2, rem - half)))}`,
+          width,
+        ),
+      ];
+    }
+
+    const icon =
+      item.tone === 'ok'
+        ? palette.ok('✓')
+        : item.tone === 'warn'
+          ? palette.warn('▲')
+          : item.tone === 'err'
+            ? palette.err('✖')
+            : palette.info('◆');
+    const titleColor =
+      item.tone === 'ok'
+        ? palette.ok
+        : item.tone === 'warn'
+          ? palette.warn
+          : item.tone === 'err'
+            ? palette.err
+            : palette.ink;
+
+    const lines: string[] = [fitWidth(`  ${icon} ${titleColor(item.title)}`, width)];
+    if (item.body) {
+      for (const raw of item.body.split('\n')) {
+        for (const wrapped of wrapTextWithAnsi(palette.muted(raw), Math.max(20, width - 6))) {
+          lines.push(fitWidth(`    ${wrapped}`, width));
+        }
+      }
+    }
+    return lines;
+  }
+
+  private renderUser(item: UserFeedItem, width: number): string[] {
+    const track = getTrackStyle(item.mode);
+    const bar = track.border('┃');
+    const attachTag =
+      item.attachedFiles && item.attachedFiles.length > 0
+        ? ` ${palette.subtle(`[${item.attachedFiles.map((f) => `@${f}`).join(', ')}]`)}`
+        : '';
+
+    const lines: string[] = [
+      fitWidth(`${bar} ${track.accent(palette.bold('You'))}${attachTag}`, width),
+    ];
+    const bodyWidth = Math.max(20, width - 4);
+    for (const rawLine of item.text.split('\n')) {
+      const wrapped = wrapTextWithAnsi(palette.ink(rawLine), bodyWidth);
+      if (wrapped.length === 0) {
+        lines.push(`${bar} `);
+      } else {
+        for (const w of wrapped) {
+          lines.push(fitWidth(`${bar} ${w}`, width));
+        }
+      }
+    }
+    return lines;
+  }
+
+  private renderShell(item: ShellFeedItem, width: number): string[] {
+    const statusBadge = item.running
+      ? palette.warn('running…')
+      : item.exitCode === 0
+        ? palette.ok('exit 0')
+        : palette.err(`exit ${item.exitCode ?? 1}`);
+    const durPart = item.durationMs !== undefined ? palette.subtle(` · ${formatDurationMs(item.durationMs)}`) : '';
+    const injectPart = item.injected ? ` ${palette.info('· injected')}` : '';
+
+    const rawOutputLines = item.output ? item.output.split('\n') : [];
+    const maxPreview = this.expandDetails ? 80 : 8;
+    const shownLines = rawOutputLines.slice(0, maxPreview);
+    const panelLines: string[] = [];
+
+    if (shownLines.length === 0) {
+      panelLines.push(item.running ? palette.subtle('Executing…') : palette.subtle('(no output)'));
+    } else {
+      for (const l of shownLines) {
+        panelLines.push(palette.muted(l));
+      }
+      if (rawOutputLines.length > shownLines.length) {
+        panelLines.push(
+          palette.subtle(
+            `… +${rawOutputLines.length - shownLines.length} lines (Ctrl+O to expand)`,
+          ),
+        );
+      }
+    }
+
+    return renderPanel({
+      width,
+      lines: panelLines,
+      leftTitle: `${palette.bold(palette.task('$'))} ${palette.ink(item.command)}`,
+      rightTitle: `${statusBadge}${durPart}${injectPart}`,
+      borderFn: item.exitCode && item.exitCode !== 0 ? palette.err : palette.border,
+      paddingX: 1,
+    });
+  }
+
+  private renderAssistant(item: AssistantFeedItem, width: number): string[] {
+    const lines: string[] = [];
+    const metaParts: string[] = [palette.muted(item.agentLabel)];
+    if (item.tokens && item.tokens > 0) metaParts.push(palette.subtle(`${formatTokenCount(item.tokens)} tok`));
+    if (item.durationMs !== undefined) metaParts.push(palette.subtle(formatDurationMs(item.durationMs)));
+    if (item.status === 'streaming') metaParts.push(palette.warn('streaming…'));
+    if (item.status === 'cancelled') metaParts.push(palette.warn('cancelled'));
+    if (item.status === 'error') metaParts.push(palette.err('failed'));
+
+    lines.push(
+      fitWidth(
+        `  ${palette.bold(palette.chat('◈ orc'))} ${palette.subtle('·')} ${metaParts.join(palette.subtle(' · '))}`,
+        width,
+      ),
+    );
+
+    const bodyWidth = Math.max(20, width - 4);
+
+    // 1. Collapsible Thinking block
+    if (item.thinking.trim().length > 0) {
+      const charCount = item.thinking.trim().length;
+      if (!this.expandDetails) {
+        const preview = item.thinking.replace(/\s+/gu, ' ').trim().slice(0, 64);
+        lines.push(
+          fitWidth(
+            `    ${palette.thought('▸ Thinking')} ${palette.subtle(`(${charCount} chars · Ctrl+O)`)} ${palette.faint(preview)}`,
+            width,
+          ),
+        );
+      } else {
+        lines.push(fitWidth(`    ${palette.thought('▾ Thinking')} ${palette.subtle(`(${charCount} chars)`)}`, width));
+        for (const raw of item.thinking.trim().split('\n')) {
+          for (const w of wrapTextWithAnsi(palette.italic(palette.subtle(raw)), Math.max(16, bodyWidth - 4))) {
+            lines.push(fitWidth(`      ${palette.thought('│')} ${w}`, width));
+          }
+        }
+      }
+    }
+
+    // 2. Collapsible Tool execution cards
+    if (item.tools.length > 0) {
+      for (const tool of item.tools) {
+        const icon =
+          tool.status === 'running'
+            ? palette.warn('◐')
+            : tool.status === 'ok'
+              ? palette.ok('✓')
+              : palette.err('✗');
+        const arrow = this.expandDetails ? palette.subtle('▾') : palette.subtle('▸');
+        const argPreview = tool.title ?? formatCompactJson(tool.input, 56);
+        const dur =
+          tool.durationMs !== undefined
+            ? palette.subtle(` · ${formatDurationMs(tool.durationMs)}`)
+            : tool.status === 'running'
+              ? palette.subtle(` · ${formatDurationMs(Date.now() - tool.startedAt)}`)
+              : '';
+
+        lines.push(
+          fitWidth(
+            `    ${arrow} ${icon} ${palette.bold(palette.info(tool.name))}${argPreview ? ` ${palette.muted(argPreview)}` : ''}${dur}`,
+            width,
+          ),
+        );
+
+        if (this.expandDetails) {
+          if (tool.input !== undefined) {
+            lines.push(
+              fitWidth(`        ${palette.subtle('in:')} ${palette.faint(formatCompactJson(tool.input, 100))}`, width),
+            );
+          }
+          if (tool.output) {
+            const outLines = tool.output.split('\n').slice(0, 8);
+            for (const ol of outLines) {
+              lines.push(fitWidth(`        ${palette.border('│')} ${palette.muted(ol)}`, width));
+            }
+            const totalOutLines = tool.output.split('\n').length;
+            if (totalOutLines > 8) {
+              lines.push(fitWidth(`        ${palette.subtle(`… +${totalOutLines - 8} lines`)}`, width));
+            }
+          }
+        }
+      }
+    }
+
+    // 3. ACP internal plan entries (from plan.updated)
+    if (item.planEntries.length > 0) {
+      lines.push(fitWidth(`    ${palette.task('◈ Agent Plan')}`, width));
+      for (const entry of item.planEntries.slice(0, 8)) {
+        const st = entry.status.toLowerCase();
+        const mark =
+          st === 'completed' || st === 'done'
+            ? palette.ok('✓')
+            : st === 'in_progress' || st === 'running'
+              ? palette.warn('◐')
+              : palette.subtle('○');
+        lines.push(fitWidth(`      ${mark} ${palette.muted(entry.content)}`, width));
+      }
+    }
+
+    // 4. Markdown body
+    if (item.text.trim().length > 0) {
+      const md = this.getMarkdownComponent(item.id, item.text);
+      const rendered = md.render(bodyWidth);
+      for (const line of rendered) {
+        lines.push(fitWidth(`    ${line}`, width));
+      }
+    } else if (item.status === 'streaming') {
+      lines.push(fitWidth(`    ${palette.subtle('…')}`, width));
+    }
+
+    // 5. Warnings & errors
+    for (const w of item.warnings) {
+      lines.push(fitWidth(`    ${palette.warn(`▲ ${w}`)}`, width));
+    }
+    if (item.errorMessage) {
+      lines.push(fitWidth(`    ${palette.err(`✖ ${item.errorMessage}`)}`, width));
+    }
+
+    return lines;
+  }
+}
