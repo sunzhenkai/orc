@@ -1,11 +1,14 @@
 import {
   Editor,
+  getKeybindings,
+  type AutocompleteItem,
   type AutocompleteProvider,
   type Component,
   type Focusable,
   type TUI,
 } from '@mariozechner/pi-tui';
 import type { PermissionMode, ReasoningEffort } from '../../../domain/types.js';
+import { extractSlashTriggerContext, isSkillAutocompleteItem } from '../commands.js';
 import {
   buildEditorTheme,
   buildEmbeddedBorderLine,
@@ -19,6 +22,182 @@ import {
 
 const BORDER_SENTINEL = '\u0000ORC_BORDER\u0000';
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
+// eslint-disable-next-line no-control-regex
+const ESCAPE_OR_CURSOR_REGEX = /\x1b_[^\x07]*\x07|\x1b\[7m([\s\S]*?)\x1b\[0m|\x1b\[[0-9;?]*[A-Za-z]/gu;
+const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(])(\$[A-Za-z0-9][A-Za-z0-9_.:-]*)/gu;
+
+interface PiEditorInternalAccess {
+  autocompleteList?: { getSelectedItem?: () => AutocompleteItem | null };
+  tryTriggerAutocomplete?: (explicitTab?: boolean) => void;
+}
+
+interface ParsedRenderSegment {
+  readonly text: string;
+  readonly isCursor: boolean;
+  readonly leadingEscapes: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+function findKnownSkillRanges(
+  plain: string,
+  knownSkillNames: ReadonlySet<string>,
+): Array<{ readonly start: number; readonly end: number }> {
+  if (knownSkillNames.size === 0 || !plain.includes('$')) return [];
+  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
+  SKILL_TOKEN_MATCH_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SKILL_TOKEN_MATCH_REGEX.exec(plain)) !== null) {
+    const rawToken = match[1];
+    if (!rawToken) continue;
+    const trimmed = rawToken.replace(/[),.:;!?]+$/u, '');
+    const skillName = trimmed.slice(1);
+    if (!skillName || !knownSkillNames.has(skillName)) continue;
+    const tokenStart = match.index + match[0].indexOf(rawToken);
+    ranges.push({ start: tokenStart, end: tokenStart + trimmed.length });
+  }
+  return ranges;
+}
+
+/**
+ * Highlights known `$skill-name` tokens inside a plain (un-styled) text line.
+ */
+export function highlightSkillTokensInPlainText(
+  text: string,
+  knownSkillNames: ReadonlySet<string>,
+  baseColor: (s: string) => string = (s) => s,
+): string {
+  const ranges = findKnownSkillRanges(text, knownSkillNames);
+  if (ranges.length === 0) return baseColor(text);
+
+  let out = '';
+  let cursor = 0;
+  for (const r of ranges) {
+    if (r.start > cursor) {
+      out += baseColor(text.slice(cursor, r.start));
+    }
+    out += palette.skillToken(text.slice(r.start, r.end));
+    cursor = r.end;
+  }
+  if (cursor < text.length) {
+    out += baseColor(text.slice(cursor));
+  }
+  return out;
+}
+
+/**
+ * Highlights known `$skill-name` tokens in a rendered pi-tui Editor line while preserving
+ * hardware cursor markers (APC `\x1b_pi:c\x07`), reverse-video cursor cells (`\x1b[7m...\x1b[0m`),
+ * and exact visible column widths across ASCII and CJK text.
+ */
+export function highlightSkillTokensInEditorLine(
+  renderedLine: string,
+  knownSkillNames: ReadonlySet<string>,
+): string {
+  if (knownSkillNames.size === 0 || !renderedLine.includes('$')) {
+    return renderedLine;
+  }
+
+  const segments: ParsedRenderSegment[] = [];
+  let plain = '';
+  let pendingEscapes = '';
+  let lastIndex = 0;
+
+  ESCAPE_OR_CURSOR_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ESCAPE_OR_CURSOR_REGEX.exec(renderedLine)) !== null) {
+    if (match.index > lastIndex) {
+      const chunk = renderedLine.slice(lastIndex, match.index);
+      const start = plain.length;
+      plain += chunk;
+      segments.push({
+        text: chunk,
+        isCursor: false,
+        leadingEscapes: pendingEscapes,
+        start,
+        end: plain.length,
+      });
+      pendingEscapes = '';
+    }
+
+    const full = match[0];
+    const cursorContent = match[1];
+    if (cursorContent !== undefined) {
+      const start = plain.length;
+      plain += cursorContent;
+      segments.push({
+        text: cursorContent,
+        isCursor: true,
+        leadingEscapes: pendingEscapes,
+        start,
+        end: plain.length,
+      });
+      pendingEscapes = '';
+    } else {
+      pendingEscapes += full;
+    }
+
+    lastIndex = match.index + full.length;
+  }
+
+  if (lastIndex < renderedLine.length) {
+    const chunk = renderedLine.slice(lastIndex);
+    const start = plain.length;
+    plain += chunk;
+    segments.push({
+      text: chunk,
+      isCursor: false,
+      leadingEscapes: pendingEscapes,
+      start,
+      end: plain.length,
+    });
+    pendingEscapes = '';
+  }
+
+  const ranges = findKnownSkillRanges(plain, knownSkillNames);
+  if (ranges.length === 0) {
+    return renderedLine;
+  }
+
+  let out = '';
+  for (const seg of segments) {
+    if (seg.isCursor) {
+      const inSkill = ranges.some((r) => seg.start < r.end && seg.end > r.start);
+      const cell = inSkill ? palette.skillToken(seg.text) : seg.text;
+      out += `${seg.leadingEscapes}\x1b[7m${cell}\x1b[0m`;
+      continue;
+    }
+
+    out += seg.leadingEscapes;
+    let localPos = seg.start;
+    for (const r of ranges) {
+      if (r.end <= localPos || r.start >= seg.end) continue;
+      const overlapStart = Math.max(localPos, r.start);
+      const overlapEnd = Math.min(seg.end, r.end);
+      if (overlapStart > localPos) {
+        out += seg.text.slice(localPos - seg.start, overlapStart - seg.start);
+      }
+      out += palette.skillToken(seg.text.slice(overlapStart - seg.start, overlapEnd - seg.start));
+      localPos = overlapEnd;
+    }
+    if (localPos < seg.end) {
+      out += seg.text.slice(localPos - seg.start);
+    }
+  }
+
+  return out + pendingEscapes;
+}
+
+function isSlashRetriggerKey(data: string): boolean {
+  if (!data) return false;
+  // Backspace
+  if (data === '\x7f' || data === '\b') return true;
+  // Ignore escape sequences and control characters (e.g. Esc, arrows, Ctrl+*)
+  if (data.startsWith('\x1b')) return false;
+  const code = data.charCodeAt(0);
+  if (code < 0x20) return false;
+  return true;
+}
 
 export interface ComposerStatus {
   readonly mode: TrackMode;
@@ -66,12 +245,13 @@ function formatPerm(mode: PermissionMode): string {
 /**
  * Framed Mission Composer Dock: embeds mode/agent/effort/permission into the
  * rounded top border and cwd/git/token/telemetry into the bottom border,
- * wrapping pi-tui's Editor (multiline, bracketed paste, IME cursor, / and @ autocomplete).
+ * wrapping pi-tui's Editor (multiline, bracketed paste, IME cursor, / cmds & skills, @ files).
  */
 export class ComposerDockComponent implements Component, Focusable {
   readonly editor: Editor;
   private status: ComposerStatus;
   private spinnerTick = 0;
+  private skillNames = new Set<string>();
 
   constructor(tui: TUI, initialStatus: ComposerStatus) {
     this.status = initialStatus;
@@ -94,6 +274,10 @@ export class ComposerDockComponent implements Component, Focusable {
     this.editor.setAutocompleteProvider(provider);
   }
 
+  setSkillNames(names: Iterable<string>): void {
+    this.skillNames = new Set(names);
+  }
+
   updateStatus(patch: Partial<ComposerStatus>): void {
     this.status = { ...this.status, ...patch };
   }
@@ -106,8 +290,41 @@ export class ComposerDockComponent implements Component, Focusable {
     this.editor.invalidate();
   }
 
+  private getSelectedAutocompleteItem(): AutocompleteItem | null {
+    if (!this.editor.isShowingAutocomplete()) return null;
+    const internal = this.editor as unknown as PiEditorInternalAccess;
+    return internal.autocompleteList?.getSelectedItem?.() ?? null;
+  }
+
+  private triggerAutocomplete(): void {
+    const internal = this.editor as unknown as PiEditorInternalAccess;
+    internal.tryTriggerAutocomplete?.(false);
+  }
+
   handleInput(data: string): void {
+    // Prevent pi-tui Editor's default Enter fall-through submit when confirming a skill completion:
+    // selecting a skill replaces `/query` with `$skill-name ` and keeps focus in the editor.
+    if (this.editor.isShowingAutocomplete() && getKeybindings().matches(data, 'tui.select.confirm')) {
+      const selected = this.getSelectedAutocompleteItem();
+      if (isSkillAutocompleteItem(selected)) {
+        this.editor.handleInput('\t');
+        return;
+      }
+    }
+
     this.editor.handleInput(data);
+
+    // Enable `/` skill filtering inline (after whitespace or `(`) and on subsequent lines,
+    // which pi-tui's stock Editor does not auto-trigger.
+    if (!this.editor.isShowingAutocomplete() && isSlashRetriggerKey(data)) {
+      const cursor = this.editor.getCursor();
+      const lines = this.editor.getLines();
+      const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
+      const slashCtx = extractSlashTriggerContext(cursor.line, textBeforeCursor);
+      if (slashCtx && (slashCtx.atLineStart || this.skillNames.size > 0)) {
+        this.triggerAutocomplete();
+      }
+    }
   }
 
   render(width: number): string[] {
@@ -164,9 +381,10 @@ export class ComposerDockComponent implements Component, Focusable {
         let content = bodyLines[i]!;
         if (isEmpty && i === 0 && !this.status.busy) {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
-          const hint = palette.faint('Ask anything · / commands · @ file · ! shell');
+          const hint = palette.faint('Ask anything · / cmds & skills · @ file · ! shell');
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {
+          content = highlightSkillTokensInEditorLine(content, this.skillNames);
           content = fitWidth(content, contentAvail);
         }
         out.push(`${track.border('│')} ${prefix}${content} ${track.border('│')}`);

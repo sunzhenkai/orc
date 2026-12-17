@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { HarnessTool } from 'harnix';
@@ -8,18 +9,71 @@ const execFileAsync = promisify(execFile);
 const MAX_READ_BYTES = 128 * 1024;
 const MAX_CMD_OUTPUT_BYTES = 64 * 1024;
 
-function resolveScopedPath(cwd: string, target: string): string {
+function expandTilde(target: string, homeDir: string): string {
+  if (target === '~') return homeDir;
+  if (target.startsWith('~/') || target.startsWith(`~${path.sep}`)) {
+    return path.join(homeDir, target.slice(2));
+  }
+  return target;
+}
+
+function isWithinRoot(candidate: string, root: string): boolean {
+  return candidate === root || candidate.startsWith(`${root}${path.sep}`);
+}
+
+async function safeRealpath(targetPath: string): Promise<string> {
+  try {
+    return await fs.realpath(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function resolveWriteScopedPath(cwd: string, target: string): string {
   const root = path.resolve(cwd);
   const resolved = path.resolve(root, target);
-  if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
+  if (!isWithinRoot(resolved, root)) {
     throw new Error(`Path '${target}' escapes workspace root '${root}'`);
   }
+  return resolved;
+}
+
+async function resolveReadScopedPath(
+  cwd: string,
+  target: string,
+  readonlyAllowedRoots: readonly string[],
+  homeDir: string,
+): Promise<string> {
+  const root = path.resolve(cwd);
+  const expanded = expandTilde(target.trim(), homeDir);
+  const resolved = path.isAbsolute(expanded)
+    ? path.resolve(expanded)
+    : path.resolve(root, expanded);
+
+  const logicalRoots = [root, ...readonlyAllowedRoots.map((r) => path.resolve(r))];
+  const realRoots = await Promise.all(logicalRoots.map((r) => safeRealpath(r)));
+  const allAllowedRoots = [...new Set([...logicalRoots, ...realRoots])];
+
+  const logicalOk = allAllowedRoots.some((allowed) => isWithinRoot(resolved, allowed));
+  if (!logicalOk) {
+    throw new Error(`Path '${target}' escapes workspace root '${root}'`);
+  }
+
+  // Also verify realpath so symlinks inside allowed directories cannot escape to arbitrary system files
+  const resolvedReal = await safeRealpath(resolved);
+  const realOk = allAllowedRoots.some((allowed) => isWithinRoot(resolvedReal, allowed));
+  if (!realOk) {
+    throw new Error(`Path '${target}' escapes allowed roots via symlink`);
+  }
+
   return resolved;
 }
 
 export interface LocalToolsOptions {
   readonly cwd: string;
   readonly allowWriteAndExec?: boolean;
+  readonly readonlyAllowedRoots?: readonly string[];
+  readonly homeDir?: string;
 }
 
 /**
@@ -29,14 +83,20 @@ export interface LocalToolsOptions {
  */
 export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTool[] {
   const root = path.resolve(options.cwd);
+  const homeDir = path.resolve(options.homeDir ?? os.homedir());
+  const readonlyAllowedRoots = options.readonlyAllowedRoots ?? [];
 
   const readFileTool: HarnessTool = {
     name: 'read_file',
-    description: 'Read a UTF-8 text file inside the task workspace directory.',
+    description:
+      'Read a UTF-8 text file inside the task workspace directory or any discovered agent skill directory (read-only).',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Relative path inside workspace' },
+        path: {
+          type: 'string',
+          description: 'Relative path inside workspace, or absolute/~/ path to a discovered skill file',
+        },
       },
       required: ['path'],
     },
@@ -44,7 +104,7 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
       const rel = typeof args['path'] === 'string' ? args['path'] : '';
       if (!rel.trim()) return { content: 'Missing required argument: path', isError: true };
       try {
-        const full = resolveScopedPath(root, rel);
+        const full = await resolveReadScopedPath(root, rel, readonlyAllowedRoots, homeDir);
         const stat = await fs.stat(full);
         if (!stat.isFile()) return { content: `Not a file: ${rel}`, isError: true };
         const buf = await fs.readFile(full);
@@ -62,17 +122,21 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
 
   const listDirTool: HarnessTool = {
     name: 'list_dir',
-    description: 'List files and subdirectories inside the task workspace directory.',
+    description:
+      'List files and subdirectories inside the task workspace directory or a discovered agent skill directory (read-only).',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Relative directory path (defaults to ".")' },
+        path: {
+          type: 'string',
+          description: 'Relative directory path (defaults to "."), or path inside a discovered skill directory',
+        },
       },
     },
     async execute(args) {
       const rel = typeof args['path'] === 'string' && args['path'].trim() ? args['path'] : '.';
       try {
-        const full = resolveScopedPath(root, rel);
+        const full = await resolveReadScopedPath(root, rel, readonlyAllowedRoots, homeDir);
         const entries = await fs.readdir(full, { withFileTypes: true });
         const lines = entries
           .filter((e) => e.name !== 'node_modules' && e.name !== '.git')
@@ -106,7 +170,7 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
           return { content: 'Missing required arguments: path, content', isError: true };
         }
         try {
-          const full = resolveScopedPath(root, rel);
+          const full = resolveWriteScopedPath(root, rel);
           await fs.mkdir(path.dirname(full), { recursive: true });
           await fs.writeFile(full, content, 'utf8');
           return { content: `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${rel}`, isError: false };

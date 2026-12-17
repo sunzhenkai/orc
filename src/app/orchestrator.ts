@@ -575,9 +575,11 @@ export class Orchestrator {
     subtaskKey: string,
     message: string,
     options?: {
+      readonly displayInput?: string;
       readonly overrideBinding?: AgentBinding;
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
+      readonly injectWorkspaceContext?: boolean;
       readonly systemPromptOverride?: string;
       readonly signal?: AbortSignal;
       readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
@@ -593,9 +595,13 @@ export class Orchestrator {
     return this.chat.sendMessage({
       sessionId: subtask.sessionId,
       input: message,
+      ...(options?.displayInput !== undefined ? { displayInput: options.displayInput } : {}),
       ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
       ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
       ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options?.injectWorkspaceContext !== undefined
+        ? { injectWorkspaceContext: options.injectWorkspaceContext }
+        : {}),
       ...(options?.systemPromptOverride ? { systemPromptOverride: options.systemPromptOverride } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onEvent ? { onEvent: options.onEvent } : {}),

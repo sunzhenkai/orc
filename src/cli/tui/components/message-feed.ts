@@ -11,6 +11,7 @@ import {
   renderPanel,
   type TrackMode,
 } from '../theme.js';
+import { highlightSkillTokensInPlainText } from './composer-dock.js';
 
 export interface ToolCallItem {
   readonly id: string;
@@ -43,6 +44,7 @@ export interface UserFeedItem {
   readonly id: string;
   readonly text: string;
   readonly attachedFiles?: readonly string[];
+  readonly activatedSkills?: readonly string[];
   readonly mode: TrackMode;
 }
 
@@ -109,13 +111,19 @@ export class MessageFeedComponent implements Component {
     return `${prefix}_${this.seq}`;
   }
 
-  addUserMessage(text: string, mode: TrackMode, attachedFiles?: readonly string[]): UserFeedItem {
+  addUserMessage(
+    text: string,
+    mode: TrackMode,
+    attachedFiles?: readonly string[],
+    activatedSkills?: readonly string[],
+  ): UserFeedItem {
     const item: UserFeedItem = {
       kind: 'user',
       id: this.nextId('usr'),
       text,
       mode,
       ...(attachedFiles && attachedFiles.length > 0 ? { attachedFiles } : {}),
+      ...(activatedSkills && activatedSkills.length > 0 ? { activatedSkills } : {}),
     };
     this.items.push(item);
     return item;
@@ -293,17 +301,26 @@ export class MessageFeedComponent implements Component {
   private renderUser(item: UserFeedItem, width: number): string[] {
     const track = getTrackStyle(item.mode);
     const bar = track.border('┃');
+    const skillTag =
+      item.activatedSkills && item.activatedSkills.length > 0
+        ? ` ${palette.subtle('[')}${item.activatedSkills.map((s) => palette.skillToken(`$${s}`)).join(palette.subtle(', '))}${palette.subtle(']')}`
+        : '';
     const attachTag =
       item.attachedFiles && item.attachedFiles.length > 0
         ? ` ${palette.subtle(`[${item.attachedFiles.map((f) => `@${f}`).join(', ')}]`)}`
         : '';
 
     const lines: string[] = [
-      fitWidth(`${bar} ${track.accent(palette.bold('You'))}${attachTag}`, width),
+      fitWidth(`${bar} ${track.accent(palette.bold('You'))}${skillTag}${attachTag}`, width),
     ];
+    const knownSkillSet = new Set(item.activatedSkills ?? []);
     const bodyWidth = Math.max(20, width - 4);
     for (const rawLine of item.text.split('\n')) {
-      const wrapped = wrapTextWithAnsi(palette.ink(rawLine), bodyWidth);
+      const styledLine =
+        knownSkillSet.size > 0
+          ? highlightSkillTokensInPlainText(rawLine, knownSkillSet, palette.ink)
+          : palette.ink(rawLine);
+      const wrapped = wrapTextWithAnsi(styledLine, bodyWidth);
       if (wrapped.length === 0) {
         lines.push(`${bar} `);
       } else {

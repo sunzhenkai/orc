@@ -56,6 +56,7 @@ export interface ExecuteAgentRequest {
   readonly settings: HarnixSettings;
   readonly provider?: ProviderConfig;
   readonly tools?: readonly HarnessTool[];
+  readonly readonlyAllowedRoots?: readonly string[];
   readonly reasoningEffort?: ReasoningEffort;
   readonly extraEnvPassthrough?: readonly string[];
   readonly signal?: AbortSignal;
@@ -391,6 +392,9 @@ export class HarnixBridge implements AgentExecutionPort {
         createLocalWorkspaceTools({
           cwd: request.cwd,
           allowWriteAndExec: permissionMode !== 'readonly',
+          ...(request.readonlyAllowedRoots && request.readonlyAllowedRoots.length > 0
+            ? { readonlyAllowedRoots: request.readonlyAllowedRoots }
+            : {}),
         });
 
       const effectiveSettings: HarnixSettings =

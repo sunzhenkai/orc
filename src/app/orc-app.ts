@@ -56,12 +56,12 @@ export class OrcApp {
       acpModelCache,
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     });
-    this.chat = new ChatService(this.store, this.domains, this.agents, this.bridge);
-    this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
-    this.orchestrator = new Orchestrator(this.store, this.agents, this.chat, this.planner);
     this.workspace = new WorkspaceService(
       options.homeDir ? { homeDir: options.homeDir } : undefined,
     );
+    this.chat = new ChatService(this.store, this.domains, this.agents, this.bridge, this.workspace);
+    this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
+    this.orchestrator = new Orchestrator(this.store, this.agents, this.chat, this.planner);
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
   }
 

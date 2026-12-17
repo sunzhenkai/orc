@@ -1,0 +1,663 @@
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { CURSOR_MARKER, visibleWidth, type Terminal } from '@mariozechner/pi-tui';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
+import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
+import { createLocalWorkspaceTools } from '../src/adapters/tools/local-tools.js';
+import {
+  discoverContextFiles,
+  discoverSkills,
+  resolveSkillReferences,
+} from '../src/adapters/workspace/workspace-inspector.js';
+import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
+import { OrcTuiController } from '../src/cli/tui/app.js';
+import { highlightSkillTokensInEditorLine } from '../src/cli/tui/components/composer-dock.js';
+import { FakeBridge } from './helpers/fake-bridge.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
+}
+
+class MemoryTerminal implements Terminal {
+  columns: number;
+  rows: number;
+  readonly kittyProtocolActive = false;
+  readonly writes: string[] = [];
+  private onInput?: (data: string) => void;
+  private onResize?: () => void;
+
+  constructor(columns = 120, rows = 36) {
+    this.columns = columns;
+    this.rows = rows;
+  }
+
+  start(onInput: (data: string) => void, onResize: () => void): void {
+    this.onInput = onInput;
+    this.onResize = onResize;
+  }
+
+  stop(): void {
+    this.onInput = undefined;
+    this.onResize = undefined;
+  }
+
+  sendInput(data: string): void {
+    this.onInput?.(data);
+  }
+
+  async drainInput(): Promise<void> {}
+  write(data: string): void {
+    this.writes.push(data);
+  }
+  moveBy(): void {}
+  hideCursor(): void {}
+  showCursor(): void {}
+  clearLine(): void {}
+  clearFromCursor(): void {}
+  clearScreen(): void {}
+  setTitle(): void {}
+  setProgress(): void {}
+}
+
+function startCapturingOpenAiServer(): Promise<{
+  readonly baseUrl: string;
+  readonly requests: Array<{
+    readonly model?: string;
+    readonly messages: Array<{ readonly role: string; readonly content: unknown }>;
+  }>;
+  readonly close: () => Promise<void>;
+}> {
+  const requests: Array<{
+    readonly model?: string;
+    readonly messages: Array<{ readonly role: string; readonly content: unknown }>;
+  }> = [];
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        model?: string;
+        stream?: boolean;
+        messages?: Array<{ role: string; content: unknown }>;
+      };
+      requests.push({
+        ...(body.model ? { model: body.model } : {}),
+        messages: body.messages ?? [],
+      });
+
+      if (body.stream) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        const chunk1 = {
+          id: 'chatcmpl-skill',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: body.model ?? 'mock-model',
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: 'Acknowledged with loaded context and skills.' },
+              finish_reason: null,
+            },
+          ],
+        };
+        const chunk2 = {
+          id: 'chatcmpl-skill',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: body.model ?? 'mock-model',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+        };
+        res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
+        res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-skill',
+          object: 'chat.completion',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        }),
+      );
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number };
+      resolve({
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        requests,
+        close: () => new Promise<void>((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+const CAPTURING_ACP_SCRIPT = `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const logFile = process.env.ORC_ACP_LOG_FILE;
+const rl = readline.createInterface({ input: process.stdin });
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'CaptureAcpAgent', version: '0.1.0' },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+  } else if (method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: { sessionId: 'acp_capture_1' },
+    });
+  } else if (method === 'session/prompt') {
+    const promptBlocks = params?.prompt ?? [];
+    const text = promptBlocks.map((b) => b.text ?? '').join('\\n');
+    if (logFile) {
+      fs.appendFileSync(logFile, JSON.stringify({ prompt: text }) + '\\n', 'utf8');
+    }
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'ACP turn processed.' },
+        },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: { stopReason: 'end_turn' },
+    });
+  }
+});
+`;
+
+async function waitTick(ms = 30): Promise<void> {
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+const originalTerm = process.env['TERM'];
+const originalNoColor = process.env['NO_COLOR'];
+
+beforeEach(() => {
+  process.env['TERM'] = 'xterm-256color';
+  delete process.env['NO_COLOR'];
+});
+
+afterEach(async () => {
+  if (originalTerm === undefined) delete process.env['TERM'];
+  else process.env['TERM'] = originalTerm;
+  if (originalNoColor === undefined) delete process.env['NO_COLOR'];
+  else process.env['NO_COLOR'] = originalNoColor;
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / skill UX', () => {
+  it('discovers ancestor + global AGENTS.md and multi-source skills, deduplicating symlink mirrors cleanly', async () => {
+    const repoRoot = await makeTempDir('orc-s9-repo-');
+    const subDir = path.join(repoRoot, 'packages', 'app');
+    const fakeHome = await makeTempDir('orc-s9-home-');
+
+    await fs.mkdir(path.join(repoRoot, '.git'), { recursive: true });
+    await fs.mkdir(subDir, { recursive: true });
+
+    // Global & nested AGENTS.md + byte-identical global CLAUDE.md mirror (e.g. synced by dotfiles)
+    await fs.mkdir(path.join(fakeHome, '.agents'), { recursive: true });
+    await fs.mkdir(path.join(fakeHome, '.claude'), { recursive: true });
+    await fs.writeFile(path.join(fakeHome, '.agents', 'AGENTS.md'), 'GLOBAL_AGENT_RULE\n');
+    await fs.writeFile(path.join(fakeHome, '.claude', 'CLAUDE.md'), 'GLOBAL_AGENT_RULE\n');
+    await fs.writeFile(path.join(repoRoot, 'AGENTS.md'), 'ROOT_AGENT_RULE\n');
+    await fs.writeFile(path.join(subDir, 'AGENTS.md'), 'SUBDIR_AGENT_RULE\n');
+
+    // Project skills at repo root (.agents/skills) + symlink mirror (.claude/skills -> .agents/skills)
+    await fs.mkdir(path.join(repoRoot, '.agents', 'skills', 'repo-guide'), { recursive: true });
+    await fs.writeFile(
+      path.join(repoRoot, '.agents', 'skills', 'repo-guide', 'SKILL.md'),
+      ['---', 'name: repo-guide', 'description: >', '  Multi-line repository', '  guidance skill.', '---', '# Repo Guide', 'Follow root conventions.'].join('\n'),
+    );
+    await fs.mkdir(path.join(repoRoot, '.claude'), { recursive: true });
+    await fs.symlink(
+      path.join(repoRoot, '.agents', 'skills'),
+      path.join(repoRoot, '.claude', 'skills'),
+    );
+
+    // Global skills across .agents/skills, identical copy in .claude/skills (no false collision),
+    // .codex/skills, plus a true divergent global duplicate for collision test
+    await fs.mkdir(path.join(fakeHome, '.agents', 'skills', 'global-audit'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.agents', 'skills', 'global-audit', 'SKILL.md'),
+      '---\nname: global-audit\ndescription: Security audit helper\n---\nCheck secrets carefully.',
+    );
+    await fs.mkdir(path.join(fakeHome, '.claude', 'skills', 'global-audit'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.claude', 'skills', 'global-audit', 'SKILL.md'),
+      '---\nname: global-audit\ndescription: Security audit helper\n---\nCheck secrets carefully.',
+    );
+    await fs.mkdir(path.join(fakeHome, '.codex', 'skills', 'codex-helper'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.codex', 'skills', 'codex-helper', 'SKILL.md'),
+      '---\nname: codex-helper\ndescription: Codex universal skill\n---\nUse codex workflow.',
+    );
+    await fs.mkdir(path.join(fakeHome, '.agents', 'skills', 'repo-guide'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.agents', 'skills', 'repo-guide', 'SKILL.md'),
+      '---\nname: repo-guide\ndescription: Global shadowed version\n---\nShadowed.',
+    );
+
+    const ctxFiles = await discoverContextFiles(subDir, { homeDir: fakeHome });
+    // Symlinked global CLAUDE.md must be deduplicated; order is global -> root -> subdir
+    expect(ctxFiles.map((f) => [f.scope, path.basename(path.dirname(f.path)), path.basename(f.path)])).toEqual([
+      ['global', '.agents', 'AGENTS.md'],
+      ['project', path.basename(repoRoot), 'AGENTS.md'],
+      ['project', 'app', 'AGENTS.md'],
+    ]);
+
+    const { skills, collisions } = await discoverSkills(subDir, { homeDir: fakeHome });
+    expect(skills.map((s) => s.name)).toEqual(['codex-helper', 'global-audit', 'repo-guide']);
+    expect(skills.find((s) => s.name === 'repo-guide')?.scope).toBe('project');
+    expect(skills.find((s) => s.name === 'repo-guide')?.description).toBe(
+      'Multi-line repository guidance skill.',
+    );
+    // Only the true physical duplicate (global repo-guide) should collide; symlink mirror must NOT collide
+    expect(collisions).toHaveLength(1);
+    expect(collisions[0]?.name).toBe('repo-guide');
+
+    // Explicit $skill resolution expands known skills only and ignores $HOME / $PATH / $100
+    const resolved = await resolveSkillReferences(
+      subDir,
+      'Please run $global-audit with $HOME and $100 budget',
+      { skills },
+    );
+    expect(resolved.references.map((r) => r.skill.name)).toEqual(['global-audit']);
+    expect(resolved.augmentedInput).toContain('<activated_skill name="global-audit"');
+    expect(resolved.augmentedInput).toContain('Check secrets carefully.');
+  });
+
+  it('allows read_file/list_dir on discovered skill roots (read-only) while keeping write_file locked to cwd', async () => {
+    const workspaceDir = await makeTempDir('orc-s9-tools-ws-');
+    const fakeHome = await makeTempDir('orc-s9-tools-home-');
+    const skillDir = path.join(fakeHome, '.agents', 'skills', 'demo-skill');
+    const secretOutsideDir = await makeTempDir('orc-s9-tools-outside-');
+
+    await fs.mkdir(path.join(skillDir, 'references'), { recursive: true });
+    await fs.writeFile(path.join(skillDir, 'SKILL.md'), '# Demo Skill Body');
+    await fs.writeFile(path.join(skillDir, 'references', 'checklist.md'), '- Check item A');
+    await fs.writeFile(path.join(secretOutsideDir, 'private.txt'), 'TOP_SECRET');
+    await fs.symlink(
+      path.join(secretOutsideDir, 'private.txt'),
+      path.join(skillDir, 'escape-link.txt'),
+    );
+
+    const tools = createLocalWorkspaceTools({
+      cwd: workspaceDir,
+      allowWriteAndExec: true,
+      readonlyAllowedRoots: [skillDir],
+      homeDir: fakeHome,
+    });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const ctx = {
+      runId: 'r1',
+      signal: new AbortController().signal,
+      emitUpdate: async () => {},
+    };
+
+    // Reading via ~/ path & absolute path inside skill root works
+    const readSkill = await byName.get('read_file')!.execute({ path: '~/.agents/skills/demo-skill/SKILL.md' }, ctx);
+    expect(readSkill.isError).toBe(false);
+    expect(readSkill.content).toContain('# Demo Skill Body');
+
+    const readRef = await byName.get('read_file')!.execute(
+      { path: path.join(skillDir, 'references', 'checklist.md') },
+      ctx,
+    );
+    expect(readRef.isError).toBe(false);
+    expect(readRef.content).toContain('Check item A');
+
+    const listSkill = await byName.get('list_dir')!.execute({ path: skillDir }, ctx);
+    expect(listSkill.isError).toBe(false);
+    expect(listSkill.content).toContain('SKILL.md');
+    expect(listSkill.content).toContain('references/');
+
+    // Unrelated outside path and symlink escape from inside skill dir are both blocked
+    const readOutside = await byName.get('read_file')!.execute(
+      { path: path.join(secretOutsideDir, 'private.txt') },
+      ctx,
+    );
+    expect(readOutside.isError).toBe(true);
+
+    const readSymlinkEscape = await byName.get('read_file')!.execute(
+      { path: path.join(skillDir, 'escape-link.txt') },
+      ctx,
+    );
+    expect(readSymlinkEscape.isError).toBe(true);
+    expect(readSymlinkEscape.content).toContain('escapes');
+
+    // write_file remains strictly confined to workspace cwd (cannot mutate skill directory)
+    const writeSkill = await byName.get('write_file')!.execute(
+      { path: path.join(skillDir, 'pwn.txt'), content: 'nope' },
+      ctx,
+    );
+    expect(writeSkill.isError).toBe(true);
+    expect(writeSkill.content).toContain('escapes workspace root');
+  });
+
+  it('loads AGENTS.md + universal skills for native & pi, and universal skills + multi-turn $skill for real ACP', async () => {
+    const projectDir = await makeTempDir('orc-s9-real-proj-');
+    const fakeHome = await makeTempDir('orc-s9-real-home-');
+    const acpLogFile = path.join(projectDir, 'acp-prompts.jsonl');
+    const acpScriptPath = path.join(projectDir, 'capture-acp.mjs');
+
+    await fs.writeFile(path.join(projectDir, 'AGENTS.md'), 'PROJECT_AGENTS_MD_MARKER');
+    await fs.mkdir(path.join(fakeHome, '.agents', 'skills', 'code-audit'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.agents', 'skills', 'code-audit', 'SKILL.md'),
+      '---\nname: code-audit\ndescription: Audit code quality and security\n---\nAUDIT_SKILL_INSTRUCTIONS_V1',
+    );
+    await fs.writeFile(acpScriptPath, CAPTURING_ACP_SCRIPT, 'utf8');
+
+    const mockServer = await startCapturingOpenAiServer();
+    let app: OrcApp | undefined;
+    try {
+      process.env['ORC_ACP_LOG_FILE'] = acpLogFile;
+      app = createOrcApp({
+        dbPath: ':memory:',
+        homeDir: fakeHome,
+        secrets: new MemorySecretStore(),
+      });
+
+      app.agents.addProvider({
+        id: 'mock-openai',
+        name: 'Mock OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: mockServer.baseUrl,
+        apiKey: 'unit-test-key',
+        defaultModel: 'gpt-mock',
+      });
+      app.agents.upsertAcpAgent(
+        {
+          id: 'capture-acp',
+          name: 'Capture ACP',
+          enabled: true,
+          command: process.execPath,
+          args: [acpScriptPath],
+          envPassthrough: ['PATH', 'ORC_ACP_LOG_FILE'],
+          cwdPolicy: 'workspace',
+          initTimeoutMs: 10_000,
+          promptTimeoutMs: 15_000,
+          idleTimeoutMs: 10_000,
+          permission: {
+            mode: 'ask',
+            allowRead: true,
+            allowSearch: true,
+            allowFetch: true,
+            allowWrite: false,
+            allowExecute: false,
+          },
+        },
+        true,
+      );
+
+      // 1. Native harness: receives AGENTS.md + <available_skills> in system message and <activated_skill> in user message
+      const nativeSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
+      const nativeRes = await app.chat.sendMessage({
+        sessionId: nativeSession.id,
+        input: '$code-audit inspect src/index.ts',
+        overrideBinding: { harnessKind: 'native', providerId: 'mock-openai', model: 'gpt-mock' },
+      });
+      expect(nativeRes.activatedSkills).toEqual(['code-audit']);
+
+      const nativeReq = mockServer.requests[0]!;
+      const nativeSys = String(nativeReq.messages.find((m) => m.role === 'system')?.content ?? '');
+      const nativeUser = String(nativeReq.messages.find((m) => m.role === 'user')?.content ?? '');
+      expect(nativeSys).toContain('PROJECT_AGENTS_MD_MARKER');
+      expect(nativeSys).toContain('<available_skills>');
+      expect(nativeSys).toContain('code-audit');
+      expect(nativeUser).toContain('<activated_skill name="code-audit"');
+      expect(nativeUser).toContain('AUDIT_SKILL_INSTRUCTIONS_V1');
+
+      // Persisted SQLite history stays clean (does not embed expanded SKILL.md body)
+      const storedNativeMsgs = app.chat.listMessages(nativeSession.id);
+      expect(storedNativeMsgs[0]?.content).toBe('$code-audit inspect src/index.ts');
+      expect(storedNativeMsgs[0]?.content).not.toContain('AUDIT_SKILL_INSTRUCTIONS_V1');
+
+      // 2. Built-in Pi harness: also receives AGENTS.md + <available_skills> + <activated_skill>
+      const piSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
+      await app.chat.sendMessage({
+        sessionId: piSession.id,
+        input: '$code-audit check pi path',
+        overrideBinding: { harnessKind: 'pi', providerId: 'mock-openai', model: 'gpt-mock' },
+      });
+
+      const piReq = mockServer.requests[1]!;
+      const piSys = String(
+        piReq.messages.find((m) => m.role === 'system' || m.role === 'developer')?.content ?? '',
+      );
+      const piUser = JSON.stringify(piReq.messages.find((m) => m.role === 'user')?.content ?? '');
+      expect(piSys).toContain('PROJECT_AGENTS_MD_MARKER');
+      expect(piSys).toContain('<available_skills>');
+      expect(piSys).toContain('code-audit');
+      expect(piUser).toContain('AUDIT_SKILL_INSTRUCTIONS_V1');
+
+      // 3. Real ACP harness across 2 turns:
+      //    Turn 1 receives <available_skills> without duplicating workspace AGENTS.md
+      //    Turn 2 (historyReplayed === true) still receives full <activated_skill> on explicit $code-audit
+      const acpSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
+      await app.chat.sendMessage({
+        sessionId: acpSession.id,
+        input: 'Hello ACP first turn',
+        overrideBinding: { harnessKind: 'acp', acpAgentId: 'capture-acp' },
+      });
+      await app.chat.sendMessage({
+        sessionId: acpSession.id,
+        input: '$code-audit review second turn',
+        overrideBinding: { harnessKind: 'acp', acpAgentId: 'capture-acp' },
+      });
+
+      const rawLog = await fs.readFile(acpLogFile, 'utf8');
+      const acpTurns = rawLog
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { prompt: string });
+      expect(acpTurns).toHaveLength(2);
+      expect(acpTurns[0]!.prompt).toContain('<available_skills>');
+      expect(acpTurns[0]!.prompt).toContain('code-audit');
+      expect(acpTurns[0]!.prompt).not.toContain('PROJECT_AGENTS_MD_MARKER');
+
+      expect(acpTurns[1]!.prompt).toContain('<activated_skill name="code-audit"');
+      expect(acpTurns[1]!.prompt).toContain('AUDIT_SKILL_INSTRUCTIONS_V1');
+    } finally {
+      delete process.env['ORC_ACP_LOG_FILE'];
+      if (app) await app.close();
+      await mockServer.close();
+    }
+  });
+
+  it('triggers / skill filtering at start & inline, replaces / with $, avoids early Enter submit, colors skill tokens in composer & feed, and supports /skill fallback', async () => {
+    const projectDir = await makeTempDir('orc-s9-tui-proj-');
+    const fakeHome = await makeTempDir('orc-s9-tui-home-');
+
+    await fs.mkdir(path.join(projectDir, '.agents', 'skills', 'proj-helper'), { recursive: true });
+    await fs.writeFile(
+      path.join(projectDir, '.agents', 'skills', 'proj-helper', 'SKILL.md'),
+      '---\nname: proj-helper\ndescription: 项目辅助工具\n---\nPROJ_HELPER_BODY',
+    );
+    await fs.mkdir(path.join(fakeHome, '.agents', 'skills', 'code-audit'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.agents', 'skills', 'code-audit', 'SKILL.md'),
+      '---\nname: code-audit\ndescription: 代码审计助手\n---\nCODE_AUDIT_BODY',
+    );
+
+    const captured: ExecuteAgentRequest[] = [];
+    const bridge = new FakeBridge(async (req) => {
+      captured.push(req);
+      return { text: 'Done with skills.' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: fakeHome, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      const runPromise = ctrl.run();
+      await ctrl.refreshWorkspaceAndDiagnostics();
+
+      // 1. Leading `/` filters skills; pressing Enter replaces `/code-a` with `$code-audit ` WITHOUT submitting
+      for (const ch of '/code-a') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      const popupPlain = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(popupPlain).toContain('$code-audit');
+      expect(popupPlain).toContain('[Skill:global]');
+
+      // Press Enter to select the highlighted skill
+      term.sendInput('\r');
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
+      expect(ctrl.composer.editor.getText()).toBe('$code-audit ');
+      expect(captured).toHaveLength(0); // Did NOT prematurely submit!
+
+      // Composer renders `$code-audit` with distinct vivid fuchsia ANSI color & valid width
+      const composerLines = ctrl.composer.render(120);
+      for (const line of composerLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(120);
+      }
+      const rawComposer = composerLines.join('\n');
+      expect(rawComposer).toContain('\x1b[38;2;232;121;249m$code-audit\x1b[39m');
+
+      // 2. Inline `/` after whitespace filters universal skills only and Tab applies `$proj-helper `
+      for (const ch of '再配合 /proj') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      const inlinePopup = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(inlinePopup).toContain('$proj-helper');
+      expect(inlinePopup).not.toContain('clear'); // Built-in commands excluded inline
+
+      term.sendInput('\t');
+      await waitTick();
+      expect(ctrl.composer.editor.getText()).toBe('$code-audit 再配合 $proj-helper ');
+
+      // Both skills are colored in the composer without breaking CJK width bounds
+      const twoSkillLines = ctrl.composer.render(120);
+      for (const line of twoSkillLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(120);
+      }
+      const twoSkillRaw = twoSkillLines.join('\n');
+      expect(twoSkillRaw).toContain('\x1b[38;2;232;121;249m$code-audit\x1b[39m');
+      expect(twoSkillRaw).toContain('\x1b[38;2;232;121;249m$proj-helper\x1b[39m');
+
+      // Submit the composed message (with $HOME untouched)
+      for (const ch of '检查 $HOME') term.sendInput(ch);
+      term.sendInput('\r');
+      await waitTick(50);
+
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.input).toContain('CODE_AUDIT_BODY');
+      expect(captured[0]!.input).toContain('PROJ_HELPER_BODY');
+      expect(captured[0]!.readonlyAllowedRoots?.some((r) => r.includes('code-audit'))).toBe(true);
+      expect(captured[0]!.readonlyAllowedRoots?.some((r) => r.includes('proj-helper'))).toBe(true);
+
+      // Feed displays activated skill badge and colored skill tokens in user message
+      const feedRaw = ctrl.feed.render(120).join('\n');
+      expect(feedRaw).toContain('\x1b[38;2;232;121;249m$code-audit\x1b[39m');
+      expect(feedRaw).toContain('\x1b[38;2;232;121;249m$proj-helper\x1b[39m');
+      expect(feedRaw).not.toContain('\x1b[38;2;232;121;249m$HOME\x1b[39m');
+
+      // 3. Built-in slash command `/clear` + Enter still submits immediately
+      for (const ch of '/clear') term.sendInput(ch);
+      await waitTick();
+      term.sendInput('\r');
+      await waitTick(40);
+      expect(ctrl.feed.getItems()).toHaveLength(0);
+
+      // 4. Typing a path like `src/app` does NOT falsely open skill completion
+      for (const ch of 'check src/app') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
+      ctrl.composer.editor.setText('');
+
+      // 5. Direct `/<skill-name> ...` fallback invokes the skill instead of Unknown command
+      await ctrl.handleSubmit('/code-audit 快速审查');
+      expect(captured).toHaveLength(2);
+      expect(captured[1]!.input).toContain('CODE_AUDIT_BODY');
+
+      ctrl.stop();
+      await runPromise;
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('preserves hardware cursor marker, reverse-video cursor cell, CJK width and NO_COLOR in highlightSkillTokensInEditorLine', () => {
+    const known = new Set(['taskrail', 'way2fix']);
+
+    // Cursor placed right on 't' inside `$taskrail`
+    const lineWithCursor = `中文 $${CURSOR_MARKER}\x1b[7mt\x1b[0maskrail 和 $HOME`;
+    const highlighted = highlightSkillTokensInEditorLine(lineWithCursor, known);
+
+    expect(highlighted).toContain(CURSOR_MARKER);
+    expect(highlighted).toContain('\x1b[7m\x1b[1m\x1b[38;2;232;121;249mt\x1b[39m\x1b[22m\x1b[0m');
+    expect(highlighted).toContain('\x1b[38;2;232;121;249m$\x1b[39m');
+    expect(highlighted).toContain('\x1b[38;2;232;121;249maskrail\x1b[39m');
+    expect(highlighted).not.toContain('\x1b[38;2;232;121;249m$HOME');
+    expect(visibleWidth(highlighted)).toBe(visibleWidth(lineWithCursor));
+    expect(stripAnsi(highlighted)).toBe(stripAnsi(lineWithCursor));
+
+    // Respects NO_COLOR
+    process.env['NO_COLOR'] = '1';
+    const noColorOut = highlightSkillTokensInEditorLine(`$taskrail \x1b[7m \x1b[0m`, known);
+    expect(noColorOut).not.toContain('\x1b[38;2;');
+    expect(visibleWidth(noColorOut)).toBe(visibleWidth(`$taskrail \x1b[7m \x1b[0m`));
+  });
+});

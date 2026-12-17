@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +7,27 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-const CONTEXT_FILE_NAMES = ['AGENTS.md', 'CLAUDE.md', path.join('.orc', 'context.md')] as const;
+const PROJECT_CONTEXT_FILE_NAMES = ['AGENTS.md', 'CLAUDE.md', path.join('.orc', 'context.md')] as const;
+const GLOBAL_CONTEXT_REL_PATHS = [
+  path.join('.agents', 'AGENTS.md'),
+  path.join('.claude', 'CLAUDE.md'),
+  path.join('.orc', 'AGENTS.md'),
+  path.join('.orc', 'context.md'),
+] as const;
+
+const PROJECT_SKILL_REL_DIRS = [
+  path.join('.agents', 'skills'),
+  path.join('.claude', 'skills'),
+  path.join('.orc', 'skills'),
+] as const;
+
+const GLOBAL_SKILL_REL_DIRS = [
+  path.join('.agents', 'skills'),
+  path.join('.claude', 'skills'),
+  path.join('.codex', 'skills'),
+  path.join('.orc', 'skills'),
+] as const;
+
 const IGNORED_DIRS = new Set([
   '.git',
   'node_modules',
@@ -23,6 +44,12 @@ const IGNORED_DIRS = new Set([
 
 const MAX_AT_FILE_BYTES = 32 * 1024;
 const MAX_AT_TOTAL_BYTES = 64 * 1024;
+const MAX_SKILL_FILE_BYTES = 32 * 1024;
+const MAX_SKILL_TOTAL_BYTES = 64 * 1024;
+const MAX_SKILLS_INDEX_BYTES = 12 * 1024;
+const MAX_ANCESTOR_DEPTH = 6;
+
+export const SKILL_INVOKE_PREFIX = '$';
 
 export interface GitWorkspaceStatus {
   readonly branch: string;
@@ -34,6 +61,7 @@ export interface GitWorkspaceStatus {
 export interface DiscoveredContextFile {
   readonly path: string;
   readonly displayPath: string;
+  readonly scope: 'project' | 'global';
   readonly bytes: number;
   readonly estimatedTokens: number;
 }
@@ -42,7 +70,10 @@ export interface DiscoveredSkill {
   readonly name: string;
   readonly description: string;
   readonly path: string;
+  readonly dir: string;
+  readonly displayPath: string;
   readonly scope: 'project' | 'global';
+  readonly source: string;
 }
 
 export interface SkillCollision {
@@ -86,6 +117,20 @@ export interface ResolveAtReferencesResult {
   readonly augmentedInput: string;
 }
 
+export interface ResolvedSkillReference {
+  readonly rawToken: string;
+  readonly skill: DiscoveredSkill;
+  readonly bytes: number;
+  readonly truncated: boolean;
+  readonly content: string;
+}
+
+export interface ResolveSkillReferencesResult {
+  readonly references: readonly ResolvedSkillReference[];
+  readonly warnings: readonly string[];
+  readonly augmentedInput: string;
+}
+
 export function formatDisplayPath(targetPath: string, homeDir: string = os.homedir()): string {
   const resolved = path.resolve(targetPath);
   const resolvedHome = path.resolve(homeDir);
@@ -108,6 +153,53 @@ async function fileExists(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function sha256Normalized(content: string): string {
+  return crypto.createHash('sha256').update(content.replace(/\r\n/gu, '\n').trim(), 'utf8').digest('hex');
+}
+
+async function safeRealpath(targetPath: string): Promise<string> {
+  try {
+    return await fs.realpath(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+/**
+ * Lightweight filesystem walk to locate the nearest enclosing git root (.git dir or worktree file)
+ * without spawning a subprocess.
+ */
+export async function findEnclosingGitRoot(cwd: string): Promise<string | undefined> {
+  let cursor = path.resolve(cwd);
+  for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+    try {
+      await fs.stat(path.join(cursor, '.git'));
+      return cursor;
+    } catch {
+      // keep walking up
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return undefined;
+}
+
+function collectAncestorDirs(cwd: string, stopDir?: string): string[] {
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedStop = stopDir ? path.resolve(stopDir) : resolvedCwd;
+  const dirs: string[] = [];
+  let cursor = resolvedCwd;
+  for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+    dirs.push(cursor);
+    if (cursor === resolvedStop) break;
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return dirs;
 }
 
 export async function inspectGitStatus(cwd: string): Promise<GitWorkspaceStatus | undefined> {
@@ -138,128 +230,409 @@ export async function inspectGitStatus(cwd: string): Promise<GitWorkspaceStatus 
 
 export async function discoverContextFiles(
   cwd: string,
-  options?: { readonly stopDir?: string; readonly homeDir?: string },
+  options?: {
+    readonly stopDir?: string;
+    readonly homeDir?: string;
+    readonly includeGlobal?: boolean;
+  },
 ): Promise<DiscoveredContextFile[]> {
-  const homeDir = options?.homeDir ?? os.homedir();
+  const homeDir = path.resolve(options?.homeDir ?? os.homedir());
   const resolvedCwd = path.resolve(cwd);
-  const stopDir = options?.stopDir ? path.resolve(options.stopDir) : resolvedCwd;
+  const stopDir = options?.stopDir
+    ? path.resolve(options.stopDir)
+    : (await findEnclosingGitRoot(resolvedCwd)) ?? resolvedCwd;
 
-  const dirsToCheck: string[] = [];
-  let cursor = resolvedCwd;
-  for (let depth = 0; depth < 6; depth += 1) {
-    dirsToCheck.push(cursor);
-    if (cursor === stopDir) break;
-    const parent = path.dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-
-  const seen = new Set<string>();
+  const seenRealPaths = new Set<string>();
+  const seenContentHashes = new Set<string>();
   const found: DiscoveredContextFile[] = [];
 
-  for (const dir of dirsToCheck) {
-    for (const relName of CONTEXT_FILE_NAMES) {
-      const fullPath = path.join(dir, relName);
-      if (seen.has(fullPath)) continue;
-      try {
-        const stat = await fs.stat(fullPath);
-        if (!stat.isFile()) continue;
-        seen.add(fullPath);
-        const content = await fs.readFile(fullPath, 'utf8');
-        found.push({
-          path: fullPath,
-          displayPath: formatDisplayPath(fullPath, homeDir),
-          bytes: stat.size,
-          estimatedTokens: estimateTokens(content),
-        });
-      } catch {
-        // Ignore absent or unreadable files
-      }
+  const tryAdd = async (fullPath: string, scope: 'project' | 'global'): Promise<void> => {
+    try {
+      const stat = await fs.stat(fullPath);
+      if (!stat.isFile()) return;
+      const real = await safeRealpath(fullPath);
+      if (seenRealPaths.has(real)) return;
+      seenRealPaths.add(real);
+      const content = await fs.readFile(fullPath, 'utf8');
+      const contentHash = sha256Normalized(content);
+      if (seenContentHashes.has(contentHash)) return;
+      seenContentHashes.add(contentHash);
+      found.push({
+        path: fullPath,
+        displayPath: formatDisplayPath(fullPath, homeDir),
+        scope,
+        bytes: stat.size,
+        estimatedTokens: estimateTokens(content),
+      });
+    } catch {
+      // Ignore absent or unreadable files
+    }
+  };
+
+  // Global instructions first (more general), then project instructions from root -> cwd (more specific)
+  if (options?.includeGlobal !== false) {
+    for (const rel of GLOBAL_CONTEXT_REL_PATHS) {
+      await tryAdd(path.join(homeDir, rel), 'global');
+    }
+  }
+
+  const projectDirs = collectAncestorDirs(resolvedCwd, stopDir).reverse();
+  for (const dir of projectDirs) {
+    for (const relName of PROJECT_CONTEXT_FILE_NAMES) {
+      await tryAdd(path.join(dir, relName), 'project');
     }
   }
 
   return found;
 }
 
-function parseSkillFrontmatter(markdown: string, fallbackName: string): { name: string; description: string } {
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function extractYamlField(block: string, fieldName: string): string {
+  const lines = block.split(/\r?\n/u);
+  const keyPattern = new RegExp(`^${fieldName}\\s*:(.*)$`, 'u');
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = keyPattern.exec(lines[i]!);
+    if (!match) continue;
+    const inlineVal = (match[1] ?? '').trim();
+    if (inlineVal && !/^[>|][+-]?$/u.test(inlineVal)) {
+      return unquoteYamlScalar(inlineVal);
+    }
+    // Block scalar (`|`, `>`, `|-`, `>-`) or multi-line indented continuation
+    const collected: string[] = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const nextLine = lines[j]!;
+      if (nextLine.trim() === '') {
+        collected.push('');
+        continue;
+      }
+      if (/^\s+/u.test(nextLine)) {
+        collected.push(nextLine.trim());
+      } else {
+        break;
+      }
+    }
+    return collected.join(' ').replace(/\s+/gu, ' ').trim();
+  }
+  return '';
+}
+
+function parseSkillFrontmatter(
+  markdown: string,
+  fallbackName: string,
+): { name: string; description: string } {
   const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/u.exec(markdown);
   if (!fmMatch?.[1]) {
     return { name: fallbackName, description: '' };
   }
   const block = fmMatch[1];
-  const nameMatch = /^name\s*:\s*(.+)$/mu.exec(block);
-  const descMatch = /^description\s*:\s*(.+)$/mu.exec(block);
-  const clean = (raw?: string) => (raw ? raw.trim().replace(/^['"]|['"]$/gu, '') : '');
-  return {
-    name: clean(nameMatch?.[1]) || fallbackName,
-    description: clean(descMatch?.[1]),
-  };
+  const name = extractYamlField(block, 'name') || fallbackName;
+  const description = extractYamlField(block, 'description');
+  return { name, description };
+}
+
+interface ScannedSkillCandidate {
+  readonly skill: DiscoveredSkill;
+  readonly realPath: string;
+  readonly contentHash: string;
 }
 
 async function scanSkillsDir(
   dir: string,
   scope: 'project' | 'global',
-): Promise<DiscoveredSkill[]> {
-  const results: DiscoveredSkill[] = [];
+  source: string,
+  homeDir: string,
+  seenDirs: Set<string>,
+): Promise<ScannedSkillCandidate[]> {
+  const results: ScannedSkillCandidate[] = [];
+  let dirReal: string;
+  try {
+    const stat = await fs.stat(dir);
+    if (!stat.isDirectory()) return results;
+    dirReal = await safeRealpath(dir);
+  } catch {
+    return results;
+  }
+
+  // Skip symlinked mirror directories (e.g. .claude/skills -> .agents/skills) cleanly
+  if (seenDirs.has(dirReal)) return results;
+  seenDirs.add(dirReal);
+
   try {
     const entries = await fs.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      const skillFile = path.join(dir, entry.name, 'SKILL.md');
+      const skillDir = path.join(dir, entry.name);
+      const skillFile = path.join(skillDir, 'SKILL.md');
       if (!(await fileExists(skillFile))) continue;
       try {
         const raw = await fs.readFile(skillFile, 'utf8');
-        const meta = parseSkillFrontmatter(raw.slice(0, 4096), entry.name);
+        const meta = parseSkillFrontmatter(raw.slice(0, 8192), entry.name);
+        const realPath = await safeRealpath(skillFile);
         results.push({
-          name: meta.name,
-          description: meta.description,
-          path: skillFile,
-          scope,
+          realPath,
+          contentHash: sha256Normalized(raw),
+          skill: {
+            name: meta.name,
+            description: meta.description,
+            path: skillFile,
+            dir: skillDir,
+            displayPath: formatDisplayPath(skillFile, homeDir),
+            scope,
+            source,
+          },
         });
       } catch {
         // Ignore broken symlink or unreadable skill
       }
     }
   } catch {
-    // Directory does not exist
+    // Directory unreadable
   }
-  return results.sort((a, b) => a.name.localeCompare(b.name));
+  return results.sort((a, b) => a.skill.name.localeCompare(b.skill.name));
 }
 
 export async function discoverSkills(
   cwd: string,
-  options?: { readonly homeDir?: string },
-): Promise<{ readonly skills: readonly DiscoveredSkill[]; readonly collisions: readonly SkillCollision[] }> {
-  const homeDir = options?.homeDir ?? os.homedir();
-  const projectDir = path.join(path.resolve(cwd), '.agents', 'skills');
-  const globalDir = path.join(path.resolve(homeDir), '.agents', 'skills');
+  options?: { readonly stopDir?: string; readonly homeDir?: string },
+): Promise<{
+  readonly skills: readonly DiscoveredSkill[];
+  readonly collisions: readonly SkillCollision[];
+}> {
+  const homeDir = path.resolve(options?.homeDir ?? os.homedir());
+  const resolvedCwd = path.resolve(cwd);
+  const stopDir = options?.stopDir
+    ? path.resolve(options.stopDir)
+    : (await findEnclosingGitRoot(resolvedCwd)) ?? resolvedCwd;
 
-  const sameDir = path.resolve(projectDir) === path.resolve(globalDir);
-  const projectSkills = await scanSkillsDir(projectDir, 'project');
-  const globalSkills = sameDir ? [] : await scanSkillsDir(globalDir, 'global');
+  const seenDirs = new Set<string>();
+  const orderedCandidates: ScannedSkillCandidate[] = [];
 
-  const activeByName = new Map<string, DiscoveredSkill>();
+  // Project skills: closest directory to cwd has highest priority, up to git root
+  const projectDirs = collectAncestorDirs(resolvedCwd, stopDir);
+  for (const baseDir of projectDirs) {
+    for (const relDir of PROJECT_SKILL_REL_DIRS) {
+      const fullDir = path.join(baseDir, relDir);
+      const source = formatDisplayPath(fullDir, homeDir);
+      const found = await scanSkillsDir(fullDir, 'project', source, homeDir, seenDirs);
+      orderedCandidates.push(...found);
+    }
+  }
+
+  // Global skills
+  for (const relDir of GLOBAL_SKILL_REL_DIRS) {
+    const fullDir = path.join(homeDir, relDir);
+    const source = formatDisplayPath(fullDir, homeDir);
+    const found = await scanSkillsDir(fullDir, 'global', source, homeDir, seenDirs);
+    orderedCandidates.push(...found);
+  }
+
+  const activeByName = new Map<string, ScannedSkillCandidate>();
   const collisions: SkillCollision[] = [];
+  const seenCollisionKeys = new Set<string>();
 
-  for (const skill of [...projectSkills, ...globalSkills]) {
-    const existing = activeByName.get(skill.name);
+  for (const cand of orderedCandidates) {
+    const existing = activeByName.get(cand.skill.name);
     if (!existing) {
-      activeByName.set(skill.name, skill);
-    } else if (existing.path !== skill.path) {
-      collisions.push({
-        name: skill.name,
-        activePath: existing.path,
-        activeScope: existing.scope,
-        skippedPath: skill.path,
-        skippedScope: skill.scope,
-      });
+      activeByName.set(cand.skill.name, cand);
+    } else if (
+      existing.realPath !== cand.realPath &&
+      existing.contentHash !== cand.contentHash
+    ) {
+      const colKey = `${cand.skill.name}::${cand.contentHash}`;
+      if (!seenCollisionKeys.has(colKey)) {
+        seenCollisionKeys.add(colKey);
+        collisions.push({
+          name: cand.skill.name,
+          activePath: existing.skill.path,
+          activeScope: existing.skill.scope,
+          skippedPath: cand.skill.path,
+          skippedScope: cand.skill.scope,
+        });
+      }
     }
   }
 
   return {
-    skills: [...activeByName.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    skills: [...activeByName.values()]
+      .map((c) => c.skill)
+      .sort((a, b) => a.name.localeCompare(b.name)),
     collisions,
   };
+}
+
+/**
+ * Formats a compact progressive-disclosure skill index for system prompt injection.
+ */
+export function formatAvailableSkillsPrompt(
+  skills: readonly DiscoveredSkill[],
+  options: { readonly forAcp: boolean },
+): string | undefined {
+  if (skills.length === 0) return undefined;
+
+  const sorted = [...skills].sort((a, b) => {
+    if (a.scope !== b.scope) return a.scope === 'project' ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  const header = options.forAcp
+    ? [
+        'Universal Agent Skills (discovered by orc; if your runtime has not already loaded these skills, read the corresponding SKILL.md when relevant):',
+        '<available_skills>',
+      ].join('\n')
+    : [
+        'Available Agent Skills (progressive disclosure — when a task matches a skill, read its SKILL.md via read_file before acting; resolve relative paths inside a skill against its directory):',
+        '<available_skills>',
+      ].join('\n');
+
+  const lines: string[] = [header];
+  let usedBytes = Buffer.byteLength(header, 'utf8');
+  let omitted = 0;
+
+  for (const skill of sorted) {
+    const cleanDesc = skill.description.replace(/\s+/gu, ' ').trim();
+    const shortDesc = cleanDesc.length > 180 ? `${cleanDesc.slice(0, 179)}…` : cleanDesc;
+    const entryLine = shortDesc
+      ? `- ${skill.name} (${skill.scope}): ${shortDesc} [path: ${skill.path}]`
+      : `- ${skill.name} (${skill.scope}) [path: ${skill.path}]`;
+    const entryBytes = Buffer.byteLength(entryLine, 'utf8') + 1;
+    if (usedBytes + entryBytes > MAX_SKILLS_INDEX_BYTES) {
+      omitted += 1;
+      continue;
+    }
+    lines.push(entryLine);
+    usedBytes += entryBytes;
+  }
+
+  if (omitted > 0) {
+    lines.push(`- ... (${omitted} more skill(s) omitted due to index budget; invoke explicitly with $${'<skill-name>'})`);
+  }
+  lines.push('</available_skills>');
+  return lines.join('\n');
+}
+
+/**
+ * Extracts deduplicated `$skill-name` tokens from user text (optionally restricted to known skill names).
+ * Only matches `$` at start-of-line or preceded by whitespace / `(`.
+ */
+export function extractSkillMentionNames(
+  input: string,
+  knownSkillNames?: ReadonlySet<string>,
+): string[] {
+  const tokenRegex = /(?:^|[\s(])\$([A-Za-z0-9][A-Za-z0-9_.:-]*)/gu;
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let match: RegExpExecArray | null;
+  while ((match = tokenRegex.exec(input)) !== null) {
+    const cleaned = match[1]?.replace(/[),.:;!?]+$/u, '');
+    if (!cleaned || seen.has(cleaned)) continue;
+    if (knownSkillNames && !knownSkillNames.has(cleaned)) continue;
+    seen.add(cleaned);
+    names.push(cleaned);
+  }
+  return names;
+}
+
+/**
+ * Resolves explicit `$skill-name` invocations in user input against discovered universal skills.
+ * Only tokens matching a discovered skill name are expanded, so shell vars like `$HOME` or `$PATH`
+ * are untouched.
+ */
+export async function resolveSkillReferences(
+  cwd: string,
+  input: string,
+  options?: {
+    readonly homeDir?: string;
+    readonly stopDir?: string;
+    readonly skills?: readonly DiscoveredSkill[];
+  },
+): Promise<ResolveSkillReferencesResult> {
+  if (!input.includes(SKILL_INVOKE_PREFIX)) {
+    return { references: [], warnings: [], augmentedInput: input };
+  }
+
+  const skills =
+    options?.skills ??
+    (
+      await discoverSkills(cwd, {
+        ...(options?.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options?.stopDir ? { stopDir: options.stopDir } : {}),
+      })
+    ).skills;
+
+  if (skills.length === 0) {
+    return { references: [], warnings: [], augmentedInput: input };
+  }
+
+  const byName = new Map(skills.map((s) => [s.name, s]));
+  const mentioned = extractSkillMentionNames(input, new Set(byName.keys()));
+  if (mentioned.length === 0) {
+    return { references: [], warnings: [], augmentedInput: input };
+  }
+
+  const references: ResolvedSkillReference[] = [];
+  const warnings: string[] = [];
+  let totalBytes = 0;
+
+  for (const name of mentioned) {
+    const skill = byName.get(name);
+    if (!skill) continue;
+
+    if (totalBytes >= MAX_SKILL_TOTAL_BYTES) {
+      warnings.push(
+        `Skipped $${skill.name}: total activated skill budget (${MAX_SKILL_TOTAL_BYTES} bytes) reached`,
+      );
+      continue;
+    }
+
+    try {
+      const buf = await fs.readFile(skill.path);
+      const allowedBytes = Math.min(MAX_SKILL_FILE_BYTES, MAX_SKILL_TOTAL_BYTES - totalBytes);
+      const truncated = buf.byteLength > allowedBytes;
+      const slice = buf.subarray(0, allowedBytes);
+      const content = slice.toString('utf8');
+      totalBytes += slice.byteLength;
+      if (truncated) {
+        warnings.push(`Skill $${skill.name} truncated from ${buf.byteLength} to ${allowedBytes} bytes`);
+      }
+      references.push({
+        rawToken: `${SKILL_INVOKE_PREFIX}${skill.name}`,
+        skill,
+        bytes: buf.byteLength,
+        truncated,
+        content,
+      });
+    } catch (err) {
+      warnings.push(
+        `Failed to load skill $${skill.name} (${skill.displayPath}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  if (references.length === 0) {
+    return { references, warnings, augmentedInput: input };
+  }
+
+  const skillBlocks = references.map((ref) => {
+    const truncAttr = ref.truncated ? ` truncated="true" original_bytes="${ref.bytes}"` : '';
+    return `<activated_skill name="${ref.skill.name}" path="${ref.skill.path}" base_dir="${ref.skill.dir}"${truncAttr}>\n${ref.content.trim()}\n</activated_skill>`;
+  });
+
+  const guidance =
+    'The user explicitly invoked the following skill(s). Follow their instructions strictly and resolve relative references inside each skill against its base_dir:';
+  const augmentedInput = `${input}\n\n${guidance}\n\n${skillBlocks.join('\n\n')}`;
+  return { references, warnings, augmentedInput };
 }
 
 async function scanPromptDir(
@@ -319,12 +692,16 @@ export async function inspectWorkspace(
   const homeDir = options?.homeDir ?? os.homedir();
   const resolvedCwd = path.resolve(cwd);
   const git = await inspectGitStatus(resolvedCwd);
+  const stopDir = git?.rootDir;
   const [contextFiles, skillResult, promptTemplates] = await Promise.all([
     discoverContextFiles(resolvedCwd, {
-      ...(git?.rootDir ? { stopDir: git.rootDir } : {}),
+      ...(stopDir ? { stopDir } : {}),
       homeDir,
     }),
-    discoverSkills(resolvedCwd, { homeDir }),
+    discoverSkills(resolvedCwd, {
+      ...(stopDir ? { stopDir } : {}),
+      homeDir,
+    }),
     discoverPromptTemplates(resolvedCwd, { homeDir }),
   ]);
 
@@ -430,7 +807,9 @@ export async function resolveAtFileReferences(
       }
 
       if (totalBytes >= MAX_AT_TOTAL_BYTES) {
-        warnings.push(`Skipped @${cand.relPath}: total attached file budget (${MAX_AT_TOTAL_BYTES} bytes) reached`);
+        warnings.push(
+          `Skipped @${cand.relPath}: total attached file budget (${MAX_AT_TOTAL_BYTES} bytes) reached`,
+        );
         continue;
       }
 
