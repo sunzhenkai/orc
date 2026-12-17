@@ -1458,6 +1458,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(renderer ? { onEvent: renderer.onEvent } : {}),
         });
         renderer?.flush();
+        if (!opts.json && renderer && !renderer.hasWrittenText() && res.content) {
+          process.stdout.write(`${res.content}\n`);
+        }
         if (opts.json) {
           printJson({
             role: roleId,
@@ -1680,6 +1683,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             : {}),
         });
         renderer?.flush();
+        if (!opts.json && renderer && !renderer.hasWrittenText() && res.content) {
+          process.stdout.write(`${res.content}\n`);
+        }
 
         if (opts.json) {
           printJson({

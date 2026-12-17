@@ -41,9 +41,11 @@ export function createStreamRenderer(options?: {
 }): {
   readonly onEvent: (event: HarnessEvent) => void;
   readonly flush: () => void;
+  readonly hasWrittenText: () => boolean;
 } {
   const write = options?.writer ?? ((chunk: string) => process.stdout.write(chunk));
   let wroteText = false;
+  let wroteAnyText = false;
   let wroteThinking = false;
 
   return {
@@ -63,6 +65,7 @@ export function createStreamRenderer(options?: {
             write('\n');
           }
           wroteText = true;
+          wroteAnyText = true;
           write(event.text);
           break;
         case 'tool.started':
@@ -99,6 +102,9 @@ export function createStreamRenderer(options?: {
         wroteText = false;
         wroteThinking = false;
       }
+    },
+    hasWrittenText() {
+      return wroteAnyText;
     },
   };
 }
