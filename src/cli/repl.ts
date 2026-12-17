@@ -729,6 +729,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             onMasterEvent: renderer.onEvent,
           });
           renderer.flush();
+          if (!renderer.hasWrittenText() && res.content) {
+            process.stdout.write(`${res.content}\n`);
+          }
           for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
           process.stdout.write(
             `${fmt.dim(`[council:${res.payload.preset} | master ${res.payload.masterLabel}]`)}\n\n`,
@@ -759,6 +762,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               onMasterEvent: renderer.onEvent,
             });
             renderer.flush();
+            if (!renderer.hasWrittenText() && res.content) {
+              process.stdout.write(`${res.content}\n`);
+            }
             for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
             process.stdout.write(
               `${fmt.dim(`[council:${res.payload.preset} | master ${res.payload.masterLabel}]`)}\n\n`,
@@ -776,6 +782,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               onAskPermission,
             });
             renderer.flush();
+            if (!renderer.hasWrittenText() && res.content) {
+              process.stdout.write(`${res.content}\n`);
+            }
             for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
             process.stdout.write(`${fmt.dim(`[@${roleInvocation.roleId} | ${res.bindingLabel}]`)}\n\n`);
           }
