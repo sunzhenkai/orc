@@ -1,0 +1,297 @@
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
+import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
+
+function startMockOpenAiServer(): Promise<{
+  readonly baseUrl: string;
+  readonly receivedModels: string[];
+  readonly close: () => Promise<void>;
+}> {
+  const receivedModels: string[] = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        model?: string;
+        stream?: boolean;
+      };
+      receivedModels.push(body.model ?? 'unknown');
+
+      if (body.stream) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        const chunk1 = {
+          id: 'chatcmpl-1',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: body.model ?? 'mock-model',
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: `Hello from ${body.model ?? 'mock'}` },
+              finish_reason: null,
+            },
+          ],
+        };
+        const chunk2 = {
+          id: 'chatcmpl-1',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: body.model ?? 'mock-model',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+        };
+        res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
+        res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-1',
+          object: 'chat.completion',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        }),
+      );
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number };
+      resolve({
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        receivedModels,
+        close: () => new Promise<void>((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+const MOCK_ACP_SCRIPT = `
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+let currentModel = 'acp-default';
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'MockAcpAgent', version: '0.1.0' },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+  } else if (method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        sessionId: 'acp_ses_1',
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: currentModel,
+            options: [
+              { value: 'acp-default', name: 'ACP Default' },
+              { value: 'acp-pro', name: 'ACP Pro' },
+            ],
+          },
+        ],
+      },
+    });
+  } else if (method === 'session/set_config_option') {
+    currentModel = params.value;
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: currentModel,
+            options: [
+              { value: 'acp-default', name: 'ACP Default' },
+              { value: 'acp-pro', name: 'ACP Pro' },
+            ],
+          },
+        ],
+      },
+    });
+  } else if (method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '## Summary\\nACP reply using model=' + currentModel + '\\nARTIFACTS: acp-out.txt' },
+        },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: { stopReason: 'end_turn' },
+    });
+  }
+});
+`;
+
+describe('S3: real HarnixBridge integration across native, pi, and acp engines', () => {
+  let app: OrcApp | undefined;
+  let mockServer: Awaited<ReturnType<typeof startMockOpenAiServer>> | undefined;
+  let tmpDir: string | undefined;
+
+  afterEach(async () => {
+    if (app) {
+      await app.close();
+      app = undefined;
+    }
+    if (mockServer) {
+      await mockServer.close();
+      mockServer = undefined;
+    }
+    if (tmpDir) {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+      tmpDir = undefined;
+    }
+  });
+
+  it('executes heterogeneous subtasks through real HarnixBridge (native + pi + acp with set_config_option model switch)', async () => {
+    mockServer = await startMockOpenAiServer();
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orc-real-bridge-'));
+    const acpScriptPath = path.join(tmpDir, 'mock-acp.mjs');
+    await fs.writeFile(acpScriptPath, MOCK_ACP_SCRIPT, 'utf8');
+
+    const secrets = new MemorySecretStore();
+    app = createOrcApp({
+      dbPath: ':memory:',
+      secrets,
+    });
+
+    app.agents.addProvider({
+      id: 'local-openai',
+      name: 'Mock OpenAI',
+      kind: 'openai-compatible',
+      baseUrl: mockServer.baseUrl,
+      apiKey: 'test-key-not-secret',
+      defaultModel: 'model-native-fast',
+      models: ['model-native-fast', 'model-pi-reasoner'],
+    });
+
+    app.agents.upsertAcpAgent(
+      {
+        id: 'mock-acp',
+        name: 'Mock ACP',
+        enabled: true,
+        command: process.execPath,
+        args: [acpScriptPath],
+        envPassthrough: ['PATH'],
+        cwdPolicy: 'workspace',
+        initTimeoutMs: 10_000,
+        promptTimeoutMs: 15_000,
+        idleTimeoutMs: 10_000,
+        permission: {
+          mode: 'ask',
+          allowRead: true,
+          allowSearch: true,
+          allowFetch: true,
+          allowWrite: false,
+          allowExecute: false,
+        },
+      },
+      true,
+    );
+
+    // Probe real ACP agent & its advertised models
+    const probeRes = await app.agents.probe({ kind: 'acp', acpAgentId: 'mock-acp', cwd: tmpDir });
+    expect(probeRes.ok).toBe(true);
+    expect(probeRes.details?.[0]?.agentName).toBe('MockAcpAgent');
+
+    const acpModels = await app.agents.listAcpModels('mock-acp', tmpDir);
+    expect(acpModels.availableModels.map((m) => m.id)).toEqual(['acp-default', 'acp-pro']);
+
+    // Build a 3-subtask DAG combining native + pi + acp (with model switch to acp-pro)
+    const task = app.planner.createTask({
+      domainSlug: 'work',
+      title: 'Heterogeneous Real Bridge Verification',
+      problem: 'Run S1 on native, S2 on acp with model switch, S3 on pi',
+      cwd: tmpDir,
+    });
+
+    app.orchestrator.addSubtask(task.code, {
+      key: 'S1',
+      title: 'Native step',
+      objective: 'Say hi from native',
+      binding: {
+        harnessKind: 'native',
+        providerId: 'local-openai',
+        model: 'model-native-fast',
+        permissionMode: 'readonly',
+      },
+    });
+    app.orchestrator.addSubtask(task.code, {
+      key: 'S2',
+      title: 'ACP step with dynamic model switch',
+      objective: 'Run on acp-pro',
+      dependsOn: ['S1'],
+      binding: {
+        harnessKind: 'acp',
+        acpAgentId: 'mock-acp',
+        model: 'acp-pro',
+        permissionMode: 'readonly',
+      },
+    });
+    app.orchestrator.addSubtask(task.code, {
+      key: 'S3',
+      title: 'Pi step',
+      objective: 'Summarize on pi',
+      dependsOn: ['S2'],
+      binding: {
+        harnessKind: 'pi',
+        providerId: 'local-openai',
+        model: 'model-pi-reasoner',
+        permissionMode: 'readonly',
+      },
+    });
+
+    const result = await app.orchestrator.runTask(task.code);
+    expect(result.task.status).toBe('completed');
+    expect(result.subtasks.every((s) => s.status === 'completed')).toBe(true);
+
+    // Verify native & pi actually hit the mock OpenAI SSE server with distinct models
+    expect(mockServer.receivedModels).toEqual(['model-native-fast', 'model-pi-reasoner']);
+
+    // Verify ACP actually switched model to acp-pro and persisted remote acpSessionId
+    const s2 = result.subtasks.find((s) => s.key === 'S2')!;
+    expect(s2.summary).toContain('model=acp-pro');
+    expect(s2.artifacts).toEqual(['acp-out.txt']);
+    const s2Session = app.chat.getSession(s2.sessionId);
+    expect(s2Session.acpSessionId).toBe('acp_ses_1');
+  });
+});
