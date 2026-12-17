@@ -13,6 +13,11 @@ import {
   validateHarnixSettings,
   type AgentExecutionPort,
 } from '../adapters/harnix/bridge.js';
+import {
+  ModelsDevCatalog,
+  type CatalogProviderEntry,
+  type CatalogStatus,
+} from '../adapters/catalog/models-dev-catalog.js';
 import type { SecretStore } from '../adapters/secrets/secret-store.js';
 import {
   mapSenvProfileToOrcTarget,
@@ -26,12 +31,15 @@ import type {
   AgentBinding,
   CreateProviderInput,
   Domain,
+  ModelMetadataSummary,
   PermissionMode,
   ProviderConfig,
   ProviderKind,
 } from '../domain/types.js';
 
 const HARNIX_SETTINGS_KEY = 'harnix_settings';
+const ACTIVE_PROVIDER_KEY = 'active_provider_id';
+const PROVIDER_MODEL_META_KEY = 'provider_model_meta';
 
 export interface ResolvedExecutionConfig {
   readonly binding: AgentBinding;
@@ -42,14 +50,17 @@ export interface ResolvedExecutionConfig {
 
 export class AgentService {
   private readonly senvLoader: SenvProviderLoader;
+  readonly catalog: ModelsDevCatalog;
 
   constructor(
     private readonly store: SqliteStore,
     private readonly secrets: SecretStore,
     private readonly bridge: AgentExecutionPort,
     senvLoader?: SenvProviderLoader,
+    catalog?: ModelsDevCatalog,
   ) {
     this.senvLoader = senvLoader ?? new SenvProviderLoader();
+    this.catalog = catalog ?? new ModelsDevCatalog();
   }
 
   listDescriptors(): readonly HarnessDescriptor[] {
@@ -157,7 +168,193 @@ export class AgentService {
     if (existing?.secretRef && !existing.secretRef.startsWith('senv:')) {
       this.secrets.delete(existing.secretRef);
     }
-    return this.store.deleteProvider(id);
+    const deleted = this.store.deleteProvider(id);
+    if (deleted) {
+      const metaMap = this.getStoredModelMetaMap();
+      if (id in metaMap) {
+        delete metaMap[id];
+        this.store.setSetting(PROVIDER_MODEL_META_KEY, metaMap);
+      }
+      if (this.getActiveProviderId() === id) {
+        const next = this.store.listProviders().find((p) => p.enabled);
+        this.store.setSetting(ACTIVE_PROVIDER_KEY, next?.id ?? null);
+      }
+    }
+    return deleted;
+  }
+
+  setProviderEnabled(id: string, enabled: boolean): ProviderConfig {
+    const existing = this.store.getProvider(id);
+    if (!existing) throw new Error(`Provider '${id}' not found.`);
+    const updated = this.store.upsertProvider({
+      id: existing.id,
+      name: existing.name,
+      kind: existing.kind,
+      baseUrl: existing.baseUrl,
+      ...(existing.apiKeyEnv ? { apiKeyEnv: existing.apiKeyEnv } : {}),
+      ...(existing.secretRef ? { secretRef: existing.secretRef } : {}),
+      defaultModel: existing.defaultModel,
+      models: existing.models,
+      enabled,
+    });
+    if (!enabled && this.getActiveProviderId() === id) {
+      const fallback = this.store.listProviders().find((p) => p.enabled && p.id !== id);
+      this.store.setSetting(ACTIVE_PROVIDER_KEY, fallback?.id ?? null);
+    }
+    return updated;
+  }
+
+  getActiveProviderId(): string | undefined {
+    const saved = this.store.getSetting<string | null>(ACTIVE_PROVIDER_KEY);
+    if (typeof saved === 'string' && saved.trim().length > 0) {
+      const found = this.store.getProvider(saved);
+      if (found && found.enabled) return found.id;
+    }
+    const settings = this.getHarnixSettings();
+    const fromSettings = settings.native.providerInstanceId ?? settings.pi.providerInstanceId;
+    if (fromSettings) {
+      const found = this.store.getProvider(fromSettings);
+      if (found && found.enabled) return found.id;
+    }
+    return this.store.listProviders().find((p) => p.enabled)?.id;
+  }
+
+  getActiveProvider(): ProviderConfig | undefined {
+    const id = this.getActiveProviderId();
+    return id ? this.store.getProvider(id) : undefined;
+  }
+
+  useProvider(id: string): ProviderConfig {
+    const target = this.store.getProvider(id);
+    if (!target) throw new Error(`Provider '${id}' not found.`);
+    const ensured = target.enabled ? target : this.setProviderEnabled(id, true);
+    this.store.setSetting(ACTIVE_PROVIDER_KEY, ensured.id);
+    // Sync native & pi default provider pointers so runtime bindings align immediately
+    this.updateHarnixSettings({
+      native: { providerInstanceId: ensured.id, model: ensured.defaultModel },
+      pi: { providerInstanceId: ensured.id, model: ensured.defaultModel },
+    });
+    return ensured;
+  }
+
+  private getStoredModelMetaMap(): Record<string, Record<string, ModelMetadataSummary>> {
+    const raw = this.store.getSetting<Record<string, Record<string, ModelMetadataSummary>>>(
+      PROVIDER_MODEL_META_KEY,
+    );
+    return raw && typeof raw === 'object' ? { ...raw } : {};
+  }
+
+  private saveProviderModelMeta(
+    providerId: string,
+    meta: Readonly<Record<string, ModelMetadataSummary>>,
+  ): void {
+    if (Object.keys(meta).length === 0) return;
+    const all = this.getStoredModelMetaMap();
+    all[providerId] = { ...meta };
+    this.store.setSetting(PROVIDER_MODEL_META_KEY, all);
+  }
+
+  getModelMetadata(providerId: string | undefined, modelId: string): ModelMetadataSummary | undefined {
+    if (providerId) {
+      const stored = this.getStoredModelMetaMap()[providerId]?.[modelId];
+      if (stored) return stored;
+    }
+    const catalogHint = providerId?.startsWith('senv-') ? providerId.slice(5) : providerId;
+    const entry = this.catalog.lookupModelMetadata(modelId, catalogHint);
+    if (!entry) return undefined;
+    return {
+      ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
+      ...(entry.outputLimit !== undefined ? { outputLimit: entry.outputLimit } : {}),
+      reasoning: entry.reasoning,
+    };
+  }
+
+  // ---- models.dev Catalog Integration ----
+
+  getCatalogStatus(): CatalogStatus {
+    return this.catalog.getStatus();
+  }
+
+  async refreshCatalog(signal?: AbortSignal): Promise<CatalogStatus> {
+    return this.catalog.refresh(signal ? { signal } : undefined);
+  }
+
+  async ensureCatalogLoaded(allowNetwork = true): Promise<CatalogStatus> {
+    return this.catalog.ensureLoaded({ allowNetwork });
+  }
+
+  listCatalogProviders(options?: { readonly query?: string; readonly requireBaseUrl?: boolean }): CatalogProviderEntry[] {
+    return this.catalog.listProviders(options);
+  }
+
+  getCatalogProvider(catalogId: string): CatalogProviderEntry | undefined {
+    return this.catalog.getProvider(catalogId);
+  }
+
+  addProviderFromCatalog(
+    catalogId: string,
+    options?: {
+      readonly id?: string;
+      readonly baseUrl?: string;
+      readonly kind?: ProviderKind;
+      readonly apiKeyEnv?: string;
+      readonly apiKey?: string;
+      readonly models?: readonly string[];
+      readonly defaultModel?: string;
+      readonly activate?: boolean;
+    },
+  ): ProviderConfig {
+    const entry = this.catalog.getProvider(catalogId);
+    if (!entry) {
+      throw new Error(
+        `Provider '${catalogId}' not found in models.dev catalog. Run 'orc provider catalog refresh' first.`,
+      );
+    }
+    const baseUrl = (options?.baseUrl?.trim() || entry.defaultBaseUrl).trim();
+    if (!baseUrl) {
+      throw new Error(
+        `Catalog provider '${entry.id}' has no default base URL in models.dev. Pass --base-url explicitly.`,
+      );
+    }
+    const id = sanitizeProviderId(options?.id ?? entry.id);
+    const models =
+      options?.models && options.models.length > 0
+        ? [...new Set(options.models.map((m) => m.trim()).filter(Boolean))]
+        : entry.models.map((m) => m.id);
+    const defaultModel = options?.defaultModel?.trim() || models[0] || entry.defaultModel;
+    const apiKeyEnv =
+      options?.apiKeyEnv?.trim() ||
+      entry.env.find((envName) => Boolean(process.env[envName]?.trim())) ||
+      entry.env[0];
+
+    const saved = this.addProvider({
+      id,
+      name: entry.name,
+      kind: options?.kind ?? entry.kind,
+      baseUrl,
+      ...(apiKeyEnv && !options?.apiKey ? { apiKeyEnv } : {}),
+      ...(options?.apiKey ? { apiKey: options.apiKey } : {}),
+      defaultModel,
+      models,
+      enabled: true,
+    });
+
+    const meta: Record<string, ModelMetadataSummary> = {};
+    for (const m of entry.models) {
+      if (models.includes(m.id)) {
+        meta[m.id] = {
+          ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
+          ...(m.outputLimit !== undefined ? { outputLimit: m.outputLimit } : {}),
+          reasoning: m.reasoning,
+        };
+      }
+    }
+    this.saveProviderModelMeta(saved.id, meta);
+
+    if (options?.activate !== false) {
+      return this.useProvider(saved.id);
+    }
+    return saved;
   }
 
   // ---- senv Provider Integration ----
@@ -170,6 +367,7 @@ export class AgentService {
     readonly aliases?: readonly string[];
     readonly kind?: ProviderKind;
     readonly noPrefix?: boolean;
+    readonly activate?: boolean;
   }): Promise<{
     readonly synced: readonly ProviderConfig[];
     readonly profiles: readonly SenvProviderProfile[];
@@ -194,7 +392,12 @@ export class AgentService {
         models: profile.models,
         enabled: true,
       });
+      this.saveProviderModelMeta(saved.id, profile.modelMeta);
       synced.push(saved);
+    }
+
+    if (synced.length > 0 && (options?.activate === true || (options?.activate !== false && synced.length === 1))) {
+      this.useProvider(synced[0]!.id);
     }
 
     return { synced, profiles };

@@ -13,11 +13,21 @@ export interface AgentBinding {
   readonly reasoningEffort?: ReasoningEffort;
 }
 
+export type LlmHarnessKind = 'native' | 'pi';
+
+export interface ModelMetadataSummary {
+  readonly contextWindow?: number;
+  readonly outputLimit?: number;
+  readonly reasoning?: boolean;
+}
+
 export interface UiPreferences {
   readonly reasoningEffort: ReasoningEffort;
   readonly permissionMode: PermissionMode;
   readonly injectWorkspaceContext: boolean;
   readonly expandDetails: boolean;
+  readonly activeProviderId?: string;
+  readonly llmHarnessKind: LlmHarnessKind;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
@@ -25,6 +35,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   permissionMode: 'ask',
   injectWorkspaceContext: true,
   expandDetails: false,
+  llmHarnessKind: 'native',
 };
 
 export interface Domain {

@@ -42,11 +42,12 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'DAG', argumentHint: '[key]', description: 'Inspect run logs and recorded events' },
 
   // Agent & Runtime
-  { name: 'model', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Interactive agent & model selector (Ctrl+L)' },
-  { name: 'agent', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Override agent + model for current session' },
+  { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|disable <id>]', description: 'Manage LLM providers (models.dev catalog, senv import & active switch)' },
+  { name: 'model', group: 'Agent', argumentHint: '[all|kind:id[@model]]', description: 'Select model from active provider or ACP agents (Ctrl+L)' },
+  { name: 'engine', group: 'Agent', argumentHint: '[native|pi|acp]', description: 'Switch active LLM loop engine (native vs pi vs acp)' },
+  { name: 'agent', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Override exact agent + model spec for current session' },
   { name: 'agents', group: 'Agent', description: 'Show configured harnix harnesses, providers & ACP agents' },
   { name: 'discover', group: 'Agent', description: 'Scan and sync locally installed ACP coding agents' },
-  { name: 'senv', group: 'Agent', argumentHint: '[list|sync [alias...]]', description: 'Load LLM providers from senv ai provider (picker if no args)' },
   { name: 'probe', group: 'Agent', argumentHint: '[native|pi|acp]', description: 'Probe harness connectivity & health' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort (Shift+Tab)' },
   { name: 'perm', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
@@ -68,6 +69,7 @@ export interface DynamicCompletionSources {
   readonly domainSlugs: readonly string[];
   readonly taskCodes: readonly string[];
   readonly subtaskKeys: readonly string[];
+  readonly providerIds: readonly string[];
 }
 
 /**
@@ -158,10 +160,29 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'off', label: 'off', description: 'Disable auto context injection' },
       ]);
     }
-    if (cmdName === 'senv') {
+    if (cmdName === 'provider') {
       return filterItems([
-        { value: 'list', label: 'list', description: 'List available senv ai providers' },
-        { value: 'sync', label: 'sync', description: 'Import all senv ai providers into orc' },
+        { value: 'list', label: 'list', description: 'List configured providers & active selection' },
+        { value: 'catalog', label: 'catalog', description: 'Browse & add 3rd-party providers from models.dev' },
+        { value: 'senv', label: 'senv', description: 'Import provider(s) from senv ai provider' },
+        { value: 'refresh', label: 'refresh', description: 'Refresh local models.dev catalog cache' },
+        ...sources.providerIds.map((id) => ({
+          value: `use ${id}`,
+          label: `use ${id}`,
+          description: `Set '${id}' as active provider`,
+        })),
+      ]);
+    }
+    if (cmdName === 'engine') {
+      return filterItems([
+        { value: 'native', label: 'native', description: 'Use built-in native tool loop harness' },
+        { value: 'pi', label: 'pi', description: 'Use pi-agent-core harness' },
+        { value: 'acp', label: 'acp', description: 'Use local ACP coding agent harness' },
+      ]);
+    }
+    if (cmdName === 'model') {
+      return filterItems([
+        { value: 'all', label: 'all', description: 'Show models across all enabled providers' },
       ]);
     }
     if (cmdName === 'probe') {

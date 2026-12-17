@@ -50,6 +50,7 @@ export const palette = {
   code: (s: string) => fg(125, 211, 252, s), // #7dd3fc
 
   // Surfaces / pills
+  modalBgCode: '\x1b[48;2;18;24;36m',
   surfacePill: (s: string) => bg(30, 41, 59, fg(226, 232, 240, s)),
   activePill: (s: string) => bg(14, 116, 144, fg(240, 249, 255, s)),
   amberPill: (s: string) => bg(120, 53, 15, fg(254, 243, 199, s)),
@@ -188,6 +189,15 @@ export function buildEmbeddedBorderLine(options: {
   return borderFn(`${leftCorner}─`) + clippedLeft + borderFn('─'.repeat(rem) + rightCorner);
 }
 
+export function applyOpaqueBackground(line: string, bgCode: string = palette.modalBgCode): string {
+  if (NO_COLOR) return line;
+  // Re-apply modal background after any SGR reset or default-bg reset so overlay stays solid
+  const patched = line
+    .replace(/\x1b\[0m/gu, `\x1b[0m${bgCode}`)
+    .replace(/\x1b\[49m/gu, bgCode);
+  return `${bgCode}${patched}\x1b[0m`;
+}
+
 /**
  * Wraps content lines in a rounded bordered panel with optional embedded title & footer.
  */
@@ -200,6 +210,7 @@ export function renderPanel(options: {
   readonly rightFooter?: string;
   readonly borderFn?: (s: string) => string;
   readonly paddingX?: number;
+  readonly opaqueBg?: boolean;
 }): string[] {
   const width = Math.max(20, options.width);
   const borderFn = options.borderFn ?? palette.border;
@@ -235,7 +246,7 @@ export function renderPanel(options: {
     }),
   );
 
-  return out;
+  return options.opaqueBg ? out.map((l) => applyOpaqueBackground(l)) : out;
 }
 
 export function formatRelativeTime(isoDate: string, nowMs: number = Date.now()): string {

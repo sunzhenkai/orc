@@ -16,6 +16,7 @@ import {
   parseBindingSpec,
   type AgentBinding,
   type Domain,
+  type LlmHarnessKind,
   type PermissionMode,
   type ReasoningEffort,
   type Session,
@@ -30,7 +31,7 @@ import { MessageFeedComponent, type AssistantFeedItem } from './components/messa
 import { MissionStripComponent } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
 import { PlanViewerComponent } from './components/plan-viewer.js';
-import { formatRelativeTime, palette, type TrackMode } from './theme.js';
+import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
 
 export interface TuiOptions {
   readonly domainSlug?: string;
@@ -65,6 +66,7 @@ export class OrcTuiController {
   private bindingOverride: AgentBinding | undefined;
   private permissionMode: PermissionMode;
   private reasoningEffort: ReasoningEffort;
+  private llmHarnessKind: LlmHarnessKind;
   private injectWorkspaceContext: boolean;
   private expandDetails: boolean;
 
@@ -92,8 +94,11 @@ export class OrcTuiController {
     this.options = options;
 
     const prefs = app.getUiPreferences();
+    const harnixSettings = app.agents.getHarnixSettings();
     this.permissionMode = options.permissionMode ?? prefs.permissionMode;
     this.reasoningEffort = prefs.reasoningEffort;
+    this.llmHarnessKind =
+      prefs.llmHarnessKind ?? (harnixSettings.defaultKind === 'pi' ? 'pi' : 'native');
     this.injectWorkspaceContext = prefs.injectWorkspaceContext;
     this.expandDetails = options.showThinking ? true : prefs.expandDetails;
 
@@ -156,7 +161,11 @@ export class OrcTuiController {
     return this.chatSession.id;
   }
 
-  private resolveActiveAgentLabel(): string {
+  private resolveActiveBindingInfo(): {
+    readonly label: string;
+    readonly providerId?: string;
+    readonly model?: string;
+  } {
     try {
       const r = this.app.agents.resolveBinding({
         domain: this.domain,
@@ -172,10 +181,18 @@ export class OrcTuiController {
         r.binding.harnessKind === 'acp'
           ? r.binding.acpAgentId ?? 'default'
           : r.binding.providerId ?? 'default';
-      return `${r.binding.harnessKind}:${target}${r.binding.model ? `@${r.binding.model}` : ''}`;
+      return {
+        label: `${r.binding.harnessKind}:${target}${r.binding.model ? `@${r.binding.model}` : ''}`,
+        ...(r.binding.providerId ? { providerId: r.binding.providerId } : {}),
+        ...(r.binding.model ? { model: r.binding.model } : {}),
+      };
     } catch {
-      return 'unconfigured (/discover)';
+      return { label: 'unconfigured (/provider)' };
     }
+  }
+
+  private resolveActiveAgentLabel(): string {
+    return this.resolveActiveBindingInfo().label;
   }
 
   private buildLaunchDeckData() {
@@ -221,6 +238,10 @@ export class OrcTuiController {
           : 'Chat';
 
     const usage = this.app.chat.getSessionUsageSummary(this.currentSessionId());
+    const activeInfo = this.resolveActiveBindingInfo();
+    const modelMeta = activeInfo.model
+      ? this.app.agents.getModelMetadata(activeInfo.providerId, activeInfo.model)
+      : undefined;
     const git = this.workspaceSnapshot?.git;
     const gitBadge = git
       ? `${palette.subtle('(')}${palette.info(git.branch)}${
@@ -232,12 +253,13 @@ export class OrcTuiController {
       mode,
       domainSlug: this.domain.slug,
       contextLabel,
-      agentLabel: this.resolveActiveAgentLabel(),
+      agentLabel: activeInfo.label,
       reasoningEffort: this.reasoningEffort,
       permissionMode: this.permissionMode,
       displayCwd: this.workspaceSnapshot?.displayCwd ?? this.currentCwd(),
       ...(gitBadge ? { gitBadge } : {}),
       sessionTokens: usage.totalTokens,
+      ...(modelMeta?.contextWindow ? { contextWindow: modelMeta.contextWindow } : {}),
       ...(this.lastDurationMs !== undefined ? { lastDurationMs: this.lastDurationMs } : {}),
       contextInjected: this.injectWorkspaceContext,
       expandDetails: this.expandDetails,
@@ -257,6 +279,7 @@ export class OrcTuiController {
       domainSlugs: this.app.domains.list().map((d) => d.slug),
       taskCodes: tasks.map((t) => t.code),
       subtaskKeys: subtasks.map((s) => s.key),
+      providerIds: this.app.agents.listProviders().map((p) => p.id),
     };
   }
 
@@ -556,10 +579,22 @@ export class OrcTuiController {
     }
   }
 
-  private async openAgentModelPicker(targetSubtaskKey?: string): Promise<void> {
+  private async openAgentModelPicker(
+    targetSubtaskKey?: string,
+    pickerOpts?: { readonly allProviders?: boolean },
+  ): Promise<void> {
     const settings = this.app.agents.getHarnixSettings();
-    const providers = this.app.agents.listProviders().filter((p) => p.enabled);
+    const enabledProviders = this.app.agents.listProviders().filter((p) => p.enabled);
+    const activeProvider = this.app.agents.getActiveProvider();
     const acpAgents = Object.values(settings.acp.agents).filter((a) => a.enabled);
+    const engine = this.llmHarnessKind;
+    const engineBadge = engine.toUpperCase();
+
+    const providersToShow = pickerOpts?.allProviders
+      ? enabledProviders
+      : activeProvider
+        ? [activeProvider]
+        : enabledProviders.slice(0, 1);
 
     const items: PickerItem<string>[] = [];
     if (targetSubtaskKey) {
@@ -572,6 +607,31 @@ export class OrcTuiController {
       });
     }
 
+    // Focused single-engine model list for the active provider (no native+pi duplication!)
+    for (const p of providersToShow) {
+      const models = p.models.length > 0 ? p.models : [p.defaultModel];
+      for (const m of models) {
+        const meta = this.app.agents.getModelMetadata(p.id, m);
+        const metaTags: string[] = [];
+        if (meta?.contextWindow) metaTags.push(`${formatTokenCount(meta.contextWindow)} ctx`);
+        if (meta?.reasoning) metaTags.push('reasoning');
+        const label = pickerOpts?.allProviders ? `${p.id} / ${m}` : m;
+        const descParts = [
+          p.id,
+          ...metaTags,
+          ...(m === p.defaultModel ? ['default'] : []),
+        ];
+        items.push({
+          id: `${engine}:${p.id}@${m}`,
+          group: engineBadge,
+          label,
+          description: descParts.join(' · '),
+          value: `${engine}:${p.id}@${m}`,
+        });
+      }
+    }
+
+    // Enabled local ACP coding agents
     for (const a of acpAgents) {
       items.push({
         id: `acp:${a.id}`,
@@ -583,44 +643,77 @@ export class OrcTuiController {
       });
     }
 
-    for (const p of providers) {
-      const models = p.models.length > 0 ? p.models : [p.defaultModel];
-      for (const m of models) {
+    // Quick navigation actions at the bottom
+    if (!targetSubtaskKey) {
+      if (!pickerOpts?.allProviders && enabledProviders.length > 1) {
         items.push({
-          id: `native:${p.id}@${m}`,
-          group: 'NATIVE',
-          label: `native:${p.id}@${m}`,
-          description: `${p.name} · native loop`,
-          value: `native:${p.id}@${m}`,
-        });
-        items.push({
-          id: `pi:${p.id}@${m}`,
-          group: 'PI',
-          label: `pi:${p.id}@${m}`,
-          description: `${p.name} · pi harness`,
-          value: `pi:${p.id}@${m}`,
+          id: '__show_all_providers__',
+          group: 'MORE',
+          label: `Show models from all ${enabledProviders.length} enabled providers…`,
+          description: 'Expand beyond active provider',
+          value: '__show_all_providers__',
         });
       }
+      items.push({
+        id: '__open_provider_hub__',
+        group: 'ACTION',
+        label: 'Manage / switch provider (/provider)…',
+        description: 'Switch active provider, add from models.dev or import from senv',
+        value: '__open_provider_hub__',
+      });
+      const otherEngine: LlmHarnessKind = engine === 'native' ? 'pi' : 'native';
+      items.push({
+        id: '__toggle_engine__',
+        group: 'ENGINE',
+        label: `Switch LLM engine: ${engine} → ${otherEngine}`,
+        description: `Currently listing ${engine} models only`,
+        value: '__toggle_engine__',
+      });
     }
 
     if (items.length === 0) {
       this.feed.addNotice(
         'warn',
-        'No configured ACP agents or providers yet.',
-        'Run /discover to auto-sync local ACP coding agents, or `orc provider add ...`.',
+        'No configured providers or ACP agents yet.',
+        'Run /provider to add from models.dev or senv, or /discover for local ACP agents.',
       );
       this.refreshUi();
       return;
     }
 
+    const scopeSubtitle = pickerOpts?.allProviders
+      ? `All ${enabledProviders.length} providers · ${engine}`
+      : activeProvider
+        ? `Provider: ${activeProvider.id} · ${engine}`
+        : `Engine: ${engine}`;
     const title = targetSubtaskKey
-      ? `Assign Agent & Model to ${targetSubtaskKey}`
-      : 'Select Agent & Model';
+      ? `Assign Model to ${targetSubtaskKey}`
+      : 'Select Model / Agent';
     const modal = new FuzzyPickerModal(
       title,
       items,
       (picked) => {
         this.closeOverlay();
+        if (picked.value === '__show_all_providers__') {
+          void this.openAgentModelPicker(targetSubtaskKey, { allProviders: true });
+          return;
+        }
+        if (picked.value === '__open_provider_hub__') {
+          void this.openProviderHub();
+          return;
+        }
+        if (picked.value === '__toggle_engine__') {
+          const next: LlmHarnessKind = this.llmHarnessKind === 'native' ? 'pi' : 'native';
+          this.llmHarnessKind = next;
+          this.app.updateUiPreferences({ llmHarnessKind: next });
+          this.app.agents.setDefaultHarnessKind(next);
+          if (this.bindingOverride && this.bindingOverride.harnessKind !== 'acp') {
+            this.bindingOverride = { ...this.bindingOverride, harnessKind: next };
+          }
+          this.refreshUi();
+          void this.openAgentModelPicker(targetSubtaskKey, pickerOpts);
+          return;
+        }
         try {
           if (targetSubtaskKey && this.activeTask) {
             const binding =
@@ -640,7 +733,10 @@ export class OrcTuiController {
             this.bindingOverride = parseBindingSpec(picked.value, {
               permissionMode: this.permissionMode,
             });
-            this.feed.addNotice('ok', `Active agent set to ${formatBinding(this.bindingOverride)}`);
+            if (this.bindingOverride.providerId) {
+              this.app.agents.useProvider(this.bindingOverride.providerId);
+            }
+            this.feed.addNotice('ok', `Active model set to ${formatBinding(this.bindingOverride)}`);
           }
         } catch (err) {
           this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -649,9 +745,228 @@ export class OrcTuiController {
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      'ACP · Native · Pi',
+      scopeSubtitle,
     );
-    this.openOverlay(modal, '80%');
+    this.openOverlay(modal, '82%');
+  }
+
+  private async openProviderHub(): Promise<void> {
+    const providers = this.app.agents.listProviders();
+    const activeId = this.app.agents.getActiveProviderId();
+    const catStatus = this.app.agents.getCatalogStatus();
+
+    const items: PickerItem<string>[] = [
+      ...providers.map((p) => ({
+        id: `use:${p.id}`,
+        group: p.id === activeId ? 'ACTIVE' : p.enabled ? 'PROV' : 'OFF',
+        label: p.id,
+        description: `${p.defaultModel} (${p.models.length} models) · ${p.baseUrl}`,
+        ...(p.id === activeId ? { badge: 'active' } : {}),
+        value: `use:${p.id}`,
+      })),
+      {
+        id: '__catalog__',
+        group: 'ADD',
+        label: '+ Add 3rd-party provider from models.dev catalog…',
+        description: catStatus.cached
+          ? `${catStatus.providerCount} providers / ${catStatus.modelCount} models cached`
+          : 'Fetch latest provider & model catalog from models.dev',
+        value: '__catalog__',
+      },
+      {
+        id: '__senv__',
+        group: 'SENV',
+        label: '+ Import provider from senv…',
+        description: 'Pick one or all providers from local `senv ai provider` (zero plaintext keys)',
+        value: '__senv__',
+      },
+      {
+        id: '__refresh_catalog__',
+        group: 'SYNC',
+        label: '↻ Refresh models.dev catalog cache',
+        description: catStatus.fetchedAt
+          ? `Last synced ${formatRelativeTime(catStatus.fetchedAt)}`
+          : 'Download https://models.dev/api.json',
+        value: '__refresh_catalog__',
+      },
+    ];
+
+    const modal = new FuzzyPickerModal(
+      'Providers',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        if (picked.value === '__catalog__') {
+          void this.openCatalogProviderPicker();
+          return;
+        }
+        if (picked.value === '__senv__') {
+          void this.openSenvImportPicker();
+          return;
+        }
+        if (picked.value === '__refresh_catalog__') {
+          void this.handleSlashCommand('/provider refresh');
+          return;
+        }
+        if (picked.value.startsWith('use:')) {
+          const targetId = picked.value.slice(4);
+          this.activateProviderInUi(targetId);
+        }
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      activeId ? `Active: ${activeId}` : 'Select or add a provider',
+    );
+    this.openOverlay(modal, '84%');
+  }
+
+  private activateProviderInUi(providerId: string): void {
+    try {
+      const prov = this.app.agents.useProvider(providerId);
+      this.bindingOverride = {
+        harnessKind: this.llmHarnessKind,
+        providerId: prov.id,
+        model: prov.defaultModel,
+        permissionMode: this.permissionMode,
+      };
+      this.feed.addNotice(
+        'ok',
+        `Active provider → ${prov.id} (${prov.defaultModel}, ${prov.models.length} models)`,
+        'Press Ctrl+L to pick models from this provider.',
+      );
+      void this.refreshWorkspaceAndDiagnostics();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+    }
+    this.refreshUi();
+  }
+
+  private async openCatalogProviderPicker(query?: string): Promise<void> {
+    this.setBusy(true, 'Loading models.dev catalog');
+    let status;
+    try {
+      status = await this.app.agents.ensureCatalogLoaded(true);
+    } finally {
+      this.setBusy(false);
+    }
+
+    const catalogProviders = this.app.agents.listCatalogProviders({
+      ...(query ? { query } : {}),
+      requireBaseUrl: true,
+    });
+
+    if (catalogProviders.length === 0) {
+      this.feed.addNotice('warn', 'No matching providers found in models.dev catalog.');
+      this.refreshUi();
+      return;
+    }
+
+    const items: PickerItem<string>[] = catalogProviders.map((cp) => {
+      const readyEnv = cp.env.find((e) => Boolean(process.env[e]?.trim()));
+      const envTag = readyEnv
+        ? `env:${readyEnv} ready`
+        : cp.env[0]
+          ? `needs ${cp.env[0]}`
+          : 'custom key';
+      return {
+        id: cp.id,
+        group: cp.kind === 'anthropic' ? 'ANTH' : 'OAI',
+        label: `${cp.id} (${cp.name})`,
+        description: `${cp.models.length} models · ${envTag} · ${cp.defaultBaseUrl}`,
+        ...(readyEnv ? { badge: 'ready' } : {}),
+        value: cp.id,
+      };
+    });
+
+    const modal = new FuzzyPickerModal(
+      'models.dev Provider Catalog',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        try {
+          const added = this.app.agents.addProviderFromCatalog(picked.value, { activate: true });
+          this.bindingOverride = {
+            harnessKind: this.llmHarnessKind,
+            providerId: added.id,
+            model: added.defaultModel,
+            permissionMode: this.permissionMode,
+          };
+          const envNote = added.apiKeyEnv
+            ? process.env[added.apiKeyEnv]?.trim()
+              ? `Using env ${added.apiKeyEnv} (detected).`
+              : `Export ${added.apiKeyEnv} in your shell (or run \`orc provider add ${added.id} --api-key ...\`).`
+            : 'Configure API credentials before sending requests.';
+          this.feed.addNotice(
+            'ok',
+            `Added & activated '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
+            `${envNote}\nPress Ctrl+L to choose a model from ${added.id}.`,
+          );
+          void this.refreshWorkspaceAndDiagnostics();
+        } catch (err) {
+          this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        }
+        this.refreshUi();
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      status.cached ? `${status.providerCount} providers cached` : 'offline fallback',
+    );
+    this.openOverlay(modal, '86%');
+  }
+
+  private async openSenvImportPicker(): Promise<void> {
+    this.setBusy(true, 'Loading senv providers');
+    let profiles;
+    try {
+      profiles = await this.app.agents.listSenvProviders();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+      return;
+    } finally {
+      this.setBusy(false);
+    }
+
+    if (profiles.length === 0) {
+      this.feed.addNotice(
+        'warn',
+        'No LLM providers found in `senv ai provider`.',
+        'Add one with `senv ai provider add <alias> ...` first.',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    const items: PickerItem<string>[] = [
+      ...profiles.map((p) => ({
+        id: p.alias,
+        group: 'SENV',
+        label: p.alias,
+        description: `${p.defaultModel} (${p.models.length} models) · ${p.baseUrl}`,
+        value: p.alias,
+      })),
+      {
+        id: '__all__',
+        group: 'ALL',
+        label: `Import all ${profiles.length} senv providers`,
+        description: 'Sync all profiles (active provider stays focused in Ctrl+L)',
+        value: '__all__',
+      },
+    ];
+
+    const modal = new FuzzyPickerModal(
+      'Import Provider from senv',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        const cmd = picked.value === '__all__' ? '/provider senv --all' : `/provider senv ${picked.value}`;
+        void this.handleSlashCommand(cmd);
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      'Select one to import & activate',
+    );
+    this.openOverlay(modal, '84%');
   }
 
   private openPlanViewer(): void {
@@ -1186,94 +1501,97 @@ export class OrcTuiController {
           return;
         }
 
-        case 'senv': {
+        case 'provider': {
           const parts = rest ? rest.split(/\s+/u) : [];
           const sub = parts[0]?.toLowerCase();
 
           if (!sub) {
-            this.setBusy(true, 'Loading senv providers');
-            let profiles;
-            try {
-              profiles = await this.app.agents.listSenvProviders();
-            } finally {
-              this.setBusy(false);
-            }
-            if (profiles.length === 0) {
-              this.feed.addNotice(
-                'warn',
-                'No LLM providers found in `senv ai provider`.',
-                'Add one with `senv ai provider add <alias> ...` first.',
-              );
-              this.refreshUi();
-              return;
-            }
-            const pickerItems: PickerItem<string>[] = [
-              {
-                id: '__all__',
-                group: 'ALL',
-                label: 'Sync all senv providers',
-                description: `Import all ${profiles.length} provider(s) with on-demand senv credential lookup`,
-                value: '__all__',
-              },
-              ...profiles.map((p) => ({
-                id: p.alias,
-                group: 'SENV',
-                label: p.alias,
-                description: `${p.defaultModel} (${p.models.length} models) · ${p.baseUrl}`,
-                value: p.alias,
-              })),
-            ];
-            const modal = new FuzzyPickerModal(
-              'Load Provider from senv',
-              pickerItems,
-              (picked) => {
-                this.closeOverlay();
-                const cmd = picked.value === '__all__' ? '/senv sync' : `/senv sync ${picked.value}`;
-                void this.handleSlashCommand(cmd);
-              },
-              () => this.closeOverlay(),
-              () => this.tui.requestRender(),
-              'senv ai provider',
-            );
-            this.openOverlay(modal, '82%');
+            await this.openProviderHub();
             return;
           }
 
           if (sub === 'list') {
-            this.setBusy(true, 'Listing senv providers');
-            try {
-              const profiles = await this.app.agents.listSenvProviders();
-              const body =
-                profiles.length > 0
-                  ? profiles
-                      .map(
-                        (p) =>
-                          `  · ${p.alias.padEnd(14)} default=${p.defaultModel} (${p.models.length} models)  ${p.baseUrl}`,
-                      )
-                      .join('\n')
-                  : '(no senv providers found)';
-              this.feed.addNotice('info', `senv AI Providers (${profiles.length})`, body);
-            } finally {
-              this.setBusy(false);
-            }
+            const providers = this.app.agents.listProviders();
+            const activeId = this.app.agents.getActiveProviderId();
+            const body =
+              providers.length > 0
+                ? providers
+                    .map(
+                      (p) =>
+                        `${p.id === activeId ? '●' : p.enabled ? '○' : '×'} ${p.id.padEnd(18)} ${p.defaultModel.padEnd(24)} (${p.models.length} models)  ${p.secretRef ?? (p.apiKeyEnv ? `env:${p.apiKeyEnv}` : '-')}`,
+                    )
+                    .join('\n')
+                : '(no providers configured — run /provider to add from models.dev or senv)';
+            this.feed.addNotice('info', `Configured Providers (${providers.length})`, body);
             this.refreshUi();
             return;
           }
 
-          if (sub === 'sync') {
-            const aliases = parts.slice(1);
-            this.setBusy(true, aliases.length > 0 ? `Syncing senv: ${aliases.join(', ')}` : 'Syncing all senv providers');
+          if (sub === 'use' && parts[1]) {
+            this.activateProviderInUi(parts[1]);
+            return;
+          }
+
+          if (sub === 'enable' && parts[1]) {
+            const updated = this.app.agents.setProviderEnabled(parts[1], true);
+            this.feed.addNotice('ok', `Enabled provider '${updated.id}'`);
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'disable' && parts[1]) {
+            const updated = this.app.agents.setProviderEnabled(parts[1], false);
+            this.feed.addNotice('ok', `Disabled provider '${updated.id}'`);
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'remove' && parts[1]) {
+            const removed = this.app.agents.removeProvider(parts[1]);
+            this.feed.addNotice(
+              removed ? 'ok' : 'warn',
+              removed ? `Removed provider '${parts[1]}'` : `Provider '${parts[1]}' not found`,
+            );
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'refresh') {
+            this.setBusy(true, 'Refreshing models.dev catalog');
             try {
-              const res = await this.app.agents.syncProvidersFromSenv(
-                aliases.length > 0 ? { aliases } : undefined,
-              );
-              const body = res.synced
-                .map((p) => `  ✓ ${p.id.padEnd(18)} ${p.defaultModel} (${p.models.length} models) [${p.secretRef ?? '-'}]`)
-                .join('\n');
+              const status = await this.app.agents.refreshCatalog();
               this.feed.addNotice(
                 'ok',
-                `Synced ${res.synced.length} provider(s) from senv`,
-                `${body}\n\nPress Ctrl+L to select native/pi models from the imported providers.`,
+                `models.dev catalog cached: ${status.providerCount} providers, ${status.modelCount} models`,
+                `Cache path: ${status.cachePath}`,
+              );
+            } finally {
+              this.setBusy(false);
+            }
+            return;
+          }
+
+          if (sub === 'catalog') {
+            const query = parts.slice(1).join(' ').trim() || undefined;
+            await this.openCatalogProviderPicker(query);
+            return;
+          }
+
+          if (sub === 'add' && parts[1]) {
+            this.setBusy(true, `Loading ${parts[1]} from models.dev`);
+            try {
+              await this.app.agents.ensureCatalogLoaded(true);
+              const added = this.app.agents.addProviderFromCatalog(parts[1], { activate: true });
+              this.bindingOverride = {
+                harnessKind: this.llmHarnessKind,
+                providerId: added.id,
+                model: added.defaultModel,
+                permissionMode: this.permissionMode,
+              };
+              this.feed.addNotice(
+                'ok',
+                `Added & activated '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
+                added.apiKeyEnv ? `Key env: ${added.apiKeyEnv}. Press Ctrl+L to pick a model.` : undefined,
               );
             } finally {
               this.setBusy(false);
@@ -1282,22 +1600,117 @@ export class OrcTuiController {
             return;
           }
 
-          // Convenience shorthand: `/senv <alias>` directly syncs that alias
-          this.setBusy(true, `Syncing senv: ${parts.join(', ')}`);
-          try {
-            const res = await this.app.agents.syncProvidersFromSenv({ aliases: parts });
-            const body = res.synced
-              .map((p) => `  ✓ ${p.id.padEnd(18)} ${p.defaultModel} (${p.models.length} models)`)
-              .join('\n');
-            this.feed.addNotice('ok', `Synced ${res.synced.length} provider(s) from senv`, body);
-          } finally {
-            this.setBusy(false);
+          if (sub === 'senv') {
+            const args = parts.slice(1);
+            if (args.length === 0) {
+              await this.openSenvImportPicker();
+              return;
+            }
+            const syncAll = args.includes('--all') || args[0] === 'all';
+            const aliases = syncAll ? undefined : args.filter((a) => a !== 'sync');
+            this.setBusy(
+              true,
+              aliases && aliases.length > 0
+                ? `Importing senv: ${aliases.join(', ')}`
+                : 'Importing all senv providers',
+            );
+            try {
+              const res = await this.app.agents.syncProvidersFromSenv({
+                ...(aliases && aliases.length > 0 ? { aliases } : {}),
+                activate: true,
+              });
+              const active = res.synced[0];
+              if (active) {
+                this.bindingOverride = {
+                  harnessKind: this.llmHarnessKind,
+                  providerId: active.id,
+                  model: active.defaultModel,
+                  permissionMode: this.permissionMode,
+                };
+              }
+              const body = res.synced
+                .map((p) => `  ✓ ${p.id.padEnd(18)} ${p.defaultModel} (${p.models.length} models) [${p.secretRef ?? '-'}]`)
+                .join('\n');
+              this.feed.addNotice(
+                'ok',
+                `Imported ${res.synced.length} provider(s) from senv${active ? ` · active → ${active.id}` : ''}`,
+                `${body}\n\nPress Ctrl+L to pick from ${active?.id ?? 'active provider'} (${active?.models.length ?? 0} models).`,
+              );
+            } finally {
+              this.setBusy(false);
+            }
+            await this.refreshWorkspaceAndDiagnostics();
+            return;
           }
-          await this.refreshWorkspaceAndDiagnostics();
+
+          this.feed.addNotice(
+            'warn',
+            'Usage: /provider [list | use <id> | catalog [q] | add <catalogId> | senv [alias|--all] | refresh | enable|disable|remove <id>]',
+          );
+          this.refreshUi();
           return;
         }
 
-        case 'model':
+        case 'senv': {
+          // Compatibility redirect from removed /senv command to /provider senv
+          await this.handleSlashCommand(rest ? `/provider senv ${rest}` : '/provider senv');
+          return;
+        }
+
+        case 'engine': {
+          if (!rest) {
+            const next: LlmHarnessKind = this.llmHarnessKind === 'native' ? 'pi' : 'native';
+            this.llmHarnessKind = next;
+            this.app.updateUiPreferences({ llmHarnessKind: next });
+            this.app.agents.setDefaultHarnessKind(next);
+            if (this.bindingOverride && this.bindingOverride.harnessKind !== 'acp') {
+              this.bindingOverride = { ...this.bindingOverride, harnessKind: next };
+            }
+            this.feed.addNotice('ok', `LLM engine switched → ${next}`);
+            this.refreshUi();
+            return;
+          }
+          if (rest === 'native' || rest === 'pi') {
+            this.llmHarnessKind = rest;
+            this.app.updateUiPreferences({ llmHarnessKind: rest });
+            this.app.agents.setDefaultHarnessKind(rest);
+            if (this.bindingOverride && this.bindingOverride.harnessKind !== 'acp') {
+              this.bindingOverride = { ...this.bindingOverride, harnessKind: rest };
+            }
+            this.feed.addNotice('ok', `LLM engine → ${rest}`);
+            this.refreshUi();
+            return;
+          }
+          if (rest === 'acp') {
+            this.app.agents.setDefaultHarnessKind('acp');
+            this.bindingOverride = undefined;
+            this.feed.addNotice('ok', 'Default harness → acp');
+            this.refreshUi();
+            return;
+          }
+          this.feed.addNotice('warn', 'Usage: /engine [native | pi | acp]');
+          this.refreshUi();
+          return;
+        }
+
+        case 'model': {
+          if (!rest) {
+            await this.openAgentModelPicker();
+            return;
+          }
+          if (rest.toLowerCase() === 'all') {
+            await this.openAgentModelPicker(undefined, { allProviders: true });
+            return;
+          }
+          this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
+          if (this.bindingOverride.providerId) {
+            this.app.agents.useProvider(this.bindingOverride.providerId);
+          }
+          this.feed.addNotice('ok', `Active model set to ${formatBinding(this.bindingOverride)}`);
+          this.refreshUi();
+          return;
+        }
+
         case 'agent': {
           if (!rest) {
             await this.openAgentModelPicker();

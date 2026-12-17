@@ -30,6 +30,7 @@ export interface ComposerStatus {
   readonly displayCwd: string;
   readonly gitBadge?: string;
   readonly sessionTokens: number;
+  readonly contextWindow?: number;
   readonly lastDurationMs?: number;
   readonly contextInjected: boolean;
   readonly expandDetails: boolean;
@@ -175,7 +176,17 @@ export class ComposerDockComponent implements Component, Focusable {
     // Bottom embedded telemetry footer
     const gitPart = this.status.gitBadge ? ` ${this.status.gitBadge}` : '';
     const leftBottom = `${palette.muted(this.status.displayCwd)}${gitPart}`;
-    const tokPart = `${palette.muted(`${formatTokenCount(this.status.sessionTokens)} tok`)}`;
+    const tokPart = (() => {
+      const used = formatTokenCount(this.status.sessionTokens);
+      if (this.status.contextWindow && this.status.contextWindow > 0) {
+        const pct = Math.min(100, (this.status.sessionTokens / this.status.contextWindow) * 100);
+        const raw = `${used}/${formatTokenCount(this.status.contextWindow)} (${pct.toFixed(pct < 10 ? 1 : 0)}%)`;
+        if (pct >= 90) return palette.err(raw);
+        if (pct >= 75) return palette.warn(raw);
+        return palette.muted(raw);
+      }
+      return palette.muted(`${used} tok`);
+    })();
     const durPart =
       this.status.lastDurationMs !== undefined
         ? ` ${palette.subtle('·')} ${palette.muted(formatDurationMs(this.status.lastDurationMs))}`

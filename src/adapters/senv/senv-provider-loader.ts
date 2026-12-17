@@ -12,6 +12,12 @@ export interface SenvShapeUrls {
   readonly anthropic?: string;
 }
 
+export interface SenvModelMetadata {
+  readonly contextWindow?: number;
+  readonly outputLimit?: number;
+  readonly reasoning?: boolean;
+}
+
 export interface SenvProviderProfile {
   readonly alias: string;
   readonly baseUrl: string;
@@ -20,6 +26,7 @@ export interface SenvProviderProfile {
   readonly apiShape?: string;
   readonly shapeUrls: SenvShapeUrls;
   readonly models: readonly string[];
+  readonly modelMeta: Readonly<Record<string, SenvModelMetadata>>;
   readonly defaultModel: string;
   readonly description?: string;
 }
@@ -136,17 +143,44 @@ export function parseSenvProviderShowOutput(
   let apiShape: string | undefined;
   let shapeUrls: SenvShapeUrls = {};
   let models: string[] = [];
+  const modelMeta: Record<string, SenvModelMetadata> = {};
   let defaultModel = '';
   let description: string | undefined;
 
   const lines = stdout.split(/\r?\n/u);
   let collectingDescription = false;
+  let collectingModelInfo = false;
   const descLines: string[] = [];
 
   for (const rawLine of lines) {
     const line = rawLine.trimEnd();
     if (collectingDescription) {
       descLines.push(line);
+      continue;
+    }
+
+    if (collectingModelInfo) {
+      if (/^\s{2,}\S+:\s+/u.test(line)) {
+        const idx = line.indexOf(':');
+        const mId = line.slice(0, idx).trim();
+        const attrs = line.slice(idx + 1).trim();
+        const ctxMatch = /\bcontext=(\d+)/u.exec(attrs);
+        const outMatch = /\boutput=(\d+)/u.exec(attrs);
+        const hasReason = /\breasoning=\S+/u.test(attrs);
+        if (mId) {
+          modelMeta[mId] = {
+            ...(ctxMatch?.[1] ? { contextWindow: Number.parseInt(ctxMatch[1], 10) } : {}),
+            ...(outMatch?.[1] ? { outputLimit: Number.parseInt(outMatch[1], 10) } : {}),
+            ...(hasReason ? { reasoning: true } : {}),
+          };
+        }
+        continue;
+      }
+      collectingModelInfo = false;
+    }
+
+    if (/^模型信息\s*[:：]\s*$/u.test(line)) {
+      collectingModelInfo = true;
       continue;
     }
 
@@ -229,6 +263,7 @@ export function parseSenvProviderShowOutput(
     ...(apiShape ? { apiShape } : {}),
     shapeUrls,
     models,
+    modelMeta,
     defaultModel,
     ...(description ? { description } : {}),
   };

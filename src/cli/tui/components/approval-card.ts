@@ -103,6 +103,7 @@ export class ApprovalCardComponent implements Component {
       rightTitle: palette.subtle('Y / A / N · ↑↓ Enter'),
       borderFn: palette.task,
       paddingX: 1,
+      opaqueBg: true,
     });
   }
 }

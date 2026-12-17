@@ -150,6 +150,7 @@ export class FuzzyPickerModal<T = string> implements Component {
       leftFooter: `${palette.muted('↑↓')} ${palette.subtle('move')}  ${palette.muted('Enter')} ${palette.subtle('select')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
       borderFn: palette.chat,
       paddingX: 1,
+      opaqueBg: true,
     });
   }
 }

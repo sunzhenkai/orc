@@ -277,18 +277,20 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .action(async (opts) => {
       await withApp(async (app) => {
         const providers = app.agents.listProviders();
+        const activeProviderId = app.agents.getActiveProviderId();
         if (opts.json) {
-          printJson({ providers });
+          printJson({ activeProviderId, providers });
           return;
         }
         process.stdout.write(
           `${renderTable(
-            ['ID', 'Kind', 'Base URL', 'Default Model', 'Key Source', 'Enabled'],
+            ['Active', 'ID', 'Kind', 'Default Model', 'Models', 'Key Source', 'Enabled'],
             providers.map((p) => [
+              p.id === activeProviderId ? '*' : '',
               p.id,
               p.kind,
-              p.baseUrl,
               p.defaultModel,
+              String(p.models.length),
               p.apiKeyEnv
                 ? `env:${p.apiKeyEnv}`
                 : p.secretRef?.startsWith('senv:')
@@ -299,6 +301,190 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               p.enabled ? 'yes' : 'no',
             ]),
           )}\n`,
+        );
+      });
+    });
+
+  providerCmd
+    .command('use <id>')
+    .description('Set the active LLM provider (focuses Ctrl+L model picker and default native/pi binding)')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const active = app.agents.useProvider(id);
+        if (opts.json) {
+          printJson(active);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Active provider set to '${active.id}'`)} (${active.defaultModel}, ${active.models.length} models)\n`,
+        );
+      });
+    });
+
+  providerCmd
+    .command('enable <id>')
+    .description('Enable a configured provider')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const updated = app.agents.setProviderEnabled(id, true);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Enabled provider '${updated.id}'`)}\n`);
+      });
+    });
+
+  providerCmd
+    .command('disable <id>')
+    .description('Disable a configured provider without deleting it')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const updated = app.agents.setProviderEnabled(id, false);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Disabled provider '${updated.id}'`)}\n`);
+      });
+    });
+
+  const catalogCmd = providerCmd
+    .command('catalog')
+    .description('Inspect or refresh the local models.dev provider & model catalog cache');
+
+  catalogCmd
+    .command('refresh')
+    .description('Fetch latest catalog from https://models.dev/api.json and update local cache')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const status = await app.agents.refreshCatalog();
+        if (opts.json) {
+          printJson(status);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Cached models.dev catalog:`)} ${status.providerCount} providers, ${status.modelCount} models (${status.cachePath})\n`,
+        );
+      });
+    });
+
+  catalogCmd
+    .command('list [query]')
+    .description('List available 3rd-party providers from models.dev catalog')
+    .option('--refresh', 'Force refresh from models.dev first')
+    .option('--json', 'Output JSON')
+    .action(async (query: string | undefined, opts) => {
+      await withApp(async (app) => {
+        if (opts.refresh) {
+          await app.agents.refreshCatalog();
+        } else {
+          await app.agents.ensureCatalogLoaded(true);
+        }
+        const providers = app.agents.listCatalogProviders({
+          ...(query ? { query } : {}),
+          requireBaseUrl: true,
+        });
+        const status = app.agents.getCatalogStatus();
+        if (opts.json) {
+          printJson({ status, providers });
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Catalog ID', 'Name', 'Kind', 'Models', 'Env Key', 'Base URL'],
+            providers.slice(0, 40).map((p) => [
+              p.id,
+              p.name.slice(0, 22),
+              p.kind,
+              String(p.models.length),
+              p.env[0] ?? '-',
+              p.defaultBaseUrl,
+            ]),
+          )}\n`,
+        );
+        if (providers.length > 40) {
+          process.stdout.write(
+            `${fmt.dim(`Showing 40 of ${providers.length} providers. Pass a search query to narrow results.`)}\n`,
+          );
+        }
+      });
+    });
+
+  catalogCmd
+    .command('show <catalogId>')
+    .description('Show models & metadata for a provider in the models.dev catalog')
+    .option('--json', 'Output JSON')
+    .action(async (catalogId: string, opts) => {
+      await withApp(async (app) => {
+        await app.agents.ensureCatalogLoaded(true);
+        const entry = app.agents.getCatalogProvider(catalogId);
+        if (!entry) {
+          throw new Error(`Catalog provider '${catalogId}' not found.`);
+        }
+        if (opts.json) {
+          printJson(entry);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.bold(`${entry.id} (${entry.name})`)}  kind=${entry.kind}  env=${entry.env.join(',') || '-'}\n` +
+            `baseUrl: ${entry.defaultBaseUrl || '(custom required)'}\n\n` +
+            `${renderTable(
+              ['Model ID', 'Context', 'Output', 'Reasoning', 'Name'],
+              entry.models.slice(0, 40).map((m) => [
+                m.id,
+                m.contextWindow ? String(m.contextWindow) : '-',
+                m.outputLimit ? String(m.outputLimit) : '-',
+                m.reasoning ? 'yes' : 'no',
+                m.name.slice(0, 32),
+              ]),
+            )}\n`,
+        );
+      });
+    });
+
+  providerCmd
+    .command('add-catalog <catalogId>')
+    .description('Add a 3rd-party provider directly from models.dev catalog (auto-fills URL, env & models)')
+    .option('--id <id>', 'Custom local provider id')
+    .option('-u, --base-url <url>', 'Override provider base URL')
+    .option('-k, --kind <kind>', 'Override protocol kind: openai-compatible | anthropic')
+    .option('--api-key-env <var>', 'Override API key environment variable')
+    .option('--api-key <key>', 'Store API key in local 0600 secrets file')
+    .option('-m, --model <model>', 'Override default model id')
+    .option('--models <list>', 'Comma-separated subset of model ids')
+    .option('--no-activate', 'Do not switch active provider to the newly added one')
+    .option('--json', 'Output JSON')
+    .action(async (catalogId: string, opts) => {
+      await withApp(async (app) => {
+        await app.agents.ensureCatalogLoaded(true);
+        const saved = app.agents.addProviderFromCatalog(catalogId, {
+          ...(opts.id ? { id: opts.id } : {}),
+          ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+          ...(opts.kind ? { kind: opts.kind as ProviderKind } : {}),
+          ...(opts.apiKeyEnv ? { apiKeyEnv: opts.apiKeyEnv } : {}),
+          ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
+          ...(opts.model ? { defaultModel: opts.model } : {}),
+          ...(opts.models
+            ? {
+                models: String(opts.models)
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              }
+            : {}),
+          activate: opts.activate !== false,
+        });
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Added provider '${saved.id}' from models.dev`)} (${saved.models.length} models, default ${saved.defaultModel}, key=${saved.apiKeyEnv ? `env:${saved.apiKeyEnv}` : 'local-secret'})\n`,
         );
       });
     });

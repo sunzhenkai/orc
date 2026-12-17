@@ -1,0 +1,267 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ModelsDevCatalog } from '../src/adapters/catalog/models-dev-catalog.js';
+import {
+  SenvProviderLoader,
+  type SenvCommandRunner,
+} from '../src/adapters/senv/senv-provider-loader.js';
+import { createOrcApp } from '../src/app/orc-app.js';
+import { OrcTuiController } from '../src/cli/tui/app.js';
+import { FuzzyPickerModal } from '../src/cli/tui/components/pickers.js';
+import { FakeBridge } from './helpers/fake-bridge.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+const MOCK_MODELS_DEV_PAYLOAD = {
+  deepseek: {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    api: 'https://api.deepseek.com/v1',
+    env: ['DEEPSEEK_API_KEY'],
+    models: {
+      'deepseek-chat': {
+        id: 'deepseek-chat',
+        name: 'DeepSeek Chat',
+        reasoning: false,
+        release_date: '2025-03-01',
+        limit: { context: 128000, output: 8192 },
+      },
+      'deepseek-reasoner': {
+        id: 'deepseek-reasoner',
+        name: 'DeepSeek Reasoner',
+        reasoning: true,
+        release_date: '2025-05-01',
+        limit: { context: 128000, output: 65536 },
+      },
+    },
+  },
+  anthropic: {
+    id: 'anthropic',
+    name: 'Anthropic',
+    env: ['ANTHROPIC_API_KEY'],
+    npm: '@ai-sdk/anthropic',
+    models: {
+      'claude-sonnet-4': {
+        id: 'claude-sonnet-4',
+        name: 'Claude Sonnet 4',
+        reasoning: true,
+        release_date: '2025-05-22',
+        limit: { context: 200000, output: 64000 },
+      },
+    },
+  },
+};
+
+function makeFakeCatalogFetch(): {
+  fetchFn: (url: string) => Promise<Response>;
+  getCallCount: () => number;
+} {
+  let calls = 0;
+  return {
+    getCallCount: () => calls,
+    async fetchFn() {
+      calls += 1;
+      return new Response(JSON.stringify(MOCK_MODELS_DEV_PAYLOAD), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  };
+}
+
+function makeFakeTerminal() {
+  let inputHandler: ((d: string) => void) | undefined;
+  return {
+    columns: 120,
+    rows: 36,
+    kittyProtocolActive: false,
+    start(onInput: (d: string) => void) {
+      inputHandler = onInput;
+    },
+    stop() {
+      inputHandler = undefined;
+    },
+    send(d: string) {
+      inputHandler?.(d);
+    },
+    async drainInput() {},
+    write() {},
+    moveBy() {},
+    hideCursor() {},
+    showCursor() {},
+    clearLine() {},
+    clearFromCursor() {},
+    clearScreen() {},
+    setTitle() {},
+    setProgress() {},
+  };
+}
+
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
+}
+
+describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L model picker', () => {
+  it('fetches, caches and reloads models.dev catalog with metadata and offline fallback', async () => {
+    const orcHome = await makeTempDir('orc-cat-');
+    const { fetchFn, getCallCount } = makeFakeCatalogFetch();
+    const catalog = new ModelsDevCatalog({ orcHome, fetchFn });
+
+    expect(catalog.getStatus().cached).toBe(false);
+    const refreshed = await catalog.refresh();
+    expect(refreshed.cached).toBe(true);
+    expect(refreshed.providerCount).toBe(2);
+    expect(refreshed.modelCount).toBe(3);
+    expect(getCallCount()).toBe(1);
+
+    // Second instance reads disk cache without hitting network
+    const catalog2 = new ModelsDevCatalog({ orcHome, fetchFn });
+    await catalog2.ensureLoaded({ allowNetwork: true });
+    expect(getCallCount()).toBe(1);
+
+    const anth = catalog2.getProvider('anthropic');
+    expect(anth?.kind).toBe('anthropic');
+    expect(anth?.defaultBaseUrl).toBe('https://api.anthropic.com');
+    expect(anth?.env).toEqual(['ANTHROPIC_API_KEY']);
+
+    const meta = catalog2.lookupModelMetadata('deepseek-reasoner', 'deepseek');
+    expect(meta?.contextWindow).toBe(128000);
+    expect(meta?.reasoning).toBe(true);
+  });
+
+  it('keeps Ctrl+L focused strictly on active provider with single LLM engine (no native+pi duplication or leaking unselected providers)', async () => {
+    const orcHome = await makeTempDir('orc-focus-');
+    const { fetchFn } = makeFakeCatalogFetch();
+    const catalog = new ModelsDevCatalog({ orcHome, fetchFn });
+    await catalog.refresh();
+
+    const senvRunner: SenvCommandRunner = {
+      async runAsync(args) {
+        if (args.join(' ') === 'ai provider list') {
+          return [
+            'api\thttps://gw1.example.com/v1\t模型数 2\t默认 alpha-1\t形态 -\t形态地址 chat=- responses=- anthropic=-\t目录 -\tdesc',
+            'other\thttps://gw2.example.com/v1\t模型数 3\t默认 beta-1\t形态 -\t形态地址 chat=- responses=- anthropic=-\t目录 -\tdesc',
+          ].join('\n');
+        }
+        if (args.join(' ') === 'ai provider show api') {
+          return [
+            '别名：api',
+            'Base URL：https://gw1.example.com/v1',
+            '凭据引用：text:llm-keys/api',
+            '模型（2）：alpha-1, alpha-2',
+            '模型信息：',
+            '  alpha-1: context=1000000 output=128000 reasoning=low;high',
+            '默认模型：alpha-1',
+          ].join('\n');
+        }
+        if (args.join(' ') === 'ai provider show other') {
+          return [
+            '别名：other',
+            'Base URL：https://gw2.example.com/v1',
+            '凭据引用：text:llm-keys/other',
+            '模型（3）：beta-1, beta-2, beta-3',
+            '默认模型：beta-1',
+          ].join('\n');
+        }
+        throw new Error(`unexpected ${args.join(' ')}`);
+      },
+      runSync() {
+        return 'fake-key';
+      },
+    };
+
+    const app = createOrcApp({
+      orcHome,
+      catalog,
+      senvLoader: new SenvProviderLoader(senvRunner),
+      bridge: new FakeBridge(),
+    });
+    try {
+      // Populate 3 providers into DB: senv-other (3 models), deepseek (2 models), senv-api (2 models)
+      await app.agents.syncProvidersFromSenv({ aliases: ['other'] });
+      app.agents.addProviderFromCatalog('deepseek', { activate: false });
+      await app.agents.syncProvidersFromSenv({ aliases: ['api'], activate: true });
+
+      expect(app.agents.getActiveProviderId()).toBe('senv-api');
+      expect(app.agents.getModelMetadata('senv-api', 'alpha-1')?.contextWindow).toBe(1000000);
+
+      const term = makeFakeTerminal();
+      const ctrl = new OrcTuiController(app, { cwd: orcHome, terminal: term });
+      ctrl.tui.start();
+
+      // Open Ctrl+L model picker -> inspect rendered overlay via internal active component
+      let capturedModal: FuzzyPickerModal<string> | undefined;
+      const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
+      ctrl.tui.showOverlay = ((comp, opts) => {
+        if (comp instanceof FuzzyPickerModal) {
+          capturedModal = comp as FuzzyPickerModal<string>;
+        }
+        return origShow(comp, opts);
+      }) as typeof ctrl.tui.showOverlay;
+
+      await ctrl.handleSubmit('/model');
+      expect(capturedModal).toBeDefined();
+      const rawModalLines = capturedModal!.render(96);
+      const modalText = stripAnsi(rawModalLines.join('\n'));
+
+      // Only active provider senv-api models should appear (alpha-1, alpha-2)
+      expect(modalText).toContain('alpha-1');
+      expect(modalText).toContain('alpha-2');
+      expect(modalText).toContain('1.00M ctx');
+      expect(modalText).toContain('reasoning');
+      // Unselected providers must NOT flood the picker
+      expect(modalText).not.toContain('beta-1');
+      expect(modalText).not.toContain('deepseek-reasoner');
+      // Single engine only: native should appear, pi should NOT duplicate every model
+      expect(modalText).toContain('NATIVE');
+      expect(modalText).not.toContain('PI  alpha-1');
+
+      // Switch to 3rd-party provider via `/provider add deepseek`
+      ctrl.tui.hideOverlay();
+      await ctrl.handleSubmit('/provider add deepseek');
+      expect(app.agents.getActiveProviderId()).toBe('deepseek');
+
+      // Composer dock should now show context window denominator (128.0k)
+      const dockText = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(dockText).toContain('/128.0k');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('renders opaque modal background on FuzzyPickerModal when color is enabled', () => {
+    const modal = new FuzzyPickerModal(
+      'Test Picker',
+      [{ id: '1', group: 'PROV', label: 'deepseek', value: 'deepseek' }],
+      () => {},
+      () => {},
+      () => {},
+    );
+    const lines = modal.render(64);
+    expect(lines.length).toBeGreaterThan(4);
+    // In non-NO_COLOR terminals, opaqueBg wraps every line with the modal background code
+    if (!process.env['NO_COLOR'] && process.env['TERM'] !== 'dumb') {
+      for (const line of lines) {
+        expect(line).toContain('\x1b[48;2;18;24;36m');
+      }
+    }
+  });
+});
