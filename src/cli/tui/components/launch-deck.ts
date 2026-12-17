@@ -91,7 +91,7 @@ export class LaunchDeckComponent implements Component {
         }${palette.subtle(')')}`
       : '';
 
-    const leftTitle = `${palette.bold(palette.chat('◈ orc'))} ${palette.subtle(`v${version}`)}  ${domainBadges}`;
+    const leftTitle = `${palette.bold(palette.chat('◆ orc'))} ${palette.subtle(`v${version}`)}  ${domainBadges}`;
     const rightTitle = `${palette.muted(workspace?.displayCwd ?? activeDomain.defaultCwd ?? '.')}${gitSuffix}`;
 
     const lines: string[] = [];
@@ -113,14 +113,14 @@ export class LaunchDeckComponent implements Component {
     const ctxTok = workspace ? formatTokenCount(workspace.estimatedContextTokens) : '0';
 
     const colWorkspace: string[] = [
-      palette.bold(palette.subtle('WORKSPACE')),
+      palette.bold(palette.chat('WORKSPACE')),
       `${palette.subtle('agent ')}${palette.ink(activeAgentLabel)}`,
       `${palette.subtle('loaded ')}${palette.ok(`${ctxCount} ctx`)} ${palette.subtle('·')} ${palette.ok(`${skillCount} skills`)} ${palette.subtle('·')} ${palette.ok(`${tplCount} prompts`)}`,
       `${palette.subtle('context ')}${palette.muted(`~${ctxTok} init tok`)}`,
     ];
 
     const openTasks = tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').slice(0, 3);
-    const colTasks: string[] = [palette.bold(palette.subtle('ACTIVE TASKS'))];
+    const colTasks: string[] = [palette.bold(palette.task('ACTIVE TASKS'))];
     if (openTasks.length === 0) {
       colTasks.push(palette.subtle('No active tasks in this domain'));
       colTasks.push(`${palette.muted('/promote')} ${palette.subtle('or')} ${palette.muted('/task new')}`);
@@ -136,7 +136,7 @@ export class LaunchDeckComponent implements Component {
 
     const readyAcp = diagnostics?.readyAcpCount ?? 0;
     const readyProv = diagnostics?.readyProviderCount ?? 0;
-    const colRecent: string[] = [palette.bold(palette.subtle('RECENT & ENGINES'))];
+    const colRecent: string[] = [palette.bold(palette.info('RECENT & ENGINES'))];
     if (recentSessions.length === 0) {
       colRecent.push(palette.subtle('Fresh chat session ready'));
     } else {
@@ -174,7 +174,7 @@ export class LaunchDeckComponent implements Component {
       }
     }
 
-    const shortcuts = `${palette.muted('/')} ${palette.subtle('cmds')}  ${palette.muted('@')} ${palette.subtle('files')}  ${palette.muted('!')} ${palette.subtle('shell')}  ${palette.muted('Ctrl+K')} ${palette.subtle('switch')}  ${palette.muted('Ctrl+M')} ${palette.subtle('model')}  ${palette.muted('Shift+Tab')} ${palette.subtle('think')}`;
+    const shortcuts = `${palette.muted('/')} ${palette.subtle('cmds')}  ${palette.muted('@')} ${palette.subtle('files')}  ${palette.muted('!')} ${palette.subtle('shell')}  ${palette.muted('Ctrl+K')} ${palette.subtle('switch')}  ${palette.muted('Ctrl+L')} ${palette.subtle('model')}  ${palette.muted('Shift+Tab')} ${palette.subtle('think')}`;
     lines.push(
       buildEmbeddedBorderLine({
         width: safeWidth,

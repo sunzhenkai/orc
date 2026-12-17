@@ -260,6 +260,18 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       term.sendInput('\x1b');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
+      // 8. Ctrl+L opens Agent & Model Picker, and Enter (\r) submits normally without opening picker
+      term.sendInput('\x0c');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+
+      for (const ch of '/clear') term.sendInput(ch);
+      term.sendInput('\r');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      expect(ctrl.feed.getItems().length).toBe(0);
+
       ctrl.stop();
       await runPromise;
     } finally {

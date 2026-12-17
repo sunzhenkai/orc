@@ -101,11 +101,11 @@ export class FuzzyPickerModal<T = string> implements Component {
     const innerWidth = safeWidth - 4;
     const lines: string[] = [];
 
-    const searchPrompt = `${palette.chat('⌕ ')}${
+    const searchPrompt = `${palette.chat('› ')}${
       this.query
         ? palette.ink(this.query)
         : palette.faint('Type to filter…')
-    }${palette.chat('▏')}`;
+    }${palette.chat('_')}`;
     lines.push(fitWidth(searchPrompt, innerWidth));
     lines.push(palette.border('─'.repeat(innerWidth)));
 
@@ -145,7 +145,7 @@ export class FuzzyPickerModal<T = string> implements Component {
     return renderPanel({
       width: safeWidth,
       lines,
-      leftTitle: palette.bold(palette.chat(`◈ ${this.title}`)),
+      leftTitle: palette.bold(palette.chat(`◆ ${this.title}`)),
       ...(this.subtitle ? { rightTitle: palette.subtle(this.subtitle) } : {}),
       leftFooter: `${palette.muted('↑↓')} ${palette.subtle('move')}  ${palette.muted('Enter')} ${palette.subtle('select')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
       borderFn: palette.chat,

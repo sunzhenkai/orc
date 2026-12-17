@@ -42,7 +42,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'DAG', argumentHint: '[key]', description: 'Inspect run logs and recorded events' },
 
   // Agent & Runtime
-  { name: 'model', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Interactive agent & model selector (Ctrl+M)' },
+  { name: 'model', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Interactive agent & model selector (Ctrl+L)' },
   { name: 'agent', group: 'Agent', argumentHint: '[kind:id[@model]]', description: 'Override agent + model for current session' },
   { name: 'agents', group: 'Agent', description: 'Show configured harnix harnesses, providers & ACP agents' },
   { name: 'discover', group: 'Agent', description: 'Scan and sync locally installed ACP coding agents' },

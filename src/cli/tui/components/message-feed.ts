@@ -1,4 +1,4 @@
-import { Markdown, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
+import { Markdown, visibleWidth, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { HarnessPlanEntry } from 'harnix';
 import type { StoredMessage } from '../../../domain/types.js';
 import {
@@ -250,11 +250,13 @@ export class MessageFeedComponent implements Component {
   private renderNotice(item: NoticeFeedItem, width: number): string[] {
     if (item.tone === 'divider') {
       const label = ` ${item.title} `;
-      const rem = Math.max(4, width - label.length - 4);
-      const half = Math.floor(rem / 2);
+      const labelCols = visibleWidth(label);
+      const rem = Math.max(4, width - labelCols);
+      const leftDash = Math.floor(rem / 2);
+      const rightDash = Math.max(2, rem - leftDash);
       return [
         fitWidth(
-          `${palette.border('─'.repeat(half))}${palette.subtle(label)}${palette.border('─'.repeat(Math.max(2, rem - half)))}`,
+          `${palette.border('─'.repeat(leftDash))}${palette.subtle(label)}${palette.border('─'.repeat(rightDash))}`,
           width,
         ),
       ];
@@ -363,7 +365,7 @@ export class MessageFeedComponent implements Component {
 
     lines.push(
       fitWidth(
-        `  ${palette.bold(palette.chat('◈ orc'))} ${palette.subtle('·')} ${metaParts.join(palette.subtle(' · '))}`,
+        `  ${palette.bold(palette.chat('◆ orc'))} ${palette.subtle('·')} ${metaParts.join(palette.subtle(' · '))}`,
         width,
       ),
     );
@@ -396,7 +398,7 @@ export class MessageFeedComponent implements Component {
       for (const tool of item.tools) {
         const icon =
           tool.status === 'running'
-            ? palette.warn('◐')
+            ? palette.warn('▶')
             : tool.status === 'ok'
               ? palette.ok('✓')
               : palette.err('✗');
@@ -438,14 +440,14 @@ export class MessageFeedComponent implements Component {
 
     // 3. ACP internal plan entries (from plan.updated)
     if (item.planEntries.length > 0) {
-      lines.push(fitWidth(`    ${palette.task('◈ Agent Plan')}`, width));
+      lines.push(fitWidth(`    ${palette.task('◆ Agent Plan')}`, width));
       for (const entry of item.planEntries.slice(0, 8)) {
         const st = entry.status.toLowerCase();
         const mark =
           st === 'completed' || st === 'done'
             ? palette.ok('✓')
             : st === 'in_progress' || st === 'running'
-              ? palette.warn('◐')
+              ? palette.warn('▶')
               : palette.subtle('○');
         lines.push(fitWidth(`      ${mark} ${palette.muted(entry.content)}`, width));
       }

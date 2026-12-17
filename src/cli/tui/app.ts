@@ -352,7 +352,7 @@ export class OrcTuiController {
         return { consume: true };
       }
 
-      if (matchesKey(data, 'ctrl+m')) {
+      if (matchesKey(data, 'ctrl+l')) {
         if (!this.busy) void this.openAgentModelPicker();
         return { consume: true };
       }
@@ -1025,7 +1025,7 @@ export class OrcTuiController {
             grouped.set(c.group, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Shift+Tab cycle thinking · Ctrl+K quick switch · Ctrl+M model picker · Ctrl+P plan viewer · Ctrl+O expand/collapse · Esc cancel · !cmd local shell · !!cmd inject shell · @path attach file',
+            'Shortcuts: Shift+Tab cycle thinking · Ctrl+K quick switch · Ctrl+L model picker · Ctrl+P plan viewer · Ctrl+O expand/collapse · Esc cancel · !cmd local shell · !!cmd inject shell · @path attach file',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -1460,6 +1460,9 @@ export class OrcTuiController {
               onAskPermission: this.createPermissionPrompt(),
             });
             this.activeTask = res.task;
+            if (!feedItem.text && res.plan.markdown) {
+              feedItem.text = res.plan.markdown;
+            }
             feedItem.durationMs = Date.now() - startedAt;
             feedItem.warnings.push(...res.warnings);
             feedItem.status = 'done';
@@ -1502,6 +1505,9 @@ export class OrcTuiController {
               onAskPermission: this.createPermissionPrompt(),
             });
             this.activeTask = res.task;
+            if (!feedItem.text && res.plan.markdown) {
+              feedItem.text = res.plan.markdown;
+            }
             feedItem.durationMs = Date.now() - startedAt;
             feedItem.warnings.push(...res.warnings);
             feedItem.status = 'done';

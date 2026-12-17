@@ -9,7 +9,8 @@ Open-source, CLI-first, chat-native **multi-domain task orchestration workbench*
 - **Structured 4-section planning gate**: problem statements are turned into versioned Markdown plans enforcing **Problem Analysis (`问题分析`), Implementation Steps (`实施步骤`), Risks & Mitigations (`风险与应对`), and Acceptance Criteria (`验收标准`)** with `/revise` and `/approve`.
 - **Heterogeneous multi-subtask DAG execution**: split an approved plan into dependent subtasks (`S1`, `S2`, ...) and bind **a different mature Agent + Model to each subtask** — mixing built-in LLM harnesses (`native`, `pi`) and local ACP coding agents (`opencode`, `claude-code`, `codex`, `kimi`, `cursor-agent`, `gemini-cli`, `qodercli`, etc.).
 - **Human-in-the-loop safety & takeover**: inline approval prompts (`[y/a/n]`) for write/exec actions, upstream summary/artifact handoffs between heterogeneous agents, one-command retry with a stronger agent/model, and `/attach <subtask>` to converse directly with any subtask's dedicated agent session.
-- **No reinvented agent runtime**: `orc`'s own agent capabilities and ACP process pooling run directly on `harnix`.
+- **Mission Deck terminal TUI** (powered by `@mariozechner/pi-tui` differential rendering with native scrollback preservation): track-colored workspace shell (`Chat` cyan / `Task` amber / `Subtask /attach` emerald), 3-column launch deck, live Task Stage Rail & heterogeneous DAG strip, framed composer dock with embedded telemetry, collapsible thinking/tool/shell cards, `/` grouped command completion, `@path` file mentions, `!` / `!!` local shell execution, `Ctrl+K` quick switcher, `Ctrl+L` agent/model picker, `Ctrl+P` 4-section plan reviewer, and interactive security approval cards.
+- **No reinvented agent runtime**: `orc`'s own agent capabilities and ACP process pooling run directly on `harnix`. Non-TTY environments or `--plain` / `ORC_PLAIN_REPL=1` gracefully fall back to the lightweight readline REPL, and all `--json` scriptable subcommands remain 100% intact.
 
 ## Architecture
 
@@ -53,24 +54,43 @@ pnpm build && npm link
 orc
 ```
 
-## Interactive REPL Commands
+## Interactive Mission Deck TUI
 
-Start `orc` to enter the active domain's chat console:
+Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain` or set `ORC_PLAIN_REPL=1` for the lightweight readline fallback):
+
+### Keyboard Shortcuts & Prefixes
+
+| Shortcut / Prefix | Action |
+|---|---|
+| `Shift+Tab` | Cycle reasoning effort (`off` → `low` → `medium` → `high`, persisted) |
+| `Ctrl+K` | Open unified Quick Switcher (Domain / Task / Subtask / Chat session) |
+| `Ctrl+L` | Open interactive Agent & Model picker |
+| `Ctrl+P` | Open 4-section Structured Plan reviewer (`[A]` approve / `[R]` revise) |
+| `Ctrl+O` | Expand or collapse thinking blocks, tool cards & shell outputs |
+| `Esc` | Close overlay or gracefully cancel active run (`AbortController`) |
+| `/` | Grouped slash-command autocomplete (merges workspace prompts & ACP commands) |
+| `@path` | Fuzzy workspace file autocomplete & scoped file context attachment |
+| `!<cmd>` / `!!<cmd>` | Run local shell command in current `cwd` (`!!` also injects output into next turn) |
+
+### Slash Commands
 
 | Command | Action |
 |---|---|
 | *(plain text)* | Chat with the active domain/task/subtask agent |
-| `/domain [list\|use <slug>\|new <slug> <name>]` | Switch or create domains (`personal`, `work`, custom) |
-| `/new [title]` / `/sessions` / `/use <id>` | Manage general chat sessions |
+| `/switch` / `/domain [list\|use <slug>\|new <slug> <name>]` | Switch or create domains (interactive picker if no args) |
+| `/new [title]` / `/sessions` / `/use <id>` | Manage & replay general chat sessions |
 | `/promote [title]` | Promote the current chat into a structured task |
-| `/task [list\|new <title> :: <problem>\|use <code>\|show\|exit]` | Manage tasks |
-| `/plan` / `/revise <feedback>` / `/approve` | Generate, iterate, and approve the 4-section plan |
+| `/task [list\|new <title> :: <problem>\|use <code>\|show\|exit]` | Manage tasks (interactive picker if no args) |
+| `/plan [show]` / `/revise <feedback>` / `/approve` | Generate, review (`Ctrl+P`), iterate, and approve the 4-section plan |
 | `/split` / `/subtasks` | Split approved plan into DAG subtasks and inspect status |
-| `/assign <key> <native\|pi\|acp>:<id>[@model]` | Assign a distinct Agent + Model to any subtask |
-| `/run [concurrency]` | Execute subtasks in topological order with handoffs |
-| `/attach <key>` / `/done [summary]` / `/back` | Directly chat with & take over a subtask's agent session |
+| `/assign [<key> <native\|pi\|acp>:<id>[@model]\|inherit]` | Bind distinct Agent + Model to any subtask (interactive if no args) |
+| `/run [concurrency]` | Execute subtasks in topological order with live DAG progress & approval cards |
+| `/attach [<key>]` / `/done [summary]` / `/back` | Directly chat with & take over a subtask's agent session |
 | `/retry <key> [agentSpec]` | Retry a failed subtask (optionally with another Agent + Model) |
-| `/agents` / `/probe [native\|pi\|acp]` / `/logs [key]` | Inspect harness health and run logs |
+| `/model [spec]` / `/discover` / `/agents` / `/probe [native\|pi\|acp]` | Pick models, sync local ACP agents, and probe harness health |
+| `/think [off\|low\|medium\|high]` / `/perm [readonly\|ask\|auto]` | Switch reasoning effort and tool permission mode live |
+| `/context [list\|on\|off]` / `/prompt <name> [args]` / `/doctor` | Inspect workspace context/skills/prompts and run diagnostics |
+| `/expand` / `/logs [key]` / `/clear` / `/help` / `/exit` | Toggle detail expansion, view logs, clear feed, help, quit |
 
 ## Scriptable CLI Subcommands
 

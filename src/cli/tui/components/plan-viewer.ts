@@ -137,7 +137,7 @@ export class PlanViewerComponent implements Component {
     return renderPanel({
       width: safeWidth,
       lines: panelLines,
-      leftTitle: `${palette.bold(palette.task(`◈ ${this.task.code}`))} ${palette.ink(`Plan v${this.plan.version}`)} ${statusPill}`,
+      leftTitle: `${palette.bold(palette.task(`◆ ${this.task.code}`))} ${palette.ink(`Plan v${this.plan.version}`)} ${statusPill}`,
       rightTitle: scrollTag,
       leftFooter: `${palette.muted('0-4/←→')} ${palette.subtle('section')}  ${palette.muted('↑↓')} ${palette.subtle('scroll')}  ${palette.ok('[A] approve')}  ${palette.task('[R] revise')}  ${palette.subtle('[Esc] close')}`,
       borderFn: palette.task,

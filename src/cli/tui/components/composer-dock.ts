@@ -130,7 +130,7 @@ export class ComposerDockComponent implements Component, Focusable {
     const autocompleteLines = rawLines.slice(bottomBorderIdx + 1);
 
     // Top embedded header: mode pill + domain/task context | agent + effort + permission
-    const leftTop = `${track.accent('◈')} ${palette.bold(palette.ink(this.status.domainSlug))} ${palette.subtle('·')} ${track.accent(this.status.contextLabel)}`;
+    const leftTop = `${track.accent('◆')} ${palette.bold(palette.ink(this.status.domainSlug))} ${palette.subtle('·')} ${track.accent(this.status.contextLabel)}`;
     const rightTop = this.status.busy
       ? `${palette.warn(SPINNER_FRAMES[this.spinnerTick]!)} ${palette.warn(this.status.busyLabel ?? 'Running')}${
           this.status.busyStartedAt
@@ -163,10 +163,8 @@ export class ComposerDockComponent implements Component, Focusable {
         let content = bodyLines[i]!;
         if (isEmpty && i === 0 && !this.status.busy) {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
-          const hint = palette.faint(
-            ' Ask anything · / commands · @ file · ! shell',
-          );
-          content = fitWidth(`${content.trimEnd()}${hint}`, contentAvail);
+          const hint = palette.faint('Ask anything · / commands · @ file · ! shell');
+          content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {
           content = fitWidth(content, contentAvail);
         }

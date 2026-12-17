@@ -16,15 +16,15 @@ function subtaskStatusIcon(status: Subtask['status']): string {
     case 'completed':
       return palette.ok('✓');
     case 'running':
-      return palette.warn('◐');
+      return palette.warn('▶');
     case 'waiting_approval':
-      return palette.warn('⏸');
+      return palette.warn('▪');
     case 'failed':
       return palette.err('✗');
     case 'skipped':
       return palette.subtle('↷');
     case 'ready':
-      return palette.info('◎');
+      return palette.info('○');
     default:
       return palette.subtle('○');
   }
@@ -101,7 +101,7 @@ export class MissionStripComponent implements Component {
     const lines: string[] = [];
 
     const rail = renderStageRail(task, plan, subtasks);
-    const header = `${bar} ${track.accent(`◈ ${task.code}`)} ${palette.bold(palette.ink(task.title))}  ${rail}`;
+    const header = `${bar} ${track.accent(`◆ ${task.code}`)} ${palette.bold(palette.ink(task.title))}  ${rail}`;
     lines.push(fitWidth(header, safeWidth));
 
     if (subtasks.length > 0) {
@@ -132,7 +132,8 @@ export class MissionStripComponent implements Component {
     }
 
     const hint = nextActionHint(task, plan, subtasks, attachedSubtaskKey);
-    lines.push(fitWidth(`${bar} ${palette.subtle(hint)}`, safeWidth));
+    lines.push(fitWidth(`${bar} ${palette.subtle('→')} ${palette.muted(hint)}`, safeWidth));
+    lines.push('');
     return lines;
   }
 }
