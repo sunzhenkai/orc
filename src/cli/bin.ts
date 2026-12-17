@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
+import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
 import {
   formatBinding,
@@ -1300,6 +1301,24 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         process.stdout.write(`${fmt.green(`Marked ${sub.key} completed`)}\n`);
       });
+    });
+
+  // ---- Internal MCP bridge & live process ctl fallback ----
+  program
+    .command('mcp-bridge', { hidden: true })
+    .description('Internal stdio MCP bridge forwarding ACP tool calls to the parent live orc process')
+    .action(async () => {
+      await runOrcMcpBridge();
+    });
+
+  program
+    .command('ctl <command...>')
+    .description('Invoke a command on the currently running parent orc process via local IPC')
+    .action(async (parts: string[]) => {
+      const cmd = parts.join(' ').trim();
+      const res = await callLiveOrcCommand(cmd);
+      process.stdout.write(`${res.content}\n`);
+      if (!res.ok) process.exitCode = 1;
     });
 
   return program;

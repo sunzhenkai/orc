@@ -5,6 +5,9 @@ import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-st
 import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
 import { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
+import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
+import { AgentPluginRegistry } from '../plugins/registry.js';
+import { createTodosPlugin } from '../plugins/todos-plugin.js';
 import { AgentService } from './agent-service.js';
 import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
@@ -38,6 +41,7 @@ export class OrcApp {
   readonly todos: TodoService;
   readonly checkpoints: CheckpointService;
   readonly orchestrator: Orchestrator;
+  readonly plugins: AgentPluginRegistry;
   readonly workspace: WorkspaceService;
   readonly diagnostics: DiagnosticsService;
 
@@ -63,12 +67,23 @@ export class OrcApp {
     this.workspace = new WorkspaceService(
       options.homeDir ? { homeDir: options.homeDir } : undefined,
     );
-    this.chat = new ChatService(this.store, this.domains, this.agents, this.bridge, this.workspace);
+    this.plugins = new AgentPluginRegistry();
+    this.chat = new ChatService(
+      this.store,
+      this.domains,
+      this.agents,
+      this.bridge,
+      this.workspace,
+      this.plugins,
+    );
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
     this.todos = new TodoService(this.store);
     this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
     this.orchestrator = new Orchestrator(this.store, this.agents, this.chat, this.planner);
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
+
+    this.plugins.register(createOrcControlPlugin());
+    this.plugins.register(createTodosPlugin(this.todos, this.planner));
   }
 
   getUiPreferences(): UiPreferences {

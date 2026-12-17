@@ -33,6 +33,8 @@ import {
   type PermissionRequest,
 } from 'harnix';
 import type { AgentBinding, PermissionMode, ProviderConfig, ReasoningEffort } from '../../domain/types.js';
+import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
+import type { PluginToolTier } from '../../plugins/types.js';
 import {
   formatAgentErrorMessage,
   mergeLocalAgentPresets,
@@ -60,6 +62,10 @@ export interface ExecuteAgentRequest {
   readonly settings: HarnixSettings;
   readonly provider?: ProviderConfig;
   readonly tools?: readonly HarnessTool[];
+  readonly extraTools?: readonly HarnessTool[];
+  readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
+  readonly mcpServers?: readonly unknown[];
+  readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
   readonly reasoningEffort?: ReasoningEffort;
   readonly extraEnvPassthrough?: readonly string[];
@@ -119,33 +125,110 @@ export function buildPermissionHandler(options: {
   readonly mode: PermissionMode;
   readonly acpEntry?: AcpAgentEntry;
   readonly acpReadonlyOnly?: boolean;
+  readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
   readonly onAsk?: InteractivePermissionPrompt;
 }): PermissionHandler {
-  if (options.mode === 'readonly') {
-    if (options.acpEntry) {
-      return createPolicyPermissionHandler({
-        ...options.acpEntry.permission,
-        readonlyOnly: true,
-      });
+  const resolvePluginDecision = (
+    request: PermissionRequest,
+  ): 'allow' | 'deny' | 'prompt' | undefined => {
+    const tier = options.toolTierResolver?.(request.toolName);
+    if (!tier) return undefined;
+
+    const inputObj =
+      request.input && typeof request.input === 'object' && !Array.isArray(request.input)
+        ? (request.input as Record<string, unknown>)
+        : undefined;
+    const isReadOnlyOrcCmd =
+      request.toolName.toLowerCase().endsWith('orc_exec_command') &&
+      typeof inputObj?.['command'] === 'string' &&
+      isReadOnlyOrcSlashCommand(inputObj['command']);
+
+    if (tier === 'readonly' || tier === 'tracking' || isReadOnlyOrcCmd) {
+      return 'allow';
     }
-    return createPermissionHandlerForMode('readonly');
+    if (options.mode === 'readonly') {
+      return 'deny';
+    }
+    if (tier === 'orchestrator_plan') {
+      return 'allow';
+    }
+    // tier === 'side_effect'
+    return options.mode === 'auto' ? 'allow' : 'prompt';
+  };
+
+  if (options.mode === 'readonly') {
+    const base = options.acpEntry
+      ? createPolicyPermissionHandler({
+          ...options.acpEntry.permission,
+          readonlyOnly: true,
+        })
+      : createPermissionHandlerForMode('readonly');
+    return async (request, signal) => {
+      const pluginDecision = resolvePluginDecision(request);
+      if (pluginDecision === 'allow') {
+        const optionId = matchOptionId(request, 'allow_once');
+        return {
+          outcome: 'allow',
+          ...(optionId ? { optionId } : {}),
+          reason: 'plugin_readonly_or_tracking_allowed',
+        };
+      }
+      if (pluginDecision === 'deny') {
+        const optionId = matchOptionId(request, 'reject_once');
+        return {
+          outcome: 'deny',
+          ...(optionId ? { optionId } : {}),
+          reason: 'plugin_denied_in_readonly',
+        };
+      }
+      return base(request, signal);
+    };
   }
 
   if (options.mode === 'auto') {
-    if (options.acpEntry && options.acpReadonlyOnly) {
-      return createPolicyPermissionHandler({
-        ...options.acpEntry.permission,
-        readonlyOnly: true,
-      });
-    }
-    return createPermissionHandlerForMode('allow_all');
+    const base =
+      options.acpEntry && options.acpReadonlyOnly
+        ? createPolicyPermissionHandler({
+            ...options.acpEntry.permission,
+            readonlyOnly: true,
+          })
+        : createPermissionHandlerForMode('allow_all');
+    return async (request, signal) => {
+      const pluginDecision = resolvePluginDecision(request);
+      if (pluginDecision === 'allow') {
+        const optionId = matchOptionId(request, 'allow_once');
+        return {
+          outcome: 'allow',
+          ...(optionId ? { optionId } : {}),
+          reason: 'plugin_auto_allowed',
+        };
+      }
+      return base(request, signal);
+    };
   }
 
-  // 'ask' mode: auto-allow read/search/fetch/think; prompt for edit/write/delete/execute/other
+  // 'ask' mode: auto-allow read/search/fetch/think + readonly/tracking/orchestrator_plan plugins;
+  // prompt for edit/write/delete/execute/side_effect plugins
   const allowedKinds = new Set<string>();
   return async (request: PermissionRequest): Promise<PermissionDecision> => {
-    const kind = inferToolKind(request.toolName, request.toolKind);
-    if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
+    const pluginDecision = resolvePluginDecision(request);
+    if (pluginDecision === 'allow') {
+      const optionId = matchOptionId(request, 'allow_once');
+      return {
+        outcome: 'allow',
+        ...(optionId ? { optionId } : {}),
+        reason: 'plugin_tier_auto_allowed',
+      };
+    }
+
+    const kind =
+      pluginDecision === 'prompt'
+        ? 'orc_control'
+        : inferToolKind(request.toolName, request.toolKind);
+    if (
+      pluginDecision === undefined &&
+      (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think')
+    ) {
       const optionId = matchOptionId(request, 'allow_once');
       return {
         outcome: 'allow',
@@ -154,7 +237,7 @@ export function buildPermissionHandler(options: {
       };
     }
 
-    if (options.acpEntry && options.acpReadonlyOnly) {
+    if (pluginDecision === undefined && options.acpEntry && options.acpReadonlyOnly) {
       const optionId = matchOptionId(request, 'reject_once');
       return {
         outcome: 'deny',
@@ -328,6 +411,8 @@ export class HarnixBridge implements AgentExecutionPort {
     acpAgentId: string,
     cwd: string,
     extraEnvPassthrough?: readonly string[],
+    extraEnvOverrides?: Readonly<Record<string, string>>,
+    mcpServers?: readonly unknown[],
   ): { readonly harness: AcpHarness; readonly entry: AcpAgentEntry } {
     const rawEntry = settings.acp.agents[acpAgentId];
     if (!rawEntry) {
@@ -341,6 +426,10 @@ export class HarnixBridge implements AgentExecutionPort {
     const mergedPassthrough = [
       ...new Set([...entry.envPassthrough, ...(extraEnvPassthrough ?? [])]),
     ];
+    const mergedEnvOverrides =
+      entry.envOverrides || extraEnvOverrides
+        ? { ...(entry.envOverrides ?? {}), ...(extraEnvOverrides ?? {}) }
+        : undefined;
     const effectiveSettings: HarnixSettings = {
       ...settings,
       acp: {
@@ -350,6 +439,7 @@ export class HarnixBridge implements AgentExecutionPort {
           [acpAgentId]: {
             ...entry,
             envPassthrough: mergedPassthrough,
+            ...(mergedEnvOverrides ? { envOverrides: mergedEnvOverrides } : {}),
           },
         },
       },
@@ -358,6 +448,8 @@ export class HarnixBridge implements AgentExecutionPort {
       command: entry.command,
       args: entry.args,
       envPassthrough: mergedPassthrough,
+      envOverrides: mergedEnvOverrides ?? null,
+      mcpServers: mcpServers ?? null,
       maxConcurrent: settings.acp.maxConcurrentSessions,
     });
 
@@ -375,6 +467,7 @@ export class HarnixBridge implements AgentExecutionPort {
       settings: effectiveSettings,
       acpAgentId,
       cwd,
+      ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
       clientInfo: { name: 'orc', version: '0.1.0' },
     }) as AcpHarness;
 
@@ -399,7 +492,7 @@ export class HarnixBridge implements AgentExecutionPort {
         );
       }
       const providerCreds = this.resolveCredentials(request.provider, request.binding.model);
-      const tools =
+      const baseTools =
         request.tools ??
         createLocalWorkspaceTools({
           cwd: request.cwd,
@@ -408,6 +501,11 @@ export class HarnixBridge implements AgentExecutionPort {
             ? { readonlyAllowedRoots: request.readonlyAllowedRoots }
             : {}),
         });
+      const seenNames = new Set(baseTools.map((t) => t.name));
+      const tools: HarnessTool[] = [
+        ...baseTools,
+        ...(request.extraTools ?? []).filter((t) => !seenNames.has(t.name)),
+      ];
 
       const effectiveSettings: HarnixSettings =
         kind === 'pi' && effectiveEffort !== undefined
@@ -431,6 +529,7 @@ export class HarnixBridge implements AgentExecutionPort {
 
       const onPermission = buildPermissionHandler({
         mode: permissionMode,
+        ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
 
@@ -467,6 +566,8 @@ export class HarnixBridge implements AgentExecutionPort {
       acpAgentId,
       request.cwd,
       request.extraEnvPassthrough,
+      request.extraEnvOverrides,
+      request.mcpServers,
     );
 
     if (!harness.hasSessionCapacity(request.sessionId)) {
@@ -479,6 +580,7 @@ export class HarnixBridge implements AgentExecutionPort {
       mode: permissionMode,
       acpEntry: entry,
       acpReadonlyOnly: permissionMode === 'readonly' ? true : normalized.acp.defaults.readonlyOnly,
+      ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
       ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
     });
 
