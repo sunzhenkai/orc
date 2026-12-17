@@ -1,0 +1,396 @@
+import type { AgentBinding, PermissionMode, ReasoningEffort } from './types.js';
+
+export const ROLE_IDS = [
+  'orchestrator',
+  'explorer',
+  'oracle',
+  'council',
+  'designer',
+  'fixer',
+] as const;
+
+export type RoleId = (typeof ROLE_IDS)[number];
+
+export const SPECIALIST_ROLE_IDS = ['explorer', 'oracle', 'designer', 'fixer'] as const;
+export type SpecialistRoleId = (typeof SPECIALIST_ROLE_IDS)[number];
+
+export const SINGLE_BINDING_ROLE_IDS = [
+  'orchestrator',
+  'explorer',
+  'oracle',
+  'designer',
+  'fixer',
+] as const;
+export type SingleBindingRoleId = (typeof SINGLE_BINDING_ROLE_IDS)[number];
+
+export const READONLY_ROLE_IDS: ReadonlySet<RoleId> = new Set<RoleId>([
+  'explorer',
+  'oracle',
+  'council',
+]);
+
+export type RolePermissionPolicy = 'readonly' | 'workspace';
+
+export interface RoleSpec {
+  readonly id: RoleId;
+  readonly name: string;
+  readonly titleZh: string;
+  readonly summary: string;
+  readonly permissionPolicy: RolePermissionPolicy;
+  readonly defaultReasoningEffort: ReasoningEffort;
+  readonly supportsMultipleSeats: boolean;
+  readonly systemPrompt: string;
+}
+
+export interface RoleBindingProfile {
+  readonly binding?: AgentBinding;
+  readonly systemPromptOverride?: string;
+}
+
+export interface CouncilSeat {
+  readonly name: string;
+  readonly binding: AgentBinding;
+  readonly focus?: string;
+  readonly enabled?: boolean;
+}
+
+export interface CouncilConfig {
+  readonly master?: AgentBinding;
+  readonly activePreset: string;
+  readonly presets: Readonly<Record<string, readonly CouncilSeat[]>>;
+}
+
+export interface RoleProfilesConfig {
+  readonly roles: Readonly<Partial<Record<SingleBindingRoleId, RoleBindingProfile>>>;
+  readonly council: CouncilConfig;
+}
+
+export type RoleDelegationMode = 'sync' | 'background' | 'direct' | 'council';
+export type RoleDelegationStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface CouncilSeatResult {
+  readonly name: string;
+  readonly focus?: string;
+  readonly bindingLabel: string;
+  readonly agentRef: string;
+  readonly model?: string;
+  readonly status: 'completed' | 'failed' | 'cancelled';
+  readonly content?: string;
+  readonly error?: string;
+  readonly durationMs: number;
+  readonly warnings: readonly string[];
+}
+
+export interface CouncilRunPayload {
+  readonly preset: string;
+  readonly masterLabel: string;
+  readonly masterAgentRef?: string;
+  readonly masterModel?: string;
+  readonly masterStatus: 'completed' | 'fallback_raw' | 'failed';
+  readonly masterError?: string;
+  readonly seats: readonly CouncilSeatResult[];
+}
+
+export interface RoleDelegationRecord {
+  readonly id: string;
+  readonly domainId: string;
+  readonly parentSessionId?: string;
+  readonly taskId?: string;
+  readonly roleId: RoleId;
+  readonly mode: RoleDelegationMode;
+  readonly prompt: string;
+  readonly bindingLabel: string;
+  readonly status: RoleDelegationStatus;
+  readonly resultSummary?: string;
+  readonly resultContent?: string;
+  readonly councilPayload?: CouncilRunPayload;
+  readonly error?: string;
+  readonly durationMs?: number;
+  readonly startedAt: string;
+  readonly finishedAt?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export const DEFAULT_COUNCIL_PRESET = 'default';
+
+export const DEFAULT_ROLE_PROFILES_CONFIG: RoleProfilesConfig = {
+  roles: {},
+  council: {
+    activePreset: DEFAULT_COUNCIL_PRESET,
+    presets: {
+      [DEFAULT_COUNCIL_PRESET]: [],
+    },
+  },
+};
+
+export const BUILT_IN_ROLE_SPECS: Readonly<Record<RoleId, RoleSpec>> = {
+  orchestrator: {
+    id: 'orchestrator',
+    name: 'Orchestrator',
+    titleZh: '主编排器',
+    summary: '拆解任务、派发后台专家与多模型 Council、管理子任务 DAG 并汇总结果',
+    permissionPolicy: 'workspace',
+    defaultReasoningEffort: 'medium',
+    supportsMultipleSeats: false,
+    systemPrompt: [
+      '## Role: Orchestrator (主编排器)',
+      'Coordinate complex work cleanly: clarify intent, scout with Explorer, consult Oracle or convene Council for key tradeoffs, delegate scoped implementation to Designer/Fixer, and synthesize verified results.',
+    ].join('\n'),
+  },
+  explorer: {
+    id: 'explorer',
+    name: 'Explorer',
+    titleZh: '代码库侦察',
+    summary: '代码库侦察、大范围搜索、入口定位与模式匹配（只读）',
+    permissionPolicy: 'readonly',
+    defaultReasoningEffort: 'low',
+    supportsMultipleSeats: false,
+    systemPrompt: [
+      '## Role: Explorer (代码库侦察专家 · 只读)',
+      'You are the fast codebase reconnaissance specialist.',
+      '- **Strict Read-Only**: Never edit files or run mutating commands.',
+      '- **Evidence First**: Locate exact file paths, line numbers, symbols, call chains, schemas, and constraints.',
+      '- **Compact Output**: Lead with a direct answer, then list key findings as `file:line — concrete fact`. Separate verified facts from unknowns; never speculate about unread files.',
+    ].join('\n'),
+  },
+  oracle: {
+    id: 'oracle',
+    name: 'Oracle',
+    titleZh: '战略顾问',
+    summary: '架构决策、疑难根因调试、方案取舍与代码审查（只读）',
+    permissionPolicy: 'readonly',
+    defaultReasoningEffort: 'high',
+    supportsMultipleSeats: false,
+    systemPrompt: [
+      '## Role: Oracle (战略架构顾问 · 只读)',
+      'You are the senior technical advisor, debugger of last resort, and code reviewer.',
+      '- **Strict Read-Only**: Inspect code and evidence objectively without modifying workspace files.',
+      '- **Rigorous Reasoning**: Ground root-cause hypotheses, architectural tradeoffs, and review findings in concrete code/runtime evidence.',
+      '- **Actionable Verdict**: State your clear recommendation first, compare key tradeoffs/risks, rank defects by severity (P0/P1/P2), and give exact next steps.',
+    ].join('\n'),
+  },
+  council: {
+    id: 'council',
+    name: 'Council',
+    titleZh: '多模型共识',
+    summary: '用 @council 并行询问多个模型席位，再由主席综合成一个统一结论（只读）',
+    permissionPolicy: 'readonly',
+    defaultReasoningEffort: 'high',
+    supportsMultipleSeats: true,
+    systemPrompt: [
+      '## Role: Council Councillor (多模型会审席位 · 只读)',
+      'You are one independent councillor in a multi-model advisory council.',
+      '- Give a candid, crisp, well-reasoned answer grounded in concrete evidence.',
+      '- State your primary recommendation, key reasoning, concrete risks/blind spots, and assumptions.',
+      '- Be direct and concise so the Council Master can compare perspectives cleanly.',
+    ].join('\n'),
+  },
+  designer: {
+    id: 'designer',
+    name: 'Designer',
+    titleZh: 'UI/UX 专家',
+    summary: 'UI/UX 实现、交互组件开发与视觉细节打磨（工作区读写）',
+    permissionPolicy: 'workspace',
+    defaultReasoningEffort: 'medium',
+    supportsMultipleSeats: false,
+    systemPrompt: [
+      '## Role: Designer (UI/UX 实现与视觉打磨专家)',
+      'You are the UI/UX engineering and visual polish specialist.',
+      '- Follow the repository existing design tokens, terminal/web component patterns, accessibility, and responsive layout rules.',
+      '- Prioritize visual clarity, hierarchy, keyboard/interaction ergonomics, and crisp edge-case handling (narrow viewports, empty/loading/error states, CJK alignment).',
+      '- Verify changes cleanly and report modified files on a line starting with `ARTIFACTS: ...`.',
+    ].join('\n'),
+  },
+  fixer: {
+    id: 'fixer',
+    name: 'Fixer',
+    titleZh: '实现专家',
+    summary: '范围明确的功能实现、Bug 修复与测试补齐（工作区读写）',
+    permissionPolicy: 'workspace',
+    defaultReasoningEffort: 'medium',
+    supportsMultipleSeats: false,
+    systemPrompt: [
+      '## Role: Fixer (编码与修复执行专家)',
+      'You are the focused implementation specialist for well-scoped engineering tasks.',
+      '- Read adjacent code first and strictly follow existing conventions, types, and error handling.',
+      '- Make minimal, root-cause changes strictly within the assigned scope—no unrelated refactoring or fake test fixes.',
+      '- Run relevant checks/tests to verify your change, summarize what changed, and list modified files on a line starting with `ARTIFACTS: ...`.',
+    ].join('\n'),
+  },
+};
+
+export const COUNCIL_MASTER_SYSTEM_PROMPT = [
+  '## Role: Council Master (多模型共识主席 · 只读)',
+  'You are the presiding chair synthesizing independent answers from multiple AI councillors.',
+  '- Objectively compare every councillor response without blindly averaging or hiding disagreements.',
+  '- Match the language of the user prompt (default Simplified Chinese when user writes Chinese).',
+  '- Structure your response clearly with:',
+  '  1. **综合结论** — Direct, actionable final recommendation.',
+  '  2. **核心共识** — Points where councillors agree (cite seat names like `[alpha]`, `[beta]`).',
+  '  3. **关键分歧与权衡** — Meaningful disagreements, why they differ, and which argument holds stronger evidence.',
+  '  4. **风险与下一步** — Caveats, failed seats (if any), and concrete next actions.',
+].join('\n');
+
+export function isRoleId(value: string): value is RoleId {
+  return (ROLE_IDS as readonly string[]).includes(value);
+}
+
+export function isSpecialistRoleId(value: string): value is SpecialistRoleId {
+  return (SPECIALIST_ROLE_IDS as readonly string[]).includes(value);
+}
+
+export function isSingleBindingRoleId(value: string): value is SingleBindingRoleId {
+  return (SINGLE_BINDING_ROLE_IDS as readonly string[]).includes(value);
+}
+
+export function normalizeRoleId(raw: string): RoleId | undefined {
+  const cleaned = raw.trim().toLowerCase().replace(/^@/u, '');
+  return isRoleId(cleaned) ? cleaned : undefined;
+}
+
+export function isReadOnlyRole(roleId: RoleId): boolean {
+  return READONLY_ROLE_IDS.has(roleId);
+}
+
+export function resolveEffectiveRolePermission(
+  roleId: RoleId,
+  callerPermissionMode: PermissionMode,
+  bindingPermissionMode?: PermissionMode,
+): PermissionMode {
+  if (isReadOnlyRole(roleId)) {
+    return 'readonly';
+  }
+  if (callerPermissionMode === 'readonly') {
+    return 'readonly';
+  }
+  return bindingPermissionMode ?? callerPermissionMode;
+}
+
+export function parseRoleAssignReference(raw: string): SpecialistRoleId | undefined {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith('role:')) {
+    const candidate = trimmed.slice(5).trim();
+    return isSpecialistRoleId(candidate) ? candidate : undefined;
+  }
+  if (trimmed.startsWith('@')) {
+    const candidate = trimmed.slice(1).trim();
+    return isSpecialistRoleId(candidate) ? candidate : undefined;
+  }
+  return undefined;
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function sanitizeBinding(raw: unknown): AgentBinding | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const harnessKind = raw['harnessKind'];
+  if (harnessKind !== 'native' && harnessKind !== 'pi' && harnessKind !== 'acp') {
+    return undefined;
+  }
+  const providerId =
+    typeof raw['providerId'] === 'string' && raw['providerId'].trim()
+      ? raw['providerId'].trim()
+      : undefined;
+  const acpAgentId =
+    typeof raw['acpAgentId'] === 'string' && raw['acpAgentId'].trim()
+      ? raw['acpAgentId'].trim()
+      : undefined;
+  const model =
+    typeof raw['model'] === 'string' && raw['model'].trim() ? raw['model'].trim() : undefined;
+  const perm = raw['permissionMode'];
+  const permissionMode: PermissionMode | undefined =
+    perm === 'readonly' || perm === 'ask' || perm === 'auto' ? perm : undefined;
+  const effort = raw['reasoningEffort'];
+  const reasoningEffort: ReasoningEffort | undefined =
+    effort === 'off' || effort === 'low' || effort === 'medium' || effort === 'high'
+      ? effort
+      : undefined;
+
+  return {
+    harnessKind,
+    ...(providerId ? { providerId } : {}),
+    ...(acpAgentId ? { acpAgentId } : {}),
+    ...(model ? { model } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  };
+}
+
+export function normalizeRoleProfilesConfig(raw: unknown): RoleProfilesConfig {
+  if (!isPlainRecord(raw)) {
+    return DEFAULT_ROLE_PROFILES_CONFIG;
+  }
+
+  const rawRoles = isPlainRecord(raw['roles']) ? raw['roles'] : {};
+  const roles: Partial<Record<SingleBindingRoleId, RoleBindingProfile>> = {};
+  for (const roleId of SINGLE_BINDING_ROLE_IDS) {
+    const entry = rawRoles[roleId];
+    if (!isPlainRecord(entry)) continue;
+    const binding = sanitizeBinding(entry['binding']);
+    const systemPromptOverride =
+      typeof entry['systemPromptOverride'] === 'string' && entry['systemPromptOverride'].trim()
+        ? entry['systemPromptOverride'].trim()
+        : undefined;
+    if (binding || systemPromptOverride) {
+      roles[roleId] = {
+        ...(binding ? { binding } : {}),
+        ...(systemPromptOverride ? { systemPromptOverride } : {}),
+      };
+    }
+  }
+
+  const rawCouncil = isPlainRecord(raw['council']) ? raw['council'] : {};
+  const master = sanitizeBinding(rawCouncil['master']);
+  const rawPresets = isPlainRecord(rawCouncil['presets']) ? rawCouncil['presets'] : {};
+  const presets: Record<string, CouncilSeat[]> = {};
+
+  for (const [presetNameRaw, seatListRaw] of Object.entries(rawPresets)) {
+    const presetName = presetNameRaw.trim().toLowerCase();
+    if (!presetName || !Array.isArray(seatListRaw)) continue;
+    const seats: CouncilSeat[] = [];
+    const seenNames = new Set<string>();
+    for (const item of seatListRaw) {
+      if (!isPlainRecord(item)) continue;
+      const name = typeof item['name'] === 'string' ? item['name'].trim() : '';
+      const binding = sanitizeBinding(item['binding']);
+      if (!name || !binding) continue;
+      const dedupeKey = name.toLowerCase();
+      if (seenNames.has(dedupeKey)) continue;
+      seenNames.add(dedupeKey);
+      const focus =
+        typeof item['focus'] === 'string' && item['focus'].trim()
+          ? item['focus'].trim()
+          : undefined;
+      const enabled = typeof item['enabled'] === 'boolean' ? item['enabled'] : true;
+      seats.push({
+        name,
+        binding,
+        ...(focus ? { focus } : {}),
+        enabled,
+      });
+    }
+    presets[presetName] = seats;
+  }
+
+  if (!presets[DEFAULT_COUNCIL_PRESET]) {
+    presets[DEFAULT_COUNCIL_PRESET] = [];
+  }
+
+  const rawActivePreset =
+    typeof rawCouncil['activePreset'] === 'string' && rawCouncil['activePreset'].trim()
+      ? rawCouncil['activePreset'].trim().toLowerCase()
+      : DEFAULT_COUNCIL_PRESET;
+  const activePreset = presets[rawActivePreset] ? rawActivePreset : DEFAULT_COUNCIL_PRESET;
+
+  return {
+    roles,
+    council: {
+      ...(master ? { master } : {}),
+      activePreset,
+      presets,
+    },
+  };
+}

@@ -766,15 +766,22 @@ function resolveScopedFile(cwd: string, rel: string): string {
 export async function resolveAtFileReferences(
   cwd: string,
   input: string,
+  options?: { readonly ignoredTokens?: ReadonlySet<string> },
 ): Promise<ResolveAtReferencesResult> {
-  const tokenRegex = /(?:^|[\s(])@([A-Za-z0-9_./-]+)/gu;
+  const tokenRegex = /(?:^|[\s(（])@([A-Za-z0-9_./:-]+)/gu;
   const candidates: Array<{ rawToken: string; relPath: string }> = [];
   const seen = new Set<string>();
+  const ignored = options?.ignoredTokens;
 
   let match: RegExpExecArray | null;
   while ((match = tokenRegex.exec(input)) !== null) {
     const rawRel = match[1]?.replace(/[),.:;!?]+$/u, '');
     if (!rawRel || seen.has(rawRel)) continue;
+    const lower = rawRel.toLowerCase();
+    const head = lower.split(':')[0] ?? lower;
+    if (ignored && (ignored.has(lower) || (rawRel.includes(':') && ignored.has(head)))) {
+      continue;
+    }
     seen.add(rawRel);
     candidates.push({ rawToken: `@${rawRel}`, relPath: rawRel });
   }

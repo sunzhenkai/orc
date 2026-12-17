@@ -1,0 +1,629 @@
+import type { HarnixSettings } from 'harnix';
+import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  BUILT_IN_ROLE_SPECS,
+  COUNCIL_MASTER_SYSTEM_PROMPT,
+  DEFAULT_COUNCIL_PRESET,
+  DEFAULT_ROLE_PROFILES_CONFIG,
+  isReadOnlyRole,
+  isSingleBindingRoleId,
+  normalizeRoleId,
+  normalizeRoleProfilesConfig,
+  resolveEffectiveRolePermission,
+  ROLE_IDS,
+  type CouncilConfig,
+  type CouncilSeat,
+  type RoleBindingProfile,
+  type RoleId,
+  type RolePermissionPolicy,
+  type RoleProfilesConfig,
+  type RoleSpec,
+  type SingleBindingRoleId,
+} from '../domain/roles.js';
+import {
+  formatBinding,
+  type AgentBinding,
+  type Domain,
+  type PermissionMode,
+  type ProviderConfig,
+  type ReasoningEffort,
+} from '../domain/types.js';
+import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
+
+const ROLE_PROFILES_KEY = 'role_profiles';
+
+export interface RoleStatusView {
+  readonly id: RoleId;
+  readonly spec: RoleSpec;
+  readonly permissionPolicy: RolePermissionPolicy;
+  readonly configuredBinding?: AgentBinding;
+  readonly systemPromptOverride?: string;
+  readonly effectiveLabel: string;
+  readonly inherited: boolean;
+  readonly council?: {
+    readonly activePreset: string;
+    readonly presetNames: readonly string[];
+    readonly masterBinding?: AgentBinding;
+    readonly effectiveMasterLabel: string;
+    readonly masterInherited: boolean;
+    readonly seats: readonly CouncilSeat[];
+    readonly enabledSeatCount: number;
+  };
+}
+
+export interface ResolvedRoleExecution extends ResolvedExecutionConfig {
+  readonly roleId: RoleId;
+  readonly spec: RoleSpec;
+  readonly effectivePermissionMode: PermissionMode;
+  readonly effectiveReasoningEffort: ReasoningEffort;
+  readonly roleSystemPrompt: string;
+  readonly inherited: boolean;
+}
+
+export interface ResolvedCouncilPlan {
+  readonly preset: string;
+  readonly seats: readonly {
+    readonly seat: CouncilSeat;
+    readonly resolved: ResolvedExecutionConfig;
+    readonly bindingLabel: string;
+    readonly effectiveReasoningEffort: ReasoningEffort;
+  }[];
+  readonly master: {
+    readonly resolved: ResolvedExecutionConfig;
+    readonly bindingLabel: string;
+    readonly effectiveReasoningEffort: ReasoningEffort;
+    readonly inheritedFrom?: 'council' | 'oracle' | 'orchestrator' | 'domain';
+  };
+  readonly masterSystemPrompt: string;
+}
+
+function formatBindingWithoutPerm(binding: AgentBinding): string {
+  const { permissionMode: _ignored, ...rest } = binding;
+  return formatBinding(rest);
+}
+
+export class RoleService {
+  constructor(
+    private readonly store: SqliteStore,
+    private readonly agents: AgentService,
+  ) {}
+
+  getConfig(): RoleProfilesConfig {
+    const raw = this.store.getSetting<unknown>(ROLE_PROFILES_KEY);
+    if (!raw) return DEFAULT_ROLE_PROFILES_CONFIG;
+    return normalizeRoleProfilesConfig(raw);
+  }
+
+  private saveConfig(config: RoleProfilesConfig): RoleProfilesConfig {
+    const normalized = normalizeRoleProfilesConfig(config);
+    this.store.setSetting(ROLE_PROFILES_KEY, normalized);
+    return normalized;
+  }
+
+  getSpec(roleId: RoleId): RoleSpec {
+    return BUILT_IN_ROLE_SPECS[roleId];
+  }
+
+  requireRoleId(raw: string): RoleId {
+    const normalized = normalizeRoleId(raw);
+    if (!normalized) {
+      throw new Error(
+        `Unknown role '${raw}'. Valid roles: ${ROLE_IDS.join(', ')}.`,
+      );
+    }
+    return normalized;
+  }
+
+  getRoleBinding(roleId: SingleBindingRoleId): AgentBinding | undefined {
+    return this.getConfig().roles[roleId]?.binding;
+  }
+
+  getRoleProfile(roleId: SingleBindingRoleId): RoleBindingProfile | undefined {
+    return this.getConfig().roles[roleId];
+  }
+
+  getCouncilConfig(): CouncilConfig {
+    return this.getConfig().council;
+  }
+
+  private formatResolvedFallback(domain?: Domain): string {
+    if (!domain) return '(inherited)';
+    try {
+      const r = this.agents.resolveBinding({ domain });
+      return `${formatBinding(r.binding)} (inherited)`;
+    } catch {
+      return '(unconfigured)';
+    }
+  }
+
+  private resolveMasterBindingWithSource(
+    config: RoleProfilesConfig,
+    override?: AgentBinding,
+  ): {
+    readonly binding?: AgentBinding;
+    readonly source: 'override' | 'council' | 'oracle' | 'orchestrator' | 'domain';
+  } {
+    if (override) return { binding: override, source: 'override' };
+    if (config.council.master) return { binding: config.council.master, source: 'council' };
+    if (config.roles.oracle?.binding) {
+      return { binding: config.roles.oracle.binding, source: 'oracle' };
+    }
+    if (config.roles.orchestrator?.binding) {
+      return { binding: config.roles.orchestrator.binding, source: 'orchestrator' };
+    }
+    return { source: 'domain' };
+  }
+
+  getRoleView(roleId: RoleId, domain?: Domain): RoleStatusView {
+    const config = this.getConfig();
+    const spec = BUILT_IN_ROLE_SPECS[roleId];
+
+    if (roleId === 'council') {
+      const activePreset = config.council.activePreset;
+      const seats = config.council.presets[activePreset] ?? [];
+      const enabledSeatCount = seats.filter((s) => s.enabled !== false).length;
+      const masterChoice = this.resolveMasterBindingWithSource(config);
+      let effectiveMasterLabel: string;
+      if (masterChoice.binding) {
+        effectiveMasterLabel =
+          masterChoice.source === 'council'
+            ? formatBinding(masterChoice.binding)
+            : `${formatBinding(masterChoice.binding)} (from ${masterChoice.source})`;
+      } else {
+        effectiveMasterLabel = this.formatResolvedFallback(domain);
+      }
+
+      const effectiveLabel =
+        enabledSeatCount > 0
+          ? `${enabledSeatCount} seat${enabledSeatCount > 1 ? 's' : ''} · master ${effectiveMasterLabel}`
+          : `0 seats configured · master ${effectiveMasterLabel}`;
+
+      return {
+        id: 'council',
+        spec,
+        permissionPolicy: spec.permissionPolicy,
+        effectiveLabel,
+        inherited: !config.council.master && enabledSeatCount === 0,
+        council: {
+          activePreset,
+          presetNames: Object.keys(config.council.presets).sort(),
+          ...(config.council.master ? { masterBinding: config.council.master } : {}),
+          effectiveMasterLabel,
+          masterInherited: masterChoice.source !== 'council',
+          seats,
+          enabledSeatCount,
+        },
+      };
+    }
+
+    const profile = config.roles[roleId];
+    const configuredBinding = profile?.binding;
+    const effectiveLabel = configuredBinding
+      ? formatBinding(configuredBinding)
+      : this.formatResolvedFallback(domain);
+
+    return {
+      id: roleId,
+      spec,
+      permissionPolicy: spec.permissionPolicy,
+      ...(configuredBinding ? { configuredBinding } : {}),
+      ...(profile?.systemPromptOverride ? { systemPromptOverride: profile.systemPromptOverride } : {}),
+      effectiveLabel,
+      inherited: !configuredBinding,
+    };
+  }
+
+  listRoles(domain?: Domain): RoleStatusView[] {
+    return ROLE_IDS.map((id) => this.getRoleView(id, domain));
+  }
+
+  private validateBindingIfPresent(binding: AgentBinding | null | undefined, domain?: Domain): void {
+    if (!binding) return;
+    if (domain) {
+      this.agents.resolveBinding({ domain, overrideBinding: binding });
+      return;
+    }
+    const activeDomain = this.store.getActiveDomain() ?? this.store.listDomains()[0];
+    if (activeDomain) {
+      this.agents.resolveBinding({ domain: activeDomain, overrideBinding: binding });
+    }
+  }
+
+  setRoleBinding(
+    roleIdRaw: string,
+    binding: AgentBinding | null,
+    options?: {
+      readonly domain?: Domain;
+      readonly systemPromptOverride?: string | null;
+      readonly skipValidation?: boolean;
+    },
+  ): RoleStatusView {
+    const roleId = this.requireRoleId(roleIdRaw);
+    if (!isSingleBindingRoleId(roleId)) {
+      throw new Error(
+        "Role 'council' uses multiple seats and a master binding. Use council seat/master commands instead.",
+      );
+    }
+
+    if (binding && !options?.skipValidation) {
+      this.validateBindingIfPresent(binding, options?.domain);
+    }
+
+    const config = this.getConfig();
+    const existing = config.roles[roleId] ?? {};
+    const nextBinding = binding === null ? undefined : binding;
+    const nextPrompt =
+      options?.systemPromptOverride === null
+        ? undefined
+        : options?.systemPromptOverride !== undefined
+          ? options.systemPromptOverride.trim() || undefined
+          : existing.systemPromptOverride;
+
+    const nextRoles: Partial<Record<SingleBindingRoleId, RoleBindingProfile>> = {
+      ...config.roles,
+    };
+    if (nextBinding || nextPrompt) {
+      nextRoles[roleId] = {
+        ...(nextBinding ? { binding: nextBinding } : {}),
+        ...(nextPrompt ? { systemPromptOverride: nextPrompt } : {}),
+      };
+    } else {
+      delete nextRoles[roleId];
+    }
+
+    this.saveConfig({ ...config, roles: nextRoles });
+    return this.getRoleView(roleId, options?.domain);
+  }
+
+  resetRole(roleIdRaw: string, domain?: Domain): RoleStatusView {
+    const roleId = this.requireRoleId(roleIdRaw);
+    const config = this.getConfig();
+    if (roleId === 'council') {
+      this.saveConfig({
+        ...config,
+        council: {
+          activePreset: DEFAULT_COUNCIL_PRESET,
+          presets: { [DEFAULT_COUNCIL_PRESET]: [] },
+        },
+      });
+      return this.getRoleView('council', domain);
+    }
+    const nextRoles: Partial<Record<SingleBindingRoleId, RoleBindingProfile>> = {
+      ...config.roles,
+    };
+    delete nextRoles[roleId];
+    this.saveConfig({ ...config, roles: nextRoles });
+    return this.getRoleView(roleId, domain);
+  }
+
+  resetAllRoles(domain?: Domain): RoleStatusView[] {
+    this.saveConfig(DEFAULT_ROLE_PROFILES_CONFIG);
+    return this.listRoles(domain);
+  }
+
+  setCouncilMaster(
+    binding: AgentBinding | null,
+    options?: { readonly domain?: Domain; readonly skipValidation?: boolean },
+  ): RoleStatusView {
+    if (binding && !options?.skipValidation) {
+      this.validateBindingIfPresent(binding, options?.domain);
+    }
+    const config = this.getConfig();
+    const nextCouncil: CouncilConfig = {
+      ...(binding ? { master: binding } : {}),
+      activePreset: config.council.activePreset,
+      presets: config.council.presets,
+    };
+    this.saveConfig({ ...config, council: nextCouncil });
+    return this.getRoleView('council', options?.domain);
+  }
+
+  setCouncilSeat(
+    seatNameRaw: string,
+    binding: AgentBinding,
+    options?: {
+      readonly preset?: string;
+      readonly focus?: string;
+      readonly enabled?: boolean;
+      readonly domain?: Domain;
+      readonly skipValidation?: boolean;
+    },
+  ): RoleStatusView {
+    const name = seatNameRaw.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/u.test(name)) {
+      throw new Error(
+        `Invalid seat name '${seatNameRaw}'. Use 1-32 alphanumeric, '-' or '_' characters (e.g. alpha, claude, codex).`,
+      );
+    }
+    if (!options?.skipValidation) {
+      this.validateBindingIfPresent(binding, options?.domain);
+    }
+
+    const config = this.getConfig();
+    const preset = (options?.preset?.trim().toLowerCase() || config.council.activePreset) || DEFAULT_COUNCIL_PRESET;
+    const existingSeats = [...(config.council.presets[preset] ?? [])];
+    const nextSeat: CouncilSeat = {
+      name,
+      binding,
+      ...(options?.focus?.trim() ? { focus: options.focus.trim() } : {}),
+      enabled: options?.enabled ?? true,
+    };
+    const idx = existingSeats.findIndex((s) => s.name.toLowerCase() === name.toLowerCase());
+    if (idx >= 0) {
+      existingSeats[idx] = nextSeat;
+    } else {
+      existingSeats.push(nextSeat);
+    }
+
+    this.saveConfig({
+      ...config,
+      council: {
+        ...config.council,
+        presets: {
+          ...config.council.presets,
+          [preset]: existingSeats,
+        },
+      },
+    });
+    return this.getRoleView('council', options?.domain);
+  }
+
+  removeCouncilSeat(
+    seatNameRaw: string,
+    options?: { readonly preset?: string; readonly domain?: Domain },
+  ): { readonly removed: boolean; readonly view: RoleStatusView } {
+    const name = seatNameRaw.trim().toLowerCase();
+    const config = this.getConfig();
+    const preset = options?.preset?.trim().toLowerCase() || config.council.activePreset;
+    const existingSeats = config.council.presets[preset] ?? [];
+    const filtered = existingSeats.filter((s) => s.name.toLowerCase() !== name);
+    const removed = filtered.length !== existingSeats.length;
+    if (removed) {
+      this.saveConfig({
+        ...config,
+        council: {
+          ...config.council,
+          presets: {
+            ...config.council.presets,
+            [preset]: filtered,
+          },
+        },
+      });
+    }
+    return { removed, view: this.getRoleView('council', options?.domain) };
+  }
+
+  clearCouncilSeats(options?: { readonly preset?: string; readonly domain?: Domain }): RoleStatusView {
+    const config = this.getConfig();
+    const preset = options?.preset?.trim().toLowerCase() || config.council.activePreset;
+    this.saveConfig({
+      ...config,
+      council: {
+        ...config.council,
+        presets: {
+          ...config.council.presets,
+          [preset]: [],
+        },
+      },
+    });
+    return this.getRoleView('council', options?.domain);
+  }
+
+  useCouncilPreset(presetNameRaw: string, domain?: Domain): RoleStatusView {
+    const preset = presetNameRaw.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(preset)) {
+      throw new Error(`Invalid council preset name '${presetNameRaw}'.`);
+    }
+    const config = this.getConfig();
+    const presets: Record<string, readonly CouncilSeat[]> = {
+      ...config.council.presets,
+      ...(config.council.presets[preset] ? {} : { [preset]: [] }),
+    };
+    this.saveConfig({
+      ...config,
+      council: {
+        ...config.council,
+        activePreset: preset,
+        presets,
+      },
+    });
+    return this.getRoleView('council', domain);
+  }
+
+  listCouncilPresets(): Array<{
+    readonly name: string;
+    readonly isActive: boolean;
+    readonly seats: readonly CouncilSeat[];
+  }> {
+    const council = this.getCouncilConfig();
+    return Object.entries(council.presets)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, seats]) => ({
+        name,
+        isActive: name === council.activePreset,
+        seats,
+      }));
+  }
+
+  buildRoleSystemPrompt(roleId: RoleId): string {
+    const spec = BUILT_IN_ROLE_SPECS[roleId];
+    const override = isSingleBindingRoleId(roleId)
+      ? this.getConfig().roles[roleId]?.systemPromptOverride
+      : undefined;
+    return override ? `${spec.systemPrompt}\n\n## Custom Role Guidance\n${override}` : spec.systemPrompt;
+  }
+
+  resolveRoleExecution(
+    roleId: RoleId,
+    options: {
+      readonly domain: Domain;
+      readonly callerPermissionMode: PermissionMode;
+      readonly callerReasoningEffort?: ReasoningEffort;
+      readonly overrideBinding?: AgentBinding;
+      readonly sessionBinding?: AgentBinding;
+    },
+  ): ResolvedRoleExecution {
+    const spec = BUILT_IN_ROLE_SPECS[roleId];
+    const config = this.getConfig();
+    const roleBinding = isSingleBindingRoleId(roleId)
+      ? config.roles[roleId]?.binding
+      : config.council.master;
+    const chosenBinding = options.overrideBinding ?? roleBinding ?? options.sessionBinding;
+
+    const effectivePermissionMode = resolveEffectiveRolePermission(
+      roleId,
+      options.callerPermissionMode,
+      chosenBinding?.permissionMode,
+    );
+
+    const resolved = this.agents.resolveBinding({
+      domain: options.domain,
+      ...(chosenBinding ? { overrideBinding: chosenBinding } : {}),
+      permissionModeOverride: effectivePermissionMode,
+    });
+
+    const effectiveReasoningEffort: ReasoningEffort =
+      chosenBinding?.reasoningEffort ??
+      options.callerReasoningEffort ??
+      spec.defaultReasoningEffort;
+
+    return {
+      ...resolved,
+      binding: {
+        ...resolved.binding,
+        permissionMode: effectivePermissionMode,
+        reasoningEffort: effectiveReasoningEffort,
+      },
+      roleId,
+      spec,
+      effectivePermissionMode,
+      effectiveReasoningEffort,
+      roleSystemPrompt: this.buildRoleSystemPrompt(roleId),
+      inherited: !options.overrideBinding && !roleBinding,
+    };
+  }
+
+  resolveCouncilPlan(options: {
+    readonly domain: Domain;
+    readonly preset?: string;
+    readonly seatOverrides?: readonly CouncilSeat[];
+    readonly masterOverride?: AgentBinding;
+    readonly callerReasoningEffort?: ReasoningEffort;
+  }): ResolvedCouncilPlan {
+    const config = this.getConfig();
+    const preset = options.preset?.trim().toLowerCase() || config.council.activePreset;
+
+    let rawSeats: readonly CouncilSeat[];
+    if (options.seatOverrides && options.seatOverrides.length > 0) {
+      rawSeats = options.seatOverrides.filter((s) => s.enabled !== false);
+    } else {
+      const presetSeats = config.council.presets[preset];
+      if (options.preset && !presetSeats) {
+        const known = Object.keys(config.council.presets).join(', ');
+        throw new Error(
+          `Council preset '${preset}' not found. Available presets: ${known || 'default'}.`,
+        );
+      }
+      rawSeats = (presetSeats ?? []).filter((s) => s.enabled !== false);
+    }
+
+    if (rawSeats.length === 0) {
+      const suggestions = this.buildSeatConfigurationHints();
+      throw new Error(
+        [
+          `Council preset '${preset}' has no enabled seats configured.`,
+          'Configure at least 2 harness+model seats before convening @council:',
+          ...suggestions,
+        ].join('\n'),
+      );
+    }
+
+    const seats = rawSeats.map((seat) => {
+      const resolved = this.agents.resolveBinding({
+        domain: options.domain,
+        overrideBinding: seat.binding,
+        permissionModeOverride: 'readonly',
+      });
+      const effectiveReasoningEffort: ReasoningEffort =
+        seat.binding.reasoningEffort ??
+        options.callerReasoningEffort ??
+        BUILT_IN_ROLE_SPECS.council.defaultReasoningEffort;
+      return {
+        seat,
+        resolved: {
+          ...resolved,
+          binding: {
+            ...resolved.binding,
+            permissionMode: 'readonly' as const,
+            reasoningEffort: effectiveReasoningEffort,
+          },
+        },
+        bindingLabel: formatBindingWithoutPerm(resolved.binding),
+        effectiveReasoningEffort,
+      };
+    });
+
+    const masterChoice = this.resolveMasterBindingWithSource(config, options.masterOverride);
+    const resolvedMaster = this.agents.resolveBinding({
+      domain: options.domain,
+      ...(masterChoice.binding ? { overrideBinding: masterChoice.binding } : {}),
+      permissionModeOverride: 'readonly',
+    });
+    const masterEffort: ReasoningEffort =
+      masterChoice.binding?.reasoningEffort ??
+      options.callerReasoningEffort ??
+      BUILT_IN_ROLE_SPECS.council.defaultReasoningEffort;
+
+    return {
+      preset,
+      seats,
+      master: {
+        resolved: {
+          ...resolvedMaster,
+          binding: {
+            ...resolvedMaster.binding,
+            permissionMode: 'readonly' as const,
+            reasoningEffort: masterEffort,
+          },
+        },
+        bindingLabel: formatBindingWithoutPerm(resolvedMaster.binding),
+        effectiveReasoningEffort: masterEffort,
+        ...(masterChoice.source !== 'override' ? { inheritedFrom: masterChoice.source } : {}),
+      },
+      masterSystemPrompt: COUNCIL_MASTER_SYSTEM_PROMPT,
+    };
+  }
+
+  private buildSeatConfigurationHints(): string[] {
+    const hints: string[] = [];
+    const settings: HarnixSettings = this.agents.getHarnixSettings();
+    const providers: ProviderConfig[] = this.agents.listProviders().filter((p) => p.enabled);
+    const acpAgents = Object.values(settings.acp.agents).filter((a) => a.enabled);
+
+    let seatIdx = 1;
+    const seatNames = ['alpha', 'beta', 'gamma'];
+    for (const p of providers.slice(0, 2)) {
+      const model = p.defaultModel;
+      const name = seatNames[seatIdx - 1] ?? `seat${seatIdx}`;
+      hints.push(`  /role council add ${name} native:${p.id}@${model}`);
+      seatIdx += 1;
+    }
+    for (const a of acpAgents.slice(0, 2)) {
+      const name = seatNames[seatIdx - 1] ?? `seat${seatIdx}`;
+      hints.push(`  /role council add ${name} acp:${a.id}`);
+      seatIdx += 1;
+    }
+    if (hints.length === 0) {
+      hints.push(
+        '  /role council add alpha native:<provider>@<model-a>',
+        '  /role council add beta acp:<agent-id>[@<model-b>]',
+      );
+    }
+    hints.push('Or run one-shot CLI: orc council "<question>" --seats native:p@m1,acp:opencode');
+    return hints;
+  }
+
+  isReadOnly(roleId: RoleId): boolean {
+    return isReadOnlyRole(roleId);
+  }
+}

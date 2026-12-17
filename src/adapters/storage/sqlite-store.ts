@@ -5,16 +5,22 @@ import { DatabaseSync } from 'node:sqlite';
 import type { HarnessKind, HarnessUsage } from 'harnix';
 import type {
   AgentBinding,
+  CouncilRunPayload,
   CreateDomainInput,
   Domain,
   MessageRole,
   PlanSections,
   ProviderConfig,
   ProviderKind,
+  RoleDelegationMode,
+  RoleDelegationRecord,
+  RoleDelegationStatus,
+  RoleId,
   RunEventRecord,
   RunRecord,
   Session,
   SessionKind,
+  SpecialistRoleId,
   StoredMessage,
   Subtask,
   SubtaskStatus,
@@ -260,6 +266,35 @@ const MIGRATIONS: readonly {
         UNIQUE(task_id, version)
       );
       CREATE INDEX IF NOT EXISTS idx_task_checkpoints_task ON task_checkpoints(task_id, version DESC);
+    `,
+  },
+  {
+    version: 3,
+    sql: `
+      ALTER TABLE subtasks ADD COLUMN role_id TEXT;
+
+      CREATE TABLE IF NOT EXISTS role_delegations (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        parent_session_id TEXT,
+        task_id TEXT,
+        role_id TEXT NOT NULL CHECK (role_id IN ('orchestrator','explorer','oracle','council','designer','fixer')),
+        mode TEXT NOT NULL CHECK (mode IN ('sync','background','direct','council')),
+        prompt TEXT NOT NULL,
+        binding_label TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+        result_summary TEXT,
+        result_content TEXT,
+        council_payload_json TEXT,
+        error TEXT,
+        duration_ms INTEGER,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_domain ON role_delegations(domain_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_task ON role_delegations(task_id, created_at DESC);
     `,
   },
 ];
@@ -1052,6 +1087,7 @@ export class SqliteStore {
   // ---- Subtasks ----
 
   private mapSubtask(row: Record<string, unknown>): Subtask {
+    const roleId = asOptString(row['role_id']) as SpecialistRoleId | undefined;
     const binding = parseJson<AgentBinding>(row['binding_json']);
     const summary = asOptString(row['summary']);
     const error = asOptString(row['error']);
@@ -1065,6 +1101,7 @@ export class SqliteStore {
       objective: asString(row['objective']),
       acceptance: asString(row['acceptance']),
       dependsOn: parseJson<string[]>(row['depends_on_json']) ?? [],
+      ...(roleId !== undefined ? { roleId } : {}),
       ...(binding !== undefined ? { binding } : {}),
       status: asString(row['status']) as SubtaskStatus,
       sessionId: asString(row['session_id']),
@@ -1088,6 +1125,7 @@ export class SqliteStore {
     readonly objective: string;
     readonly acceptance: string;
     readonly dependsOn: readonly string[];
+    readonly roleId?: SpecialistRoleId;
     readonly binding?: AgentBinding;
     readonly cwd: string;
   }): Subtask {
@@ -1107,8 +1145,8 @@ export class SqliteStore {
       .prepare(`
         INSERT INTO subtasks (
           id, task_id, key, title, objective, acceptance, depends_on_json,
-          binding_json, status, session_id, artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '[]', 0, ?, ?)
+          role_id, binding_json, status, session_id, artifacts_json, attempts, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '[]', 0, ?, ?)
       `)
       .run(
         id,
@@ -1118,6 +1156,7 @@ export class SqliteStore {
         input.objective,
         input.acceptance,
         JSON.stringify(input.dependsOn),
+        input.roleId ?? null,
         input.binding ? JSON.stringify(input.binding) : null,
         session.id,
         now,
@@ -1159,6 +1198,7 @@ export class SqliteStore {
       readonly objective?: string;
       readonly acceptance?: string;
       readonly dependsOn?: readonly string[];
+      readonly roleId?: SpecialistRoleId | null;
       readonly binding?: AgentBinding | null;
       readonly status?: SubtaskStatus;
       readonly summary?: string | null;
@@ -1172,6 +1212,12 @@ export class SqliteStore {
     const existing = this.getSubtaskById(id);
     if (!existing) throw new Error(`Subtask '${id}' not found`);
     const now = nowIso();
+    const nextRoleId =
+      patch.roleId === null
+        ? null
+        : patch.roleId !== undefined
+          ? patch.roleId
+          : (existing.roleId ?? null);
     const nextBinding =
       patch.binding === null
         ? null
@@ -1185,7 +1231,7 @@ export class SqliteStore {
       .prepare(`
         UPDATE subtasks
         SET title = ?, objective = ?, acceptance = ?, depends_on_json = ?,
-            binding_json = ?, status = ?, summary = ?, artifacts_json = ?,
+            role_id = ?, binding_json = ?, status = ?, summary = ?, artifacts_json = ?,
             error = ?, attempts = ?, started_at = ?, finished_at = ?, updated_at = ?
         WHERE id = ?
       `)
@@ -1194,6 +1240,7 @@ export class SqliteStore {
         patch.objective ?? existing.objective,
         patch.acceptance ?? existing.acceptance,
         JSON.stringify(patch.dependsOn ?? existing.dependsOn),
+        nextRoleId,
         nextBinding,
         patch.status ?? existing.status,
         patch.summary === null ? null : (patch.summary ?? existing.summary ?? null),
@@ -1590,5 +1637,177 @@ export class SqliteStore {
       .prepare('SELECT * FROM task_checkpoints WHERE task_id = ? ORDER BY version DESC LIMIT ?')
       .all(taskId, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapCheckpoint(r));
+  }
+
+  // ---- Role Delegations (Specialist & Council Executions) ----
+
+  private mapRoleDelegation(row: Record<string, unknown>): RoleDelegationRecord {
+    const parentSessionId = asOptString(row['parent_session_id']);
+    const taskId = asOptString(row['task_id']);
+    const resultSummary = asOptString(row['result_summary']);
+    const resultContent = asOptString(row['result_content']);
+    const councilPayload = parseJson<CouncilRunPayload>(row['council_payload_json']);
+    const error = asOptString(row['error']);
+    const durationRaw = row['duration_ms'];
+    const durationMs =
+      typeof durationRaw === 'number' && Number.isFinite(durationRaw) ? durationRaw : undefined;
+    const finishedAt = asOptString(row['finished_at']);
+
+    return {
+      id: asString(row['id']),
+      domainId: asString(row['domain_id']),
+      ...(parentSessionId !== undefined ? { parentSessionId } : {}),
+      ...(taskId !== undefined ? { taskId } : {}),
+      roleId: asString(row['role_id']) as RoleId,
+      mode: asString(row['mode']) as RoleDelegationMode,
+      prompt: asString(row['prompt']),
+      bindingLabel: asString(row['binding_label']),
+      status: asString(row['status']) as RoleDelegationStatus,
+      ...(resultSummary !== undefined ? { resultSummary } : {}),
+      ...(resultContent !== undefined ? { resultContent } : {}),
+      ...(councilPayload !== undefined ? { councilPayload } : {}),
+      ...(error !== undefined ? { error } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      startedAt: asString(row['started_at']),
+      ...(finishedAt !== undefined ? { finishedAt } : {}),
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  createRoleDelegation(input: {
+    readonly id?: string;
+    readonly domainId: string;
+    readonly parentSessionId?: string;
+    readonly taskId?: string;
+    readonly roleId: RoleId;
+    readonly mode: RoleDelegationMode;
+    readonly prompt: string;
+    readonly bindingLabel: string;
+    readonly status?: RoleDelegationStatus;
+  }): RoleDelegationRecord {
+    const id = input.id?.trim() || newId('dlg');
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO role_delegations (
+          id, domain_id, parent_session_id, task_id, role_id, mode, prompt,
+          binding_label, status, started_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.domainId,
+        input.parentSessionId ?? null,
+        input.taskId ?? null,
+        input.roleId,
+        input.mode,
+        input.prompt,
+        input.bindingLabel,
+        input.status ?? 'running',
+        now,
+        now,
+        now,
+      );
+    return this.getRoleDelegation(id)!;
+  }
+
+  getRoleDelegation(id: string): RoleDelegationRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM role_delegations WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapRoleDelegation(row) : undefined;
+  }
+
+  updateRoleDelegation(
+    id: string,
+    patch: {
+      readonly bindingLabel?: string;
+      readonly status?: RoleDelegationStatus;
+      readonly resultSummary?: string | null;
+      readonly resultContent?: string | null;
+      readonly councilPayload?: CouncilRunPayload | null;
+      readonly error?: string | null;
+      readonly durationMs?: number | null;
+      readonly finishedAt?: string | null;
+    },
+  ): RoleDelegationRecord {
+    const existing = this.getRoleDelegation(id);
+    if (!existing) throw new Error(`Role delegation '${id}' not found`);
+    const now = nowIso();
+    this.db
+      .prepare(`
+        UPDATE role_delegations
+        SET binding_label = ?, status = ?, result_summary = ?, result_content = ?,
+            council_payload_json = ?, error = ?, duration_ms = ?, finished_at = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        patch.bindingLabel ?? existing.bindingLabel,
+        patch.status ?? existing.status,
+        patch.resultSummary === null ? null : (patch.resultSummary ?? existing.resultSummary ?? null),
+        patch.resultContent === null ? null : (patch.resultContent ?? existing.resultContent ?? null),
+        patch.councilPayload === null
+          ? null
+          : patch.councilPayload !== undefined
+            ? JSON.stringify(patch.councilPayload)
+            : existing.councilPayload
+              ? JSON.stringify(existing.councilPayload)
+              : null,
+        patch.error === null ? null : (patch.error ?? existing.error ?? null),
+        patch.durationMs === null ? null : (patch.durationMs ?? existing.durationMs ?? null),
+        patch.finishedAt === null ? null : (patch.finishedAt ?? existing.finishedAt ?? null),
+        now,
+        id,
+      );
+    return this.getRoleDelegation(id)!;
+  }
+
+  listRoleDelegations(filter?: {
+    readonly domainId?: string;
+    readonly taskId?: string;
+    readonly roleId?: RoleId;
+    readonly limit?: number;
+  }): RoleDelegationRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.domainId) {
+      clauses.push('domain_id = ?');
+      params.push(filter.domainId);
+    }
+    if (filter?.taskId) {
+      clauses.push('task_id = ?');
+      params.push(filter.taskId);
+    }
+    if (filter?.roleId) {
+      clauses.push('role_id = ?');
+      params.push(filter.roleId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = filter?.limit ?? 30;
+    const rows = this.db
+      .prepare(`SELECT * FROM role_delegations ${where} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(...params, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRoleDelegation(r));
+  }
+
+  recoverStaleRoleDelegations(activeIds?: ReadonlySet<string>): number {
+    const rows = this.db
+      .prepare("SELECT id FROM role_delegations WHERE status IN ('queued', 'running')")
+      .all() as Array<{ id: string }>;
+    const now = nowIso();
+    let count = 0;
+    for (const row of rows) {
+      if (activeIds?.has(row.id)) continue;
+      this.db
+        .prepare(`
+          UPDATE role_delegations
+          SET status = 'cancelled', error = COALESCE(error, 'Interrupted by process restart'), finished_at = ?, updated_at = ?
+          WHERE id = ?
+        `)
+        .run(now, now, row.id);
+      count += 1;
+    }
+    return count;
   }
 }

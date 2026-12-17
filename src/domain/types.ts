@@ -1,4 +1,22 @@
 import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
+import type { RoleDelegationMode, RoleDelegationStatus, RoleId, SpecialistRoleId } from './roles.js';
+
+export type {
+  CouncilConfig,
+  CouncilRunPayload,
+  CouncilSeat,
+  CouncilSeatResult,
+  RoleBindingProfile,
+  RoleDelegationMode,
+  RoleDelegationRecord,
+  RoleDelegationStatus,
+  RoleId,
+  RolePermissionPolicy,
+  RoleProfilesConfig,
+  RoleSpec,
+  SingleBindingRoleId,
+  SpecialistRoleId,
+} from './roles.js';
 
 export type PermissionMode = 'readonly' | 'ask' | 'auto';
 export type ProviderKind = 'openai-compatible' | 'anthropic';
@@ -198,6 +216,7 @@ export interface Subtask {
   readonly objective: string;
   readonly acceptance: string;
   readonly dependsOn: readonly string[];
+  readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
   readonly status: SubtaskStatus;
   readonly sessionId: string;
@@ -302,7 +321,10 @@ export interface TaskCheckpoint {
 
 export interface WorkerEntry {
   readonly id: string;
-  readonly role: 'orchestrator' | 'subtask';
+  readonly role: 'orchestrator' | 'subtask' | 'delegation';
+  readonly specialistRole?: RoleId;
+  readonly delegationId?: string;
+  readonly delegationMode?: RoleDelegationMode;
   readonly domainId: string;
   readonly taskId: string;
   readonly taskCode: string;
@@ -311,7 +333,7 @@ export interface WorkerEntry {
   readonly subtaskId?: string;
   readonly subtaskKey?: string;
   readonly subtaskTitle?: string;
-  readonly status: SubtaskStatus | TaskStatus;
+  readonly status: SubtaskStatus | TaskStatus | RoleDelegationStatus;
   readonly dependsOn: readonly string[];
   readonly binding?: AgentBinding;
   readonly effectiveAgentLabel: string;
