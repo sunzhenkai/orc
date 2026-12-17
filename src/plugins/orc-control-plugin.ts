@@ -15,6 +15,11 @@ const READONLY_COMMAND_PREFIXES: readonly string[] = [
   '/logs',
   '/agent list',
   '/agents',
+  '/role list',
+  '/role show',
+  '/role council list',
+  '/role council show',
+  '/roles',
   '/provider list',
   '/board',
 ];
