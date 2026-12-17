@@ -174,7 +174,7 @@ export class LaunchDeckComponent implements Component {
       }
     }
 
-    const shortcuts = `${palette.muted('/')} ${palette.subtle('cmds')}  ${palette.muted('@')} ${palette.subtle('files')}  ${palette.muted('!')} ${palette.subtle('shell')}  ${palette.muted('Ctrl+K')} ${palette.subtle('switch')}  ${palette.muted('Ctrl+L')} ${palette.subtle('model')}  ${palette.muted('Shift+Tab')} ${palette.subtle('think')}`;
+    const shortcuts = `${palette.muted('/')} ${palette.subtle('cmds')}  ${palette.muted('@')} ${palette.subtle('files')}  ${palette.muted('!')} ${palette.subtle('shell')}  ${palette.muted('Ctrl+K')} ${palette.subtle('switch')}  ${palette.muted('Ctrl+G')} ${palette.subtle('agent')}  ${palette.muted('Ctrl+L')} ${palette.subtle('model')}  ${palette.muted('Shift+Tab')} ${palette.subtle('think')}`;
     lines.push(
       buildEmbeddedBorderLine({
         width: safeWidth,

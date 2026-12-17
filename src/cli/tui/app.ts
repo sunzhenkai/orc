@@ -6,7 +6,14 @@ import {
   type OverlayHandle,
   type Terminal,
 } from '@mariozechner/pi-tui';
-import type { HarnessEvent, HarnessSlashCommand, PermissionRequest } from 'harnix';
+import type {
+  AcpSessionModelsState,
+  DiscoveredLocalAgent,
+  HarnessEvent,
+  HarnessKind,
+  HarnessSlashCommand,
+  PermissionRequest,
+} from 'harnix';
 import type { InteractivePermissionPrompt } from '../../adapters/harnix/bridge.js';
 import type { WorkspaceSnapshot } from '../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
@@ -72,6 +79,8 @@ export class OrcTuiController {
 
   private workspaceSnapshot: WorkspaceSnapshot | undefined;
   private diagnosticsReport: DiagnosticsReport | undefined;
+  private discoveredAcpAgents: readonly DiscoveredLocalAgent[] = [];
+  private readonly acpModelsCache = new Map<string, AcpSessionModelsState>();
   private acpCommands: readonly HarnessSlashCommand[] = [];
   private pendingShellContext: string | undefined;
 
@@ -163,7 +172,9 @@ export class OrcTuiController {
 
   private resolveActiveBindingInfo(): {
     readonly label: string;
+    readonly harnessKind?: HarnessKind;
     readonly providerId?: string;
+    readonly acpAgentId?: string;
     readonly model?: string;
   } {
     try {
@@ -183,11 +194,13 @@ export class OrcTuiController {
           : r.binding.providerId ?? 'default';
       return {
         label: `${r.binding.harnessKind}:${target}${r.binding.model ? `@${r.binding.model}` : ''}`,
+        harnessKind: r.binding.harnessKind,
         ...(r.binding.providerId ? { providerId: r.binding.providerId } : {}),
+        ...(r.binding.acpAgentId ? { acpAgentId: r.binding.acpAgentId } : {}),
         ...(r.binding.model ? { model: r.binding.model } : {}),
       };
     } catch {
-      return { label: 'unconfigured (/provider)' };
+      return { label: 'unconfigured (/agent or /provider)' };
     }
   }
 
@@ -293,7 +306,15 @@ export class OrcTuiController {
 
   async refreshWorkspaceAndDiagnostics(): Promise<void> {
     try {
-      this.workspaceSnapshot = await this.app.workspace.inspect(this.currentCwd());
+      const [workspace, discovered] = await Promise.all([
+        this.app.workspace.inspect(this.currentCwd()),
+        this.app.agents
+          .discoverLocalAgents({ sync: false })
+          .then((r) => r.discovered)
+          .catch(() => this.discoveredAcpAgents),
+      ]);
+      this.workspaceSnapshot = workspace;
+      this.discoveredAcpAgents = discovered;
       this.diagnosticsReport = this.app.diagnostics.inspect({
         domain: this.domain,
         ...(this.chatSession.binding ? { sessionBinding: this.chatSession.binding } : {}),
@@ -375,8 +396,13 @@ export class OrcTuiController {
         return { consume: true };
       }
 
+      if (matchesKey(data, 'ctrl+g')) {
+        if (!this.busy) void this.openAgentPicker();
+        return { consume: true };
+      }
+
       if (matchesKey(data, 'ctrl+l')) {
-        if (!this.busy) void this.openAgentModelPicker();
+        if (!this.busy) void this.openModelPicker();
         return { consume: true };
       }
 
@@ -579,24 +605,32 @@ export class OrcTuiController {
     }
   }
 
-  private async openAgentModelPicker(
-    targetSubtaskKey?: string,
-    pickerOpts?: { readonly allProviders?: boolean },
-  ): Promise<void> {
-    const settings = this.app.agents.getHarnixSettings();
-    const enabledProviders = this.app.agents.listProviders().filter((p) => p.enabled);
-    const activeProvider = this.app.agents.getActiveProvider();
-    const acpAgents = Object.values(settings.acp.agents).filter((a) => a.enabled);
-    const engine = this.llmHarnessKind;
-    const engineBadge = engine.toUpperCase();
+  /**
+   * Dedicated Agent selector (Ctrl+G / /agent): cleanly separated from Model selection.
+   * Lists built-in harnesses (native / pi) + configured & auto-discovered local ACP agents
+   * with Hela-style one-click sync & connect.
+   */
+  private async openAgentPicker(targetSubtaskKey?: string): Promise<void> {
+    if (this.discoveredAcpAgents.length === 0) {
+      this.setBusy(true, 'Scanning local ACP agents');
+      try {
+        const res = await this.app.agents.discoverLocalAgents({ sync: false });
+        this.discoveredAcpAgents = res.discovered;
+      } catch {
+        // Non-fatal; proceed with already configured agents
+      } finally {
+        this.setBusy(false);
+      }
+    }
 
-    const providersToShow = pickerOpts?.allProviders
-      ? enabledProviders
-      : activeProvider
-        ? [activeProvider]
-        : enabledProviders.slice(0, 1);
+    const settings = this.app.agents.getHarnixSettings();
+    const activeProvider = this.app.agents.getActiveProvider();
+    const activeInfo = this.resolveActiveBindingInfo();
+    const configuredAcp = settings.acp.agents;
+    const discoveredById = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
 
     const items: PickerItem<string>[] = [];
+
     if (targetSubtaskKey) {
       items.push({
         id: 'inherit',
@@ -607,7 +641,346 @@ export class OrcTuiController {
       });
     }
 
-    // Focused single-engine model list for the active provider (no native+pi duplication!)
+    // 1. Built-in LLM Harnesses (native / pi)
+    const providerHint = activeProvider
+      ? `provider: ${activeProvider.id} (${activeProvider.defaultModel})`
+      : 'no provider configured yet (/provider)';
+    items.push({
+      id: 'builtin:native',
+      group: 'BUILTIN',
+      label: 'native',
+      description: `Built-in tool loop · ${providerHint}`,
+      ...(activeInfo.harnessKind === 'native' ? { badge: 'active' } : {}),
+      value: 'builtin:native',
+    });
+    items.push({
+      id: 'builtin:pi',
+      group: 'BUILTIN',
+      label: 'pi',
+      description: `Pi AI harness · ${providerHint}`,
+      ...(activeInfo.harnessKind === 'pi' ? { badge: 'active' } : {}),
+      value: 'builtin:pi',
+    });
+
+    // 2. Configured & Discovered Local ACP Agents (one-click connect!)
+    const seenAcpIds = new Set<string>();
+    for (const entry of Object.values(configuredAcp)) {
+      if (!entry.enabled) continue;
+      seenAcpIds.add(entry.id);
+      const disc = discoveredById.get(entry.id);
+      const statusTag = disc ? disc.status : 'configured';
+      items.push({
+        id: `acp:${entry.id}`,
+        group: 'ACP',
+        label: entry.id,
+        description: `${entry.name} · ${statusTag} · ${entry.command}`,
+        ...(activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId === entry.id
+          ? { badge: 'active' }
+          : {}),
+        value: `acp:${entry.id}`,
+      });
+    }
+
+    // Auto-discovered usable local ACP agents not yet synced -> Enter syncs & connects immediately
+    for (const disc of this.discoveredAcpAgents) {
+      if (disc.status === 'not_found' || seenAcpIds.has(disc.id)) continue;
+      seenAcpIds.add(disc.id);
+      items.push({
+        id: `connect:${disc.id}`,
+        group: disc.status === 'ready' ? 'CONNECT' : 'BRIDGE',
+        label: disc.id,
+        description: `${disc.name} · ${disc.status} (click to auto-sync & connect via ACP)`,
+        value: `connect:${disc.id}`,
+      });
+    }
+
+    // 3. Quick ACP controls
+    if (!targetSubtaskKey) {
+      const ro = settings.acp.defaults.readonlyOnly;
+      items.push({
+        id: '__toggle_acp_ro__',
+        group: 'GUARD',
+        label: `ACP write/exec guard: ${ro ? 'READONLY (locked)' : 'READ-WRITE (unlocked)'}`,
+        description: ro
+          ? 'Press Enter to allow ACP agents to edit files & run commands (with approval)'
+          : 'Press Enter to lock ACP agents back to readonly mode',
+        value: '__toggle_acp_ro__',
+      });
+      items.push({
+        id: '__rescan_acp__',
+        group: 'SYNC',
+        label: '↻ Rescan & sync all local ACP agents',
+        description: 'Detect all installed coding agents (opencode, claude-code, codex, kimi, cursor-agent...)',
+        value: '__rescan_acp__',
+      });
+    }
+
+    const subtitle = targetSubtaskKey
+      ? `Step 1/2 · Pick agent for ${targetSubtaskKey}`
+      : `Active: ${activeInfo.label} · Ctrl+L for models`;
+
+    const modal = new FuzzyPickerModal(
+      targetSubtaskKey ? `Select Agent for ${targetSubtaskKey}` : 'Select Agent',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        void this.applyAgentSelection(picked.value, discoveredById, targetSubtaskKey);
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      subtitle,
+    );
+    this.openOverlay(modal, '84%');
+  }
+
+  private async applyAgentSelection(
+    value: string,
+    discoveredById: ReadonlyMap<string, DiscoveredLocalAgent>,
+    targetSubtaskKey?: string,
+  ): Promise<void> {
+    if (value === '__toggle_acp_ro__') {
+      const cur = this.app.agents.getHarnixSettings().acp.defaults.readonlyOnly;
+      this.app.agents.setAcpReadonlyOnly(!cur);
+      this.feed.addNotice(
+        'ok',
+        `ACP write/exec guard → ${!cur ? 'READONLY (writes blocked)' : 'READ-WRITE (edits/exec allowed per permission mode)'}`,
+      );
+      this.refreshUi();
+      void this.openAgentPicker(targetSubtaskKey);
+      return;
+    }
+
+    if (value === '__rescan_acp__') {
+      await this.handleSlashCommand('/discover');
+      void this.openAgentPicker(targetSubtaskKey);
+      return;
+    }
+
+    try {
+      if (targetSubtaskKey && this.activeTask) {
+        if (value === 'inherit') {
+          const updated = this.app.orchestrator.assignSubtask(this.activeTask.id, targetSubtaskKey, null);
+          this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
+          this.refreshUi();
+          return;
+        }
+        let binding: AgentBinding;
+        if (value === 'builtin:native' || value === 'builtin:pi') {
+          const kind = value.slice(8) as LlmHarnessKind;
+          const activeProv = this.app.agents.getActiveProvider();
+          if (!activeProv) {
+            throw new Error('No active LLM provider configured. Run /provider first.');
+          }
+          binding = {
+            harnessKind: kind,
+            providerId: activeProv.id,
+            model: activeProv.defaultModel,
+            permissionMode: this.permissionMode,
+          };
+        } else if (value.startsWith('connect:')) {
+          const id = value.slice(8);
+          const disc = discoveredById.get(id);
+          if (!disc) throw new Error(`Discovered ACP agent '${id}' not found.`);
+          this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: false });
+          binding = { harnessKind: 'acp', acpAgentId: id, permissionMode: this.permissionMode };
+        } else {
+          const id = value.slice(4);
+          binding = { harnessKind: 'acp', acpAgentId: id, permissionMode: this.permissionMode };
+        }
+        const updated = this.app.orchestrator.assignSubtask(this.activeTask.id, targetSubtaskKey, binding);
+        this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
+        this.refreshUi();
+        return;
+      }
+
+      // Main session agent switch
+      if (value === 'builtin:native' || value === 'builtin:pi') {
+        const kind = value.slice(8) as LlmHarnessKind;
+        this.llmHarnessKind = kind;
+        this.app.updateUiPreferences({ llmHarnessKind: kind });
+        this.app.agents.setDefaultHarnessKind(kind);
+        const activeProv = this.app.agents.getActiveProvider();
+        if (activeProv) {
+          this.bindingOverride = {
+            harnessKind: kind,
+            providerId: activeProv.id,
+            model: activeProv.defaultModel,
+            permissionMode: this.permissionMode,
+          };
+          this.feed.addNotice(
+            'ok',
+            `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
+            'Press Ctrl+L to choose another model from this provider.',
+          );
+        } else {
+          this.bindingOverride = undefined;
+          this.feed.addNotice(
+            'warn',
+            `Switched default engine → ${kind}, but no LLM provider is configured yet.`,
+            'Run /provider to add from models.dev or import from senv.',
+          );
+        }
+      } else if (value.startsWith('connect:')) {
+        const id = value.slice(8);
+        const disc = discoveredById.get(id);
+        if (!disc) throw new Error(`Discovered ACP agent '${id}' not found.`);
+        this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: true });
+        this.app.agents.setDefaultHarnessKind('acp');
+        this.bindingOverride = {
+          harnessKind: 'acp',
+          acpAgentId: id,
+          permissionMode: this.permissionMode,
+        };
+        const ro = this.app.agents.getHarnixSettings().acp.defaults.readonlyOnly;
+        this.feed.addNotice(
+          'ok',
+          `Synced & connected ACP agent → acp:${id} (${disc.name})`,
+          `Press Ctrl+L to pick models supported by ${id}.${ro ? ' Note: ACP readonlyOnly guard is ON (toggle in Ctrl+G if edits are needed).' : ''}`,
+        );
+      } else if (value.startsWith('acp:')) {
+        const id = value.slice(4);
+        this.app.agents.updateHarnixSettings({ defaultKind: 'acp', acp: { defaultAgentId: id } });
+        this.bindingOverride = {
+          harnessKind: 'acp',
+          acpAgentId: id,
+          permissionMode: this.permissionMode,
+        };
+        this.feed.addNotice(
+          'ok',
+          `Connected ACP agent → acp:${id}`,
+          `Press Ctrl+L to pick models supported by ${id}.`,
+        );
+      }
+      void this.refreshWorkspaceAndDiagnostics();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+    }
+    this.refreshUi();
+  }
+
+  /**
+   * Dedicated Model selector (Ctrl+L / /model): strictly lists models for the
+   * currently active agent (either active Provider models for native/pi, or
+   * probed models advertised by the active ACP agent).
+   */
+  private async openModelPicker(
+    targetSubtaskKey?: string,
+    pickerOpts?: { readonly allProviders?: boolean; readonly forceRefresh?: boolean },
+  ): Promise<void> {
+    const activeInfo = this.resolveActiveBindingInfo();
+
+    // Branch A: Active agent is an ACP coding agent -> probe & list its advertised models
+    if (!targetSubtaskKey && activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId) {
+      const acpId = activeInfo.acpAgentId;
+      let state = pickerOpts?.forceRefresh ? undefined : this.acpModelsCache.get(acpId);
+      if (!state) {
+        this.setBusy(true, `Probing models for acp:${acpId}`);
+        try {
+          state = await this.app.agents.listAcpModels(acpId, this.currentCwd());
+          this.acpModelsCache.set(acpId, state);
+        } catch (err) {
+          this.feed.addNotice(
+            'warn',
+            `Could not probe models for acp:${acpId}`,
+            `${err instanceof Error ? err.message : String(err)}\nYou can still specify a model directly via /model <modelId>, or switch agent with Ctrl+G.`,
+          );
+          this.refreshUi();
+          return;
+        } finally {
+          this.setBusy(false);
+        }
+      }
+
+      const items: PickerItem<string>[] = [
+        {
+          id: '__acp_default__',
+          group: 'DEFAULT',
+          label: state.currentModelId ? `default (${state.currentModelId})` : 'default',
+          description: `Let acp:${acpId} use its own default model`,
+          ...(!activeInfo.model ? { badge: 'active' } : {}),
+          value: '__acp_default__',
+        },
+        ...state.availableModels.map((m) => ({
+          id: m.id,
+          group: 'MODEL',
+          label: m.id,
+          description: [m.name, m.description].filter(Boolean).join(' · ') || `acp:${acpId}`,
+          ...(activeInfo.model === m.id || (!activeInfo.model && state.currentModelId === m.id)
+            ? { badge: 'active' }
+            : {}),
+          value: m.id,
+        })),
+        {
+          id: '__refresh_acp_models__',
+          group: 'SYNC',
+          label: `↻ Refresh models from acp:${acpId}`,
+          description: 'Re-probe live model list from the ACP process',
+          value: '__refresh_acp_models__',
+        },
+        {
+          id: '__open_agent_picker__',
+          group: 'AGENT',
+          label: 'Switch agent (Ctrl+G / /agent)…',
+          description: 'Switch between native, pi, and local ACP coding agents',
+          value: '__open_agent_picker__',
+        },
+      ];
+
+      const modal = new FuzzyPickerModal(
+        `Select Model (acp:${acpId})`,
+        items,
+        (picked) => {
+          this.closeOverlay();
+          if (picked.value === '__refresh_acp_models__') {
+            void this.openModelPicker(undefined, { forceRefresh: true });
+            return;
+          }
+          if (picked.value === '__open_agent_picker__') {
+            void this.openAgentPicker();
+            return;
+          }
+          if (picked.value === '__acp_default__') {
+            this.bindingOverride = {
+              harnessKind: 'acp',
+              acpAgentId: acpId,
+              permissionMode: this.permissionMode,
+            };
+            this.feed.addNotice('ok', `Model reset to acp:${acpId} default`);
+          } else {
+            this.bindingOverride = {
+              harnessKind: 'acp',
+              acpAgentId: acpId,
+              model: picked.value,
+              permissionMode: this.permissionMode,
+            };
+            this.feed.addNotice('ok', `Active model → acp:${acpId}@${picked.value}`);
+          }
+          this.refreshUi();
+        },
+        () => this.closeOverlay(),
+        () => this.tui.requestRender(),
+        state.availableModels.length > 0
+          ? `${state.availableModels.length} model(s) via ${state.source}`
+          : 'Agent did not advertise explicit model list',
+      );
+      this.openOverlay(modal, '82%');
+      return;
+    }
+
+    // Branch B: Built-in LLM harness (native / pi) -> show active Provider models only
+    const enabledProviders = this.app.agents.listProviders().filter((p) => p.enabled);
+    const activeProvider = this.app.agents.getActiveProvider();
+    const engine: LlmHarnessKind =
+      activeInfo.harnessKind === 'pi' ? 'pi' : activeInfo.harnessKind === 'native' ? 'native' : this.llmHarnessKind;
+
+    const providersToShow = pickerOpts?.allProviders
+      ? enabledProviders
+      : activeProvider
+        ? [activeProvider]
+        : enabledProviders.slice(0, 1);
+
+    const items: PickerItem<string>[] = [];
+
     for (const p of providersToShow) {
       const models = p.models.length > 0 ? p.models : [p.defaultModel];
       for (const m of models) {
@@ -623,27 +996,15 @@ export class OrcTuiController {
         ];
         items.push({
           id: `${engine}:${p.id}@${m}`,
-          group: engineBadge,
+          group: 'MODEL',
           label,
           description: descParts.join(' · '),
+          ...(activeInfo.providerId === p.id && activeInfo.model === m ? { badge: 'active' } : {}),
           value: `${engine}:${p.id}@${m}`,
         });
       }
     }
 
-    // Enabled local ACP coding agents
-    for (const a of acpAgents) {
-      items.push({
-        id: `acp:${a.id}`,
-        group: 'ACP',
-        label: `acp:${a.id}`,
-        description: `${a.name} (${a.command})`,
-        ...(a.id === settings.acp.defaultAgentId ? { badge: 'default' } : {}),
-        value: `acp:${a.id}`,
-      });
-    }
-
-    // Quick navigation actions at the bottom
     if (!targetSubtaskKey) {
       if (!pickerOpts?.allProviders && enabledProviders.length > 1) {
         items.push({
@@ -656,26 +1017,25 @@ export class OrcTuiController {
       }
       items.push({
         id: '__open_provider_hub__',
-        group: 'ACTION',
+        group: 'PROV',
         label: 'Manage / switch provider (/provider)…',
         description: 'Switch active provider, add from models.dev or import from senv',
         value: '__open_provider_hub__',
       });
-      const otherEngine: LlmHarnessKind = engine === 'native' ? 'pi' : 'native';
       items.push({
-        id: '__toggle_engine__',
-        group: 'ENGINE',
-        label: `Switch LLM engine: ${engine} → ${otherEngine}`,
-        description: `Currently listing ${engine} models only`,
-        value: '__toggle_engine__',
+        id: '__open_agent_picker__',
+        group: 'AGENT',
+        label: 'Switch agent (Ctrl+G / /agent)…',
+        description: `Currently using ${engine} · switch to pi or local ACP coding agents`,
+        value: '__open_agent_picker__',
       });
     }
 
     if (items.length === 0) {
       this.feed.addNotice(
         'warn',
-        'No configured providers or ACP agents yet.',
-        'Run /provider to add from models.dev or senv, or /discover for local ACP agents.',
+        'No LLM providers configured for built-in harness.',
+        'Run /provider to add from models.dev or senv, or press Ctrl+G to connect a local ACP agent.',
       );
       this.refreshUi();
       return;
@@ -686,57 +1046,39 @@ export class OrcTuiController {
       : activeProvider
         ? `Provider: ${activeProvider.id} · ${engine}`
         : `Engine: ${engine}`;
-    const title = targetSubtaskKey
-      ? `Assign Model to ${targetSubtaskKey}`
-      : 'Select Model / Agent';
+
     const modal = new FuzzyPickerModal(
-      title,
+      targetSubtaskKey ? `Select Model for ${targetSubtaskKey}` : 'Select Model',
       items,
       (picked) => {
         this.closeOverlay();
         if (picked.value === '__show_all_providers__') {
-          void this.openAgentModelPicker(targetSubtaskKey, { allProviders: true });
+          void this.openModelPicker(targetSubtaskKey, { allProviders: true });
           return;
         }
         if (picked.value === '__open_provider_hub__') {
           void this.openProviderHub();
           return;
         }
-        if (picked.value === '__toggle_engine__') {
-          const next: LlmHarnessKind = this.llmHarnessKind === 'native' ? 'pi' : 'native';
-          this.llmHarnessKind = next;
-          this.app.updateUiPreferences({ llmHarnessKind: next });
-          this.app.agents.setDefaultHarnessKind(next);
-          if (this.bindingOverride && this.bindingOverride.harnessKind !== 'acp') {
-            this.bindingOverride = { ...this.bindingOverride, harnessKind: next };
-          }
-          this.refreshUi();
-          void this.openAgentModelPicker(targetSubtaskKey, pickerOpts);
+        if (picked.value === '__open_agent_picker__') {
+          void this.openAgentPicker();
           return;
         }
         try {
+          const parsed = parseBindingSpec(picked.value, { permissionMode: this.permissionMode });
           if (targetSubtaskKey && this.activeTask) {
-            const binding =
-              picked.value === 'inherit'
-                ? null
-                : parseBindingSpec(picked.value, { permissionMode: this.permissionMode });
             const updated = this.app.orchestrator.assignSubtask(
               this.activeTask.id,
               targetSubtaskKey,
-              binding,
+              parsed,
             );
-            this.feed.addNotice(
-              'ok',
-              `Assigned ${updated.key} → ${formatBinding(updated.binding)}`,
-            );
+            this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
           } else {
-            this.bindingOverride = parseBindingSpec(picked.value, {
-              permissionMode: this.permissionMode,
-            });
-            if (this.bindingOverride.providerId) {
-              this.app.agents.useProvider(this.bindingOverride.providerId);
+            this.bindingOverride = parsed;
+            if (parsed.providerId) {
+              this.app.agents.useProvider(parsed.providerId);
             }
-            this.feed.addNotice('ok', `Active model set to ${formatBinding(this.bindingOverride)}`);
+            this.feed.addNotice('ok', `Active model → ${formatBinding(parsed)}`);
           }
         } catch (err) {
           this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -1340,7 +1682,7 @@ export class OrcTuiController {
             grouped.set(c.group, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Shift+Tab cycle thinking · Ctrl+K quick switch · Ctrl+L model picker · Ctrl+P plan viewer · Ctrl+O expand/collapse · Esc cancel · !cmd local shell · !!cmd inject shell · @path attach file',
+            'Shortcuts: Shift+Tab cycle thinking · Ctrl+K quick switch · Ctrl+G agent picker · Ctrl+L model picker · Ctrl+P plan viewer · Ctrl+O expand/collapse · Esc cancel · !cmd local shell · !!cmd inject shell · @path attach file',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -1695,30 +2037,81 @@ export class OrcTuiController {
 
         case 'model': {
           if (!rest) {
-            await this.openAgentModelPicker();
+            await this.openModelPicker();
             return;
           }
           if (rest.toLowerCase() === 'all') {
-            await this.openAgentModelPicker(undefined, { allProviders: true });
+            await this.openModelPicker(undefined, { allProviders: true });
             return;
           }
-          this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
-          if (this.bindingOverride.providerId) {
-            this.app.agents.useProvider(this.bindingOverride.providerId);
+          if (rest.toLowerCase() === 'refresh') {
+            await this.openModelPicker(undefined, { forceRefresh: true });
+            return;
           }
-          this.feed.addNotice('ok', `Active model set to ${formatBinding(this.bindingOverride)}`);
+          if (rest.includes(':')) {
+            this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
+            if (this.bindingOverride.providerId) {
+              this.app.agents.useProvider(this.bindingOverride.providerId);
+            }
+          } else {
+            // Bare model id: update model on the currently active agent
+            const active = this.resolveActiveBindingInfo();
+            if (active.harnessKind === 'acp' && active.acpAgentId) {
+              this.bindingOverride = {
+                harnessKind: 'acp',
+                acpAgentId: active.acpAgentId,
+                model: rest,
+                permissionMode: this.permissionMode,
+              };
+            } else {
+              const provId = active.providerId ?? this.app.agents.getActiveProviderId();
+              if (!provId) {
+                throw new Error('No active provider configured. Run /provider first.');
+              }
+              this.bindingOverride = {
+                harnessKind: this.llmHarnessKind,
+                providerId: provId,
+                model: rest,
+                permissionMode: this.permissionMode,
+              };
+            }
+          }
+          this.feed.addNotice('ok', `Active model → ${formatBinding(this.bindingOverride)}`);
           this.refreshUi();
           return;
         }
 
         case 'agent': {
           if (!rest) {
-            await this.openAgentModelPicker();
+            await this.openAgentPicker();
             return;
           }
-          this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
-          this.feed.addNotice('ok', `Active agent set to ${formatBinding(this.bindingOverride)}`);
-          this.refreshUi();
+          const lower = rest.toLowerCase();
+          if (lower === 'native' || lower === 'pi') {
+            await this.applyAgentSelection(`builtin:${lower}`, new Map());
+            return;
+          }
+          if (rest.includes(':')) {
+            this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
+            if (this.bindingOverride.providerId) {
+              this.app.agents.useProvider(this.bindingOverride.providerId);
+            }
+            this.feed.addNotice('ok', `Active agent → ${formatBinding(this.bindingOverride)}`);
+            this.refreshUi();
+            return;
+          }
+          // Convenience shorthand: `/agent opencode` -> connect local ACP agent directly
+          const discMap = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
+          const settings = this.app.agents.getHarnixSettings();
+          if (settings.acp.agents[rest]) {
+            await this.applyAgentSelection(`acp:${rest}`, discMap);
+          } else if (discMap.has(rest) && discMap.get(rest)!.status !== 'not_found') {
+            await this.applyAgentSelection(`connect:${rest}`, discMap);
+          } else {
+            throw new Error(
+              `Unknown agent '${rest}'. Use /agent (Ctrl+G) to browse native, pi, and local ACP agents.`,
+            );
+          }
           return;
         }
 
@@ -2127,7 +2520,7 @@ export class OrcTuiController {
           }
           if (!rest) {
             this.openSubtaskPicker('Pick Subtask to Assign', (subKey) => {
-              void this.openAgentModelPicker(subKey);
+              void this.openAgentPicker(subKey);
             });
             return;
           }
@@ -2135,7 +2528,7 @@ export class OrcTuiController {
           const key = parts[0]!;
           const spec = parts[1];
           if (!spec) {
-            await this.openAgentModelPicker(key);
+            await this.openAgentPicker(key);
             return;
           }
           const nextBinding =
