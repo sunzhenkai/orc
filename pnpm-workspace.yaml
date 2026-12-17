@@ -1,0 +1,11 @@
+overrides:
+  '@harnix/core': file:./vendor/harnix/harnix-core.tgz
+  '@harnix/native': file:./vendor/harnix/harnix-native.tgz
+  '@harnix/pi': file:./vendor/harnix/harnix-pi.tgz
+  '@harnix/acp': file:./vendor/harnix/harnix-acp.tgz
+  '@harnix/tools-web': file:./vendor/harnix/harnix-tools-web.tgz
+
+allowBuilds:
+  esbuild: true
+  '@google/genai': false
+  protobufjs: false

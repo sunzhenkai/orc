@@ -1,0 +1,1241 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { HarnessKind, HarnessUsage } from 'harnix';
+import type {
+  AgentBinding,
+  CreateDomainInput,
+  Domain,
+  MessageRole,
+  PlanSections,
+  ProviderConfig,
+  ProviderKind,
+  RunEventRecord,
+  RunRecord,
+  Session,
+  SessionKind,
+  StoredMessage,
+  Subtask,
+  SubtaskStatus,
+  Task,
+  TaskPlan,
+  TaskPlanStatus,
+  TaskStatus,
+  UpdateDomainInput,
+} from '../../domain/types.js';
+import { resolveOrcHome } from '../secrets/secret-store.js';
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function newId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+function parseJson<T>(raw: unknown): T | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  return JSON.parse(raw) as T;
+}
+
+function asString(v: unknown): string {
+  return typeof v === 'string' ? v : '';
+}
+
+function asOptString(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
+}
+
+function asNumber(v: unknown): number {
+  return typeof v === 'number' ? v : Number(v ?? 0);
+}
+
+const MIGRATIONS: readonly { readonly version: number; readonly sql: string }[] = [
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE IF NOT EXISTS domains (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        default_cwd TEXT,
+        system_prompt TEXT,
+        default_binding_json TEXT,
+        allowed_providers_json TEXT,
+        env_passthrough_json TEXT,
+        is_active INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS providers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('openai-compatible', 'anthropic')),
+        base_url TEXT NOT NULL,
+        api_key_env TEXT,
+        secret_ref TEXT,
+        default_model TEXT NOT NULL,
+        models_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('chat', 'task_orchestrator', 'subtask')),
+        task_id TEXT,
+        subtask_id TEXT,
+        title TEXT NOT NULL,
+        binding_json TEXT,
+        acp_session_id TEXT,
+        cwd TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_domain ON sessions(domain_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
+        content TEXT NOT NULL,
+        thinking TEXT,
+        tool_calls_json TEXT,
+        usage_json TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        code TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        problem TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('draft','planning','plan_ready','approved','running','paused','completed','failed','cancelled')),
+        cwd TEXT NOT NULL,
+        origin_session_id TEXT,
+        orchestrator_session_id TEXT NOT NULL,
+        active_plan_version INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tasks_domain ON tasks(domain_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS task_plans (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        markdown TEXT NOT NULL,
+        sections_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'superseded')),
+        created_at TEXT NOT NULL,
+        UNIQUE(task_id, version)
+      );
+
+      CREATE TABLE IF NOT EXISTS subtasks (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        acceptance TEXT NOT NULL DEFAULT '',
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        binding_json TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending','ready','running','waiting_approval','completed','failed','skipped')),
+        session_id TEXT NOT NULL,
+        summary TEXT,
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
+        error TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(task_id, key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_subtasks_task ON subtasks(task_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        task_id TEXT,
+        subtask_id TEXT,
+        harness_kind TEXT NOT NULL CHECK (harness_kind IN ('native', 'pi', 'acp')),
+        agent_ref TEXT NOT NULL,
+        model TEXT,
+        status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+        usage_json TEXT,
+        error TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, started_at DESC);
+
+      CREATE TABLE IF NOT EXISTS run_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id ASC);
+    `,
+  },
+];
+
+export interface SqliteStoreOptions {
+  readonly dbPath?: string;
+  readonly orcHome?: string;
+}
+
+export class SqliteStore {
+  readonly db: DatabaseSync;
+  readonly dbPath: string;
+
+  constructor(options: SqliteStoreOptions = {}) {
+    if (options.dbPath === ':memory:') {
+      this.dbPath = ':memory:';
+      this.db = new DatabaseSync(':memory:');
+    } else {
+      const dir = options.dbPath ? path.dirname(options.dbPath) : resolveOrcHome(options.orcHome);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      this.dbPath = options.dbPath ?? path.join(dir, 'orc.db');
+      this.db = new DatabaseSync(this.dbPath);
+    }
+
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    if (this.dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+    }
+    this.migrate();
+    this.seedDefaults();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL
+      );
+    `);
+
+    const appliedRows = this.db
+      .prepare('SELECT version FROM schema_migrations')
+      .all() as Array<{ version: number }>;
+    const applied = new Set(appliedRows.map((r) => asNumber(r.version)));
+
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+      this.db.exec('BEGIN;');
+      try {
+        this.db.exec(migration.sql);
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+          .run(migration.version, nowIso());
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        throw err;
+      }
+    }
+  }
+
+  private seedDefaults(): void {
+    const countRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM domains').get() as {
+      cnt: number;
+    };
+    if (asNumber(countRow.cnt) > 0) return;
+
+    const now = nowIso();
+    const stmt = this.db.prepare(`
+      INSERT INTO domains (id, slug, name, description, is_active, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(newId('dom'), 'personal', 'Personal', 'Personal projects, learning, and side tasks', 1, now, now);
+    stmt.run(newId('dom'), 'work', 'Work', 'Engineering work tasks, planning, and delivery', 0, now, now);
+  }
+
+  // ---- Domains ----
+
+  private mapDomain(row: Record<string, unknown>): Domain {
+    const defaultCwd = asOptString(row['default_cwd']);
+    const systemPrompt = asOptString(row['system_prompt']);
+    const defaultBinding = parseJson<AgentBinding>(row['default_binding_json']);
+    const allowedProviders = parseJson<string[]>(row['allowed_providers_json']);
+    const envPassthrough = parseJson<string[]>(row['env_passthrough_json']);
+    return {
+      id: asString(row['id']),
+      slug: asString(row['slug']),
+      name: asString(row['name']),
+      description: asString(row['description']),
+      ...(defaultCwd !== undefined ? { defaultCwd } : {}),
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+      ...(defaultBinding !== undefined ? { defaultBinding } : {}),
+      ...(allowedProviders !== undefined ? { allowedProviders } : {}),
+      ...(envPassthrough !== undefined ? { envPassthrough } : {}),
+      isActive: asNumber(row['is_active']) === 1,
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  listDomains(): Domain[] {
+    const rows = this.db
+      .prepare('SELECT * FROM domains ORDER BY is_active DESC, slug ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDomain(r));
+  }
+
+  getDomainBySlug(slug: string): Domain | undefined {
+    const row = this.db.prepare('SELECT * FROM domains WHERE slug = ?').get(slug) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapDomain(row) : undefined;
+  }
+
+  getDomainById(id: string): Domain | undefined {
+    const row = this.db.prepare('SELECT * FROM domains WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapDomain(row) : undefined;
+  }
+
+  getActiveDomain(): Domain {
+    const row = this.db
+      .prepare('SELECT * FROM domains WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 1')
+      .get() as Record<string, unknown> | undefined;
+    if (row) return this.mapDomain(row);
+    const first = this.db.prepare('SELECT * FROM domains ORDER BY slug ASC LIMIT 1').get() as
+      | Record<string, unknown>
+      | undefined;
+    if (!first) {
+      throw new Error('No domains exist in orc database');
+    }
+    return this.mapDomain(first);
+  }
+
+  setActiveDomain(slug: string): Domain {
+    const target = this.getDomainBySlug(slug);
+    if (!target) {
+      throw new Error(`Domain '${slug}' not found`);
+    }
+    const now = nowIso();
+    this.db.exec('BEGIN;');
+    try {
+      this.db.prepare('UPDATE domains SET is_active = 0').run();
+      this.db.prepare('UPDATE domains SET is_active = 1, updated_at = ? WHERE id = ?').run(now, target.id);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+    return this.getDomainById(target.id)!;
+  }
+
+  createDomain(input: CreateDomainInput): Domain {
+    const slug = input.slug.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(slug)) {
+      throw new Error(`Invalid domain slug '${input.slug}'. Use 1-32 lowercase letters, digits, '-' or '_'.`);
+    }
+    if (this.getDomainBySlug(slug)) {
+      throw new Error(`Domain '${slug}' already exists`);
+    }
+    const id = newId('dom');
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO domains (
+          id, slug, name, description, default_cwd, system_prompt,
+          default_binding_json, allowed_providers_json, env_passthrough_json,
+          is_active, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `)
+      .run(
+        id,
+        slug,
+        input.name.trim(),
+        input.description?.trim() ?? '',
+        input.defaultCwd ?? null,
+        input.systemPrompt ?? null,
+        input.defaultBinding ? JSON.stringify(input.defaultBinding) : null,
+        input.allowedProviders ? JSON.stringify(input.allowedProviders) : null,
+        input.envPassthrough ? JSON.stringify(input.envPassthrough) : null,
+        now,
+        now,
+      );
+    return this.getDomainById(id)!;
+  }
+
+  updateDomain(slug: string, patch: UpdateDomainInput): Domain {
+    const existing = this.getDomainBySlug(slug);
+    if (!existing) {
+      throw new Error(`Domain '${slug}' not found`);
+    }
+    const now = nowIso();
+    const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+    const nextDesc = patch.description !== undefined ? patch.description.trim() : existing.description;
+    const nextCwd =
+      patch.defaultCwd === null
+        ? null
+        : patch.defaultCwd !== undefined
+          ? patch.defaultCwd
+          : (existing.defaultCwd ?? null);
+    const nextPrompt =
+      patch.systemPrompt === null
+        ? null
+        : patch.systemPrompt !== undefined
+          ? patch.systemPrompt
+          : (existing.systemPrompt ?? null);
+    const nextBinding =
+      patch.defaultBinding === null
+        ? null
+        : patch.defaultBinding !== undefined
+          ? JSON.stringify(patch.defaultBinding)
+          : existing.defaultBinding
+            ? JSON.stringify(existing.defaultBinding)
+            : null;
+    const nextAllowed =
+      patch.allowedProviders === null
+        ? null
+        : patch.allowedProviders !== undefined
+          ? JSON.stringify(patch.allowedProviders)
+          : existing.allowedProviders
+            ? JSON.stringify(existing.allowedProviders)
+            : null;
+    const nextEnv =
+      patch.envPassthrough === null
+        ? null
+        : patch.envPassthrough !== undefined
+          ? JSON.stringify(patch.envPassthrough)
+          : existing.envPassthrough
+            ? JSON.stringify(existing.envPassthrough)
+            : null;
+
+    this.db
+      .prepare(`
+        UPDATE domains
+        SET name = ?, description = ?, default_cwd = ?, system_prompt = ?,
+            default_binding_json = ?, allowed_providers_json = ?, env_passthrough_json = ?,
+            updated_at = ?
+        WHERE id = ?
+      `)
+      .run(nextName, nextDesc, nextCwd, nextPrompt, nextBinding, nextAllowed, nextEnv, now, existing.id);
+
+    return this.getDomainById(existing.id)!;
+  }
+
+  // ---- Providers ----
+
+  private mapProvider(row: Record<string, unknown>): ProviderConfig {
+    const apiKeyEnv = asOptString(row['api_key_env']);
+    const secretRef = asOptString(row['secret_ref']);
+    return {
+      id: asString(row['id']),
+      name: asString(row['name']),
+      kind: asString(row['kind']) as ProviderKind,
+      baseUrl: asString(row['base_url']),
+      ...(apiKeyEnv !== undefined ? { apiKeyEnv } : {}),
+      ...(secretRef !== undefined ? { secretRef } : {}),
+      defaultModel: asString(row['default_model']),
+      models: parseJson<string[]>(row['models_json']) ?? [],
+      enabled: asNumber(row['enabled']) === 1,
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  listProviders(): ProviderConfig[] {
+    const rows = this.db
+      .prepare('SELECT * FROM providers ORDER BY id ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProvider(r));
+  }
+
+  getProvider(id: string): ProviderConfig | undefined {
+    const row = this.db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapProvider(row) : undefined;
+  }
+
+  upsertProvider(input: {
+    readonly id: string;
+    readonly name: string;
+    readonly kind: ProviderKind;
+    readonly baseUrl: string;
+    readonly apiKeyEnv?: string;
+    readonly secretRef?: string;
+    readonly defaultModel: string;
+    readonly models: readonly string[];
+    readonly enabled: boolean;
+  }): ProviderConfig {
+    const now = nowIso();
+    const existing = this.getProvider(input.id);
+    if (existing) {
+      this.db
+        .prepare(`
+          UPDATE providers
+          SET name = ?, kind = ?, base_url = ?, api_key_env = ?, secret_ref = ?,
+              default_model = ?, models_json = ?, enabled = ?, updated_at = ?
+          WHERE id = ?
+        `)
+        .run(
+          input.name,
+          input.kind,
+          input.baseUrl,
+          input.apiKeyEnv ?? null,
+          input.secretRef ?? null,
+          input.defaultModel,
+          JSON.stringify(input.models),
+          input.enabled ? 1 : 0,
+          now,
+          input.id,
+        );
+    } else {
+      this.db
+        .prepare(`
+          INSERT INTO providers (
+            id, name, kind, base_url, api_key_env, secret_ref,
+            default_model, models_json, enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          input.id,
+          input.name,
+          input.kind,
+          input.baseUrl,
+          input.apiKeyEnv ?? null,
+          input.secretRef ?? null,
+          input.defaultModel,
+          JSON.stringify(input.models),
+          input.enabled ? 1 : 0,
+          now,
+          now,
+        );
+    }
+    return this.getProvider(input.id)!;
+  }
+
+  deleteProvider(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // ---- Settings ----
+
+  getSetting<T>(key: string): T | undefined {
+    const row = this.db.prepare('SELECT value_json FROM settings WHERE key = ?').get(key) as
+      | { value_json: string }
+      | undefined;
+    if (!row) return undefined;
+    return JSON.parse(row.value_json) as T;
+  }
+
+  setSetting(key: string, value: unknown): void {
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+      `)
+      .run(key, JSON.stringify(value), now);
+  }
+
+  // ---- Sessions & Messages ----
+
+  private mapSession(row: Record<string, unknown>): Session {
+    const taskId = asOptString(row['task_id']);
+    const subtaskId = asOptString(row['subtask_id']);
+    const binding = parseJson<AgentBinding>(row['binding_json']);
+    const acpSessionId = asOptString(row['acp_session_id']);
+    return {
+      id: asString(row['id']),
+      domainId: asString(row['domain_id']),
+      kind: asString(row['kind']) as SessionKind,
+      ...(taskId !== undefined ? { taskId } : {}),
+      ...(subtaskId !== undefined ? { subtaskId } : {}),
+      title: asString(row['title']),
+      ...(binding !== undefined ? { binding } : {}),
+      ...(acpSessionId !== undefined ? { acpSessionId } : {}),
+      cwd: asString(row['cwd']),
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  createSession(input: {
+    readonly domainId: string;
+    readonly kind: SessionKind;
+    readonly taskId?: string;
+    readonly subtaskId?: string;
+    readonly title: string;
+    readonly binding?: AgentBinding;
+    readonly cwd: string;
+  }): Session {
+    const id = newId('ses');
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO sessions (
+          id, domain_id, kind, task_id, subtask_id, title, binding_json, cwd, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.domainId,
+        input.kind,
+        input.taskId ?? null,
+        input.subtaskId ?? null,
+        input.title,
+        input.binding ? JSON.stringify(input.binding) : null,
+        input.cwd,
+        now,
+        now,
+      );
+    return this.getSession(id)!;
+  }
+
+  getSession(id: string): Session | undefined {
+    const row = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSession(row) : undefined;
+  }
+
+  listSessions(domainId: string, kind?: SessionKind): Session[] {
+    const rows = kind
+      ? (this.db
+          .prepare('SELECT * FROM sessions WHERE domain_id = ? AND kind = ? ORDER BY updated_at DESC')
+          .all(domainId, kind) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM sessions WHERE domain_id = ? ORDER BY updated_at DESC')
+          .all(domainId) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapSession(r));
+  }
+
+  updateSession(
+    id: string,
+    patch: {
+      readonly title?: string;
+      readonly binding?: AgentBinding | null;
+      readonly acpSessionId?: string | null;
+      readonly cwd?: string;
+    },
+  ): Session {
+    const existing = this.getSession(id);
+    if (!existing) throw new Error(`Session '${id}' not found`);
+    const now = nowIso();
+    const nextTitle = patch.title ?? existing.title;
+    const nextBinding =
+      patch.binding === null
+        ? null
+        : patch.binding !== undefined
+          ? JSON.stringify(patch.binding)
+          : existing.binding
+            ? JSON.stringify(existing.binding)
+            : null;
+    const nextAcp =
+      patch.acpSessionId === null
+        ? null
+        : patch.acpSessionId !== undefined
+          ? patch.acpSessionId
+          : (existing.acpSessionId ?? null);
+    const nextCwd = patch.cwd ?? existing.cwd;
+    this.db
+      .prepare(`
+        UPDATE sessions
+        SET title = ?, binding_json = ?, acp_session_id = ?, cwd = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(nextTitle, nextBinding, nextAcp, nextCwd, now, id);
+    return this.getSession(id)!;
+  }
+
+  appendMessage(input: {
+    readonly sessionId: string;
+    readonly role: MessageRole;
+    readonly content: string;
+    readonly thinking?: string;
+    readonly toolCalls?: readonly unknown[];
+    readonly usage?: HarnessUsage;
+  }): StoredMessage {
+    const id = newId('msg');
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO messages (id, session_id, role, content, thinking, tool_calls_json, usage_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.sessionId,
+        input.role,
+        input.content,
+        input.thinking ?? null,
+        input.toolCalls ? JSON.stringify(input.toolCalls) : null,
+        input.usage ? JSON.stringify(input.usage) : null,
+        now,
+      );
+    this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(now, input.sessionId);
+    return {
+      id,
+      sessionId: input.sessionId,
+      role: input.role,
+      content: input.content,
+      ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
+      ...(input.toolCalls !== undefined ? { toolCalls: input.toolCalls } : {}),
+      ...(input.usage !== undefined ? { usage: input.usage } : {}),
+      createdAt: now,
+    };
+  }
+
+  listMessages(sessionId: string): StoredMessage[] {
+    const rows = this.db
+      .prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      const thinking = asOptString(row['thinking']);
+      const toolCalls = parseJson<unknown[]>(row['tool_calls_json']);
+      const usage = parseJson<HarnessUsage>(row['usage_json']);
+      return {
+        id: asString(row['id']),
+        sessionId: asString(row['session_id']),
+        role: asString(row['role']) as MessageRole,
+        content: asString(row['content']),
+        ...(thinking !== undefined ? { thinking } : {}),
+        ...(toolCalls !== undefined ? { toolCalls } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+        createdAt: asString(row['created_at']),
+      };
+    });
+  }
+
+  // ---- Tasks & Plans ----
+
+  private mapTask(row: Record<string, unknown>): Task {
+    const originSessionId = asOptString(row['origin_session_id']);
+    const rawPlanVer = row['active_plan_version'];
+    return {
+      id: asString(row['id']),
+      domainId: asString(row['domain_id']),
+      code: asString(row['code']),
+      title: asString(row['title']),
+      problem: asString(row['problem']),
+      status: asString(row['status']) as TaskStatus,
+      cwd: asString(row['cwd']),
+      ...(originSessionId !== undefined ? { originSessionId } : {}),
+      orchestratorSessionId: asString(row['orchestrator_session_id']),
+      activePlanVersion: rawPlanVer === null || rawPlanVer === undefined ? null : asNumber(rawPlanVer),
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  private nextTaskCode(domainSlug: string): string {
+    const prefix =
+      domainSlug === 'personal'
+        ? 'P'
+        : domainSlug === 'work'
+          ? 'W'
+          : domainSlug.slice(0, 3).toUpperCase().replace(/[^A-Z0-9]/g, 'T');
+    const rows = this.db
+      .prepare('SELECT code FROM tasks WHERE code LIKE ?')
+      .all(`${prefix}-%`) as Array<{ code: string }>;
+    let maxNum = 0;
+    for (const row of rows) {
+      const num = Number.parseInt(row.code.slice(prefix.length + 1), 10);
+      if (!Number.isNaN(num) && num > maxNum) maxNum = num;
+    }
+    return `${prefix}-${maxNum + 1}`;
+  }
+
+  createTask(input: {
+    readonly domainId: string;
+    readonly domainSlug: string;
+    readonly title: string;
+    readonly problem: string;
+    readonly cwd: string;
+    readonly originSessionId?: string;
+    readonly orchestratorBinding?: AgentBinding;
+  }): Task {
+    const id = newId('tsk');
+    const code = this.nextTaskCode(input.domainSlug);
+    const now = nowIso();
+    const orchSession = this.createSession({
+      domainId: input.domainId,
+      kind: 'task_orchestrator',
+      taskId: id,
+      title: `[${code}] ${input.title}`,
+      ...(input.orchestratorBinding ? { binding: input.orchestratorBinding } : {}),
+      cwd: input.cwd,
+    });
+
+    this.db
+      .prepare(`
+        INSERT INTO tasks (
+          id, domain_id, code, title, problem, status, cwd,
+          origin_session_id, orchestrator_session_id, active_plan_version,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, NULL, ?, ?)
+      `)
+      .run(
+        id,
+        input.domainId,
+        code,
+        input.title,
+        input.problem,
+        input.cwd,
+        input.originSessionId ?? null,
+        orchSession.id,
+        now,
+        now,
+      );
+
+    return this.getTaskById(id)!;
+  }
+
+  getTaskById(id: string): Task | undefined {
+    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapTask(row) : undefined;
+  }
+
+  getTaskByRef(ref: string): Task | undefined {
+    const trimmed = ref.trim();
+    const byCode = this.db
+      .prepare('SELECT * FROM tasks WHERE UPPER(code) = UPPER(?)')
+      .get(trimmed) as Record<string, unknown> | undefined;
+    if (byCode) return this.mapTask(byCode);
+    return this.getTaskById(trimmed);
+  }
+
+  listTasks(domainId?: string): Task[] {
+    const rows = domainId
+      ? (this.db
+          .prepare('SELECT * FROM tasks WHERE domain_id = ? ORDER BY updated_at DESC')
+          .all(domainId) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM tasks ORDER BY updated_at DESC')
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  updateTask(
+    id: string,
+    patch: {
+      readonly title?: string;
+      readonly problem?: string;
+      readonly status?: TaskStatus;
+      readonly cwd?: string;
+      readonly activePlanVersion?: number | null;
+    },
+  ): Task {
+    const existing = this.getTaskById(id);
+    if (!existing) throw new Error(`Task '${id}' not found`);
+    const now = nowIso();
+    const nextPlanVer =
+      patch.activePlanVersion === undefined ? existing.activePlanVersion : patch.activePlanVersion;
+    this.db
+      .prepare(`
+        UPDATE tasks
+        SET title = ?, problem = ?, status = ?, cwd = ?, active_plan_version = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        patch.title ?? existing.title,
+        patch.problem ?? existing.problem,
+        patch.status ?? existing.status,
+        patch.cwd ?? existing.cwd,
+        nextPlanVer,
+        now,
+        id,
+      );
+    return this.getTaskById(id)!;
+  }
+
+  private mapTaskPlan(row: Record<string, unknown>): TaskPlan {
+    return {
+      id: asString(row['id']),
+      taskId: asString(row['task_id']),
+      version: asNumber(row['version']),
+      markdown: asString(row['markdown']),
+      sections: parseJson<PlanSections>(row['sections_json'])!,
+      status: asString(row['status']) as TaskPlanStatus,
+      createdAt: asString(row['created_at']),
+    };
+  }
+
+  createTaskPlan(input: {
+    readonly taskId: string;
+    readonly markdown: string;
+    readonly sections: PlanSections;
+  }): TaskPlan {
+    const latest = this.db
+      .prepare('SELECT MAX(version) AS mv FROM task_plans WHERE task_id = ?')
+      .get(input.taskId) as { mv: number | null };
+    const nextVersion = (latest.mv ?? 0) + 1;
+    const id = newId('pln');
+    const now = nowIso();
+
+    this.db.exec('BEGIN;');
+    try {
+      this.db
+        .prepare("UPDATE task_plans SET status = 'superseded' WHERE task_id = ? AND status = 'draft'")
+        .run(input.taskId);
+      this.db
+        .prepare(`
+          INSERT INTO task_plans (id, task_id, version, markdown, sections_json, status, created_at)
+          VALUES (?, ?, ?, ?, ?, 'draft', ?)
+        `)
+        .run(id, input.taskId, nextVersion, input.markdown, JSON.stringify(input.sections), now);
+      this.db
+        .prepare('UPDATE tasks SET active_plan_version = ?, updated_at = ? WHERE id = ?')
+        .run(nextVersion, now, input.taskId);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+
+    return this.getTaskPlan(input.taskId, nextVersion)!;
+  }
+
+  getTaskPlan(taskId: string, version?: number): TaskPlan | undefined {
+    const row =
+      version !== undefined
+        ? (this.db
+            .prepare('SELECT * FROM task_plans WHERE task_id = ? AND version = ?')
+            .get(taskId, version) as Record<string, unknown> | undefined)
+        : (this.db
+            .prepare('SELECT * FROM task_plans WHERE task_id = ? ORDER BY version DESC LIMIT 1')
+            .get(taskId) as Record<string, unknown> | undefined);
+    return row ? this.mapTaskPlan(row) : undefined;
+  }
+
+  listTaskPlans(taskId: string): TaskPlan[] {
+    const rows = this.db
+      .prepare('SELECT * FROM task_plans WHERE task_id = ? ORDER BY version DESC')
+      .all(taskId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTaskPlan(r));
+  }
+
+  approveTaskPlan(taskId: string, version: number): TaskPlan {
+    const plan = this.getTaskPlan(taskId, version);
+    if (!plan) throw new Error(`Plan v${version} for task '${taskId}' not found`);
+    const now = nowIso();
+    this.db.exec('BEGIN;');
+    try {
+      this.db
+        .prepare("UPDATE task_plans SET status = 'superseded' WHERE task_id = ? AND version != ?")
+        .run(taskId, version);
+      this.db
+        .prepare("UPDATE task_plans SET status = 'approved' WHERE task_id = ? AND version = ?")
+        .run(taskId, version);
+      this.db
+        .prepare("UPDATE tasks SET status = 'approved', active_plan_version = ?, updated_at = ? WHERE id = ?")
+        .run(version, now, taskId);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+    return this.getTaskPlan(taskId, version)!;
+  }
+
+  // ---- Subtasks ----
+
+  private mapSubtask(row: Record<string, unknown>): Subtask {
+    const binding = parseJson<AgentBinding>(row['binding_json']);
+    const summary = asOptString(row['summary']);
+    const error = asOptString(row['error']);
+    const startedAt = asOptString(row['started_at']);
+    const finishedAt = asOptString(row['finished_at']);
+    return {
+      id: asString(row['id']),
+      taskId: asString(row['task_id']),
+      key: asString(row['key']),
+      title: asString(row['title']),
+      objective: asString(row['objective']),
+      acceptance: asString(row['acceptance']),
+      dependsOn: parseJson<string[]>(row['depends_on_json']) ?? [],
+      ...(binding !== undefined ? { binding } : {}),
+      status: asString(row['status']) as SubtaskStatus,
+      sessionId: asString(row['session_id']),
+      ...(summary !== undefined ? { summary } : {}),
+      artifacts: parseJson<string[]>(row['artifacts_json']) ?? [],
+      ...(error !== undefined ? { error } : {}),
+      attempts: asNumber(row['attempts']),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(finishedAt !== undefined ? { finishedAt } : {}),
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  createSubtask(input: {
+    readonly taskId: string;
+    readonly domainId: string;
+    readonly taskCode: string;
+    readonly key: string;
+    readonly title: string;
+    readonly objective: string;
+    readonly acceptance: string;
+    readonly dependsOn: readonly string[];
+    readonly binding?: AgentBinding;
+    readonly cwd: string;
+  }): Subtask {
+    const id = newId('sub');
+    const now = nowIso();
+    const session = this.createSession({
+      domainId: input.domainId,
+      kind: 'subtask',
+      taskId: input.taskId,
+      subtaskId: id,
+      title: `[${input.taskCode}/${input.key}] ${input.title}`,
+      ...(input.binding ? { binding: input.binding } : {}),
+      cwd: input.cwd,
+    });
+
+    this.db
+      .prepare(`
+        INSERT INTO subtasks (
+          id, task_id, key, title, objective, acceptance, depends_on_json,
+          binding_json, status, session_id, artifacts_json, attempts, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '[]', 0, ?, ?)
+      `)
+      .run(
+        id,
+        input.taskId,
+        input.key,
+        input.title,
+        input.objective,
+        input.acceptance,
+        JSON.stringify(input.dependsOn),
+        input.binding ? JSON.stringify(input.binding) : null,
+        session.id,
+        now,
+        now,
+      );
+
+    return this.getSubtaskById(id)!;
+  }
+
+  getSubtaskById(id: string): Subtask | undefined {
+    const row = this.db.prepare('SELECT * FROM subtasks WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSubtask(row) : undefined;
+  }
+
+  getSubtaskByKey(taskId: string, key: string): Subtask | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM subtasks WHERE task_id = ? AND UPPER(key) = UPPER(?)')
+      .get(taskId, key.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapSubtask(row) : undefined;
+  }
+
+  listSubtasks(taskId: string): Subtask[] {
+    const rows = this.db
+      .prepare('SELECT * FROM subtasks WHERE task_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(taskId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSubtask(r));
+  }
+
+  deleteSubtasksForTask(taskId: string): void {
+    this.db.prepare('DELETE FROM subtasks WHERE task_id = ?').run(taskId);
+  }
+
+  updateSubtask(
+    id: string,
+    patch: {
+      readonly title?: string;
+      readonly objective?: string;
+      readonly acceptance?: string;
+      readonly dependsOn?: readonly string[];
+      readonly binding?: AgentBinding | null;
+      readonly status?: SubtaskStatus;
+      readonly summary?: string | null;
+      readonly artifacts?: readonly string[];
+      readonly error?: string | null;
+      readonly attempts?: number;
+      readonly startedAt?: string | null;
+      readonly finishedAt?: string | null;
+    },
+  ): Subtask {
+    const existing = this.getSubtaskById(id);
+    if (!existing) throw new Error(`Subtask '${id}' not found`);
+    const now = nowIso();
+    const nextBinding =
+      patch.binding === null
+        ? null
+        : patch.binding !== undefined
+          ? JSON.stringify(patch.binding)
+          : existing.binding
+            ? JSON.stringify(existing.binding)
+            : null;
+
+    this.db
+      .prepare(`
+        UPDATE subtasks
+        SET title = ?, objective = ?, acceptance = ?, depends_on_json = ?,
+            binding_json = ?, status = ?, summary = ?, artifacts_json = ?,
+            error = ?, attempts = ?, started_at = ?, finished_at = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        patch.title ?? existing.title,
+        patch.objective ?? existing.objective,
+        patch.acceptance ?? existing.acceptance,
+        JSON.stringify(patch.dependsOn ?? existing.dependsOn),
+        nextBinding,
+        patch.status ?? existing.status,
+        patch.summary === null ? null : (patch.summary ?? existing.summary ?? null),
+        JSON.stringify(patch.artifacts ?? existing.artifacts),
+        patch.error === null ? null : (patch.error ?? existing.error ?? null),
+        patch.attempts ?? existing.attempts,
+        patch.startedAt === null ? null : (patch.startedAt ?? existing.startedAt ?? null),
+        patch.finishedAt === null ? null : (patch.finishedAt ?? existing.finishedAt ?? null),
+        now,
+        id,
+      );
+
+    if (patch.binding !== undefined) {
+      this.updateSession(existing.sessionId, { binding: patch.binding });
+    }
+    return this.getSubtaskById(id)!;
+  }
+
+  // ---- Runs & Run Events ----
+
+  createRun(input: {
+    readonly sessionId: string;
+    readonly taskId?: string;
+    readonly subtaskId?: string;
+    readonly harnessKind: HarnessKind;
+    readonly agentRef: string;
+    readonly model?: string;
+  }): RunRecord {
+    const id = newId('run');
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO runs (id, session_id, task_id, subtask_id, harness_kind, agent_ref, model, status, started_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)
+      `)
+      .run(
+        id,
+        input.sessionId,
+        input.taskId ?? null,
+        input.subtaskId ?? null,
+        input.harnessKind,
+        input.agentRef,
+        input.model ?? null,
+        now,
+      );
+    return {
+      id,
+      sessionId: input.sessionId,
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.subtaskId !== undefined ? { subtaskId: input.subtaskId } : {}),
+      harnessKind: input.harnessKind,
+      agentRef: input.agentRef,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      status: 'running',
+      startedAt: now,
+    };
+  }
+
+  finishRun(
+    runId: string,
+    patch: {
+      readonly status: 'completed' | 'failed' | 'cancelled';
+      readonly usage?: HarnessUsage;
+      readonly error?: string;
+    },
+  ): void {
+    this.db
+      .prepare('UPDATE runs SET status = ?, usage_json = ?, error = ?, finished_at = ? WHERE id = ?')
+      .run(
+        patch.status,
+        patch.usage ? JSON.stringify(patch.usage) : null,
+        patch.error ?? null,
+        nowIso(),
+        runId,
+      );
+  }
+
+  appendRunEvent(runId: string, type: string, payload: Record<string, unknown>): void {
+    this.db
+      .prepare('INSERT INTO run_events (run_id, type, payload_json, created_at) VALUES (?, ?, ?, ?)')
+      .run(runId, type, JSON.stringify(payload), nowIso());
+  }
+
+  listRuns(filter: { readonly taskId?: string; readonly subtaskId?: string; readonly limit?: number }): RunRecord[] {
+    const limit = filter.limit ?? 50;
+    const rows = filter.subtaskId
+      ? (this.db
+          .prepare('SELECT * FROM runs WHERE subtask_id = ? ORDER BY started_at DESC LIMIT ?')
+          .all(filter.subtaskId, limit) as Array<Record<string, unknown>>)
+      : filter.taskId
+        ? (this.db
+            .prepare('SELECT * FROM runs WHERE task_id = ? ORDER BY started_at DESC LIMIT ?')
+            .all(filter.taskId, limit) as Array<Record<string, unknown>>)
+        : (this.db
+            .prepare('SELECT * FROM runs ORDER BY started_at DESC LIMIT ?')
+            .all(limit) as Array<Record<string, unknown>>);
+
+    return rows.map((row) => {
+      const taskId = asOptString(row['task_id']);
+      const subtaskId = asOptString(row['subtask_id']);
+      const model = asOptString(row['model']);
+      const usage = parseJson<HarnessUsage>(row['usage_json']);
+      const error = asOptString(row['error']);
+      const finishedAt = asOptString(row['finished_at']);
+      return {
+        id: asString(row['id']),
+        sessionId: asString(row['session_id']),
+        ...(taskId !== undefined ? { taskId } : {}),
+        ...(subtaskId !== undefined ? { subtaskId } : {}),
+        harnessKind: asString(row['harness_kind']) as HarnessKind,
+        agentRef: asString(row['agent_ref']),
+        ...(model !== undefined ? { model } : {}),
+        status: asString(row['status']) as RunRecord['status'],
+        ...(usage !== undefined ? { usage } : {}),
+        ...(error !== undefined ? { error } : {}),
+        startedAt: asString(row['started_at']),
+        ...(finishedAt !== undefined ? { finishedAt } : {}),
+      };
+    });
+  }
+
+  listRunEvents(runId: string): RunEventRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM run_events WHERE run_id = ? ORDER BY id ASC')
+      .all(runId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: asNumber(row['id']),
+      runId: asString(row['run_id']),
+      type: asString(row['type']),
+      payload: parseJson<Record<string, unknown>>(row['payload_json']) ?? {},
+      createdAt: asString(row['created_at']),
+    }));
+  }
+}

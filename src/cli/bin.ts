@@ -1,0 +1,535 @@
+#!/usr/bin/env node
+import { Command } from 'commander';
+import type { HarnessKind } from 'harnix';
+import { createOrcApp, type OrcApp } from '../app/orc-app.js';
+import {
+  formatBinding,
+  parseBindingSpec,
+  type PermissionMode,
+  type ProviderKind,
+} from '../domain/types.js';
+import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
+import { startChatRepl } from './repl.js';
+
+export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Command {
+  const program = new Command();
+  program
+    .name('orc')
+    .description('Open-source, CLI-first, chat-native multi-domain task orchestration workbench powered by harnix')
+    .version('0.1.0');
+
+  async function withApp<T>(fn: (app: OrcApp) => Promise<T>): Promise<T> {
+    const app = appFactory();
+    try {
+      return await fn(app);
+    } finally {
+      await app.close();
+    }
+  }
+
+  // Default command: interactive chat REPL
+  program
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-s, --session <id>', 'Resume a chat session')
+    .option('-a, --agent <spec>', 'Override agent binding (<native|pi|acp>:<id>[@model])')
+    .option('-m, --model <model>', 'Override model id')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--cwd <dir>', 'Working directory override')
+    .option('--thinking', 'Render thinking/reasoning stream')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const permissionMode = opts.permission as PermissionMode;
+        const binding = opts.agent
+          ? parseBindingSpec(opts.agent, {
+              ...(opts.model ? { model: opts.model } : {}),
+              permissionMode,
+            })
+          : undefined;
+        await startChatRepl(app, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          ...(opts.session ? { sessionId: opts.session } : {}),
+          ...(binding ? { binding } : {}),
+          permissionMode,
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          ...(opts.thinking ? { showThinking: true } : {}),
+        });
+      });
+    });
+
+  // ---- chat ----
+  program
+    .command('chat [message]')
+    .description('Start interactive chat or send a one-shot message')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-s, --session <id>', 'Existing chat session id')
+    .option('-a, --agent <spec>', 'Agent binding (<native|pi|acp>:<id>[@model])')
+    .option('-m, --model <model>', 'Model id override')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--cwd <dir>', 'Working directory override')
+    .option('--thinking', 'Render thinking/reasoning stream')
+    .option('--json', 'Output structured JSON (one-shot mode)')
+    .action(async (message: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const permissionMode = opts.permission as PermissionMode;
+        const binding = opts.agent
+          ? parseBindingSpec(opts.agent, {
+              ...(opts.model ? { model: opts.model } : {}),
+              permissionMode,
+            })
+          : undefined;
+
+        if (!message) {
+          await startChatRepl(app, {
+            ...(opts.domain ? { domainSlug: opts.domain } : {}),
+            ...(opts.session ? { sessionId: opts.session } : {}),
+            ...(binding ? { binding } : {}),
+            permissionMode,
+            ...(opts.cwd ? { cwd: opts.cwd } : {}),
+            ...(opts.thinking ? { showThinking: true } : {}),
+          });
+          return;
+        }
+
+        const domain = app.domains.resolve(opts.domain);
+        const session = opts.session
+          ? app.chat.getSession(opts.session)
+          : app.chat.createChatSession({
+              domainSlug: domain.slug,
+              ...(binding ? { binding } : {}),
+              ...(opts.cwd ? { cwd: opts.cwd } : {}),
+            });
+
+        const renderer = opts.json
+          ? undefined
+          : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
+
+        const result = await app.chat.sendMessage({
+          sessionId: session.id,
+          input: message,
+          ...(binding ? { overrideBinding: binding } : {}),
+          permissionMode,
+          ...(renderer ? { onEvent: renderer.onEvent } : {}),
+        });
+        renderer?.flush();
+
+        if (opts.json) {
+          printJson({
+            domain: domain.slug,
+            sessionId: result.session.id,
+            runId: result.runId,
+            agentRef: result.agentRef,
+            model: result.model,
+            text: result.reply.content,
+            usage: result.usage,
+            warnings: result.warnings,
+          });
+        }
+      });
+    });
+
+  // ---- domain ----
+  const domainCmd = program.command('domain').description('Manage multi-domain workspaces (personal, work, custom)');
+
+  domainCmd
+    .command('list')
+    .description('List all domains')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domains = app.domains.list();
+        if (opts.json) {
+          printJson({ domains });
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Active', 'Slug', 'Name', 'Default Agent', 'Allowed Providers', 'Default CWD'],
+            domains.map((d) => [
+              d.isActive ? '*' : '',
+              d.slug,
+              d.name,
+              formatBinding(d.defaultBinding),
+              d.allowedProviders?.join(',') ?? '*',
+              d.defaultCwd ?? '-',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  domainCmd
+    .command('create <slug>')
+    .description('Create a new domain')
+    .requiredOption('-n, --name <name>', 'Display name')
+    .option('--description <text>', 'Description')
+    .option('--cwd <dir>', 'Default working directory')
+    .option('--system-prompt <text>', 'Domain-level system prompt')
+    .option('--agent <spec>', 'Default agent binding (<native|pi|acp>:<id>[@model])')
+    .option('--allowed-providers <ids>', 'Comma-separated allowed provider ids')
+    .option('--json', 'Output JSON')
+    .action(async (slug: string, opts) => {
+      await withApp(async (app) => {
+        const created = app.domains.create({
+          slug,
+          name: opts.name,
+          ...(opts.description ? { description: opts.description } : {}),
+          ...(opts.cwd ? { defaultCwd: opts.cwd } : {}),
+          ...(opts.systemPrompt ? { systemPrompt: opts.systemPrompt } : {}),
+          ...(opts.agent ? { defaultBinding: parseBindingSpec(opts.agent) } : {}),
+          ...(opts.allowedProviders
+            ? {
+                allowedProviders: String(opts.allowedProviders)
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              }
+            : {}),
+        });
+        if (opts.json) {
+          printJson(created);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Created domain '${created.slug}'`)} (${created.name})\n`);
+      });
+    });
+
+  domainCmd
+    .command('use <slug>')
+    .description('Set the active domain')
+    .option('--json', 'Output JSON')
+    .action(async (slug: string, opts) => {
+      await withApp(async (app) => {
+        const active = app.domains.use(slug);
+        if (opts.json) {
+          printJson(active);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Active domain set to '${active.slug}'`)}\n`);
+      });
+    });
+
+  domainCmd
+    .command('config <slug>')
+    .description('Update domain-specific defaults and overrides')
+    .option('--name <name>', 'Display name')
+    .option('--description <text>', 'Description')
+    .option('--cwd <dir>', 'Default working directory')
+    .option('--system-prompt <text>', 'Domain-level system prompt')
+    .option('--agent <spec>', 'Default agent binding (<native|pi|acp>:<id>[@model])')
+    .option('--allowed-providers <ids>', 'Comma-separated allowed provider ids (empty to allow all)')
+    .option('--json', 'Output JSON')
+    .action(async (slug: string, opts) => {
+      await withApp(async (app) => {
+        const updated = app.domains.update(slug, {
+          ...(opts.name ? { name: opts.name } : {}),
+          ...(opts.description !== undefined ? { description: opts.description } : {}),
+          ...(opts.cwd ? { defaultCwd: opts.cwd } : {}),
+          ...(opts.systemPrompt !== undefined ? { systemPrompt: opts.systemPrompt } : {}),
+          ...(opts.agent ? { defaultBinding: parseBindingSpec(opts.agent) } : {}),
+          ...(opts.allowedProviders !== undefined
+            ? {
+                allowedProviders:
+                  String(opts.allowedProviders).trim() === ''
+                    ? null
+                    : String(opts.allowedProviders)
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+              }
+            : {}),
+        });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Updated domain '${updated.slug}'`)}\n`);
+      });
+    });
+
+  // ---- provider ----
+  const providerCmd = program.command('provider').description('Manage LLM providers for native/pi harnesses');
+
+  providerCmd
+    .command('list')
+    .description('List configured LLM providers')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const providers = app.agents.listProviders();
+        if (opts.json) {
+          printJson({ providers });
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['ID', 'Kind', 'Base URL', 'Default Model', 'Key Source', 'Enabled'],
+            providers.map((p) => [
+              p.id,
+              p.kind,
+              p.baseUrl,
+              p.defaultModel,
+              p.apiKeyEnv ? `env:${p.apiKeyEnv}` : p.secretRef ? 'local-secret' : '(none)',
+              p.enabled ? 'yes' : 'no',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  providerCmd
+    .command('add <id>')
+    .description('Add or update a provider instance')
+    .requiredOption('-k, --kind <kind>', 'openai-compatible | anthropic')
+    .requiredOption('-u, --base-url <url>', 'Provider API base URL')
+    .requiredOption('-m, --model <model>', 'Default model id')
+    .option('-n, --name <name>', 'Display name')
+    .option('--api-key-env <var>', 'Environment variable holding API key (recommended)')
+    .option('--api-key <key>', 'Store API key in local 0600 secrets file')
+    .option('--models <list>', 'Comma-separated model ids')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const provider = app.agents.addProvider({
+          id,
+          name: opts.name ?? id,
+          kind: opts.kind as ProviderKind,
+          baseUrl: opts.baseUrl,
+          defaultModel: opts.model,
+          ...(opts.apiKeyEnv ? { apiKeyEnv: opts.apiKeyEnv } : {}),
+          ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
+          ...(opts.models
+            ? {
+                models: String(opts.models)
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              }
+            : {}),
+        });
+        if (opts.json) {
+          printJson(provider);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Saved provider '${provider.id}'`)} (${provider.kind} / ${provider.defaultModel})\n`);
+      });
+    });
+
+  providerCmd
+    .command('remove <id>')
+    .description('Remove a provider instance')
+    .action(async (id: string) => {
+      await withApp(async (app) => {
+        const removed = app.agents.removeProvider(id);
+        if (!removed) {
+          process.stderr.write(`${fmt.yellow(`Provider '${id}' not found`)}\n`);
+          process.exitCode = 1;
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Removed provider '${id}'`)}\n`);
+      });
+    });
+
+  // ---- agent ----
+  const agentCmd = program.command('agent').description('Manage harnix engines (native/pi/acp) and local ACP agents');
+
+  agentCmd
+    .command('list')
+    .description('List harness descriptors and configured agents')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const descriptors = app.agents.listDescriptors();
+        const settings = app.agents.getHarnixSettings();
+        const providers = app.agents.listProviders();
+        if (opts.json) {
+          printJson({
+            defaultKind: settings.defaultKind,
+            descriptors,
+            settings,
+            providers,
+          });
+          return;
+        }
+        process.stdout.write(`${fmt.bold('Default Harness:')} ${settings.defaultKind}\n\n`);
+        process.stdout.write(
+          `${renderTable(
+            ['Harness', 'Label', 'Requires Provider', 'Capabilities'],
+            descriptors.map((d) => [
+              d.id === settings.defaultKind ? `* ${d.id}` : d.id,
+              d.name,
+              d.requiresProvider ? 'yes' : 'no',
+              d.capabilities.join(', '),
+            ]),
+          )}\n\n`,
+        );
+        const acpRows = Object.values(settings.acp.agents).map((a) => [
+          a.id === settings.acp.defaultAgentId ? `* ${a.id}` : a.id,
+          a.name,
+          `${a.command} ${a.args.join(' ')}`.trim(),
+          a.enabled ? 'yes' : 'no',
+          a.permission.allowWrite ? 'rw' : 'ro',
+        ]);
+        process.stdout.write(`${fmt.bold('Configured ACP Agents:')}\n`);
+        process.stdout.write(
+          acpRows.length > 0
+            ? `${renderTable(['ID', 'Name', 'Command', 'Enabled', 'Perm'], acpRows)}\n`
+            : `${fmt.dim('(none — run `orc agent discover --sync`)')}\n`,
+        );
+      });
+    });
+
+  agentCmd
+    .command('discover')
+    .description('Scan local machine for mature ACP-compatible coding agents')
+    .option('--sync', 'Save discovered usable agents into orc settings')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const res = await app.agents.discoverLocalAgents({ sync: Boolean(opts.sync) });
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['ID', 'Name', 'Status', 'Command'],
+            res.discovered.map((d) => [
+              d.id,
+              d.name,
+              d.status,
+              `${d.suggestedEntry.command} ${d.suggestedEntry.args.join(' ')}`.trim(),
+            ]),
+          )}\n`,
+        );
+        if (opts.sync) {
+          process.stdout.write(
+            `\n${fmt.green(`Synced ${res.syncedIds.length} ACP agent(s):`)} ${res.syncedIds.join(', ') || '(none)'}\n`,
+          );
+        }
+      });
+    });
+
+  agentCmd
+    .command('use <kind>')
+    .description('Set default harness kind (native | pi | acp) while preserving other engine configs')
+    .option('--provider <id>', 'Bind provider instance id (for native/pi)')
+    .option('--model <model>', 'Bind model id (for native/pi)')
+    .option('--acp-agent <id>', 'Set default ACP agent id (for acp)')
+    .option('--readonly-only <bool>', 'Toggle ACP readonlyOnly guard (true|false)')
+    .option('--json', 'Output JSON')
+    .action(async (kind: string, opts) => {
+      await withApp(async (app) => {
+        if (kind !== 'native' && kind !== 'pi' && kind !== 'acp') {
+          throw new Error(`Invalid harness kind '${kind}'. Expected native, pi, or acp.`);
+        }
+        let updated = app.agents.setDefaultHarnessKind(kind as HarnessKind);
+        if (kind === 'native' && (opts.provider || opts.model)) {
+          updated = app.agents.updateHarnixSettings({
+            native: {
+              ...(opts.provider ? { providerInstanceId: opts.provider } : {}),
+              ...(opts.model ? { model: opts.model } : {}),
+            },
+          });
+        } else if (kind === 'pi' && (opts.provider || opts.model)) {
+          updated = app.agents.updateHarnixSettings({
+            pi: {
+              ...(opts.provider ? { providerInstanceId: opts.provider } : {}),
+              ...(opts.model ? { model: opts.model } : {}),
+            },
+          });
+        } else if (kind === 'acp') {
+          if (opts.acpAgent) {
+            updated = app.agents.updateHarnixSettings({
+              acp: { defaultAgentId: opts.acpAgent },
+            });
+          }
+          if (opts.readonlyOnly !== undefined) {
+            updated = app.agents.setAcpReadonlyOnly(String(opts.readonlyOnly) === 'true');
+          }
+        }
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Default harness set to '${updated.defaultKind}'`)}\n`);
+      });
+    });
+
+  agentCmd
+    .command('probe [kind]')
+    .description('Check connectivity and configuration health for a harness or ACP agent')
+    .option('--provider <id>', 'Provider instance id')
+    .option('--acp-agent <id>', 'Specific ACP agent id')
+    .option('--json', 'Output JSON')
+    .action(async (kind: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const res = await app.agents.probe({
+          ...(kind ? { kind: kind as HarnessKind } : {}),
+          ...(opts.provider ? { providerId: opts.provider } : {}),
+          ...(opts.acpAgent ? { acpAgentId: opts.acpAgent } : {}),
+        });
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${res.ok ? fmt.green('OK') : fmt.red('FAIL')} [${res.kind}] ${res.message}\n`,
+        );
+        if (res.details && res.details.length > 0) {
+          process.stdout.write(
+            `${renderTable(
+              ['ID', 'Status', 'Agent', 'Message'],
+              res.details.map((d) => [
+                d.id,
+                d.status,
+                d.agentName ? `${d.agentName}${d.agentVersion ? ` ${d.agentVersion}` : ''}` : d.name,
+                d.message,
+              ]),
+            )}\n`,
+          );
+        }
+        if (!res.ok) process.exitCode = 1;
+      });
+    });
+
+  agentCmd
+    .command('models <acpAgentId>')
+    .description('Probe selectable models advertised by an ACP agent')
+    .option('--json', 'Output JSON')
+    .action(async (acpAgentId: string, opts) => {
+      await withApp(async (app) => {
+        const state = await app.agents.listAcpModels(acpAgentId);
+        if (opts.json) {
+          printJson(state);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.bold('ACP Agent:')} ${acpAgentId}  ${fmt.bold('Current:')} ${state.currentModelId ?? '(default)'}  ${fmt.bold('Source:')} ${state.source}\n`,
+        );
+        if (state.availableModels.length > 0) {
+          process.stdout.write(
+            `${renderTable(
+              ['Model ID', 'Name', 'Description'],
+              state.availableModels.map((m) => [m.id, m.name ?? '-', m.description ?? '-']),
+            )}\n`,
+          );
+        } else {
+          process.stdout.write(`${fmt.dim('(No explicit model list advertised by this ACP agent)')}\n`);
+        }
+      });
+    });
+
+  return program;
+}
+
+const isEntrypoint =
+  process.argv[1] &&
+  (process.argv[1].endsWith('/bin.js') || process.argv[1].endsWith('/bin.ts'));
+
+if (isEntrypoint) {
+  const cli = buildCli();
+  cli.parseAsync(process.argv).catch((err) => {
+    process.stderr.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n`);
+    process.exitCode = 1;
+  });
+}

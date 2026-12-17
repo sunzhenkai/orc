@@ -1,0 +1,52 @@
+{
+  "name": "orc",
+  "version": "0.1.0",
+  "description": "Open-source, CLI-first, chat-native multi-domain task orchestration workbench powered by harnix",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sunzhenkai/orc.git"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "cli",
+    "orchestration",
+    "acp",
+    "harnix",
+    "workflow"
+  ],
+  "bin": {
+    "orc": "./dist/cli/bin.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "dev": "tsx src/cli/bin.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli/bin.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "clean": "rm -rf dist coverage"
+  },
+  "dependencies": {
+    "commander": "^14.0.0",
+    "harnix": "file:./vendor/harnix/harnix.tgz",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "overrides": {
+    "@harnix/core": "file:./vendor/harnix/harnix-core.tgz",
+    "@harnix/native": "file:./vendor/harnix/harnix-native.tgz",
+    "@harnix/pi": "file:./vendor/harnix/harnix-pi.tgz",
+    "@harnix/acp": "file:./vendor/harnix/harnix-acp.tgz",
+    "@harnix/tools-web": "file:./vendor/harnix/harnix-tools-web.tgz"
+  }
+}

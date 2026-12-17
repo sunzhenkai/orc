@@ -1,0 +1,276 @@
+import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
+
+export type PermissionMode = 'readonly' | 'ask' | 'auto';
+export type ProviderKind = 'openai-compatible' | 'anthropic';
+
+export interface AgentBinding {
+  readonly harnessKind: HarnessKind;
+  readonly providerId?: string;
+  readonly acpAgentId?: string;
+  readonly model?: string;
+  readonly permissionMode?: PermissionMode;
+}
+
+export interface Domain {
+  readonly id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly defaultCwd?: string;
+  readonly systemPrompt?: string;
+  readonly defaultBinding?: AgentBinding;
+  readonly allowedProviders?: readonly string[];
+  readonly envPassthrough?: readonly string[];
+  readonly isActive: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateDomainInput {
+  readonly slug: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly defaultCwd?: string;
+  readonly systemPrompt?: string;
+  readonly defaultBinding?: AgentBinding;
+  readonly allowedProviders?: readonly string[];
+  readonly envPassthrough?: readonly string[];
+}
+
+export interface UpdateDomainInput {
+  readonly name?: string;
+  readonly description?: string;
+  readonly defaultCwd?: string | null;
+  readonly systemPrompt?: string | null;
+  readonly defaultBinding?: AgentBinding | null;
+  readonly allowedProviders?: readonly string[] | null;
+  readonly envPassthrough?: readonly string[] | null;
+}
+
+export interface ProviderConfig {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: ProviderKind;
+  readonly baseUrl: string;
+  readonly apiKeyEnv?: string;
+  readonly secretRef?: string;
+  readonly defaultModel: string;
+  readonly models: readonly string[];
+  readonly enabled: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateProviderInput {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: ProviderKind;
+  readonly baseUrl: string;
+  readonly apiKeyEnv?: string;
+  readonly apiKey?: string;
+  readonly defaultModel: string;
+  readonly models?: readonly string[];
+  readonly enabled?: boolean;
+}
+
+export type SessionKind = 'chat' | 'task_orchestrator' | 'subtask';
+
+export interface Session {
+  readonly id: string;
+  readonly domainId: string;
+  readonly kind: SessionKind;
+  readonly taskId?: string;
+  readonly subtaskId?: string;
+  readonly title: string;
+  readonly binding?: AgentBinding;
+  readonly acpSessionId?: string;
+  readonly cwd: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';
+
+export interface StoredMessage {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly role: MessageRole;
+  readonly content: string;
+  readonly thinking?: string;
+  readonly toolCalls?: readonly unknown[];
+  readonly usage?: HarnessUsage;
+  readonly createdAt: string;
+}
+
+export type TaskStatus =
+  | 'draft'
+  | 'planning'
+  | 'plan_ready'
+  | 'approved'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface PlanSections {
+  readonly analysis: string;
+  readonly steps: string;
+  readonly risks: string;
+  readonly acceptance: string;
+}
+
+export type TaskPlanStatus = 'draft' | 'approved' | 'superseded';
+
+export interface TaskPlan {
+  readonly id: string;
+  readonly taskId: string;
+  readonly version: number;
+  readonly markdown: string;
+  readonly sections: PlanSections;
+  readonly status: TaskPlanStatus;
+  readonly createdAt: string;
+}
+
+export interface Task {
+  readonly id: string;
+  readonly domainId: string;
+  readonly code: string;
+  readonly title: string;
+  readonly problem: string;
+  readonly status: TaskStatus;
+  readonly cwd: string;
+  readonly originSessionId?: string;
+  readonly orchestratorSessionId: string;
+  readonly activePlanVersion: number | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type SubtaskStatus =
+  | 'pending'
+  | 'ready'
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'skipped';
+
+export interface Subtask {
+  readonly id: string;
+  readonly taskId: string;
+  readonly key: string;
+  readonly title: string;
+  readonly objective: string;
+  readonly acceptance: string;
+  readonly dependsOn: readonly string[];
+  readonly binding?: AgentBinding;
+  readonly status: SubtaskStatus;
+  readonly sessionId: string;
+  readonly summary?: string;
+  readonly artifacts: readonly string[];
+  readonly error?: string;
+  readonly attempts: number;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RunRecord {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly taskId?: string;
+  readonly subtaskId?: string;
+  readonly harnessKind: HarnessKind;
+  readonly agentRef: string;
+  readonly model?: string;
+  readonly status: 'running' | 'completed' | 'failed' | 'cancelled';
+  readonly usage?: HarnessUsage;
+  readonly error?: string;
+  readonly startedAt: string;
+  readonly finishedAt?: string;
+}
+
+export interface RunEventRecord {
+  readonly id: number;
+  readonly runId: string;
+  readonly type: string;
+  readonly payload: Record<string, unknown>;
+  readonly createdAt: string;
+}
+
+export interface OrcSettingsBundle {
+  readonly harnix: HarnixSettings;
+}
+
+const VALID_TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
+  draft: ['planning', 'cancelled'],
+  planning: ['plan_ready', 'failed', 'cancelled'],
+  plan_ready: ['planning', 'approved', 'cancelled'],
+  approved: ['planning', 'running', 'cancelled'],
+  running: ['paused', 'completed', 'failed', 'cancelled'],
+  paused: ['running', 'planning', 'cancelled'],
+  completed: ['planning', 'running'],
+  failed: ['planning', 'running', 'cancelled'],
+  cancelled: ['draft', 'planning'],
+};
+
+export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
+  if (from === to) return true;
+  return VALID_TASK_TRANSITIONS[from].includes(to);
+}
+
+/**
+ * Parses compact agent binding spec such as:
+ * - "acp:opencode"
+ * - "acp:opencode@claude-sonnet-4"
+ * - "native:openai@gpt-4o"
+ * - "pi:anthropic@claude-3-7-sonnet"
+ */
+export function parseBindingSpec(
+  spec: string,
+  options?: { readonly model?: string; readonly permissionMode?: PermissionMode },
+): AgentBinding {
+  const trimmed = spec.trim();
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx <= 0) {
+    throw new Error(
+      `Invalid agent spec '${spec}'. Expected '<native|pi|acp>:<providerOrAgentId>[@model]'`,
+    );
+  }
+  const kindRaw = trimmed.slice(0, colonIdx).trim();
+  if (kindRaw !== 'native' && kindRaw !== 'pi' && kindRaw !== 'acp') {
+    throw new Error(`Invalid harness kind '${kindRaw}'. Expected 'native', 'pi', or 'acp'.`);
+  }
+  const rest = trimmed.slice(colonIdx + 1).trim();
+  if (!rest) {
+    throw new Error(`Missing target agent/provider id in '${spec}'.`);
+  }
+  const atIdx = rest.indexOf('@');
+  const targetId = (atIdx >= 0 ? rest.slice(0, atIdx) : rest).trim();
+  const inlineModel = atIdx >= 0 ? rest.slice(atIdx + 1).trim() : undefined;
+  const model = options?.model?.trim() || inlineModel || undefined;
+
+  if (!targetId) {
+    throw new Error(`Missing target agent/provider id in '${spec}'.`);
+  }
+
+  return {
+    harnessKind: kindRaw,
+    ...(kindRaw === 'acp' ? { acpAgentId: targetId } : { providerId: targetId }),
+    ...(model ? { model } : {}),
+    ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+  };
+}
+
+export function formatBinding(binding?: AgentBinding): string {
+  if (!binding) return '(inherited)';
+  const target =
+    binding.harnessKind === 'acp'
+      ? binding.acpAgentId ?? 'default'
+      : binding.providerId ?? 'default';
+  const modelPart = binding.model ? `@${binding.model}` : '';
+  const permPart = binding.permissionMode ? ` [${binding.permissionMode}]` : '';
+  return `${binding.harnessKind}:${target}${modelPart}${permPart}`;
+}
