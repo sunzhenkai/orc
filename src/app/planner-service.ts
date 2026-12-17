@@ -9,6 +9,7 @@ import {
   canTransitionTask,
   type AgentBinding,
   type PermissionMode,
+  type ReasoningEffort,
   type Task,
   type TaskPlan,
 } from '../domain/types.js';
@@ -46,6 +47,7 @@ export interface CreateTaskOptions {
 export interface GeneratePlanOptions {
   readonly overrideBinding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
@@ -186,6 +188,7 @@ export class PlannerService {
         input: prompt,
         ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
         permissionMode,
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
         systemPromptOverride: PLAN_SYSTEM_PROMPT,
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.onEvent ? { onEvent: options.onEvent } : {}),
@@ -211,6 +214,7 @@ export class PlannerService {
           input: repairPrompt,
           ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
           permissionMode,
+          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
           systemPromptOverride: PLAN_SYSTEM_PROMPT,
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.onEvent ? { onEvent: options.onEvent } : {}),

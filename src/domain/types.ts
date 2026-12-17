@@ -2,6 +2,7 @@ import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
 
 export type PermissionMode = 'readonly' | 'ask' | 'auto';
 export type ProviderKind = 'openai-compatible' | 'anthropic';
+export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
 
 export interface AgentBinding {
   readonly harnessKind: HarnessKind;
@@ -9,7 +10,22 @@ export interface AgentBinding {
   readonly acpAgentId?: string;
   readonly model?: string;
   readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
 }
+
+export interface UiPreferences {
+  readonly reasoningEffort: ReasoningEffort;
+  readonly permissionMode: PermissionMode;
+  readonly injectWorkspaceContext: boolean;
+  readonly expandDetails: boolean;
+}
+
+export const DEFAULT_UI_PREFERENCES: UiPreferences = {
+  reasoningEffort: 'medium',
+  permissionMode: 'ask',
+  injectWorkspaceContext: true,
+  expandDetails: false,
+};
 
 export interface Domain {
   readonly id: string;

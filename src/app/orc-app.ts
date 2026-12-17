@@ -1,15 +1,21 @@
 import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
 import { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
 import { AgentService } from './agent-service.js';
 import { ChatService } from './chat-service.js';
+import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
 import { Orchestrator } from './orchestrator.js';
 import { PlannerService } from './planner-service.js';
+import { WorkspaceService } from './workspace-service.js';
+
+const UI_PREFERENCES_KEY = 'ui_preferences';
 
 export interface CreateOrcAppOptions {
   readonly orcHome?: string;
   readonly dbPath?: string;
+  readonly homeDir?: string;
   readonly secrets?: SecretStore;
   readonly bridge?: AgentExecutionPort;
 }
@@ -23,6 +29,8 @@ export class OrcApp {
   readonly chat: ChatService;
   readonly planner: PlannerService;
   readonly orchestrator: Orchestrator;
+  readonly workspace: WorkspaceService;
+  readonly diagnostics: DiagnosticsService;
 
   constructor(options: CreateOrcAppOptions = {}) {
     this.store = new SqliteStore({
@@ -36,6 +44,27 @@ export class OrcApp {
     this.chat = new ChatService(this.store, this.domains, this.agents, this.bridge);
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
     this.orchestrator = new Orchestrator(this.store, this.agents, this.chat, this.planner);
+    this.workspace = new WorkspaceService(
+      options.homeDir ? { homeDir: options.homeDir } : undefined,
+    );
+    this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
+  }
+
+  getUiPreferences(): UiPreferences {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return {
+      ...DEFAULT_UI_PREFERENCES,
+      ...(raw ?? {}),
+    };
+  }
+
+  updateUiPreferences(patch: Partial<UiPreferences>): UiPreferences {
+    const next: UiPreferences = {
+      ...this.getUiPreferences(),
+      ...patch,
+    };
+    this.store.setSetting(UI_PREFERENCES_KEY, next);
+    return next;
   }
 
   async close(): Promise<void> {

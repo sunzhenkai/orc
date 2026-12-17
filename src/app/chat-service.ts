@@ -8,6 +8,7 @@ import type {
   AgentBinding,
   Domain,
   PermissionMode,
+  ReasoningEffort,
   Session,
   StoredMessage,
 } from '../domain/types.js';
@@ -19,10 +20,20 @@ export interface SendMessageOptions {
   readonly input: string;
   readonly overrideBinding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
   readonly systemPromptOverride?: string;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+export interface SessionUsageSummary {
+  readonly messageCount: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly turns: number;
+  readonly toolCalls: number;
 }
 
 export interface SendMessageResult {
@@ -102,6 +113,32 @@ export class ChatService {
     return this.store.listMessages(sessionId);
   }
 
+  getSessionUsageSummary(sessionId: string): SessionUsageSummary {
+    const messages = this.store.listMessages(sessionId);
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
+    let turns = 0;
+    let toolCalls = 0;
+    for (const msg of messages) {
+      if (!msg.usage) continue;
+      inputTokens += msg.usage.inputTokens ?? 0;
+      outputTokens += msg.usage.outputTokens ?? 0;
+      totalTokens +=
+        msg.usage.totalTokens ?? (msg.usage.inputTokens ?? 0) + (msg.usage.outputTokens ?? 0);
+      turns += msg.usage.turns ?? 0;
+      toolCalls += msg.usage.toolCalls ?? 0;
+    }
+    return {
+      messageCount: messages.length,
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      turns,
+      toolCalls,
+    };
+  }
+
   async sendMessage(options: SendMessageOptions): Promise<SendMessageResult> {
     const session = this.getSession(options.sessionId);
     const domain = this.store.getDomainById(session.domainId);
@@ -158,6 +195,7 @@ export class ChatService {
         binding: resolved.binding,
         settings: resolved.settings,
         ...(resolved.provider ? { provider: resolved.provider } : {}),
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onEvent: async (event) => {

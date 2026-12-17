@@ -12,6 +12,7 @@ import {
   parseBindingSpec,
   type AgentBinding,
   type PermissionMode,
+  type ReasoningEffort,
   type RunEventRecord,
   type RunRecord,
   type Subtask,
@@ -53,6 +54,7 @@ export interface SubtaskRunCallbacks {
 export interface RunTaskOptions extends SubtaskRunCallbacks {
   readonly concurrency?: number;
   readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
   readonly continueOnError?: boolean;
   readonly signal?: AbortSignal;
 }
@@ -214,6 +216,7 @@ export class Orchestrator {
     taskRef: string,
     options?: {
       readonly overrideBinding?: AgentBinding;
+      readonly reasoningEffort?: ReasoningEffort;
       readonly signal?: AbortSignal;
       readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
     },
@@ -242,6 +245,7 @@ export class Orchestrator {
       input: prompt,
       ...(options?.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
       permissionMode: 'readonly',
+      ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onEvent ? { onEvent: options.onEvent } : {}),
     });
@@ -360,6 +364,7 @@ export class Orchestrator {
     subtaskKey: string,
     options: {
       readonly permissionMode?: PermissionMode;
+      readonly reasoningEffort?: ReasoningEffort;
       readonly signal?: AbortSignal;
       readonly callbacks?: SubtaskRunCallbacks;
     } = {},
@@ -400,6 +405,7 @@ export class Orchestrator {
         input: brief,
         overrideBinding: resolved.binding,
         ...(resolved.binding.permissionMode ? { permissionMode: resolved.binding.permissionMode } : {}),
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.callbacks?.onSubtaskEvent
           ? {
@@ -491,6 +497,7 @@ export class Orchestrator {
         batch.map((sub) =>
           this.runSubtask(task.id, sub.key, {
             ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+            ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
             ...(options.signal ? { signal: options.signal } : {}),
             callbacks: options,
           }),
@@ -538,6 +545,7 @@ export class Orchestrator {
     options?: {
       readonly newBinding?: AgentBinding;
       readonly permissionMode?: PermissionMode;
+      readonly reasoningEffort?: ReasoningEffort;
       readonly signal?: AbortSignal;
       readonly callbacks?: SubtaskRunCallbacks;
     },
@@ -553,6 +561,7 @@ export class Orchestrator {
     this.store.updateSubtask(subtask.id, { status: 'ready', error: null });
     return this.runSubtask(task.id, subtask.key, {
       ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.callbacks ? { callbacks: options.callbacks } : {}),
     });
@@ -568,6 +577,8 @@ export class Orchestrator {
     options?: {
       readonly overrideBinding?: AgentBinding;
       readonly permissionMode?: PermissionMode;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly systemPromptOverride?: string;
       readonly signal?: AbortSignal;
       readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
       readonly onAskPermission?: InteractivePermissionPrompt;
@@ -584,6 +595,8 @@ export class Orchestrator {
       input: message,
       ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
       ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options?.systemPromptOverride ? { systemPromptOverride: options.systemPromptOverride } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onEvent ? { onEvent: options.onEvent } : {}),
       ...(options?.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),

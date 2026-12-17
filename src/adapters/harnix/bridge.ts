@@ -30,7 +30,7 @@ import {
   type PermissionHandler,
   type PermissionRequest,
 } from 'harnix';
-import type { AgentBinding, PermissionMode, ProviderConfig } from '../../domain/types.js';
+import type { AgentBinding, PermissionMode, ProviderConfig, ReasoningEffort } from '../../domain/types.js';
 import type { SecretStore } from '../secrets/secret-store.js';
 import { createLocalWorkspaceTools } from '../tools/local-tools.js';
 
@@ -50,6 +50,7 @@ export interface ExecuteAgentRequest {
   readonly settings: HarnixSettings;
   readonly provider?: ProviderConfig;
   readonly tools?: readonly HarnessTool[];
+  readonly reasoningEffort?: ReasoningEffort;
   readonly extraEnvPassthrough?: readonly string[];
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
@@ -342,6 +343,8 @@ export class HarnixBridge implements AgentExecutionPort {
 
     const kind = request.binding.harnessKind;
     const permissionMode: PermissionMode = request.binding.permissionMode ?? 'ask';
+    const effectiveEffort: ReasoningEffort | undefined =
+      request.reasoningEffort ?? request.binding.reasoningEffort;
     const warnings: string[] = [];
 
     if (kind === 'native' || kind === 'pi') {
@@ -358,9 +361,21 @@ export class HarnixBridge implements AgentExecutionPort {
           allowWriteAndExec: permissionMode !== 'readonly',
         });
 
+      const effectiveSettings: HarnixSettings =
+        kind === 'pi' && effectiveEffort !== undefined
+          ? {
+              ...normalized,
+              pi: {
+                ...normalized.pi,
+                reasoning: effectiveEffort !== 'off',
+                ...(effectiveEffort !== 'off' ? { reasoningEffort: effectiveEffort } : {}),
+              },
+            }
+          : normalized;
+
       const harness: Harness = createHarness({
         kind,
-        settings: normalized,
+        settings: effectiveSettings,
         provider: providerCreds,
         cwd: request.cwd,
         defaultTools: tools,
@@ -378,6 +393,9 @@ export class HarnixBridge implements AgentExecutionPort {
           input: request.input,
           ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
           ...(request.history ? { history: request.history } : {}),
+          ...(effectiveEffort && effectiveEffort !== 'off'
+            ? { reasoningEffort: effectiveEffort }
+            : {}),
           tools,
         },
         {
@@ -419,6 +437,9 @@ export class HarnixBridge implements AgentExecutionPort {
     const metadata: Record<string, unknown> = {};
     if (request.acpSessionId) metadata['acpSessionId'] = request.acpSessionId;
     if (request.binding.model) metadata['acpModel'] = request.binding.model;
+    if (effectiveEffort && effectiveEffort !== 'off') {
+      metadata['reasoningEffort'] = effectiveEffort;
+    }
 
     let result: HarnessRunResult;
     try {
