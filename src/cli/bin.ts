@@ -16,7 +16,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   program
     .name('orc')
     .description('Open-source, CLI-first, chat-native multi-domain task orchestration workbench powered by harnix')
-    .version('0.1.0');
+    .version('0.1.0')
+    .enablePositionalOptions();
 
   async function withApp<T>(fn: (app: OrcApp) => Promise<T>): Promise<T> {
     const app = appFactory();
@@ -516,6 +517,530 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         } else {
           process.stdout.write(`${fmt.dim('(No explicit model list advertised by this ACP agent)')}\n`);
         }
+      });
+    });
+
+  // ---- task ----
+  const taskCmd = program.command('task').description('Manage structured tasks, plans, and multi-agent DAG execution');
+
+  taskCmd
+    .command('list')
+    .description('List tasks in current (or specified / all) domain')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--all', 'List tasks across all domains')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const tasks = app.planner.listTasks(opts.domain, Boolean(opts.all));
+        if (opts.json) {
+          printJson({ tasks });
+          return;
+        }
+        process.stdout.write(
+          tasks.length > 0
+            ? `${renderTable(
+                ['Code', 'Status', 'Plan', 'Title', 'CWD'],
+                tasks.map((t) => [
+                  t.code,
+                  t.status,
+                  t.activePlanVersion ? `v${t.activePlanVersion}` : '-',
+                  t.title.slice(0, 44),
+                  t.cwd,
+                ]),
+              )}\n`
+            : `${fmt.dim('(No tasks found)')}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('new <title>')
+    .description('Create a new structured task')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-p, --problem <text>', 'Detailed problem statement (defaults to title)')
+    .option('--cwd <dir>', 'Working directory')
+    .option('-a, --agent <spec>', 'Orchestrator agent binding (<native|pi|acp>:<id>[@model])')
+    .option('-m, --model <model>', 'Model override')
+    .option('--json', 'Output JSON')
+    .action(async (title: string, opts) => {
+      await withApp(async (app) => {
+        const binding = opts.agent
+          ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
+          : undefined;
+        const task = app.planner.createTask({
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          title,
+          problem: opts.problem ?? title,
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          ...(binding ? { binding } : {}),
+        });
+        if (opts.json) {
+          printJson(task);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Created task ${task.code}`)}: ${task.title}\n`);
+      });
+    });
+
+  taskCmd
+    .command('promote <sessionId>')
+    .description('Promote an existing general chat session into a structured task')
+    .option('-t, --title <title>', 'Task title override')
+    .option('-p, --problem <text>', 'Problem statement override')
+    .option('--json', 'Output JSON')
+    .action(async (sessionId: string, opts) => {
+      await withApp(async (app) => {
+        const task = app.planner.promoteSessionToTask(sessionId, {
+          ...(opts.title ? { title: opts.title } : {}),
+          ...(opts.problem ? { problem: opts.problem } : {}),
+        });
+        if (opts.json) {
+          printJson(task);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Promoted session ${sessionId} -> task ${task.code}`)}\n`);
+      });
+    });
+
+  taskCmd
+    .command('show <taskRef>')
+    .description('Show task overview, active plan, and subtasks')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const overview = app.orchestrator.getOverview(taskRef);
+        if (opts.json) {
+          printJson(overview);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  status=${fmt.yellow(overview.task.status)}\n` +
+            `cwd: ${overview.task.cwd}\n` +
+            `problem: ${overview.task.problem}\n\n`,
+        );
+        if (overview.plan) {
+          process.stdout.write(
+            `${fmt.bold(`Plan v${overview.plan.version} (${overview.plan.status}):`)}\n${overview.plan.markdown}\n\n`,
+          );
+        }
+        if (overview.subtasks.length > 0) {
+          process.stdout.write(
+            `${renderTable(
+              ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', 'Title'],
+              overview.subtasks.map((s) => [
+                s.key,
+                s.status,
+                s.dependsOn.join(',') || '-',
+                formatBinding(s.binding),
+                String(s.attempts),
+                s.title.slice(0, 40),
+              ]),
+            )}\n`,
+          );
+        }
+      });
+    });
+
+  taskCmd
+    .command('plan <taskRef>')
+    .description('Generate a structured 4-section implementation plan via mature agent')
+    .option('-a, --agent <spec>', 'Agent binding override')
+    .option('-m, --model <model>', 'Model override')
+    .option('--permission <mode>', 'Permission mode: readonly | ask | auto', 'readonly')
+    .option('--thinking', 'Show thinking stream')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const permissionMode = opts.permission as PermissionMode;
+        const overrideBinding = opts.agent
+          ? parseBindingSpec(opts.agent, {
+              ...(opts.model ? { model: opts.model } : {}),
+              permissionMode,
+            })
+          : undefined;
+        const renderer = opts.json
+          ? undefined
+          : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
+        const res = await app.planner.generatePlan(taskRef, {
+          ...(overrideBinding ? { overrideBinding } : {}),
+          permissionMode,
+          ...(renderer ? { onEvent: renderer.onEvent } : {}),
+        });
+        renderer?.flush();
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `\n${fmt.green(`Plan v${res.plan.version} generated for ${res.task.code}`)} (status: ${res.task.status})\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('revise <taskRef> <feedback>')
+    .description('Revise the active plan into a new version')
+    .option('-a, --agent <spec>', 'Agent binding override')
+    .option('-m, --model <model>', 'Model override')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, feedback: string, opts) => {
+      await withApp(async (app) => {
+        const overrideBinding = opts.agent
+          ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
+          : undefined;
+        const renderer = opts.json ? undefined : createStreamRenderer();
+        const res = await app.planner.revisePlan(taskRef, feedback, {
+          ...(overrideBinding ? { overrideBinding } : {}),
+          ...(renderer ? { onEvent: renderer.onEvent } : {}),
+        });
+        renderer?.flush();
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(`\n${fmt.green(`Plan v${res.plan.version} revised for ${res.task.code}`)}\n`);
+      });
+    });
+
+  taskCmd
+    .command('approve <taskRef>')
+    .description('Approve the active (or specific) plan version')
+    .option('--version <n>', 'Specific plan version number')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const ver = opts.version ? Number.parseInt(String(opts.version), 10) : undefined;
+        const res = app.planner.approvePlan(taskRef, ver);
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Approved Plan v${res.plan.version} for ${res.task.code}`)}\n`);
+      });
+    });
+
+  taskCmd
+    .command('split <taskRef>')
+    .description('Decompose the task plan into a validated DAG of subtasks using the orchestrator agent')
+    .option('-a, --agent <spec>', 'Agent binding override')
+    .option('-m, --model <model>', 'Model override')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const overrideBinding = opts.agent
+          ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
+          : undefined;
+        const res = await app.orchestrator.splitTaskWithAgent(taskRef, {
+          ...(overrideBinding ? { overrideBinding } : {}),
+        });
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Key', 'Depends', 'Agent + Model', 'Title'],
+            res.subtasks.map((s) => [
+              s.key,
+              s.dependsOn.join(',') || '-',
+              formatBinding(s.binding),
+              s.title,
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('run <taskRef>')
+    .description('Execute task subtasks in DAG order using each subtask bound agent + model')
+    .option('-c, --concurrency <n>', 'Max parallel subtasks', '1')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--continue-on-error', 'Continue independent branches if a subtask fails')
+    .option('--thinking', 'Render thinking stream')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const concurrency = Math.max(1, Number.parseInt(String(opts.concurrency), 10) || 1);
+        const permissionMode = opts.permission as PermissionMode;
+        const renderer = opts.json
+          ? undefined
+          : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
+
+        const res = await app.orchestrator.runTask(taskRef, {
+          concurrency,
+          permissionMode,
+          continueOnError: Boolean(opts.continueOnError),
+          onSubtaskStart: (sub, agentRef, model) => {
+            if (!opts.json) {
+              process.stdout.write(
+                `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+              );
+            }
+          },
+          ...(renderer ? { onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev) } : {}),
+          onSubtaskFinish: (sub, warnings) => {
+            if (!opts.json) {
+              renderer?.flush();
+              for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+              process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+            }
+          },
+          onSubtaskError: (sub, err) => {
+            if (!opts.json) {
+              renderer?.flush();
+              process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+            }
+          },
+        });
+
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `\n${fmt.bold(`Task ${res.task.code} -> ${res.task.status}`)}\n`,
+        );
+        if (res.failedKeys.length > 0) process.exitCode = 1;
+      });
+    });
+
+  taskCmd
+    .command('logs <taskRef> [subtaskKey]')
+    .description('Inspect run history and events for a task or specific subtask')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, subtaskKey: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const logs = app.orchestrator.getLogs(taskRef, subtaskKey);
+        if (opts.json) {
+          printJson({ logs });
+          return;
+        }
+        process.stdout.write(
+          logs.length > 0
+            ? `${renderTable(
+                ['Run', 'Status', 'Agent', 'Model', 'Events', 'Started', 'Error'],
+                logs.map((l) => [
+                  l.run.id,
+                  l.run.status,
+                  l.run.agentRef,
+                  l.run.model ?? '-',
+                  String(l.events.length),
+                  l.run.startedAt.slice(0, 19),
+                  l.run.error?.slice(0, 36) ?? '',
+                ]),
+              )}\n`
+            : `${fmt.dim('(No runs recorded)')}\n`,
+        );
+      });
+    });
+
+  // ---- subtask ----
+  const subtaskCmd = program.command('subtask').description('Inspect, bind heterogeneous agent+model, run, retry, or attach to subtasks');
+
+  subtaskCmd
+    .command('list <taskRef>')
+    .description('List subtasks for a task')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const subtasks = app.orchestrator.listSubtasks(taskRef);
+        if (opts.json) {
+          printJson({ subtasks });
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', 'Title'],
+            subtasks.map((s) => [
+              s.key,
+              s.status,
+              s.dependsOn.join(',') || '-',
+              formatBinding(s.binding),
+              String(s.attempts),
+              s.title,
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  subtaskCmd
+    .command('add <taskRef> <key> <title>')
+    .description('Manually add a subtask to a task')
+    .requiredOption('-o, --objective <text>', 'Executable objective')
+    .option('--acceptance <text>', 'Acceptance criteria', '')
+    .option('--depends <keys>', 'Comma-separated upstream subtask keys')
+    .option('-a, --agent <spec>', 'Agent binding (<native|pi|acp>:<id>[@model])')
+    .option('-m, --model <model>', 'Model override')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, key: string, title: string, opts) => {
+      await withApp(async (app) => {
+        const binding = opts.agent
+          ? parseBindingSpec(opts.agent, {
+              ...(opts.model ? { model: opts.model } : {}),
+              ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
+            })
+          : undefined;
+        const sub = app.orchestrator.addSubtask(taskRef, {
+          key,
+          title,
+          objective: opts.objective,
+          acceptance: opts.acceptance,
+          dependsOn: opts.depends
+            ? String(opts.depends)
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [],
+          ...(binding ? { binding } : {}),
+        });
+        if (opts.json) {
+          printJson(sub);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Added subtask ${sub.key}`)} (${formatBinding(sub.binding)})\n`);
+      });
+    });
+
+  subtaskCmd
+    .command('assign <taskRef> <subtaskKey> <agentSpec>')
+    .description('Bind a specific agent + model to a subtask (or "inherit" to reset)')
+    .option('-m, --model <model>', 'Model id override')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, subtaskKey: string, agentSpec: string, opts) => {
+      await withApp(async (app) => {
+        const binding =
+          agentSpec === 'inherit'
+            ? null
+            : parseBindingSpec(agentSpec, {
+                ...(opts.model ? { model: opts.model } : {}),
+                ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
+              });
+        const updated = app.orchestrator.assignSubtask(taskRef, subtaskKey, binding);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Assigned ${updated.key}`)} -> ${formatBinding(updated.binding)}\n`,
+        );
+      });
+    });
+
+  subtaskCmd
+    .command('run <taskRef> <subtaskKey>')
+    .description('Run a single subtask directly')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, subtaskKey: string, opts) => {
+      await withApp(async (app) => {
+        const renderer = opts.json ? undefined : createStreamRenderer();
+        const res = await app.orchestrator.runSubtask(taskRef, subtaskKey, {
+          permissionMode: opts.permission as PermissionMode,
+          ...(renderer
+            ? {
+                callbacks: {
+                  onSubtaskEvent: (_s, ev) => renderer.onEvent(ev),
+                },
+              }
+            : {}),
+        });
+        renderer?.flush();
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`✓ [${res.subtask.key}] completed`)}\n`);
+      });
+    });
+
+  subtaskCmd
+    .command('retry <taskRef> <subtaskKey>')
+    .description('Retry a subtask, optionally switching to another agent + model')
+    .option('-a, --agent <spec>', 'New agent binding (<native|pi|acp>:<id>[@model])')
+    .option('-m, --model <model>', 'New model override')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, subtaskKey: string, opts) => {
+      await withApp(async (app) => {
+        const newBinding = opts.agent
+          ? parseBindingSpec(opts.agent, {
+              ...(opts.model ? { model: opts.model } : {}),
+              permissionMode: opts.permission as PermissionMode,
+            })
+          : undefined;
+        const renderer = opts.json ? undefined : createStreamRenderer();
+        const res = await app.orchestrator.retrySubtask(taskRef, subtaskKey, {
+          ...(newBinding ? { newBinding } : {}),
+          permissionMode: opts.permission as PermissionMode,
+          ...(renderer
+            ? {
+                callbacks: {
+                  onSubtaskEvent: (_s, ev) => renderer.onEvent(ev),
+                },
+              }
+            : {}),
+        });
+        renderer?.flush();
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`✓ [${res.subtask.key}] retry completed`)}\n`);
+      });
+    });
+
+  subtaskCmd
+    .command('attach <taskRef> <subtaskKey> [message]')
+    .description('Attach interactively to a subtask agent session, or send a one-shot follow-up')
+    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--json', 'Output JSON (one-shot mode)')
+    .action(async (taskRef: string, subtaskKey: string, message: string | undefined, opts) => {
+      await withApp(async (app) => {
+        if (!message) {
+          await startChatRepl(app, {
+            taskRef,
+            subtaskKey,
+            permissionMode: opts.permission as PermissionMode,
+          });
+          return;
+        }
+        const renderer = opts.json ? undefined : createStreamRenderer();
+        const res = await app.orchestrator.chatWithSubtask(taskRef, subtaskKey, message, {
+          permissionMode: opts.permission as PermissionMode,
+          ...(renderer ? { onEvent: renderer.onEvent } : {}),
+        });
+        renderer?.flush();
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+      });
+    });
+
+  subtaskCmd
+    .command('complete <taskRef> <subtaskKey>')
+    .description('Manually mark a subtask completed after interactive takeover')
+    .requiredOption('-s, --summary <text>', 'Completion summary for downstream handoff')
+    .option('--artifacts <files>', 'Comma-separated artifact paths')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, subtaskKey: string, opts) => {
+      await withApp(async (app) => {
+        const artifacts = opts.artifacts
+          ? String(opts.artifacts)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        const sub = app.orchestrator.markSubtaskCompleted(taskRef, subtaskKey, opts.summary, artifacts);
+        if (opts.json) {
+          printJson(sub);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Marked ${sub.key} completed`)}\n`);
       });
     });
 

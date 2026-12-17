@@ -2,12 +2,21 @@ import readline from 'node:readline/promises';
 import type { PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type { OrcApp } from '../app/orc-app.js';
-import { formatBinding, parseBindingSpec, type AgentBinding, type PermissionMode } from '../domain/types.js';
+import {
+  formatBinding,
+  parseBindingSpec,
+  type AgentBinding,
+  type PermissionMode,
+  type Subtask,
+  type Task,
+} from '../domain/types.js';
 import { createStreamRenderer, fmt, renderTable } from './render.js';
 
 export interface ReplOptions {
   readonly domainSlug?: string;
   readonly sessionId?: string;
+  readonly taskRef?: string;
+  readonly subtaskKey?: string;
   readonly binding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
   readonly cwd?: string;
@@ -19,16 +28,16 @@ export function createTerminalPermissionPrompt(
 ): InteractivePermissionPrompt {
   return async (request: PermissionRequest, inferredKind: string) => {
     const preview =
-      request.input !== undefined
-        ? JSON.stringify(request.input).slice(0, 180)
-        : '';
+      request.input !== undefined ? JSON.stringify(request.input).slice(0, 180) : '';
     process.stdout.write(
       `\n${fmt.yellow('[Approval Required]')} tool=${fmt.bold(request.toolName)} kind=${inferredKind}` +
         `${request.title ? ` (${request.title})` : ''}` +
         `${preview ? `\n  input: ${fmt.dim(preview)}` : ''}\n`,
     );
     const answer = (
-      await rl.question(fmt.yellow('  Allow? [y] once / [a] allow kind in session / [n] deny (default n): '))
+      await rl.question(
+        fmt.yellow('  Allow? [y] once / [a] allow kind in session / [n] deny (default n): '),
+      )
     )
       .trim()
       .toLowerCase();
@@ -38,9 +47,36 @@ export function createTerminalPermissionPrompt(
   };
 }
 
+function renderSubtaskTable(subtasks: readonly Subtask[]): string {
+  if (subtasks.length === 0) return fmt.dim('(No subtasks yet — run /split)');
+  return renderTable(
+    ['Key', 'Status', 'Depends', 'Agent + Model', 'Title'],
+    subtasks.map((s) => [
+      s.key,
+      s.status,
+      s.dependsOn.join(',') || '-',
+      formatBinding(s.binding),
+      s.title.slice(0, 44),
+    ]),
+  );
+}
+
 export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Promise<void> {
   let domain = app.domains.resolve(options.domainSlug);
-  let session = options.sessionId
+  let activeTask: Task | undefined = options.taskRef
+    ? app.planner.getTask(options.taskRef)
+    : undefined;
+  if (activeTask) {
+    const taskDomain = app.store.getDomainById(activeTask.domainId);
+    if (taskDomain) domain = taskDomain;
+  }
+
+  let attachedSubtask: Subtask | undefined =
+    activeTask && options.subtaskKey
+      ? app.store.getSubtaskByKey(activeTask.id, options.subtaskKey)
+      : undefined;
+
+  let chatSession = options.sessionId
     ? app.chat.getSession(options.sessionId)
     : app.chat.getOrCreateLatestChatSession(domain, options.cwd);
   let bindingOverride = options.binding;
@@ -59,7 +95,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       try {
         const r = app.agents.resolveBinding({
           domain,
-          ...(session.binding ? { sessionBinding: session.binding } : {}),
+          ...(attachedSubtask?.binding
+            ? { subtaskBinding: attachedSubtask.binding }
+            : chatSession.binding
+              ? { sessionBinding: chatSession.binding }
+              : {}),
           ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
           permissionModeOverride: permissionMode,
         });
@@ -69,12 +109,18 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       }
     })();
 
+    const modeTag = attachedSubtask && activeTask
+      ? `subtask=${fmt.magenta(`${activeTask.code}/${attachedSubtask.key}`)}`
+      : activeTask
+        ? `task=${fmt.yellow(activeTask.code)}`
+        : `session=${fmt.dim(chatSession.id)}`;
+
     process.stdout.write(
       `${fmt.bold('orc')} ${fmt.dim('v0.1.0')}  ` +
         `domain=${fmt.cyan(domain.slug)}  ` +
-        `session=${fmt.dim(session.id)}  ` +
+        `${modeTag}  ` +
         `agent=${fmt.green(resolvedPreview)}\n` +
-        `${fmt.dim('Type a message to chat, or /help for commands. Ctrl+D or /exit to quit.')}\n\n`,
+        `${fmt.dim('Chat naturally, or use /help for task, plan, subtask & agent commands. /exit to quit.')}\n\n`,
     );
   };
 
@@ -83,16 +129,35 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   const printHelp = () => {
     process.stdout.write(
       [
-        fmt.bold('Commands:'),
-        '  /domain [list|use <slug>|new <slug> <name>]   Manage and switch domains',
-        '  /new [title]                                  Start a fresh chat session in current domain',
+        fmt.bold('Domain & General Chat:'),
+        '  /domain [list|use <slug>|new <slug> <name>]   Manage & switch domains',
+        '  /new [title]                                  New general chat session',
         '  /sessions                                     List chat sessions in current domain',
         '  /use <session-id>                             Resume a chat session',
-        '  /agent <kind:id[@model]>                      Override agent+model for this REPL',
-        '  /agents                                       Show configured harnesses and local ACP agents',
-        '  /probe [native|pi|acp]                        Probe harness connectivity',
-        '  /help                                         Show this help',
-        '  /exit                                         Quit',
+        '  /promote [title]                              Promote current chat into a structured task',
+        '',
+        fmt.bold('Task & Structured Planning:'),
+        '  /task [list|new <title> :: <problem>|use <code>|show|exit]',
+        '  /plan                                         Generate 4-section structured plan',
+        '  /revise <feedback>                            Revise current plan into next version',
+        '  /approve                                      Approve current plan version',
+        '  /split                                        Split approved plan into DAG subtasks',
+        '',
+        fmt.bold('Heterogeneous Subtasks & Takeover:'),
+        '  /subtasks                                     List subtasks with dependencies & bindings',
+        '  /assign <key> <kind:id[@model]>               Bind distinct agent + model to a subtask',
+        '  /run [concurrency]                            Run DAG subtasks with handoff & approval',
+        '  /attach <key>                                 Attach directly to a subtask agent session',
+        '  /back                                         Return from subtask to task / chat',
+        '  /done [summary]                               Mark attached subtask completed',
+        '  /retry <key> [kind:id[@model]]                Retry a failed subtask (optionally new agent)',
+        '  /logs [key]                                   Show recent runs & events',
+        '',
+        fmt.bold('Harness & Agents:'),
+        '  /agent <kind:id[@model]>                      Override agent+model in this REPL',
+        '  /agents                                       Show harnix engines, providers & ACP agents',
+        '  /probe [native|pi|acp]                        Probe harness health',
+        '  /help | /exit                                 Help / Quit',
         '',
       ].join('\n'),
     );
@@ -100,7 +165,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
   try {
     while (true) {
-      const promptLabel = `${fmt.cyan(domain.slug)}${fmt.dim(':chat')}${fmt.bold('>')} `;
+      const ctxLabel =
+        attachedSubtask && activeTask
+          ? `${fmt.cyan(domain.slug)}:${fmt.magenta(`${activeTask.code}/${attachedSubtask.key}`)}`
+          : activeTask
+            ? `${fmt.cyan(domain.slug)}:${fmt.yellow(activeTask.code)}`
+            : `${fmt.cyan(domain.slug)}${fmt.dim(':chat')}`;
+      const promptLabel = `${ctxLabel}${fmt.bold('>')} `;
+
       let line: string;
       try {
         line = await rl.question(promptLabel);
@@ -111,19 +183,16 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       const trimmed = line.trim();
       if (!trimmed) continue;
 
-      if (trimmed === '/exit' || trimmed === '/quit') {
-        break;
-      }
-
+      if (trimmed === '/exit' || trimmed === '/quit') break;
       if (trimmed === '/help') {
         printHelp();
         continue;
       }
 
-      if (trimmed.startsWith('/domain')) {
-        const parts = trimmed.split(/\s+/u);
-        const sub = parts[1] ?? 'list';
-        try {
+      try {
+        if (trimmed.startsWith('/domain')) {
+          const parts = trimmed.split(/\s+/u);
+          const sub = parts[1] ?? 'list';
           if (sub === 'list') {
             const list = app.domains.list();
             process.stdout.write(
@@ -140,8 +209,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             );
           } else if (sub === 'use' && parts[2]) {
             domain = app.domains.use(parts[2]);
-            session = app.chat.getOrCreateLatestChatSession(domain, options.cwd);
-            process.stdout.write(`${fmt.green(`Switched to domain '${domain.slug}'`)} (session ${session.id})\n\n`);
+            activeTask = undefined;
+            attachedSubtask = undefined;
+            chatSession = app.chat.getOrCreateLatestChatSession(domain, options.cwd);
+            process.stdout.write(
+              `${fmt.green(`Switched to domain '${domain.slug}'`)} (session ${chatSession.id})\n\n`,
+            );
           } else if (sub === 'new' && parts[2]) {
             const slug = parts[2];
             const name = parts.slice(3).join(' ') || slug;
@@ -150,108 +223,430 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           } else {
             process.stdout.write(`${fmt.yellow('Usage: /domain [list | use <slug> | new <slug> <name>]')}\n\n`);
           }
-        } catch (err) {
-          process.stdout.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n\n`);
+          continue;
         }
-        continue;
-      }
 
-      if (trimmed.startsWith('/new')) {
-        const title = trimmed.slice(4).trim() || undefined;
-        session = app.chat.createChatSession({
-          domainSlug: domain.slug,
-          ...(title ? { title } : {}),
-          ...(bindingOverride ? { binding: bindingOverride } : {}),
-          ...(options.cwd ? { cwd: options.cwd } : {}),
-        });
-        process.stdout.write(`${fmt.green(`Started new chat session ${session.id}`)}\n\n`);
-        continue;
-      }
-
-      if (trimmed === '/sessions') {
-        const sessions = app.chat.listChatSessions(domain.slug);
-        process.stdout.write(
-          `${renderTable(
-            ['Current', 'ID', 'Title', 'Agent', 'Updated'],
-            sessions.map((s) => [
-              s.id === session.id ? '*' : '',
-              s.id,
-              s.title.slice(0, 42),
-              formatBinding(s.binding),
-              s.updatedAt.slice(0, 19),
-            ]),
-          )}\n\n`,
-        );
-        continue;
-      }
-
-      if (trimmed.startsWith('/use ')) {
-        const targetId = trimmed.slice(5).trim();
-        try {
-          session = app.chat.getSession(targetId);
-          process.stdout.write(`${fmt.green(`Resumed session ${session.id}`)} (${session.title})\n\n`);
-        } catch (err) {
-          process.stdout.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n\n`);
+        if (trimmed.startsWith('/new')) {
+          const title = trimmed.slice(4).trim() || undefined;
+          activeTask = undefined;
+          attachedSubtask = undefined;
+          chatSession = app.chat.createChatSession({
+            domainSlug: domain.slug,
+            ...(title ? { title } : {}),
+            ...(bindingOverride ? { binding: bindingOverride } : {}),
+            ...(options.cwd ? { cwd: options.cwd } : {}),
+          });
+          process.stdout.write(`${fmt.green(`Started new chat session ${chatSession.id}`)}\n\n`);
+          continue;
         }
-        continue;
-      }
 
-      if (trimmed.startsWith('/agent ')) {
-        const spec = trimmed.slice(7).trim();
-        try {
+        if (trimmed === '/sessions') {
+          const sessions = app.chat.listChatSessions(domain.slug);
+          process.stdout.write(
+            `${renderTable(
+              ['Current', 'ID', 'Title', 'Agent', 'Updated'],
+              sessions.map((s) => [
+                !activeTask && s.id === chatSession.id ? '*' : '',
+                s.id,
+                s.title.slice(0, 42),
+                formatBinding(s.binding),
+                s.updatedAt.slice(0, 19),
+              ]),
+            )}\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed.startsWith('/use ')) {
+          const targetId = trimmed.slice(5).trim();
+          chatSession = app.chat.getSession(targetId);
+          activeTask = undefined;
+          attachedSubtask = undefined;
+          process.stdout.write(`${fmt.green(`Resumed session ${chatSession.id}`)} (${chatSession.title})\n\n`);
+          continue;
+        }
+
+        if (trimmed.startsWith('/promote')) {
+          const title = trimmed.slice(8).trim() || undefined;
+          activeTask = app.planner.promoteSessionToTask(chatSession.id, {
+            ...(title ? { title } : {}),
+            ...(bindingOverride ? { binding: bindingOverride } : {}),
+          });
+          attachedSubtask = undefined;
+          process.stdout.write(
+            `${fmt.green(`Promoted chat to task ${activeTask.code}`)}: ${activeTask.title}\n` +
+              `${fmt.dim('Next: run /plan to generate a structured 4-section plan.')}\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed.startsWith('/task')) {
+          const rest = trimmed.slice(5).trim();
+          if (!rest || rest === 'list') {
+            const tasks = app.planner.listTasks(domain.slug);
+            process.stdout.write(
+              tasks.length > 0
+                ? `${renderTable(
+                    ['Code', 'Status', 'Plan', 'Title'],
+                    tasks.map((t) => [
+                      activeTask?.id === t.id ? `* ${t.code}` : t.code,
+                      t.status,
+                      t.activePlanVersion ? `v${t.activePlanVersion}` : '-',
+                      t.title.slice(0, 48),
+                    ]),
+                  )}\n\n`
+                : `${fmt.dim('(No tasks in this domain — use /task new <title> :: <problem> or /promote)')}\n\n`,
+            );
+          } else if (rest === 'exit') {
+            activeTask = undefined;
+            attachedSubtask = undefined;
+            process.stdout.write(`${fmt.green(`Returned to general chat (${chatSession.id})`)}\n\n`);
+          } else if (rest === 'show') {
+            if (!activeTask) {
+              process.stdout.write(`${fmt.yellow('No active task selected. Use /task use <code>.')}\n\n`);
+            } else {
+              const ov = app.orchestrator.getOverview(activeTask.id);
+              activeTask = ov.task;
+              process.stdout.write(
+                `${fmt.bold(`${ov.task.code}: ${ov.task.title}`)}  status=${fmt.yellow(ov.task.status)}  cwd=${ov.task.cwd}\n` +
+                  `${fmt.dim(ov.task.problem)}\n\n`,
+              );
+              if (ov.plan) {
+                process.stdout.write(
+                  `${fmt.bold(`Plan v${ov.plan.version} (${ov.plan.status}):`)}\n${ov.plan.markdown}\n\n`,
+                );
+              }
+              process.stdout.write(`${renderSubtaskTable(ov.subtasks)}\n\n`);
+            }
+          } else if (rest.startsWith('use ')) {
+            const code = rest.slice(4).trim();
+            activeTask = app.planner.getTask(code);
+            attachedSubtask = undefined;
+            process.stdout.write(
+              `${fmt.green(`Switched to task ${activeTask.code}`)} (${activeTask.title} | ${activeTask.status})\n\n`,
+            );
+          } else if (rest.startsWith('new ')) {
+            const body = rest.slice(4).trim();
+            const sepIdx = body.indexOf('::');
+            const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+            const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
+            activeTask = app.planner.createTask({
+              domainSlug: domain.slug,
+              title,
+              problem,
+              ...(options.cwd ? { cwd: options.cwd } : {}),
+              ...(bindingOverride ? { binding: bindingOverride } : {}),
+            });
+            attachedSubtask = undefined;
+            process.stdout.write(
+              `${fmt.green(`Created task ${activeTask.code}`)}: ${activeTask.title}\n` +
+                `${fmt.dim('Next: /plan to generate a structured solution plan.')}\n\n`,
+            );
+          } else {
+            process.stdout.write(
+              `${fmt.yellow('Usage: /task [list | new <title> :: <problem> | use <code> | show | exit]')}\n\n`,
+            );
+          }
+          continue;
+        }
+
+        if (trimmed === '/plan') {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select or create a task first (/task new or /promote).')}\n\n`);
+            continue;
+          }
+          const renderer = createStreamRenderer({
+            ...(options.showThinking ? { showThinking: true } : {}),
+          });
+          const res = await app.planner.generatePlan(activeTask.id, {
+            ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+            onEvent: renderer.onEvent,
+            onAskPermission,
+          });
+          renderer.flush();
+          activeTask = res.task;
+          process.stdout.write(
+            `${fmt.green(`Plan v${res.plan.version} ready for ${activeTask.code}`)} — review above, then /revise <feedback> or /approve.\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed.startsWith('/revise ')) {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const feedback = trimmed.slice(8).trim();
+          const renderer = createStreamRenderer({
+            ...(options.showThinking ? { showThinking: true } : {}),
+          });
+          const res = await app.planner.revisePlan(activeTask.id, feedback, {
+            ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+            onEvent: renderer.onEvent,
+            onAskPermission,
+          });
+          renderer.flush();
+          activeTask = res.task;
+          process.stdout.write(
+            `${fmt.green(`Plan v${res.plan.version} updated for ${activeTask.code}`)} — run /approve when satisfied.\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed === '/approve') {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const res = app.planner.approvePlan(activeTask.id);
+          activeTask = res.task;
+          process.stdout.write(
+            `${fmt.green(`Approved Plan v${res.plan.version} for ${activeTask.code}`)} — next: /split\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed === '/split') {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const res = await app.orchestrator.splitTaskWithAgent(activeTask.id, {
+            ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+          });
+          process.stdout.write(
+            `${fmt.green(`Split ${activeTask.code} into ${res.subtasks.length} subtask(s):`)}\n` +
+              `${renderSubtaskTable(res.subtasks)}\n` +
+              `${fmt.dim('Use /assign <key> <kind:id[@model]> to customize per-subtask agent+model, then /run.')}\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed === '/subtasks') {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const subs = app.orchestrator.listSubtasks(activeTask.id);
+          process.stdout.write(`${renderSubtaskTable(subs)}\n\n`);
+          continue;
+        }
+
+        if (trimmed.startsWith('/assign ')) {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const parts = trimmed.split(/\s+/u);
+          const key = parts[1];
+          const spec = parts[2];
+          if (!key || !spec) {
+            process.stdout.write(`${fmt.yellow('Usage: /assign <subtask-key> <kind:id[@model]|inherit>')}\n\n`);
+            continue;
+          }
+          const nextBinding =
+            spec === 'inherit' ? null : parseBindingSpec(spec, { permissionMode });
+          const updated = app.orchestrator.assignSubtask(activeTask.id, key, nextBinding);
+          process.stdout.write(
+            `${fmt.green(`Assigned ${updated.key}`)} -> ${formatBinding(updated.binding)}\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed.startsWith('/run')) {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const concArg = Number.parseInt(trimmed.split(/\s+/u)[1] ?? '1', 10);
+          const concurrency = Number.isNaN(concArg) || concArg < 1 ? 1 : concArg;
+          const renderer = createStreamRenderer({
+            ...(options.showThinking ? { showThinking: true } : {}),
+          });
+          const res = await app.orchestrator.runTask(activeTask.id, {
+            concurrency,
+            permissionMode,
+            onAskPermission,
+            onSubtaskStart: (sub, agentRef, model) => {
+              process.stdout.write(
+                `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+              );
+            },
+            onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
+            onSubtaskFinish: (sub, warnings) => {
+              renderer.flush();
+              for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+              process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+            },
+            onSubtaskError: (sub, err) => {
+              renderer.flush();
+              process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+            },
+          });
+          activeTask = res.task;
+          process.stdout.write(
+            `\n${fmt.bold(`Task ${activeTask.code} finished with status: ${activeTask.status}`)}\n` +
+              `${renderSubtaskTable(res.subtasks)}\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed.startsWith('/attach ')) {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const key = trimmed.slice(8).trim();
+          const sub = app.store.getSubtaskByKey(activeTask.id, key);
+          if (!sub) {
+            process.stdout.write(`${fmt.red(`Subtask '${key}' not found in ${activeTask.code}`)}\n\n`);
+            continue;
+          }
+          attachedSubtask = sub;
+          process.stdout.write(
+            `${fmt.magenta(`Attached to ${activeTask.code}/${sub.key}`)} (${sub.title} | ${formatBinding(sub.binding)})\n` +
+              `${fmt.dim('Messages now go directly to this subtask agent. Use /done [summary] or /back to exit.')}\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed === '/back') {
+          if (attachedSubtask) {
+            attachedSubtask = undefined;
+            process.stdout.write(`${fmt.green(`Returned to task ${activeTask?.code}`)}\n\n`);
+          } else if (activeTask) {
+            activeTask = undefined;
+            process.stdout.write(`${fmt.green(`Returned to general chat (${chatSession.id})`)}\n\n`);
+          }
+          continue;
+        }
+
+        if (trimmed.startsWith('/done')) {
+          if (!activeTask || !attachedSubtask) {
+            process.stdout.write(`${fmt.yellow('Use /done while attached to a subtask (/attach <key>).')}\n\n`);
+            continue;
+          }
+          const summary = trimmed.slice(5).trim() || 'Completed interactively via /attach.';
+          attachedSubtask = app.orchestrator.markSubtaskCompleted(
+            activeTask.id,
+            attachedSubtask.key,
+            summary,
+          );
+          process.stdout.write(
+            `${fmt.green(`Marked ${attachedSubtask.key} as completed.`)} Returning to ${activeTask.code}.\n\n`,
+          );
+          attachedSubtask = undefined;
+          continue;
+        }
+
+        if (trimmed.startsWith('/retry ')) {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const parts = trimmed.split(/\s+/u);
+          const key = parts[1];
+          const newSpec = parts[2];
+          if (!key) {
+            process.stdout.write(`${fmt.yellow('Usage: /retry <subtask-key> [kind:id[@model]]')}\n\n`);
+            continue;
+          }
+          const renderer = createStreamRenderer({
+            ...(options.showThinking ? { showThinking: true } : {}),
+          });
+          const res = await app.orchestrator.retrySubtask(activeTask.id, key, {
+            ...(newSpec ? { newBinding: parseBindingSpec(newSpec, { permissionMode }) } : {}),
+            permissionMode,
+            callbacks: {
+              onSubtaskEvent: (_s, ev) => renderer.onEvent(ev),
+              onAskPermission,
+            },
+          });
+          renderer.flush();
+          process.stdout.write(`${fmt.green(`✓ [${res.subtask.key}] retry completed`)}\n\n`);
+          continue;
+        }
+
+        if (trimmed.startsWith('/logs')) {
+          if (!activeTask) {
+            process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            continue;
+          }
+          const key = trimmed.split(/\s+/u)[1];
+          const logs = app.orchestrator.getLogs(activeTask.id, key);
+          process.stdout.write(
+            logs.length > 0
+              ? `${renderTable(
+                  ['Run', 'Status', 'Agent', 'Model', 'Events', 'Started'],
+                  logs.map((l) => [
+                    l.run.id,
+                    l.run.status,
+                    l.run.agentRef,
+                    l.run.model ?? '-',
+                    String(l.events.length),
+                    l.run.startedAt.slice(0, 19),
+                  ]),
+                )}\n\n`
+              : `${fmt.dim('(No runs recorded yet)')}\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed.startsWith('/agent ')) {
+          const spec = trimmed.slice(7).trim();
           bindingOverride = parseBindingSpec(spec, { permissionMode });
           process.stdout.write(`${fmt.green(`Agent override set to ${formatBinding(bindingOverride)}`)}\n\n`);
-        } catch (err) {
-          process.stdout.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n\n`);
+          continue;
         }
-        continue;
-      }
 
-      if (trimmed === '/agents') {
-        const settings = app.agents.getHarnixSettings();
-        const providers = app.agents.listProviders();
-        const acpEntries = Object.values(settings.acp.agents);
-        process.stdout.write(`${fmt.bold('Default Harness:')} ${settings.defaultKind}\n`);
-        process.stdout.write(
-          `${fmt.bold('Providers (native/pi):')} ${providers.map((p) => `${p.id}(${p.defaultModel})`).join(', ') || '(none)'}\n`,
-        );
-        process.stdout.write(
-          `${fmt.bold('ACP Agents:')} ${acpEntries.map((a) => `${a.id}${a.id === settings.acp.defaultAgentId ? '*' : ''}`).join(', ') || '(none — run orc agent discover --sync)'}\n\n`,
-        );
-        continue;
-      }
+        if (trimmed === '/agents') {
+          const settings = app.agents.getHarnixSettings();
+          const providers = app.agents.listProviders();
+          const acpEntries = Object.values(settings.acp.agents);
+          process.stdout.write(`${fmt.bold('Default Harness:')} ${settings.defaultKind}\n`);
+          process.stdout.write(
+            `${fmt.bold('Providers (native/pi):')} ${providers.map((p) => `${p.id}(${p.defaultModel})`).join(', ') || '(none)'}\n`,
+          );
+          process.stdout.write(
+            `${fmt.bold('ACP Agents:')} ${acpEntries.map((a) => `${a.id}${a.id === settings.acp.defaultAgentId ? '*' : ''}`).join(', ') || '(none — run orc agent discover --sync)'}\n\n`,
+          );
+          continue;
+        }
 
-      if (trimmed.startsWith('/probe')) {
-        const kindArg = trimmed.split(/\s+/u)[1] as 'native' | 'pi' | 'acp' | undefined;
-        try {
+        if (trimmed.startsWith('/probe')) {
+          const kindArg = trimmed.split(/\s+/u)[1] as 'native' | 'pi' | 'acp' | undefined;
           const res = await app.agents.probe({
             ...(kindArg ? { kind: kindArg } : {}),
-            cwd: session.cwd,
+            cwd: activeTask?.cwd ?? chatSession.cwd,
           });
           process.stdout.write(
             `${res.ok ? fmt.green('OK') : fmt.red('FAIL')} [${res.kind}] ${res.message}\n\n`,
           );
-        } catch (err) {
-          process.stdout.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n\n`);
+          continue;
         }
-        continue;
-      }
 
-      // Send chat message
-      const renderer = createStreamRenderer({
-        ...(options.showThinking ? { showThinking: true } : {}),
-      });
-      try {
-        const result = await app.chat.sendMessage({
-          sessionId: session.id,
-          input: trimmed,
-          ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-          permissionMode,
-          onEvent: renderer.onEvent,
-          onAskPermission,
+        // Regular chat message routed to attached subtask, task orchestrator, or general chat
+        const renderer = createStreamRenderer({
+          ...(options.showThinking ? { showThinking: true } : {}),
         });
+        const result =
+          attachedSubtask && activeTask
+            ? await app.orchestrator.chatWithSubtask(activeTask.id, attachedSubtask.key, trimmed, {
+                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                permissionMode,
+                onEvent: renderer.onEvent,
+                onAskPermission,
+              })
+            : await app.chat.sendMessage({
+                sessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
+                input: trimmed,
+                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                permissionMode,
+                onEvent: renderer.onEvent,
+                onAskPermission,
+              });
         renderer.flush();
-        session = result.session;
+        if (!activeTask) chatSession = result.session;
         for (const w of result.warnings) {
           process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
         }
@@ -259,7 +654,6 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           `${fmt.dim(`[${result.agentRef}${result.model ? `@${result.model}` : ''} | run ${result.runId}]`)}\n\n`,
         );
       } catch (err) {
-        renderer.flush();
         process.stdout.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n\n`);
       }
     }
