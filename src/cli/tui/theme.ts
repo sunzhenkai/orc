@@ -53,6 +53,8 @@ export const palette = {
   skill: (s: string) => fg(232, 121, 249, s), // #e879f9 vivid fuchsia for skill mentions
   skillToken: (s: string) => style('1', '22', fg(232, 121, 249, s)), // bold vivid fuchsia for $skill
   skillPill: (s: string) => bg(88, 28, 135, fg(245, 208, 254, s)), // #581c87 bg / #f5d0fe fg
+  roleToken: (s: string) => style('1', '22', fg(56, 189, 248, s)), // bold cool cyan for @role
+  rolePill: (s: string) => bg(30, 58, 138, fg(219, 234, 254, s)), // #1e3a8a bg / #dbeafe fg
 
   // Surfaces / pills
   modalBgCode: '\x1b[48;2;18;24;36m',

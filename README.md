@@ -10,6 +10,7 @@ Open-source, CLI-first, chat-native **multi-domain task orchestration workbench*
 - **Heterogeneous multi-subtask DAG execution**: split an approved plan into dependent subtasks (`S1`, `S2`, ...) and bind **a different mature Agent + Model to each subtask** — mixing built-in LLM harnesses (`native`, `pi`) and local ACP coding agents (`opencode`, `claude-code`, `codex`, `kimi`, `cursor-agent`, `gemini-cli`, `qodercli`, `antigravity`, etc.).
 - **Human-in-the-loop safety & takeover**: inline approval prompts (`[y/a/n]`) for write/exec actions, upstream summary/artifact handoffs between heterogeneous agents, one-command retry with a stronger agent/model, and `/attach <subtask>` to converse directly with any subtask's dedicated agent session.
 - **Mission Deck terminal TUI** (powered by `@mariozechner/pi-tui` differential rendering with native scrollback preservation): explicit mode switching (`Ctrl+K` / `/switch` between **Chat**, **Orchestrator**, and **Board**), interactive 3-tab Mission Board (`Ctrl+B`: **Tasks** / **Todos** / **Workers**), unified **Agent Plugin** layer (live `orc` process command control across `native`/`pi`/`acp` via loopback IPC + MCP bridge, plus hierarchical multi-level **Todos** step tree plugin), sage **Orchestrator** mode with persistent breakpoint checkpoints & cross-restart resume, framed composer dock with telemetry, `/` mode-aware command & skill completion, `@path` mentions, `!`/`!!` local shell, `Ctrl+G` agent picker, `Ctrl+L` pure model picker, and `Ctrl+P` 4-section plan reviewer.
+- **Six-Role Specialist Pantheon (`harness + model` per role) & `@council` multi-model consensus**: bind persistent `native` / `pi` / `acp` + `model` combinations to **Orchestrator**, **Explorer** (readonly reconnaissance), **Oracle** (readonly strategic advisor/reviewer), **Council** (parallel multi-seat inquiry + Master synthesis), **Designer** (UI/UX), and **Fixer** (bounded coding). Invoke `@council <question>` or `@explorer` / `@oracle` / `@designer` / `@fixer` directly in Chat/Orchestrator (coexisting with `@path`), configure via `/role` or `orc role`, or let `Orchestrator` dispatch parallel background experts and `role:<id>` subtasks visible live in **Board → Workers**.
 - **No reinvented agent runtime**: `orc`'s own agent capabilities and ACP process pooling run directly on `harnix`. Non-TTY environments or `--plain` / `ORC_PLAIN_REPL=1` gracefully fall back to the lightweight readline REPL, and all `--json` scriptable subcommands remain 100% intact.
 
 ## Architecture
@@ -78,7 +79,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `Shift+Tab` | Cycle reasoning effort (`off` → `low` → `medium` → `high`, persisted) |
 | `Esc` | Close overlay or gracefully cancel active run (`AbortController`) |
 | `/` | Mode-aware slash-command & `$skill` autocomplete (merges workspace prompts & ACP commands) |
-| `@path` | Fuzzy workspace file autocomplete & scoped file context attachment |
+| `@role` / `@path` | Specialist role (`@council`, `@explorer`, `@oracle`, `@designer`, `@fixer`, `@orchestrator`) & fuzzy workspace file autocomplete |
 | `!<cmd>` / `!!<cmd>` | Run local shell command in current `cwd` (`!!` also injects output into next turn) |
 
 ### Slash Commands
@@ -93,6 +94,8 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `/task [list\|new <title> :: <problem>\|use <code>\|show\|resume [code]\|pause [reason]\|exit]` | Inspect, focus, pause, or breakpoint-resume structured tasks |
 | `/agent [native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `/model [all\|refresh\|<id>]` | Select model for the active agent (`Ctrl+L`) |
+| `/role [list\|set <role> <spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master |
+| `/council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
 | `/provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
 | `/think [off\|low\|medium\|high]` / `/perm [readonly\|ask\|auto]` | Switch reasoning effort and tool permission mode live |
 | `/promote` · `/plan [show]` · `/revise` · `/approve` · `/split` · `/subtasks` · `/assign` · `/run` · `/attach` · `/done` · `/back` · `/retry` · `/logs` | Contextual Task/DAG manual controls (auto-surfaced in Orchestrator/Task mode; normally driven automatically by Orchestrator) |
@@ -115,13 +118,26 @@ orc agent discover --sync
 orc agent probe acp --acp-agent opencode
 orc agent models opencode [--live]
 
+# Specialist roles & multi-model Council (each role is harness + model)
+orc role list
+orc role set orchestrator native:anthropic@claude-opus-4
+orc role set explorer native:openai@gpt-4o-mini
+orc role set oracle acp:codex@o3
+orc role set designer acp:opencode@claude-sonnet-4
+orc role set fixer native:openai@gpt-4o
+orc role council master native:anthropic@claude-opus-4
+orc role council add-seat alpha native:openai@gpt-4o --focus "pragmatism"
+orc role council add-seat beta acp:opencode@claude-sonnet-4 --focus "architecture"
+orc council "Should we use SQLite or Postgres for local state?" --json
+orc role run explorer "Map all SQLite migrations in src/"
+
 # Full structured task workflow
 orc task new "Add rate limiter" --problem "Protect /api/login with token bucket rate limiting"
 orc task plan W-1
 orc task approve W-1
 orc task split W-1
-orc subtask assign W-1 S1 native:openai@gpt-4o-mini
-orc subtask assign W-1 S2 acp:opencode@claude-sonnet-4
+orc subtask assign W-1 S1 role:explorer
+orc subtask assign W-1 S2 role:fixer
 orc task run W-1 --permission auto
 orc task show W-1
 ```

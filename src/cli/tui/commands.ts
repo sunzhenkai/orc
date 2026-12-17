@@ -11,6 +11,12 @@ import {
   type DiscoveredSkill,
   type PromptTemplate,
 } from '../../adapters/workspace/workspace-inspector.js';
+import {
+  BUILT_IN_ROLE_SPECS,
+  ROLE_IDS,
+  SPECIALIST_ROLE_IDS,
+  type RoleId,
+} from '../../domain/roles.js';
 import type { AgentMode } from '../../plugins/types.js';
 
 export interface OrcCommandMeta {
@@ -23,8 +29,9 @@ export interface OrcCommandMeta {
 }
 
 export interface OrcAutocompleteItem extends AutocompleteItem {
-  readonly kind?: 'command' | 'prompt' | 'acp' | 'skill';
+  readonly kind?: 'command' | 'prompt' | 'acp' | 'skill' | 'role';
   readonly skillName?: string;
+  readonly roleId?: RoleId;
 }
 
 export function isSkillAutocompleteItem(
@@ -36,6 +43,32 @@ export function isSkillAutocompleteItem(
       (item as OrcAutocompleteItem).kind === 'skill' &&
       typeof (item as OrcAutocompleteItem).skillName === 'string',
   );
+}
+
+export function isRoleAutocompleteItem(
+  item: AutocompleteItem | null | undefined,
+): item is OrcAutocompleteItem & { readonly kind: 'role'; readonly roleId: RoleId } {
+  return Boolean(
+    item &&
+      'kind' in item &&
+      (item as OrcAutocompleteItem).kind === 'role' &&
+      typeof (item as OrcAutocompleteItem).roleId === 'string',
+  );
+}
+
+export interface AtRoleTriggerContext {
+  readonly prefix: string; // includes leading '@', e.g. '@co'
+  readonly query: string; // text after '@', e.g. 'co'
+}
+
+export function extractAtRoleTriggerContext(textBeforeCursor: string): AtRoleTriggerContext | null {
+  const match = /(?:^|[\s(（])(@[A-Za-z0-9_-]*)$/u.exec(textBeforeCursor);
+  if (!match?.[1]) return null;
+  const prefix = match[1];
+  return {
+    prefix,
+    query: prefix.slice(1),
+  };
 }
 
 export interface SlashTriggerContext {
@@ -89,6 +122,8 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Agent & Runtime
   { name: 'agent', group: 'Agent', argumentHint: '[native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent, list harnesses, discover ACP or probe health (Ctrl+G)' },
   { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model for the active agent (Ctrl+L)' },
+  { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 6 specialist roles & Council seats (harness+model)' },
+  { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort (Shift+Tab)' },
   { name: 'perm', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
@@ -123,6 +158,10 @@ export interface DynamicCompletionSources {
   readonly promptTemplates: readonly PromptTemplate[];
   readonly acpCommands: readonly HarnessSlashCommand[];
   readonly skills?: readonly DiscoveredSkill[];
+  readonly roleCompletions?: readonly {
+    readonly id: RoleId;
+    readonly bindingSummary: string;
+  }[];
   readonly domainSlugs: readonly string[];
   readonly taskCodes: readonly string[];
   readonly subtaskKeys: readonly string[];
@@ -178,6 +217,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
   private sources: DynamicCompletionSources;
   private commandItems: OrcAutocompleteItem[] = [];
   private skillItems: OrcAutocompleteItem[] = [];
+  private roleItems: OrcAutocompleteItem[] = [];
 
   constructor(initial: DynamicCompletionSources) {
     this.sources = initial;
@@ -264,6 +304,23 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         description: `[Skill:${skill.scope}] ${cleanDesc || skill.displayPath}`,
         kind: 'skill',
         skillName: skill.name,
+      };
+    });
+
+    // Specialist roles (`@council`, `@explorer`, `@oracle`, `@designer`, `@fixer`, `@orchestrator`)
+    const summaryByRole = new Map(
+      (sources.roleCompletions ?? []).map((r) => [r.id, r.bindingSummary]),
+    );
+    this.roleItems = ROLE_IDS.map((roleId) => {
+      const spec = BUILT_IN_ROLE_SPECS[roleId];
+      const binding = summaryByRole.get(roleId);
+      const tag = spec.permissionPolicy === 'readonly' ? 'ro' : 'rw';
+      return {
+        value: roleId,
+        label: `@${roleId}`,
+        description: `[Role:${tag}] ${spec.titleZh} — ${binding ?? spec.summary}`,
+        kind: 'role',
+        roleId,
       };
     });
 
@@ -371,6 +428,18 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'refresh', label: 'refresh', description: 'Re-probe models advertised by active ACP agent' },
       ]);
     }
+    if (cmdName === 'role') {
+      return filterItems([
+        { value: 'list', label: 'list', description: 'List all 6 specialist roles & harness+model bindings' },
+        { value: 'council', label: 'council', description: 'Manage Council master, seats & presets' },
+        ...ROLE_IDS.filter((r) => r !== 'council').map((r) => ({
+          value: `set ${r}`,
+          label: `set ${r}`,
+          description: `Bind ${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh}) to harness:id@model`,
+        })),
+        { value: 'reset all', label: 'reset all', description: 'Reset all role bindings to inherited defaults' },
+      ]);
+    }
     if (cmdName === 'agent') {
       return filterItems([
         { value: 'native', label: 'native', description: 'Switch to built-in native harness' },
@@ -413,7 +482,21 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         })),
       ]);
     }
-    if (cmdName === 'attach' || cmdName === 'assign' || cmdName === 'retry' || cmdName === 'logs') {
+    if (cmdName === 'assign') {
+      return filterItems([
+        ...sources.subtaskKeys.map((k) => ({
+          value: k,
+          label: k,
+          description: `Subtask ${k}`,
+        })),
+        ...SPECIALIST_ROLE_IDS.map((r) => ({
+          value: `role:${r}`,
+          label: `role:${r}`,
+          description: `Bind subtask to ${BUILT_IN_ROLE_SPECS[r].name} role`,
+        })),
+      ]);
+    }
+    if (cmdName === 'attach' || cmdName === 'retry' || cmdName === 'logs') {
       return filterItems(
         sources.subtaskKeys.map((k) => ({
           value: k,
@@ -451,6 +534,20 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       if (!options.force) return null;
     }
 
+    const atRoleCtx = extractAtRoleTriggerContext(textBeforeCursor);
+    if (atRoleCtx) {
+      const matchedRoles = this.filterSlashEntries(this.roleItems, atRoleCtx.query);
+      const innerRes = await this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
+      if (matchedRoles.length > 0) {
+        const fileItems = innerRes?.prefix === atRoleCtx.prefix ? innerRes.items : [];
+        return {
+          items: [...matchedRoles, ...fileItems],
+          prefix: atRoleCtx.prefix,
+        };
+      }
+      return innerRes;
+    }
+
     return this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
   }
 
@@ -479,6 +576,24 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       };
     }
 
+    if (isRoleAutocompleteItem(item)) {
+      const currentLine = lines[cursorLine] ?? '';
+      const startCol = Math.max(0, cursorCol - prefix.length);
+      const beforePrefix = currentLine.slice(0, startCol);
+      const afterCursor = currentLine.slice(cursorCol);
+      const token = `@${item.roleId}`;
+      const hasFollowingSpace = afterCursor.startsWith(' ');
+      const inserted = hasFollowingSpace ? token : `${token} `;
+      const newLine = `${beforePrefix}${inserted}${afterCursor}`;
+      const newLines = [...lines];
+      newLines[cursorLine] = newLine;
+      return {
+        lines: newLines,
+        cursorLine,
+        cursorCol: beforePrefix.length + token.length + 1,
+      };
+    }
+
     return this.inner.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
   }
 
@@ -486,6 +601,9 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     const currentLine = lines[cursorLine] ?? '';
     const textBeforeCursor = currentLine.slice(0, cursorCol);
     if (extractSlashTriggerContext(cursorLine, textBeforeCursor) && this.skillItems.length > 0) {
+      return true;
+    }
+    if (extractAtRoleTriggerContext(textBeforeCursor)) {
       return true;
     }
     return this.inner.shouldTriggerFileCompletion(lines, cursorLine, cursorCol);

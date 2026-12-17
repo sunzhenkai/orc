@@ -41,7 +41,9 @@ export type BoardAction =
   | { readonly type: 'view_plan'; readonly taskCode: string }
   | { readonly type: 'reassign_worker'; readonly taskCode: string; readonly subtaskKey: string }
   | { readonly type: 'attach_worker'; readonly taskCode: string; readonly subtaskKey: string }
-  | { readonly type: 'retry_worker'; readonly taskCode: string; readonly subtaskKey: string };
+  | { readonly type: 'retry_worker'; readonly taskCode: string; readonly subtaskKey: string }
+  | { readonly type: 'inspect_delegation'; readonly delegationId: string }
+  | { readonly type: 'cancel_delegation'; readonly delegationId: string };
 
 interface FlattenedTodoRow {
   readonly node: TodoTreeNode;
@@ -106,6 +108,10 @@ function workerStatusStyled(status: WorkerEntry['status']): string {
       return palette.subtle('↷ skip');
     case 'ready':
       return palette.info('○ ready');
+    case 'queued':
+      return palette.muted('⋯ queue');
+    case 'cancelled':
+      return palette.subtle('⊘ stop');
     default:
       return palette.subtle(`○ ${status}`);
   }
@@ -302,7 +308,18 @@ export class BoardOverlayComponent implements Component {
 
     if (this.activeTab === 'workers') {
       const worker = this.data.workers[this.selectedByTab.workers];
-      if (!worker || worker.role !== 'subtask' || !worker.subtaskKey) return;
+      if (!worker) return;
+      if (worker.role === 'delegation' && worker.delegationId) {
+        if (matchesKey(data, 'enter')) {
+          this.onAction({ type: 'inspect_delegation', delegationId: worker.delegationId });
+          return;
+        }
+        if ((data === 'c' || data === 'C') && worker.status === 'running') {
+          this.onAction({ type: 'cancel_delegation', delegationId: worker.delegationId });
+        }
+        return;
+      }
+      if (worker.role !== 'subtask' || !worker.subtaskKey) return;
       if (matchesKey(data, 'enter')) {
         this.onAction({
           type: 'reassign_worker',
@@ -462,9 +479,12 @@ export class BoardOverlayComponent implements Component {
         const active = absIdx === sel;
         const pointer = active ? palette.subtask('▸ ') : '  ';
         const idTag =
-          w.role === 'subtask'
-            ? palette.bold(palette.subtask(w.id))
-            : palette.bold(palette.task(w.id));
+          w.role === 'delegation'
+            ? palette.roleToken(`@${w.specialistRole ?? 'role'}`) +
+              (w.delegationMode ? palette.subtle(`[${w.delegationMode === 'background' ? 'bg' : w.delegationMode}]`) : '')
+            : w.role === 'subtask'
+              ? palette.bold(palette.subtask(w.id))
+              : palette.bold(palette.task(w.id));
         const agentTag = palette.info(w.effectiveAgentLabel);
         const depsTag = w.dependsOn.length > 0 ? palette.subtle(` ←${w.dependsOn.join(',')}`) : '';
         const startedMs = w.subtaskKey ? this.data.runningSinceBySubtaskKey.get(w.subtaskKey) : undefined;
@@ -488,7 +508,7 @@ export class BoardOverlayComponent implements Component {
 
     return {
       lines: out,
-      footer: `${palette.muted('Enter')} ${palette.info('reassign agent')}  ${palette.muted('A')} ${palette.subtask('attach')}  ${palette.muted('R')} ${palette.warn('retry')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
+      footer: `${palette.muted('Enter')} ${palette.info('reassign/inspect')}  ${palette.muted('A')} ${palette.subtask('attach')}  ${palette.muted('R')} ${palette.warn('retry')}  ${palette.muted('C')} ${palette.err('cancel bg')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
     };
   }
 

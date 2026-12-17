@@ -27,6 +27,14 @@ import {
 } from '../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
+import { parseRoleInvocation } from '../../domain/role-mentions.js';
+import {
+  BUILT_IN_ROLE_SPECS,
+  isSingleBindingRoleId,
+  parseRoleAssignReference,
+  type RoleId,
+  type SingleBindingRoleId,
+} from '../../domain/roles.js';
 import {
   formatBinding,
   parseBindingSpec,
@@ -274,13 +282,20 @@ export class OrcTuiController {
     readonly model?: string;
   } {
     try {
+      const activeSession = this.currentSession();
+      const orchestratorRoleBinding =
+        !this.attachedSubtask && this.conversationMode === 'orchestrator' && !activeSession.binding
+          ? this.app.roles.getRoleBinding('orchestrator')
+          : undefined;
       const r = this.app.agents.resolveBinding({
         domain: this.domain,
         ...(this.attachedSubtask?.binding
           ? { subtaskBinding: this.attachedSubtask.binding }
-          : this.chatSession.binding
-            ? { sessionBinding: this.chatSession.binding }
-            : {}),
+          : activeSession.binding
+            ? { sessionBinding: activeSession.binding }
+            : orchestratorRoleBinding
+              ? { sessionBinding: orchestratorRoleBinding }
+              : {}),
         ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
         permissionModeOverride: this.permissionMode,
       });
@@ -407,6 +422,10 @@ export class OrcTuiController {
       promptTemplates: this.workspaceSnapshot?.promptTemplates ?? [],
       acpCommands: this.acpCommands,
       skills: this.workspaceSnapshot?.skills ?? [],
+      roleCompletions: this.app.roles.listRoles(this.domain).map((r) => ({
+        id: r.id,
+        bindingSummary: r.effectiveLabel,
+      })),
       domainSlugs: this.app.domains.list().map((d) => d.slug),
       taskCodes: tasks.map((t) => t.code),
       subtaskKeys: subtasks.map((s) => s.key),
@@ -949,6 +968,40 @@ export class OrcTuiController {
         this.closeOverlay();
         this.selectEntity({ kind: 'task', id: action.taskCode });
         void this.handleSlashCommand(`/retry ${action.subtaskKey}`);
+        return;
+      }
+      case 'inspect_delegation': {
+        this.closeOverlay();
+        const dlg = this.app.delegations.getDelegation(action.delegationId);
+        if (!dlg) {
+          this.feed.addNotice('warn', `Delegation '${action.delegationId}' not found.`);
+        } else {
+          const lines = [
+            `ID: ${dlg.id} · Role: @${dlg.roleId} (${dlg.mode}) · Status: ${dlg.status}`,
+            `Binding: ${dlg.bindingLabel}${dlg.durationMs !== undefined ? ` · ${dlg.durationMs}ms` : ''}`,
+            `Prompt: ${dlg.prompt}`,
+            ...(dlg.error ? ['', `Error: ${dlg.error}`] : []),
+            ...(dlg.resultContent ? ['', dlg.resultContent] : []),
+          ];
+          this.feed.addNotice(
+            dlg.status === 'failed' ? 'err' : 'info',
+            `Delegation @${dlg.roleId} (${dlg.status})`,
+            lines.join('\n'),
+          );
+        }
+        this.refreshUi();
+        return;
+      }
+      case 'cancel_delegation': {
+        const cancelled = this.app.delegations.cancelDelegation(action.delegationId);
+        this.feed.addNotice(
+          cancelled ? 'warn' : 'info',
+          cancelled
+            ? `Cancellation requested for background delegation ${action.delegationId}.`
+            : `Delegation ${action.delegationId} is no longer running.`,
+        );
+        this.activeBoardOverlay?.updateData(this.buildBoardData());
+        this.tui.requestRender();
         return;
       }
     }
@@ -1748,6 +1801,443 @@ export class OrcTuiController {
     this.openOverlay(modal, '84%');
   }
 
+  private buildCandidateBindingItems(options: {
+    readonly includeInherit?: boolean;
+  } = {}): PickerItem<{ readonly kind: 'inherit' } | { readonly kind: 'binding'; readonly binding: AgentBinding }>[] {
+    const items: PickerItem<
+      { readonly kind: 'inherit' } | { readonly kind: 'binding'; readonly binding: AgentBinding }
+    >[] = [];
+    if (options.includeInherit) {
+      items.push({
+        id: 'inherit',
+        group: 'DEFAULT',
+        label: 'inherit (domain/global default)',
+        description: 'Reset binding to inherit active domain or global default',
+        value: { kind: 'inherit' },
+      });
+    }
+
+    const providers = this.app.agents.listProviders().filter((p) => p.enabled);
+    for (const p of providers) {
+      const models = p.models.length > 0 ? p.models : [p.defaultModel];
+      for (const model of models.slice(0, 12)) {
+        for (const kind of ['native', 'pi'] as const) {
+          const binding: AgentBinding = { harnessKind: kind, providerId: p.id, model };
+          items.push({
+            id: `${kind}:${p.id}@${model}`,
+            group: kind.toUpperCase(),
+            label: `${kind}:${p.id}@${model}`,
+            description: `${p.name} (${p.kind})`,
+            ...(model === p.defaultModel && kind === 'native' ? { badge: 'default' } : {}),
+            value: { kind: 'binding', binding },
+          });
+        }
+      }
+    }
+
+    const settings = this.app.agents.getHarnixSettings();
+    for (const acp of Object.values(settings.acp.agents).filter((a) => a.enabled)) {
+      const binding: AgentBinding = { harnessKind: 'acp', acpAgentId: acp.id };
+      items.push({
+        id: `acp:${acp.id}`,
+        group: 'ACP',
+        label: `acp:${acp.id}`,
+        description: `${acp.name} (${acp.command})`,
+        value: { kind: 'binding', binding },
+      });
+    }
+    return items;
+  }
+
+  private openRoleStudioPicker(): void {
+    const roles = this.app.roles.listRoles(this.domain);
+    const items: PickerItem<RoleId>[] = roles.map((r) => ({
+      id: r.id,
+      group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
+      label: `@${r.id} (${r.spec.name} · ${r.spec.titleZh})`,
+      description: `${r.effectiveLabel} — ${r.spec.summary}`,
+      badge: r.inherited ? 'inherit' : 'custom',
+      value: r.id,
+    }));
+
+    const modal = new FuzzyPickerModal(
+      'Specialist Roles & Council (harness+model)',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        if (picked.value === 'council') {
+          this.openCouncilManagerPicker();
+        } else if (isSingleBindingRoleId(picked.value)) {
+          this.openRoleBindingPicker(picked.value);
+        }
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      'Select a role to bind harness+model or manage Council seats',
+    );
+    this.openOverlay(modal, '88%');
+  }
+
+  private openRoleBindingPicker(roleId: SingleBindingRoleId): void {
+    const spec = BUILT_IN_ROLE_SPECS[roleId];
+    const items = this.buildCandidateBindingItems({ includeInherit: true });
+    const modal = new FuzzyPickerModal(
+      `Bind @${roleId} (${spec.name} · ${spec.titleZh})`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        try {
+          if (picked.value.kind === 'inherit') {
+            const view = this.app.roles.resetRole(roleId, this.domain);
+            this.feed.addNotice('ok', `Reset @${roleId} → ${view.effectiveLabel}`);
+          } else {
+            const view = this.app.roles.setRoleBinding(roleId, picked.value.binding, {
+              domain: this.domain,
+            });
+            this.feed.addNotice('ok', `Bound @${roleId} → ${view.effectiveLabel}`);
+          }
+        } catch (err) {
+          this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        }
+        this.refreshUi();
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      'Pick a harness+model combination (or inherit)',
+    );
+    this.openOverlay(modal, '86%');
+  }
+
+  private openCouncilManagerPicker(): void {
+    const view = this.app.roles.getRoleView('council', this.domain);
+    const council = view.council!;
+    type CouncilMenuChoice =
+      | { readonly action: 'set_master' }
+      | { readonly action: 'add_seat' }
+      | { readonly action: 'remove_seat'; readonly name: string }
+      | { readonly action: 'show' };
+
+    const items: PickerItem<CouncilMenuChoice>[] = [
+      {
+        id: 'set_master',
+        group: 'MASTER',
+        label: `Set Council Master (current: ${council.effectiveMasterLabel})`,
+        description: 'Choose synthesis chair harness+model',
+        value: { action: 'set_master' },
+      },
+      {
+        id: 'add_seat',
+        group: 'SEATS',
+        label: `Add Councillor Seat to preset '${council.activePreset}'`,
+        description: 'Pick a harness+model seat to query in parallel on @council',
+        value: { action: 'add_seat' },
+      },
+      ...council.seats.map((seat) => ({
+        id: `rm:${seat.name}`,
+        group: 'REMOVE',
+        label: `Remove seat [${seat.name}] · ${formatBinding(seat.binding)}`,
+        description: seat.focus ? `Focus: ${seat.focus}` : 'Click to remove seat from preset',
+        value: { action: 'remove_seat' as const, name: seat.name },
+      })),
+      {
+        id: 'show',
+        group: 'INFO',
+        label: 'Show full Council configuration summary',
+        description: `Active preset: ${council.activePreset} (${council.enabledSeatCount} enabled seats)`,
+        value: { action: 'show' },
+      },
+    ];
+
+    const modal = new FuzzyPickerModal(
+      `Council Manager (preset: ${council.activePreset})`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        if (picked.value.action === 'show') {
+          this.renderRoleOverviewNotice('council');
+          this.refreshUi();
+          return;
+        }
+        if (picked.value.action === 'remove_seat') {
+          this.app.roles.removeCouncilSeat(picked.value.name, { domain: this.domain });
+          this.feed.addNotice('ok', `Removed Council seat '${picked.value.name}'.`);
+          this.refreshUi();
+          return;
+        }
+        if (picked.value.action === 'set_master') {
+          const candidates = this.buildCandidateBindingItems({ includeInherit: true });
+          const subModal = new FuzzyPickerModal(
+            'Select Council Master (harness+model)',
+            candidates,
+            (choice) => {
+              this.closeOverlay();
+              try {
+                const updated = this.app.roles.setCouncilMaster(
+                  choice.value.kind === 'inherit' ? null : choice.value.binding,
+                  { domain: this.domain },
+                );
+                this.feed.addNotice(
+                  'ok',
+                  `Council master → ${updated.council?.effectiveMasterLabel ?? 'default'}`,
+                );
+              } catch (err) {
+                this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+              }
+              this.refreshUi();
+            },
+            () => this.closeOverlay(),
+            () => this.tui.requestRender(),
+          );
+          this.openOverlay(subModal, '86%');
+          return;
+        }
+        // add_seat
+        const candidates = this.buildCandidateBindingItems({ includeInherit: false });
+        const subModal = new FuzzyPickerModal(
+          `Add Councillor Seat to '${council.activePreset}'`,
+          candidates,
+          (choice) => {
+            this.closeOverlay();
+            if (choice.value.kind !== 'binding') return;
+            try {
+              const existingNames = new Set(council.seats.map((s) => s.name.toLowerCase()));
+              const defaults = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
+              let seatName = defaults.find((n) => !existingNames.has(n));
+              if (!seatName) {
+                seatName = `seat${council.seats.length + 1}`;
+              }
+              this.app.roles.setCouncilSeat(seatName, choice.value.binding, {
+                domain: this.domain,
+              });
+              this.feed.addNotice(
+                'ok',
+                `Added Council seat [${seatName}] → ${formatBinding(choice.value.binding)}`,
+              );
+            } catch (err) {
+              this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+            }
+            this.refreshUi();
+          },
+          () => this.closeOverlay(),
+          () => this.tui.requestRender(),
+        );
+        this.openOverlay(subModal, '86%');
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+    );
+    this.openOverlay(modal, '88%');
+  }
+
+  private renderRoleOverviewNotice(targetRoleId?: RoleId): void {
+    const roles = targetRoleId
+      ? [this.app.roles.getRoleView(targetRoleId, this.domain)]
+      : this.app.roles.listRoles(this.domain);
+    const lines: string[] = [];
+    for (const r of roles) {
+      const perm = r.permissionPolicy === 'readonly' ? 'readonly' : 'workspace';
+      lines.push(
+        `@${r.id.padEnd(12)} [${perm.padEnd(9)}]  ${r.effectiveLabel}`,
+        `  ${r.spec.name} (${r.spec.titleZh}) — ${r.spec.summary}`,
+      );
+      if (r.council) {
+        lines.push(
+          `  Preset: ${r.council.activePreset} (all: ${r.council.presetNames.join(', ')}) · Master: ${r.council.effectiveMasterLabel}`,
+        );
+        if (r.council.seats.length === 0) {
+          lines.push('  Seats: (none — add via /role council add <name> <harness:id[@model]>)');
+        } else {
+          for (const seat of r.council.seats) {
+            lines.push(
+              `    · [${seat.name}] ${formatBinding(seat.binding)}${seat.focus ? ` (${seat.focus})` : ''}${seat.enabled === false ? ' [disabled]' : ''}`,
+            );
+          }
+        }
+      }
+    }
+    this.feed.addNotice(
+      'info',
+      targetRoleId ? `Role @${targetRoleId}` : 'Specialist Roles & Council (6 Roles)',
+      lines.join('\n'),
+    );
+  }
+
+  private async handleRoleSlashCommand(rest: string): Promise<void> {
+    if (!rest) {
+      this.openRoleStudioPicker();
+      return;
+    }
+    const tokens = rest.split(/\s+/u).filter(Boolean);
+    const sub = (tokens[0] ?? '').toLowerCase();
+
+    if (sub === 'list' || sub === 'ls') {
+      this.renderRoleOverviewNotice();
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'show') {
+      const roleArg = tokens[1];
+      if (!roleArg) {
+        this.renderRoleOverviewNotice();
+      } else {
+        const roleId = this.app.roles.requireRoleId(roleArg);
+        this.renderRoleOverviewNotice(roleId);
+      }
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'set') {
+      const roleArg = tokens[1];
+      const specArg = tokens[2];
+      if (!roleArg || !specArg) {
+        this.feed.addNotice(
+          'warn',
+          'Usage: /role set <orchestrator|explorer|oracle|designer|fixer> <harness:id[@model]|inherit> [--effort <off|low|medium|high>]',
+        );
+        this.refreshUi();
+        return;
+      }
+      const effortIdx = tokens.indexOf('--effort');
+      const effort =
+        effortIdx >= 0 && tokens[effortIdx + 1]
+          ? (tokens[effortIdx + 1] as ReasoningEffort)
+          : undefined;
+      const binding =
+        specArg.toLowerCase() === 'inherit'
+          ? null
+          : {
+              ...parseBindingSpec(specArg),
+              ...(effort ? { reasoningEffort: effort } : {}),
+            };
+      const updated = this.app.roles.setRoleBinding(roleArg, binding, { domain: this.domain });
+      this.feed.addNotice('ok', `Role @${updated.id} → ${updated.effectiveLabel}`);
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'reset') {
+      const target = (tokens[1] ?? '').toLowerCase();
+      if (!target) {
+        this.feed.addNotice('warn', 'Usage: /role reset <role|all>');
+        this.refreshUi();
+        return;
+      }
+      if (target === 'all') {
+        this.app.roles.resetAllRoles(this.domain);
+        this.feed.addNotice('ok', 'Reset all 6 specialist roles and Council seats to defaults.');
+      } else {
+        const updated = this.app.roles.resetRole(target, this.domain);
+        this.feed.addNotice('ok', `Reset @${updated.id} → ${updated.effectiveLabel}`);
+      }
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'council') {
+      const action = (tokens[1] ?? '').toLowerCase();
+      if (!action || action === 'list' || action === 'show') {
+        this.renderRoleOverviewNotice('council');
+        this.refreshUi();
+        return;
+      }
+      if (action === 'presets') {
+        const presets = this.app.roles.listCouncilPresets();
+        const body = presets
+          .map(
+            (p) =>
+              `${p.isActive ? '*' : ' '} ${p.name} (${p.seats.length} seats): ${p.seats.map((s) => `${s.name}=${formatBinding(s.binding)}`).join(', ') || '(empty)'}`,
+          )
+          .join('\n');
+        this.feed.addNotice('info', 'Council Presets', body);
+        this.refreshUi();
+        return;
+      }
+      if (action === 'preset' && tokens[2]) {
+        const updated = this.app.roles.useCouncilPreset(tokens[2], this.domain);
+        this.feed.addNotice('ok', `Council active preset → '${updated.council?.activePreset}'`);
+        this.refreshUi();
+        return;
+      }
+      if (action === 'master' && tokens[2]) {
+        const spec = tokens[2];
+        const binding = spec.toLowerCase() === 'inherit' ? null : parseBindingSpec(spec);
+        const updated = this.app.roles.setCouncilMaster(binding, { domain: this.domain });
+        this.feed.addNotice(
+          'ok',
+          `Council master → ${updated.council?.effectiveMasterLabel ?? 'default'}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if ((action === 'add' || action === 'add-seat') && tokens[2] && tokens[3]) {
+        const seatName = tokens[2];
+        const spec = tokens[3];
+        const presetIdx = tokens.indexOf('--preset');
+        const preset = presetIdx >= 0 ? tokens[presetIdx + 1] : undefined;
+        const effortIdx = tokens.indexOf('--effort');
+        const effort =
+          effortIdx >= 0 && tokens[effortIdx + 1]
+            ? (tokens[effortIdx + 1] as ReasoningEffort)
+            : undefined;
+        const focusIdx = tokens.indexOf('--focus');
+        const focus = focusIdx >= 0 ? tokens.slice(focusIdx + 1).join(' ').trim() : undefined;
+        const binding: AgentBinding = {
+          ...parseBindingSpec(spec),
+          ...(effort ? { reasoningEffort: effort } : {}),
+        };
+        this.app.roles.setCouncilSeat(seatName, binding, {
+          domain: this.domain,
+          ...(preset ? { preset } : {}),
+          ...(focus ? { focus } : {}),
+        });
+        this.feed.addNotice(
+          'ok',
+          `Added Council seat [${seatName}] → ${formatBinding(binding)}${preset ? ` (preset: ${preset})` : ''}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if ((action === 'remove' || action === 'rm' || action === 'remove-seat') && tokens[2]) {
+        const presetIdx = tokens.indexOf('--preset');
+        const preset = presetIdx >= 0 ? tokens[presetIdx + 1] : undefined;
+        const res = this.app.roles.removeCouncilSeat(tokens[2], {
+          domain: this.domain,
+          ...(preset ? { preset } : {}),
+        });
+        this.feed.addNotice(
+          res.removed ? 'ok' : 'warn',
+          res.removed ? `Removed Council seat '${tokens[2]}'.` : `Seat '${tokens[2]}' not found.`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'clear') {
+        const presetIdx = tokens.indexOf('--preset');
+        const preset = presetIdx >= 0 ? tokens[presetIdx + 1] : undefined;
+        this.app.roles.clearCouncilSeats({
+          domain: this.domain,
+          ...(preset ? { preset } : {}),
+        });
+        this.feed.addNotice('ok', 'Cleared Council seats.');
+        this.refreshUi();
+        return;
+      }
+      this.feed.addNotice(
+        'warn',
+        'Usage: /role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] | remove <name> | preset <name> | presets | clear]',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    // Convenience: `/role <roleId>` shows that role's detail
+    const directRole = this.app.roles.requireRoleId(sub);
+    this.renderRoleOverviewNotice(directRole);
+    this.refreshUi();
+  }
+
   private openPlanViewer(): void {
     if (!this.activeTask) {
       this.feed.addNotice('warn', 'No active task selected. Use Ctrl+B Board or /task use <code>.');
@@ -1934,7 +2424,217 @@ export class OrcTuiController {
       return;
     }
 
+    // Direct specialist / Council invocations (`@council`, `@explorer`, `@oracle`, `@designer`, `@fixer`, `@orchestrator`)
+    const roleInvocation = parseRoleInvocation(trimmed);
+    if (roleInvocation) {
+      if (roleInvocation.roleId === 'orchestrator') {
+        this.switchWorkMode('orchestrator');
+        if (roleInvocation.prompt) {
+          await this.sendChatTurn(roleInvocation.prompt);
+        }
+        return;
+      }
+      if (roleInvocation.roleId === 'council') {
+        if (!roleInvocation.prompt) {
+          this.feed.addNotice(
+            'warn',
+            'Usage: @council <question>  (or @council:<preset> <question>)',
+            'Configure seats via /role council add <name> <harness:id[@model]>',
+          );
+          this.refreshUi();
+          return;
+        }
+        await this.runCouncilTurn(roleInvocation.prompt, roleInvocation.preset, trimmed);
+        return;
+      }
+      if (!roleInvocation.prompt) {
+        const spec = BUILT_IN_ROLE_SPECS[roleInvocation.roleId];
+        this.feed.addNotice(
+          'warn',
+          `Usage: @${roleInvocation.roleId} <prompt>`,
+          `${spec.name} (${spec.titleZh}): ${spec.summary}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      await this.runSpecialistTurn(roleInvocation.roleId, roleInvocation.prompt, trimmed);
+      return;
+    }
+
     await this.sendChatTurn(trimmed);
+  }
+
+  private async runSpecialistTurn(
+    roleId: RoleId,
+    prompt: string,
+    displayInput: string,
+  ): Promise<void> {
+    const spec = BUILT_IN_ROLE_SPECS[roleId];
+    const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), prompt);
+    const knownSkills =
+      this.workspaceSnapshot?.skills ??
+      (prompt.includes(SKILL_INVOKE_PREFIX)
+        ? await this.app.workspace.listSkills(this.currentCwd())
+        : []);
+    const mentionedSkills = extractSkillMentionNames(
+      prompt,
+      new Set(knownSkills.map((s) => s.name)),
+    );
+
+    this.feed.addUserMessage(
+      displayInput,
+      this.currentTrackMode(),
+      atRes.references.map((r) => r.relPath),
+      mentionedSkills,
+    );
+
+    const roleView = this.app.roles.getRoleView(roleId, this.domain);
+    const feedItem = this.feed.startAssistantMessage(`@${roleId} · ${roleView.effectiveLabel}`);
+    const onEvent = this.attachStreamToFeedItem(feedItem);
+    const onAskPermission = this.createPermissionPrompt();
+
+    const ac = new AbortController();
+    this.activeAbort = ac;
+    const startedAt = Date.now();
+    this.setBusy(true, `${spec.name} (${spec.titleZh})`);
+
+    try {
+      const res = await this.app.delegations.runSpecialist(roleId, prompt, {
+        domainSlug: this.domain.slug,
+        cwd: this.currentCwd(),
+        parentSessionId: this.currentSessionId(),
+        persistToSessionId: this.currentSessionId(),
+        displayInput,
+        ...(this.activeTask ? { taskId: this.activeTask.id } : {}),
+        mode: 'direct',
+        permissionMode: this.permissionMode,
+        reasoningEffort: this.reasoningEffort,
+        injectWorkspaceContext: this.injectWorkspaceContext,
+        signal: ac.signal,
+        onEvent,
+        onAskPermission,
+        onStateChanged: () => this.refreshUi(),
+      });
+      feedItem.agentLabel = `@${roleId} · ${res.bindingLabel}`;
+      if (!feedItem.text && res.content) feedItem.text = res.content;
+      if (!feedItem.thinking && res.thinking) feedItem.thinking = res.thinking;
+      const totalTok =
+        res.usage.totalTokens ?? ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
+      if (totalTok > 0) feedItem.tokens = totalTok;
+      feedItem.durationMs = Date.now() - startedAt;
+      feedItem.warnings.push(...res.warnings);
+      feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+    } catch (err) {
+      feedItem.durationMs = Date.now() - startedAt;
+      if (ac.signal.aborted) {
+        feedItem.status = 'cancelled';
+      } else {
+        feedItem.status = 'error';
+        feedItem.errorMessage = formatAgentErrorMessage(
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
+  private async runCouncilTurn(
+    prompt: string,
+    preset: string | undefined,
+    displayInput: string,
+  ): Promise<void> {
+    const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), prompt);
+    this.feed.addUserMessage(
+      displayInput,
+      this.currentTrackMode(),
+      atRes.references.map((r) => r.relPath),
+    );
+
+    const councilView = this.app.roles.getRoleView('council', this.domain);
+    const presetLabel = preset ?? councilView.council?.activePreset ?? 'default';
+    const feedItem = this.feed.startAssistantMessage(`@council:${presetLabel}`);
+    const onMasterEvent = this.attachStreamToFeedItem(feedItem);
+
+    const ac = new AbortController();
+    this.activeAbort = ac;
+    const startedAt = Date.now();
+    let completedSeats = 0;
+    let totalSeats = councilView.council?.enabledSeatCount ?? 0;
+    this.setBusy(true, `Council:${presetLabel} querying seats…`);
+
+    try {
+      const res = await this.app.delegations.runCouncil(prompt, {
+        domainSlug: this.domain.slug,
+        cwd: this.currentCwd(),
+        parentSessionId: this.currentSessionId(),
+        persistToSessionId: this.currentSessionId(),
+        displayInput,
+        ...(this.activeTask ? { taskId: this.activeTask.id } : {}),
+        ...(preset ? { preset } : {}),
+        reasoningEffort: this.reasoningEffort,
+        injectWorkspaceContext: this.injectWorkspaceContext,
+        signal: ac.signal,
+        onSeatStart: (seat, bindingLabel) => {
+          totalSeats = Math.max(totalSeats, feedItem.tools.length + 1);
+          feedItem.tools.push({
+            id: `seat:${seat.name}`,
+            name: `seat[${seat.name}]`,
+            title: `${bindingLabel}${seat.focus ? ` (${seat.focus})` : ''}`,
+            status: 'running',
+            startedAt: Date.now(),
+          });
+          this.composer.updateStatus({
+            busyLabel: `Council:${presetLabel} (${completedSeats}/${totalSeats} seats)`,
+          });
+          this.tui.requestRender();
+        },
+        onSeatFinish: (seatRes) => {
+          completedSeats += 1;
+          const card = feedItem.tools.find((t) => t.id === `seat:${seatRes.name}`);
+          if (card) {
+            card.status = seatRes.status === 'completed' ? 'ok' : 'error';
+            card.durationMs = seatRes.durationMs;
+            card.output = seatRes.content ?? seatRes.error ?? seatRes.status;
+          }
+          this.composer.updateStatus({
+            busyLabel: `Council:${presetLabel} (${completedSeats}/${Math.max(totalSeats, completedSeats)} seats)`,
+          });
+          this.tui.requestRender();
+        },
+        onMasterStart: (masterLabel, okCount, allCount) => {
+          this.composer.updateStatus({
+            busyLabel: `Council Master (${okCount}/${allCount}) · ${masterLabel}`,
+          });
+          this.tui.requestRender();
+        },
+        onMasterEvent,
+        onStateChanged: () => this.refreshUi(),
+      });
+
+      const okSeats = res.payload.seats.filter((s) => s.status === 'completed').length;
+      feedItem.agentLabel = `@council:${res.payload.preset} (${okSeats}/${res.payload.seats.length} seats -> ${res.payload.masterLabel})`;
+      if (!feedItem.text && res.content) feedItem.text = res.content;
+      if (!feedItem.thinking && res.thinking) feedItem.thinking = res.thinking;
+      const totalTok =
+        res.usage.totalTokens ?? ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
+      if (totalTok > 0) feedItem.tokens = totalTok;
+      feedItem.durationMs = Date.now() - startedAt;
+      feedItem.warnings.push(...res.warnings);
+      feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+    } catch (err) {
+      feedItem.durationMs = Date.now() - startedAt;
+      if (ac.signal.aborted) {
+        feedItem.status = 'cancelled';
+      } else {
+        feedItem.status = 'error';
+        feedItem.errorMessage = formatAgentErrorMessage(
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    } finally {
+      this.setBusy(false);
+    }
   }
 
   private async runLocalShellCommand(command: string, inject: boolean): Promise<void> {
@@ -2191,6 +2891,26 @@ export class OrcTuiController {
           }
           this.feed.addNotice('info', 'orc Mission Deck Help', bodyLines.join('\n'));
           this.refreshUi();
+          return;
+        }
+
+        case 'role':
+        case 'roles': {
+          await this.handleRoleSlashCommand(rest);
+          return;
+        }
+
+        case 'council': {
+          if (!rest) {
+            this.feed.addNotice(
+              'warn',
+              'Usage: /council <question>  (or @council <question>)',
+              'Configure Council seats via /role council add <name> <harness:id[@model]>',
+            );
+            this.refreshUi();
+            return;
+          }
+          await this.runCouncilTurn(rest, undefined, `/council ${rest}`);
           return;
         }
 
@@ -3171,9 +3891,29 @@ export class OrcTuiController {
             await this.openAgentPicker(key);
             return;
           }
+          const parsedRole = parseRoleAssignReference(spec);
+          if (parsedRole) {
+            const updated = this.app.orchestrator.assignSubtaskRole(
+              this.activeTask.id,
+              key,
+              parsedRole,
+            );
+            const roleView = this.app.roles.getRoleView(parsedRole, this.domain);
+            this.feed.addNotice(
+              'ok',
+              `Assigned ${updated.key} → role:${parsedRole} (${roleView.effectiveLabel})`,
+            );
+            this.refreshUi();
+            return;
+          }
           const nextBinding =
             spec === 'inherit' ? null : parseBindingSpec(spec, { permissionMode: this.permissionMode });
-          const updated = this.app.orchestrator.assignSubtask(this.activeTask.id, key, nextBinding);
+          const updated = this.app.orchestrator.assignSubtask(
+            this.activeTask.id,
+            key,
+            nextBinding,
+            ...(spec === 'inherit' ? [{ roleId: null }] : []),
+          );
           this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
           this.refreshUi();
           return;
