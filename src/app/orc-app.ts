@@ -7,10 +7,12 @@ import { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
 import { AgentService } from './agent-service.js';
 import { ChatService } from './chat-service.js';
+import { CheckpointService } from './checkpoint-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
 import { Orchestrator } from './orchestrator.js';
 import { PlannerService } from './planner-service.js';
+import { TodoService } from './todo-service.js';
 import { WorkspaceService } from './workspace-service.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
@@ -33,6 +35,8 @@ export class OrcApp {
   readonly agents: AgentService;
   readonly chat: ChatService;
   readonly planner: PlannerService;
+  readonly todos: TodoService;
+  readonly checkpoints: CheckpointService;
   readonly orchestrator: Orchestrator;
   readonly workspace: WorkspaceService;
   readonly diagnostics: DiagnosticsService;
@@ -61,6 +65,8 @@ export class OrcApp {
     );
     this.chat = new ChatService(this.store, this.domains, this.agents, this.bridge, this.workspace);
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
+    this.todos = new TodoService(this.store);
+    this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
     this.orchestrator = new Orchestrator(this.store, this.agents, this.chat, this.planner);
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
   }

@@ -18,6 +18,7 @@ import {
   type Subtask,
   type Task,
   type TaskPlan,
+  type WorkerEntry,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { ChatService, SendMessageResult } from './chat-service.js';
@@ -627,5 +628,79 @@ export class Orchestrator {
       error: null,
       finishedAt: new Date().toISOString(),
     });
+  }
+
+  /**
+   * Lists Worker bindings (Task / Subtask ↔ Agent + Model) and latest run state
+   * for the Workers board and Orchestrator inspection.
+   */
+  listWorkers(options?: { readonly domainSlug?: string; readonly taskRef?: string }): WorkerEntry[] {
+    const tasks = options?.taskRef
+      ? [this.planner.getTask(options.taskRef)]
+      : this.planner.listTasks(options?.domainSlug);
+
+    const entries: WorkerEntry[] = [];
+    for (const task of tasks) {
+      const domain = this.store.getDomainById(task.domainId);
+      const subtasks = this.store.listSubtasks(task.id);
+      const resolveLabel = (binding?: AgentBinding): string => {
+        if (binding) return formatBinding(binding);
+        if (!domain) return '(inherited)';
+        try {
+          const r = this.agents.resolveBinding({ domain });
+          return `${formatBinding(r.binding)} (inherited)`;
+        } catch {
+          return '(unconfigured)';
+        }
+      };
+
+      if (subtasks.length === 0) {
+        const orchSession = this.store.getSession(task.orchestratorSessionId);
+        const lastRun = this.store.listRuns({ taskId: task.id, limit: 1 })[0];
+        entries.push({
+          id: `${task.code}/orchestrator`,
+          role: 'orchestrator',
+          domainId: task.domainId,
+          taskId: task.id,
+          taskCode: task.code,
+          taskTitle: task.title,
+          taskStatus: task.status,
+          status: task.status,
+          dependsOn: [],
+          ...(orchSession?.binding ? { binding: orchSession.binding } : {}),
+          effectiveAgentLabel: resolveLabel(orchSession?.binding),
+          attempts: lastRun ? 1 : 0,
+          ...(lastRun ? { lastRun } : {}),
+        });
+        continue;
+      }
+
+      for (const sub of subtasks) {
+        const lastRun = this.store.listRuns({ subtaskId: sub.id, limit: 1 })[0];
+        entries.push({
+          id: `${task.code}/${sub.key}`,
+          role: 'subtask',
+          domainId: task.domainId,
+          taskId: task.id,
+          taskCode: task.code,
+          taskTitle: task.title,
+          taskStatus: task.status,
+          subtaskId: sub.id,
+          subtaskKey: sub.key,
+          subtaskTitle: sub.title,
+          status: sub.status,
+          dependsOn: sub.dependsOn,
+          ...(sub.binding ? { binding: sub.binding } : {}),
+          effectiveAgentLabel: resolveLabel(sub.binding),
+          attempts: sub.attempts,
+          ...(sub.error ? { error: sub.error } : {}),
+          ...(sub.summary ? { summary: sub.summary } : {}),
+          ...(lastRun ? { lastRun } : {}),
+          ...(sub.startedAt ? { startedAt: sub.startedAt } : {}),
+          ...(sub.finishedAt ? { finishedAt: sub.finishedAt } : {}),
+        });
+      }
+    }
+    return entries;
   }
 }

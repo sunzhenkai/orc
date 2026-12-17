@@ -3,6 +3,9 @@ import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
 export type PermissionMode = 'readonly' | 'ask' | 'auto';
 export type ProviderKind = 'openai-compatible' | 'anthropic';
 export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
+export type ConversationMode = 'chat' | 'orchestrator';
+export type WorkMode = ConversationMode | 'board';
+export type BoardTab = 'tasks' | 'todos' | 'workers';
 
 export interface AgentBinding {
   readonly harnessKind: HarnessKind;
@@ -28,6 +31,8 @@ export interface UiPreferences {
   readonly expandDetails: boolean;
   readonly activeProviderId?: string;
   readonly llmHarnessKind: LlmHarnessKind;
+  readonly workMode: ConversationMode;
+  readonly lastBoardTab?: BoardTab;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
@@ -36,6 +41,8 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   injectWorkspaceContext: true,
   expandDetails: false,
   llmHarnessKind: 'native',
+  workMode: 'chat',
+  lastBoardTab: 'tasks',
 };
 
 export interface Domain {
@@ -100,7 +107,7 @@ export interface CreateProviderInput {
   readonly enabled?: boolean;
 }
 
-export type SessionKind = 'chat' | 'task_orchestrator' | 'subtask';
+export type SessionKind = 'chat' | 'orchestrator' | 'task_orchestrator' | 'subtask';
 
 export interface Session {
   readonly id: string;
@@ -225,6 +232,95 @@ export interface RunEventRecord {
   readonly type: string;
   readonly payload: Record<string, unknown>;
   readonly createdAt: string;
+}
+
+export type TodoScopeType = 'task' | 'session';
+export type TodoStatus = 'pending' | 'in_progress' | 'completed' | 'blocked' | 'cancelled';
+
+export interface TodoItem {
+  readonly id: string;
+  readonly scopeType: TodoScopeType;
+  readonly scopeId: string;
+  readonly parentId?: string;
+  readonly position: number;
+  readonly title: string;
+  readonly status: TodoStatus;
+  readonly note?: string;
+  readonly ownerSubtaskKey?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TodoTreeNode extends TodoItem {
+  readonly depth: number;
+  readonly children: readonly TodoTreeNode[];
+}
+
+export interface TodoTreeInput {
+  readonly id?: string;
+  readonly title: string;
+  readonly status?: TodoStatus;
+  readonly note?: string;
+  readonly ownerSubtaskKey?: string;
+  readonly children?: readonly TodoTreeInput[];
+}
+
+export interface TodoSummary {
+  readonly total: number;
+  readonly pending: number;
+  readonly inProgress: number;
+  readonly completed: number;
+  readonly blocked: number;
+  readonly cancelled: number;
+}
+
+export type TaskLifecycleStage =
+  | 'intent'
+  | 'planning'
+  | 'plan_review'
+  | 'splitting'
+  | 'executing'
+  | 'paused'
+  | 'verifying'
+  | 'completed'
+  | 'failed';
+
+export interface TaskCheckpoint {
+  readonly id: string;
+  readonly taskId: string;
+  readonly version: number;
+  readonly stage: TaskLifecycleStage;
+  readonly confirmedIntent?: string;
+  readonly criterion?: string;
+  readonly decisions: readonly string[];
+  readonly blockers: readonly string[];
+  readonly nextAction: string;
+  readonly contextSummary: string;
+  readonly activeSubtaskKeys: readonly string[];
+  readonly createdAt: string;
+}
+
+export interface WorkerEntry {
+  readonly id: string;
+  readonly role: 'orchestrator' | 'subtask';
+  readonly domainId: string;
+  readonly taskId: string;
+  readonly taskCode: string;
+  readonly taskTitle: string;
+  readonly taskStatus: TaskStatus;
+  readonly subtaskId?: string;
+  readonly subtaskKey?: string;
+  readonly subtaskTitle?: string;
+  readonly status: SubtaskStatus | TaskStatus;
+  readonly dependsOn: readonly string[];
+  readonly binding?: AgentBinding;
+  readonly effectiveAgentLabel: string;
+  readonly attempts: number;
+  readonly error?: string;
+  readonly summary?: string;
+  readonly lastRun?: RunRecord;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
 }
 
 export interface OrcSettingsBundle {
