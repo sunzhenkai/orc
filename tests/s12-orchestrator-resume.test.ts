@@ -91,8 +91,10 @@ describe('Slice 3: Orchestrator sage mode, full lifecycle & cross-restart breakp
 
     // ---- Process #1: Create task, plan, approve, split, assign distinct workers, run S1, crash mid-S2 ----
     let createdTaskCode = '';
+    let subtaskSawPermissionPrompt = false;
     const bridge1 = new FakeBridge(async (req) => {
       if (req.input.includes('# Subtask Execution Brief:')) {
+        subtaskSawPermissionPrompt = Boolean(req.onAskPermission);
         executedSubtaskPrompts.push(req.input);
         return {
           text: '## Summary\nBuilt checkpoint store cleanly.\n\nARTIFACTS: src/checkpoint.ts',
@@ -234,7 +236,9 @@ describe('Slice 3: Orchestrator sage mode, full lifecycle & cross-restart breakp
         sessionId: orchSession.id,
         agentMode: 'orchestrator',
         input: '帮我给 orc 加上断点续作能力',
+        onAskPermission: async () => 'allow_once',
       });
+      expect(subtaskSawPermissionPrompt).toBe(true);
 
       // Simulate an abrupt process crash while S2 was marked 'running'
       const task = app1.planner.getTask(createdTaskCode);

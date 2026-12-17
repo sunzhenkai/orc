@@ -721,6 +721,10 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               permissionMode: ctx.permissionMode,
               continueOnError: args['continueOnError'] === true,
               signal: toolCtx.signal,
+              ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+              onSubtaskStart: () => ctx.processControl?.onStateChanged?.(),
+              onSubtaskFinish: () => ctx.processControl?.onStateChanged?.(),
+              onSubtaskError: () => ctx.processControl?.onStateChanged?.(),
             });
             ctx.processControl?.onStateChanged?.();
             return {
@@ -770,6 +774,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             const res = await app.orchestrator.runSubtask(ref, key, {
               permissionMode: ctx.permissionMode,
               signal: toolCtx.signal,
+              callbacks: {
+                ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+                onSubtaskStart: () => ctx.processControl?.onStateChanged?.(),
+                onSubtaskFinish: () => ctx.processControl?.onStateChanged?.(),
+                onSubtaskError: () => ctx.processControl?.onStateChanged?.(),
+              },
             });
             ctx.processControl?.onStateChanged?.();
             return {
@@ -820,6 +830,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 : {}),
               permissionMode: ctx.permissionMode,
               signal: toolCtx.signal,
+              callbacks: {
+                ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+                onSubtaskStart: () => ctx.processControl?.onStateChanged?.(),
+                onSubtaskFinish: () => ctx.processControl?.onStateChanged?.(),
+                onSubtaskError: () => ctx.processControl?.onStateChanged?.(),
+              },
             });
             ctx.processControl?.onStateChanged?.();
             return {

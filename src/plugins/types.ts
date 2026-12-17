@@ -1,4 +1,5 @@
 import type { HarnessTool } from 'harnix';
+import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type {
   BoardTab,
   ConversationMode,
@@ -85,6 +86,7 @@ export interface AgentPluginContext {
   readonly cwd: string;
   readonly permissionMode: PermissionMode;
   readonly processControl?: OrcProcessControlPort;
+  readonly onAskPermission?: InteractivePermissionPrompt;
 }
 
 export interface RegisteredPluginTool extends HarnessTool {
