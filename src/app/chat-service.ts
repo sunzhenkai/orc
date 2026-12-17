@@ -126,6 +126,43 @@ export class ChatService {
     return this.store.listSessions(domain.id, 'chat');
   }
 
+  createOrchestratorSession(options?: {
+    readonly domainSlug?: string;
+    readonly title?: string;
+    readonly taskId?: string;
+    readonly binding?: AgentBinding;
+    readonly cwd?: string;
+  }): Session {
+    const domain = this.domains.resolve(options?.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options?.cwd);
+    return this.store.createSession({
+      domainId: domain.id,
+      kind: 'orchestrator',
+      ...(options?.taskId ? { taskId: options.taskId } : {}),
+      title: options?.title?.trim() || 'Orchestrator',
+      ...(options?.binding ? { binding: options.binding } : {}),
+      cwd,
+    });
+  }
+
+  getOrCreateOrchestratorSession(domain: Domain, cwd?: string): Session {
+    const existing = this.store.listSessions(domain.id, 'orchestrator')[0];
+    if (existing) return existing;
+    return this.createOrchestratorSession({
+      domainSlug: domain.slug,
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+
+  listOrchestratorSessions(domainSlug?: string): Session[] {
+    const domain = this.domains.resolve(domainSlug);
+    return this.store.listSessions(domain.id, 'orchestrator');
+  }
+
+  bindSessionTask(sessionId: string, taskId: string | null): Session {
+    return this.store.updateSession(sessionId, { taskId });
+  }
+
   getSession(sessionId: string): Session {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error(`Session '${sessionId}' not found`);

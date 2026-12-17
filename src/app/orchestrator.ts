@@ -17,11 +17,13 @@ import {
   type RunRecord,
   type Subtask,
   type Task,
+  type TaskCheckpoint,
   type TaskPlan,
   type WorkerEntry,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { ChatService, SendMessageResult } from './chat-service.js';
+import type { CheckpointService, TaskResumeSnapshot } from './checkpoint-service.js';
 import type { PlannerService } from './planner-service.js';
 
 const SplitSubtaskSchema = z.object({
@@ -108,6 +110,7 @@ export class Orchestrator {
     private readonly agents: AgentService,
     private readonly chat: ChatService,
     private readonly planner: PlannerService,
+    private readonly checkpoints?: CheckpointService,
   ) {}
 
   getOverview(taskRef: string): TaskOverview {
@@ -533,10 +536,112 @@ export class Orchestrator {
           : 'paused';
 
     const updatedTask = this.store.updateTask(task.id, { status: finalTaskStatus });
+    if (this.checkpoints) {
+      const doneCount = finalSubtasks.filter(
+        (s) => s.status === 'completed' || s.status === 'skipped',
+      ).length;
+      const latest = this.store.getLatestTaskCheckpoint(task.id);
+      const nextAction =
+        finalTaskStatus === 'completed'
+          ? 'All subtasks completed; verify acceptance criteria and summarize.'
+          : finalTaskStatus === 'failed'
+            ? `Inspect failed subtask(s): ${failedKeys.join(', ')} and retry or reassign worker.`
+            : 'Resume remaining subtasks from breakpoint.';
+      this.checkpoints.saveCheckpoint(task.id, {
+        stage:
+          finalTaskStatus === 'completed'
+            ? 'completed'
+            : finalTaskStatus === 'failed'
+              ? 'failed'
+              : 'paused',
+        ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+        ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+        decisions: latest?.decisions ?? [],
+        blockers:
+          failedKeys.length > 0
+            ? failedKeys.map((k) => {
+                const sub = finalSubtasks.find((s) => s.key === k);
+                return `[${k}] ${sub?.error ?? 'failed'}`;
+              })
+            : [],
+        nextAction,
+        contextSummary: `DAG run finished (${finalTaskStatus}): ${doneCount}/${finalSubtasks.length} subtask(s) completed.`,
+      });
+    }
     return {
       task: updatedTask,
       subtasks: finalSubtasks,
       failedKeys,
+    };
+  }
+
+  /**
+   * Pauses a task cleanly and records a persistent breakpoint checkpoint.
+   */
+  pauseTask(
+    taskRef: string,
+    reason?: string,
+  ): { readonly task: Task; readonly checkpoint?: TaskCheckpoint } {
+    const task = this.planner.getTask(taskRef);
+    const subtasks = this.store.listSubtasks(task.id);
+    for (const sub of subtasks) {
+      if (sub.status === 'running' || sub.status === 'waiting_approval') {
+        this.store.updateSubtask(sub.id, { status: 'ready' });
+      }
+    }
+    const updated = this.store.updateTask(task.id, { status: 'paused' });
+    const latest = this.store.getLatestTaskCheckpoint(task.id);
+    const checkpoint = this.checkpoints?.saveCheckpoint(task.id, {
+      stage: 'paused',
+      ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+      ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+      decisions: latest?.decisions ?? [],
+      blockers: reason?.trim() ? [reason.trim()] : latest?.blockers ?? [],
+      nextAction: latest?.nextAction || 'Resume task from paused breakpoint.',
+      contextSummary: reason?.trim()
+        ? `Task paused: ${reason.trim()}`
+        : latest?.contextSummary || `Paused task ${task.code}.`,
+    });
+    return {
+      task: updated,
+      ...(checkpoint ? { checkpoint } : {}),
+    };
+  }
+
+  /**
+   * Recovers any stale running/waiting_approval subtasks left after interruption/restart
+   * and returns the complete breakpoint resume snapshot.
+   */
+  resumeTask(
+    taskRef: string,
+    options?: { readonly resetFailed?: boolean },
+  ): TaskResumeSnapshot & { readonly recoveredSubtaskKeys: readonly string[] } {
+    const task = this.planner.getTask(taskRef);
+    const subtasks = this.store.listSubtasks(task.id);
+    const recoveredSubtaskKeys: string[] = [];
+
+    for (const sub of subtasks) {
+      if (
+        sub.status === 'running' ||
+        sub.status === 'waiting_approval' ||
+        (options?.resetFailed && sub.status === 'failed')
+      ) {
+        this.store.updateSubtask(sub.id, { status: 'ready', error: null });
+        recoveredSubtaskKeys.push(sub.key);
+      }
+    }
+
+    if (task.status === 'running' && recoveredSubtaskKeys.length > 0) {
+      this.store.updateTask(task.id, { status: 'paused' });
+    }
+
+    if (!this.checkpoints) {
+      throw new Error('CheckpointService is not initialized on Orchestrator.');
+    }
+    const snapshot = this.checkpoints.buildResumeSnapshot(task.id);
+    return {
+      ...snapshot,
+      recoveredSubtaskKeys,
     };
   }
 
@@ -621,13 +726,21 @@ export class Orchestrator {
     if (!subtask) {
       throw new Error(`Subtask '${subtaskKey}' not found in task '${task.code}'.`);
     }
-    return this.store.updateSubtask(subtask.id, {
+    const updated = this.store.updateSubtask(subtask.id, {
       status: 'completed',
       summary: summary.trim(),
       artifacts,
       error: null,
       finishedAt: new Date().toISOString(),
     });
+    const allSubs = this.store.listSubtasks(task.id);
+    if (
+      allSubs.length > 0 &&
+      allSubs.every((s) => s.status === 'completed' || s.status === 'skipped')
+    ) {
+      this.store.updateTask(task.id, { status: 'completed' });
+    }
+    return updated;
   }
 
   /**
