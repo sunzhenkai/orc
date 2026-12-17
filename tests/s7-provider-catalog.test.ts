@@ -353,4 +353,89 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       await app.close();
     }
   });
+
+  it('auto-discovers and connects antigravity on cold-start `/agent antigravity` before opening Ctrl+G', async () => {
+    const orcHome = await makeTempDir('orc-agent-agy-cold-');
+    const bridge = new FakeBridge();
+    bridge.discoverLocalAcpAgents = async () => [
+      {
+        id: 'antigravity',
+        name: 'Antigravity',
+        description: 'Google Antigravity CLI (agy) with native ACP mode',
+        status: 'ready',
+        acpCommand: 'agy',
+        acpArgs: ['acp'],
+        resolvedCommand: '/home/test/.local/bin/agy',
+        resolvedCliPath: '/home/test/.local/bin/agy',
+        configDirFound: true,
+        installHint: 'https://antigravity.google/docs/getting-started',
+        canAutoInstall: false,
+        suggestedEntry: {
+          id: 'antigravity',
+          name: 'Antigravity',
+          enabled: true,
+          command: '/home/test/.local/bin/agy',
+          args: ['acp'],
+          envPassthrough: ['PATH', 'HOME', 'LANG'],
+          cwdPolicy: 'workspace',
+          initTimeoutMs: 30000,
+          promptTimeoutMs: 600000,
+          idleTimeoutMs: 120000,
+          permission: {
+            mode: 'ask',
+            allowRead: true,
+            allowSearch: true,
+            allowFetch: false,
+            allowWrite: false,
+            allowExecute: false,
+          },
+        },
+      },
+    ];
+    bridge.probeAcpModels = async () => ({
+      currentModelId: 'gemini-4-neon',
+      availableModels: [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+      ],
+      source: 'config_option',
+      configId: 'model',
+    });
+
+    const app = createOrcApp({ orcHome, homeDir: orcHome, bridge });
+    try {
+      const term = makeFakeTerminal();
+      // Do NOT call refreshWorkspaceAndDiagnostics() or Ctrl+G first — simulate cold-start `/agent antigravity`
+      const ctrl = new OrcTuiController(app, { cwd: orcHome, terminal: term });
+      ctrl.tui.start();
+
+      let capturedModal: FuzzyPickerModal<string> | undefined;
+      const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
+      ctrl.tui.showOverlay = ((comp, opts) => {
+        if (comp instanceof FuzzyPickerModal) {
+          capturedModal = comp as FuzzyPickerModal<string>;
+        }
+        return origShow(comp, opts);
+      }) as typeof ctrl.tui.showOverlay;
+
+      await ctrl.handleSubmit('/agent antigravity');
+      const settings = app.agents.getHarnixSettings();
+      expect(settings.defaultKind).toBe('acp');
+      expect(settings.acp.defaultAgentId).toBe('antigravity');
+      expect(settings.acp.agents['antigravity']?.enabled).toBe(true);
+      expect(settings.acp.agents['antigravity']?.args).toEqual(['acp']);
+
+      await ctrl.handleSubmit('/model');
+      expect(capturedModal).toBeDefined();
+      const modelPickerText = stripAnsi(capturedModal!.render(100).join('\n'));
+      expect(modelPickerText).toContain('Select Model (acp:antigravity)');
+      expect(modelPickerText).toContain('gemini-4-neon');
+      expect(modelPickerText).toContain('gemini-4-carbon');
+      ctrl.tui.hideOverlay();
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
 });
