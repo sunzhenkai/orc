@@ -644,6 +644,7 @@ export class OrcTuiController {
           cwd: this.currentCwd(),
           permissionMode: this.permissionMode,
           processControl: this.buildProcessControlPort(),
+          onAskPermission: this.createPermissionPrompt(),
         }),
         onAskPermission: () => this.createPermissionPrompt(),
       });

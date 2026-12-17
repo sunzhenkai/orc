@@ -295,6 +295,7 @@ export class ChatService {
             cwd: session.cwd,
             permissionMode: resolved.binding.permissionMode ?? options.permissionMode ?? 'ask',
             ...(options.processControl ? { processControl: options.processControl } : {}),
+            ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
           })
         : undefined;
 
