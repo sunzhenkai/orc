@@ -373,9 +373,9 @@ export class ComposerDockComponent implements Component, Focusable {
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(40, width);
-    const innerWidth = Math.max(10, safeWidth - 4); // '│ ' + body + ' │'
-    const contentAvail = Math.max(6, innerWidth - 2); // reserve 2 cols for '› '
+    const safeWidth = Math.max(12, width);
+    const innerWidth = Math.max(6, safeWidth - 4); // '│ ' + body + ' │'
+    const contentAvail = Math.max(4, innerWidth - 2); // reserve 2 cols for '› '
     const track = getTrackStyle(this.status.mode);
 
     const rawLines = this.editor.render(contentAvail);

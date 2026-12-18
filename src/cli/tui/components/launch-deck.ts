@@ -62,7 +62,7 @@ export class LaunchDeckComponent implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(44, width);
+    const safeWidth = Math.max(12, width);
     const {
       version,
       conversationMode = 'chat',

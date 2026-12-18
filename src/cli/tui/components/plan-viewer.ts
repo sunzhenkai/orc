@@ -1,5 +1,6 @@
 import { Markdown, matchesKey, type Component } from '@mariozechner/pi-tui';
 import type { Task, TaskPlan } from '../../../domain/types.js';
+import type { HeightAwareOverlay } from '../layout-safety.js';
 import { buildMarkdownTheme, fitWidth, palette, renderPanel } from '../theme.js';
 
 export type PlanViewerAction = 'approve' | 'revise' | 'close';
@@ -17,10 +18,11 @@ const mdTheme = buildMarkdownTheme();
 /**
  * 4-Section Structured Plan Reviewer overlay (Ctrl+P / /plan show).
  */
-export class PlanViewerComponent implements Component {
+export class PlanViewerComponent implements Component, HeightAwareOverlay {
   private activeTab = 0;
   private scrollOffset = 0;
   private lastBodyHeight = 16;
+  private maxHeightProvider: (() => number) | undefined;
 
   constructor(
     private readonly task: Task,
@@ -28,6 +30,10 @@ export class PlanViewerComponent implements Component {
     private readonly onAction: (action: PlanViewerAction) => void,
     private readonly onChange: () => void,
   ) {}
+
+  setMaxHeightProvider(getMaxHeight: () => number): void {
+    this.maxHeightProvider = getMaxHeight;
+  }
 
   invalidate(): void {
     // Re-rendered dynamically
@@ -101,8 +107,10 @@ export class PlanViewerComponent implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(54, width);
-    const innerWidth = safeWidth - 4;
+    const safeWidth = Math.max(12, width);
+    const padX = safeWidth >= 20 ? 1 : 0;
+    const innerWidth = Math.max(4, safeWidth - 2 - padX * 2);
+    const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 24;
 
     const tabBar = TABS.map((t, idx) =>
       idx === this.activeTab ? palette.amberPill(` ${t.label} `) : palette.subtle(` ${t.label} `),
@@ -110,7 +118,8 @@ export class PlanViewerComponent implements Component {
 
     const md = new Markdown(this.currentMarkdown(), 0, 0, mdTheme, { color: palette.ink });
     const contentLines = md.render(innerWidth);
-    const maxViewport = 20;
+    // Overhead: top/bottom border (2) + tabBar (1) + divider (1) = 4
+    const maxViewport = Math.max(3, Math.min(20, maxTotalHeight - 4));
     this.lastBodyHeight = maxViewport;
     const maxOffset = Math.max(0, contentLines.length - maxViewport);
     if (this.scrollOffset > maxOffset) this.scrollOffset = maxOffset;
@@ -141,7 +150,7 @@ export class PlanViewerComponent implements Component {
       rightTitle: scrollTag,
       leftFooter: `${palette.muted('0-4/←→')} ${palette.subtle('section')}  ${palette.muted('↑↓')} ${palette.subtle('scroll')}  ${palette.ok('[A] approve')}  ${palette.task('[R] revise')}  ${palette.subtle('[Esc] close')}`,
       borderFn: palette.task,
-      paddingX: 1,
+      paddingX: padX,
       opaqueBg: true,
     });
   }

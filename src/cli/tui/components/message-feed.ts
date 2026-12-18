@@ -9,6 +9,7 @@ import {
   getTrackStyle,
   palette,
   renderPanel,
+  sanitizeInlineText,
   type TrackMode,
 } from '../theme.js';
 import { highlightSkillTokensInPlainText } from './composer-dock.js';
@@ -241,7 +242,7 @@ export class MessageFeedComponent implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(40, width);
+    const safeWidth = Math.max(10, width);
     const out: string[] = [];
 
     for (const item of this.items) {
@@ -376,7 +377,7 @@ export class MessageFeedComponent implements Component {
     return renderPanel({
       width,
       lines: panelLines,
-      leftTitle: `${palette.bold(palette.task('$'))} ${palette.ink(item.command)}`,
+      leftTitle: `${palette.bold(palette.task('$'))} ${palette.ink(sanitizeInlineText(item.command))}`,
       rightTitle: `${statusBadge}${durPart}${injectPart}`,
       borderFn: item.exitCode && item.exitCode !== 0 ? palette.err : palette.border,
       paddingX: 1,
@@ -432,7 +433,8 @@ export class MessageFeedComponent implements Component {
               ? palette.ok('✓')
               : palette.err('✗');
         const arrow = this.expandDetails ? palette.subtle('▾') : palette.subtle('▸');
-        const argPreview = tool.title ?? formatCompactJson(tool.input, 56);
+        const safeToolName = sanitizeInlineText(tool.name);
+        const argPreview = tool.title ? sanitizeInlineText(tool.title) : formatCompactJson(tool.input, 56);
         const dur =
           tool.durationMs !== undefined
             ? palette.subtle(` · ${formatDurationMs(tool.durationMs)}`)
@@ -442,15 +444,16 @@ export class MessageFeedComponent implements Component {
 
         lines.push(
           fitWidth(
-            `    ${arrow} ${icon} ${palette.bold(palette.info(tool.name))}${argPreview ? ` ${palette.muted(argPreview)}` : ''}${dur}`,
+            `    ${arrow} ${icon} ${palette.bold(palette.info(safeToolName))}${argPreview ? ` ${palette.muted(argPreview)}` : ''}${dur}`,
             width,
           ),
         );
 
         if (!this.expandDetails && tool.status === 'error') {
-          const firstErrLine = (tool.deniedReason
-            ? `denied: ${tool.deniedReason}`
-            : tool.output?.split('\n').map((l) => l.trim()).find(Boolean) ?? ''
+          const firstErrLine = sanitizeInlineText(
+            tool.deniedReason
+              ? `denied: ${tool.deniedReason}`
+              : tool.output?.split('\n').map((l) => l.trim()).find(Boolean) ?? '',
           ).slice(0, 120);
           if (firstErrLine) {
             lines.push(
@@ -462,7 +465,7 @@ export class MessageFeedComponent implements Component {
         if (this.expandDetails) {
           if (tool.deniedReason) {
             lines.push(
-              fitWidth(`        ${palette.err('perm:')} ${palette.err(tool.deniedReason)}`, width),
+              fitWidth(`        ${palette.err('perm:')} ${palette.err(sanitizeInlineText(tool.deniedReason))}`, width),
             );
           }
           if (tool.input !== undefined) {
@@ -495,7 +498,7 @@ export class MessageFeedComponent implements Component {
             : st === 'in_progress' || st === 'running'
               ? palette.warn('▶')
               : palette.subtle('○');
-        lines.push(fitWidth(`      ${mark} ${palette.muted(entry.content)}`, width));
+        lines.push(fitWidth(`      ${mark} ${palette.muted(sanitizeInlineText(entry.content))}`, width));
       }
     }
 
@@ -514,7 +517,7 @@ export class MessageFeedComponent implements Component {
     const msgWidth = Math.max(20, width - 6);
     if (item.status === 'streaming' && item.livenessNote) {
       const wrapped = wrapTextWithAnsi(
-        palette.muted(`⏳ ${item.livenessNote} · Ctrl+C to cancel`),
+        palette.muted(`⏳ ${sanitizeInlineText(item.livenessNote)} · Ctrl+C to cancel`),
         msgWidth,
       );
       for (const wl of wrapped.slice(0, 3)) {

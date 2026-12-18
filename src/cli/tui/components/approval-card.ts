@@ -1,8 +1,24 @@
 import { matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { PermissionRequest } from 'harnix';
-import { fitWidth, palette, renderPanel } from '../theme.js';
+import type { HeightAwareOverlay } from '../layout-safety.js';
+import {
+  fitWidth,
+  palette,
+  renderPanel,
+  sanitizeInlineText,
+  sanitizeTerminalLine,
+} from '../theme.js';
 
 export type ApprovalOutcome = 'allow_once' | 'allow_kind' | 'deny';
+
+export interface ApprovalCardOptions {
+  readonly maxHeight?: number | (() => number);
+  readonly onChange?: () => void;
+}
+
+const DEFAULT_MAX_HEIGHT = 20;
+const MAX_RAW_INPUT_CHARS = 16_000;
+const MAX_WRAPPED_PREVIEW_LINES = 400;
 
 const OPTIONS: ReadonlyArray<{
   readonly key: string;
@@ -17,27 +33,61 @@ const OPTIONS: ReadonlyArray<{
 
 /**
  * Interactive inline-overlay security approval card replacing raw `[y/a/n]` prompts.
+ * Strictly budgets input preview lines against the active overlay maxHeight so the
+ * header, action options (Y/A/N), and frame borders are never pushed off-screen.
  */
-export class ApprovalCardComponent implements Component {
+export class ApprovalCardComponent implements Component, HeightAwareOverlay {
   private selectedIndex = 0;
+  private scrollOffset = 0;
+  private lastPreviewViewport = 8;
+  private maxHeightProvider: (() => number) | undefined;
 
   constructor(
     private readonly request: PermissionRequest,
     private readonly inferredKind: string,
     private readonly onDecision: (outcome: ApprovalOutcome) => void,
-  ) {}
+    private readonly options?: ApprovalCardOptions,
+  ) {
+    if (typeof options?.maxHeight === 'function') {
+      this.maxHeightProvider = options.maxHeight;
+    } else if (typeof options?.maxHeight === 'number') {
+      const fixed = options.maxHeight;
+      this.maxHeightProvider = () => fixed;
+    }
+  }
+
+  setMaxHeightProvider(getMaxHeight: () => number): void {
+    this.maxHeightProvider = getMaxHeight;
+  }
+
+  private resolveMaxHeight(): number {
+    const raw = this.maxHeightProvider ? this.maxHeightProvider() : DEFAULT_MAX_HEIGHT;
+    return Math.max(2 + 1 + OPTIONS.length, Math.floor(raw));
+  }
 
   invalidate(): void {
-    // Stateless layout
+    // Recomputed per render
   }
 
   handleInput(data: string): void {
     if (matchesKey(data, 'up') || matchesKey(data, 'left') || data === 'k') {
       this.selectedIndex = (this.selectedIndex - 1 + OPTIONS.length) % OPTIONS.length;
+      this.options?.onChange?.();
       return;
     }
     if (matchesKey(data, 'down') || matchesKey(data, 'right') || data === 'j') {
       this.selectedIndex = (this.selectedIndex + 1) % OPTIONS.length;
+      this.options?.onChange?.();
+      return;
+    }
+    if (matchesKey(data, 'pageDown') || matchesKey(data, 'ctrl+d') || data === ']') {
+      this.scrollOffset += Math.max(1, this.lastPreviewViewport - 1);
+      this.options?.onChange?.();
+      return;
+    }
+    if (matchesKey(data, 'pageUp') || matchesKey(data, 'ctrl+u') || data === '[') {
+      this.scrollOffset = Math.max(0, this.scrollOffset - Math.max(1, this.lastPreviewViewport - 1));
+      this.options?.onChange?.();
       return;
     }
     if (matchesKey(data, 'enter')) {
@@ -59,34 +109,109 @@ export class ApprovalCardComponent implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(48, width);
-    const innerWidth = safeWidth - 4;
+    const safeWidth = Math.max(12, width);
+    const padX = safeWidth >= 20 ? 1 : 0;
+    const innerWidth = Math.max(4, safeWidth - 2 - padX * 2);
+    const maxHeight = this.resolveMaxHeight();
     const body: string[] = [];
 
+    const safeToolName = sanitizeInlineText(this.request.toolName);
+    const safeKind = sanitizeInlineText(this.inferredKind);
+    const safeTitle = this.request.title ? sanitizeInlineText(this.request.title) : '';
+
     body.push(
-      `${palette.subtle('Tool ')}${palette.bold(palette.ink(this.request.toolName))}  ${palette.subtle('Kind ')}${palette.warn(this.inferredKind)}${
-        this.request.title ? `  ${palette.muted(this.request.title)}` : ''
-      }`,
+      fitWidth(
+        `${palette.subtle('Tool ')}${palette.bold(palette.ink(safeToolName))}  ${palette.subtle('Kind ')}${palette.warn(safeKind)}${
+          safeTitle ? `  ${palette.muted(safeTitle)}` : ''
+        }`,
+        innerWidth,
+      ),
     );
 
+    const wrappedPreview: string[] = [];
+    let rawTruncated = false;
     if (this.request.input !== undefined) {
-      const formatted =
+      let formatted =
         typeof this.request.input === 'string'
           ? this.request.input
           : JSON.stringify(this.request.input, null, 2);
-      const previewLines = formatted.split('\n').slice(0, 8);
-      body.push('');
-      for (const l of previewLines) {
-        for (const wrapped of wrapTextWithAnsi(palette.code(l), Math.max(20, innerWidth - 2))) {
-          body.push(`  ${wrapped}`);
-        }
+      if (formatted.length > MAX_RAW_INPUT_CHARS) {
+        formatted = formatted.slice(0, MAX_RAW_INPUT_CHARS);
+        rawTruncated = true;
       }
-      if (formatted.split('\n').length > 8) {
-        body.push(palette.subtle('  … (truncated)'));
+      const wrapWidth = Math.max(8, innerWidth - 2);
+      for (const rawLine of formatted.split(/\r?\n/u)) {
+        const cleanLine = sanitizeTerminalLine(rawLine);
+        for (const wrapped of wrapTextWithAnsi(palette.code(cleanLine), wrapWidth)) {
+          wrappedPreview.push(`  ${wrapped}`);
+          if (wrappedPreview.length >= MAX_WRAPPED_PREVIEW_LINES) {
+            rawTruncated = true;
+            break;
+          }
+        }
+        if (wrappedPreview.length >= MAX_WRAPPED_PREVIEW_LINES) break;
       }
     }
 
-    body.push('');
+    // Reserve mandatory rows: top border (1) + header (1) + options (3) + bottom border (1) = 6
+    const remaining = Math.max(0, maxHeight - (2 + 1 + OPTIONS.length));
+    let isScrollable = false;
+
+    if (wrappedPreview.length > 0 && remaining >= 1) {
+      if (remaining >= 4) {
+        const previewArea = remaining - 2; // blank above preview + blank before options
+        body.push('');
+        if (wrappedPreview.length <= previewArea && !rawTruncated) {
+          this.scrollOffset = 0;
+          this.lastPreviewViewport = previewArea;
+          body.push(...wrappedPreview);
+        } else {
+          const viewport = Math.max(1, previewArea - 1);
+          this.lastPreviewViewport = viewport;
+          const maxScroll = Math.max(0, wrappedPreview.length - viewport);
+          if (this.scrollOffset > maxScroll) this.scrollOffset = maxScroll;
+          const slice = wrappedPreview.slice(this.scrollOffset, this.scrollOffset + viewport);
+          body.push(...slice);
+          isScrollable = maxScroll > 0;
+          const totalTag = `${wrappedPreview.length}${rawTruncated ? '+' : ''}`;
+          const rangeStart = this.scrollOffset + 1;
+          const rangeEnd = this.scrollOffset + slice.length;
+          const scrollHint = isScrollable ? ' · PgUp/PgDn scroll' : '';
+          body.push(palette.subtle(`  … lines ${rangeStart}-${rangeEnd}/${totalTag}${scrollHint}`));
+        }
+        body.push('');
+      } else if (remaining === 3) {
+        if (wrappedPreview.length <= 2 && !rawTruncated) {
+          this.scrollOffset = 0;
+          this.lastPreviewViewport = 2;
+          body.push(...wrappedPreview);
+        } else {
+          this.lastPreviewViewport = 1;
+          const maxScroll = Math.max(0, wrappedPreview.length - 1);
+          if (this.scrollOffset > maxScroll) this.scrollOffset = maxScroll;
+          body.push(wrappedPreview[this.scrollOffset]!);
+          isScrollable = maxScroll > 0;
+          const totalTag = `${wrappedPreview.length}${rawTruncated ? '+' : ''}`;
+          const scrollHint = isScrollable ? ' · PgUp/PgDn' : '';
+          body.push(palette.subtle(`  … line ${this.scrollOffset + 1}/${totalTag}${scrollHint}`));
+        }
+        body.push('');
+      } else if (remaining === 2) {
+        this.lastPreviewViewport = 1;
+        const maxScroll = Math.max(0, wrappedPreview.length - 1);
+        if (this.scrollOffset > maxScroll) this.scrollOffset = maxScroll;
+        body.push(wrappedPreview[this.scrollOffset]!);
+        isScrollable = maxScroll > 0;
+        body.push('');
+      } else {
+        this.lastPreviewViewport = 1;
+        body.push(wrappedPreview[0]!);
+      }
+    } else if (remaining >= 1) {
+      this.scrollOffset = 0;
+      body.push('');
+    }
+
     for (let i = 0; i < OPTIONS.length; i += 1) {
       const opt = OPTIONS[i]!;
       const active = i === this.selectedIndex;
@@ -101,8 +226,9 @@ export class ApprovalCardComponent implements Component {
       lines: body,
       leftTitle: palette.bold(palette.warn('▲ Approval Required')),
       rightTitle: palette.subtle('Y / A / N · ↑↓ Enter'),
+      ...(isScrollable ? { leftFooter: palette.subtle('PgUp/PgDn scroll preview') } : {}),
       borderFn: palette.task,
-      paddingX: 1,
+      paddingX: padX,
       opaqueBg: true,
     });
   }
