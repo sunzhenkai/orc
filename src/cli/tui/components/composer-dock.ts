@@ -256,6 +256,7 @@ export interface ComposerStatus {
   readonly busy: boolean;
   readonly busyLabel?: string;
   readonly busyStartedAt?: number;
+  readonly queuedMessages?: readonly string[];
 }
 
 function formatEffort(effort: ReasoningEffort): string {
@@ -402,6 +403,41 @@ export class ComposerDockComponent implements Component, Focusable {
       : `${palette.ink(this.status.agentLabel)} ${palette.subtle('·')} ${formatEffort(this.status.reasoningEffort)} ${palette.subtle('·')} ${formatPerm(this.status.permissionMode)} ${palette.subtle('·')} ${formatOutputMode(this.status.outputMode)}`;
 
     const out: string[] = [];
+
+    // Queued follow-up messages sit cleanly above the composer dock
+    const queued = this.status.queuedMessages ?? [];
+    if (queued.length > 0) {
+      const maxShown = 3;
+      out.push(
+        buildEmbeddedBorderLine({
+          width: safeWidth,
+          leftCorner: '╭',
+          rightCorner: '╮',
+          leftLabel: `${palette.info('⇢')} ${palette.bold(palette.ink(`Queued (${queued.length})`))} ${palette.subtle('· sends after current turn')}`,
+          rightLabel: palette.subtle('Esc cancels & restores'),
+          borderFn: palette.border,
+        }),
+      );
+      const shown = queued.slice(0, maxShown);
+      for (let i = 0; i < shown.length; i += 1) {
+        const preview = shown[i]!.replace(/\s+/gu, ' ').trim();
+        const row = `${palette.subtle(`${i + 1}.`)} ${palette.ink(preview)}`;
+        out.push(`${palette.border('│')} ${fitWidth(row, innerWidth)} ${palette.border('│')}`);
+      }
+      if (queued.length > maxShown) {
+        const extra = palette.subtle(`  … +${queued.length - maxShown} more queued`);
+        out.push(`${palette.border('│')} ${fitWidth(extra, innerWidth)} ${palette.border('│')}`);
+      }
+      out.push(
+        buildEmbeddedBorderLine({
+          width: safeWidth,
+          leftCorner: '╰',
+          rightCorner: '╯',
+          borderFn: palette.border,
+        }),
+      );
+    }
+
     out.push(
       buildEmbeddedBorderLine({
         width: safeWidth,
@@ -423,9 +459,13 @@ export class ComposerDockComponent implements Component, Focusable {
       for (let i = 0; i < bodyLines.length; i += 1) {
         const prefix = i === 0 ? promptPrefix : contPrefix;
         let content = bodyLines[i]!;
-        if (isEmpty && i === 0 && !this.status.busy) {
+        if (isEmpty && i === 0) {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
-          const hint = palette.faint('Ask anything · / cmds & skills · @ role/file · ! shell');
+          const hint = palette.faint(
+            this.status.busy
+              ? 'Queue next message or run config /cmd (/perm, /think, /output…)'
+              : 'Ask anything · / cmds & skills · @ role/file · ! shell',
+          );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {
           content = highlightSkillTokensInEditorLine(content, this.skillNames);
