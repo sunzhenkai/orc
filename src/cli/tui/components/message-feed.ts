@@ -34,6 +34,7 @@ export interface AssistantFeedItem {
   tools: ToolCallItem[];
   planEntries: readonly HarnessPlanEntry[];
   warnings: string[];
+  livenessNote?: string | undefined;
   tokens?: number;
   durationMs?: number;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
@@ -499,8 +500,19 @@ export class MessageFeedComponent implements Component {
       lines.push(fitWidth(`    ${palette.subtle('…')}`, width));
     }
 
-    // 5. Warnings & errors (wrap cleanly so full diagnostic reason is never clipped)
+    // 5. Live liveness status (shown only while streaming and silent)
     const msgWidth = Math.max(20, width - 6);
+    if (item.status === 'streaming' && item.livenessNote) {
+      const wrapped = wrapTextWithAnsi(
+        palette.muted(`⏳ ${item.livenessNote} · Ctrl+C to cancel`),
+        msgWidth,
+      );
+      for (const wl of wrapped.slice(0, 3)) {
+        lines.push(fitWidth(`    ${wl}`, width));
+      }
+    }
+
+    // 6. Warnings & errors (wrap cleanly so full diagnostic reason is never clipped)
     for (const w of item.warnings) {
       const wrapped = wrapTextWithAnsi(palette.warn(`▲ ${w}`), msgWidth);
       for (const wl of wrapped.slice(0, 4)) {
