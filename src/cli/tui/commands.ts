@@ -127,6 +127,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort (Shift+Tab)' },
   { name: 'perm', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
+  { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
 
   // Contextual Task / DAG manual overrides (surfaced in Orchestrator / Subtask mode)
   { name: 'promote', group: 'Task', argumentHint: '[title]', description: 'Promote current chat into a structured task & enter Orchestrator', contextualModes: ['chat', 'orchestrator'] },
@@ -400,6 +401,12 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'readonly', label: 'readonly', description: 'Block all writes & shell execution' },
         { value: 'ask', label: 'ask', description: 'Prompt interactively for side-effect actions' },
         { value: 'auto', label: 'auto', description: 'Auto-approve workspace & control calls' },
+      ]);
+    }
+    if (cmdName === 'output') {
+      return filterItems([
+        { value: 'standard', label: 'standard', description: '标准模式：保持当前完整正常输出（默认）' },
+        { value: 'minimal', label: 'minimal', description: '极简模式：只说关键事实、结论与决策、问题，并给出选择' },
       ]);
     }
     if (cmdName === 'context') {

@@ -27,6 +27,11 @@ import {
 } from '../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
+import {
+  formatOutputModeDescription,
+  parseOutputMode,
+  toggleOutputMode,
+} from '../../domain/output-mode.js';
 import { parseRoleInvocation } from '../../domain/role-mentions.js';
 import {
   BUILT_IN_ROLE_SPECS,
@@ -43,6 +48,7 @@ import {
   type ConversationMode,
   type Domain,
   type LlmHarnessKind,
+  type OutputMode,
   type PermissionMode,
   type ReasoningEffort,
   type Session,
@@ -94,6 +100,7 @@ export interface TuiOptions {
   readonly subtaskKey?: string;
   readonly binding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
+  readonly outputMode?: OutputMode;
   readonly cwd?: string;
   readonly showThinking?: boolean;
   readonly terminal?: Terminal;
@@ -123,6 +130,7 @@ export class OrcTuiController {
   private bindingOverride: AgentBinding | undefined;
   private permissionMode: PermissionMode;
   private reasoningEffort: ReasoningEffort;
+  private outputMode: OutputMode;
   private llmHarnessKind: LlmHarnessKind;
   private injectWorkspaceContext: boolean;
   private expandDetails: boolean;
@@ -158,6 +166,7 @@ export class OrcTuiController {
     const harnixSettings = app.agents.getHarnixSettings();
     this.permissionMode = options.permissionMode ?? prefs.permissionMode;
     this.reasoningEffort = prefs.reasoningEffort;
+    this.outputMode = options.outputMode ?? prefs.outputMode;
     this.llmHarnessKind =
       prefs.llmHarnessKind ?? (harnixSettings.defaultKind === 'pi' ? 'pi' : 'native');
     this.injectWorkspaceContext = prefs.injectWorkspaceContext;
@@ -223,6 +232,10 @@ export class OrcTuiController {
 
   getActiveBoardTab(): BoardTab {
     return this.lastBoardTab;
+  }
+
+  getOutputMode(): OutputMode {
+    return this.outputMode;
   }
 
   private currentCwd(): string {
@@ -396,6 +409,7 @@ export class OrcTuiController {
       agentLabel: activeInfo.label,
       reasoningEffort: this.reasoningEffort,
       permissionMode: this.permissionMode,
+      outputMode: this.outputMode,
       displayCwd: this.workspaceSnapshot?.displayCwd ?? this.currentCwd(),
       ...(gitBadge ? { gitBadge } : {}),
       sessionTokens: usage.totalTokens,
@@ -662,6 +676,7 @@ export class OrcTuiController {
           ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
           cwd: this.currentCwd(),
           permissionMode: this.permissionMode,
+          outputMode: this.outputMode,
           processControl: this.buildProcessControlPort(),
           onAskPermission: this.createPermissionPrompt(),
         }),
@@ -728,6 +743,7 @@ export class OrcTuiController {
           activeAgentLabel: this.resolveActiveAgentLabel(),
           permissionMode: this.permissionMode,
           reasoningEffort: this.reasoningEffort,
+          outputMode: this.outputMode,
           todosSummary: {
             scopeType: todoScope.scopeType,
             scopeId: todoScope.scopeId,
@@ -2535,6 +2551,7 @@ export class OrcTuiController {
         mode: 'direct',
         permissionMode: this.permissionMode,
         reasoningEffort: this.reasoningEffort,
+        outputMode: this.outputMode,
         injectWorkspaceContext: this.injectWorkspaceContext,
         signal: ac.signal,
         onEvent,
@@ -2599,6 +2616,7 @@ export class OrcTuiController {
         ...(this.activeTask ? { taskId: this.activeTask.id } : {}),
         ...(preset ? { preset } : {}),
         reasoningEffort: this.reasoningEffort,
+        outputMode: this.outputMode,
         injectWorkspaceContext: this.injectWorkspaceContext,
         signal: ac.signal,
         onSeatStart: (seat, bindingLabel) => {
@@ -2764,6 +2782,7 @@ export class OrcTuiController {
                 ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
                 permissionMode: this.permissionMode,
                 reasoningEffort: this.reasoningEffort,
+                outputMode: this.outputMode,
                 injectWorkspaceContext: this.injectWorkspaceContext,
                 signal: ac.signal,
                 onEvent,
@@ -2784,6 +2803,7 @@ export class OrcTuiController {
               ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
               permissionMode: this.permissionMode,
               reasoningEffort: this.reasoningEffort,
+              outputMode: this.outputMode,
               injectWorkspaceContext: this.injectWorkspaceContext,
               signal: ac.signal,
               onEvent,
@@ -2972,6 +2992,24 @@ export class OrcTuiController {
           }
           this.app.updateUiPreferences({ permissionMode: this.permissionMode });
           this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`);
+          this.refreshUi();
+          return;
+        }
+
+        case 'output': {
+          if (!rest) {
+            this.outputMode = toggleOutputMode(this.outputMode);
+          } else {
+            const parsed = parseOutputMode(rest);
+            if (!parsed) {
+              this.feed.addNotice('warn', 'Usage: /output [standard | minimal]');
+              this.refreshUi();
+              return;
+            }
+            this.outputMode = parsed;
+          }
+          this.app.updateUiPreferences({ outputMode: this.outputMode });
+          this.feed.addNotice('ok', `Output mode → ${formatOutputModeDescription(this.outputMode)}`);
           this.refreshUi();
           return;
         }

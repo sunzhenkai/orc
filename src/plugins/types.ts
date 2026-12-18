@@ -3,6 +3,7 @@ import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type {
   BoardTab,
   ConversationMode,
+  OutputMode,
   PermissionMode,
   ReasoningEffort,
   TodoScopeType,
@@ -49,6 +50,7 @@ export interface LiveOrcStateSnapshot {
   readonly activeAgentLabel: string;
   readonly permissionMode: PermissionMode;
   readonly reasoningEffort: ReasoningEffort;
+  readonly outputMode?: OutputMode;
   readonly todosSummary: {
     readonly scopeType: TodoScopeType;
     readonly scopeId: string;
@@ -85,6 +87,7 @@ export interface AgentPluginContext {
   readonly subtaskKey?: string;
   readonly cwd: string;
   readonly permissionMode: PermissionMode;
+  readonly outputMode?: OutputMode;
   readonly processControl?: OrcProcessControlPort;
   readonly onAskPermission?: InteractivePermissionPrompt;
 }

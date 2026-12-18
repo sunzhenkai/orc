@@ -3,6 +3,7 @@ import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
+import { requireOutputMode } from '../domain/output-mode.js';
 import { parseRoleAssignReference, type CouncilSeat } from '../domain/roles.js';
 import {
   formatBinding,
@@ -55,12 +56,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-a, --agent <spec>', 'Override agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Override model id')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--cwd <dir>', 'Working directory override')
     .option('--thinking', 'Expand thinking/tool details by default')
     .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .action(async (opts) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission as PermissionMode;
+        const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
@@ -72,6 +75,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.session ? { sessionId: opts.session } : {}),
           ...(binding ? { binding } : {}),
           permissionMode,
+          ...(outputMode ? { outputMode } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(opts.thinking ? { showThinking: true } : {}),
           ...(opts.plain ? { plain: true } : {}),
@@ -88,6 +92,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-a, --agent <spec>', 'Agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Model id override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--cwd <dir>', 'Working directory override')
     .option('--thinking', 'Render thinking/reasoning stream')
     .option('--plain', 'Use plain readline REPL instead of interactive TUI')
@@ -95,6 +100,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .action(async (message: string | undefined, opts) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission as PermissionMode;
+        const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
@@ -108,6 +114,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             ...(opts.session ? { sessionId: opts.session } : {}),
             ...(binding ? { binding } : {}),
             permissionMode,
+            ...(outputMode ? { outputMode } : {}),
             ...(opts.cwd ? { cwd: opts.cwd } : {}),
             ...(opts.thinking ? { showThinking: true } : {}),
             ...(opts.plain ? { plain: true } : {}),
@@ -133,6 +140,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           input: message,
           ...(binding ? { overrideBinding: binding } : {}),
           permissionMode,
+          ...(outputMode ? { outputMode } : {}),
           ...(renderer ? { onEvent: renderer.onEvent } : {}),
         });
         renderer?.flush();
@@ -1262,15 +1270,18 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('attach <taskRef> <subtaskKey> [message]')
     .description('Attach interactively to a subtask agent session, or send a one-shot follow-up')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .option('--json', 'Output JSON (one-shot mode)')
     .action(async (taskRef: string, subtaskKey: string, message: string | undefined, opts) => {
       await withApp(async (app) => {
+        const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         if (!message) {
           await startInteractiveConsole(app, {
             taskRef,
             subtaskKey,
             permissionMode: opts.permission as PermissionMode,
+            ...(outputMode ? { outputMode } : {}),
             ...(opts.plain ? { plain: true } : {}),
           });
           return;
@@ -1278,6 +1289,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const renderer = opts.json ? undefined : createStreamRenderer();
         const res = await app.orchestrator.chatWithSubtask(taskRef, subtaskKey, message, {
           permissionMode: opts.permission as PermissionMode,
+          ...(outputMode ? { outputMode } : {}),
           ...(renderer ? { onEvent: renderer.onEvent } : {}),
         });
         renderer?.flush();
@@ -1440,12 +1452,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--cwd <dir>', 'Working directory override')
     .option('-p, --permission <mode>', 'Caller permission mode: readonly | ask | auto', 'ask')
     .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
+    .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--thinking', 'Stream thinking tokens')
     .option('--json', 'Output structured JSON')
     .action(async (roleArg: string, promptParts: string[], opts) => {
       await withApp(async (app) => {
         const roleId = app.roles.requireRoleId(roleArg);
         const prompt = promptParts.join(' ').trim();
+        const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const renderer = opts.json
           ? undefined
           : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
@@ -1455,6 +1469,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           mode: 'direct',
           permissionMode: opts.permission as PermissionMode,
           ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
+          ...(outputMode ? { outputMode } : {}),
           ...(renderer ? { onEvent: renderer.onEvent } : {}),
         });
         renderer?.flush();
@@ -1641,11 +1656,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--seats <specs>', 'Comma-separated inline seat specs (e.g. native:openai@gpt-5,acp:opencode)')
     .option('--master <spec>', 'Override Council Master binding')
     .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
+    .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--thinking', 'Stream master thinking tokens')
     .option('--json', 'Output structured JSON including per-seat responses and master synthesis')
     .action(async (promptParts: string[], opts) => {
       await withApp(async (app) => {
         const prompt = promptParts.join(' ').trim();
+        const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         let seatOverrides: CouncilSeat[] | undefined;
         if (opts.seats) {
           const rawSpecs = String(opts.seats)
@@ -1671,6 +1688,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(seatOverrides ? { seatOverrides } : {}),
           ...(masterOverride ? { masterOverride } : {}),
           ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
+          ...(outputMode ? { outputMode } : {}),
           ...(!opts.json
             ? {
                 onSeatFinish: (s) => {

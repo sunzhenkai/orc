@@ -16,6 +16,7 @@ import {
   formatBinding,
   parseBindingSpec,
   type AgentBinding,
+  type OutputMode,
   type PermissionMode,
   type ReasoningEffort,
   type RunEventRecord,
@@ -262,6 +263,7 @@ export class Orchestrator {
       input: prompt,
       ...(options?.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
       permissionMode: 'readonly',
+      disableOutputMode: true,
       ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onEvent ? { onEvent: options.onEvent } : {}),
@@ -476,6 +478,7 @@ export class Orchestrator {
         sessionId: started.sessionId,
         input: brief,
         overrideBinding: resolved.binding,
+        disableOutputMode: true,
         ...(resolved.binding.permissionMode ? { permissionMode: resolved.binding.permissionMode } : {}),
         ...(roleResolution
           ? {
@@ -760,6 +763,7 @@ export class Orchestrator {
       readonly overrideBinding?: AgentBinding;
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
+      readonly outputMode?: OutputMode;
       readonly injectWorkspaceContext?: boolean;
       readonly systemPromptOverride?: string;
       readonly signal?: AbortSignal;
@@ -780,6 +784,7 @@ export class Orchestrator {
       ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
       ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
       ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options?.outputMode ? { outputMode: options.outputMode } : {}),
       ...(options?.injectWorkspaceContext !== undefined
         ? { injectWorkspaceContext: options.injectWorkspaceContext }
         : {}),
