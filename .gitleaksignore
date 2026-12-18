@@ -1,0 +1,2 @@
+# Test placeholder env var name (ORC_NONEXISTENT_API_KEY_999) used to verify missing-key diagnostics, not a real secret.
+8157e5c8e3ddf808dfe8dbe0dd5cb8ea6d049769:tests/s4-workspace-diagnostics.test.ts:generic-api-key:149
