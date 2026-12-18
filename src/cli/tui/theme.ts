@@ -1,4 +1,5 @@
 import {
+  CURSOR_MARKER,
   truncateToWidth,
   visibleWidth,
   type EditorTheme,
@@ -143,16 +144,138 @@ export function buildEditorTheme(borderColor: (s: string) => string): EditorThem
   };
 }
 
+// eslint-disable-next-line no-control-regex
+const RAW_ANSI_ESCAPE_REGEX =
+  /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/gu;
+// eslint-disable-next-line no-control-regex
+const DISALLOWED_CONTROL_CHARS_REGEX = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu;
+
+/**
+ * Sanitizes untrusted plain text for single-line inline display (titles, tool args, labels):
+ * strips ANSI escapes and control characters, collapses line breaks into single spaces, and expands tabs.
+ */
+export function sanitizeInlineText(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(RAW_ANSI_ESCAPE_REGEX, '')
+    .replace(/\r\n|\r|\n/gu, ' ')
+    .replace(/\t/gu, '  ')
+    .replace(DISALLOWED_CONTROL_CHARS_REGEX, '')
+    .replace(/ {2,}/gu, ' ');
+}
+
+function readEscapeSequence(str: string, pos: number): { readonly seq: string; readonly end: number; readonly keep: boolean } {
+  const next = str[pos + 1];
+  if (next === '[') {
+    let j = pos + 2;
+    while (j < str.length) {
+      const code = str.charCodeAt(j);
+      if (code >= 0x40 && code <= 0x7e) {
+        const seq = str.slice(pos, j + 1);
+        const keep = str[j] === 'm' && /^\x1b\[[0-9;]*m$/u.test(seq);
+        return { seq, end: j + 1, keep };
+      }
+      j += 1;
+    }
+    return { seq: str.slice(pos), end: str.length, keep: false };
+  }
+  if (next === ']') {
+    let j = pos + 2;
+    while (j < str.length) {
+      if (str[j] === '\x07') {
+        const seq = str.slice(pos, j + 1);
+        return { seq, end: j + 1, keep: seq.startsWith('\x1b]8;') };
+      }
+      if (str[j] === '\x1b' && str[j + 1] === '\\') {
+        const seq = str.slice(pos, j + 2);
+        return { seq, end: j + 2, keep: seq.startsWith('\x1b]8;') };
+      }
+      j += 1;
+    }
+    return { seq: str.slice(pos), end: str.length, keep: false };
+  }
+  if (next === '_') {
+    let j = pos + 2;
+    while (j < str.length) {
+      if (str[j] === '\x07') {
+        const seq = str.slice(pos, j + 1);
+        return { seq, end: j + 1, keep: seq === CURSOR_MARKER };
+      }
+      if (str[j] === '\x1b' && str[j + 1] === '\\') {
+        const seq = str.slice(pos, j + 2);
+        return { seq, end: j + 2, keep: false };
+      }
+      j += 1;
+    }
+    return { seq: str.slice(pos), end: str.length, keep: false };
+  }
+  return { seq: str.slice(pos, Math.min(str.length, pos + 2)), end: Math.min(str.length, pos + 2), keep: false };
+}
+
+/**
+ * Sanitizes an already-styled single terminal line so it can never inject raw CR/LF/TAB
+ * or cursor-control escapes into differential TUI rendering.
+ * Preserves SGR styling (`\x1b[...m`), OSC 8 hyperlinks, and pi-tui's `CURSOR_MARKER`.
+ */
+export function sanitizeTerminalLine(line: string): string {
+  if (!line) return '';
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i]!;
+    const code = ch.charCodeAt(0);
+    if (code === 0x1b) {
+      const esc = readEscapeSequence(line, i);
+      if (esc.keep) {
+        out += esc.seq;
+      }
+      i = esc.end;
+      continue;
+    }
+    if (ch === '\r') {
+      if (line[i + 1] === '\n') {
+        out += ' ';
+        i += 2;
+      } else if (i === line.length - 1) {
+        i += 1;
+      } else {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '\n') {
+      out += ' ';
+      i += 1;
+      continue;
+    }
+    if (ch === '\t') {
+      // Expand tab to 3 spaces to match pi-tui's visibleWidth() and avoid 8-col terminal tab-stop drift
+      out += '   ';
+      i += 1;
+      continue;
+    }
+    if ((code < 0x20 || (code >= 0x7f && code <= 0x9f))) {
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 /**
  * Pads or truncates an ANSI-styled line to an exact visible column width.
  */
 export function fitWidth(text: string, width: number): string {
   if (width <= 0) return '';
-  const vis = visibleWidth(text);
+  const clean = sanitizeTerminalLine(text);
+  const vis = visibleWidth(clean);
   if (vis > width) {
-    return truncateToWidth(text, width, '…', true);
+    return truncateToWidth(clean, width, '…', true);
   }
-  return text + ' '.repeat(width - vis);
+  return clean + ' '.repeat(width - vis);
 }
 
 /**
@@ -171,8 +294,10 @@ export function buildEmbeddedBorderLine(options: {
   if (width < 4) return borderFn('─'.repeat(Math.max(0, width)));
 
   const innerMax = width - 2;
-  const leftPart = options.leftLabel ? ` ${options.leftLabel} ` : '';
-  const rightPart = options.rightLabel ? ` ${options.rightLabel} ` : '';
+  const safeLeft = options.leftLabel ? sanitizeTerminalLine(options.leftLabel) : '';
+  const safeRight = options.rightLabel ? sanitizeTerminalLine(options.rightLabel) : '';
+  const leftPart = safeLeft ? ` ${safeLeft} ` : '';
+  const rightPart = safeRight ? ` ${safeRight} ` : '';
 
   const leftVis = visibleWidth(leftPart);
   const rightVis = visibleWidth(rightPart);
@@ -200,7 +325,7 @@ export function applyOpaqueBackground(line: string, bgCode: string = palette.mod
   if (isNoColor()) return line;
   // Re-apply modal background after any SGR reset or default-bg reset so overlay stays solid
   const patched = line
-    .replace(/\x1b\[0m/gu, `\x1b[0m${bgCode}`)
+    .replace(/\x1b\[0?m/gu, `\x1b[0m${bgCode}`)
     .replace(/\x1b\[49m/gu, bgCode);
   return `${bgCode}${patched}\x1b[0m`;
 }
@@ -219,10 +344,11 @@ export function renderPanel(options: {
   readonly paddingX?: number;
   readonly opaqueBg?: boolean;
 }): string[] {
-  const width = Math.max(20, options.width);
+  const width = Math.max(4, options.width);
   const borderFn = options.borderFn ?? palette.border;
-  const padX = options.paddingX ?? 1;
-  const innerWidth = Math.max(1, width - 2 - padX * 2);
+  const requestedPadX = options.paddingX ?? 1;
+  const padX = width >= 2 + requestedPadX * 2 + 1 ? requestedPadX : 0;
+  const innerWidth = Math.max(0, width - 2 - padX * 2);
   const padStr = ' '.repeat(padX);
 
   const out: string[] = [];

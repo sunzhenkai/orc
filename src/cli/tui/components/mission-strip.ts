@@ -188,7 +188,7 @@ export class MissionStripComponent implements Component {
     const hasTodos = Boolean(todoSnapshot && todoSnapshot.flat.length > 0);
     if (!task && !hasTodos) return [];
 
-    const safeWidth = Math.max(40, width);
+    const safeWidth = Math.max(12, width);
     const mode = attachedSubtaskKey ? 'subtask' : task ? 'task' : 'chat';
     const track = getTrackStyle(mode);
     const bar = track.border('┃');

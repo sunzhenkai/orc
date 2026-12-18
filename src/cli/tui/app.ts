@@ -79,6 +79,7 @@ import { MessageFeedComponent, type AssistantFeedItem } from './components/messa
 import { MissionStripComponent } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
 import { PlanViewerComponent } from './components/plan-viewer.js';
+import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety.js';
 import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
 
 function resolveOrcBinPath(): string {
@@ -527,6 +528,7 @@ export class OrcTuiController {
 
     const terminal = options.terminal ?? new ProcessTerminal();
     this.tui = new TUI(terminal, true);
+    installTuiLayoutGuards(this.tui);
 
     this.launchDeck = new LaunchDeckComponent(this.buildLaunchDeckData());
     this.feed = new MessageFeedComponent();
@@ -1012,8 +1014,18 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
+  private resolveOverlayMaxHeight(): number {
+    const rows = Math.max(10, this.tui.terminal.rows || 24);
+    const availHeight = Math.max(1, rows - 2); // matches margin: 1 (top + bottom)
+    return Math.max(6, Math.min(Math.floor(rows * 0.82), availHeight));
+  }
+
   private openOverlay(component: Parameters<TUI['showOverlay']>[0], width: `${number}%` = '84%'): void {
     this.closeOverlay();
+    const heightAware = component as HeightAwareOverlay;
+    if (typeof heightAware.setMaxHeightProvider === 'function') {
+      heightAware.setMaxHeightProvider(() => this.resolveOverlayMaxHeight());
+    }
     this.activeOverlay = this.tui.showOverlay(component, {
       anchor: 'center',
       width,
@@ -1040,10 +1052,18 @@ export class OrcTuiController {
   private createPermissionPrompt(): InteractivePermissionPrompt {
     return (request: PermissionRequest, inferredKind: string) =>
       new Promise((resolve) => {
-        const card = new ApprovalCardComponent(request, inferredKind, (outcome) => {
-          this.closeOverlay();
-          resolve(outcome);
-        });
+        const card = new ApprovalCardComponent(
+          request,
+          inferredKind,
+          (outcome) => {
+            this.closeOverlay();
+            resolve(outcome);
+          },
+          {
+            maxHeight: () => this.resolveOverlayMaxHeight(),
+            onChange: () => this.tui.requestRender(),
+          },
+        );
         this.openOverlay(card, '76%');
       });
   }

@@ -1,5 +1,6 @@
 import { fuzzyFilter, matchesKey, type Component } from '@mariozechner/pi-tui';
-import { fitWidth, palette, renderPanel } from '../theme.js';
+import type { HeightAwareOverlay } from '../layout-safety.js';
+import { fitWidth, palette, renderPanel, sanitizeInlineText } from '../theme.js';
 
 export interface PickerItem<T = string> {
   readonly id: string;
@@ -14,10 +15,11 @@ export interface PickerItem<T = string> {
  * Reusable interactive fuzzy-search overlay modal used by Ctrl+K Mode Switcher,
  * Ctrl+G Agent Picker, Ctrl+L Model Picker, and zero-argument /domain, /task, /session, /assign.
  */
-export class FuzzyPickerModal<T = string> implements Component {
+export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverlay {
   private query = '';
   private selectedIndex = 0;
   private filtered: PickerItem<T>[];
+  private maxHeightProvider: (() => number) | undefined;
 
   constructor(
     private readonly title: string,
@@ -28,6 +30,10 @@ export class FuzzyPickerModal<T = string> implements Component {
     private readonly subtitle?: string,
   ) {
     this.filtered = [...items];
+  }
+
+  setMaxHeightProvider(getMaxHeight: () => number): void {
+    this.maxHeightProvider = getMaxHeight;
   }
 
   invalidate(): void {
@@ -97,22 +103,27 @@ export class FuzzyPickerModal<T = string> implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(50, width);
-    const innerWidth = safeWidth - 4;
+    const safeWidth = Math.max(12, width);
+    const padX = safeWidth >= 20 ? 1 : 0;
+    const innerWidth = Math.max(4, safeWidth - 2 - padX * 2);
+    const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 17;
+    // Overhead: top/bottom border (2) + search prompt (1) + divider (1) = 4
+    const listBudget = Math.max(1, Math.min(13, maxTotalHeight - 4));
     const lines: string[] = [];
 
     const searchPrompt = `${palette.chat('› ')}${
       this.query
-        ? palette.ink(this.query)
+        ? palette.ink(sanitizeInlineText(this.query))
         : palette.faint('Type to filter…')
     }${palette.chat('_')}`;
     lines.push(fitWidth(searchPrompt, innerWidth));
     lines.push(palette.border('─'.repeat(innerWidth)));
 
-    const maxVisible = 12;
     if (this.filtered.length === 0) {
       lines.push(fitWidth(palette.subtle('  No matching items'), innerWidth));
     } else {
+      const needsCounter = this.filtered.length > listBudget;
+      const maxVisible = Math.max(1, needsCounter ? listBudget - 1 : listBudget);
       const start = Math.max(
         0,
         Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filtered.length - maxVisible),
@@ -124,10 +135,11 @@ export class FuzzyPickerModal<T = string> implements Component {
         const absIdx = start + i;
         const active = absIdx === this.selectedIndex;
         const prefix = active ? palette.chat('▸ ') : '  ';
-        const groupBadge = palette.surfacePill(` ${item.group} `);
-        const label = active ? palette.bold(palette.ink(item.label)) : palette.ink(item.label);
-        const badge = item.badge ? ` ${palette.task(item.badge)}` : '';
-        const desc = item.description ? ` ${palette.subtle(item.description)}` : '';
+        const groupBadge = palette.surfacePill(` ${sanitizeInlineText(item.group)} `);
+        const cleanLabel = sanitizeInlineText(item.label);
+        const label = active ? palette.bold(palette.ink(cleanLabel)) : palette.ink(cleanLabel);
+        const badge = item.badge ? ` ${palette.task(sanitizeInlineText(item.badge))}` : '';
+        const desc = item.description ? ` ${palette.subtle(sanitizeInlineText(item.description))}` : '';
         const row = `${prefix}${groupBadge} ${label}${badge}${desc}`;
         lines.push(active ? palette.selectedRow(fitWidth(row, innerWidth)) : fitWidth(row, innerWidth));
       }
@@ -145,11 +157,11 @@ export class FuzzyPickerModal<T = string> implements Component {
     return renderPanel({
       width: safeWidth,
       lines,
-      leftTitle: palette.bold(palette.chat(`◆ ${this.title}`)),
-      ...(this.subtitle ? { rightTitle: palette.subtle(this.subtitle) } : {}),
+      leftTitle: palette.bold(palette.chat(`◆ ${sanitizeInlineText(this.title)}`)),
+      ...(this.subtitle ? { rightTitle: palette.subtle(sanitizeInlineText(this.subtitle)) } : {}),
       leftFooter: `${palette.muted('↑↓')} ${palette.subtle('move')}  ${palette.muted('Enter')} ${palette.subtle('select')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
       borderFn: palette.chat,
-      paddingX: 1,
+      paddingX: padX,
       opaqueBg: true,
     });
   }

@@ -8,7 +8,15 @@ import type {
   TodoTreeNode,
   WorkerEntry,
 } from '../../../domain/types.js';
-import { fitWidth, formatDurationMs, formatRelativeTime, palette, renderPanel } from '../theme.js';
+import type { HeightAwareOverlay } from '../layout-safety.js';
+import {
+  fitWidth,
+  formatDurationMs,
+  formatRelativeTime,
+  palette,
+  renderPanel,
+  sanitizeInlineText,
+} from '../theme.js';
 
 export interface BoardTaskRow {
   readonly task: Task;
@@ -145,12 +153,13 @@ function flattenTodoTree(
  * - Tab 2: Todos (multi-level hierarchical step tree maintained by the `todos` Agent plugin)
  * - Tab 3: Workers (Task/Subtask ↔ Agent+Model binding & runtime status, reassign/attach/retry)
  */
-export class BoardOverlayComponent implements Component {
+export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   private activeTab: BoardTab;
   private selectedByTab: Record<BoardTab, number> = { tasks: 0, todos: 0, workers: 0 };
   private todoScopeIdx = 0;
   private readonly collapsedTodoIds = new Set<string>();
   private data: BoardData;
+  private maxHeightProvider: (() => number) | undefined;
 
   constructor(
     initialTab: BoardTab,
@@ -160,6 +169,10 @@ export class BoardOverlayComponent implements Component {
   ) {
     this.activeTab = initialTab;
     this.data = initialData;
+  }
+
+  setMaxHeightProvider(getMaxHeight: () => number): void {
+    this.maxHeightProvider = getMaxHeight;
   }
 
   getActiveTab(): BoardTab {
@@ -346,8 +359,10 @@ export class BoardOverlayComponent implements Component {
     }
   }
 
-  private renderTabBody(innerWidth: number): { readonly lines: string[]; readonly footer: string } {
-    const maxVisible = 14;
+  private renderTabBody(
+    innerWidth: number,
+    maxBodyLines: number,
+  ): { readonly lines: string[]; readonly footer: string } {
     const out: string[] = [];
 
     if (this.activeTab === 'tasks') {
@@ -357,6 +372,8 @@ export class BoardOverlayComponent implements Component {
           palette.muted('  Switch to Orchestrator mode (Ctrl+K) and describe your goal naturally.'),
         );
       } else {
+        const needsCounter = this.data.tasks.length > maxBodyLines;
+        const maxVisible = Math.max(1, needsCounter ? maxBodyLines - 1 : maxBodyLines);
         const sel = this.selectedByTab.tasks;
         const start = Math.max(
           0,
@@ -376,12 +393,12 @@ export class BoardOverlayComponent implements Component {
               ? palette.info(` [${row.completedSubtasks}/${row.totalSubtasks}]`)
               : '';
           const chkTag = row.latestCheckpoint
-            ? palette.subtle(` · chk:${row.latestCheckpoint.stage}`)
+            ? palette.subtle(` · chk:${sanitizeInlineText(row.latestCheckpoint.stage)}`)
             : '';
           const nextTag = row.latestCheckpoint?.nextAction
-            ? palette.muted(` → ${row.latestCheckpoint.nextAction}`)
+            ? palette.muted(` → ${sanitizeInlineText(row.latestCheckpoint.nextAction)}`)
             : '';
-          const line = `${pointer}${code} ${taskStatusBadge(row.task.status)}${activeTag}${planTag}${subTag} ${palette.ink(row.task.title)}${chkTag}${nextTag}`;
+          const line = `${pointer}${code} ${taskStatusBadge(row.task.status)}${activeTag}${planTag}${subTag} ${palette.ink(sanitizeInlineText(row.task.title))}${chkTag}${nextTag}`;
           out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
         }
         if (this.data.tasks.length > maxVisible) {
@@ -406,7 +423,7 @@ export class BoardOverlayComponent implements Component {
             : '';
         out.push(
           fitWidth(
-            `${palette.bold(palette.chat('Scope:'))} ${palette.ink(scope.label)}  ${palette.ok(`${summary.completed}/${summary.total} done`)}${summary.inProgress > 0 ? palette.warn(` · ${summary.inProgress} active`) : ''}${summary.blocked > 0 ? palette.err(` · ${summary.blocked} blocked`) : ''}${scopeCounter}`,
+            `${palette.bold(palette.chat('Scope:'))} ${palette.ink(sanitizeInlineText(scope.label))}  ${palette.ok(`${summary.completed}/${summary.total} done`)}${summary.inProgress > 0 ? palette.warn(` · ${summary.inProgress} active`) : ''}${summary.blocked > 0 ? palette.err(` · ${summary.blocked} blocked`) : ''}${scopeCounter}`,
             innerWidth,
           ),
         );
@@ -419,12 +436,15 @@ export class BoardOverlayComponent implements Component {
             palette.muted('  Agents populate hierarchical steps automatically via the `todos` plugin.'),
           );
         } else {
+          const todoBudget = Math.max(1, maxBodyLines - 2);
+          const needsCounter = rows.length > todoBudget;
+          const maxVisible = Math.max(1, needsCounter ? todoBudget - 1 : todoBudget);
           const sel = this.selectedByTab.todos;
           const start = Math.max(
             0,
-            Math.min(sel - Math.floor((maxVisible - 2) / 2), rows.length - (maxVisible - 2)),
+            Math.min(sel - Math.floor(maxVisible / 2), rows.length - maxVisible),
           );
-          const visible = rows.slice(start, start + maxVisible - 2);
+          const visible = rows.slice(start, start + maxVisible);
           for (let i = 0; i < visible.length; i += 1) {
             const row = visible[i]!;
             const absIdx = start + i;
@@ -439,17 +459,18 @@ export class BoardOverlayComponent implements Component {
             const owner = row.node.ownerSubtaskKey
               ? ` ${palette.emeraldPill(` ${row.node.ownerSubtaskKey} `)}`
               : '';
-            const note = row.node.note ? palette.subtle(` — ${row.node.note}`) : '';
+            const note = row.node.note ? palette.subtle(` — ${sanitizeInlineText(row.node.note)}`) : '';
+            const cleanTitle = sanitizeInlineText(row.node.title);
             const titleStyled =
               row.node.status === 'completed'
-                ? palette.muted(row.node.title)
+                ? palette.muted(cleanTitle)
                 : active
-                  ? palette.bold(palette.ink(row.node.title))
-                  : palette.ink(row.node.title);
+                  ? palette.bold(palette.ink(cleanTitle))
+                  : palette.ink(cleanTitle);
             const line = `${pointer}${palette.faint(`${row.prefix}${row.connector}`)}${todoIconStyled(row.node.status)} ${foldMark}${titleStyled}${owner}${note}`;
             out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
           }
-          if (rows.length > maxVisible - 2) {
+          if (rows.length > maxVisible) {
             out.push(fitWidth(palette.subtle(`  (${sel + 1}/${rows.length})`), innerWidth));
           }
         }
@@ -467,6 +488,8 @@ export class BoardOverlayComponent implements Component {
         palette.muted('  Use Orchestrator mode to create a task and assign heterogeneous agents to subtasks.'),
       );
     } else {
+      const needsCounter = this.data.workers.length > maxBodyLines;
+      const maxVisible = Math.max(1, needsCounter ? maxBodyLines - 1 : maxBodyLines);
       const sel = this.selectedByTab.workers;
       const start = Math.max(
         0,
@@ -485,19 +508,19 @@ export class BoardOverlayComponent implements Component {
             : w.role === 'subtask'
               ? palette.bold(palette.subtask(w.id))
               : palette.bold(palette.task(w.id));
-        const agentTag = palette.info(w.effectiveAgentLabel);
+        const agentTag = palette.info(sanitizeInlineText(w.effectiveAgentLabel));
         const depsTag = w.dependsOn.length > 0 ? palette.subtle(` ←${w.dependsOn.join(',')}`) : '';
         const startedMs = w.subtaskKey ? this.data.runningSinceBySubtaskKey.get(w.subtaskKey) : undefined;
         const liveTool = w.subtaskKey ? this.data.activeToolBySubtaskKey.get(w.subtaskKey) : undefined;
         const runtime =
           w.status === 'running' && startedMs
-            ? palette.warn(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`)
+            ? palette.warn(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${sanitizeInlineText(liveTool)}` : ''}`)
             : w.error
-              ? palette.err(` · ${w.error.slice(0, 36)}`)
+              ? palette.err(` · ${sanitizeInlineText(w.error).slice(0, 36)}`)
               : w.lastRun?.startedAt
                 ? palette.subtle(` · ${formatRelativeTime(w.lastRun.startedAt)}`)
                 : '';
-        const label = w.subtaskTitle ?? w.taskTitle;
+        const label = sanitizeInlineText(w.subtaskTitle ?? w.taskTitle);
         const line = `${pointer}${idTag} ${workerStatusStyled(w.status)}  ${agentTag}${depsTag}  ${palette.ink(label)}${runtime}`;
         out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
       }
@@ -513,8 +536,12 @@ export class BoardOverlayComponent implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(58, width);
-    const innerWidth = safeWidth - 4;
+    const safeWidth = Math.max(12, width);
+    const padX = safeWidth >= 20 ? 1 : 0;
+    const innerWidth = Math.max(4, safeWidth - 2 - padX * 2);
+    const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 20;
+    // Overhead: top/bottom border (2) + tabBar (1) + divider (1) = 4
+    const maxBodyLines = Math.max(3, Math.min(15, maxTotalHeight - 4));
 
     const tabBar = BOARD_TABS.map((t) => {
       const count =
@@ -534,11 +561,11 @@ export class BoardOverlayComponent implements Component {
       return palette.subtle(text);
     }).join(' ');
 
-    const body = this.renderTabBody(innerWidth);
+    const body = this.renderTabBody(innerWidth, maxBodyLines);
     const panelLines: string[] = [
       fitWidth(tabBar, innerWidth),
       palette.border('─'.repeat(innerWidth)),
-      ...body.lines,
+      ...body.lines.slice(0, maxBodyLines),
     ];
 
     const borderFn =
@@ -555,7 +582,7 @@ export class BoardOverlayComponent implements Component {
       rightTitle: palette.subtle('Ctrl+B'),
       leftFooter: body.footer,
       borderFn,
-      paddingX: 1,
+      paddingX: padX,
       opaqueBg: true,
     });
   }
