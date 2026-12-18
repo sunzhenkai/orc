@@ -1212,17 +1212,19 @@ export class OrcTuiController {
       });
     }
 
-    // 3. Quick ACP controls
+    // 3. Quick permission & ACP sync controls
     if (!targetSubtaskKey) {
-      const ro = settings.acp.defaults.readonlyOnly;
       items.push({
-        id: '__toggle_acp_ro__',
-        group: 'GUARD',
-        label: `ACP write/exec guard: ${ro ? 'READONLY (locked)' : 'READ-WRITE (unlocked)'}`,
-        description: ro
-          ? 'Press Enter to allow ACP agents to edit files & run commands (with approval)'
-          : 'Press Enter to lock ACP agents back to readonly mode',
-        value: '__toggle_acp_ro__',
+        id: '__cycle_perm_mode__',
+        group: 'PERM',
+        label: `Permission mode: ${this.permissionMode.toUpperCase()}`,
+        description:
+          this.permissionMode === 'readonly'
+            ? 'READONLY (all edits/exec blocked) — press Enter to switch to ASK'
+            : this.permissionMode === 'ask'
+              ? 'ASK (prompts for edits/exec across native, pi & ACP) — press Enter to switch to AUTO'
+              : 'AUTO (edits/exec auto-approved) — press Enter to lock to READONLY',
+        value: '__cycle_perm_mode__',
       });
       items.push({
         id: '__rescan_acp__',
@@ -1256,13 +1258,11 @@ export class OrcTuiController {
     discoveredById: ReadonlyMap<string, DiscoveredLocalAgent>,
     targetSubtaskKey?: string,
   ): Promise<void> {
-    if (value === '__toggle_acp_ro__') {
-      const cur = this.app.agents.getHarnixSettings().acp.defaults.readonlyOnly;
-      this.app.agents.setAcpReadonlyOnly(!cur);
-      this.feed.addNotice(
-        'ok',
-        `ACP write/exec guard → ${!cur ? 'READONLY (writes blocked)' : 'READ-WRITE (edits/exec allowed per permission mode)'}`,
-      );
+    if (value === '__cycle_perm_mode__') {
+      const nextIdx = (PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length;
+      this.permissionMode = PERM_CYCLE[nextIdx]!;
+      this.app.updateUiPreferences({ permissionMode: this.permissionMode });
+      this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`);
       this.refreshUi();
       void this.openAgentPicker(targetSubtaskKey);
       return;
@@ -1349,11 +1349,10 @@ export class OrcTuiController {
           acpAgentId: id,
           permissionMode: this.permissionMode,
         };
-        const ro = this.app.agents.getHarnixSettings().acp.defaults.readonlyOnly;
         this.feed.addNotice(
           'ok',
           `Synced & connected ACP agent → acp:${id} (${disc.name})`,
-          `Press Ctrl+L to pick models supported by ${id}.${ro ? ' Note: ACP readonlyOnly guard is ON (toggle in Ctrl+G if edits are needed).' : ''}`,
+          `Press Ctrl+L to pick models supported by ${id} (permission: ${this.permissionMode}).`,
         );
       } else if (value.startsWith('acp:')) {
         const id = value.slice(4);
@@ -2369,6 +2368,18 @@ export class OrcTuiController {
           if (subtaskKey) {
             this.activeToolBySubtaskKey.delete(subtaskKey);
             this.missionStrip.update(this.buildMissionStripState());
+          }
+          break;
+        }
+        case 'permission.resolved': {
+          if (event.decision.outcome === 'deny') {
+            const matched =
+              feedItem.tools.find((t) => t.id === event.requestId) ??
+              [...feedItem.tools].reverse().find((t) => t.status === 'running');
+            const reason = event.decision.reason ?? 'permission denied';
+            if (matched) {
+              matched.deniedReason = reason;
+            }
           }
           break;
         }
