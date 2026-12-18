@@ -1,0 +1,696 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createOrcApp } from '../src/app/orc-app.js';
+import { OrcTuiController, classifyBusySubmission } from '../src/cli/tui/app.js';
+import type { BridgeRunRequest } from '../src/adapters/harnix/bridge.js';
+import { FakeBridge } from './helpers/fake-bridge.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+class MemoryTerminal implements Terminal {
+  columns: number;
+  rows: number;
+  readonly kittyProtocolActive = false;
+  readonly writes: string[] = [];
+  private onInput?: (data: string) => void;
+  private onResize?: () => void;
+
+  constructor(columns = 120, rows = 36) {
+    this.columns = columns;
+    this.rows = rows;
+  }
+
+  start(onInput: (data: string) => void, onResize: () => void): void {
+    this.onInput = onInput;
+    this.onResize = onResize;
+  }
+
+  stop(): void {
+    this.onInput = undefined;
+    this.onResize = undefined;
+  }
+
+  sendInput(data: string): void {
+    this.onInput?.(data);
+  }
+
+  typeAndEnter(text: string): void {
+    for (const ch of text) {
+      this.sendInput(ch);
+    }
+    this.sendInput('\r');
+  }
+
+  resize(columns: number, rows: number): void {
+    this.columns = columns;
+    this.rows = rows;
+    this.onResize?.();
+  }
+
+  async drainInput(): Promise<void> {}
+  write(data: string): void {
+    this.writes.push(data);
+  }
+  moveBy(): void {}
+  hideCursor(): void {}
+  showCursor(): void {}
+  clearLine(): void {}
+  clearFromCursor(): void {}
+  clearScreen(): void {}
+  setTitle(): void {}
+  setProgress(): void {}
+}
+
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
+}
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error('Timed out waiting for condition');
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', () => {
+  it('classifies busy submissions accurately across config, read-only, queueable messages, blocked, and unknown inputs', () => {
+    const ctx = {
+      acpCommandNames: new Set(['compact']),
+      skillNames: new Set(['my-skill']),
+      configuredAcpIds: new Set(['codex']),
+    };
+
+    // Config-modifying commands: immediate + affectsNextTurn
+    for (const cmd of [
+      '/perm',
+      '/perm auto',
+      '/think',
+      '/think high',
+      '/output',
+      '/output minimal',
+      '/context on',
+      '/context off',
+      '/engine',
+      '/engine pi',
+      '/model gpt-4.1',
+      '/model native:openai@gpt-4o',
+      '/agent native',
+      '/agent pi',
+      '/agent acp:antigravity@gemini-4-neon',
+      '/agent codex',
+      '/provider use openai',
+      '/provider enable openai',
+      '/provider disable openai',
+      '/provider remove openai',
+      '/role set explorer native:openai@gpt-4o',
+      '/role reset explorer',
+      '/role council preset fast',
+      '/role council master native:openai@gpt-4o',
+      '/role council add arch native:openai@gpt-4o',
+      '/role council remove arch',
+      '/role council clear',
+      '/assign S1 native:openai@gpt-4o',
+    ]) {
+      expect(classifyBusySubmission(cmd, ctx), cmd).toEqual({
+        kind: 'immediate',
+        affectsNextTurn: true,
+      });
+    }
+
+    // Read-only / safe UI / exit commands: immediate + affectsNextTurn=false
+    for (const cmd of [
+      '/expand',
+      '/help',
+      '/exit',
+      '/quit',
+      '/context',
+      '/context list',
+      '/agent list',
+      '/agents',
+      '/provider list',
+      '/role list',
+      '/role show explorer',
+      '/role explorer',
+      '/role council list',
+      '/domain list',
+      '/session list',
+      '/task list',
+      '/task show',
+      '/subtasks',
+      '/logs',
+      '/council',
+      '!',
+      '!!',
+    ]) {
+      expect(classifyBusySubmission(cmd, ctx), cmd).toEqual({
+        kind: 'immediate',
+        affectsNextTurn: false,
+      });
+    }
+
+    // Queueable messages / turns / shell commands
+    for (const input of [
+      'follow up question',
+      '看下 docker 镜像可以清哪些',
+      '@explorer trace auth flow',
+      '@council compare redis and nats',
+      '@orchestrator split this work',
+      '/council compare redis and nats',
+      '/tpl:review src/app.ts',
+      '/prompt review src/app.ts',
+      '/compact',
+      '/my-skill inspect',
+      '! echo hi',
+      '!! git status -sb',
+    ]) {
+      expect(classifyBusySubmission(input, ctx), input).toEqual({ kind: 'queue' });
+    }
+
+    // Blocked interactive / session-mutating / setBusy-invoking commands
+    for (const cmd of [
+      '/new',
+      '/switch chat',
+      '/board',
+      '/clear',
+      '/domain',
+      '/domain use work',
+      '/session',
+      '/session use s1',
+      '/task',
+      '/task new x :: y',
+      '/promote',
+      '/plan',
+      '/revise fix it',
+      '/approve',
+      '/split',
+      '/run',
+      '/attach S1',
+      '/back',
+      '/done',
+      '/retry S1',
+      '/doctor',
+      '/agent',
+      '/agent discover',
+      '/agent probe',
+      '/discover',
+      '/probe',
+      '/agent unregistered-acp',
+      '/model',
+      '/model all',
+      '/model refresh',
+      '/provider',
+      '/provider catalog',
+      '/provider add openai',
+      '/provider refresh',
+      '/provider senv',
+      '/senv',
+      '/role',
+      '/assign',
+      '/assign S1',
+      '/prompt',
+      '@orchestrator',
+      '@explorer',
+    ]) {
+      expect(classifyBusySubmission(cmd, ctx).kind, cmd).toBe('blocked');
+    }
+
+    // Unknown commands
+    expect(classifyBusySubmission('/premission auto', ctx)).toEqual({
+      kind: 'unknown',
+      command: 'premission',
+    });
+  });
+
+  it('executes /perm auto immediately while busy and auto-sends queued follow-up message with updated permission on next turn', async () => {
+    const projectDir = await makeTempDir('orc-tui-busy-queue-');
+    const calls: { input: string; permissionMode: string | undefined; gate: Deferred<string> }[] = [];
+
+    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+      const gate = createDeferred<string>();
+      calls.push({
+        input: req.input,
+        permissionMode: req.binding.permissionMode,
+        gate,
+      });
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      // Start turn 1
+      const turn1Promise = ctrl.handleSubmit('first question');
+      await waitFor(() => calls.length === 1);
+      expect(calls[0]!.permissionMode).toBe('ask');
+
+      // While turn 1 is still streaming, run /perm auto via real keyboard input + Enter
+      term.typeAndEnter('/perm auto');
+      await waitFor(() => app.getUiPreferences().permissionMode === 'auto');
+
+      // Turn 1 is still active, and /perm notice indicates next-turn effect
+      let rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
+      expect(rendered).toContain('Permission mode → auto');
+      expect(rendered).toContain('next turn');
+      expect(calls).toHaveLength(1);
+
+      // While turn 1 is still active, type a follow-up message and hit Enter -> queued, visible, editor cleared
+      term.typeAndEnter('second follow up');
+      await waitFor(() => ctrl.getQueuedInputs().length === 1);
+      expect(ctrl.getQueuedInputs()).toEqual(['second follow up']);
+      expect(ctrl.composer.editor.getText()).toBe('');
+      expect(calls).toHaveLength(1);
+
+      // Verify width bounds while queue preview is visible
+      for (const width of [84, 120, 130]) {
+        const lines = ctrl.tui.render(width);
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+        }
+      }
+
+      // Finish turn 1 -> queued follow-up should immediately trigger turn 2 with permissionMode='auto'
+      calls[0]!.gate.resolve('first reply');
+      await turn1Promise;
+      await waitFor(() => calls.length === 2);
+
+      expect(calls[1]!.input).toContain('second follow up');
+      expect(calls[1]!.permissionMode).toBe('auto');
+
+      calls[1]!.gate.resolve('second reply');
+      await waitFor(() => stripAnsi(ctrl.tui.render(120).join('\n')).includes('second reply'));
+
+      rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
+      expect(rendered).toContain('first reply');
+      expect(rendered).toContain('second reply');
+      expect(rendered).not.toContain('Queued (');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('applies multiple mid-turn config updates (/think, /output, /model) and drains multiple FIFO queued messages in order with overflow preview', async () => {
+    const projectDir = await makeTempDir('orc-tui-busy-fifo-');
+    const calls: {
+      input: string;
+      model: string | undefined;
+      effort: string | undefined;
+      systemPrompt: string | undefined;
+      gate: Deferred<string>;
+    }[] = [];
+
+    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+      const gate = createDeferred<string>();
+      calls.push({
+        input: req.input,
+        model: req.binding.model,
+        effort: req.reasoningEffort,
+        systemPrompt: req.systemPrompt,
+        gate,
+      });
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      const turn1 = ctrl.handleSubmit('turn 1');
+      await waitFor(() => calls.length === 1);
+      expect(calls[0]!.model).toBe('gpt-4o');
+      expect(calls[0]!.effort).toBe('medium');
+
+      // Apply multiple config commands while busy
+      await ctrl.handleSubmit('/think high');
+      await ctrl.handleSubmit('/output minimal');
+      await ctrl.handleSubmit('/model gpt-4.1');
+
+      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getUiPreferences().outputMode).toBe('minimal');
+
+      // Queue 4 messages -> preview caps at 3 + "+1 more queued"
+      await ctrl.handleSubmit('queued one');
+      await ctrl.handleSubmit('queued two');
+      await ctrl.handleSubmit('queued three');
+      await ctrl.handleSubmit('queued four');
+
+      expect(ctrl.getQueuedInputs()).toEqual([
+        'queued one',
+        'queued two',
+        'queued three',
+        'queued four',
+      ]);
+
+      for (const width of [84, 120]) {
+        const lines = ctrl.tui.render(width);
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+        }
+      }
+      const preview = stripAnsi(ctrl.tui.render(120).join('\n'));
+      expect(preview).toContain('Queued (4)');
+      expect(preview).toContain('1. queued one');
+      expect(preview).toContain('3. queued three');
+      expect(preview).toContain('+1 more queued');
+
+      // Drain turn 1 -> turn 2 starts immediately with all updated configs
+      calls[0]!.gate.resolve('reply 1');
+      await turn1;
+      await waitFor(() => calls.length === 2);
+      expect(calls[1]!.input).toContain('queued one');
+      expect(calls[1]!.model).toBe('gpt-4.1');
+      expect(calls[1]!.effort).toBe('high');
+      expect(calls[1]!.systemPrompt ?? '').toMatch(/minimal/iu);
+
+      // Drain remaining FIFO items in strict order
+      calls[1]!.gate.resolve('reply 2');
+      await waitFor(() => calls.length === 3);
+      expect(calls[2]!.input).toContain('queued two');
+
+      calls[2]!.gate.resolve('reply 3');
+      await waitFor(() => calls.length === 4);
+      expect(calls[3]!.input).toContain('queued three');
+
+      calls[3]!.gate.resolve('reply 4');
+      await waitFor(() => calls.length === 5);
+      expect(calls[4]!.input).toContain('queued four');
+
+      calls[4]!.gate.resolve('reply 5');
+      await waitFor(() => stripAnsi(ctrl.tui.render(120).join('\n')).includes('reply 5'));
+      expect(ctrl.getQueuedInputs()).toEqual([]);
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('stops auto-sending and restores queued messages to empty editor on Esc cancel, and preserves existing draft when editor is non-empty', async () => {
+    const projectDir = await makeTempDir('orc-tui-busy-cancel-');
+    const calls: { input: string; signal: AbortSignal | undefined; gate: Deferred<string> }[] = [];
+
+    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+      const gate = createDeferred<string>();
+      req.signal?.addEventListener('abort', () => {
+        gate.reject(new Error('aborted'));
+      });
+      calls.push({ input: req.input, signal: req.signal, gate });
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      // Case A: Esc cancel with empty editor -> restores queued messages into editor without auto-sending
+      const turn1 = ctrl.handleSubmit('cancel me');
+      await waitFor(() => calls.length === 1);
+      await ctrl.handleSubmit('do not auto send 1');
+      await ctrl.handleSubmit('do not auto send 2');
+      expect(ctrl.getQueuedInputs()).toHaveLength(2);
+
+      term.sendInput('\x1b'); // Esc
+      await turn1;
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(calls).toHaveLength(1);
+      expect(ctrl.getQueuedInputs()).toEqual([]);
+      expect(ctrl.composer.editor.getText()).toBe('do not auto send 1\ndo not auto send 2');
+
+      // Case B: Esc cancel when user is already typing a draft -> preserves draft without overwriting
+      ctrl.composer.editor.setText('');
+      const turn2 = ctrl.handleSubmit('cancel me too');
+      await waitFor(() => calls.length === 2);
+      await ctrl.handleSubmit('queued while drafting');
+      ctrl.composer.editor.setText('active draft in progress');
+
+      term.sendInput('\x1b'); // Esc
+      await turn2;
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(calls).toHaveLength(2);
+      expect(ctrl.getQueuedInputs()).toEqual([]);
+      expect(ctrl.composer.editor.getText()).toBe('active draft in progress');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('stops auto-sending and restores queued message when active turn errors', async () => {
+    const projectDir = await makeTempDir('orc-tui-busy-error-');
+    const calls: { input: string; gate: Deferred<string> }[] = [];
+
+    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+      const gate = createDeferred<string>();
+      calls.push({ input: req.input, gate });
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      const turn1 = ctrl.handleSubmit('failing turn');
+      await waitFor(() => calls.length === 1);
+      await ctrl.handleSubmit('follow up after failure');
+      expect(ctrl.getQueuedInputs()).toEqual(['follow up after failure']);
+
+      calls[0]!.gate.reject(new Error('upstream 500'));
+      await turn1;
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(calls).toHaveLength(1);
+      expect(ctrl.getQueuedInputs()).toEqual([]);
+      expect(ctrl.composer.editor.getText()).toBe('follow up after failure');
+      expect(stripAnsi(ctrl.tui.render(120).join('\n'))).toContain('after error');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('reports blocked and unknown slash commands clearly without disrupting active turn, and queues !! shell + follow-up in FIFO order', async () => {
+    const projectDir = await makeTempDir('orc-tui-busy-blocked-shell-');
+    const calls: { input: string; gate: Deferred<string> }[] = [];
+
+    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+      const gate = createDeferred<string>();
+      calls.push({ input: req.input, gate });
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      const turn1 = ctrl.handleSubmit('initial turn');
+      await waitFor(() => calls.length === 1);
+
+      // Blocked & unknown commands do not cancel or corrupt busy state
+      await ctrl.handleSubmit('/new');
+      await ctrl.handleSubmit('/clear');
+      await ctrl.handleSubmit('/premission auto');
+
+      const rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
+      expect(rendered).toContain("Cannot run '/new' while busy");
+      expect(rendered).toContain("Cannot run '/clear' while busy");
+      expect(rendered).toContain("Unknown command '/premission'");
+      expect(ctrl.getQueuedInputs()).toEqual([]);
+
+      // Queue !! shell followed by chat message -> shell runs first and injects into chat turn 2
+      await ctrl.handleSubmit('!! printf "QUEUED_SHELL_TOKEN"');
+      await ctrl.handleSubmit('read the shell output');
+      expect(ctrl.getQueuedInputs()).toEqual([
+        '!! printf "QUEUED_SHELL_TOKEN"',
+        'read the shell output',
+      ]);
+
+      calls[0]!.gate.resolve('initial done');
+      await turn1;
+
+      await waitFor(() => calls.length === 2);
+      expect(calls[1]!.input).toContain('read the shell output');
+      expect(calls[1]!.input).toContain('QUEUED_SHELL_TOKEN');
+
+      calls[1]!.gate.resolve('shell verified');
+      await waitFor(() => stripAnsi(ctrl.tui.render(120).join('\n')).includes('shell verified'));
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps ApprovalCard overlay focused for Enter/y while busy without interfering with composer or queued messages', async () => {
+    const projectDir = await makeTempDir('orc-tui-busy-approval-');
+    let approvalResult: string | undefined;
+    const calls: { input: string; gate: Deferred<string> }[] = [];
+
+    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+      const gate = createDeferred<string>();
+      calls.push({ input: req.input, gate });
+      if (calls.length === 1 && req.onAskPermission) {
+        approvalResult = await req.onAskPermission(
+          {
+            toolCallId: 'tc-approve',
+            toolName: 'run_command',
+            title: 'rm -rf tmp-cache',
+            input: { cmd: 'rm -rf tmp-cache' },
+          },
+          'execute',
+        );
+      }
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      // Draft text in composer before approval overlay opens, then start turn 1
+      const turn1 = ctrl.handleSubmit('clean cache');
+      await waitFor(() => ctrl.tui.hasOverlay());
+
+      // Pressing Enter while ApprovalCard overlay is open approves the card (does not submit composer)
+      term.sendInput('\r');
+      await waitFor(() => !ctrl.tui.hasOverlay());
+      expect(approvalResult).toBe('allow_once');
+      expect(calls).toHaveLength(1);
+
+      // Now queue a follow-up message while turn 1 finishes
+      term.typeAndEnter('confirm cleaned');
+      await waitFor(() => ctrl.getQueuedInputs().length === 1);
+
+      calls[0]!.gate.resolve('cleaned');
+      await turn1;
+      await waitFor(() => calls.length === 2);
+      expect(calls[1]!.input).toContain('confirm cleaned');
+
+      calls[1]!.gate.resolve('verified');
+      await waitFor(() => stripAnsi(ctrl.tui.render(120).join('\n')).includes('verified'));
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+});

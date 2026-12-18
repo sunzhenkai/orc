@@ -109,6 +109,329 @@ export interface TuiOptions {
 const EFFORT_CYCLE: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
 const PERM_CYCLE: readonly PermissionMode[] = ['readonly', 'ask', 'auto'];
 
+export type BusyOutcome = 'completed' | 'cancelled' | 'error';
+
+export interface BusySubmissionContext {
+  readonly acpCommandNames?: ReadonlySet<string>;
+  readonly skillNames?: ReadonlySet<string>;
+  readonly configuredAcpIds?: ReadonlySet<string>;
+}
+
+export type BusySubmissionDecision =
+  | { readonly kind: 'immediate'; readonly affectsNextTurn: boolean }
+  | { readonly kind: 'queue' }
+  | { readonly kind: 'unknown'; readonly command: string }
+  | { readonly kind: 'blocked'; readonly command: string; readonly reason: string };
+
+const BUILT_IN_SLASH_NAMES = new Set([
+  'exit',
+  'quit',
+  'clear',
+  'expand',
+  'switch',
+  'board',
+  'help',
+  'role',
+  'roles',
+  'council',
+  'think',
+  'perm',
+  'output',
+  'context',
+  'prompt',
+  'doctor',
+  'discover',
+  'provider',
+  'senv',
+  'engine',
+  'model',
+  'agent',
+  'agents',
+  'probe',
+  'domain',
+  'new',
+  'session',
+  'sessions',
+  'use',
+  'promote',
+  'task',
+  'plan',
+  'revise',
+  'approve',
+  'split',
+  'subtasks',
+  'assign',
+  'run',
+  'attach',
+  'back',
+  'done',
+  'retry',
+  'logs',
+]);
+
+/**
+ * Classifies a submitted TUI input while a turn is already running (`busy === true`):
+ * - `immediate`: safe non-blocking config mutation (takes effect next turn) or read-only / exit command
+ * - `queue`: message / turn / shell input queued FIFO and sent automatically once the active turn finishes
+ * - `unknown`: unrecognized `/command` (reported immediately without disrupting the active turn)
+ * - `blocked`: session/mode/task mutation, modal picker, or busy-scanning command not safe mid-turn
+ */
+export function classifyBusySubmission(
+  trimmed: string,
+  ctx: BusySubmissionContext = {},
+): BusySubmissionDecision {
+  if (trimmed.startsWith('!')) {
+    const command = (trimmed.startsWith('!!') ? trimmed.slice(2) : trimmed.slice(1)).trim();
+    return command.length > 0
+      ? { kind: 'queue' }
+      : { kind: 'immediate', affectsNextTurn: false };
+  }
+
+  if (!trimmed.startsWith('/')) {
+    const roleInvocation = parseRoleInvocation(trimmed);
+    if (roleInvocation && !roleInvocation.prompt) {
+      if (roleInvocation.roleId === 'orchestrator') {
+        return {
+          kind: 'blocked',
+          command: '@orchestrator',
+          reason: 'Switching work mode is unavailable while a turn is running; include a prompt to queue it.',
+        };
+      }
+      return {
+        kind: 'blocked',
+        command: `@${roleInvocation.roleId}`,
+        reason: 'Include a prompt after the role mention to queue a turn.',
+      };
+    }
+    return { kind: 'queue' };
+  }
+
+  const spaceIdx = trimmed.indexOf(' ');
+  const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
+  const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
+
+  if (cmdName.startsWith('tpl:')) {
+    return { kind: 'queue' };
+  }
+
+  switch (cmdName) {
+    case 'exit':
+    case 'quit':
+    case 'help':
+    case 'expand':
+    case 'agents':
+    case 'subtasks':
+    case 'logs':
+      return { kind: 'immediate', affectsNextTurn: false };
+
+    case 'perm':
+    case 'think':
+    case 'output':
+    case 'engine':
+      return { kind: 'immediate', affectsNextTurn: true };
+
+    case 'context':
+      return {
+        kind: 'immediate',
+        affectsNextTurn: rest === 'on' || rest === 'off',
+      };
+
+    case 'model': {
+      const lower = rest.toLowerCase();
+      if (!rest || lower === 'all' || lower === 'refresh') {
+        return {
+          kind: 'blocked',
+          command: '/model',
+          reason: 'Interactive model picker/probe is unavailable while busy; pass a model ID directly (e.g. /model <id>).',
+        };
+      }
+      return { kind: 'immediate', affectsNextTurn: true };
+    }
+
+    case 'agent': {
+      if (!rest) {
+        return {
+          kind: 'blocked',
+          command: '/agent',
+          reason: 'Interactive agent picker is unavailable while busy; pass an agent spec directly (e.g. /agent acp:<id>).',
+        };
+      }
+      const sub = rest.split(/\s+/u)[0]!.toLowerCase();
+      if (sub === 'list') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      if (sub === 'discover' || sub === 'probe') {
+        return {
+          kind: 'blocked',
+          command: `/agent ${sub}`,
+          reason: 'Scanning or probing agents is unavailable while a turn is running.',
+        };
+      }
+      const lower = rest.toLowerCase();
+      if (lower === 'native' || lower === 'pi' || rest.includes(':') || ctx.configuredAcpIds?.has(rest)) {
+        return { kind: 'immediate', affectsNextTurn: true };
+      }
+      return {
+        kind: 'blocked',
+        command: `/agent ${rest}`,
+        reason: 'Unregistered agent lookup requires scanning and is unavailable while busy; use kind:id format or wait until idle.',
+      };
+    }
+
+    case 'provider': {
+      if (!rest) {
+        return {
+          kind: 'blocked',
+          command: '/provider',
+          reason: 'Interactive provider hub is unavailable while busy; use /provider use|enable|disable|remove <id>.',
+        };
+      }
+      const parts = rest.split(/\s+/u);
+      const sub = parts[0]!.toLowerCase();
+      if (sub === 'list') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      if (sub === 'use' || sub === 'enable' || sub === 'disable' || sub === 'remove') {
+        return { kind: 'immediate', affectsNextTurn: Boolean(parts[1]) };
+      }
+      if (sub === 'catalog' || sub === 'add' || sub === 'refresh' || sub === 'senv') {
+        return {
+          kind: 'blocked',
+          command: `/provider ${sub}`,
+          reason: 'Provider catalog, refresh, and senv import commands are unavailable while busy.',
+        };
+      }
+      return { kind: 'immediate', affectsNextTurn: false };
+    }
+
+    case 'role':
+    case 'roles': {
+      if (!rest) {
+        return {
+          kind: 'blocked',
+          command: '/role',
+          reason: 'Interactive role studio is unavailable while busy; pass a subcommand (e.g. /role set ...).',
+        };
+      }
+      const tokens = rest.split(/\s+/u).filter(Boolean);
+      const sub = (tokens[0] ?? '').toLowerCase();
+      if (sub === 'list' || sub === 'ls' || sub === 'show') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      if (sub === 'set' || sub === 'reset') {
+        return { kind: 'immediate', affectsNextTurn: true };
+      }
+      if (sub === 'council') {
+        const action = (tokens[1] ?? '').toLowerCase();
+        if (
+          action === 'preset' ||
+          action === 'master' ||
+          action === 'add' ||
+          action === 'add-seat' ||
+          action === 'remove' ||
+          action === 'rm' ||
+          action === 'remove-seat' ||
+          action === 'clear'
+        ) {
+          return { kind: 'immediate', affectsNextTurn: true };
+        }
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      return { kind: 'immediate', affectsNextTurn: false };
+    }
+
+    case 'assign': {
+      const parts = rest ? rest.split(/\s+/u) : [];
+      if (parts.length >= 2) {
+        return { kind: 'immediate', affectsNextTurn: true };
+      }
+      return {
+        kind: 'blocked',
+        command: '/assign',
+        reason: 'Interactive subtask/agent picker is unavailable while busy; pass /assign <key> <spec>.',
+      };
+    }
+
+    case 'council':
+      return rest ? { kind: 'queue' } : { kind: 'immediate', affectsNextTurn: false };
+
+    case 'prompt':
+      return rest
+        ? { kind: 'queue' }
+        : {
+            kind: 'blocked',
+            command: '/prompt',
+            reason: 'Interactive prompt picker is unavailable while busy; pass /prompt <template> [args].',
+          };
+
+    case 'domain':
+      return rest.toLowerCase() === 'list'
+        ? { kind: 'immediate', affectsNextTurn: false }
+        : {
+            kind: 'blocked',
+            command: '/domain',
+            reason: 'Switching or creating domains is unavailable while a turn is running.',
+          };
+
+    case 'session':
+      return rest.toLowerCase() === 'list'
+        ? { kind: 'immediate', affectsNextTurn: false }
+        : {
+            kind: 'blocked',
+            command: '/session',
+            reason: 'Switching or creating sessions is unavailable while a turn is running.',
+          };
+
+    case 'task':
+      return rest === 'list' || rest === 'show'
+        ? { kind: 'immediate', affectsNextTurn: false }
+        : {
+            kind: 'blocked',
+            command: '/task',
+            reason: 'Switching or mutating tasks is unavailable while a turn is running.',
+          };
+
+    case 'clear':
+      return {
+        kind: 'blocked',
+        command: '/clear',
+        reason: 'Clearing the feed is unavailable while a turn is streaming.',
+      };
+
+    case 'switch':
+    case 'board':
+    case 'new':
+    case 'sessions':
+    case 'use':
+    case 'promote':
+    case 'back':
+    case 'attach':
+    case 'done':
+    case 'plan':
+    case 'revise':
+    case 'approve':
+    case 'split':
+    case 'run':
+    case 'retry':
+    case 'discover':
+    case 'probe':
+    case 'senv':
+    case 'doctor':
+      return {
+        kind: 'blocked',
+        command: `/${cmdName}`,
+        reason: 'Unavailable while a turn is running; wait for completion or press Esc to cancel.',
+      };
+
+    default: {
+      if (ctx.acpCommandNames?.has(cmdName) || ctx.skillNames?.has(cmdName)) {
+        return { kind: 'queue' };
+      }
+      return { kind: 'unknown', command: cmdName };
+    }
+  }
+}
+
 export class OrcTuiController {
   readonly tui: TUI;
   readonly launchDeck: LaunchDeckComponent;
@@ -151,6 +474,8 @@ export class OrcTuiController {
   private lastDurationMs: number | undefined;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
   private lastCtrlCAt = 0;
+  private readonly queuedInputs: string[] = [];
+  private queueDrainScheduled = false;
 
   private readonly runningSinceBySubtaskKey = new Map<string, number>();
   private readonly activeToolBySubtaskKey = new Map<string, string>();
@@ -236,6 +561,10 @@ export class OrcTuiController {
 
   getOutputMode(): OutputMode {
     return this.outputMode;
+  }
+
+  getQueuedInputs(): readonly string[] {
+    return [...this.queuedInputs];
   }
 
   private currentCwd(): string {
@@ -420,6 +749,7 @@ export class OrcTuiController {
       busy: this.busy,
       ...(this.busyLabel ? { busyLabel: this.busyLabel } : {}),
       ...(this.busyStartedAt !== undefined ? { busyStartedAt: this.busyStartedAt } : {}),
+      queuedMessages: [...this.queuedInputs],
     };
   }
 
@@ -576,10 +906,9 @@ export class OrcTuiController {
     });
   }
 
-  private setBusy(busy: boolean, label = ''): void {
+  private setBusy(busy: boolean, label = '', outcome: BusyOutcome = 'completed'): void {
     this.busy = busy;
     this.busyLabel = label;
-    this.composer.editor.disableSubmit = busy;
     if (busy) {
       this.busyStartedAt = Date.now();
       this.tui.terminal.setProgress(true);
@@ -592,19 +921,74 @@ export class OrcTuiController {
         this.tui.requestRender();
       }, 120);
       this.spinnerTimer.unref();
-    } else {
-      if (this.busyStartedAt !== undefined) {
-        this.lastDurationMs = Date.now() - this.busyStartedAt;
-      }
-      this.busyStartedAt = undefined;
-      this.tui.terminal.setProgress(false);
-      if (this.spinnerTimer) {
-        clearInterval(this.spinnerTimer);
-        this.spinnerTimer = undefined;
-      }
-      this.activeAbort = undefined;
+      this.refreshUi();
+      return;
     }
+
+    if (this.busyStartedAt !== undefined) {
+      this.lastDurationMs = Date.now() - this.busyStartedAt;
+    }
+    this.busyStartedAt = undefined;
+    this.tui.terminal.setProgress(false);
+    if (this.spinnerTimer) {
+      clearInterval(this.spinnerTimer);
+      this.spinnerTimer = undefined;
+    }
+    this.activeAbort = undefined;
+
+    if (outcome !== 'completed' && !this.closed && this.queuedInputs.length > 0) {
+      this.handleInterruptedQueue(outcome);
+    }
+
     this.refreshUi();
+
+    if (outcome === 'completed' && !this.closed && !this.tui.hasOverlay() && this.queuedInputs.length > 0) {
+      this.scheduleQueueDrain();
+    }
+  }
+
+  private handleInterruptedQueue(outcome: Exclude<BusyOutcome, 'completed'>): void {
+    const dropped = this.queuedInputs.splice(0);
+    if (dropped.length === 0) return;
+    const reason = outcome === 'cancelled' ? 'cancellation' : 'error';
+    if (this.composer.editor.getText().trim().length === 0) {
+      this.composer.editor.setText(dropped.join('\n'));
+      this.feed.addNotice(
+        'warn',
+        `Stopped auto-sending ${dropped.length} queued message(s) after ${reason}; restored to editor.`,
+      );
+    } else {
+      this.feed.addNotice(
+        'warn',
+        `Cleared ${dropped.length} queued message(s) after ${reason} (kept current draft in editor).`,
+      );
+    }
+  }
+
+  private scheduleQueueDrain(): void {
+    if (
+      this.queueDrainScheduled ||
+      this.busy ||
+      this.closed ||
+      this.tui.hasOverlay() ||
+      this.queuedInputs.length === 0
+    ) {
+      return;
+    }
+    this.queueDrainScheduled = true;
+    queueMicrotask(() => {
+      this.queueDrainScheduled = false;
+      void this.drainNextQueuedInput();
+    });
+  }
+
+  private async drainNextQueuedInput(): Promise<void> {
+    if (this.busy || this.closed || this.tui.hasOverlay() || this.queuedInputs.length === 0) {
+      return;
+    }
+    const next = this.queuedInputs.shift()!;
+    this.refreshUi();
+    await this.handleSubmit(next, { fromQueue: true });
   }
 
   private cancelActiveRun(): void {
@@ -647,6 +1031,9 @@ export class OrcTuiController {
       this.activeOverlay = undefined;
       this.tui.setFocus(this.composer);
       this.tui.requestRender();
+      if (!this.busy && !this.closed && !this.tui.hasOverlay() && this.queuedInputs.length > 0) {
+        this.scheduleQueueDrain();
+      }
     }
   }
 
@@ -2441,11 +2828,18 @@ export class OrcTuiController {
 
   // ---- Input & Command Dispatch ----
 
-  async handleSubmit(rawText: string): Promise<void> {
+  async handleSubmit(rawText: string, options?: { readonly fromQueue?: boolean }): Promise<void> {
     const trimmed = rawText.trim();
-    if (!trimmed || this.busy) return;
+    if (!trimmed) return;
 
-    this.composer.editor.addToHistory(trimmed);
+    if (this.busy) {
+      await this.handleBusySubmission(trimmed, options);
+      return;
+    }
+
+    if (!options?.fromQueue) {
+      this.composer.editor.addToHistory(trimmed);
+    }
 
     // Local shell passthrough: `!! <cmd>` (inject into next turn) or `! <cmd>`
     if (trimmed.startsWith('!')) {
@@ -2506,41 +2900,118 @@ export class OrcTuiController {
     await this.sendChatTurn(trimmed);
   }
 
+  private async handleBusySubmission(
+    trimmed: string,
+    options?: { readonly fromQueue?: boolean },
+  ): Promise<void> {
+    let skillNames = this.workspaceSnapshot
+      ? new Set(this.workspaceSnapshot.skills.map((s) => s.name.toLowerCase()))
+      : undefined;
+
+    if (!skillNames && trimmed.startsWith('/')) {
+      const spaceIdx = trimmed.indexOf(' ');
+      const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
+      if (!BUILT_IN_SLASH_NAMES.has(cmdName) && !cmdName.startsWith('tpl:')) {
+        const loaded = await this.app.workspace.listSkills(this.currentCwd()).catch(() => []);
+        skillNames = new Set(loaded.map((s) => s.name.toLowerCase()));
+        if (!this.busy) {
+          await this.handleSubmit(trimmed, options);
+          return;
+        }
+      }
+    }
+
+    const acpCommandNames = new Set(
+      this.acpCommands.map((c) => c.name.replace(/^\/+/u, '').toLowerCase()),
+    );
+    const configuredAcpIds = new Set(Object.keys(this.app.agents.getHarnixSettings().acp.agents));
+    const decision = classifyBusySubmission(trimmed, {
+      acpCommandNames,
+      ...(skillNames ? { skillNames } : {}),
+      configuredAcpIds,
+    });
+
+    if (!options?.fromQueue) {
+      this.composer.editor.addToHistory(trimmed);
+    }
+
+    if (decision.kind === 'queue') {
+      this.queuedInputs.push(trimmed);
+      this.refreshUi();
+      return;
+    }
+
+    if (decision.kind === 'unknown') {
+      this.feed.addNotice(
+        'warn',
+        `Unknown command '/${decision.command}'`,
+        'Type / to browse available commands & skills or /help for full reference.',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    if (decision.kind === 'blocked') {
+      this.feed.addNotice('warn', `Cannot run '${decision.command}' while busy`, decision.reason);
+      this.refreshUi();
+      return;
+    }
+
+    // Immediate non-blocking command
+    if (trimmed.startsWith('!')) {
+      this.feed.addNotice(
+        'warn',
+        'Usage: !<command> (run locally) or !!<command> (run & attach output to next turn)',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    const beforeNoticeCount = this.feed.getItems().length;
+    await this.handleSlashCommand(trimmed);
+    if (decision.affectsNextTurn && this.busy && !this.closed) {
+      this.feed.annotateOkNoticesFrom(beforeNoticeCount, ' (takes effect next turn)');
+      this.refreshUi();
+    }
+  }
+
   private async runSpecialistTurn(
     roleId: RoleId,
     prompt: string,
     displayInput: string,
   ): Promise<void> {
     const spec = BUILT_IN_ROLE_SPECS[roleId];
-    const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), prompt);
-    const knownSkills =
-      this.workspaceSnapshot?.skills ??
-      (prompt.includes(SKILL_INVOKE_PREFIX)
-        ? await this.app.workspace.listSkills(this.currentCwd())
-        : []);
-    const mentionedSkills = extractSkillMentionNames(
-      prompt,
-      new Set(knownSkills.map((s) => s.name)),
-    );
-
-    this.feed.addUserMessage(
-      displayInput,
-      this.currentTrackMode(),
-      atRes.references.map((r) => r.relPath),
-      mentionedSkills,
-    );
-
-    const roleView = this.app.roles.getRoleView(roleId, this.domain);
-    const feedItem = this.feed.startAssistantMessage(`@${roleId} · ${roleView.effectiveLabel}`);
-    const onEvent = this.attachStreamToFeedItem(feedItem);
-    const onAskPermission = this.createPermissionPrompt();
-
     const ac = new AbortController();
     this.activeAbort = ac;
     const startedAt = Date.now();
     this.setBusy(true, `${spec.name} (${spec.titleZh})`);
+    let busyOutcome: BusyOutcome = 'completed';
+    let feedItem: AssistantFeedItem | undefined;
 
     try {
+      const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), prompt);
+      const knownSkills =
+        this.workspaceSnapshot?.skills ??
+        (prompt.includes(SKILL_INVOKE_PREFIX)
+          ? await this.app.workspace.listSkills(this.currentCwd())
+          : []);
+      const mentionedSkills = extractSkillMentionNames(
+        prompt,
+        new Set(knownSkills.map((s) => s.name)),
+      );
+
+      this.feed.addUserMessage(
+        displayInput,
+        this.currentTrackMode(),
+        atRes.references.map((r) => r.relPath),
+        mentionedSkills,
+      );
+
+      const roleView = this.app.roles.getRoleView(roleId, this.domain);
+      feedItem = this.feed.startAssistantMessage(`@${roleId} · ${roleView.effectiveLabel}`);
+      const onEvent = this.attachStreamToFeedItem(feedItem);
+      const onAskPermission = this.createPermissionPrompt();
+
       const res = await this.app.delegations.runSpecialist(roleId, prompt, {
         domainSlug: this.domain.slug,
         cwd: this.currentCwd(),
@@ -2567,18 +3038,24 @@ export class OrcTuiController {
       feedItem.durationMs = Date.now() - startedAt;
       feedItem.warnings.push(...res.warnings);
       feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+      if (ac.signal.aborted) busyOutcome = 'cancelled';
     } catch (err) {
-      feedItem.durationMs = Date.now() - startedAt;
-      if (ac.signal.aborted) {
-        feedItem.status = 'cancelled';
-      } else {
-        feedItem.status = 'error';
-        feedItem.errorMessage = formatAgentErrorMessage(
-          err instanceof Error ? err.message : String(err),
-        );
+      busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (feedItem) {
+        feedItem.durationMs = Date.now() - startedAt;
+        if (ac.signal.aborted) {
+          feedItem.status = 'cancelled';
+        } else {
+          feedItem.status = 'error';
+          feedItem.errorMessage = formatAgentErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      } else if (!ac.signal.aborted) {
+        this.feed.addNotice('err', formatAgentErrorMessage(err instanceof Error ? err.message : String(err)));
       }
     } finally {
-      this.setBusy(false);
+      this.setBusy(false, '', busyOutcome);
     }
   }
 
@@ -2587,17 +3064,8 @@ export class OrcTuiController {
     preset: string | undefined,
     displayInput: string,
   ): Promise<void> {
-    const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), prompt);
-    this.feed.addUserMessage(
-      displayInput,
-      this.currentTrackMode(),
-      atRes.references.map((r) => r.relPath),
-    );
-
     const councilView = this.app.roles.getRoleView('council', this.domain);
     const presetLabel = preset ?? councilView.council?.activePreset ?? 'default';
-    const feedItem = this.feed.startAssistantMessage(`@council:${presetLabel}`);
-    const onMasterEvent = this.attachStreamToFeedItem(feedItem);
 
     const ac = new AbortController();
     this.activeAbort = ac;
@@ -2605,8 +3073,20 @@ export class OrcTuiController {
     let completedSeats = 0;
     let totalSeats = councilView.council?.enabledSeatCount ?? 0;
     this.setBusy(true, `Council:${presetLabel} querying seats…`);
+    let busyOutcome: BusyOutcome = 'completed';
+    let feedItem: AssistantFeedItem | undefined;
 
     try {
+      const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), prompt);
+      this.feed.addUserMessage(
+        displayInput,
+        this.currentTrackMode(),
+        atRes.references.map((r) => r.relPath),
+      );
+
+      feedItem = this.feed.startAssistantMessage(`@council:${presetLabel}`);
+      const onMasterEvent = this.attachStreamToFeedItem(feedItem);
+
       const res = await this.app.delegations.runCouncil(prompt, {
         domainSlug: this.domain.slug,
         cwd: this.currentCwd(),
@@ -2620,8 +3100,8 @@ export class OrcTuiController {
         injectWorkspaceContext: this.injectWorkspaceContext,
         signal: ac.signal,
         onSeatStart: (seat, bindingLabel) => {
-          totalSeats = Math.max(totalSeats, feedItem.tools.length + 1);
-          feedItem.tools.push({
+          totalSeats = Math.max(totalSeats, feedItem!.tools.length + 1);
+          feedItem!.tools.push({
             id: `seat:${seat.name}`,
             name: `seat[${seat.name}]`,
             title: `${bindingLabel}${seat.focus ? ` (${seat.focus})` : ''}`,
@@ -2635,7 +3115,7 @@ export class OrcTuiController {
         },
         onSeatFinish: (seatRes) => {
           completedSeats += 1;
-          const card = feedItem.tools.find((t) => t.id === `seat:${seatRes.name}`);
+          const card = feedItem!.tools.find((t) => t.id === `seat:${seatRes.name}`);
           if (card) {
             card.status = seatRes.status === 'completed' ? 'ok' : 'error';
             card.durationMs = seatRes.durationMs;
@@ -2666,18 +3146,24 @@ export class OrcTuiController {
       feedItem.durationMs = Date.now() - startedAt;
       feedItem.warnings.push(...res.warnings);
       feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+      if (ac.signal.aborted) busyOutcome = 'cancelled';
     } catch (err) {
-      feedItem.durationMs = Date.now() - startedAt;
-      if (ac.signal.aborted) {
-        feedItem.status = 'cancelled';
-      } else {
-        feedItem.status = 'error';
-        feedItem.errorMessage = formatAgentErrorMessage(
-          err instanceof Error ? err.message : String(err),
-        );
+      busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (feedItem) {
+        feedItem.durationMs = Date.now() - startedAt;
+        if (ac.signal.aborted) {
+          feedItem.status = 'cancelled';
+        } else {
+          feedItem.status = 'error';
+          feedItem.errorMessage = formatAgentErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      } else if (!ac.signal.aborted) {
+        this.feed.addNotice('err', formatAgentErrorMessage(err instanceof Error ? err.message : String(err)));
       }
     } finally {
-      this.setBusy(false);
+      this.setBusy(false, '', busyOutcome);
     }
   }
 
@@ -2686,6 +3172,7 @@ export class OrcTuiController {
     const ac = new AbortController();
     this.activeAbort = ac;
     this.setBusy(true, `$ ${command.slice(0, 30)}`);
+    let busyOutcome: BusyOutcome = 'completed';
 
     try {
       const res = await this.app.workspace.runLocalShell(this.currentCwd(), command, {
@@ -2700,6 +3187,7 @@ export class OrcTuiController {
       entry.durationMs = res.durationMs;
       entry.truncated = res.truncated;
       entry.running = false;
+      if (ac.signal.aborted) busyOutcome = 'cancelled';
 
       if (inject) {
         const snippet = res.output.slice(0, 12_000);
@@ -2707,70 +3195,73 @@ export class OrcTuiController {
         this.feed.addNotice('info', 'Shell output queued for your next message.');
       }
     } catch (err) {
+      busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
       entry.running = false;
       entry.exitCode = 1;
       entry.output = err instanceof Error ? err.message : String(err);
     } finally {
-      this.setBusy(false);
+      this.setBusy(false, '', busyOutcome);
     }
   }
 
   private async sendChatTurn(userInput: string): Promise<void> {
-    // Resolve @path references inside workspace boundary
-    const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), userInput);
-    for (const w of atRes.warnings) {
-      this.feed.addNotice('warn', w);
-    }
-
-    let finalInput = atRes.augmentedInput;
-    if (this.pendingShellContext) {
-      finalInput = `${finalInput}\n\n${this.pendingShellContext}`;
-      this.pendingShellContext = undefined;
-    }
-
-    const knownSkills =
-      this.workspaceSnapshot?.skills ??
-      (userInput.includes(SKILL_INVOKE_PREFIX)
-        ? await this.app.workspace.listSkills(this.currentCwd())
-        : []);
-    const mentionedSkills = extractSkillMentionNames(
-      userInput,
-      new Set(knownSkills.map((s) => s.name)),
-    );
-
-    this.feed.addUserMessage(
-      userInput,
-      this.currentTrackMode(),
-      atRes.references.map((r) => r.relPath),
-      mentionedSkills,
-    );
-
-    const agentLabel = this.resolveActiveAgentLabel();
-    const feedItem = this.feed.startAssistantMessage(agentLabel);
-    const onEvent = this.attachStreamToFeedItem(feedItem, this.attachedSubtask?.key);
-    const onAskPermission = this.createPermissionPrompt();
-
     const ac = new AbortController();
     this.activeAbort = ac;
     const startedAt = Date.now();
     this.setBusy(true, `Thinking (${this.reasoningEffort})`);
-
-    const activeInfo = this.resolveActiveBindingInfo();
-    let acpMcpServers: readonly unknown[] | undefined;
-    let acpEnvOverrides: Readonly<Record<string, string>> | undefined;
-    if (activeInfo.harnessKind === 'acp') {
-      try {
-        const ipc = await this.ensureIpcServer();
-        acpMcpServers = [ipc.buildMcpServerConfig(resolveOrcBinPath())];
-        acpEnvOverrides = ipc.buildEnvOverrides();
-      } catch {
-        // Non-fatal; proceed without IPC bridge if loopback bind fails
-      }
-    }
-
-    const processControl = this.buildProcessControlPort();
+    let busyOutcome: BusyOutcome = 'completed';
+    let feedItem: AssistantFeedItem | undefined;
 
     try {
+      // Resolve @path references inside workspace boundary
+      const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), userInput);
+      for (const w of atRes.warnings) {
+        this.feed.addNotice('warn', w);
+      }
+
+      let finalInput = atRes.augmentedInput;
+      if (this.pendingShellContext) {
+        finalInput = `${finalInput}\n\n${this.pendingShellContext}`;
+        this.pendingShellContext = undefined;
+      }
+
+      const knownSkills =
+        this.workspaceSnapshot?.skills ??
+        (userInput.includes(SKILL_INVOKE_PREFIX)
+          ? await this.app.workspace.listSkills(this.currentCwd())
+          : []);
+      const mentionedSkills = extractSkillMentionNames(
+        userInput,
+        new Set(knownSkills.map((s) => s.name)),
+      );
+
+      this.feed.addUserMessage(
+        userInput,
+        this.currentTrackMode(),
+        atRes.references.map((r) => r.relPath),
+        mentionedSkills,
+      );
+
+      const agentLabel = this.resolveActiveAgentLabel();
+      feedItem = this.feed.startAssistantMessage(agentLabel);
+      const onEvent = this.attachStreamToFeedItem(feedItem, this.attachedSubtask?.key);
+      const onAskPermission = this.createPermissionPrompt();
+
+      const activeInfo = this.resolveActiveBindingInfo();
+      let acpMcpServers: readonly unknown[] | undefined;
+      let acpEnvOverrides: Readonly<Record<string, string>> | undefined;
+      if (activeInfo.harnessKind === 'acp') {
+        try {
+          const ipc = await this.ensureIpcServer();
+          acpMcpServers = [ipc.buildMcpServerConfig(resolveOrcBinPath())];
+          acpEnvOverrides = ipc.buildEnvOverrides();
+        } catch {
+          // Non-fatal; proceed without IPC bridge if loopback bind fails
+        }
+      }
+
+      const processControl = this.buildProcessControlPort();
+
       const result =
         this.attachedSubtask && this.activeTask
           ? await this.app.orchestrator.chatWithSubtask(
@@ -2831,18 +3322,24 @@ export class OrcTuiController {
       feedItem.durationMs = Date.now() - startedAt;
       feedItem.warnings.push(...result.warnings);
       feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+      if (ac.signal.aborted) busyOutcome = 'cancelled';
     } catch (err) {
-      feedItem.durationMs = Date.now() - startedAt;
-      if (ac.signal.aborted) {
-        feedItem.status = 'cancelled';
-      } else {
-        feedItem.status = 'error';
-        feedItem.errorMessage = formatAgentErrorMessage(
-          err instanceof Error ? err.message : String(err),
-        );
+      busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (feedItem) {
+        feedItem.durationMs = Date.now() - startedAt;
+        if (ac.signal.aborted) {
+          feedItem.status = 'cancelled';
+        } else {
+          feedItem.status = 'error';
+          feedItem.errorMessage = formatAgentErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      } else if (!ac.signal.aborted) {
+        this.feed.addNotice('err', formatAgentErrorMessage(err instanceof Error ? err.message : String(err)));
       }
     } finally {
-      this.setBusy(false);
+      this.setBusy(false, '', busyOutcome);
     }
   }
 
@@ -3791,6 +4288,7 @@ export class OrcTuiController {
           const ac = new AbortController();
           this.activeAbort = ac;
           const startedAt = Date.now();
+          let busyOutcome: BusyOutcome = 'completed';
           this.setBusy(true, `Planning ${this.activeTask.code}`);
           try {
             const res = await this.app.planner.generatePlan(this.activeTask.id, {
@@ -3806,17 +4304,19 @@ export class OrcTuiController {
             }
             feedItem.durationMs = Date.now() - startedAt;
             feedItem.warnings.push(...res.warnings);
-            feedItem.status = 'done';
+            feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+            if (ac.signal.aborted) busyOutcome = 'cancelled';
             this.feed.addNotice(
               'ok',
               `Plan v${res.plan.version} ready for ${this.activeTask.code}`,
               'Press Ctrl+P to review sections, /revise <feedback> to iterate, or /approve.',
             );
           } catch (err) {
+            busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
             feedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
             feedItem.errorMessage = err instanceof Error ? err.message : String(err);
           } finally {
-            this.setBusy(false);
+            this.setBusy(false, '', busyOutcome);
           }
           return;
         }
@@ -3836,6 +4336,7 @@ export class OrcTuiController {
           const ac = new AbortController();
           this.activeAbort = ac;
           const startedAt = Date.now();
+          let busyOutcome: BusyOutcome = 'completed';
           this.setBusy(true, `Revising plan for ${this.activeTask.code}`);
           try {
             const res = await this.app.planner.revisePlan(this.activeTask.id, rest, {
@@ -3851,17 +4352,19 @@ export class OrcTuiController {
             }
             feedItem.durationMs = Date.now() - startedAt;
             feedItem.warnings.push(...res.warnings);
-            feedItem.status = 'done';
+            feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+            if (ac.signal.aborted) busyOutcome = 'cancelled';
             this.feed.addNotice(
               'ok',
               `Plan v${res.plan.version} revised for ${this.activeTask.code}`,
               'Press Ctrl+P to inspect or /approve when ready.',
             );
           } catch (err) {
+            busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
             feedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
             feedItem.errorMessage = err instanceof Error ? err.message : String(err);
           } finally {
-            this.setBusy(false);
+            this.setBusy(false, '', busyOutcome);
           }
           return;
         }
@@ -3891,6 +4394,7 @@ export class OrcTuiController {
           }
           const ac = new AbortController();
           this.activeAbort = ac;
+          let busyOutcome: BusyOutcome = 'completed';
           this.setBusy(true, `Splitting ${this.activeTask.code} into DAG`);
           try {
             const res = await this.app.orchestrator.splitTaskWithAgent(this.activeTask.id, {
@@ -3898,6 +4402,7 @@ export class OrcTuiController {
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
             });
+            if (ac.signal.aborted) busyOutcome = 'cancelled';
             const summary = res.subtasks
               .map(
                 (s) =>
@@ -3909,8 +4414,11 @@ export class OrcTuiController {
               `Split ${this.activeTask.code} into ${res.subtasks.length} subtask(s)`,
               `${summary}\n\nUse /assign to customize per-subtask agent+model, then /run.`,
             );
+          } catch (err) {
+            busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+            throw err;
           } finally {
-            this.setBusy(false);
+            this.setBusy(false, '', busyOutcome);
           }
           return;
         }
@@ -3993,6 +4501,7 @@ export class OrcTuiController {
           const concurrency = Number.isNaN(concArg) || concArg < 1 ? 1 : concArg;
           const ac = new AbortController();
           this.activeAbort = ac;
+          let busyOutcome: BusyOutcome = 'completed';
           this.setBusy(true, `Running ${this.activeTask.code} DAG (c=${concurrency})`);
           const feedBySubtask = new Map<string, AssistantFeedItem>();
 
@@ -4046,14 +4555,22 @@ export class OrcTuiController {
               },
             });
             this.activeTask = res.task;
+            if (ac.signal.aborted) {
+              busyOutcome = 'cancelled';
+            } else if (res.failedKeys.length > 0) {
+              busyOutcome = 'error';
+            }
             this.feed.addNotice(
               res.failedKeys.length === 0 ? 'ok' : 'warn',
               `Task ${this.activeTask.code} finished → ${this.activeTask.status}`,
             );
+          } catch (err) {
+            busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+            throw err;
           } finally {
             this.runningSinceBySubtaskKey.clear();
             this.activeToolBySubtaskKey.clear();
-            this.setBusy(false);
+            this.setBusy(false, '', busyOutcome);
           }
           return;
         }
@@ -4140,6 +4657,7 @@ export class OrcTuiController {
           const ac = new AbortController();
           this.activeAbort = ac;
           const startedAt = Date.now();
+          let busyOutcome: BusyOutcome = 'completed';
           this.setBusy(true, `Retrying ${key}`);
           try {
             const res = await this.app.orchestrator.retrySubtask(this.activeTask.id, key, {
@@ -4155,13 +4673,15 @@ export class OrcTuiController {
               },
             });
             feedItem.durationMs = Date.now() - startedAt;
-            feedItem.status = 'done';
+            feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+            if (ac.signal.aborted) busyOutcome = 'cancelled';
             this.feed.addNotice('ok', `✓ [${res.subtask.key}] retry completed`);
           } catch (err) {
+            busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
             feedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
             feedItem.errorMessage = err instanceof Error ? err.message : String(err);
           } finally {
-            this.setBusy(false);
+            this.setBusy(false, '', busyOutcome);
           }
           return;
         }
@@ -4234,6 +4754,7 @@ export class OrcTuiController {
   stop(): void {
     if (this.closed) return;
     this.closed = true;
+    this.queuedInputs.length = 0;
     if (this.activeAbort) {
       this.activeAbort.abort();
     }

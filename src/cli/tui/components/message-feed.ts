@@ -172,6 +172,16 @@ export class MessageFeedComponent implements Component {
     return item;
   }
 
+  annotateOkNoticesFrom(startIndex: number, suffix: string): void {
+    const safeStart = Math.max(0, startIndex);
+    for (let i = safeStart; i < this.items.length; i += 1) {
+      const item = this.items[i]!;
+      if (item.kind === 'notice' && item.tone === 'ok' && !item.title.endsWith(suffix)) {
+        this.items[i] = { ...item, title: `${item.title}${suffix}` };
+      }
+    }
+  }
+
   loadHistory(messages: readonly StoredMessage[], mode: TrackMode, label?: string): void {
     this.clear();
     if (messages.length === 0) return;
