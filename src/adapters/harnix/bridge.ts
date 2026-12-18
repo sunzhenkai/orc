@@ -579,7 +579,7 @@ export class HarnixBridge implements AgentExecutionPort {
     const onPermission = buildPermissionHandler({
       mode: permissionMode,
       acpEntry: entry,
-      acpReadonlyOnly: permissionMode === 'readonly' ? true : normalized.acp.defaults.readonlyOnly,
+      acpReadonlyOnly: permissionMode === 'readonly',
       ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
       ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
     });

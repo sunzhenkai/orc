@@ -20,6 +20,7 @@ export interface ToolCallItem {
   input?: unknown;
   status: 'running' | 'ok' | 'error';
   output?: string;
+  deniedReason?: string;
   startedAt: number;
   durationMs?: number;
 }
@@ -435,7 +436,24 @@ export class MessageFeedComponent implements Component {
           ),
         );
 
+        if (!this.expandDetails && tool.status === 'error') {
+          const firstErrLine = (tool.deniedReason
+            ? `denied: ${tool.deniedReason}`
+            : tool.output?.split('\n').map((l) => l.trim()).find(Boolean) ?? ''
+          ).slice(0, 120);
+          if (firstErrLine) {
+            lines.push(
+              fitWidth(`        ${palette.err('↳')} ${palette.err(firstErrLine)}`, width),
+            );
+          }
+        }
+
         if (this.expandDetails) {
+          if (tool.deniedReason) {
+            lines.push(
+              fitWidth(`        ${palette.err('perm:')} ${palette.err(tool.deniedReason)}`, width),
+            );
+          }
           if (tool.input !== undefined) {
             lines.push(
               fitWidth(`        ${palette.subtle('in:')} ${palette.faint(formatCompactJson(tool.input, 100))}`, width),

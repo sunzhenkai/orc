@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildPermissionHandler } from '../src/adapters/harnix/bridge.js';
 import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
+import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 describe('S1: multi-domain foundation, harnix settings & general chat', () => {
@@ -153,5 +154,110 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     // Execute is denied by user
     const execRes = await handler({ requestId: '4', toolName: 'run_command' }, ac.signal);
     expect(execRes.outcome).toBe('deny');
+  });
+
+  it('respects permissionMode (ask/auto/readonly) for ACP entries without silent readonlyOnly override', async () => {
+    const acpEntry = {
+      id: 'antigravity',
+      name: 'Antigravity',
+      enabled: true,
+      command: 'agy',
+      args: ['acp'],
+      envPassthrough: ['PATH', 'HOME'],
+      cwdPolicy: 'workspace' as const,
+      initTimeoutMs: 30000,
+      promptTimeoutMs: 600000,
+      idleTimeoutMs: 120000,
+      permission: {
+        mode: 'ask' as const,
+        allowRead: true,
+        allowSearch: true,
+        allowFetch: false,
+        allowWrite: false,
+        allowExecute: false,
+      },
+    };
+    const ac = new AbortController();
+
+    // ask mode with acpReadonlyOnly=false MUST invoke onAsk for run_command (never silently deny)
+    const asked: string[] = [];
+    const askHandler = buildPermissionHandler({
+      mode: 'ask',
+      acpEntry,
+      acpReadonlyOnly: false,
+      onAsk: async (req, kind) => {
+        asked.push(`${req.toolName}:${kind}`);
+        return 'allow_once';
+      },
+    });
+    const askExec = await askHandler(
+      {
+        requestId: 'call_1',
+        toolName: 'run_command',
+        options: [
+          { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
+          { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+        ],
+      },
+      ac.signal,
+    );
+    expect(asked).toEqual(['run_command:execute']);
+    expect(askExec.outcome).toBe('allow');
+    expect(askExec.optionId).toBe('allow');
+
+    // auto mode with acpReadonlyOnly=false auto-allows run_command
+    const autoHandler = buildPermissionHandler({
+      mode: 'auto',
+      acpEntry,
+      acpReadonlyOnly: false,
+    });
+    const autoExec = await autoHandler(
+      {
+        requestId: 'call_2',
+        toolName: 'run_command',
+        options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
+      },
+      ac.signal,
+    );
+    expect(autoExec.outcome).toBe('allow');
+
+    // readonly mode denies run_command without prompting
+    const roAsked: string[] = [];
+    const roHandler = buildPermissionHandler({
+      mode: 'readonly',
+      acpEntry,
+      acpReadonlyOnly: true,
+      onAsk: async (req) => {
+        roAsked.push(req.toolName);
+        return 'allow_once';
+      },
+    });
+    const roExec = await roHandler(
+      {
+        requestId: 'call_3',
+        toolName: 'run_command',
+        options: [{ optionId: 'deny', kind: 'reject_once', name: 'Deny' }],
+      },
+      ac.signal,
+    );
+    expect(roAsked).toEqual([]);
+    expect(roExec.outcome).toBe('deny');
+
+    // Compact MessageFeed surfaces deniedReason directly under failed tool card
+    const feed = new MessageFeedComponent();
+    feed.setExpandDetails(false);
+    const ast = feed.startAssistantMessage('acp:antigravity@gemini-4-neon');
+    ast.tools.push({
+      id: 'call_3',
+      name: 'run_command',
+      title: 'hostname && uname -a',
+      status: 'error',
+      deniedReason: 'user_denied',
+      startedAt: Date.now() - 19,
+      durationMs: 19,
+    });
+    ast.status = 'done';
+    const rendered = feed.render(100).join('\n');
+    expect(rendered).toContain('denied: user_denied');
   });
 });
