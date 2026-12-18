@@ -2324,12 +2324,15 @@ export class OrcTuiController {
     return (event: HarnessEvent) => {
       switch (event.type) {
         case 'thought.delta':
+          feedItem.livenessNote = undefined;
           feedItem.thinking += event.text;
           break;
         case 'text.delta':
+          feedItem.livenessNote = undefined;
           feedItem.text += event.text;
           break;
         case 'tool.started': {
+          feedItem.livenessNote = undefined;
           const toolEntry = {
             id: event.toolCallId,
             name: event.toolName,
@@ -2346,6 +2349,7 @@ export class OrcTuiController {
           break;
         }
         case 'tool.updated': {
+          feedItem.livenessNote = undefined;
           const existing = feedItem.tools.find((t) => t.id === event.toolCallId);
           if (existing) {
             if (event.title) existing.title = event.title;
@@ -2359,6 +2363,7 @@ export class OrcTuiController {
           break;
         }
         case 'tool.completed': {
+          feedItem.livenessNote = undefined;
           const existing = feedItem.tools.find((t) => t.id === event.toolCallId);
           if (existing) {
             existing.status = event.isError ? 'error' : 'ok';
@@ -2390,6 +2395,12 @@ export class OrcTuiController {
           this.acpCommands = event.commands;
           this.autocomplete.update(this.buildCompletionSources());
           break;
+        case 'agent.liveness':
+          feedItem.livenessNote =
+            event.liveness.status === 'active'
+              ? undefined
+              : (event.liveness.message ?? 'ACP agent active');
+          break;
         case 'usage.updated': {
           const tot =
             event.usage.totalTokens ??
@@ -2397,7 +2408,11 @@ export class OrcTuiController {
           if (tot > 0) feedItem.tokens = tot;
           break;
         }
+        case 'run.completed':
+          feedItem.livenessNote = undefined;
+          break;
         case 'run.failed':
+          feedItem.livenessNote = undefined;
           feedItem.status = 'error';
           feedItem.errorMessage = event.error.message;
           break;

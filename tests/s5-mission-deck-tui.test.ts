@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { ApprovalCardComponent, type ApprovalOutcome } from '../src/cli/tui/components/approval-card.js';
+import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -303,5 +304,20 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
     c3.handleInput('\x1b');
 
     expect(outcomes).toEqual(['allow_once', 'allow_kind', 'deny']);
+  });
+
+  it('renders live ACP liveness note while streaming and clears it once completed', () => {
+    const feed = new MessageFeedComponent();
+    const item = feed.startAssistantMessage('acp:demo@model');
+    item.text = 'Running build script...';
+    item.livenessNote = 'Waiting on run_command (silent 2m0s · 3 child procs)';
+
+    const streamingOut = stripAnsi(feed.render(100).join('\n'));
+    expect(streamingOut).toContain('Waiting on run_command (silent 2m0s · 3 child procs)');
+    expect(streamingOut).toContain('Ctrl+C to cancel');
+
+    item.status = 'done';
+    const doneOut = stripAnsi(feed.render(100).join('\n'));
+    expect(doneOut).not.toContain('Waiting on run_command');
   });
 });
