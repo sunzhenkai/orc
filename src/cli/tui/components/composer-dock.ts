@@ -8,7 +8,7 @@ import {
   type TUI,
 } from '@mariozechner/pi-tui';
 import { ROLE_MENTION_NAMES } from '../../../domain/role-mentions.js';
-import type { PermissionMode, ReasoningEffort } from '../../../domain/types.js';
+import type { OutputMode, PermissionMode, ReasoningEffort } from '../../../domain/types.js';
 import {
   extractSlashTriggerContext,
   isRoleAutocompleteItem,
@@ -245,6 +245,7 @@ export interface ComposerStatus {
   readonly agentLabel: string;
   readonly reasoningEffort: ReasoningEffort;
   readonly permissionMode: PermissionMode;
+  readonly outputMode: OutputMode;
   readonly displayCwd: string;
   readonly gitBadge?: string;
   readonly sessionTokens: number;
@@ -279,6 +280,10 @@ function formatPerm(mode: PermissionMode): string {
     default:
       return palette.ok('perm:ask');
   }
+}
+
+function formatOutputMode(mode: OutputMode): string {
+  return mode === 'minimal' ? palette.warn('out:min') : palette.subtle('out:std');
 }
 
 /**
@@ -394,7 +399,7 @@ export class ComposerDockComponent implements Component, Focusable {
             ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
             : ''
         } ${palette.subtle('· Esc cancel')}`
-      : `${palette.ink(this.status.agentLabel)} ${palette.subtle('·')} ${formatEffort(this.status.reasoningEffort)} ${palette.subtle('·')} ${formatPerm(this.status.permissionMode)}`;
+      : `${palette.ink(this.status.agentLabel)} ${palette.subtle('·')} ${formatEffort(this.status.reasoningEffort)} ${palette.subtle('·')} ${formatPerm(this.status.permissionMode)} ${palette.subtle('·')} ${formatOutputMode(this.status.outputMode)}`;
 
     const out: string[] = [];
     out.push(

@@ -983,6 +983,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 parentSessionId: ctx.sessionId,
                 ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
                 permissionMode: 'readonly',
+                ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 onStateChanged: () => ctx.processControl?.onStateChanged?.(),
               });
               return {
@@ -1008,6 +1009,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
               mode: 'sync',
               permissionMode: 'readonly',
+              ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
               signal: toolCtx.signal,
               onStateChanged: () => ctx.processControl?.onStateChanged?.(),
             });
@@ -1064,6 +1066,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 parentSessionId: ctx.sessionId,
                 ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
                 ...(preset ? { preset } : {}),
+                ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 onStateChanged: () => ctx.processControl?.onStateChanged?.(),
               });
               return {
@@ -1089,6 +1092,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               parentSessionId: ctx.sessionId,
               ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
               ...(preset ? { preset } : {}),
+              ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
               signal: toolCtx.signal,
               onStateChanged: () => ctx.processControl?.onStateChanged?.(),
             });
@@ -1159,6 +1163,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 parentSessionId: ctx.sessionId,
                 ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
                 permissionMode: ctx.permissionMode,
+                ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
                 onStateChanged: () => ctx.processControl?.onStateChanged?.(),
               });
@@ -1186,6 +1191,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
               mode: 'sync',
               permissionMode: ctx.permissionMode,
+              ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
               signal: toolCtx.signal,
               ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
               onStateChanged: () => ctx.processControl?.onStateChanged?.(),

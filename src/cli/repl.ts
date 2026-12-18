@@ -2,12 +2,18 @@ import readline from 'node:readline/promises';
 import type { PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type { OrcApp } from '../app/orc-app.js';
+import {
+  formatOutputModeDescription,
+  parseOutputMode,
+  toggleOutputMode,
+} from '../domain/output-mode.js';
 import { parseRoleInvocation } from '../domain/role-mentions.js';
 import { parseRoleAssignReference } from '../domain/roles.js';
 import {
   formatBinding,
   parseBindingSpec,
   type AgentBinding,
+  type OutputMode,
   type PermissionMode,
   type Subtask,
   type Task,
@@ -21,6 +27,7 @@ export interface ReplOptions {
   readonly subtaskKey?: string;
   readonly binding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
+  readonly outputMode?: OutputMode;
   readonly cwd?: string;
   readonly showThinking?: boolean;
 }
@@ -83,6 +90,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     : app.chat.getOrCreateLatestChatSession(domain, options.cwd);
   let bindingOverride = options.binding;
   const permissionMode = options.permissionMode ?? 'ask';
+  let outputMode: OutputMode = options.outputMode ?? app.getUiPreferences().outputMode;
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -121,7 +129,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       `${fmt.bold('orc')} ${fmt.dim('v0.1.0')}  ` +
         `domain=${fmt.cyan(domain.slug)}  ` +
         `${modeTag}  ` +
-        `agent=${fmt.green(resolvedPreview)}\n` +
+        `agent=${fmt.green(resolvedPreview)}  ` +
+        `output=${outputMode === 'minimal' ? fmt.yellow(outputMode) : fmt.dim(outputMode)}\n` +
         `${fmt.dim('Chat naturally, or use /help for task, plan, subtask & agent commands. /exit to quit.')}\n\n`,
     );
   };
@@ -160,6 +169,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  /council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  /agent <kind:id[@model]>                      Override agent+model in this REPL',
+        '  /output [standard|minimal]                    Switch reply output mode (default: standard)',
         '  /agents                                       Show harnix engines, providers & ACP agents',
         '  /probe [native|pi|acp]                        Probe harness health',
         '  /help | /exit                                 Help / Quit',
@@ -617,6 +627,25 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
+        if (trimmed === '/output' || trimmed.startsWith('/output ')) {
+          const arg = trimmed.slice(7).trim();
+          if (!arg) {
+            outputMode = toggleOutputMode(outputMode);
+          } else {
+            const parsed = parseOutputMode(arg);
+            if (!parsed) {
+              process.stdout.write(`${fmt.yellow('Usage: /output [standard | minimal]')}\n\n`);
+              continue;
+            }
+            outputMode = parsed;
+          }
+          app.updateUiPreferences({ outputMode });
+          process.stdout.write(
+            `${fmt.green(`Output mode -> ${formatOutputModeDescription(outputMode)}`)}\n\n`,
+          );
+          continue;
+        }
+
         if (trimmed === '/agents') {
           const settings = app.agents.getHarnixSettings();
           const providers = app.agents.listProviders();
@@ -721,6 +750,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             parentSessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
             persistToSessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
             displayInput: trimmed,
+            outputMode,
             onSeatFinish: (s) => {
               process.stdout.write(
                 `${fmt.dim(`[seat:${s.name} ${s.status} ${s.bindingLabel} ${s.durationMs}ms]`)}\n`,
@@ -753,6 +783,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               parentSessionId: targetSessionId,
               persistToSessionId: targetSessionId,
               displayInput: trimmed,
+              outputMode,
               ...(roleInvocation.preset ? { preset: roleInvocation.preset } : {}),
               onSeatFinish: (s) => {
                 process.stdout.write(
@@ -778,6 +809,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               displayInput: trimmed,
               mode: 'direct',
               permissionMode,
+              outputMode,
               onEvent: renderer.onEvent,
               onAskPermission,
             });
@@ -800,6 +832,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             ? await app.orchestrator.chatWithSubtask(activeTask.id, attachedSubtask.key, trimmed, {
                 ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                 permissionMode,
+                outputMode,
                 onEvent: renderer.onEvent,
                 onAskPermission,
               })
@@ -808,6 +841,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 input: trimmed,
                 ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                 permissionMode,
+                outputMode,
                 onEvent: renderer.onEvent,
                 onAskPermission,
               });

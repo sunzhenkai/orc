@@ -15,11 +15,19 @@ import {
   type RoleId,
 } from '../domain/roles.js';
 import {
+  buildOutputModeSystemPrompt,
+  normalizeOutputMode,
+  type OutputMode,
+} from '../domain/output-mode.js';
+import {
   formatBinding,
   type AgentBinding,
   type PermissionMode,
   type ReasoningEffort,
+  type UiPreferences,
 } from '../domain/types.js';
+
+const UI_PREFERENCES_KEY = 'ui_preferences';
 import type { DomainService } from './domain-service.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
@@ -108,6 +116,7 @@ export interface RunSpecialistOptions {
   readonly mode?: RoleDelegationMode;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
   readonly overrideBinding?: AgentBinding;
   readonly extraSystemPrompt?: string;
   readonly injectWorkspaceContext?: boolean;
@@ -149,6 +158,7 @@ export interface RunCouncilOptions extends CouncilCallbacks {
   readonly seatOverrides?: readonly CouncilSeat[];
   readonly masterOverride?: AgentBinding;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
   readonly injectWorkspaceContext?: boolean;
   readonly signal?: AbortSignal;
 }
@@ -183,6 +193,11 @@ export class DelegationService {
   ) {
     // Reclaim any stale running/queued delegation rows left over from a previous crashed process
     this.store.recoverStaleRoleDelegations();
+  }
+
+  private resolveDefaultOutputMode(): OutputMode {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return normalizeOutputMode(raw?.outputMode);
   }
 
   private getAcpSemaphore(acpAgentId: string, maxConcurrentSessions: number): ConcurrencySemaphore {
@@ -259,6 +274,7 @@ export class DelegationService {
           ...(options.displayInput ? { displayInput: options.displayInput } : {}),
           ...(options.taskId ? { taskId: options.taskId } : {}),
           ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          ...(options.outputMode ? { outputMode: options.outputMode } : {}),
           ...(options.injectWorkspaceContext !== undefined
             ? { injectWorkspaceContext: options.injectWorkspaceContext }
             : {}),
@@ -343,11 +359,14 @@ export class DelegationService {
         resolved.binding.harnessKind,
         options.injectWorkspaceContext ?? true,
       );
+      const effectiveOutputMode = options.outputMode ?? this.resolveDefaultOutputMode();
+      const outputModePrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
       const systemPrompt = [
         domain.systemPrompt,
         prepared.workspaceSystemPrompt,
         resolved.roleSystemPrompt,
         options.extraSystemPrompt,
+        outputModePrompt,
       ]
         .filter((s): s is string => Boolean(s && s.trim()))
         .join('\n\n');
@@ -551,11 +570,17 @@ export class DelegationService {
               ? `## Your Seat Focus ([${entry.seat.name}])\n${entry.seat.focus}`
               : `## Your Seat\nCouncillor [${entry.seat.name}]`;
 
+            const seatOutputModePrompt = buildOutputModeSystemPrompt(
+              options.outputMode ?? this.resolveDefaultOutputMode(),
+              { context: 'council_seat' },
+            );
+
             const seatSystemPrompt = [
               domain.systemPrompt,
               runtimeCtx?.systemPrompt,
               BUILT_IN_ROLE_SPECS.council.systemPrompt,
               seatFocusBlock,
+              seatOutputModePrompt,
             ]
               .filter((s): s is string => Boolean(s && s.trim()))
               .join('\n\n');
@@ -756,7 +781,15 @@ export class DelegationService {
       let masterError: string | undefined;
 
       try {
-        const masterSystemPrompt = [domain.systemPrompt, plan.masterSystemPrompt]
+        const masterOutputModePrompt = buildOutputModeSystemPrompt(
+          options.outputMode ?? this.resolveDefaultOutputMode(),
+          { context: 'council_master' },
+        );
+        const masterSystemPrompt = [
+          domain.systemPrompt,
+          plan.masterSystemPrompt,
+          masterOutputModePrompt,
+        ]
           .filter((s): s is string => Boolean(s && s.trim()))
           .join('\n\n');
 
@@ -946,6 +979,7 @@ export class DelegationService {
               ...(options.seatOverrides ? { seatOverrides: options.seatOverrides } : {}),
               ...(options.masterOverride ? { masterOverride: options.masterOverride } : {}),
               ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+              ...(options.outputMode ? { outputMode: options.outputMode } : {}),
               ...(options.injectWorkspaceContext !== undefined
                 ? { injectWorkspaceContext: options.injectWorkspaceContext }
                 : {}),

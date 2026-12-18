@@ -4,6 +4,7 @@ import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
 import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
 import { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { normalizeOutputMode } from '../domain/output-mode.js';
 import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
 import { createOrchestratorPlugin } from '../plugins/orchestrator-plugin.js';
@@ -114,6 +115,7 @@ export class OrcApp {
     return {
       ...DEFAULT_UI_PREFERENCES,
       ...(raw ?? {}),
+      outputMode: normalizeOutputMode(raw?.outputMode),
     };
   }
 
@@ -121,6 +123,9 @@ export class OrcApp {
     const next: UiPreferences = {
       ...this.getUiPreferences(),
       ...patch,
+      ...(patch.outputMode !== undefined
+        ? { outputMode: normalizeOutputMode(patch.outputMode) }
+        : {}),
     };
     this.store.setSetting(UI_PREFERENCES_KEY, next);
     return next;

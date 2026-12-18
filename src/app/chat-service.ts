@@ -5,6 +5,12 @@ import type {
 } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
+  applyAcpTurnOutputModeDirective,
+  buildOutputModeSystemPrompt,
+  normalizeOutputMode,
+  type OutputMode,
+} from '../domain/output-mode.js';
+import {
   DEFAULT_UI_PREFERENCES,
   type AgentBinding,
   type Domain,
@@ -33,6 +39,8 @@ export interface SendMessageOptions {
   readonly overrideBinding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
+  readonly disableOutputMode?: boolean;
   readonly injectWorkspaceContext?: boolean;
   readonly systemPromptOverride?: string;
   readonly agentMode?: AgentMode;
@@ -87,6 +95,8 @@ export function storedMessagesToHistory(messages: readonly StoredMessage[]): Har
 }
 
 export class ChatService {
+  private readonly lastAppliedOutputModeBySession = new Map<string, OutputMode>();
+
   constructor(
     private readonly store: SqliteStore,
     private readonly domains: DomainService,
@@ -206,6 +216,11 @@ export class ChatService {
     return raw?.injectWorkspaceContext ?? DEFAULT_UI_PREFERENCES.injectWorkspaceContext;
   }
 
+  private resolveDefaultOutputMode(): OutputMode {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return normalizeOutputMode(raw?.outputMode);
+  }
+
   async sendMessage(options: SendMessageOptions): Promise<SendMessageResult> {
     const session = this.getSession(options.sessionId);
     const domain = this.store.getDomainById(session.domainId);
@@ -290,6 +305,9 @@ export class ChatService {
       ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
     });
 
+    const effectiveOutputMode: OutputMode = options.disableOutputMode
+      ? 'standard'
+      : (options.outputMode ?? this.resolveDefaultOutputMode());
     const resolvedTaskId = options.activeTaskId ?? session.taskId;
     const resolvedTaskCode =
       options.activeTaskCode ??
@@ -306,26 +324,38 @@ export class ChatService {
             ...(options.subtaskKey ? { subtaskKey: options.subtaskKey } : {}),
             cwd: session.cwd,
             permissionMode: resolved.binding.permissionMode ?? options.permissionMode ?? 'ask',
+            outputMode: effectiveOutputMode,
             ...(options.processControl ? { processControl: options.processControl } : {}),
             ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
           })
         : undefined;
+
+    const outputModeSystemPrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
 
     const systemPromptParts = [
       domain.systemPrompt,
       workspaceSystemPrompt,
       pluginBundle?.systemPrompt,
       options.systemPromptOverride,
+      outputModeSystemPrompt,
     ].filter((s): s is string => Boolean(s && s.trim()));
     const systemPrompt =
       systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;
+
+    const isContinuingAcpSession =
+      resolved.binding.harnessKind === 'acp' &&
+      (priorMessages.length > 0 || Boolean(session.acpSessionId));
+    const previousAcpOutputMode = this.lastAppliedOutputModeBySession.get(session.id);
+    const effectiveModelInput = isContinuingAcpSession
+      ? applyAcpTurnOutputModeDirective(modelInput, effectiveOutputMode, previousAcpOutputMode)
+      : modelInput;
 
     try {
       const response = await this.bridge.execute({
         sessionId: session.id,
         ...(session.acpSessionId ? { acpSessionId: session.acpSessionId } : {}),
         cwd: session.cwd,
-        input: modelInput,
+        input: effectiveModelInput,
         ...(systemPrompt ? { systemPrompt } : {}),
         history,
         binding: resolved.binding,
@@ -361,6 +391,10 @@ export class ChatService {
         },
         ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
       });
+
+      if (resolved.binding.harnessKind === 'acp') {
+        this.lastAppliedOutputModeBySession.set(session.id, effectiveOutputMode);
+      }
 
       if (response.remoteAcpSessionId && response.remoteAcpSessionId !== session.acpSessionId) {
         this.store.updateSession(session.id, { acpSessionId: response.remoteAcpSessionId });

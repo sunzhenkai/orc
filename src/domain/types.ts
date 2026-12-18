@@ -1,5 +1,8 @@
 import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
+import type { OutputMode } from './output-mode.js';
 import type { RoleDelegationMode, RoleDelegationStatus, RoleId, SpecialistRoleId } from './roles.js';
+
+export type { OutputMode } from './output-mode.js';
 
 export type {
   CouncilConfig,
@@ -45,6 +48,7 @@ export interface ModelMetadataSummary {
 export interface UiPreferences {
   readonly reasoningEffort: ReasoningEffort;
   readonly permissionMode: PermissionMode;
+  readonly outputMode: OutputMode;
   readonly injectWorkspaceContext: boolean;
   readonly expandDetails: boolean;
   readonly activeProviderId?: string;
@@ -56,6 +60,7 @@ export interface UiPreferences {
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   reasoningEffort: 'medium',
   permissionMode: 'ask',
+  outputMode: 'standard',
   injectWorkspaceContext: true,
   expandDetails: false,
   llmHarnessKind: 'native',

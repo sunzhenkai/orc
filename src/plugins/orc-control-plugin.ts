@@ -50,7 +50,7 @@ export function createOrcControlPlugin(): AgentPlugin {
         '## Live orc Process Control (`orc_get_state`, `orc_exec_command`)',
         'You can inspect and control the currently running `orc` process directly:',
         '- Call `orc_get_state` to inspect active mode, domain, tasks, workers, agent/model, and todo progress.',
-        '- Call `orc_exec_command` with an `orc` slash command (e.g. `/switch orchestrator`, `/board workers`, `/domain use work`, `/agent opencode`, `/model <id>`, `/think high`, `/task list`, `/doctor`) whenever the user asks you to operate `orc` itself.',
+        '- Call `orc_exec_command` with an `orc` slash command (e.g. `/switch orchestrator`, `/board workers`, `/domain use work`, `/agent opencode`, `/model <id>`, `/think high`, `/output minimal`, `/task list`, `/doctor`) whenever the user asks you to operate `orc` itself.',
       ].join('\n');
     },
 
@@ -60,7 +60,7 @@ export function createOrcControlPlugin(): AgentPlugin {
         tier: 'readonly',
         name: 'orc_get_state',
         description:
-          'Read live state of the current running orc process (work mode, domain, session, active task & checkpoint, active agent/model, permission/effort, todos summary).',
+          'Read live state of the current running orc process (work mode, domain, session, active task & checkpoint, active agent/model, permission/effort/output mode, todos summary).',
         parameters: {
           type: 'object',
           properties: {},
@@ -85,7 +85,7 @@ export function createOrcControlPlugin(): AgentPlugin {
         tier: 'side_effect',
         name: 'orc_exec_command',
         description:
-          'Execute an orc slash command directly in the current running orc process (updates live TUI state immediately). Examples: "/switch orchestrator", "/board workers", "/domain use work", "/model gpt-4o", "/think high", "/task list", "/doctor".',
+          'Execute an orc slash command directly in the current running orc process (updates live TUI state immediately). Examples: "/switch orchestrator", "/board workers", "/domain use work", "/model gpt-4o", "/think high", "/output minimal", "/task list", "/doctor".',
         parameters: {
           type: 'object',
           properties: {
