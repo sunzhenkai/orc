@@ -114,6 +114,7 @@ import {
   MessageFeedComponent,
   type AssistantFeedItem,
   type FeedItem,
+  type FeedTaskRef,
 } from './components/message-feed.js';
 import { MissionStripComponent } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
@@ -1415,6 +1416,40 @@ export class OrcTuiController {
       });
   }
 
+  private resolveReferencedTaskRefs(
+    text: string,
+    options?: {
+      readonly preloadedTasks?: readonly Task[];
+      readonly excludeCode?: string;
+    },
+  ): readonly FeedTaskRef[] | undefined {
+    if (!/[A-Za-z0-9]+-\d+/u.test(text)) return undefined;
+    const tasks =
+      options?.preloadedTasks ??
+      this.app.planner.listTasks(this.domain.slug, false, { archived: 'all' });
+    if (tasks.length === 0) return undefined;
+    const excludeLower = options?.excludeCode?.toLowerCase();
+    const byCode = new Map<string, Task>();
+    const candidateCodes: string[] = [];
+    for (const t of tasks) {
+      const lower = t.code.toLowerCase();
+      if (excludeLower && lower === excludeLower) continue;
+      byCode.set(lower, t);
+      candidateCodes.push(t.code);
+    }
+    if (candidateCodes.length === 0) return undefined;
+    const matchedCodes = findReferencedTaskCodes(text, candidateCodes);
+    if (matchedCodes.length === 0) return undefined;
+    const refs: FeedTaskRef[] = [];
+    for (const code of matchedCodes) {
+      const task = byCode.get(code.toLowerCase());
+      if (task) {
+        refs.push({ code: task.code, title: task.title });
+      }
+    }
+    return refs.length > 0 ? refs : undefined;
+  }
+
   private saveCurrentFeedSnapshot(sessionId = this.activeFeedSessionId): void {
     if (!sessionId) return;
     const items = this.feed.snapshot();
@@ -1448,6 +1483,17 @@ export class OrcTuiController {
     const messages = this.app.chat.listMessages(targetSessionId);
     const trackMode = this.currentTrackMode();
     const cached = this.feedCacheBySessionId.get(targetSessionId);
+    const excludeCode = this.activeTask?.code;
+    let domainTasksCache: readonly Task[] | undefined;
+    const resolveUserTasks = (msg: StoredMessage): readonly FeedTaskRef[] | undefined => {
+      if (!domainTasksCache) {
+        domainTasksCache = this.app.planner.listTasks(this.domain.slug, false, { archived: 'all' });
+      }
+      return this.resolveReferencedTaskRefs(msg.content, {
+        preloadedTasks: domainTasksCache,
+        ...(excludeCode ? { excludeCode } : {}),
+      });
+    };
 
     if (switchedSession && cached) {
       this.feed.restore(cached.items);
@@ -1459,7 +1505,7 @@ export class OrcTuiController {
         delta = messages.slice(cached.syncedDbMessageCount);
       }
       if (delta.length > 0) {
-        this.feed.appendHistoryMessages(delta, trackMode);
+        this.feed.appendHistoryMessages(delta, trackMode, { resolveUserTasks });
       }
       const lastMsg = messages[messages.length - 1];
       this.feedCacheBySessionId.set(targetSessionId, {
@@ -1478,7 +1524,7 @@ export class OrcTuiController {
             : this.conversationMode === 'orchestrator'
               ? this.orchestratorSession.title
               : this.chatSession.title;
-      this.feed.loadHistory(messages, trackMode, label);
+      this.feed.loadHistory(messages, trackMode, label, { resolveUserTasks });
     } else {
       this.feed.clear();
     }
@@ -3397,6 +3443,10 @@ export class OrcTuiController {
     await this.sendChatTurn(packet.input, {
       displayInput: packet.displayInput,
       digestHandoffIds: handoffs.map((h) => h.id),
+      taskRefs: handoffs.map((h) => ({ code: h.taskCode, title: h.taskTitle })),
+      ...(options?.userNote?.trim()
+        ? { skillScanText: options.userNote.trim() }
+        : { skipSkillDetection: true }),
       ...(options?.autoSummary ? { autoSummary: true } : {}),
       disableAutoTaskCreate: true,
     });
@@ -5921,7 +5971,9 @@ export class OrcTuiController {
         }
       }
     } else {
-      this.feed.addUserMessage(userInput, this.currentTrackMode(), attachedFiles, mentionedSkills);
+      this.feed.addUserMessage(userInput, this.currentTrackMode(), attachedFiles, mentionedSkills, [
+        { code: handle.task.code, title: handle.task.title },
+      ]);
       const label = handle.task.autoCreated
         ? `Auto-tracked task ${handle.task.code} [${handle.task.tier}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${handle.task.title}`
         : `Dispatched background task ${handle.task.code} [${handle.task.tier}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`;
@@ -6018,11 +6070,15 @@ export class OrcTuiController {
         new Set(knownSkills.map((s) => s.name)),
       );
 
+      const taskRefs = this.resolveReferencedTaskRefs(displayInput, {
+        ...(this.activeTask ? { excludeCode: this.activeTask.code } : {}),
+      });
       this.feed.addUserMessage(
         displayInput,
         this.currentTrackMode(),
         atRes.references.map((r) => r.relPath),
         mentionedSkills,
+        taskRefs,
       );
 
       const roleView = this.app.roles.getRoleView(roleId, this.domain);
@@ -6096,10 +6152,15 @@ export class OrcTuiController {
 
     try {
       const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), prompt);
+      const taskRefs = this.resolveReferencedTaskRefs(displayInput, {
+        ...(this.activeTask ? { excludeCode: this.activeTask.code } : {}),
+      });
       this.feed.addUserMessage(
         displayInput,
         this.currentTrackMode(),
         atRes.references.map((r) => r.relPath),
+        undefined,
+        taskRefs,
       );
 
       feedItem = this.feed.startAssistantMessage(`@council:${presetLabel}`);
@@ -6227,6 +6288,9 @@ export class OrcTuiController {
     turnOptions?: {
       readonly displayInput?: string;
       readonly digestHandoffIds?: readonly string[];
+      readonly taskRefs?: readonly FeedTaskRef[];
+      readonly skillScanText?: string;
+      readonly skipSkillDetection?: boolean;
       readonly autoSummary?: boolean;
       readonly disableAutoTaskCreate?: boolean;
     },
@@ -6291,21 +6355,35 @@ export class OrcTuiController {
       }
       const ambientContext = this.app.handoffs.buildAmbientPendingContext(contextHandoffs);
 
+      const skillText = turnOptions?.skipSkillDetection
+        ? ''
+        : (turnOptions?.skillScanText ?? shownInput);
       const knownSkills =
-        this.workspaceSnapshot?.skills ??
-        (shownInput.includes(SKILL_INVOKE_PREFIX)
-          ? await this.app.workspace.listSkills(this.currentCwd())
-          : []);
-      const mentionedSkills = extractSkillMentionNames(
-        shownInput,
-        new Set(knownSkills.map((s) => s.name)),
-      );
+        skillText.length === 0
+          ? []
+          : (this.workspaceSnapshot?.skills ??
+            (skillText.includes(SKILL_INVOKE_PREFIX)
+              ? await this.app.workspace.listSkills(this.currentCwd())
+              : []));
+      const mentionedSkills =
+        skillText.length === 0
+          ? []
+          : extractSkillMentionNames(
+              skillText,
+              new Set(knownSkills.map((s) => s.name)),
+            );
+      const taskRefs =
+        turnOptions?.taskRefs ??
+        this.resolveReferencedTaskRefs(shownInput, {
+          ...(this.activeTask ? { excludeCode: this.activeTask.code } : {}),
+        });
 
       this.feed.addUserMessage(
         shownInput,
         this.currentTrackMode(),
         atRes.references.map((r) => r.relPath),
         mentionedSkills,
+        taskRefs,
       );
 
       const agentLabel = this.resolveActiveAgentLabel();
