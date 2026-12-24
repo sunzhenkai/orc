@@ -33,6 +33,7 @@ import {
   type PermissionRequest,
 } from 'harnix';
 import type { AgentBinding, PermissionMode, ProviderConfig, ReasoningEffort } from '../../domain/types.js';
+import { ConcurrencySemaphore } from '../../domain/concurrency.js';
 import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
 import type { PluginToolTier } from '../../plugins/types.js';
 import {
@@ -297,14 +298,30 @@ const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = mergeLocalAgentPresets(
 );
 
 interface PooledAcpEntry {
+  readonly poolKey: string;
+  readonly acpAgentId: string;
   readonly fingerprint: string;
   readonly harness: AcpHarness;
+  inFlightCount: number;
 }
 
 export class HarnixBridge implements AgentExecutionPort {
   private readonly acpPool = new Map<string, PooledAcpEntry>();
+  private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
+  private readonly activeAcpSessionIds = new Set<string>();
 
   constructor(private readonly secrets: SecretStore) {}
+
+  private getAcpSemaphore(acpAgentId: string, maxConcurrentSessions: number): ConcurrencySemaphore {
+    const limit = Math.max(1, maxConcurrentSessions);
+    const existing = this.acpSemaphores.get(acpAgentId);
+    if (existing && existing.limit === limit) {
+      return existing.sem;
+    }
+    const sem = new ConcurrencySemaphore(limit);
+    this.acpSemaphores.set(acpAgentId, { limit, sem });
+    return sem;
+  }
 
   listDescriptors(): readonly HarnessDescriptor[] {
     return listHarnessDescriptors();
@@ -379,10 +396,12 @@ export class HarnixBridge implements AgentExecutionPort {
     readonly skipPoolCache?: boolean;
   }): Promise<AcpSessionModelsState> {
     if (!options.skipPoolCache) {
-      const pooled = this.acpPool.get(options.acpAgentId);
-      const cached = pooled?.harness.getCachedModels();
-      if (cached && (cached.availableModels.length > 0 || cached.currentModelId)) {
-        return cached;
+      for (const entry of this.acpPool.values()) {
+        if (entry.acpAgentId !== options.acpAgentId) continue;
+        const cached = entry.harness.getCachedModels();
+        if (cached && (cached.availableModels.length > 0 || cached.currentModelId)) {
+          return cached;
+        }
       }
     }
     const normalized = normalizeHarnixSettings(options.settings);
@@ -413,7 +432,7 @@ export class HarnixBridge implements AgentExecutionPort {
     extraEnvPassthrough?: readonly string[],
     extraEnvOverrides?: Readonly<Record<string, string>>,
     mcpServers?: readonly unknown[],
-  ): { readonly harness: AcpHarness; readonly entry: AcpAgentEntry } {
+  ): { readonly poolEntry: PooledAcpEntry; readonly entry: AcpAgentEntry } {
     const rawEntry = settings.acp.agents[acpAgentId];
     if (!rawEntry) {
       throw new Error(`ACP agent '${acpAgentId}' is not configured. Run 'orc agent discover --sync'.`);
@@ -452,14 +471,11 @@ export class HarnixBridge implements AgentExecutionPort {
       mcpServers: mcpServers ?? null,
       maxConcurrent: settings.acp.maxConcurrentSessions,
     });
+    const poolKey = `${acpAgentId}::${fingerprint}`;
 
-    const cached = this.acpPool.get(acpAgentId);
-    if (cached && cached.fingerprint === fingerprint) {
-      return { harness: cached.harness, entry };
-    }
+    const cached = this.acpPool.get(poolKey);
     if (cached) {
-      void cached.harness.close();
-      this.acpPool.delete(acpAgentId);
+      return { poolEntry: cached, entry };
     }
 
     const harness = createHarness({
@@ -471,8 +487,35 @@ export class HarnixBridge implements AgentExecutionPort {
       clientInfo: { name: 'orc', version: '0.1.0' },
     }) as AcpHarness;
 
-    this.acpPool.set(acpAgentId, { fingerprint, harness });
-    return { harness, entry };
+    const poolEntry: PooledAcpEntry = {
+      poolKey,
+      acpAgentId,
+      fingerprint,
+      harness,
+      inFlightCount: 0,
+    };
+    this.acpPool.set(poolKey, poolEntry);
+    return { poolEntry, entry };
+  }
+
+  private async ensureAcpSessionSlot(poolEntry: PooledAcpEntry, sessionId: string): Promise<void> {
+    if (poolEntry.harness.hasSessionCapacity(sessionId)) return;
+    // Evict an idle (non-active) session connection on this harness before rejecting
+    for (const existingSessionId of poolEntry.harness.listSessionIds()) {
+      if (existingSessionId !== sessionId && !this.activeAcpSessionIds.has(existingSessionId)) {
+        await poolEntry.harness.closeSession(existingSessionId).catch(() => {});
+        if (poolEntry.harness.hasSessionCapacity(sessionId)) return;
+      }
+    }
+  }
+
+  private async pruneEmptyAcpPoolEntries(): Promise<void> {
+    for (const [key, entry] of [...this.acpPool.entries()]) {
+      if (entry.inFlightCount === 0 && entry.harness.listSessionIds().length === 0) {
+        this.acpPool.delete(key);
+        await entry.harness.close().catch(() => {});
+      }
+    }
   }
 
   async execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
@@ -561,62 +604,44 @@ export class HarnixBridge implements AgentExecutionPort {
       throw new Error("No ACP agent specified. Use '--agent acp:<id>' or configure defaultAgentId.");
     }
 
-    const { harness, entry } = this.getOrCreateAcpHarness(
-      normalized,
-      acpAgentId,
-      request.cwd,
-      request.extraEnvPassthrough,
-      request.extraEnvOverrides,
-      request.mcpServers,
-    );
-
-    if (!harness.hasSessionCapacity(request.sessionId)) {
-      throw new Error(
-        `ACP agent '${acpAgentId}' reached max concurrent sessions (${normalized.acp.maxConcurrentSessions}).`,
+    const sem = this.getAcpSemaphore(acpAgentId, normalized.acp.maxConcurrentSessions);
+    return sem.run(async () => {
+      const { poolEntry, entry } = this.getOrCreateAcpHarness(
+        normalized,
+        acpAgentId,
+        request.cwd,
+        request.extraEnvPassthrough,
+        request.extraEnvOverrides,
+        request.mcpServers,
       );
-    }
+      const { harness } = poolEntry;
 
-    const onPermission = buildPermissionHandler({
-      mode: permissionMode,
-      acpEntry: entry,
-      acpReadonlyOnly: permissionMode === 'readonly',
-      ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
-      ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
-    });
-
-    const metadata: Record<string, unknown> = {};
-    if (request.acpSessionId) metadata['acpSessionId'] = request.acpSessionId;
-    if (request.binding.model) metadata['acpModel'] = request.binding.model;
-    if (effectiveEffort && effectiveEffort !== 'off') {
-      metadata['reasoningEffort'] = effectiveEffort;
-    }
-
-    let result: HarnessRunResult;
-    try {
-      result = await harness.run(
-        {
-          sessionId: request.sessionId,
-          cwd: request.cwd,
-          input: request.input,
-          ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
-          ...(request.history ? { history: request.history } : {}),
-          ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-        },
-        {
-          ...(request.signal ? { signal: request.signal } : {}),
-          ...(request.onEvent ? { onEvent: request.onEvent } : {}),
-          onPermission,
-        },
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (request.binding.model && shouldRetryWithoutAcpModel(msg)) {
-        const cleanReason = formatAgentErrorMessage(msg);
-        warnings.push(
-          `ACP agent '${acpAgentId}' rejected model '${request.binding.model}' (${cleanReason}); retrying with agent default model.`,
+      await this.ensureAcpSessionSlot(poolEntry, request.sessionId);
+      if (!harness.hasSessionCapacity(request.sessionId)) {
+        throw new Error(
+          `ACP agent '${acpAgentId}' reached max concurrent sessions (${normalized.acp.maxConcurrentSessions}).`,
         );
-        const fallbackMeta: Record<string, unknown> = {};
-        if (request.acpSessionId) fallbackMeta['acpSessionId'] = request.acpSessionId;
+      }
+
+      const onPermission = buildPermissionHandler({
+        mode: permissionMode,
+        acpEntry: entry,
+        acpReadonlyOnly: permissionMode === 'readonly',
+        ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
+        ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
+      });
+
+      const metadata: Record<string, unknown> = {};
+      if (request.acpSessionId) metadata['acpSessionId'] = request.acpSessionId;
+      if (request.binding.model) metadata['acpModel'] = request.binding.model;
+      if (effectiveEffort && effectiveEffort !== 'off') {
+        metadata['reasoningEffort'] = effectiveEffort;
+      }
+
+      poolEntry.inFlightCount += 1;
+      this.activeAcpSessionIds.add(request.sessionId);
+      let result: HarnessRunResult;
+      try {
         try {
           result = await harness.run(
             {
@@ -625,7 +650,7 @@ export class HarnixBridge implements AgentExecutionPort {
               input: request.input,
               ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
               ...(request.history ? { history: request.history } : {}),
-              ...(Object.keys(fallbackMeta).length > 0 ? { metadata: fallbackMeta } : {}),
+              ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
             },
             {
               ...(request.signal ? { signal: request.signal } : {}),
@@ -633,23 +658,53 @@ export class HarnixBridge implements AgentExecutionPort {
               onPermission,
             },
           );
-        } catch (retryErr) {
-          if (request.signal?.aborted) throw retryErr;
-          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-          throw new Error(formatAgentErrorMessage(retryMsg));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (request.binding.model && shouldRetryWithoutAcpModel(msg)) {
+            const cleanReason = formatAgentErrorMessage(msg);
+            warnings.push(
+              `ACP agent '${acpAgentId}' rejected model '${request.binding.model}' (${cleanReason}); retrying with agent default model.`,
+            );
+            const fallbackMeta: Record<string, unknown> = {};
+            if (request.acpSessionId) fallbackMeta['acpSessionId'] = request.acpSessionId;
+            try {
+              result = await harness.run(
+                {
+                  sessionId: request.sessionId,
+                  cwd: request.cwd,
+                  input: request.input,
+                  ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+                  ...(request.history ? { history: request.history } : {}),
+                  ...(Object.keys(fallbackMeta).length > 0 ? { metadata: fallbackMeta } : {}),
+                },
+                {
+                  ...(request.signal ? { signal: request.signal } : {}),
+                  ...(request.onEvent ? { onEvent: request.onEvent } : {}),
+                  onPermission,
+                },
+              );
+            } catch (retryErr) {
+              if (request.signal?.aborted) throw retryErr;
+              const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+              throw new Error(formatAgentErrorMessage(retryMsg));
+            }
+          } else {
+            if (request.signal?.aborted) throw err;
+            throw new Error(formatAgentErrorMessage(msg));
+          }
         }
-      } else {
-        if (request.signal?.aborted) throw err;
-        throw new Error(formatAgentErrorMessage(msg));
+      } finally {
+        poolEntry.inFlightCount = Math.max(0, poolEntry.inFlightCount - 1);
+        this.activeAcpSessionIds.delete(request.sessionId);
       }
-    }
 
-    const remoteAcpSessionId = harness.getRemoteSessionId(request.sessionId);
-    return {
-      result,
-      ...(remoteAcpSessionId ? { remoteAcpSessionId } : {}),
-      warnings,
-    };
+      const remoteAcpSessionId = harness.getRemoteSessionId(request.sessionId);
+      return {
+        result,
+        ...(remoteAcpSessionId ? { remoteAcpSessionId } : {}),
+        warnings,
+      };
+    }, request.signal);
   }
 
   async closeSession(sessionId: string): Promise<void> {
@@ -658,6 +713,7 @@ export class HarnixBridge implements AgentExecutionPort {
         await harness.closeSession(sessionId);
       }),
     );
+    await this.pruneEmptyAcpPoolEntries();
   }
 
   async closeAll(): Promise<void> {

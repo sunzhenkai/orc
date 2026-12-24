@@ -1,0 +1,1151 @@
+import type { HarnessEvent, HarnessPlanEntry } from 'harnix';
+import type {
+  AgentExecutionPort,
+  InteractivePermissionPrompt,
+} from '../adapters/harnix/bridge.js';
+import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { ConcurrencySemaphore } from '../domain/concurrency.js';
+import {
+  assessOrchestratorInput,
+  evaluateTaskTransition,
+  extractSuggestedTaskTitle,
+  taskStatusToCheckpointStage,
+  type AgentBinding,
+  type OutputMode,
+  type PermissionMode,
+  type ReasoningEffort,
+  type Task,
+  type TaskExecutionPolicy,
+  type TaskTier,
+} from '../domain/types.js';
+import type { OrcProcessControlPort } from '../plugins/types.js';
+import type { AgentService } from './agent-service.js';
+import type { ChatService } from './chat-service.js';
+import type { CheckpointService } from './checkpoint-service.js';
+import type { DomainService } from './domain-service.js';
+import type { Orchestrator } from './orchestrator.js';
+import type { PlannerService } from './planner-service.js';
+
+export interface BackgroundTaskLiveTool {
+  readonly id: string;
+  readonly name: string;
+  title?: string;
+  input?: unknown;
+  status: 'running' | 'ok' | 'error';
+  output?: string;
+  deniedReason?: string;
+  startedAt: number;
+  durationMs?: number;
+}
+
+export interface BackgroundTaskLiveStream {
+  agentLabel: string;
+  thinking: string;
+  text: string;
+  tools: BackgroundTaskLiveTool[];
+  planEntries: readonly HarnessPlanEntry[];
+  warnings: string[];
+  livenessNote?: string | undefined;
+  tokens?: number;
+  durationMs?: number;
+  status: 'streaming' | 'done' | 'cancelled' | 'error';
+  errorMessage?: string;
+}
+
+export interface BackgroundTaskLiveView {
+  readonly taskId: string;
+  readonly taskCode: string;
+  readonly taskTitle: string;
+  readonly sessionId: string;
+  readonly mode: 'turn' | 'run_task';
+  readonly userInput: string;
+  readonly activatedSkills?: readonly string[];
+  readonly attachedFiles?: readonly string[];
+  readonly startedAt: number;
+  readonly activeToolName?: string;
+  readonly waitingApproval: boolean;
+  readonly queuedFollowUps: readonly string[];
+  readonly stream: BackgroundTaskLiveStream;
+}
+
+export interface BackgroundTaskFinishedEvent {
+  readonly task: Task;
+  readonly outcome: 'completed' | 'cancelled' | 'failed';
+  readonly summary?: string;
+  readonly error?: string;
+  readonly durationMs: number;
+}
+
+export type BackgroundTaskEvent =
+  | { readonly kind: 'started'; readonly task: Task; readonly view: BackgroundTaskLiveView }
+  | { readonly kind: 'updated'; readonly taskId: string; readonly taskCode: string; readonly view: BackgroundTaskLiveView }
+  | { readonly kind: 'cancelled'; readonly taskId: string; readonly taskCode: string }
+  | { readonly kind: 'finished'; readonly event: BackgroundTaskFinishedEvent };
+
+export interface TaskMcpBridgePayload {
+  readonly mcpServers?: readonly unknown[];
+  readonly extraEnvOverrides?: Readonly<Record<string, string>>;
+}
+
+export interface DispatchBackgroundTaskTurnOptions {
+  /** Existing task code or id. When omitted, a new Task is created synchronously. */
+  readonly taskRef?: string;
+  readonly domainSlug?: string;
+  readonly title?: string;
+  readonly problem?: string;
+  readonly cwd?: string;
+  readonly tier?: TaskTier;
+  readonly policy?: Partial<TaskExecutionPolicy>;
+  readonly autoCreated?: boolean;
+  readonly routeReason?: string;
+  readonly originSessionId?: string;
+  /** Prompt sent to the task's dedicated orchestrator session. */
+  readonly input: string;
+  readonly displayInput?: string;
+  readonly attachedFiles?: readonly string[];
+  readonly activatedSkills?: readonly string[];
+  readonly overrideBinding?: AgentBinding;
+  readonly agentLabel?: string;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
+  readonly injectWorkspaceContext?: boolean;
+  readonly processControl?: OrcProcessControlPort;
+  readonly mcpProvider?: (task: Task) => Promise<TaskMcpBridgePayload | undefined>;
+  readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+export interface DispatchBackgroundRunTaskOptions {
+  readonly taskRef: string;
+  readonly concurrency?: number;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly continueOnError?: boolean;
+  readonly enterVerifying?: boolean;
+  readonly agentLabel?: string;
+  readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+export interface BackgroundTaskHandle {
+  readonly task: Task;
+  readonly queuedFollowUp: boolean;
+  readonly queuePosition: number;
+  readonly promise: Promise<Task>;
+}
+
+interface QueuedFollowUpTurn {
+  readonly input: string;
+  readonly displayInput: string;
+  readonly attachedFiles?: readonly string[];
+  readonly activatedSkills?: readonly string[];
+  readonly overrideBinding?: AgentBinding;
+  readonly agentLabel?: string;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
+  readonly injectWorkspaceContext?: boolean;
+  readonly processControl?: OrcProcessControlPort;
+  readonly mcpProvider?: (task: Task) => Promise<TaskMcpBridgePayload | undefined>;
+  readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+interface ActiveBackgroundTaskJob {
+  readonly taskId: string;
+  readonly taskCode: string;
+  readonly sessionId: string;
+  readonly mode: 'turn' | 'run_task';
+  readonly controller: AbortController;
+  readonly startedAt: number;
+  userInput: string;
+  activatedSkills?: readonly string[] | undefined;
+  attachedFiles?: readonly string[] | undefined;
+  activeToolName?: string | undefined;
+  waitingApproval: boolean;
+  readonly followUpQueue: QueuedFollowUpTurn[];
+  stream: BackgroundTaskLiveStream;
+  promise: Promise<Task>;
+}
+
+function compactSummary(text: string | undefined, maxLen = 220): string {
+  if (!text) return '';
+  const clean = text.replace(/\s+/gu, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 3)}...`;
+}
+
+function makeFreshStream(agentLabel: string): BackgroundTaskLiveStream {
+  return {
+    agentLabel,
+    thinking: '',
+    text: '',
+    tools: [],
+    planEntries: [],
+    warnings: [],
+    status: 'streaming',
+  };
+}
+
+function wrapBackgroundProcessControl(
+  upstream: OrcProcessControlPort | undefined,
+  onMutated: () => void,
+): OrcProcessControlPort | undefined {
+  if (!upstream) return undefined;
+  return {
+    getState: () => upstream.getState(),
+    ...(upstream.isReadOnlyCommand
+      ? { isReadOnlyCommand: (cmd: string) => upstream.isReadOnlyCommand!(cmd) }
+      : {}),
+    executeCommand: (cmd: string) => upstream.executeCommand(cmd),
+    // Background tasks must NEVER hijack foreground TUI focus or switch work mode
+    selectTask: () => {
+      onMutated();
+      upstream.onStateChanged?.();
+    },
+    switchMode: () => {
+      onMutated();
+      upstream.onStateChanged?.();
+    },
+    onTodosChanged: (scopeType, scopeId) => {
+      onMutated();
+      upstream.onTodosChanged?.(scopeType, scopeId);
+    },
+    onStateChanged: () => {
+      onMutated();
+      upstream.onStateChanged?.();
+    },
+  };
+}
+
+function applyHarnessEventToStream(
+  job: ActiveBackgroundTaskJob,
+  event: HarnessEvent,
+): void {
+  const s = job.stream;
+  switch (event.type) {
+    case 'thought.delta':
+      s.livenessNote = undefined;
+      s.thinking += event.text;
+      break;
+    case 'text.delta':
+      s.livenessNote = undefined;
+      s.text += event.text;
+      break;
+    case 'tool.started': {
+      s.livenessNote = undefined;
+      job.activeToolName = event.toolName;
+      s.tools.push({
+        id: event.toolCallId,
+        name: event.toolName,
+        ...(event.title ? { title: event.title } : {}),
+        ...(event.input !== undefined ? { input: event.input } : {}),
+        status: 'running',
+        startedAt: Date.now(),
+      });
+      break;
+    }
+    case 'tool.updated': {
+      s.livenessNote = undefined;
+      const existing = s.tools.find((t) => t.id === event.toolCallId);
+      if (existing) {
+        if (event.title) existing.title = event.title;
+        if (event.output !== undefined) {
+          existing.output =
+            typeof event.output === 'string'
+              ? event.output
+              : JSON.stringify(event.output, null, 2);
+        }
+      }
+      break;
+    }
+    case 'tool.completed': {
+      s.livenessNote = undefined;
+      const existing = s.tools.find((t) => t.id === event.toolCallId);
+      if (existing) {
+        existing.status = event.isError ? 'error' : 'ok';
+        existing.output = event.content;
+        existing.durationMs = Date.now() - existing.startedAt;
+      }
+      const nextRunning = [...s.tools].reverse().find((t) => t.status === 'running');
+      job.activeToolName = nextRunning?.name;
+      break;
+    }
+    case 'permission.resolved': {
+      if (event.decision.outcome === 'deny') {
+        const matched =
+          s.tools.find((t) => t.id === event.requestId) ??
+          [...s.tools].reverse().find((t) => t.status === 'running');
+        if (matched) {
+          matched.deniedReason = event.decision.reason ?? 'permission denied';
+        }
+      }
+      break;
+    }
+    case 'plan.updated':
+      s.planEntries = event.entries;
+      break;
+    case 'agent.liveness':
+      s.livenessNote =
+        event.liveness.status === 'active'
+          ? undefined
+          : (event.liveness.message ?? 'ACP agent active');
+      break;
+    case 'usage.updated': {
+      const tot =
+        event.usage.totalTokens ??
+        ((event.usage.inputTokens ?? 0) + (event.usage.outputTokens ?? 0));
+      if (tot > 0) s.tokens = tot;
+      break;
+    }
+    case 'run.completed':
+      s.livenessNote = undefined;
+      break;
+    case 'run.failed':
+      s.livenessNote = undefined;
+      s.status = 'error';
+      s.errorMessage = event.error.message;
+      break;
+    default:
+      break;
+  }
+}
+
+/**
+ * First-class non-blocking Background Task execution runtime for Orchestrator mode.
+ *
+ * Manages concurrent task executions on each Task's isolated `orchestratorSessionId`,
+ * tracks live streaming progress for instant TUI inspection, supports per-task
+ * follow-up queues and targeted cancellation, enforces ACP concurrency queueing,
+ * and reconciles lifecycle state & checkpoints cleanly on completion.
+ */
+export class BackgroundTaskService {
+  private readonly activeJobs = new Map<string, ActiveBackgroundTaskJob>();
+  private readonly listeners = new Set<(event: BackgroundTaskEvent) => void>();
+  private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
+
+  constructor(
+    private readonly store: SqliteStore,
+    private readonly domains: DomainService,
+    private readonly agents: AgentService,
+    private readonly bridge: AgentExecutionPort,
+    private readonly chat: ChatService,
+    private readonly planner: PlannerService,
+    private readonly checkpoints: CheckpointService,
+    private readonly orchestrator: Orchestrator,
+  ) {}
+
+  subscribe(listener: (event: BackgroundTaskEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: BackgroundTaskEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Listener failures must never disrupt background task execution
+      }
+    }
+  }
+
+  private getAcpSemaphore(acpAgentId: string, maxConcurrentSessions: number): ConcurrencySemaphore {
+    const limit = Math.max(1, maxConcurrentSessions);
+    const existing = this.acpSemaphores.get(acpAgentId);
+    if (existing && existing.limit === limit) {
+      return existing.sem;
+    }
+    const sem = new ConcurrencySemaphore(limit);
+    this.acpSemaphores.set(acpAgentId, { limit, sem });
+    return sem;
+  }
+
+  private buildLiveView(job: ActiveBackgroundTaskJob): BackgroundTaskLiveView {
+    const task = this.store.getTaskById(job.taskId);
+    return {
+      taskId: job.taskId,
+      taskCode: job.taskCode,
+      taskTitle: task?.title ?? job.taskCode,
+      sessionId: job.sessionId,
+      mode: job.mode,
+      userInput: job.userInput,
+      ...(job.activatedSkills ? { activatedSkills: job.activatedSkills } : {}),
+      ...(job.attachedFiles ? { attachedFiles: job.attachedFiles } : {}),
+      startedAt: job.startedAt,
+      ...(job.activeToolName ? { activeToolName: job.activeToolName } : {}),
+      waitingApproval: job.waitingApproval,
+      queuedFollowUps: job.followUpQueue.map((q) => q.displayInput),
+      stream: job.stream,
+    };
+  }
+
+  isTaskRunning(taskId: string): boolean {
+    return this.activeJobs.has(taskId);
+  }
+
+  getRunningCount(): number {
+    return this.activeJobs.size;
+  }
+
+  getLiveView(taskId: string): BackgroundTaskLiveView | undefined {
+    const job = this.activeJobs.get(taskId);
+    return job ? this.buildLiveView(job) : undefined;
+  }
+
+  listRunningViews(): BackgroundTaskLiveView[] {
+    return [...this.activeJobs.values()].map((job) => this.buildLiveView(job));
+  }
+
+  setWaitingApproval(taskId: string, waiting: boolean): void {
+    const job = this.activeJobs.get(taskId);
+    if (!job || job.waitingApproval === waiting) return;
+    job.waitingApproval = waiting;
+    this.emit({
+      kind: 'updated',
+      taskId: job.taskId,
+      taskCode: job.taskCode,
+      view: this.buildLiveView(job),
+    });
+  }
+
+  private enterInitialRunningState(task: Task): Task {
+    const fresh = this.store.getTaskById(task.id) ?? task;
+    if (fresh.status === 'running') return fresh;
+
+    const runEval = evaluateTaskTransition(
+      fresh,
+      'running',
+      this.planner.buildTransitionContext(fresh.id),
+    );
+    if (runEval.allowed) {
+      return this.planner.transitionTask(fresh.id, 'running', {
+        reason: 'Background task started',
+        actor: 'orchestrator',
+      }).task;
+    }
+
+    const exploreEval = evaluateTaskTransition(
+      fresh,
+      'exploring',
+      this.planner.buildTransitionContext(fresh.id),
+    );
+    if (exploreEval.allowed) {
+      return this.planner.transitionTask(fresh.id, 'exploring', {
+        reason: 'Background task exploration/planning started',
+        actor: 'orchestrator',
+      }).task;
+    }
+
+    return fresh;
+  }
+
+  private reconcileTurnCompletion(
+    taskId: string,
+    outcome: 'completed' | 'cancelled' | 'failed',
+    replyText?: string,
+    errorMessage?: string,
+  ): Task {
+    let current = this.store.getTaskById(taskId);
+    if (!current) {
+      throw new Error(`Task '${taskId}' not found`);
+    }
+
+    if (outcome === 'cancelled') {
+      if (
+        current.status === 'running' ||
+        current.status === 'exploring' ||
+        current.status === 'planning'
+      ) {
+        current = this.planner.transitionTask(current.id, 'paused', {
+          reason: 'Background task paused/cancelled by user',
+          actor: 'user',
+        }).task;
+      }
+      const latest = this.store.getLatestTaskCheckpoint(current.id);
+      const targetStage = taskStatusToCheckpointStage(current.status);
+      if (!latest || latest.stage !== targetStage) {
+        this.checkpoints.saveCheckpoint(current.id, {
+          stage: targetStage,
+          ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+          ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+          decisions: latest?.decisions ?? [],
+          blockers: ['Background task cancelled by user'],
+          nextAction: 'Resume task from interrupted breakpoint.',
+          contextSummary: `Paused at status '${current.status}' after cancellation.`,
+        });
+      }
+      return this.store.getTaskById(current.id) ?? current;
+    }
+
+    if (outcome === 'failed') {
+      if (
+        current.status === 'running' ||
+        current.status === 'exploring' ||
+        current.status === 'planning'
+      ) {
+        current = this.planner.transitionTask(current.id, 'failed', {
+          reason: errorMessage ? `Background task failed: ${compactSummary(errorMessage, 160)}` : 'Background task failed',
+          actor: 'system',
+        }).task;
+      }
+      return this.store.getTaskById(current.id) ?? current;
+    }
+
+    // Completed turn cleanly: never leave a finished worker dangling in 'running'
+    if (current.status === 'running') {
+      const subtasks = this.store.listSubtasks(current.id);
+      const hasOpenSubtasks = subtasks.some(
+        (s) => s.status !== 'completed' && s.status !== 'skipped',
+      );
+      const summary = compactSummary(replyText, 240);
+
+      if (
+        !hasOpenSubtasks &&
+        current.policy.planMode === 'none' &&
+        current.policy.verificationMode === 'quick'
+      ) {
+        current = this.planner.completeTask(current.id, {
+          verificationSummary: summary || 'Background task completed',
+          reason: 'Background direct task finished',
+          actor: 'auto_tracker',
+        });
+        const latest = this.store.getLatestTaskCheckpoint(current.id);
+        this.checkpoints.saveCheckpoint(current.id, {
+          stage: 'completed',
+          ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+          ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+          decisions: latest?.decisions ?? [],
+          blockers: [],
+          nextAction: 'Task completed.',
+          contextSummary: summary || `Completed ${current.code}.`,
+        });
+      } else if (!hasOpenSubtasks && current.policy.verificationMode === 'strict') {
+        current = this.planner.transitionTask(current.id, 'verifying', {
+          reason: 'Background turn finished; ready for verification or follow-up',
+          actor: 'auto_tracker',
+        }).task;
+        const latest = this.store.getLatestTaskCheckpoint(current.id);
+        this.checkpoints.saveCheckpoint(current.id, {
+          stage: 'verifying',
+          ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+          ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+          decisions: latest?.decisions ?? [],
+          blockers: [],
+          nextAction: 'Review background output and verify acceptance criteria or continue conversation.',
+          contextSummary: summary || `Background turn finished for ${current.code}; awaiting verification.`,
+        });
+      } else {
+        current = this.planner.transitionTask(current.id, 'paused', {
+          reason: 'Background turn paused with remaining subtasks',
+          actor: 'auto_tracker',
+        }).task;
+      }
+    }
+
+    return this.store.getTaskById(current.id) ?? current;
+  }
+
+  /**
+   * Synchronously creates (or resolves) a Task and starts executing the prompt on its
+   * isolated `task.orchestratorSessionId` asynchronously in the background.
+   * If that specific task is already running, enqueues the prompt on its per-task follow-up queue.
+   */
+  dispatchTaskTurn(options: DispatchBackgroundTaskTurnOptions): BackgroundTaskHandle {
+    const cleanInput = options.input.trim();
+    if (!cleanInput) {
+      throw new Error('Background task input cannot be empty.');
+    }
+    const displayInput = options.displayInput?.trim() || cleanInput;
+
+    let task: Task;
+    if (options.taskRef) {
+      task = this.planner.getTask(options.taskRef);
+    } else {
+      const assessed = assessOrchestratorInput(displayInput);
+      const title = options.title?.trim() || assessed.suggestedTitle || extractSuggestedTaskTitle(displayInput);
+      const problem = options.problem?.trim() || displayInput;
+      const explicitTier = options.tier;
+      const effectivePolicy =
+        options.policy ?? (explicitTier ? undefined : assessed.recommendedPolicy);
+      task = this.planner.createTask({
+        ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+        title,
+        problem,
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        tier: explicitTier ?? assessed.recommendedTier,
+        ...(effectivePolicy ? { policy: effectivePolicy } : {}),
+        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        autoCreated: options.autoCreated ?? false,
+        routeReason: options.routeReason ?? assessed.routeReason,
+        ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
+        ...(options.overrideBinding ? { binding: options.overrideBinding } : {}),
+      });
+      this.checkpoints.saveCheckpoint(task.id, {
+        stage: 'intent',
+        nextAction:
+          task.policy.planMode === 'formal'
+            ? 'Explore context, draft 4-section plan, align tradeoffs, and approve before executing.'
+            : task.policy.planMode === 'light'
+              ? 'Outline steps, execute cleanly, and verify before completing.'
+              : 'Execute directly in background and summarize result.',
+        contextSummary: task.routeReason ?? problem,
+      });
+    }
+
+    // If this specific task already has an active background job, append to its dedicated follow-up queue
+    const existingJob = this.activeJobs.get(task.id);
+    if (existingJob) {
+      existingJob.followUpQueue.push({
+        input: cleanInput,
+        displayInput,
+        ...(options.attachedFiles ? { attachedFiles: options.attachedFiles } : {}),
+        ...(options.activatedSkills ? { activatedSkills: options.activatedSkills } : {}),
+        ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+        ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
+        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+        ...(options.injectWorkspaceContext !== undefined
+          ? { injectWorkspaceContext: options.injectWorkspaceContext }
+          : {}),
+        ...(options.processControl ? { processControl: options.processControl } : {}),
+        ...(options.mcpProvider ? { mcpProvider: options.mcpProvider } : {}),
+        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+      });
+      this.emit({
+        kind: 'updated',
+        taskId: existingJob.taskId,
+        taskCode: existingJob.taskCode,
+        view: this.buildLiveView(existingJob),
+      });
+      return {
+        task: this.store.getTaskById(task.id) ?? task,
+        queuedFollowUp: true,
+        queuePosition: existingJob.followUpQueue.length,
+        promise: existingJob.promise,
+      };
+    }
+
+    task = this.enterInitialRunningState(task);
+    const controller = new AbortController();
+    const initialTurn: QueuedFollowUpTurn = {
+      input: cleanInput,
+      displayInput,
+      ...(options.attachedFiles ? { attachedFiles: options.attachedFiles } : {}),
+      ...(options.activatedSkills ? { activatedSkills: options.activatedSkills } : {}),
+      ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+      ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
+      ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+      ...(options.injectWorkspaceContext !== undefined
+        ? { injectWorkspaceContext: options.injectWorkspaceContext }
+        : {}),
+      ...(options.processControl ? { processControl: options.processControl } : {}),
+      ...(options.mcpProvider ? { mcpProvider: options.mcpProvider } : {}),
+      ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+    };
+
+    const job: ActiveBackgroundTaskJob = {
+      taskId: task.id,
+      taskCode: task.code,
+      sessionId: task.orchestratorSessionId,
+      mode: 'turn',
+      controller,
+      startedAt: Date.now(),
+      userInput: displayInput,
+      ...(options.activatedSkills ? { activatedSkills: options.activatedSkills } : {}),
+      ...(options.attachedFiles ? { attachedFiles: options.attachedFiles } : {}),
+      waitingApproval: false,
+      followUpQueue: [],
+      stream: makeFreshStream(options.agentLabel ?? 'orchestrator'),
+      promise: Promise.resolve(task),
+    };
+
+    const executeLoop = async (): Promise<Task> => {
+      let currentTurn: QueuedFollowUpTurn | undefined = initialTurn;
+      let finalTask = task;
+      let finalOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
+      let finalSummary: string | undefined;
+      let finalError: string | undefined;
+      let usedAcp = false;
+
+      try {
+        while (currentTurn) {
+          if (controller.signal.aborted) {
+            finalOutcome = 'cancelled';
+            break;
+          }
+
+          const latestTask = this.store.getTaskById(task.id) ?? finalTask;
+          finalTask = this.enterInitialRunningState(latestTask);
+          job.userInput = currentTurn.displayInput;
+          job.activatedSkills = currentTurn.activatedSkills;
+          job.attachedFiles = currentTurn.attachedFiles;
+          job.activeToolName = undefined;
+          job.stream = makeFreshStream(currentTurn.agentLabel ?? job.stream.agentLabel);
+          this.emit({
+            kind: 'updated',
+            taskId: job.taskId,
+            taskCode: job.taskCode,
+            view: this.buildLiveView(job),
+          });
+
+          const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
+            finalTask.id,
+            currentTurn.permissionMode,
+          );
+          const domain = this.store.getDomainById(finalTask.domainId) ?? this.domains.resolve();
+          const session = this.store.getSession(finalTask.orchestratorSessionId);
+          const resolvedBinding = this.agents.resolveBinding({
+            domain,
+            ...(session?.binding ? { sessionBinding: session.binding } : {}),
+            ...(currentTurn.overrideBinding ? { overrideBinding: currentTurn.overrideBinding } : {}),
+            permissionModeOverride: effectivePermissionMode,
+          });
+          job.stream.agentLabel = `${resolvedBinding.agentRef}${resolvedBinding.binding.model ? `@${resolvedBinding.binding.model}` : ''}`;
+
+          const mcpPayload =
+            resolvedBinding.binding.harnessKind === 'acp' && currentTurn.mcpProvider
+              ? await currentTurn.mcpProvider(finalTask).catch(() => undefined)
+              : undefined;
+
+          const wrappedAsk: InteractivePermissionPrompt | undefined = currentTurn.onAskPermission
+            ? async (req, kind) => {
+                if (controller.signal.aborted) return 'deny';
+                this.setWaitingApproval(job.taskId, true);
+                try {
+                  return await new Promise<'allow_once' | 'allow_kind' | 'deny'>((resolve) => {
+                    const onAbort = () => resolve('deny');
+                    controller.signal.addEventListener('abort', onAbort, { once: true });
+                    void currentTurn!.onAskPermission!(req, kind).then(
+                      (outcome) => {
+                        controller.signal.removeEventListener('abort', onAbort);
+                        resolve(outcome);
+                      },
+                      () => {
+                        controller.signal.removeEventListener('abort', onAbort);
+                        resolve('deny');
+                      },
+                    );
+                  });
+                } finally {
+                  this.setWaitingApproval(job.taskId, false);
+                }
+              }
+            : undefined;
+
+          const bgProcessControl = wrapBackgroundProcessControl(currentTurn.processControl, () => {
+            this.emit({
+              kind: 'updated',
+              taskId: job.taskId,
+              taskCode: job.taskCode,
+              view: this.buildLiveView(job),
+            });
+          });
+
+          const turnStartedAt = Date.now();
+          const runTurn = async () =>
+            this.chat.sendMessage({
+              sessionId: finalTask.orchestratorSessionId,
+              input: currentTurn!.input,
+              displayInput: currentTurn!.displayInput,
+              agentMode: 'orchestrator',
+              activeTaskId: finalTask.id,
+              activeTaskCode: finalTask.code,
+              ...(bgProcessControl ? { processControl: bgProcessControl } : {}),
+              ...(mcpPayload?.mcpServers ? { mcpServers: mcpPayload.mcpServers } : {}),
+              ...(mcpPayload?.extraEnvOverrides
+                ? { extraEnvOverrides: mcpPayload.extraEnvOverrides }
+                : {}),
+              ...(currentTurn!.overrideBinding
+                ? { overrideBinding: currentTurn!.overrideBinding }
+                : {}),
+              permissionMode: effectivePermissionMode,
+              ...(currentTurn!.reasoningEffort
+                ? { reasoningEffort: currentTurn!.reasoningEffort }
+                : {}),
+              ...(currentTurn!.outputMode ? { outputMode: currentTurn!.outputMode } : {}),
+              ...(currentTurn!.injectWorkspaceContext !== undefined
+                ? { injectWorkspaceContext: currentTurn!.injectWorkspaceContext }
+                : {}),
+              signal: controller.signal,
+              onEvent: (ev) => {
+                applyHarnessEventToStream(job, ev);
+                this.emit({
+                  kind: 'updated',
+                  taskId: job.taskId,
+                  taskCode: job.taskCode,
+                  view: this.buildLiveView(job),
+                });
+              },
+              ...(wrappedAsk ? { onAskPermission: wrappedAsk } : {}),
+            });
+
+          const isAcp =
+            resolvedBinding.binding.harnessKind === 'acp' &&
+            Boolean(resolvedBinding.binding.acpAgentId);
+          if (isAcp) usedAcp = true;
+
+          const res = isAcp
+            ? await this.getAcpSemaphore(
+                resolvedBinding.binding.acpAgentId!,
+                resolvedBinding.settings.acp.maxConcurrentSessions,
+              ).run(runTurn, controller.signal)
+            : await runTurn();
+
+          job.stream.agentLabel = `${res.agentRef}${res.model ? `@${res.model}` : ''}`;
+          if (!job.stream.text && res.reply.content) job.stream.text = res.reply.content;
+          if (!job.stream.thinking && res.reply.thinking) job.stream.thinking = res.reply.thinking;
+          const totalTok =
+            res.usage.totalTokens ??
+            ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
+          if (totalTok > 0) job.stream.tokens = totalTok;
+          job.stream.durationMs = Date.now() - turnStartedAt;
+          job.stream.warnings.push(...res.warnings);
+          job.stream.status = controller.signal.aborted ? 'cancelled' : 'done';
+          job.activeToolName = undefined;
+
+          finalSummary = compactSummary(res.reply.content, 200);
+
+          if (controller.signal.aborted) {
+            finalOutcome = 'cancelled';
+            finalTask = this.reconcileTurnCompletion(finalTask.id, 'cancelled');
+            break;
+          }
+
+          // If another follow-up turn is already queued for this task, run it before finalizing
+          const nextQueued = job.followUpQueue.shift();
+          if (nextQueued) {
+            currentTurn = nextQueued;
+            continue;
+          }
+
+          finalOutcome = 'completed';
+          finalTask = this.reconcileTurnCompletion(finalTask.id, 'completed', res.reply.content);
+          currentTurn = undefined;
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const aborted = controller.signal.aborted;
+        finalOutcome = aborted ? 'cancelled' : 'failed';
+        finalError = aborted ? undefined : message;
+        job.stream.status = aborted ? 'cancelled' : 'error';
+        if (!aborted) job.stream.errorMessage = message;
+        job.stream.durationMs = Date.now() - job.startedAt;
+        job.activeToolName = undefined;
+        job.followUpQueue.length = 0;
+        finalTask = this.reconcileTurnCompletion(
+          task.id,
+          finalOutcome,
+          undefined,
+          finalError,
+        );
+      } finally {
+        if (usedAcp) {
+          await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
+        }
+        this.activeJobs.delete(task.id);
+        this.emit({
+          kind: 'finished',
+          event: {
+            task: finalTask,
+            outcome: finalOutcome,
+            ...(finalSummary ? { summary: finalSummary } : {}),
+            ...(finalError ? { error: finalError } : {}),
+            durationMs: Date.now() - job.startedAt,
+          },
+        });
+      }
+
+      return finalTask;
+    };
+
+    this.activeJobs.set(task.id, job);
+    this.emit({
+      kind: 'started',
+      task,
+      view: this.buildLiveView(job),
+    });
+
+    job.promise = executeLoop();
+    return {
+      task,
+      queuedFollowUp: false,
+      queuePosition: 0,
+      promise: job.promise,
+    };
+  }
+
+  /**
+   * Runs an existing task via `Orchestrator.runTask()` (direct or DAG) asynchronously
+   * in the background without blocking the foreground TUI/Orchestrator loop.
+   */
+  dispatchRunTask(options: DispatchBackgroundRunTaskOptions): BackgroundTaskHandle {
+    const task = this.planner.getTask(options.taskRef);
+    const existing = this.activeJobs.get(task.id);
+    if (existing) {
+      return {
+        task: this.store.getTaskById(task.id) ?? task,
+        queuedFollowUp: false,
+        queuePosition: 0,
+        promise: existing.promise,
+      };
+    }
+
+    // Validate transition gate synchronously so invalid runs fail fast to caller
+    const gate = evaluateTaskTransition(
+      task,
+      'running',
+      this.planner.buildTransitionContext(task.id),
+    );
+    if (!gate.allowed) {
+      throw new Error(
+        `Cannot run task '${task.code}' from status '${task.status}': ${gate.reason}${gate.suggestion ? ` ${gate.suggestion}` : ''}`,
+      );
+    }
+
+    const controller = new AbortController();
+    const job: ActiveBackgroundTaskJob = {
+      taskId: task.id,
+      taskCode: task.code,
+      sessionId: task.orchestratorSessionId,
+      mode: 'run_task',
+      controller,
+      startedAt: Date.now(),
+      userInput: `$run ${task.code}`,
+      waitingApproval: false,
+      followUpQueue: [],
+      stream: makeFreshStream(options.agentLabel ?? `run:${task.code}`),
+      promise: Promise.resolve(task),
+    };
+
+    const wrappedAsk: InteractivePermissionPrompt | undefined = options.onAskPermission
+      ? async (req, kind) => {
+          if (controller.signal.aborted) return 'deny';
+          this.setWaitingApproval(job.taskId, true);
+          try {
+            return await new Promise<'allow_once' | 'allow_kind' | 'deny'>((resolve) => {
+              const onAbort = () => resolve('deny');
+              controller.signal.addEventListener('abort', onAbort, { once: true });
+              void options.onAskPermission!(req, kind).then(
+                (outcome) => {
+                  controller.signal.removeEventListener('abort', onAbort);
+                  resolve(outcome);
+                },
+                () => {
+                  controller.signal.removeEventListener('abort', onAbort);
+                  resolve('deny');
+                },
+              );
+            });
+          } finally {
+            this.setWaitingApproval(job.taskId, false);
+          }
+        }
+      : undefined;
+
+    const executeRun = async (): Promise<Task> => {
+      let finalTask = task;
+      let finalOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
+      let finalSummary: string | undefined;
+      let finalError: string | undefined;
+
+      try {
+        const res = await this.orchestrator.runTask(task.id, {
+          ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+          ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          ...(options.continueOnError !== undefined
+            ? { continueOnError: options.continueOnError }
+            : {}),
+          ...(options.enterVerifying !== undefined
+            ? { enterVerifying: options.enterVerifying }
+            : {}),
+          signal: controller.signal,
+          ...(wrappedAsk ? { onAskPermission: wrappedAsk } : {}),
+          onDirectEvent: (ev) => {
+            applyHarnessEventToStream(job, ev);
+            this.emit({
+              kind: 'updated',
+              taskId: job.taskId,
+              taskCode: job.taskCode,
+              view: this.buildLiveView(job),
+            });
+          },
+          onSubtaskStart: (sub, agentRef, model) => {
+            job.activeToolName = `${sub.key}:${agentRef}${model ? `@${model}` : ''}`;
+            this.emit({
+              kind: 'updated',
+              taskId: job.taskId,
+              taskCode: job.taskCode,
+              view: this.buildLiveView(job),
+            });
+          },
+          onSubtaskEvent: (_sub, ev) => {
+            applyHarnessEventToStream(job, ev);
+            this.emit({
+              kind: 'updated',
+              taskId: job.taskId,
+              taskCode: job.taskCode,
+              view: this.buildLiveView(job),
+            });
+          },
+          onSubtaskFinish: () => {
+            job.activeToolName = undefined;
+            this.emit({
+              kind: 'updated',
+              taskId: job.taskId,
+              taskCode: job.taskCode,
+              view: this.buildLiveView(job),
+            });
+          },
+          onSubtaskError: (_sub, err) => {
+            job.activeToolName = undefined;
+            job.stream.warnings.push(err);
+            this.emit({
+              kind: 'updated',
+              taskId: job.taskId,
+              taskCode: job.taskCode,
+              view: this.buildLiveView(job),
+            });
+          },
+        });
+        finalTask = res.task;
+        finalSummary = res.directSummary;
+        if (controller.signal.aborted) {
+          finalOutcome = 'cancelled';
+          job.stream.status = 'cancelled';
+        } else if (res.failedKeys.length > 0) {
+          finalOutcome = 'failed';
+          finalError = `Failed: ${res.failedKeys.join(', ')}`;
+          job.stream.status = 'error';
+          job.stream.errorMessage = finalError;
+        } else {
+          finalOutcome = 'completed';
+          job.stream.status = 'done';
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const aborted = controller.signal.aborted;
+        finalOutcome = aborted ? 'cancelled' : 'failed';
+        finalError = aborted ? undefined : message;
+        job.stream.status = aborted ? 'cancelled' : 'error';
+        if (!aborted) job.stream.errorMessage = message;
+        finalTask = this.store.getTaskById(task.id) ?? task;
+      } finally {
+        job.stream.durationMs = Date.now() - job.startedAt;
+        job.activeToolName = undefined;
+        await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
+        this.activeJobs.delete(task.id);
+        this.emit({
+          kind: 'finished',
+          event: {
+            task: finalTask,
+            outcome: finalOutcome,
+            ...(finalSummary ? { summary: finalSummary } : {}),
+            ...(finalError ? { error: finalError } : {}),
+            durationMs: Date.now() - job.startedAt,
+          },
+        });
+      }
+
+      return finalTask;
+    };
+
+    this.activeJobs.set(task.id, job);
+    this.emit({
+      kind: 'started',
+      task,
+      view: this.buildLiveView(job),
+    });
+    job.promise = executeRun();
+    return {
+      task,
+      queuedFollowUp: false,
+      queuePosition: 0,
+      promise: job.promise,
+    };
+  }
+
+  /**
+   * Cancels and pauses a single running background task without disturbing other tasks.
+   * Returns any dropped per-task follow-up inputs so callers can restore/notify.
+   */
+  pauseOrCancelTask(
+    taskRef: string,
+    reason?: string,
+  ): {
+    readonly wasRunning: boolean;
+    readonly task: Task;
+    readonly droppedFollowUps: readonly string[];
+  } {
+    const task = this.planner.getTask(taskRef);
+    const job = this.activeJobs.get(task.id);
+    if (!job) {
+      const paused = this.orchestrator.pauseTask(task.id, reason);
+      return {
+        wasRunning: false,
+        task: paused.task,
+        droppedFollowUps: [],
+      };
+    }
+
+    const droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
+    job.controller.abort();
+    this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
+    const paused = this.orchestrator.pauseTask(task.id, reason ?? 'Paused by user');
+    return {
+      wasRunning: true,
+      task: paused.task,
+      droppedFollowUps,
+    };
+  }
+
+  async waitForTasks(
+    taskRefs?: readonly string[],
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<Task[]> {
+    const targetIds =
+      taskRefs && taskRefs.length > 0
+        ? taskRefs.map((ref) => this.planner.getTask(ref).id)
+        : [...this.activeJobs.keys()];
+
+    const pending = targetIds
+      .map((id) => this.activeJobs.get(id)?.promise)
+      .filter((p): p is Promise<Task> => Boolean(p));
+
+    if (pending.length > 0) {
+      if (options?.signal) {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            if (options.signal!.aborted) {
+              resolve();
+              return;
+            }
+            options.signal!.addEventListener('abort', () => resolve(), { once: true });
+          }),
+        ]);
+      } else {
+        await Promise.allSettled(pending);
+      }
+    }
+
+    return targetIds
+      .map((id) => this.store.getTaskById(id))
+      .filter((t): t is Task => Boolean(t));
+  }
+
+  async cancelAll(): Promise<void> {
+    const jobs = [...this.activeJobs.values()];
+    for (const job of jobs) {
+      job.followUpQueue.length = 0;
+      job.controller.abort();
+    }
+    if (jobs.length > 0) {
+      await Promise.allSettled(jobs.map((j) => j.promise));
+    }
+  }
+}

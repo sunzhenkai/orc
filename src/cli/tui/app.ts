@@ -24,12 +24,16 @@ import {
   createNoopHerdrAgentReporter,
   type HerdrAgentReporter,
 } from '../../adapters/herdr/herdr-reporter.js';
-import { OrcIpcServer } from '../../adapters/ipc/orc-ipc-server.js';
+import { OrcIpcServer, type IpcContextScope } from '../../adapters/ipc/orc-ipc-server.js';
 import {
   SKILL_INVOKE_PREFIX,
   extractSkillMentionNames,
   type WorkspaceSnapshot,
 } from '../../adapters/workspace/workspace-inspector.js';
+import type {
+  BackgroundTaskEvent,
+  TaskMcpBridgePayload,
+} from '../../app/background-task-service.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
 import {
@@ -46,6 +50,7 @@ import {
   type SingleBindingRoleId,
 } from '../../domain/roles.js';
 import {
+  assessOrchestratorInput,
   formatBinding,
   formatTaskPolicyCompact,
   parseBindingSpec,
@@ -60,6 +65,7 @@ import {
   type Domain,
   type LlmHarnessKind,
   type TaskExecutionPolicyPatch,
+  type TaskIntakeAssessment,
   type OutputMode,
   type PermissionMode,
   type ReasoningEffort,
@@ -81,7 +87,7 @@ import {
   OrcAutocompleteProvider,
   ORC_SLASH_COMMANDS,
 } from './commands.js';
-import { ApprovalCardComponent } from './components/approval-card.js';
+import { ApprovalCardComponent, type ApprovalOutcome } from './components/approval-card.js';
 import {
   BoardOverlayComponent,
   type BoardAction,
@@ -100,6 +106,7 @@ import { StatusLineComponent, type StatusLineState } from './components/status-l
 import {
   TaskSidebarComponent,
   type TaskSidebarAction,
+  type TaskSidebarLiveMeta,
   type TaskSidebarState,
 } from './components/task-sidebar.js';
 import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety.js';
@@ -416,6 +423,22 @@ export function classifyBusySubmission(
   }
 }
 
+interface PendingApprovalEntry {
+  readonly id: string;
+  readonly taskId?: string;
+  readonly taskCode?: string;
+  readonly taskTitle?: string;
+  readonly request: PermissionRequest;
+  readonly inferredKind: string;
+  readonly resolve: (outcome: ApprovalOutcome) => void;
+}
+
+export interface ApprovalSourceMeta {
+  readonly taskId?: string;
+  readonly taskCode?: string;
+  readonly taskTitle?: string;
+}
+
 export class OrcTuiController {
   readonly tui: TUI;
   readonly launchDeck: LaunchDeckComponent;
@@ -468,6 +491,11 @@ export class OrcTuiController {
 
   private readonly runningSinceBySubtaskKey = new Map<string, number>();
   private readonly activeToolBySubtaskKey = new Map<string, string>();
+  private readonly approvalQueue: PendingApprovalEntry[] = [];
+  private activeApprovalEntry: PendingApprovalEntry | undefined;
+  private activeApprovalReleaseBlocked: (() => void) | undefined;
+  private approvalSeq = 0;
+  private backgroundUnsubscribe: (() => void) | undefined;
   private activeOverlay: OverlayHandle | undefined;
   private exitResolve: (() => void) | undefined;
   private closed = false;
@@ -501,7 +529,10 @@ export class OrcTuiController {
     this.conversationMode = this.activeTask ? 'orchestrator' : (prefs.workMode ?? 'chat');
     this.orchestratorSession = app.chat.getOrCreateOrchestratorSession(this.domain, options.cwd);
     if (this.conversationMode === 'orchestrator' && !this.activeTask && this.orchestratorSession.taskId) {
-      this.activeTask = app.store.getTaskById(this.orchestratorSession.taskId);
+      const boundTask = app.store.getTaskById(this.orchestratorSession.taskId);
+      if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
+        this.activeTask = boundTask;
+      }
     }
 
     this.attachedSubtask =
@@ -556,7 +587,22 @@ export class OrcTuiController {
     };
 
     this.installGlobalKeybindings();
+    this.backgroundUnsubscribe = this.app.backgroundTasks.subscribe((ev) => {
+      this.handleBackgroundTaskEvent(ev);
+    });
     this.loadActiveSessionHistory();
+  }
+
+  getRunningBackgroundTaskCount(): number {
+    return this.app.backgroundTasks.getRunningCount();
+  }
+
+  getPendingApprovalCount(): number {
+    return this.approvalQueue.length + (this.activeApprovalEntry ? 1 : 0);
+  }
+
+  isBusy(): boolean {
+    return this.busy;
   }
 
   getConversationMode(): ConversationMode {
@@ -755,6 +801,16 @@ export class OrcTuiController {
         }${git.untrackedCount > 0 ? palette.subtle(` ?${git.untrackedCount}`) : ''}${palette.subtle(')')}`
       : undefined;
 
+    const activeLive =
+      this.activeTask && !this.attachedSubtask
+        ? this.app.backgroundTasks.getLiveView(this.activeTask.id)
+        : undefined;
+    const bgCount = this.app.backgroundTasks.getRunningCount();
+    const visibleQueued =
+      activeLive && activeLive.queuedFollowUps.length > 0
+        ? [...activeLive.queuedFollowUps]
+        : [...this.queuedInputs];
+
     return {
       mode,
       domainSlug: this.domain.slug,
@@ -773,7 +829,18 @@ export class OrcTuiController {
       busy: this.busy,
       ...(this.busyLabel ? { busyLabel: this.busyLabel } : {}),
       ...(this.busyStartedAt !== undefined ? { busyStartedAt: this.busyStartedAt } : {}),
-      queuedMessages: [...this.queuedInputs],
+      queuedMessages: visibleQueued,
+      backgroundRunningCount: bgCount,
+      ...(activeLive
+        ? {
+            activeTaskBackgroundStartedAt: activeLive.startedAt,
+            activeTaskBackgroundLabel: activeLive.waitingApproval
+              ? `${activeLive.taskCode} waiting approval`
+              : activeLive.activeToolName
+                ? `${activeLive.taskCode} · ${activeLive.activeToolName}`
+                : `${activeLive.taskCode} bg`,
+          }
+        : {}),
     };
   }
 
@@ -821,12 +888,22 @@ export class OrcTuiController {
   }
 
   private buildTaskSidebarState(taskRows: readonly BoardTaskRow[] = this.buildTaskRows()): TaskSidebarState {
+    const liveByTaskId = new Map<string, TaskSidebarLiveMeta>();
+    for (const view of this.app.backgroundTasks.listRunningViews()) {
+      liveByTaskId.set(view.taskId, {
+        startedAt: view.startedAt,
+        ...(view.activeToolName ? { activeToolName: view.activeToolName } : {}),
+        waitingApproval: view.waitingApproval,
+        queuedCount: view.queuedFollowUps.length,
+      });
+    }
     return {
       domainSlug: this.domain.slug,
       tasks: taskRows,
       ...(this.activeTask ? { activeTaskId: this.activeTask.id } : {}),
       currentPermissionMode: this.permissionMode,
       busy: this.busy,
+      liveByTaskId,
     };
   }
 
@@ -841,6 +918,8 @@ export class OrcTuiController {
       openTaskCount,
       totalTaskCount: taskRows.length,
       busy: this.busy,
+      backgroundRunningCount: this.app.backgroundTasks.getRunningCount(),
+      pendingApprovalCount: this.getPendingApprovalCount(),
     };
   }
 
@@ -896,7 +975,7 @@ export class OrcTuiController {
     }
   }
 
-  private loadActiveSessionHistory(): void {
+  private loadActiveSessionHistory(options?: { readonly deferLiveAttach?: boolean }): void {
     const messages = this.app.chat.listMessages(this.currentSessionId());
     if (messages.length > 0) {
       const label =
@@ -908,6 +987,13 @@ export class OrcTuiController {
       this.feed.loadHistory(messages, this.currentTrackMode(), label);
     } else {
       this.feed.clear();
+    }
+
+    if (!options?.deferLiveAttach && this.activeTask && !this.attachedSubtask) {
+      const liveView = this.app.backgroundTasks.getLiveView(this.activeTask.id);
+      if (liveView) {
+        this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+      }
     }
   }
 
@@ -953,6 +1039,10 @@ export class OrcTuiController {
         }
         if (this.busy && this.activeAbort) {
           this.cancelActiveRun();
+          return { consume: true };
+        }
+        if (this.activeTask && this.app.backgroundTasks.isTaskRunning(this.activeTask.id)) {
+          this.pauseTaskInUi(this.activeTask.code, 'Cancelled via Esc');
           return { consume: true };
         }
         return undefined;
@@ -1007,22 +1097,43 @@ export class OrcTuiController {
     });
   }
 
+  private syncSpinnerTimer(): void {
+    const shouldTick = !this.closed && (this.busy || this.app.backgroundTasks.getRunningCount() > 0);
+    if (shouldTick) {
+      if (!this.spinnerTimer) {
+        this.spinnerTimer = setInterval(() => {
+          this.composer.tickSpinner();
+          this.composer.updateStatus(this.buildComposerStatus());
+          this.taskSidebar.update(this.buildTaskSidebarState());
+          this.statusLine.update(this.buildStatusLineState());
+          if (this.activeTask) {
+            this.missionStrip.update(this.buildMissionStripState());
+          }
+          this.tui.requestRender();
+        }, 120);
+        this.spinnerTimer.unref();
+      }
+      return;
+    }
+    if (this.spinnerTimer) {
+      clearInterval(this.spinnerTimer);
+      this.spinnerTimer = undefined;
+    }
+  }
+
+  private syncWorkingIndicators(): void {
+    const working = this.busy || this.app.backgroundTasks.getRunningCount() > 0;
+    this.herdr.setWorking(working);
+    this.tui.terminal.setProgress(working);
+    this.syncSpinnerTimer();
+  }
+
   private setBusy(busy: boolean, label = '', outcome: BusyOutcome = 'completed'): void {
     this.busy = busy;
     this.busyLabel = label;
-    this.herdr.setWorking(busy);
     if (busy) {
       this.busyStartedAt = Date.now();
-      this.tui.terminal.setProgress(true);
-      this.spinnerTimer = setInterval(() => {
-        this.composer.tickSpinner();
-        this.composer.updateStatus(this.buildComposerStatus());
-        if (this.activeTask) {
-          this.missionStrip.update(this.buildMissionStripState());
-        }
-        this.tui.requestRender();
-      }, 120);
-      this.spinnerTimer.unref();
+      this.syncWorkingIndicators();
       this.refreshUi();
       return;
     }
@@ -1031,12 +1142,8 @@ export class OrcTuiController {
       this.lastDurationMs = Date.now() - this.busyStartedAt;
     }
     this.busyStartedAt = undefined;
-    this.tui.terminal.setProgress(false);
-    if (this.spinnerTimer) {
-      clearInterval(this.spinnerTimer);
-      this.spinnerTimer = undefined;
-    }
     this.activeAbort = undefined;
+    this.syncWorkingIndicators();
 
     if (outcome !== 'completed' && !this.closed && this.queuedInputs.length > 0) {
       this.handleInterruptedQueue(outcome);
@@ -1336,55 +1443,258 @@ export class OrcTuiController {
       this.sidebarFocused = false;
       this.tui.setFocus(this.composer);
       this.tui.requestRender();
+      if (!this.closed && !this.activeApprovalEntry && this.approvalQueue.length > 0) {
+        this.pumpApprovalQueue();
+        return;
+      }
       if (!this.busy && !this.closed && !this.tui.hasOverlay() && this.queuedInputs.length > 0) {
         this.scheduleQueueDrain();
       }
     }
   }
 
-  private createPermissionPrompt(): InteractivePermissionPrompt {
+  private pumpApprovalQueue(): void {
+    if (this.closed || this.activeApprovalEntry || this.approvalQueue.length === 0) return;
+    if (this.tui.hasOverlay()) {
+      this.refreshUi();
+      return;
+    }
+    const entry = this.approvalQueue.shift()!;
+    this.activeApprovalEntry = entry;
+    const prefix = entry.taskCode ? `[${entry.taskCode}] ` : '';
+    const releaseBlocked = this.herdr.enterBlocked(
+      `${prefix}${this.formatApprovalBlockedMessage(entry.request, entry.inferredKind)}`,
+    );
+    this.activeApprovalReleaseBlocked = releaseBlocked;
+
+    const sourceLabel = entry.taskCode
+      ? entry.taskTitle
+        ? `[${entry.taskCode}] ${entry.taskTitle.slice(0, 32)}`
+        : `[${entry.taskCode}]`
+      : undefined;
+
+    const card = new ApprovalCardComponent(
+      entry.request,
+      entry.inferredKind,
+      (outcome) => {
+        if (this.activeApprovalEntry !== entry) return;
+        this.activeApprovalEntry = undefined;
+        const release = this.activeApprovalReleaseBlocked;
+        this.activeApprovalReleaseBlocked = undefined;
+        release?.();
+        this.closeOverlay();
+        entry.resolve(outcome);
+        this.refreshUi();
+        this.pumpApprovalQueue();
+      },
+      {
+        maxHeight: () => this.resolveOverlayMaxHeight(),
+        onChange: () => this.tui.requestRender(),
+        ...(sourceLabel ? { sourceLabel } : {}),
+        queueStatus: () => {
+          const totalPending = this.approvalQueue.length + (this.activeApprovalEntry ? 1 : 0);
+          return totalPending > 1 ? `1/${totalPending} pending` : undefined;
+        },
+      },
+    );
+    this.openOverlay(card, '76%');
+    this.refreshUi();
+  }
+
+  private cancelPendingApprovalsForTask(taskId: string): void {
+    for (let i = this.approvalQueue.length - 1; i >= 0; i -= 1) {
+      if (this.approvalQueue[i]!.taskId === taskId) {
+        const [removed] = this.approvalQueue.splice(i, 1);
+        removed?.resolve('deny');
+      }
+    }
+    if (this.activeApprovalEntry?.taskId === taskId) {
+      const entry = this.activeApprovalEntry;
+      this.activeApprovalEntry = undefined;
+      const release = this.activeApprovalReleaseBlocked;
+      this.activeApprovalReleaseBlocked = undefined;
+      release?.();
+      this.closeOverlay();
+      entry.resolve('deny');
+      this.refreshUi();
+      this.pumpApprovalQueue();
+    }
+  }
+
+  private cancelAllPendingApprovals(): void {
+    const queued = this.approvalQueue.splice(0);
+    for (const entry of queued) {
+      entry.resolve('deny');
+    }
+    if (this.activeApprovalEntry) {
+      const entry = this.activeApprovalEntry;
+      this.activeApprovalEntry = undefined;
+      const release = this.activeApprovalReleaseBlocked;
+      this.activeApprovalReleaseBlocked = undefined;
+      release?.();
+      entry.resolve('deny');
+    }
+  }
+
+  private createPermissionPrompt(source?: ApprovalSourceMeta): InteractivePermissionPrompt {
     return (request: PermissionRequest, inferredKind: string) =>
       new Promise((resolve) => {
-        const releaseBlocked = this.herdr.enterBlocked(
-          this.formatApprovalBlockedMessage(request, inferredKind),
-        );
-        const card = new ApprovalCardComponent(
+        if (this.closed) {
+          resolve('deny');
+          return;
+        }
+        this.approvalSeq += 1;
+        this.approvalQueue.push({
+          id: `apr_${this.approvalSeq}`,
+          ...(source?.taskId ? { taskId: source.taskId } : {}),
+          ...(source?.taskCode ? { taskCode: source.taskCode } : {}),
+          ...(source?.taskTitle ? { taskTitle: source.taskTitle } : {}),
           request,
           inferredKind,
-          (outcome) => {
-            releaseBlocked();
-            this.closeOverlay();
-            resolve(outcome);
-          },
-          {
-            maxHeight: () => this.resolveOverlayMaxHeight(),
-            onChange: () => this.tui.requestRender(),
-          },
-        );
-        this.openOverlay(card, '76%');
+          resolve,
+        });
+        this.pumpApprovalQueue();
+        this.refreshUi();
       });
+  }
+
+  private buildTaskMcpProvider(): (task: Task) => Promise<TaskMcpBridgePayload | undefined> {
+    return async (task: Task) => {
+      try {
+        const ipc = await this.ensureIpcServer();
+        const scope: IpcContextScope = {
+          sessionId: task.orchestratorSessionId,
+          taskId: task.id,
+          taskCode: task.code,
+        };
+        return {
+          mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+          extraEnvOverrides: ipc.buildEnvOverrides(scope),
+        };
+      } catch {
+        return undefined;
+      }
+    };
+  }
+
+  private handleBackgroundTaskEvent(ev: BackgroundTaskEvent): void {
+    if (this.closed) return;
+    if (ev.kind === 'started') {
+      this.syncWorkingIndicators();
+      this.refreshUi();
+      return;
+    }
+    if (ev.kind === 'cancelled') {
+      this.cancelPendingApprovalsForTask(ev.taskId);
+      this.syncWorkingIndicators();
+      this.refreshUi();
+      return;
+    }
+    if (ev.kind === 'updated') {
+      if (this.activeTask?.id === ev.taskId && !this.attachedSubtask) {
+        if (!this.feed.hasAttachedLiveStream(ev.view.stream)) {
+          this.loadActiveSessionHistory();
+        }
+      }
+      this.refreshUi();
+      return;
+    }
+    // finished
+    const finished = ev.event;
+    this.cancelPendingApprovalsForTask(finished.task.id);
+    if (this.activeTask?.id === finished.task.id) {
+      this.activeTask = finished.task;
+    } else if (finished.outcome === 'completed') {
+      const summaryLine = finished.summary ? `${finished.summary}\n` : '';
+      this.feed.addNotice(
+        'ok',
+        `Background task ${finished.task.code} (${finished.task.status}): ${finished.task.title}`,
+        `${summaryLine}Press Ctrl+R to inspect full transcript or continue.`,
+      );
+    } else if (finished.outcome === 'failed') {
+      this.feed.addNotice(
+        'err',
+        `Background task ${finished.task.code} failed: ${finished.task.title}`,
+        finished.error ?? 'Unknown error',
+      );
+    }
+    this.syncWorkingIndicators();
+    this.refreshUi();
   }
 
   // ---- Mode Switcher, Board Overlay & Live Process Control ----
 
   private async ensureIpcServer(): Promise<OrcIpcServer> {
     if (!this.ipcServer) {
+      const resolveScopedPrompt = (scope?: IpcContextScope): InteractivePermissionPrompt => {
+        if (scope?.taskId || scope?.taskCode) {
+          const scopedTask = scope.taskId
+            ? this.app.store.getTaskById(scope.taskId)
+            : this.app.store.getTaskByRef(scope.taskCode!);
+          if (scopedTask) {
+            return this.createPermissionPrompt({
+              taskId: scopedTask.id,
+              taskCode: scopedTask.code,
+              taskTitle: scopedTask.title,
+            });
+          }
+        }
+        return this.createPermissionPrompt(
+          this.activeTask
+            ? {
+                taskId: this.activeTask.id,
+                taskCode: this.activeTask.code,
+                taskTitle: this.activeTask.title,
+              }
+            : undefined,
+        );
+      };
+
       this.ipcServer = new OrcIpcServer({
         registry: this.app.plugins,
-        getContext: () => ({
-          mode: this.currentAgentMode(),
-          domainId: this.domain.id,
-          domainSlug: this.domain.slug,
-          sessionId: this.currentSessionId(),
-          ...(this.activeTask ? { taskId: this.activeTask.id, taskCode: this.activeTask.code } : {}),
-          ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
-          cwd: this.currentCwd(),
-          permissionMode: this.permissionMode,
-          outputMode: this.outputMode,
-          processControl: this.buildProcessControlPort(),
-          onAskPermission: this.createPermissionPrompt(),
-        }),
-        onAskPermission: () => this.createPermissionPrompt(),
+        getContext: (scope?: IpcContextScope) => {
+          if (scope?.taskId || scope?.taskCode) {
+            const scopedTask = scope.taskId
+              ? this.app.store.getTaskById(scope.taskId)
+              : this.app.store.getTaskByRef(scope.taskCode!);
+            if (scopedTask) {
+              const scopedDomain = this.app.store.getDomainById(scopedTask.domainId) ?? this.domain;
+              const baseCtrl = this.buildProcessControlPort();
+              const bgProcessControl: OrcProcessControlPort = {
+                ...baseCtrl,
+                selectTask: () => this.refreshUi(),
+                switchMode: () => this.refreshUi(),
+              };
+              return {
+                mode: 'orchestrator',
+                domainId: scopedDomain.id,
+                domainSlug: scopedDomain.slug,
+                sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
+                taskId: scopedTask.id,
+                taskCode: scopedTask.code,
+                cwd: scopedTask.cwd,
+                permissionMode: scopedTask.permissionMode ?? this.permissionMode,
+                outputMode: this.outputMode,
+                processControl: bgProcessControl,
+                onAskPermission: resolveScopedPrompt(scope),
+              };
+            }
+          }
+          return {
+            mode: this.currentAgentMode(),
+            domainId: this.domain.id,
+            domainSlug: this.domain.slug,
+            sessionId: scope?.sessionId ?? this.currentSessionId(),
+            ...(this.activeTask ? { taskId: this.activeTask.id, taskCode: this.activeTask.code } : {}),
+            ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
+            cwd: this.currentCwd(),
+            permissionMode: this.permissionMode,
+            outputMode: this.outputMode,
+            processControl: this.buildProcessControlPort(),
+            onAskPermission: resolveScopedPrompt(scope),
+          };
+        },
+        onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
       });
     }
     if (!this.ipcServer.url) {
@@ -1582,7 +1892,10 @@ export class OrcTuiController {
       this.options.cwd,
     );
     if (!this.activeTask && this.orchestratorSession.taskId) {
-      this.activeTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
+      const boundTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
+      if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
+        this.activeTask = boundTask;
+      }
     }
     this.loadActiveSessionHistory();
     const taskNote = this.activeTask
@@ -1756,15 +2069,24 @@ export class OrcTuiController {
 
   private pauseTaskInUi(taskRef: string, reason?: string): void {
     try {
-      const res = this.app.orchestrator.pauseTask(taskRef, reason);
+      const res = this.app.backgroundTasks.pauseOrCancelTask(taskRef, reason);
+      this.cancelPendingApprovalsForTask(res.task.id);
       if (this.activeTask?.id === res.task.id) {
         this.activeTask = res.task;
+        if (
+          res.droppedFollowUps.length > 0 &&
+          this.composer.editor.getText().trim().length === 0
+        ) {
+          this.composer.editor.setText(res.droppedFollowUps.join('\n'));
+        }
       }
+      const chk = this.app.checkpoints.getLatest(res.task.id);
       this.feed.addNotice(
         'ok',
-        `Paused ${res.task.code} (checkpoint v${res.checkpoint?.version ?? 1} saved)`,
+        `Paused ${res.task.code}${res.wasRunning ? ' (background run stopped)' : ''} (checkpoint v${chk?.version ?? 1} saved)`,
         reason ? `Reason: ${reason}` : 'Resume anytime via $task resume or Ctrl+B Board.',
       );
+      this.syncWorkingIndicators();
       this.refreshUi();
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -1784,7 +2106,10 @@ export class OrcTuiController {
           this.options.cwd,
         );
         if (this.conversationMode === 'orchestrator' && this.orchestratorSession.taskId) {
-          this.activeTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
+          const boundTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
+          if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
+            this.activeTask = boundTask;
+          }
         }
         this.loadActiveSessionHistory();
         this.feed.addNotice('ok', `Switched to domain '${this.domain.slug}'`);
@@ -1798,8 +2123,16 @@ export class OrcTuiController {
           this.orchestratorSession.id,
           this.activeTask.id,
         );
-        this.loadActiveSessionHistory();
-        this.feed.addNotice('ok', `Entered task ${this.activeTask.code}: ${this.activeTask.title}`);
+        const liveView = this.app.backgroundTasks.getLiveView(this.activeTask.id);
+        this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
+        this.feed.addNotice(
+          'ok',
+          `Entered task ${this.activeTask.code}: ${this.activeTask.title}`,
+          liveView ? 'Live background stream attached below (Esc pauses, u returns to main deck).' : undefined,
+        );
+        if (liveView) {
+          this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+        }
         void this.refreshWorkspaceAndDiagnostics();
       } else if (target.kind === 'subtask' && this.activeTask) {
         const sub = this.app.store.getSubtaskByKey(this.activeTask.id, target.id);
@@ -3173,7 +3506,7 @@ export class OrcTuiController {
       if (roleInvocation.roleId === 'orchestrator') {
         this.switchWorkMode('orchestrator');
         if (roleInvocation.prompt) {
-          await this.sendChatTurn(roleInvocation.prompt);
+          await this.handleOrchestratorPrompt(roleInvocation.prompt);
         }
         return;
       }
@@ -3204,7 +3537,146 @@ export class OrcTuiController {
       return;
     }
 
+    if (this.conversationMode === 'orchestrator' && !this.attachedSubtask) {
+      await this.handleOrchestratorPrompt(trimmed);
+      return;
+    }
+
     await this.sendChatTurn(trimmed);
+  }
+
+  private async handleOrchestratorPrompt(userInput: string): Promise<void> {
+    // When focused inside a specific Task, run follow-up turns asynchronously on that task's
+    // isolated session so the user can watch live output OR switch to other tasks freely.
+    if (this.activeTask) {
+      await this.dispatchTaskInBackground(userInput, {
+        taskRef: this.activeTask.id,
+        autoCreated: false,
+      });
+      return;
+    }
+
+    // On the Orchestrator main dispatch deck: task requests dispatch immediately as non-blocking
+    // background tasks without stealing focus; pure short Q&A stays lightweight inline.
+    const autoTrackEnabled = this.app.getUiPreferences().autoTrackOrchestratorTasks;
+    if (autoTrackEnabled && this.permissionMode !== 'readonly') {
+      const assessment = assessOrchestratorInput(userInput);
+      if (assessment.shouldDispatchBackground) {
+        await this.dispatchTaskInBackground(userInput, {
+          assessment,
+          autoCreated: true,
+        });
+        return;
+      }
+    }
+
+    await this.sendChatTurn(userInput);
+  }
+
+  private async dispatchTaskInBackground(
+    userInput: string,
+    opts: {
+      readonly taskRef?: string;
+      readonly title?: string;
+      readonly problem?: string;
+      readonly tier?: ReturnType<typeof parseTaskTierStrict>;
+      readonly assessment?: TaskIntakeAssessment;
+      readonly autoCreated?: boolean;
+    } = {},
+  ): Promise<void> {
+    const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), userInput);
+    for (const w of atRes.warnings) {
+      this.feed.addNotice('warn', w);
+    }
+
+    let finalInput = atRes.augmentedInput;
+    if (this.pendingShellContext) {
+      finalInput = `${finalInput}\n\n${this.pendingShellContext}`;
+      this.pendingShellContext = undefined;
+    }
+
+    const knownSkills =
+      this.workspaceSnapshot?.skills ??
+      (userInput.includes(SKILL_INVOKE_PREFIX)
+        ? await this.app.workspace.listSkills(this.currentCwd())
+        : []);
+    const mentionedSkills = extractSkillMentionNames(
+      userInput,
+      new Set(knownSkills.map((s) => s.name)),
+    );
+    const attachedFiles = atRes.references.map((r) => r.relPath);
+    const agentLabel = this.resolveActiveAgentLabel();
+    const processControl = this.buildProcessControlPort();
+
+    // Capture task identity lazily via closure once created so approval prompts carry [P-x]
+    let resolvedTaskMeta: ApprovalSourceMeta = {};
+    const onAskPermission: InteractivePermissionPrompt = (req, kind) =>
+      this.createPermissionPrompt(resolvedTaskMeta)(req, kind);
+
+    const handle = this.app.backgroundTasks.dispatchTaskTurn({
+      ...(opts.taskRef ? { taskRef: opts.taskRef } : {}),
+      domainSlug: this.domain.slug,
+      ...(opts.title ? { title: opts.title } : opts.assessment ? { title: opts.assessment.suggestedTitle } : {}),
+      ...(opts.problem ? { problem: opts.problem } : { problem: userInput }),
+      cwd: this.currentCwd(),
+      ...(opts.tier
+        ? { tier: opts.tier }
+        : opts.assessment
+          ? { tier: opts.assessment.recommendedTier, policy: opts.assessment.recommendedPolicy }
+          : {}),
+      autoCreated: opts.autoCreated ?? false,
+      ...(opts.assessment ? { routeReason: opts.assessment.routeReason } : {}),
+      originSessionId: this.orchestratorSession.id,
+      input: finalInput,
+      displayInput: userInput,
+      attachedFiles,
+      activatedSkills: mentionedSkills,
+      ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+      agentLabel,
+      permissionMode: this.permissionMode,
+      reasoningEffort: this.reasoningEffort,
+      outputMode: this.outputMode,
+      injectWorkspaceContext: this.injectWorkspaceContext,
+      processControl,
+      mcpProvider: this.buildTaskMcpProvider(),
+      onAskPermission,
+    });
+
+    resolvedTaskMeta = {
+      taskId: handle.task.id,
+      taskCode: handle.task.code,
+      taskTitle: handle.task.title,
+    };
+
+    const viewingTargetTask = Boolean(this.activeTask && this.activeTask.id === handle.task.id);
+    if (viewingTargetTask) {
+      this.activeTask = handle.task;
+      if (handle.queuedFollowUp) {
+        this.feed.addNotice(
+          'info',
+          `Queued follow-up #${handle.queuePosition} for ${handle.task.code}`,
+          'Will run automatically once the current background turn finishes (Ctrl+R to switch tasks).',
+        );
+      } else {
+        const liveView = this.app.backgroundTasks.getLiveView(handle.task.id);
+        if (liveView) {
+          this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+        }
+      }
+    } else {
+      this.feed.addUserMessage(userInput, this.currentTrackMode(), attachedFiles, mentionedSkills);
+      const label = handle.task.autoCreated
+        ? `Auto-tracked task ${handle.task.code} [${handle.task.tier}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${handle.task.title}`
+        : `Dispatched background task ${handle.task.code} [${handle.task.tier}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`;
+      const bodyParts = [
+        ...(handle.task.routeReason ? [handle.task.routeReason] : []),
+        'Running in background — main window stays ready; press Ctrl+R to view live output.',
+      ];
+      this.feed.addNotice('info', label, bodyParts.join('\n'));
+    }
+
+    this.syncWorkingIndicators();
+    this.refreshUi();
   }
 
   private async handleBusySubmission(
@@ -4630,6 +5102,29 @@ export class OrcTuiController {
           } else if (rest.startsWith('use ')) {
             this.selectEntity({ kind: 'task', id: rest.slice(4).trim() });
             return;
+          } else if (rest.startsWith('bg ')) {
+            let body = rest.slice(3).trim();
+            let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
+            const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
+            if (tierFlagMatch?.[1]) {
+              tier = parseTaskTierStrict(tierFlagMatch[1]);
+              body = body.slice(tierFlagMatch[0].length).trim();
+            }
+            if (!body) {
+              this.feed.addNotice('warn', 'Usage: $task bg [--tier simple|medium|complex] <title> [:: <problem>]');
+              this.refreshUi();
+              return;
+            }
+            const sepIdx = body.indexOf('::');
+            const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+            const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
+            await this.dispatchTaskInBackground(problem, {
+              title,
+              problem,
+              ...(tier ? { tier } : {}),
+              autoCreated: false,
+            });
+            return;
           } else if (rest.startsWith('new ')) {
             let body = rest.slice(4).trim();
             let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
@@ -4666,7 +5161,7 @@ export class OrcTuiController {
           } else {
             this.feed.addNotice(
               'warn',
-              'Usage: $task [list | new [--tier simple|medium|complex] <title> :: <problem> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | resume [code] | pause [reason] | exit]',
+              'Usage: $task [list | new [--tier simple|medium|complex] <title> :: <problem> | bg [--tier ...] <prompt> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | resume [code] | pause [reason] | exit]',
             );
           }
           this.refreshUi();
@@ -4895,8 +5390,37 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
-          const concArg = Number.parseInt(rest || '1', 10);
+          const runTokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
+          const runInBg = runTokens.includes('--bg') || runTokens.includes('--background');
+          const concToken = runTokens.find((t) => !t.startsWith('--'));
+          const concArg = Number.parseInt(concToken || '1', 10);
           const concurrency = Number.isNaN(concArg) || concArg < 1 ? 1 : concArg;
+
+          if (runInBg) {
+            const target = this.activeTask;
+            const handle = this.app.backgroundTasks.dispatchRunTask({
+              taskRef: target.id,
+              concurrency,
+              permissionMode: this.permissionMode,
+              reasoningEffort: this.reasoningEffort,
+              agentLabel: this.resolveActiveAgentLabel(),
+              onAskPermission: this.createPermissionPrompt({
+                taskId: target.id,
+                taskCode: target.code,
+                taskTitle: target.title,
+              }),
+            });
+            this.activeTask = handle.task;
+            this.feed.addNotice(
+              'ok',
+              `Started ${target.code} in background (c=${concurrency})`,
+              'Main window remains unblocked; press Ctrl+R to inspect or u to return to Orchestrator deck.',
+            );
+            this.syncWorkingIndicators();
+            this.refreshUi();
+            return;
+          }
+
           const ac = new AbortController();
           this.activeAbort = ac;
           let busyOutcome: BusyOutcome = 'completed';
@@ -5159,6 +5683,9 @@ export class OrcTuiController {
     this.closed = true;
     this.signalCleanup?.();
     this.signalCleanup = undefined;
+    this.backgroundUnsubscribe?.();
+    this.backgroundUnsubscribe = undefined;
+    this.cancelAllPendingApprovals();
     this.herdrReleasePromise = this.herdr.release();
     this.queuedInputs.length = 0;
     if (this.activeAbort) {

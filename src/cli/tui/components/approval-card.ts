@@ -14,6 +14,8 @@ export type ApprovalOutcome = 'allow_once' | 'allow_kind' | 'deny';
 export interface ApprovalCardOptions {
   readonly maxHeight?: number | (() => number);
   readonly onChange?: () => void;
+  readonly sourceLabel?: string;
+  readonly queueStatus?: string | (() => string | undefined);
 }
 
 const DEFAULT_MAX_HEIGHT = 20;
@@ -221,11 +223,26 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       body.push(fitWidth(`${cursor}${badge} ${label}  ${palette.subtle(opt.desc)}`, innerWidth));
     }
 
+    const safeSource = this.options?.sourceLabel
+      ? sanitizeInlineText(this.options.sourceLabel)
+      : '';
+    const rawQueue =
+      typeof this.options?.queueStatus === 'function'
+        ? this.options.queueStatus()
+        : this.options?.queueStatus;
+    const safeQueue = rawQueue ? sanitizeInlineText(rawQueue) : '';
+    const leftTitle = safeSource
+      ? `${palette.bold(palette.warn('▲ Approval'))} ${palette.task(safeSource)}`
+      : palette.bold(palette.warn('▲ Approval Required'));
+    const rightTitle = safeQueue
+      ? `${palette.warn(safeQueue)} ${palette.subtle('· Y/A/N')}`
+      : palette.subtle('Y / A / N · ↑↓ Enter');
+
     return renderPanel({
       width: safeWidth,
       lines: body,
-      leftTitle: palette.bold(palette.warn('▲ Approval Required')),
-      rightTitle: palette.subtle('Y / A / N · ↑↓ Enter'),
+      leftTitle,
+      rightTitle,
       ...(isScrollable ? { leftFooter: palette.subtle('PgUp/PgDn scroll preview') } : {}),
       borderFn: palette.task,
       paddingX: padX,

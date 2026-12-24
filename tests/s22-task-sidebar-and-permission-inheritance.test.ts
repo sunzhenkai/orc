@@ -502,14 +502,19 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       const promotedTask = ctrl.getActiveTask()!;
       expect(promotedTask.permissionMode).toBe('auto');
 
-      // Auto-created long-horizon task in Orchestrator inherits 'auto'
+      // Auto-created long-horizon task in Orchestrator dispatches in background (does not hijack focus) and inherits 'auto'
       await ctrl.handleSubmit('$task exit');
       await ctrl.handleSubmit(
         '请帮我分步骤重构整个订单结算模块：先调研现有表结构，再设计状态机与并发控制方案，最后补齐回归测试并验证。',
       );
-      const autoTracked = ctrl.getActiveTask()!;
-      expect(autoTracked.autoCreated).toBe(true);
-      expect(autoTracked.permissionMode).toBe('auto');
+      expect(ctrl.getActiveTask()).toBeUndefined();
+      const autoTracked = app.planner
+        .listTasks('personal')
+        .find((t) => t.autoCreated && t.title.includes('订单结算'));
+      expect(autoTracked).toBeDefined();
+      expect(autoTracked!.autoCreated).toBe(true);
+      expect(autoTracked!.permissionMode).toBe('auto');
+      await app.backgroundTasks.waitForTasks([autoTracked!.code]);
 
       // 3. Switch to /perm ask, create Ask Task, then switch back to Auto Task via sidebar:
       //    per D-1, TUI keeps current 'ask' permission mode (does not silently escalate to 'auto').
@@ -531,6 +536,7 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
 
       bridge.calls.length = 0;
       await ctrl.handleSubmit('check current mode');
+      await app.backgroundTasks.waitForTasks([autoTask.code]);
       expect(bridge.calls[0]?.binding.permissionMode).toBe('ask');
 
       // 4. Stale binding.permissionMode on @fixer or subtask MUST NOT block /perm auto

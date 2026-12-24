@@ -75,6 +75,7 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     '  - Every task shares ONE validated 12-state machine (`draft → exploring → planning → plan_ready → approved → running → verifying → completed`, plus `paused` / `blocked` / `failed` / `cancelled`) governed by 3 orthogonal policy axes: `planMode` (`none` | `light` | `formal`), `executionMode` (`direct` | `dag`), and `verificationMode` (`quick` | `strict`).',
     '  - Presets (`simple`=`none/direct/quick`, `medium`=`light/direct/strict`, `complex`=`formal/dag/strict`) are starting defaults & display labels—NOT rigid cages. Mix dimensions freely and call `orch_update_task_policy` mid-flight whenever new evidence warrants upgrading (e.g. simple → complex) or simplifying (e.g. complex → simple).',
     '  - Long-horizon/multi-step requests are auto-created and tracked automatically in Orchestrator mode; if an initial policy is too heavy or too light, adjust it immediately via `orch_update_task_policy` (or cancel via `orch_transition_task` if purely conversational).',
+    '- **Non-blocking Parallel Background Tasks**: When the user asks for multiple independent tasks (or wants work done without blocking the main Orchestrator deck), call `orch_dispatch_task` once per independent task to launch concurrent background tasks on isolated task sessions and return immediately. Inspect or await them anytime via `orch_check_tasks` (or pass `background: true` to `orch_run_task`).',
     '- **Own structured multi-step tasks autonomously**:',
     '  1. Create, resume, or continue the active task (`orch_create_task` / `orch_resume_task`) and maintain a clear step tree (`todo_set_tree` / `todo_upsert`).',
     '  2. Follow the task policy: for `planMode=none`, jump straight to execution; for `planMode=light`, outline concise steps/todos and run directly; for `planMode=formal`, write a 4-section plan (`orch_save_plan`), align tradeoffs with the user, and approve (`orch_approve_plan`) before entering `running`.',
@@ -1104,13 +1105,17 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'side_effect',
         name: 'orch_run_task',
         description:
-          'Execute remaining runnable subtasks in the task DAG using each subtask Worker binding (automatically skips completed subtasks and hands off upstream summaries/artifacts).',
+          'Execute remaining runnable subtasks in the task DAG (or direct task execution) using each Worker binding. Set `background: true` to launch asynchronously without blocking the current turn.',
         parameters: {
           type: 'object',
           properties: {
             taskRef: { type: 'string' },
             concurrency: { type: 'number', description: 'Parallel subtask concurrency (default 1)' },
             continueOnError: { type: 'boolean' },
+            background: {
+              type: 'boolean',
+              description: 'When true, launch task execution in the background and return immediately',
+            },
           },
         },
         async execute(args, toolCtx) {
@@ -1120,6 +1125,30 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               typeof args['concurrency'] === 'number' && args['concurrency'] >= 1
                 ? Math.floor(args['concurrency'])
                 : 1;
+            if (args['background'] === true) {
+              const handle = app.backgroundTasks.dispatchRunTask({
+                taskRef: ref,
+                concurrency: conc,
+                permissionMode: ctx.permissionMode,
+                continueOnError: args['continueOnError'] === true,
+                ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+              });
+              ctx.processControl?.onStateChanged?.();
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    background: true,
+                    taskCode: handle.task.code,
+                    title: handle.task.title,
+                    status: handle.task.status,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            }
             const res = await app.orchestrator.runTask(ref, {
               concurrency: conc,
               permissionMode: ctx.permissionMode,
@@ -1151,6 +1180,158 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 2,
               ),
               isError: res.failedKeys.length > 0,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const dispatchTaskTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'orchestrator_plan',
+        name: 'orch_dispatch_task',
+        description:
+          'Create (or target an existing) Task and immediately start executing it asynchronously in the background on its own isolated session without blocking the main Orchestrator window.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: {
+              type: 'string',
+              description: 'Optional existing task code/id to continue in background instead of creating a new task',
+            },
+            title: { type: 'string', description: 'Concise imperative task title (for new tasks)' },
+            prompt: { type: 'string', description: 'Executable task prompt/instruction' },
+            tier: {
+              type: 'string',
+              enum: [...TASK_TIERS],
+              description: 'Optional initial preset tier: simple | medium | complex',
+            },
+            cwd: { type: 'string', description: 'Optional working directory override' },
+          },
+          required: ['prompt'],
+        },
+        execute(args) {
+          try {
+            const prompt = typeof args['prompt'] === 'string' ? args['prompt'].trim() : '';
+            if (!prompt) {
+              return { content: 'prompt is required.', isError: true };
+            }
+            const taskRef =
+              typeof args['taskRef'] === 'string' && args['taskRef'].trim()
+                ? args['taskRef'].trim()
+                : undefined;
+            const title =
+              typeof args['title'] === 'string' && args['title'].trim()
+                ? args['title'].trim()
+                : undefined;
+            const tier =
+              typeof args['tier'] === 'string' && args['tier'].trim()
+                ? parseTaskTierStrict(args['tier'])
+                : undefined;
+            const cwd =
+              typeof args['cwd'] === 'string' && args['cwd'].trim() ? args['cwd'].trim() : ctx.cwd;
+            const handle = app.backgroundTasks.dispatchTaskTurn({
+              ...(taskRef ? { taskRef } : {}),
+              domainSlug: ctx.domainSlug,
+              ...(title ? { title } : {}),
+              problem: prompt,
+              input: prompt,
+              displayInput: prompt,
+              cwd,
+              ...(tier ? { tier } : {}),
+              permissionMode: ctx.permissionMode,
+              ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
+              originSessionId: ctx.sessionId,
+              ...(ctx.processControl ? { processControl: ctx.processControl } : {}),
+              ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+            });
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  background: true,
+                  taskCode: handle.task.code,
+                  taskId: handle.task.id,
+                  title: handle.task.title,
+                  status: handle.task.status,
+                  tier: handle.task.tier,
+                  policy: handle.task.policy,
+                  queuedFollowUp: handle.queuedFollowUp,
+                  queuePosition: handle.queuePosition,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const checkTasksTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_check_tasks',
+        description:
+          'Inspect running or specified background tasks, or set `wait: true` to await completion and collect their status/summaries.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRefs: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional task codes/ids to inspect or wait for (defaults to all running background tasks)',
+            },
+            wait: {
+              type: 'boolean',
+              description: 'When true, wait until specified (or all running) background tasks finish',
+            },
+          },
+        },
+        async execute(args, toolCtx) {
+          try {
+            const refs = Array.isArray(args['taskRefs'])
+              ? args['taskRefs'].map((v) => String(v).trim()).filter(Boolean)
+              : undefined;
+            const tasks =
+              args['wait'] === true
+                ? await app.backgroundTasks.waitForTasks(refs, { signal: toolCtx.signal })
+                : refs && refs.length > 0
+                  ? refs.map((r) => app.planner.getTask(r))
+                  : app.backgroundTasks
+                      .listRunningViews()
+                      .map((v) => app.store.getTaskById(v.taskId))
+                      .filter((t): t is NonNullable<typeof t> => Boolean(t));
+
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  runningCount: app.backgroundTasks.getRunningCount(),
+                  tasks: tasks.map((t) => {
+                    const live = app.backgroundTasks.getLiveView(t.id);
+                    const chk = app.store.getLatestTaskCheckpoint(t.id);
+                    return {
+                      code: t.code,
+                      title: t.title,
+                      status: t.status,
+                      tier: t.tier,
+                      isLiveRunning: Boolean(live),
+                      ...(live?.activeToolName ? { activeTool: live.activeToolName } : {}),
+                      ...(live?.waitingApproval ? { waitingApproval: true } : {}),
+                      ...(t.verificationSummary ? { verificationSummary: t.verificationSummary } : {}),
+                      ...(chk ? { latestCheckpoint: { stage: chk.stage, contextSummary: chk.contextSummary } } : {}),
+                    };
+                  }),
+                },
+                null,
+                2,
+              ),
+              isError: false,
             };
           } catch (err) {
             return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1671,6 +1852,8 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         resumeTaskTool,
         pauseTaskTool,
         completeSubtaskTool,
+        dispatchTaskTool,
+        checkTasksTool,
         runTaskTool,
         runSubtaskTool,
         retrySubtaskTool,

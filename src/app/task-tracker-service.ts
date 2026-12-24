@@ -323,6 +323,31 @@ export class TaskTrackerService {
           return { ...(autoCreatedTask ? { autoCreatedTask } : {}) };
         }
 
+        // If the turn auto-created a task while running inside a different session (e.g. main orchestratorSession),
+        // mirror this initial exchange into the task's dedicated orchestratorSessionId so switching to the task
+        // displays the full transcript instead of an empty history.
+        if (
+          autoCreatedTask &&
+          input.sessionId !== autoCreatedTask.orchestratorSessionId &&
+          this.store.listMessages(autoCreatedTask.orchestratorSessionId).length === 0
+        ) {
+          const cleanUser = input.userInput.trim();
+          if (cleanUser) {
+            this.store.appendMessage({
+              sessionId: autoCreatedTask.orchestratorSessionId,
+              role: 'user',
+              content: cleanUser,
+            });
+          }
+          if (outcome.replyText && outcome.replyText.trim()) {
+            this.store.appendMessage({
+              sessionId: autoCreatedTask.orchestratorSessionId,
+              role: 'assistant',
+              content: outcome.replyText,
+            });
+          }
+        }
+
         if (outcome.status === 'cancelled') {
           if (current.status === 'running') {
             current = this.planner.transitionTask(current.id, 'paused', {

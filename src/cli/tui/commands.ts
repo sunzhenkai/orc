@@ -171,7 +171,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
-  { name: 'task', group: 'Workspace', argumentHint: '[list|new|use <code>|show|policy|status|complete|auto [on|off]|resume|pause|exit]', description: 'Inspect, switch, adjust policy/state, toggle auto-track, pause, or resume tasks' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|new|bg <prompt>|use <code>|show|policy|status|complete|auto [on|off]|resume|pause|exit]', description: 'Inspect, switch, dispatch background task, adjust policy/state, pause, or resume tasks' },
   { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or clear active task focus' },
 
   // Agent & Runtime
@@ -192,7 +192,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'split', group: 'Task', description: 'Split approved plan into a validated subtask DAG', contextualModes: ['orchestrator'] },
   { name: 'subtasks', group: 'Task', description: 'Inspect subtask DAG status, dependencies & Worker bindings', contextualModes: ['orchestrator', 'subtask'] },
   { name: 'assign', group: 'Task', argumentHint: '[<key> <kind:id[@model]|inherit>]', description: 'Bind distinct Agent + Model Worker to a subtask', contextualModes: ['orchestrator'] },
-  { name: 'run', group: 'Task', argumentHint: '[concurrency]', description: 'Execute remaining runnable subtask DAG with handoff & approval', contextualModes: ['orchestrator'] },
+  { name: 'run', group: 'Task', argumentHint: '[--bg] [concurrency]', description: 'Execute remaining runnable subtask DAG or direct task (--bg for background)', contextualModes: ['orchestrator'] },
   { name: 'attach', group: 'Task', argumentHint: '[<key>]', description: 'Take over a subtask agent session directly', contextualModes: ['orchestrator', 'subtask'] },
   { name: 'done', group: 'Task', argumentHint: '[summary]', description: 'Mark attached subtask completed and return', contextualModes: ['subtask'] },
   { name: 'retry', group: 'Task', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed subtask (optionally switching Worker)', contextualModes: ['orchestrator'] },
@@ -525,6 +525,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     if (cmdName === 'task') {
       return filterItems([
         { value: 'list', label: 'list', description: 'List tasks with tier, status & policy' },
+        { value: 'bg', label: 'bg', description: 'Create and run a non-blocking background task' },
         { value: 'show', label: 'show', description: 'Show active task overview & transition history' },
         { value: 'policy', label: 'policy', description: 'Adjust tier preset or plan/exec/verify policy mid-flight' },
         { value: 'status', label: 'status', description: 'Transition active task through state machine' },

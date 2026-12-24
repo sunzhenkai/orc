@@ -50,9 +50,24 @@ interface IpcCallResponse {
   readonly error?: string;
 }
 
+import type { IpcContextScope } from './orc-ipc-server.js';
+
+function resolveIpcScopeFromEnv(override?: IpcContextScope): IpcContextScope | undefined {
+  const sessionId = override?.sessionId ?? process.env['ORC_IPC_SESSION_ID']?.trim();
+  const taskId = override?.taskId ?? process.env['ORC_IPC_TASK_ID']?.trim();
+  const taskCode = override?.taskCode ?? process.env['ORC_IPC_TASK_CODE']?.trim();
+  if (!sessionId && !taskId && !taskCode) return undefined;
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(taskCode ? { taskCode } : {}),
+  };
+}
+
 export interface McpBridgeOptions {
   readonly ipcUrl: string;
   readonly ipcToken: string;
+  readonly scope?: IpcContextScope;
   readonly input?: NodeJS.ReadableStream;
   readonly output?: NodeJS.WritableStream;
 }
@@ -61,13 +76,16 @@ async function fetchIpcJson<T>(
   baseUrl: string,
   token: string,
   pathname: string,
-  init?: { readonly method?: 'GET' | 'POST'; readonly body?: unknown },
+  init?: { readonly method?: 'GET' | 'POST'; readonly body?: unknown; readonly scope?: IpcContextScope },
 ): Promise<T> {
   const res = await fetch(`${baseUrl.replace(/\/+$/u, '')}${pathname}`, {
     method: init?.method ?? 'GET',
     headers: {
       Authorization: `Bearer ${token}`,
       ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.scope?.sessionId ? { 'X-Orc-Session-Id': init.scope.sessionId } : {}),
+      ...(init?.scope?.taskId ? { 'X-Orc-Task-Id': init.scope.taskId } : {}),
+      ...(init?.scope?.taskCode ? { 'X-Orc-Task-Code': init.scope.taskCode } : {}),
     },
     ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
   });
@@ -78,6 +96,7 @@ export async function handleMcpJsonRpcMessage(
   msg: JsonRpcRequest,
   ipcUrl: string,
   ipcToken: string,
+  scope?: IpcContextScope,
 ): Promise<Record<string, unknown> | null> {
   const method = msg.method ?? '';
   const hasId = msg.id !== undefined;
@@ -107,7 +126,9 @@ export async function handleMcpJsonRpcMessage(
   }
 
   if (method === 'tools/list') {
-    const data = await fetchIpcJson<IpcToolsResponse>(ipcUrl, ipcToken, '/tools');
+    const data = await fetchIpcJson<IpcToolsResponse>(ipcUrl, ipcToken, '/tools', {
+      ...(scope ? { scope } : {}),
+    });
     if (!data.ok) {
       return {
         jsonrpc: '2.0',
@@ -139,6 +160,7 @@ export async function handleMcpJsonRpcMessage(
     const data = await fetchIpcJson<IpcCallResponse>(ipcUrl, ipcToken, '/tools/call', {
       method: 'POST',
       body: { name, arguments: args },
+      ...(scope ? { scope } : {}),
     });
     if (!data.result) {
       return {
@@ -174,6 +196,7 @@ export async function handleMcpJsonRpcMessage(
  */
 export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Promise<void> {
   const { ipcUrl, ipcToken } = await resolveIpcCredentials(options);
+  const scope = resolveIpcScopeFromEnv(options?.scope);
 
   const input = options?.input ?? process.stdin;
   const output = options?.output ?? process.stdout;
@@ -197,7 +220,7 @@ export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Prom
     }
 
     try {
-      const response = await handleMcpJsonRpcMessage(parsed, ipcUrl, ipcToken);
+      const response = await handleMcpJsonRpcMessage(parsed, ipcUrl, ipcToken, scope);
       if (response) {
         output.write(`${JSON.stringify(response)}\n`);
       }
@@ -223,12 +246,19 @@ export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Prom
  */
 export async function callLiveOrcCommand(
   command: string,
-  options?: { readonly ipcUrl?: string; readonly ipcToken?: string; readonly ipcConfigPath?: string },
+  options?: {
+    readonly ipcUrl?: string;
+    readonly ipcToken?: string;
+    readonly ipcConfigPath?: string;
+    readonly scope?: IpcContextScope;
+  },
 ): Promise<{ readonly ok: boolean; readonly content: string }> {
   const { ipcUrl, ipcToken } = await resolveIpcCredentials(options);
+  const scope = resolveIpcScopeFromEnv(options?.scope);
   const data = await fetchIpcJson<IpcCallResponse>(ipcUrl, ipcToken, '/command', {
     method: 'POST',
     body: { command },
+    ...(scope ? { scope } : {}),
   });
   if (!data.result) {
     return { ok: false, content: data.error ?? 'IPC command failed' };

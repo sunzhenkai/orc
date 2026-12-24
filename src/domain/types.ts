@@ -14,6 +14,7 @@ import type {
 } from './task-state-machine.js';
 
 export type { OutputMode } from './output-mode.js';
+export { ConcurrencySemaphore } from './concurrency.js';
 export {
   buildDynamicStageRail,
   canTransitionTask,

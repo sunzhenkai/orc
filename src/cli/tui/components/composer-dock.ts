@@ -263,6 +263,9 @@ export interface ComposerStatus {
   readonly busyLabel?: string;
   readonly busyStartedAt?: number;
   readonly queuedMessages?: readonly string[];
+  readonly backgroundRunningCount?: number;
+  readonly activeTaskBackgroundStartedAt?: number;
+  readonly activeTaskBackgroundLabel?: string;
 }
 
 function formatEffort(effort: ReasoningEffort): string {
@@ -417,20 +420,26 @@ export class ComposerDockComponent implements Component, Focusable {
             ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
             : ''
         } ${palette.subtle('· Esc cancel')}`
-      : (() => {
-          const sep = ` ${palette.subtle('·')} `;
-          const segs: StatusSegment[] = [
-            { id: 'agent', priority: 2, full: palette.ink(this.status.agentLabel) },
-            { id: 'effort', priority: 1, full: formatEffort(this.status.reasoningEffort) },
-            { id: 'perm', priority: 0, full: formatPerm(this.status.permissionMode) },
-            {
-              id: 'out',
-              priority: this.status.outputMode === 'minimal' ? 1 : 3,
-              full: formatOutputMode(this.status.outputMode),
-            },
-          ];
-          return fitPrioritySegments(segs, rightTopBudget, sep).text;
-        })();
+      : this.status.activeTaskBackgroundStartedAt !== undefined
+        ? `${palette.warn(SPINNER_FRAMES[this.spinnerTick]!)} ${palette.warn(this.status.activeTaskBackgroundLabel ?? 'Background')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+        : (() => {
+            const sep = ` ${palette.subtle('·')} `;
+            const bgCount = this.status.backgroundRunningCount ?? 0;
+            const segs: StatusSegment[] = [
+              ...(bgCount > 0
+                ? [{ id: 'bg', priority: 0, full: palette.warn(`bg:${bgCount}`) }]
+                : []),
+              { id: 'agent', priority: 2, full: palette.ink(this.status.agentLabel) },
+              { id: 'effort', priority: 1, full: formatEffort(this.status.reasoningEffort) },
+              { id: 'perm', priority: 0, full: formatPerm(this.status.permissionMode) },
+              {
+                id: 'out',
+                priority: this.status.outputMode === 'minimal' ? 1 : 3,
+                full: formatOutputMode(this.status.outputMode),
+              },
+            ];
+            return fitPrioritySegments(segs, rightTopBudget, sep).text;
+          })();
 
     const out: string[] = [];
 
@@ -494,7 +503,9 @@ export class ComposerDockComponent implements Component, Focusable {
           const hint = palette.faint(
             this.status.busy
               ? 'Queue next message or run config $cmd ($perm, $think, $output…)'
-              : 'Ask anything · $ cmds · / skills · @ role/file · ! shell',
+              : this.status.activeTaskBackgroundStartedAt !== undefined
+                ? 'Follow up on this task · Ctrl+R switch task · u main deck'
+                : 'Ask anything · $ cmds · / skills · @ role/file · ! shell',
           );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {

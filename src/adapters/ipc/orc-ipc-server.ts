@@ -16,10 +16,37 @@ export interface AcpStdioMcpServerConfig {
   readonly env: readonly { readonly name: string; readonly value: string }[];
 }
 
+export interface IpcContextScope {
+  readonly sessionId?: string;
+  readonly taskId?: string;
+  readonly taskCode?: string;
+}
+
 export interface OrcIpcServerOptions {
   readonly registry: AgentPluginRegistry;
-  readonly getContext: () => AgentPluginContext;
-  readonly onAskPermission?: () => InteractivePermissionPrompt | undefined;
+  readonly getContext: (scope?: IpcContextScope) => AgentPluginContext;
+  readonly onAskPermission?: (scope?: IpcContextScope) => InteractivePermissionPrompt | undefined;
+}
+
+function readScopeHeaders(req: http.IncomingMessage): IpcContextScope | undefined {
+  const sessionId =
+    typeof req.headers['x-orc-session-id'] === 'string' && req.headers['x-orc-session-id'].trim()
+      ? req.headers['x-orc-session-id'].trim()
+      : undefined;
+  const taskId =
+    typeof req.headers['x-orc-task-id'] === 'string' && req.headers['x-orc-task-id'].trim()
+      ? req.headers['x-orc-task-id'].trim()
+      : undefined;
+  const taskCode =
+    typeof req.headers['x-orc-task-code'] === 'string' && req.headers['x-orc-task-code'].trim()
+      ? req.headers['x-orc-task-code'].trim()
+      : undefined;
+  if (!sessionId && !taskId && !taskCode) return undefined;
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(taskCode ? { taskCode } : {}),
+  };
 }
 
 function constantTimeTokenEquals(actual: string, expected: string): boolean {
@@ -120,22 +147,31 @@ export class OrcIpcServer {
     });
   }
 
-  buildMcpServerConfig(binPath: string): AcpStdioMcpServerConfig {
+  buildMcpServerConfig(binPath: string, scope?: IpcContextScope): AcpStdioMcpServerConfig {
     if (!this.boundUrl || !this.configFilePath) {
       throw new Error('OrcIpcServer must be started before building MCP config.');
     }
+    const env: Array<{ readonly name: string; readonly value: string }> = [
+      { name: 'ORC_IPC_CONFIG', value: this.configFilePath },
+    ];
+    if (scope?.sessionId) env.push({ name: 'ORC_IPC_SESSION_ID', value: scope.sessionId });
+    if (scope?.taskId) env.push({ name: 'ORC_IPC_TASK_ID', value: scope.taskId });
+    if (scope?.taskCode) env.push({ name: 'ORC_IPC_TASK_CODE', value: scope.taskCode });
     return {
       name: 'orc',
       command: process.execPath,
       args: [binPath, 'mcp-bridge'],
-      env: [{ name: 'ORC_IPC_CONFIG', value: this.configFilePath }],
+      env,
     };
   }
 
-  buildEnvOverrides(): Readonly<Record<string, string>> {
+  buildEnvOverrides(scope?: IpcContextScope): Readonly<Record<string, string>> {
     if (!this.configFilePath) return {};
     return {
       ORC_IPC_CONFIG: this.configFilePath,
+      ...(scope?.sessionId ? { ORC_IPC_SESSION_ID: scope.sessionId } : {}),
+      ...(scope?.taskId ? { ORC_IPC_TASK_ID: scope.taskId } : {}),
+      ...(scope?.taskCode ? { ORC_IPC_TASK_CODE: scope.taskCode } : {}),
     };
   }
 
@@ -158,6 +194,7 @@ export class OrcIpcServer {
     tool: RegisteredPluginTool,
     args: Record<string, unknown>,
     ctx: AgentPluginContext,
+    scope?: IpcContextScope,
   ): Promise<{ allowed: boolean; reason?: string }> {
     const isReadonlyExec =
       tool.name === 'orc_exec_command' &&
@@ -181,11 +218,12 @@ export class OrcIpcServer {
     }
 
     // tier === 'side_effect' && permissionMode === 'ask'
-    if (this.sessionAllowedTiers.has(tool.tier)) {
+    const tierScopeKey = `${scope?.taskId ?? ctx.taskId ?? 'global'}:${tool.tier}`;
+    if (this.sessionAllowedTiers.has(tierScopeKey)) {
       return { allowed: true };
     }
 
-    const ask = this.options.onAskPermission?.();
+    const ask = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
     if (!ask) {
       return {
         allowed: false,
@@ -205,7 +243,7 @@ export class OrcIpcServer {
     };
     const outcome = await ask(permReq, 'orc_control');
     if (outcome === 'allow_kind') {
-      this.sessionAllowedTiers.add(tool.tier);
+      this.sessionAllowedTiers.add(tierScopeKey);
       return { allowed: true };
     }
     if (outcome === 'allow_once') {
@@ -222,6 +260,7 @@ export class OrcIpcServer {
 
     const method = req.method ?? 'GET';
     const urlPath = (req.url ?? '/').split('?')[0] ?? '/';
+    const scope = readScopeHeaders(req);
 
     try {
       if (method === 'GET' && urlPath === '/health') {
@@ -230,7 +269,7 @@ export class OrcIpcServer {
       }
 
       if (method === 'GET' && urlPath === '/tools') {
-        const ctx = this.options.getContext();
+        const ctx = this.options.getContext(scope);
         const bundle = this.options.registry.resolve(ctx);
         this.sendJson(res, 200, {
           ok: true,
@@ -256,7 +295,7 @@ export class OrcIpcServer {
             ? (body['arguments'] as Record<string, unknown>)
             : {};
 
-        const ctx = this.options.getContext();
+        const ctx = this.options.getContext(scope);
         const bundle = this.options.registry.resolve(ctx);
         const tool = bundle.tools.find((t) => t.name === toolName);
         if (!tool) {
@@ -270,7 +309,7 @@ export class OrcIpcServer {
           return;
         }
 
-        const decision = await this.checkPermission(tool, toolArgs, ctx);
+        const decision = await this.checkPermission(tool, toolArgs, ctx, scope);
         if (!decision.allowed) {
           this.sendJson(res, 200, {
             ok: true,
@@ -299,14 +338,14 @@ export class OrcIpcServer {
           this.sendJson(res, 400, { ok: false, error: 'Missing command' });
           return;
         }
-        const ctx = this.options.getContext();
+        const ctx = this.options.getContext(scope);
         const bundle = this.options.registry.resolve(ctx);
         const execTool = bundle.tools.find((t) => t.name === 'orc_exec_command');
         if (!execTool) {
           this.sendJson(res, 403, { ok: false, error: 'orc_exec_command not available in current mode' });
           return;
         }
-        const decision = await this.checkPermission(execTool, { command }, ctx);
+        const decision = await this.checkPermission(execTool, { command }, ctx, scope);
         if (!decision.allowed) {
           this.sendJson(res, 403, { ok: false, error: decision.reason ?? 'Permission denied' });
           return;

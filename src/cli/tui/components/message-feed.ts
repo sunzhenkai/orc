@@ -1,5 +1,9 @@
 import { Markdown, visibleWidth, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { HarnessPlanEntry } from 'harnix';
+import type {
+  BackgroundTaskLiveStream,
+  BackgroundTaskLiveView,
+} from '../../../app/background-task-service.js';
 import type { StoredMessage } from '../../../domain/types.js';
 import {
   buildMarkdownTheme,
@@ -41,6 +45,8 @@ export interface AssistantFeedItem {
   durationMs?: number;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
   errorMessage?: string;
+  /** Optional live stream reference updated in-place by BackgroundTaskService. */
+  readonly liveSource?: BackgroundTaskLiveStream;
 }
 
 export interface UserFeedItem {
@@ -147,6 +153,48 @@ export class MessageFeedComponent implements Component {
     };
     this.items.push(item);
     return item;
+  }
+
+  /**
+   * Attaches a live background task view to the feed without duplicating the
+   * user message if ChatService has already persisted it as the latest row.
+   */
+  attachBackgroundLiveView(liveView: BackgroundTaskLiveView, mode: TrackMode): AssistantFeedItem {
+    const existing = this.items.find(
+      (i): i is AssistantFeedItem => i.kind === 'assistant' && i.liveSource === liveView.stream,
+    );
+    if (existing) return existing;
+
+    const lastNonNotice = [...this.items].reverse().find((i) => i.kind !== 'notice');
+    const alreadyHasUser =
+      lastNonNotice?.kind === 'user' && lastNonNotice.text.trim() === liveView.userInput.trim();
+    if (!alreadyHasUser && liveView.userInput.trim()) {
+      this.addUserMessage(
+        liveView.userInput,
+        mode,
+        liveView.attachedFiles,
+        liveView.activatedSkills,
+      );
+    }
+
+    const item: AssistantFeedItem = {
+      kind: 'assistant',
+      id: this.nextId('bgast'),
+      agentLabel: liveView.stream.agentLabel,
+      thinking: liveView.stream.thinking,
+      text: liveView.stream.text,
+      tools: liveView.stream.tools,
+      planEntries: liveView.stream.planEntries,
+      warnings: liveView.stream.warnings,
+      status: liveView.stream.status,
+      liveSource: liveView.stream,
+    };
+    this.items.push(item);
+    return item;
+  }
+
+  hasAttachedLiveStream(stream: BackgroundTaskLiveStream): boolean {
+    return this.items.some((i) => i.kind === 'assistant' && i.liveSource === stream);
   }
 
   startShellEntry(command: string, injected: boolean): ShellFeedItem {
@@ -385,7 +433,24 @@ export class MessageFeedComponent implements Component {
     });
   }
 
-  private renderAssistant(item: AssistantFeedItem, width: number): string[] {
+  private renderAssistant(rawItem: AssistantFeedItem, width: number): string[] {
+    const src = rawItem.liveSource;
+    const item = src
+      ? {
+          id: rawItem.id,
+          agentLabel: src.agentLabel,
+          thinking: src.thinking,
+          text: src.text,
+          tools: src.tools,
+          planEntries: src.planEntries,
+          warnings: src.warnings,
+          livenessNote: src.livenessNote,
+          tokens: src.tokens,
+          durationMs: src.durationMs,
+          status: src.status,
+          errorMessage: src.errorMessage,
+        }
+      : rawItem;
     const lines: string[] = [];
     const metaParts: string[] = [palette.muted(item.agentLabel)];
     if (item.tokens && item.tokens > 0) metaParts.push(palette.subtle(`${formatTokenCount(item.tokens)} tok`));
