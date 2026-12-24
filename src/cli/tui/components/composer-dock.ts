@@ -337,6 +337,10 @@ export class ComposerDockComponent implements Component, Focusable {
     this.skillNames = new Set(names);
   }
 
+  setStatus(next: ComposerStatus): void {
+    this.status = next;
+  }
+
   updateStatus(patch: Partial<ComposerStatus>): void {
     this.status = { ...this.status, ...patch };
   }
