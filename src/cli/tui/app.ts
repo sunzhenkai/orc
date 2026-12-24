@@ -1045,7 +1045,7 @@ export class OrcTuiController {
     const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
     this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
     this.missionStrip.update(this.buildMissionStripState(liveByTaskId));
-    this.composer.updateStatus(this.buildComposerStatus(liveByTaskId));
+    this.composer.setStatus(this.buildComposerStatus(liveByTaskId));
     this.composer.setSkillNames((this.workspaceSnapshot?.skills ?? []).map((s) => s.name));
     this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
     this.statusLine.update(this.buildStatusLineState(taskRows));
@@ -1231,13 +1231,13 @@ export class OrcTuiController {
           this.composer.tickSpinner();
           const taskRows = this.buildTaskRows();
           const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
-          this.composer.updateStatus(this.buildComposerStatus(liveByTaskId));
-          this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
-          this.statusLine.update(this.buildStatusLineState(taskRows));
-          this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
           if (this.activeTask) {
             this.missionStrip.update(this.buildMissionStripState(liveByTaskId));
           }
+          this.composer.setStatus(this.buildComposerStatus(liveByTaskId));
+          this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
+          this.statusLine.update(this.buildStatusLineState(taskRows));
+          this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
           if (this.activeBoardOverlay) {
             this.activeBoardOverlay.updateData(this.buildBoardData(taskRows, liveByTaskId));
           }

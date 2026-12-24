@@ -725,4 +725,155 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       await app.close();
     }
   });
+
+  it('clears composer background status when a focused background task completes, pauses, or loses focus, and clears foreground busyWaitingApproval on resolution', async () => {
+    const dir = await makeTempDir('orc-s23-composer-clear-');
+    const p1Gate = new Deferred<string>();
+    const p2Gate = new Deferred<string>();
+    const fgAfterApprovalGate = new Deferred<string>();
+    let p1ToolStarted = false;
+    let p2ToolStarted = false;
+    let fgApprovalAsked = false;
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.input.includes('梳理 lnv')) {
+        await req.onEvent?.({
+          type: 'tool.started',
+          runId: 'r_p1',
+          timestamp: new Date().toISOString(),
+          toolCallId: 'tc_p1_cmd',
+          toolName: 'run_command',
+          title: 'ssh lnv df -h',
+        });
+        p1ToolStarted = true;
+        return new Promise((resolve, reject) => {
+          req.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('Aborted by user')),
+            { once: true },
+          );
+          void p1Gate.promise.then((text) => resolve({ text }));
+        });
+      }
+      if (req.input.includes('梳理 mbp')) {
+        await req.onEvent?.({
+          type: 'tool.started',
+          runId: 'r_p2',
+          timestamp: new Date().toISOString(),
+          toolCallId: 'tc_p2_cmd',
+          toolName: 'run_command',
+          title: 'ssh mbp df -h',
+        });
+        p2ToolStarted = true;
+        return new Promise((resolve, reject) => {
+          req.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('Aborted by user')),
+            { once: true },
+          );
+          void p2Gate.promise.then((text) => resolve({ text }));
+        });
+      }
+      if (req.input.includes('ASK_FG_PERM') && req.onAskPermission) {
+        fgApprovalAsked = true;
+        await req.onAskPermission(
+          {
+            requestId: 'req_fg_perm',
+            toolName: 'run_command',
+            toolKind: 'execute',
+            title: 'echo fg',
+            input: { command: 'echo fg' },
+          },
+          'execute',
+        );
+        const text = await fgAfterApprovalGate.promise;
+        return { text };
+      }
+      return { text: `ok: ${req.input}` };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const term = new MemoryTerminal(130, 34);
+      const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
+      void ctrl.run();
+
+      await ctrl.handleSubmit('$switch orchestrator');
+      await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
+      await waitFor(() => p1ToolStarted);
+
+      // Focus running P-1 -> composer top-right shows spinner + P-1 · run_command + Esc pause
+      await ctrl.handleSubmit('$task use P-1');
+      const runningComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
+      expect(runningComposer).toContain('Orchestrator · P-1 · running');
+      expect(runningComposer).toContain('P-1 · run_command');
+      expect(runningComposer).toContain('Esc pause');
+      expect(runningComposer).toContain('Follow up on this task');
+
+      // Scenario 1: Focused background task P-1 completes -> composer clears stuck P-1 · run_command!
+      p1Gate.resolve('LNV 清理完成');
+      await app.backgroundTasks.waitForTasks(['P-1']);
+      expect(app.planner.getTask('P-1').status).toBe('completed');
+
+      const completedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
+      expect(completedComposer).toContain('Orchestrator · P-1 · completed');
+      expect(completedComposer).not.toContain('P-1 · run_command');
+      expect(completedComposer).not.toContain('Esc pause');
+      expect(completedComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
+      expect(completedComposer).toContain('perm:ask');
+      expect(completedComposer).toContain('Ask anything');
+
+      // Scenario 2: Start P-2, focus it while running, then clear task focus -> composer clears P-2 · run_command
+      await ctrl.handleSubmit('$task exit');
+      await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
+      await waitFor(() => p2ToolStarted);
+      await ctrl.handleSubmit('$task use P-2');
+      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('P-2 · run_command');
+
+      await ctrl.handleSubmit('$task exit');
+      const unfocusedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
+      expect(unfocusedComposer).not.toContain('P-2 · run_command');
+      expect(unfocusedComposer).not.toContain('Esc pause');
+      expect(unfocusedComposer).toContain('bg:1');
+
+      // Scenario 3: Refocus P-2 and pause via Esc -> composer clears P-2 · run_command and shows paused
+      await ctrl.handleSubmit('$task use P-2');
+      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('P-2 · run_command');
+      term.sendInput('\x1b'); // Esc pauses active background task
+      await app.backgroundTasks.waitForTasks(['P-2']);
+      expect(app.planner.getTask('P-2').status).toBe('paused');
+
+      const pausedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
+      expect(pausedComposer).toContain('Orchestrator · P-2 · paused');
+      expect(pausedComposer).not.toContain('P-2 · run_command');
+      expect(pausedComposer).not.toContain('Esc pause');
+      expect(pausedComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
+
+      // Scenario 4: Foreground busyWaitingApproval clears after approval resolves while turn is still busy
+      await ctrl.handleSubmit('$switch chat');
+      const fgTurn = ctrl.handleSubmit('ASK_FG_PERM');
+      await waitFor(() => fgApprovalAsked && ctrl.tui.hasOverlay());
+      const waitingComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
+      expect(waitingComposer).toContain('▲');
+      expect(waitingComposer).not.toContain('Esc cancel');
+
+      term.sendInput('y');
+      await waitFor(() => !ctrl.tui.hasOverlay());
+      const resumedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
+      expect(resumedComposer).not.toContain('▲');
+      expect(resumedComposer).toContain('Esc cancel');
+
+      fgAfterApprovalGate.resolve('fg done');
+      await fgTurn;
+      const idleComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
+      expect(idleComposer).not.toContain('Esc cancel');
+      expect(idleComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
+      expect(idleComposer).toContain('perm:ask');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
 });
