@@ -131,6 +131,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Mode & Boards
   { name: 'switch', group: 'Mode', argumentHint: '[chat|orchestrator|board]', description: 'Switch work mode: Chat, Orchestrator, or Board (Ctrl+K)' },
   { name: 'board', group: 'Mode', argumentHint: '[tasks|todos|workers]', description: 'Open interactive Tasks / Todos / Workers board (Ctrl+B)' },
+  { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus]', description: 'Show, hide, or focus the right Task Sidebar (Ctrl+T / Ctrl+R)' },
 
   // Workspace & Navigation
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
@@ -395,6 +396,14 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'tasks', label: 'tasks', description: 'Tasks lifecycle & breakpoint resume board' },
         { value: 'todos', label: 'todos', description: 'Multi-level task steps (Todos plugin) board' },
         { value: 'workers', label: 'workers', description: 'Task/Subtask ↔ Agent+Model Workers board' },
+      ]);
+    }
+    if (cmdName === 'sidebar') {
+      return filterItems([
+        { value: 'toggle', label: 'toggle', description: 'Toggle the right Task Sidebar (Ctrl+T)' },
+        { value: 'show', label: 'show', description: 'Show the right Task Sidebar' },
+        { value: 'hide', label: 'hide', description: 'Hide the right Task Sidebar' },
+        { value: 'focus', label: 'focus', description: 'Focus the right Task Sidebar to switch tasks (Ctrl+R)' },
       ]);
     }
     if (cmdName === 'session') {

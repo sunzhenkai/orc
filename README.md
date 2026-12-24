@@ -71,6 +71,8 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 
 | Shortcut / Prefix | Action |
 |---|---|
+| `Ctrl+T` | Show or hide the right Task Sidebar (persisted; auto-folds below 96 columns) |
+| `Ctrl+R` | Focus/unfocus the right Task Sidebar (`↑↓`/`Enter` or `1-9` switch, `p` pause, `v` plan, `u` clear focus; falls back to quick picker on narrow terminals) |
 | `Ctrl+K` | Switch work mode (`Chat` / `Orchestrator` / `Board`) |
 | `Ctrl+B` | Open or close interactive Mission Board (`Tasks` / `Todos` / `Workers`) |
 | `Ctrl+G` | Open Agent picker (`native` / `pi` / one-click auto-sync & connect local ACP agents) |
@@ -91,6 +93,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | *(plain text)* | Converse in active mode (`Chat` with live `orc` command control, or `Orchestrator` sage lifecycle driver) |
 | `/switch [chat\|orchestrator\|board]` | Switch work mode (`Ctrl+K`) |
 | `/board [tasks\|todos\|workers]` | Open interactive Tasks / Todos / Workers board (`Ctrl+B`) |
+| `/sidebar [show\|hide\|toggle\|focus]` | Show, hide, or focus the right Task Sidebar (`Ctrl+T` / `Ctrl+R`) |
 | `/domain [list\|use <slug>\|new <slug> <name>]` | Switch or create isolated domains |
 | `/session [list\|use <id>\|new [title]]` / `/new [title]` | Browse, resume, or start conversation sessions (replaces `/sessions` + `/use`) |
 | `/task [list\|new [--tier ...]\|use <code>\|show\|policy\|status\|complete\|auto [on\|off]\|resume\|pause\|exit]` | Inspect, focus, adjust dynamic policy/state, toggle auto-tracking, pause, or breakpoint-resume tasks |

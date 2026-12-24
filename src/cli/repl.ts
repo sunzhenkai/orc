@@ -18,10 +18,12 @@ import {
   formatTaskPolicyCompact,
   parseBindingSpec,
   parseExecutionModeStrict,
+  parsePermissionModeStrict,
   parsePlanModeStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
   parseVerificationModeStrict,
+  PERMISSION_MODES,
   type AgentBinding,
   type OutputMode,
   type PermissionMode,
@@ -112,7 +114,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     ? app.chat.getSession(options.sessionId)
     : app.chat.getOrCreateLatestChatSession(domain, options.cwd);
   let bindingOverride = options.binding;
-  const permissionMode = options.permissionMode ?? 'ask';
+  let permissionMode: PermissionMode =
+    options.permissionMode ?? app.getUiPreferences().permissionMode;
   let outputMode: OutputMode = options.outputMode ?? app.getUiPreferences().outputMode;
 
   const rl = readline.createInterface({
@@ -211,6 +214,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  /council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  /agent <kind:id[@model]>                      Override agent+model in this REPL',
+        '  /perm [readonly|ask|auto]                     Switch tool permission mode (inherited by tasks)',
         '  /output [standard|minimal]                    Switch reply output mode (default: standard)',
         '  /agents                                       Show harnix engines, providers & ACP agents',
         '  /probe [native|pi|acp]                        Probe harness health',
@@ -337,10 +341,30 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
+        if (trimmed === '/perm' || trimmed.startsWith('/perm ')) {
+          const arg = trimmed.slice(5).trim();
+          if (!arg) {
+            const nextIdx = (PERMISSION_MODES.indexOf(permissionMode) + 1) % PERMISSION_MODES.length;
+            permissionMode = PERMISSION_MODES[nextIdx]!;
+          } else {
+            permissionMode = parsePermissionModeStrict(arg);
+          }
+          app.updateUiPreferences({ permissionMode });
+          if (bindingOverride) {
+            bindingOverride = { ...bindingOverride, permissionMode };
+          }
+          if (activeTask) {
+            activeTask = app.planner.setTaskPermissionMode(activeTask.id, permissionMode);
+          }
+          process.stdout.write(`${fmt.green(`Permission mode set to ${permissionMode}`)}\n\n`);
+          continue;
+        }
+
         if (trimmed.startsWith('/promote')) {
           const title = trimmed.slice(8).trim() || undefined;
           activeTask = app.planner.promoteSessionToTask(chatSession.id, {
             ...(title ? { title } : {}),
+            permissionMode,
             ...(bindingOverride ? { binding: bindingOverride } : {}),
           });
           attachedSubtask = undefined;
@@ -483,6 +507,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               domainSlug: domain.slug,
               title,
               problem,
+              permissionMode,
               ...(options.cwd ? { cwd: options.cwd } : {}),
               ...(bindingOverride ? { binding: bindingOverride } : {}),
             });
@@ -606,8 +631,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             );
             continue;
           }
-          const nextBinding =
-            spec === 'inherit' ? null : parseBindingSpec(spec, { permissionMode });
+          const nextBinding = spec === 'inherit' ? null : parseBindingSpec(spec);
           const updated = app.orchestrator.assignSubtask(
             activeTask.id,
             key,
@@ -725,7 +749,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           });
           const res = await withWorking(() =>
             app.orchestrator.retrySubtask(activeTask!.id, key, {
-              ...(newSpec ? { newBinding: parseBindingSpec(newSpec, { permissionMode }) } : {}),
+              ...(newSpec ? { newBinding: parseBindingSpec(newSpec) } : {}),
               permissionMode,
               callbacks: {
                 onSubtaskEvent: (_s, ev) => renderer.onEvent(ev),

@@ -52,6 +52,7 @@ export interface LiveOrcStateSnapshot {
     readonly status: string;
     readonly tier: TaskTier;
     readonly policy: TaskExecutionPolicy;
+    readonly permissionMode?: PermissionMode;
     readonly autoCreated: boolean;
     readonly allowedNextStatuses: readonly TaskStatus[];
     readonly activePlanVersion: number | null;

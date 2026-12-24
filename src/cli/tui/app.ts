@@ -91,6 +91,13 @@ import { MessageFeedComponent, type AssistantFeedItem } from './components/messa
 import { MissionStripComponent } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
 import { PlanViewerComponent } from './components/plan-viewer.js';
+import { MIN_SPLIT_WIDTH, SplitWorkspaceComponent } from './components/split-workspace.js';
+import { StatusLineComponent, type StatusLineState } from './components/status-line.js';
+import {
+  TaskSidebarComponent,
+  type TaskSidebarAction,
+  type TaskSidebarState,
+} from './components/task-sidebar.js';
 import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety.js';
 import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
 
@@ -144,6 +151,7 @@ const BUILT_IN_SLASH_NAMES = new Set([
   'expand',
   'switch',
   'board',
+  'sidebar',
   'help',
   'role',
   'roles',
@@ -233,6 +241,7 @@ export function classifyBusySubmission(
     case 'quit':
     case 'help':
     case 'expand':
+    case 'sidebar':
     case 'agents':
     case 'subtasks':
     case 'logs':
@@ -456,6 +465,9 @@ export class OrcTuiController {
   readonly feed: MessageFeedComponent;
   readonly missionStrip: MissionStripComponent;
   readonly composer: ComposerDockComponent;
+  readonly taskSidebar: TaskSidebarComponent;
+  readonly statusLine: StatusLineComponent;
+  readonly workspaceLayout: SplitWorkspaceComponent;
 
   private readonly app: OrcApp;
   private readonly options: TuiOptions;
@@ -464,6 +476,8 @@ export class OrcTuiController {
   private domain: Domain;
   private conversationMode: ConversationMode;
   private lastBoardTab: BoardTab;
+  private showTaskSidebar: boolean;
+  private sidebarFocused = false;
   private activeTask: Task | undefined;
   private attachedSubtask: Subtask | undefined;
   private chatSession: Session;
@@ -518,6 +532,7 @@ export class OrcTuiController {
     this.injectWorkspaceContext = prefs.injectWorkspaceContext;
     this.expandDetails = options.showThinking ? true : prefs.expandDetails;
     this.lastBoardTab = prefs.lastBoardTab ?? 'tasks';
+    this.showTaskSidebar = prefs.showTaskSidebar;
 
     this.domain = app.domains.resolve(options.domainSlug);
     this.activeTask = options.taskRef ? app.planner.getTask(options.taskRef) : undefined;
@@ -558,15 +573,25 @@ export class OrcTuiController {
     this.feed.setExpandDetails(this.expandDetails);
     this.missionStrip = new MissionStripComponent(this.buildMissionStripState());
     this.composer = new ComposerDockComponent(this.tui, this.buildComposerStatus());
+    const initialTaskRows = this.buildTaskRows();
+    this.taskSidebar = new TaskSidebarComponent(
+      this.buildTaskSidebarState(initialTaskRows),
+      (action) => this.handleTaskSidebarAction(action),
+      () => this.tui.requestRender(),
+    );
+    this.statusLine = new StatusLineComponent(this.buildStatusLineState(initialTaskRows));
+    this.workspaceLayout = new SplitWorkspaceComponent(
+      [this.launchDeck, new Spacer(1), this.feed, this.missionStrip, this.composer],
+      this.taskSidebar,
+      this.statusLine,
+      () => this.tui.terminal.rows || 24,
+      this.showTaskSidebar,
+    );
 
     this.autocomplete = new OrcAutocompleteProvider(this.buildCompletionSources());
     this.composer.setAutocompleteProvider(this.autocomplete);
 
-    this.tui.addChild(this.launchDeck);
-    this.tui.addChild(new Spacer(1));
-    this.tui.addChild(this.feed);
-    this.tui.addChild(this.missionStrip);
-    this.tui.addChild(this.composer);
+    this.tui.addChild(this.workspaceLayout);
 
     this.composer.editor.onSubmit = (text) => {
       void this.handleSubmit(text);
@@ -586,6 +611,22 @@ export class OrcTuiController {
 
   getOutputMode(): OutputMode {
     return this.outputMode;
+  }
+
+  getPermissionMode(): PermissionMode {
+    return this.permissionMode;
+  }
+
+  getActiveTask(): Task | undefined {
+    return this.activeTask;
+  }
+
+  isTaskSidebarVisible(): boolean {
+    return this.showTaskSidebar;
+  }
+
+  isTaskSidebarFocused(): boolean {
+    return this.sidebarFocused;
   }
 
   getQueuedInputs(): readonly string[] {
@@ -803,14 +844,59 @@ export class OrcTuiController {
     };
   }
 
+  private buildTaskRows(): BoardTaskRow[] {
+    const tasks = this.app.planner.listTasks(this.domain.slug);
+    return tasks.map((task) => {
+      const subs = this.app.orchestrator.listSubtasks(task.id);
+      const completedSubtasks = subs.filter(
+        (s) => s.status === 'completed' || s.status === 'skipped',
+      ).length;
+      const latestCheckpoint = this.app.checkpoints.getLatest(task.id);
+      return {
+        task,
+        completedSubtasks,
+        totalSubtasks: subs.length,
+        ...(latestCheckpoint ? { latestCheckpoint } : {}),
+        isActive: this.activeTask?.id === task.id,
+      };
+    });
+  }
+
+  private buildTaskSidebarState(taskRows: readonly BoardTaskRow[] = this.buildTaskRows()): TaskSidebarState {
+    return {
+      domainSlug: this.domain.slug,
+      tasks: taskRows,
+      ...(this.activeTask ? { activeTaskId: this.activeTask.id } : {}),
+      currentPermissionMode: this.permissionMode,
+      busy: this.busy,
+    };
+  }
+
+  private buildStatusLineState(taskRows: readonly BoardTaskRow[] = this.buildTaskRows()): StatusLineState {
+    const openTaskCount = taskRows.filter(
+      (r) => r.task.status !== 'completed' && r.task.status !== 'cancelled',
+    ).length;
+    return {
+      sidebarEnabled: this.showTaskSidebar,
+      sidebarFocused: this.sidebarFocused,
+      hasActiveTask: Boolean(this.activeTask),
+      openTaskCount,
+      totalTaskCount: taskRows.length,
+      busy: this.busy,
+    };
+  }
+
   refreshUi(): void {
+    const taskRows = this.buildTaskRows();
     this.launchDeck.update(this.buildLaunchDeckData());
     this.missionStrip.update(this.buildMissionStripState());
     this.composer.updateStatus(this.buildComposerStatus());
     this.composer.setSkillNames((this.workspaceSnapshot?.skills ?? []).map((s) => s.name));
+    this.taskSidebar.update(this.buildTaskSidebarState(taskRows));
+    this.statusLine.update(this.buildStatusLineState(taskRows));
     this.autocomplete.update(this.buildCompletionSources());
     if (this.activeBoardOverlay) {
-      this.activeBoardOverlay.updateData(this.buildBoardData());
+      this.activeBoardOverlay.updateData(this.buildBoardData(taskRows));
     }
     this.syncHerdrSession();
     this.tui.requestRender();
@@ -879,6 +965,10 @@ export class OrcTuiController {
           this.cancelActiveRun();
           return { consume: true };
         }
+        if (this.sidebarFocused) {
+          this.setSidebarFocused(false);
+          return { consume: true };
+        }
         if (this.composer.editor.getText().trim().length > 0) {
           this.composer.editor.setText('');
           this.tui.requestRender();
@@ -896,6 +986,10 @@ export class OrcTuiController {
       }
 
       if (matchesKey(data, 'escape')) {
+        if (this.sidebarFocused) {
+          this.setSidebarFocused(false);
+          return { consume: true };
+        }
         if (this.composer.editor.isShowingAutocomplete()) {
           return undefined; // Let Editor dismiss autocomplete
         }
@@ -904,6 +998,16 @@ export class OrcTuiController {
           return { consume: true };
         }
         return undefined;
+      }
+
+      if (matchesKey(data, 'ctrl+t')) {
+        this.toggleTaskSidebar();
+        return { consume: true };
+      }
+
+      if (matchesKey(data, 'ctrl+r')) {
+        this.setSidebarFocused(!this.sidebarFocused);
+        return { consume: true };
       }
 
       if (matchesKey(data, 'shift+tab')) {
@@ -1052,6 +1156,194 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
+  private setPermissionMode(mode: PermissionMode): void {
+    this.permissionMode = mode;
+    this.app.updateUiPreferences({ permissionMode: mode });
+    if (this.bindingOverride) {
+      this.bindingOverride = {
+        ...this.bindingOverride,
+        permissionMode: mode,
+      };
+    }
+    if (this.activeTask) {
+      this.activeTask = this.app.planner.setTaskPermissionMode(this.activeTask.id, mode);
+    }
+  }
+
+  toggleTaskSidebar(explicit?: boolean): void {
+    const next = explicit !== undefined ? explicit : !this.showTaskSidebar;
+    if (next === this.showTaskSidebar) return;
+    this.showTaskSidebar = next;
+    this.workspaceLayout.setSidebarEnabled(next);
+    this.app.updateUiPreferences({ showTaskSidebar: next });
+    if (!next && this.sidebarFocused) {
+      this.sidebarFocused = false;
+      this.tui.setFocus(this.composer);
+    }
+    this.refreshUi();
+    this.tui.requestRender(true);
+  }
+
+  setSidebarFocused(focused: boolean): void {
+    if (!focused) {
+      if (!this.sidebarFocused) return;
+      this.sidebarFocused = false;
+      this.tui.setFocus(this.composer);
+      this.refreshUi();
+      return;
+    }
+
+    const termWidth = this.tui.terminal.columns || 120;
+    if (!this.showTaskSidebar && termWidth >= MIN_SPLIT_WIDTH) {
+      this.toggleTaskSidebar(true);
+    }
+
+    // On narrow viewports (< MIN_SPLIT_WIDTH), fall back cleanly to the quick task picker modal
+    if (!this.workspaceLayout.isSplitActiveForWidth(termWidth)) {
+      if (this.busy) {
+        this.feed.addNotice(
+          'warn',
+          'Cannot switch task while a turn is running',
+          'Wait for completion or press Esc to cancel.',
+        );
+        this.refreshUi();
+        return;
+      }
+      this.openTaskQuickPicker();
+      return;
+    }
+
+    this.sidebarFocused = true;
+    this.tui.setFocus(this.taskSidebar);
+    this.refreshUi();
+  }
+
+  private openTaskQuickPicker(): void {
+    const tasks = this.app.planner.listTasks(this.domain.slug);
+    if (tasks.length === 0) {
+      this.feed.addNotice(
+        'info',
+        'No tasks in this domain yet.',
+        'Switch to Orchestrator mode (Ctrl+K), use /promote, or run /task new <title> :: <problem>.',
+      );
+      this.refreshUi();
+      return;
+    }
+    const modal = new FuzzyPickerModal(
+      `Tasks (${this.domain.slug})`,
+      tasks.map((t) => ({
+        id: t.code,
+        group: t.status.toUpperCase(),
+        label: `${t.code} ${t.title}`,
+        description: `${t.tier} · ${t.permissionMode ?? this.permissionMode}${t.activePlanVersion ? ` · Plan v${t.activePlanVersion}` : ''}`,
+        ...(this.activeTask?.id === t.id ? { badge: 'active' } : {}),
+        value: t.code,
+      })),
+      (picked) => {
+        this.closeOverlay();
+        this.switchToTaskFromSidebar(picked.value);
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+    );
+    this.openOverlay(modal, '80%');
+  }
+
+  private switchToTaskFromSidebar(taskCode: string): void {
+    if (this.busy) {
+      this.feed.addNotice(
+        'warn',
+        'Cannot switch task while a turn is running',
+        'Wait for completion or press Esc to cancel.',
+      );
+      this.refreshUi();
+      return;
+    }
+    try {
+      const target = this.app.planner.getTask(taskCode);
+      const latestChk = this.app.checkpoints.getLatest(target.id);
+      if (
+        latestChk &&
+        (target.status === 'paused' || target.status === 'failed' || target.status === 'blocked')
+      ) {
+        this.resumeTaskInUi(target.code);
+      } else {
+        this.selectEntity({ kind: 'task', id: target.code });
+      }
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private handleTaskSidebarAction(action: TaskSidebarAction): void {
+    switch (action.type) {
+      case 'unfocus':
+        this.setSidebarFocused(false);
+        return;
+      case 'hide':
+        this.toggleTaskSidebar(false);
+        return;
+      case 'select_task':
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            'Cannot switch task while a turn is running',
+            'Wait for completion or press Esc to cancel.',
+          );
+          this.refreshUi();
+          return;
+        }
+        this.setSidebarFocused(false);
+        this.switchToTaskFromSidebar(action.taskCode);
+        return;
+      case 'pause_task':
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            'Cannot pause task while a turn is running',
+            'Wait for completion or press Esc to cancel.',
+          );
+          this.refreshUi();
+          return;
+        }
+        this.pauseTaskInUi(action.taskCode);
+        return;
+      case 'view_plan':
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            'Cannot open plan viewer while a turn is running',
+            'Wait for completion or press Esc to cancel.',
+          );
+          this.refreshUi();
+          return;
+        }
+        this.setSidebarFocused(false);
+        this.selectEntity({ kind: 'task', id: action.taskCode });
+        this.openPlanViewer();
+        return;
+      case 'clear_focus':
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            'Cannot clear task focus while a turn is running',
+            'Wait for completion or press Esc to cancel.',
+          );
+          this.refreshUi();
+          return;
+        }
+        this.setSidebarFocused(false);
+        this.activeTask = undefined;
+        this.attachedSubtask = undefined;
+        this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, null);
+        this.loadActiveSessionHistory();
+        this.feed.addNotice('ok', 'Cleared active task focus.');
+        this.refreshUi();
+        return;
+    }
+  }
+
   private resolveOverlayMaxHeight(): number {
     const rows = Math.max(10, this.tui.terminal.rows || 24);
     const availHeight = Math.max(1, rows - 2); // matches margin: 1 (top + bottom)
@@ -1060,6 +1352,10 @@ export class OrcTuiController {
 
   private openOverlay(component: Parameters<TUI['showOverlay']>[0], width: `${number}%` = '84%'): void {
     this.closeOverlay();
+    if (this.sidebarFocused) {
+      this.sidebarFocused = false;
+      this.statusLine.update(this.buildStatusLineState());
+    }
     const heightAware = component as HeightAwareOverlay;
     if (typeof heightAware.setMaxHeightProvider === 'function') {
       heightAware.setMaxHeightProvider(() => this.resolveOverlayMaxHeight());
@@ -1079,6 +1375,7 @@ export class OrcTuiController {
     if (this.activeOverlay) {
       this.activeOverlay.hide();
       this.activeOverlay = undefined;
+      this.sidebarFocused = false;
       this.tui.setFocus(this.composer);
       this.tui.requestRender();
       if (!this.busy && !this.closed && !this.tui.hasOverlay() && this.queuedInputs.length > 0) {
@@ -1175,6 +1472,9 @@ export class OrcTuiController {
                   status: this.activeTask.status,
                   tier: this.activeTask.tier,
                   policy: this.activeTask.policy,
+                  ...(this.activeTask.permissionMode
+                    ? { permissionMode: this.activeTask.permissionMode }
+                    : {}),
                   autoCreated: this.activeTask.autoCreated,
                   allowedNextStatuses: this.app.planner.getAllowedNextStatuses(this.activeTask.id),
                   activePlanVersion: this.activeTask.activePlanVersion,
@@ -1333,23 +1633,7 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
-  private buildBoardData(): BoardData {
-    const tasks = this.app.planner.listTasks(this.domain.slug);
-    const taskRows: BoardTaskRow[] = tasks.map((task) => {
-      const subs = this.app.orchestrator.listSubtasks(task.id);
-      const completedSubtasks = subs.filter(
-        (s) => s.status === 'completed' || s.status === 'skipped',
-      ).length;
-      const latestCheckpoint = this.app.checkpoints.getLatest(task.id);
-      return {
-        task,
-        completedSubtasks,
-        totalSubtasks: subs.length,
-        ...(latestCheckpoint ? { latestCheckpoint } : {}),
-        isActive: this.activeTask?.id === task.id,
-      };
-    });
-
+  private buildBoardData(taskRows: readonly BoardTaskRow[] = this.buildTaskRows()): BoardData {
     const todoScopes: BoardTodoScopeItem[] = [];
     const seenScopeIds = new Set<string>();
     const addScope = (scopeType: TodoScopeType, scopeId: string, label: string) => {
@@ -1729,8 +2013,7 @@ export class OrcTuiController {
   ): Promise<void> {
     if (value === '__cycle_perm_mode__') {
       const nextIdx = (PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length;
-      this.permissionMode = PERM_CYCLE[nextIdx]!;
-      this.app.updateUiPreferences({ permissionMode: this.permissionMode });
+      this.setPermissionMode(PERM_CYCLE[nextIdx]!);
       this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`);
       this.refreshUi();
       void this.openAgentPicker(targetSubtaskKey);
@@ -1762,17 +2045,16 @@ export class OrcTuiController {
             harnessKind: kind,
             providerId: activeProv.id,
             model: activeProv.defaultModel,
-            permissionMode: this.permissionMode,
           };
         } else if (value.startsWith('connect:')) {
           const id = value.slice(8);
           const disc = discoveredById.get(id);
           if (!disc) throw new Error(`Discovered ACP agent '${id}' not found.`);
           this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: false });
-          binding = { harnessKind: 'acp', acpAgentId: id, permissionMode: this.permissionMode };
+          binding = { harnessKind: 'acp', acpAgentId: id };
         } else {
           const id = value.slice(4);
-          binding = { harnessKind: 'acp', acpAgentId: id, permissionMode: this.permissionMode };
+          binding = { harnessKind: 'acp', acpAgentId: id };
         }
         const updated = this.app.orchestrator.assignSubtask(this.activeTask.id, targetSubtaskKey, binding);
         this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
@@ -3497,6 +3779,29 @@ export class OrcTuiController {
           return;
         }
 
+        case 'sidebar': {
+          const lower = rest.toLowerCase();
+          if (!lower || lower === 'toggle') {
+            this.toggleTaskSidebar();
+            return;
+          }
+          if (lower === 'show' || lower === 'on') {
+            this.toggleTaskSidebar(true);
+            return;
+          }
+          if (lower === 'hide' || lower === 'off') {
+            this.toggleTaskSidebar(false);
+            return;
+          }
+          if (lower === 'focus') {
+            this.setSidebarFocused(true);
+            return;
+          }
+          this.feed.addNotice('warn', 'Usage: /sidebar [show | hide | toggle | focus]');
+          this.refreshUi();
+          return;
+        }
+
         case 'help': {
           const grouped = new Map<string, string[]>();
           for (const c of ORC_SLASH_COMMANDS) {
@@ -3505,7 +3810,7 @@ export class OrcTuiController {
             grouped.set(c.group, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Ctrl+K switch mode · Ctrl+B board (Tasks/Todos/Workers) · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab think · Esc cancel · / cmd · $ skill · @role/path · !cmd / !!cmd shell',
+            'Shortcuts: Ctrl+T toggle task sidebar · Ctrl+R focus task sidebar · Ctrl+K switch mode · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab think · Esc cancel · / cmd · $ skill · @role/path · !cmd / !!cmd shell',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -3557,17 +3862,18 @@ export class OrcTuiController {
         }
 
         case 'perm': {
+          let nextMode: PermissionMode;
           if (!rest) {
             const nextIdx = (PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length;
-            this.permissionMode = PERM_CYCLE[nextIdx]!;
+            nextMode = PERM_CYCLE[nextIdx]!;
           } else if (PERM_CYCLE.includes(rest as PermissionMode)) {
-            this.permissionMode = rest as PermissionMode;
+            nextMode = rest as PermissionMode;
           } else {
             this.feed.addNotice('warn', 'Usage: /perm [readonly | ask | auto]');
             this.refreshUi();
             return;
           }
-          this.app.updateUiPreferences({ permissionMode: this.permissionMode });
+          this.setPermissionMode(nextMode);
           this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`);
           this.refreshUi();
           return;
@@ -4208,6 +4514,7 @@ export class OrcTuiController {
         case 'promote': {
           this.activeTask = this.app.planner.promoteSessionToTask(this.chatSession.id, {
             ...(rest ? { title: rest } : {}),
+            permissionMode: this.permissionMode,
             ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
           });
           this.attachedSubtask = undefined;
@@ -4228,34 +4535,7 @@ export class OrcTuiController {
 
         case 'task': {
           if (!rest) {
-            const tasks = this.app.planner.listTasks(this.domain.slug);
-            if (tasks.length === 0) {
-              this.feed.addNotice(
-                'info',
-                'No tasks in this domain yet.',
-                'Switch to Orchestrator mode (Ctrl+K), use /promote, or run /task new <title> :: <problem>.',
-              );
-              this.refreshUi();
-              return;
-            }
-            const modal = new FuzzyPickerModal(
-              `Tasks (${this.domain.slug})`,
-              tasks.map((t) => ({
-                id: t.code,
-                group: t.status.toUpperCase(),
-                label: `${t.code} ${t.title}`,
-                description: t.activePlanVersion ? `Plan v${t.activePlanVersion}` : 'No plan',
-                ...(this.activeTask?.id === t.id ? { badge: 'active' } : {}),
-                value: t.code,
-              })),
-              (picked) => {
-                this.closeOverlay();
-                this.selectEntity({ kind: 'task', id: picked.value });
-              },
-              () => this.closeOverlay(),
-              () => this.tui.requestRender(),
-            );
-            this.openOverlay(modal, '80%');
+            this.openTaskQuickPicker();
             return;
           }
           if (rest === 'list') {
@@ -4292,7 +4572,7 @@ export class OrcTuiController {
               const chk = this.app.checkpoints.getLatest(ov.task.id);
               this.activeTask = ov.task;
               const lines = [
-                `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
+                `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}  |  Permission: ${ov.task.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
                 `Status: ${ov.task.status}  |  Next: ${ov.allowedNextStatuses.join(', ') || '(none)'}`,
                 `CWD: ${ov.task.cwd}`,
                 `Problem: ${ov.task.problem}`,
@@ -4425,6 +4705,7 @@ export class OrcTuiController {
               title,
               problem,
               ...(tier ? { tier } : {}),
+              permissionMode: this.permissionMode,
               ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
               ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
             });
@@ -4655,8 +4936,7 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
-          const nextBinding =
-            spec === 'inherit' ? null : parseBindingSpec(spec, { permissionMode: this.permissionMode });
+          const nextBinding = spec === 'inherit' ? null : parseBindingSpec(spec);
           const updated = this.app.orchestrator.assignSubtask(
             this.activeTask.id,
             key,
@@ -4839,9 +5119,7 @@ export class OrcTuiController {
           this.setBusy(true, `Retrying ${key}`);
           try {
             const res = await this.app.orchestrator.retrySubtask(this.activeTask.id, key, {
-              ...(newSpec
-                ? { newBinding: parseBindingSpec(newSpec, { permissionMode: this.permissionMode }) }
-                : {}),
+              ...(newSpec ? { newBinding: parseBindingSpec(newSpec) } : {}),
               permissionMode: this.permissionMode,
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,

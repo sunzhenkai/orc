@@ -8,9 +8,11 @@ import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
   assessOrchestratorInput,
   canTransitionTask,
+  DEFAULT_UI_PREFERENCES,
   evaluateTaskTransition,
   getAllowedNextStatuses,
   inferTierFromPolicy,
+  normalizePermissionMode,
   resolveTaskPolicy,
   TASK_TIER_PRESETS,
   type AgentBinding,
@@ -25,9 +27,12 @@ import {
   type TaskTransitionActor,
   type TaskTransitionContext,
   type TaskTransitionRecord,
+  type UiPreferences,
 } from '../domain/types.js';
 import type { ChatService } from './chat-service.js';
 import type { DomainService } from './domain-service.js';
+
+const UI_PREFERENCES_KEY = 'ui_preferences';
 
 const PLAN_SYSTEM_PROMPT = `You are the Lead Solution Architect inside orc (an open-source multi-agent task orchestration workbench).
 Your job is to analyze a concrete engineering or workflow problem and produce an actionable, structured Markdown plan.
@@ -55,6 +60,7 @@ export interface CreateTaskOptions {
   readonly cwd?: string;
   readonly tier?: TaskTier;
   readonly policy?: Partial<TaskExecutionPolicy>;
+  readonly permissionMode?: PermissionMode;
   readonly autoCreated?: boolean;
   readonly routeReason?: string;
   readonly originSessionId?: string;
@@ -96,6 +102,23 @@ export class PlannerService {
     _bridge: AgentExecutionPort,
   ) {}
 
+  private resolveDefaultPermissionMode(): PermissionMode {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return normalizePermissionMode(raw?.permissionMode) ?? DEFAULT_UI_PREFERENCES.permissionMode;
+  }
+
+  resolveTaskPermissionMode(taskRef: string, override?: PermissionMode): PermissionMode {
+    if (override) return override;
+    const task = this.getTask(taskRef);
+    return task.permissionMode ?? this.resolveDefaultPermissionMode();
+  }
+
+  setTaskPermissionMode(taskRef: string, permissionMode: PermissionMode): Task {
+    const task = this.getTask(taskRef);
+    if (task.permissionMode === permissionMode) return task;
+    return this.store.updateTask(task.id, { permissionMode });
+  }
+
   createTask(options: CreateTaskOptions): Task {
     const domain = this.domains.resolve(options.domainSlug);
     const cwd = this.domains.resolveCwd(domain, options.cwd);
@@ -104,6 +127,8 @@ export class PlannerService {
       (options.policy
         ? inferTierFromPolicy(resolveTaskPolicy('medium', options.policy))
         : 'medium');
+    const permissionMode =
+      options.permissionMode ?? options.binding?.permissionMode ?? this.resolveDefaultPermissionMode();
     return this.store.createTask({
       domainId: domain.id,
       domainSlug: domain.slug,
@@ -112,6 +137,7 @@ export class PlannerService {
       cwd,
       tier,
       ...(options.policy ? { policy: options.policy } : {}),
+      permissionMode,
       ...(options.autoCreated !== undefined ? { autoCreated: options.autoCreated } : {}),
       ...(options.routeReason ? { routeReason: options.routeReason } : {}),
       ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
@@ -127,6 +153,7 @@ export class PlannerService {
       readonly cwd?: string;
       readonly tier?: TaskTier;
       readonly policy?: Partial<TaskExecutionPolicy>;
+      readonly permissionMode?: PermissionMode;
       readonly routeReason?: string;
       readonly binding?: AgentBinding;
     },
@@ -151,6 +178,12 @@ export class PlannerService {
       }
     }
 
+    const permissionMode =
+      options?.permissionMode ??
+      options?.binding?.permissionMode ??
+      session.binding?.permissionMode ??
+      this.resolveDefaultPermissionMode();
+
     return this.store.createTask({
       domainId: domain.id,
       domainSlug: domain.slug,
@@ -159,6 +192,7 @@ export class PlannerService {
       cwd: options?.cwd ?? session.cwd,
       ...(tier ? { tier } : {}),
       ...(policy ? { policy } : {}),
+      permissionMode,
       ...(routeReason ? { routeReason } : {}),
       originSessionId: session.id,
       ...(options?.binding

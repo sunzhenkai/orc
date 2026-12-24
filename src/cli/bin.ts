@@ -10,6 +10,7 @@ import {
   formatTaskPolicyCompact,
   parseBindingSpec,
   parseExecutionModeStrict,
+  parsePermissionModeStrict,
   parsePlanModeStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
@@ -62,26 +63,28 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-s, --session <id>', 'Resume a chat session')
     .option('-a, --agent <spec>', 'Override agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Override model id')
-    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--cwd <dir>', 'Working directory override')
     .option('--thinking', 'Expand thinking/tool details by default')
     .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .action(async (opts) => {
       await withApp(async (app) => {
-        const permissionMode = opts.permission as PermissionMode;
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
-              permissionMode,
+              ...(permissionMode ? { permissionMode } : {}),
             })
           : undefined;
         await startInteractiveConsole(app, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           ...(opts.session ? { sessionId: opts.session } : {}),
           ...(binding ? { binding } : {}),
-          permissionMode,
+          ...(permissionMode ? { permissionMode } : {}),
           ...(outputMode ? { outputMode } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(opts.thinking ? { showThinking: true } : {}),
@@ -98,7 +101,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-s, --session <id>', 'Existing chat session id')
     .option('-a, --agent <spec>', 'Agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Model id override')
-    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--cwd <dir>', 'Working directory override')
     .option('--thinking', 'Render thinking/reasoning stream')
@@ -106,12 +109,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--json', 'Output structured JSON (one-shot mode)')
     .action(async (message: string | undefined, opts) => {
       await withApp(async (app) => {
-        const permissionMode = opts.permission as PermissionMode;
+        const explicitPermission = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
-              permissionMode,
+              ...(explicitPermission ? { permissionMode: explicitPermission } : {}),
             })
           : undefined;
 
@@ -120,7 +125,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             ...(opts.domain ? { domainSlug: opts.domain } : {}),
             ...(opts.session ? { sessionId: opts.session } : {}),
             ...(binding ? { binding } : {}),
-            permissionMode,
+            ...(explicitPermission ? { permissionMode: explicitPermission } : {}),
             ...(outputMode ? { outputMode } : {}),
             ...(opts.cwd ? { cwd: opts.cwd } : {}),
             ...(opts.thinking ? { showThinking: true } : {}),
@@ -128,6 +133,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           });
           return;
         }
+
+        const permissionMode = explicitPermission ?? app.getUiPreferences().permissionMode;
 
         const domain = app.domains.resolve(opts.domain);
         const session = opts.session
@@ -814,11 +821,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           tasks.length > 0
             ? `${renderTable(
-                ['Code', 'Tier', 'Status', 'Policy', 'Plan', 'Title', 'CWD'],
+                ['Code', 'Tier', 'Status', 'Perm', 'Policy', 'Plan', 'Title', 'CWD'],
                 tasks.map((t) => [
                   t.autoCreated ? `${t.code}*` : t.code,
                   t.tier,
                   t.status,
+                  t.permissionMode ?? '-',
                   formatTaskPolicyCompact(t.policy),
                   t.activePlanVersion ? `v${t.activePlanVersion}` : '-',
                   t.title.slice(0, 40),
@@ -840,12 +848,16 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--exec-mode <mode>', 'Execution policy override: direct | dag')
     .option('--verify-mode <mode>', 'Verification policy override: quick | strict')
     .option('--require-explore', 'Require/enable reconnaissance phase')
+    .option('--permission <mode>', 'Permission mode: readonly | ask | auto (defaults to current preference)')
     .option('--cwd <dir>', 'Working directory')
     .option('-a, --agent <spec>', 'Orchestrator agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Model override')
     .option('--json', 'Output JSON')
     .action(async (title: string, opts) => {
       await withApp(async (app) => {
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
@@ -865,6 +877,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           problem: opts.problem ?? title,
           ...(tier ? { tier } : {}),
           ...(hasPolicy ? { policy: policyPatch } : {}),
+          ...(permissionMode ? { permissionMode } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(binding ? { binding } : {}),
         });
@@ -910,7 +923,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(
-          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
+          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}  perm=${overview.task.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
             `allowed-next: ${overview.allowedNextStatuses.join(', ') || '(none)'}\n` +
             `cwd: ${overview.task.cwd}\n` +
             `problem: ${overview.task.problem}\n` +
@@ -1157,7 +1170,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('run <taskRef>')
     .description('Execute task (direct execution for direct policy with no subtasks, or subtask DAG)')
     .option('-c, --concurrency <n>', 'Max parallel subtasks', '1')
-    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--continue-on-error', 'Continue independent branches if a subtask fails')
     .option('--verify-gate', 'Stop in verifying status instead of auto-completing')
     .option('--thinking', 'Render thinking stream')
@@ -1165,14 +1178,16 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .action(async (taskRef: string, opts) => {
       await withApp(async (app) => {
         const concurrency = Math.max(1, Number.parseInt(String(opts.concurrency), 10) || 1);
-        const permissionMode = opts.permission as PermissionMode;
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
         const renderer = opts.json
           ? undefined
           : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
 
         const res = await app.orchestrator.runTask(taskRef, {
           concurrency,
-          permissionMode,
+          ...(permissionMode ? { permissionMode } : {}),
           continueOnError: Boolean(opts.continueOnError),
           enterVerifying: Boolean(opts.verifyGate),
           ...(renderer ? { onDirectEvent: (ev) => renderer.onEvent(ev) } : {}),
@@ -1347,13 +1362,16 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   subtaskCmd
     .command('run <taskRef> <subtaskKey>')
     .description('Run a single subtask directly')
-    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, subtaskKey: string, opts) => {
       await withApp(async (app) => {
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
         const renderer = opts.json ? undefined : createStreamRenderer();
         const res = await app.orchestrator.runSubtask(taskRef, subtaskKey, {
-          permissionMode: opts.permission as PermissionMode,
+          ...(permissionMode ? { permissionMode } : {}),
           ...(renderer
             ? {
                 callbacks: {
@@ -1376,20 +1394,23 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Retry a subtask, optionally switching to another agent + model')
     .option('-a, --agent <spec>', 'New agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'New model override')
-    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, subtaskKey: string, opts) => {
       await withApp(async (app) => {
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
         const newBinding = opts.agent
           ? parseBindingSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
-              permissionMode: opts.permission as PermissionMode,
+              ...(permissionMode ? { permissionMode } : {}),
             })
           : undefined;
         const renderer = opts.json ? undefined : createStreamRenderer();
         const res = await app.orchestrator.retrySubtask(taskRef, subtaskKey, {
           ...(newBinding ? { newBinding } : {}),
-          permissionMode: opts.permission as PermissionMode,
+          ...(permissionMode ? { permissionMode } : {}),
           ...(renderer
             ? {
                 callbacks: {
@@ -1410,18 +1431,21 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   subtaskCmd
     .command('attach <taskRef> <subtaskKey> [message]')
     .description('Attach interactively to a subtask agent session, or send a one-shot follow-up')
-    .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
+    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .option('--json', 'Output JSON (one-shot mode)')
     .action(async (taskRef: string, subtaskKey: string, message: string | undefined, opts) => {
       await withApp(async (app) => {
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         if (!message) {
           await startInteractiveConsole(app, {
             taskRef,
             subtaskKey,
-            permissionMode: opts.permission as PermissionMode,
+            permissionMode: permissionMode ?? app.planner.resolveTaskPermissionMode(taskRef),
             ...(outputMode ? { outputMode } : {}),
             ...(opts.plain ? { plain: true } : {}),
           });
@@ -1429,7 +1453,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         const renderer = opts.json ? undefined : createStreamRenderer();
         const res = await app.orchestrator.chatWithSubtask(taskRef, subtaskKey, message, {
-          permissionMode: opts.permission as PermissionMode,
+          ...(permissionMode ? { permissionMode } : {}),
           ...(outputMode ? { outputMode } : {}),
           ...(renderer ? { onEvent: renderer.onEvent } : {}),
         });
@@ -1591,7 +1615,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Invoke a specialist role one-shot with its configured harness+model & permission cap')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--cwd <dir>', 'Working directory override')
-    .option('-p, --permission <mode>', 'Caller permission mode: readonly | ask | auto', 'ask')
+    .option('-p, --permission <mode>', 'Caller permission mode override: readonly | ask | auto')
     .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
     .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--thinking', 'Stream thinking tokens')
@@ -1600,6 +1624,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       await withApp(async (app) => {
         const roleId = app.roles.requireRoleId(roleArg);
         const prompt = promptParts.join(' ').trim();
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : app.getUiPreferences().permissionMode;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const renderer = opts.json
           ? undefined
@@ -1608,7 +1635,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           mode: 'direct',
-          permissionMode: opts.permission as PermissionMode,
+          permissionMode,
           ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
           ...(outputMode ? { outputMode } : {}),
           ...(renderer ? { onEvent: renderer.onEvent } : {}),

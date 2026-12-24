@@ -152,6 +152,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               status: t.status,
               tier: t.tier,
               policy: t.policy,
+              ...(t.permissionMode ? { permissionMode: t.permissionMode } : {}),
               autoCreated: t.autoCreated,
               activePlanVersion: t.activePlanVersion,
               subtasks: { completed: done, total: subs.length },
@@ -325,6 +326,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               problem,
               ...(tier ? { tier } : {}),
               ...(hasPolicyPatch ? { policy: policyPatch } : {}),
+              permissionMode: ctx.permissionMode,
               ...(typeof args['routeReason'] === 'string' && args['routeReason'].trim()
                 ? { routeReason: args['routeReason'].trim() }
                 : {}),
@@ -807,7 +809,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               }
               const binding =
                 agentSpec && !parsedRoleFromSpec
-                  ? parseBindingSpec(agentSpec, { permissionMode: ctx.permissionMode })
+                  ? parseBindingSpec(agentSpec)
                   : undefined;
               return {
                 key: String(item['key'] ?? ''),
@@ -892,7 +894,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                   key,
                   spec.toLowerCase() === 'inherit'
                     ? null
-                    : parseBindingSpec(spec, { permissionMode: ctx.permissionMode }),
+                    : parseBindingSpec(spec),
                   ...(spec.toLowerCase() === 'inherit' ? [{ roleId: null }] : []),
                 );
             ctx.processControl?.onStateChanged?.();
@@ -1227,9 +1229,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             const key = String(args['subtaskKey'] ?? '').trim();
             const spec = typeof args['agentSpec'] === 'string' ? args['agentSpec'].trim() : '';
             const res = await app.orchestrator.retrySubtask(ref, key, {
-              ...(spec
-                ? { newBinding: parseBindingSpec(spec, { permissionMode: ctx.permissionMode }) }
-                : {}),
+              ...(spec ? { newBinding: parseBindingSpec(spec) } : {}),
               permissionMode: ctx.permissionMode,
               signal: toolCtx.signal,
               callbacks: {
