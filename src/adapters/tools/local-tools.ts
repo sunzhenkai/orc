@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { HarnessTool } from 'harnix';
+import { stripHerdrEnv } from '../herdr/herdr-reporter.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_READ_BYTES = 128 * 1024;
@@ -201,6 +202,7 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
         try {
           const { stdout, stderr } = await execFileAsync('sh', ['-c', command], {
             cwd: root,
+            env: stripHerdrEnv(process.env),
             timeout: timeoutMs,
             maxBuffer: MAX_CMD_OUTPUT_BYTES * 2,
             signal: ctx.signal,

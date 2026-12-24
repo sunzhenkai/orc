@@ -1,6 +1,10 @@
 import readline from 'node:readline/promises';
 import type { PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
+import {
+  createHerdrAgentReporter,
+  type HerdrAgentReporter,
+} from '../adapters/herdr/herdr-reporter.js';
 import type { OrcApp } from '../app/orc-app.js';
 import {
   formatOutputModeDescription,
@@ -30,10 +34,14 @@ export interface ReplOptions {
   readonly outputMode?: OutputMode;
   readonly cwd?: string;
   readonly showThinking?: boolean;
+  readonly herdrReporter?: HerdrAgentReporter;
+  readonly input?: NodeJS.ReadableStream;
+  readonly output?: NodeJS.WritableStream;
 }
 
 export function createTerminalPermissionPrompt(
   rl: readline.Interface,
+  herdr?: HerdrAgentReporter,
 ): InteractivePermissionPrompt {
   return async (request: PermissionRequest, inferredKind: string) => {
     const preview =
@@ -43,16 +51,24 @@ export function createTerminalPermissionPrompt(
         `${request.title ? ` (${request.title})` : ''}` +
         `${preview ? `\n  input: ${fmt.dim(preview)}` : ''}\n`,
     );
-    const answer = (
-      await rl.question(
-        fmt.yellow('  Allow? [y] once / [a] allow kind in session / [n] deny (default n): '),
+    const blockedMessage = request.title
+      ? `${request.toolName} (${inferredKind}): ${request.title}`
+      : `Approve ${request.toolName} (${inferredKind})`;
+    const releaseBlocked = herdr?.enterBlocked(blockedMessage);
+    try {
+      const answer = (
+        await rl.question(
+          fmt.yellow('  Allow? [y] once / [a] allow kind in session / [n] deny (default n): '),
+        )
       )
-    )
-      .trim()
-      .toLowerCase();
-    if (answer === 'y' || answer === 'yes') return 'allow_once';
-    if (answer === 'a' || answer === 'always') return 'allow_kind';
-    return 'deny';
+        .trim()
+        .toLowerCase();
+      if (answer === 'y' || answer === 'yes') return 'allow_once';
+      if (answer === 'a' || answer === 'always') return 'allow_kind';
+      return 'deny';
+    } finally {
+      releaseBlocked?.();
+    }
   };
 }
 
@@ -93,12 +109,31 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   let outputMode: OutputMode = options.outputMode ?? app.getUiPreferences().outputMode;
 
   const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    terminal: Boolean(process.stdin.isTTY),
+    input: options.input ?? process.stdin,
+    output: options.output ?? process.stdout,
+    terminal: options.input ? false : Boolean(process.stdin.isTTY),
   });
 
-  const onAskPermission = createTerminalPermissionPrompt(rl);
+  const herdr = options.herdrReporter ?? createHerdrAgentReporter();
+  const currentSessionId = () =>
+    attachedSubtask?.sessionId ?? activeTask?.orchestratorSessionId ?? chatSession.id;
+  const syncHerdrSession = () => {
+    herdr.updateSession({
+      sessionId: currentSessionId(),
+      domainSlug: domain.slug,
+      plain: true,
+    });
+  };
+  const withWorking = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const releaseWorking = herdr.enterWorking();
+    try {
+      return await fn();
+    } finally {
+      releaseWorking();
+    }
+  };
+
+  const onAskPermission = createTerminalPermissionPrompt(rl, herdr);
 
   const printBanner = () => {
     const resolvedPreview = (() => {
@@ -178,8 +213,22 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     );
   };
 
+  const onSignal = () => {
+    rl.close();
+  };
+  process.on('SIGTERM', onSignal);
+  process.on('SIGHUP', onSignal);
+
+  herdr.start({
+    sessionId: currentSessionId(),
+    domainSlug: domain.slug,
+    plain: true,
+    resumed: Boolean(options.sessionId),
+  });
+
   try {
     while (true) {
+      syncHerdrSession();
       const ctxLabel =
         attachedSubtask && activeTask
           ? `${fmt.cyan(domain.slug)}:${fmt.magenta(`${activeTask.code}/${attachedSubtask.key}`)}`
@@ -373,11 +422,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const renderer = createStreamRenderer({
             ...(options.showThinking ? { showThinking: true } : {}),
           });
-          const res = await app.planner.generatePlan(activeTask.id, {
-            ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-            onEvent: renderer.onEvent,
-            onAskPermission,
-          });
+          const res = await withWorking(() =>
+            app.planner.generatePlan(activeTask!.id, {
+              ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+              onEvent: renderer.onEvent,
+              onAskPermission,
+            }),
+          );
           renderer.flush();
           activeTask = res.task;
           process.stdout.write(
@@ -395,11 +446,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const renderer = createStreamRenderer({
             ...(options.showThinking ? { showThinking: true } : {}),
           });
-          const res = await app.planner.revisePlan(activeTask.id, feedback, {
-            ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-            onEvent: renderer.onEvent,
-            onAskPermission,
-          });
+          const res = await withWorking(() =>
+            app.planner.revisePlan(activeTask!.id, feedback, {
+              ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+              onEvent: renderer.onEvent,
+              onAskPermission,
+            }),
+          );
           renderer.flush();
           activeTask = res.task;
           process.stdout.write(
@@ -426,9 +479,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
           }
-          const res = await app.orchestrator.splitTaskWithAgent(activeTask.id, {
-            ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-          });
+          const res = await withWorking(() =>
+            app.orchestrator.splitTaskWithAgent(activeTask!.id, {
+              ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+            }),
+          );
           process.stdout.write(
             `${fmt.green(`Split ${activeTask.code} into ${res.subtasks.length} subtask(s):`)}\n` +
               `${renderSubtaskTable(res.subtasks)}\n` +
@@ -491,26 +546,28 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const renderer = createStreamRenderer({
             ...(options.showThinking ? { showThinking: true } : {}),
           });
-          const res = await app.orchestrator.runTask(activeTask.id, {
-            concurrency,
-            permissionMode,
-            onAskPermission,
-            onSubtaskStart: (sub, agentRef, model) => {
-              process.stdout.write(
-                `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
-              );
-            },
-            onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
-            onSubtaskFinish: (sub, warnings) => {
-              renderer.flush();
-              for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
-              process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
-            },
-            onSubtaskError: (sub, err) => {
-              renderer.flush();
-              process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
-            },
-          });
+          const res = await withWorking(() =>
+            app.orchestrator.runTask(activeTask!.id, {
+              concurrency,
+              permissionMode,
+              onAskPermission,
+              onSubtaskStart: (sub, agentRef, model) => {
+                process.stdout.write(
+                  `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                );
+              },
+              onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
+              onSubtaskFinish: (sub, warnings) => {
+                renderer.flush();
+                for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+              },
+              onSubtaskError: (sub, err) => {
+                renderer.flush();
+                process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+              },
+            }),
+          );
           activeTask = res.task;
           process.stdout.write(
             `\n${fmt.bold(`Task ${activeTask.code} finished with status: ${activeTask.status}`)}\n` +
@@ -582,14 +639,16 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const renderer = createStreamRenderer({
             ...(options.showThinking ? { showThinking: true } : {}),
           });
-          const res = await app.orchestrator.retrySubtask(activeTask.id, key, {
-            ...(newSpec ? { newBinding: parseBindingSpec(newSpec, { permissionMode }) } : {}),
-            permissionMode,
-            callbacks: {
-              onSubtaskEvent: (_s, ev) => renderer.onEvent(ev),
-              onAskPermission,
-            },
-          });
+          const res = await withWorking(() =>
+            app.orchestrator.retrySubtask(activeTask!.id, key, {
+              ...(newSpec ? { newBinding: parseBindingSpec(newSpec, { permissionMode }) } : {}),
+              permissionMode,
+              callbacks: {
+                onSubtaskEvent: (_s, ev) => renderer.onEvent(ev),
+                onAskPermission,
+              },
+            }),
+          );
           renderer.flush();
           process.stdout.write(`${fmt.green(`✓ [${res.subtask.key}] retry completed`)}\n\n`);
           continue;
@@ -662,10 +721,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
         if (trimmed.startsWith('/probe')) {
           const kindArg = trimmed.split(/\s+/u)[1] as 'native' | 'pi' | 'acp' | undefined;
-          const res = await app.agents.probe({
-            ...(kindArg ? { kind: kindArg } : {}),
-            cwd: activeTask?.cwd ?? chatSession.cwd,
-          });
+          const res = await withWorking(() =>
+            app.agents.probe({
+              ...(kindArg ? { kind: kindArg } : {}),
+              cwd: activeTask?.cwd ?? chatSession.cwd,
+            }),
+          );
           process.stdout.write(
             `${res.ok ? fmt.green('OK') : fmt.red('FAIL')} [${res.kind}] ${res.message}\n\n`,
           );
@@ -744,20 +805,22 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const renderer = createStreamRenderer({
             ...(options.showThinking ? { showThinking: true } : {}),
           });
-          const res = await app.delegations.runCouncil(q, {
-            domainSlug: domain.slug,
-            cwd: activeTask?.cwd ?? chatSession.cwd,
-            parentSessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
-            persistToSessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
-            displayInput: trimmed,
-            outputMode,
-            onSeatFinish: (s) => {
-              process.stdout.write(
-                `${fmt.dim(`[seat:${s.name} ${s.status} ${s.bindingLabel} ${s.durationMs}ms]`)}\n`,
-              );
-            },
-            onMasterEvent: renderer.onEvent,
-          });
+          const res = await withWorking(() =>
+            app.delegations.runCouncil(q, {
+              domainSlug: domain.slug,
+              cwd: activeTask?.cwd ?? chatSession.cwd,
+              parentSessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
+              persistToSessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
+              displayInput: trimmed,
+              outputMode,
+              onSeatFinish: (s) => {
+                process.stdout.write(
+                  `${fmt.dim(`[seat:${s.name} ${s.status} ${s.bindingLabel} ${s.durationMs}ms]`)}\n`,
+                );
+              },
+              onMasterEvent: renderer.onEvent,
+            }),
+          );
           renderer.flush();
           if (!renderer.hasWrittenText() && res.content) {
             process.stdout.write(`${res.content}\n`);
@@ -777,21 +840,23 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           });
           const targetSessionId = activeTask ? activeTask.orchestratorSessionId : chatSession.id;
           if (roleInvocation.roleId === 'council') {
-            const res = await app.delegations.runCouncil(roleInvocation.prompt, {
-              domainSlug: domain.slug,
-              cwd: activeTask?.cwd ?? chatSession.cwd,
-              parentSessionId: targetSessionId,
-              persistToSessionId: targetSessionId,
-              displayInput: trimmed,
-              outputMode,
-              ...(roleInvocation.preset ? { preset: roleInvocation.preset } : {}),
-              onSeatFinish: (s) => {
-                process.stdout.write(
-                  `${fmt.dim(`[seat:${s.name} ${s.status} ${s.bindingLabel} ${s.durationMs}ms]`)}\n`,
-                );
-              },
-              onMasterEvent: renderer.onEvent,
-            });
+            const res = await withWorking(() =>
+              app.delegations.runCouncil(roleInvocation.prompt, {
+                domainSlug: domain.slug,
+                cwd: activeTask?.cwd ?? chatSession.cwd,
+                parentSessionId: targetSessionId,
+                persistToSessionId: targetSessionId,
+                displayInput: trimmed,
+                outputMode,
+                ...(roleInvocation.preset ? { preset: roleInvocation.preset } : {}),
+                onSeatFinish: (s) => {
+                  process.stdout.write(
+                    `${fmt.dim(`[seat:${s.name} ${s.status} ${s.bindingLabel} ${s.durationMs}ms]`)}\n`,
+                  );
+                },
+                onMasterEvent: renderer.onEvent,
+              }),
+            );
             renderer.flush();
             if (!renderer.hasWrittenText() && res.content) {
               process.stdout.write(`${res.content}\n`);
@@ -801,18 +866,20 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               `${fmt.dim(`[council:${res.payload.preset} | master ${res.payload.masterLabel}]`)}\n\n`,
             );
           } else {
-            const res = await app.delegations.runSpecialist(roleInvocation.roleId, roleInvocation.prompt, {
-              domainSlug: domain.slug,
-              cwd: activeTask?.cwd ?? chatSession.cwd,
-              parentSessionId: targetSessionId,
-              persistToSessionId: targetSessionId,
-              displayInput: trimmed,
-              mode: 'direct',
-              permissionMode,
-              outputMode,
-              onEvent: renderer.onEvent,
-              onAskPermission,
-            });
+            const res = await withWorking(() =>
+              app.delegations.runSpecialist(roleInvocation.roleId, roleInvocation.prompt, {
+                domainSlug: domain.slug,
+                cwd: activeTask?.cwd ?? chatSession.cwd,
+                parentSessionId: targetSessionId,
+                persistToSessionId: targetSessionId,
+                displayInput: trimmed,
+                mode: 'direct',
+                permissionMode,
+                outputMode,
+                onEvent: renderer.onEvent,
+                onAskPermission,
+              }),
+            );
             renderer.flush();
             if (!renderer.hasWrittenText() && res.content) {
               process.stdout.write(`${res.content}\n`);
@@ -827,16 +894,16 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         const renderer = createStreamRenderer({
           ...(options.showThinking ? { showThinking: true } : {}),
         });
-        const result =
+        const result = await withWorking(() =>
           attachedSubtask && activeTask
-            ? await app.orchestrator.chatWithSubtask(activeTask.id, attachedSubtask.key, trimmed, {
+            ? app.orchestrator.chatWithSubtask(activeTask.id, attachedSubtask.key, trimmed, {
                 ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                 permissionMode,
                 outputMode,
                 onEvent: renderer.onEvent,
                 onAskPermission,
               })
-            : await app.chat.sendMessage({
+            : app.chat.sendMessage({
                 sessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
                 input: trimmed,
                 ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
@@ -844,7 +911,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 outputMode,
                 onEvent: renderer.onEvent,
                 onAskPermission,
-              });
+              }),
+        );
         renderer.flush();
         if (!activeTask) chatSession = result.session;
         for (const w of result.warnings) {
@@ -858,6 +926,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       }
     }
   } finally {
+    process.off('SIGTERM', onSignal);
+    process.off('SIGHUP', onSignal);
     rl.close();
+    await herdr.release();
   }
 }

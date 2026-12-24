@@ -19,6 +19,11 @@ import type {
 import { formatAgentErrorMessage } from '../../adapters/acp/acp-compat.js';
 import type { ResolvedAcpModelsState } from '../../adapters/acp/local-acp-models.js';
 import type { InteractivePermissionPrompt } from '../../adapters/harnix/bridge.js';
+import {
+  createHerdrAgentReporter,
+  createNoopHerdrAgentReporter,
+  type HerdrAgentReporter,
+} from '../../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer } from '../../adapters/ipc/orc-ipc-server.js';
 import {
   SKILL_INVOKE_PREFIX,
@@ -105,6 +110,7 @@ export interface TuiOptions {
   readonly cwd?: string;
   readonly showThinking?: boolean;
   readonly terminal?: Terminal;
+  readonly herdrReporter?: HerdrAgentReporter;
 }
 
 const EFFORT_CYCLE: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
@@ -483,6 +489,9 @@ export class OrcTuiController {
   private activeOverlay: OverlayHandle | undefined;
   private exitResolve: (() => void) | undefined;
   private closed = false;
+  private readonly herdr: HerdrAgentReporter;
+  private herdrReleasePromise: Promise<void> | undefined;
+  private signalCleanup: (() => void) | undefined;
 
   constructor(app: OrcApp, options: TuiOptions = {}) {
     this.app = app;
@@ -525,6 +534,9 @@ export class OrcTuiController {
       this.orchestratorSession = this.chatSession;
     }
     this.bindingOverride = options.binding;
+    this.herdr =
+      options.herdrReporter ??
+      (options.terminal ? createNoopHerdrAgentReporter() : createHerdrAgentReporter());
 
     const terminal = options.terminal ?? new ProcessTerminal();
     this.tui = new TUI(terminal, true);
@@ -789,7 +801,21 @@ export class OrcTuiController {
     if (this.activeBoardOverlay) {
       this.activeBoardOverlay.updateData(this.buildBoardData());
     }
+    this.syncHerdrSession();
     this.tui.requestRender();
+  }
+
+  private syncHerdrSession(): void {
+    this.herdr.updateSession({
+      sessionId: this.currentSessionId(),
+      domainSlug: this.domain.slug,
+    });
+  }
+
+  private formatApprovalBlockedMessage(request: PermissionRequest, inferredKind: string): string {
+    return request.title
+      ? `${request.toolName} (${inferredKind}): ${request.title}`
+      : `Approve ${request.toolName} (${inferredKind})`;
   }
 
   async refreshWorkspaceAndDiagnostics(): Promise<void> {
@@ -911,6 +937,7 @@ export class OrcTuiController {
   private setBusy(busy: boolean, label = '', outcome: BusyOutcome = 'completed'): void {
     this.busy = busy;
     this.busyLabel = label;
+    this.herdr.setWorking(busy);
     if (busy) {
       this.busyStartedAt = Date.now();
       this.tui.terminal.setProgress(true);
@@ -1052,10 +1079,14 @@ export class OrcTuiController {
   private createPermissionPrompt(): InteractivePermissionPrompt {
     return (request: PermissionRequest, inferredKind: string) =>
       new Promise((resolve) => {
+        const releaseBlocked = this.herdr.enterBlocked(
+          this.formatApprovalBlockedMessage(request, inferredKind),
+        );
         const card = new ApprovalCardComponent(
           request,
           inferredKind,
           (outcome) => {
+            releaseBlocked();
             this.closeOverlay();
             resolve(outcome);
           },
@@ -4762,18 +4793,36 @@ export class OrcTuiController {
   }
 
   async run(): Promise<void> {
-    return new Promise<void>((resolve) => {
+    await new Promise<void>((resolve) => {
       this.exitResolve = resolve;
+      const onSignal = () => {
+        this.stop();
+      };
+      process.on('SIGTERM', onSignal);
+      process.on('SIGHUP', onSignal);
+      this.signalCleanup = () => {
+        process.off('SIGTERM', onSignal);
+        process.off('SIGHUP', onSignal);
+      };
+      this.herdr.start({
+        sessionId: this.currentSessionId(),
+        domainSlug: this.domain.slug,
+        resumed: Boolean(this.options.sessionId),
+      });
       this.tui.terminal.setTitle(`orc · ${this.domain.slug}`);
       this.tui.setFocus(this.composer);
       this.tui.start();
       void this.refreshWorkspaceAndDiagnostics();
     });
+    await (this.herdrReleasePromise ?? this.herdr.release());
   }
 
   stop(): void {
     if (this.closed) return;
     this.closed = true;
+    this.signalCleanup?.();
+    this.signalCleanup = undefined;
+    this.herdrReleasePromise = this.herdr.release();
     this.queuedInputs.length = 0;
     if (this.activeAbort) {
       this.activeAbort.abort();
