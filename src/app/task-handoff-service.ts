@@ -819,7 +819,8 @@ export class TaskHandoffService {
 
   /**
    * Builds a concise, human-readable digest prompt fed into the main Orchestrator session
-   * when the user triggers `$digest` / `Ctrl+N` digest / Sidebar `c`.
+   * when the user triggers `$digest` / `Ctrl+N` digest / Sidebar `c`, or when finished
+   * background tasks are auto-summarized in Main Session.
    */
   buildMainSessionDigestPrompt(
     handoffs: readonly TaskHandoffView[],
@@ -840,25 +841,41 @@ export class TaskHandoffService {
       const outcomeZh = formatOutcomeLabelZh(h.outcome, h.currentTaskStatus);
       const lines = [
         `### ${h.taskCode}: ${h.taskTitle}`,
-        `- 当前状态：${h.currentTaskStatus}（${outcomeZh}） | 摘要来源：${h.summarySource}`,
+        options?.autoSummary
+          ? `- 当前状态：${h.currentTaskStatus}（${outcomeZh}）`
+          : `- 当前状态：${h.currentTaskStatus}（${outcomeZh}） | 摘要来源：${h.summarySource}`,
         h.summaryMarkdown,
       ];
-      if (h.artifacts.length > 0) {
+      if (!options?.autoSummary && h.artifacts.length > 0) {
         lines.push(`- 产物：${h.artifacts.join(', ')}`);
       }
       return lines.join('\n');
     });
 
-    const instructionLines = [
-      '以下是后台任务传回主会话的结构化人话简报（注意：任务单次对话结束进入 verifying/plan_ready 等状态并不代表任务已完结，除非状态已明确为 completed）：',
-      '',
-      ...blocks,
-      '',
-      '请作为主会话 Orchestrator：',
-      '1. 用清晰简洁的简体中文向用户汇报核心结论与关键产出（多任务时做横向汇总或对比）；',
-      '2. 明确标出每个任务当前是「待处置/可继续」还是「已完成/失败/阻塞」，给出清晰可执行处置建议（可按 Ctrl+N 弹出处置框执行验收完结 / 追问 / 续跑 / 标已读）；',
-      '3. 如需查阅某任务的完整对话记录或子任务细节，再调用 `orch_get_task_result` 按需拉取，不要臆测未核实内容。',
-    ];
+    const instructionLines = options?.autoSummary
+      ? [
+          '以下是后台任务传回主会话的结构化人话简报（注意：单次对话结束进入 verifying/plan_ready 不代表任务已完结，仅 completed 代表完结）：',
+          '',
+          ...blocks,
+          '',
+          '请作为主会话 Orchestrator 给用户一条极简简体中文播报，只说两件事：',
+          '1. 什么情况：一句话说明当前结果、进展或卡点/失败原因；',
+          '2. 需要用户干嘛：一句话说明需要用户确认或决定什么（无需额外决策时简说可验收/已读），让用户自行打开处置弹窗（Ctrl+N）处理。',
+          '严格要求：',
+          '- 仅基于上方简报作答，禁止调用任何工具（不要调用 `orch_get_task_result`、不要跑 git/shell 命令、不要读文件或顺带展开未列出的其他任务）；',
+          '- 单任务控制在 2-3 行内，多任务按任务编号各用 1-2 行列出；',
+          '- 不要列文件路径、file:// 链接、commit 列表、代码改动明细、长篇方案选项或处置弹窗快捷键说明。',
+        ]
+      : [
+          '以下是后台任务传回主会话的结构化人话简报（注意：任务单次对话结束进入 verifying/plan_ready 等状态并不代表任务已完结，除非状态已明确为 completed）：',
+          '',
+          ...blocks,
+          '',
+          '请作为主会话 Orchestrator 用简洁的简体中文向用户汇报两件事：',
+          '1. 什么情况：每个任务当前结果/状态或卡点；',
+          '2. 需要用户干嘛：需要确认、决策或处理的事项（可打开处置弹窗 Ctrl+N 处理，无需展开快捷键教程）。',
+          '保持精简，避免堆砌文件路径、代码细节和冗长选项；仅在简报信息不足或用户附加要求明确需要时，再调用 `orch_get_task_result` 按需拉取，不要臆测未核实内容。',
+        ];
     if (options?.userNote?.trim()) {
       instructionLines.push('', `用户附加要求：${options.userNote.trim()}`);
     }

@@ -331,7 +331,7 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
       return;
     }
 
-    if (matchesKey(data, 'enter') || data === 'c' || data === 'C') {
+    if (data === 'c' || data === 'C') {
       this.onAction({
         type: 'digest_one',
         handoffId: selected.id,
@@ -583,7 +583,7 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
         : palette.muted('↑↓/PgUp/Dn 滚动 · e 全文 · Esc 关闭');
     const leftFooter = this.replyTarget
       ? palette.task(`原地追问 ${this.replyTarget.taskCode}（发送后不切离主会话）`)
-      : `${palette.muted('↵/c')} ${palette.subtle('交主会话')}  ${palette.muted('a')} ${palette.subtle('全消化')}  ${palette.ok('d')} ${palette.subtle('验收完成')}  ${palette.task('f')} ${palette.subtle('追问')}  ${palette.muted('r')} ${palette.subtle('续跑')}  ${palette.info('e')} ${palette.subtle('全文')}  ${palette.muted('v')} ${palette.subtle('查看')}  ${palette.muted('m')} ${palette.subtle('已读')}  ${palette.err('x')} ${palette.subtle('取消')}`;
+      : `${palette.muted('c')} ${palette.subtle('交主会话')}  ${palette.muted('a')} ${palette.subtle('全消化')}  ${palette.ok('d')} ${palette.subtle('验收完成')}  ${palette.task('f')} ${palette.subtle('追问')}  ${palette.muted('r')} ${palette.subtle('续跑')}  ${palette.info('e')} ${palette.subtle('全文')}  ${palette.muted('v')} ${palette.subtle('查看')}  ${palette.muted('m')} ${palette.subtle('已读')}  ${palette.err('x')} ${palette.subtle('取消')}`;
 
     return renderPanel({
       width: safeWidth,
