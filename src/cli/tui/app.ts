@@ -952,11 +952,13 @@ export class OrcTuiController {
             activeTaskWaitingSlot,
             activeTaskBackgroundLabel: activeTaskWaitingApproval
               ? `${activeLive.taskCode} waiting approval`
-              : activeTaskWaitingSlot
-                ? `${activeLive.taskCode} queued`
-                : activeLive.activeToolName
-                  ? `${activeLive.taskCode} · ${activeLive.activeToolName}`
-                  : `${activeLive.taskCode} bg`,
+              : activeLive.suspectedStuck
+                ? `⚠ ${activeLive.taskCode} stuck?`
+                : activeTaskWaitingSlot
+                  ? `${activeLive.taskCode} queued`
+                  : activeLive.activeToolName
+                    ? `${activeLive.taskCode} · ${activeLive.activeToolName}`
+                    : `${activeLive.taskCode} bg`,
           }
         : {}),
     };
@@ -1089,6 +1091,9 @@ export class OrcTuiController {
 
     const liveByTaskId = new Map<string, TaskSidebarLiveMeta>();
     for (const view of this.app.backgroundTasks.listRunningViews()) {
+      const stuckReason = view.suspectedStuck
+        ? (view.healthAssessment?.reason ?? view.lastLiveness?.message ?? view.stream.livenessNote)
+        : undefined;
       liveByTaskId.set(view.taskId, {
         startedAt: view.startedAt,
         ...(view.activeToolName ? { activeToolName: view.activeToolName } : {}),
@@ -1097,6 +1102,8 @@ export class OrcTuiController {
           pendingApprovalTaskIds.has(view.taskId) ||
           subtaskApprovalTaskIds.has(view.taskId),
         ...(view.waitingSlot ? { waitingSlot: true } : {}),
+        ...(view.suspectedStuck ? { suspectedStuck: true } : {}),
+        ...(stuckReason ? { stuckReason } : {}),
         ...(view.stream.livenessNote ? { livenessNote: view.stream.livenessNote } : {}),
         queuedCount: view.queuedFollowUps.length,
         source: 'background',
@@ -1108,10 +1115,21 @@ export class OrcTuiController {
         pendingApprovalTaskIds.has(this.activeTask.id) ||
         (this.activeApprovalEntry !== undefined && !this.activeApprovalEntry.taskId) ||
         subtaskApprovalTaskIds.has(this.activeTask.id);
+      const fgStreamingItem = [...this.feed.getItems()]
+        .reverse()
+        .find(
+          (item): item is AssistantFeedItem =>
+            item.kind === 'assistant' && !item.liveSource && item.status === 'streaming',
+        );
       liveByTaskId.set(this.activeTask.id, {
         startedAt: this.busyStartedAt ?? Date.now(),
         ...(this.busyLabel ? { activeToolName: this.busyLabel } : {}),
         waitingApproval: fgWaitingApproval,
+        ...(fgStreamingItem?.suspectedStuck ? { suspectedStuck: true } : {}),
+        ...(fgStreamingItem?.suspectedStuck && fgStreamingItem.livenessNote
+          ? { stuckReason: fgStreamingItem.livenessNote }
+          : {}),
+        ...(fgStreamingItem?.livenessNote ? { livenessNote: fgStreamingItem.livenessNote } : {}),
         queuedCount: this.queuedInputs.length,
         source: 'foreground',
       });
@@ -1156,6 +1174,17 @@ export class OrcTuiController {
       (r) => r.task.status !== 'completed' && r.task.status !== 'cancelled',
     ).length;
     const pendingHandoffs = this.app.handoffs.listPending(this.domain.slug);
+    const fgSuspectedStuck =
+      this.busy &&
+      this.feed
+        .getItems()
+        .some(
+          (item) =>
+            item.kind === 'assistant' &&
+            !item.liveSource &&
+            item.status === 'streaming' &&
+            Boolean(item.suspectedStuck),
+        );
     return {
       sidebarEnabled: this.showTaskSidebar,
       sidebarFocused: this.sidebarFocused,
@@ -1165,6 +1194,8 @@ export class OrcTuiController {
       busy: this.busy,
       backgroundRunningCount: this.app.backgroundTasks.getRunningCount(),
       pendingApprovalCount: this.getPendingApprovalCount(),
+      suspectedStuckCount:
+        this.app.backgroundTasks.getSuspectedStuckCount() + (fgSuspectedStuck ? 1 : 0),
       pendingHandoffCount: pendingHandoffs.length,
       pendingHandoffHasAlert: pendingHandoffs.some(
         (h) => h.outcome === 'failed' || h.outcome === 'blocked',
@@ -4904,14 +4935,17 @@ export class OrcTuiController {
       switch (event.type) {
         case 'thought.delta':
           feedItem.livenessNote = undefined;
+          feedItem.suspectedStuck = undefined;
           feedItem.thinking += event.text;
           break;
         case 'text.delta':
           feedItem.livenessNote = undefined;
+          feedItem.suspectedStuck = undefined;
           feedItem.text += event.text;
           break;
         case 'tool.started': {
           feedItem.livenessNote = undefined;
+          feedItem.suspectedStuck = undefined;
           const toolEntry = {
             id: event.toolCallId,
             name: event.toolName,
@@ -4929,6 +4963,7 @@ export class OrcTuiController {
         }
         case 'tool.updated': {
           feedItem.livenessNote = undefined;
+          feedItem.suspectedStuck = undefined;
           const existing = feedItem.tools.find((t) => t.id === event.toolCallId);
           if (existing) {
             if (event.title) existing.title = event.title;
@@ -4943,6 +4978,7 @@ export class OrcTuiController {
         }
         case 'tool.completed': {
           feedItem.livenessNote = undefined;
+          feedItem.suspectedStuck = undefined;
           const existing = feedItem.tools.find((t) => t.id === event.toolCallId);
           if (existing) {
             existing.status = event.isError ? 'error' : 'ok';
@@ -4974,12 +5010,19 @@ export class OrcTuiController {
           this.acpCommands = event.commands;
           this.autocomplete.update(this.buildCompletionSources());
           break;
-        case 'agent.liveness':
+        case 'agent.liveness': {
+          const prevStuck = Boolean(feedItem.suspectedStuck);
           feedItem.livenessNote =
             event.liveness.status === 'active'
               ? undefined
               : (event.liveness.message ?? 'ACP agent active');
+          feedItem.suspectedStuck =
+            event.liveness.status === 'suspected_stuck' ? true : undefined;
+          if (Boolean(feedItem.suspectedStuck) !== prevStuck) {
+            this.refreshUi();
+          }
           break;
+        }
         case 'usage.updated': {
           const tot =
             event.usage.totalTokens ??
@@ -4989,9 +5032,11 @@ export class OrcTuiController {
         }
         case 'run.completed':
           feedItem.livenessNote = undefined;
+          feedItem.suspectedStuck = undefined;
           break;
         case 'run.failed':
           feedItem.livenessNote = undefined;
+          feedItem.suspectedStuck = undefined;
           feedItem.status = 'error';
           feedItem.errorMessage = event.error.message;
           break;

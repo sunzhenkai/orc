@@ -1,6 +1,9 @@
 import os from 'node:os';
 import path from 'node:path';
-import type { AcpAgentEntry, DiscoveredLocalAgent, LocalAgentPreset } from 'harnix';
+import type { AcpAgentEntry, AcpIdleTimeoutAction, DiscoveredLocalAgent, LocalAgentPreset } from 'harnix';
+
+export const LEGACY_DEFAULT_ACP_PROMPT_TIMEOUT_MS = 600_000;
+export const ORC_DEFAULT_ACP_IDLE_TIMEOUT_ACTION: AcpIdleTimeoutAction = 'warn';
 
 const COMMON_RUNTIME_ENV_PASSTHROUGH: readonly string[] = [
   'USER',
@@ -142,6 +145,25 @@ export function upgradeAcpAgentEntry(entry: AcpAgentEntry): {
     changed = true;
   }
 
+  // Upgrade legacy hardcoded 600s wall-clock kill default to 0 (unlimited; rely on observe-first
+  // liveness & human control) for pre-migration entries (where idleTimeoutAction is not yet set).
+  // Once migrated (idleTimeoutAction present), any explicit promptTimeoutMs—even 600000—is preserved.
+  let nextPromptTimeoutMs = entry.promptTimeoutMs;
+  if (
+    entry.idleTimeoutAction === undefined &&
+    entry.promptTimeoutMs === LEGACY_DEFAULT_ACP_PROMPT_TIMEOUT_MS
+  ) {
+    nextPromptTimeoutMs = 0;
+    changed = true;
+  }
+
+  // Default orc ACP agents to non-destructive 'warn' mode instead of silently killing on idle.
+  let nextIdleTimeoutAction = entry.idleTimeoutAction;
+  if (nextIdleTimeoutAction === undefined) {
+    nextIdleTimeoutAction = ORC_DEFAULT_ACP_IDLE_TIMEOUT_ACTION;
+    changed = true;
+  }
+
   if (!changed) {
     return { entry, changed: false };
   }
@@ -152,6 +174,8 @@ export function upgradeAcpAgentEntry(entry: AcpAgentEntry): {
       ...entry,
       args: nextArgs,
       envPassthrough: nextEnv,
+      promptTimeoutMs: nextPromptTimeoutMs,
+      idleTimeoutAction: nextIdleTimeoutAction,
     },
   };
 }
