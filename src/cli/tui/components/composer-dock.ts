@@ -17,6 +17,7 @@ import type {
   TaskHandoffOutcome,
 } from '../../../domain/types.js';
 import {
+  extractAtFileTriggerContext,
   extractCommandArgumentContext,
   extractCommandTriggerContext,
   extractSkillTriggerContext,
@@ -419,8 +420,8 @@ export class ComposerDockComponent implements Component, Focusable {
       }
     }
 
-    // Enable `$` built-in command completion (name + argument) at line start and `/` skill
-    // completion at line start, inline (after whitespace / `(` / `（`), and on subsequent lines,
+    // Enable `$` built-in command completion (name + argument) at line start, `/` skill
+    // completion at line start/inline, and `@file` path continuation (e.g. after `/`),
     // since pi-tui's stock Editor only auto-triggers `/`, `@`, and `#`.
     if (!this.editor.isShowingAutocomplete() && isAutocompleteRetriggerKey(data)) {
       const cursor = this.editor.getCursor();
@@ -429,7 +430,13 @@ export class ComposerDockComponent implements Component, Focusable {
       const cmdCtx = extractCommandTriggerContext(cursor.line, textBeforeCursor);
       const cmdArgCtx = extractCommandArgumentContext(cursor.line, textBeforeCursor);
       const skillCtx = extractSkillTriggerContext(textBeforeCursor);
-      if ((cmdCtx && cmdCtx.atLineStart) || cmdArgCtx !== null || (skillCtx && this.skillNames.size > 0)) {
+      const atFilePrefix = extractAtFileTriggerContext(textBeforeCursor);
+      if (
+        (cmdCtx && cmdCtx.atLineStart) ||
+        cmdArgCtx !== null ||
+        (skillCtx && this.skillNames.size > 0) ||
+        atFilePrefix !== null
+      ) {
         this.triggerAutocomplete();
       }
     }
