@@ -114,6 +114,15 @@ export class MessageFeedComponent implements Component {
     this.mdCache.clear();
   }
 
+  snapshot(): FeedItem[] {
+    return [...this.items];
+  }
+
+  restore(items: readonly FeedItem[]): void {
+    this.items = [...items];
+    this.mdCache.clear();
+  }
+
   getItems(): readonly FeedItem[] {
     return this.items;
   }
@@ -236,6 +245,72 @@ export class MessageFeedComponent implements Component {
     }
   }
 
+  private appendStoredMessage(msg: StoredMessage, mode: TrackMode): void {
+    if (msg.role === 'user') {
+      this.addUserMessage(msg.content, mode);
+    } else if (msg.role === 'assistant') {
+      const totalTok =
+        msg.usage?.totalTokens ??
+        ((msg.usage?.inputTokens ?? 0) + (msg.usage?.outputTokens ?? 0) || undefined);
+      const item: AssistantFeedItem = {
+        kind: 'assistant',
+        id: this.nextId('hist'),
+        agentLabel: 'assistant',
+        thinking: msg.thinking ?? '',
+        text: msg.content,
+        tools: [],
+        planEntries: [],
+        warnings: [],
+        ...(totalTok ? { tokens: totalTok } : {}),
+        status: 'done',
+      };
+      this.items.push(item);
+    }
+  }
+
+  /**
+   * Appends newly persisted messages onto a restored feed snapshot without
+   * duplicating a turn already rendered via an attached live background stream.
+   */
+  appendHistoryMessages(messages: readonly StoredMessage[], mode: TrackMode): void {
+    if (messages.length === 0) return;
+
+    let startIdx = 0;
+    const nonNotice = this.items.filter((item) => item.kind !== 'notice');
+    const lastItem = nonNotice[nonNotice.length - 1];
+    const prevItem = nonNotice[nonNotice.length - 2];
+
+    if (lastItem?.kind === 'assistant' && lastItem.liveSource) {
+      if (
+        messages[startIdx]?.role === 'user' &&
+        prevItem?.kind === 'user' &&
+        prevItem.text.trim() === messages[startIdx]!.content.trim()
+      ) {
+        startIdx += 1;
+      }
+      const nextMsg = messages[startIdx];
+      if (
+        nextMsg?.role === 'assistant' &&
+        lastItem.liveSource.status !== 'streaming' &&
+        (lastItem.liveSource.text.trim() === nextMsg.content.trim() ||
+          ((lastItem.liveSource.status === 'cancelled' || lastItem.liveSource.status === 'error') &&
+            nextMsg.content.startsWith('[中断前进度')))
+      ) {
+        startIdx += 1;
+      }
+    } else if (
+      messages[startIdx]?.role === 'user' &&
+      lastItem?.kind === 'user' &&
+      lastItem.text.trim() === messages[startIdx]!.content.trim()
+    ) {
+      startIdx += 1;
+    }
+
+    for (const msg of messages.slice(startIdx)) {
+      this.appendStoredMessage(msg, mode);
+    }
+  }
+
   loadHistory(messages: readonly StoredMessage[], mode: TrackMode, label?: string): void {
     this.clear();
     if (messages.length === 0) return;
@@ -251,26 +326,7 @@ export class MessageFeedComponent implements Component {
     }
 
     for (const msg of recent) {
-      if (msg.role === 'user') {
-        this.addUserMessage(msg.content, mode);
-      } else if (msg.role === 'assistant') {
-        const totalTok =
-          msg.usage?.totalTokens ??
-          ((msg.usage?.inputTokens ?? 0) + (msg.usage?.outputTokens ?? 0) || undefined);
-        const item: AssistantFeedItem = {
-          kind: 'assistant',
-          id: this.nextId('hist'),
-          agentLabel: 'assistant',
-          thinking: msg.thinking ?? '',
-          text: msg.content,
-          tools: [],
-          planEntries: [],
-          warnings: [],
-          ...(totalTok ? { tokens: totalTok } : {}),
-          status: 'done',
-        };
-        this.items.push(item);
-      }
+      this.appendStoredMessage(msg, mode);
     }
   }
 
