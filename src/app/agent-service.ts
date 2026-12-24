@@ -1,5 +1,6 @@
 import type {
   AcpAgentEntry,
+  AcpIdleTimeoutAction,
   AcpSessionModelsState,
   DiscoveredLocalAgent,
   HarnixSettings,
@@ -468,6 +469,9 @@ export class AgentService {
           initTimeoutMs: existing?.initTimeoutMs ?? suggested.initTimeoutMs,
           promptTimeoutMs: existing?.promptTimeoutMs ?? suggested.promptTimeoutMs,
           idleTimeoutMs: existing?.idleTimeoutMs ?? suggested.idleTimeoutMs,
+          ...(existing?.idleTimeoutAction ?? suggested.idleTimeoutAction
+            ? { idleTimeoutAction: existing?.idleTimeoutAction ?? suggested.idleTimeoutAction }
+            : {}),
           permission: existing?.permission ?? {
             ...suggested.permission,
             allowWrite,
@@ -506,6 +510,33 @@ export class AgentService {
     });
   }
 
+  updateAcpAgentTimeouts(
+    agentId: string,
+    patch: {
+      readonly initTimeoutMs?: number;
+      readonly promptTimeoutMs?: number;
+      readonly idleTimeoutMs?: number;
+      readonly idleTimeoutAction?: AcpIdleTimeoutAction;
+    },
+  ): AcpAgentEntry {
+    const current = this.getHarnixSettings();
+    const existing = current.acp.agents[agentId];
+    if (!existing) {
+      throw new Error(`Unknown ACP agent '${agentId}'. Run 'orc agent list' to inspect configured agents.`);
+    }
+    const nextEntry: AcpAgentEntry = {
+      ...existing,
+      ...(patch.initTimeoutMs !== undefined ? { initTimeoutMs: patch.initTimeoutMs } : {}),
+      ...(patch.promptTimeoutMs !== undefined ? { promptTimeoutMs: patch.promptTimeoutMs } : {}),
+      ...(patch.idleTimeoutMs !== undefined ? { idleTimeoutMs: patch.idleTimeoutMs } : {}),
+      ...(patch.idleTimeoutAction !== undefined
+        ? { idleTimeoutAction: patch.idleTimeoutAction }
+        : {}),
+    };
+    const updated = this.upsertAcpAgent(nextEntry);
+    return updated.acp.agents[agentId]!;
+  }
+
   /**
    * One-click sync & optional activation for a single discovered local ACP agent.
    */
@@ -528,6 +559,9 @@ export class AgentService {
       initTimeoutMs: existing?.initTimeoutMs ?? suggested.initTimeoutMs,
       promptTimeoutMs: existing?.promptTimeoutMs ?? suggested.promptTimeoutMs,
       idleTimeoutMs: existing?.idleTimeoutMs ?? suggested.idleTimeoutMs,
+      ...(existing?.idleTimeoutAction ?? suggested.idleTimeoutAction
+        ? { idleTimeoutAction: existing?.idleTimeoutAction ?? suggested.idleTimeoutAction }
+        : {}),
       permission: existing?.permission ?? {
         ...suggested.permission,
         allowWrite,

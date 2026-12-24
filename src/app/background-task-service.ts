@@ -1,4 +1,4 @@
-import type { HarnessEvent, HarnessPlanEntry } from 'harnix';
+import type { HarnessEvent, HarnessLivenessInfo, HarnessPlanEntry } from 'harnix';
 import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
@@ -28,6 +28,18 @@ import type { DomainService } from './domain-service.js';
 import type { Orchestrator, SubtaskRunCallbacks } from './orchestrator.js';
 import type { PlannerService } from './planner-service.js';
 import type { TaskHandoffService } from './task-handoff-service.js';
+import type {
+  TaskHealthObserver,
+  TaskHealthSnapshot,
+  TaskHealthToolSnapshot,
+  TaskStuckAssessment,
+} from './task-health-observer.js';
+
+const DEFAULT_HEALTH_INSPECT_COOLDOWN_MS = 180_000;
+
+export interface BackgroundTaskServiceOptions {
+  readonly healthInspectCooldownMs?: number;
+}
 
 export interface BackgroundTaskLiveTool {
   readonly id: string;
@@ -49,6 +61,7 @@ export interface BackgroundTaskLiveStream {
   planEntries: readonly HarnessPlanEntry[];
   warnings: string[];
   livenessNote?: string | undefined;
+  suspectedStuck?: boolean | undefined;
   tokens?: number;
   durationMs?: number;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
@@ -65,9 +78,13 @@ export interface BackgroundTaskLiveView {
   readonly activatedSkills?: readonly string[];
   readonly attachedFiles?: readonly string[];
   readonly startedAt: number;
+  readonly lastActivityAt: number;
   readonly activeToolName?: string;
   readonly waitingApproval: boolean;
   readonly waitingSlot: boolean;
+  readonly suspectedStuck: boolean;
+  readonly lastLiveness?: HarnessLivenessInfo;
+  readonly healthAssessment?: TaskStuckAssessment;
   readonly queuedFollowUps: readonly string[];
   readonly stream: BackgroundTaskLiveStream;
 }
@@ -201,12 +218,19 @@ interface ActiveBackgroundTaskJob {
   readonly mode: 'turn' | 'run_task';
   readonly controller: AbortController;
   readonly startedAt: number;
+  lastActivityAt: number;
   userInput: string;
   activatedSkills?: readonly string[] | undefined;
   attachedFiles?: readonly string[] | undefined;
   activeToolName?: string | undefined;
   waitingApproval: boolean;
   waitingSlot: boolean;
+  suspectedStuck: boolean;
+  lastLiveness?: HarnessLivenessInfo | undefined;
+  healthAssessment?: TaskStuckAssessment | undefined;
+  lastHealthInspectAt: number;
+  healthInspectInFlight: boolean;
+  idleThresholdMs: number;
   deleted?: boolean;
   readonly followUpQueue: QueuedFollowUpTurn[];
   stream: BackgroundTaskLiveStream;
@@ -263,6 +287,32 @@ function wrapBackgroundProcessControl(
   };
 }
 
+function summarizeLiveToolsProgress(tools: readonly BackgroundTaskLiveTool[]): string | undefined {
+  if (tools.length === 0) return undefined;
+  const completed = tools.filter((t) => t.status === 'ok' || t.status === 'error').length;
+  const running = tools.filter((t) => t.status === 'running').slice(-2);
+  const recent = tools.slice(-3);
+  const fmt = (t: BackgroundTaskLiveTool): string => {
+    const title = t.title?.replace(/\s+/gu, ' ').trim();
+    if (!title) return t.name;
+    return `${t.name}(${title.length > 56 ? `${title.slice(0, 55)}…` : title})`;
+  };
+  if (running.length > 0) {
+    return `已执行 ${tools.length} 次工具（完成 ${completed} 次，中断时运行中：${running.map(fmt).join(' / ')}）`;
+  }
+  return `已执行 ${tools.length} 次工具（完成 ${completed} 次，最近：${recent.map(fmt).join(' → ')}）`;
+}
+
+function clearJobStuckState(job: ActiveBackgroundTaskJob): void {
+  job.lastActivityAt = Date.now();
+  job.suspectedStuck = false;
+  job.lastLiveness = undefined;
+  job.healthAssessment = undefined;
+  job.lastHealthInspectAt = 0;
+  job.stream.livenessNote = undefined;
+  job.stream.suspectedStuck = false;
+}
+
 function applyHarnessEventToStream(
   job: ActiveBackgroundTaskJob,
   event: HarnessEvent,
@@ -270,15 +320,15 @@ function applyHarnessEventToStream(
   const s = job.stream;
   switch (event.type) {
     case 'thought.delta':
-      s.livenessNote = undefined;
+      clearJobStuckState(job);
       s.thinking += event.text;
       break;
     case 'text.delta':
-      s.livenessNote = undefined;
+      clearJobStuckState(job);
       s.text += event.text;
       break;
     case 'tool.started': {
-      s.livenessNote = undefined;
+      clearJobStuckState(job);
       job.activeToolName = event.toolName;
       s.tools.push({
         id: event.toolCallId,
@@ -291,7 +341,7 @@ function applyHarnessEventToStream(
       break;
     }
     case 'tool.updated': {
-      s.livenessNote = undefined;
+      clearJobStuckState(job);
       const existing = s.tools.find((t) => t.id === event.toolCallId);
       if (existing) {
         if (event.title) existing.title = event.title;
@@ -305,7 +355,7 @@ function applyHarnessEventToStream(
       break;
     }
     case 'tool.completed': {
-      s.livenessNote = undefined;
+      clearJobStuckState(job);
       const existing = s.tools.find((t) => t.id === event.toolCallId);
       if (existing) {
         existing.status = event.isError ? 'error' : 'ok';
@@ -328,13 +378,28 @@ function applyHarnessEventToStream(
       break;
     }
     case 'plan.updated':
+      clearJobStuckState(job);
       s.planEntries = event.entries;
       break;
     case 'agent.liveness':
-      s.livenessNote =
-        event.liveness.status === 'active'
-          ? undefined
-          : (event.liveness.message ?? 'ACP agent active');
+      if (event.liveness.status === 'active') {
+        clearJobStuckState(job);
+      } else {
+        job.lastLiveness = event.liveness;
+        if (event.liveness.status === 'suspected_stuck') {
+          job.suspectedStuck = true;
+          s.suspectedStuck = true;
+          s.livenessNote =
+            job.healthAssessment && job.healthAssessment.verdict !== 'working'
+              ? `${job.healthAssessment.reason}（${job.healthAssessment.suggestion}）`
+              : (event.liveness.message ?? '疑似卡死，等待人工确认');
+        } else {
+          s.livenessNote =
+            job.healthAssessment && job.healthAssessment.verdict === 'working'
+              ? `观察正常：${job.healthAssessment.reason}`
+              : (event.liveness.message ?? 'ACP agent active');
+        }
+      }
       break;
     case 'usage.updated': {
       const tot =
@@ -345,9 +410,13 @@ function applyHarnessEventToStream(
     }
     case 'run.completed':
       s.livenessNote = undefined;
+      s.suspectedStuck = false;
+      job.suspectedStuck = false;
       break;
     case 'run.failed':
       s.livenessNote = undefined;
+      s.suspectedStuck = false;
+      job.suspectedStuck = false;
       s.status = 'error';
       s.errorMessage = event.error.message;
       break;
@@ -368,6 +437,7 @@ export class BackgroundTaskService {
   private readonly activeJobs = new Map<string, ActiveBackgroundTaskJob>();
   private readonly listeners = new Set<(event: BackgroundTaskEvent) => void>();
   private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
+  private readonly healthInspectCooldownMs: number;
 
   constructor(
     private readonly store: SqliteStore,
@@ -380,7 +450,109 @@ export class BackgroundTaskService {
     private readonly orchestrator: Orchestrator,
     private readonly delegations?: DelegationService,
     private readonly handoffs?: TaskHandoffService,
-  ) {}
+    private readonly healthObserver?: TaskHealthObserver,
+    options: BackgroundTaskServiceOptions = {},
+  ) {
+    this.healthInspectCooldownMs =
+      options.healthInspectCooldownMs ?? DEFAULT_HEALTH_INSPECT_COOLDOWN_MS;
+  }
+
+  private maybeTriggerHealthInspection(
+    job: ActiveBackgroundTaskJob,
+    liveness: HarnessLivenessInfo,
+  ): void {
+    if (!this.healthObserver || job.deleted || job.controller.signal.aborted) return;
+    if (job.healthInspectInFlight) return;
+    const now = Date.now();
+    if (job.lastHealthInspectAt > 0 && now - job.lastHealthInspectAt < this.healthInspectCooldownMs) {
+      return;
+    }
+
+    const shouldInspect =
+      liveness.status === 'suspected_stuck' ||
+      (liveness.status === 'waiting_tool' &&
+        !liveness.cpuActive &&
+        !liveness.stderrActive &&
+        liveness.silentMs >= Math.max(100, job.idleThresholdMs * 2));
+    if (!shouldInspect) return;
+
+    const task = this.store.getTaskById(job.taskId);
+    if (!task) return;
+
+    const inspectActivityAnchor = job.lastActivityAt;
+    job.healthInspectInFlight = true;
+    job.lastHealthInspectAt = now;
+
+    const toToolSnap = (t: BackgroundTaskLiveTool): TaskHealthToolSnapshot => {
+      let inputPreview: string | undefined;
+      if (t.input !== undefined) {
+        try {
+          inputPreview =
+            typeof t.input === 'string' ? t.input.slice(0, 180) : JSON.stringify(t.input).slice(0, 180);
+        } catch {
+          inputPreview = undefined;
+        }
+      }
+      return {
+        name: t.name,
+        ...(t.title ? { title: t.title } : {}),
+        ...(inputPreview ? { inputPreview } : {}),
+        status: t.status,
+        ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
+      };
+    };
+
+    const runningTool = [...job.stream.tools].reverse().find((t) => t.status === 'running');
+    const snapshot: TaskHealthSnapshot = {
+      taskId: task.id,
+      taskCode: task.code,
+      taskTitle: task.title,
+      cwd: task.cwd,
+      domainId: task.domainId,
+      startedAt: job.startedAt,
+      elapsedMs: Math.max(0, now - job.startedAt),
+      liveness,
+      ...(runningTool ? { activeTool: toToolSnap(runningTool) } : {}),
+      recentTools: job.stream.tools.slice(-8).map(toToolSnap),
+      ...(job.stream.text.trim() ? { partialTextTail: job.stream.text.slice(-500) } : {}),
+      ...(job.stream.thinking.trim() ? { partialThinkingTail: job.stream.thinking.slice(-500) } : {}),
+    };
+
+    void this.healthObserver
+      .inspect(snapshot, job.controller.signal)
+      .then((assessment) => {
+        if (
+          job.deleted ||
+          job.controller.signal.aborted ||
+          this.activeJobs.get(job.taskId) !== job ||
+          job.lastActivityAt !== inspectActivityAnchor
+        ) {
+          return;
+        }
+        job.healthAssessment = assessment;
+        if (assessment.verdict === 'working') {
+          job.suspectedStuck = false;
+          job.stream.suspectedStuck = false;
+          job.stream.livenessNote = `观察正常：${assessment.reason}`;
+        } else {
+          job.suspectedStuck = true;
+          job.stream.suspectedStuck = true;
+          job.stream.livenessNote = `${assessment.reason}（${assessment.suggestion}）`;
+        }
+        this.emit({
+          kind: 'updated',
+          taskId: job.taskId,
+          taskCode: job.taskCode,
+          view: this.buildLiveView(job),
+        });
+      })
+      .catch(() => {
+        // Observer failures are strictly non-fatal and must never disrupt execution
+      })
+      .finally(() => {
+        job.healthInspectInFlight = false;
+      });
+  }
 
   subscribe(listener: (event: BackgroundTaskEvent) => void): () => void {
     this.listeners.add(listener);
@@ -422,12 +594,24 @@ export class BackgroundTaskService {
       ...(job.activatedSkills ? { activatedSkills: job.activatedSkills } : {}),
       ...(job.attachedFiles ? { attachedFiles: job.attachedFiles } : {}),
       startedAt: job.startedAt,
+      lastActivityAt: job.lastActivityAt,
       ...(job.activeToolName ? { activeToolName: job.activeToolName } : {}),
       waitingApproval: job.waitingApproval,
       waitingSlot: job.waitingSlot,
+      suspectedStuck: job.suspectedStuck,
+      ...(job.lastLiveness ? { lastLiveness: job.lastLiveness } : {}),
+      ...(job.healthAssessment ? { healthAssessment: job.healthAssessment } : {}),
       queuedFollowUps: job.followUpQueue.map((q) => q.displayInput),
       stream: job.stream,
     };
+  }
+
+  getSuspectedStuckCount(): number {
+    let count = 0;
+    for (const job of this.activeJobs.values()) {
+      if (job.suspectedStuck) count += 1;
+    }
+    return count;
   }
 
   isTaskRunning(taskId: string): boolean {
@@ -683,18 +867,24 @@ export class BackgroundTaskService {
       ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
     };
 
+    const now = Date.now();
     const job: ActiveBackgroundTaskJob = {
       taskId: task.id,
       taskCode: task.code,
       sessionId: task.orchestratorSessionId,
       mode: 'turn',
       controller,
-      startedAt: Date.now(),
+      startedAt: now,
+      lastActivityAt: now,
       userInput: displayInput,
       ...(options.activatedSkills ? { activatedSkills: options.activatedSkills } : {}),
       ...(options.attachedFiles ? { attachedFiles: options.attachedFiles } : {}),
       waitingApproval: false,
       waitingSlot: false,
+      suspectedStuck: false,
+      lastHealthInspectAt: 0,
+      healthInspectInFlight: false,
+      idleThresholdMs: 120_000,
       followUpQueue: [],
       stream: makeFreshStream(options.agentLabel ?? 'orchestrator'),
       promise: Promise.resolve(task),
@@ -744,6 +934,13 @@ export class BackgroundTaskService {
             permissionModeOverride: effectivePermissionMode,
           });
           job.stream.agentLabel = `${resolvedBinding.agentRef}${resolvedBinding.binding.model ? `@${resolvedBinding.binding.model}` : ''}`;
+          const configuredAcpIdleMs =
+            resolvedBinding.binding.harnessKind === 'acp' && resolvedBinding.binding.acpAgentId
+              ? resolvedBinding.settings.acp.agents[resolvedBinding.binding.acpAgentId]?.idleTimeoutMs
+              : undefined;
+          if (configuredAcpIdleMs && configuredAcpIdleMs > 0) {
+            job.idleThresholdMs = configuredAcpIdleMs;
+          }
 
           const mcpPayload =
             resolvedBinding.binding.harnessKind === 'acp' && currentTurn.mcpProvider
@@ -813,6 +1010,9 @@ export class BackgroundTaskService {
               onEvent: (ev) => {
                 if (job.deleted) return;
                 applyHarnessEventToStream(job, ev);
+                if (ev.type === 'agent.liveness') {
+                  this.maybeTriggerHealthInspection(job, ev.liveness);
+                }
                 currentTurn?.onEvent?.(ev);
                 this.emit({
                   kind: 'updated',
@@ -927,12 +1127,18 @@ export class BackgroundTaskService {
           this.handoffs &&
           this.store.getTaskById(finalTask.id)
         ) {
+          const failureProgress =
+            finalOutcome === 'failed' ? summarizeLiveToolsProgress(job.stream.tools) : undefined;
+          const failurePartialText =
+            finalOutcome === 'failed' && job.stream.text.trim() ? job.stream.text : undefined;
           finalHandoff = await this.handoffs
             .recordFromBackgroundFinish({
               taskId: finalTask.id,
               turnOutcome: finalOutcome,
               ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
               ...(finalReplyText ? { replyText: finalReplyText } : {}),
+              ...(failurePartialText ? { partialReplyText: failurePartialText } : {}),
+              ...(failureProgress ? { progressSummary: failureProgress } : {}),
               ...(finalError ? { error: finalError } : {}),
               durationMs: Date.now() - job.startedAt,
               onDistillingStart: () => {
@@ -1019,16 +1225,22 @@ export class BackgroundTaskService {
     this.handoffs?.dismissForTask(task.id);
 
     const controller = new AbortController();
+    const runNow = Date.now();
     const job: ActiveBackgroundTaskJob = {
       taskId: task.id,
       taskCode: task.code,
       sessionId: task.orchestratorSessionId,
       mode: 'run_task',
       controller,
-      startedAt: Date.now(),
+      startedAt: runNow,
+      lastActivityAt: runNow,
       userInput: `$run ${task.code}`,
       waitingApproval: false,
       waitingSlot: false,
+      suspectedStuck: false,
+      lastHealthInspectAt: 0,
+      healthInspectInFlight: false,
+      idleThresholdMs: 120_000,
       followUpQueue: [],
       stream: makeFreshStream(options.agentLabel ?? `run:${task.code}`),
       promise: Promise.resolve(task),
@@ -1084,6 +1296,9 @@ export class BackgroundTaskService {
           onDirectEvent: (ev) => {
             if (job.deleted) return;
             applyHarnessEventToStream(job, ev);
+            if (ev.type === 'agent.liveness') {
+              this.maybeTriggerHealthInspection(job, ev.liveness);
+            }
             options.onDirectEvent?.(ev);
             this.emit({
               kind: 'updated',
@@ -1106,6 +1321,9 @@ export class BackgroundTaskService {
           onSubtaskEvent: (sub, ev) => {
             if (job.deleted) return;
             applyHarnessEventToStream(job, ev);
+            if (ev.type === 'agent.liveness') {
+              this.maybeTriggerHealthInspection(job, ev.liveness);
+            }
             options.onSubtaskEvent?.(sub, ev);
             this.emit({
               kind: 'updated',

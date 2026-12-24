@@ -45,6 +45,8 @@ export interface BeginOrchestratorTurnInput {
 export interface FinishOrchestratorTurnOutcome {
   readonly status: 'completed' | 'failed' | 'cancelled';
   readonly replyText?: string;
+  readonly partialText?: string;
+  readonly progressSummary?: string;
   readonly error?: string;
 }
 
@@ -356,6 +358,10 @@ export class TaskTrackerService {
             }).task;
           }
           const latest = this.store.getLatestTaskCheckpoint(current.id);
+          const progressBits = [
+            outcome.progressSummary,
+            outcome.partialText ? `部分输出：${compactSummary(outcome.partialText, 160)}` : undefined,
+          ].filter((x): x is string => Boolean(x));
           this.checkpoints.saveCheckpoint(current.id, {
             stage: taskStatusToCheckpointStage(current.status),
             ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
@@ -363,7 +369,10 @@ export class TaskTrackerService {
             decisions: latest?.decisions ?? [],
             blockers: ['Turn cancelled by user'],
             nextAction: 'Resume task from interrupted breakpoint.',
-            contextSummary: `Paused at status '${current.status}' after cancellation.`,
+            contextSummary:
+              progressBits.length > 0
+                ? `Paused at status '${current.status}' after cancellation. ${progressBits.join('；')}`
+                : `Paused at status '${current.status}' after cancellation.`,
           });
           input.processControl?.onStateChanged?.();
           return {
@@ -375,6 +384,10 @@ export class TaskTrackerService {
         if (outcome.status === 'failed') {
           const errText = outcome.error?.trim() || 'Unknown orchestrator error';
           const latest = this.store.getLatestTaskCheckpoint(current.id);
+          const progressBits = [
+            outcome.progressSummary,
+            outcome.partialText ? `部分输出：${compactSummary(outcome.partialText, 160)}` : undefined,
+          ].filter((x): x is string => Boolean(x));
           this.checkpoints.saveCheckpoint(current.id, {
             stage: current.status === 'running' ? 'failed' : taskStatusToCheckpointStage(current.status),
             ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
@@ -382,7 +395,10 @@ export class TaskTrackerService {
             decisions: latest?.decisions ?? [],
             blockers: [errText],
             nextAction: 'Inspect failure and resume or adjust task policy.',
-            contextSummary: `Turn failed at status '${current.status}': ${compactSummary(errText, 180)}`,
+            contextSummary:
+              progressBits.length > 0
+                ? `Turn failed at status '${current.status}': ${compactSummary(errText, 140)} | ${progressBits.join('；')}`
+                : `Turn failed at status '${current.status}': ${compactSummary(errText, 180)}`,
           });
           input.processControl?.onStateChanged?.();
           return {

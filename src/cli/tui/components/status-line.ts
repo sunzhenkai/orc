@@ -17,6 +17,7 @@ export interface StatusLineState {
   readonly busy: boolean;
   readonly backgroundRunningCount?: number;
   readonly pendingApprovalCount?: number;
+  readonly suspectedStuckCount?: number;
   readonly pendingHandoffCount?: number;
   readonly pendingHandoffHasAlert?: boolean;
 }
@@ -130,6 +131,7 @@ export class StatusLineComponent implements Component {
       busy,
       backgroundRunningCount = 0,
       pendingApprovalCount = 0,
+      suspectedStuckCount = 0,
       pendingHandoffCount = 0,
       pendingHandoffHasAlert = false,
     } = this.state;
@@ -253,6 +255,10 @@ export class StatusLineComponent implements Component {
       backgroundRunningCount > 0 ? palette.running(`bg ${backgroundRunningCount}`) : '';
     const approvalBadge =
       pendingApprovalCount > 0 ? palette.bold(palette.stuck(`▲ ${pendingApprovalCount} approval`)) : '';
+    const stuckBadge =
+      suspectedStuckCount > 0
+        ? palette.bold(palette.stuck(`⚠ ${suspectedStuckCount} stuck?`))
+        : '';
     const inboxBadge =
       pendingHandoffCount > 0
         ? pendingHandoffHasAlert
@@ -263,8 +269,8 @@ export class StatusLineComponent implements Component {
       totalTaskCount > 0 ? palette.subtle(`tasks ${openTaskCount}/${totalTaskCount}`) : '';
 
     const rightBadge = sidebarFocused
-      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.running('busy')}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${inboxBadge ? ` ${inboxBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
-      : [approvalBadge, inboxBadge, bgBadge, taskCountBadge].filter(Boolean).join(palette.subtle(' · ')) || undefined;
+      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.running('busy')}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${stuckBadge ? ` ${stuckBadge}` : ''}${inboxBadge ? ` ${inboxBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
+      : [approvalBadge, stuckBadge, inboxBadge, bgBadge, taskCountBadge].filter(Boolean).join(palette.subtle(' · ')) || undefined;
 
     return {
       leftSegments,

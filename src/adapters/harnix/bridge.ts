@@ -1,5 +1,6 @@
 import {
   AcpHarness,
+  HarnixError,
   LOCAL_AGENT_PRESETS as HARNIX_LOCAL_AGENT_PRESETS,
   createHarness,
   createPermissionHandlerForMode,
@@ -487,6 +488,10 @@ export class HarnixBridge implements AgentExecutionPort {
       args: entry.args,
       envPassthrough: mergedPassthrough,
       envOverrides: mergedEnvOverrides ?? null,
+      initTimeoutMs: entry.initTimeoutMs,
+      promptTimeoutMs: entry.promptTimeoutMs,
+      idleTimeoutMs: entry.idleTimeoutMs,
+      idleTimeoutAction: entry.idleTimeoutAction ?? 'warn',
       mcpServers: mcpServers ?? null,
       maxConcurrent: settings.acp.maxConcurrentSessions,
     });
@@ -705,11 +710,27 @@ export class HarnixBridge implements AgentExecutionPort {
             } catch (retryErr) {
               if (request.signal?.aborted) throw retryErr;
               const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-              throw new Error(formatAgentErrorMessage(retryMsg));
+              const formatted = formatAgentErrorMessage(retryMsg);
+              if (retryErr instanceof HarnixError) {
+                throw new HarnixError(retryErr.code, formatted, {
+                  retryable: retryErr.retryable,
+                  ...(retryErr.details ? { details: retryErr.details } : {}),
+                  cause: retryErr,
+                });
+              }
+              throw new Error(formatted);
             }
           } else {
             if (request.signal?.aborted) throw err;
-            throw new Error(formatAgentErrorMessage(msg));
+            const formatted = formatAgentErrorMessage(msg);
+            if (err instanceof HarnixError) {
+              throw new HarnixError(err.code, formatted, {
+                retryable: err.retryable,
+                ...(err.details ? { details: err.details } : {}),
+                cause: err,
+              });
+            }
+            throw new Error(formatted);
           }
         }
       } finally {

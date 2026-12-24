@@ -648,11 +648,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           `${a.command} ${a.args.join(' ')}`.trim(),
           a.enabled ? 'yes' : 'no',
           a.permission.allowWrite ? 'rw' : 'ro',
+          `prompt=${a.promptTimeoutMs === 0 ? 'off' : `${Math.round(a.promptTimeoutMs / 1000)}s`} idle=${Math.round(a.idleTimeoutMs / 1000)}s(${a.idleTimeoutAction ?? 'warn'})`,
         ]);
         process.stdout.write(`${fmt.bold('Configured ACP Agents:')}\n`);
         process.stdout.write(
           acpRows.length > 0
-            ? `${renderTable(['ID', 'Name', 'Command', 'Enabled', 'Perm'], acpRows)}\n`
+            ? `${renderTable(['ID', 'Name', 'Command', 'Enabled', 'Perm', 'Timeout'], acpRows)}\n`
             : `${fmt.dim('(none — run `orc agent discover --sync`)')}\n`,
         );
       });
@@ -732,6 +733,42 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(`${fmt.green(`Default harness set to '${updated.defaultKind}'`)}\n`);
+      });
+    });
+
+  agentCmd
+    .command('timeout <acpAgentId>')
+    .description('Configure ACP agent prompt/idle timeout and idle timeout action (warn | abort)')
+    .option('--prompt-ms <ms>', 'Total wall-clock timeout in ms (0 disables hard cutoff; or 5000..86400000)')
+    .option('--idle-ms <ms>', 'Silent probe threshold in ms (5000..3600000)')
+    .option('--init-ms <ms>', 'ACP initialization timeout in ms (1000..120000)')
+    .option('--idle-action <mode>', 'Action on suspected stuck idle: warn (default, non-destructive) or abort')
+    .option('--json', 'Output JSON')
+    .action(async (acpAgentId: string, opts) => {
+      await withApp(async (app) => {
+        const parseOptMs = (raw: unknown, flag: string): number | undefined => {
+          if (raw === undefined) return undefined;
+          const n = Number(raw);
+          if (!Number.isFinite(n)) throw new Error(`Invalid ${flag}: '${String(raw)}'`);
+          return Math.round(n);
+        };
+        const idleActionRaw = opts.idleAction !== undefined ? String(opts.idleAction).trim().toLowerCase() : undefined;
+        if (idleActionRaw !== undefined && idleActionRaw !== 'warn' && idleActionRaw !== 'abort') {
+          throw new Error(`Invalid --idle-action '${idleActionRaw}'. Expected 'warn' or 'abort'.`);
+        }
+        const entry = app.agents.updateAcpAgentTimeouts(acpAgentId, {
+          ...(opts.promptMs !== undefined ? { promptTimeoutMs: parseOptMs(opts.promptMs, '--prompt-ms')! } : {}),
+          ...(opts.idleMs !== undefined ? { idleTimeoutMs: parseOptMs(opts.idleMs, '--idle-ms')! } : {}),
+          ...(opts.initMs !== undefined ? { initTimeoutMs: parseOptMs(opts.initMs, '--init-ms')! } : {}),
+          ...(idleActionRaw !== undefined ? { idleTimeoutAction: idleActionRaw as 'warn' | 'abort' } : {}),
+        });
+        if (opts.json) {
+          printJson(entry);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Updated ACP timeouts for '${entry.id}':`)} prompt=${entry.promptTimeoutMs === 0 ? 'off' : `${entry.promptTimeoutMs}ms`}, idle=${entry.idleTimeoutMs}ms (${entry.idleTimeoutAction ?? 'warn'}), init=${entry.initTimeoutMs}ms\n`,
+        );
       });
     });
 

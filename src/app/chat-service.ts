@@ -421,6 +421,20 @@ export class ChatService {
       ? applyAcpTurnOutputModeDirective(modelInput, effectiveOutputMode, previousAcpOutputMode)
       : modelInput;
 
+    let liveAcpSessionId: string | undefined = session.acpSessionId;
+    let streamedText = '';
+    let streamedThinking = '';
+    let toolStartedCount = 0;
+    let toolCompletedCount = 0;
+    const activeTools = new Map<string, string>();
+    const recentToolLabels: string[] = [];
+
+    const formatToolLabel = (name: string, title?: string): string => {
+      const cleanTitle = title?.replace(/\s+/gu, ' ').trim();
+      if (!cleanTitle) return name;
+      return `${name}(${cleanTitle.length > 64 ? `${cleanTitle.slice(0, 63)}…` : cleanTitle})`;
+    };
+
     try {
       const response = await this.bridge.execute({
         sessionId: session.id,
@@ -448,6 +462,26 @@ export class ChatService {
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onEvent: async (event) => {
+          if (event.type === 'agent.session_bound' && event.remoteSessionId) {
+            if (event.remoteSessionId !== liveAcpSessionId && this.store.getSession(session.id)) {
+              liveAcpSessionId = event.remoteSessionId;
+              this.store.updateSession(session.id, { acpSessionId: event.remoteSessionId });
+            }
+          } else if (event.type === 'text.delta') {
+            streamedText += event.text;
+          } else if (event.type === 'thought.delta') {
+            streamedThinking += event.text;
+          } else if (event.type === 'tool.started') {
+            toolStartedCount += 1;
+            const label = formatToolLabel(event.toolName, event.title);
+            activeTools.set(event.toolCallId, label);
+            recentToolLabels.push(label);
+            if (recentToolLabels.length > 6) recentToolLabels.shift();
+          } else if (event.type === 'tool.completed') {
+            toolCompletedCount += 1;
+            activeTools.delete(event.toolCallId);
+          }
+
           if (
             event.type === 'tool.started' ||
             event.type === 'tool.completed' ||
@@ -477,7 +511,8 @@ export class ChatService {
         }
       }
 
-      if (response.remoteAcpSessionId && response.remoteAcpSessionId !== session.acpSessionId) {
+      if (response.remoteAcpSessionId && response.remoteAcpSessionId !== liveAcpSessionId) {
+        liveAcpSessionId = response.remoteAcpSessionId;
         this.store.updateSession(session.id, { acpSessionId: response.remoteAcpSessionId });
       }
 
@@ -523,12 +558,64 @@ export class ChatService {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const isAborted = Boolean(options.signal?.aborted);
       if (this.store.getSession(session.id)) {
-        this.store.finishRun(run.id, { status: 'failed', error: message });
+        const errAcpSessionId =
+          err &&
+          typeof err === 'object' &&
+          'details' in err &&
+          err.details &&
+          typeof err.details === 'object' &&
+          typeof (err.details as Record<string, unknown>)['acpSessionId'] === 'string'
+            ? String((err.details as Record<string, unknown>)['acpSessionId']).trim()
+            : undefined;
+        if (errAcpSessionId && errAcpSessionId !== liveAcpSessionId) {
+          liveAcpSessionId = errAcpSessionId;
+          this.store.updateSession(session.id, { acpSessionId: errAcpSessionId });
+        }
+
+        const progressBits: string[] = [];
+        if (toolStartedCount > 0) {
+          const runningTail = [...activeTools.values()].slice(-2);
+          const recentTail = recentToolLabels.slice(-3);
+          progressBits.push(
+            `已执行 ${toolStartedCount} 次工具（完成 ${toolCompletedCount} 次${runningTail.length > 0 ? `，中断时运行中：${runningTail.join(' / ')}` : recentTail.length > 0 ? `，最近：${recentTail.join(' → ')}` : ''}）`,
+          );
+        }
+        const trimmedPartial = streamedText.trim();
+        const progressSummary = progressBits.length > 0 ? progressBits.join('；') : undefined;
+
+        if (toolStartedCount > 0 || trimmedPartial.length > 0) {
+          const header = isAborted
+            ? `[中断前进度 · 本轮已取消]`
+            : `[中断前进度 · 本轮异常中止：${message}]`;
+          const noteParts = [
+            header,
+            ...(progressSummary ? [progressSummary] : []),
+            ...(trimmedPartial
+              ? [trimmedPartial.length > 1500 ? `${trimmedPartial.slice(0, 1500)}…` : trimmedPartial]
+              : []),
+          ];
+          this.store.appendMessage({
+            sessionId: session.id,
+            role: 'assistant',
+            content: noteParts.join('\n\n'),
+            ...(streamedThinking.trim()
+              ? { thinking: streamedThinking.trim().slice(-2000) }
+              : {}),
+          });
+        }
+
+        this.store.finishRun(run.id, {
+          status: isAborted ? 'cancelled' : 'failed',
+          error: message,
+        });
         this.store.appendRunEvent(run.id, 'run.error', { message });
         turnTracker?.finishTurn({
-          status: options.signal?.aborted ? 'cancelled' : 'failed',
+          status: isAborted ? 'cancelled' : 'failed',
           error: message,
+          ...(trimmedPartial ? { partialText: trimmedPartial } : {}),
+          ...(progressSummary ? { progressSummary } : {}),
         });
       }
       throw err;

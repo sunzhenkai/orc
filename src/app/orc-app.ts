@@ -21,6 +21,7 @@ import { Orchestrator } from './orchestrator.js';
 import { PlannerService } from './planner-service.js';
 import { RoleService } from './role-service.js';
 import { TaskHandoffService } from './task-handoff-service.js';
+import { TaskHealthObserver } from './task-health-observer.js';
 import { TaskTrackerService } from './task-tracker-service.js';
 import { TodoService } from './todo-service.js';
 import { WorkspaceService } from './workspace-service.js';
@@ -36,6 +37,8 @@ export interface CreateOrcAppOptions {
   readonly senvLoader?: SenvProviderLoader;
   readonly catalog?: ModelsDevCatalog;
   readonly handoffDistillTimeoutMs?: number;
+  readonly healthInspectTimeoutMs?: number;
+  readonly healthInspectCooldownMs?: number;
 }
 
 export class OrcApp {
@@ -51,6 +54,7 @@ export class OrcApp {
   readonly todos: TodoService;
   readonly checkpoints: CheckpointService;
   readonly handoffs: TaskHandoffService;
+  readonly healthObserver: TaskHealthObserver;
   readonly tracker: TaskTrackerService;
   readonly orchestrator: Orchestrator;
   readonly backgroundTasks: BackgroundTaskService;
@@ -112,6 +116,15 @@ export class OrcApp {
         ? [{ distillTimeoutMs: options.handoffDistillTimeoutMs }]
         : []),
     );
+    this.healthObserver = new TaskHealthObserver(
+      this.store,
+      this.domains,
+      this.agents,
+      this.bridge,
+      ...(options.healthInspectTimeoutMs !== undefined
+        ? [{ inspectTimeoutMs: options.healthInspectTimeoutMs }]
+        : []),
+    );
     this.tracker = new TaskTrackerService(this.store, this.planner, this.todos, this.checkpoints);
     this.chat.setTaskTracker(this.tracker);
     this.orchestrator = new Orchestrator(
@@ -134,6 +147,10 @@ export class OrcApp {
       this.orchestrator,
       this.delegations,
       this.handoffs,
+      this.healthObserver,
+      ...(options.healthInspectCooldownMs !== undefined
+        ? [{ healthInspectCooldownMs: options.healthInspectCooldownMs }]
+        : []),
     );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 

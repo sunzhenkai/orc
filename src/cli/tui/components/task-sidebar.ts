@@ -14,6 +14,8 @@ export interface TaskSidebarLiveMeta {
   readonly activeToolName?: string;
   readonly waitingApproval: boolean;
   readonly waitingSlot?: boolean;
+  readonly suspectedStuck?: boolean;
+  readonly stuckReason?: string;
   readonly livenessNote?: string;
   readonly queuedCount: number;
   readonly source?: 'background' | 'foreground';
@@ -325,13 +327,14 @@ export class TaskSidebarComponent implements Component, Focusable {
       for (const meta of this.state.liveByTaskId.values()) {
         if (meta.source !== 'foreground') {
           bgCount += 1;
-          if (!meta.waitingApproval && !meta.waitingSlot) {
+          if (!meta.waitingApproval && !meta.waitingSlot && !meta.suspectedStuck) {
             runningBgCount += 1;
           }
         }
       }
     }
     let approvalCount = 0;
+    let stuckSuspectedCount = 0;
     let blockedCount = 0;
     for (const row of this.orderedTasks) {
       const visual = resolveTaskVisualState(
@@ -340,6 +343,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         Boolean(row.hasWaitingApprovalSubtask),
       );
       if (visual === 'waiting_approval') approvalCount += 1;
+      else if (visual === 'suspected_stuck') stuckSuspectedCount += 1;
       else if (visual === 'blocked') blockedCount += 1;
     }
     const pendingInboxCount = this.state.pendingHandoffByTaskId?.size ?? 0;
@@ -384,15 +388,25 @@ export class TaskSidebarComponent implements Component, Focusable {
               full: palette.bold(palette.stuck(`▲${approvalCount}`)),
             },
           ]
-        : blockedCount > 0
-          ? [
-              {
-                id: 'stuck',
-                priority: 0,
-                full: palette.bold(palette.stuck(`!${blockedCount}`)),
-              },
-            ]
-          : []),
+        : []),
+      ...(stuckSuspectedCount > 0
+        ? [
+            {
+              id: 'suspected_stuck',
+              priority: 0,
+              full: palette.bold(palette.stuck(`⚠${stuckSuspectedCount}`)),
+            },
+          ]
+        : []),
+      ...(approvalCount === 0 && stuckSuspectedCount === 0 && blockedCount > 0
+        ? [
+            {
+              id: 'blocked',
+              priority: 0,
+              full: palette.bold(palette.stuck(`!${blockedCount}`)),
+            },
+          ]
+        : []),
     ];
     const headerLine = fitPrioritySegments(headerSegments, innerWidth, ` ${palette.subtle('·')} `).text;
     lines.push(fitWidth(headerLine, innerWidth));
@@ -509,6 +523,15 @@ export class TaskSidebarComponent implements Component, Focusable {
                 ? `▲ waiting approval · ${livePrefix} ${liveDur}`
                 : `▲ waiting approval${subPart}`;
               styledDetail = palette.bold(palette.stuck(detail));
+            } else if (visualState === 'suspected_stuck' && live) {
+              const reasonText = live.stuckReason
+                ? ` · ${sanitizeInlineText(live.stuckReason)}`
+                : live.livenessNote
+                  ? ` · ${sanitizeInlineText(live.livenessNote)}`
+                  : '';
+              styledDetail = palette.bold(
+                palette.stuck(`⚠ 疑似卡死${reasonText} · p暂停/x取消`),
+              );
             } else if (visualState === 'waiting_slot' && live) {
               styledDetail = palette.info(`⋯ queued · waiting slot (${liveDur})`);
             } else if (visualState === 'live_running' && live) {

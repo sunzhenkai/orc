@@ -38,6 +38,8 @@ export interface RecordBackgroundFinishInput {
   readonly turnOutcome: 'completed' | 'failed';
   readonly originSessionId?: string;
   readonly replyText?: string;
+  readonly partialReplyText?: string;
+  readonly progressSummary?: string;
   readonly directSummary?: string;
   readonly directArtifacts?: readonly string[];
   readonly error?: string;
@@ -656,19 +658,30 @@ export class TaskHandoffService {
     if (outcome === 'failed') {
       const errMsg = clipText(input.error?.trim() || '后台执行发生未知错误', 220);
       const failedSubs = subtasks.filter((s) => s.status === 'failed');
-      const outputs =
-        failedSubs.length > 0
-          ? failedSubs.map((s) => `[${s.key}] ${s.title}：${clipText(s.error ?? '失败', 100)}`)
-          : undefined;
+      const outputs: string[] = failedSubs.map(
+        (s) => `[${s.key}] ${s.title}：${clipText(s.error ?? '失败', 100)}`,
+      );
+      const runProgress = input.progressSummary?.trim() || this.summarizeLatestFailedRun(task.id);
+      if (runProgress) {
+        outputs.push(`中断前进度：${runProgress}`);
+      }
+      if (input.partialReplyText?.trim()) {
+        outputs.push(`中断前部分输出：${clipText(stripMarkdownNoise(input.partialReplyText), 180)}`);
+      }
+      const orchSession = this.store.getSession(task.orchestratorSessionId);
+      const hasSavedAcpSession = Boolean(orchSession?.acpSessionId);
+      const nextStep = hasSavedAcpSession
+        ? '执行失败（已保留原 ACP 会话与中断前进度）：可在收件箱按 r 原会话续跑、f 补充追问，或 c 交主会话排障。'
+        : followUpHint;
       return {
         headline: clipText(`执行失败：${errMsg}`, 110),
         summaryMarkdown: formatStructuredMarkdown({
           conclusion: `${task.code}（${task.title}）执行失败：${errMsg}`,
-          ...(outputs ? { outputs } : {}),
-          nextStep: followUpHint,
+          ...(outputs.length > 0 ? { outputs } : {}),
+          nextStep,
         }),
         artifacts: artifactList,
-        followUpHint,
+        followUpHint: nextStep,
         quickActions,
         summarySource: 'heuristic',
       };
@@ -761,6 +774,32 @@ export class TaskHandoffService {
       quickActions,
       summarySource: 'heuristic',
     };
+  }
+
+  private summarizeLatestFailedRun(taskId: string): string | undefined {
+    const latestRun = this.store.listRuns({ taskId, limit: 1 })[0];
+    if (!latestRun) return undefined;
+    const events = this.store.listRunEvents(latestRun.id);
+    let started = 0;
+    let completed = 0;
+    const recentTitles: string[] = [];
+    for (const ev of events) {
+      if (ev.type === 'tool.started') {
+        started += 1;
+        const name = typeof ev.payload['toolName'] === 'string' ? ev.payload['toolName'] : 'tool';
+        const title =
+          typeof ev.payload['title'] === 'string' && ev.payload['title'].trim()
+            ? clipText(ev.payload['title'], 56)
+            : '';
+        recentTitles.push(title ? `${name}(${title})` : name);
+        if (recentTitles.length > 3) recentTitles.shift();
+      } else if (ev.type === 'tool.completed') {
+        completed += 1;
+      }
+    }
+    if (started === 0) return undefined;
+    const tail = recentTitles.length > 0 ? `，最近：${recentTitles.join(' → ')}` : '';
+    return `已执行 ${started} 次工具（完成 ${completed} 次${tail}）`;
   }
 
   private async tryDistillWithLlm(
@@ -1264,6 +1303,12 @@ export class TaskHandoffService {
     const checkpoint = this.store.getLatestTaskCheckpoint(task.id);
     const subtasks = this.store.listSubtasks(task.id);
     const messages = this.store.listMessages(task.orchestratorSessionId);
+    const orchSession = this.store.getSession(task.orchestratorSessionId);
+    const latestRun = this.store.listRuns({ taskId: task.id, limit: 1 })[0];
+    const latestRunProgress =
+      latestRun && (latestRun.status === 'failed' || latestRun.status === 'cancelled')
+        ? this.summarizeLatestFailedRun(task.id)
+        : undefined;
 
     const packet: Record<string, unknown> = {
       task: {
@@ -1274,7 +1319,19 @@ export class TaskHandoffService {
         policy: formatTaskPolicyCompact(task.policy),
         problem: task.problem,
         ...(task.verificationSummary ? { verificationSummary: task.verificationSummary } : {}),
+        hasSavedAcpSession: Boolean(orchSession?.acpSessionId),
       },
+      ...(latestRun
+        ? {
+            latestRun: {
+              id: latestRun.id,
+              status: latestRun.status,
+              agentRef: latestRun.agentRef,
+              ...(latestRun.error ? { error: latestRun.error } : {}),
+              ...(latestRunProgress ? { progressSummary: latestRunProgress } : {}),
+            },
+          }
+        : {}),
       latestHandoff: latestHandoff
         ? {
             id: latestHandoff.id,

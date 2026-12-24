@@ -1365,17 +1365,35 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 {
                   ok: true,
                   runningCount: app.backgroundTasks.getRunningCount(),
+                  suspectedStuckCount: app.backgroundTasks.getSuspectedStuckCount(),
                   tasks: tasks.map((t) => {
                     const live = app.backgroundTasks.getLiveView(t.id);
                     const chk = app.store.getLatestTaskCheckpoint(t.id);
+                    const now = Date.now();
                     return {
                       code: t.code,
                       title: t.title,
                       status: t.status,
                       tier: t.tier,
                       isLiveRunning: Boolean(live),
+                      ...(live
+                        ? {
+                            elapsedMs: Math.max(0, now - live.startedAt),
+                            silentMs: Math.max(0, now - live.lastActivityAt),
+                            toolCount: live.stream.tools.length,
+                            recentTools: live.stream.tools.slice(-5).map((tool) => ({
+                              name: tool.name,
+                              ...(tool.title ? { title: tool.title.slice(0, 80) } : {}),
+                              status: tool.status,
+                              ...(tool.durationMs !== undefined ? { durationMs: tool.durationMs } : {}),
+                            })),
+                          }
+                        : {}),
                       ...(live?.activeToolName ? { activeTool: live.activeToolName } : {}),
                       ...(live?.waitingApproval ? { waitingApproval: true } : {}),
+                      ...(live?.suspectedStuck ? { suspectedStuck: true } : {}),
+                      ...(live?.lastLiveness ? { liveness: live.lastLiveness } : {}),
+                      ...(live?.healthAssessment ? { healthAssessment: live.healthAssessment } : {}),
                       ...(t.verificationSummary ? { verificationSummary: t.verificationSummary } : {}),
                       ...(chk ? { latestCheckpoint: { stage: chk.stage, contextSummary: chk.contextSummary } } : {}),
                     };

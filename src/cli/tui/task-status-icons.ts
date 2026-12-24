@@ -12,6 +12,7 @@ export function getSpinnerFrame(tick: number): string {
 export type TaskVisualState =
   | 'live_running'
   | 'waiting_approval'
+  | 'suspected_stuck'
   | 'waiting_slot'
   | 'blocked'
   | 'running_idle'
@@ -28,18 +29,20 @@ export type TaskVisualState =
 
 export interface TaskLiveStatusInput {
   readonly waitingApproval?: boolean;
+  readonly suspectedStuck?: boolean;
   readonly waitingSlot?: boolean;
 }
 
 /**
  * Resolves the effective visual status of a Task by combining authoritative DB status
- * with live runtime signals (permission approval wait, concurrency queue, active worker).
+ * with live runtime signals (permission approval wait, suspected stuck alert, concurrency queue, active worker).
  *
  * Priority:
  * 1. Stuck waiting for permission approval (`waiting_approval`) -> bold orange `▲`
- * 2. Queued waiting for concurrency slot (`waiting_slot`) -> blue `⋯`
- * 3. Actively running right now (`live_running`) -> vivid green animated spinner `⠋..⠏`
- * 4. Persisted TaskStatus (`blocked`, `running_idle`, `paused`, `verifying`, etc.)
+ * 2. Suspected stuck / silent without progress (`suspected_stuck`) -> bold orange `⚠`
+ * 3. Queued waiting for concurrency slot (`waiting_slot`) -> blue `⋯`
+ * 4. Actively running right now (`live_running`) -> vivid green animated spinner `⠋..⠏`
+ * 5. Persisted TaskStatus (`blocked`, `running_idle`, `paused`, `verifying`, etc.)
  */
 export function resolveTaskVisualState(
   status: TaskStatus,
@@ -48,6 +51,9 @@ export function resolveTaskVisualState(
 ): TaskVisualState {
   if (live?.waitingApproval || hasWaitingApprovalSubtask) {
     return 'waiting_approval';
+  }
+  if (live?.suspectedStuck) {
+    return 'suspected_stuck';
   }
   if (live?.waitingSlot) {
     return 'waiting_slot';
@@ -92,6 +98,8 @@ export function formatTaskStatusIcon(state: TaskVisualState, spinnerTick = 0): s
       return palette.running(getSpinnerFrame(spinnerTick));
     case 'waiting_approval':
       return palette.bold(palette.stuck('▲'));
+    case 'suspected_stuck':
+      return palette.bold(palette.stuck('⚠'));
     case 'waiting_slot':
       return palette.info('⋯');
     case 'blocked':
@@ -131,6 +139,8 @@ export function formatTaskStatusBadge(state: TaskVisualState, spinnerTick = 0): 
       return `${icon} ${palette.running('running')}`;
     case 'waiting_approval':
       return `${icon} ${palette.bold(palette.stuck('approval'))}`;
+    case 'suspected_stuck':
+      return `${icon} ${palette.bold(palette.stuck('stuck?'))}`;
     case 'waiting_slot':
       return `${icon} ${palette.info('queued')}`;
     case 'blocked':

@@ -42,6 +42,7 @@ export interface AssistantFeedItem {
   planEntries: readonly HarnessPlanEntry[];
   warnings: string[];
   livenessNote?: string | undefined;
+  suspectedStuck?: boolean | undefined;
   tokens?: number;
   durationMs?: number;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
@@ -187,6 +188,8 @@ export class MessageFeedComponent implements Component {
       tools: liveView.stream.tools,
       planEntries: liveView.stream.planEntries,
       warnings: liveView.stream.warnings,
+      livenessNote: liveView.stream.livenessNote,
+      suspectedStuck: liveView.stream.suspectedStuck,
       status: liveView.stream.status,
       liveSource: liveView.stream,
     };
@@ -447,6 +450,7 @@ export class MessageFeedComponent implements Component {
           planEntries: src.planEntries,
           warnings: src.warnings,
           livenessNote: src.livenessNote,
+          suspectedStuck: src.suspectedStuck,
           tokens: src.tokens,
           durationMs: src.durationMs,
           status: src.status,
@@ -583,11 +587,12 @@ export class MessageFeedComponent implements Component {
 
     // 5. Live liveness status (shown only while streaming and silent)
     const msgWidth = Math.max(20, width - 6);
-    if (item.status === 'streaming' && item.livenessNote) {
-      const wrapped = wrapTextWithAnsi(
-        palette.muted(`⏳ ${sanitizeInlineText(item.livenessNote)} · Ctrl+C to cancel`),
-        msgWidth,
-      );
+    if (item.status === 'streaming' && (item.livenessNote || item.suspectedStuck)) {
+      const noteText = sanitizeInlineText(item.livenessNote ?? '疑似无进展，请人工核查');
+      const formatted = item.suspectedStuck
+        ? palette.bold(palette.stuck(`⚠ ${noteText} · 按 p 暂停 / Ctrl+C 取消，或继续等待`))
+        : palette.muted(`⏳ ${noteText} · Ctrl+C to cancel`);
+      const wrapped = wrapTextWithAnsi(formatted, msgWidth);
       for (const wl of wrapped.slice(0, 3)) {
         lines.push(fitWidth(`    ${wl}`, width));
       }
