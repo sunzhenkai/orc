@@ -1,5 +1,6 @@
 import type {
   AcpAgentEntry,
+  AcpSessionModelsState,
   DiscoveredLocalAgent,
   HarnixSettings,
   HarnessDescriptor,
@@ -59,6 +60,11 @@ export class AgentService {
   readonly catalog: ModelsDevCatalog;
   private readonly acpModelCache: AcpModelDiskCache;
   private readonly homeDir: string | undefined;
+  private readonly cachedAcpModelMemo = new Map<
+    string,
+    { readonly value: string | undefined; readonly at: number }
+  >();
+  private static readonly ACP_MODEL_MEMO_TTL_MS = 5000;
 
   constructor(
     private readonly store: SqliteStore,
@@ -560,6 +566,53 @@ export class AgentService {
     });
   }
 
+  /**
+   * Persists live ACP session model metadata observed during execution so subsequent
+   * TUI renders and restarts immediately display the agent's real active model.
+   */
+  recordLiveAcpModels(acpAgentId: string, state: AcpSessionModelsState): void {
+    if (state.availableModels.length === 0 && !state.currentModelId) return;
+    try {
+      this.acpModelCache.set(acpAgentId, state);
+    } catch {
+      // Non-fatal cache write error
+    }
+    this.cachedAcpModelMemo.delete(acpAgentId);
+  }
+
+  /**
+   * Synchronously resolves an ACP agent's effective default/current model ID (< 2ms,
+   * zero subprocesses) using strict authority order:
+   * 1. Live ACP connection/pool cache for the active session or agent
+   * 2. Authoritative local agent config (when it provides a model list, e.g. codex/opencode/claude-code)
+   * 3. Persistent disk cache (`~/.orc/cache/acp-models.json`, including stale fallback)
+   * 4. Display-only local config fallback (e.g. antigravity settings.json before first live run/probe)
+   */
+  getCachedAcpModelId(acpAgentId: string, sessionId?: string): string | undefined {
+    const live = this.bridge.getCachedAcpModels?.(acpAgentId, sessionId);
+    if (live?.currentModelId) {
+      return live.currentModelId;
+    }
+
+    const now = Date.now();
+    const memo = this.cachedAcpModelMemo.get(acpAgentId);
+    if (memo && now - memo.at < AgentService.ACP_MODEL_MEMO_TTL_MS) {
+      return memo.value;
+    }
+
+    const local = readLocalAcpAgentModels(acpAgentId, this.homeDir);
+    let resolved: string | undefined;
+    if (local && local.availableModels.length > 0 && local.currentModelId) {
+      resolved = local.currentModelId;
+    } else {
+      const disk = this.acpModelCache.get(acpAgentId, Number.POSITIVE_INFINITY);
+      resolved = disk?.currentModelId ?? local?.currentModelId;
+    }
+
+    this.cachedAcpModelMemo.set(acpAgentId, { value: resolved, at: now });
+    return resolved;
+  }
+
   async listAcpModels(
     acpAgentId: string,
     cwd?: string,
@@ -601,11 +654,7 @@ export class AgentService {
     });
 
     if (live.availableModels.length > 0 || live.currentModelId) {
-      try {
-        this.acpModelCache.set(acpAgentId, live);
-      } catch {
-        // Non-fatal cache write error
-      }
+      this.recordLiveAcpModels(acpAgentId, live);
     }
 
     return mergeLocalAndLiveAcpModels(local, live);
