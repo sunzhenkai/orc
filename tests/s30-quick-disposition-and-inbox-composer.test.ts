@@ -267,15 +267,41 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       taskStatus: 'failed',
       outcome: 'failed',
     });
-    expect(failedActions.map((a) => a.id)).toEqual(['retry', 'open', 'ack', 'cancel']);
+    expect(failedActions.map((a) => a.id)).toEqual(['retry', 'open', 'archive', 'ack', 'cancel']);
     expect(failedActions[0]!.recommended).toBe(true);
 
     const completedActions = buildQuickActionsForHandoff({
       taskStatus: 'completed',
       outcome: 'completed',
     });
-    expect(completedActions.map((a) => a.id)).toEqual(['ack', 'open']);
+    expect(completedActions.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
     expect(completedActions[0]!.recommended).toBe(true);
+
+    const cancelledActions = buildQuickActionsForHandoff({
+      taskStatus: 'cancelled',
+      outcome: 'awaiting_action',
+    });
+    expect(cancelledActions.map((a) => a.id)).toEqual(['archive', 'ack', 'open']);
+    expect(cancelledActions[0]!.recommended).toBe(true);
+
+    // Non-ended states (paused / blocked / verifying) do NOT show archive chip in Quick Action Bar
+    const pausedActions = buildQuickActionsForHandoff({
+      taskStatus: 'paused',
+      outcome: 'awaiting_action',
+    });
+    expect(pausedActions.map((a) => a.id)).toEqual(['retry', 'open', 'ack', 'cancel']);
+
+    const blockedActions = buildQuickActionsForHandoff({
+      taskStatus: 'blocked',
+      outcome: 'blocked',
+    });
+    expect(blockedActions.map((a) => a.id)).toEqual(['retry', 'open', 'ack', 'cancel']);
+
+    const verifyingActions = buildQuickActionsForHandoff({
+      taskStatus: 'verifying',
+      outcome: 'awaiting_action',
+    });
+    expect(verifyingActions.map((a) => a.id)).toEqual(['done', 'open', 'ack', 'cancel']);
   });
 
   it('supports Main-Session zero-LLM $do (including autocomplete, single-task shorthand, busy execution) and prevents natural-language miscreation on pending task references', async () => {
@@ -711,7 +737,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         },
       ],
     });
-    expect(completedWithFollowUps.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+    expect(completedWithFollowUps.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open']);
     expect(completedWithFollowUps[0]!.recommended).toBe(true);
     expect(completedWithFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
@@ -724,16 +750,22 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         { id: '2', label: '仅删空壳目录', kind: 'reply', prompt: '仅删空壳目录' },
       ],
     });
-    expect(completedUnstarredFollowUps.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+    expect(completedUnstarredFollowUps.map((a) => a.id)).toEqual([
+      '1',
+      '2',
+      'ack',
+      'archive',
+      'open',
+    ]);
     expect(completedUnstarredFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
-    // Completed with no contextual replies retains exact [ack(recommended), open] baseline
+    // Completed with no contextual replies retains [ack(recommended), archive, open] baseline
     const completedPlain = buildQuickActionsForHandoff({
       taskStatus: 'completed',
       outcome: 'completed',
       contextualReplies: [],
     });
-    expect(completedPlain.map((a) => a.id)).toEqual(['ack', 'open']);
+    expect(completedPlain.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
     expect(completedPlain[0]!.recommended).toBe(true);
 
     // 2. Inline numbered choices inside `需关注与下一步`
@@ -802,7 +834,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       updatedAt: '2026-12-24T16:51:32.669Z',
     };
     const recoveredP1 = resolveEffectiveQuickActions(persistedP1Like);
-    expect(recoveredP1.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+    expect(recoveredP1.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open']);
     expect(recoveredP1.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
     const persistedP3Like = {
@@ -814,8 +846,52 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       followUpHint: p3NoAction,
     };
     const resolvedP3 = resolveEffectiveQuickActions(persistedP3Like);
-    expect(resolvedP3.map((a) => a.id)).toEqual(['ack', 'open']);
+    expect(resolvedP3.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
     expect(resolvedP3[0]!.recommended).toBe(true);
+
+    // Legacy persisted failed handoff without `archive` also gets upgraded transparently while preserving replies
+    const persistedFailed = {
+      ...persistedP3Like,
+      id: 'hof_failed_persisted',
+      taskCode: 'P-4',
+      taskStatus: 'failed' as const,
+      currentTaskStatus: 'failed' as const,
+      outcome: 'failed' as const,
+      quickActions: [
+        { id: '1', label: '切换镜像重试', kind: 'reply' as const, prompt: '切换镜像重试' },
+        { id: 'retry', label: '重试续跑', kind: 'resume' as const },
+        { id: 'open', label: '进任务', kind: 'inspect' as const },
+        { id: 'ack', label: '标已读', kind: 'dismiss' as const },
+        { id: 'cancel', label: '取消', kind: 'cancel' as const },
+      ],
+    };
+    expect(resolveEffectiveQuickActions(persistedFailed).map((a) => a.id)).toEqual([
+      '1',
+      'retry',
+      'open',
+      'archive',
+      'ack',
+      'cancel',
+    ]);
+
+    // Persisted handoff whose task was later cancelled upgrades to [archive(recommended), ack, open]
+    const persistedCancelled = {
+      ...persistedP3Like,
+      id: 'hof_cancelled_persisted',
+      taskCode: 'P-5',
+      taskStatus: 'verifying' as const,
+      currentTaskStatus: 'cancelled' as const,
+      outcome: 'awaiting_action' as const,
+      quickActions: [
+        { id: 'done', label: '验收完成', kind: 'complete' as const },
+        { id: 'open', label: '进任务', kind: 'inspect' as const },
+        { id: 'ack', label: '标已读', kind: 'dismiss' as const },
+        { id: 'cancel', label: '取消', kind: 'cancel' as const },
+      ],
+    };
+    const resolvedCancelled = resolveEffectiveQuickActions(persistedCancelled);
+    expect(resolvedCancelled.map((a) => a.id)).toEqual(['archive', 'ack', 'open']);
+    expect(resolvedCancelled[0]!.recommended).toBe(true);
   });
 
   it('keeps LLM-distilled and nextStep-fallback quick actions on completed tasks and reopens completed tasks when triggered from Task Inbox or $do', async () => {
@@ -940,7 +1016,13 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(p1Task.status).toBe('completed');
         const p1Handoff = app.handoffs.getLatestForTask('P-1')!;
         expect(p1Handoff.outcome).toBe('completed');
-        expect(p1Handoff.quickActions.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+        expect(p1Handoff.quickActions.map((a) => a.id)).toEqual([
+          '1',
+          '2',
+          'ack',
+          'archive',
+          'open',
+        ]);
         expect(mainSummaryCalls[0]).toContain('[1] 批量清理已合入分支');
         expect(mainSummaryCalls[0]).toContain('[2] 联网 fetch 刷新远端');
 
@@ -977,7 +1059,13 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(p2Task.status).toBe('completed');
         const p2Handoff = app.handoffs.getLatestForTask('P-2')!;
         expect(p2Handoff.outcome).toBe('completed');
-        expect(p2Handoff.quickActions.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+        expect(p2Handoff.quickActions.map((a) => a.id)).toEqual([
+          '1',
+          '2',
+          'ack',
+          'archive',
+          'open',
+        ]);
 
         // Trigger `$do P-2 2` with ZERO Main LLM calls -> reopens completed P-2 and runs option 2
         const summaryCallsBeforeDo = mainSummaryCalls.length;
@@ -991,6 +1079,175 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(
           p2Transitions.some((tr) => tr.fromStatus === 'completed' && tr.toStatus === 'running'),
         ).toBe(true);
+      } finally {
+        ctrl.stop();
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('provides archive quick disposition on completed and ended tasks across Inbox Action Bar (a / Enter), $ autocomplete, and Main Session $do', async () => {
+    const dir = await makeTempDir('orc-s30-archive-quick-action-');
+    const busyGate = new Deferred<string>();
+    const mainTurnCalls: string[] = [];
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.input.includes('HOLD_MAIN_BUSY')) {
+        return { text: await busyGate.promise };
+      }
+      mainTurnCalls.push(req.input);
+      return { text: 'ok' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const domain = app.domains.resolve('personal');
+
+      // P-1: completed task
+      const t1 = app.planner.createTask({
+        title: '巡检数据库备份',
+        problem: 'Check DB backup',
+        tier: 'simple',
+      });
+      app.planner.transitionTask(t1.id, 'running', { actor: 'system' });
+      app.planner.completeTask(t1.id, {
+        verificationSummary: '备份校验通过',
+        actor: 'orchestrator',
+      });
+      app.store.createTaskHandoff({
+        domainId: domain.id,
+        taskId: t1.id,
+        taskStatus: 'completed',
+        outcome: 'completed',
+        headline: '数据库备份校验通过',
+        summaryMarkdown: '**结论**：所有数据库备份均正常。',
+        quickActions: buildQuickActionsForHandoff({
+          taskStatus: 'completed',
+          outcome: 'completed',
+        }),
+        summarySource: 'heuristic',
+      });
+
+      // P-2: failed task
+      const t2 = app.planner.createTask({
+        title: '构建远端镜像',
+        problem: 'Build remote image',
+        tier: 'simple',
+      });
+      app.planner.transitionTask(t2.id, 'running', { actor: 'system' });
+      app.planner.transitionTask(t2.id, 'failed', { reason: 'Registry timeout', actor: 'system' });
+      app.store.createTaskHandoff({
+        domainId: domain.id,
+        taskId: t2.id,
+        taskStatus: 'failed',
+        outcome: 'failed',
+        headline: '构建远端镜像失败',
+        summaryMarkdown: '**结论**：Registry 超时。',
+        quickActions: buildQuickActionsForHandoff({
+          taskStatus: 'failed',
+          outcome: 'failed',
+        }),
+        summarySource: 'heuristic',
+      });
+
+      // P-3: verifying (in-progress / non-ended) task -> should NOT have `archive` chip
+      const t3 = app.planner.createTask({
+        title: '重构路由中间件',
+        problem: 'Refactor router middleware',
+        tier: 'simple',
+      });
+      app.planner.transitionTask(t3.id, 'running', { actor: 'system' });
+      app.planner.transitionTask(t3.id, 'verifying', { actor: 'auto_tracker' });
+      app.store.createTaskHandoff({
+        domainId: domain.id,
+        taskId: t3.id,
+        taskStatus: 'verifying',
+        outcome: 'awaiting_action',
+        headline: '本轮修改待验收',
+        summaryMarkdown: '**结论**：已完成初版改动，待确认。',
+        quickActions: buildQuickActionsForHandoff({
+          taskStatus: 'verifying',
+          outcome: 'awaiting_action',
+        }),
+        summarySource: 'heuristic',
+      });
+
+      const term = new MemoryTerminal(132, 36);
+      const ctrl = new OrcTuiController(app, {
+        cwd: dir,
+        terminal: term,
+        autoSummaryOnFinish: false,
+      });
+      try {
+        void ctrl.run();
+        await ctrl.handleSubmit('$switch orchestrator');
+
+        // Open Ctrl+N Task Inbox
+        term.sendInput('\x0e');
+        expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        const inbox = ctrl.getInboxOverlay()!;
+
+        // Navigate to P-3 (verifying): confirm `a:归档` chip is NOT rendered and pressing `a` in Action Bar does not archive it
+        while (inbox.getSelectedHandoff()?.taskCode !== t3.code) {
+          term.sendInput('\x1b[1;5B');
+        }
+        const p3Plain = stripAnsi(inbox.render(120).join('\n'));
+        expect(p3Plain).not.toContain('a:归档');
+        term.sendInput('\x1b[Z'); // Shift+Tab -> Action Bar
+        expect(inbox.getFocusArea()).toBe('actions');
+        term.sendInput('a');
+        expect(app.store.getTaskById(t3.id)?.archivedAt).toBeUndefined();
+        expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        term.sendInput('\x1b[Z'); // Back to composer
+
+        // Navigate to P-1 (completed): confirm `a:归档` chip is visible and layout is width-safe at 72/120 cols
+        while (inbox.getSelectedHandoff()?.taskCode !== t1.code) {
+          term.sendInput('\x1b[1;5B');
+        }
+        for (const width of [72, 120]) {
+          const lines = inbox.render(width);
+          for (const line of lines) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+          }
+          expect(stripAnsi(lines.join('\n'))).toContain('a:归档');
+        }
+
+        // Typing `$` pins `archive` quick disposition at the top of autocomplete for completed P-1
+        term.sendInput('$');
+        await waitFor(() => inbox.getComposerEditor().isShowingAutocomplete());
+        const acPlain = stripAnsi(inbox.render(120).join('\n'));
+        expect(acPlain).toContain('archive');
+        expect(acPlain).toContain('归档');
+        term.sendInput('\x1b');
+        term.sendInput('\x03');
+
+        // Shift+Tab -> Action Bar -> press `a` archives P-1 directly, keeps Inbox open on remaining tasks, and shows inline ok feedback!
+        term.sendInput('\x1b[Z');
+        expect(inbox.getFocusArea()).toBe('actions');
+        expect(stripAnsi(inbox.render(120).join('\n'))).toContain('m/a/v');
+        term.sendInput('a');
+        expect(app.store.getTaskById(t1.id)?.archivedAt).toBeDefined();
+        expect(app.planner.getTask(t1.id).status).toBe('completed');
+        expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        expect(inbox.getFeedback()?.level).toBe('ok');
+        expect(inbox.getFeedback()?.message).toContain(`已归档 ${t1.code}`);
+
+        // Close Inbox and verify Main Session `$do P-2 a` archives failed P-2 with ZERO Main LLM calls even while busy!
+        term.sendInput('\x1b');
+        expect(ctrl.isInboxOverlayOpen()).toBe(false);
+        const callsBefore = mainTurnCalls.length;
+        const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
+        await waitFor(() => ctrl.isBusy());
+        await ctrl.handleSubmit(`$do ${t2.code} a 暂时搁置`);
+        expect(mainTurnCalls.length).toBe(callsBefore);
+        expect(app.store.getTaskById(t2.id)?.archivedAt).toBeDefined();
+        expect(app.planner.getTask(t2.id).status).toBe('failed');
+        expect(app.handoffs.listPending('personal').map((h) => h.taskCode)).toEqual([t3.code]);
+
+        busyGate.resolve('main done');
+        await busyPromise;
       } finally {
         ctrl.stop();
       }

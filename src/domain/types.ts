@@ -425,6 +425,7 @@ export type TaskHandoffDeliveryState = (typeof TASK_HANDOFF_DELIVERY_STATES)[num
 export const TASK_QUICK_ACTION_KINDS = [
   'reply',
   'complete',
+  'archive',
   'resume',
   'inspect',
   'dismiss',

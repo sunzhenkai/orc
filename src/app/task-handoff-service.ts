@@ -380,6 +380,12 @@ export function buildQuickActionsForHandoff(args: {
         ...(!hasRecReply && contextual.length === 0 ? { recommended: true } : {}),
       },
       {
+        id: 'archive',
+        label: '归档',
+        kind: 'archive',
+        description: '归档任务并移出待处置列表',
+      },
+      {
         id: 'open',
         label: '进任务',
         kind: 'inspect',
@@ -388,9 +394,33 @@ export function buildQuickActionsForHandoff(args: {
     ];
   }
 
+  if (args.taskStatus === 'cancelled') {
+    return [
+      {
+        id: 'archive',
+        label: '归档',
+        kind: 'archive',
+        description: '归档已取消任务并移出待处置列表',
+        recommended: true,
+      },
+      {
+        id: 'ack',
+        label: '标已读',
+        kind: 'dismiss',
+        description: '从待处置列表移除（任务已取消）',
+      },
+      {
+        id: 'open',
+        label: '进任务',
+        kind: 'inspect',
+        description: '切入任务完整会话查看详情',
+      },
+    ];
+  }
+
+  const isFailed = args.outcome === 'failed' || args.taskStatus === 'failed';
   const isFailedOrPaused =
-    args.outcome === 'failed' ||
-    args.taskStatus === 'failed' ||
+    isFailed ||
     args.taskStatus === 'paused' ||
     args.outcome === 'blocked' ||
     args.taskStatus === 'blocked';
@@ -413,6 +443,16 @@ export function buildQuickActionsForHandoff(args: {
         kind: 'inspect',
         description: '切入任务完整会话查看报错与上下文',
       },
+      ...(isFailed
+        ? [
+            {
+              id: 'archive',
+              label: '归档',
+              kind: 'archive' as const,
+              description: '归档失败任务并移出待处置列表',
+            },
+          ]
+        : []),
       {
         id: 'ack',
         label: '标已读',
@@ -459,10 +499,20 @@ export function buildQuickActionsForHandoff(args: {
   ];
 }
 
+function isEndedHandoffState(handoff: TaskHandoffView): boolean {
+  return (
+    handoff.outcome === 'completed' ||
+    handoff.currentTaskStatus === 'completed' ||
+    handoff.outcome === 'failed' ||
+    handoff.currentTaskStatus === 'failed' ||
+    handoff.currentTaskStatus === 'cancelled'
+  );
+}
+
 /**
  * Returns the persisted `quickActions` for a handoff, or synthesizes an equivalent list
- * on the fly for pre-v7 SQLite rows, minimal test fixtures, and legacy completed handoffs
- * whose persisted actions omitted contextual replies present in their follow-up summary.
+ * on the fly for pre-v7 SQLite rows, minimal test fixtures, legacy completed handoffs
+ * whose persisted actions omitted contextual replies, and ended handoffs lacking `archive`.
  */
 export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly TaskQuickAction[] {
   const recoverFromSummary = (preferFollowUpOnly: boolean): TaskQuickAction[] => {
@@ -474,11 +524,11 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
   };
 
   if (handoff.quickActions && handoff.quickActions.length > 0) {
-    const hasReplyAction = handoff.quickActions.some((a) => a.kind === 'reply');
-    if (
-      !hasReplyAction &&
-      (handoff.outcome === 'completed' || handoff.currentTaskStatus === 'completed')
-    ) {
+    const existingReplies = handoff.quickActions.filter((a) => a.kind === 'reply');
+    const hasReplyAction = existingReplies.length > 0;
+    const isCompleted =
+      handoff.outcome === 'completed' || handoff.currentTaskStatus === 'completed';
+    if (!hasReplyAction && isCompleted) {
       const recoveredReplies = recoverFromSummary(true);
       if (recoveredReplies.length > 0) {
         return buildQuickActionsForHandoff({
@@ -487,6 +537,14 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
           contextualReplies: recoveredReplies,
         });
       }
+    }
+    const hasArchiveAction = handoff.quickActions.some((a) => a.kind === 'archive');
+    if (isEndedHandoffState(handoff) && !hasArchiveAction) {
+      return buildQuickActionsForHandoff({
+        taskStatus: handoff.currentTaskStatus,
+        outcome: handoff.outcome,
+        contextualReplies: existingReplies,
+      });
     }
     return handoff.quickActions;
   }
@@ -604,7 +662,7 @@ function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
     return '任务受阻待拍板：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接回复补充信息。';
   }
   if (outcome === 'completed') {
-    return '任务已完成：可在主会话用 $do 标已读，或按 Ctrl+N 查看详情。';
+    return '任务已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。';
   }
   if (task.status === 'plan_ready') {
     return '方案已就绪（任务未结束）：可在主会话用 $do 进任务审批，或按 Ctrl+N 直接对话。';
@@ -623,6 +681,7 @@ export function formatOutcomeLabelZh(outcome: TaskHandoffOutcome, taskStatus: Ta
     default:
       if (taskStatus === 'plan_ready') return '方案待审';
       if (taskStatus === 'paused') return '本轮暂停·待续';
+      if (taskStatus === 'cancelled') return '已取消';
       return '本轮结束·待处置';
   }
 }
@@ -1045,7 +1104,7 @@ export class TaskHandoffService {
       '你是 orc 任务结果的人话简报提炼器。将后台任务的原始输出整理成面向主会话用户的清晰、完整、准确简体中文汇报。',
       '严格要求：',
       '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"核心结论，说清做完了什么/卡在哪与关键量化结果","outputs":["具体方案档位、改动明细、关键数字或文件路径，尽量保留关键选项，无则空数组"],"nextStep":"需要用户关注的风险、待确认选项或建议下一步，无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台任务的明确指令","recommended":true}]}。',
-      '2. quickActions 最多 3 项：即使任务当前状态为 completed，只要原始输出中存在具体可执行的后续操作建议、清理/拉取/提交/修复动作或需要用户选择/拍板的选项，都应提炼为可点选的 quickActions（仅在确实“无需处置”且没有具体建议下一步时才输出空数组 []）；不要编造“验收完成/标已读/取消”等通用按钮（系统会自动附加）。',
+      '2. quickActions 最多 3 项：即使任务当前状态为 completed，只要原始输出中存在具体可执行的后续操作建议、清理/拉取/提交/修复动作或需要用户选择/拍板的选项，都应提炼为可点选的 quickActions（仅在确实“无需处置”且没有具体建议下一步时才输出空数组 []）；不要编造“验收完成/标已读/归档/取消”等通用按钮（系统会自动附加）。',
       '3. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
     ].join('\n');
 

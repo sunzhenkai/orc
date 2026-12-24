@@ -76,6 +76,12 @@ export type TaskInboxAction =
       readonly summary?: string;
     }
   | {
+      readonly type: 'archive_task';
+      readonly handoffId: string;
+      readonly taskCode: string;
+      readonly reason?: string;
+    }
+  | {
       readonly type: 'reply_task';
       readonly handoffId: string;
       readonly taskCode: string;
@@ -175,6 +181,8 @@ function actionIcon(action: TaskQuickAction): string {
       return action.recommended ? '★' : '▸';
     case 'complete':
       return '✓';
+    case 'archive':
+      return '↓';
     case 'resume':
       return '↻';
     case 'inspect':
@@ -192,6 +200,8 @@ function actionKeyHint(action: TaskQuickAction): string {
       return action.id;
     case 'complete':
       return 'd';
+    case 'archive':
+      return 'a';
     case 'resume':
       return 'r';
     case 'inspect':
@@ -227,6 +237,9 @@ function formatActionChip(
   }
   if (action.recommended) {
     return palette.subtle(`[`) + palette.bold(palette.task(text)) + palette.subtle(`]`);
+  }
+  if (action.kind === 'archive') {
+    return palette.subtle(`[`) + palette.warn(text) + palette.subtle(`]`);
   }
   if (action.kind === 'inspect') {
     return palette.subtle(`[`) + palette.info(text) + palette.subtle(`]`);
@@ -572,6 +585,13 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           taskCode: selected.taskCode,
         });
         return;
+      case 'archive':
+        this.onAction({
+          type: 'archive_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
       case 'resume':
         this.onAction({
           type: 'resume_task',
@@ -619,7 +639,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const cmd = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
       const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
 
-      // Direct match against current handoff's quick action ID (e.g. `$1`, `$2`, `$done`, `$retry`, `$open`, `$ack`, `$cancel`)
+      // Direct match against current handoff's quick action ID (e.g. `$1`, `$2`, `$done`, `$archive`, `$retry`, `$open`, `$ack`, `$cancel`)
       const actions = resolveEffectiveQuickActions(selected);
       const matchedQuick = actions.find((a) => a.id.toLowerCase() === cmd);
       if (matchedQuick) {
@@ -629,6 +649,15 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             taskCode: selected.taskCode,
             summary: rest,
+          });
+          return;
+        }
+        if (matchedQuick.kind === 'archive' && rest) {
+          this.onAction({
+            type: 'archive_task',
+            handoffId: selected.id,
+            taskCode: selected.taskCode,
+            reason: rest,
           });
           return;
         }
@@ -948,7 +977,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (data === 'a' || data === 'A') {
-        this.onAction({ type: 'digest_all' });
+        const archiveAction = actions.find((act) => act.kind === 'archive');
+        if (archiveAction) {
+          this.executeQuickAction(selected, archiveAction);
+        }
         return;
       }
       return;
@@ -1033,8 +1065,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const prefix = barFocused
       ? palette.bold(palette.task('▸ 快捷处置 '))
       : palette.muted('快捷处置 ');
+    const actionKeys = actions.map(actionKeyHint).join('/');
     const hintSuffix = barFocused
-      ? palette.subtle('  ←→/↵ · d/r/v/m/x · Shift+Tab 回输入')
+      ? palette.subtle(`  ←→/↵ · ${actionKeys} · Shift+Tab 回输入`)
       : palette.subtle('  (Shift+Tab)');
 
     const chips = actions.map((action, idx) =>
@@ -1400,9 +1433,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         : count > 1
           ? palette.muted('Ctrl+↑↓ 切任务 · PgUp/Dn 滚屏 · Esc 关闭')
           : palette.muted('PgUp/Dn 滚屏 · Ctrl+O 上下文 · Esc 关闭');
+    const footerActionKeys = resolveEffectiveQuickActions(selected).map(actionKeyHint).join('/');
     const leftFooter =
       this.focusArea === 'actions'
-        ? palette.task(`快捷处置焦点 (${selected.taskCode}) · ←→/Enter 或 1-3/d/r/v/m/x · Shift+Tab 回输入框`)
+        ? palette.task(
+            `快捷处置焦点 (${selected.taskCode}) · ←→/Enter 或 ${footerActionKeys} · Shift+Tab 回输入框`,
+          )
         : palette.subtle(
             `对话 ${selected.taskCode} · 敲 $ 快捷处置/命令 · Shift+Tab 动作条 · Ctrl+O 展开上下文`,
           );
