@@ -337,9 +337,10 @@ export class TaskSidebarComponent implements Component, Focusable {
               ? ` · sub ${focusedRow.completedSubtasks}/${focusedRow.totalSubtasks}`
               : '';
           const permPart = t.permissionMode ? ` · ${t.permissionMode}` : '';
-          const chkPart = focusedRow.latestCheckpoint
-            ? ` · ${sanitizeInlineText(focusedRow.latestCheckpoint.stage)}`
+          const stageLabel = focusedRow.latestCheckpoint
+            ? sanitizeInlineText(focusedRow.latestCheckpoint.stage)
             : '';
+          const chkPart = stageLabel && stageLabel !== t.status ? ` · ${stageLabel}` : '';
           const detail = `${t.status}${subPart}${permPart}${chkPart}`;
           lines.push(fitWidth(palette.subtle(detail), innerWidth));
         }
