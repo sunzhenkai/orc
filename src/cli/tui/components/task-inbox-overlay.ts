@@ -17,12 +17,15 @@ import {
 } from '../../../app/task-handoff-service.js';
 import type { TaskHandoffView, TaskQuickAction } from '../../../domain/types.js';
 import { COMMAND_INVOKE_PREFIX } from '../commands.js';
+import {
+  buildInboxMarkdownTheme,
+  renderInboxSummaryLines,
+} from '../inbox-summary-formatter.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
 import {
   buildEditorTheme,
   buildEmbeddedBorderLine,
-  buildMarkdownTheme,
   fitWidth,
   formatDurationMs,
   formatRelativeTime,
@@ -98,7 +101,7 @@ export type TaskInboxAction =
       readonly rawInput: string;
     };
 
-const mdTheme = buildMarkdownTheme();
+const mdTheme = buildInboxMarkdownTheme();
 
 function outcomeIcon(h: TaskHandoffView): string {
   switch (h.outcome) {
@@ -272,6 +275,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private focusArea: TaskInboxFocusArea = 'composer';
   private selectedActionIdx = 0;
   private mdCache: { readonly key: string; readonly component: Markdown } | undefined;
+  private summaryLinesCache: { readonly key: string; readonly lines: readonly string[] } | undefined;
   private maxHeightProvider: (() => number) | undefined;
   private _focused = false;
   private skillNames = new Set<string>();
@@ -415,6 +419,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   invalidate(): void {
     this.mdCache?.component.invalidate();
+    this.summaryLinesCache = undefined;
     this.editor.invalidate();
   }
 
@@ -547,7 +552,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
   }
 
-  private cycleViewMode(): void {
+  private cycleViewMode(step: 1 | -1 = 1): void {
     const selected = this.getSelectedHandoff();
     if (!selected) return;
     const resolved = this.resolveDetailMarkdown(selected);
@@ -556,9 +561,36 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (resolved.hasContext) available.push('context');
     if (available.length <= 1) return;
     const curIdx = available.indexOf(resolved.activeMode);
-    const nextMode = available[(curIdx + 1) % available.length]!;
+    const nextMode = available[(curIdx + step + available.length) % available.length]!;
     this.viewMode = nextMode;
     this.detailScrollOffset = 0;
+    this.feedback = undefined;
+    this.onChange();
+  }
+
+  private setViewMode(target: TaskInboxDetailView): void {
+    const selected = this.getSelectedHandoff();
+    if (!selected) return;
+    const resolved = this.resolveDetailMarkdown(selected);
+    if (target === 'full' && !resolved.hasDistinctFullReply) {
+      this.feedback = {
+        level: 'info',
+        message: '当前任务无独立完整回复（简报已包含全部回复内容）。',
+      };
+      this.onChange();
+      return;
+    }
+    if (target === 'context' && !resolved.hasContext) {
+      this.feedback = {
+        level: 'info',
+        message: '当前任务暂无更多任务上下文。',
+      };
+      this.onChange();
+      return;
+    }
+    this.viewMode = target;
+    this.detailScrollOffset = 0;
+    this.feedback = undefined;
     this.onChange();
   }
 
@@ -674,7 +706,38 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         });
         return;
       }
-      if (cmd === 'open' || cmd === 'view' || cmd === 'inspect') {
+      if (cmd === 'view') {
+        const arg = rest.toLowerCase();
+        if (!arg || arg === 'next' || arg === 'cycle') {
+          this.cycleViewMode(1);
+        } else if (arg === 'summary' || arg === 'brief' || arg === '简报') {
+          this.setViewMode('summary');
+        } else if (arg === 'full' || arg === 'reply' || arg === '完整' || arg === '完整回复') {
+          this.setViewMode('full');
+        } else if (arg === 'context' || arg === 'ctx' || arg === '上下文' || arg === '任务上下文') {
+          this.setViewMode('context');
+        } else {
+          this.feedback = {
+            level: 'warn',
+            message: '用法：$view [summary|full|context]（或按 Ctrl+O / 空框 ←→ 切换视图）',
+          };
+          this.onChange();
+        }
+        return;
+      }
+      if (cmd === 'summary' || cmd === 'brief' || cmd === '简报') {
+        this.setViewMode('summary');
+        return;
+      }
+      if (cmd === 'full' || cmd === 'reply' || cmd === '完整回复') {
+        this.setViewMode('full');
+        return;
+      }
+      if (cmd === 'ctx' || cmd === '任务上下文' || (cmd === 'context' && !rest)) {
+        this.setViewMode('context');
+        return;
+      }
+      if (cmd === 'open' || cmd === 'inspect') {
         this.onAction({
           type: 'inspect_task',
           handoffId: selected.id,
@@ -778,24 +841,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       activeMode = 'summary';
     }
 
-    let markdown =
+    const markdown =
       activeMode === 'full'
         ? fullReply!
         : activeMode === 'context'
           ? contextMd!
           : selected.summaryMarkdown;
-
-    if (
-      activeMode === 'summary' &&
-      selected.artifacts.length > 0 &&
-      !selected.summaryMarkdown.includes(selected.artifacts[0]!)
-    ) {
-      const artifactLinks = selected.artifacts
-        .slice(0, 8)
-        .map((a) => `\`${a}\``)
-        .join(', ');
-      markdown = `${markdown}\n\n**产物**：${artifactLinks}`;
-    }
 
     return { markdown, hasDistinctFullReply, hasContext, activeMode };
   }
@@ -1027,6 +1078,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         this.setFocusArea('actions');
         return;
       }
+      if (matchesKey(data, 'left')) {
+        this.cycleViewMode(-1);
+        return;
+      }
+      if (matchesKey(data, 'right')) {
+        this.cycleViewMode(1);
+        return;
+      }
       if (matchesKey(data, 'up')) {
         if (count > 1) {
           this.selectIndex((this.selectedIdx - 1 + count) % count);
@@ -1067,7 +1126,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       : palette.muted('快捷处置 ');
     const actionKeys = actions.map(actionKeyHint).join('/');
     const hintSuffix = barFocused
-      ? palette.subtle(`  ←→/↵ · ${actionKeys} · Shift+Tab 回输入`)
+      ? palette.subtle(`  ←→/↵ · e 切视图 · ${actionKeys} · Shift+Tab 回输入`)
       : palette.subtle('  (Shift+Tab)');
 
     const chips = actions.map((action, idx) =>
@@ -1178,7 +1237,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     const bottomLeft = palette.subtle('Enter 后台继续 · Shift+Enter 换行');
-    const bottomRight = palette.subtle('Ctrl+O 上下文 · PgUp/Dn 滚屏');
+    const bottomRight = palette.subtle('Ctrl+O 切简报/完整 · PgUp/Dn 滚屏');
     out.push(
       buildEmbeddedBorderLine({
         width: safeInner,
@@ -1311,10 +1370,33 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       ...composerLines,
     ];
 
-    // Render scrollable Markdown context detail
-    const cacheKey = `${selected.id}:${detail.activeMode}:${detail.markdown}`;
-    const md = this.getMarkdownComponent(cacheKey, detail.markdown);
-    const renderedDetailLines = md.render(innerWidth);
+    // Render scrollable detail lines (structured semantic summary view vs Markdown full/context view)
+    let renderedDetailLines: string[];
+    if (detail.activeMode === 'summary') {
+      const quickActions = resolveEffectiveQuickActions(selected);
+      const replyKey = quickActions
+        .filter((a) => a.kind === 'reply')
+        .map((a) => `${a.id}:${a.label}:${a.description ?? ''}:${a.recommended ? '1' : '0'}`)
+        .join('|');
+      const noColorKey = Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb' ? '1' : '0';
+      const summaryCacheKey = `${selected.id}:${innerWidth}:${noColorKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
+      if (this.summaryLinesCache && this.summaryLinesCache.key === summaryCacheKey) {
+        renderedDetailLines = [...this.summaryLinesCache.lines];
+      } else {
+        renderedDetailLines = renderInboxSummaryLines({
+          summaryMarkdown: selected.summaryMarkdown,
+          artifacts: selected.artifacts,
+          quickActions,
+          width: innerWidth,
+          markdownTheme: mdTheme,
+        });
+        this.summaryLinesCache = { key: summaryCacheKey, lines: [...renderedDetailLines] };
+      }
+    } else {
+      const cacheKey = `${selected.id}:${detail.activeMode}:${detail.markdown}`;
+      const md = this.getMarkdownComponent(cacheKey, detail.markdown);
+      renderedDetailLines = md.render(innerWidth);
+    }
     while (
       renderedDetailLines.length > 1 &&
       visibleWidth(renderedDetailLines[renderedDetailLines.length - 1]!.trim()) === 0
@@ -1362,7 +1444,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.detailScrollOffset + visibleContentRows,
     );
 
-    // Build detail header with 3-view tabs + scroll progress
+    // Build detail header with 3-view tabs, explicit shortcut hint & scroll progress
     const durTag = selected.durationMs > 0 ? ` · ${formatDurationMs(selected.durationMs)}` : '';
     const summarizedBadge = selected.digestedSessionId ? ` ${palette.emeraldPill(' 已总结 ')}` : '';
     const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.taskCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.taskTitle)))}${summarizedBadge} ${palette.muted(`(${selected.currentTaskStatus}${durTag})`)}`;
@@ -1386,14 +1468,49 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             `${this.detailScrollOffset + 1}-${Math.min(totalDetailLines, this.detailScrollOffset + slice.length)}/${totalDetailLines} 行`,
           )
         : palette.subtle(`${totalDetailLines} 行`);
-    const detailRight =
+    const isEmptyComposer = this.focusArea === 'composer' && this.editor.getText().length === 0;
+    const switchHintShort =
+      this.focusArea === 'actions'
+        ? 'Ctrl+O/e'
+        : isEmptyComposer
+          ? 'Ctrl+O/←→'
+          : 'Ctrl+O';
+    const switchHintLong = `${switchHintShort} 切换`;
+    const tabsInline = tabParts.join(' ');
+    const detailRightFull =
       tabParts.length > 1
-        ? `${tabParts.join(' ')} ${palette.subtle('·')} ${lineMeta}`
+        ? `${tabsInline} ${palette.muted(`(${switchHintShort})`)} ${palette.subtle('·')} ${lineMeta}`
+        : lineMeta;
+    const detailRightCompact =
+      tabParts.length > 1
+        ? `${tabsInline} ${palette.muted('(Ctrl+O)')} ${palette.subtle('·')} ${lineMeta}`
         : lineMeta;
 
-    lines.push(joinLeftRight(detailLeft, detailRight, innerWidth));
-    if (headerReserve >= 2) {
-      lines.push('');
+    if (tabParts.length <= 1) {
+      lines.push(joinLeftRight(detailLeft, lineMeta, innerWidth));
+      if (headerReserve >= 2) {
+        lines.push('');
+      }
+    } else if (visibleWidth(detailRightFull) + 28 <= innerWidth) {
+      lines.push(joinLeftRight(detailLeft, detailRightFull, innerWidth));
+      if (headerReserve >= 2) {
+        lines.push('');
+      }
+    } else if (headerReserve >= 2) {
+      lines.push(fitWidth(detailLeft, innerWidth));
+      const tabStripWithHint = `${palette.subtle('视图 ')}${tabsInline} ${palette.muted(`(${switchHintLong})`)}`;
+      const tabStripCompact = `${tabsInline} ${palette.muted('(Ctrl+O)')}`;
+      const stripLeft =
+        visibleWidth(tabStripWithHint) + visibleWidth(lineMeta) + 2 <= innerWidth
+          ? tabStripWithHint
+          : tabStripCompact;
+      lines.push(joinLeftRight(stripLeft, lineMeta, innerWidth));
+    } else {
+      const compactRight =
+        visibleWidth(detailRightCompact) + 18 <= innerWidth
+          ? detailRightCompact
+          : `${tabsInline} ${palette.muted('(Ctrl+O)')}`;
+      lines.push(joinLeftRight(detailLeft, compactRight, innerWidth));
     }
 
     const renderedBodyBlock: string[] = [];
@@ -1412,7 +1529,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const remBelow = Math.max(0, totalDetailLines - (this.detailScrollOffset + slice.length));
       renderedBodyBlock.push(
         fitWidth(
-          palette.subtle(`▼ 下方还有 ${remBelow} 行（PgDn / Shift+↓ 下滚 · Ctrl+O 更多上下文）`),
+          palette.subtle(`▼ 下方还有 ${remBelow} 行（PgDn / Shift+↓ 下滚 · Ctrl+O 切完整回复/上下文）`),
           innerWidth,
         ),
       );
@@ -1429,18 +1546,18 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const leftTitle = `${palette.amberPill(' ✦ Task Inbox ')} ${palette.muted(`${count} 待处置 · ${this.data.domainSlug}${sumHint}`)}${busyHint}`;
     const rightTitle =
       safeWidth < 86
-        ? palette.muted('Ctrl+↑↓ · PgUp/Dn · Esc')
+        ? palette.muted('Ctrl+O 切视图 · PgUp/Dn · Esc')
         : count > 1
-          ? palette.muted('Ctrl+↑↓ 切任务 · PgUp/Dn 滚屏 · Esc 关闭')
-          : palette.muted('PgUp/Dn 滚屏 · Ctrl+O 上下文 · Esc 关闭');
+          ? palette.muted('Ctrl+↑↓ 切任务 · Ctrl+O 切视图 · PgUp/Dn · Esc')
+          : palette.muted('PgUp/Dn 滚屏 · Ctrl+O 切视图 · Esc 关闭');
     const footerActionKeys = resolveEffectiveQuickActions(selected).map(actionKeyHint).join('/');
     const leftFooter =
       this.focusArea === 'actions'
         ? palette.task(
-            `快捷处置焦点 (${selected.taskCode}) · ←→/Enter 或 ${footerActionKeys} · Shift+Tab 回输入框`,
+            `快捷处置焦点 (${selected.taskCode}) · ←→/Enter 或 ${footerActionKeys} · e/Ctrl+O 切视图 · Shift+Tab 回输入框`,
           )
         : palette.subtle(
-            `对话 ${selected.taskCode} · 敲 $ 快捷处置/命令 · Shift+Tab 动作条 · Ctrl+O 展开上下文`,
+            `对话 ${selected.taskCode} · 敲 $ 快捷处置/命令 · Shift+Tab 动作条 · Ctrl+O/←→ 切简报/完整回复`,
           );
 
     return renderPanel({

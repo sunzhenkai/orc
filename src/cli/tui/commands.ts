@@ -496,6 +496,44 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         }
       }
 
+      const inboxViewCommands: readonly {
+        readonly value: string;
+        readonly label: string;
+        readonly description: string;
+      }[] = [
+        {
+          value: 'view',
+          label: 'view  切换视图',
+          description: '[视图] 循环切换 简报 / 完整回复 / 任务上下文（快捷键 Ctrl+O / 空框 ←→）',
+        },
+        {
+          value: 'full',
+          label: 'full  完整回复',
+          description: '[视图] 切换到完整回复视图（快捷键 Ctrl+O）',
+        },
+        {
+          value: 'summary',
+          label: 'summary  简报',
+          description: '[视图] 切回结构化简报视图（快捷键 Ctrl+O）',
+        },
+        {
+          value: 'ctx',
+          label: 'ctx  任务上下文',
+          description: '[视图] 切换到任务概览与近期对话视图（快捷键 Ctrl+O，或 $view context）',
+        },
+      ];
+      for (const vc of inboxViewCommands) {
+        if (seenNames.has(vc.value)) continue;
+        seenNames.add(vc.value);
+        slashItems.push({
+          value: vc.value,
+          label: vc.label,
+          description: vc.description,
+          kind: 'command',
+          autoSubmitOnConfirm: true,
+        });
+      }
+
       const visibleCommands = ORC_SLASH_COMMANDS.filter(
         (cmd) =>
           INBOX_ALLOWED_GLOBAL_COMMANDS.has(cmd.name) &&

@@ -1,0 +1,617 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
+import { afterEach, describe, expect, it } from 'vitest';
+import type {
+  AgentExecutionPort,
+  ExecuteAgentRequest,
+  ExecuteAgentResponse,
+} from '../src/adapters/harnix/bridge.js';
+import { createOrcApp } from '../src/app/orc-app.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { OrcTuiController } from '../src/cli/tui/app.js';
+import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
+import {
+  TaskInboxOverlayComponent,
+  type TaskInboxAction,
+} from '../src/cli/tui/components/task-inbox-overlay.js';
+import {
+  parseStructuredDispositionBullet,
+  renderInboxSummaryLines,
+  tryExtractLegacyDispositionBullet,
+} from '../src/cli/tui/inbox-summary-formatter.js';
+import { palette } from '../src/cli/tui/theme.js';
+import type { TaskHandoffView } from '../src/domain/types.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  for (const dir of tempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+class FakeBridge implements AgentExecutionPort {
+  constructor(
+    private readonly handler: (
+      req: ExecuteAgentRequest,
+    ) => Promise<{ text: string; thinking?: string }> | { text: string; thinking?: string },
+  ) {}
+
+  async execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
+    const out = await this.handler(request);
+    return {
+      result: {
+        text: out.text,
+        thinking: out.thinking ?? '',
+        toolCalls: [],
+        usage: { inputTokens: 16, outputTokens: 16, totalTokens: 32 },
+      },
+      warnings: [],
+    };
+  }
+
+  async closeSession(): Promise<void> {}
+  async closeAll(): Promise<void> {}
+}
+
+class MemoryTerminal implements Terminal {
+  columns: number;
+  rows: number;
+  kittyProtocolActive = false;
+  private onInput?: (data: string) => void;
+
+  constructor(columns = 136, rows = 36) {
+    this.columns = columns;
+    this.rows = rows;
+  }
+
+  start(onInput: (data: string) => void, _onResize: () => void): void {
+    this.onInput = onInput;
+  }
+
+  stop(): void {}
+  async drainInput(): Promise<void> {}
+  write(_data: string): void {}
+  moveBy(_lines: number): void {}
+  hideCursor(): void {}
+  showCursor(): void {}
+  clearLine(): void {}
+  clearFromCursor(): void {}
+  clearScreen(): void {}
+  setTitle(_title: string): void {}
+  setProgress(_active: boolean): void {}
+
+  sendInput(data: string): void {
+    this.onInput?.(data);
+  }
+}
+
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, '')
+    .replace(/\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)/gu, '');
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error('Timed out waiting for condition');
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+function seedProvider(app: ReturnType<typeof createOrcApp>): void {
+  app.agents.addProvider({
+    id: 'openai',
+    name: 'OpenAI',
+    kind: 'openai-compatible',
+    baseUrl: 'https://api.example.com/v1',
+    defaultModel: 'gpt-4o',
+    models: ['gpt-4o'],
+    apiKey: 'unit-test-key',
+  });
+}
+
+function makeHandoffFixture(overrides: Partial<TaskHandoffView> = {}): TaskHandoffView {
+  return {
+    id: 'hof_s33_1',
+    domainId: 'dom_1',
+    taskId: 'tsk_s33_1',
+    taskCode: 'P-5',
+    taskTitle: '使用 grepom 检查 dirty 仓库，给出处理方案',
+    taskTier: 'simple',
+    taskStatus: 'completed',
+    currentTaskStatus: 'completed',
+    outcome: 'completed',
+    headline: '扫描 130 仓发现 4 个 dirty 仓并给出处理方案',
+    summaryMarkdown: '**结论**：扫描完成。',
+    artifacts: [],
+    followUpHint: '',
+    quickActions: [
+      { id: 'ack', label: '标已读', kind: 'dismiss', recommended: true },
+      { id: 'open', label: '进任务', kind: 'inspect' },
+    ],
+    summarySource: 'llm',
+    deliveryState: 'pending',
+    digestedSessionId: 'ses_main',
+    durationMs: 155_000,
+    createdAt: '2026-12-25T01:51:00.000Z',
+    updatedAt: '2026-12-25T01:51:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switching', () => {
+  it('distills structured dispositions into **处置方案** while keeping backward compatibility and replacing stale `按 e` hints with Ctrl+O', async () => {
+    const dir = await makeTempDir('orc-s33-distill-');
+    const capturedPrompts: string[] = [];
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        capturedPrompts.push(req.systemPrompt);
+        if (req.input.includes('DIRTY_SCAN')) {
+          return {
+            text: JSON.stringify({
+              headline: '130 仓扫描完成：4 个 dirty 仓已分类给方案',
+              conclusion: '共扫描 130 仓（116 clean / 10 not cloned / 4 dirty），仅 1 仓需保留提交。',
+              dispositions: [
+                {
+                  target: 'solo-skills (main behind 5, dirty 11)',
+                  tag: '建议保留提交',
+                  action: '先 `git stash -u` && `git pull --ff-only` && `git stash pop`，复跑单测后推送',
+                  reason: '包含 skill-upgrader 8 处正式改动',
+                },
+                {
+                  target: 'vanta (main behind 7, dirty 2)',
+                  tag: '建议丢弃',
+                  action: '`git checkout -- server/uv.lock && rm -rf tools/qmt-relay/__pycache__ && git pull --ff-only`',
+                  reason: '仅镜像域名改写与未忽略编译缓存',
+                },
+                {
+                  target: 'hela (master behind 16, dirty 1)',
+                  stance: '待二选一',
+                  action: '① 丢弃并 `git pull --ff-only`；② 保留则 stash 后 pull 并提交',
+                  reason: '仅单测抽取辅助函数',
+                },
+              ],
+              outputs: ['本次为纯本地只读扫描，未请求远端 API'],
+              nextStep: '请确认要执行哪些仓，尤其是 hela 选丢弃还是保留。',
+              quickActions: [
+                {
+                  label: '先清理 vanta',
+                  prompt: '执行 vanta 丢弃清理并 pull --ff-only',
+                  description: '清理 vanta 的 uv.lock 与 __pycache__ 后快进拉取',
+                  recommended: true,
+                },
+              ],
+            }),
+          };
+        }
+        // Trigger fallback on long code output
+        throw new Error('Force heuristic fallback');
+      }
+
+      if (req.input.includes('DIRTY_SCAN')) {
+        return {
+          text: `## DIRTY_SCAN 扫描结果\n${'详细输出 '.repeat(80)}`,
+        };
+      }
+      if (req.input.includes('LONG_CODE_FALLBACK')) {
+        const longCode = Array.from({ length: 18 }, (_, i) => `echo line_${i + 1}`).join('\n');
+        return {
+          text: `## 长代码输出\n\`\`\`bash\n${longCode}\n\`\`\`\n${'长说明正文 '.repeat(600)}`,
+        };
+      }
+      return { text: 'ok' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+
+      const h1 = app.backgroundTasks.dispatchTaskTurn({
+        title: '检查 dirty 仓库',
+        input: 'DIRTY_SCAN',
+        tier: 'simple',
+      });
+      await h1.promise;
+
+      expect(capturedPrompts[0]).toContain('dispositions');
+      const hof1 = app.handoffs.getLatestForTask(h1.task.id)!;
+      expect(hof1.summarySource).toBe('llm');
+      expect(hof1.summaryMarkdown).toContain('**结论**：');
+      expect(hof1.summaryMarkdown).toContain('**处置方案**：');
+      expect(hof1.summaryMarkdown).toContain('**solo-skills (main behind 5, dirty 11)** [建议保留提交]：');
+      expect(hof1.summaryMarkdown).toContain('— 依据：包含 skill-upgrader 8 处正式改动');
+      expect(hof1.summaryMarkdown).toContain('**hela (master behind 16, dirty 1)** [待二选一]：');
+      expect(hof1.summaryMarkdown).toContain('**关键产出**：');
+      expect(hof1.summaryMarkdown).toContain('**需关注与下一步**：');
+      expect(hof1.summaryMarkdown.indexOf('**处置方案**：')).toBeLessThan(
+        hof1.summaryMarkdown.indexOf('**关键产出**：'),
+      );
+
+      // Heuristic truncation / code folding now advertises Ctrl+O instead of stale `按 e`
+      const h2 = app.backgroundTasks.dispatchTaskTurn({
+        title: '长代码启发式截断',
+        input: 'LONG_CODE_FALLBACK',
+        tier: 'simple',
+      });
+      await h2.promise;
+      const hof2 = app.handoffs.getLatestForTask(h2.task.id)!;
+      expect(hof2.summarySource).toBe('heuristic');
+      expect(hof2.summaryMarkdown).toContain('按 Ctrl+O 切换完整回复');
+      expect(hof2.summaryMarkdown).not.toContain('按 e 展开完整回复');
+      expect(hof2.summaryMarkdown).not.toContain('按 e 查看完整回复');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('renders both structured **处置方案** and legacy P-5 inline-plan bullets into scannable cards without misclassifying factual bullets, and supports NO_COLOR', () => {
+    const prevNoColor = process.env['NO_COLOR'];
+    const prevTerm = process.env['TERM'];
+    delete process.env['NO_COLOR'];
+    process.env['TERM'] = 'xterm-256color';
+
+    try {
+      // 1. Unit parser checks
+      const parsedStructured = parseStructuredDispositionBullet(
+        '**solo-skills (main behind 5, dirty 11)** [建议保留提交]：先 `git stash -u` — 依据：正式改动',
+      );
+      expect(parsedStructured).toEqual({
+        targetName: 'solo-skills',
+        targetMeta: '(main behind 5, dirty 11)',
+        tag: '建议保留提交',
+        action: '先 `git stash -u`',
+        reason: '正式改动',
+      });
+
+      // Plain factual bullet with no inline plan MUST NOT be misclassified
+      expect(
+        tryExtractLegacyDispositionBullet('**条目 1**：检查路径 `/var/data/item-1` 可释放 3GB'),
+      ).toBeNull();
+      expect(
+        tryExtractLegacyDispositionBullet('[S1] 更新类型定义 (completed)：修改 src/domain/types.ts'),
+      ).toBeNull();
+
+      // 2. Real P-5 legacy summary (already persisted without **处置方案**)
+      const p5LegacySummary = [
+        '**结论**：已用 grepom 扫描全部 130 仓：116 clean、10 not cloned、4 dirty。',
+        '',
+        '**关键产出**：',
+        '- solo-skills (main behind 5, dirty 11) : 有正式改动，含 8 个修改文件；方案：先 git stash -u, 再 git pull --ff-only, 最后 git stash pop 后推送',
+        '- vanta (main behind 7, dirty 2) : server/uv.lock 仅镜像域名被改写；方案：git checkout -- server/uv.lock && rm -rf tools/qmt-relay/__pycache__ && git pull --ff-only',
+        '- transit (main 已同步, dirty 1) : 未跟踪 uv.lock (今日 00:59 生成)；方案：直接 rm uv.lock, 勿入库',
+        '- hela (master behind 16, dirty 1) : desktop/src/main/sb-install.test.ts 抽取辅助函数；方案二选一：① 丢弃并 pull --ff-only; ② 保留则 git stash && git pull --ff-only && git stash pop',
+        '',
+        '**需关注与下一步**：需要你确认要执行哪些仓，尤其是 hela 选丢弃还是保留。',
+      ].join('\n');
+
+      const rendered = renderInboxSummaryLines({
+        summaryMarkdown: p5LegacySummary,
+        quickActions: [
+          {
+            id: '1',
+            label: '清理 vanta 与 transit',
+            kind: 'reply',
+            prompt: '清理 vanta 和 transit',
+            description: '先执行 vanta 和 transit 的工具副作用丢弃与拉取',
+            recommended: true,
+          },
+          { id: 'ack', label: '标已读', kind: 'dismiss' },
+        ],
+        width: 112,
+      });
+
+      const plain = rendered.map(stripAnsi).join('\n');
+      expect(plain).toContain('▌ 结论');
+      expect(plain).toContain('▌ 处置方案 (4 项)');
+      expect(plain).toContain('▸ solo-skills (main behind 5, dirty 11)');
+      expect(plain).toContain('建议保留提交');
+      expect(plain).toContain('▸ vanta (main behind 7, dirty 2)');
+      expect(plain).toContain('建议丢弃');
+      expect(plain).toContain('▸ hela (master behind 16, dirty 1)');
+      expect(plain).toContain('待二选一');
+      expect(plain).toContain('↳ 方案：① 丢弃并 pull --ff-only');
+      expect(plain).toContain('依据：desktop/src/main/sb-install.test.ts');
+      expect(plain).toContain('▌ 快捷处置 (敲 $1 或 Shift+Tab 选择)');
+      expect(plain).toContain('$1 ★ 清理 vanta 与 transit — 先执行 vanta 和 transit 的工具副作用丢弃与拉取');
+      expect(plain).toContain('▌ 待确认 / 下一步');
+      // All 4 legacy bullets promoted -> no empty redundant 关键产出 heading
+      expect(plain).not.toContain('▌ 关键产出');
+      expect(plain).not.toContain('**结论**');
+      for (const line of rendered) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(112);
+      }
+
+      // Color mode emits styled ANSI sequences (pills & bold)
+      const joinedAnsi = rendered.join('\n');
+      expect(joinedAnsi).toContain('\x1b[1m');
+      expect(joinedAnsi).toContain('\x1b[48;2;');
+
+      // 3. NO_COLOR=1 produces zero ANSI escapes and bracketed disposition tags
+      process.env['NO_COLOR'] = '1';
+      const noColorLines = renderInboxSummaryLines({
+        summaryMarkdown: p5LegacySummary,
+        width: 96,
+      });
+      const noColorJoined = noColorLines.join('\n');
+      expect(noColorJoined).not.toContain('\x1b[');
+      expect(noColorJoined).toContain('[建议保留提交]');
+      expect(noColorJoined).toContain('[待二选一]');
+      expect(noColorJoined).not.toContain('▌ 快捷处置');
+      for (const line of noColorLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(96);
+      }
+    } finally {
+      if (prevNoColor === undefined) delete process.env['NO_COLOR'];
+      else process.env['NO_COLOR'] = prevNoColor;
+      if (prevTerm === undefined) delete process.env['TERM'];
+      else process.env['TERM'] = prevTerm;
+    }
+  });
+
+  it('surfaces explicit view-switch shortcuts across wide & narrow screens, supports empty-composer ←/→ without hijacking typing, and handles $view/$summary/$full/$ctx/$context cleanly', async () => {
+    const prevNoColor = process.env['NO_COLOR'];
+    const prevTerm = process.env['TERM'];
+    delete process.env['NO_COLOR'];
+    process.env['TERM'] = 'xterm-256color';
+
+    try {
+      const actions: TaskInboxAction[] = [];
+      const handoff = makeHandoffFixture({
+        summaryMarkdown: [
+          '**结论**：扫描 130 仓完成。',
+          '',
+          '**处置方案**：',
+          '- **transit** [建议丢弃]：直接 `rm uv.lock` — 依据：未跟踪工具产物',
+        ].join('\n'),
+      });
+
+      const overlay = new TaskInboxOverlayComponent(
+        {
+          domainSlug: 'personal',
+          handoffs: [handoff],
+          busy: false,
+          fullReplyByTaskId: new Map([['tsk_s33_1', '## 完整原始回复\n包含所有仓库完整扫描日志。']]),
+          contextMarkdownByTaskId: new Map([['tsk_s33_1', '### 任务概览\n- P-5 原始目标']]),
+        },
+        (action) => {
+          actions.push(action);
+        },
+        () => {},
+      );
+
+      // 1. Wide (136x34) & Narrow (72x24 -> 66x21) BOTH keep tabs AND Ctrl+O hint visible within bounds!
+      for (const [panelWidth, panelHeight] of [
+        [128, 32],
+        [100, 28],
+        [66, 21],
+      ] as const) {
+        overlay.setMaxHeightProvider(() => panelHeight);
+        const lines = overlay.render(panelWidth);
+        expect(lines.length).toBeLessThanOrEqual(panelHeight);
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(panelWidth);
+          expect(line).toContain(palette.backdropBgCode);
+          expect(line).not.toContain(palette.modalBgCode);
+        }
+        const plain = lines.map(stripAnsi).join('\n');
+        expect(plain).toContain('[简报]');
+        expect(plain).toContain('完整回复');
+        expect(plain).toContain('任务上下文');
+        expect(plain).toContain('Ctrl+O');
+        expect(plain).toContain('▌ 处置方案');
+        expect(plain).not.toContain('Ctrl+O 展开上下文');
+      }
+
+      // 2. Empty composer ← / → switch views forward and backward cleanly
+      expect(overlay.getViewMode()).toBe('summary');
+      overlay.handleInput('\x1b[C'); // Right -> full
+      expect(overlay.getViewMode()).toBe('full');
+      expect(overlay.render(118).map(stripAnsi).join('\n')).toContain('[完整回复]');
+      overlay.handleInput('\x1b[C'); // Right -> context
+      expect(overlay.getViewMode()).toBe('context');
+      expect(overlay.render(118).map(stripAnsi).join('\n')).toContain('[任务上下文]');
+      overlay.handleInput('\x1b[D'); // Left -> full
+      expect(overlay.getViewMode()).toBe('full');
+      overlay.handleInput('\x1b[D'); // Left -> summary
+      expect(overlay.getViewMode()).toBe('summary');
+
+      // 3. Review Focus: when composer has text, ← / → MUST move cursor inside editor and NEVER switch view!
+      overlay.handleInput('ab');
+      expect(overlay.getComposerEditor().getText()).toBe('ab');
+      overlay.handleInput('\x1b[D'); // Left moves cursor between 'a' and 'b'
+      overlay.handleInput('X');
+      expect(overlay.getComposerEditor().getText()).toBe('aXb');
+      expect(overlay.getViewMode()).toBe('summary');
+
+      // Ctrl+O STILL switches views even while typing (and keeps draft intact!)
+      overlay.handleInput('\x0f');
+      expect(overlay.getViewMode()).toBe('full');
+      expect(overlay.getComposerEditor().getText()).toBe('aXb');
+
+      // Clear draft via Ctrl+C
+      overlay.handleInput('\x03');
+      expect(overlay.getComposerEditor().getText()).toBe('');
+
+      // 4. Composer commands: $summary / $full / $ctx / $context (bare) / $view [mode] / $context list passthrough
+      const submit = (cmd: string) => {
+        for (const ch of cmd) overlay.handleInput(ch);
+        overlay.handleInput('\r');
+      };
+
+      submit('$summary');
+      expect(overlay.getViewMode()).toBe('summary');
+
+      submit('$view full');
+      expect(overlay.getViewMode()).toBe('full');
+
+      submit('$ctx');
+      expect(overlay.getViewMode()).toBe('context');
+
+      submit('$view');
+      expect(overlay.getViewMode()).toBe('summary');
+
+      submit('$context');
+      expect(overlay.getViewMode()).toBe('context');
+
+      submit('$view invalid_arg');
+      expect(overlay.getFeedback()?.level).toBe('warn');
+      expect(overlay.getFeedback()?.message).toContain('$view');
+
+      // `$context list` MUST pass through as global command (`run_command`), NOT be swallowed by view switch!
+      actions.length = 0;
+      submit('$context list');
+      expect(actions).toHaveLength(1);
+      expect(actions[0]).toMatchObject({ type: 'run_command', rawInput: '$context list' });
+
+      // 5. Review Focus: `$full` when no distinct full reply exists gives clear inline info without crashing
+      const noFullOverlay = new TaskInboxOverlayComponent(
+        {
+          domainSlug: 'personal',
+          handoffs: [handoff],
+          busy: false,
+          contextMarkdownByTaskId: new Map([['tsk_s33_1', '### 任务概览\n- P-5']]),
+        },
+        () => {},
+        () => {},
+      );
+      for (const ch of '$full') noFullOverlay.handleInput(ch);
+      noFullOverlay.handleInput('\r');
+      expect(noFullOverlay.getViewMode()).toBe('summary');
+      expect(noFullOverlay.getFeedback()?.level).toBe('info');
+      expect(noFullOverlay.getFeedback()?.message).toContain('无独立完整回复');
+
+      // 6. Inbox `$` autocomplete surfaces view-switch commands alongside quick actions and preserves global `$context`
+      const ac = new OrcAutocompleteProvider({
+        cwd: process.cwd(),
+        scope: 'inbox',
+        activeMode: 'orchestrator',
+        promptTemplates: [],
+        acpCommands: [],
+        domainSlugs: ['personal'],
+        taskCodes: ['P-5'],
+        inboxSelectedHandoff: {
+          handoffId: handoff.id,
+          taskCode: handoff.taskCode,
+          taskTitle: handoff.taskTitle,
+          actions: handoff.quickActions,
+        },
+        subtaskKeys: [],
+        providerIds: ['openai'],
+      });
+      const allInboxCmds = await ac.getSuggestions(['$'], 0, 1, {
+        signal: new AbortController().signal,
+      });
+      const values = (allInboxCmds?.items ?? []).map((i) => i.value);
+      expect(values).toContain('view');
+      expect(values).toContain('full');
+      expect(values).toContain('summary');
+      expect(values).toContain('ctx');
+      expect(values).toContain('context');
+      // Quick actions stay pinned above view commands
+      expect(values.indexOf('ack')).toBeLessThan(values.indexOf('view'));
+    } finally {
+      if (prevNoColor === undefined) delete process.env['NO_COLOR'];
+      else process.env['NO_COLOR'] = prevNoColor;
+      if (prevTerm === undefined) delete process.env['TERM'];
+      else process.env['TERM'] = prevTerm;
+    }
+  });
+
+  it('integrates end-to-end inside OrcTuiController: opens Ctrl+N with scannable disposition cards and switches summary/full/context via ←/→ and $full', async () => {
+    const dir = await makeTempDir('orc-s33-e2e-');
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        return {
+          text: JSON.stringify({
+            headline: '发现 2 个异常仓并生成处理方案',
+            conclusion: '扫描 20 仓：18 clean，2 dirty。',
+            dispositions: [
+              {
+                target: 'transit (dirty 1)',
+                tag: '建议丢弃',
+                action: '直接 `rm uv.lock`',
+                reason: '工具生成的未跟踪文件',
+              },
+              {
+                target: 'hela (dirty 1)',
+                tag: '待二选一',
+                action: '① 丢弃并 pull；② 保留提交',
+                reason: '仅局部单测调整',
+              },
+            ],
+            outputs: [],
+            nextStep: '请确认 hela 选 ① 还是 ②。',
+            quickActions: [
+              { label: '丢弃 transit', prompt: '执行 rm uv.lock', recommended: true },
+            ],
+          }),
+        };
+      }
+      return {
+        text: `## 完整扫描结果\n${'完整仓库扫描细节输出行 '.repeat(35)}`,
+      };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const term = new MemoryTerminal(136, 36);
+      const ctrl = new OrcTuiController(app, {
+        cwd: dir,
+        terminal: term,
+        autoSummaryOnFinish: false,
+      });
+      try {
+        void ctrl.run();
+        await ctrl.handleSubmit('$switch orchestrator');
+        await ctrl.handleSubmit('使用 grepom 盘点 dirty 仓库并给出处理方案');
+        await app.backgroundTasks.waitForTasks(['P-1']);
+        await waitFor(() => ctrl.getPendingHandoffCount() === 1);
+
+        // Open Ctrl+N
+        term.sendInput('\x0e');
+        expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        const overlay = ctrl.getInboxOverlay()!;
+
+        const summaryPlain = overlay.render(124).map(stripAnsi).join('\n');
+        expect(summaryPlain).toContain('▌ 处置方案 (2 项)');
+        expect(summaryPlain).toContain('▸ transit (dirty 1)');
+        expect(summaryPlain).toContain('建议丢弃');
+        expect(summaryPlain).toContain('待二选一');
+        expect(summaryPlain).toContain('[简报]');
+        expect(summaryPlain).toContain('Ctrl+O/←→');
+
+        // Empty-composer Right switches directly to 完整回复
+        term.sendInput('\x1b[C');
+        expect(overlay.getViewMode()).toBe('full');
+        const fullPlain = overlay.render(124).map(stripAnsi).join('\n');
+        expect(fullPlain).toContain('[完整回复]');
+        expect(fullPlain).toContain('完整扫描结果');
+
+        // `$summary` switches back cleanly
+        for (const ch of '$summary') term.sendInput(ch);
+        term.sendInput('\r');
+        expect(overlay.getViewMode()).toBe('summary');
+      } finally {
+        ctrl.stop();
+      }
+    } finally {
+      await app.close();
+    }
+  });
+});

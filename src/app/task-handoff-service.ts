@@ -599,7 +599,7 @@ function prepareStructuredMarkdownBody(raw: string, maxChars = HEURISTIC_MARKDOW
       if (codeLines.length <= 12) {
         return `\`\`\`${lang}\n${codeLines.join('\n')}\n\`\`\``;
       }
-      return `\`\`\`${lang}\n${codeLines.slice(0, 8).join('\n')}\n…（代码已折叠 ${codeLines.length - 8} 行，按 e 展开完整回复）\n\`\`\``;
+      return `\`\`\`${lang}\n${codeLines.slice(0, 8).join('\n')}\n…（代码已折叠 ${codeLines.length - 8} 行，按 Ctrl+O 切换完整回复）\n\`\`\``;
     },
   );
 
@@ -613,7 +613,7 @@ function prepareStructuredMarkdownBody(raw: string, maxChars = HEURISTIC_MARKDOW
   const slice = normalized.slice(0, maxChars);
   const lastNewline = slice.lastIndexOf('\n');
   const cutAt = lastNewline >= Math.floor(maxChars * 0.65) ? lastNewline : maxChars;
-  return `${slice.slice(0, cutAt).trimEnd()}\n\n…（内容较长已节选，按 e 查看完整回复）`;
+  return `${slice.slice(0, cutAt).trimEnd()}\n\n…（内容较长已节选，按 Ctrl+O 切换完整回复）`;
 }
 
 function extractArtifactsFromText(text?: string): string[] {
@@ -686,8 +686,29 @@ export function formatOutcomeLabelZh(outcome: TaskHandoffOutcome, taskStatus: Ta
   }
 }
 
+export interface HandoffDispositionItem {
+  readonly target?: string;
+  readonly tag?: string;
+  readonly action: string;
+  readonly reason?: string;
+}
+
+function formatDispositionBullet(item: HandoffDispositionItem): string {
+  const target = item.target?.trim();
+  const tag = item.tag?.replace(/^[\[【（(]+|[\]】）)]+$/gu, '').trim();
+  const action = item.action.trim();
+  const reason = item.reason?.trim();
+  const tagSuffix = tag ? ` [${tag}]` : '';
+  const reasonSuffix = reason ? ` — 依据：${reason}` : '';
+  if (target) {
+    return `- **${target}**${tagSuffix}：${action}${reasonSuffix}`;
+  }
+  return `- ${tag ? `[${tag}] ` : ''}${action}${reasonSuffix}`;
+}
+
 function formatStructuredMarkdown(parts: {
   readonly conclusion: string;
+  readonly dispositions?: readonly HandoffDispositionItem[];
   readonly outputs?: readonly string[];
   readonly nextStep?: string;
 }): string {
@@ -695,6 +716,14 @@ function formatStructuredMarkdown(parts: {
   const blocks: string[] = [
     conclusion.includes('\n') ? `**结论**：\n\n${conclusion}` : `**结论**：${conclusion}`,
   ];
+  const dispositions = (parts.dispositions ?? []).filter((d) => d.action.trim().length > 0);
+  if (dispositions.length > 0) {
+    blocks.push(
+      ['**处置方案**：', ...dispositions.slice(0, 10).map((d) => formatDispositionBullet(d))].join(
+        '\n',
+      ),
+    );
+  }
   const outputs = (parts.outputs ?? []).map((o) => o.trim()).filter(Boolean);
   if (outputs.length > 0) {
     if (outputs.length === 1) {
@@ -731,6 +760,7 @@ function parseLlmDistillationResponse(
 ): {
   readonly headline: string;
   readonly conclusion: string;
+  readonly dispositions?: readonly HandoffDispositionItem[];
   readonly outputs?: readonly string[];
   readonly nextStep?: string;
   readonly quickActions?: readonly {
@@ -753,6 +783,42 @@ function parseLlmDistillationResponse(
       const headline = typeof parsed['headline'] === 'string' ? parsed['headline'].trim() : '';
       const conclusion =
         typeof parsed['conclusion'] === 'string' ? parsed['conclusion'].trim() : '';
+      const rawDispositions = Array.isArray(parsed['dispositions'])
+        ? parsed['dispositions']
+            .map((entry): HandoffDispositionItem | null => {
+              if (typeof entry === 'string' && entry.trim()) {
+                return { action: clipText(entry.trim(), 320) };
+              }
+              if (!entry || typeof entry !== 'object') return null;
+              const rec = entry as Record<string, unknown>;
+              const action = typeof rec['action'] === 'string' ? rec['action'].trim() : '';
+              if (!action) return null;
+              const target =
+                typeof rec['target'] === 'string' && rec['target'].trim()
+                  ? clipText(rec['target'].trim(), 90)
+                  : undefined;
+              const rawTag =
+                typeof rec['tag'] === 'string' && rec['tag'].trim()
+                  ? rec['tag'].trim()
+                  : typeof rec['stance'] === 'string' && rec['stance'].trim()
+                    ? rec['stance'].trim()
+                    : undefined;
+              const tag = rawTag
+                ? clipText(rawTag.replace(/^[\[【（(]+|[\]】）)]+$/gu, '').trim(), 16)
+                : undefined;
+              const reason =
+                typeof rec['reason'] === 'string' && rec['reason'].trim()
+                  ? clipText(rec['reason'].trim(), 200)
+                  : undefined;
+              return {
+                ...(target ? { target } : {}),
+                ...(tag ? { tag } : {}),
+                action: clipText(action, 320),
+                ...(reason ? { reason } : {}),
+              };
+            })
+            .filter((x): x is HandoffDispositionItem => x !== null)
+        : [];
       const outputs = Array.isArray(parsed['outputs'])
         ? parsed['outputs']
             .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
@@ -790,6 +856,7 @@ function parseLlmDistillationResponse(
         return {
           headline: clipText(headline, 110),
           conclusion: clipText(conclusion, 800),
+          ...(rawDispositions.length > 0 ? { dispositions: rawDispositions.slice(0, 10) } : {}),
           ...(outputs.length > 0 ? { outputs: outputs.slice(0, 10) } : {}),
           ...(nextStep ? { nextStep: clipText(nextStep, 500) } : {}),
           ...(rawQuickActions.length > 0 ? { quickActions: rawQuickActions.slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS) } : {}),
@@ -1101,11 +1168,12 @@ export class TaskHandoffService {
 
     const systemPrompt = [
       ORC_HANDOFF_SUMMARIZER_MARKER,
-      '你是 orc 任务结果的人话简报提炼器。将后台任务的原始输出整理成面向主会话用户的清晰、完整、准确简体中文汇报。',
+      '你是 orc 任务结果的人话简报提炼器。将后台任务的原始输出整理成面向主会话用户、一眼能看出结论与处置方案的简体中文汇报。',
       '严格要求：',
-      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"核心结论，说清做完了什么/卡在哪与关键量化结果","outputs":["具体方案档位、改动明细、关键数字或文件路径，尽量保留关键选项，无则空数组"],"nextStep":"需要用户关注的风险、待确认选项或建议下一步，无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台任务的明确指令","recommended":true}]}。',
-      '2. quickActions 最多 3 项：即使任务当前状态为 completed，只要原始输出中存在具体可执行的后续操作建议、清理/拉取/提交/修复动作或需要用户选择/拍板的选项，都应提炼为可点选的 quickActions（仅在确实“无需处置”且没有具体建议下一步时才输出空数组 []）；不要编造“验收完成/标已读/归档/取消”等通用按钮（系统会自动附加）。',
-      '3. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
+      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"outputs":["未被 dispositions 覆盖的补充事实、改动明细或文件路径，无则空数组"],"nextStep":"只写需要用户拍板/确认的点或建议下一步（1-2句），无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台任务的明确指令","recommended":true}]}。',
+      '2. 只要原文包含针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户二选一的方案，务必放入 dispositions（按对象逐条拆清 target/tag/action/reason，不要把“诊断+方案+命令”揉进 outputs 长句里）；确无处置动作时 dispositions 为空数组 []。',
+      '3. quickActions 最多 3 项：即使任务当前状态为 completed，只要原始输出中存在具体可执行的后续操作建议、清理/拉取/提交/修复动作或需要用户选择/拍板的选项，都应提炼为可点选的 quickActions（仅在确实“无需处置”且没有具体建议下一步时才输出空数组 []）；不要编造“验收完成/标已读/归档/取消”等通用按钮（系统会自动附加）。',
+      '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
     ].join('\n');
 
     const controller = new AbortController();
@@ -1165,6 +1233,7 @@ export class TaskHandoffService {
         headline: parsed.headline,
         summaryMarkdown: formatStructuredMarkdown({
           conclusion: parsed.conclusion,
+          ...(parsed.dispositions ? { dispositions: parsed.dispositions } : {}),
           ...(outputs ? { outputs } : {}),
           ...(nextStep ? { nextStep } : {}),
         }),
