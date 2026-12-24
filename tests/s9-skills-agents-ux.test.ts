@@ -515,7 +515,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
     }
   });
 
-  it('triggers / skill filtering at start & inline, replaces / with $, avoids early Enter submit, colors skill tokens in composer & feed, and supports /skill fallback', async () => {
+  it('triggers / for commands only and $ for skills at start & inline, avoids early Enter submit, colors skill tokens in composer & feed, and supports /skill fallback', async () => {
     const projectDir = await makeTempDir('orc-s9-tui-proj-');
     const fakeHome = await makeTempDir('orc-s9-tui-home-');
 
@@ -553,8 +553,32 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       const runPromise = ctrl.run();
       await ctrl.refreshWorkspaceAndDiagnostics();
 
-      // 1. Leading `/` filters skills; pressing Enter replaces `/code-a` with `$code-audit ` WITHOUT submitting
-      for (const ch of '/code-a') term.sendInput(ch);
+      // 0. Leading `/` lists built-in commands ONLY (never mixes in `$skill` items)
+      term.sendInput('/');
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      const slashPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(slashPopup).toContain('switch');
+      expect(slashPopup).not.toContain('$code-audit');
+      expect(slashPopup).not.toContain('[Skill:');
+
+      // Typing `/code-a` finds no command and closes autocomplete rather than showing skills
+      for (const ch of 'code-a') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
+      ctrl.composer.editor.setText('');
+
+      // 1. Leading `$` opens skills list ONLY (excludes built-in commands)
+      term.sendInput('$');
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      const allSkillsPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(allSkillsPopup).toContain('$proj-helper');
+      expect(allSkillsPopup).toContain('$code-audit');
+      expect(allSkillsPopup).not.toContain('switch');
+
+      // Filtering `$code-a` + pressing Enter applies `$code-audit ` WITHOUT submitting
+      for (const ch of 'code-a') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const popupPlain = stripAnsi(ctrl.composer.render(120).join('\n'));
@@ -576,13 +600,19 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       const rawComposer = composerLines.join('\n');
       expect(rawComposer).toContain('\x1b[38;2;232;121;249m$code-audit\x1b[39m');
 
-      // 2. Inline `/` after whitespace filters universal skills only and Tab applies `$proj-helper `
+      // 2. Inline `/` does NOT open skill completion; inline `$` filters universal skills & Tab applies `$proj-helper `
       for (const ch of '再配合 /proj') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
+
+      // Replace `/proj` with `$proj`
+      for (let i = 0; i < 5; i += 1) term.sendInput('\x7f');
+      for (const ch of '$proj') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const inlinePopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(inlinePopup).toContain('$proj-helper');
-      expect(inlinePopup).not.toContain('clear'); // Built-in commands excluded inline
+      expect(inlinePopup).not.toContain('clear'); // Built-in commands excluded
 
       term.sendInput('\t');
       await waitTick();
@@ -597,8 +627,10 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(twoSkillRaw).toContain('\x1b[38;2;232;121;249m$code-audit\x1b[39m');
       expect(twoSkillRaw).toContain('\x1b[38;2;232;121;249m$proj-helper\x1b[39m');
 
-      // Submit the composed message (with $HOME untouched)
+      // Submit the composed message (with $HOME untouched and not falsely triggering completion)
       for (const ch of '检查 $HOME') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       term.sendInput('\r');
       await waitTick(50);
 
@@ -621,13 +653,25 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       await waitTick(40);
       expect(ctrl.feed.getItems()).toHaveLength(0);
 
-      // 4. Typing a path like `src/app` does NOT falsely open skill completion
-      for (const ch of 'check src/app') term.sendInput(ch);
+      // 4. Esc closes `$` completion cleanly; Backspace from `$zzz` back to `$` reopens it
+      for (const ch of '$zzz') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
+      for (let i = 0; i < 3; i += 1) term.sendInput('\x7f');
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      term.sendInput('\x1b');
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
-      // 5. Direct `/<skill-name> ...` fallback invokes the skill instead of Unknown command
+      // 5. Typing a path like `src/app` or `price$100` does NOT falsely open completion
+      for (const ch of 'check src/app price$100') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
+      ctrl.composer.editor.setText('');
+
+      // 6. Direct `/<skill-name> ...` fallback invokes the skill instead of Unknown command
       await ctrl.handleSubmit('/code-audit 快速审查');
       expect(captured).toHaveLength(2);
       expect(captured[1]!.input).toContain('CODE_AUDIT_BODY');

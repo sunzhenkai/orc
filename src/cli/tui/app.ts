@@ -2996,7 +2996,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'warn',
         `Unknown command '/${decision.command}'`,
-        'Type / to browse available commands & skills or /help for full reference.',
+        'Type / for commands, $ for skills, or /help for full reference.',
       );
       this.refreshUi();
       return;
@@ -3476,7 +3476,7 @@ export class OrcTuiController {
             grouped.set(c.group, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Ctrl+K switch mode · Ctrl+B board (Tasks/Todos/Workers) · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab think · Esc cancel · !cmd / !!cmd shell · @path file',
+            'Shortcuts: Ctrl+K switch mode · Ctrl+B board (Tasks/Todos/Workers) · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab think · Esc cancel · / cmd · $ skill · @role/path · !cmd / !!cmd shell',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -3584,7 +3584,7 @@ export class OrcTuiController {
                     (f) => `  · [${f.scope}] ${f.displayPath} (~${f.estimatedTokens} tok)`,
                   )
                 : ['  (none)']),
-              `Skills (${skills.length}, collisions: ${ws?.skillCollisions.length ?? 0}, trigger with / -> ${SKILL_INVOKE_PREFIX}skill):`,
+              `Skills (${skills.length}, collisions: ${ws?.skillCollisions.length ?? 0}, trigger with ${SKILL_INVOKE_PREFIX}):`,
               ...(shownSkills.length > 0
                 ? [
                     ...shownSkills.map((s) => `  · [${s.scope}] ${SKILL_INVOKE_PREFIX}${s.name} (${s.source})`),
@@ -4781,7 +4781,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'warn',
             `Unknown command '/${cmdName}'`,
-            'Type / to browse available commands & skills or /help for full reference.',
+            'Type / for commands, $ for skills, or /help for full reference.',
           );
           this.refreshUi();
         }
