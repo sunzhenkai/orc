@@ -3118,6 +3118,19 @@ export class OrcTuiController {
         return;
       }
 
+      case 'archive_task': {
+        const overlay = this.activeInboxOverlay;
+        const archived = this.archiveTaskInUi(action.taskCode, action.reason);
+        this.refreshOrCloseInboxOverlay();
+        if (archived && this.activeInboxOverlay === overlay) {
+          overlay?.setFeedback({
+            level: 'ok',
+            message: `已归档 ${archived.code}: ${archived.title}`,
+          });
+        }
+        return;
+      }
+
       case 'reply_task': {
         this.recordInboxHistory(action.prompt);
         void this.replyToTaskInBackground(action.taskCode, action.prompt);
@@ -3172,6 +3185,7 @@ export class OrcTuiController {
     const exact = actions.find((a) => a.id.toLowerCase() === tok);
     if (exact) return exact;
     if (tok === 'complete' || tok === 'd') return actions.find((a) => a.kind === 'complete');
+    if (tok === 'archive' || tok === 'a') return actions.find((a) => a.kind === 'archive');
     if (tok === 'resume' || tok === 'r') return actions.find((a) => a.kind === 'resume');
     if (tok === 'view' || tok === 'inspect' || tok === 'v') {
       return actions.find((a) => a.kind === 'inspect');
@@ -3197,6 +3211,9 @@ export class OrcTuiController {
       }
       case 'complete':
         this.completeTaskInUi(handoff.taskCode, options?.summaryOverride, { keepFocus: true });
+        return;
+      case 'archive':
+        this.archiveTaskInUi(handoff.taskCode, options?.summaryOverride);
         return;
       case 'resume':
         this.resumeTaskInUi(handoff.taskCode, { keepFocus: true });
