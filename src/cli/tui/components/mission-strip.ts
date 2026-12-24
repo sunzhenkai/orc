@@ -12,7 +12,13 @@ import {
   type TodoStatus,
   type TodoTreeNode,
 } from '../../../domain/types.js';
+import {
+  formatSubtaskStatusIcon,
+  formatTaskStatusIcon,
+  resolveTaskVisualState,
+} from '../task-status-icons.js';
 import { fitWidth, formatDurationMs, getTrackStyle, palette } from '../theme.js';
+import type { TaskSidebarLiveMeta } from './task-sidebar.js';
 
 export interface MissionStripState {
   readonly task?: Task;
@@ -25,25 +31,8 @@ export interface MissionStripState {
   readonly todoSnapshot?: TodoTreeSnapshot;
   readonly todoScopeLabel?: string;
   readonly expandDetails?: boolean;
-}
-
-function subtaskStatusIcon(status: Subtask['status']): string {
-  switch (status) {
-    case 'completed':
-      return palette.ok('✓');
-    case 'running':
-      return palette.warn('▶');
-    case 'waiting_approval':
-      return palette.warn('▪');
-    case 'failed':
-      return palette.err('✗');
-    case 'skipped':
-      return palette.subtle('↷');
-    case 'ready':
-      return palette.info('○');
-    default:
-      return palette.subtle('○');
-  }
+  readonly liveMeta?: TaskSidebarLiveMeta;
+  readonly spinnerTick?: number;
 }
 
 function styledTodoIcon(status: TodoStatus): string {
@@ -78,7 +67,7 @@ function renderStageRail(task: Task, plan: TaskPlan | undefined, subtasks: reado
     .map((node) => {
       if (node.state === 'completed') return palette.ok(`✓ ${node.label}`);
       if (node.state === 'failed') return palette.bold(palette.err(`✗ ${node.label}`));
-      if (node.state === 'blocked') return palette.bold(palette.warn(`▪ ${node.label}`));
+      if (node.state === 'blocked') return palette.bold(palette.stuck(`! ${node.label}`));
       if (node.state === 'active') return palette.bold(palette.task(`● ${node.label}`));
       return palette.subtle(node.label);
     })
@@ -202,6 +191,8 @@ export class MissionStripComponent implements Component {
       todoSnapshot,
       todoScopeLabel,
       expandDetails,
+      liveMeta,
+      spinnerTick = 0,
     } = this.state;
 
     const hasTodos = Boolean(todoSnapshot && todoSnapshot.flat.length > 0);
@@ -215,14 +206,19 @@ export class MissionStripComponent implements Component {
 
     if (task) {
       const rail = renderStageRail(task, plan, subtasks);
+      const hasWaitingSub = subtasks.some((s) => s.status === 'waiting_approval');
+      const taskIcon = formatTaskStatusIcon(
+        resolveTaskVisualState(task.status, liveMeta, hasWaitingSub),
+        spinnerTick,
+      );
       const autoTag = task.autoCreated ? ` ${palette.subtle('auto')}` : '';
-      const header = `${bar} ${track.accent(`◆ ${task.code}`)} ${tierBadge(task.tier)}${autoTag} ${palette.bold(palette.ink(task.title))}  ${rail}`;
+      const header = `${bar} ${taskIcon} ${track.accent(task.code)} ${tierBadge(task.tier)}${autoTag} ${palette.bold(palette.ink(task.title))}  ${rail}`;
       lines.push(fitWidth(header, safeWidth));
 
       if (subtasks.length > 0) {
         for (const sub of subtasks.slice(0, 6)) {
           const isAttached = sub.key === attachedSubtaskKey;
-          const icon = subtaskStatusIcon(sub.status);
+          const icon = formatSubtaskStatusIcon(sub.status, spinnerTick);
           const keyStr = isAttached
             ? palette.emeraldPill(` ${sub.key} `)
             : palette.bold(palette.ink(sub.key));
@@ -232,11 +228,13 @@ export class MissionStripComponent implements Component {
           const startedMs = runningSinceBySubtaskKey.get(sub.key);
           const liveTool = activeToolBySubtaskKey.get(sub.key);
           const runtimeNote =
-            sub.status === 'running' && startedMs
-              ? palette.warn(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`)
-              : sub.status === 'failed' && sub.error
-                ? palette.err(` · ${sub.error.slice(0, 42)}`)
-                : '';
+            sub.status === 'waiting_approval'
+              ? palette.bold(palette.stuck(' · waiting approval'))
+              : sub.status === 'running' && startedMs
+                ? palette.running(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`)
+                : sub.status === 'failed' && sub.error
+                  ? palette.err(` · ${sub.error.slice(0, 42)}`)
+                  : '';
 
           const row = `${bar}   ${icon} ${keyStr} ${palette.ink(sub.title)}${depsStr}${bindStr}${runtimeNote}`;
           lines.push(fitWidth(row, safeWidth));

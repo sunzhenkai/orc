@@ -11,6 +11,11 @@ import type {
 } from '../../../domain/types.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import {
+  formatTaskStatusBadge,
+  formatWorkerStatusBadge,
+  resolveTaskVisualState,
+} from '../task-status-icons.js';
+import {
   fitWidth,
   formatDurationMs,
   formatRelativeTime,
@@ -18,12 +23,14 @@ import {
   renderPanel,
   sanitizeInlineText,
 } from '../theme.js';
+import type { TaskSidebarLiveMeta } from './task-sidebar.js';
 
 export interface BoardTaskRow {
   readonly task: Task;
   readonly completedSubtasks: number;
   readonly totalSubtasks: number;
   readonly latestCheckpoint?: TaskCheckpoint;
+  readonly hasWaitingApprovalSubtask?: boolean;
   readonly isActive: boolean;
 }
 
@@ -40,6 +47,8 @@ export interface BoardData {
   readonly workers: readonly WorkerEntry[];
   readonly runningSinceBySubtaskKey: ReadonlyMap<string, number>;
   readonly activeToolBySubtaskKey: ReadonlyMap<string, string>;
+  readonly liveByTaskId?: ReadonlyMap<string, TaskSidebarLiveMeta>;
+  readonly spinnerTick?: number;
 }
 
 export type BoardAction =
@@ -80,33 +89,6 @@ function taskTierBadge(tier?: TaskTier): string {
   }
 }
 
-function taskStatusBadge(status: Task['status']): string {
-  switch (status) {
-    case 'exploring':
-      return palette.info('exploring');
-    case 'running':
-      return palette.warn('running');
-    case 'verifying':
-      return palette.chat('verifying');
-    case 'plan_ready':
-      return palette.task('plan_ready');
-    case 'approved':
-      return palette.info('approved');
-    case 'completed':
-      return palette.ok('done');
-    case 'blocked':
-      return palette.err('blocked');
-    case 'failed':
-      return palette.err('failed');
-    case 'paused':
-      return palette.warn('paused');
-    case 'cancelled':
-      return palette.subtle('cancelled');
-    default:
-      return palette.muted(status);
-  }
-}
-
 function todoIconStyled(status: TodoStatus): string {
   switch (status) {
     case 'completed':
@@ -119,31 +101,6 @@ function todoIconStyled(status: TodoStatus): string {
       return palette.subtle('⊘');
     default:
       return palette.muted('○');
-  }
-}
-
-function workerStatusStyled(status: WorkerEntry['status']): string {
-  switch (status) {
-    case 'completed':
-      return palette.ok('✓ done');
-    case 'running':
-      return palette.warn('▶ run');
-    case 'waiting_approval':
-      return palette.warn('▪ wait');
-    case 'failed':
-      return palette.err('✗ fail');
-    case 'paused':
-      return palette.warn('⏸ pause');
-    case 'skipped':
-      return palette.subtle('↷ skip');
-    case 'ready':
-      return palette.info('○ ready');
-    case 'queued':
-      return palette.muted('⋯ queue');
-    case 'cancelled':
-      return palette.subtle('⊘ stop');
-    default:
-      return palette.subtle(`○ ${status}`);
   }
 }
 
@@ -423,7 +380,12 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           const nextTag = row.latestCheckpoint?.nextAction
             ? palette.muted(` → ${sanitizeInlineText(row.latestCheckpoint.nextAction)}`)
             : '';
-          const line = `${pointer}${code}${autoTag}${tierTag} ${taskStatusBadge(row.task.status)}${activeTag}${planTag}${subTag} ${palette.ink(sanitizeInlineText(row.task.title))}${chkTag}${nextTag}`;
+          const visual = resolveTaskVisualState(
+            row.task.status,
+            this.data.liveByTaskId?.get(row.task.id),
+            Boolean(row.hasWaitingApprovalSubtask),
+          );
+          const line = `${pointer}${code}${autoTag}${tierTag} ${formatTaskStatusBadge(visual, this.data.spinnerTick ?? 0)}${activeTag}${planTag}${subTag} ${palette.ink(sanitizeInlineText(row.task.title))}${chkTag}${nextTag}`;
           out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
         }
         if (this.data.tasks.length > maxVisible) {
@@ -539,14 +501,14 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         const liveTool = w.subtaskKey ? this.data.activeToolBySubtaskKey.get(w.subtaskKey) : undefined;
         const runtime =
           w.status === 'running' && startedMs
-            ? palette.warn(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${sanitizeInlineText(liveTool)}` : ''}`)
+            ? palette.running(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${sanitizeInlineText(liveTool)}` : ''}`)
             : w.error
               ? palette.err(` · ${sanitizeInlineText(w.error).slice(0, 36)}`)
               : w.lastRun?.startedAt
                 ? palette.subtle(` · ${formatRelativeTime(w.lastRun.startedAt)}`)
                 : '';
         const label = sanitizeInlineText(w.subtaskTitle ?? w.taskTitle);
-        const line = `${pointer}${idTag} ${workerStatusStyled(w.status)}  ${agentTag}${depsTag}  ${palette.ink(label)}${runtime}`;
+        const line = `${pointer}${idTag} ${formatWorkerStatusBadge(w.status, this.data.spinnerTick ?? 0)}  ${agentTag}${depsTag}  ${palette.ink(label)}${runtime}`;
         out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
       }
       if (this.data.workers.length > maxVisible) {

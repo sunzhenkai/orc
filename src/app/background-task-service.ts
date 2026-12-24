@@ -64,6 +64,7 @@ export interface BackgroundTaskLiveView {
   readonly startedAt: number;
   readonly activeToolName?: string;
   readonly waitingApproval: boolean;
+  readonly waitingSlot: boolean;
   readonly queuedFollowUps: readonly string[];
   readonly stream: BackgroundTaskLiveStream;
 }
@@ -161,6 +162,7 @@ interface ActiveBackgroundTaskJob {
   attachedFiles?: readonly string[] | undefined;
   activeToolName?: string | undefined;
   waitingApproval: boolean;
+  waitingSlot: boolean;
   readonly followUpQueue: QueuedFollowUpTurn[];
   stream: BackgroundTaskLiveStream;
   promise: Promise<Task>;
@@ -375,6 +377,7 @@ export class BackgroundTaskService {
       startedAt: job.startedAt,
       ...(job.activeToolName ? { activeToolName: job.activeToolName } : {}),
       waitingApproval: job.waitingApproval,
+      waitingSlot: job.waitingSlot,
       queuedFollowUps: job.followUpQueue.map((q) => q.displayInput),
       stream: job.stream,
     };
@@ -658,6 +661,7 @@ export class BackgroundTaskService {
       ...(options.activatedSkills ? { activatedSkills: options.activatedSkills } : {}),
       ...(options.attachedFiles ? { attachedFiles: options.attachedFiles } : {}),
       waitingApproval: false,
+      waitingSlot: false,
       followUpQueue: [],
       stream: makeFreshStream(options.agentLabel ?? 'orchestrator'),
       promise: Promise.resolve(task),
@@ -788,12 +792,38 @@ export class BackgroundTaskService {
             Boolean(resolvedBinding.binding.acpAgentId);
           if (isAcp) usedAcp = true;
 
-          const res = isAcp
-            ? await this.getAcpSemaphore(
-                resolvedBinding.binding.acpAgentId!,
-                resolvedBinding.settings.acp.maxConcurrentSessions,
-              ).run(runTurn, controller.signal)
-            : await runTurn();
+          let res;
+          if (isAcp) {
+            const maxConcurrent = Math.max(1, resolvedBinding.settings.acp.maxConcurrentSessions);
+            const sem = this.getAcpSemaphore(resolvedBinding.binding.acpAgentId!, maxConcurrent);
+            if (sem.activeCount >= maxConcurrent) {
+              job.waitingSlot = true;
+              this.emit({
+                kind: 'updated',
+                taskId: job.taskId,
+                taskCode: job.taskCode,
+                view: this.buildLiveView(job),
+              });
+            }
+            try {
+              res = await sem.run(async () => {
+                if (job.waitingSlot) {
+                  job.waitingSlot = false;
+                  this.emit({
+                    kind: 'updated',
+                    taskId: job.taskId,
+                    taskCode: job.taskCode,
+                    view: this.buildLiveView(job),
+                  });
+                }
+                return runTurn();
+              }, controller.signal);
+            } finally {
+              job.waitingSlot = false;
+            }
+          } else {
+            res = await runTurn();
+          }
 
           job.stream.agentLabel = `${res.agentRef}${res.model ? `@${res.model}` : ''}`;
           if (!job.stream.text && res.reply.content) job.stream.text = res.reply.content;
@@ -916,6 +946,7 @@ export class BackgroundTaskService {
       startedAt: Date.now(),
       userInput: `$run ${task.code}`,
       waitingApproval: false,
+      waitingSlot: false,
       followUpQueue: [],
       stream: makeFreshStream(options.agentLabel ?? `run:${task.code}`),
       promise: Promise.resolve(task),

@@ -110,6 +110,7 @@ import {
   type TaskSidebarState,
 } from './components/task-sidebar.js';
 import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety.js';
+import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
 import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
 
 function resolveOrcBinPath(): string {
@@ -484,6 +485,7 @@ export class OrcTuiController {
   private busyLabel = '';
   private busyStartedAt: number | undefined;
   private lastDurationMs: number | undefined;
+  private spinnerTick = 0;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
   private lastCtrlCAt = 0;
   private readonly queuedInputs: string[] = [];
@@ -556,14 +558,15 @@ export class OrcTuiController {
     this.tui = new TUI(terminal, true);
     installTuiLayoutGuards(this.tui);
 
-    this.launchDeck = new LaunchDeckComponent(this.buildLaunchDeckData());
+    const initialTaskRows = this.buildTaskRows();
+    const initialLiveByTaskId = this.buildLiveTaskMetaMap(initialTaskRows);
+    this.launchDeck = new LaunchDeckComponent(this.buildLaunchDeckData(initialLiveByTaskId));
     this.feed = new MessageFeedComponent();
     this.feed.setExpandDetails(this.expandDetails);
-    this.missionStrip = new MissionStripComponent(this.buildMissionStripState());
-    this.composer = new ComposerDockComponent(this.tui, this.buildComposerStatus());
-    const initialTaskRows = this.buildTaskRows();
+    this.missionStrip = new MissionStripComponent(this.buildMissionStripState(initialLiveByTaskId));
+    this.composer = new ComposerDockComponent(this.tui, this.buildComposerStatus(initialLiveByTaskId));
     this.taskSidebar = new TaskSidebarComponent(
-      this.buildTaskSidebarState(initialTaskRows),
+      this.buildTaskSidebarState(initialTaskRows, initialLiveByTaskId),
       (action) => this.handleTaskSidebarAction(action),
       () => this.tui.requestRender(),
     );
@@ -731,7 +734,9 @@ export class OrcTuiController {
     return this.resolveActiveBindingInfo().label;
   }
 
-  private buildLaunchDeckData() {
+  private buildLaunchDeckData(
+    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(),
+  ) {
     return {
       version: '0.1.0',
       conversationMode: this.conversationMode,
@@ -740,12 +745,16 @@ export class OrcTuiController {
       activeAgentLabel: this.resolveActiveAgentLabel(),
       tasks: this.app.planner.listTasks(this.domain.slug),
       recentSessions: this.app.chat.listChatSessions(this.domain.slug),
+      liveByTaskId,
+      spinnerTick: this.spinnerTick,
       ...(this.workspaceSnapshot ? { workspace: this.workspaceSnapshot } : {}),
       ...(this.diagnosticsReport ? { diagnostics: this.diagnosticsReport } : {}),
     };
   }
 
-  private buildMissionStripState() {
+  private buildMissionStripState(
+    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(),
+  ) {
     const scope = this.currentTodoScope();
     const todoSnapshot = this.app.todos.getTree(scope.scopeType, scope.scopeId);
 
@@ -757,11 +766,13 @@ export class OrcTuiController {
         todoSnapshot,
         todoScopeLabel: scope.label,
         expandDetails: this.expandDetails,
+        spinnerTick: this.spinnerTick,
       };
     }
     const ov = this.app.orchestrator.getOverview(this.activeTask.id);
     this.activeTask = ov.task;
     const latestCheckpoint = this.app.checkpoints.getLatest(ov.task.id);
+    const liveMeta = liveByTaskId.get(ov.task.id);
     return {
       task: ov.task,
       ...(ov.plan ? { plan: ov.plan } : {}),
@@ -773,10 +784,14 @@ export class OrcTuiController {
       todoSnapshot,
       todoScopeLabel: scope.label,
       expandDetails: this.expandDetails,
+      ...(liveMeta ? { liveMeta } : {}),
+      spinnerTick: this.spinnerTick,
     };
   }
 
-  private buildComposerStatus() {
+  private buildComposerStatus(
+    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(),
+  ) {
     const mode = this.currentTrackMode();
     const contextLabel =
       mode === 'subtask' && this.activeTask && this.attachedSubtask
@@ -805,7 +820,19 @@ export class OrcTuiController {
       this.activeTask && !this.attachedSubtask
         ? this.app.backgroundTasks.getLiveView(this.activeTask.id)
         : undefined;
+    const activeLiveMeta = this.activeTask ? liveByTaskId.get(this.activeTask.id) : undefined;
+    const activeTaskWaitingApproval = Boolean(
+      activeLive?.waitingApproval || activeLiveMeta?.waitingApproval,
+    );
+    const activeTaskWaitingSlot = Boolean(activeLive?.waitingSlot || activeLiveMeta?.waitingSlot);
+    const busyWaitingApproval = Boolean(
+      this.busy &&
+        (this.activeApprovalEntry !== undefined &&
+          (!this.activeApprovalEntry.taskId ||
+            this.activeApprovalEntry.taskId === this.activeTask?.id)),
+    );
     const bgCount = this.app.backgroundTasks.getRunningCount();
+    const pendingApprovalCount = this.getPendingApprovalCount();
     const visibleQueued =
       activeLive && activeLive.queuedFollowUps.length > 0
         ? [...activeLive.queuedFollowUps]
@@ -829,16 +856,22 @@ export class OrcTuiController {
       busy: this.busy,
       ...(this.busyLabel ? { busyLabel: this.busyLabel } : {}),
       ...(this.busyStartedAt !== undefined ? { busyStartedAt: this.busyStartedAt } : {}),
+      ...(busyWaitingApproval ? { busyWaitingApproval: true } : {}),
       queuedMessages: visibleQueued,
       backgroundRunningCount: bgCount,
+      pendingApprovalCount,
       ...(activeLive
         ? {
             activeTaskBackgroundStartedAt: activeLive.startedAt,
-            activeTaskBackgroundLabel: activeLive.waitingApproval
+            activeTaskWaitingApproval,
+            activeTaskWaitingSlot,
+            activeTaskBackgroundLabel: activeTaskWaitingApproval
               ? `${activeLive.taskCode} waiting approval`
-              : activeLive.activeToolName
-                ? `${activeLive.taskCode} · ${activeLive.activeToolName}`
-                : `${activeLive.taskCode} bg`,
+              : activeTaskWaitingSlot
+                ? `${activeLive.taskCode} queued`
+                : activeLive.activeToolName
+                  ? `${activeLive.taskCode} · ${activeLive.activeToolName}`
+                  : `${activeLive.taskCode} bg`,
           }
         : {}),
     };
@@ -869,6 +902,15 @@ export class OrcTuiController {
     };
   }
 
+  private currentApprovalSourceMeta(): ApprovalSourceMeta | undefined {
+    if (!this.activeTask) return undefined;
+    return {
+      taskId: this.activeTask.id,
+      taskCode: this.activeTask.code,
+      taskTitle: this.activeTask.title,
+    };
+  }
+
   private buildTaskRows(): BoardTaskRow[] {
     const tasks = this.app.planner.listTasks(this.domain.slug);
     return tasks.map((task) => {
@@ -876,27 +918,87 @@ export class OrcTuiController {
       const completedSubtasks = subs.filter(
         (s) => s.status === 'completed' || s.status === 'skipped',
       ).length;
+      const hasWaitingApprovalSubtask = subs.some((s) => s.status === 'waiting_approval');
       const latestCheckpoint = this.app.checkpoints.getLatest(task.id);
       return {
         task,
         completedSubtasks,
         totalSubtasks: subs.length,
         ...(latestCheckpoint ? { latestCheckpoint } : {}),
+        ...(hasWaitingApprovalSubtask ? { hasWaitingApprovalSubtask: true } : {}),
         isActive: this.activeTask?.id === task.id,
       };
     });
   }
 
-  private buildTaskSidebarState(taskRows: readonly BoardTaskRow[] = this.buildTaskRows()): TaskSidebarState {
+  private buildLiveTaskMetaMap(
+    taskRows?: readonly BoardTaskRow[],
+  ): ReadonlyMap<string, TaskSidebarLiveMeta> {
+    const pendingApprovalTaskIds = new Set<string>();
+    if (this.activeApprovalEntry?.taskId) {
+      pendingApprovalTaskIds.add(this.activeApprovalEntry.taskId);
+    }
+    for (const entry of this.approvalQueue) {
+      if (entry.taskId) pendingApprovalTaskIds.add(entry.taskId);
+    }
+
+    const subtaskApprovalTaskIds = new Set<string>();
+    if (taskRows) {
+      for (const row of taskRows) {
+        if (row.hasWaitingApprovalSubtask) {
+          subtaskApprovalTaskIds.add(row.task.id);
+        }
+      }
+    }
+
     const liveByTaskId = new Map<string, TaskSidebarLiveMeta>();
     for (const view of this.app.backgroundTasks.listRunningViews()) {
       liveByTaskId.set(view.taskId, {
         startedAt: view.startedAt,
         ...(view.activeToolName ? { activeToolName: view.activeToolName } : {}),
-        waitingApproval: view.waitingApproval,
+        waitingApproval:
+          view.waitingApproval ||
+          pendingApprovalTaskIds.has(view.taskId) ||
+          subtaskApprovalTaskIds.has(view.taskId),
+        ...(view.waitingSlot ? { waitingSlot: true } : {}),
+        ...(view.stream.livenessNote ? { livenessNote: view.stream.livenessNote } : {}),
         queuedCount: view.queuedFollowUps.length,
+        source: 'background',
       });
     }
+
+    if (this.busy && this.activeTask && !liveByTaskId.has(this.activeTask.id)) {
+      const fgWaitingApproval =
+        pendingApprovalTaskIds.has(this.activeTask.id) ||
+        (this.activeApprovalEntry !== undefined && !this.activeApprovalEntry.taskId) ||
+        subtaskApprovalTaskIds.has(this.activeTask.id);
+      liveByTaskId.set(this.activeTask.id, {
+        startedAt: this.busyStartedAt ?? Date.now(),
+        ...(this.busyLabel ? { activeToolName: this.busyLabel } : {}),
+        waitingApproval: fgWaitingApproval,
+        queuedCount: this.queuedInputs.length,
+        source: 'foreground',
+      });
+    }
+
+    for (const taskId of pendingApprovalTaskIds) {
+      if (!liveByTaskId.has(taskId)) {
+        liveByTaskId.set(taskId, {
+          startedAt: Date.now(),
+          waitingApproval: true,
+          queuedCount: 0,
+          source: 'foreground',
+        });
+      }
+    }
+
+    return liveByTaskId;
+  }
+
+  private buildTaskSidebarState(
+    taskRows: readonly BoardTaskRow[] = this.buildTaskRows(),
+    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(taskRows),
+  ): TaskSidebarState {
     return {
       domainSlug: this.domain.slug,
       tasks: taskRows,
@@ -904,6 +1006,7 @@ export class OrcTuiController {
       currentPermissionMode: this.permissionMode,
       busy: this.busy,
       liveByTaskId,
+      spinnerTick: this.spinnerTick,
     };
   }
 
@@ -925,15 +1028,16 @@ export class OrcTuiController {
 
   refreshUi(): void {
     const taskRows = this.buildTaskRows();
-    this.launchDeck.update(this.buildLaunchDeckData());
-    this.missionStrip.update(this.buildMissionStripState());
-    this.composer.updateStatus(this.buildComposerStatus());
+    const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
+    this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
+    this.missionStrip.update(this.buildMissionStripState(liveByTaskId));
+    this.composer.updateStatus(this.buildComposerStatus(liveByTaskId));
     this.composer.setSkillNames((this.workspaceSnapshot?.skills ?? []).map((s) => s.name));
-    this.taskSidebar.update(this.buildTaskSidebarState(taskRows));
+    this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
     this.statusLine.update(this.buildStatusLineState(taskRows));
     this.autocomplete.update(this.buildCompletionSources());
     if (this.activeBoardOverlay) {
-      this.activeBoardOverlay.updateData(this.buildBoardData(taskRows));
+      this.activeBoardOverlay.updateData(this.buildBoardData(taskRows, liveByTaskId));
     }
     this.syncHerdrSession();
     this.tui.requestRender();
@@ -1098,16 +1202,27 @@ export class OrcTuiController {
   }
 
   private syncSpinnerTimer(): void {
-    const shouldTick = !this.closed && (this.busy || this.app.backgroundTasks.getRunningCount() > 0);
+    const shouldTick =
+      !this.closed &&
+      (this.busy ||
+        this.app.backgroundTasks.getRunningCount() > 0 ||
+        this.runningSinceBySubtaskKey.size > 0);
     if (shouldTick) {
       if (!this.spinnerTimer) {
         this.spinnerTimer = setInterval(() => {
+          this.spinnerTick = (this.spinnerTick + 1) % TASK_SPINNER_FRAMES.length;
           this.composer.tickSpinner();
-          this.composer.updateStatus(this.buildComposerStatus());
-          this.taskSidebar.update(this.buildTaskSidebarState());
-          this.statusLine.update(this.buildStatusLineState());
+          const taskRows = this.buildTaskRows();
+          const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
+          this.composer.updateStatus(this.buildComposerStatus(liveByTaskId));
+          this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
+          this.statusLine.update(this.buildStatusLineState(taskRows));
+          this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
           if (this.activeTask) {
-            this.missionStrip.update(this.buildMissionStripState());
+            this.missionStrip.update(this.buildMissionStripState(liveByTaskId));
+          }
+          if (this.activeBoardOverlay) {
+            this.activeBoardOverlay.updateData(this.buildBoardData(taskRows, liveByTaskId));
           }
           this.tui.requestRender();
         }, 120);
@@ -1482,6 +1597,9 @@ export class OrcTuiController {
         const release = this.activeApprovalReleaseBlocked;
         this.activeApprovalReleaseBlocked = undefined;
         release?.();
+        if (entry.taskId && !this.approvalQueue.some((e) => e.taskId === entry.taskId)) {
+          this.app.backgroundTasks.setWaitingApproval(entry.taskId, false);
+        }
         this.closeOverlay();
         entry.resolve(outcome);
         this.refreshUi();
@@ -1905,7 +2023,10 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
-  private buildBoardData(taskRows: readonly BoardTaskRow[] = this.buildTaskRows()): BoardData {
+  private buildBoardData(
+    taskRows: readonly BoardTaskRow[] = this.buildTaskRows(),
+    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(taskRows),
+  ): BoardData {
     const todoScopes: BoardTodoScopeItem[] = [];
     const seenScopeIds = new Set<string>();
     const addScope = (scopeType: TodoScopeType, scopeId: string, label: string) => {
@@ -1935,6 +2056,8 @@ export class OrcTuiController {
       workers,
       runningSinceBySubtaskKey: this.runningSinceBySubtaskKey,
       activeToolBySubtaskKey: this.activeToolBySubtaskKey,
+      liveByTaskId,
+      spinnerTick: this.spinnerTick,
     };
   }
 
@@ -3771,7 +3894,7 @@ export class OrcTuiController {
       const roleView = this.app.roles.getRoleView(roleId, this.domain);
       feedItem = this.feed.startAssistantMessage(`@${roleId} · ${roleView.effectiveLabel}`);
       const onEvent = this.attachStreamToFeedItem(feedItem);
-      const onAskPermission = this.createPermissionPrompt();
+      const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
       const res = await this.app.delegations.runSpecialist(roleId, prompt, {
         domainSlug: this.domain.slug,
@@ -4006,7 +4129,7 @@ export class OrcTuiController {
       const agentLabel = this.resolveActiveAgentLabel();
       feedItem = this.feed.startAssistantMessage(agentLabel);
       const onEvent = this.attachStreamToFeedItem(feedItem, this.attachedSubtask?.key);
-      const onAskPermission = this.createPermissionPrompt();
+      const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
       const activeInfo = this.resolveActiveBindingInfo();
       let acpMcpServers: readonly unknown[] | undefined;
@@ -5190,7 +5313,7 @@ export class OrcTuiController {
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
               onEvent: this.attachStreamToFeedItem(feedItem),
-              onAskPermission: this.createPermissionPrompt(),
+              onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
             });
             this.activeTask = res.task;
             if (!feedItem.text && res.plan.markdown) {
@@ -5238,7 +5361,7 @@ export class OrcTuiController {
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
               onEvent: this.attachStreamToFeedItem(feedItem),
-              onAskPermission: this.createPermissionPrompt(),
+              onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
             });
             this.activeTask = res.task;
             if (!feedItem.text && res.plan.markdown) {
@@ -5433,7 +5556,7 @@ export class OrcTuiController {
               permissionMode: this.permissionMode,
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
-              onAskPermission: this.createPermissionPrompt(),
+              onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
               onSubtaskStart: (sub, agentRef, model) => {
                 this.runningSinceBySubtaskKey.set(sub.key, Date.now());
                 const label = `[${sub.key}] ${agentRef}${model ? `@${model}` : ''}`;
@@ -5590,7 +5713,7 @@ export class OrcTuiController {
               signal: ac.signal,
               callbacks: {
                 onSubtaskEvent: (_s, ev) => this.attachStreamToFeedItem(feedItem, key)(ev),
-                onAskPermission: this.createPermissionPrompt(),
+                onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
               },
             });
             feedItem.durationMs = Date.now() - startedAt;

@@ -2,6 +2,7 @@ import type { Component } from '@mariozechner/pi-tui';
 import type { WorkspaceSnapshot } from '../../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../../app/diagnostics-service.js';
 import type { ConversationMode, Domain, Session, Task } from '../../../domain/types.js';
+import { formatTaskStatusBadge, resolveTaskVisualState } from '../task-status-icons.js';
 import {
   buildEmbeddedBorderLine,
   fitWidth,
@@ -10,6 +11,7 @@ import {
   palette,
 } from '../theme.js';
 import { fitPrioritySegments } from './status-line.js';
+import type { TaskSidebarLiveMeta } from './task-sidebar.js';
 
 export interface LaunchDeckData {
   readonly version: string;
@@ -21,33 +23,8 @@ export interface LaunchDeckData {
   readonly recentSessions: readonly Session[];
   readonly workspace?: WorkspaceSnapshot;
   readonly diagnostics?: DiagnosticsReport;
-}
-
-function statusBadge(status: Task['status']): string {
-  switch (status) {
-    case 'exploring':
-      return palette.info('exploring');
-    case 'running':
-      return palette.warn('running');
-    case 'verifying':
-      return palette.chat('verifying');
-    case 'plan_ready':
-      return palette.task('plan_ready');
-    case 'approved':
-      return palette.info('approved');
-    case 'completed':
-      return palette.ok('done');
-    case 'blocked':
-      return palette.err('blocked');
-    case 'failed':
-      return palette.err('failed');
-    case 'paused':
-      return palette.warn('paused');
-    case 'cancelled':
-      return palette.subtle('cancelled');
-    default:
-      return palette.muted(status);
-  }
+  readonly liveByTaskId?: ReadonlyMap<string, TaskSidebarLiveMeta>;
+  readonly spinnerTick?: number;
 }
 
 /**
@@ -144,8 +121,9 @@ export class LaunchDeckComponent implements Component {
       for (const task of openTasks) {
         const ver = task.activePlanVersion ? palette.subtle(` v${task.activePlanVersion}`) : '';
         const tierTag = task.tier ? palette.subtle(`[${task.tier[0]!.toUpperCase()}] `) : '';
+        const visual = resolveTaskVisualState(task.status, this.data.liveByTaskId?.get(task.id));
         colTasks.push(
-          `${palette.bold(palette.task(task.code))} ${tierTag}${statusBadge(task.status)}${ver} ${palette.ink(task.title)}`,
+          `${palette.bold(palette.task(task.code))} ${tierTag}${formatTaskStatusBadge(visual, this.data.spinnerTick ?? 0)}${ver} ${palette.ink(task.title)}`,
         );
       }
     }
