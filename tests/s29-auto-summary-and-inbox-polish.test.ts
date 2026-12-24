@@ -477,9 +477,12 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       const initialLines = overlay.render(118);
       expect(initialLines.length).toBeGreaterThanOrEqual(20);
       expect(initialLines.length).toBeLessThanOrEqual(28);
+      expect(stripAnsi(initialLines[0]!)).toMatch(/^╭.*╮$/u);
+      expect(stripAnsi(initialLines[initialLines.length - 1]!)).toMatch(/^╰.*╯$/u);
       for (const line of initialLines) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(118);
-        expect(line).toContain(palette.modalBgCode);
+        expect(line).toContain(palette.backdropBgCode);
+        expect(line).not.toContain(palette.modalBgCode);
       }
 
       const initialPlain = stripAnsi(initialLines.join('\n'));
@@ -507,14 +510,18 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(overlay.isReplying()).toBe(false);
       expect(actions[1]).toMatchObject({ type: 'reply_task', prompt: '确认推送' });
 
-      // Empty state also preserves opaque modal background
+      // Empty state also matches backdrop background so rounded corners stay clean
       const emptyOverlay = new TaskInboxOverlayComponent(
         { domainSlug: 'personal', handoffs: [], busy: false },
         () => {},
         () => {},
       );
-      for (const line of emptyOverlay.render(90)) {
-        expect(line).toContain(palette.modalBgCode);
+      const emptyLines = emptyOverlay.render(90);
+      expect(stripAnsi(emptyLines[0]!)).toMatch(/^╭.*╮$/u);
+      expect(stripAnsi(emptyLines[emptyLines.length - 1]!)).toMatch(/^╰.*╯$/u);
+      for (const line of emptyLines) {
+        expect(line).toContain(palette.backdropBgCode);
+        expect(line).not.toContain(palette.modalBgCode);
       }
 
       // Scroll down via `]` -> reveals later items & top indicator; single item `down` also scrolls!
@@ -606,7 +613,9 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
             }
             const joined = composited.join('\n');
             expect(joined).toContain(palette.backdropBgCode);
-            expect(joined).toContain(palette.modalBgCode);
+            expect(joined).not.toContain(palette.modalBgCode);
+            expect(stripAnsi(joined)).toContain('╭─');
+            expect(stripAnsi(joined)).toContain('╰─');
           } finally {
             ctrl.stop();
           }

@@ -363,6 +363,7 @@ export function renderPanel(options: {
   readonly borderFn?: (s: string) => string;
   readonly paddingX?: number;
   readonly opaqueBg?: boolean;
+  readonly bgCode?: string;
 }): string[] {
   const width = Math.max(4, options.width);
   const borderFn = options.borderFn ?? palette.border;
@@ -399,7 +400,9 @@ export function renderPanel(options: {
     }),
   );
 
-  return options.opaqueBg ? out.map((l) => applyOpaqueBackground(l)) : out;
+  if (!options.opaqueBg) return out;
+  const bgCode = options.bgCode ?? palette.modalBgCode;
+  return out.map((l) => applyOpaqueBackground(l, bgCode));
 }
 
 export function formatRelativeTime(isoDate: string, nowMs: number = Date.now()): string {
