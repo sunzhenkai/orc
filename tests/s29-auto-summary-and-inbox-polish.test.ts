@@ -194,6 +194,10 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
 
         // Main session persisted the auto-summary & did NOT spawn a spurious task
         expect(app.planner.listTasks('personal').map((t) => t.code)).toEqual(['P-1']);
+        expect(mainDigestCalls[0]).toContain('什么情况');
+        expect(mainDigestCalls[0]).toContain('需要用户干嘛');
+        expect(mainDigestCalls[0]).toContain('禁止调用任何工具');
+        expect(mainDigestCalls[0]).not.toContain('- 产物：');
         const mainSes = app.chat.getOrCreateOrchestratorSession(
           app.domains.resolve('personal'),
           dir,
@@ -215,6 +219,15 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         const inboxPlain = stripAnsi(ctrl.getInboxOverlay()!.render(126).join('\n'));
         expect(inboxPlain).toContain('已总结');
         expect(inboxPlain).not.toContain('**结论**');
+        expect(inboxPlain).toContain('c 交主会话');
+        expect(inboxPlain).not.toContain('↵/c');
+
+        // Pressing Enter inside Task Inbox browsing mode is a no-op (does NOT trigger digest_one or close modal)
+        term.sendInput('\r');
+        term.sendInput('\n');
+        term.sendInput('\x1b[13u');
+        expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        expect(mainDigestCalls).toHaveLength(1);
 
         // Closing Ctrl+N must NOT re-trigger auto-summary
         term.sendInput('\x1b');
@@ -320,6 +333,9 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         // Manual `$digest P-3` still succeeds cleanly and marks P-3 digested
         await ctrl.handleSubmit('$digest P-3');
         expect(digestInputs).toHaveLength(3);
+        expect(digestInputs[2]).toContain('什么情况');
+        expect(digestInputs[2]).toContain('需要用户干嘛');
+        expect(digestInputs[2]).not.toContain('禁止调用任何工具');
         expect(app.handoffs.getLatestForTask('P-3')?.deliveryState).toBe('digested');
       } finally {
         ctrl.stop();
@@ -443,6 +459,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         updatedAt: new Date().toISOString(),
       };
 
+      const actions: Array<{ readonly type: string; readonly prompt?: string }> = [];
       const overlay = new TaskInboxOverlayComponent(
         {
           domainSlug: 'personal',
@@ -450,7 +467,9 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
           busy: false,
           fullReplyByTaskId: new Map([['tsk_1', fullReplyText]]),
         },
-        () => {},
+        (action) => {
+          actions.push(action);
+        },
         () => {},
       );
       overlay.setMaxHeightProvider(() => 28);
@@ -468,7 +487,25 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(initialPlain).not.toContain('**「T1');
       expect(initialPlain).toContain('已总结');
       expect(initialPlain).toContain('▼ 下方还有');
+      expect(initialPlain).toContain('c 交主会话');
+      expect(initialPlain).not.toContain('↵/c');
       expect(initialLines.join('\n')).toContain('\x1b[1m');
+
+      // Enter in browsing mode does nothing; explicit `c` digests; Enter in `f` inline reply still submits
+      overlay.handleInput('\r');
+      overlay.handleInput('\n');
+      overlay.handleInput('\x1b[13u');
+      expect(actions).toHaveLength(0);
+
+      overlay.handleInput('c');
+      expect(actions.map((a) => a.type)).toEqual(['digest_one']);
+
+      overlay.handleInput('f');
+      expect(overlay.isReplying()).toBe(true);
+      overlay.handleInput('确认推送');
+      overlay.handleInput('\r');
+      expect(overlay.isReplying()).toBe(false);
+      expect(actions[1]).toMatchObject({ type: 'reply_task', prompt: '确认推送' });
 
       // Empty state also preserves opaque modal background
       const emptyOverlay = new TaskInboxOverlayComponent(
