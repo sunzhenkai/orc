@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   CombinedAutocompleteProvider,
   visibleWidth,
@@ -88,6 +90,69 @@ export function extractAtRoleTriggerContext(textBeforeCursor: string): AtRoleTri
     prefix,
     query: prefix.slice(1),
   };
+}
+
+const AT_FILE_PATH_DELIMITERS = new Set([' ', '\t', '"', "'", '=']);
+
+/**
+ * Extracts an explicit `@file` completion prefix matching pi-tui's `CombinedAutocompleteProvider`:
+ * either an unclosed `@"..."` quoted path or an `@...` token starting at a delimiter boundary.
+ */
+export function extractAtFileTriggerContext(textBeforeCursor: string): string | null {
+  let inQuotes = false;
+  let quoteStart = -1;
+  for (let i = 0; i < textBeforeCursor.length; i += 1) {
+    if (textBeforeCursor[i] === '"') {
+      inQuotes = !inQuotes;
+      if (inQuotes) {
+        quoteStart = i;
+      }
+    }
+  }
+  if (inQuotes && quoteStart > 0 && textBeforeCursor[quoteStart - 1] === '@') {
+    const beforeAt = quoteStart - 2;
+    if (beforeAt < 0 || AT_FILE_PATH_DELIMITERS.has(textBeforeCursor[beforeAt] ?? '')) {
+      return textBeforeCursor.slice(quoteStart - 1);
+    }
+  }
+
+  let lastDelimiter = -1;
+  for (let i = textBeforeCursor.length - 1; i >= 0; i -= 1) {
+    if (AT_FILE_PATH_DELIMITERS.has(textBeforeCursor[i] ?? '')) {
+      lastDelimiter = i;
+      break;
+    }
+  }
+  const tokenStart = lastDelimiter === -1 ? 0 : lastDelimiter + 1;
+  if (textBeforeCursor[tokenStart] === '@') {
+    return textBeforeCursor.slice(tokenStart);
+  }
+  return null;
+}
+
+let cachedDefaultFdPath: string | null | undefined;
+
+function resolveDefaultFdPath(): string | null {
+  if (cachedDefaultFdPath !== undefined) {
+    return cachedDefaultFdPath;
+  }
+  const pathEnv = process.env.PATH ?? '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const candidates = process.platform === 'win32' ? ['fd.exe', 'fd.cmd', 'fd'] : ['fd', 'fdfind'];
+  for (const dir of dirs) {
+    for (const bin of candidates) {
+      const fullPath = path.join(dir, bin);
+      try {
+        fs.accessSync(fullPath, fs.constants.X_OK);
+        cachedDefaultFdPath = fullPath;
+        return fullPath;
+      } catch {
+        // continue searching PATH
+      }
+    }
+  }
+  cachedDefaultFdPath = null;
+  return null;
 }
 
 export interface SkillTriggerContext {
@@ -232,6 +297,7 @@ export interface TaskCompletionMeta extends TaskSearchCandidate {
 
 export interface DynamicCompletionSources {
   readonly cwd: string;
+  readonly fdPath?: string | null;
   readonly activeMode?: AgentMode;
   readonly promptTemplates: readonly PromptTemplate[];
   readonly acpCommands: readonly HarnessSlashCommand[];
@@ -387,8 +453,9 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
     this.commandItems = slashItems;
     // Pass empty command list to CombinedAutocompleteProvider so pi-tui does not hijack `/`
-    // for built-in commands; inner provider is reserved exclusively for `@file` and path lookup.
-    return new CombinedAutocompleteProvider([], sources.cwd);
+    // for built-in commands; inner provider is reserved exclusively for `@file` and explicit Tab path lookup.
+    const fdPath = sources.fdPath !== undefined ? sources.fdPath : resolveDefaultFdPath();
+    return new CombinedAutocompleteProvider([], sources.cwd, fdPath);
   }
 
   private filterSlashEntries(
@@ -747,10 +814,13 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       if (!options.force) return null;
     }
 
+    const atFilePrefix = extractAtFileTriggerContext(textBeforeCursor);
     const atRoleCtx = extractAtRoleTriggerContext(textBeforeCursor);
     if (atRoleCtx) {
       const matchedRoles = this.filterSlashEntries(this.roleItems, atRoleCtx.query);
-      const innerRes = await this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
+      const innerRes = atFilePrefix
+        ? await this.inner.getSuggestions(lines, cursorLine, cursorCol, options)
+        : null;
       if (matchedRoles.length > 0) {
         const fileItems = innerRes?.prefix === atRoleCtx.prefix ? innerRes.items : [];
         return {
@@ -759,6 +829,14 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         };
       }
       return innerRes;
+    }
+
+    if (atFilePrefix) {
+      return this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
+    }
+
+    if (!options.force) {
+      return null;
     }
 
     return this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
@@ -828,7 +906,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     const currentLine = lines[cursorLine] ?? '';
     const textBeforeCursor = currentLine.slice(0, cursorCol);
     const cmdArgCtx = extractCommandArgumentContext(cursorLine, textBeforeCursor);
-    if (cmdArgCtx && prefix === cmdArgCtx.argumentText) {
+    if (cmdArgCtx && prefix === cmdArgCtx.argumentText && !prefix.startsWith('@')) {
       const startCol = Math.max(0, cursorCol - prefix.length);
       const beforePrefix = currentLine.slice(0, startCol);
       const afterCursor = currentLine.slice(cursorCol);

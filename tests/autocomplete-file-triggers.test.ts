@@ -1,0 +1,226 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { TUI, type Terminal } from '@mariozechner/pi-tui';
+import { afterEach, describe, expect, it } from 'vitest';
+import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
+import { ComposerDockComponent } from '../src/cli/tui/components/composer-dock.js';
+
+const tempDirs: string[] = [];
+
+async function makeWorkspaceFixture(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orc-ac-files-'));
+  tempDirs.push(dir);
+  await fs.mkdir(path.join(dir, '.agents'), { recursive: true });
+  await fs.mkdir(path.join(dir, 'src', 'cli'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'README.md'), '# fixture\n', 'utf8');
+  await fs.writeFile(path.join(dir, 'src', 'cli', 'commands.ts'), 'export {};\n', 'utf8');
+  return dir;
+}
+
+class HeadlessTerminal implements Terminal {
+  columns = 120;
+  rows = 36;
+  readonly kittyProtocolActive = false;
+  start(): void {}
+  stop(): void {}
+  async drainInput(): Promise<void> {}
+  write(): void {}
+  moveBy(): void {}
+  hideCursor(): void {}
+  showCursor(): void {}
+  clearLine(): void {}
+  clearFromCursor(): void {}
+  clearScreen(): void {}
+  setTitle(): void {}
+  setProgress(): void {}
+}
+
+function makeProvider(cwd: string): OrcAutocompleteProvider {
+  return new OrcAutocompleteProvider({
+    cwd,
+    activeMode: 'orchestrator',
+    promptTemplates: [],
+    acpCommands: [],
+    skills: [
+      {
+        name: 'taskrail',
+        description: 'Persistent task track',
+        scope: 'global',
+        filePath: '/skills/taskrail/SKILL.md',
+        displayPath: '~/.agents/skills/taskrail/SKILL.md',
+        dirPath: '/skills/taskrail',
+      },
+      {
+        name: 'way2ship',
+        description: 'Single-session auto delivery',
+        scope: 'global',
+        filePath: '/skills/way2ship/SKILL.md',
+        displayPath: '~/.agents/skills/way2ship/SKILL.md',
+        dirPath: '/skills/way2ship',
+      },
+    ],
+    domainSlugs: ['personal'],
+    taskCodes: ['P-1'],
+    tasks: [{ code: 'P-1', title: 'Sample task', status: 'exploring', tier: 'medium' }],
+    subtaskKeys: [],
+    providerIds: ['openai'],
+  });
+}
+
+async function flushAutocomplete(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 120));
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('OrcAutocompleteProvider file completion triggers', () => {
+  it('never falls back to cwd file listing for non-@ spaces, command arguments, paths, or # tokens unless forced', async () => {
+    const dir = await makeWorkspaceFixture();
+    const ac = makeProvider(dir);
+    const signal = new AbortController().signal;
+
+    const suppressedCases = [
+      '$task bg /taskrail ',
+      '$task bg /way2ship /tmp/a/b.png orc : ',
+      '$task bg /tmp/a/b.png',
+      '$task bg ./src/',
+      '$task bg "quoted',
+      '$task new my-task ',
+      '$council ',
+      '$doctor ',
+      'email foo@bar.com ',
+      'help me with /taskrail ',
+      'ask @oracle ',
+      '#src/cli',
+      'check src/cli/ ',
+      'just a space ',
+    ];
+
+    for (const line of suppressedCases) {
+      const res = await ac.getSuggestions([line], 0, line.length, { signal, force: false });
+      expect(res, `unexpected suggestions for "${line}"`).toBeNull();
+    }
+  });
+
+  it('closes popup instead of switching to cwd files when typing space after /skill or @role or $task bg in ComposerDock', async () => {
+    const dir = await makeWorkspaceFixture();
+    const tui = new TUI(new HeadlessTerminal());
+    const dock = new ComposerDockComponent(tui, {
+      mode: 'orchestrator',
+      domainSlug: 'personal',
+      contextLabel: 'Orchestrator',
+      agentLabel: 'native',
+      reasoningEffort: 'medium',
+      permissionMode: 'ask',
+      outputMode: 'standard',
+      displayCwd: '~/code',
+      sessionTokens: 0,
+      contextInjected: true,
+      expandDetails: false,
+      busy: false,
+    });
+    dock.setAutocompleteProvider(makeProvider(dir));
+    dock.setSkillNames(['taskrail', 'way2ship']);
+    dock.focused = true;
+
+    const typeText = async (text: string) => {
+      for (const ch of text) {
+        dock.handleInput(ch);
+      }
+      await flushAutocomplete();
+    };
+
+    // Screenshot 1 scenario: `$task bg /taskrail `
+    await typeText('$task bg /taskrail');
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+    await typeText(' ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    // Screenshot 2 scenario: continuing free-form text with path + spaces
+    await typeText('/tmp/clip-0.png orc : ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    // Non-line-start `/skill ` should also dismiss popup rather than listing files
+    dock.editor.setText('');
+    await typeText('run /way2ship');
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+    await typeText(' ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    // `@role ` followed by space should dismiss popup rather than listing files
+    dock.editor.setText('');
+    await typeText('@oracle');
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+    await typeText(' ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    // Explicit `@src/` inside `$task bg` opens file completion popup
+    dock.editor.setText('');
+    await typeText('$task bg @src/');
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+    await typeText(' ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+  });
+
+  it('keeps @file completion, @role + @file merge, explicit Tab path completion, and valid command/skill completions working', async () => {
+    const dir = await makeWorkspaceFixture();
+    const ac = makeProvider(dir);
+    const signal = new AbortController().signal;
+
+    // Valid `$task use ` argument completion still works
+    const taskUse = await ac.getSuggestions(['$task use '], 0, '$task use '.length, { signal, force: false });
+    expect(taskUse?.items.some((i) => i.value === 'use P-1')).toBe(true);
+
+    // Inline `/skill` inside `$task bg /task` still works
+    const inlineSkill = await ac.getSuggestions(['$task bg /task'], 0, '$task bg /task'.length, {
+      signal,
+      force: false,
+    });
+    expect(inlineSkill?.items.some((i) => i.value === 'taskrail')).toBe(true);
+
+    // `@file` completion works (including scoped `@src/` and top-level `@README`)
+    const atFile = await ac.getSuggestions(['check @README'], 0, 'check @README'.length, {
+      signal,
+      force: false,
+    });
+    expect(atFile?.prefix).toBe('@README');
+    expect(atFile?.items.some((i) => i.value === '@README.md')).toBe(true);
+
+    const atScoped = await ac.getSuggestions(['$task bg @src/'], 0, '$task bg @src/'.length, {
+      signal,
+      force: false,
+    });
+    expect(atScoped?.prefix).toBe('@src/');
+    expect(atScoped?.items.some((i) => i.value.includes('commands.ts'))).toBe(true);
+
+    // `@` merges roles and files
+    const atAll = await ac.getSuggestions(['@'], 0, 1, { signal, force: false });
+    expect(atAll?.items.some((i) => i.label === '@oracle')).toBe(true);
+    expect(atAll?.items.some((i) => i.value === '@README.md' || i.value === '@src/')).toBe(true);
+
+    // Explicit Tab (`force: true`) still allows path completion
+    const forcedPath = await ac.getSuggestions(['open src/'], 0, 'open src/'.length, {
+      signal,
+      force: true,
+    });
+    expect(forcedPath?.items.some((i) => i.value === 'src/cli/')).toBe(true);
+
+    // Applying `@file` completion right after `$task ` uses file applyCompletion (adds trailing space)
+    const applied = ac.applyCompletion(
+      ['$task @READ'],
+      0,
+      '$task @READ'.length,
+      { value: '@README.md', label: 'README.md' },
+      '@READ',
+    );
+    expect(applied.lines[0]).toBe('$task @README.md ');
+  });
+});
