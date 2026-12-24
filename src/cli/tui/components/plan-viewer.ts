@@ -1,6 +1,7 @@
 import { Markdown, isKeyRepeat, matchesKey, type Component } from '@mariozechner/pi-tui';
 import type { Task, TaskPlan } from '../../../domain/types.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
+import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
 import { buildMarkdownTheme, fitWidth, palette, renderPanel } from '../theme.js';
 
 export type PlanViewerAction = 'approve' | 'revise' | 'close';
@@ -117,7 +118,9 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
       idx === this.activeTab ? palette.amberPill(` ${t.label} `) : palette.subtle(` ${t.label} `),
     ).join(' ');
 
-    const md = new Markdown(this.currentMarkdown(), 0, 0, mdTheme, { color: palette.ink });
+    const md = new Markdown(normalizeMarkdownForTerminal(this.currentMarkdown()), 0, 0, mdTheme, {
+      color: palette.ink,
+    });
     const contentLines = md.render(innerWidth);
     // Overhead: top/bottom border (2) + tabBar (1) + divider (1) = 4
     const maxViewport = Math.max(3, Math.min(20, maxTotalHeight - 4));

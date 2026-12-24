@@ -17,6 +17,7 @@ import {
   type TrackMode,
 } from '../theme.js';
 import { SKILL_INVOKE_PREFIX } from '../../../adapters/workspace/workspace-inspector.js';
+import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
 import { highlightSkillTokensInPlainText } from './composer-dock.js';
 
 export interface ToolCallItem {
@@ -271,16 +272,17 @@ export class MessageFeedComponent implements Component {
   }
 
   private getMarkdownComponent(id: string, text: string): Markdown {
+    const normalized = normalizeMarkdownForTerminal(text);
     const cached = this.mdCache.get(id);
     if (cached) {
-      if (cached.text !== text) {
-        cached.component.setText(text);
-        cached.text = text;
+      if (cached.text !== normalized) {
+        cached.component.setText(normalized);
+        cached.text = normalized;
       }
       return cached.component;
     }
-    const component = new Markdown(text, 0, 0, mdTheme, { color: palette.ink });
-    this.mdCache.set(id, { text, component });
+    const component = new Markdown(normalized, 0, 0, mdTheme, { color: palette.ink });
+    this.mdCache.set(id, { text: normalized, component });
     return component;
   }
 

@@ -30,6 +30,7 @@ function style(code: string, reset: string, text: string): string {
 
 export const palette = {
   // Core typography
+  brightInk: (s: string) => fg(248, 250, 252, s), // #f8fafc crisp highlighted text
   ink: (s: string) => fg(226, 232, 240, s), // #e2e8f0
   muted: (s: string) => fg(148, 163, 184, s), // #94a3b8
   subtle: (s: string) => fg(100, 116, 139, s), // #64748b
@@ -60,13 +61,15 @@ export const palette = {
   rolePill: (s: string) => bg(30, 58, 138, fg(219, 234, 254, s)), // #1e3a8a bg / #dbeafe fg
 
   // Surfaces / pills
-  modalBgCode: '\x1b[48;2;18;24;36m',
+  modalBgCode: '\x1b[48;2;26;36;54m', // #1a2436 elevated dark slate surface
+  backdropBgCode: '\x1b[48;2;9;13;21m', // #090d15 calm dimmed overlay backdrop
+  backdropFgCode: '\x1b[2;38;2;74;88;110m', // muted slate foreground for dimmed background
   surfacePill: (s: string) => bg(30, 41, 59, fg(226, 232, 240, s)),
   activePill: (s: string) => bg(14, 116, 144, fg(240, 249, 255, s)),
   amberPill: (s: string) => bg(120, 53, 15, fg(254, 243, 199, s)),
   emeraldPill: (s: string) => bg(6, 78, 59, fg(209, 250, 229, s)),
   dangerPill: (s: string) => bg(127, 29, 29, fg(254, 226, 226, s)),
-  selectedRow: (s: string) => bg(30, 41, 59, fg(248, 250, 252, s)),
+  selectedRow: (s: string) => bg(43, 59, 87, fg(248, 250, 252, s)), // #2b3b57 crisp selection on modal surface
 
   // Decorations
   bold: (s: string) => style('1', '22', s),
@@ -121,7 +124,7 @@ export function buildMarkdownTheme(): MarkdownTheme {
     quoteBorder: (t) => palette.faint(t),
     hr: (t) => palette.border(t),
     listBullet: (t) => palette.chat(t),
-    bold: (t) => palette.bold(t),
+    bold: (t) => palette.bold(palette.brightInk(t)),
     italic: (t) => palette.italic(t),
     strikethrough: (t) => palette.strikethrough(t),
     underline: (t) => palette.underline(t),

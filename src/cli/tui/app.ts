@@ -146,6 +146,10 @@ export interface TuiOptions {
   readonly showThinking?: boolean;
   readonly terminal?: Terminal;
   readonly herdrReporter?: HerdrAgentReporter;
+  /** Automatically trigger a Main Orchestrator summary when background tasks finish while Main is idle (default: true). */
+  readonly autoSummaryOnFinish?: boolean;
+  /** Debounce window in milliseconds to coalesce concurrent background task completions into one Main summary (default: 150). */
+  readonly autoSummaryDebounceMs?: number;
 }
 
 const EFFORT_CYCLE: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
@@ -514,6 +518,9 @@ export class OrcTuiController {
   private lastCtrlCAt = 0;
   private readonly queuedInputs: string[] = [];
   private queueDrainScheduled = false;
+  private autoSummaryTimer: ReturnType<typeof setTimeout> | undefined;
+  private autoSummaryRunning = false;
+  private readonly autoSummaryAttemptedIds = new Set<string>();
 
   private readonly runningSinceBySubtaskKey = new Map<string, number>();
   private readonly activeToolBySubtaskKey = new Map<string, string>();
@@ -1106,10 +1113,26 @@ export class OrcTuiController {
   }
 
   private buildInboxData(): TaskInboxData {
+    const handoffs = this.app.handoffs.listPending(this.domain.slug);
+    const fullReplyByTaskId = new Map<string, string>();
+    for (const h of handoffs) {
+      if (fullReplyByTaskId.has(h.taskId)) continue;
+      const task = this.app.store.getTaskById(h.taskId);
+      if (!task) continue;
+      const messages = this.app.store.listMessages(task.orchestratorSessionId);
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const m = messages[i]!;
+        if (m.role === 'assistant' && m.content.trim()) {
+          fullReplyByTaskId.set(h.taskId, m.content.trim());
+          break;
+        }
+      }
+    }
     return {
       domainSlug: this.domain.slug,
-      handoffs: this.app.handoffs.listPending(this.domain.slug),
+      handoffs,
       busy: this.busy,
+      fullReplyByTaskId,
     };
   }
 
@@ -1380,6 +1403,7 @@ export class OrcTuiController {
     this.busy = busy;
     this.busyLabel = label;
     if (busy) {
+      this.clearAutoSummaryTimer();
       this.busyStartedAt = Date.now();
       this.syncWorkingIndicators();
       this.refreshUi();
@@ -1399,8 +1423,12 @@ export class OrcTuiController {
 
     this.refreshUi();
 
-    if (outcome === 'completed' && !this.closed && !this.tui.hasOverlay() && this.queuedInputs.length > 0) {
-      this.scheduleQueueDrain();
+    if (outcome === 'completed' && !this.closed && !this.tui.hasOverlay()) {
+      if (this.queuedInputs.length > 0) {
+        this.scheduleQueueDrain();
+      } else {
+        this.scheduleAutoSummary();
+      }
     }
   }
 
@@ -1750,27 +1778,34 @@ export class OrcTuiController {
     }
   }
 
-  private resolveOverlayMaxHeight(): number {
+  private resolveOverlayMaxHeight(maxHeightPct = 82): number {
     const rows = Math.max(10, this.tui.terminal.rows || 24);
     const availHeight = Math.max(1, rows - 2); // matches margin: 1 (top + bottom)
-    return Math.max(6, Math.min(Math.floor(rows * 0.82), availHeight));
+    const ratio = Math.max(0.4, Math.min(0.95, maxHeightPct / 100));
+    return Math.max(6, Math.min(Math.floor(rows * ratio), availHeight));
   }
 
-  private openOverlay(component: Parameters<TUI['showOverlay']>[0], width: `${number}%` = '84%'): void {
+  private openOverlay(
+    component: Parameters<TUI['showOverlay']>[0],
+    width: `${number}%` = '84%',
+    options?: { readonly maxHeightPct?: number; readonly minWidth?: number },
+  ): void {
+    this.clearAutoSummaryTimer();
     this.closeOverlay();
     if (this.sidebarFocused) {
       this.sidebarFocused = false;
       this.statusLine.update(this.buildStatusLineState());
     }
+    const maxHeightPct = options?.maxHeightPct ?? 82;
     const heightAware = component as HeightAwareOverlay;
     if (typeof heightAware.setMaxHeightProvider === 'function') {
-      heightAware.setMaxHeightProvider(() => this.resolveOverlayMaxHeight());
+      heightAware.setMaxHeightProvider(() => this.resolveOverlayMaxHeight(maxHeightPct));
     }
     this.activeOverlay = this.tui.showOverlay(component, {
       anchor: 'center',
       width,
-      minWidth: 54,
-      maxHeight: '82%',
+      minWidth: options?.minWidth ?? 54,
+      maxHeight: `${maxHeightPct}%`,
       margin: 1,
     });
     this.tui.requestRender();
@@ -1789,8 +1824,12 @@ export class OrcTuiController {
         this.pumpApprovalQueue();
         return;
       }
-      if (!this.busy && !this.closed && !this.tui.hasOverlay() && this.queuedInputs.length > 0) {
-        this.scheduleQueueDrain();
+      if (!this.busy && !this.closed && !this.tui.hasOverlay()) {
+        if (this.queuedInputs.length > 0) {
+          this.scheduleQueueDrain();
+        } else {
+          this.scheduleAutoSummary();
+        }
       }
     }
   }
@@ -1947,6 +1986,8 @@ export class OrcTuiController {
     // finished — NEVER inject notices into unrelated task or Chat feeds or interrupt ongoing turns.
     // Human-readable handoff reports are persisted in `task_handoffs` and surfaced non-intrusively
     // via StatusLine (`✦ N ready`), Sidebar (`✦`), and the Composer Inbox strip (`Ctrl+N` / `$digest`).
+    // When the Main Orchestrator view is idle with no open overlay, auto-summarize finished reports
+    // in Main Session (debounced) while keeping them pending in `Ctrl+N` until explicitly disposed.
     const finished = ev.event;
     this.cancelPendingApprovalsForTask(finished.task.id);
     if (this.activeTask?.id === finished.task.id) {
@@ -1954,6 +1995,60 @@ export class OrcTuiController {
     }
     this.syncWorkingIndicators();
     this.refreshUi();
+    if (finished.outcome !== 'cancelled' && finished.handoff) {
+      this.scheduleAutoSummary();
+    }
+  }
+
+  private clearAutoSummaryTimer(): void {
+    if (this.autoSummaryTimer) {
+      clearTimeout(this.autoSummaryTimer);
+      this.autoSummaryTimer = undefined;
+    }
+  }
+
+  private isEligibleForAutoSummary(): boolean {
+    if (this.options.autoSummaryOnFinish === false) return false;
+    if (this.closed || this.busy || this.autoSummaryRunning) return false;
+    if (this.tui.hasOverlay()) return false;
+    if (this.queuedInputs.length > 0) return false;
+    return this.conversationMode === 'orchestrator' && !this.activeTask && !this.attachedSubtask;
+  }
+
+  private scheduleAutoSummary(): void {
+    if (!this.isEligibleForAutoSummary()) return;
+    const candidates = this.app.handoffs
+      .listUnsummarizedPending(this.domain.slug)
+      .filter((h) => !this.autoSummaryAttemptedIds.has(h.id));
+    if (candidates.length === 0) return;
+
+    this.clearAutoSummaryTimer();
+    const delayMs = Math.max(0, this.options.autoSummaryDebounceMs ?? 150);
+    this.autoSummaryTimer = setTimeout(() => {
+      this.autoSummaryTimer = undefined;
+      void this.runAutoSummaryIfEligible();
+    }, delayMs);
+    this.autoSummaryTimer.unref?.();
+  }
+
+  private async runAutoSummaryIfEligible(): Promise<void> {
+    if (!this.isEligibleForAutoSummary()) return;
+    const candidates = this.app.handoffs
+      .listUnsummarizedPending(this.domain.slug)
+      .filter((h) => !this.autoSummaryAttemptedIds.has(h.id));
+    if (candidates.length === 0) return;
+
+    const ids = candidates.map((h) => h.id);
+    for (const id of ids) {
+      this.autoSummaryAttemptedIds.add(id);
+    }
+
+    this.autoSummaryRunning = true;
+    try {
+      await this.digestHandoffsInMainSession(ids, { autoSummary: true });
+    } finally {
+      this.autoSummaryRunning = false;
+    }
   }
 
   private returnToMainSession(options?: { readonly silent?: boolean }): void {
@@ -1974,6 +2069,9 @@ export class OrcTuiController {
       );
     }
     this.refreshUi();
+    if (!options?.silent) {
+      this.scheduleAutoSummary();
+    }
   }
 
   private openTaskInboxOverlay(): void {
@@ -1982,7 +2080,7 @@ export class OrcTuiController {
       (action) => this.handleInboxAction(action),
       () => this.tui.requestRender(),
     );
-    this.openOverlay(overlay, '86%');
+    this.openOverlay(overlay, '92%', { maxHeightPct: 88, minWidth: 64 });
     this.activeInboxOverlay = overlay;
   }
 
@@ -2125,9 +2223,13 @@ export class OrcTuiController {
 
   async digestHandoffsInMainSession(
     target: 'all' | readonly string[],
-    options?: { readonly userNote?: string },
+    options?: { readonly userNote?: string; readonly autoSummary?: boolean },
   ): Promise<void> {
     if (this.busy) {
+      if (options?.autoSummary) {
+        // Deferred automatically once current busy turn completes via `setBusy(false)`.
+        return;
+      }
       const targetSpec = target === 'all' ? 'all' : target.join(' ');
       const cmd = options?.userNote?.trim()
         ? `$digest ${targetSpec} :: ${options.userNote.trim()}`
@@ -2149,22 +2251,27 @@ export class OrcTuiController {
         { includeNonPendingForExplicitRef: target !== 'all' },
       );
     } catch (err) {
-      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
-      this.refreshUi();
+      if (!options?.autoSummary) {
+        this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        this.refreshUi();
+      }
       return;
     }
 
     if (handoffs.length === 0) {
-      this.feed.addNotice(
-        'info',
-        '当前没有待消化的后台任务汇报。',
-        '后台任务单轮或全任务结束后，人话简报会自动汇入收件箱（Ctrl+N）。',
-      );
-      this.refreshUi();
+      if (!options?.autoSummary) {
+        this.feed.addNotice(
+          'info',
+          '当前没有待消化的后台任务汇报。',
+          '后台任务单轮或全任务结束后，人话简报会自动汇入收件箱（Ctrl+N）。',
+        );
+        this.refreshUi();
+      }
       return;
     }
 
     if (this.activeTask || this.attachedSubtask || this.conversationMode !== 'orchestrator') {
+      if (options?.autoSummary) return;
       this.returnToMainSession({ silent: true });
     }
 
@@ -2172,6 +2279,7 @@ export class OrcTuiController {
     await this.sendChatTurn(packet.input, {
       displayInput: packet.displayInput,
       digestHandoffIds: handoffs.map((h) => h.id),
+      ...(options?.autoSummary ? { autoSummary: true } : {}),
       disableAutoTaskCreate: true,
     });
   }
@@ -2457,6 +2565,9 @@ export class OrcTuiController {
       : 'Describe your goal naturally — Orchestrator aligns intent, creates Tasks/Workers & saves breakpoints.';
     this.feed.addNotice('ok', 'Switched mode → Orchestrator', taskNote);
     this.refreshUi();
+    if (!this.activeTask) {
+      this.scheduleAutoSummary();
+    }
   }
 
   private buildBoardData(
@@ -4891,6 +5002,7 @@ export class OrcTuiController {
     turnOptions?: {
       readonly displayInput?: string;
       readonly digestHandoffIds?: readonly string[];
+      readonly autoSummary?: boolean;
       readonly disableAutoTaskCreate?: boolean;
     },
   ): Promise<void> {
@@ -4899,7 +5011,11 @@ export class OrcTuiController {
     const startedAt = Date.now();
     this.setBusy(
       true,
-      turnOptions?.digestHandoffIds ? 'Digesting task report(s)' : `Thinking (${this.reasoningEffort})`,
+      turnOptions?.autoSummary
+        ? 'Auto-summarizing task report(s)'
+        : turnOptions?.digestHandoffIds
+          ? 'Digesting task report(s)'
+          : `Thinking (${this.reasoningEffort})`,
     );
     let busyOutcome: BusyOutcome = 'completed';
     let feedItem: AssistantFeedItem | undefined;
@@ -4918,15 +5034,15 @@ export class OrcTuiController {
         this.pendingShellContext = undefined;
       }
 
-      // Zero-friction next-turn ambient awareness in Main Orchestrator session (Q2=A):
-      // when pending background handoffs exist and the user talks directly in Main Session,
-      // inject compact summaries automatically without interrupting or polluting the user bubble.
+      // Zero-friction next-turn ambient awareness in Main Orchestrator session:
+      // only inject pending reports that have NOT already been auto-summarized in Main Session,
+      // so already-summarized reports stay pending in `Ctrl+N` without duplicating context.
       const isMainOrchestratorTurn =
         this.conversationMode === 'orchestrator' && !this.activeTask && !this.attachedSubtask;
       const explicitDigestIds = turnOptions?.digestHandoffIds ?? [];
       const ambientHandoffs =
         isMainOrchestratorTurn && explicitDigestIds.length === 0
-          ? this.app.handoffs.listPending(this.domain.slug)
+          ? this.app.handoffs.listUnsummarizedPending(this.domain.slug)
           : [];
       const ambientContext = this.app.handoffs.buildAmbientPendingContext(ambientHandoffs);
 
@@ -5019,11 +5135,19 @@ export class OrcTuiController {
           ? explicitDigestIds
           : ambientHandoffs.map((h) => h.id);
       if (!ac.signal.aborted && consumedHandoffIds.length > 0) {
-        this.app.handoffs.markDigested(
-          consumedHandoffIds,
-          { sessionId: result.session.id, messageId: result.reply.id },
-          this.domain.slug,
-        );
+        if (turnOptions?.autoSummary) {
+          this.app.handoffs.markAutoSummarized(
+            consumedHandoffIds,
+            { sessionId: result.session.id, messageId: result.reply.id },
+            this.domain.slug,
+          );
+        } else {
+          this.app.handoffs.markDigested(
+            consumedHandoffIds,
+            { sessionId: result.session.id, messageId: result.reply.id },
+            this.domain.slug,
+          );
+        }
       }
 
       if (result.autoCreatedTask) {
@@ -6854,6 +6978,7 @@ export class OrcTuiController {
     this.handoffUnsubscribe = undefined;
     this.cancelAllPendingApprovals();
     this.herdrReleasePromise = this.herdr.release();
+    this.clearAutoSummaryTimer();
     this.queuedInputs.length = 0;
     if (this.activeAbort) {
       this.activeAbort.abort();

@@ -1,5 +1,5 @@
-import { truncateToWidth, visibleWidth, type TUI } from '@mariozechner/pi-tui';
-import { sanitizeTerminalLine } from './theme.js';
+import { CURSOR_MARKER, truncateToWidth, visibleWidth, type TUI } from '@mariozechner/pi-tui';
+import { palette, sanitizeTerminalLine } from './theme.js';
 
 export interface HeightAwareOverlay {
   setMaxHeightProvider?(getMaxHeight: () => number): void;
@@ -318,13 +318,13 @@ export function compositeOverlayLine(
       } else if (afterTarget > 0 && currentCol >= afterStart && currentCol < totalWidth) {
         if (currentCol + w <= totalWidth) {
           if (!afterStarted) {
-            // Preserve exact column alignment when a wide grapheme straddled afterStart
+            // Restore active backdrop/base styling BEFORE any CJK-straddle lead pad so background color is seamless
+            after += tracker.getActiveCodes();
             const leadPad = Math.max(0, currentCol - afterStart);
             if (leadPad > 0) {
               after += ' '.repeat(leadPad);
               afterWidth += leadPad;
             }
-            after += tracker.getActiveCodes();
             afterStarted = true;
           }
           after += segment;
@@ -364,6 +364,38 @@ export function compositeOverlayLine(
   return sliceStrictColumns(composed, totalWidth).text;
 }
 
+/**
+ * Applies a calm dark scrim over a single underlying viewport row when a modal overlay is open:
+ * strips bright foreground/background styling while preserving exact visible characters, wide-char
+ * column widths, and any `CURSOR_MARKER`, so the elevated opaque modal separates cleanly from
+ * busy chat transcripts behind it.
+ */
+export function dimBackdropLine(line: string, totalWidth: number): string {
+  if (isTerminalImageLine(line)) return line;
+  if (Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb') return line;
+
+  const safeWidth = Math.max(0, totalWidth);
+  const safe = sanitizeTerminalLine(line);
+  let stripped = '';
+  let i = 0;
+  while (i < safe.length) {
+    const ansi = extractAnsiAt(safe, i);
+    if (ansi) {
+      if (ansi.code === CURSOR_MARKER) {
+        stripped += ansi.code;
+      }
+      i += ansi.length;
+      continue;
+    }
+    stripped += safe[i]!;
+    i += 1;
+  }
+
+  const clamped = sliceStrictColumns(stripped, safeWidth);
+  const pad = Math.max(0, safeWidth - clamped.width);
+  return `${palette.backdropBgCode}${palette.backdropFgCode}${clamped.text}${' '.repeat(pad)}\x1b[0m`;
+}
+
 interface PiTuiCompositeHook {
   compositeLineAt: (
     baseLine: string,
@@ -372,12 +404,14 @@ interface PiTuiCompositeHook {
     overlayWidth: number,
     totalWidth: number,
   ) => string;
+  compositeOverlays?: (lines: string[], termWidth: number, termHeight: number) => string[];
 }
 
 /**
  * Installs defense-in-depth layout guards onto a pi-tui `TUI` instance:
  * 1. Sanitizes every base rendered line against raw CR/LF/TAB/cursor-CSI and clamps width.
  * 2. Replaces `compositeLineAt` with wide-char-safe `compositeOverlayLine` to eliminate CJK overlay jitter.
+ * 3. Wraps `compositeOverlays` to apply a calm backdrop scrim across the visible viewport while an overlay is open.
  */
 export function installTuiLayoutGuards(tui: TUI): void {
   const baseRender = tui.render.bind(tui);
@@ -394,5 +428,29 @@ export function installTuiLayoutGuards(tui: TUI): void {
     });
   };
 
-  (tui as unknown as PiTuiCompositeHook).compositeLineAt = compositeOverlayLine;
+  const hook = tui as unknown as PiTuiCompositeHook;
+  hook.compositeLineAt = compositeOverlayLine;
+
+  if (typeof hook.compositeOverlays === 'function') {
+    const origCompositeOverlays = hook.compositeOverlays.bind(tui);
+    hook.compositeOverlays = (
+      lines: string[],
+      termWidth: number,
+      termHeight: number,
+    ): string[] => {
+      if (!tui.hasOverlay()) {
+        return origCompositeOverlays(lines, termWidth, termHeight);
+      }
+      const workingHeight = Math.max(lines.length, termHeight);
+      const viewportStart = Math.max(0, workingHeight - termHeight);
+      const dimmed = lines.slice();
+      while (dimmed.length < workingHeight) {
+        dimmed.push('');
+      }
+      for (let idx = viewportStart; idx < dimmed.length; idx += 1) {
+        dimmed[idx] = dimBackdropLine(dimmed[idx]!, termWidth);
+      }
+      return origCompositeOverlays(dimmed, termWidth, termHeight);
+    };
+  }
 }

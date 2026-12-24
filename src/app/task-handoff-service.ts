@@ -19,8 +19,9 @@ import type { PlannerService } from './planner-service.js';
 
 export const ORC_HANDOFF_SUMMARIZER_MARKER = '[orc:handoff-summarizer]';
 
-const DEFAULT_DISTILL_TIMEOUT_MS = 12_000;
+const DEFAULT_DISTILL_TIMEOUT_MS = 25_000;
 const SHORT_PLAIN_REPLY_LIMIT = 260;
+const HEURISTIC_MARKDOWN_MAX_CHARS = 2400;
 
 export interface TaskHandoffServiceOptions {
   readonly distillTimeoutMs?: number;
@@ -70,6 +71,41 @@ function clipText(text: string, maxLen: number): string {
   return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
+function prepareStructuredMarkdownBody(raw: string, maxChars = HEURISTIC_MARKDOWN_MAX_CHARS): string {
+  // Remove standalone ARTIFACTS/FILES/OUTPUTS metadata lines (already extracted to artifacts)
+  const withoutArtifacts = raw
+    .split(/\r?\n/u)
+    .filter(
+      (line) =>
+        !/^\s*(?:[-*]\s*)?(?:ARTIFACTS?|FILES?|OUTPUTS?|产物|变更文件)\s*[:：]\s*.+$/iu.test(line),
+    )
+    .join('\n');
+
+  // Collapse oversized fenced code blocks while keeping short snippets intact
+  const compactBlocks = withoutArtifacts.replace(
+    /```([^\n]*)\n([\s\S]*?)```/gu,
+    (_full, lang: string, body: string) => {
+      const codeLines = body.replace(/\n$/u, '').split('\n');
+      if (codeLines.length <= 12) {
+        return `\`\`\`${lang}\n${codeLines.join('\n')}\n\`\`\``;
+      }
+      return `\`\`\`${lang}\n${codeLines.slice(0, 8).join('\n')}\n…（代码已折叠 ${codeLines.length - 8} 行，按 e 展开完整回复）\n\`\`\``;
+    },
+  );
+
+  const normalized = compactBlocks
+    .replace(/\r\n/gu, '\n')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
+
+  if (normalized.length <= maxChars) return normalized;
+
+  const slice = normalized.slice(0, maxChars);
+  const lastNewline = slice.lastIndexOf('\n');
+  const cutAt = lastNewline >= Math.floor(maxChars * 0.65) ? lastNewline : maxChars;
+  return `${slice.slice(0, cutAt).trimEnd()}\n\n…（内容较长已节选，按 e 查看完整回复）`;
+}
+
 function extractArtifactsFromText(text?: string): string[] {
   if (!text) return [];
   const artifacts = new Set<string>();
@@ -92,7 +128,7 @@ function extractArtifactsFromText(text?: string): string[] {
 function extractSummarySection(text?: string): string | undefined {
   if (!text) return undefined;
   const m =
-    /(?:^|\n)##?\s*(?:总结|摘要|结论|Summary|Result|Conclusion)\s*\n+([\s\S]{8,700}?)(?:\n##?\s|$)/iu.exec(
+    /(?:^|\n)##?\s*(?:总结|摘要|结论|Summary|Result|Conclusion)\s*\n+([\s\S]{8,2200}?)(?:\n##?\s|$)/iu.exec(
       text,
     );
   return m?.[1]?.trim() || undefined;
@@ -121,7 +157,7 @@ function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
   if (task.status === 'plan_ready') {
     return '方案已就绪（任务未结束）：可按 v 查看/审批方案，或 c 交主会话对齐。';
   }
-  return '本轮对话已结束（任务尚未完结）：可按 k 验收完成、f 原地追问、或 c 交主会话消化。';
+  return '本轮对话已结束（任务尚未完结）：可按 d 验收完成、f 原地追问、或 c 交主会话消化。';
 }
 
 export function formatOutcomeLabelZh(outcome: TaskHandoffOutcome, taskStatus: Task['status']): string {
@@ -144,19 +180,22 @@ function formatStructuredMarkdown(parts: {
   readonly outputs?: readonly string[];
   readonly nextStep?: string;
 }): string {
-  const lines: string[] = [`**结论**：${parts.conclusion.trim()}`];
+  const conclusion = parts.conclusion.trim();
+  const blocks: string[] = [
+    conclusion.includes('\n') ? `**结论**：\n\n${conclusion}` : `**结论**：${conclusion}`,
+  ];
   const outputs = (parts.outputs ?? []).map((o) => o.trim()).filter(Boolean);
   if (outputs.length > 0) {
     if (outputs.length === 1) {
-      lines.push(`**关键产出**：${outputs[0]}`);
+      blocks.push(`**关键产出**：${outputs[0]}`);
     } else {
-      lines.push('**关键产出**：', ...outputs.slice(0, 5).map((o) => `- ${o}`));
+      blocks.push(['**关键产出**：', ...outputs.slice(0, 10).map((o) => `- ${o}`)].join('\n'));
     }
   }
   if (parts.nextStep?.trim()) {
-    lines.push(`**需关注与下一步**：${parts.nextStep.trim()}`);
+    blocks.push(`**需关注与下一步**：${parts.nextStep.trim()}`);
   }
-  return lines.join('\n');
+  return blocks.join('\n\n');
 }
 
 function shouldUseLlmDistillation(
@@ -211,9 +250,9 @@ function parseLlmDistillationResponse(
       if (headline && conclusion) {
         return {
           headline: clipText(headline, 110),
-          conclusion: clipText(conclusion, 280),
-          ...(outputs.length > 0 ? { outputs: outputs.slice(0, 5) } : {}),
-          ...(nextStep ? { nextStep: clipText(nextStep, 220) } : {}),
+          conclusion: clipText(conclusion, 800),
+          ...(outputs.length > 0 ? { outputs: outputs.slice(0, 10) } : {}),
+          ...(nextStep ? { nextStep: clipText(nextStep, 500) } : {}),
         };
       }
     } catch {
@@ -222,7 +261,7 @@ function parseLlmDistillationResponse(
   }
 
   // Accept clean non-JSON 3-section Chinese markdown if model followed prose form
-  if (trimmed.includes('结论') && trimmed.length <= 900 && !trimmed.includes('```')) {
+  if (trimmed.includes('结论') && trimmed.length <= 2400 && !trimmed.includes('```')) {
     const firstLine = stripMarkdownNoise(trimmed.split(/\r?\n/u)[0] ?? trimmed).replace(
       /^结论[:：]\s*/u,
       '',
@@ -230,7 +269,7 @@ function parseLlmDistillationResponse(
     if (firstLine.length >= 4) {
       return {
         headline: clipText(firstLine, 110),
-        conclusion: clipText(stripMarkdownNoise(trimmed), 280),
+        conclusion: prepareStructuredMarkdownBody(trimmed, 1600),
       };
     }
   }
@@ -340,30 +379,30 @@ export class TaskHandoffService {
       const doneCount = subtasks.filter(
         (s) => s.status === 'completed' || s.status === 'skipped',
       ).length;
-      for (const sub of subtasks.slice(0, 5)) {
+      for (const sub of subtasks.slice(0, 10)) {
         const subDesc = sub.summary
-          ? clipText(stripMarkdownNoise(sub.summary), 90)
+          ? clipText(stripMarkdownNoise(sub.summary), 240)
           : sub.error
-            ? `失败：${clipText(sub.error, 80)}`
+            ? `失败：${clipText(sub.error, 160)}`
             : sub.status;
         outputs.push(`[${sub.key}] ${sub.title} (${sub.status})：${subDesc}`);
       }
       if (artifactList.length > 0) {
-        outputs.push(`涉及文件：${artifactList.slice(0, 6).join(', ')}`);
+        outputs.push(`涉及文件：${artifactList.slice(0, 10).join(', ')}`);
       }
       const conclusion =
         input.directSummary?.trim() ||
         task.verificationSummary?.trim() ||
         `已完成 ${doneCount}/${subtasks.length} 个子任务（当前状态：${task.status}）。`;
-      const cleanConclusion = clipText(stripMarkdownNoise(conclusion), 260);
+      const cleanConclusion = prepareStructuredMarkdownBody(conclusion, 1200);
       const nextStep =
         outcome === 'awaiting_action'
           ? followUpHint
           : checkpoint?.nextAction && outcome !== 'completed'
-            ? clipText(checkpoint.nextAction, 180)
+            ? clipText(checkpoint.nextAction, 320)
             : undefined;
       return {
-        headline: clipText(cleanConclusion, 110),
+        headline: clipText(stripMarkdownNoise(conclusion), 110),
         summaryMarkdown: formatStructuredMarkdown({
           conclusion: cleanConclusion,
           outputs,
@@ -383,15 +422,16 @@ export class TaskHandoffService {
       checkpoint?.contextSummary?.trim() ||
       `${task.code} 本轮执行已完成。`;
 
-    const cleanConclusion = clipText(stripMarkdownNoise(rawSource), 260);
+    const structuredConclusion = prepareStructuredMarkdownBody(rawSource, HEURISTIC_MARKDOWN_MAX_CHARS);
+    const headlineBase = stripMarkdownNoise(rawSource) || `${task.code} 本轮执行已完成。`;
     if (artifactList.length > 0) {
-      outputs.push(`涉及文件/产物：${artifactList.slice(0, 8).join(', ')}`);
+      outputs.push(`涉及文件/产物：${artifactList.slice(0, 10).join(', ')}`);
     }
 
     return {
-      headline: clipText(cleanConclusion, 110),
+      headline: clipText(headlineBase, 110),
       summaryMarkdown: formatStructuredMarkdown({
-        conclusion: cleanConclusion,
+        conclusion: structuredConclusion,
         ...(outputs.length > 0 ? { outputs } : {}),
         ...(outcome === 'awaiting_action' ? { nextStep: followUpHint } : {}),
       }),
@@ -472,9 +512,9 @@ export class TaskHandoffService {
 
     const systemPrompt = [
       ORC_HANDOFF_SUMMARIZER_MARKER,
-      '你是 orc 任务结果的人话简报提炼器。将后台任务的原始输出压缩成面向主会话用户的极简、清晰、准确简体中文汇报。',
+      '你是 orc 任务结果的人话简报提炼器。将后台任务的原始输出整理成面向主会话用户的清晰、完整、准确简体中文汇报。',
       '严格要求：',
-      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句核心结论，说清做完了什么/卡在哪","outputs":["具体改动、数据或文件路径，无则空数组"],"nextStep":"需要用户关注的风险、待确认问题或建议下一步，无则空字符串"}。',
+      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"核心结论，说清做完了什么/卡在哪与关键量化结果","outputs":["具体方案档位、改动明细、关键数字或文件路径，尽量保留关键选项，无则空数组"],"nextStep":"需要用户关注的风险、待确认选项或建议下一步，无则空字符串"}。',
       '2. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
     ].join('\n');
 
@@ -601,6 +641,18 @@ export class TaskHandoffService {
     });
   }
 
+  listUnsummarizedPending(domainSlug?: string, limit = 30): TaskHandoffView[] {
+    const domain = this.domains.resolve(domainSlug);
+    return this.store
+      .listTaskHandoffs({
+        domainId: domain.id,
+        deliveryState: 'pending',
+        limit: Math.max(limit * 2, 60),
+      })
+      .filter((h) => !h.digestedSessionId)
+      .slice(0, limit);
+  }
+
   listRecent(domainSlug?: string, limit = 30): TaskHandoffView[] {
     const domain = this.domains.resolve(domainSlug);
     return this.store.listTaskHandoffs({
@@ -668,6 +720,27 @@ export class TaskHandoffService {
     domainSlug?: string,
   ): number {
     const updated = this.store.updateTaskHandoffState(ids, 'digested', {
+      digestedSessionId: meta.sessionId,
+      ...(meta.messageId ? { digestedMessageId: meta.messageId } : {}),
+    });
+    if (updated > 0) {
+      const domain = this.domains.resolve(domainSlug);
+      this.emit({ kind: 'updated', domainId: domain.id, ids });
+    }
+    return updated;
+  }
+
+  /**
+   * Records that pending handoffs have been automatically summarized in the Main Session
+   * while intentionally keeping `deliveryState === 'pending'` so they remain available in
+   * the `Ctrl+N` Task Inbox until the user explicitly disposes of them (`d`/`f`/`r`/`m`/`x`).
+   */
+  markAutoSummarized(
+    ids: readonly string[],
+    meta: { readonly sessionId: string; readonly messageId?: string },
+    domainSlug?: string,
+  ): number {
+    const updated = this.store.markTaskHandoffsSummarized(ids, {
       digestedSessionId: meta.sessionId,
       ...(meta.messageId ? { digestedMessageId: meta.messageId } : {}),
     });
@@ -750,13 +823,15 @@ export class TaskHandoffService {
    */
   buildMainSessionDigestPrompt(
     handoffs: readonly TaskHandoffView[],
-    options?: { readonly userNote?: string },
+    options?: { readonly userNote?: string; readonly autoSummary?: boolean },
   ): { readonly input: string; readonly displayInput: string } {
     const codes = handoffs.map((h) => h.taskCode);
+    const prefix = options?.autoSummary ? '自动总结后台任务汇报' : '消化后台任务汇报';
+    const batchPrefix = options?.autoSummary ? '自动合并总结' : '合并消化';
     const displayBase =
       codes.length === 1
-        ? `消化后台任务汇报：${codes[0]} (${handoffs[0]!.taskTitle})`
-        : `合并消化 ${codes.length} 条后台任务汇报：${codes.join(', ')}`;
+        ? `${prefix}：${codes[0]} (${handoffs[0]!.taskTitle})`
+        : `${batchPrefix} ${codes.length} 条后台任务汇报：${codes.join(', ')}`;
     const displayInput = options?.userNote?.trim()
       ? `${displayBase} — ${options.userNote.trim()}`
       : displayBase;
@@ -781,7 +856,7 @@ export class TaskHandoffService {
       '',
       '请作为主会话 Orchestrator：',
       '1. 用清晰简洁的简体中文向用户汇报核心结论与关键产出（多任务时做横向汇总或对比）；',
-      '2. 明确标出每个任务当前是「待处置/可继续」还是「已完成/失败/阻塞」，给出清晰可执行处置建议（验收完结 / 继续追问 / 重试 / 切入排查）；',
+      '2. 明确标出每个任务当前是「待处置/可继续」还是「已完成/失败/阻塞」，给出清晰可执行处置建议（可按 Ctrl+N 弹出处置框执行验收完结 / 追问 / 续跑 / 标已读）；',
       '3. 如需查阅某任务的完整对话记录或子任务细节，再调用 `orch_get_task_result` 按需拉取，不要臆测未核实内容。',
     ];
     if (options?.userNote?.trim()) {
