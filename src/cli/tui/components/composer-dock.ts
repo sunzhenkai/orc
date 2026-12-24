@@ -10,6 +10,7 @@ import {
 import { ROLE_MENTION_NAMES } from '../../../domain/role-mentions.js';
 import type { OutputMode, PermissionMode, ReasoningEffort } from '../../../domain/types.js';
 import {
+  extractSkillTriggerContext,
   extractSlashTriggerContext,
   isRoleAutocompleteItem,
   isSkillAutocompleteItem,
@@ -227,10 +228,10 @@ export function highlightSkillTokensInEditorLine(
   return out + pendingEscapes;
 }
 
-function isSlashRetriggerKey(data: string): boolean {
+function isAutocompleteRetriggerKey(data: string): boolean {
   if (!data) return false;
-  // Backspace
-  if (data === '\x7f' || data === '\b') return true;
+  // Backspace & forward delete
+  if (data === '\x7f' || data === '\b' || data === '\x1b[3~') return true;
   // Ignore escape sequences and control characters (e.g. Esc, arrows, Ctrl+*)
   if (data.startsWith('\x1b')) return false;
   const code = data.charCodeAt(0);
@@ -290,7 +291,7 @@ function formatOutputMode(mode: OutputMode): string {
 /**
  * Framed Mission Composer Dock: embeds mode/agent/effort/permission into the
  * rounded top border and cwd/git/token/telemetry into the bottom border,
- * wrapping pi-tui's Editor (multiline, bracketed paste, IME cursor, / cmds & skills, @ files).
+ * wrapping pi-tui's Editor (multiline, bracketed paste, IME cursor, / cmds, $ skills, @ files).
  */
 export class ComposerDockComponent implements Component, Focusable {
   readonly editor: Editor;
@@ -347,8 +348,8 @@ export class ComposerDockComponent implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    // Prevent pi-tui Editor's default Enter fall-through submit when confirming a skill completion:
-    // selecting a skill replaces `/query` with `$skill-name ` and keeps focus in the editor.
+    // Prevent pi-tui Editor's default Enter fall-through submit when confirming a skill/role completion:
+    // selecting a skill replaces `$query` with `$skill-name ` and keeps focus in the editor.
     if (this.editor.isShowingAutocomplete() && getKeybindings().matches(data, 'tui.select.confirm')) {
       const selected = this.getSelectedAutocompleteItem();
       if (isSkillAutocompleteItem(selected) || isRoleAutocompleteItem(selected)) {
@@ -359,14 +360,16 @@ export class ComposerDockComponent implements Component, Focusable {
 
     this.editor.handleInput(data);
 
-    // Enable `/` skill filtering inline (after whitespace or `(`) and on subsequent lines,
-    // which pi-tui's stock Editor does not auto-trigger.
-    if (!this.editor.isShowingAutocomplete() && isSlashRetriggerKey(data)) {
+    // Enable `$` skill completion at line start, inline (after whitespace / `(` / `（`), and on
+    // subsequent lines (plus `/` command retriggering at line start), since pi-tui's stock Editor
+    // only auto-triggers `/`, `@`, and `#`.
+    if (!this.editor.isShowingAutocomplete() && isAutocompleteRetriggerKey(data)) {
       const cursor = this.editor.getCursor();
       const lines = this.editor.getLines();
       const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
       const slashCtx = extractSlashTriggerContext(cursor.line, textBeforeCursor);
-      if (slashCtx && (slashCtx.atLineStart || this.skillNames.size > 0)) {
+      const skillCtx = extractSkillTriggerContext(textBeforeCursor);
+      if ((slashCtx && slashCtx.atLineStart) || (skillCtx && this.skillNames.size > 0)) {
         this.triggerAutocomplete();
       }
     }
@@ -464,7 +467,7 @@ export class ComposerDockComponent implements Component, Focusable {
           const hint = palette.faint(
             this.status.busy
               ? 'Queue next message or run config /cmd (/perm, /think, /output…)'
-              : 'Ask anything · / cmds & skills · @ role/file · ! shell',
+              : 'Ask anything · / cmds · $ skills · @ role/file · ! shell',
           );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {

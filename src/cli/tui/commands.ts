@@ -71,6 +71,26 @@ export function extractAtRoleTriggerContext(textBeforeCursor: string): AtRoleTri
   };
 }
 
+export interface SkillTriggerContext {
+  readonly prefix: string; // includes leading '$', e.g. '$flow' or '$'
+  readonly query: string; // text after '$', e.g. 'flow' or ''
+}
+
+/**
+ * Extracts a `$` skill completion trigger right before cursor.
+ * Matches at start-of-line or immediately after whitespace / `(` / `（`,
+ * and rejects repeated `$` or path separators (e.g. `$$`, `$foo/bar`, `foo$bar`).
+ */
+export function extractSkillTriggerContext(textBeforeCursor: string): SkillTriggerContext | null {
+  const match = /(?:^|[\s(（])(\$[^\s$/()（）]*)$/u.exec(textBeforeCursor);
+  if (!match?.[1]) return null;
+  const prefix = match[1];
+  return {
+    prefix,
+    query: prefix.slice(1),
+  };
+}
+
 export interface SlashTriggerContext {
   readonly prefix: string; // includes leading '/', e.g. '/task'
   readonly query: string; // text after '/', e.g. 'task'
@@ -78,7 +98,7 @@ export interface SlashTriggerContext {
 }
 
 /**
- * Extracts a `/` completion trigger right before cursor.
+ * Extracts a `/` command completion trigger right before cursor.
  * Matches only at start-of-line or immediately after whitespace / `(` and rejects
  * nested paths containing a second `/` (e.g. `/usr/bin` or `src/app`).
  */
@@ -209,9 +229,9 @@ function scoreSlashEntry(
 
 /**
  * Dynamic autocomplete provider combining orc's mode-aware slash commands,
- * workspace prompt templates, ACP-advertised slash commands, universal skills
- * (triggered via `/` at line start or inline after whitespace, replaced with `$skill-name`),
- * and `@file` path lookup.
+ * workspace prompt templates, and ACP-advertised slash commands (triggered via `/` at line start),
+ * universal skills (triggered via `$` at line start or inline, applied as `$skill-name`),
+ * specialist roles (`@role`), and `@file` path lookup.
  */
 export class OrcAutocompleteProvider implements AutocompleteProvider {
   private inner: CombinedAutocompleteProvider;
@@ -527,18 +547,19 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     const slashCtx = extractSlashTriggerContext(cursorLine, textBeforeCursor);
     if (slashCtx) {
       if (slashCtx.atLineStart) {
-        const candidates = [...this.commandItems, ...this.skillItems];
-        const filtered = this.filterSlashEntries(candidates, slashCtx.query);
+        const filtered = this.filterSlashEntries(this.commandItems, slashCtx.query);
         if (filtered.length === 0) return null;
         return { items: filtered, prefix: slashCtx.prefix };
       }
-      if (this.skillItems.length > 0) {
-        const filtered = this.filterSlashEntries(this.skillItems, slashCtx.query);
-        if (filtered.length > 0) {
-          return { items: filtered, prefix: slashCtx.prefix };
-        }
-      }
       if (!options.force) return null;
+    }
+
+    const skillCtx = extractSkillTriggerContext(textBeforeCursor);
+    if (skillCtx) {
+      if (this.skillItems.length === 0) return null;
+      const filtered = this.filterSlashEntries(this.skillItems, skillCtx.query);
+      if (filtered.length === 0) return null;
+      return { items: filtered, prefix: skillCtx.prefix };
     }
 
     const atRoleCtx = extractAtRoleTriggerContext(textBeforeCursor);
@@ -607,7 +628,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
   shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {
     const currentLine = lines[cursorLine] ?? '';
     const textBeforeCursor = currentLine.slice(0, cursorCol);
-    if (extractSlashTriggerContext(cursorLine, textBeforeCursor) && this.skillItems.length > 0) {
+    if (extractSkillTriggerContext(textBeforeCursor) && this.skillItems.length > 0) {
       return true;
     }
     if (extractAtRoleTriggerContext(textBeforeCursor)) {
