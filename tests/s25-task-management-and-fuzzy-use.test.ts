@@ -236,19 +236,17 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       term.sendInput('\x1b');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
-      // `$task abort mbp` autocomplete fills `$task abort P-2` on first Enter WITHOUT deleting yet!
-      for (const ch of '$task abort mbp') term.sendInput(ch);
-      await waitTick();
-      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
-      term.sendInput('\r');
-      await waitTick(30);
-      expect(ctrl.composer.editor.getText()).toBe('$task abort P-2');
-      expect(app.store.getTaskByRef('P-2')).toBeDefined(); // Safety net: NOT deleted on first Enter!
+      // `$task rm` / `$task abort` in TUI is blocked to prevent accidental deletion (must archive first, delete in 4.Archive)
+      await ctrl.handleSubmit('$task abort mbp');
+      expect(app.store.getTaskByRef('P-2')).toBeDefined();
+      expect(ctrl.getActiveTask()?.code).toBe(p2.code);
+      const blockedNotice = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(blockedNotice).toContain('为防误删');
 
-      // Second Enter executes `$task abort P-2` -> deletes P-2 and clears active focus!
-      term.sendInput('\r');
-      await waitTick(40);
-      expect(app.store.getTaskByRef('P-2')).toBeUndefined();
+      // `$task archive mbp` archives P-2 safely and clears active focus while preserving DB record
+      await ctrl.handleSubmit('$task archive mbp');
+      expect(app.store.getTaskByRef('P-2')?.archivedAt).toBeDefined();
+      expect(app.planner.listTasks('personal').map((t) => t.code)).not.toContain('P-2');
       expect(ctrl.getActiveTask()).toBeUndefined();
 
       ctrl.stop();
@@ -326,8 +324,22 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       // First approval card belongs to [P-1]
       expect(stripAnsi(activeCard!.render(96).join('\n'))).toContain('[P-1]');
 
-      // Abort & delete running P-1!
-      await ctrl.handleSubmit('$task abort lnv');
+      // Archive running P-1 (stops background run, evicts approval, saves paused checkpoint),
+      // then delete it from 4.Archive to verify deep cascade cleanup with 0 FK violations!
+      await ctrl.handleSubmit('$task archive lnv');
+      expect(app.store.getTaskByRef('P-1')?.archivedAt).toBeDefined();
+      expect(app.backgroundTasks.isTaskRunning(p1.id)).toBe(false);
+
+      // P-1's pending approval was denied/evicted and P-2's approval card surfaced automatically!
+      await waitFor(
+        () =>
+          approvalDecisions.get('lnv') === 'deny' &&
+          stripAnsi(activeCard!.render(96).join('\n')).includes('[P-2]'),
+      );
+      expect(bridge.closedSessions).toContain(p1.orchestratorSessionId);
+
+      // Now permanently delete archived P-1 via service/archive delete path
+      app.backgroundTasks.abortTask(p1.id);
 
       // P-1 is immediately gone from DB, running jobs, todos, subtasks, checkpoints & owned sessions
       expect(app.store.getTaskByRef('P-1')).toBeUndefined();
@@ -339,17 +351,9 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       expect(app.store.getSession(mainOrchSessionId)).toBeDefined();
       // SQLite foreign key integrity check must be spotless
       expect(app.store.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-
-      // P-1's pending approval was denied/evicted and P-2's approval card surfaced automatically!
-      await waitFor(
-        () =>
-          approvalDecisions.get('lnv') === 'deny' &&
-          stripAnsi(activeCard!.render(96).join('\n')).includes('[P-2]'),
-      );
-      expect(bridge.closedSessions).toContain(p1.orchestratorSessionId);
       expect(bridge.closedSessions).toContain(s1SessionId);
 
-      // Approve P-2 and finish its turn cleanly — completely unaffected by P-1's abort/deletion
+      // Approve P-2 and finish its turn cleanly — completely unaffected by P-1's archive/deletion
       term.sendInput('y');
       siblingGate.resolve('MBP 清理完成');
       await app.backgroundTasks.waitForTasks(['P-2']);
@@ -357,7 +361,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
 
       // Feed must NOT contain any ghost "Background task P-1 failed" error notice
       const feedPlain = stripAnsi(ctrl.feed.render(100).join('\n'));
-      expect(feedPlain).toContain('Deleted P-1');
+      expect(feedPlain).toContain('Archived P-1');
       expect(feedPlain).not.toContain('Background task P-1 failed');
 
       ctrl.stop();
@@ -391,24 +395,20 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       }) as typeof ctrl.tui.showOverlay;
       void ctrl.run();
 
-      // 1. Right Task Sidebar: focus with Ctrl+R, press 'x' -> arms confirmation, 'Esc' cancels without unfocusing!
+      // 1. Right Task Sidebar: focus with Ctrl+R; 'x' is blocked (anti-misdelete), 'a' archives safely!
       term.sendInput('\x12');
       expect(ctrl.isTaskSidebarFocused()).toBe(true);
       const firstSelected = ctrl.taskSidebar.getSelectedTask()!.task.code;
       term.sendInput('x');
-      const armedSidebar = stripAnsi(ctrl.taskSidebar.render(32, 20).join('\n'));
-      expect(armedSidebar).toContain(`Delete ${firstSelected}?`);
-      expect(ctrl.isTaskSidebarFocused()).toBe(true);
-
-      // Esc cancels abort confirmation while keeping sidebar focused
-      term.sendInput('\x1b');
-      expect(ctrl.isTaskSidebarFocused()).toBe(true);
+      const blockedSidebar = stripAnsi(ctrl.taskSidebar.render(42, 20).join('\n'));
+      expect(blockedSidebar).toContain('防误删');
       expect(app.store.getTaskByRef(firstSelected)).toBeDefined();
+      expect(app.store.getTaskByRef(firstSelected)?.archivedAt).toBeUndefined();
 
-      // Press 'x' then 'y' -> actually aborts & deletes the selected task
-      term.sendInput('x');
-      term.sendInput('y');
-      expect(app.store.getTaskByRef(firstSelected)).toBeUndefined();
+      // Press 'a' -> archives selected task safely (moves out of sidebar, preserved in Archive)
+      term.sendInput('a');
+      expect(app.store.getTaskByRef(firstSelected)?.archivedAt).toBeDefined();
+      expect(ctrl.taskSidebar.getOrderedTasks().some((r) => r.task.code === firstSelected)).toBe(false);
       term.sendInput('\x1b'); // unfocus sidebar
       expect(ctrl.isTaskSidebarFocused()).toBe(false);
 
@@ -419,27 +419,44 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
         }
       }
 
-      // 2. Mission Board Tasks tab: 'x' arms confirmation, 'n' cancels without closing Board, 'x' + 'x' deletes!
+      // 2. Mission Board Tasks tab: 'x' is blocked, 'a' archives; 4.Archive tab allows 2-step 'x' delete!
       await ctrl.handleSubmit('$board tasks');
       expect(capturedBoard).toBeDefined();
       const boardBefore = app.planner.listTasks('personal');
       const boardTopCode = boardBefore[0]!.code;
 
       capturedBoard!.handleInput('x');
-      const armedBoard = stripAnsi(capturedBoard!.render(110).join('\n'));
-      expect(armedBoard).toContain(`Delete ${boardTopCode}?`);
+      const blockedBoard = stripAnsi(capturedBoard!.render(110).join('\n'));
+      expect(blockedBoard).toContain('4.Archive');
+      expect(app.store.getTaskByRef(boardTopCode)).toBeDefined();
+
+      capturedBoard!.handleInput('a');
+      expect(app.store.getTaskByRef(boardTopCode)?.archivedAt).toBeDefined();
+
+      // Switch to 4.Archive tab -> move to first archived task row -> 'x' arms confirmation, 'n' cancels, 'x'+'x' deletes!
+      capturedBoard!.handleInput('4');
+      expect(capturedBoard!.getActiveTab()).toBe('archive');
+      capturedBoard!.handleInput('j'); // move from date header to first archived task row
+      const archiveRows = capturedBoard!.getArchivedRows();
+      const targetArchiveRow = archiveRows[1]!;
+      expect(targetArchiveRow.kind).toBe('task');
+      const delCode = targetArchiveRow.kind === 'task' ? targetArchiveRow.row.task.code : '';
+
+      capturedBoard!.handleInput('x');
+      const armedArchive = stripAnsi(capturedBoard!.render(110).join('\n'));
+      expect(armedArchive).toContain(`Delete ${delCode}`);
 
       capturedBoard!.handleInput('n');
       expect(ctrl.tui.hasOverlay()).toBe(true); // Board stayed open!
-      expect(app.store.getTaskByRef(boardTopCode)).toBeDefined();
+      expect(app.store.getTaskByRef(delCode)).toBeDefined();
 
       capturedBoard!.handleInput('x');
       capturedBoard!.handleInput('x');
-      expect(app.store.getTaskByRef(boardTopCode)).toBeUndefined();
+      expect(app.store.getTaskByRef(delCode)).toBeUndefined();
       capturedBoard!.handleInput('\x1b'); // close Board
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
-      // 3. $task rename, $task cancel & $task prune (--all)
+      // 3. $task rename, $task cancel & TUI $task prune guard + service pruneClosedTasks on archived only
       const remaining = app.planner.listTasks('personal');
       const openOne = remaining.find((t) => t.status === 'draft') ?? app.planner.createTask({
         title: 'Fresh open task',
@@ -455,7 +472,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       await ctrl.handleSubmit(`$task cancel Renamed Open`);
       expect(app.planner.getTask(openOne.code).status).toBe('cancelled');
 
-      // Ensure at least one completed and one failed task exist
+      // Ensure completed, failed, and open tasks exist
       const cTask = app.planner.createTask({ title: 'Will complete', problem: 'x', tier: 'simple' });
       app.planner.transitionTask(cTask.id, 'running');
       app.planner.completeTask(cTask.id, { verificationSummary: 'ok' });
@@ -464,15 +481,23 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       app.planner.transitionTask(fTask.id, 'failed', { reason: 'err' });
       const keepTask = app.planner.createTask({ title: 'Keep open', problem: 'z', tier: 'simple' });
 
-      // `$task prune` removes completed & cancelled, keeps open & failed
+      // TUI `$task prune` is blocked (anti-misdelete) and removes nothing
       await ctrl.handleSubmit('$task prune');
+      expect(app.store.getTaskByRef(cTask.code)).toBeDefined();
+      expect(app.store.getTaskByRef(openOne.code)).toBeDefined();
+
+      // Archive cTask, openOne, fTask; service pruneClosedTasks only deletes archived closed tasks
+      app.backgroundTasks.archiveTask(cTask.id);
+      app.backgroundTasks.archiveTask(openOne.id);
+      app.backgroundTasks.archiveTask(fTask.id);
+
+      app.backgroundTasks.pruneClosedTasks({ domainSlug: 'personal' });
       expect(app.store.getTaskByRef(cTask.code)).toBeUndefined();
       expect(app.store.getTaskByRef(openOne.code)).toBeUndefined();
       expect(app.store.getTaskByRef(fTask.code)).toBeDefined();
       expect(app.store.getTaskByRef(keepTask.code)).toBeDefined();
 
-      // `$task prune --all` also removes failed, keeps open
-      await ctrl.handleSubmit('$task prune --all');
+      app.backgroundTasks.pruneClosedTasks({ domainSlug: 'personal', includeFailed: true });
       expect(app.store.getTaskByRef(fTask.code)).toBeUndefined();
       expect(app.store.getTaskByRef(keepTask.code)).toBeDefined();
 
@@ -528,33 +553,63 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       const cancelJson = JSON.parse(stdoutChunks.join('')) as { task: { code: string; status: string } };
       expect(cancelJson.task.status).toBe('cancelled');
 
-      // `orc task prune --json` deletes cancelled P-2, keeps draft P-1
+      // `orc task prune --json` only deletes archived closed tasks -> unarchived P-2 is NOT deleted yet!
+      stdoutChunks.length = 0;
+      await cli.parseAsync(['node', 'orc', 'task', 'prune', '--json']);
+      const pruneBeforeArchive = JSON.parse(stdoutChunks.join('')) as { count: number };
+      expect(pruneBeforeArchive.count).toBe(0);
+
+      // Archive P-2 first, then `orc task prune --json` deletes archived cancelled P-2, keeps draft P-1
+      stdoutChunks.length = 0;
+      await cli.parseAsync(['node', 'orc', 'task', 'archive', '支付', '--json']);
+      expect(JSON.parse(stdoutChunks.join('')).task.archivedAt).toBeDefined();
+
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'prune', '--json']);
       const pruneJson = JSON.parse(stdoutChunks.join('')) as { count: number; deleted: Array<{ code: string }> };
       expect(pruneJson.count).toBe(1);
       expect(pruneJson.deleted[0]?.code).toBe('P-2');
 
-      // `orc task abort 迁移 --json` deletes P-1 permanently
+      // `orc task abort 迁移` rejects unarchived P-1; archiving first then deleting succeeds!
+      await expect(
+        cli.parseAsync(['node', 'orc', 'task', 'abort', '迁移', '--json']),
+      ).rejects.toThrow(/Archive it first/u);
+
+      stdoutChunks.length = 0;
+      await cli.parseAsync(['node', 'orc', 'task', 'archive', '迁移', '--json']);
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'abort', '迁移', '--json']);
       const abortJson = JSON.parse(stdoutChunks.join('')) as { task: { code: string } };
       expect(abortJson.task.code).toBe('P-1');
 
       stdoutChunks.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'list', '--json']);
+      await cli.parseAsync(['node', 'orc', 'task', 'list', '--include-archived', '--json']);
       const emptyJson = JSON.parse(stdoutChunks.join('')) as { tasks: unknown[] };
       expect(emptyJson.tasks).toHaveLength(0);
     } finally {
       process.stdout.write = origWrite;
     }
 
-    // 2. Plain REPL `$task use <fuzzy>` & `$task abort <fuzzy>` + Orchestrator plugin `orch_abort_task`
+    // 2. Plain REPL `$task use <fuzzy>`, `$task archive` & `$task abort <fuzzy>` + Orchestrator plugin `orch_archive_task` & `orch_abort_task`
     const bridge = new FakeBridge(async (req) => {
       if (req.input.includes('CALL_ABORT_TOOL')) {
-        const tool = (req.extraTools ?? []).find((t) => t.name === 'orch_abort_task');
-        expect(tool).toBeDefined();
-        const res = await tool!.execute(
+        const archiveTool = (req.extraTools ?? []).find((t) => t.name === 'orch_archive_task');
+        const abortTool = (req.extraTools ?? []).find((t) => t.name === 'orch_abort_task');
+        expect(archiveTool).toBeDefined();
+        expect(abortTool).toBeDefined();
+        // Attempting to delete unarchived task via MCP tool MUST fail safely!
+        const blocked = await abortTool!.execute(
+          { taskRef: '插件目标' },
+          { runId: 'r_abort_blocked', sessionId: req.sessionId, signal: new AbortController().signal },
+        );
+        expect(blocked.isError).toBe(true);
+        // Archive first, then delete succeeds cleanly
+        const archRes = await archiveTool!.execute(
+          { taskRef: '插件目标' },
+          { runId: 'r_archive', sessionId: req.sessionId, signal: new AbortController().signal },
+        );
+        expect(archRes.isError).toBe(false);
+        const res = await abortTool!.execute(
           { taskRef: '插件目标' },
           { runId: 'r_abort', sessionId: req.sessionId, signal: new AbortController().signal },
         );
@@ -592,7 +647,9 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
         await waitTick();
         input.write('$task use 模糊切换\n');
         await waitTick();
-        input.write('$task abort\n');
+        input.write('$task archive\n');
+        await waitTick();
+        input.write('$task abort 模糊切换\n');
         await waitTick();
         input.write('$exit\n');
         await replPromise;
@@ -602,6 +659,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
 
       const replPlain = stripAnsi(replOut.join(''));
       expect(replPlain).toContain(`Switched to task ${replTarget.code}`);
+      expect(replPlain).toContain(`Archived task ${replTarget.code}`);
       expect(replPlain).toContain(`Deleted task ${replTarget.code}`);
       expect(app.store.getTaskByRef(replTarget.code)).toBeUndefined();
 

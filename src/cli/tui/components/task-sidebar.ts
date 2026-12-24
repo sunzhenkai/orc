@@ -36,7 +36,7 @@ export type TaskSidebarAction =
   | { readonly type: 'select_task'; readonly taskCode: string }
   | { readonly type: 'resume_task'; readonly taskCode: string }
   | { readonly type: 'pause_task'; readonly taskCode: string }
-  | { readonly type: 'abort_task'; readonly taskCode: string }
+  | { readonly type: 'archive_task'; readonly taskCode: string }
   | { readonly type: 'digest_task'; readonly taskCode: string }
   | { readonly type: 'complete_task'; readonly taskCode: string }
   | { readonly type: 'view_plan'; readonly taskCode: string }
@@ -93,7 +93,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   private lastWindowStart = 0;
   private lastViewportCapacity = 0;
   private localSpinnerTick = 0;
-  private confirmAbortTaskCode: string | undefined;
+  private deleteBlockedHint: string | undefined;
 
   constructor(
     initial: TaskSidebarState,
@@ -141,20 +141,13 @@ export class TaskSidebarComponent implements Component, Focusable {
     return this.orderedTasks[this.selectedIndex];
   }
 
-  isConfirmingAbort(): boolean {
-    return Boolean(this.confirmAbortTaskCode);
-  }
-
   update(next: TaskSidebarState): void {
     const prevSelectedId = this.orderedTasks[this.selectedIndex]?.task.id;
     const prevActiveId = this.state.activeTaskId;
     this.state = next;
     this.orderedTasks = orderSidebarTasks(next.tasks);
-    if (
-      this.confirmAbortTaskCode &&
-      (!this.focused || !this.orderedTasks.some((r) => r.task.code === this.confirmAbortTaskCode))
-    ) {
-      this.confirmAbortTaskCode = undefined;
+    if (!this.focused) {
+      this.deleteBlockedHint = undefined;
     }
     if (this.lastWindowStart >= this.orderedTasks.length) {
       this.lastWindowStart = 0;
@@ -197,27 +190,8 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    if (this.confirmAbortTaskCode) {
-      const pendingCode = this.confirmAbortTaskCode;
-      if (
-        data === 'y' ||
-        data === 'Y' ||
-        data === 'x' ||
-        data === 'X' ||
-        data === 'd' ||
-        data === 'D' ||
-        matchesKey(data, 'enter')
-      ) {
-        this.confirmAbortTaskCode = undefined;
-        this.onAction({ type: 'abort_task', taskCode: pendingCode });
-        return;
-      }
-      if (matchesKey(data, 'escape') || data === 'n' || data === 'N') {
-        this.confirmAbortTaskCode = undefined;
-        this.onChange();
-        return;
-      }
-      this.confirmAbortTaskCode = undefined;
+    if (this.deleteBlockedHint) {
+      this.deleteBlockedHint = undefined;
     }
 
     if (matchesKey(data, 'ctrl+t')) {
@@ -290,6 +264,10 @@ export class TaskSidebarComponent implements Component, Focusable {
       this.onAction({ type: 'complete_task', taskCode: selected.task.code });
       return;
     }
+    if (data === 'a' || data === 'A') {
+      this.onAction({ type: 'archive_task', taskCode: selected.task.code });
+      return;
+    }
     if (
       data === 'x' ||
       data === 'X' ||
@@ -298,7 +276,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       data === '\x1b[3~' ||
       matchesKey(data, 'backspace')
     ) {
-      this.confirmAbortTaskCode = selected.task.code;
+      this.deleteBlockedHint = '防误删：按 a 归档，在归档页(Ctrl+B→4)删除';
       this.onChange();
       return;
     }
@@ -487,13 +465,8 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
 
       if (hasDetailRow) {
-        if (this.confirmAbortTaskCode) {
-          lines.push(
-            fitWidth(
-              palette.err(`Delete ${this.confirmAbortTaskCode}? y/x yes · Esc no`),
-              innerWidth,
-            ),
-          );
+        if (this.deleteBlockedHint) {
+          lines.push(fitWidth(palette.warn(this.deleteBlockedHint), innerWidth));
         } else {
           const focusedRow = this.orderedTasks[sel];
           if (focusedRow) {
@@ -571,17 +544,13 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
     const clampedBody = lines.slice(0, innerHeight);
 
-    const borderFn = this.confirmAbortTaskCode
-      ? palette.err
-      : this.focused
-        ? palette.task
-        : palette.border;
+    const borderFn = this.focused ? palette.task : palette.border;
     const leftTitle = `${palette.bold(this.focused ? palette.task('◆ Tasks') : palette.ink('◆ Tasks'))} ${palette.subtle(`${openCount}/${totalCount}`)}`;
     const rightTitle = this.focused ? palette.amberPill(' FOCUS ') : palette.subtle('Ctrl+R');
-    const leftFooter = this.confirmAbortTaskCode
-      ? palette.err(`y/x delete ${this.confirmAbortTaskCode} · Esc cancel`)
+    const leftFooter = this.deleteBlockedHint
+      ? palette.warn('a 归档 · Ctrl+B→4 归档页删除')
       : this.focused
-        ? palette.subtle('↵ use · c digest · y done · r run · x rm')
+        ? palette.subtle('↵ use · a archive · c digest · y done · r run')
         : palette.subtle('Ctrl+T hide · Ctrl+N inbox');
 
     return renderPanel({

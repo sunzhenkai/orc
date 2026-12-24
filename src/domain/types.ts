@@ -120,7 +120,8 @@ export function parsePermissionModeStrict(raw: string): PermissionMode {
 export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
 export type ConversationMode = 'chat' | 'orchestrator';
 export type WorkMode = ConversationMode | 'board';
-export type BoardTab = 'tasks' | 'todos' | 'workers';
+export type BoardTab = 'tasks' | 'todos' | 'workers' | 'archive';
+export type TaskArchiveFilter = 'exclude' | 'only' | 'all';
 
 export interface AgentBinding {
   readonly harnessKind: HarnessKind;
@@ -293,6 +294,7 @@ export interface Task {
   readonly originSessionId?: string;
   readonly orchestratorSessionId: string;
   readonly activePlanVersion: number | null;
+  readonly archivedAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
