@@ -260,4 +260,33 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     const rendered = feed.render(100).join('\n');
     expect(rendered).toContain('denied: user_denied');
   });
+
+  it('matches existing chat and orchestrator sessions by resolved cwd instead of reusing stale directories', () => {
+    app = createOrcApp({
+      dbPath: ':memory:',
+      secrets: new MemorySecretStore(),
+      bridge: new FakeBridge(),
+    });
+    const domain = app.domains.resolve('personal');
+
+    const chatA = app.chat.getOrCreateLatestChatSession(domain, '/tmp/orc-cwd-a');
+    expect(chatA.cwd).toBe('/tmp/orc-cwd-a');
+    expect(app.chat.getOrCreateLatestChatSession(domain, '/tmp/orc-cwd-a').id).toBe(chatA.id);
+
+    const chatB = app.chat.getOrCreateLatestChatSession(domain, '/tmp/orc-cwd-b');
+    expect(chatB.id).not.toBe(chatA.id);
+    expect(chatB.cwd).toBe('/tmp/orc-cwd-b');
+
+    const orchA = app.chat.getOrCreateOrchestratorSession(domain, '/tmp/orc-cwd-a');
+    expect(orchA.cwd).toBe('/tmp/orc-cwd-a');
+    const orchPwd = app.chat.getOrCreateOrchestratorSession(domain);
+    expect(orchPwd.cwd).toBe(process.cwd());
+    expect(orchPwd.id).not.toBe(orchA.id);
+
+    const withDefaultCwd = app.domains.update('personal', { defaultCwd: '/tmp/orc-domain-default' });
+    const orchDefault = app.chat.getOrCreateOrchestratorSession(withDefaultCwd);
+    expect(orchDefault.cwd).toBe('/tmp/orc-domain-default');
+    const orchExplicit = app.chat.getOrCreateOrchestratorSession(withDefaultCwd, '/tmp/orc-explicit');
+    expect(orchExplicit.cwd).toBe('/tmp/orc-explicit');
+  });
 });
