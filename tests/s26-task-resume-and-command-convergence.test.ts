@@ -152,7 +152,7 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       expect(bridge.calls).toHaveLength(1);
       expect(bridge.calls[0]!.input).toContain('Apply index migration and verify query latency');
       expect(bridge.calls[0]!.systemPrompt).toContain('Breakpoint Resume Snapshot');
-      expect(app.planner.getTask(t1.id).status).toBe('completed');
+      expect(app.planner.getTask(t1.id).status).toBe('verifying');
 
       // 4. `$task resume <query> :: <note>` forwards custom user guidance
       const t2 = app.planner.createTask({
@@ -165,7 +165,7 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       await app.backgroundTasks.waitForTasks([t2.id]);
       expect(bridge.calls).toHaveLength(2);
       expect(bridge.calls[1]!.input).toContain('改用本地 LRU 缓存');
-      expect(app.planner.getTask(t2.id).status).toBe('completed');
+      expect(app.planner.getTask(t2.id).status).toBe('verifying');
 
       // 5. `$task resume` on an already-running background task is idempotent (attaches without double-starting)
       const bgHandle = app.backgroundTasks.dispatchTaskTurn({
@@ -184,7 +184,7 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
 
       gate.resolve('Finished held task');
       await app.backgroundTasks.waitForTasks([bgHandle.task.id]);
-      expect(app.planner.getTask(bgHandle.task.id).status).toBe('completed');
+      expect(app.planner.getTask(bgHandle.task.id).status).toBe('verifying');
 
       ctrl.stop();
     } finally {
@@ -380,13 +380,16 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       expect(snapJson.task.status).toBe('paused');
       expect(bridgeCalls).toHaveLength(0);
 
-      // `orc task resume` auto-runs and completes
+      // `orc task resume` auto-runs a turn -> lands in verifying (turn end != task complete), then explicit complete finishes it
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'resume', 'P-1', '--json']);
       const resumedJson = JSON.parse(stdoutChunks.join('')) as { mode: string; task: { status: string } };
       expect(resumedJson.mode).toBe('turn');
-      expect(resumedJson.task.status).toBe('completed');
+      expect(resumedJson.task.status).toBe('verifying');
       expect(bridgeCalls).toHaveLength(1);
+      stdoutChunks.length = 0;
+      await cli.parseAsync(['node', 'orc', 'task', 'complete', 'P-1', '--json']);
+      expect((JSON.parse(stdoutChunks.join('')) as { status: string }).status).toBe('completed');
 
       // `orc task resume` on a paused DAG task runs remaining subtasks (`mode: 'dag_run'`)
       stdoutChunks.length = 0;
@@ -486,10 +489,10 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
 
       const plain = stripAnsi(replOut.join(''));
       expect(plain).toContain('Paused task P-1');
-      expect(plain).toContain('Resumed P-1 (turn) -> completed');
+      expect(plain).toContain('Resumed P-1 (turn) -> verifying');
       expect(plain).toContain('Task P-2 finished with status: completed');
       expect(plain).toContain('Deleted task P-2');
-      expect(app.planner.getTask('P-1').status).toBe('completed');
+      expect(app.planner.getTask('P-1').status).toBe('verifying');
       expect(app.store.getTaskByRef('P-2')).toBeUndefined();
     } finally {
       await app.close();

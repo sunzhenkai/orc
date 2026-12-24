@@ -45,6 +45,7 @@ export interface SendMessageOptions {
   readonly reasoningEffort?: ReasoningEffort;
   readonly outputMode?: OutputMode;
   readonly disableOutputMode?: boolean;
+  readonly disableAutoTaskCreate?: boolean;
   readonly injectWorkspaceContext?: boolean;
   readonly systemPromptOverride?: string;
   readonly agentMode?: AgentMode;
@@ -347,7 +348,9 @@ export class ChatService {
             userInput: persistedUserText,
             ...(initialBoundTaskId ? { initialTaskId: initialBoundTaskId } : {}),
             permissionMode: effectivePermissionMode,
-            autoTrackEnabled: this.resolveAutoTrackOrchestratorTasks(),
+            autoTrackEnabled: options.disableAutoTaskCreate
+              ? false
+              : this.resolveAutoTrackOrchestratorTasks(),
             ...(options.processControl ? { processControl: options.processControl } : {}),
           })
         : undefined;

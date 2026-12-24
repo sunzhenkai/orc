@@ -16,6 +16,7 @@ import {
   type ReasoningEffort,
   type Task,
   type TaskExecutionPolicy,
+  type TaskHandoffView,
   type TaskTier,
 } from '../domain/types.js';
 import type { OrcProcessControlPort } from '../plugins/types.js';
@@ -26,6 +27,7 @@ import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
 import type { Orchestrator, SubtaskRunCallbacks } from './orchestrator.js';
 import type { PlannerService } from './planner-service.js';
+import type { TaskHandoffService } from './task-handoff-service.js';
 
 export interface BackgroundTaskLiveTool {
   readonly id: string;
@@ -74,6 +76,7 @@ export interface BackgroundTaskFinishedEvent {
   readonly task: Task;
   readonly outcome: 'completed' | 'cancelled' | 'failed';
   readonly summary?: string;
+  readonly handoff?: TaskHandoffView;
   readonly error?: string;
   readonly durationMs: number;
 }
@@ -376,6 +379,7 @@ export class BackgroundTaskService {
     private readonly checkpoints: CheckpointService,
     private readonly orchestrator: Orchestrator,
     private readonly delegations?: DelegationService,
+    private readonly handoffs?: TaskHandoffService,
   ) {}
 
   subscribe(listener: (event: BackgroundTaskEvent) => void): () => void {
@@ -538,7 +542,9 @@ export class BackgroundTaskService {
       return this.store.getTaskById(current.id) ?? current;
     }
 
-    // Completed turn cleanly: never leave a finished worker dangling in 'running'
+    // Completed turn cleanly: never leave a finished worker dangling in 'running',
+    // AND never auto-complete a task solely because a single conversational turn finished
+    // (explicit `orch_complete_task` inside the turn already moves status to 'completed').
     if (current.status === 'running') {
       const subtasks = this.store.listSubtasks(current.id);
       const hasOpenSubtasks = subtasks.some(
@@ -546,29 +552,9 @@ export class BackgroundTaskService {
       );
       const summary = compactSummary(replyText, 240);
 
-      if (
-        !hasOpenSubtasks &&
-        current.policy.planMode === 'none' &&
-        current.policy.verificationMode === 'quick'
-      ) {
-        current = this.planner.completeTask(current.id, {
-          verificationSummary: summary || 'Background task completed',
-          reason: 'Background direct task finished',
-          actor: 'auto_tracker',
-        });
-        const latest = this.store.getLatestTaskCheckpoint(current.id);
-        this.checkpoints.saveCheckpoint(current.id, {
-          stage: 'completed',
-          ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
-          ...(latest?.criterion ? { criterion: latest.criterion } : {}),
-          decisions: latest?.decisions ?? [],
-          blockers: [],
-          nextAction: 'Task completed.',
-          contextSummary: summary || `Completed ${current.code}.`,
-        });
-      } else if (!hasOpenSubtasks && current.policy.verificationMode === 'strict') {
+      if (!hasOpenSubtasks) {
         current = this.planner.transitionTask(current.id, 'verifying', {
-          reason: 'Background turn finished; ready for verification or follow-up',
+          reason: 'Background turn finished; awaiting user review, follow-up, or completion',
           actor: 'auto_tracker',
         }).task;
         const latest = this.store.getLatestTaskCheckpoint(current.id);
@@ -578,8 +564,8 @@ export class BackgroundTaskService {
           ...(latest?.criterion ? { criterion: latest.criterion } : {}),
           decisions: latest?.decisions ?? [],
           blockers: [],
-          nextAction: 'Review background output and verify acceptance criteria or continue conversation.',
-          contextSummary: summary || `Background turn finished for ${current.code}; awaiting verification.`,
+          nextAction: 'Review turn result: complete task, send follow-up, or digest in main session.',
+          contextSummary: summary || `Background turn finished for ${current.code}; awaiting disposition.`,
         });
       } else {
         current = this.planner.transitionTask(current.id, 'paused', {
@@ -607,6 +593,8 @@ export class BackgroundTaskService {
     let task: Task;
     if (options.taskRef) {
       task = this.planner.getTask(options.taskRef);
+      // Acting on an existing task (sending a follow-up / reply) resolves its prior pending handoff
+      this.handoffs?.dismissForTask(task.id);
     } else {
       const assessed = assessOrchestratorInput(displayInput);
       const title = options.title?.trim() || assessed.suggestedTitle || extractSuggestedTaskTitle(displayInput);
@@ -717,7 +705,9 @@ export class BackgroundTaskService {
       let finalTask = task;
       let finalOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
       let finalSummary: string | undefined;
+      let finalReplyText: string | undefined;
       let finalError: string | undefined;
+      let finalHandoff: TaskHandoffView | undefined;
       let usedAcp = false;
 
       try {
@@ -884,6 +874,7 @@ export class BackgroundTaskService {
           job.stream.status = controller.signal.aborted ? 'cancelled' : 'done';
           job.activeToolName = undefined;
 
+          finalReplyText = res.reply.content;
           finalSummary = compactSummary(res.reply.content, 200);
 
           if (job.deleted || !this.store.getTaskById(finalTask.id)) {
@@ -930,6 +921,36 @@ export class BackgroundTaskService {
         if (usedAcp) {
           await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
         }
+        if (
+          !job.deleted &&
+          finalOutcome !== 'cancelled' &&
+          this.handoffs &&
+          this.store.getTaskById(finalTask.id)
+        ) {
+          finalHandoff = await this.handoffs
+            .recordFromBackgroundFinish({
+              taskId: finalTask.id,
+              turnOutcome: finalOutcome,
+              ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
+              ...(finalReplyText ? { replyText: finalReplyText } : {}),
+              ...(finalError ? { error: finalError } : {}),
+              durationMs: Date.now() - job.startedAt,
+              onDistillingStart: () => {
+                job.stream.livenessNote = '整理人话汇报中…';
+                this.emit({
+                  kind: 'updated',
+                  taskId: job.taskId,
+                  taskCode: job.taskCode,
+                  view: this.buildLiveView(job),
+                });
+              },
+            })
+            .catch(() => undefined);
+          if (finalHandoff) {
+            finalSummary = finalHandoff.headline;
+          }
+          job.stream.livenessNote = undefined;
+        }
         if (this.activeJobs.get(task.id) === job) {
           this.activeJobs.delete(task.id);
         }
@@ -940,6 +961,7 @@ export class BackgroundTaskService {
               task: finalTask,
               outcome: finalOutcome,
               ...(finalSummary ? { summary: finalSummary } : {}),
+              ...(finalHandoff ? { handoff: finalHandoff } : {}),
               ...(finalError ? { error: finalError } : {}),
               durationMs: Date.now() - job.startedAt,
             },
@@ -994,6 +1016,8 @@ export class BackgroundTaskService {
       );
     }
 
+    this.handoffs?.dismissForTask(task.id);
+
     const controller = new AbortController();
     const job: ActiveBackgroundTaskJob = {
       taskId: task.id,
@@ -1039,7 +1063,9 @@ export class BackgroundTaskService {
       let finalTask = task;
       let finalOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
       let finalSummary: string | undefined;
+      let finalArtifacts: readonly string[] | undefined;
       let finalError: string | undefined;
+      let finalHandoff: TaskHandoffView | undefined;
 
       try {
         const res = await this.orchestrator.runTask(task.id, {
@@ -1113,6 +1139,7 @@ export class BackgroundTaskService {
         });
         finalTask = res.task;
         finalSummary = res.directSummary;
+        finalArtifacts = res.directArtifacts;
         if (controller.signal.aborted || job.deleted) {
           finalOutcome = 'cancelled';
           job.stream.status = 'cancelled';
@@ -1137,6 +1164,36 @@ export class BackgroundTaskService {
         job.stream.durationMs = Date.now() - job.startedAt;
         job.activeToolName = undefined;
         await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
+        if (
+          !job.deleted &&
+          finalOutcome !== 'cancelled' &&
+          this.handoffs &&
+          this.store.getTaskById(finalTask.id)
+        ) {
+          finalHandoff = await this.handoffs
+            .recordFromBackgroundFinish({
+              taskId: finalTask.id,
+              turnOutcome: finalOutcome,
+              ...(finalSummary ? { directSummary: finalSummary } : {}),
+              ...(finalArtifacts ? { directArtifacts: finalArtifacts } : {}),
+              ...(finalError ? { error: finalError } : {}),
+              durationMs: Date.now() - job.startedAt,
+              onDistillingStart: () => {
+                job.stream.livenessNote = '整理人话汇报中…';
+                this.emit({
+                  kind: 'updated',
+                  taskId: job.taskId,
+                  taskCode: job.taskCode,
+                  view: this.buildLiveView(job),
+                });
+              },
+            })
+            .catch(() => undefined);
+          if (finalHandoff) {
+            finalSummary = finalHandoff.headline;
+          }
+          job.stream.livenessNote = undefined;
+        }
         if (this.activeJobs.get(task.id) === job) {
           this.activeJobs.delete(task.id);
         }
@@ -1147,6 +1204,7 @@ export class BackgroundTaskService {
               task: finalTask,
               outcome: finalOutcome,
               ...(finalSummary ? { summary: finalSummary } : {}),
+              ...(finalHandoff ? { handoff: finalHandoff } : {}),
               ...(finalError ? { error: finalError } : {}),
               durationMs: Date.now() - job.startedAt,
             },
@@ -1361,6 +1419,7 @@ export class BackgroundTaskService {
     }
 
     this.delegations?.cancelDelegationsForTask(task.id);
+    this.handoffs?.dismissForTask(task.id);
     const cancelled = this.planner.cancelTask(task.id, {
       ...(reason ? { reason } : {}),
       actor: 'user',

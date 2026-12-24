@@ -17,6 +17,8 @@ export interface StatusLineState {
   readonly busy: boolean;
   readonly backgroundRunningCount?: number;
   readonly pendingApprovalCount?: number;
+  readonly pendingHandoffCount?: number;
+  readonly pendingHandoffHasAlert?: boolean;
 }
 
 export interface StatusLineRenderHints {
@@ -128,6 +130,8 @@ export class StatusLineComponent implements Component {
       busy,
       backgroundRunningCount = 0,
       pendingApprovalCount = 0,
+      pendingHandoffCount = 0,
+      pendingHandoffHasAlert = false,
     } = this.state;
     const narrowFolded = Boolean(hints.narrowFolded);
     const splitActive = hints.splitActive ?? (sidebarEnabled && !narrowFolded);
@@ -177,6 +181,26 @@ export class StatusLineComponent implements Component {
     const leftSegments: StatusSegment[] = [
       toggleSegment,
       focusSegment,
+      ...(pendingHandoffCount > 0
+        ? [
+            {
+              id: 'inbox',
+              priority: 1,
+              full: primaryKeyHint('Ctrl+N', `inbox(${pendingHandoffCount})`),
+              compact: primaryKeyHint('^N', `in:${pendingHandoffCount}`),
+            },
+          ]
+        : []),
+      ...(hasActiveTask
+        ? [
+            {
+              id: 'return_main',
+              priority: 1,
+              full: primaryKeyHint('Ctrl+X', 'main'),
+              compact: primaryKeyHint('^X', 'main'),
+            },
+          ]
+        : []),
       {
         id: 'mode',
         priority: 2,
@@ -209,7 +233,7 @@ export class StatusLineComponent implements Component {
       },
       {
         id: 'think',
-        priority: 7,
+        priority: 8,
         full: keyHint('Shift+Tab', 'think'),
         compact: keyHint('S-Tab', 'think'),
       },
@@ -217,7 +241,7 @@ export class StatusLineComponent implements Component {
         ? [
             {
               id: 'plan',
-              priority: 8,
+              priority: 7,
               full: keyHint('Ctrl+P', 'plan'),
               compact: keyHint('^P', 'plan'),
             },
@@ -229,12 +253,18 @@ export class StatusLineComponent implements Component {
       backgroundRunningCount > 0 ? palette.running(`bg ${backgroundRunningCount}`) : '';
     const approvalBadge =
       pendingApprovalCount > 0 ? palette.bold(palette.stuck(`▲ ${pendingApprovalCount} approval`)) : '';
+    const inboxBadge =
+      pendingHandoffCount > 0
+        ? pendingHandoffHasAlert
+          ? palette.bold(palette.stuck(`✦ ${pendingHandoffCount} ready!`))
+          : palette.bold(palette.task(`✦ ${pendingHandoffCount} ready`))
+        : '';
     const taskCountBadge =
       totalTaskCount > 0 ? palette.subtle(`tasks ${openTaskCount}/${totalTaskCount}`) : '';
 
     const rightBadge = sidebarFocused
-      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.running('busy')}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
-      : [approvalBadge, bgBadge, taskCountBadge].filter(Boolean).join(palette.subtle(' · ')) || undefined;
+      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.running('busy')}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${inboxBadge ? ` ${inboxBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
+      : [approvalBadge, inboxBadge, bgBadge, taskCountBadge].filter(Boolean).join(palette.subtle(' · ')) || undefined;
 
     return {
       leftSegments,

@@ -1048,23 +1048,118 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   taskCmd
     .command('complete <taskRef>')
-    .description('Complete a task (strict verification requires --verification summary)')
+    .description('Complete a task (auto-fills verification summary from latest handoff if omitted)')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--verification <summary>', 'Verification evidence / test summary')
     .option('-r, --reason <text>', 'Completion reason')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {
       await withApp(async (app) => {
-        const completed = app.planner.completeTask(taskRef, {
-          ...(opts.verification ? { verificationSummary: String(opts.verification) } : {}),
-          ...(opts.reason ? { reason: String(opts.reason) } : {}),
-          actor: 'user',
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
+        const completed = opts.verification
+          ? app.handoffs.completeTaskFromMain(resolved.id, {
+              verificationSummary: String(opts.verification),
+              ...(opts.reason ? { reason: String(opts.reason) } : {}),
+              actor: 'user',
+            })
+          : app.handoffs.completeTaskFromMain(resolved.id, {
+              ...(opts.reason ? { reason: String(opts.reason) } : {}),
+              actor: 'user',
+            });
         if (opts.json) {
           printJson(completed);
           return;
         }
         process.stdout.write(
           `${fmt.green(`Completed task ${completed.code}`)}${completed.verificationSummary ? `: ${completed.verificationSummary}` : ''}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('inbox')
+    .description('List pending (or recent) human-readable background task handoff reports')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--all', 'Include already digested/dismissed handoffs')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const handoffs = opts.all
+          ? app.handoffs.listRecent(opts.domain, 50)
+          : app.handoffs.listPending(opts.domain, 50);
+        if (opts.json) {
+          printJson({ handoffs, count: handoffs.length });
+          return;
+        }
+        if (handoffs.length === 0) {
+          process.stdout.write(`${fmt.dim('(No task handoffs in inbox)')}\n`);
+          return;
+        }
+        for (const h of handoffs) {
+          process.stdout.write(
+            `${fmt.bold(`${h.taskCode}`)} [${h.currentTaskStatus} · ${h.deliveryState} · ${h.summarySource}] ${h.taskTitle}\n${h.summaryMarkdown}\n\n`,
+          );
+        }
+      });
+    });
+
+  taskCmd
+    .command('ack [taskRef]')
+    .description('Acknowledge pending task handoff report(s) as read/dismissed (code, query, or all)')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const refs = taskRef && taskRef.toLowerCase() !== 'all' ? [taskRef] : undefined;
+        const targets = app.handoffs.resolveHandoffsForAction(opts.domain, refs);
+        const count = app.handoffs.markDismissed(
+          targets.map((h) => h.id),
+          opts.domain,
+        );
+        if (opts.json) {
+          printJson({ updatedCount: count, taskCodes: targets.map((h) => h.taskCode) });
+          return;
+        }
+        if (count === 0) {
+          process.stdout.write(`${fmt.dim('(No pending task handoffs to acknowledge)')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Acknowledged ${count} task handoff(s):`)} ${targets.map((h) => h.taskCode).join(', ')}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('reply <taskRef> <prompt>')
+    .description('Send a follow-up turn to an existing task in background and await its updated result')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .option('--permission <mode>', 'Permission mode: readonly | ask | auto')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, prompt: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
+        const handle = app.backgroundTasks.dispatchTaskTurn({
+          taskRef: resolved.id,
+          input: prompt,
+          displayInput: prompt,
+          ...(permissionMode ? { permissionMode } : {}),
+        });
+        const finished = await handle.promise;
+        const latestHandoff = app.handoffs.getLatestForTask(finished.id);
+        if (opts.json) {
+          printJson({ task: finished, handoff: latestHandoff ?? null });
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Replied to ${finished.code}`)} -> ${finished.status}\n${latestHandoff ? `${latestHandoff.summaryMarkdown}\n` : ''}`,
         );
       });
     });

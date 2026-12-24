@@ -75,7 +75,7 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     '  - Every task shares ONE validated 12-state machine (`draft → exploring → planning → plan_ready → approved → running → verifying → completed`, plus `paused` / `blocked` / `failed` / `cancelled`) governed by 3 orthogonal policy axes: `planMode` (`none` | `light` | `formal`), `executionMode` (`direct` | `dag`), and `verificationMode` (`quick` | `strict`).',
     '  - Presets (`simple`=`none/direct/quick`, `medium`=`light/direct/strict`, `complex`=`formal/dag/strict`) are starting defaults & display labels—NOT rigid cages. Mix dimensions freely and call `orch_update_task_policy` mid-flight whenever new evidence warrants upgrading (e.g. simple → complex) or simplifying (e.g. complex → simple).',
     '  - Long-horizon/multi-step requests are auto-created and tracked automatically in Orchestrator mode; if an initial policy is too heavy or too light, adjust it immediately via `orch_update_task_policy` (or cancel via `orch_transition_task` if purely conversational).',
-    '- **Non-blocking Parallel Background Tasks**: When the user asks for multiple independent tasks (or wants work done without blocking the main Orchestrator deck), call `orch_dispatch_task` once per independent task to launch concurrent background tasks on isolated task sessions and return immediately. Inspect or await them anytime via `orch_check_tasks` (or pass `background: true` to `orch_run_task`).',
+    '- **Non-blocking Parallel Background Tasks & Human-Readable Handoffs**: When the user asks for multiple independent tasks (or wants work done without blocking the main Orchestrator deck), call `orch_dispatch_task` once per independent task to launch concurrent background tasks on isolated task sessions and return immediately. Note that a single background conversational turn ending moves a task to `verifying` (awaiting disposition) rather than auto-completing it unless `orch_complete_task` is explicitly called. Inspect pending/recent human summaries via `orch_list_handoffs`, fetch detailed results or bounded transcripts on demand via `orch_get_task_result`, acknowledge handled reports via `orch_ack_handoff`, or inspect/await running tasks via `orch_check_tasks`.',
     '- **Own structured multi-step tasks autonomously**:',
     '  1. Create, resume, or continue the active task (`orch_create_task` / `orch_resume_task`) and maintain a clear step tree (`todo_set_tree` / `todo_upsert`).',
     '  2. Follow the task policy: for `planMode=none`, jump straight to execution; for `planMode=light`, outline concise steps/todos and run directly; for `planMode=formal`, write a 4-section plan (`orch_save_plan`), align tradeoffs with the user, and approve (`orch_approve_plan`) before entering `running`.',
@@ -581,6 +581,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               taskId: completed.id,
               action: 'complete_task',
             });
+            app.handoffs.dismissForTask(completed.id);
             ctx.processControl?.onStateChanged?.();
             return {
               content: JSON.stringify(
@@ -1875,9 +1876,153 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         },
       };
 
+      const listHandoffsTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_list_handoffs',
+        description:
+          'List pending (or recent) human-readable background task handoff reports awaiting main-session review or disposition.',
+        parameters: {
+          type: 'object',
+          properties: {
+            includeHandled: {
+              type: 'boolean',
+              description: 'Set true to include already digested/dismissed handoffs (default false: pending only)',
+            },
+            limit: { type: 'number', description: 'Max handoffs to return (default 20)' },
+          },
+        },
+        execute(args) {
+          const limit =
+            typeof args['limit'] === 'number' && args['limit'] > 0
+              ? Math.min(50, Math.floor(args['limit']))
+              : 20;
+          const handoffs =
+            args['includeHandled'] === true
+              ? app.handoffs.listRecent(ctx.domainSlug, limit)
+              : app.handoffs.listPending(ctx.domainSlug, limit);
+          return {
+            content: JSON.stringify(
+              {
+                ok: true,
+                domain: ctx.domainSlug,
+                pendingCount: app.handoffs.listPending(ctx.domainSlug).length,
+                handoffs: handoffs.map((h) => ({
+                  id: h.id,
+                  taskCode: h.taskCode,
+                  taskTitle: h.taskTitle,
+                  currentTaskStatus: h.currentTaskStatus,
+                  outcome: h.outcome,
+                  deliveryState: h.deliveryState,
+                  headline: h.headline,
+                  summaryMarkdown: h.summaryMarkdown,
+                  artifacts: h.artifacts,
+                  summarySource: h.summarySource,
+                  createdAt: h.createdAt,
+                })),
+              },
+              null,
+              2,
+            ),
+            isError: false,
+          };
+        },
+      };
+
+      const getTaskResultTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_get_task_result',
+        description:
+          'Fetch a structured result packet for a task (latest human handoff summary, artifacts, checkpoint, subtask summaries, and optionally a bounded recent transcript slice when deeper details are needed).',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: { type: 'string', description: 'Task code (e.g. P-2) or id' },
+            includeTranscript: {
+              type: 'boolean',
+              description: 'Set true to include recent conversation turns from the task session (default false)',
+            },
+            maxMessages: { type: 'number', description: 'Max recent messages when includeTranscript=true (default 8)' },
+          },
+          required: ['taskRef'],
+        },
+        execute(args) {
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const packet = app.handoffs.buildTaskResultPacket(ref, {
+              includeTranscript: args['includeTranscript'] === true,
+              ...(typeof args['maxMessages'] === 'number' ? { maxMessages: args['maxMessages'] } : {}),
+            });
+            return {
+              content: JSON.stringify({ ok: true, ...packet }, null, 2),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const ackHandoffTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'tracking',
+        name: 'orch_ack_handoff',
+        description:
+          'Acknowledge pending task handoff report(s) as digested or dismissed once handled in the main session.',
+        parameters: {
+          type: 'object',
+          properties: {
+            refs: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Task codes (e.g. ["P-2"]) or handoff IDs; omit or pass ["all"] for all pending handoffs',
+            },
+            state: {
+              type: 'string',
+              enum: ['digested', 'dismissed'],
+              description: 'Target delivery state (default digested)',
+            },
+          },
+        },
+        execute(args) {
+          try {
+            const rawRefs = Array.isArray(args['refs'])
+              ? args['refs'].map((r) => String(r).trim()).filter(Boolean)
+              : undefined;
+            const targetState = args['state'] === 'dismissed' ? 'dismissed' : 'digested';
+            const targets = app.handoffs.resolveHandoffsForAction(ctx.domainSlug, rawRefs);
+            const ids = targets.map((h) => h.id);
+            const count =
+              targetState === 'digested'
+                ? app.handoffs.markDigested(ids, { sessionId: ctx.sessionId }, ctx.domainSlug)
+                : app.handoffs.markDismissed(ids, ctx.domainSlug);
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  updatedCount: count,
+                  state: targetState,
+                  taskCodes: targets.map((h) => h.taskCode),
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
       return [
         listTasksTool,
         getOverviewTool,
+        listHandoffsTool,
+        getTaskResultTool,
+        ackHandoffTool,
         listAgentsTool,
         listRolesTool,
         consultRoleTool,

@@ -10,7 +10,12 @@ import {
 } from '@mariozechner/pi-tui';
 import { SKILL_INVOKE_PREFIX } from '../../../adapters/workspace/workspace-inspector.js';
 import { ROLE_MENTION_NAMES } from '../../../domain/role-mentions.js';
-import type { OutputMode, PermissionMode, ReasoningEffort } from '../../../domain/types.js';
+import type {
+  OutputMode,
+  PermissionMode,
+  ReasoningEffort,
+  TaskHandoffOutcome,
+} from '../../../domain/types.js';
 import {
   extractCommandArgumentContext,
   extractCommandTriggerContext,
@@ -245,8 +250,15 @@ function isAutocompleteRetriggerKey(data: string): boolean {
   return true;
 }
 
+export interface ComposerInboxItem {
+  readonly taskCode: string;
+  readonly outcome: TaskHandoffOutcome;
+  readonly headline: string;
+}
+
 export interface ComposerStatus {
   readonly mode: TrackMode;
+  readonly hasActiveTask?: boolean;
   readonly domainSlug: string;
   readonly contextLabel: string;
   readonly agentLabel: string;
@@ -265,6 +277,7 @@ export interface ComposerStatus {
   readonly busyStartedAt?: number;
   readonly busyWaitingApproval?: boolean;
   readonly queuedMessages?: readonly string[];
+  readonly pendingInboxItems?: readonly ComposerInboxItem[];
   readonly backgroundRunningCount?: number;
   readonly pendingApprovalCount?: number;
   readonly activeTaskBackgroundStartedAt?: number;
@@ -486,6 +499,42 @@ export class ComposerDockComponent implements Component, Focusable {
 
     const out: string[] = [];
 
+    // Non-intrusive Task Inbox strip above the composer when finished background tasks await disposition
+    const inboxItems = this.status.pendingInboxItems ?? [];
+    if (inboxItems.length > 0) {
+      const hasAlert = inboxItems.some((i) => i.outcome === 'failed' || i.outcome === 'blocked');
+      const badge = hasAlert
+        ? palette.bold(palette.stuck(`✦ ${inboxItems.length} 待处置`))
+        : palette.bold(palette.task(`✦ ${inboxItems.length} 待处置`));
+      const hint = palette.subtle('Ctrl+N 处置 · $digest');
+      const hintWidth = visibleWidth(hint);
+      const innerAvail = Math.max(12, safeWidth - 2);
+      const showHint = innerAvail - hintWidth - 2 >= 24;
+      const leftBudget = showHint ? innerAvail - hintWidth - 2 : innerAvail;
+      const previews = inboxItems.slice(0, 2).map((item) => {
+        const icon =
+          item.outcome === 'completed'
+            ? palette.ok('✓')
+            : item.outcome === 'failed'
+              ? palette.err('✗')
+              : item.outcome === 'blocked'
+                ? palette.stuck('!')
+                : palette.chat('◎');
+        const shortHead = item.headline.replace(/\s+/gu, ' ').trim().slice(0, 22);
+        return `${icon} ${palette.bold(palette.ink(item.taskCode))} ${palette.muted(shortHead)}`;
+      });
+      const extra =
+        inboxItems.length > 2 ? palette.subtle(` +${inboxItems.length - 2}`) : '';
+      const leftPart = fitWidth(
+        `${badge} ${palette.subtle('·')} ${previews.join(palette.subtle(' · '))}${extra}`,
+        leftBudget,
+      );
+      const barLine = showHint
+        ? `  ${leftPart}${' '.repeat(Math.max(1, innerAvail - visibleWidth(leftPart) - hintWidth))}${hint}`
+        : `  ${leftPart}`;
+      out.push(fitWidth(barLine, safeWidth));
+    }
+
     // Queued follow-up messages sit cleanly above the composer dock
     const queued = this.status.queuedMessages ?? [];
     if (queued.length > 0) {
@@ -545,10 +594,14 @@ export class ComposerDockComponent implements Component, Focusable {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
           const hint = palette.faint(
             this.status.busy
-              ? 'Queue next message or run config $cmd ($perm, $think, $output…)'
+              ? 'Queue next message or run $inbox / $digest / $perm / $think…'
               : this.status.activeTaskBackgroundStartedAt !== undefined
-                ? 'Follow up on this task · Ctrl+R switch task · u main deck'
-                : 'Ask anything · $ cmds · / skills · @ role/file · ! shell',
+                ? 'Follow up on this task · Ctrl+X main · Ctrl+R switch task'
+                : this.status.hasActiveTask
+                  ? 'Continue task · $task complete · Ctrl+X main · Ctrl+N inbox'
+                  : inboxItems.length > 0
+                    ? 'Ask anything · Ctrl+N inbox · $digest · $ cmds · / skills'
+                    : 'Ask anything · $ cmds · / skills · @ role/file · ! shell',
           );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {

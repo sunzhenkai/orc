@@ -34,6 +34,10 @@ import {
   type Task,
   type TaskCheckpoint,
   type TaskExecutionPolicy,
+  type TaskHandoffDeliveryState,
+  type TaskHandoffOutcome,
+  type TaskHandoffSummarySource,
+  type TaskHandoffView,
   type TaskLifecycleStage,
   type TaskPlan,
   type TaskPlanStatus,
@@ -392,6 +396,32 @@ const MIGRATIONS: readonly {
       ALTER TABLE tasks ADD COLUMN permission_mode TEXT CHECK (
         permission_mode IS NULL OR permission_mode IN ('readonly', 'ask', 'auto')
       );
+    `,
+  },
+  {
+    version: 6,
+    sql: `
+      CREATE TABLE IF NOT EXISTS task_handoffs (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        origin_session_id TEXT,
+        task_status TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('awaiting_action', 'completed', 'failed', 'blocked')),
+        headline TEXT NOT NULL,
+        summary_markdown TEXT NOT NULL,
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
+        follow_up_hint TEXT,
+        summary_source TEXT NOT NULL CHECK (summary_source IN ('llm', 'heuristic')),
+        delivery_state TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_state IN ('pending', 'digested', 'dismissed', 'superseded')),
+        digested_session_id TEXT,
+        digested_message_id TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_handoffs_domain_state ON task_handoffs(domain_id, delivery_state, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_task_handoffs_task ON task_handoffs(task_id, created_at DESC);
     `,
   },
 ];
@@ -2126,5 +2156,207 @@ export class SqliteStore {
       count += 1;
     }
     return count;
+  }
+
+  // ---- Task Handoffs (Post-Turn / Post-Run Human-Readable Inbox Reports) ----
+
+  private mapTaskHandoffView(row: Record<string, unknown>): TaskHandoffView {
+    const originSessionId = asOptString(row['origin_session_id']);
+    const followUpHint = asOptString(row['follow_up_hint']);
+    const digestedSessionId = asOptString(row['digested_session_id']);
+    const digestedMessageId = asOptString(row['digested_message_id']);
+    return {
+      id: asString(row['id']),
+      domainId: asString(row['domain_id']),
+      taskId: asString(row['task_id']),
+      ...(originSessionId !== undefined ? { originSessionId } : {}),
+      taskStatus: asString(row['task_status']) as TaskStatus,
+      outcome: asString(row['outcome']) as TaskHandoffOutcome,
+      headline: asString(row['headline']),
+      summaryMarkdown: asString(row['summary_markdown']),
+      artifacts: parseJson<string[]>(row['artifacts_json']) ?? [],
+      ...(followUpHint !== undefined ? { followUpHint } : {}),
+      summarySource: asString(row['summary_source']) as TaskHandoffSummarySource,
+      deliveryState: asString(row['delivery_state']) as TaskHandoffDeliveryState,
+      ...(digestedSessionId !== undefined ? { digestedSessionId } : {}),
+      ...(digestedMessageId !== undefined ? { digestedMessageId } : {}),
+      durationMs: asNumber(row['duration_ms']),
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+      taskCode: asString(row['task_code']),
+      taskTitle: asString(row['task_title']),
+      taskTier: normalizeTaskTier(row['task_tier'], DEFAULT_TASK_TIER),
+      currentTaskStatus: asString(row['current_task_status']) as TaskStatus,
+    };
+  }
+
+  createTaskHandoff(input: {
+    readonly domainId: string;
+    readonly taskId: string;
+    readonly originSessionId?: string;
+    readonly taskStatus: TaskStatus;
+    readonly outcome: TaskHandoffOutcome;
+    readonly headline: string;
+    readonly summaryMarkdown: string;
+    readonly artifacts?: readonly string[];
+    readonly followUpHint?: string;
+    readonly summarySource: TaskHandoffSummarySource;
+    readonly deliveryState?: TaskHandoffDeliveryState;
+    readonly durationMs?: number;
+  }): TaskHandoffView {
+    const id = newId('hof');
+    const now = nowIso();
+    const deliveryState: TaskHandoffDeliveryState = input.deliveryState ?? 'pending';
+    this.db.exec('BEGIN;');
+    try {
+      if (deliveryState === 'pending') {
+        this.db
+          .prepare(
+            "UPDATE task_handoffs SET delivery_state = 'superseded', updated_at = ? WHERE task_id = ? AND delivery_state = 'pending'",
+          )
+          .run(now, input.taskId);
+      }
+      this.db
+        .prepare(`
+          INSERT INTO task_handoffs (
+            id, domain_id, task_id, origin_session_id, task_status, outcome,
+            headline, summary_markdown, artifacts_json, follow_up_hint,
+            summary_source, delivery_state, duration_ms, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          id,
+          input.domainId,
+          input.taskId,
+          input.originSessionId ?? null,
+          input.taskStatus,
+          input.outcome,
+          input.headline,
+          input.summaryMarkdown,
+          JSON.stringify(input.artifacts ?? []),
+          input.followUpHint ?? null,
+          input.summarySource,
+          deliveryState,
+          Math.max(0, Math.floor(input.durationMs ?? 0)),
+          now,
+          now,
+        );
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+    return this.getTaskHandoffById(id)!;
+  }
+
+  getTaskHandoffById(id: string): TaskHandoffView | undefined {
+    const row = this.db
+      .prepare(`
+        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status
+        FROM task_handoffs h
+        INNER JOIN tasks t ON t.id = h.task_id
+        WHERE h.id = ?
+      `)
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapTaskHandoffView(row) : undefined;
+  }
+
+  getLatestTaskHandoff(taskId: string): TaskHandoffView | undefined {
+    const row = this.db
+      .prepare(`
+        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status
+        FROM task_handoffs h
+        INNER JOIN tasks t ON t.id = h.task_id
+        WHERE h.task_id = ?
+        ORDER BY h.created_at DESC, h.rowid DESC
+        LIMIT 1
+      `)
+      .get(taskId) as Record<string, unknown> | undefined;
+    return row ? this.mapTaskHandoffView(row) : undefined;
+  }
+
+  listTaskHandoffs(filter?: {
+    readonly domainId?: string;
+    readonly taskId?: string;
+    readonly deliveryState?: TaskHandoffDeliveryState;
+    readonly limit?: number;
+  }): TaskHandoffView[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.domainId) {
+      clauses.push('h.domain_id = ?');
+      params.push(filter.domainId);
+    }
+    if (filter?.taskId) {
+      clauses.push('h.task_id = ?');
+      params.push(filter.taskId);
+    }
+    if (filter?.deliveryState) {
+      clauses.push('h.delivery_state = ?');
+      params.push(filter.deliveryState);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = filter?.limit ?? 50;
+    const rows = this.db
+      .prepare(`
+        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status
+        FROM task_handoffs h
+        INNER JOIN tasks t ON t.id = h.task_id
+        ${where}
+        ORDER BY h.created_at DESC, h.rowid DESC
+        LIMIT ?
+      `)
+      .all(...params, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTaskHandoffView(r));
+  }
+
+  updateTaskHandoffState(
+    ids: readonly string[],
+    state: TaskHandoffDeliveryState,
+    meta?: {
+      readonly digestedSessionId?: string;
+      readonly digestedMessageId?: string;
+    },
+  ): number {
+    const uniqueIds = [...new Set(ids.map((i) => i.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return 0;
+    const now = nowIso();
+    let updated = 0;
+    const stmt = this.db.prepare(`
+      UPDATE task_handoffs
+      SET delivery_state = ?,
+          digested_session_id = COALESCE(?, digested_session_id),
+          digested_message_id = COALESCE(?, digested_message_id),
+          updated_at = ?
+      WHERE id = ?
+    `);
+    this.db.exec('BEGIN;');
+    try {
+      for (const id of uniqueIds) {
+        const res = stmt.run(
+          state,
+          meta?.digestedSessionId ?? null,
+          meta?.digestedMessageId ?? null,
+          now,
+          id,
+        );
+        updated += Number(res.changes);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+    return updated;
+  }
+
+  dismissPendingHandoffsForTask(taskId: string): number {
+    const now = nowIso();
+    const res = this.db
+      .prepare(
+        "UPDATE task_handoffs SET delivery_state = 'dismissed', updated_at = ? WHERE task_id = ? AND delivery_state = 'pending'",
+      )
+      .run(now, taskId);
+    return Number(res.changes);
   }
 }

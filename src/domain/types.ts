@@ -406,6 +406,47 @@ export interface TaskCheckpoint {
   readonly createdAt: string;
 }
 
+export const TASK_HANDOFF_OUTCOMES = ['awaiting_action', 'completed', 'failed', 'blocked'] as const;
+export type TaskHandoffOutcome = (typeof TASK_HANDOFF_OUTCOMES)[number];
+
+export const TASK_HANDOFF_SUMMARY_SOURCES = ['llm', 'heuristic'] as const;
+export type TaskHandoffSummarySource = (typeof TASK_HANDOFF_SUMMARY_SOURCES)[number];
+
+export const TASK_HANDOFF_DELIVERY_STATES = [
+  'pending',
+  'digested',
+  'dismissed',
+  'superseded',
+] as const;
+export type TaskHandoffDeliveryState = (typeof TASK_HANDOFF_DELIVERY_STATES)[number];
+
+export interface TaskHandoff {
+  readonly id: string;
+  readonly domainId: string;
+  readonly taskId: string;
+  readonly originSessionId?: string;
+  readonly taskStatus: TaskStatus;
+  readonly outcome: TaskHandoffOutcome;
+  readonly headline: string;
+  readonly summaryMarkdown: string;
+  readonly artifacts: readonly string[];
+  readonly followUpHint?: string;
+  readonly summarySource: TaskHandoffSummarySource;
+  readonly deliveryState: TaskHandoffDeliveryState;
+  readonly digestedSessionId?: string;
+  readonly digestedMessageId?: string;
+  readonly durationMs: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TaskHandoffView extends TaskHandoff {
+  readonly taskCode: string;
+  readonly taskTitle: string;
+  readonly taskTier: TaskTier;
+  readonly currentTaskStatus: TaskStatus;
+}
+
 export interface WorkerEntry {
   readonly id: string;
   readonly role: 'orchestrator' | 'subtask' | 'delegation';

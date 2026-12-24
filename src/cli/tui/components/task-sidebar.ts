@@ -1,5 +1,5 @@
 import { matchesKey, type Component, type Focusable } from '@mariozechner/pi-tui';
-import type { PermissionMode, Task, TaskTier } from '../../../domain/types.js';
+import type { PermissionMode, Task, TaskHandoffView, TaskTier } from '../../../domain/types.js';
 import {
   formatTaskStatusIcon,
   resolveTaskVisualState,
@@ -26,6 +26,7 @@ export interface TaskSidebarState {
   readonly currentPermissionMode: PermissionMode;
   readonly busy: boolean;
   readonly liveByTaskId?: ReadonlyMap<string, TaskSidebarLiveMeta>;
+  readonly pendingHandoffByTaskId?: ReadonlyMap<string, TaskHandoffView>;
   readonly spinnerTick?: number;
 }
 
@@ -34,6 +35,8 @@ export type TaskSidebarAction =
   | { readonly type: 'resume_task'; readonly taskCode: string }
   | { readonly type: 'pause_task'; readonly taskCode: string }
   | { readonly type: 'abort_task'; readonly taskCode: string }
+  | { readonly type: 'digest_task'; readonly taskCode: string }
+  | { readonly type: 'complete_task'; readonly taskCode: string }
   | { readonly type: 'view_plan'; readonly taskCode: string }
   | { readonly type: 'clear_focus' }
   | { readonly type: 'unfocus' }
@@ -277,6 +280,14 @@ export class TaskSidebarComponent implements Component, Focusable {
       this.onAction({ type: 'pause_task', taskCode: selected.task.code });
       return;
     }
+    if (data === 'c' || data === 'C') {
+      this.onAction({ type: 'digest_task', taskCode: selected.task.code });
+      return;
+    }
+    if (data === 'y' || data === 'Y') {
+      this.onAction({ type: 'complete_task', taskCode: selected.task.code });
+      return;
+    }
     if (
       data === 'x' ||
       data === 'X' ||
@@ -331,6 +342,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       if (visual === 'waiting_approval') approvalCount += 1;
       else if (visual === 'blocked') blockedCount += 1;
     }
+    const pendingInboxCount = this.state.pendingHandoffByTaskId?.size ?? 0;
     const headerSegments: StatusSegment[] = [
       {
         id: 'domain',
@@ -343,6 +355,15 @@ export class TaskSidebarComponent implements Component, Focusable {
         full: compactPermLabel(this.state.currentPermissionMode, false),
         compact: compactPermLabel(this.state.currentPermissionMode, true),
       },
+      ...(pendingInboxCount > 0
+        ? [
+            {
+              id: 'inbox',
+              priority: 1,
+              full: palette.bold(palette.task(`✦${pendingInboxCount}`)),
+            },
+          ]
+        : []),
       ...(bgCount > 0
         ? [
             {
@@ -432,7 +453,9 @@ export class TaskSidebarComponent implements Component, Focusable {
             : palette.ink(cleanTitle);
 
         const prefix = numHint ? `${pointer}${numHint} ` : `${pointer} `;
-        const rawRow = `${prefix}${dot} ${code} ${tier} ${titleStyled}`;
+        const hasPendingHandoff = Boolean(this.state.pendingHandoffByTaskId?.has(row.task.id));
+        const inboxMark = hasPendingHandoff ? `${palette.task('✦')} ` : '';
+        const rawRow = `${prefix}${dot} ${inboxMark}${code} ${tier} ${titleStyled}`;
         const fittedRow = fitWidth(rawRow, innerWidth);
         lines.push(isSelected && this.focused ? palette.selectedRow(fittedRow) : fittedRow);
       }
@@ -479,6 +502,7 @@ export class TaskSidebarComponent implements Component, Focusable {
             const livePrefix = live?.source === 'foreground' ? 'fg' : 'bg';
             const liveDur = live ? formatDurationMs(Date.now() - live.startedAt) : '';
 
+            const pendingHandoff = this.state.pendingHandoffByTaskId?.get(t.id);
             let styledDetail: string;
             if (visualState === 'waiting_approval') {
               const detail = live
@@ -495,6 +519,10 @@ export class TaskSidebarComponent implements Component, Focusable {
                   : '';
               const qPart = live.queuedCount > 0 ? ` · +${live.queuedCount}q` : '';
               styledDetail = palette.running(`${livePrefix} ${liveDur}${activity}${qPart}`);
+            } else if (pendingHandoff) {
+              styledDetail = palette.bold(
+                palette.task(`✦ 待处置(${t.status}) · c 消化 · y 完结`),
+              );
             } else if (visualState === 'blocked') {
               const blocker = focusedRow.latestCheckpoint?.blockers[0]
                 ? ` · ${sanitizeInlineText(focusedRow.latestCheckpoint.blockers[0])}`
@@ -530,8 +558,8 @@ export class TaskSidebarComponent implements Component, Focusable {
     const leftFooter = this.confirmAbortTaskCode
       ? palette.err(`y/x delete ${this.confirmAbortTaskCode} · Esc cancel`)
       : this.focused
-        ? palette.subtle('↵ use · r resume · p pause · x rm')
-        : palette.subtle('Ctrl+T hide');
+        ? palette.subtle('↵ use · c digest · y done · r run · x rm')
+        : palette.subtle('Ctrl+T hide · Ctrl+N inbox');
 
     return renderPanel({
       width: safeWidth,
