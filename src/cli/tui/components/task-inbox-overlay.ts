@@ -413,6 +413,7 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
         borderFn: palette.task,
         paddingX: padX,
         opaqueBg: true,
+        bgCode: palette.backdropBgCode,
       });
     }
 
@@ -594,6 +595,7 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
       borderFn: palette.task,
       paddingX: padX,
       opaqueBg: true,
+      bgCode: palette.backdropBgCode,
     });
   }
 }
