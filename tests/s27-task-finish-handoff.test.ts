@@ -730,4 +730,145 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       await app2.close();
     }
   });
+
+  it('preserves Main Orchestrator and Chat feed content across task inspection and Ctrl+X return, avoids task session overwrite, and keeps $clear intact', async () => {
+    const dir = await makeTempDir('orc-s27-ctrlx-preserve-');
+    await fs.mkdir(path.join(dir, '.orc', 'prompts'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, '.orc', 'prompts', 'check.md'),
+      'Check status for $ARGUMENTS',
+      'utf8',
+    );
+
+    const p3LiveGate = new Deferred<string>();
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.input.includes('梳理 lnv')) {
+        return { text: 'LNV 方案：清理 docker 缓存。' };
+      }
+      if (req.input.includes('梳理 mbp')) {
+        return { text: 'MBP 方案：清理 Xcode 缓存。' };
+      }
+      if (req.input.includes('梳理 nas')) {
+        return { text: await p3LiveGate.promise };
+      }
+      if (req.input.includes('继续补充 lnv')) {
+        return { text: 'LNV 补充：再清理 journald 日志。' };
+      }
+      if (req.input.includes('Check status for P-1')) {
+        return { text: 'Template check completed for P-1.' };
+      }
+      return { text: `reply: ${req.input}` };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const term = new MemoryTerminal(130, 34);
+      const ctrl = new OrcTuiController(app, {
+        cwd: dir,
+        terminal: term,
+        autoSummaryOnFinish: false,
+      });
+      try {
+        void ctrl.run();
+
+        // 1. Orchestrator main session: bg dispatches + Q&A + local shell + $task list -> enter task -> Ctrl+X
+        await ctrl.handleSubmit('$switch orchestrator');
+        await ctrl.handleSubmit('你好');
+        await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
+        await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
+        await ctrl.handleSubmit('!echo main_shell_marker');
+        await ctrl.handleSubmit('$task list');
+        await app.backgroundTasks.waitForTasks(['P-1', 'P-2']);
+
+        await ctrl.handleSubmit('$task use P-1');
+        expect(ctrl.getActiveTask()?.code).toBe('P-1');
+        const p1Feed = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(p1Feed).toContain('LNV 方案：清理 docker 缓存');
+
+        // Running $tpl inside P-1 invokes sendChatTurn on task_orchestrator session; must NOT overwrite main orchestratorSession!
+        await ctrl.handleSubmit('$tpl:check P-1');
+        expect(stripAnsi(ctrl.feed.render(110).join('\n'))).toContain(
+          'Template check completed for P-1.',
+        );
+
+        term.sendInput('\x18'); // Ctrl+X back to Orchestrator Main Session
+        expect(ctrl.getActiveTask()).toBeUndefined();
+        expect(ctrl.getConversationMode()).toBe('orchestrator');
+
+        const restoredMainFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(restoredMainFeed).toContain('你好');
+        expect(restoredMainFeed).toContain('reply: 你好');
+        expect(restoredMainFeed).toContain('梳理 lnv 磁盘清理方案');
+        expect(restoredMainFeed).toContain('Auto-tracked task P-1');
+        expect(restoredMainFeed).toContain('梳理 mbp 机器磁盘清理方案');
+        expect(restoredMainFeed).toContain('Auto-tracked task P-2');
+        expect(restoredMainFeed).toContain('main_shell_marker');
+        expect(restoredMainFeed).toContain("Tasks in 'personal'");
+        expect(restoredMainFeed).toContain('Returned to Orchestrator main session (Ctrl+X).');
+        expect(restoredMainFeed).not.toContain('Template check completed for P-1.');
+
+        // Background follow-up while in Main -> re-entering P-1 appends new turn without duplicating earlier turn
+        await ctrl.handleSubmit('$task reply P-1 继续补充 lnv 日志');
+        await waitFor(() =>
+          app.chat
+            .listMessages(app.planner.getTask('P-1').orchestratorSessionId)
+            .some((m) => m.content.includes('LNV 补充：再清理 journald 日志')),
+        );
+        await app.backgroundTasks.waitForTasks(['P-1']);
+        await ctrl.handleSubmit('$task use P-1');
+        const p1UpdatedFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(p1UpdatedFeed).toContain('LNV 方案：清理 docker 缓存');
+        expect(p1UpdatedFeed).toContain('LNV 补充：再清理 journald 日志');
+        expect(p1UpdatedFeed.match(/LNV 方案：清理 docker 缓存/gu)).toHaveLength(1);
+
+        // Live-streaming task viewed -> Ctrl+X -> finishes in background -> re-enter has no duplicate reply
+        term.sendInput('\x18');
+        await ctrl.handleSubmit('梳理 nas 磁盘清理方案');
+        await ctrl.handleSubmit('$task use P-3');
+        expect(ctrl.getActiveTask()?.code).toBe('P-3');
+        term.sendInput('\x18'); // Ctrl+X while P-3 is still running
+        expect(ctrl.getActiveTask()).toBeUndefined();
+        p3LiveGate.resolve('NAS 方案：删除过期快照。');
+        await app.backgroundTasks.waitForTasks(['P-3']);
+        await ctrl.handleSubmit('$task use P-3');
+        const p3AfterFinish = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(p3AfterFinish).toContain('NAS 方案：删除过期快照。');
+        expect(p3AfterFinish.match(/NAS 方案：删除过期快照。/gu)).toHaveLength(1);
+        term.sendInput('\x18');
+        expect(stripAnsi(ctrl.feed.render(110).join('\n'))).toContain('梳理 nas 磁盘清理方案');
+
+        // Return to Main, run $clear, visit P-2, then Ctrl+X -> $clear stays cleared
+        await ctrl.handleSubmit('$clear');
+        await ctrl.handleSubmit('$task use P-2');
+        term.sendInput('\x18');
+        const clearedMainFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(clearedMainFeed).not.toContain('main_shell_marker');
+        expect(clearedMainFeed).not.toContain('reply: 你好');
+        expect(clearedMainFeed).toContain('Returned to Orchestrator main session (Ctrl+X).');
+
+        // 2. Chat main session -> enter P-1 -> jump to P-2 -> Ctrl+X returns directly to Chat with original content
+        await ctrl.handleSubmit('$switch chat');
+        await ctrl.handleSubmit('聊天主会话里的重要上下文');
+        expect(stripAnsi(ctrl.feed.render(110).join('\n'))).toContain('聊天主会话里的重要上下文');
+
+        await ctrl.handleSubmit('$task use P-1');
+        expect(ctrl.getActiveTask()?.code).toBe('P-1');
+        await ctrl.handleSubmit('$task use P-2');
+        expect(ctrl.getActiveTask()?.code).toBe('P-2');
+
+        term.sendInput('\x18'); // Ctrl+X returns to Chat (not Orchestrator!)
+        expect(ctrl.getActiveTask()).toBeUndefined();
+        expect(ctrl.getConversationMode()).toBe('chat');
+        const restoredChatFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(restoredChatFeed).toContain('聊天主会话里的重要上下文');
+        expect(restoredChatFeed).toContain('reply: 聊天主会话里的重要上下文');
+        expect(restoredChatFeed).toContain('Returned to Chat main session (Ctrl+X).');
+      } finally {
+        ctrl.stop();
+      }
+    } finally {
+      await app.close();
+    }
+  });
 });
