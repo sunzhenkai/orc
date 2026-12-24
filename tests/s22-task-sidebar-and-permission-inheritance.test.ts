@@ -144,22 +144,44 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       ctrl.tui.setFocus(ctrl.composer);
 
-      // 1. Wide layout (130 cols): split active, right sidebar present, exact width bounds
+      // 1. Wide layout (130 cols): fills full terminal height (28 rows), composer pinned to bottom
+      //    right above statusline, and right Task Sidebar spans full body height (rows 0..26).
       const wideLines = ctrl.tui.render(130);
       const geom130 = computeSplitWidths(130, true);
       expect(geom130.splitActive).toBe(true);
       expect(geom130.mainWidth).toBeGreaterThanOrEqual(96);
+      expect(wideLines.length).toBe(28);
 
       for (const line of wideLines) {
         expect(line).not.toMatch(/[\r\n\t]/u);
         expect(visibleWidth(line)).toBeLessThanOrEqual(130);
       }
-      const widePlain = wideLines.map(stripAnsi).join('\n');
+      const widePlainLines = wideLines.map(stripAnsi);
+      const widePlain = widePlainLines.join('\n');
       expect(widePlain).toContain('◆ Tasks 2/2');
       expect(widePlain).toContain('P-1');
       expect(widePlain).toContain('P-2');
       expect(widePlain).toContain('Ctrl+T hide tasks');
       expect(widePlain).toContain('Ctrl+R focus tasks');
+
+      // Row 0 has both LaunchDeck top border and right Tasks sidebar top border
+      expect(widePlainLines[0]).toContain('◆ orc');
+      expect(widePlainLines[0]).toContain('◆ Tasks 2/2');
+      // Row 26 (bottom of body) has both ComposerDock bottom border and right sidebar bottom border
+      expect(widePlainLines[26]).toContain('ctx');
+      expect(widePlainLines[26]).toContain('Ctrl+T hide');
+      // Row 25 has ComposerDock prompt anchored at the bottom (not floating near the top)
+      expect(widePlainLines[25]).toContain('›');
+      // Row 27 (last row) is full-width StatusLine
+      expect(widePlainLines[27]).toContain('Ctrl+T hide tasks');
+
+      // Sidebar hidden still fills full terminal height with composer anchored at bottom
+      ctrl.toggleTaskSidebar(false);
+      const hiddenFullLines = ctrl.tui.render(130);
+      expect(hiddenFullLines.length).toBe(28);
+      expect(stripAnsi(hiddenFullLines[25]!)).toContain('›');
+      expect(stripAnsi(hiddenFullLines[27]!)).toContain('Ctrl+T show tasks');
+      ctrl.toggleTaskSidebar(true);
 
       // 2. Long conversation (> term.rows): sidebar is pinned ONLY to visible viewport rows,
       //    not repeated into scrollback history, and CURSOR_MARKER stays inside left column.
@@ -193,7 +215,7 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       expect(colBeforeCursor).toBeGreaterThan(0);
       expect(colBeforeCursor).toBeLessThan(geom130.mainWidth);
 
-      // 3. Narrow layout (< MIN_SPLIT_WIDTH = 96): sidebar auto-folds cleanly
+      // 3. Narrow layout (< MIN_SPLIT_WIDTH = 96): sidebar auto-folds cleanly while still filling full viewport
       term.resize(84, 24);
       const narrowLines = ctrl.tui.render(84);
       for (const line of narrowLines) {
@@ -202,6 +224,31 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       const narrowPlain = narrowLines.map(stripAnsi).join('\n');
       expect(narrowPlain).not.toContain('◆ Tasks 2/2');
       expect(narrowPlain).toContain('tasks(narrow)');
+
+      // 4. Detail strip deduplicates identical status & checkpoint stage (no "completed · completed")
+      const doneTask = app.planner.createTask({
+        title: 'Done task dedupe',
+        problem: 'verify dedupe',
+        tier: 'simple',
+      });
+      app.planner.transitionTask(doneTask.id, 'running');
+      app.planner.completeTask(doneTask.id, { verificationSummary: 'ok' });
+      app.checkpoints.saveCheckpoint(doneTask.id, {
+        stage: 'completed',
+        nextAction: 'done',
+        contextSummary: 'done',
+      });
+      ctrl.refreshUi();
+      ctrl.setSidebarFocused(true);
+      const doneIdx = ctrl.taskSidebar
+        .getOrderedTasks()
+        .findIndex((r) => r.task.code === doneTask.code);
+      for (let i = 0; i < doneIdx; i += 1) {
+        ctrl.taskSidebar.handleInput('\x1b[B');
+      }
+      const sidebarPlain = ctrl.taskSidebar.render(32, 20).map(stripAnsi).join('\n');
+      expect(sidebarPlain).toContain('completed');
+      expect(sidebarPlain).not.toContain('completed · completed');
 
       ctrl.stop();
     } finally {

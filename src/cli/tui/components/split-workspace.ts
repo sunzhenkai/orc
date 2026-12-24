@@ -4,7 +4,6 @@ import type { StatusLineComponent } from './status-line.js';
 import type { TaskSidebarComponent } from './task-sidebar.js';
 
 export const MIN_SPLIT_WIDTH = 96;
-const MIN_SIDEBAR_HEIGHT = 10;
 const SEGMENT_RESET = '\x1b[0m';
 
 export interface SplitLayoutGeometry {
@@ -44,27 +43,35 @@ export function computeSplitWidths(
 }
 
 /**
- * Root TUI workspace layout orchestrating:
- * - Left column (`mainColumn`: LaunchDeck + Feed + MissionStrip + ComposerDock)
- * - Right viewport-pinned Task Sidebar (`TaskSidebarComponent`), composited ONLY onto the
- *   visible viewport rows so scrollback history stays clean and `CURSOR_MARKER` in the left
- *   editor retains exact 0-offset column coordinates.
+ * Full-viewport TUI workspace layout orchestrating:
+ * - Left column split into top flow (`LaunchDeck + Feed`) and bottom-anchored dock
+ *   (`MissionStrip + ComposerDock`), padded to fill the terminal height so the composer
+ *   always rests at the bottom right above the Statusline.
+ * - Right full-height Task Sidebar (`TaskSidebarComponent`), composited ONLY onto the
+ *   visible viewport rows (`availBodyRows`) so scrollback history stays clean and
+ *   `CURSOR_MARKER` in the left editor retains exact 0-offset column coordinates.
  * - Bottom full-width adaptive Statusline (`StatusLineComponent`).
  */
 export class SplitWorkspaceComponent implements Component {
-  readonly mainColumn: Container;
+  readonly topColumn: Container;
+  readonly bottomColumn: Container;
   private sidebarEnabled: boolean;
 
   constructor(
-    mainChildren: readonly Component[],
+    topChildren: readonly Component[],
+    bottomChildren: readonly Component[],
     readonly sidebar: TaskSidebarComponent,
     readonly statusLine: StatusLineComponent,
     private readonly getTermRows: () => number,
     initialSidebarEnabled = true,
   ) {
-    this.mainColumn = new Container();
-    for (const child of mainChildren) {
-      this.mainColumn.addChild(child);
+    this.topColumn = new Container();
+    for (const child of topChildren) {
+      this.topColumn.addChild(child);
+    }
+    this.bottomColumn = new Container();
+    for (const child of bottomChildren) {
+      this.bottomColumn.addChild(child);
     }
     this.sidebarEnabled = initialSidebarEnabled;
   }
@@ -82,9 +89,20 @@ export class SplitWorkspaceComponent implements Component {
   }
 
   invalidate(): void {
-    this.mainColumn.invalidate();
+    this.topColumn.invalidate();
+    this.bottomColumn.invalidate();
     this.sidebar.invalidate();
     this.statusLine.invalidate();
+  }
+
+  private renderMainColumn(width: number, availBodyRows: number): string[] {
+    const topLines = this.topColumn.render(width);
+    const bottomLines = this.bottomColumn.render(width);
+    const padRows = Math.max(0, availBodyRows - topLines.length - bottomLines.length);
+    if (padRows === 0) {
+      return [...topLines, ...bottomLines];
+    }
+    return [...topLines, ...Array<string>(padRows).fill(''), ...bottomLines];
   }
 
   render(width: number): string[] {
@@ -95,19 +113,15 @@ export class SplitWorkspaceComponent implements Component {
       splitActive: geom.splitActive,
       narrowFolded: this.sidebarEnabled && !geom.splitActive,
     });
+    const availBodyRows = Math.max(6, termRows - statusLines.length);
 
     if (!geom.splitActive) {
-      const mainLines = this.mainColumn.render(safeWidth);
+      const mainLines = this.renderMainColumn(safeWidth, availBodyRows);
       return [...mainLines, ...statusLines];
     }
 
-    const availBodyRows = Math.max(6, termRows - statusLines.length);
-    const mainLines = this.mainColumn.render(geom.mainWidth);
-    const targetSidebarHeight = Math.min(
-      availBodyRows,
-      Math.max(mainLines.length, Math.min(MIN_SIDEBAR_HEIGHT, availBodyRows)),
-    );
-    const sideLines = this.sidebar.render(geom.sidebarWidth, targetSidebarHeight);
+    const mainLines = this.renderMainColumn(geom.mainWidth, availBodyRows);
+    const sideLines = this.sidebar.render(geom.sidebarWidth, availBodyRows);
 
     const totalBodyLines = Math.max(mainLines.length, sideLines.length);
     const viewportStart = Math.max(0, totalBodyLines - availBodyRows);

@@ -581,7 +581,8 @@ export class OrcTuiController {
     );
     this.statusLine = new StatusLineComponent(this.buildStatusLineState(initialTaskRows));
     this.workspaceLayout = new SplitWorkspaceComponent(
-      [this.launchDeck, new Spacer(1), this.feed, this.missionStrip, this.composer],
+      [this.launchDeck, new Spacer(1), this.feed],
+      [this.missionStrip, this.composer],
       this.taskSidebar,
       this.statusLine,
       () => this.tui.terminal.rows || 24,
