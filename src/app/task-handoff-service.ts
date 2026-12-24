@@ -80,7 +80,9 @@ function extractArtifactsFromText(text?: string): string[] {
     if (m?.[1]) {
       for (const piece of m[1].split(/[,;，；]/u)) {
         const cleaned = piece.replace(/[`'"]/gu, '').trim();
-        if (cleaned) artifacts.add(cleaned);
+        if (cleaned && !/^(?:none|\(none\)|n\/a|null|无|-)$/iu.test(cleaned)) {
+          artifacts.add(cleaned);
+        }
       }
     }
   }

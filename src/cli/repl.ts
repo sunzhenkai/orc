@@ -726,10 +726,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 }),
               );
               renderer.flush();
+              if (!renderer.hasWrittenText() && res.directReply) {
+                process.stdout.write(`${res.directReply.trimEnd()}\n`);
+              }
               activeTask = res.task;
               process.stdout.write(
                 `\n${fmt.bold(`Task ${activeTask.code} finished with status: ${activeTask.status}`)}\n` +
-                  `${renderSubtaskTable(res.subtasks)}\n\n`,
+                  (res.subtasks.length > 0 ? `${renderSubtaskTable(res.subtasks)}\n\n` : '\n'),
               );
             }
           } else if (/^(?:rm|delete|del|abort)(?:\s+.*)?$/iu.test(rest)) {
@@ -1092,6 +1095,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               concurrency,
               permissionMode,
               onAskPermission,
+              onDirectEvent: (ev) => renderer.onEvent(ev),
               onSubtaskStart: (sub, agentRef, model) => {
                 process.stdout.write(
                   `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
@@ -1109,10 +1113,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               },
             }),
           );
+          renderer.flush();
+          if (!renderer.hasWrittenText() && res.directReply) {
+            process.stdout.write(`${res.directReply.trimEnd()}\n`);
+          }
           activeTask = res.task;
           process.stdout.write(
             `\n${fmt.bold(`Task ${activeTask.code} finished with status: ${activeTask.status}`)}\n` +
-              `${renderSubtaskTable(res.subtasks)}\n\n`,
+              (res.subtasks.length > 0 ? `${renderSubtaskTable(res.subtasks)}\n\n` : '\n'),
           );
           continue;
         }

@@ -2760,6 +2760,17 @@ export class OrcTuiController {
     let busyOutcome: BusyOutcome = 'completed';
     this.setBusy(true, `Running ${target.code} (c=${options.concurrency})`);
     const feedBySubtask = new Map<string, AssistantFeedItem>();
+    let directFeedItem: AssistantFeedItem | undefined;
+    let directStartedAt = Date.now();
+    const ensureDirectFeedItem = (): AssistantFeedItem => {
+      if (!directFeedItem) {
+        directStartedAt = Date.now();
+        directFeedItem = this.feed.startAssistantMessage(this.resolveActiveAgentLabel());
+        this.missionStrip.update(this.buildMissionStripState());
+        this.tui.requestRender();
+      }
+      return directFeedItem;
+    };
 
     try {
       const res = await this.app.orchestrator.runTask(target.id, {
@@ -2768,6 +2779,13 @@ export class OrcTuiController {
         reasoningEffort: this.reasoningEffort,
         signal: ac.signal,
         onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
+        onDirectStart: () => {
+          ensureDirectFeedItem();
+        },
+        onDirectEvent: (ev) => {
+          const item = ensureDirectFeedItem();
+          this.attachStreamToFeedItem(item)(ev);
+        },
         onSubtaskStart: (sub, agentRef, model) => {
           this.runningSinceBySubtaskKey.set(sub.key, Date.now());
           const label = `[${sub.key}] ${agentRef}${model ? `@${model}` : ''}`;
@@ -2811,19 +2829,69 @@ export class OrcTuiController {
         },
       });
       this.activeTask = res.task;
+      const isDirectRun = Boolean(
+        directFeedItem || res.directReply !== undefined || res.failedKeys.includes('DIRECT'),
+      );
+      if (isDirectRun) {
+        const item = ensureDirectFeedItem();
+        if (res.directAgentRef) {
+          item.agentLabel = `${res.directAgentRef}${res.directModel ? `@${res.directModel}` : ''}`;
+        }
+        if (!item.text && res.directReply) {
+          item.text = res.directReply;
+        }
+        if (!item.thinking && res.directThinking) {
+          item.thinking = res.directThinking;
+        }
+        if (res.directUsage) {
+          const totalTok =
+            res.directUsage.totalTokens ??
+            ((res.directUsage.inputTokens ?? 0) + (res.directUsage.outputTokens ?? 0));
+          if (totalTok > 0) item.tokens = totalTok;
+        }
+        item.durationMs = Date.now() - directStartedAt;
+        if (res.directWarnings && res.directWarnings.length > 0) {
+          item.warnings.push(...res.directWarnings);
+        }
+        if (ac.signal.aborted) {
+          item.status = 'cancelled';
+        } else if (res.failedKeys.length > 0) {
+          item.status = 'error';
+          if (res.directError && !item.errorMessage) {
+            item.errorMessage = res.directError;
+          }
+        } else {
+          item.status = 'done';
+        }
+      }
       if (ac.signal.aborted) {
         busyOutcome = 'cancelled';
       } else if (res.failedKeys.length > 0) {
         busyOutcome = 'error';
       }
+      const noticeParts: string[] = [];
+      if (res.directArtifacts && res.directArtifacts.length > 0) {
+        noticeParts.push(`Artifacts: ${res.directArtifacts.join(', ')}`);
+      }
+      if (!directFeedItem?.text.trim() && res.directSummary) {
+        noticeParts.push(res.directSummary);
+      }
       this.feed.addNotice(
         res.failedKeys.length === 0 ? 'ok' : 'warn',
         `Task ${this.activeTask.code} finished → ${this.activeTask.status}`,
-        res.directSummary,
+        noticeParts.length > 0 ? noticeParts.join('\n') : undefined,
       );
     } catch (err) {
       busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
-      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (directFeedItem && directFeedItem.status === 'streaming') {
+        directFeedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
+        if (!ac.signal.aborted && !directFeedItem.errorMessage) {
+          directFeedItem.errorMessage = msg;
+        }
+        directFeedItem.durationMs = Date.now() - directStartedAt;
+      }
+      this.feed.addNotice('err', msg);
     } finally {
       this.runningSinceBySubtaskKey.clear();
       this.activeToolBySubtaskKey.clear();

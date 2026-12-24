@@ -1213,6 +1213,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                   taskCode: res.task.code,
                   status: res.task.status,
                   failedKeys: res.failedKeys,
+                  ...(res.directSummary !== undefined ? { directSummary: res.directSummary } : {}),
+                  ...(res.directArtifacts !== undefined
+                    ? { directArtifacts: res.directArtifacts }
+                    : {}),
+                  ...(res.directReply !== undefined ? { directReply: res.directReply } : {}),
+                  ...(res.directError !== undefined ? { directError: res.directError } : {}),
                   subtasks: res.subtasks.map((s) => ({
                     key: s.key,
                     status: s.status,

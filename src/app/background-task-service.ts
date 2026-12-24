@@ -1062,6 +1062,7 @@ export class BackgroundTaskService {
     const executeRun = async (): Promise<Task> => {
       let finalTask = task;
       let finalOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
+      let finalReplyText: string | undefined;
       let finalSummary: string | undefined;
       let finalArtifacts: readonly string[] | undefined;
       let finalError: string | undefined;
@@ -1138,14 +1139,33 @@ export class BackgroundTaskService {
           },
         });
         finalTask = res.task;
+        finalReplyText = res.directReply;
         finalSummary = res.directSummary;
         finalArtifacts = res.directArtifacts;
+        if (res.directAgentRef) {
+          job.stream.agentLabel = `${res.directAgentRef}${res.directModel ? `@${res.directModel}` : ''}`;
+        }
+        if (!job.stream.text && res.directReply) {
+          job.stream.text = res.directReply;
+        }
+        if (!job.stream.thinking && res.directThinking) {
+          job.stream.thinking = res.directThinking;
+        }
+        if (res.directUsage) {
+          const totalTok =
+            res.directUsage.totalTokens ??
+            ((res.directUsage.inputTokens ?? 0) + (res.directUsage.outputTokens ?? 0));
+          if (totalTok > 0) job.stream.tokens = totalTok;
+        }
+        if (res.directWarnings && res.directWarnings.length > 0) {
+          job.stream.warnings.push(...res.directWarnings);
+        }
         if (controller.signal.aborted || job.deleted) {
           finalOutcome = 'cancelled';
           job.stream.status = 'cancelled';
         } else if (res.failedKeys.length > 0) {
           finalOutcome = 'failed';
-          finalError = `Failed: ${res.failedKeys.join(', ')}`;
+          finalError = res.directError ?? `Failed: ${res.failedKeys.join(', ')}`;
           job.stream.status = 'error';
           job.stream.errorMessage = finalError;
         } else {
@@ -1174,6 +1194,7 @@ export class BackgroundTaskService {
             .recordFromBackgroundFinish({
               taskId: finalTask.id,
               turnOutcome: finalOutcome,
+              ...(finalReplyText ? { replyText: finalReplyText } : {}),
               ...(finalSummary ? { directSummary: finalSummary } : {}),
               ...(finalArtifacts ? { directArtifacts: finalArtifacts } : {}),
               ...(finalError ? { error: finalError } : {}),
