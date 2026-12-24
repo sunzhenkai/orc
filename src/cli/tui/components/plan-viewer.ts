@@ -1,4 +1,4 @@
-import { Markdown, matchesKey, type Component } from '@mariozechner/pi-tui';
+import { Markdown, isKeyRepeat, matchesKey, type Component } from '@mariozechner/pi-tui';
 import type { Task, TaskPlan } from '../../../domain/types.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { buildMarkdownTheme, fitWidth, palette, renderPanel } from '../theme.js';
@@ -56,6 +56,7 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
 
   handleInput(data: string): void {
     if (matchesKey(data, 'escape') || data === 'q' || matchesKey(data, 'ctrl+p')) {
+      if (isKeyRepeat(data)) return;
       this.onAction('close');
       return;
     }

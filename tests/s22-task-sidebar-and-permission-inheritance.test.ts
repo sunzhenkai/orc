@@ -639,4 +639,144 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       process.stdout.write = origWrite;
     }
   });
+
+  it('ignores Kitty keyboard protocol key-release and key-repeat events on global shortcuts and overlay toggles without breaking normal key repeat', async () => {
+    const projectDir = await makeTempDir('orc-s22-kitty-events-');
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge: new FakeBridge() });
+    try {
+      seedProvider(app);
+      const t1 = app.planner.createTask({
+        title: 'Task Alpha',
+        problem: 'Verify Kitty press/repeat/release handling',
+        tier: 'simple',
+      });
+      app.planner.createTask({
+        title: 'Task Beta',
+        problem: 'Second task for arrow navigation repeat',
+        tier: 'simple',
+      });
+      const plan = app.store.createTaskPlan({
+        taskId: t1.id,
+        markdown: '# Plan\n\n## Analysis\nok\n\n## Steps\n1. step\n\n## Risks\nnone\n\n## Acceptance\npass',
+        sections: { analysis: 'ok', steps: '1. step', risks: 'none', acceptance: 'pass' },
+      });
+      app.store.updateTask(t1.id, { status: 'plan_ready', activePlanVersion: plan.version });
+
+      const term = new MemoryTerminal(130, 32);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      // Start from hidden sidebar to reproduce exact Ctrl+T flash-open-then-hide symptom
+      ctrl.toggleTaskSidebar(false);
+      expect(ctrl.isTaskSidebarVisible()).toBe(false);
+
+      // Ctrl+T press -> single release -> repeat -> alternate-key release must keep sidebar open
+      term.sendInput('\x1b[116;5u');
+      expect(ctrl.isTaskSidebarVisible()).toBe(true);
+      term.sendInput('\x1b[116;5:3u');
+      expect(ctrl.isTaskSidebarVisible()).toBe(true);
+      term.sendInput('\x1b[116;5:2u');
+      expect(ctrl.isTaskSidebarVisible()).toBe(true);
+      term.sendInput('\x1b[116::116;5:3u');
+      expect(ctrl.isTaskSidebarVisible()).toBe(true);
+
+      // Second Ctrl+T press (:1u) -> release (:3u) hides cleanly and stays hidden
+      term.sendInput('\x1b[116;5:1u');
+      expect(ctrl.isTaskSidebarVisible()).toBe(false);
+      term.sendInput('\x1b[116;5:3u');
+      expect(ctrl.isTaskSidebarVisible()).toBe(false);
+
+      // Ctrl+R from hidden sidebar expands & focuses, and release/repeat must NOT unfocus
+      term.sendInput('\x1b[114;5u');
+      expect(ctrl.isTaskSidebarVisible()).toBe(true);
+      expect(ctrl.isTaskSidebarFocused()).toBe(true);
+      term.sendInput('\x1b[114;5:3u');
+      expect(ctrl.isTaskSidebarFocused()).toBe(true);
+      term.sendInput('\x1b[114;5:2u');
+      expect(ctrl.isTaskSidebarFocused()).toBe(true);
+
+      // Arrow key repeat inside focused sidebar MUST still work
+      const beforeSelected = ctrl.taskSidebar.getSelectedTask()?.task.code;
+      term.sendInput('\x1b[1;1:2B');
+      expect(ctrl.taskSidebar.getSelectedTask()?.task.code).not.toBe(beforeSelected);
+
+      // Second Ctrl+R press -> release -> repeat unfocuses cleanly and stays unfocused
+      term.sendInput('\x1b[114;5u');
+      expect(ctrl.isTaskSidebarFocused()).toBe(false);
+      term.sendInput('\x1b[114;5:3u');
+      expect(ctrl.isTaskSidebarFocused()).toBe(false);
+      term.sendInput('\x1b[114;5:2u');
+      expect(ctrl.isTaskSidebarFocused()).toBe(false);
+
+      // Ctrl+O (expand details) toggles once across press + release + repeat
+      const initialExpand = app.getUiPreferences().expandDetails;
+      term.sendInput('\x1b[111;5u');
+      expect(app.getUiPreferences().expandDetails).toBe(!initialExpand);
+      term.sendInput('\x1b[111;5:3u');
+      expect(app.getUiPreferences().expandDetails).toBe(!initialExpand);
+      term.sendInput('\x1b[111;5:2u');
+      expect(app.getUiPreferences().expandDetails).toBe(!initialExpand);
+
+      // Shift+Tab cycles reasoning effort by exactly one step across press + release + repeat
+      const effortBefore = app.getUiPreferences().reasoningEffort;
+      const effortOrder = ['off', 'low', 'medium', 'high'] as const;
+      const expectedEffort = effortOrder[(effortOrder.indexOf(effortBefore) + 1) % effortOrder.length];
+      term.sendInput('\x1b[9;2u');
+      expect(app.getUiPreferences().reasoningEffort).toBe(expectedEffort);
+      term.sendInput('\x1b[9;2:3u');
+      expect(app.getUiPreferences().reasoningEffort).toBe(expectedEffort);
+      term.sendInput('\x1b[9;2:2u');
+      expect(app.getUiPreferences().reasoningEffort).toBe(expectedEffort);
+
+      // Ctrl+B opens Board; repeat/release keep it open; second Ctrl+B closes and release does NOT reopen
+      term.sendInput('\x1b[98;5u');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b[98;5:2u');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b[98;5:3u');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b[98;5u');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      term.sendInput('\x1b[98;5:3u');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+
+      // Ctrl+N opens Inbox; repeat/release keep it open; second Ctrl+N closes and release does NOT reopen
+      term.sendInput('\x1b[110;5u');
+      expect(ctrl.isInboxOverlayOpen()).toBe(true);
+      term.sendInput('\x1b[110;5:2u');
+      expect(ctrl.isInboxOverlayOpen()).toBe(true);
+      term.sendInput('\x1b[110;5:3u');
+      expect(ctrl.isInboxOverlayOpen()).toBe(true);
+      term.sendInput('\x1b[110;5u');
+      expect(ctrl.isInboxOverlayOpen()).toBe(false);
+      term.sendInput('\x1b[110;5:3u');
+      expect(ctrl.isInboxOverlayOpen()).toBe(false);
+
+      // Ctrl+P opens Plan Viewer when task has a plan; repeat/release keep it open; close + release stays closed
+      await ctrl.handleSubmit(`$task use ${t1.code}`);
+      term.sendInput('\x1b[112;5u');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b[112;5:2u');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b[112;5:3u');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b[112;5u');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      term.sendInput('\x1b[112;5:3u');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+
+      // Single Ctrl+C tap (press + release + repeat) on idle empty composer must NOT immediately quit
+      term.sendInput('\x1b[99;5u');
+      term.sendInput('\x1b[99;5:3u');
+      term.sendInput('\x1b[99;5:2u');
+      // Composer still accepts edits & Backspace repeat still works
+      ctrl.composer.editor.setText('abc');
+      term.sendInput('\x1b[127;1:2u');
+      expect(ctrl.composer.editor.getText()).toBe('ab');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
 });
