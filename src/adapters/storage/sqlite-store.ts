@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { HarnessKind, HarnessUsage } from 'harnix';
 import {
   DEFAULT_TASK_TIER,
+  normalizePermissionMode,
   normalizeStoredTaskPolicy,
   normalizeTaskTier,
   resolveTaskPolicy,
@@ -14,6 +15,7 @@ import {
   type CreateDomainInput,
   type Domain,
   type MessageRole,
+  type PermissionMode,
   type PlanSections,
   type ProviderConfig,
   type ProviderKind,
@@ -382,6 +384,14 @@ const MIGRATIONS: readonly {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_task_transitions_task ON task_transitions(task_id, id ASC);
+    `,
+  },
+  {
+    version: 5,
+    sql: `
+      ALTER TABLE tasks ADD COLUMN permission_mode TEXT CHECK (
+        permission_mode IS NULL OR permission_mode IN ('readonly', 'ask', 'auto')
+      );
     `,
   },
 ];
@@ -948,6 +958,7 @@ export class SqliteStore {
     const tier = normalizeTaskTier(row['tier'], DEFAULT_TASK_TIER);
     const parsedPolicy = parseJson<Partial<TaskExecutionPolicy>>(row['policy_json']);
     const policy = normalizeStoredTaskPolicy(parsedPolicy, tier);
+    const permissionMode = normalizePermissionMode(row['permission_mode']);
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
@@ -957,6 +968,7 @@ export class SqliteStore {
       status: asString(row['status']) as TaskStatus,
       tier,
       policy,
+      ...(permissionMode !== undefined ? { permissionMode } : {}),
       autoCreated: asNumber(row['auto_created']) === 1,
       ...(routeReason !== undefined ? { routeReason } : {}),
       ...(verificationSummary !== undefined ? { verificationSummary } : {}),
@@ -995,6 +1007,7 @@ export class SqliteStore {
     readonly cwd: string;
     readonly tier?: TaskTier;
     readonly policy?: Partial<TaskExecutionPolicy>;
+    readonly permissionMode?: PermissionMode;
     readonly autoCreated?: boolean;
     readonly routeReason?: string;
     readonly originSessionId?: string;
@@ -1005,6 +1018,7 @@ export class SqliteStore {
     const now = nowIso();
     const tier = input.tier ?? DEFAULT_TASK_TIER;
     const policy = resolveTaskPolicy(tier, input.policy);
+    const permissionMode = input.permissionMode ?? null;
     const orchSession = this.createSession({
       domainId: input.domainId,
       kind: 'task_orchestrator',
@@ -1017,11 +1031,11 @@ export class SqliteStore {
     this.db
       .prepare(`
         INSERT INTO tasks (
-          id, domain_id, code, title, problem, status, tier, policy_json,
+          id, domain_id, code, title, problem, status, tier, policy_json, permission_mode,
           auto_created, route_reason, verification_summary,
           cwd, origin_session_id, orchestrator_session_id, active_plan_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)
       `)
       .run(
         id,
@@ -1031,6 +1045,7 @@ export class SqliteStore {
         input.problem,
         tier,
         JSON.stringify(policy),
+        permissionMode,
         input.autoCreated ? 1 : 0,
         input.routeReason?.trim() || null,
         input.cwd,
@@ -1078,6 +1093,7 @@ export class SqliteStore {
       readonly status?: TaskStatus;
       readonly tier?: TaskTier;
       readonly policy?: TaskExecutionPolicy;
+      readonly permissionMode?: PermissionMode | null;
       readonly routeReason?: string | null;
       readonly verificationSummary?: string | null;
       readonly cwd?: string;
@@ -1091,6 +1107,12 @@ export class SqliteStore {
       patch.activePlanVersion === undefined ? existing.activePlanVersion : patch.activePlanVersion;
     const nextTier = patch.tier ?? existing.tier;
     const nextPolicy = patch.policy ?? existing.policy;
+    const nextPermissionMode =
+      patch.permissionMode === null
+        ? null
+        : patch.permissionMode !== undefined
+          ? patch.permissionMode
+          : (existing.permissionMode ?? null);
     const nextRouteReason =
       patch.routeReason === null
         ? null
@@ -1107,7 +1129,7 @@ export class SqliteStore {
     this.db
       .prepare(`
         UPDATE tasks
-        SET title = ?, problem = ?, status = ?, tier = ?, policy_json = ?,
+        SET title = ?, problem = ?, status = ?, tier = ?, policy_json = ?, permission_mode = ?,
             route_reason = ?, verification_summary = ?, cwd = ?, active_plan_version = ?, updated_at = ?
         WHERE id = ?
       `)
@@ -1117,6 +1139,7 @@ export class SqliteStore {
         patch.status ?? existing.status,
         nextTier,
         JSON.stringify(nextPolicy),
+        nextPermissionMode,
         nextRouteReason,
         nextVerification,
         patch.cwd ?? existing.cwd,

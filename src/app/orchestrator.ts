@@ -454,12 +454,16 @@ export class Orchestrator {
 
     const allSubtasks = this.store.listSubtasks(task.id);
     const plan = this.store.getTaskPlan(task.id, task.activePlanVersion ?? undefined);
+    const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
+      task.id,
+      options.permissionMode,
+    );
 
     const roleResolution =
       subtask.roleId && this.roles
         ? this.roles.resolveRoleExecution(subtask.roleId, {
             domain,
-            callerPermissionMode: options.permissionMode ?? 'ask',
+            callerPermissionMode: effectivePermissionMode,
             ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
             ...(subtask.binding ? { overrideBinding: subtask.binding } : {}),
           })
@@ -470,7 +474,7 @@ export class Orchestrator {
       this.agents.resolveBinding({
         domain,
         ...(subtask.binding ? { subtaskBinding: subtask.binding } : {}),
-        ...(options.permissionMode ? { permissionModeOverride: options.permissionMode } : {}),
+        permissionModeOverride: effectivePermissionMode,
       });
 
     const started = this.store.updateSubtask(subtask.id, {
@@ -569,12 +573,16 @@ export class Orchestrator {
     );
 
     try {
+      const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
+        task.id,
+        options.permissionMode,
+      );
       const res = await this.chat.sendMessage({
         sessionId: task.orchestratorSessionId,
         input: briefLines.join('\n'),
         disableOutputMode: true,
         disablePlugins: true,
-        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        permissionMode: effectivePermissionMode,
         ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.onDirectEvent ? { onEvent: options.onDirectEvent } : {}),
@@ -672,10 +680,19 @@ export class Orchestrator {
       );
     }
 
+    const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
+      task.id,
+      options.permissionMode,
+    );
+    const effectiveOptions: RunTaskOptions = {
+      ...options,
+      permissionMode: effectivePermissionMode,
+    };
+
     const initialSubtasks = this.store.listSubtasks(task.id);
     if (initialSubtasks.length === 0) {
       if (task.policy.executionMode === 'direct') {
-        return this.runDirectTask(task, options);
+        return this.runDirectTask(task, effectiveOptions);
       }
       throw new Error(
         `Task '${task.code}' has no subtasks (executionMode=dag). Run 'orc task split ${task.code}', 'orc subtask add', or switch executionMode to 'direct' via 'orc task policy ${task.code} --exec-mode direct'.`,
@@ -727,7 +744,7 @@ export class Orchestrator {
       const results = await Promise.allSettled(
         batch.map((sub) =>
           this.runSubtask(task.id, sub.key, {
-            ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+            permissionMode: effectivePermissionMode,
             ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
             ...(options.signal ? { signal: options.signal } : {}),
             callbacks: options,
@@ -934,8 +951,12 @@ export class Orchestrator {
       this.assignSubtask(task.id, subtask.key, options.newBinding);
     }
     this.store.updateSubtask(subtask.id, { status: 'ready', error: null });
+    const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
+      task.id,
+      options?.permissionMode,
+    );
     return this.runSubtask(task.id, subtask.key, {
-      ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      permissionMode: effectivePermissionMode,
       ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.callbacks ? { callbacks: options.callbacks } : {}),
@@ -968,12 +989,16 @@ export class Orchestrator {
       throw new Error(`Subtask '${subtaskKey}' not found in task '${task.code}'.`);
     }
     const effectiveBinding = options?.overrideBinding ?? subtask.binding;
+    const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
+      task.id,
+      options?.permissionMode,
+    );
     return this.chat.sendMessage({
       sessionId: subtask.sessionId,
       input: message,
       ...(options?.displayInput !== undefined ? { displayInput: options.displayInput } : {}),
       ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
-      ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      permissionMode: effectivePermissionMode,
       ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options?.outputMode ? { outputMode: options.outputMode } : {}),
       ...(options?.injectWorkspaceContext !== undefined

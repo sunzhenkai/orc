@@ -85,8 +85,29 @@ export type {
   SpecialistRoleId,
 } from './roles.js';
 
-export type PermissionMode = 'readonly' | 'ask' | 'auto';
+export const PERMISSION_MODES = ['readonly', 'ask', 'auto'] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
 export type ProviderKind = 'openai-compatible' | 'anthropic';
+
+export function isPermissionMode(value: unknown): value is PermissionMode {
+  return typeof value === 'string' && (PERMISSION_MODES as readonly string[]).includes(value);
+}
+
+export function normalizePermissionMode(raw: unknown): PermissionMode | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  return isPermissionMode(cleaned) ? cleaned : undefined;
+}
+
+export function parsePermissionModeStrict(raw: string): PermissionMode {
+  const normalized = normalizePermissionMode(raw);
+  if (!normalized) {
+    throw new Error(
+      `Invalid permission mode '${raw}'. Expected one of: ${PERMISSION_MODES.join(', ')}.`,
+    );
+  }
+  return normalized;
+}
 export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
 export type ConversationMode = 'chat' | 'orchestrator';
 export type WorkMode = ConversationMode | 'board';
@@ -120,6 +141,7 @@ export interface UiPreferences {
   readonly workMode: ConversationMode;
   readonly lastBoardTab?: BoardTab;
   readonly autoTrackOrchestratorTasks: boolean;
+  readonly showTaskSidebar: boolean;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
@@ -132,6 +154,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   workMode: 'chat',
   lastBoardTab: 'tasks',
   autoTrackOrchestratorTasks: true,
+  showTaskSidebar: true,
 };
 
 export interface Domain {
@@ -253,6 +276,7 @@ export interface Task {
   readonly status: TaskStatus;
   readonly tier: TaskTier;
   readonly policy: TaskExecutionPolicy;
+  readonly permissionMode?: PermissionMode;
   readonly autoCreated: boolean;
   readonly routeReason?: string;
   readonly verificationSummary?: string;

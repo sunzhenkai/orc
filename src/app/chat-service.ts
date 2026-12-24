@@ -13,6 +13,7 @@ import {
 } from '../domain/output-mode.js';
 import {
   DEFAULT_UI_PREFERENCES,
+  normalizePermissionMode,
   type AgentBinding,
   type Domain,
   type PermissionMode,
@@ -242,6 +243,15 @@ export class ChatService {
     return raw?.autoTrackOrchestratorTasks ?? DEFAULT_UI_PREFERENCES.autoTrackOrchestratorTasks;
   }
 
+  private resolveFallbackPermissionMode(taskId?: string): PermissionMode {
+    if (taskId) {
+      const task = this.store.getTaskById(taskId);
+      if (task?.permissionMode) return task.permissionMode;
+    }
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return normalizePermissionMode(raw?.permissionMode) ?? DEFAULT_UI_PREFERENCES.permissionMode;
+  }
+
   async sendMessage(options: SendMessageOptions): Promise<SendMessageResult> {
     const session = this.getSession(options.sessionId);
     const domain = this.store.getDomainById(session.domainId);
@@ -260,6 +270,13 @@ export class ChatService {
         ? this.roles?.getRoleBinding('orchestrator')
         : undefined;
 
+    const initialBoundTaskId = options.activeTaskId ?? session.taskId;
+    const inheritedPermissionMode =
+      options.permissionMode ??
+      options.overrideBinding?.permissionMode ??
+      session.binding?.permissionMode ??
+      this.resolveFallbackPermissionMode(initialBoundTaskId);
+
     const resolved = this.agents.resolveBinding({
       domain,
       ...(session.binding
@@ -268,7 +285,7 @@ export class ChatService {
           ? { sessionBinding: orchestratorRoleBinding }
           : {}),
       ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
-      ...(options.permissionMode ? { permissionModeOverride: options.permissionMode } : {}),
+      permissionModeOverride: inheritedPermissionMode,
     });
 
     const priorMessages = this.store.listMessages(session.id);
@@ -321,7 +338,6 @@ export class ChatService {
       resolved.binding.permissionMode ?? options.permissionMode ?? 'ask';
 
     // Orchestrator automatic long-horizon task detection & continuous tracking (never in Chat or Subtask mode)
-    const initialBoundTaskId = options.activeTaskId ?? session.taskId;
     const turnTracker: OrchestratorTurnTracker | undefined =
       effectiveAgentMode === 'orchestrator' && !options.disablePlugins && this.taskTracker
         ? this.taskTracker.beginTurn({

@@ -1,6 +1,7 @@
 import {
   Editor,
   getKeybindings,
+  visibleWidth,
   type AutocompleteItem,
   type AutocompleteProvider,
   type Component,
@@ -25,6 +26,7 @@ import {
   palette,
   type TrackMode,
 } from '../theme.js';
+import { fitPrioritySegments, type StatusSegment } from './status-line.js';
 
 const BORDER_SENTINEL = '\u0000ORC_BORDER\u0000';
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
@@ -397,13 +399,28 @@ export class ComposerDockComponent implements Component, Focusable {
 
     // Top embedded header: mode pill + domain/task context | agent + effort + permission
     const leftTop = `${track.accent('◆')} ${palette.bold(palette.ink(this.status.domainSlug))} ${palette.subtle('·')} ${track.accent(this.status.contextLabel)}`;
+    // Border overhead: '╭─' (2) + ' left ' (+2) + '─' (1) + ' right ' (+2) + '╮' (1) = 8 cols
+    const rightTopBudget = Math.max(12, safeWidth - 8 - visibleWidth(leftTop));
     const rightTop = this.status.busy
       ? `${palette.warn(SPINNER_FRAMES[this.spinnerTick]!)} ${palette.warn(this.status.busyLabel ?? 'Running')}${
           this.status.busyStartedAt
             ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
             : ''
         } ${palette.subtle('· Esc cancel')}`
-      : `${palette.ink(this.status.agentLabel)} ${palette.subtle('·')} ${formatEffort(this.status.reasoningEffort)} ${palette.subtle('·')} ${formatPerm(this.status.permissionMode)} ${palette.subtle('·')} ${formatOutputMode(this.status.outputMode)}`;
+      : (() => {
+          const sep = ` ${palette.subtle('·')} `;
+          const segs: StatusSegment[] = [
+            { id: 'agent', priority: 2, full: palette.ink(this.status.agentLabel) },
+            { id: 'effort', priority: 1, full: formatEffort(this.status.reasoningEffort) },
+            { id: 'perm', priority: 0, full: formatPerm(this.status.permissionMode) },
+            {
+              id: 'out',
+              priority: this.status.outputMode === 'minimal' ? 1 : 3,
+              full: formatOutputMode(this.status.outputMode),
+            },
+          ];
+          return fitPrioritySegments(segs, rightTopBudget, sep).text;
+        })();
 
     const out: string[] = [];
 
@@ -498,7 +515,7 @@ export class ComposerDockComponent implements Component, Focusable {
         : '';
     const ctxTag = this.status.contextInjected ? palette.ok('ctx') : palette.subtle('ctx:off');
     const expTag = this.status.expandDetails ? palette.info('full') : palette.subtle('compact');
-    const rightBottom = `${tokPart}${durPart} ${palette.subtle('·')} ${ctxTag} ${palette.subtle('·')} ${expTag} ${palette.subtle('· Ctrl+O')}`;
+    const rightBottom = `${tokPart}${durPart} ${palette.subtle('·')} ${ctxTag} ${palette.subtle('·')} ${expTag}`;
 
     out.push(
       buildEmbeddedBorderLine({

@@ -314,6 +314,21 @@ export function buildEmbeddedBorderLine(options: {
     );
   }
 
+  // When both labels are present and right label still leaves room for a readable left label,
+  // shrink the left label (e.g. long CWD/title) instead of dropping the right telemetry outright.
+  if (leftPart && rightPart && rightVis + 8 <= innerMax) {
+    const availLeft = Math.max(4, innerMax - rightVis - 2);
+    const clippedLeft = truncateToWidth(leftPart, availLeft, '…', false);
+    const fillCount = Math.max(1, innerMax - visibleWidth(clippedLeft) - rightVis - 1);
+    return (
+      borderFn(`${leftCorner}─`) +
+      clippedLeft +
+      borderFn('─'.repeat(fillCount)) +
+      rightPart +
+      borderFn(rightCorner)
+    );
+  }
+
   // Fallback: prioritize left label, truncate right label or omit
   const availLeft = Math.max(0, innerMax - 2);
   const clippedLeft = leftPart ? truncateToWidth(leftPart, availLeft, '…', false) : '';

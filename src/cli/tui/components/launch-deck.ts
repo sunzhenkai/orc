@@ -9,6 +9,7 @@ import {
   formatTokenCount,
   palette,
 } from '../theme.js';
+import { fitPrioritySegments } from './status-line.js';
 
 export interface LaunchDeckData {
   readonly version: string;
@@ -189,7 +190,21 @@ export class LaunchDeckComponent implements Component {
       }
     }
 
-    const shortcuts = `${palette.muted('/')} ${palette.subtle('cmds')}  ${palette.muted('@')} ${palette.subtle('files')}  ${palette.muted('!')} ${palette.subtle('shell')}  ${palette.muted('Ctrl+K')} ${palette.subtle('mode')}  ${palette.muted('Ctrl+B')} ${palette.subtle('board')}  ${palette.muted('Ctrl+G')} ${palette.subtle('agent')}  ${palette.muted('Ctrl+L')} ${palette.subtle('model')}  ${palette.muted('Shift+Tab')} ${palette.subtle('think')}`;
+    const shortcuts = fitPrioritySegments(
+      [
+        { id: 'slash', priority: 0, full: `${palette.muted('/')} ${palette.subtle('cmds')}` },
+        { id: 'at', priority: 1, full: `${palette.muted('@')} ${palette.subtle('files')}` },
+        { id: 'bang', priority: 2, full: `${palette.muted('!')} ${palette.subtle('shell')}` },
+        { id: 'sidebar', priority: 3, full: `${palette.muted('Ctrl+T')} ${palette.subtle('tasks')}` },
+        { id: 'mode', priority: 4, full: `${palette.muted('Ctrl+K')} ${palette.subtle('mode')}` },
+        { id: 'board', priority: 5, full: `${palette.muted('Ctrl+B')} ${palette.subtle('board')}` },
+        { id: 'agent', priority: 6, full: `${palette.muted('Ctrl+G')} ${palette.subtle('agent')}` },
+        { id: 'model', priority: 7, full: `${palette.muted('Ctrl+L')} ${palette.subtle('model')}` },
+        { id: 'think', priority: 8, full: `${palette.muted('Shift+Tab')} ${palette.subtle('think')}` },
+      ],
+      Math.max(8, safeWidth - 6),
+      '  ',
+    ).text;
     lines.push(
       buildEmbeddedBorderLine({
         width: safeWidth,

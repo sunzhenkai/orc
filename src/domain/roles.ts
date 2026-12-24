@@ -261,10 +261,10 @@ export function resolveEffectiveRolePermission(
   if (isReadOnlyRole(roleId)) {
     return 'readonly';
   }
-  if (callerPermissionMode === 'readonly') {
+  if (callerPermissionMode === 'readonly' || bindingPermissionMode === 'readonly') {
     return 'readonly';
   }
-  return bindingPermissionMode ?? callerPermissionMode;
+  return callerPermissionMode;
 }
 
 export function parseRoleAssignReference(raw: string): SpecialistRoleId | undefined {
