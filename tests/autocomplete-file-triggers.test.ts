@@ -12,6 +12,7 @@ async function makeWorkspaceFixture(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orc-ac-files-'));
   tempDirs.push(dir);
   await fs.mkdir(path.join(dir, '.agents'), { recursive: true });
+  await fs.mkdir(path.join(dir, 'src', 'app'), { recursive: true });
   await fs.mkdir(path.join(dir, 'src', 'cli'), { recursive: true });
   await fs.writeFile(path.join(dir, 'README.md'), '# fixture\n', 'utf8');
   await fs.writeFile(path.join(dir, 'src', 'cli', 'commands.ts'), 'export {};\n', 'utf8');
@@ -222,5 +223,164 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
       '@READ',
     );
     expect(applied.lines[0]).toBe('$task @README.md ');
+  });
+
+  it('rejects forced Tab file listing on empty input, trailing spaces, bare words, unknown single-slash skills, #, $, and URLs', async () => {
+    const dir = await makeWorkspaceFixture();
+    const ac = makeProvider(dir);
+    const signal = new AbortController().signal;
+
+    const suppressedForcedCases = [
+      '',
+      '   ',
+      '$task bg /taskrail ',
+      '$task bg /way2ship /tmp/a/b.png orc : ',
+      'open src/ ',
+      'open "',
+      'open "hello world',
+      'open READ',
+      '$task bg R',
+      '$task bg d',
+      'just a space ',
+      '#src/cli',
+      'run $foo/bar',
+      'run /nonexistent-skill',
+      'see https://example.com/foo',
+      '//comment',
+    ];
+
+    for (const line of suppressedForcedCases) {
+      expect(
+        ac.shouldTriggerFileCompletion([line], 0, line.length),
+        `shouldTriggerFileCompletion should be false for "${line}"`,
+      ).toBe(false);
+      const res = await ac.getSuggestions([line], 0, line.length, { signal, force: true });
+      expect(res, `unexpected forced suggestions for "${line}"`).toBeNull();
+    }
+
+    // Legitimate explicit path prefixes still work on Tab (`force: true`)
+    const allowedForcedCases: Array<{ line: string; expectedSubstring: string }> = [
+      { line: 'open src/', expectedSubstring: 'src/cli/' },
+      { line: 'open src/cl', expectedSubstring: 'src/cli/' },
+      { line: 'open ./', expectedSubstring: './README.md' },
+      { line: 'open ./READ', expectedSubstring: './README.md' },
+      { line: 'open "src/', expectedSubstring: '"src/cli/"' },
+      { line: '--file=src/', expectedSubstring: 'src/cli/' },
+      { line: `open ${dir}/`, expectedSubstring: `${dir}/README.md` },
+    ];
+
+    for (const { line, expectedSubstring } of allowedForcedCases) {
+      expect(
+        ac.shouldTriggerFileCompletion([line], 0, line.length),
+        `shouldTriggerFileCompletion should be true for "${line}"`,
+      ).toBe(true);
+      const res = await ac.getSuggestions([line], 0, line.length, { signal, force: true });
+      expect(
+        res?.items.some((i) => i.value.includes(expectedSubstring)),
+        `expected "${expectedSubstring}" for forced "${line}", got ${JSON.stringify(res?.items)}`,
+      ).toBe(true);
+    }
+  });
+
+  it('prevents Tab-forced autocomplete from leaking sticky force mode into spaces or bare words and ignores Tab on trailing spaces', async () => {
+    const dir = await makeWorkspaceFixture();
+    const tui = new TUI(new HeadlessTerminal());
+    const dock = new ComposerDockComponent(tui, {
+      mode: 'orchestrator',
+      domainSlug: 'personal',
+      contextLabel: 'Orchestrator',
+      agentLabel: 'native',
+      reasoningEffort: 'medium',
+      permissionMode: 'ask',
+      outputMode: 'standard',
+      displayCwd: '~/code',
+      sessionTokens: 0,
+      contextInjected: true,
+      expandDetails: false,
+      busy: false,
+    });
+    dock.setAutocompleteProvider(makeProvider(dir));
+    dock.setSkillNames(['taskrail', 'way2ship']);
+    dock.focused = true;
+
+    const sendKeys = async (keys: string) => {
+      for (const ch of keys) {
+        dock.handleInput(ch);
+      }
+      await flushAutocomplete();
+    };
+
+    // 1. Direct Tab on empty line or trailing space must not open cwd file listing
+    dock.handleInput('\t');
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    await sendKeys('$task bg /taskrail ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+    dock.handleInput('\t');
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    await sendKeys('/tmp/clip-0.png orc : ');
+    dock.handleInput('\t');
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    // 2. Sticky force leak: open `$task ` via Tab (`autocompleteState = 'force'`),
+    // then keep typing `bg /taskrail ` or `bg R` without picking from the menu
+    dock.editor.setText('');
+    await sendKeys('$task ');
+    dock.handleInput('\x1b'); // Esc closes regular popup
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    dock.handleInput('\t'); // Opens `$task ` subcommands in Tab-forced state
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+
+    await sendKeys('bg ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    await sendKeys('/taskrail');
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+    await sendKeys(' ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    await sendKeys('R');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    // 3. Explicit Tab on `open src/` opens multi-item popup, narrows on `c`,
+    // and closes cleanly (not frozen, not cwd files) on space or backspace out of path
+    dock.editor.setText('');
+    await sendKeys('open src/');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    dock.handleInput('\t');
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+
+    await sendKeys(' ');
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    dock.editor.setText('');
+    await sendKeys('open src/');
+    dock.handleInput('\t');
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+
+    dock.handleInput('\x7f'); // Backspace -> `open src`
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(false);
+
+    dock.editor.setText('');
+    await sendKeys('open src/');
+    dock.handleInput('\t');
+    await flushAutocomplete();
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+    await sendKeys('c'); // Narrows to `src/cli/`
+    expect(dock.editor.isShowingAutocomplete()).toBe(true);
+    dock.handleInput('\t');
+    await flushAutocomplete();
+    expect(dock.editor.getText()).toBe('open src/cli/');
   });
 });

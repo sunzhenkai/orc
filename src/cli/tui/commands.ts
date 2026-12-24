@@ -92,7 +92,8 @@ export function extractAtRoleTriggerContext(textBeforeCursor: string): AtRoleTri
   };
 }
 
-const AT_FILE_PATH_DELIMITERS = new Set([' ', '\t', '"', "'", '=']);
+const FILE_PATH_DELIMITERS = new Set([' ', '\t', '"', "'", '=']);
+const URL_SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//u;
 
 /**
  * Extracts an explicit `@file` completion prefix matching pi-tui's `CombinedAutocompleteProvider`:
@@ -111,14 +112,14 @@ export function extractAtFileTriggerContext(textBeforeCursor: string): string | 
   }
   if (inQuotes && quoteStart > 0 && textBeforeCursor[quoteStart - 1] === '@') {
     const beforeAt = quoteStart - 2;
-    if (beforeAt < 0 || AT_FILE_PATH_DELIMITERS.has(textBeforeCursor[beforeAt] ?? '')) {
+    if (beforeAt < 0 || FILE_PATH_DELIMITERS.has(textBeforeCursor[beforeAt] ?? '')) {
       return textBeforeCursor.slice(quoteStart - 1);
     }
   }
 
   let lastDelimiter = -1;
   for (let i = textBeforeCursor.length - 1; i >= 0; i -= 1) {
-    if (AT_FILE_PATH_DELIMITERS.has(textBeforeCursor[i] ?? '')) {
+    if (FILE_PATH_DELIMITERS.has(textBeforeCursor[i] ?? '')) {
       lastDelimiter = i;
       break;
     }
@@ -128,6 +129,73 @@ export function extractAtFileTriggerContext(textBeforeCursor: string): string | 
     return textBeforeCursor.slice(tokenStart);
   }
   return null;
+}
+
+function isExplicitPathPrefix(rawToken: string): boolean {
+  if (!rawToken) return false;
+  if (
+    rawToken.startsWith('@') ||
+    rawToken.startsWith('#') ||
+    rawToken.startsWith('$') ||
+    rawToken.startsWith('//') ||
+    URL_SCHEME_PREFIX_RE.test(rawToken)
+  ) {
+    return false;
+  }
+  if (
+    rawToken === '~' ||
+    rawToken.startsWith('~/') ||
+    rawToken.startsWith('./') ||
+    rawToken.startsWith('../')
+  ) {
+    return true;
+  }
+  if (rawToken.startsWith('/')) {
+    // Single-slash `/...` is reserved for skill invocation; require a nested `/` (e.g. `/tmp/`)
+    // for explicit absolute filesystem paths so unknown `/skill` tokens never list OS root `/`.
+    return rawToken.indexOf('/', 1) !== -1;
+  }
+  return rawToken.includes('/');
+}
+
+/**
+ * Extracts an explicit filesystem path prefix eligible for Tab-forced path completion
+ * (`./...`, `../...`, `~/...`, `~`, nested `/abs/...`, or relative `dir/...`, including
+ * unclosed double-quoted paths). Rejects empty/trailing-space tokens, bare words, `#`/`$`
+ * tokens, single-slash `/skill` prefixes, and URLs.
+ */
+export function extractExplicitPathTriggerContext(textBeforeCursor: string): string | null {
+  let inQuotes = false;
+  let quoteStart = -1;
+  for (let i = 0; i < textBeforeCursor.length; i += 1) {
+    if (textBeforeCursor[i] === '"') {
+      inQuotes = !inQuotes;
+      if (inQuotes) {
+        quoteStart = i;
+      }
+    }
+  }
+  if (inQuotes) {
+    if (quoteStart > 0 && textBeforeCursor[quoteStart - 1] === '@') {
+      return null;
+    }
+    if (quoteStart === 0 || FILE_PATH_DELIMITERS.has(textBeforeCursor[quoteStart - 1] ?? '')) {
+      const rawPrefix = textBeforeCursor.slice(quoteStart + 1);
+      return isExplicitPathPrefix(rawPrefix) ? textBeforeCursor.slice(quoteStart) : null;
+    }
+    return null;
+  }
+
+  let lastDelimiter = -1;
+  for (let i = textBeforeCursor.length - 1; i >= 0; i -= 1) {
+    if (FILE_PATH_DELIMITERS.has(textBeforeCursor[i] ?? '')) {
+      lastDelimiter = i;
+      break;
+    }
+  }
+  const tokenStart = lastDelimiter === -1 ? 0 : lastDelimiter + 1;
+  const token = textBeforeCursor.slice(tokenStart);
+  return isExplicitPathPrefix(token) ? token : null;
 }
 
 let cachedDefaultFdPath: string | null | undefined;
@@ -689,6 +757,12 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         return subCommands;
       }
 
+      // Once a non-task-target subcommand (e.g. `$task bg `, `$task new `, `$task list `) is
+      // already completed with trailing whitespace, stop re-suggesting that subcommand name.
+      if (/\s$/u.test(lower) && subCommands.some((i) => i.label.toLowerCase() === trimmedLower)) {
+        return null;
+      }
+
       const matchedSubs = subCommands.filter(
         (i) =>
           i.label.toLowerCase().includes(trimmedLower) ||
@@ -788,7 +862,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         if (filtered.length === 0) return null;
         return { items: filtered, prefix: cmdCtx.prefix };
       }
-      if (!options.force) return null;
+      return null;
     }
 
     const cmdArgCtx = extractCommandArgumentContext(cursorLine, textBeforeCursor);
@@ -811,7 +885,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           return { items: filtered, prefix: skillCtx.prefix };
         }
       }
-      if (!options.force) return null;
+      return null;
     }
 
     const atFilePrefix = extractAtFileTriggerContext(textBeforeCursor);
@@ -836,6 +910,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
 
     if (!options.force) {
+      return null;
+    }
+
+    if (!extractExplicitPathTriggerContext(textBeforeCursor)) {
       return null;
     }
 
@@ -927,8 +1005,8 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     const currentLine = lines[cursorLine] ?? '';
     const textBeforeCursor = currentLine.slice(0, cursorCol);
     const cmdCtx = extractCommandTriggerContext(cursorLine, textBeforeCursor);
-    if (cmdCtx?.atLineStart) {
-      return true;
+    if (cmdCtx) {
+      return cmdCtx.atLineStart && this.filterSlashEntries(this.commandItems, cmdCtx.query).length > 0;
     }
     const cmdArgCtx = extractCommandArgumentContext(cursorLine, textBeforeCursor);
     if (cmdArgCtx) {
@@ -941,13 +1019,20 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         return true;
       }
     }
-    if (extractSkillTriggerContext(textBeforeCursor) && this.skillItems.length > 0) {
-      return true;
+    const skillCtx = extractSkillTriggerContext(textBeforeCursor);
+    if (skillCtx) {
+      return (
+        this.skillItems.length > 0 &&
+        this.filterSlashEntries(this.skillItems, skillCtx.query).length > 0
+      );
     }
     if (extractAtRoleTriggerContext(textBeforeCursor)) {
       return true;
     }
-    return this.inner.shouldTriggerFileCompletion(lines, cursorLine, cursorCol);
+    if (extractAtFileTriggerContext(textBeforeCursor)) {
+      return true;
+    }
+    return extractExplicitPathTriggerContext(textBeforeCursor) !== null;
   }
 
   getSkillCount(): number {

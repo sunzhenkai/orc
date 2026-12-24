@@ -46,8 +46,10 @@ const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?
 const ROLE_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(@[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)/gu;
 
 interface PiEditorInternalAccess {
+  autocompleteState?: 'regular' | 'force' | null;
   autocompleteList?: { getSelectedItem?: () => AutocompleteItem | null };
   tryTriggerAutocomplete?: (explicitTab?: boolean) => void;
+  cancelAutocomplete?: () => void;
 }
 
 interface ParsedRenderSegment {
@@ -326,6 +328,7 @@ function compactAgentLabel(label: string): string {
  */
 export class ComposerDockComponent implements Component, Focusable {
   readonly editor: Editor;
+  private autocompleteProvider?: AutocompleteProvider;
   private status: ComposerStatus;
   private spinnerTick = 0;
   private skillNames = new Set<string>();
@@ -348,6 +351,7 @@ export class ComposerDockComponent implements Component, Focusable {
   }
 
   setAutocompleteProvider(provider: AutocompleteProvider): void {
+    this.autocompleteProvider = provider;
     this.editor.setAutocompleteProvider(provider);
   }
 
@@ -407,6 +411,25 @@ export class ComposerDockComponent implements Component, Focusable {
       Boolean(this.getSelectedAutocompleteItem()?.value.endsWith(' '));
 
     this.editor.handleInput(data);
+
+    // pi-tui's `requestAutocomplete({ force: true })` returns early without closing an
+    // already-open popup when `shouldTriggerFileCompletion` turns false (e.g. typing a space
+    // or deleting out of a path/command context after opening via Tab). Dismiss it and clear
+    // sticky force mode immediately so later edits never leak into cwd file listings.
+    if (wasShowingAutocomplete && this.editor.isShowingAutocomplete()) {
+      const internal = this.editor as unknown as PiEditorInternalAccess;
+      if (
+        internal.autocompleteState === 'force' &&
+        this.autocompleteProvider?.shouldTriggerFileCompletion
+      ) {
+        const cursor = this.editor.getCursor();
+        const lines = this.editor.getLines();
+        if (!this.autocompleteProvider.shouldTriggerFileCompletion(lines, cursor.line, cursor.col)) {
+          internal.cancelAutocomplete?.();
+          return;
+        }
+      }
+    }
 
     // After accepting a subcommand completion that expects another argument (e.g. `$task use `),
     // immediately open the next-stage completion list (e.g. fuzzy task list).
