@@ -1,13 +1,22 @@
 import { matchesKey, type Component, type Focusable } from '@mariozechner/pi-tui';
 import type { PermissionMode, Task, TaskTier } from '../../../domain/types.js';
+import {
+  formatTaskStatusIcon,
+  resolveTaskVisualState,
+  TASK_SPINNER_FRAMES,
+} from '../task-status-icons.js';
 import { fitWidth, formatDurationMs, palette, renderPanel, sanitizeInlineText } from '../theme.js';
 import type { BoardTaskRow } from './board-overlay.js';
+import { fitPrioritySegments, type StatusSegment } from './status-line.js';
 
 export interface TaskSidebarLiveMeta {
   readonly startedAt: number;
   readonly activeToolName?: string;
   readonly waitingApproval: boolean;
+  readonly waitingSlot?: boolean;
+  readonly livenessNote?: string;
   readonly queuedCount: number;
+  readonly source?: 'background' | 'foreground';
 }
 
 export interface TaskSidebarState {
@@ -17,6 +26,7 @@ export interface TaskSidebarState {
   readonly currentPermissionMode: PermissionMode;
   readonly busy: boolean;
   readonly liveByTaskId?: ReadonlyMap<string, TaskSidebarLiveMeta>;
+  readonly spinnerTick?: number;
 }
 
 export type TaskSidebarAction =
@@ -52,40 +62,14 @@ function compactTierTag(tier?: TaskTier): string {
   }
 }
 
-function compactStatusDot(status: Task['status']): string {
-  switch (status) {
-    case 'running':
-      return palette.warn('▶');
-    case 'verifying':
-      return palette.chat('◎');
-    case 'exploring':
-    case 'planning':
-      return palette.info('◐');
-    case 'plan_ready':
-    case 'approved':
-      return palette.task('◆');
-    case 'paused':
-      return palette.warn('⏸');
-    case 'blocked':
-    case 'failed':
-      return palette.err('✗');
-    case 'completed':
-      return palette.ok('✓');
-    case 'cancelled':
-      return palette.subtle('⊘');
-    default:
-      return palette.muted('○');
-  }
-}
-
-function compactPermLabel(mode: PermissionMode): string {
+function compactPermLabel(mode: PermissionMode, short = false): string {
   switch (mode) {
     case 'auto':
-      return palette.warn('perm:auto');
+      return palette.warn(short ? 'auto' : 'perm:auto');
     case 'readonly':
-      return palette.info('perm:ro');
+      return palette.info(short ? 'ro' : 'perm:ro');
     default:
-      return palette.ok('perm:ask');
+      return palette.ok(short ? 'ask' : 'perm:ask');
   }
 }
 
@@ -101,6 +85,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   private selectedIndex = 0;
   private lastWindowStart = 0;
   private lastViewportCapacity = 0;
+  private localSpinnerTick = 0;
 
   constructor(
     initial: TaskSidebarState,
@@ -185,6 +170,10 @@ export class TaskSidebarComponent implements Component, Focusable {
     this.clampSelection();
   }
 
+  tickSpinner(): void {
+    this.localSpinnerTick = (this.localSpinnerTick + 1) % TASK_SPINNER_FRAMES.length;
+  }
+
   invalidate(): void {
     // Recomputed on render
   }
@@ -262,13 +251,77 @@ export class TaskSidebarComponent implements Component, Focusable {
 
     const openCount = this.orderedTasks.filter((r) => !isClosedTask(r.task.status)).length;
     const totalCount = this.orderedTasks.length;
+    const spinnerTick = this.state.spinnerTick ?? this.localSpinnerTick;
 
     const lines: string[] = [];
 
-    // Compact header line inside panel: domain + active permission inheritance + live bg counter
-    const bgCount = this.state.liveByTaskId?.size ?? 0;
-    const bgTag = bgCount > 0 ? ` ${palette.subtle('·')} ${palette.warn(`bg:${bgCount}`)}` : '';
-    const headerLine = `${palette.subtle(sanitizeInlineText(this.state.domainSlug))} ${palette.subtle('·')} ${compactPermLabel(this.state.currentPermissionMode)}${bgTag}`;
+    // Compact header line inside panel: domain + active permission inheritance + live bg / stuck counters
+    let bgCount = 0;
+    let runningBgCount = 0;
+    if (this.state.liveByTaskId) {
+      for (const meta of this.state.liveByTaskId.values()) {
+        if (meta.source !== 'foreground') {
+          bgCount += 1;
+          if (!meta.waitingApproval && !meta.waitingSlot) {
+            runningBgCount += 1;
+          }
+        }
+      }
+    }
+    let approvalCount = 0;
+    let blockedCount = 0;
+    for (const row of this.orderedTasks) {
+      const visual = resolveTaskVisualState(
+        row.task.status,
+        this.state.liveByTaskId?.get(row.task.id),
+        Boolean(row.hasWaitingApprovalSubtask),
+      );
+      if (visual === 'waiting_approval') approvalCount += 1;
+      else if (visual === 'blocked') blockedCount += 1;
+    }
+    const headerSegments: StatusSegment[] = [
+      {
+        id: 'domain',
+        priority: 3,
+        full: palette.subtle(sanitizeInlineText(this.state.domainSlug)),
+      },
+      {
+        id: 'perm',
+        priority: 2,
+        full: compactPermLabel(this.state.currentPermissionMode, false),
+        compact: compactPermLabel(this.state.currentPermissionMode, true),
+      },
+      ...(bgCount > 0
+        ? [
+            {
+              id: 'bg',
+              priority: 1,
+              full:
+                runningBgCount > 0
+                  ? palette.running(`bg:${bgCount}`)
+                  : palette.stuck(`bg:${bgCount}`),
+            },
+          ]
+        : []),
+      ...(approvalCount > 0
+        ? [
+            {
+              id: 'stuck',
+              priority: 0,
+              full: palette.bold(palette.stuck(`▲${approvalCount}`)),
+            },
+          ]
+        : blockedCount > 0
+          ? [
+              {
+                id: 'stuck',
+                priority: 0,
+                full: palette.bold(palette.stuck(`!${blockedCount}`)),
+              },
+            ]
+          : []),
+    ];
+    const headerLine = fitPrioritySegments(headerSegments, innerWidth, ` ${palette.subtle('·')} `).text;
     lines.push(fitWidth(headerLine, innerWidth));
     lines.push(palette.border('─'.repeat(innerWidth)));
 
@@ -309,11 +362,12 @@ export class TaskSidebarComponent implements Component, Focusable {
               : ' ';
         const numHint = this.focused && i < 9 ? palette.subtle(`${i + 1}`) : '';
         const live = this.state.liveByTaskId?.get(row.task.id);
-        const dot = live
-          ? live.waitingApproval
-            ? palette.warn('▪')
-            : palette.warn('▶')
-          : compactStatusDot(row.task.status);
+        const visualState = resolveTaskVisualState(
+          row.task.status,
+          live,
+          Boolean(row.hasWaitingApprovalSubtask),
+        );
+        const dot = formatTaskStatusIcon(visualState, spinnerTick);
         const code = isActive
           ? palette.bold(palette.task(row.task.code))
           : palette.bold(palette.ink(row.task.code));
@@ -348,6 +402,11 @@ export class TaskSidebarComponent implements Component, Focusable {
         if (focusedRow) {
           const t = focusedRow.task;
           const live = this.state.liveByTaskId?.get(t.id);
+          const visualState = resolveTaskVisualState(
+            t.status,
+            live,
+            Boolean(focusedRow.hasWaitingApprovalSubtask),
+          );
           const subPart =
             focusedRow.totalSubtasks > 0
               ? ` · sub ${focusedRow.completedSubtasks}/${focusedRow.totalSubtasks}`
@@ -357,13 +416,40 @@ export class TaskSidebarComponent implements Component, Focusable {
             ? sanitizeInlineText(focusedRow.latestCheckpoint.stage)
             : '';
           const chkPart = stageLabel && stageLabel !== t.status ? ` · ${stageLabel}` : '';
-          const livePart = live
-            ? live.waitingApproval
-              ? `bg ${formatDurationMs(Date.now() - live.startedAt)} · approval`
-              : `bg ${formatDurationMs(Date.now() - live.startedAt)}${live.activeToolName ? ` · ${sanitizeInlineText(live.activeToolName)}` : ''}${live.queuedCount > 0 ? ` · +${live.queuedCount}q` : ''}`
-            : '';
-          const detail = livePart || `${t.status}${subPart}${permPart}${chkPart}`;
-          lines.push(fitWidth(livePart ? palette.warn(detail) : palette.subtle(detail), innerWidth));
+          const livePrefix = live?.source === 'foreground' ? 'fg' : 'bg';
+          const liveDur = live ? formatDurationMs(Date.now() - live.startedAt) : '';
+
+          let styledDetail: string;
+          if (visualState === 'waiting_approval') {
+            const detail = live
+              ? `▲ waiting approval · ${livePrefix} ${liveDur}`
+              : `▲ waiting approval${subPart}`;
+            styledDetail = palette.bold(palette.stuck(detail));
+          } else if (visualState === 'waiting_slot' && live) {
+            styledDetail = palette.info(`⋯ queued · waiting slot (${liveDur})`);
+          } else if (visualState === 'live_running' && live) {
+            const activity = live.activeToolName
+              ? ` · ${sanitizeInlineText(live.activeToolName)}`
+              : live.livenessNote
+                ? ` · ${sanitizeInlineText(live.livenessNote)}`
+                : '';
+            const qPart = live.queuedCount > 0 ? ` · +${live.queuedCount}q` : '';
+            styledDetail = palette.running(`${livePrefix} ${liveDur}${activity}${qPart}`);
+          } else if (visualState === 'blocked') {
+            const blocker = focusedRow.latestCheckpoint?.blockers[0]
+              ? ` · ${sanitizeInlineText(focusedRow.latestCheckpoint.blockers[0])}`
+              : '';
+            styledDetail = palette.bold(palette.stuck(`! blocked${blocker}${subPart}`));
+          } else if (visualState === 'failed') {
+            styledDetail = palette.err(`✗ failed${subPart}${permPart}`);
+          } else if (visualState === 'plan_ready') {
+            styledDetail = palette.warn(`◆ plan_ready · Ctrl+P${permPart}`);
+          } else if (visualState === 'verifying') {
+            styledDetail = palette.chat(`◎ verifying${subPart}${permPart}`);
+          } else {
+            styledDetail = palette.subtle(`${t.status}${subPart}${permPart}${chkPart}`);
+          }
+          lines.push(fitWidth(styledDetail, innerWidth));
         }
       }
     }

@@ -226,14 +226,14 @@ export class StatusLineComponent implements Component {
     ];
 
     const bgBadge =
-      backgroundRunningCount > 0 ? palette.warn(`bg ${backgroundRunningCount}`) : '';
+      backgroundRunningCount > 0 ? palette.running(`bg ${backgroundRunningCount}`) : '';
     const approvalBadge =
-      pendingApprovalCount > 0 ? palette.warn(`▲ ${pendingApprovalCount} approval`) : '';
+      pendingApprovalCount > 0 ? palette.bold(palette.stuck(`▲ ${pendingApprovalCount} approval`)) : '';
     const taskCountBadge =
       totalTaskCount > 0 ? palette.subtle(`tasks ${openTaskCount}/${totalTaskCount}`) : '';
 
     const rightBadge = sidebarFocused
-      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.warn('busy')}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
+      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.running('busy')}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
       : [approvalBadge, bgBadge, taskCountBadge].filter(Boolean).join(palette.subtle(' · ')) || undefined;
 
     return {

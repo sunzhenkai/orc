@@ -46,6 +46,8 @@ export const palette = {
 
   // Semantics
   ok: (s: string) => fg(52, 211, 153, s), // #34d399
+  running: (s: string) => fg(74, 222, 128, s), // #4ade80 vivid active green
+  stuck: (s: string) => fg(251, 146, 60, s), // #fb923c vivid blocked/approval orange
   warn: (s: string) => fg(251, 191, 36, s), // #fbbf24
   err: (s: string) => fg(248, 113, 113, s), // #f87171
   info: (s: string) => fg(96, 165, 250, s), // #60a5fa

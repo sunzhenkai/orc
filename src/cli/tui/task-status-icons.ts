@@ -1,0 +1,216 @@
+import type { SubtaskStatus, TaskStatus, WorkerEntry } from '../../domain/types.js';
+import { palette } from './theme.js';
+
+export const TASK_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
+
+export function getSpinnerFrame(tick: number): string {
+  const len = TASK_SPINNER_FRAMES.length;
+  const idx = ((Math.floor(tick) % len) + len) % len;
+  return TASK_SPINNER_FRAMES[idx]!;
+}
+
+export type TaskVisualState =
+  | 'live_running'
+  | 'waiting_approval'
+  | 'waiting_slot'
+  | 'blocked'
+  | 'running_idle'
+  | 'verifying'
+  | 'exploring'
+  | 'planning'
+  | 'plan_ready'
+  | 'approved'
+  | 'paused'
+  | 'draft'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface TaskLiveStatusInput {
+  readonly waitingApproval?: boolean;
+  readonly waitingSlot?: boolean;
+}
+
+/**
+ * Resolves the effective visual status of a Task by combining authoritative DB status
+ * with live runtime signals (permission approval wait, concurrency queue, active worker).
+ *
+ * Priority:
+ * 1. Stuck waiting for permission approval (`waiting_approval`) -> bold orange `▲`
+ * 2. Queued waiting for concurrency slot (`waiting_slot`) -> blue `⋯`
+ * 3. Actively running right now (`live_running`) -> vivid green animated spinner `⠋..⠏`
+ * 4. Persisted TaskStatus (`blocked`, `running_idle`, `paused`, `verifying`, etc.)
+ */
+export function resolveTaskVisualState(
+  status: TaskStatus,
+  live?: TaskLiveStatusInput,
+  hasWaitingApprovalSubtask = false,
+): TaskVisualState {
+  if (live?.waitingApproval || hasWaitingApprovalSubtask) {
+    return 'waiting_approval';
+  }
+  if (live?.waitingSlot) {
+    return 'waiting_slot';
+  }
+  if (live) {
+    return 'live_running';
+  }
+  switch (status) {
+    case 'running':
+      return 'running_idle';
+    case 'blocked':
+      return 'blocked';
+    case 'verifying':
+      return 'verifying';
+    case 'exploring':
+      return 'exploring';
+    case 'planning':
+      return 'planning';
+    case 'plan_ready':
+      return 'plan_ready';
+    case 'approved':
+      return 'approved';
+    case 'paused':
+      return 'paused';
+    case 'completed':
+      return 'completed';
+    case 'failed':
+      return 'failed';
+    case 'cancelled':
+      return 'cancelled';
+    default:
+      return 'draft';
+  }
+}
+
+/**
+ * Single-column (visibleWidth = 1) color-coded status icon for Tasks.
+ */
+export function formatTaskStatusIcon(state: TaskVisualState, spinnerTick = 0): string {
+  switch (state) {
+    case 'live_running':
+      return palette.running(getSpinnerFrame(spinnerTick));
+    case 'waiting_approval':
+      return palette.bold(palette.stuck('▲'));
+    case 'waiting_slot':
+      return palette.info('⋯');
+    case 'blocked':
+      return palette.bold(palette.stuck('!'));
+    case 'running_idle':
+      return palette.ok('▶');
+    case 'verifying':
+      return palette.chat('◎');
+    case 'exploring':
+      return palette.info('◐');
+    case 'planning':
+      return palette.info('◑');
+    case 'plan_ready':
+      return palette.warn('◆');
+    case 'approved':
+      return palette.info('◇');
+    case 'paused':
+      return palette.muted('⏸');
+    case 'completed':
+      return palette.ok('✓');
+    case 'failed':
+      return palette.err('✗');
+    case 'cancelled':
+      return palette.subtle('⊘');
+    default:
+      return palette.subtle('○');
+  }
+}
+
+/**
+ * Icon + short semantic label badge for Board Overlay & Launch Deck task rows.
+ */
+export function formatTaskStatusBadge(state: TaskVisualState, spinnerTick = 0): string {
+  const icon = formatTaskStatusIcon(state, spinnerTick);
+  switch (state) {
+    case 'live_running':
+      return `${icon} ${palette.running('running')}`;
+    case 'waiting_approval':
+      return `${icon} ${palette.bold(palette.stuck('approval'))}`;
+    case 'waiting_slot':
+      return `${icon} ${palette.info('queued')}`;
+    case 'blocked':
+      return `${icon} ${palette.bold(palette.stuck('blocked'))}`;
+    case 'running_idle':
+      return `${icon} ${palette.ok('running')}`;
+    case 'verifying':
+      return `${icon} ${palette.chat('verifying')}`;
+    case 'exploring':
+      return `${icon} ${palette.info('exploring')}`;
+    case 'planning':
+      return `${icon} ${palette.info('planning')}`;
+    case 'plan_ready':
+      return `${icon} ${palette.warn('plan_ready')}`;
+    case 'approved':
+      return `${icon} ${palette.info('approved')}`;
+    case 'paused':
+      return `${icon} ${palette.muted('paused')}`;
+    case 'completed':
+      return `${icon} ${palette.ok('done')}`;
+    case 'failed':
+      return `${icon} ${palette.err('failed')}`;
+    case 'cancelled':
+      return `${icon} ${palette.subtle('cancelled')}`;
+    default:
+      return `${icon} ${palette.subtle('draft')}`;
+  }
+}
+
+/**
+ * Single-column status icon for DAG Subtasks (Mission Strip).
+ */
+export function formatSubtaskStatusIcon(status: SubtaskStatus, spinnerTick = 0): string {
+  switch (status) {
+    case 'running':
+      return palette.running(getSpinnerFrame(spinnerTick));
+    case 'waiting_approval':
+      return palette.bold(palette.stuck('▲'));
+    case 'completed':
+      return palette.ok('✓');
+    case 'failed':
+      return palette.err('✗');
+    case 'skipped':
+      return palette.subtle('↷');
+    case 'ready':
+      return palette.info('○');
+    default:
+      return palette.subtle('○');
+  }
+}
+
+/**
+ * Unified Worker status badge for Mission Board Workers tab.
+ */
+export function formatWorkerStatusBadge(
+  status: WorkerEntry['status'],
+  spinnerTick = 0,
+): string {
+  switch (status) {
+    case 'running':
+      return `${palette.running(getSpinnerFrame(spinnerTick))} ${palette.running('run')}`;
+    case 'waiting_approval':
+      return `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck('approval'))}`;
+    case 'blocked':
+      return `${palette.bold(palette.stuck('!'))} ${palette.bold(palette.stuck('blocked'))}`;
+    case 'completed':
+      return palette.ok('✓ done');
+    case 'failed':
+      return palette.err('✗ fail');
+    case 'paused':
+      return palette.muted('⏸ pause');
+    case 'skipped':
+      return palette.subtle('↷ skip');
+    case 'ready':
+      return palette.info('○ ready');
+    case 'queued':
+      return palette.info('⋯ queue');
+    case 'cancelled':
+      return palette.subtle('⊘ stop');
+    default:
+      return palette.subtle(`○ ${status}`);
+  }
+}

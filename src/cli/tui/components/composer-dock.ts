@@ -19,6 +19,7 @@ import {
   isRoleAutocompleteItem,
   isSkillAutocompleteItem,
 } from '../commands.js';
+import { getSpinnerFrame, TASK_SPINNER_FRAMES } from '../task-status-icons.js';
 import {
   buildEditorTheme,
   buildEmbeddedBorderLine,
@@ -32,7 +33,6 @@ import {
 import { fitPrioritySegments, type StatusSegment } from './status-line.js';
 
 const BORDER_SENTINEL = '\u0000ORC_BORDER\u0000';
-const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 // eslint-disable-next-line no-control-regex
 const ESCAPE_OR_CURSOR_REGEX = /\x1b_[^\x07]*\x07|\x1b\[7m([\s\S]*?)\x1b\[0m|\x1b\[[0-9;?]*[A-Za-z]/gu;
 const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?!\/)/gu;
@@ -262,10 +262,14 @@ export interface ComposerStatus {
   readonly busy: boolean;
   readonly busyLabel?: string;
   readonly busyStartedAt?: number;
+  readonly busyWaitingApproval?: boolean;
   readonly queuedMessages?: readonly string[];
   readonly backgroundRunningCount?: number;
+  readonly pendingApprovalCount?: number;
   readonly activeTaskBackgroundStartedAt?: number;
   readonly activeTaskBackgroundLabel?: string;
+  readonly activeTaskWaitingApproval?: boolean;
+  readonly activeTaskWaitingSlot?: boolean;
 }
 
 function formatEffort(effort: ReasoningEffort): string {
@@ -337,7 +341,7 @@ export class ComposerDockComponent implements Component, Focusable {
   }
 
   tickSpinner(): void {
-    this.spinnerTick = (this.spinnerTick + 1) % SPINNER_FRAMES.length;
+    this.spinnerTick = (this.spinnerTick + 1) % TASK_SPINNER_FRAMES.length;
   }
 
   invalidate(): void {
@@ -414,20 +418,35 @@ export class ComposerDockComponent implements Component, Focusable {
     const leftTop = `${track.accent('◆')} ${palette.bold(palette.ink(this.status.domainSlug))} ${palette.subtle('·')} ${track.accent(this.status.contextLabel)}`;
     // Border overhead: '╭─' (2) + ' left ' (+2) + '─' (1) + ' right ' (+2) + '╮' (1) = 8 cols
     const rightTopBudget = Math.max(12, safeWidth - 8 - visibleWidth(leftTop));
+    const spinnerFrame = getSpinnerFrame(this.spinnerTick);
     const rightTop = this.status.busy
-      ? `${palette.warn(SPINNER_FRAMES[this.spinnerTick]!)} ${palette.warn(this.status.busyLabel ?? 'Running')}${
-          this.status.busyStartedAt
-            ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
-            : ''
-        } ${palette.subtle('· Esc cancel')}`
+      ? this.status.busyWaitingApproval
+        ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.busyLabel ?? 'Waiting approval'))}${
+            this.status.busyStartedAt
+              ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
+              : ''
+          }`
+        : `${palette.running(spinnerFrame)} ${palette.running(this.status.busyLabel ?? 'Running')}${
+            this.status.busyStartedAt
+              ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
+              : ''
+          } ${palette.subtle('· Esc cancel')}`
       : this.status.activeTaskBackgroundStartedAt !== undefined
-        ? `${palette.warn(SPINNER_FRAMES[this.spinnerTick]!)} ${palette.warn(this.status.activeTaskBackgroundLabel ?? 'Background')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+        ? this.status.activeTaskWaitingApproval
+          ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? 'Waiting approval'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+          : this.status.activeTaskWaitingSlot
+            ? `${palette.info('⋯')} ${palette.info(this.status.activeTaskBackgroundLabel ?? 'Queued')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+            : `${palette.running(spinnerFrame)} ${palette.running(this.status.activeTaskBackgroundLabel ?? 'Background')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
         : (() => {
             const sep = ` ${palette.subtle('·')} `;
             const bgCount = this.status.backgroundRunningCount ?? 0;
+            const approvalCount = this.status.pendingApprovalCount ?? 0;
             const segs: StatusSegment[] = [
+              ...(approvalCount > 0
+                ? [{ id: 'approval', priority: 0, full: palette.bold(palette.stuck(`▲${approvalCount}`)) }]
+                : []),
               ...(bgCount > 0
-                ? [{ id: 'bg', priority: 0, full: palette.warn(`bg:${bgCount}`) }]
+                ? [{ id: 'bg', priority: 0, full: palette.running(`bg:${bgCount}`) }]
                 : []),
               { id: 'agent', priority: 2, full: palette.ink(this.status.agentLabel) },
               { id: 'effort', priority: 1, full: formatEffort(this.status.reasoningEffort) },

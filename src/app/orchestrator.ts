@@ -513,7 +513,19 @@ export class Orchestrator {
             }
           : {}),
         ...(options.callbacks?.onAskPermission
-          ? { onAskPermission: options.callbacks.onAskPermission }
+          ? {
+              onAskPermission: async (req, kind) => {
+                this.store.updateSubtask(started.id, { status: 'waiting_approval' });
+                try {
+                  return await options.callbacks!.onAskPermission!(req, kind);
+                } finally {
+                  const currentSub = this.store.getSubtaskById(started.id);
+                  if (currentSub && currentSub.status === 'waiting_approval') {
+                    this.store.updateSubtask(started.id, { status: 'running' });
+                  }
+                }
+              },
+            }
           : {}),
       });
 
