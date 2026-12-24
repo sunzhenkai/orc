@@ -20,6 +20,7 @@ import {
   type OutputMode,
 } from '../domain/output-mode.js';
 import {
+  ConcurrencySemaphore,
   formatBinding,
   type AgentBinding,
   type PermissionMode,
@@ -31,29 +32,6 @@ const UI_PREFERENCES_KEY = 'ui_preferences';
 import type { DomainService } from './domain-service.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
-
-class ConcurrencySemaphore {
-  private active = 0;
-  private readonly waiters: Array<() => void> = [];
-
-  constructor(private readonly limit: number) {}
-
-  async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.active >= this.limit) {
-      await new Promise<void>((resolve) => {
-        this.waiters.push(resolve);
-      });
-    }
-    this.active += 1;
-    try {
-      return await fn();
-    } finally {
-      this.active -= 1;
-      const next = this.waiters.shift();
-      if (next) next();
-    }
-  }
-}
 
 function summarizeText(text: string, maxLen = 400): string {
   const cleaned = text.trim();
@@ -395,7 +373,7 @@ export class DelegationService {
           ? await this.getAcpSemaphore(
               resolved.binding.acpAgentId,
               resolved.settings.acp.maxConcurrentSessions,
-            ).run(execFn)
+            ).run(execFn, options.signal)
           : await execFn();
 
       const durationMs = Date.now() - startedAt;
@@ -614,7 +592,7 @@ export class DelegationService {
                 ? await this.getAcpSemaphore(
                     entry.resolved.binding.acpAgentId,
                     entry.resolved.settings.acp.maxConcurrentSessions,
-                  ).run(execSeat)
+                  ).run(execSeat, options.signal)
                 : await execSeat();
 
             allUsages.push(response.result.usage);
@@ -813,7 +791,7 @@ export class DelegationService {
             ? await this.getAcpSemaphore(
                 plan.master.resolved.binding.acpAgentId,
                 plan.master.resolved.settings.acp.maxConcurrentSessions,
-              ).run(execMaster)
+              ).run(execMaster, options.signal)
             : await execMaster();
 
         finalContent = masterRes.result.text;

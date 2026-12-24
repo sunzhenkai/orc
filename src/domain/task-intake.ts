@@ -11,6 +11,7 @@ export type TaskIntakeConfidence = 'low' | 'medium' | 'high';
 export interface TaskIntakeAssessment {
   readonly classification: TaskIntakeClassification;
   readonly shouldAutoCreate: boolean;
+  readonly shouldDispatchBackground: boolean;
   readonly recommendedTier: TaskTier;
   readonly recommendedPolicy: TaskExecutionPolicy;
   readonly suggestedTitle: string;
@@ -64,9 +65,12 @@ const PURE_QA_PATTERNS: readonly RegExp[] = [
 ];
 
 const ZH_DELIVERY_ACTION_RE =
-  /(?:实现|新增|增加|添加|构建|搭建|开发|重构|改造|迁移|升级|修复|修一下|解决|制定|设计|接入|集成|支持|完善|补齐|补充|优化|重写|拆分|拆解|编写|加上|做成|落盘|自动创建|自动跟踪)/gu;
+  /(?:实现|新增|增加|添加|构建|搭建|开发|重构|改造|迁移|升级|修复|修一下|解决|制定|设计|接入|集成|支持|完善|补齐|补充|优化|重写|拆分|拆解|编写|加上|做成|落盘|自动创建|自动跟踪|梳理|盘点|清理|整理|调研|分析|评估|巡检|核查|审计|部署|发布|同步|备份|导出|生成|汇总|撰写|对比|验证|测试|压测|配置|安装|更新|删除|删掉|移除|合并|提交|推送|初始化)/gu;
 const EN_DELIVERY_ACTION_RE =
-  /\b(?:implement|add|build|create|refactor|migrate|upgrade|fix|resolve|design|integrate|support|optimize|rewrite|split|decompose|write|introduce|enable|automate|track)\b/giu;
+  /\b(?:implement|add|build|create|refactor|migrate|upgrade|fix|resolve|design|integrate|support|optimize|rewrite|split|decompose|write|introduce|enable|automate|track|audit|analyze|analyse|cleanup|clean|organize|inventory|survey|research|inspect|benchmark|deploy|configure|setup|generate|draft|prepare|verify|test|update|remove|delete|merge|publish|sync|backup|export)\b/giu;
+
+const DELIVERABLE_ARTIFACT_RE =
+  /(?:方案|报告|清单|文档|脚本|计划|策略|提案|指南|手册|台账|架构图|流程图|\b(?:plan|proposal|report|checklist|runbook|script|playbook|migration|guide|spec)\b)/iu;
 
 const DELIVERY_ACTION_PATTERNS: readonly RegExp[] = [
   new RegExp(ZH_DELIVERY_ACTION_RE.source, 'u'),
@@ -154,6 +158,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
     return {
       classification: 'conversation',
       shouldAutoCreate: false,
+      shouldDispatchBackground: false,
       recommendedTier: 'simple',
       recommendedPolicy: resolveTaskPolicy('simple'),
       suggestedTitle: title,
@@ -168,6 +173,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
     return {
       classification: 'conversation',
       shouldAutoCreate: false,
+      shouldDispatchBackground: false,
       recommendedTier: 'simple',
       recommendedPolicy: resolveTaskPolicy('simple'),
       suggestedTitle: title,
@@ -179,6 +185,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
 
   const actionVerbCount = countDeliveryMatches(text);
   const hasDeliveryAction = actionVerbCount > 0;
+  const hasDeliverableArtifact = DELIVERABLE_ARTIFACT_RE.test(text);
   const isPureQa = PURE_QA_PATTERNS.some((re) => re.test(text));
   const needsExplore = EXPLORE_SIGNALS.some((re) => re.test(text));
 
@@ -186,6 +193,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
     return {
       classification: 'conversation',
       shouldAutoCreate: false,
+      shouldDispatchBackground: false,
       recommendedTier: 'simple',
       recommendedPolicy: resolveTaskPolicy('simple'),
       suggestedTitle: title,
@@ -202,6 +210,11 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
   if (hasDeliveryAction) {
     signals.push(`delivery_actions:${actionVerbCount}`);
     score += actionVerbCount >= 2 ? 3 : 1;
+  }
+
+  if (hasDeliverableArtifact) {
+    signals.push('deliverable_artifact');
+    score += 1;
   }
 
   const multiClause = hasMultiClauseStructure(text);
@@ -246,6 +259,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
     return {
       classification: 'conversation',
       shouldAutoCreate: false,
+      shouldDispatchBackground: false,
       recommendedTier: 'simple',
       recommendedPolicy: resolveTaskPolicy('simple'),
       suggestedTitle: title,
@@ -261,19 +275,21 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
     (needsExplore && hasDeliveryAction && score >= 3);
 
   if (!isLongHorizon) {
-    // Ambiguous / short action request -> let model execute; in-turn tracker escalates if it turns multi-step
+    // Concise single-goal task request: in TUI Orchestrator main deck dispatch directly as
+    // non-blocking background task; in direct chat.sendMessage fallback to in-turn escalation.
     const candidatePolicy = resolveTaskPolicy('simple', {
       ...(needsExplore ? { requireExplore: true } : {}),
     });
     return {
       classification: 'task_candidate',
       shouldAutoCreate: false,
+      shouldDispatchBackground: true,
       recommendedTier: 'simple',
       recommendedPolicy: candidatePolicy,
       suggestedTitle: title,
       confidence: 'medium',
       signals,
-      routeReason: '简短单点操作，先轻量响应；若回合内展开多步或写操作则自动建单跟踪。',
+      routeReason: '检测到单点任务请求，推荐走轻量直通后台任务路径（可按新证据动态升级）。',
     };
   }
 
@@ -290,6 +306,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
     return {
       classification: 'long_horizon_task',
       shouldAutoCreate: true,
+      shouldDispatchBackground: true,
       recommendedTier: 'complex',
       recommendedPolicy: policy,
       suggestedTitle: title,
@@ -301,10 +318,10 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
 
   const wantsMedium =
     multiClause ||
-    actionVerbCount >= 2 ||
     matchedMedium.length >= 1 ||
     matchedComplex.length >= 1 ||
-    score >= 4;
+    (actionVerbCount >= 2 && text.length >= 24) ||
+    score >= 5;
 
   if (wantsMedium) {
     const policy = resolveTaskPolicy('medium', {
@@ -313,6 +330,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
     return {
       classification: 'long_horizon_task',
       shouldAutoCreate: true,
+      shouldDispatchBackground: true,
       recommendedTier: 'medium',
       recommendedPolicy: policy,
       suggestedTitle: title,
@@ -328,6 +346,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
   return {
     classification: 'long_horizon_task',
     shouldAutoCreate: true,
+    shouldDispatchBackground: true,
     recommendedTier: 'simple',
     recommendedPolicy: simplePolicy,
     suggestedTitle: title,

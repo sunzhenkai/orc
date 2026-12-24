@@ -1,7 +1,14 @@
 import { matchesKey, type Component, type Focusable } from '@mariozechner/pi-tui';
 import type { PermissionMode, Task, TaskTier } from '../../../domain/types.js';
-import { fitWidth, palette, renderPanel, sanitizeInlineText } from '../theme.js';
+import { fitWidth, formatDurationMs, palette, renderPanel, sanitizeInlineText } from '../theme.js';
 import type { BoardTaskRow } from './board-overlay.js';
+
+export interface TaskSidebarLiveMeta {
+  readonly startedAt: number;
+  readonly activeToolName?: string;
+  readonly waitingApproval: boolean;
+  readonly queuedCount: number;
+}
 
 export interface TaskSidebarState {
   readonly domainSlug: string;
@@ -9,6 +16,7 @@ export interface TaskSidebarState {
   readonly activeTaskId?: string;
   readonly currentPermissionMode: PermissionMode;
   readonly busy: boolean;
+  readonly liveByTaskId?: ReadonlyMap<string, TaskSidebarLiveMeta>;
 }
 
 export type TaskSidebarAction =
@@ -257,8 +265,10 @@ export class TaskSidebarComponent implements Component, Focusable {
 
     const lines: string[] = [];
 
-    // Compact header line inside panel: domain + active permission inheritance indicator
-    const headerLine = `${palette.subtle(sanitizeInlineText(this.state.domainSlug))} ${palette.subtle('·')} ${compactPermLabel(this.state.currentPermissionMode)}`;
+    // Compact header line inside panel: domain + active permission inheritance + live bg counter
+    const bgCount = this.state.liveByTaskId?.size ?? 0;
+    const bgTag = bgCount > 0 ? ` ${palette.subtle('·')} ${palette.warn(`bg:${bgCount}`)}` : '';
+    const headerLine = `${palette.subtle(sanitizeInlineText(this.state.domainSlug))} ${palette.subtle('·')} ${compactPermLabel(this.state.currentPermissionMode)}${bgTag}`;
     lines.push(fitWidth(headerLine, innerWidth));
     lines.push(palette.border('─'.repeat(innerWidth)));
 
@@ -298,7 +308,12 @@ export class TaskSidebarComponent implements Component, Focusable {
               ? palette.task('●')
               : ' ';
         const numHint = this.focused && i < 9 ? palette.subtle(`${i + 1}`) : '';
-        const dot = compactStatusDot(row.task.status);
+        const live = this.state.liveByTaskId?.get(row.task.id);
+        const dot = live
+          ? live.waitingApproval
+            ? palette.warn('▪')
+            : palette.warn('▶')
+          : compactStatusDot(row.task.status);
         const code = isActive
           ? palette.bold(palette.task(row.task.code))
           : palette.bold(palette.ink(row.task.code));
@@ -332,6 +347,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         const focusedRow = this.orderedTasks[sel];
         if (focusedRow) {
           const t = focusedRow.task;
+          const live = this.state.liveByTaskId?.get(t.id);
           const subPart =
             focusedRow.totalSubtasks > 0
               ? ` · sub ${focusedRow.completedSubtasks}/${focusedRow.totalSubtasks}`
@@ -341,8 +357,13 @@ export class TaskSidebarComponent implements Component, Focusable {
             ? sanitizeInlineText(focusedRow.latestCheckpoint.stage)
             : '';
           const chkPart = stageLabel && stageLabel !== t.status ? ` · ${stageLabel}` : '';
-          const detail = `${t.status}${subPart}${permPart}${chkPart}`;
-          lines.push(fitWidth(palette.subtle(detail), innerWidth));
+          const livePart = live
+            ? live.waitingApproval
+              ? `bg ${formatDurationMs(Date.now() - live.startedAt)} · approval`
+              : `bg ${formatDurationMs(Date.now() - live.startedAt)}${live.activeToolName ? ` · ${sanitizeInlineText(live.activeToolName)}` : ''}${live.queuedCount > 0 ? ` · +${live.queuedCount}q` : ''}`
+            : '';
+          const detail = livePart || `${t.status}${subPart}${permPart}${chkPart}`;
+          lines.push(fitWidth(livePart ? palette.warn(detail) : palette.subtle(detail), innerWidth));
         }
       }
     }

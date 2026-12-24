@@ -15,6 +15,8 @@ export interface StatusLineState {
   readonly openTaskCount: number;
   readonly totalTaskCount: number;
   readonly busy: boolean;
+  readonly backgroundRunningCount?: number;
+  readonly pendingApprovalCount?: number;
 }
 
 export interface StatusLineRenderHints {
@@ -117,8 +119,16 @@ export class StatusLineComponent implements Component {
     readonly leftSegments: readonly StatusSegment[];
     readonly rightBadge?: string;
   } {
-    const { sidebarEnabled, sidebarFocused, hasActiveTask, openTaskCount, totalTaskCount, busy } =
-      this.state;
+    const {
+      sidebarEnabled,
+      sidebarFocused,
+      hasActiveTask,
+      openTaskCount,
+      totalTaskCount,
+      busy,
+      backgroundRunningCount = 0,
+      pendingApprovalCount = 0,
+    } = this.state;
     const narrowFolded = Boolean(hints.narrowFolded);
     const splitActive = hints.splitActive ?? (sidebarEnabled && !narrowFolded);
 
@@ -215,11 +225,16 @@ export class StatusLineComponent implements Component {
         : []),
     ];
 
+    const bgBadge =
+      backgroundRunningCount > 0 ? palette.warn(`bg ${backgroundRunningCount}`) : '';
+    const approvalBadge =
+      pendingApprovalCount > 0 ? palette.warn(`▲ ${pendingApprovalCount} approval`) : '';
+    const taskCountBadge =
+      totalTaskCount > 0 ? palette.subtle(`tasks ${openTaskCount}/${totalTaskCount}`) : '';
+
     const rightBadge = sidebarFocused
-      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.warn('busy')}` : ''}`
-      : totalTaskCount > 0
-        ? palette.subtle(`tasks ${openTaskCount}/${totalTaskCount}`)
-        : undefined;
+      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.warn('busy')}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
+      : [approvalBadge, bgBadge, taskCountBadge].filter(Boolean).join(palette.subtle(' · ')) || undefined;
 
     return {
       leftSegments,

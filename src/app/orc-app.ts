@@ -11,6 +11,7 @@ import { createOrchestratorPlugin } from '../plugins/orchestrator-plugin.js';
 import { AgentPluginRegistry } from '../plugins/registry.js';
 import { createTodosPlugin } from '../plugins/todos-plugin.js';
 import { AgentService } from './agent-service.js';
+import { BackgroundTaskService } from './background-task-service.js';
 import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
 import { DelegationService } from './delegation-service.js';
@@ -49,6 +50,7 @@ export class OrcApp {
   readonly checkpoints: CheckpointService;
   readonly tracker: TaskTrackerService;
   readonly orchestrator: Orchestrator;
+  readonly backgroundTasks: BackgroundTaskService;
   readonly plugins: AgentPluginRegistry;
   readonly workspace: WorkspaceService;
   readonly diagnostics: DiagnosticsService;
@@ -107,6 +109,16 @@ export class OrcApp {
       this.roles,
       this.delegations,
     );
+    this.backgroundTasks = new BackgroundTaskService(
+      this.store,
+      this.domains,
+      this.agents,
+      this.bridge,
+      this.chat,
+      this.planner,
+      this.checkpoints,
+      this.orchestrator,
+    );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 
     this.plugins.register(createOrcControlPlugin());
@@ -136,6 +148,7 @@ export class OrcApp {
   }
 
   async close(): Promise<void> {
+    await this.backgroundTasks.cancelAll();
     await this.delegations.cancelAll();
     await this.bridge.closeAll();
     this.store.close();
