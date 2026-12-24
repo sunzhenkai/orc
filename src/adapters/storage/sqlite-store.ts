@@ -2350,6 +2350,38 @@ export class SqliteStore {
     return updated;
   }
 
+  markTaskHandoffsSummarized(
+    ids: readonly string[],
+    meta: {
+      readonly digestedSessionId: string;
+      readonly digestedMessageId?: string;
+    },
+  ): number {
+    const uniqueIds = [...new Set(ids.map((i) => i.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return 0;
+    const now = nowIso();
+    let updated = 0;
+    const stmt = this.db.prepare(`
+      UPDATE task_handoffs
+      SET digested_session_id = COALESCE(?, digested_session_id),
+          digested_message_id = COALESCE(?, digested_message_id),
+          updated_at = ?
+      WHERE id = ? AND delivery_state = 'pending'
+    `);
+    this.db.exec('BEGIN;');
+    try {
+      for (const id of uniqueIds) {
+        const res = stmt.run(meta.digestedSessionId, meta.digestedMessageId ?? null, now, id);
+        updated += Number(res.changes);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+    return updated;
+  }
+
   dismissPendingHandoffsForTask(taskId: string): number {
     const now = nowIso();
     const res = this.db

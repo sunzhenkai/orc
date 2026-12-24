@@ -10,6 +10,7 @@ import {
 import { createOrcApp } from '../src/app/orc-app.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { FuzzyPickerModal } from '../src/cli/tui/components/pickers.js';
+import { palette } from '../src/cli/tui/theme.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -261,7 +262,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
     // In non-NO_COLOR terminals, opaqueBg wraps every line with the modal background code
     if (!process.env['NO_COLOR'] && process.env['TERM'] !== 'dumb') {
       for (const line of lines) {
-        expect(line).toContain('\x1b[48;2;18;24;36m');
+        expect(line).toContain(palette.modalBgCode);
       }
     }
   });
