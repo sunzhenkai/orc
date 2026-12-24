@@ -1,4 +1,4 @@
-import { matchesKey, type Component } from '@mariozechner/pi-tui';
+import { isKeyRepeat, matchesKey, type Component } from '@mariozechner/pi-tui';
 import type { TodoTreeSnapshot } from '../../../app/todo-service.js';
 import type {
   BoardTab,
@@ -236,6 +236,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     }
 
     if (matchesKey(data, 'escape') || data === 'q' || matchesKey(data, 'ctrl+b')) {
+      if (isKeyRepeat(data)) return;
       this.onAction({ type: 'close' });
       return;
     }

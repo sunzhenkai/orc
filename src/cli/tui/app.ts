@@ -5,6 +5,8 @@ import {
   ProcessTerminal,
   Spacer,
   TUI,
+  isKeyRelease,
+  isKeyRepeat,
   matchesKey,
   type OverlayHandle,
   type Terminal,
@@ -1191,12 +1193,22 @@ export class OrcTuiController {
 
   private installGlobalKeybindings(): void {
     this.tui.addInputListener((data) => {
+      // TUI.handleInput runs inputListeners before filtering Kitty keyboard protocol
+      // key-release events (flag 2: CSI ...:3u). Ignore releases here so global shortcuts
+      // never fire a second time on key-up (e.g. Ctrl+T showing then hiding the sidebar).
+      if (isKeyRelease(data)) {
+        return undefined;
+      }
+
       // Let active modal overlays handle all input themselves
       if (this.tui.hasOverlay()) {
         return undefined;
       }
 
+      const repeated = isKeyRepeat(data);
+
       if (matchesKey(data, 'ctrl+c')) {
+        if (repeated) return { consume: true };
         if (this.busy && this.activeAbort) {
           this.cancelActiveRun();
           return { consume: true };
@@ -1226,49 +1238,57 @@ export class OrcTuiController {
           if (this.taskSidebar.isConfirmingAbort()) {
             return undefined; // Let TaskSidebar cancel abort confirmation without unfocusing
           }
-          this.setSidebarFocused(false);
+          if (!repeated) {
+            this.setSidebarFocused(false);
+          }
           return { consume: true };
         }
         if (this.composer.editor.isShowingAutocomplete()) {
           return undefined; // Let Editor dismiss autocomplete
         }
         if (this.busy && this.activeAbort) {
-          this.cancelActiveRun();
+          if (!repeated) {
+            this.cancelActiveRun();
+          }
           return { consume: true };
         }
         if (this.activeTask && this.app.backgroundTasks.isTaskRunning(this.activeTask.id)) {
-          this.pauseTaskInUi(this.activeTask.code, 'Cancelled via Esc');
+          if (!repeated) {
+            this.pauseTaskInUi(this.activeTask.code, 'Cancelled via Esc');
+          }
           return { consume: true };
         }
         return undefined;
       }
 
       if (matchesKey(data, 'ctrl+t')) {
-        this.toggleTaskSidebar();
+        if (!repeated) this.toggleTaskSidebar();
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+r')) {
-        this.setSidebarFocused(!this.sidebarFocused);
+        if (!repeated) this.setSidebarFocused(!this.sidebarFocused);
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+n')) {
-        this.openTaskInboxOverlay();
+        if (!repeated) this.openTaskInboxOverlay();
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+x')) {
         if (this.attachedSubtask || this.activeTask) {
-          if (this.busy) {
-            this.feed.addNotice(
-              'warn',
-              'Cannot return to main session while a turn is running',
-              'Wait for completion or press Esc to cancel.',
-            );
-            this.refreshUi();
-          } else {
-            this.returnToMainSession();
+          if (!repeated) {
+            if (this.busy) {
+              this.feed.addNotice(
+                'warn',
+                'Cannot return to main session while a turn is running',
+                'Wait for completion or press Esc to cancel.',
+              );
+              this.refreshUi();
+            } else {
+              this.returnToMainSession();
+            }
           }
           return { consume: true };
         }
@@ -1276,37 +1296,37 @@ export class OrcTuiController {
       }
 
       if (matchesKey(data, 'shift+tab')) {
-        this.cycleReasoningEffort();
+        if (!repeated) this.cycleReasoningEffort();
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+o')) {
-        this.toggleExpandDetails();
+        if (!repeated) this.toggleExpandDetails();
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+k')) {
-        if (!this.busy) this.openModeSwitcher();
+        if (!repeated && !this.busy) this.openModeSwitcher();
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+b')) {
-        if (!this.busy) this.openBoardOverlay();
+        if (!repeated && !this.busy) this.openBoardOverlay();
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+g')) {
-        if (!this.busy) void this.openAgentPicker();
+        if (!repeated && !this.busy) void this.openAgentPicker();
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+l')) {
-        if (!this.busy) void this.openModelPicker();
+        if (!repeated && !this.busy) void this.openModelPicker();
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+p')) {
-        if (!this.busy) this.openPlanViewer();
+        if (!repeated && !this.busy) this.openPlanViewer();
         return { consume: true };
       }
 

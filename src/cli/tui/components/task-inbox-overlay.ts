@@ -1,4 +1,4 @@
-import { matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
+import { isKeyRepeat, matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import { formatOutcomeLabelZh } from '../../../app/task-handoff-service.js';
 import type { TaskHandoffView } from '../../../domain/types.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
@@ -178,6 +178,7 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
     }
 
     if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+n') || data === 'q' || data === 'Q') {
+      if (isKeyRepeat(data)) return;
       this.onAction({ type: 'close' });
       return;
     }
