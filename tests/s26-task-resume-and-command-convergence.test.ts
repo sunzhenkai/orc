@@ -256,7 +256,8 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       const boardText = stripAnsi(capturedBoard!.render(110).join('\n'));
       expect(boardText).toContain('Enter use');
       expect(boardText).toContain('R resume');
-      expect(boardText).toContain('X rm');
+      expect(boardText).toContain('A archive');
+      expect(boardText).not.toContain('X rm');
       expect(boardText).not.toContain('X abort');
 
       // Select failedDag (it's top row because open/failed tasks sort before completed)
@@ -292,15 +293,17 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       void ctrl.run();
 
-      // 1. `$task ` autocomplete exposes `rm`, `run`, `resume`, `pause` on first page and hides `abort`
+      // 1. `$task ` autocomplete exposes `archive`, `archives`, `unarchive`, `resume`, `pause`, `run` and hides direct delete (`rm`/`abort`)
       for (const ch of '$task ') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const menu = stripAnsi(ctrl.composer.render(120).join('\n'));
-      expect(menu).toContain('  rm ');
+      expect(menu).toContain('  archive ');
+      expect(menu).toContain('  archives ');
       expect(menu).toContain('  run ');
       expect(menu).toContain('  resume ');
       expect(menu).toContain('  pause ');
+      expect(menu).not.toMatch(/\brm\b/u);
       expect(menu).not.toMatch(/\babort\b/u);
       ctrl.composer.editor.setText('');
 
@@ -320,13 +323,13 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       await ctrl.handleSubmit(`$task run ${t2.code}`);
       expect(app.planner.getTask(t2.id).status).toBe('completed');
 
-      // 4. Both `$task rm` and hidden alias `$task abort` work
-      const t3 = app.planner.createTask({ title: 'Delete via rm', problem: 'x', tier: 'simple' });
-      const t4 = app.planner.createTask({ title: 'Delete via abort alias', problem: 'y', tier: 'simple' });
+      // 4. Both `$task rm` and `$task abort` are blocked in TUI (safe archive-only deletion in 4.Archive)
+      const t3 = app.planner.createTask({ title: 'Guarded rm target', problem: 'x', tier: 'simple' });
+      const t4 = app.planner.createTask({ title: 'Guarded abort target', problem: 'y', tier: 'simple' });
       await ctrl.handleSubmit(`$task rm ${t3.code}`);
-      expect(app.store.getTaskByRef(t3.code)).toBeUndefined();
+      expect(app.store.getTaskByRef(t3.code)).toBeDefined();
       await ctrl.handleSubmit(`$task abort ${t4.code}`);
-      expect(app.store.getTaskByRef(t4.code)).toBeUndefined();
+      expect(app.store.getTaskByRef(t4.code)).toBeDefined();
 
       ctrl.stop();
     } finally {
@@ -432,12 +435,18 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       const failedJson = JSON.parse(stdoutChunks.join('')) as { task: { status: string } };
       expect(failedJson.task.status).toBe('failed');
 
+      // Archive all 3 closed/failed tasks before pruning (anti-misdelete guard)
+      for (const code of ['P-1', dagCliTask.code, failedCode]) {
+        stdoutChunks.length = 0;
+        await cli.parseAsync(['node', 'orc', 'task', 'archive', code, '--json']);
+      }
+
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'prune', '--failed', '--json']);
       const pruneJson = JSON.parse(stdoutChunks.join('')) as { deleted: Array<{ code: string }> };
       expect(pruneJson.deleted.map((t) => t.code).sort()).toEqual(['P-1', dagCliTask.code, failedCode].sort());
 
-      // `orc task rm` primary + `del` alias
+      // `orc task rm` primary + `del` alias (requires archive first)
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'new', 'Remove Primary', '--tier', 'simple', '--json']);
       const rmPrimaryCode = (JSON.parse(stdoutChunks.join('')) as { code: string }).code;
@@ -445,8 +454,12 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       await cli.parseAsync(['node', 'orc', 'task', 'new', 'Remove Alias Del', '--tier', 'simple', '--json']);
       const rmAliasCode = (JSON.parse(stdoutChunks.join('')) as { code: string }).code;
       stdoutChunks.length = 0;
+      await cli.parseAsync(['node', 'orc', 'task', 'archive', 'Remove Primary', '--json']);
+      stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'rm', 'Remove Primary', '--json']);
       expect(JSON.parse(stdoutChunks.join('')).task.code).toBe(rmPrimaryCode);
+      stdoutChunks.length = 0;
+      await cli.parseAsync(['node', 'orc', 'task', 'archive', 'Alias Del', '--json']);
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'del', 'Alias Del', '--json']);
       expect(JSON.parse(stdoutChunks.join('')).task.code).toBe(rmAliasCode);
@@ -479,6 +492,8 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
         await waitTick(40);
         input.write('$task run\n');
         await waitTick(80);
+        input.write('$task archive Alpha\n');
+        await waitTick(40);
         input.write('$task rm Alpha\n');
         await waitTick(40);
         input.write('$exit\n');

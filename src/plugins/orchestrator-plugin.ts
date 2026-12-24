@@ -22,6 +22,7 @@ import {
   TASK_TIERS,
   TASK_VERIFICATION_MODES,
   taskStatusToCheckpointStage,
+  type TaskArchiveFilter,
   type TaskLifecycleStage,
 } from '../domain/types.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
@@ -134,16 +135,24 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'readonly',
         name: 'orch_list_tasks',
         description:
-          'List tasks in the current domain with lifecycle status, plan version, subtask progress, and latest checkpoint.',
+          'List tasks in the current domain with lifecycle status, plan version, subtask progress, and latest checkpoint. Excludes archived tasks by default.',
         parameters: {
           type: 'object',
           properties: {
             allDomains: { type: 'boolean', description: 'Set true to include tasks from all domains' },
+            archived: {
+              type: 'string',
+              enum: ['exclude', 'only', 'all'],
+              description: "Archive filter: 'exclude' (default), 'only', or 'all'",
+            },
           },
         },
         execute(args) {
           const allDomains = args['allDomains'] === true;
-          const tasks = app.planner.listTasks(ctx.domainSlug, allDomains);
+          const rawArchived = typeof args['archived'] === 'string' ? args['archived'] : 'exclude';
+          const archived: TaskArchiveFilter =
+            rawArchived === 'only' || rawArchived === 'all' ? rawArchived : 'exclude';
+          const tasks = app.planner.listTasks(ctx.domainSlug, allDomains, { archived });
           const rows = tasks.map((t) => {
             const subs = app.store.listSubtasks(t.id);
             const done = subs.filter((s) => s.status === 'completed' || s.status === 'skipped').length;
@@ -155,6 +164,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               tier: t.tier,
               policy: t.policy,
               ...(t.permissionMode ? { permissionMode: t.permissionMode } : {}),
+              ...(t.archivedAt ? { archivedAt: t.archivedAt } : {}),
               autoCreated: t.autoCreated,
               activePlanVersion: t.activePlanVersion,
               subtasks: { completed: done, total: subs.length },
@@ -994,11 +1004,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'orchestrator_plan',
         name: 'orch_resume_task',
         description:
-          'Resume a task from its persisted breakpoint: recovers interrupted subtasks, focuses the task, and returns the full resume snapshot (checkpoint, completed vs remaining subtasks, multi-level todos).',
+          'Resume an active or archived task from its persisted breakpoint: automatically unarchives if archived, recovers interrupted subtasks, focuses the task, and returns the full resume snapshot.',
         parameters: {
           type: 'object',
           properties: {
-            taskRef: { type: 'string', description: 'Task code/id to resume (defaults to active task)' },
+            taskRef: { type: 'string', description: 'Task code/id or fuzzy query to resume (defaults to active task; supports archived tasks)' },
             resetFailed: {
               type: 'boolean',
               description: 'Set true to reset failed subtasks back to ready',
@@ -1008,7 +1018,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         execute(args) {
           try {
             const ref = resolveTargetTaskRef(ctx, args['taskRef']);
-            const snap = app.orchestrator.resumeTask(ref, {
+            const target = app.planner.resolveTaskOrThrow(ref, {
+              domainSlug: ctx.domainSlug,
+              archived: 'all',
+            });
+            const snap = app.orchestrator.resumeTask(target.id, {
               resetFailed: args['resetFailed'] === true,
             });
             ctx.onTaskFocused?.(snap.task);
@@ -1020,6 +1034,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                   ok: true,
                   taskCode: snap.task.code,
                   status: snap.task.status,
+                  wasArchived: snap.wasArchived,
                   recoveredSubtaskKeys: snap.recoveredSubtaskKeys,
                   completedSubtasks: snap.completedSubtasks.map((s) => s.key),
                   remainingSubtasks: snap.remainingSubtasks.map((s) => ({
@@ -1031,6 +1046,58 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                   checkpoint: snap.checkpoint ?? null,
                   todosSummary: snap.todos.summary,
                   resumePrompt: snap.resumePrompt,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const archiveTaskTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'orchestrator_plan',
+        name: 'orch_archive_task',
+        description:
+          'Archive a task safely (stops any running background execution & delegations, dismisses pending handoffs, preserves history, and moves it to 4.Archive where it can be resumed or permanently deleted).',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: {
+              type: 'string',
+              description: 'Task code (e.g. P-2), id, or unique fuzzy title query; defaults to active task',
+            },
+            reason: { type: 'string', description: 'Optional archive reason' },
+          },
+        },
+        execute(args) {
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const target = app.planner.resolveTaskOrThrow(ref, { domainSlug: ctx.domainSlug });
+            const res = app.backgroundTasks.archiveTask(
+              target.id,
+              typeof args['reason'] === 'string' ? args['reason'] : undefined,
+            );
+            if (resolveLiveTaskId(ctx) === res.task.id) {
+              ctx.onTaskFocused?.(null);
+              ctx.processControl?.selectTask?.(null);
+            }
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  archivedTaskCode: res.task.code,
+                  title: res.task.title,
+                  status: res.task.status,
+                  archivedAt: res.task.archivedAt,
+                  wasRunning: res.wasRunning,
+                  alreadyArchived: res.alreadyArchived,
+                  cancelledDelegations: res.cancelledDelegations,
                 },
                 null,
                 2,
@@ -1075,20 +1142,23 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'side_effect',
         name: 'orch_abort_task',
         description:
-          'Abort (stop if running in background) and permanently delete a task and its owned plans, subtasks, todos, checkpoints, and sessions. Supports exact code or unambiguous fuzzy query.',
+          'Permanently delete an already-archived task and its owned plans, subtasks, todos, checkpoints, and sessions. Refuses unarchived tasks (call orch_archive_task first).',
         parameters: {
           type: 'object',
           properties: {
             taskRef: {
               type: 'string',
-              description: 'Task code (e.g. P-2), id, or unique fuzzy title query; defaults to active task',
+              description: 'Archived task code (e.g. P-2), id, or unique fuzzy title query',
             },
           },
         },
         execute(args) {
           try {
             const ref = resolveTargetTaskRef(ctx, args['taskRef']);
-            const target = app.planner.resolveTaskOrThrow(ref, { domainSlug: ctx.domainSlug });
+            const target = app.planner.resolveTaskOrThrow(ref, {
+              domainSlug: ctx.domainSlug,
+              archived: 'all',
+            });
             const res = app.backgroundTasks.abortTask(target.id);
             if (resolveLiveTaskId(ctx) === res.task.id) {
               ctx.onTaskFocused?.(null);
@@ -2066,6 +2136,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         assignWorkerTool,
         saveCheckpointTool,
         resumeTaskTool,
+        archiveTaskTool,
         pauseTaskTool,
         abortTaskTool,
         completeSubtaskTool,

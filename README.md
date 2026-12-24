@@ -72,9 +72,9 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | Shortcut / Prefix | Action |
 |---|---|
 | `Ctrl+T` | Show or hide the right Task Sidebar (persisted; auto-folds below 96 columns) |
-| `Ctrl+R` | Focus/unfocus the right Task Sidebar (`↑↓`/`Enter` or `1-9` switch, `p` pause, `x`/`d` abort & delete, `v` plan, `u` clear focus; falls back to quick picker on narrow terminals) |
+| `Ctrl+R` | Focus/unfocus the right Task Sidebar (`↑↓`/`Enter` or `1-9` switch, `p` pause, `a` archive, `v` plan, `u` clear focus; falls back to quick picker on narrow terminals) |
 | `Ctrl+K` | Switch work mode (`Chat` / `Orchestrator` / `Board`) |
-| `Ctrl+B` | Open or close interactive Mission Board (`Tasks` / `Todos` / `Workers`) |
+| `Ctrl+B` | Open or close interactive Mission Board (`1.Tasks` / `2.Todos` / `3.Workers` / `4.Archive` — time-sorted, foldable archive with resume & sole TUI delete gate) |
 | `Ctrl+G` | Open Agent picker (`native` / `pi` / one-click auto-sync & connect local ACP agents) |
 | `Ctrl+L` | Open pure Model picker for the active agent (active Provider models or local-first ACP models) |
 | `Ctrl+P` | Open 4-section Structured Plan reviewer (`[A]` approve / `[R]` revise) |
@@ -92,11 +92,11 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 |---|---|
 | *(plain text)* | Converse in active mode (`Chat` with live `orc` command control, or `Orchestrator` sage lifecycle driver) |
 | `$switch [chat\|orchestrator\|board]` | Switch work mode (`Ctrl+K`) |
-| `$board [tasks\|todos\|workers]` | Open interactive Tasks / Todos / Workers board (`Ctrl+B`) |
+| `$board [tasks\|todos\|workers\|archive]` | Open interactive Tasks / Todos / Workers / Archive board (`Ctrl+B`) |
 | `$sidebar [show\|hide\|toggle\|focus]` | Show, hide, or focus the right Task Sidebar (`Ctrl+T` / `Ctrl+R`) |
 | `$domain [list\|use <slug>\|new <slug> <name>]` | Switch or create isolated domains |
 | `$session [list\|use <id>\|new [title]]` / `$new [title]` | Browse, resume, or start conversation sessions (replaces `$sessions` + `$use`) |
-| `$task [list\|show\|use [query]\|exit\|new [--tier ...]\|bg <prompt>\|run [query] [--bg]\|pause\|resume [query] [:: <note>]\|complete\|cancel [query]\|rm [query]\|prune [--all]\|rename\|policy\|status\|auto [on\|off]]` | Manage, inspect, switch, run, pause, resume, cancel, delete, or prune tasks (`abort`/`delete`/`del` kept as hidden aliases of `rm`) |
+| `$task [list [--archived\|--all]\|show\|use [query]\|exit\|new [--tier ...]\|bg <prompt>\|run [query] [--bg]\|pause\|resume [query] [:: <note>]\|archive [query]\|unarchive [query]\|archives\|complete\|cancel [query]\|rename\|policy\|status\|auto [on\|off]]` | Manage, inspect, switch, run, pause, resume (including archived), archive, cancel, or rename tasks (deletion is gated to `4.Archive`; also supported inside `Ctrl+N` Task Inbox targeting the selected task) |
 | `$agent [native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `$model [all\|refresh\|<id>]` | Select model for the active agent (`Ctrl+L`) |
 | `$role [list\|set <role> <spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master |
@@ -151,8 +151,10 @@ orc task pause W-1 --reason "waiting on API spec"
 orc task resume W-1         # recover breakpoint & auto-continue (--no-run for snapshot only)
 orc task show W-1
 orc task rename W-1 "Add Redis token bucket rate limiter"
-orc task rm W-1             # stop & permanently delete (aliases: delete, del, abort)
-orc task prune              # remove completed & cancelled tasks (--all / --failed includes failed)
+orc task archive W-1        # stop background run if any & move to 4.Archive (preserves history)
+orc task unarchive W-1      # restore archived task to active list
+orc task rm W-1             # permanently delete an archived task (aliases: delete, del, abort)
+orc task prune              # remove archived completed & cancelled tasks (--all / --failed includes failed)
 ```
 
 ## End-to-End Heterogeneous Multi-Agent Example

@@ -19,6 +19,7 @@ import {
   type PermissionMode,
   type ProviderKind,
   type ReasoningEffort,
+  type TaskArchiveFilter,
   type TaskExecutionPolicyPatch,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
@@ -848,17 +849,25 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('-q, --query <query>', 'Fuzzy filter by code, title, problem, status, or tier')
     .option('--all', 'List tasks across all domains')
+    .option('--archived', 'List archived tasks only')
+    .option('--include-archived', 'Include both active and archived tasks')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
+        const archived: TaskArchiveFilter = opts.archived
+          ? 'only'
+          : opts.includeArchived
+            ? 'all'
+            : 'exclude';
         const tasks = opts.query
           ? app.planner
               .searchTasks(String(opts.query), {
                 ...(opts.domain ? { domainSlug: opts.domain } : {}),
                 allDomains: Boolean(opts.all),
+                archived,
               })
               .map((m) => m.item)
-          : app.planner.listTasks(opts.domain, Boolean(opts.all));
+          : app.planner.listTasks(opts.domain, Boolean(opts.all), { archived });
         if (opts.json) {
           printJson({ tasks });
           return;
@@ -866,11 +875,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           tasks.length > 0
             ? `${renderTable(
-                ['Code', 'Tier', 'Status', 'Perm', 'Policy', 'Plan', 'Title', 'CWD'],
+                ['Code', 'Tier', 'Status', 'Archived', 'Perm', 'Policy', 'Plan', 'Title', 'CWD'],
                 tasks.map((t) => [
                   t.autoCreated ? `${t.code}*` : t.code,
                   t.tier,
                   t.status,
+                  t.archivedAt ? t.archivedAt.slice(0, 16).replace('T', ' ') : '-',
                   t.permissionMode ?? '-',
                   formatTaskPolicyCompact(t.policy),
                   t.activePlanVersion ? `v${t.activePlanVersion}` : '-',
@@ -958,13 +968,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   taskCmd
     .command('show <taskRef>')
-    .description('Show task overview, active plan, and subtasks (supports exact code or unique fuzzy query)')
+    .description('Show task overview, active plan, and subtasks (supports exact code or unique fuzzy query, including archived)')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {
       await withApp(async (app) => {
         const resolved = app.planner.resolveTaskOrThrow(taskRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          archived: 'all',
         });
         const overview = app.orchestrator.getOverview(resolved.id);
         if (opts.json) {
@@ -972,7 +983,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(
-          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}  perm=${overview.task.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
+          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}${overview.task.archivedAt ? `  archived=${overview.task.archivedAt}` : ''}  perm=${overview.task.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
             `allowed-next: ${overview.allowedNextStatuses.join(', ') || '(none)'}\n` +
             `cwd: ${overview.task.cwd}\n` +
             `problem: ${overview.task.problem}\n` +
@@ -1202,15 +1213,63 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   taskCmd
-    .command('rm <taskRef>')
-    .aliases(['delete', 'del', 'abort'])
-    .description('Stop (if running) and permanently delete a task and its plans, subtasks, todos & checkpoints')
+    .command('archive <taskRef>')
+    .description('Archive a task (stops running background work, preserves history, moves out of active list)')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .option('-r, --reason <text>', 'Archive reason')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const res = app.backgroundTasks.archiveTask(
+          resolved.id,
+          opts.reason ? String(opts.reason) : undefined,
+        );
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Archived task ${res.task.code}`)}: ${res.task.title}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('unarchive <taskRef>')
+    .description('Restore an archived task back to active task list')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {
       await withApp(async (app) => {
         const resolved = app.planner.resolveTaskOrThrow(taskRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          archived: 'only',
+        });
+        const task = app.backgroundTasks.unarchiveTask(resolved.id);
+        if (opts.json) {
+          printJson(task);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Unarchived task ${task.code}`)}: ${task.title}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('rm <taskRef>')
+    .aliases(['delete', 'del', 'abort'])
+    .description('Permanently delete an archived task and its plans, subtasks, todos & checkpoints (requires archiving first)')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          archived: 'all',
         });
         const res = app.backgroundTasks.abortTask(resolved.id);
         if (opts.json) {
@@ -1272,10 +1331,10 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   taskCmd
     .command('prune')
     .alias('clean')
-    .description('Delete all completed and cancelled tasks in the current (or specified) domain')
+    .description('Delete archived completed and cancelled tasks in the current (or specified) domain')
     .option('-d, --domain <slug>', 'Target domain slug')
-    .option('--all', 'Also delete failed tasks')
-    .option('--failed', 'Alias of --all: also delete failed tasks')
+    .option('--all', 'Also delete archived failed tasks')
+    .option('--failed', 'Alias of --all: also delete archived failed tasks')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
@@ -1499,7 +1558,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   taskCmd
     .command('resume <taskRef>')
-    .description('Recover a task from its breakpoint and automatically continue execution (pass --no-run for snapshot only)')
+    .description('Recover an active or archived task from its breakpoint and automatically continue execution (pass --no-run for snapshot only)')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--no-run', 'Only recover interrupted subtasks and print breakpoint snapshot without executing')
     .option('--retry-failed', 'Reset failed subtasks back to ready before resuming')
@@ -1514,6 +1573,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       await withApp(async (app) => {
         const resolved = app.planner.resolveTaskOrThrow(taskRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          archived: 'all',
         });
         const resetFailed = opts.retryFailed
           ? true

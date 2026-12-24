@@ -29,6 +29,7 @@ import {
   type PermissionMode,
   type Subtask,
   type Task,
+  type TaskArchiveFilter,
   type TaskExecutionPolicyPatch,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, renderTable } from './render.js';
@@ -379,22 +380,89 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
         if (trimmed.startsWith('$task')) {
           const rest = trimmed.slice(5).trim();
-          if (!rest || rest === 'list') {
-            const tasks = app.planner.listTasks(domain.slug);
+          if (!rest || rest === 'list' || rest.startsWith('list ')) {
+            const listFlags = rest.startsWith('list ') ? rest.slice(5).trim().toLowerCase() : '';
+            const archivedFilter: TaskArchiveFilter = listFlags.includes('--archived')
+              ? 'only'
+              : listFlags.includes('--all') || listFlags.includes('--include-archived')
+                ? 'all'
+                : 'exclude';
+            const tasks = app.planner.listTasks(domain.slug, false, { archived: archivedFilter });
             process.stdout.write(
               tasks.length > 0
                 ? `${renderTable(
-                    ['Code', 'Tier', 'Status', 'Policy', 'Plan', 'Title'],
+                    ['Code', 'Tier', 'Status', 'Archived', 'Policy', 'Plan', 'Title'],
                     tasks.map((t) => [
                       activeTask?.id === t.id ? `* ${t.code}` : t.code,
                       t.tier,
                       t.status,
+                      t.archivedAt ? t.archivedAt.slice(0, 16).replace('T', ' ') : '-',
                       formatTaskPolicyCompact(t.policy),
                       t.activePlanVersion ? `v${t.activePlanVersion}` : '-',
                       t.title.slice(0, 44),
                     ]),
                   )}\n\n`
-                : `${fmt.dim('(No tasks in this domain — use $task new <title> :: <problem> or $promote)')}\n\n`,
+                : `${fmt.dim(archivedFilter === 'only' ? '(No archived tasks in this domain)' : '(No tasks in this domain — use $task new <title> :: <problem> or $promote)')}\n\n`,
+            );
+          } else if (rest === 'archive' || rest.startsWith('archive ')) {
+            const arg = rest.slice(7).trim();
+            let target: Task | undefined;
+            let reason: string | undefined;
+            if (!arg) {
+              target = activeTask;
+            } else {
+              const sp = arg.indexOf(' ');
+              const firstTok = sp >= 0 ? arg.slice(0, sp) : arg;
+              const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
+              const exact = app.store.getTaskByRef(firstTok);
+              if (exact) {
+                target = exact;
+                reason = tail || undefined;
+              } else {
+                target = app.planner.resolveTaskOrThrow(arg, { domainSlug: domain.slug });
+              }
+            }
+            if (!target) {
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task archive [code|query] [reason]')}\n\n`);
+            } else {
+              const res = app.backgroundTasks.archiveTask(target.id, reason);
+              if (activeTask?.id === res.task.id) {
+                activeTask = undefined;
+                attachedSubtask = undefined;
+              }
+              process.stdout.write(
+                `${fmt.green(`Archived task ${res.task.code}`)}: ${res.task.title}\n\n`,
+              );
+            }
+          } else if (rest === 'unarchive' || rest.startsWith('unarchive ')) {
+            const query = rest.slice(9).trim();
+            if (!query) {
+              process.stdout.write(`${fmt.yellow('Usage: $task unarchive <code|query>')}\n\n`);
+            } else {
+              const target = app.planner.resolveTaskOrThrow(query, {
+                domainSlug: domain.slug,
+                archived: 'only',
+              });
+              const restored = app.backgroundTasks.unarchiveTask(target.id);
+              process.stdout.write(
+                `${fmt.green(`Unarchived task ${restored.code}`)}: ${restored.title}\n\n`,
+              );
+            }
+          } else if (rest === 'archives' || rest === 'archived') {
+            const tasks = app.planner.listArchivedTasks(domain.slug);
+            process.stdout.write(
+              tasks.length > 0
+                ? `${renderTable(
+                    ['Code', 'Tier', 'Status', 'Archived', 'Title'],
+                    tasks.map((t) => [
+                      t.code,
+                      t.tier,
+                      t.status,
+                      t.archivedAt ? t.archivedAt.slice(0, 16).replace('T', ' ') : '-',
+                      t.title.slice(0, 48),
+                    ]),
+                  )}\n\n`
+                : `${fmt.dim('(No archived tasks in this domain)')}\n\n`,
             );
           } else if (rest === 'exit') {
             activeTask = undefined;
@@ -403,7 +471,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           } else if (rest === 'show' || rest.startsWith('show ')) {
             const targetQuery = rest.slice(4).trim();
             const target = targetQuery
-              ? app.planner.resolveTaskOrThrow(targetQuery, { domainSlug: domain.slug })
+              ? app.planner.resolveTaskOrThrow(targetQuery, {
+                  domainSlug: domain.slug,
+                  archived: 'all',
+                })
               : activeTask;
             if (!target) {
               process.stdout.write(`${fmt.yellow('No active task selected. Use $task use <code|query>.')}\n\n`);
@@ -626,7 +697,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               head = head.replace(/(?:^|\s)--retry-failed(?:\s|$)/gu, ' ').trim();
             }
             const target = head
-              ? app.planner.resolveTaskOrThrow(head, { domainSlug: domain.slug })
+              ? app.planner.resolveTaskOrThrow(head, {
+                  domainSlug: domain.slug,
+                  archived: 'all',
+                })
               : activeTask;
             if (!target) {
               process.stdout.write(`${fmt.yellow('No active task. Usage: $task resume [code|query] [:: <note>]')}\n\n`);
@@ -738,10 +812,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           } else if (/^(?:rm|delete|del|abort)(?:\s+.*)?$/iu.test(rest)) {
             const targetQuery = rest.replace(/^(?:rm|delete|del|abort)\s*/iu, '').trim();
             const target = targetQuery
-              ? app.planner.resolveTaskOrThrow(targetQuery, { domainSlug: domain.slug })
+              ? app.planner.resolveTaskOrThrow(targetQuery, {
+                  domainSlug: domain.slug,
+                  archived: 'all',
+                })
               : activeTask;
             if (!target) {
-              process.stdout.write(`${fmt.yellow('No active task. Usage: $task rm <code|query>')}\n\n`);
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task rm <archived code|query>')}\n\n`);
             } else {
               const res = app.backgroundTasks.abortTask(target.id);
               if (activeTask?.id === res.task.id) {

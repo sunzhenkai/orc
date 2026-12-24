@@ -21,6 +21,7 @@ import {
   type PermissionMode,
   type ReasoningEffort,
   type Task,
+  type TaskArchiveFilter,
   type TaskExecutionPolicy,
   type TaskExecutionPolicyPatch,
   type TaskPlan,
@@ -372,39 +373,70 @@ export class PlannerService {
     return task;
   }
 
-  listTasks(domainSlug?: string, allDomains = false): Task[] {
-    if (allDomains) return this.store.listTasks();
+  listTasks(
+    domainSlug?: string,
+    allDomains = false,
+    options?: { readonly archived?: TaskArchiveFilter },
+  ): Task[] {
+    const filterOpts = options?.archived ? { archived: options.archived } : undefined;
+    if (allDomains) return this.store.listTasks(undefined, filterOpts);
     const domain = this.domains.resolve(domainSlug);
-    return this.store.listTasks(domain.id);
+    return this.store.listTasks(domain.id, filterOpts);
+  }
+
+  listArchivedTasks(domainSlug?: string, allDomains = false): Task[] {
+    return this.listTasks(domainSlug, allDomains, { archived: 'only' });
   }
 
   searchTasks(
     query: string,
-    options?: { readonly domainSlug?: string; readonly allDomains?: boolean },
+    options?: {
+      readonly domainSlug?: string;
+      readonly allDomains?: boolean;
+      readonly archived?: TaskArchiveFilter;
+    },
   ): TaskSearchMatch<Task>[] {
-    const tasks = this.listTasks(options?.domainSlug, Boolean(options?.allDomains));
+    const tasks = this.listTasks(
+      options?.domainSlug,
+      Boolean(options?.allDomains),
+      options?.archived ? { archived: options.archived } : undefined,
+    );
     return searchTaskCandidates(tasks, query);
   }
 
   resolveTaskQuery(
     query: string,
-    options?: { readonly domainSlug?: string; readonly allDomains?: boolean },
+    options?: {
+      readonly domainSlug?: string;
+      readonly allDomains?: boolean;
+      readonly archived?: TaskArchiveFilter;
+    },
   ): TaskQueryResolution {
     const trimmed = query.trim();
     if (!trimmed) {
       return { kind: 'none', query: trimmed };
     }
+    const archived = options?.archived ?? 'exclude';
     const exact = this.store.getTaskByRef(trimmed);
     if (exact) {
-      return { kind: 'exact', task: exact };
+      const exactAllowed =
+        archived === 'all' ||
+        (archived === 'only' ? Boolean(exact.archivedAt) : !exact.archivedAt);
+      if (exactAllowed) {
+        return { kind: 'exact', task: exact };
+      }
     }
-    const tasks = this.listTasks(options?.domainSlug, Boolean(options?.allDomains));
+    const tasks = this.listTasks(options?.domainSlug, Boolean(options?.allDomains), { archived });
     return resolveTaskQueryFromList(tasks, trimmed);
   }
 
   resolveTaskOrThrow(
     query: string,
-    options?: { readonly domainSlug?: string; readonly allDomains?: boolean },
+    options?: {
+      readonly domainSlug?: string;
+      readonly allDomains?: boolean;
+      readonly archived?: TaskArchiveFilter;
+    },
   ): Task {
     const resolved = this.resolveTaskQuery(query, options);
     if (resolved.kind === 'exact' || resolved.kind === 'unique') {
@@ -420,6 +452,49 @@ export class PlannerService {
       );
     }
     throw new Error(`Task '${query}' not found`);
+  }
+
+  archiveTask(
+    taskRef: string,
+    options?: { readonly reason?: string; readonly actor?: TaskTransitionActor },
+  ): Task {
+    const task = this.getTask(taskRef);
+    if (task.archivedAt) {
+      return task;
+    }
+    const archivedAt = new Date().toISOString();
+    const updated = this.store.updateTask(task.id, { archivedAt });
+    this.store.recordTaskTransition({
+      taskId: task.id,
+      fromStatus: task.status,
+      toStatus: updated.status,
+      fromTier: task.tier,
+      toTier: updated.tier,
+      reason: options?.reason?.trim() ? `Archived: ${options.reason.trim()}` : 'Archived task',
+      actor: options?.actor ?? 'user',
+    });
+    return updated;
+  }
+
+  unarchiveTask(
+    taskRef: string,
+    options?: { readonly reason?: string; readonly actor?: TaskTransitionActor },
+  ): Task {
+    const task = this.getTask(taskRef);
+    if (!task.archivedAt) {
+      return task;
+    }
+    const updated = this.store.updateTask(task.id, { archivedAt: null });
+    this.store.recordTaskTransition({
+      taskId: task.id,
+      fromStatus: task.status,
+      toStatus: updated.status,
+      fromTier: task.tier,
+      toTier: updated.tier,
+      reason: options?.reason?.trim() || 'Unarchived task',
+      actor: options?.actor ?? 'user',
+    });
+    return updated;
   }
 
   renameTask(taskRef: string, newTitle: string): Task {
@@ -447,7 +522,7 @@ export class PlannerService {
     }
     if (task.status === 'completed') {
       throw new Error(
-        `Task '${task.code}' is already completed. Use abort/delete if you want to remove it.`,
+        `Task '${task.code}' is already completed. Archive it instead via '$task archive ${task.code}'.`,
       );
     }
     return this.transitionTask(task.id, 'cancelled', {
@@ -461,6 +536,11 @@ export class PlannerService {
     readonly ownedSessionIds: readonly string[];
   } {
     const task = this.getTask(taskRef);
+    if (!task.archivedAt) {
+      throw new Error(
+        `Cannot delete unarchived task '${task.code}'. Archive it first (e.g. '$task archive ${task.code}' or 'orc task archive ${task.code}'), then delete it from the Task Archive page.`,
+      );
+    }
     const res = this.store.deleteTask(task.id);
     if (!res.deleted) {
       throw new Error(`Task '${taskRef}' not found`);
@@ -476,7 +556,7 @@ export class PlannerService {
     readonly includeFailed?: boolean;
     readonly skipTaskIds?: ReadonlySet<string>;
   }): readonly { readonly task: Task; readonly ownedSessionIds: readonly string[] }[] {
-    const tasks = this.listTasks(options?.domainSlug);
+    const tasks = this.listTasks(options?.domainSlug, false, { archived: 'only' });
     const targets = tasks.filter((t) => {
       if (options?.skipTaskIds?.has(t.id)) return false;
       if (t.status === 'completed' || t.status === 'cancelled') return true;

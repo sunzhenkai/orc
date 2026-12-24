@@ -677,6 +677,15 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         });
         return;
       }
+      if (cmd === 'archive') {
+        this.onAction({
+          type: 'run_command',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+          rawInput: rest ? `$task archive ${rest}` : '$task archive',
+        });
+        return;
+      }
       if (cmd === 'digest') {
         if (rest.toLowerCase() === 'all') {
           this.onAction({ type: 'digest_all' });
@@ -690,7 +699,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
 
-      // Any other `$...` command (`$perm`, `$think`, `$output`, `$model`, `$agent`, `$tpl:*`, etc.)
+      // Any other `$...` command (`$task ...`, `$board ...`, `$sidebar`, `$perm`, `$think`, `$output`, `$model`, `$agent`, `$tpl:*`, etc.)
       this.onAction({
         type: 'run_command',
         handoffId: selected.id,

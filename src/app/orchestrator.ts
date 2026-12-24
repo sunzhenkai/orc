@@ -940,13 +940,23 @@ export class Orchestrator {
 
   /**
    * Recovers any stale running/waiting_approval subtasks left after interruption/restart
-   * and returns the complete breakpoint resume snapshot.
+   * (automatically unarchiving archived tasks) and returns the complete breakpoint resume snapshot.
    */
   resumeTask(
     taskRef: string,
     options?: { readonly resetFailed?: boolean },
-  ): TaskResumeSnapshot & { readonly recoveredSubtaskKeys: readonly string[] } {
-    const task = this.planner.getTask(taskRef);
+  ): TaskResumeSnapshot & {
+    readonly recoveredSubtaskKeys: readonly string[];
+    readonly wasArchived: boolean;
+  } {
+    let task = this.planner.getTask(taskRef);
+    const wasArchived = Boolean(task.archivedAt);
+    if (wasArchived) {
+      task = this.planner.unarchiveTask(task.id, {
+        reason: 'Unarchived via resume',
+        actor: 'user',
+      });
+    }
     const subtasks = this.store.listSubtasks(task.id);
     const recoveredSubtaskKeys: string[] = [];
 
@@ -981,6 +991,7 @@ export class Orchestrator {
     return {
       ...snapshot,
       recoveredSubtaskKeys,
+      wasArchived,
     };
   }
 

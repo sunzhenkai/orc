@@ -1157,9 +1157,9 @@ export class TaskHandoffService {
       }
     }
 
-    // Re-check task still exists (could have been aborted/deleted while summarizing)
+    // Re-check task still exists and was not archived while summarizing
     const freshTask = this.store.getTaskById(task.id);
-    if (!freshTask) return undefined;
+    if (!freshTask || freshTask.archivedAt) return undefined;
 
     const created = this.store.createTaskHandoff({
       domainId: freshTask.domainId,

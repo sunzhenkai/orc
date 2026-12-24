@@ -183,7 +183,10 @@ export interface DispatchBackgroundResumeTaskOptions {
 export interface BackgroundTaskResumeResult {
   readonly task: Task;
   readonly mode: 'already_running' | 'dag_run' | 'turn';
-  readonly snapshot?: TaskResumeSnapshot & { readonly recoveredSubtaskKeys: readonly string[] };
+  readonly snapshot?: TaskResumeSnapshot & {
+    readonly recoveredSubtaskKeys: readonly string[];
+    readonly wasArchived?: boolean;
+  };
   readonly handle: BackgroundTaskHandle;
 }
 
@@ -232,6 +235,7 @@ interface ActiveBackgroundTaskJob {
   healthInspectInFlight: boolean;
   idleThresholdMs: number;
   deleted?: boolean;
+  archived?: boolean;
   readonly followUpQueue: QueuedFollowUpTurn[];
   stream: BackgroundTaskLiveStream;
   promise: Promise<Task>;
@@ -1077,7 +1081,7 @@ export class BackgroundTaskService {
           finalReplyText = res.reply.content;
           finalSummary = compactSummary(res.reply.content, 200);
 
-          if (job.deleted || !this.store.getTaskById(finalTask.id)) {
+          if (job.deleted || job.archived || !this.store.getTaskById(finalTask.id)) {
             finalOutcome = 'cancelled';
             break;
           }
@@ -1101,7 +1105,7 @@ export class BackgroundTaskService {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const aborted = controller.signal.aborted || Boolean(job.deleted);
+        const aborted = controller.signal.aborted || Boolean(job.deleted) || Boolean(job.archived);
         finalOutcome = aborted ? 'cancelled' : 'failed';
         finalError = aborted ? undefined : message;
         job.stream.status = aborted ? 'cancelled' : 'error';
@@ -1109,7 +1113,7 @@ export class BackgroundTaskService {
         job.stream.durationMs = Date.now() - job.startedAt;
         job.activeToolName = undefined;
         job.followUpQueue.length = 0;
-        if (!job.deleted && this.store.getTaskById(task.id)) {
+        if (!job.deleted && !job.archived && this.store.getTaskById(task.id)) {
           finalTask = this.reconcileTurnCompletion(
             task.id,
             finalOutcome,
@@ -1121,11 +1125,14 @@ export class BackgroundTaskService {
         if (usedAcp) {
           await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
         }
+        const latestForHandoff = this.store.getTaskById(finalTask.id);
         if (
           !job.deleted &&
+          !job.archived &&
           finalOutcome !== 'cancelled' &&
           this.handoffs &&
-          this.store.getTaskById(finalTask.id)
+          latestForHandoff &&
+          !latestForHandoff.archivedAt
         ) {
           const failureProgress =
             finalOutcome === 'failed' ? summarizeLiveToolsProgress(job.stream.tools) : undefined;
@@ -1160,7 +1167,7 @@ export class BackgroundTaskService {
         if (this.activeJobs.get(task.id) === job) {
           this.activeJobs.delete(task.id);
         }
-        if (!job.deleted) {
+        if (!job.deleted && !job.archived) {
           this.emit({
             kind: 'finished',
             event: {
@@ -1378,7 +1385,7 @@ export class BackgroundTaskService {
         if (res.directWarnings && res.directWarnings.length > 0) {
           job.stream.warnings.push(...res.directWarnings);
         }
-        if (controller.signal.aborted || job.deleted) {
+        if (controller.signal.aborted || job.deleted || job.archived) {
           finalOutcome = 'cancelled';
           job.stream.status = 'cancelled';
         } else if (res.failedKeys.length > 0) {
@@ -1392,7 +1399,7 @@ export class BackgroundTaskService {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const aborted = controller.signal.aborted || Boolean(job.deleted);
+        const aborted = controller.signal.aborted || Boolean(job.deleted) || Boolean(job.archived);
         finalOutcome = aborted ? 'cancelled' : 'failed';
         finalError = aborted ? undefined : message;
         job.stream.status = aborted ? 'cancelled' : 'error';
@@ -1402,11 +1409,14 @@ export class BackgroundTaskService {
         job.stream.durationMs = Date.now() - job.startedAt;
         job.activeToolName = undefined;
         await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
+        const latestForRunHandoff = this.store.getTaskById(finalTask.id);
         if (
           !job.deleted &&
+          !job.archived &&
           finalOutcome !== 'cancelled' &&
           this.handoffs &&
-          this.store.getTaskById(finalTask.id)
+          latestForRunHandoff &&
+          !latestForRunHandoff.archivedAt
         ) {
           finalHandoff = await this.handoffs
             .recordFromBackgroundFinish({
@@ -1436,7 +1446,7 @@ export class BackgroundTaskService {
         if (this.activeJobs.get(task.id) === job) {
           this.activeJobs.delete(task.id);
         }
-        if (!job.deleted) {
+        if (!job.deleted && !job.archived) {
           this.emit({
             kind: 'finished',
             event: {
@@ -1597,8 +1607,72 @@ export class BackgroundTaskService {
   }
 
   /**
-   * Aborts any active background run/delegations for the task and permanently deletes
-   * the task along with its plans, subtasks, todos, checkpoints, transitions, and owned sessions.
+   * Archives a task safely: stops any active background run & delegations (saving a paused
+   * breakpoint checkpoint when running), dismisses pending handoffs, sets `archivedAt`, and
+   * closes idle session handles while preserving full history for later resume or review.
+   */
+  archiveTask(
+    taskRef: string,
+    reason?: string,
+  ): {
+    readonly task: Task;
+    readonly wasRunning: boolean;
+    readonly alreadyArchived: boolean;
+    readonly droppedFollowUps: readonly string[];
+    readonly cancelledDelegations: number;
+  } {
+    const task = this.planner.getTask(taskRef);
+    const alreadyArchived = Boolean(task.archivedAt);
+    const job = this.activeJobs.get(task.id);
+    const wasRunning = Boolean(job);
+    let droppedFollowUps: readonly string[] = [];
+
+    if (job) {
+      job.archived = true;
+      droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
+      this.activeJobs.delete(task.id);
+      job.controller.abort();
+      this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
+    }
+
+    const cancelledDelegations = this.delegations?.cancelDelegationsForTask(task.id) ?? 0;
+
+    if (
+      wasRunning &&
+      (task.status === 'running' || task.status === 'exploring' || task.status === 'planning')
+    ) {
+      this.orchestrator.pauseTask(task.id, reason?.trim() || 'Paused before archiving');
+    }
+
+    this.handoffs?.dismissForTask(task.id);
+    const archived = this.planner.archiveTask(task.id, {
+      ...(reason ? { reason } : {}),
+      actor: 'user',
+    });
+    void this.bridge.closeSession(archived.orchestratorSessionId).catch(() => {});
+
+    return {
+      task: archived,
+      wasRunning,
+      alreadyArchived,
+      droppedFollowUps,
+      cancelledDelegations,
+    };
+  }
+
+  /**
+   * Restores an archived task back to active lists without starting execution.
+   */
+  unarchiveTask(taskRef: string, reason?: string): Task {
+    return this.planner.unarchiveTask(taskRef, {
+      ...(reason ? { reason } : {}),
+      actor: 'user',
+    });
+  }
+
+  /**
+   * Permanently deletes an already-archived task along with its plans, subtasks, todos,
+   * checkpoints, transitions, and owned sessions. Refuses unarchived tasks to prevent misdeletion.
    */
   abortTask(taskRef: string): {
     readonly task: Task;
@@ -1607,6 +1681,11 @@ export class BackgroundTaskService {
     readonly cancelledDelegations: number;
   } {
     const task = this.planner.getTask(taskRef);
+    if (!task.archivedAt) {
+      throw new Error(
+        `Cannot delete unarchived task '${task.code}'. Archive it first (e.g. '$task archive ${task.code}' or 'orc task archive ${task.code}'), then delete it from the Task Archive page.`,
+      );
+    }
     const job = this.activeJobs.get(task.id);
     const wasRunning = Boolean(job);
     let droppedFollowUps: readonly string[] = [];

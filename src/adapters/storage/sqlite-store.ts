@@ -32,6 +32,7 @@ import {
   type Subtask,
   type SubtaskStatus,
   type Task,
+  type TaskArchiveFilter,
   type TaskCheckpoint,
   type TaskExecutionPolicy,
   TASK_QUICK_ACTION_KINDS,
@@ -433,6 +434,14 @@ const MIGRATIONS: readonly {
     skipIfColumnExists: { table: 'task_handoffs', column: 'quick_actions_json' },
     sql: `
       ALTER TABLE task_handoffs ADD COLUMN quick_actions_json TEXT NOT NULL DEFAULT '[]';
+    `,
+  },
+  {
+    version: 8,
+    skipIfColumnExists: { table: 'tasks', column: 'archived_at' },
+    sql: `
+      ALTER TABLE tasks ADD COLUMN archived_at TEXT;
+      CREATE INDEX IF NOT EXISTS idx_tasks_domain_archived ON tasks(domain_id, archived_at DESC, updated_at DESC);
     `,
   },
 ];
@@ -1011,6 +1020,7 @@ export class SqliteStore {
     const parsedPolicy = parseJson<Partial<TaskExecutionPolicy>>(row['policy_json']);
     const policy = normalizeStoredTaskPolicy(parsedPolicy, tier);
     const permissionMode = normalizePermissionMode(row['permission_mode']);
+    const archivedAt = asOptString(row['archived_at']);
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
@@ -1028,6 +1038,7 @@ export class SqliteStore {
       ...(originSessionId !== undefined ? { originSessionId } : {}),
       orchestratorSessionId: asString(row['orchestrator_session_id']),
       activePlanVersion: rawPlanVer === null || rawPlanVer === undefined ? null : asNumber(rawPlanVer),
+      ...(archivedAt !== undefined ? { archivedAt } : {}),
       createdAt: asString(row['created_at']),
       updatedAt: asString(row['updated_at']),
     };
@@ -1126,14 +1137,30 @@ export class SqliteStore {
     return this.getTaskById(trimmed);
   }
 
-  listTasks(domainId?: string): Task[] {
-    const rows = domainId
-      ? (this.db
-          .prepare('SELECT * FROM tasks WHERE domain_id = ? ORDER BY updated_at DESC')
-          .all(domainId) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare('SELECT * FROM tasks ORDER BY updated_at DESC')
-          .all() as Array<Record<string, unknown>>);
+  listTasks(
+    domainId?: string,
+    options?: { readonly archived?: TaskArchiveFilter },
+  ): Task[] {
+    const archived = options?.archived ?? 'exclude';
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (domainId) {
+      clauses.push('domain_id = ?');
+      params.push(domainId);
+    }
+    if (archived === 'exclude') {
+      clauses.push('archived_at IS NULL');
+    } else if (archived === 'only') {
+      clauses.push('archived_at IS NOT NULL');
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orderSql =
+      archived === 'only'
+        ? 'ORDER BY archived_at DESC, updated_at DESC'
+        : 'ORDER BY updated_at DESC';
+    const rows = this.db
+      .prepare(`SELECT * FROM tasks ${whereSql} ${orderSql}`)
+      .all(...params) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapTask(r));
   }
 
@@ -1150,6 +1177,7 @@ export class SqliteStore {
       readonly verificationSummary?: string | null;
       readonly cwd?: string;
       readonly activePlanVersion?: number | null;
+      readonly archivedAt?: string | null;
     },
   ): Task {
     const existing = this.getTaskById(id);
@@ -1177,12 +1205,19 @@ export class SqliteStore {
         : patch.verificationSummary !== undefined
           ? patch.verificationSummary
           : (existing.verificationSummary ?? null);
+    const nextArchivedAt =
+      patch.archivedAt === null
+        ? null
+        : patch.archivedAt !== undefined
+          ? patch.archivedAt
+          : (existing.archivedAt ?? null);
 
     this.db
       .prepare(`
         UPDATE tasks
         SET title = ?, problem = ?, status = ?, tier = ?, policy_json = ?, permission_mode = ?,
-            route_reason = ?, verification_summary = ?, cwd = ?, active_plan_version = ?, updated_at = ?
+            route_reason = ?, verification_summary = ?, cwd = ?, active_plan_version = ?,
+            archived_at = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
@@ -1196,6 +1231,7 @@ export class SqliteStore {
         nextVerification,
         patch.cwd ?? existing.cwd,
         nextPlanVer,
+        nextArchivedAt,
         now,
         id,
       );

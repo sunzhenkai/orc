@@ -164,7 +164,8 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       expect(app.handoffs.listPending('personal').map((h) => h.id)).toEqual([h2.id]);
       expect(app.store.getTaskHandoffById(h1.id)?.deliveryState).toBe('superseded');
 
-      // Deleting the task cascades cleanly with zero orphan handoffs
+      // Deleting the task (after archiving) cascades cleanly with zero orphan handoffs
+      app.backgroundTasks.archiveTask(t.id);
       app.backgroundTasks.abortTask(t.id);
       expect(app.handoffs.listPending('personal')).toHaveLength(0);
       expect(app.store.getTaskHandoffById(h2.id)).toBeUndefined();
