@@ -411,7 +411,7 @@ describe('S19: Herdr agent status reporting', () => {
       return { text: reply };
     });
 
-    const app = createOrcApp({ homeDir, bridge });
+    const app = createOrcApp({ orcHome: homeDir, homeDir, bridge });
     cleanups.push(async () => app.close());
 
     app.agents.addProvider({
@@ -519,7 +519,7 @@ describe('S19: Herdr agent status reporting', () => {
       return { text: reply };
     });
 
-    const app = createOrcApp({ homeDir, bridge });
+    const app = createOrcApp({ orcHome: homeDir, homeDir, bridge });
     cleanups.push(async () => app.close());
 
     app.agents.addProvider({

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { HarnessEvent, HarnessMessage, HarnessUsage } from 'harnix';
 import type {
   AgentExecutionPort,
@@ -125,11 +126,14 @@ export class ChatService {
   }
 
   getOrCreateLatestChatSession(domain: Domain, cwd?: string): Session {
-    const existing = this.store.listSessions(domain.id, 'chat')[0];
+    const targetCwd = this.domains.resolveCwd(domain, cwd);
+    const existing = this.store
+      .listSessions(domain.id, 'chat')
+      .find((session) => path.resolve(session.cwd) === targetCwd);
     if (existing) return existing;
     return this.createChatSession({
       domainSlug: domain.slug,
-      ...(cwd ? { cwd } : {}),
+      cwd: targetCwd,
     });
   }
 
@@ -158,11 +162,14 @@ export class ChatService {
   }
 
   getOrCreateOrchestratorSession(domain: Domain, cwd?: string): Session {
-    const existing = this.store.listSessions(domain.id, 'orchestrator')[0];
+    const targetCwd = this.domains.resolveCwd(domain, cwd);
+    const existing = this.store
+      .listSessions(domain.id, 'orchestrator')
+      .find((session) => path.resolve(session.cwd) === targetCwd);
     if (existing) return existing;
     return this.createOrchestratorSession({
       domainSlug: domain.slug,
-      ...(cwd ? { cwd } : {}),
+      cwd: targetCwd,
     });
   }
 
