@@ -588,7 +588,8 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           expect(rendered.length).toBeLessThanOrEqual(Math.max(16, Math.floor(rows * 0.88)));
           for (const line of rendered) {
             expect(visibleWidth(line)).toBeLessThanOrEqual(Math.max(64, Math.floor(cols * 0.92)));
-            expect(line).toContain(palette.modalBgCode);
+            expect(line).toContain(palette.backdropBgCode);
+            expect(line).not.toContain(palette.modalBgCode);
           }
         }
         term.sendInput('\x1b'); // Esc closes autocomplete without closing modal!
