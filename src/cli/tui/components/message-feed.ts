@@ -1,4 +1,10 @@
-import { Markdown, visibleWidth, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
+import {
+  Markdown,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+  type Component,
+} from '@mariozechner/pi-tui';
 import type { HarnessPlanEntry } from 'harnix';
 import type {
   BackgroundTaskLiveStream,
@@ -51,12 +57,18 @@ export interface AssistantFeedItem {
   readonly liveSource?: BackgroundTaskLiveStream;
 }
 
+export interface FeedTaskRef {
+  readonly code: string;
+  readonly title?: string;
+}
+
 export interface UserFeedItem {
   readonly kind: 'user';
   readonly id: string;
   readonly text: string;
   readonly attachedFiles?: readonly string[];
   readonly activatedSkills?: readonly string[];
+  readonly tasks?: readonly FeedTaskRef[];
   readonly mode: TrackMode;
 }
 
@@ -83,6 +95,48 @@ export interface NoticeFeedItem {
 export type FeedItem = UserFeedItem | AssistantFeedItem | ShellFeedItem | NoticeFeedItem;
 
 const mdTheme = buildMarkdownTheme();
+
+function normalizeFeedTaskRefs(tasks?: readonly FeedTaskRef[]): FeedTaskRef[] {
+  if (!tasks || tasks.length === 0) return [];
+  const seen = new Set<string>();
+  const out: FeedTaskRef[] = [];
+  for (const raw of tasks) {
+    const code = sanitizeInlineText(raw.code).trim();
+    if (!code) continue;
+    const key = code.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const title = raw.title ? sanitizeInlineText(raw.title).trim() : '';
+    out.push(title ? { code, title } : { code });
+  }
+  return out;
+}
+
+function formatUserTaskTag(tasks: readonly FeedTaskRef[] | undefined, width: number): string {
+  if (!tasks || tasks.length === 0) return '';
+  const maxShown = 3;
+  const shown = tasks.slice(0, maxShown);
+  const overflow = tasks.length - shown.length;
+  const perTitleMaxCols =
+    shown.length === 1
+      ? Math.max(12, Math.min(48, Math.floor(width * 0.45)))
+      : shown.length === 2
+        ? Math.max(10, Math.min(24, Math.floor(width * 0.24)))
+        : Math.max(8, Math.min(16, Math.floor(width * 0.16)));
+
+  const parts = shown.map((t) => {
+    const code = sanitizeInlineText(t.code).trim();
+    const rawTitle = t.title ? sanitizeInlineText(t.title).trim() : '';
+    const title =
+      rawTitle && visibleWidth(rawTitle) > perTitleMaxCols
+        ? truncateToWidth(rawTitle, perTitleMaxCols, '…', false)
+        : rawTitle;
+    if (!title) return palette.bold(palette.task(code));
+    return `${palette.bold(palette.task(code))}${palette.subtle(' · ')}${palette.muted(title)}`;
+  });
+  const overflowSuffix = overflow > 0 ? palette.subtle(` +${overflow}`) : '';
+  return ` ${palette.subtle('[')}${parts.join(palette.subtle(', '))}${overflowSuffix}${palette.subtle(']')}`;
+}
 
 function formatCompactJson(value: unknown, maxLen = 120): string {
   if (value === undefined || value === null) return '';
@@ -137,7 +191,9 @@ export class MessageFeedComponent implements Component {
     mode: TrackMode,
     attachedFiles?: readonly string[],
     activatedSkills?: readonly string[],
+    tasks?: readonly FeedTaskRef[],
   ): UserFeedItem {
+    const normalizedTasks = normalizeFeedTaskRefs(tasks);
     const item: UserFeedItem = {
       kind: 'user',
       id: this.nextId('usr'),
@@ -145,6 +201,7 @@ export class MessageFeedComponent implements Component {
       mode,
       ...(attachedFiles && attachedFiles.length > 0 ? { attachedFiles } : {}),
       ...(activatedSkills && activatedSkills.length > 0 ? { activatedSkills } : {}),
+      ...(normalizedTasks.length > 0 ? { tasks: normalizedTasks } : {}),
     };
     this.items.push(item);
     return item;
@@ -245,9 +302,14 @@ export class MessageFeedComponent implements Component {
     }
   }
 
-  private appendStoredMessage(msg: StoredMessage, mode: TrackMode): void {
+  private appendStoredMessage(
+    msg: StoredMessage,
+    mode: TrackMode,
+    resolveUserTasks?: (msg: StoredMessage) => readonly FeedTaskRef[] | undefined,
+  ): void {
     if (msg.role === 'user') {
-      this.addUserMessage(msg.content, mode);
+      const tasks = resolveUserTasks?.(msg);
+      this.addUserMessage(msg.content, mode, undefined, undefined, tasks);
     } else if (msg.role === 'assistant') {
       const totalTok =
         msg.usage?.totalTokens ??
@@ -272,7 +334,13 @@ export class MessageFeedComponent implements Component {
    * Appends newly persisted messages onto a restored feed snapshot without
    * duplicating a turn already rendered via an attached live background stream.
    */
-  appendHistoryMessages(messages: readonly StoredMessage[], mode: TrackMode): void {
+  appendHistoryMessages(
+    messages: readonly StoredMessage[],
+    mode: TrackMode,
+    options?: {
+      readonly resolveUserTasks?: (msg: StoredMessage) => readonly FeedTaskRef[] | undefined;
+    },
+  ): void {
     if (messages.length === 0) return;
 
     let startIdx = 0;
@@ -307,11 +375,18 @@ export class MessageFeedComponent implements Component {
     }
 
     for (const msg of messages.slice(startIdx)) {
-      this.appendStoredMessage(msg, mode);
+      this.appendStoredMessage(msg, mode, options?.resolveUserTasks);
     }
   }
 
-  loadHistory(messages: readonly StoredMessage[], mode: TrackMode, label?: string): void {
+  loadHistory(
+    messages: readonly StoredMessage[],
+    mode: TrackMode,
+    label?: string,
+    options?: {
+      readonly resolveUserTasks?: (msg: StoredMessage) => readonly FeedTaskRef[] | undefined;
+    },
+  ): void {
     this.clear();
     if (messages.length === 0) return;
 
@@ -326,7 +401,7 @@ export class MessageFeedComponent implements Component {
     }
 
     for (const msg of recent) {
-      this.appendStoredMessage(msg, mode);
+      this.appendStoredMessage(msg, mode, options?.resolveUserTasks);
     }
   }
 
@@ -424,6 +499,7 @@ export class MessageFeedComponent implements Component {
   private renderUser(item: UserFeedItem, width: number): string[] {
     const track = getTrackStyle(item.mode);
     const bar = track.border('┃');
+    const taskTag = formatUserTaskTag(item.tasks, width);
     const skillTag =
       item.activatedSkills && item.activatedSkills.length > 0
         ? ` ${palette.subtle('[')}${item.activatedSkills.map((s) => palette.skillToken(`${SKILL_INVOKE_PREFIX}${s}`)).join(palette.subtle(', '))}${palette.subtle(']')}`
@@ -434,7 +510,7 @@ export class MessageFeedComponent implements Component {
         : '';
 
     const lines: string[] = [
-      fitWidth(`${bar} ${track.accent(palette.bold('You'))}${skillTag}${attachTag}`, width),
+      fitWidth(`${bar} ${track.accent(palette.bold('You'))}${taskTag}${skillTag}${attachTag}`, width),
     ];
     const knownSkillSet = new Set(item.activatedSkills ?? []);
     const bodyWidth = Math.max(20, width - 4);
