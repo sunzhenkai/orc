@@ -31,6 +31,7 @@ export interface TaskSidebarState {
 
 export type TaskSidebarAction =
   | { readonly type: 'select_task'; readonly taskCode: string }
+  | { readonly type: 'resume_task'; readonly taskCode: string }
   | { readonly type: 'pause_task'; readonly taskCode: string }
   | { readonly type: 'abort_task'; readonly taskCode: string }
   | { readonly type: 'view_plan'; readonly taskCode: string }
@@ -268,6 +269,10 @@ export class TaskSidebarComponent implements Component, Focusable {
       this.onAction({ type: 'select_task', taskCode: selected.task.code });
       return;
     }
+    if (data === 'r' || data === 'R') {
+      this.onAction({ type: 'resume_task', taskCode: selected.task.code });
+      return;
+    }
     if (data === 'p' || data === 'P') {
       this.onAction({ type: 'pause_task', taskCode: selected.task.code });
       return;
@@ -448,7 +453,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         if (this.confirmAbortTaskCode) {
           lines.push(
             fitWidth(
-              palette.err(`Abort & delete ${this.confirmAbortTaskCode}? y/x yes · Esc no`),
+              palette.err(`Delete ${this.confirmAbortTaskCode}? y/x yes · Esc no`),
               innerWidth,
             ),
           );
@@ -525,7 +530,7 @@ export class TaskSidebarComponent implements Component, Focusable {
     const leftFooter = this.confirmAbortTaskCode
       ? palette.err(`y/x delete ${this.confirmAbortTaskCode} · Esc cancel`)
       : this.focused
-        ? palette.subtle('↵ use · p pause · x abort · u clear')
+        ? palette.subtle('↵ use · r resume · p pause · x rm')
         : palette.subtle('Ctrl+T hide');
 
     return renderPanel({

@@ -54,6 +54,7 @@ export interface BoardData {
 export type BoardAction =
   | { readonly type: 'close' }
   | { readonly type: 'tab_changed'; readonly tab: BoardTab }
+  | { readonly type: 'select_task'; readonly taskCode: string }
   | { readonly type: 'resume_task'; readonly taskCode: string }
   | { readonly type: 'pause_task'; readonly taskCode: string }
   | { readonly type: 'abort_task'; readonly taskCode: string }
@@ -285,6 +286,10 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       const row = this.data.tasks[this.selectedByTab.tasks];
       if (!row) return;
       if (matchesKey(data, 'enter')) {
+        this.onAction({ type: 'select_task', taskCode: row.task.code });
+        return;
+      }
+      if (data === 'r' || data === 'R') {
         this.onAction({ type: 'resume_task', taskCode: row.task.code });
         return;
       }
@@ -437,8 +442,8 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         }
       }
       const abortFooter = this.confirmAbortTaskCode
-        ? `${palette.err(`Abort & delete ${this.confirmAbortTaskCode}?`)}  ${palette.bold(palette.err('Y/X/Enter'))} ${palette.ink('confirm')}  ${palette.muted('Esc/N')} ${palette.subtle('cancel')}`
-        : `${palette.muted('Enter')} ${palette.ok('resume')}  ${palette.muted('P')} ${palette.subtle('pause')}  ${palette.muted('X')} ${palette.err('abort')}  ${palette.muted('V')} ${palette.subtle('plan')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`;
+        ? `${palette.err(`Delete ${this.confirmAbortTaskCode}?`)}  ${palette.bold(palette.err('Y/X/Enter'))} ${palette.ink('confirm')}  ${palette.muted('Esc/N')} ${palette.subtle('cancel')}`
+        : `${palette.muted('Enter')} ${palette.ok('use')}  ${palette.muted('R')} ${palette.ok('resume')}  ${palette.muted('P')} ${palette.subtle('pause')}  ${palette.muted('X')} ${palette.err('rm')}  ${palette.muted('V')} ${palette.subtle('plan')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`;
       return {
         lines: out,
         footer: abortFooter,
