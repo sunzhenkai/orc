@@ -150,7 +150,7 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
   const text = rawInput.trim();
   const title = extractSuggestedTaskTitle(text);
 
-  if (!text || text.startsWith('/') || text.startsWith('!') || READONLY_ROLE_PREFIX.test(text)) {
+  if (!text || text.startsWith('$') || text.startsWith('!') || READONLY_ROLE_PREFIX.test(text)) {
     return {
       classification: 'conversation',
       shouldAutoCreate: false,

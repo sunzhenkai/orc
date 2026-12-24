@@ -170,7 +170,7 @@ function flattenTodoTree(
 }
 
 /**
- * Interactive 3-tab Mission Board overlay (`Ctrl+B` or `/switch` -> Board):
+ * Interactive 3-tab Mission Board overlay (`Ctrl+B` or `$switch` -> Board):
  * - Tab 1: Tasks (lifecycle stage, subtask progress, checkpoint next action, resume/pause/plan)
  * - Tab 2: Todos (multi-level hierarchical step tree maintained by the `todos` Agent plugin)
  * - Tab 3: Workers (Task/Subtask ↔ Agent+Model binding & runtime status, reassign/attach/retry)

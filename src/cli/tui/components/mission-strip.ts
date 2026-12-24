@@ -92,38 +92,38 @@ function nextActionHint(
   attachedKey?: string,
   checkpoint?: TaskCheckpoint,
 ): string {
-  if (attachedKey) return 'Attached takeover · /done [summary] · /back';
+  if (attachedKey) return 'Attached takeover · $done [summary] · $back';
   if (task.status === 'blocked') {
     return checkpoint?.blockers[0]
       ? `Blocked: ${checkpoint.blockers[0]}`
-      : 'Task blocked · resolve blocker then /task status running';
+      : 'Task blocked · resolve blocker then $task status running';
   }
   if (task.status === 'verifying') {
-    return 'Verify acceptance criteria · /task complete <verification summary>';
+    return 'Verify acceptance criteria · $task complete <verification summary>';
   }
   if (task.status === 'completed') {
     return task.verificationSummary
       ? `Completed · ${task.verificationSummary.slice(0, 72)}`
-      : 'Task completed · /task exit to clear focus';
+      : 'Task completed · $task exit to clear focus';
   }
   if (checkpoint?.nextAction && (task.status === 'paused' || task.status === 'draft')) {
     return `Checkpoint v${checkpoint.version} (${checkpoint.stage}): ${checkpoint.nextAction}`;
   }
   if (task.policy.planMode === 'formal' && !plan) {
-    return 'Formal plan required · ask Orchestrator or run /plan · /task policy to adjust';
+    return 'Formal plan required · ask Orchestrator or run $plan · $task policy to adjust';
   }
-  if (plan && plan.status !== 'approved') return 'Ctrl+P review plan · /revise · /approve';
+  if (plan && plan.status !== 'approved') return 'Ctrl+P review plan · $revise · $approve';
   if (task.policy.executionMode === 'dag' && subtasks.length === 0) {
-    return 'DAG mode · ask Orchestrator to split & assign, or run /split';
+    return 'DAG mode · ask Orchestrator to split & assign, or run $split';
   }
   if (subtasks.length > 0) {
     const hasFailed = subtasks.some((s) => s.status === 'failed');
-    if (hasFailed) return 'Next: /retry <key> · /attach <key> · Ctrl+B workers';
+    if (hasFailed) return 'Next: $retry <key> · $attach <key> · Ctrl+B workers';
     const allDone = subtasks.every((s) => s.status === 'completed' || s.status === 'skipped');
-    if (allDone) return 'All subtasks done · /task exit to clear focus';
-    return 'Ctrl+B board · /run · /attach <key>';
+    if (allDone) return 'All subtasks done · $task exit to clear focus';
+    return 'Ctrl+B board · $run · $attach <key>';
   }
-  return `Policy ${formatTaskPolicyCompact(task.policy)} · converse with Orchestrator or /run · /task policy`;
+  return `Policy ${formatTaskPolicyCompact(task.policy)} · converse with Orchestrator or $run · $task policy`;
 }
 
 function renderTodoTreeRows(

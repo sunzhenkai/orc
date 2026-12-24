@@ -482,7 +482,7 @@ describe('S19: Herdr agent status reporting', () => {
     });
 
     // Switch to new session -> pane.report_agent_session
-    terminal.typeAndEnter('/new Fresh Herdr Session');
+    terminal.typeAndEnter('$new Fresh Herdr Session');
     await server.waitFor((reqs) => reqs.some((r) => r.method === 'pane.report_agent_session'));
     const sessionReport = server.requests.find((r) => r.method === 'pane.report_agent_session')!;
     expect(sessionReport.params['agent_session_id']).not.toBe(initialSessionId);
@@ -576,12 +576,12 @@ describe('S19: Herdr agent status reporting', () => {
       return idleReqs.length >= 2;
     });
 
-    input.write('/new Repl Session 2\n');
+    input.write('$new Repl Session 2\n');
     await server.waitFor((reqs) => reqs.some((r) => r.method === 'pane.report_agent_session'));
     const sessionReport = server.requests.find((r) => r.method === 'pane.report_agent_session')!;
     expect(sessionReport.params['resume_argv']).toContain('--plain');
 
-    input.write('/exit\n');
+    input.write('$exit\n');
     await replPromise;
     expect(server.requests.some((r) => r.method === 'pane.release_agent')).toBe(true);
   });

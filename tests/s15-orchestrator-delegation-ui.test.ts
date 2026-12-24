@@ -264,7 +264,7 @@ describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @counc
       }
 
       // 5. /role opens Role Studio FuzzyPickerModal listing all 6 roles
-      await ctrl.handleSubmit('/role');
+      await ctrl.handleSubmit('$role');
       expect(capturedOverlay).toBeInstanceOf(FuzzyPickerModal);
       const pickerText = stripAnsi((capturedOverlay as FuzzyPickerModal<unknown>).render(96).join('\n'));
       expect(pickerText).toContain('@orchestrator');
@@ -273,7 +273,7 @@ describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @counc
       ctrl.tui.hideOverlay();
 
       // 6. /board workers displays recorded @council and @explorer delegations
-      await ctrl.handleSubmit('/board workers');
+      await ctrl.handleSubmit('$board workers');
       expect(capturedOverlay).toBeInstanceOf(BoardOverlayComponent);
       const boardText = stripAnsi((capturedOverlay as BoardOverlayComponent).render(108).join('\n'));
       expect(boardText).toContain('@council');

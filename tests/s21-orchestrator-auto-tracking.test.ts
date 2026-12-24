@@ -538,7 +538,7 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
       }) as typeof ctrl.tui.showOverlay;
 
       ctrl.tui.start();
-      await ctrl.handleSubmit('/switch orchestrator');
+      await ctrl.handleSubmit('$switch orchestrator');
       await ctrl.handleSubmit(
         '1. 实现新的任务状态机和 SQLite 迁移；2. 接入 TUI 看板和 CLI 验收测试',
       );
@@ -557,7 +557,7 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
       }
 
       // Open Board -> verify tier badge & auto indicator fit within 84 & 124 cols
-      await ctrl.handleSubmit('/board tasks');
+      await ctrl.handleSubmit('$board tasks');
       expect(capturedBoard).toBeDefined();
       for (const width of [84, 124]) {
         const bLines = capturedBoard!.render(width);
@@ -570,8 +570,8 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
       expect(boardText).toContain('[C]');
       ctrl.tui.hideOverlay();
 
-      // Toggle /task auto off
-      await ctrl.handleSubmit('/task auto off');
+      // Toggle $task auto off
+      await ctrl.handleSubmit('$task auto off');
       expect(app.getUiPreferences().autoTrackOrchestratorTasks).toBe(false);
 
       ctrl.stop();

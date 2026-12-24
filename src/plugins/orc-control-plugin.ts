@@ -3,30 +3,38 @@ import type { AgentPlugin, RegisteredPluginTool } from './types.js';
 const FORBIDDEN_LIVE_COMMANDS = new Set(['exit', 'quit']);
 
 const READONLY_COMMAND_PREFIXES: readonly string[] = [
-  '/help',
-  '/doctor',
-  '/context list',
-  '/domain list',
-  '/session list',
-  '/sessions',
-  '/task list',
-  '/task show',
-  '/subtasks',
-  '/logs',
-  '/agent list',
-  '/agents',
-  '/role list',
-  '/role show',
-  '/role council list',
-  '/role council show',
-  '/roles',
-  '/provider list',
-  '/board',
+  '$help',
+  '$doctor',
+  '$context list',
+  '$domain list',
+  '$session list',
+  '$sessions',
+  '$task list',
+  '$task show',
+  '$subtasks',
+  '$logs',
+  '$agent list',
+  '$agents',
+  '$role list',
+  '$role show',
+  '$role council list',
+  '$role council show',
+  '$roles',
+  '$provider list',
+  '$board',
 ];
 
+export function normalizeOrcCommand(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('$')) return trimmed;
+  if (trimmed.startsWith('/')) return `$${trimmed.slice(1)}`;
+  return `$${trimmed}`;
+}
+
 export function isReadOnlyOrcSlashCommand(raw: string): boolean {
-  const normalized = raw.trim().replace(/\s+/gu, ' ').toLowerCase();
-  if (!normalized.startsWith('/')) return false;
+  const normalized = normalizeOrcCommand(raw).replace(/\s+/gu, ' ').toLowerCase();
+  if (!normalized.startsWith('$')) return false;
   return READONLY_COMMAND_PREFIXES.some(
     (prefix) => normalized === prefix || normalized.startsWith(`${prefix} `),
   );
@@ -50,7 +58,7 @@ export function createOrcControlPlugin(): AgentPlugin {
         '## Live orc Process Control (`orc_get_state`, `orc_exec_command`)',
         'You can inspect and control the currently running `orc` process directly:',
         '- Call `orc_get_state` to inspect active mode, domain, tasks, workers, agent/model, and todo progress.',
-        '- Call `orc_exec_command` with an `orc` slash command (e.g. `/switch orchestrator`, `/board workers`, `/domain use work`, `/agent opencode`, `/model <id>`, `/think high`, `/output minimal`, `/task list`, `/doctor`) whenever the user asks you to operate `orc` itself.',
+        '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$switch orchestrator`, `$board workers`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$task list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
       ].join('\n');
     },
 
@@ -85,13 +93,13 @@ export function createOrcControlPlugin(): AgentPlugin {
         tier: 'side_effect',
         name: 'orc_exec_command',
         description:
-          'Execute an orc slash command directly in the current running orc process (updates live TUI state immediately). Examples: "/switch orchestrator", "/board workers", "/domain use work", "/model gpt-4o", "/think high", "/output minimal", "/task list", "/doctor".',
+          'Execute an orc built-in command directly in the current running orc process (updates live TUI state immediately). Examples: "$switch orchestrator", "$board workers", "$domain use work", "$model gpt-4o", "$think high", "$output minimal", "$task list", "$doctor".',
         parameters: {
           type: 'object',
           properties: {
             command: {
               type: 'string',
-              description: 'Slash command to execute in the live orc process (must start with "/")',
+              description: 'Built-in command to execute in the live orc process (must start with "$")',
             },
           },
           required: ['command'],
@@ -104,7 +112,7 @@ export function createOrcControlPlugin(): AgentPlugin {
           if (!raw) {
             return { content: 'Missing required argument: command', isError: true };
           }
-          const normalized = raw.startsWith('/') ? raw : `/${raw}`;
+          const normalized = normalizeOrcCommand(raw);
           const head = normalized.slice(1).split(/\s+/u)[0]?.toLowerCase() ?? '';
           if (!head || FORBIDDEN_LIVE_COMMANDS.has(head)) {
             return {

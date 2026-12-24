@@ -100,7 +100,7 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       }) as typeof ctrl.tui.showOverlay;
 
       ctrl.tui.start();
-      await ctrl.handleSubmit('/switch');
+      await ctrl.handleSubmit('$switch');
       expect(capturedModal).toBeDefined();
       const switcherText = stripAnsi(capturedModal!.render(96).join('\n'));
       expect(switcherText).toContain('Switch Mode');
@@ -114,7 +114,7 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(switcherText).not.toContain('Seeded Task');
 
       ctrl.tui.hideOverlay();
-      await ctrl.handleSubmit('/switch orchestrator');
+      await ctrl.handleSubmit('$switch orchestrator');
       expect(ctrl.getConversationMode()).toBe('orchestrator');
       expect(app1.getUiPreferences().workMode).toBe('orchestrator');
       ctrl.stop();
@@ -160,7 +160,7 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
         subtaskKeys: [],
         providerIds: ['openai'],
       });
-      const chatSuggestions = await acChat.getSuggestions(['/'], 0, 1, {
+      const chatSuggestions = await acChat.getSuggestions(['$'], 0, 1, {
         signal: new AbortController().signal,
       });
       const chatNames = (chatSuggestions?.items ?? []).map((i) => i.value);
@@ -192,7 +192,7 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
         subtaskKeys: ['S1'],
         providerIds: ['openai'],
       });
-      const orchSuggestions = await acChat.getSuggestions(['/'], 0, 1, {
+      const orchSuggestions = await acChat.getSuggestions(['$'], 0, 1, {
         signal: new AbortController().signal,
       });
       const orchNames = (orchSuggestions?.items ?? []).map((i) => i.value);
@@ -213,7 +213,7 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       }) as typeof ctrl.tui.showOverlay;
 
       ctrl.tui.start();
-      await ctrl.handleSubmit('/model');
+      await ctrl.handleSubmit('$model');
       expect(capturedModal).toBeDefined();
       const modelText = stripAnsi(capturedModal!.render(96).join('\n'));
       expect(modelText).toContain('gpt-4o');
@@ -223,8 +223,8 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       ctrl.tui.hideOverlay();
 
       // Legacy compatibility aliases still execute cleanly
-      await ctrl.handleSubmit('/agents');
-      await ctrl.handleSubmit('/session list');
+      await ctrl.handleSubmit('$agents');
+      await ctrl.handleSubmit('$session list');
       const feedText = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(feedText).toContain('Configured Harnesses & Agents');
       expect(feedText).toContain('Sessions (personal');
@@ -259,7 +259,7 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
         },
         ctx,
       );
-      await tools.get('orc_exec_command')!.execute({ command: '/think high' }, ctx);
+      await tools.get('orc_exec_command')!.execute({ command: '$think high' }, ctx);
       return { text: 'Done auditing.' };
     });
 
@@ -373,7 +373,7 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(attachedRender).toContain(`${task.code}/S1 [attach]`);
 
       // Also test Board Tasks tab 'Enter' breakpoint-resume flow
-      await ctrl.handleSubmit('/board tasks');
+      await ctrl.handleSubmit('$board tasks');
       expect(capturedBoard).toBeDefined();
       capturedBoard!.handleInput('\r');
       expect(ctrl.tui.hasOverlay()).toBe(false);

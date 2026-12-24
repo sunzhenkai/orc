@@ -138,7 +138,7 @@ export class LaunchDeckComponent implements Component {
     const colTasks: string[] = [palette.bold(palette.task('ACTIVE TASKS'))];
     if (openTasks.length === 0) {
       colTasks.push(palette.subtle('No active tasks in this domain'));
-      colTasks.push(`${palette.muted('/promote')} ${palette.subtle('or')} ${palette.muted('/task new')}`);
+      colTasks.push(`${palette.muted('$promote')} ${palette.subtle('or')} ${palette.muted('$task new')}`);
       colTasks.push(palette.subtle('to enter 4-section plan + DAG flow'));
     } else {
       for (const task of openTasks) {
@@ -192,15 +192,16 @@ export class LaunchDeckComponent implements Component {
 
     const shortcuts = fitPrioritySegments(
       [
-        { id: 'slash', priority: 0, full: `${palette.muted('/')} ${palette.subtle('cmds')}` },
-        { id: 'at', priority: 1, full: `${palette.muted('@')} ${palette.subtle('files')}` },
-        { id: 'bang', priority: 2, full: `${palette.muted('!')} ${palette.subtle('shell')}` },
-        { id: 'sidebar', priority: 3, full: `${palette.muted('Ctrl+T')} ${palette.subtle('tasks')}` },
-        { id: 'mode', priority: 4, full: `${palette.muted('Ctrl+K')} ${palette.subtle('mode')}` },
-        { id: 'board', priority: 5, full: `${palette.muted('Ctrl+B')} ${palette.subtle('board')}` },
-        { id: 'agent', priority: 6, full: `${palette.muted('Ctrl+G')} ${palette.subtle('agent')}` },
-        { id: 'model', priority: 7, full: `${palette.muted('Ctrl+L')} ${palette.subtle('model')}` },
-        { id: 'think', priority: 8, full: `${palette.muted('Shift+Tab')} ${palette.subtle('think')}` },
+        { id: 'cmd', priority: 0, full: `${palette.muted('$')} ${palette.subtle('cmds')}` },
+        { id: 'skill', priority: 1, full: `${palette.muted('/')} ${palette.subtle('skills')}` },
+        { id: 'at', priority: 2, full: `${palette.muted('@')} ${palette.subtle('files')}` },
+        { id: 'bang', priority: 3, full: `${palette.muted('!')} ${palette.subtle('shell')}` },
+        { id: 'sidebar', priority: 4, full: `${palette.muted('Ctrl+T')} ${palette.subtle('tasks')}` },
+        { id: 'mode', priority: 5, full: `${palette.muted('Ctrl+K')} ${palette.subtle('mode')}` },
+        { id: 'board', priority: 6, full: `${palette.muted('Ctrl+B')} ${palette.subtle('board')}` },
+        { id: 'agent', priority: 7, full: `${palette.muted('Ctrl+G')} ${palette.subtle('agent')}` },
+        { id: 'model', priority: 8, full: `${palette.muted('Ctrl+L')} ${palette.subtle('model')}` },
+        { id: 'think', priority: 9, full: `${palette.muted('Shift+Tab')} ${palette.subtle('think')}` },
       ],
       Math.max(8, safeWidth - 6),
       '  ',
@@ -233,7 +234,7 @@ export class LaunchDeckComponent implements Component {
       if (diagnostics.items.length > visibleItems.length) {
         lines.push(
           fitWidth(
-            `  ${palette.subtle(`… +${diagnostics.items.length - visibleItems.length} more — run /doctor for full report`)}`,
+            `  ${palette.subtle(`… +${diagnostics.items.length - visibleItems.length} more — run $doctor for full report`)}`,
             safeWidth,
           ),
         );

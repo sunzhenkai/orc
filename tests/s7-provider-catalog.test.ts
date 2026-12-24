@@ -215,7 +215,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
         return origShow(comp, opts);
       }) as typeof ctrl.tui.showOverlay;
 
-      await ctrl.handleSubmit('/model');
+      await ctrl.handleSubmit('$model');
       expect(capturedModal).toBeDefined();
       const rawModalLines = capturedModal!.render(96);
       const modalText = stripAnsi(rawModalLines.join('\n'));
@@ -235,7 +235,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
 
       // Switch to 3rd-party provider via `/provider add deepseek`
       ctrl.tui.hideOverlay();
-      await ctrl.handleSubmit('/provider add deepseek');
+      await ctrl.handleSubmit('$provider add deepseek');
       expect(app.agents.getActiveProviderId()).toBe('deepseek');
 
       // Composer dock should now show context window denominator (128.0k)
@@ -328,14 +328,14 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       ctrl.tui.hideOverlay();
 
       // 2. One-click connect via `/agent opencode` auto-syncs into settings & switches active agent
-      await ctrl.handleSubmit('/agent opencode');
+      await ctrl.handleSubmit('$agent opencode');
       const settings = app.agents.getHarnixSettings();
       expect(settings.defaultKind).toBe('acp');
       expect(settings.acp.agents['opencode']?.enabled).toBe(true);
 
       // 3. Ctrl+L now opens ACP-specific Model Picker probed from opencode
       capturedModal = undefined;
-      await ctrl.handleSubmit('/model');
+      await ctrl.handleSubmit('$model');
       expect(capturedModal).toBeDefined();
       const modelPickerText = stripAnsi(capturedModal!.render(100).join('\n'));
       expect(modelPickerText).toContain('Select Model (acp:opencode)');
@@ -344,7 +344,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       ctrl.tui.hideOverlay();
 
       // 4. Bare `/model fake-model-b` switches model on active acp:opencode
-      await ctrl.handleSubmit('/model fake-model-b');
+      await ctrl.handleSubmit('$model fake-model-b');
       const dockText = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(dockText).toContain('acp:opencode@fake-model-b');
 
@@ -418,14 +418,14 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
         return origShow(comp, opts);
       }) as typeof ctrl.tui.showOverlay;
 
-      await ctrl.handleSubmit('/agent antigravity');
+      await ctrl.handleSubmit('$agent antigravity');
       const settings = app.agents.getHarnixSettings();
       expect(settings.defaultKind).toBe('acp');
       expect(settings.acp.defaultAgentId).toBe('antigravity');
       expect(settings.acp.agents['antigravity']?.enabled).toBe(true);
       expect(settings.acp.agents['antigravity']?.args).toEqual(['acp']);
 
-      await ctrl.handleSubmit('/model');
+      await ctrl.handleSubmit('$model');
       expect(capturedModal).toBeDefined();
       const modelPickerText = stripAnsi(capturedModal!.render(100).join('\n'));
       expect(modelPickerText).toContain('Select Model (acp:antigravity)');

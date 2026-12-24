@@ -121,10 +121,10 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       );
       expect(treeRes.isError).toBe(false);
 
-      const cmdRes = await execCmd!.execute({ command: '/switch orchestrator' }, ctx);
+      const cmdRes = await execCmd!.execute({ command: '$switch orchestrator' }, ctx);
       expect(cmdRes.isError).toBe(false);
 
-      const blockedExit = await execCmd!.execute({ command: '/exit' }, ctx);
+      const blockedExit = await execCmd!.execute({ command: '$exit' }, ctx);
       expect(blockedExit.isError).toBe(true);
 
       return { text: 'Updated todos and switched mode.' };
@@ -161,7 +161,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
         },
         async executeCommand(command) {
           executedCommands.push(command);
-          if (command === '/switch orchestrator') workMode = 'orchestrator';
+          if (command === '$switch orchestrator') workMode = 'orchestrator';
           return { ok: true, output: `Executed ${command}`, stateChanged: true };
         },
         onTodosChanged() {
@@ -175,7 +175,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
         processControl,
       });
 
-      expect(executedCommands).toEqual(['/switch orchestrator']);
+      expect(executedCommands).toEqual(['$switch orchestrator']);
       expect(workMode).toBe('orchestrator');
       expect(todoChangedCount).toBe(1);
       const snap = app.todos.getTree('session', session.id);
@@ -210,7 +210,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       expect(
         (
           await askHandler(
-            { requestId: '3', toolName: 'orc_exec_command', input: { command: '/doctor' } },
+            { requestId: '3', toolName: 'orc_exec_command', input: { command: '$doctor' } },
             signal,
           )
         ).outcome,
@@ -221,7 +221,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       expect(
         (
           await askHandler(
-            { requestId: '4', toolName: 'orc_exec_command', input: { command: '/switch orchestrator' } },
+            { requestId: '4', toolName: 'orc_exec_command', input: { command: '$switch orchestrator' } },
             signal,
           )
         ).outcome,
@@ -237,7 +237,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       expect(
         (
           await roHandler(
-            { requestId: '6', toolName: 'orc_exec_command', input: { command: '/switch orchestrator' } },
+            { requestId: '6', toolName: 'orc_exec_command', input: { command: '$switch orchestrator' } },
             signal,
           )
         ).outcome,
@@ -270,7 +270,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
         todosSummary: { scopeType: 'session', scopeId: session.id, total: 0, completed: 0, inProgress: 0 },
       }),
       async executeCommand(command) {
-        if (command === '/switch orchestrator') mode = 'orchestrator';
+        if (command === '$switch orchestrator') mode = 'orchestrator';
         return { ok: true, output: `OK:${command}`, stateChanged: true };
       },
       onTodosChanged: () => {
@@ -338,7 +338,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
           jsonrpc: '2.0',
           id: 4,
           method: 'tools/call',
-          params: { name: 'orc_exec_command', arguments: { command: '/switch orchestrator' } },
+          params: { name: 'orc_exec_command', arguments: { command: '$switch orchestrator' } },
         },
         url,
         ipc.token,
@@ -366,9 +366,9 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       expect(JSON.parse(outBuf.trim())).toEqual({ jsonrpc: '2.0', id: 10, result: {} });
 
       // 4. `orc ctl` fallback calls live process cleanly (read-only command skips prompt)
-      const ctlRes = await callLiveOrcCommand('/domain list', { ipcUrl: url, ipcToken: ipc.token });
+      const ctlRes = await callLiveOrcCommand('$domain list', { ipcUrl: url, ipcToken: ipc.token });
       expect(ctlRes.ok).toBe(true);
-      expect(ctlRes.content).toContain('OK:/domain list');
+      expect(ctlRes.content).toContain('OK:$domain list');
     } finally {
       await ipc.close();
       await app.close();

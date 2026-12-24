@@ -520,7 +520,7 @@ export class ChatService {
   }
 
   /**
-   * Builds a compact transcript summary from a chat session for /promote into a structured task.
+   * Builds a compact transcript summary from a chat session for $promote into a structured task.
    */
   buildPromotionProblemSummary(sessionId: string): string {
     const messages = this.store.listMessages(sessionId);

@@ -402,12 +402,12 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       subtaskKeys: [],
       providerIds: [],
     });
-    const cmdSug = await provider.getSuggestions(['/out'], 0, 4, {
+    const cmdSug = await provider.getSuggestions(['$out'], 0, 4, {
       signal: new AbortController().signal,
     });
     expect(cmdSug?.items.some((i) => i.value === 'output')).toBe(true);
 
-    const argSug = await provider.getSuggestions(['/output '], 0, 8, {
+    const argSug = await provider.getSuggestions(['$output '], 0, 8, {
       signal: new AbortController().signal,
     });
     expect(argSug?.items.map((i) => i.value)).toEqual(['standard', 'minimal']);
@@ -432,7 +432,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       expect(stripAnsi(ctrl.composer.render(128).join('\n'))).toContain('out:std');
 
       // Toggle without arg -> minimal
-      await ctrl.handleSubmit('/output');
+      await ctrl.handleSubmit('$output');
       expect(ctrl.getOutputMode()).toBe('minimal');
       expect(app1.getUiPreferences().outputMode).toBe('minimal');
       expect(stripAnsi(ctrl.composer.render(128).join('\n'))).toContain('out:min');
@@ -456,29 +456,29 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
 
       // Agent live control via orc_exec_command can switch outputMode immediately
       const switchRes = await execCmdTool!.execute(
-        { command: '/output standard' },
+        { command: '$output standard' },
         { signal: new AbortController().signal },
       );
       expect(switchRes.isError).toBe(false);
       expect(ctrl.getOutputMode()).toBe('standard');
       await execCmdTool!.execute(
-        { command: '/output minimal' },
+        { command: '$output minimal' },
         { signal: new AbortController().signal },
       );
       expect(ctrl.getOutputMode()).toBe('minimal');
 
       // Invalid arg leaves mode unchanged
-      await ctrl.handleSubmit('/output bogus');
+      await ctrl.handleSubmit('$output bogus');
       expect(ctrl.getOutputMode()).toBe('minimal');
 
       // Chinese alias switches back to standard
-      await ctrl.handleSubmit('/output 标准');
+      await ctrl.handleSubmit('$output 标准');
       expect(ctrl.getOutputMode()).toBe('standard');
       expect(app1.getUiPreferences().outputMode).toBe('standard');
       expect(stripAnsi(ctrl.composer.render(128).join('\n'))).toContain('out:std');
 
       // Switch to minimal before stopping to verify persistence on next launch
-      await ctrl.handleSubmit('/output 极简');
+      await ctrl.handleSubmit('$output 极简');
       expect(ctrl.getOutputMode()).toBe('minimal');
       ctrl.stop();
     } finally {

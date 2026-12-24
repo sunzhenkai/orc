@@ -16,7 +16,7 @@ const TABS = [
 const mdTheme = buildMarkdownTheme();
 
 /**
- * 4-Section Structured Plan Reviewer overlay (Ctrl+P / /plan show).
+ * 4-Section Structured Plan Reviewer overlay (Ctrl+P / $plan show).
  */
 export class PlanViewerComponent implements Component, HeightAwareOverlay {
   private activeTab = 0;

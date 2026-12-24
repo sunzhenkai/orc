@@ -225,8 +225,8 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       expect(rendered).toContain('Checking workspace file reference.');
 
       // 5. Promote chat -> Task, generate plan, open Ctrl+P PlanViewer and press 'a' to approve
-      await ctrl.handleSubmit('/promote Rate Limiter');
-      await ctrl.handleSubmit('/plan');
+      await ctrl.handleSubmit('$promote Rate Limiter');
+      await ctrl.handleSubmit('$plan');
       rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
       expect(rendered).toContain('Plan v1');
 
@@ -246,12 +246,12 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
         title: 'Implement middleware',
         objective: 'Write limiter',
       });
-      await ctrl.handleSubmit('/attach S1');
+      await ctrl.handleSubmit('$attach S1');
       rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
       expect(rendered).toContain('S1');
       expect(rendered).toContain('[attach]');
 
-      await ctrl.handleSubmit('/done Middleware implemented');
+      await ctrl.handleSubmit('$done Middleware implemented');
       const subs = app.orchestrator.listSubtasks(tasks[0]!.code);
       expect(subs[0]?.status).toBe('completed');
 
@@ -267,7 +267,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       term.sendInput('\x1b');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
-      for (const ch of '/clear') term.sendInput(ch);
+      for (const ch of '$clear') term.sendInput(ch);
       term.sendInput('\r');
       await new Promise((r) => setTimeout(r, 20));
       expect(ctrl.tui.hasOverlay()).toBe(false);

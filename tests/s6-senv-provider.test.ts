@@ -195,7 +195,7 @@ describe('senv AI provider integration', () => {
           setProgress() {},
         },
       });
-      await ctrl.handleSubmit('/senv sync gateway');
+      await ctrl.handleSubmit('$senv sync gateway');
       expect(app.agents.getProvider('senv-gateway')?.defaultModel).toBe('deepseek-chat');
       expect(app.agents.getProvider('senv-anthropic-hub')).toBeUndefined();
       ctrl.stop();

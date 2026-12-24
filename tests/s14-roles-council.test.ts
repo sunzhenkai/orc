@@ -273,7 +273,7 @@ describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Cou
       seedProvidersAndAcp(app);
       // 0 seats error gives actionable config instructions
       await expect(app.delegations.runCouncil('test zero seats', { cwd: dir })).rejects.toThrow(
-        '/role council add',
+        '$role council add',
       );
 
       // 3 seats on same ACP agent (maxConcurrentSessions = 2) -> peak must be <= 2!
