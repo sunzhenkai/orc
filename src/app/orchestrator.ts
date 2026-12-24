@@ -604,6 +604,14 @@ export class Orchestrator {
       const summary = extractSummaryFromOutput(res.reply.content);
       const artifacts = extractArtifactsFromOutput(res.reply.content);
 
+      if (!this.store.getTaskById(task.id)) {
+        return {
+          task,
+          subtasks: [],
+          failedKeys: [],
+        };
+      }
+
       const finalTask = options.signal?.aborted
         ? this.planner.transitionTask(task.id, 'paused', {
             reason: 'Direct execution aborted by signal',
@@ -648,6 +656,13 @@ export class Orchestrator {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (!this.store.getTaskById(task.id)) {
+        return {
+          task,
+          subtasks: [],
+          failedKeys: [],
+        };
+      }
       const failedTask = this.planner.transitionTask(task.id, 'failed', {
         reason: `Direct execution failed: ${message}`,
         actor: 'system',
@@ -775,6 +790,14 @@ export class Orchestrator {
       if (batchHadFailure && !continueOnError) {
         break;
       }
+    }
+
+    if (!this.store.getTaskById(task.id)) {
+      return {
+        task,
+        subtasks: [],
+        failedKeys,
+      };
     }
 
     const finalSubtasks = this.store.listSubtasks(task.id);

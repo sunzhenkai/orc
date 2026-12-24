@@ -1150,6 +1150,75 @@ export class SqliteStore {
     return this.getTaskById(id)!;
   }
 
+  deleteTask(id: string): { readonly deleted: boolean; readonly ownedSessionIds: readonly string[] } {
+    const existing = this.getTaskById(id);
+    if (!existing) {
+      return { deleted: false, ownedSessionIds: [] };
+    }
+
+    const ownedSessionIds = new Set<string>();
+    if (existing.orchestratorSessionId) {
+      ownedSessionIds.add(existing.orchestratorSessionId);
+    }
+    const subtaskRows = this.db
+      .prepare('SELECT session_id FROM subtasks WHERE task_id = ?')
+      .all(id) as Array<{ session_id: string }>;
+    for (const row of subtaskRows) {
+      if (row.session_id) ownedSessionIds.add(row.session_id);
+    }
+    const ownedSessionRows = this.db
+      .prepare("SELECT id FROM sessions WHERE task_id = ? AND kind IN ('task_orchestrator', 'subtask')")
+      .all(id) as Array<{ id: string }>;
+    for (const row of ownedSessionRows) {
+      if (row.id) ownedSessionIds.add(row.id);
+    }
+
+    const now = nowIso();
+    this.db.exec('BEGIN;');
+    try {
+      // Unlink main chat/orchestrator sessions pointing to this task (never delete main sessions)
+      this.db
+        .prepare("UPDATE sessions SET task_id = NULL, updated_at = ? WHERE task_id = ? AND kind IN ('chat', 'orchestrator')")
+        .run(now, id);
+
+      // Remove task-scoped todos and any session-scoped todos on task-owned sessions
+      this.db
+        .prepare("DELETE FROM task_todos WHERE scope_type = 'task' AND scope_id = ?")
+        .run(id);
+      for (const sid of ownedSessionIds) {
+        this.db
+          .prepare("DELETE FROM task_todos WHERE scope_type = 'session' AND scope_id = ?")
+          .run(sid);
+      }
+
+      // Remove delegations linked to this task
+      this.db.prepare('DELETE FROM role_delegations WHERE task_id = ?').run(id);
+
+      // Unlink runs on non-owned sessions (runs on owned sessions cascade-delete below)
+      this.db
+        .prepare('UPDATE runs SET task_id = NULL, subtask_id = NULL WHERE task_id = ?')
+        .run(id);
+
+      // Delete the task (cascades task_plans, subtasks, task_checkpoints, task_transitions)
+      this.db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+
+      // Delete task-owned sessions (cascades their messages, runs, run_events)
+      for (const sid of ownedSessionIds) {
+        this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sid);
+      }
+
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+
+    return {
+      deleted: true,
+      ownedSessionIds: [...ownedSessionIds],
+    };
+  }
+
   recordTaskTransition(input: {
     readonly taskId: string;
     readonly fromStatus: TaskStatus;

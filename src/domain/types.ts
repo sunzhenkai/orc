@@ -68,6 +68,14 @@ export {
   type TaskIntakeClassification,
   type TaskIntakeConfidence,
 } from './task-intake.js';
+export {
+  resolveTaskQueryFromList,
+  scoreTaskCandidate,
+  searchTaskCandidates,
+  type TaskQueryResolution,
+  type TaskSearchCandidate,
+  type TaskSearchMatch,
+} from './task-search.js';
 
 export type {
   CouncilConfig,

@@ -809,11 +809,19 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('list')
     .description('List tasks in current (or specified / all) domain')
     .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-q, --query <query>', 'Fuzzy filter by code, title, problem, status, or tier')
     .option('--all', 'List tasks across all domains')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
-        const tasks = app.planner.listTasks(opts.domain, Boolean(opts.all));
+        const tasks = opts.query
+          ? app.planner
+              .searchTasks(String(opts.query), {
+                ...(opts.domain ? { domainSlug: opts.domain } : {}),
+                allDomains: Boolean(opts.all),
+              })
+              .map((m) => m.item)
+          : app.planner.listTasks(opts.domain, Boolean(opts.all));
         if (opts.json) {
           printJson({ tasks });
           return;
@@ -913,11 +921,15 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   taskCmd
     .command('show <taskRef>')
-    .description('Show task overview, active plan, and subtasks')
+    .description('Show task overview, active plan, and subtasks (supports exact code or unique fuzzy query)')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {
       await withApp(async (app) => {
-        const overview = app.orchestrator.getOverview(taskRef);
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const overview = app.orchestrator.getOverview(resolved.id);
         if (opts.json) {
           printJson(overview);
           return;
@@ -1052,6 +1064,101 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         process.stdout.write(
           `${fmt.green(`Completed task ${completed.code}`)}${completed.verificationSummary ? `: ${completed.verificationSummary}` : ''}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('abort <taskRef>')
+    .aliases(['delete', 'rm'])
+    .description('Abort (stop if running) and permanently delete a task and its plans, subtasks, todos & checkpoints')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const res = app.backgroundTasks.abortTask(resolved.id);
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Aborted & deleted task ${res.task.code}`)}: ${res.task.title}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('cancel <taskRef>')
+    .description('Mark a task cancelled while keeping its history')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .option('-r, --reason <text>', 'Cancellation reason')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const res = app.backgroundTasks.cancelTask(
+          resolved.id,
+          opts.reason ? String(opts.reason) : undefined,
+        );
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Cancelled task ${res.task.code}`)}: ${res.task.title}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('rename <taskRef> <title>')
+    .description('Rename a task title')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, title: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const updated = app.planner.renameTask(resolved.id, title);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Renamed task ${updated.code}`)} -> ${updated.title}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('prune')
+    .alias('clean')
+    .description('Delete all completed and cancelled tasks in the current (or specified) domain')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--all', 'Also delete failed tasks')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const deleted = app.backgroundTasks.pruneClosedTasks({
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          includeFailed: Boolean(opts.all),
+        });
+        if (opts.json) {
+          printJson({ deleted, count: deleted.length });
+          return;
+        }
+        if (deleted.length === 0) {
+          process.stdout.write(`${fmt.dim('(No closed tasks to prune)')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Pruned ${deleted.length} task(s):`)} ${deleted.map((t) => t.code).join(', ')}\n`,
         );
       });
     });

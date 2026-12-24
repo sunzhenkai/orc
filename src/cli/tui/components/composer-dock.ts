@@ -18,6 +18,7 @@ import {
   isCommandAutocompleteItem,
   isRoleAutocompleteItem,
   isSkillAutocompleteItem,
+  shouldAutoSubmitAutocompleteItem,
 } from '../commands.js';
 import { getSpinnerFrame, TASK_SPINNER_FRAMES } from '../task-status-icons.js';
 import {
@@ -362,21 +363,40 @@ export class ComposerDockComponent implements Component, Focusable {
   handleInput(data: string): void {
     // Control Enter confirmation when autocomplete is open:
     // - skill/role items replace `/query` or `@query` with `/skill-name ` / `@role ` without submitting
-    // - command items replace `$query` with `$cmd ` and submit immediately (matching pi-tui's command UX)
-    if (this.editor.isShowingAutocomplete() && getKeybindings().matches(data, 'tui.select.confirm')) {
+    // - command items (and safe auto-submit argument completions like `$task use P-2`) apply and submit immediately
+    const wasShowingAutocomplete = this.editor.isShowingAutocomplete();
+    if (wasShowingAutocomplete && getKeybindings().matches(data, 'tui.select.confirm')) {
       const selected = this.getSelectedAutocompleteItem();
       if (isSkillAutocompleteItem(selected) || isRoleAutocompleteItem(selected)) {
         this.editor.handleInput('\t');
         return;
       }
-      if (isCommandAutocompleteItem(selected)) {
+      if (isCommandAutocompleteItem(selected) || shouldAutoSubmitAutocompleteItem(selected)) {
         this.editor.handleInput('\t');
         this.editor.handleInput(data);
         return;
       }
     }
 
+    const appliedTrailingSpaceCompletion =
+      wasShowingAutocomplete &&
+      (getKeybindings().matches(data, 'tui.input.tab') ||
+        getKeybindings().matches(data, 'tui.select.confirm')) &&
+      Boolean(this.getSelectedAutocompleteItem()?.value.endsWith(' '));
+
     this.editor.handleInput(data);
+
+    // After accepting a subcommand completion that expects another argument (e.g. `$task use `),
+    // immediately open the next-stage completion list (e.g. fuzzy task list).
+    if (appliedTrailingSpaceCompletion && !this.editor.isShowingAutocomplete()) {
+      const cursor = this.editor.getCursor();
+      const lines = this.editor.getLines();
+      const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
+      if (extractCommandArgumentContext(cursor.line, textBeforeCursor) !== null) {
+        this.triggerAutocomplete();
+        return;
+      }
+    }
 
     // Enable `$` built-in command completion (name + argument) at line start and `/` skill
     // completion at line start, inline (after whitespace / `(` / `（`), and on subsequent lines,

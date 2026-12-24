@@ -1068,6 +1068,51 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         },
       };
 
+      const abortTaskTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'side_effect',
+        name: 'orch_abort_task',
+        description:
+          'Abort (stop if running in background) and permanently delete a task and its owned plans, subtasks, todos, checkpoints, and sessions. Supports exact code or unambiguous fuzzy query.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: {
+              type: 'string',
+              description: 'Task code (e.g. P-2), id, or unique fuzzy title query; defaults to active task',
+            },
+          },
+        },
+        execute(args) {
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const target = app.planner.resolveTaskOrThrow(ref, { domainSlug: ctx.domainSlug });
+            const res = app.backgroundTasks.abortTask(target.id);
+            if (resolveLiveTaskId(ctx) === res.task.id) {
+              ctx.onTaskFocused?.(null);
+              ctx.processControl?.selectTask?.(null);
+            }
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  deletedTaskCode: res.task.code,
+                  title: res.task.title,
+                  wasRunning: res.wasRunning,
+                  cancelledDelegations: res.cancelledDelegations,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
       const completeSubtaskTool: RegisteredPluginTool = {
         pluginId: 'orchestrator',
         tier: 'orchestrator_plan',
@@ -1851,6 +1896,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         saveCheckpointTool,
         resumeTaskTool,
         pauseTaskTool,
+        abortTaskTool,
         completeSubtaskTool,
         dispatchTaskTool,
         checkTasksTool,

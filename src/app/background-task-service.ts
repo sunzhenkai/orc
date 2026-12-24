@@ -22,6 +22,7 @@ import type { OrcProcessControlPort } from '../plugins/types.js';
 import type { AgentService } from './agent-service.js';
 import type { ChatService } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
+import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
 import type { Orchestrator } from './orchestrator.js';
 import type { PlannerService } from './planner-service.js';
@@ -163,6 +164,7 @@ interface ActiveBackgroundTaskJob {
   activeToolName?: string | undefined;
   waitingApproval: boolean;
   waitingSlot: boolean;
+  deleted?: boolean;
   readonly followUpQueue: QueuedFollowUpTurn[];
   stream: BackgroundTaskLiveStream;
   promise: Promise<Task>;
@@ -333,6 +335,7 @@ export class BackgroundTaskService {
     private readonly planner: PlannerService,
     private readonly checkpoints: CheckpointService,
     private readonly orchestrator: Orchestrator,
+    private readonly delegations?: DelegationService,
   ) {}
 
   subscribe(listener: (event: BackgroundTaskEvent) => void): () => void {
@@ -776,6 +779,7 @@ export class BackgroundTaskService {
                 : {}),
               signal: controller.signal,
               onEvent: (ev) => {
+                if (job.deleted) return;
                 applyHarnessEventToStream(job, ev);
                 this.emit({
                   kind: 'updated',
@@ -839,6 +843,11 @@ export class BackgroundTaskService {
 
           finalSummary = compactSummary(res.reply.content, 200);
 
+          if (job.deleted || !this.store.getTaskById(finalTask.id)) {
+            finalOutcome = 'cancelled';
+            break;
+          }
+
           if (controller.signal.aborted) {
             finalOutcome = 'cancelled';
             finalTask = this.reconcileTurnCompletion(finalTask.id, 'cancelled');
@@ -858,7 +867,7 @@ export class BackgroundTaskService {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const aborted = controller.signal.aborted;
+        const aborted = controller.signal.aborted || Boolean(job.deleted);
         finalOutcome = aborted ? 'cancelled' : 'failed';
         finalError = aborted ? undefined : message;
         job.stream.status = aborted ? 'cancelled' : 'error';
@@ -866,27 +875,33 @@ export class BackgroundTaskService {
         job.stream.durationMs = Date.now() - job.startedAt;
         job.activeToolName = undefined;
         job.followUpQueue.length = 0;
-        finalTask = this.reconcileTurnCompletion(
-          task.id,
-          finalOutcome,
-          undefined,
-          finalError,
-        );
+        if (!job.deleted && this.store.getTaskById(task.id)) {
+          finalTask = this.reconcileTurnCompletion(
+            task.id,
+            finalOutcome,
+            undefined,
+            finalError,
+          );
+        }
       } finally {
         if (usedAcp) {
           await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
         }
-        this.activeJobs.delete(task.id);
-        this.emit({
-          kind: 'finished',
-          event: {
-            task: finalTask,
-            outcome: finalOutcome,
-            ...(finalSummary ? { summary: finalSummary } : {}),
-            ...(finalError ? { error: finalError } : {}),
-            durationMs: Date.now() - job.startedAt,
-          },
-        });
+        if (this.activeJobs.get(task.id) === job) {
+          this.activeJobs.delete(task.id);
+        }
+        if (!job.deleted) {
+          this.emit({
+            kind: 'finished',
+            event: {
+              task: finalTask,
+              outcome: finalOutcome,
+              ...(finalSummary ? { summary: finalSummary } : {}),
+              ...(finalError ? { error: finalError } : {}),
+              durationMs: Date.now() - job.startedAt,
+            },
+          });
+        }
       }
 
       return finalTask;
@@ -997,6 +1012,7 @@ export class BackgroundTaskService {
           signal: controller.signal,
           ...(wrappedAsk ? { onAskPermission: wrappedAsk } : {}),
           onDirectEvent: (ev) => {
+            if (job.deleted) return;
             applyHarnessEventToStream(job, ev);
             this.emit({
               kind: 'updated',
@@ -1006,6 +1022,7 @@ export class BackgroundTaskService {
             });
           },
           onSubtaskStart: (sub, agentRef, model) => {
+            if (job.deleted) return;
             job.activeToolName = `${sub.key}:${agentRef}${model ? `@${model}` : ''}`;
             this.emit({
               kind: 'updated',
@@ -1015,6 +1032,7 @@ export class BackgroundTaskService {
             });
           },
           onSubtaskEvent: (_sub, ev) => {
+            if (job.deleted) return;
             applyHarnessEventToStream(job, ev);
             this.emit({
               kind: 'updated',
@@ -1024,6 +1042,7 @@ export class BackgroundTaskService {
             });
           },
           onSubtaskFinish: () => {
+            if (job.deleted) return;
             job.activeToolName = undefined;
             this.emit({
               kind: 'updated',
@@ -1033,6 +1052,7 @@ export class BackgroundTaskService {
             });
           },
           onSubtaskError: (_sub, err) => {
+            if (job.deleted) return;
             job.activeToolName = undefined;
             job.stream.warnings.push(err);
             this.emit({
@@ -1045,7 +1065,7 @@ export class BackgroundTaskService {
         });
         finalTask = res.task;
         finalSummary = res.directSummary;
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted || job.deleted) {
           finalOutcome = 'cancelled';
           job.stream.status = 'cancelled';
         } else if (res.failedKeys.length > 0) {
@@ -1059,7 +1079,7 @@ export class BackgroundTaskService {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const aborted = controller.signal.aborted;
+        const aborted = controller.signal.aborted || Boolean(job.deleted);
         finalOutcome = aborted ? 'cancelled' : 'failed';
         finalError = aborted ? undefined : message;
         job.stream.status = aborted ? 'cancelled' : 'error';
@@ -1069,17 +1089,21 @@ export class BackgroundTaskService {
         job.stream.durationMs = Date.now() - job.startedAt;
         job.activeToolName = undefined;
         await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
-        this.activeJobs.delete(task.id);
-        this.emit({
-          kind: 'finished',
-          event: {
-            task: finalTask,
-            outcome: finalOutcome,
-            ...(finalSummary ? { summary: finalSummary } : {}),
-            ...(finalError ? { error: finalError } : {}),
-            durationMs: Date.now() - job.startedAt,
-          },
-        });
+        if (this.activeJobs.get(task.id) === job) {
+          this.activeJobs.delete(task.id);
+        }
+        if (!job.deleted) {
+          this.emit({
+            kind: 'finished',
+            event: {
+              task: finalTask,
+              outcome: finalOutcome,
+              ...(finalSummary ? { summary: finalSummary } : {}),
+              ...(finalError ? { error: finalError } : {}),
+              durationMs: Date.now() - job.startedAt,
+            },
+          });
+        }
       }
 
       return finalTask;
@@ -1098,6 +1122,114 @@ export class BackgroundTaskService {
       queuePosition: 0,
       promise: job.promise,
     };
+  }
+
+  /**
+   * Aborts any active background run/delegations for the task and permanently deletes
+   * the task along with its plans, subtasks, todos, checkpoints, transitions, and owned sessions.
+   */
+  abortTask(taskRef: string): {
+    readonly task: Task;
+    readonly wasRunning: boolean;
+    readonly droppedFollowUps: readonly string[];
+    readonly cancelledDelegations: number;
+  } {
+    const task = this.planner.getTask(taskRef);
+    const job = this.activeJobs.get(task.id);
+    const wasRunning = Boolean(job);
+    let droppedFollowUps: readonly string[] = [];
+
+    if (job) {
+      job.deleted = true;
+      droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
+      this.activeJobs.delete(task.id);
+      job.controller.abort();
+      this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
+    }
+
+    const cancelledDelegations = this.delegations?.cancelDelegationsForTask(task.id) ?? 0;
+    const deleted = this.planner.deleteTask(task.id);
+
+    for (const sid of deleted.ownedSessionIds) {
+      void this.bridge.closeSession(sid).catch(() => {});
+    }
+
+    return {
+      task: deleted.task,
+      wasRunning,
+      droppedFollowUps,
+      cancelledDelegations,
+    };
+  }
+
+  /**
+   * Cancels a task (stopping background execution if active) and marks status `'cancelled'`
+   * while keeping its history intact.
+   */
+  cancelTask(
+    taskRef: string,
+    reason?: string,
+  ): {
+    readonly task: Task;
+    readonly wasRunning: boolean;
+    readonly droppedFollowUps: readonly string[];
+  } {
+    const task = this.planner.getTask(taskRef);
+    const job = this.activeJobs.get(task.id);
+    const wasRunning = Boolean(job);
+    let droppedFollowUps: readonly string[] = [];
+
+    if (job) {
+      droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
+      job.controller.abort();
+      this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
+    }
+
+    this.delegations?.cancelDelegationsForTask(task.id);
+    const cancelled = this.planner.cancelTask(task.id, {
+      ...(reason ? { reason } : {}),
+      actor: 'user',
+    });
+    const latest = this.store.getLatestTaskCheckpoint(cancelled.id);
+    this.checkpoints.saveCheckpoint(cancelled.id, {
+      stage: 'cancelled',
+      ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+      ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+      decisions: latest?.decisions ?? [],
+      blockers: reason?.trim() ? [reason.trim()] : [],
+      nextAction: 'Task cancelled.',
+      contextSummary: reason?.trim()
+        ? `Cancelled: ${reason.trim()}`
+        : `Cancelled task ${cancelled.code}.`,
+    });
+
+    return {
+      task: cancelled,
+      wasRunning,
+      droppedFollowUps,
+    };
+  }
+
+  /**
+   * Permanently deletes all closed (completed & cancelled, optionally failed) tasks
+   * in the target domain that are not actively running.
+   */
+  pruneClosedTasks(options?: {
+    readonly domainSlug?: string;
+    readonly includeFailed?: boolean;
+  }): readonly Task[] {
+    const skipTaskIds = new Set(this.activeJobs.keys());
+    const removed = this.planner.pruneClosedTasks({
+      ...(options?.domainSlug ? { domainSlug: options.domainSlug } : {}),
+      ...(options?.includeFailed ? { includeFailed: true } : {}),
+      skipTaskIds,
+    });
+    for (const entry of removed) {
+      for (const sid of entry.ownedSessionIds) {
+        void this.bridge.closeSession(sid).catch(() => {});
+      }
+    }
+    return removed.map((r) => r.task);
   }
 
   /**

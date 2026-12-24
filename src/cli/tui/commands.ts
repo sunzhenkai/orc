@@ -1,5 +1,6 @@
 import {
   CombinedAutocompleteProvider,
+  visibleWidth,
   type AutocompleteItem,
   type AutocompleteProvider,
   type AutocompleteSuggestions,
@@ -16,6 +17,7 @@ import {
   SPECIALIST_ROLE_IDS,
   type RoleId,
 } from '../../domain/roles.js';
+import { searchTaskCandidates, type TaskSearchCandidate } from '../../domain/task-search.js';
 import type { AgentMode } from '../../plugins/types.js';
 
 export const COMMAND_INVOKE_PREFIX = '$';
@@ -33,6 +35,14 @@ export interface OrcAutocompleteItem extends AutocompleteItem {
   readonly kind?: 'command' | 'prompt' | 'acp' | 'skill' | 'role';
   readonly skillName?: string;
   readonly roleId?: RoleId;
+  /** When true, pressing Enter on this completion applies and immediately submits the line. */
+  readonly autoSubmitOnConfirm?: boolean;
+}
+
+export function shouldAutoSubmitAutocompleteItem(
+  item: AutocompleteItem | null | undefined,
+): boolean {
+  return Boolean(item && 'autoSubmitOnConfirm' in item && (item as OrcAutocompleteItem).autoSubmitOnConfirm === true);
 }
 
 export function isCommandAutocompleteItem(
@@ -171,7 +181,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
-  { name: 'task', group: 'Workspace', argumentHint: '[list|new|bg <prompt>|use <code>|show|policy|status|complete|auto [on|off]|resume|pause|exit]', description: 'Inspect, switch, dispatch background task, adjust policy/state, pause, or resume tasks' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|use <query>|abort [query]|cancel [query]|prune|rename|new|bg|show|policy|status|complete|auto|resume|pause|exit]', description: 'Manage, fuzzy-switch, abort/delete, prune, dispatch, pause, or resume tasks' },
   { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or clear active task focus' },
 
   // Agent & Runtime
@@ -208,6 +218,16 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'exit', group: 'System', description: 'Quit orc' },
 ];
 
+export interface TaskCompletionMeta extends TaskSearchCandidate {
+  readonly code: string;
+  readonly title: string;
+  readonly status: string;
+  readonly tier?: string;
+  readonly problem?: string;
+  readonly isActive?: boolean;
+  readonly isRunningBg?: boolean;
+}
+
 export interface DynamicCompletionSources {
   readonly cwd: string;
   readonly activeMode?: AgentMode;
@@ -220,6 +240,7 @@ export interface DynamicCompletionSources {
   }[];
   readonly domainSlugs: readonly string[];
   readonly taskCodes: readonly string[];
+  readonly tasks?: readonly TaskCompletionMeta[];
   readonly subtaskKeys: readonly string[];
   readonly providerIds: readonly string[];
   readonly sessionIds?: readonly string[];
@@ -523,23 +544,110 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       ]);
     }
     if (cmdName === 'task') {
-      return filterItems([
+      const taskEntries: readonly TaskCompletionMeta[] =
+        sources.tasks && sources.tasks.length > 0
+          ? sources.tasks
+          : sources.taskCodes.map((code) => ({ code, title: '', status: '' }));
+
+      const formatTaskTargetItems = (
+        sub: string,
+        query: string,
+        options?: { readonly autoSubmit?: boolean; readonly trailingSpace?: boolean },
+      ): OrcAutocompleteItem[] => {
+        if (taskEntries.length === 0) return [];
+        const matches = searchTaskCandidates(taskEntries, query);
+        return matches.map(({ item: t }) => {
+          const cleanTitle = t.title.replace(/\s+/gu, ' ').trim();
+          const tierTag = t.tier ? ` · ${t.tier.slice(0, 1).toUpperCase()}` : '';
+          const liveTag = t.isRunningBg ? '▶ bg · ' : t.isActive ? '● ' : '';
+          const metaBadge = t.status ? `${liveTag}[${t.status}${tierTag}]` : '';
+          const label = cleanTitle ? `${sub} ${t.code}  ${cleanTitle}` : `${sub} ${t.code}`;
+          const needsFullTitleInDesc = cleanTitle.length > 0 && visibleWidth(label) > 28;
+          const description = needsFullTitleInDesc
+            ? [metaBadge, cleanTitle].filter(Boolean).join(' ')
+            : metaBadge || `Task ${t.code}`;
+          const value = options?.trailingSpace ? `${sub} ${t.code} ` : `${sub} ${t.code}`;
+          return {
+            value,
+            label,
+            description,
+            ...(options?.autoSubmit ? { autoSubmitOnConfirm: true } : {}),
+          };
+        });
+      };
+
+      const targetSubMatch = /^(use|abort|delete|del|rm|cancel|pause|resume|show|rename)\s+(.*)$/iu.exec(
+        argPrefix,
+      );
+      if (targetSubMatch?.[1]) {
+        const sub = targetSubMatch[1].toLowerCase();
+        const query = targetSubMatch[2] ?? '';
+        const autoSubmit = sub === 'use' || sub === 'show' || sub === 'resume' || sub === 'pause';
+        const items = formatTaskTargetItems(sub, query, {
+          autoSubmit,
+          trailingSpace: sub === 'rename',
+        });
+        return items.length > 0 ? items : null;
+      }
+
+      const subCommands: OrcAutocompleteItem[] = [
+        { value: 'use ', label: 'use', description: 'Switch or fuzzy-search a task (by code or title)' },
+        { value: 'abort ', label: 'abort', description: 'Stop (if running) and permanently delete a task' },
+        { value: 'rm ', label: 'rm', description: 'Alias of abort: stop and delete a task' },
+        { value: 'cancel ', label: 'cancel', description: 'Mark a task cancelled (keep history)' },
+        { value: 'prune', label: 'prune', description: 'Delete all completed & cancelled tasks (--all includes failed)' },
+        { value: 'rename ', label: 'rename', description: 'Rename active or specified task' },
         { value: 'list', label: 'list', description: 'List tasks with tier, status & policy' },
-        { value: 'bg', label: 'bg', description: 'Create and run a non-blocking background task' },
-        { value: 'show', label: 'show', description: 'Show active task overview & transition history' },
-        { value: 'policy', label: 'policy', description: 'Adjust tier preset or plan/exec/verify policy mid-flight' },
-        { value: 'status', label: 'status', description: 'Transition active task through state machine' },
-        { value: 'complete', label: 'complete', description: 'Complete active task with verification summary' },
-        { value: 'auto', label: 'auto', description: 'Toggle Orchestrator long-horizon auto task tracking (on|off)' },
+        { value: 'new ', label: 'new', description: 'Create a new task (<title> [:: <problem>])' },
+        { value: 'bg ', label: 'bg', description: 'Create and run a non-blocking background task' },
+        { value: 'show', label: 'show', description: 'Show active or specified task overview & history' },
+        { value: 'pause', label: 'pause', description: 'Pause active or specified task and save checkpoint' },
         { value: 'resume', label: 'resume', description: 'Breakpoint-resume active or specified task' },
-        { value: 'pause', label: 'pause', description: 'Pause active task and persist checkpoint' },
+        { value: 'policy ', label: 'policy', description: 'Adjust tier preset or plan/exec/verify policy mid-flight' },
+        { value: 'status ', label: 'status', description: 'Transition active task through state machine' },
+        { value: 'complete', label: 'complete', description: 'Complete active task with verification summary' },
+        { value: 'auto ', label: 'auto', description: 'Toggle Orchestrator long-horizon auto task tracking (on|off)' },
         { value: 'exit', label: 'exit', description: 'Clear active task focus' },
-        ...sources.taskCodes.map((code) => ({
-          value: `use ${code}`,
-          label: `use ${code}`,
-          description: `Focus task ${code} in Orchestrator`,
-        })),
-      ]);
+      ];
+
+      const trimmedLower = lower.trim();
+      if (!trimmedLower) {
+        return subCommands;
+      }
+
+      const matchedSubs = subCommands.filter(
+        (i) =>
+          i.label.toLowerCase().includes(trimmedLower) ||
+          i.value.toLowerCase().includes(trimmedLower),
+      );
+      if (
+        trimmedLower === 'use' ||
+        trimmedLower === 'abort' ||
+        trimmedLower === 'rm' ||
+        trimmedLower === 'delete' ||
+        trimmedLower === 'del' ||
+        trimmedLower === 'cancel' ||
+        trimmedLower === 'pause' ||
+        trimmedLower === 'resume' ||
+        trimmedLower === 'show'
+      ) {
+        const directTasks = formatTaskTargetItems(trimmedLower, '', {
+          autoSubmit:
+            trimmedLower === 'use' ||
+            trimmedLower === 'show' ||
+            trimmedLower === 'resume' ||
+            trimmedLower === 'pause',
+        });
+        return [...matchedSubs, ...directTasks];
+      }
+
+      if (matchedSubs.length > 0) {
+        return matchedSubs;
+      }
+
+      // If user typed a task code or fuzzy title directly after `$task `, suggest `use <code>`
+      const fuzzyUse = formatTaskTargetItems('use', argPrefix, { autoSubmit: true });
+      return fuzzyUse.length > 0 ? fuzzyUse : null;
     }
     if (cmdName === 'assign') {
       return filterItems([

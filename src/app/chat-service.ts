@@ -451,7 +451,9 @@ export class ChatService {
             event.type === 'permission.resolved' ||
             event.type === 'run.failed'
           ) {
-            this.store.appendRunEvent(run.id, event.type, event as unknown as Record<string, unknown>);
+            if (this.store.getSession(session.id)) {
+              this.store.appendRunEvent(run.id, event.type, event as unknown as Record<string, unknown>);
+            }
           }
           turnTracker?.onHarnessEvent(event);
           if (options.onEvent) {
@@ -460,6 +462,10 @@ export class ChatService {
         },
         ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
       });
+
+      if (!this.store.getSession(session.id)) {
+        throw new Error(`Session '${session.id}' was deleted while running.`);
+      }
 
       if (resolved.binding.harnessKind === 'acp') {
         this.lastAppliedOutputModeBySession.set(session.id, effectiveOutputMode);
@@ -509,12 +515,14 @@ export class ChatService {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.store.finishRun(run.id, { status: 'failed', error: message });
-      this.store.appendRunEvent(run.id, 'run.error', { message });
-      turnTracker?.finishTurn({
-        status: options.signal?.aborted ? 'cancelled' : 'failed',
-        error: message,
-      });
+      if (this.store.getSession(session.id)) {
+        this.store.finishRun(run.id, { status: 'failed', error: message });
+        this.store.appendRunEvent(run.id, 'run.error', { message });
+        turnTracker?.finishTurn({
+          status: options.signal?.aborted ? 'cancelled' : 'failed',
+          error: message,
+        });
+      }
       throw err;
     }
   }

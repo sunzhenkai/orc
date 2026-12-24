@@ -1054,6 +1054,18 @@ export class DelegationService {
     return true;
   }
 
+  cancelDelegationsForTask(taskId: string): number {
+    let count = 0;
+    for (const [id, job] of this.activeJobs) {
+      const record = this.store.getRoleDelegation(id);
+      if (record?.taskId === taskId) {
+        job.controller.abort();
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   async cancelAll(): Promise<void> {
     const jobs = [...this.activeJobs.values()];
     for (const job of jobs) {

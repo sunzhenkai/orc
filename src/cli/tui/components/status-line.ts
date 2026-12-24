@@ -157,8 +157,8 @@ export class StatusLineComponent implements Component {
       ? {
           id: 'sidebar_focus',
           priority: 1,
-          full: `${palette.task('↑↓/Enter')} ${palette.ink('switch')} ${palette.subtle('·')} ${palette.muted('p')} ${palette.subtle('pause')} ${palette.subtle('·')} ${palette.muted('u')} ${palette.subtle('clear')} ${palette.subtle('·')} ${palette.muted('Esc')} ${palette.subtle('editor')}`,
-          compact: `${palette.task('↑↓/↵')} ${palette.ink('switch')} ${palette.subtle('· Esc')}`,
+          full: `${palette.task('↑↓/Enter')} ${palette.ink('switch')} ${palette.subtle('·')} ${palette.muted('p')} ${palette.subtle('pause')} ${palette.subtle('·')} ${palette.muted('x')} ${palette.subtle('abort')} ${palette.subtle('·')} ${palette.muted('u')} ${palette.subtle('clear')} ${palette.subtle('·')} ${palette.muted('Esc')} ${palette.subtle('editor')}`,
+          compact: `${palette.task('↑↓/↵')} ${palette.ink('switch')} ${palette.subtle('· x abort · Esc')}`,
         }
       : splitActive
         ? {
