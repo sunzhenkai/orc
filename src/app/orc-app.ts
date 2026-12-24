@@ -118,6 +118,7 @@ export class OrcApp {
       this.planner,
       this.checkpoints,
       this.orchestrator,
+      this.delegations,
     );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 

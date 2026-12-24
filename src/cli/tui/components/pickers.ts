@@ -8,6 +8,8 @@ export interface PickerItem<T = string> {
   readonly label: string;
   readonly description?: string;
   readonly badge?: string;
+  /** Optional extra searchable text (e.g. task problem) not shown in the compact row. */
+  readonly searchText?: string;
   readonly value: T;
 }
 
@@ -28,8 +30,17 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     private readonly onCancel: () => void,
     private readonly onChange: () => void,
     private readonly subtitle?: string,
+    initialQuery?: string,
+    private readonly customFilter?: (
+      items: readonly PickerItem<T>[],
+      query: string,
+    ) => PickerItem<T>[],
   ) {
     this.filtered = [...items];
+    if (initialQuery && initialQuery.trim()) {
+      this.query = initialQuery.trim();
+      this.refilter();
+    }
   }
 
   setMaxHeightProvider(getMaxHeight: () => number): void {
@@ -44,11 +55,14 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     const q = this.query.trim();
     if (!q) {
       this.filtered = [...this.items];
+    } else if (this.customFilter) {
+      this.filtered = this.customFilter(this.items, q);
     } else {
       this.filtered = fuzzyFilter(
         [...this.items],
         q,
-        (item) => `${item.group} ${item.label} ${item.description ?? ''} ${item.badge ?? ''}`,
+        (item) =>
+          `${item.group} ${item.label} ${item.description ?? ''} ${item.badge ?? ''} ${item.searchText ?? ''}`,
       );
     }
     if (this.selectedIndex >= this.filtered.length) {

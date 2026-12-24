@@ -32,6 +32,7 @@ export interface TaskSidebarState {
 export type TaskSidebarAction =
   | { readonly type: 'select_task'; readonly taskCode: string }
   | { readonly type: 'pause_task'; readonly taskCode: string }
+  | { readonly type: 'abort_task'; readonly taskCode: string }
   | { readonly type: 'view_plan'; readonly taskCode: string }
   | { readonly type: 'clear_focus' }
   | { readonly type: 'unfocus' }
@@ -86,6 +87,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   private lastWindowStart = 0;
   private lastViewportCapacity = 0;
   private localSpinnerTick = 0;
+  private confirmAbortTaskCode: string | undefined;
 
   constructor(
     initial: TaskSidebarState,
@@ -133,11 +135,21 @@ export class TaskSidebarComponent implements Component, Focusable {
     return this.orderedTasks[this.selectedIndex];
   }
 
+  isConfirmingAbort(): boolean {
+    return Boolean(this.confirmAbortTaskCode);
+  }
+
   update(next: TaskSidebarState): void {
     const prevSelectedId = this.orderedTasks[this.selectedIndex]?.task.id;
     const prevActiveId = this.state.activeTaskId;
     this.state = next;
     this.orderedTasks = orderSidebarTasks(next.tasks);
+    if (
+      this.confirmAbortTaskCode &&
+      (!this.focused || !this.orderedTasks.some((r) => r.task.code === this.confirmAbortTaskCode))
+    ) {
+      this.confirmAbortTaskCode = undefined;
+    }
     if (this.lastWindowStart >= this.orderedTasks.length) {
       this.lastWindowStart = 0;
     }
@@ -179,6 +191,29 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   handleInput(data: string): void {
+    if (this.confirmAbortTaskCode) {
+      const pendingCode = this.confirmAbortTaskCode;
+      if (
+        data === 'y' ||
+        data === 'Y' ||
+        data === 'x' ||
+        data === 'X' ||
+        data === 'd' ||
+        data === 'D' ||
+        matchesKey(data, 'enter')
+      ) {
+        this.confirmAbortTaskCode = undefined;
+        this.onAction({ type: 'abort_task', taskCode: pendingCode });
+        return;
+      }
+      if (matchesKey(data, 'escape') || data === 'n' || data === 'N') {
+        this.confirmAbortTaskCode = undefined;
+        this.onChange();
+        return;
+      }
+      this.confirmAbortTaskCode = undefined;
+    }
+
     if (matchesKey(data, 'ctrl+t')) {
       this.onAction({ type: 'hide' });
       return;
@@ -235,6 +270,18 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
     if (data === 'p' || data === 'P') {
       this.onAction({ type: 'pause_task', taskCode: selected.task.code });
+      return;
+    }
+    if (
+      data === 'x' ||
+      data === 'X' ||
+      data === 'd' ||
+      data === 'D' ||
+      data === '\x1b[3~' ||
+      matchesKey(data, 'backspace')
+    ) {
+      this.confirmAbortTaskCode = selected.task.code;
+      this.onChange();
       return;
     }
     if (data === 'v' || data === 'V') {
@@ -398,58 +445,67 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
 
       if (hasDetailRow) {
-        const focusedRow = this.orderedTasks[sel];
-        if (focusedRow) {
-          const t = focusedRow.task;
-          const live = this.state.liveByTaskId?.get(t.id);
-          const visualState = resolveTaskVisualState(
-            t.status,
-            live,
-            Boolean(focusedRow.hasWaitingApprovalSubtask),
+        if (this.confirmAbortTaskCode) {
+          lines.push(
+            fitWidth(
+              palette.err(`Abort & delete ${this.confirmAbortTaskCode}? y/x yes · Esc no`),
+              innerWidth,
+            ),
           );
-          const subPart =
-            focusedRow.totalSubtasks > 0
-              ? ` · sub ${focusedRow.completedSubtasks}/${focusedRow.totalSubtasks}`
-              : '';
-          const permPart = t.permissionMode ? ` · ${t.permissionMode}` : '';
-          const stageLabel = focusedRow.latestCheckpoint
-            ? sanitizeInlineText(focusedRow.latestCheckpoint.stage)
-            : '';
-          const chkPart = stageLabel && stageLabel !== t.status ? ` · ${stageLabel}` : '';
-          const livePrefix = live?.source === 'foreground' ? 'fg' : 'bg';
-          const liveDur = live ? formatDurationMs(Date.now() - live.startedAt) : '';
-
-          let styledDetail: string;
-          if (visualState === 'waiting_approval') {
-            const detail = live
-              ? `▲ waiting approval · ${livePrefix} ${liveDur}`
-              : `▲ waiting approval${subPart}`;
-            styledDetail = palette.bold(palette.stuck(detail));
-          } else if (visualState === 'waiting_slot' && live) {
-            styledDetail = palette.info(`⋯ queued · waiting slot (${liveDur})`);
-          } else if (visualState === 'live_running' && live) {
-            const activity = live.activeToolName
-              ? ` · ${sanitizeInlineText(live.activeToolName)}`
-              : live.livenessNote
-                ? ` · ${sanitizeInlineText(live.livenessNote)}`
+        } else {
+          const focusedRow = this.orderedTasks[sel];
+          if (focusedRow) {
+            const t = focusedRow.task;
+            const live = this.state.liveByTaskId?.get(t.id);
+            const visualState = resolveTaskVisualState(
+              t.status,
+              live,
+              Boolean(focusedRow.hasWaitingApprovalSubtask),
+            );
+            const subPart =
+              focusedRow.totalSubtasks > 0
+                ? ` · sub ${focusedRow.completedSubtasks}/${focusedRow.totalSubtasks}`
                 : '';
-            const qPart = live.queuedCount > 0 ? ` · +${live.queuedCount}q` : '';
-            styledDetail = palette.running(`${livePrefix} ${liveDur}${activity}${qPart}`);
-          } else if (visualState === 'blocked') {
-            const blocker = focusedRow.latestCheckpoint?.blockers[0]
-              ? ` · ${sanitizeInlineText(focusedRow.latestCheckpoint.blockers[0])}`
+            const permPart = t.permissionMode ? ` · ${t.permissionMode}` : '';
+            const stageLabel = focusedRow.latestCheckpoint
+              ? sanitizeInlineText(focusedRow.latestCheckpoint.stage)
               : '';
-            styledDetail = palette.bold(palette.stuck(`! blocked${blocker}${subPart}`));
-          } else if (visualState === 'failed') {
-            styledDetail = palette.err(`✗ failed${subPart}${permPart}`);
-          } else if (visualState === 'plan_ready') {
-            styledDetail = palette.warn(`◆ plan_ready · Ctrl+P${permPart}`);
-          } else if (visualState === 'verifying') {
-            styledDetail = palette.chat(`◎ verifying${subPart}${permPart}`);
-          } else {
-            styledDetail = palette.subtle(`${t.status}${subPart}${permPart}${chkPart}`);
+            const chkPart = stageLabel && stageLabel !== t.status ? ` · ${stageLabel}` : '';
+            const livePrefix = live?.source === 'foreground' ? 'fg' : 'bg';
+            const liveDur = live ? formatDurationMs(Date.now() - live.startedAt) : '';
+
+            let styledDetail: string;
+            if (visualState === 'waiting_approval') {
+              const detail = live
+                ? `▲ waiting approval · ${livePrefix} ${liveDur}`
+                : `▲ waiting approval${subPart}`;
+              styledDetail = palette.bold(palette.stuck(detail));
+            } else if (visualState === 'waiting_slot' && live) {
+              styledDetail = palette.info(`⋯ queued · waiting slot (${liveDur})`);
+            } else if (visualState === 'live_running' && live) {
+              const activity = live.activeToolName
+                ? ` · ${sanitizeInlineText(live.activeToolName)}`
+                : live.livenessNote
+                  ? ` · ${sanitizeInlineText(live.livenessNote)}`
+                  : '';
+              const qPart = live.queuedCount > 0 ? ` · +${live.queuedCount}q` : '';
+              styledDetail = palette.running(`${livePrefix} ${liveDur}${activity}${qPart}`);
+            } else if (visualState === 'blocked') {
+              const blocker = focusedRow.latestCheckpoint?.blockers[0]
+                ? ` · ${sanitizeInlineText(focusedRow.latestCheckpoint.blockers[0])}`
+                : '';
+              styledDetail = palette.bold(palette.stuck(`! blocked${blocker}${subPart}`));
+            } else if (visualState === 'failed') {
+              styledDetail = palette.err(`✗ failed${subPart}${permPart}`);
+            } else if (visualState === 'plan_ready') {
+              styledDetail = palette.warn(`◆ plan_ready · Ctrl+P${permPart}`);
+            } else if (visualState === 'verifying') {
+              styledDetail = palette.chat(`◎ verifying${subPart}${permPart}`);
+            } else {
+              styledDetail = palette.subtle(`${t.status}${subPart}${permPart}${chkPart}`);
+            }
+            lines.push(fitWidth(styledDetail, innerWidth));
           }
-          lines.push(fitWidth(styledDetail, innerWidth));
         }
       }
     }
@@ -459,12 +515,18 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
     const clampedBody = lines.slice(0, innerHeight);
 
-    const borderFn = this.focused ? palette.task : palette.border;
+    const borderFn = this.confirmAbortTaskCode
+      ? palette.err
+      : this.focused
+        ? palette.task
+        : palette.border;
     const leftTitle = `${palette.bold(this.focused ? palette.task('◆ Tasks') : palette.ink('◆ Tasks'))} ${palette.subtle(`${openCount}/${totalCount}`)}`;
     const rightTitle = this.focused ? palette.amberPill(' FOCUS ') : palette.subtle('Ctrl+R');
-    const leftFooter = this.focused
-      ? palette.subtle('↵ switch · p pause · u clear')
-      : palette.subtle('Ctrl+T hide');
+    const leftFooter = this.confirmAbortTaskCode
+      ? palette.err(`y/x delete ${this.confirmAbortTaskCode} · Esc cancel`)
+      : this.focused
+        ? palette.subtle('↵ use · p pause · x abort · u clear')
+        : palette.subtle('Ctrl+T hide');
 
     return renderPanel({
       width: safeWidth,

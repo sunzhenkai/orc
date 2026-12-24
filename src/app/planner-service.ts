@@ -14,6 +14,8 @@ import {
   inferTierFromPolicy,
   normalizePermissionMode,
   resolveTaskPolicy,
+  resolveTaskQueryFromList,
+  searchTaskCandidates,
   TASK_TIER_PRESETS,
   type AgentBinding,
   type PermissionMode,
@@ -22,6 +24,8 @@ import {
   type TaskExecutionPolicy,
   type TaskExecutionPolicyPatch,
   type TaskPlan,
+  type TaskQueryResolution,
+  type TaskSearchMatch,
   type TaskStatus,
   type TaskTier,
   type TaskTransitionActor,
@@ -372,6 +376,120 @@ export class PlannerService {
     if (allDomains) return this.store.listTasks();
     const domain = this.domains.resolve(domainSlug);
     return this.store.listTasks(domain.id);
+  }
+
+  searchTasks(
+    query: string,
+    options?: { readonly domainSlug?: string; readonly allDomains?: boolean },
+  ): TaskSearchMatch<Task>[] {
+    const tasks = this.listTasks(options?.domainSlug, Boolean(options?.allDomains));
+    return searchTaskCandidates(tasks, query);
+  }
+
+  resolveTaskQuery(
+    query: string,
+    options?: { readonly domainSlug?: string; readonly allDomains?: boolean },
+  ): TaskQueryResolution {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return { kind: 'none', query: trimmed };
+    }
+    const exact = this.store.getTaskByRef(trimmed);
+    if (exact) {
+      return { kind: 'exact', task: exact };
+    }
+    const tasks = this.listTasks(options?.domainSlug, Boolean(options?.allDomains));
+    return resolveTaskQueryFromList(tasks, trimmed);
+  }
+
+  resolveTaskOrThrow(
+    query: string,
+    options?: { readonly domainSlug?: string; readonly allDomains?: boolean },
+  ): Task {
+    const resolved = this.resolveTaskQuery(query, options);
+    if (resolved.kind === 'exact' || resolved.kind === 'unique') {
+      return resolved.task;
+    }
+    if (resolved.kind === 'ambiguous') {
+      const preview = resolved.matches
+        .slice(0, 6)
+        .map((m) => `${m.item.code} (${m.item.title})`)
+        .join(', ');
+      throw new Error(
+        `Multiple tasks match '${resolved.query}': ${preview}. Specify a task code or a more specific query.`,
+      );
+    }
+    throw new Error(`Task '${query}' not found`);
+  }
+
+  renameTask(taskRef: string, newTitle: string): Task {
+    const clean = newTitle.trim();
+    if (!clean) {
+      throw new Error('New task title cannot be empty.');
+    }
+    const task = this.getTask(taskRef);
+    const updated = this.store.updateTask(task.id, { title: clean });
+    if (this.store.getSession(task.orchestratorSessionId)) {
+      this.store.updateSession(task.orchestratorSessionId, {
+        title: `[${updated.code}] ${clean}`,
+      });
+    }
+    return updated;
+  }
+
+  cancelTask(
+    taskRef: string,
+    options?: { readonly reason?: string; readonly actor?: TaskTransitionActor },
+  ): Task {
+    const task = this.getTask(taskRef);
+    if (task.status === 'cancelled') {
+      return task;
+    }
+    if (task.status === 'completed') {
+      throw new Error(
+        `Task '${task.code}' is already completed. Use abort/delete if you want to remove it.`,
+      );
+    }
+    return this.transitionTask(task.id, 'cancelled', {
+      reason: options?.reason?.trim() || 'Cancelled by user',
+      actor: options?.actor ?? 'user',
+    }).task;
+  }
+
+  deleteTask(taskRef: string): {
+    readonly task: Task;
+    readonly ownedSessionIds: readonly string[];
+  } {
+    const task = this.getTask(taskRef);
+    const res = this.store.deleteTask(task.id);
+    if (!res.deleted) {
+      throw new Error(`Task '${taskRef}' not found`);
+    }
+    return {
+      task,
+      ownedSessionIds: res.ownedSessionIds,
+    };
+  }
+
+  pruneClosedTasks(options?: {
+    readonly domainSlug?: string;
+    readonly includeFailed?: boolean;
+    readonly skipTaskIds?: ReadonlySet<string>;
+  }): readonly { readonly task: Task; readonly ownedSessionIds: readonly string[] }[] {
+    const tasks = this.listTasks(options?.domainSlug);
+    const targets = tasks.filter((t) => {
+      if (options?.skipTaskIds?.has(t.id)) return false;
+      if (t.status === 'completed' || t.status === 'cancelled') return true;
+      return Boolean(options?.includeFailed && t.status === 'failed');
+    });
+    const removed: Array<{ readonly task: Task; readonly ownedSessionIds: readonly string[] }> = [];
+    for (const task of targets) {
+      const res = this.store.deleteTask(task.id);
+      if (res.deleted) {
+        removed.push({ task, ownedSessionIds: res.ownedSessionIds });
+      }
+    }
+    return removed;
   }
 
   getActivePlan(taskRef: string): TaskPlan | undefined {

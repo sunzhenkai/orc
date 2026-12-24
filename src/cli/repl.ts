@@ -193,7 +193,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $promote [title]                              Promote current chat into a structured task',
         '',
         fmt.bold('Task & Structured Planning:'),
-        '  $task [list|new <title> :: <problem>|use <code>|show|exit]',
+        '  $task [list|use <query>|abort [query]|cancel [query]|prune|rename|new|show|exit]',
         '  $plan                                         Generate 4-section structured plan',
         '  $revise <feedback>                            Revise current plan into next version',
         '  $approve                                      Approve current plan version',
@@ -398,12 +398,18 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             activeTask = undefined;
             attachedSubtask = undefined;
             process.stdout.write(`${fmt.green(`Returned to general chat (${chatSession.id})`)}\n\n`);
-          } else if (rest === 'show') {
-            if (!activeTask) {
-              process.stdout.write(`${fmt.yellow('No active task selected. Use $task use <code>.')}\n\n`);
+          } else if (rest === 'show' || rest.startsWith('show ')) {
+            const targetQuery = rest.slice(4).trim();
+            const target = targetQuery
+              ? app.planner.resolveTaskOrThrow(targetQuery, { domainSlug: domain.slug })
+              : activeTask;
+            if (!target) {
+              process.stdout.write(`${fmt.yellow('No active task selected. Use $task use <code|query>.')}\n\n`);
             } else {
-              const ov = app.orchestrator.getOverview(activeTask.id);
-              activeTask = ov.task;
+              const ov = app.orchestrator.getOverview(target.id);
+              if (activeTask?.id === ov.task.id) {
+                activeTask = ov.task;
+              }
               process.stdout.write(
                 `${fmt.bold(`${ov.task.code}: ${ov.task.title}`)}  tier=${fmt.cyan(ov.task.tier)}  status=${fmt.yellow(ov.task.status)}  policy=${formatTaskPolicyCompact(ov.task.policy)}${ov.task.autoCreated ? ' [auto]' : ''}  cwd=${ov.task.cwd}\n` +
                   `allowed-next: ${ov.allowedNextStatuses.join(', ') || '(none)'}\n` +
@@ -491,13 +497,136 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               });
               process.stdout.write(`${fmt.green(`Completed task ${activeTask.code}`)}\n\n`);
             }
-          } else if (rest.startsWith('use ')) {
-            const code = rest.slice(4).trim();
-            activeTask = app.planner.getTask(code);
-            attachedSubtask = undefined;
-            process.stdout.write(
-              `${fmt.green(`Switched to task ${activeTask.code}`)} [${activeTask.tier}] (${activeTask.title} | ${activeTask.status})\n\n`,
-            );
+          } else if (/^(?:abort|rm|delete|del)(?:\s+.*)?$/iu.test(rest)) {
+            const targetQuery = rest.replace(/^(?:abort|rm|delete|del)\s*/iu, '').trim();
+            const target = targetQuery
+              ? app.planner.resolveTaskOrThrow(targetQuery, { domainSlug: domain.slug })
+              : activeTask;
+            if (!target) {
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task abort <code|query>')}\n\n`);
+            } else {
+              const res = app.backgroundTasks.abortTask(target.id);
+              if (activeTask?.id === res.task.id) {
+                activeTask = undefined;
+                attachedSubtask = undefined;
+              }
+              process.stdout.write(
+                `${fmt.green(`Aborted & deleted task ${res.task.code}`)}: ${res.task.title}\n\n`,
+              );
+            }
+          } else if (rest === 'cancel' || rest.startsWith('cancel ')) {
+            const arg = rest.slice(6).trim();
+            let target: Task | undefined;
+            let reason: string | undefined;
+            if (!arg) {
+              target = activeTask;
+            } else {
+              const sp = arg.indexOf(' ');
+              const firstTok = sp >= 0 ? arg.slice(0, sp) : arg;
+              const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
+              const exact = app.store.getTaskByRef(firstTok);
+              if (exact) {
+                target = exact;
+                reason = tail || undefined;
+              } else {
+                target = app.planner.resolveTaskOrThrow(arg, { domainSlug: domain.slug });
+              }
+            }
+            if (!target) {
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task cancel <code|query> [reason]')}\n\n`);
+            } else {
+              const res = app.backgroundTasks.cancelTask(target.id, reason);
+              if (activeTask?.id === res.task.id) {
+                activeTask = res.task;
+              }
+              process.stdout.write(
+                `${fmt.green(`Cancelled task ${res.task.code}`)}: ${res.task.title}\n\n`,
+              );
+            }
+          } else if (/^(?:prune|clean)(?:\s+.*)?$/iu.test(rest)) {
+            const flags = rest.replace(/^(?:prune|clean)\s*/iu, '').trim().toLowerCase();
+            const includeFailed = flags.includes('--all') || flags.includes('--failed');
+            const deleted = app.backgroundTasks.pruneClosedTasks({
+              domainSlug: domain.slug,
+              includeFailed,
+            });
+            if (deleted.length === 0) {
+              process.stdout.write(`${fmt.dim('(No closed tasks to prune)')}\n\n`);
+            } else {
+              const deletedIds = new Set(deleted.map((t) => t.id));
+              if (activeTask && deletedIds.has(activeTask.id)) {
+                activeTask = undefined;
+                attachedSubtask = undefined;
+              }
+              process.stdout.write(
+                `${fmt.green(`Pruned ${deleted.length} task(s):`)} ${deleted.map((t) => t.code).join(', ')}\n\n`,
+              );
+            }
+          } else if (rest === 'rename' || rest.startsWith('rename ')) {
+            const body = rest.slice(6).trim();
+            if (!body) {
+              process.stdout.write(`${fmt.yellow('Usage: $task rename [code] <new title>')}\n\n`);
+            } else {
+              const sp = body.indexOf(' ');
+              const firstTok = sp >= 0 ? body.slice(0, sp) : body;
+              const tail = sp >= 0 ? body.slice(sp + 1).trim() : '';
+              const exact = tail ? app.store.getTaskByRef(firstTok) : undefined;
+              const target = exact ?? activeTask;
+              const nextTitle = exact ? tail : body;
+              if (!target) {
+                process.stdout.write(`${fmt.yellow('No active task. Usage: $task rename <code> <new title>')}\n\n`);
+              } else {
+                const renamed = app.planner.renameTask(target.id, nextTitle);
+                if (activeTask?.id === renamed.id) activeTask = renamed;
+                process.stdout.write(
+                  `${fmt.green(`Renamed ${renamed.code}`)} -> ${renamed.title}\n\n`,
+                );
+              }
+            }
+          } else if (rest === 'use' || rest.startsWith('use ')) {
+            const query = rest.slice(3).trim();
+            if (!query) {
+              const tasks = app.planner.listTasks(domain.slug);
+              process.stdout.write(
+                tasks.length > 0
+                  ? `${renderTable(
+                      ['Code', 'Tier', 'Status', 'Title'],
+                      tasks.map((t) => [
+                        activeTask?.id === t.id ? `* ${t.code}` : t.code,
+                        t.tier,
+                        t.status,
+                        t.title.slice(0, 48),
+                      ]),
+                    )}\n${fmt.dim('Usage: $task use <code|fuzzy query>')}\n\n`
+                  : `${fmt.dim('(No tasks in this domain)')}\n\n`,
+              );
+            } else {
+              const resolved = app.planner.resolveTaskQuery(query, { domainSlug: domain.slug });
+              if (resolved.kind === 'exact' || resolved.kind === 'unique') {
+                activeTask = resolved.task;
+                attachedSubtask = undefined;
+                process.stdout.write(
+                  `${fmt.green(`Switched to task ${activeTask.code}`)} [${activeTask.tier}] (${activeTask.title} | ${activeTask.status})\n\n`,
+                );
+              } else if (resolved.kind === 'ambiguous') {
+                process.stdout.write(
+                  `${fmt.yellow(`Multiple tasks match '${query}':`)}\n` +
+                    `${renderTable(
+                      ['Code', 'Tier', 'Status', 'Title'],
+                      resolved.matches.slice(0, 8).map((m) => [
+                        m.item.code,
+                        m.item.tier,
+                        m.item.status,
+                        m.item.title.slice(0, 48),
+                      ]),
+                    )}\n${fmt.dim('Specify a task code or narrower query.')}\n\n`,
+                );
+              } else {
+                process.stdout.write(
+                  `${fmt.yellow(`No task matching '${query}' in domain '${domain.slug}'.`)}\n\n`,
+                );
+              }
+            }
           } else if (rest.startsWith('new ')) {
             const body = rest.slice(4).trim();
             const sepIdx = body.indexOf('::');
@@ -517,7 +646,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             );
           } else {
             process.stdout.write(
-              `${fmt.yellow('Usage: $task [list | new <title> :: <problem> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | exit]')}\n\n`,
+              `${fmt.yellow('Usage: $task [list | use <code|query> | abort [query] | cancel [query] | prune [--all] | rename [code] <title> | new <title> :: <problem> | show [query] | policy <...> | status <next> | complete [summary] | auto [on|off] | exit]')}\n\n`,
             );
           }
           continue;

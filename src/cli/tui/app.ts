@@ -59,6 +59,7 @@ import {
   parseTaskStatusStrict,
   parseTaskTierStrict,
   parseVerificationModeStrict,
+  searchTaskCandidates,
   type AgentBinding,
   type BoardTab,
   type ConversationMode,
@@ -371,7 +372,7 @@ export function classifyBusySubmission(
           };
 
     case 'task':
-      if (rest === 'list' || rest === 'show') {
+      if (rest === 'list' || rest === 'show' || rest.startsWith('show ')) {
         return { kind: 'immediate', affectsNextTurn: false };
       }
       if (rest === 'auto' || rest.startsWith('auto ')) {
@@ -879,6 +880,9 @@ export class OrcTuiController {
 
   private buildCompletionSources() {
     const tasks = this.app.planner.listTasks(this.domain.slug);
+    const runningTaskIds = new Set(
+      this.app.backgroundTasks.listRunningViews().map((v) => v.taskId),
+    );
     const subtasks = this.activeTask ? this.app.orchestrator.listSubtasks(this.activeTask.id) : [];
     const sessions =
       this.conversationMode === 'orchestrator'
@@ -896,6 +900,16 @@ export class OrcTuiController {
       })),
       domainSlugs: this.app.domains.list().map((d) => d.slug),
       taskCodes: tasks.map((t) => t.code),
+      tasks: tasks.map((t) => ({
+        id: t.id,
+        code: t.code,
+        title: t.title,
+        problem: t.problem,
+        status: t.status,
+        tier: t.tier,
+        isActive: this.activeTask?.id === t.id,
+        isRunningBg: runningTaskIds.has(t.id),
+      })),
       subtaskKeys: subtasks.map((s) => s.key),
       providerIds: this.app.agents.listProviders().map((p) => p.id),
       sessionIds: sessions.map((s) => s.id),
@@ -1135,6 +1149,9 @@ export class OrcTuiController {
 
       if (matchesKey(data, 'escape')) {
         if (this.sidebarFocused) {
+          if (this.taskSidebar.isConfirmingAbort()) {
+            return undefined; // Let TaskSidebar cancel abort confirmation without unfocusing
+          }
           this.setSidebarFocused(false);
           return { consume: true };
         }
@@ -1398,9 +1415,15 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
-  private openTaskQuickPicker(): void {
-    const tasks = this.app.planner.listTasks(this.domain.slug);
-    if (tasks.length === 0) {
+  private openTaskQuickPicker(options?: {
+    readonly title?: string;
+    readonly subtitle?: string;
+    readonly initialQuery?: string;
+    readonly tasks?: readonly Task[];
+    readonly onSelect?: (taskCode: string) => void;
+  }): void {
+    const rawTasks = options?.tasks ?? this.app.planner.listTasks(this.domain.slug);
+    if (rawTasks.length === 0) {
       this.feed.addNotice(
         'info',
         'No tasks in this domain yet.',
@@ -1409,24 +1432,92 @@ export class OrcTuiController {
       this.refreshUi();
       return;
     }
+    // Order open tasks ahead of completed/cancelled (matching sidebar order)
+    const tasks = [
+      ...rawTasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled'),
+      ...rawTasks.filter((t) => t.status === 'completed' || t.status === 'cancelled'),
+    ];
+    const taskByCode = new Map(tasks.map((t) => [t.code, t]));
+    const runningTaskIds = new Set(
+      this.app.backgroundTasks.listRunningViews().map((v) => v.taskId),
+    );
     const modal = new FuzzyPickerModal(
-      `Tasks (${this.domain.slug})`,
-      tasks.map((t) => ({
-        id: t.code,
-        group: t.status.toUpperCase(),
-        label: `${t.code} ${t.title}`,
-        description: `${t.tier} · ${t.permissionMode ?? this.permissionMode}${t.activePlanVersion ? ` · Plan v${t.activePlanVersion}` : ''}`,
-        ...(this.activeTask?.id === t.id ? { badge: 'active' } : {}),
-        value: t.code,
-      })),
+      options?.title ?? `Tasks (${this.domain.slug})`,
+      tasks.map((t) => {
+        const isBg = runningTaskIds.has(t.id);
+        const badge = isBg
+          ? 'bg'
+          : this.activeTask?.id === t.id
+            ? 'active'
+            : undefined;
+        return {
+          id: t.code,
+          group: t.status.toUpperCase(),
+          label: `${t.code} ${t.title}`,
+          description: `${t.tier} · ${t.permissionMode ?? this.permissionMode}${t.activePlanVersion ? ` · Plan v${t.activePlanVersion}` : ''}`,
+          ...(badge ? { badge } : {}),
+          searchText: `${t.code.replace(/-/gu, '')} ${t.problem}`,
+          value: t.code,
+        };
+      }),
       (picked) => {
         this.closeOverlay();
-        this.switchToTaskFromSidebar(picked.value);
+        if (options?.onSelect) {
+          options.onSelect(picked.value);
+        } else {
+          this.switchToTaskFromSidebar(picked.value);
+        }
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
+      options?.subtitle,
+      options?.initialQuery,
+      (items, query) => {
+        const itemByCode = new Map(items.map((it) => [it.value, it]));
+        const candidates = items
+          .map((it) => taskByCode.get(it.value))
+          .filter((t): t is Task => Boolean(t));
+        return searchTaskCandidates(candidates, query)
+          .map((m) => itemByCode.get(m.item.code))
+          .filter((it): it is (typeof items)[number] => Boolean(it));
+      },
     );
     this.openOverlay(modal, '80%');
+  }
+
+  private resolveTaskForTuiAction(
+    query: string,
+    options: {
+      readonly pickerTitle: string;
+      readonly pickerSubtitle?: string;
+      readonly onResolved: (task: Task) => void;
+    },
+  ): void {
+    const resolved = this.app.planner.resolveTaskQuery(query, {
+      domainSlug: this.domain.slug,
+    });
+    if (resolved.kind === 'exact' || resolved.kind === 'unique') {
+      options.onResolved(resolved.task);
+      return;
+    }
+    if (resolved.kind === 'ambiguous') {
+      this.openTaskQuickPicker({
+        title: options.pickerTitle,
+        subtitle: options.pickerSubtitle ?? `${resolved.matches.length} matches`,
+        initialQuery: resolved.query,
+        onSelect: (code) => {
+          const picked = this.app.planner.getTask(code);
+          options.onResolved(picked);
+        },
+      });
+      return;
+    }
+    this.feed.addNotice(
+      'warn',
+      `No task matching '${query}' in domain '${this.domain.slug}'.`,
+      'Use $task list or $task use to browse all tasks.',
+    );
+    this.refreshUi();
   }
 
   private switchToTaskFromSidebar(taskCode: string): void {
@@ -1488,6 +1579,18 @@ export class OrcTuiController {
           return;
         }
         this.pauseTaskInUi(action.taskCode);
+        return;
+      case 'abort_task':
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            'Cannot abort task while a turn is running',
+            'Wait for completion or press Esc to cancel.',
+          );
+          this.refreshUi();
+          return;
+        }
+        this.abortTaskInUi(action.taskCode);
         return;
       case 'view_plan':
         if (this.busy) {
@@ -2094,6 +2197,12 @@ export class OrcTuiController {
         this.tui.requestRender();
         return;
       }
+      case 'abort_task': {
+        this.abortTaskInUi(action.taskCode);
+        this.activeBoardOverlay?.updateData(this.buildBoardData());
+        this.tui.requestRender();
+        return;
+      }
       case 'view_plan': {
         this.closeOverlay();
         this.selectEntity({ kind: 'task', id: action.taskCode });
@@ -2215,6 +2324,79 @@ export class OrcTuiController {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
     }
+  }
+
+  private abortTaskInUi(taskRef: string): void {
+    try {
+      const res = this.app.backgroundTasks.abortTask(taskRef);
+      this.cancelPendingApprovalsForTask(res.task.id);
+      const wasActive = this.activeTask?.id === res.task.id;
+      if (wasActive) {
+        this.activeTask = undefined;
+        this.attachedSubtask = undefined;
+        const freshOrch = this.app.store.getSession(this.orchestratorSession.id);
+        if (freshOrch) {
+          this.orchestratorSession = freshOrch;
+        }
+        this.loadActiveSessionHistory();
+      }
+      const extras: string[] = [];
+      if (res.wasRunning) extras.push('background run stopped');
+      if (res.cancelledDelegations > 0) {
+        extras.push(`${res.cancelledDelegations} delegation(s) cancelled`);
+      }
+      if (wasActive) extras.push('focus cleared');
+      this.feed.addNotice(
+        'ok',
+        `Aborted & deleted ${res.task.code}: ${res.task.title}`,
+        extras.length > 0 ? extras.join(' · ') : undefined,
+      );
+      this.syncWorkingIndicators();
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private cancelTaskInUi(taskRef: string, reason?: string): void {
+    try {
+      const res = this.app.backgroundTasks.cancelTask(taskRef, reason);
+      this.cancelPendingApprovalsForTask(res.task.id);
+      if (this.activeTask?.id === res.task.id) {
+        this.activeTask = res.task;
+      }
+      this.feed.addNotice(
+        'ok',
+        `Cancelled ${res.task.code}${res.wasRunning ? ' (background run stopped)' : ''}: ${res.task.title}`,
+        reason ? `Reason: ${reason}` : 'History preserved. Use $task abort to delete permanently.',
+      );
+      this.syncWorkingIndicators();
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private showTaskOverviewInUi(taskRef: string): void {
+    const ov = this.app.orchestrator.getOverview(taskRef);
+    const chk = this.app.checkpoints.getLatest(ov.task.id);
+    if (this.activeTask?.id === ov.task.id) {
+      this.activeTask = ov.task;
+    }
+    const lines = [
+      `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}  |  Permission: ${ov.task.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
+      `Status: ${ov.task.status}  |  Next: ${ov.allowedNextStatuses.join(', ') || '(none)'}`,
+      `CWD: ${ov.task.cwd}`,
+      `Problem: ${ov.task.problem}`,
+      ...(ov.task.routeReason ? [`Route: ${ov.task.routeReason}`] : []),
+      ...(ov.task.verificationSummary ? [`Verification: ${ov.task.verificationSummary}`] : []),
+      ov.plan ? `Plan: v${ov.plan.version} (${ov.plan.status}) — press Ctrl+P to inspect` : 'Plan: none',
+      `Subtasks: ${ov.subtasks.length}  |  Transitions: ${ov.transitions.length}`,
+      ...(chk ? [`Checkpoint: v${chk.version} (${chk.stage}) → ${chk.nextAction}`] : []),
+    ];
+    this.feed.addNotice('info', `${ov.task.code}: ${ov.task.title}`, lines.join('\n'));
   }
 
   private selectEntity(target: { kind: 'domain' | 'task' | 'session' | 'subtask'; id: string }): void {
@@ -5100,25 +5282,22 @@ export class OrcTuiController {
                 ? 'Cleared active task focus (staying in Orchestrator).'
                 : `Returned to Chat (${this.chatSession.id})`,
             );
-          } else if (rest === 'show') {
+          } else if (rest === 'show' || rest.startsWith('show ')) {
+            const targetQuery = rest.slice(4).trim();
+            if (targetQuery) {
+              this.resolveTaskForTuiAction(targetQuery, {
+                pickerTitle: `Inspect Task (${this.domain.slug})`,
+                onResolved: (t) => {
+                  this.showTaskOverviewInUi(t.id);
+                  this.refreshUi();
+                },
+              });
+              return;
+            }
             if (!this.activeTask) {
-              this.feed.addNotice('warn', 'No active task selected.');
+              this.feed.addNotice('warn', 'No active task selected. Pass a task code/query or use $task use.');
             } else {
-              const ov = this.app.orchestrator.getOverview(this.activeTask.id);
-              const chk = this.app.checkpoints.getLatest(ov.task.id);
-              this.activeTask = ov.task;
-              const lines = [
-                `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}  |  Permission: ${ov.task.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
-                `Status: ${ov.task.status}  |  Next: ${ov.allowedNextStatuses.join(', ') || '(none)'}`,
-                `CWD: ${ov.task.cwd}`,
-                `Problem: ${ov.task.problem}`,
-                ...(ov.task.routeReason ? [`Route: ${ov.task.routeReason}`] : []),
-                ...(ov.task.verificationSummary ? [`Verification: ${ov.task.verificationSummary}`] : []),
-                ov.plan ? `Plan: v${ov.plan.version} (${ov.plan.status}) — press Ctrl+P to inspect` : 'Plan: none',
-                `Subtasks: ${ov.subtasks.length}  |  Transitions: ${ov.transitions.length}`,
-                ...(chk ? [`Checkpoint: v${chk.version} (${chk.stage}) → ${chk.nextAction}`] : []),
-              ];
-              this.feed.addNotice('info', `${ov.task.code}: ${ov.task.title}`, lines.join('\n'));
+              this.showTaskOverviewInUi(this.activeTask.id);
             }
           } else if (rest === 'auto' || rest.startsWith('auto ')) {
             const arg = rest.slice(4).trim().toLowerCase();
@@ -5207,23 +5386,158 @@ export class OrcTuiController {
               );
             }
           } else if (rest === 'resume' || rest.startsWith('resume ')) {
-            const targetRef = rest.slice(6).trim() || this.activeTask?.code;
-            if (!targetRef) {
-              this.feed.addNotice('warn', 'Usage: $task resume <code> (or pick a task in Ctrl+B Board)');
-            } else {
-              this.resumeTaskInUi(targetRef);
+            const targetQuery = rest.slice(6).trim();
+            if (!targetQuery) {
+              if (this.activeTask) {
+                this.resumeTaskInUi(this.activeTask.code);
+              } else {
+                this.openTaskQuickPicker({
+                  title: `Resume Task (${this.domain.slug})`,
+                  onSelect: (code) => this.resumeTaskInUi(code),
+                });
+              }
               return;
             }
+            this.resolveTaskForTuiAction(targetQuery, {
+              pickerTitle: `Resume Task (${this.domain.slug})`,
+              onResolved: (t) => this.resumeTaskInUi(t.code),
+            });
+            return;
           } else if (rest === 'pause' || rest.startsWith('pause ')) {
-            if (!this.activeTask) {
-              this.feed.addNotice('warn', 'No active task to pause.');
-            } else {
-              const reason = rest.slice(5).trim() || undefined;
-              this.pauseTaskInUi(this.activeTask.code, reason);
+            const arg = rest.slice(5).trim();
+            if (!arg) {
+              if (!this.activeTask) {
+                this.openTaskQuickPicker({
+                  title: `Pause Task (${this.domain.slug})`,
+                  onSelect: (code) => this.pauseTaskInUi(code),
+                });
+                return;
+              }
+              this.pauseTaskInUi(this.activeTask.code);
               return;
             }
-          } else if (rest.startsWith('use ')) {
-            this.selectEntity({ kind: 'task', id: rest.slice(4).trim() });
+            const sp = arg.indexOf(' ');
+            const firstTok = sp >= 0 ? arg.slice(0, sp) : arg;
+            const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
+            const exactTarget = this.app.store.getTaskByRef(firstTok);
+            if (exactTarget) {
+              this.pauseTaskInUi(exactTarget.code, tail || undefined);
+              return;
+            }
+            if (this.activeTask) {
+              this.pauseTaskInUi(this.activeTask.code, arg);
+              return;
+            }
+            this.resolveTaskForTuiAction(arg, {
+              pickerTitle: `Pause Task (${this.domain.slug})`,
+              onResolved: (t) => this.pauseTaskInUi(t.code),
+            });
+            return;
+          } else if (/^(?:abort|rm|delete|del)(?:\s+.*)?$/iu.test(rest)) {
+            const targetQuery = rest.replace(/^(?:abort|rm|delete|del)\s*/iu, '').trim();
+            if (!targetQuery) {
+              if (this.activeTask) {
+                this.abortTaskInUi(this.activeTask.code);
+              } else {
+                this.openTaskQuickPicker({
+                  title: `Abort & Delete Task (${this.domain.slug})`,
+                  subtitle: 'permanent',
+                  onSelect: (code) => this.abortTaskInUi(code),
+                });
+              }
+              return;
+            }
+            this.resolveTaskForTuiAction(targetQuery, {
+              pickerTitle: `Abort & Delete Task (${this.domain.slug})`,
+              pickerSubtitle: 'permanent',
+              onResolved: (t) => this.abortTaskInUi(t.code),
+            });
+            return;
+          } else if (rest === 'cancel' || rest.startsWith('cancel ')) {
+            const arg = rest.slice(6).trim();
+            if (!arg) {
+              if (this.activeTask) {
+                this.cancelTaskInUi(this.activeTask.code);
+              } else {
+                this.openTaskQuickPicker({
+                  title: `Cancel Task (${this.domain.slug})`,
+                  onSelect: (code) => this.cancelTaskInUi(code),
+                });
+              }
+              return;
+            }
+            const sp = arg.indexOf(' ');
+            const firstTok = sp >= 0 ? arg.slice(0, sp) : arg;
+            const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
+            const exactTarget = this.app.store.getTaskByRef(firstTok);
+            if (exactTarget) {
+              this.cancelTaskInUi(exactTarget.code, tail || undefined);
+              return;
+            }
+            this.resolveTaskForTuiAction(arg, {
+              pickerTitle: `Cancel Task (${this.domain.slug})`,
+              onResolved: (t) => this.cancelTaskInUi(t.code),
+            });
+            return;
+          } else if (/^(?:prune|clean)(?:\s+.*)?$/iu.test(rest)) {
+            const flags = rest.replace(/^(?:prune|clean)\s*/iu, '').trim().toLowerCase();
+            const includeFailed = flags.includes('--all') || flags.includes('--failed');
+            const deleted = this.app.backgroundTasks.pruneClosedTasks({
+              domainSlug: this.domain.slug,
+              includeFailed,
+            });
+            if (deleted.length === 0) {
+              this.feed.addNotice(
+                'info',
+                `No closed tasks to prune in '${this.domain.slug}'.`,
+                includeFailed ? undefined : 'Pass --all to also remove failed tasks.',
+              );
+            } else {
+              const deletedIds = new Set(deleted.map((t) => t.id));
+              if (this.activeTask && deletedIds.has(this.activeTask.id)) {
+                this.activeTask = undefined;
+                this.attachedSubtask = undefined;
+                const freshOrch = this.app.store.getSession(this.orchestratorSession.id);
+                if (freshOrch) this.orchestratorSession = freshOrch;
+                this.loadActiveSessionHistory();
+              }
+              this.feed.addNotice(
+                'ok',
+                `Pruned ${deleted.length} closed task(s) in '${this.domain.slug}'`,
+                deleted.map((t) => `${t.code} (${t.status}): ${t.title}`).join('\n'),
+              );
+            }
+          } else if (rest === 'rename' || rest.startsWith('rename ')) {
+            const body = rest.slice(6).trim();
+            if (!body) {
+              this.feed.addNotice('warn', 'Usage: $task rename [code] <new title>');
+            } else {
+              const sp = body.indexOf(' ');
+              const firstTok = sp >= 0 ? body.slice(0, sp) : body;
+              const restTitle = sp >= 0 ? body.slice(sp + 1).trim() : '';
+              const exactTarget = restTitle ? this.app.store.getTaskByRef(firstTok) : undefined;
+              const targetTask = exactTarget ?? this.activeTask;
+              const nextTitle = exactTarget ? restTitle : body;
+              if (!targetTask) {
+                this.feed.addNotice('warn', 'No active task selected. Usage: $task rename <code> <new title>');
+              } else {
+                const renamed = this.app.planner.renameTask(targetTask.id, nextTitle);
+                if (this.activeTask?.id === renamed.id) {
+                  this.activeTask = renamed;
+                }
+                this.feed.addNotice('ok', `Renamed ${renamed.code} → ${renamed.title}`);
+              }
+            }
+          } else if (rest === 'use' || rest.startsWith('use ')) {
+            const query = rest.slice(3).trim();
+            if (!query) {
+              this.openTaskQuickPicker();
+              return;
+            }
+            this.resolveTaskForTuiAction(query, {
+              pickerTitle: `Switch Task (${this.domain.slug})`,
+              onResolved: (t) => this.switchToTaskFromSidebar(t.code),
+            });
             return;
           } else if (rest.startsWith('bg ')) {
             let body = rest.slice(3).trim();
@@ -5284,7 +5598,7 @@ export class OrcTuiController {
           } else {
             this.feed.addNotice(
               'warn',
-              'Usage: $task [list | new [--tier simple|medium|complex] <title> :: <problem> | bg [--tier ...] <prompt> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | resume [code] | pause [reason] | exit]',
+              'Usage: $task [list | use [query] | abort [query] | rm [query] | cancel [query] | prune [--all] | rename [code] <title> | new [--tier ...] <title> [:: <problem>] | bg [--tier ...] <prompt> | show [query] | policy <...> | status <next> | complete [summary] | auto [on|off] | resume [query] | pause [code|reason] | exit]',
             );
           }
           this.refreshUi();

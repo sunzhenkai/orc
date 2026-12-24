@@ -56,6 +56,7 @@ export type BoardAction =
   | { readonly type: 'tab_changed'; readonly tab: BoardTab }
   | { readonly type: 'resume_task'; readonly taskCode: string }
   | { readonly type: 'pause_task'; readonly taskCode: string }
+  | { readonly type: 'abort_task'; readonly taskCode: string }
   | { readonly type: 'view_plan'; readonly taskCode: string }
   | { readonly type: 'reassign_worker'; readonly taskCode: string; readonly subtaskKey: string }
   | { readonly type: 'attach_worker'; readonly taskCode: string; readonly subtaskKey: string }
@@ -139,6 +140,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   private readonly collapsedTodoIds = new Set<string>();
   private data: BoardData;
   private maxHeightProvider: (() => number) | undefined;
+  private confirmAbortTaskCode: string | undefined;
 
   constructor(
     initialTab: BoardTab,
@@ -160,6 +162,12 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
   updateData(next: BoardData): void {
     this.data = next;
+    if (
+      this.confirmAbortTaskCode &&
+      !this.data.tasks.some((r) => r.task.code === this.confirmAbortTaskCode)
+    ) {
+      this.confirmAbortTaskCode = undefined;
+    }
     if (this.todoScopeIdx >= this.data.todoScopes.length) {
       this.todoScopeIdx = Math.max(0, this.data.todoScopes.length - 1);
     }
@@ -195,6 +203,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
   private switchTab(tab: BoardTab): void {
     if (this.activeTab === tab) return;
+    this.confirmAbortTaskCode = undefined;
     this.activeTab = tab;
     this.clampSelection();
     this.onAction({ type: 'tab_changed', tab });
@@ -202,6 +211,29 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   }
 
   handleInput(data: string): void {
+    if (this.activeTab === 'tasks' && this.confirmAbortTaskCode) {
+      const pendingCode = this.confirmAbortTaskCode;
+      if (
+        data === 'y' ||
+        data === 'Y' ||
+        data === 'x' ||
+        data === 'X' ||
+        data === 'd' ||
+        data === 'D' ||
+        matchesKey(data, 'enter')
+      ) {
+        this.confirmAbortTaskCode = undefined;
+        this.onAction({ type: 'abort_task', taskCode: pendingCode });
+        return;
+      }
+      if (matchesKey(data, 'escape') || data === 'n' || data === 'N') {
+        this.confirmAbortTaskCode = undefined;
+        this.onChange();
+        return;
+      }
+      this.confirmAbortTaskCode = undefined;
+    }
+
     if (matchesKey(data, 'escape') || data === 'q' || matchesKey(data, 'ctrl+b')) {
       this.onAction({ type: 'close' });
       return;
@@ -258,6 +290,18 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       }
       if (data === 'p' || data === 'P') {
         this.onAction({ type: 'pause_task', taskCode: row.task.code });
+        return;
+      }
+      if (
+        data === 'x' ||
+        data === 'X' ||
+        data === 'd' ||
+        data === 'D' ||
+        data === '\x1b[3~' ||
+        matchesKey(data, 'backspace')
+      ) {
+        this.confirmAbortTaskCode = row.task.code;
+        this.onChange();
         return;
       }
       if (data === 'v' || data === 'V') {
@@ -392,9 +436,12 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           out.push(fitWidth(palette.subtle(`  (${sel + 1}/${this.data.tasks.length})`), innerWidth));
         }
       }
+      const abortFooter = this.confirmAbortTaskCode
+        ? `${palette.err(`Abort & delete ${this.confirmAbortTaskCode}?`)}  ${palette.bold(palette.err('Y/X/Enter'))} ${palette.ink('confirm')}  ${palette.muted('Esc/N')} ${palette.subtle('cancel')}`
+        : `${palette.muted('Enter')} ${palette.ok('resume')}  ${palette.muted('P')} ${palette.subtle('pause')}  ${palette.muted('X')} ${palette.err('abort')}  ${palette.muted('V')} ${palette.subtle('plan')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`;
       return {
         lines: out,
-        footer: `${palette.muted('Enter')} ${palette.ok('resume in orchestrator')}  ${palette.muted('P')} ${palette.subtle('pause')}  ${palette.muted('V')} ${palette.subtle('plan')}  ${palette.muted('1-3/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
+        footer: abortFooter,
       };
     }
 

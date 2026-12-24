@@ -72,7 +72,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | Shortcut / Prefix | Action |
 |---|---|
 | `Ctrl+T` | Show or hide the right Task Sidebar (persisted; auto-folds below 96 columns) |
-| `Ctrl+R` | Focus/unfocus the right Task Sidebar (`↑↓`/`Enter` or `1-9` switch, `p` pause, `v` plan, `u` clear focus; falls back to quick picker on narrow terminals) |
+| `Ctrl+R` | Focus/unfocus the right Task Sidebar (`↑↓`/`Enter` or `1-9` switch, `p` pause, `x`/`d` abort & delete, `v` plan, `u` clear focus; falls back to quick picker on narrow terminals) |
 | `Ctrl+K` | Switch work mode (`Chat` / `Orchestrator` / `Board`) |
 | `Ctrl+B` | Open or close interactive Mission Board (`Tasks` / `Todos` / `Workers`) |
 | `Ctrl+G` | Open Agent picker (`native` / `pi` / one-click auto-sync & connect local ACP agents) |
@@ -96,7 +96,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$sidebar [show\|hide\|toggle\|focus]` | Show, hide, or focus the right Task Sidebar (`Ctrl+T` / `Ctrl+R`) |
 | `$domain [list\|use <slug>\|new <slug> <name>]` | Switch or create isolated domains |
 | `$session [list\|use <id>\|new [title]]` / `$new [title]` | Browse, resume, or start conversation sessions (replaces `$sessions` + `$use`) |
-| `$task [list\|new [--tier ...]\|bg <prompt>\|use <code>\|show\|policy\|status\|complete\|auto [on\|off]\|resume\|pause\|exit]` | Inspect, dispatch background tasks, focus, adjust dynamic policy/state, toggle auto-tracking, pause, or breakpoint-resume tasks |
+| `$task [list\|use [query]\|abort [query]\|cancel [query]\|prune [--all]\|rename [code] <title>\|new [--tier ...]\|bg <prompt>\|show [query]\|policy\|status\|complete\|auto [on\|off]\|resume [query]\|pause\|exit]` | Manage, fuzzy-switch, abort/delete, cancel, prune, rename, dispatch background tasks, adjust policy/state, pause, or resume tasks |
 | `$agent [native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `$model [all\|refresh\|<id>]` | Select model for the active agent (`Ctrl+L`) |
 | `$role [list\|set <role> <spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master |
@@ -148,6 +148,9 @@ orc subtask assign W-1 S1 role:explorer
 orc subtask assign W-1 S2 role:fixer
 orc task run W-1 --permission auto
 orc task show W-1
+orc task rename W-1 "Add Redis token bucket rate limiter"
+orc task abort W-1          # stop & permanently delete (aliases: delete, rm)
+orc task prune              # remove completed & cancelled tasks (--all includes failed)
 ```
 
 ## End-to-End Heterogeneous Multi-Agent Example
