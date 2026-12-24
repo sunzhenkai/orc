@@ -4,6 +4,7 @@ import type {
   BoardTab,
   Task,
   TaskCheckpoint,
+  TaskTier,
   TodoStatus,
   TodoTreeNode,
   WorkerEntry,
@@ -66,20 +67,41 @@ const BOARD_TABS: readonly { readonly id: BoardTab; readonly key: string; readon
   { id: 'workers', key: '3', label: '3.Workers' },
 ];
 
+function taskTierBadge(tier?: TaskTier): string {
+  switch (tier) {
+    case 'simple':
+      return palette.ok('[S]');
+    case 'complex':
+      return palette.task('[C]');
+    case 'medium':
+      return palette.info('[M]');
+    default:
+      return '';
+  }
+}
+
 function taskStatusBadge(status: Task['status']): string {
   switch (status) {
+    case 'exploring':
+      return palette.info('exploring');
     case 'running':
       return palette.warn('running');
+    case 'verifying':
+      return palette.chat('verifying');
     case 'plan_ready':
       return palette.task('plan_ready');
     case 'approved':
       return palette.info('approved');
     case 'completed':
       return palette.ok('done');
+    case 'blocked':
+      return palette.err('blocked');
     case 'failed':
       return palette.err('failed');
     case 'paused':
       return palette.warn('paused');
+    case 'cancelled':
+      return palette.subtle('cancelled');
     default:
       return palette.muted(status);
   }
@@ -386,6 +408,9 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           const active = absIdx === sel;
           const pointer = active ? palette.task('▸ ') : '  ';
           const code = palette.bold(palette.task(row.task.code));
+          const tierStr = taskTierBadge(row.task.tier);
+          const tierTag = tierStr ? ` ${tierStr}` : '';
+          const autoTag = row.task.autoCreated ? palette.subtle('*') : '';
           const activeTag = row.isActive ? ` ${palette.amberPill(' ACTIVE ')}` : '';
           const planTag = row.task.activePlanVersion ? palette.subtle(` v${row.task.activePlanVersion}`) : '';
           const subTag =
@@ -398,7 +423,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           const nextTag = row.latestCheckpoint?.nextAction
             ? palette.muted(` → ${sanitizeInlineText(row.latestCheckpoint.nextAction)}`)
             : '';
-          const line = `${pointer}${code} ${taskStatusBadge(row.task.status)}${activeTag}${planTag}${subTag} ${palette.ink(sanitizeInlineText(row.task.title))}${chkTag}${nextTag}`;
+          const line = `${pointer}${code}${autoTag}${tierTag} ${taskStatusBadge(row.task.status)}${activeTag}${planTag}${subTag} ${palette.ink(sanitizeInlineText(row.task.title))}${chkTag}${nextTag}`;
           out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
         }
         if (this.data.tasks.length > maxVisible) {

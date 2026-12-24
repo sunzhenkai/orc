@@ -7,11 +7,18 @@ import { requireOutputMode } from '../domain/output-mode.js';
 import { parseRoleAssignReference, type CouncilSeat } from '../domain/roles.js';
 import {
   formatBinding,
+  formatTaskPolicyCompact,
   parseBindingSpec,
+  parseExecutionModeStrict,
+  parsePlanModeStrict,
+  parseTaskStatusStrict,
+  parseTaskTierStrict,
+  parseVerificationModeStrict,
   type AgentBinding,
   type PermissionMode,
   type ProviderKind,
   type ReasoningEffort,
+  type TaskExecutionPolicyPatch,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
 import { startChatRepl, type ReplOptions } from './repl.js';
@@ -807,12 +814,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           tasks.length > 0
             ? `${renderTable(
-                ['Code', 'Status', 'Plan', 'Title', 'CWD'],
+                ['Code', 'Tier', 'Status', 'Policy', 'Plan', 'Title', 'CWD'],
                 tasks.map((t) => [
-                  t.code,
+                  t.autoCreated ? `${t.code}*` : t.code,
+                  t.tier,
                   t.status,
+                  formatTaskPolicyCompact(t.policy),
                   t.activePlanVersion ? `v${t.activePlanVersion}` : '-',
-                  t.title.slice(0, 44),
+                  t.title.slice(0, 40),
                   t.cwd,
                 ]),
               )}\n`
@@ -826,6 +835,11 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Create a new structured task')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('-p, --problem <text>', 'Detailed problem statement (defaults to title)')
+    .option('--tier <tier>', 'Preset tier label & default policy: simple | medium | complex')
+    .option('--plan-mode <mode>', 'Plan policy override: none | light | formal')
+    .option('--exec-mode <mode>', 'Execution policy override: direct | dag')
+    .option('--verify-mode <mode>', 'Verification policy override: quick | strict')
+    .option('--require-explore', 'Require/enable reconnaissance phase')
     .option('--cwd <dir>', 'Working directory')
     .option('-a, --agent <spec>', 'Orchestrator agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Model override')
@@ -835,10 +849,22 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
+        const tier = opts.tier ? parseTaskTierStrict(String(opts.tier)) : undefined;
+        const policyPatch: Partial<TaskExecutionPolicyPatch> = {
+          ...(opts.planMode ? { planMode: parsePlanModeStrict(String(opts.planMode)) } : {}),
+          ...(opts.execMode ? { executionMode: parseExecutionModeStrict(String(opts.execMode)) } : {}),
+          ...(opts.verifyMode
+            ? { verificationMode: parseVerificationModeStrict(String(opts.verifyMode)) }
+            : {}),
+          ...(opts.requireExplore ? { requireExplore: true } : {}),
+        };
+        const hasPolicy = Object.keys(policyPatch).length > 0;
         const task = app.planner.createTask({
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           title,
           problem: opts.problem ?? title,
+          ...(tier ? { tier } : {}),
+          ...(hasPolicy ? { policy: policyPatch } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(binding ? { binding } : {}),
         });
@@ -846,7 +872,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           printJson(task);
           return;
         }
-        process.stdout.write(`${fmt.green(`Created task ${task.code}`)}: ${task.title}\n`);
+        process.stdout.write(
+          `${fmt.green(`Created task ${task.code}`)} [${task.tier} · ${formatTaskPolicyCompact(task.policy)}]: ${task.title}\n`,
+        );
       });
     });
 
@@ -882,9 +910,15 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(
-          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  status=${fmt.yellow(overview.task.status)}\n` +
+          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
+            `allowed-next: ${overview.allowedNextStatuses.join(', ') || '(none)'}\n` +
             `cwd: ${overview.task.cwd}\n` +
-            `problem: ${overview.task.problem}\n\n`,
+            `problem: ${overview.task.problem}\n` +
+            (overview.task.routeReason ? `route-reason: ${overview.task.routeReason}\n` : '') +
+            (overview.task.verificationSummary
+              ? `verification: ${overview.task.verificationSummary}\n`
+              : '') +
+            '\n',
         );
         if (overview.plan) {
           process.stdout.write(
@@ -903,9 +937,109 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
                 String(s.attempts),
                 s.title.slice(0, 40),
               ]),
+            )}\n\n`,
+          );
+        }
+        if (overview.transitions.length > 0) {
+          process.stdout.write(
+            `${fmt.bold('State & Policy History:')}\n${renderTable(
+              ['Time', 'From -> To', 'Tier', 'Actor', 'Reason'],
+              overview.transitions.slice(-10).map((tr) => [
+                tr.createdAt.slice(0, 19),
+                `${tr.fromStatus} -> ${tr.toStatus}`,
+                tr.fromTier === tr.toTier ? tr.toTier : `${tr.fromTier} -> ${tr.toTier}`,
+                tr.actor,
+                (tr.reason ?? '-').slice(0, 56),
+              ]),
             )}\n`,
           );
         }
+      });
+    });
+
+  taskCmd
+    .command('policy <taskRef>')
+    .description('Dynamically adjust a task tier preset or execution policy dimensions mid-flight')
+    .option('--tier <tier>', 'Preset tier: simple | medium | complex')
+    .option('--plan-mode <mode>', 'Plan mode: none | light | formal')
+    .option('--exec-mode <mode>', 'Execution mode: direct | dag')
+    .option('--verify-mode <mode>', 'Verification mode: quick | strict')
+    .option('--require-explore', 'Enable reconnaissance phase')
+    .option('--no-require-explore', 'Disable reconnaissance phase')
+    .option('-r, --reason <text>', 'Reason for adjusting policy')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const patch: TaskExecutionPolicyPatch = {
+          ...(opts.tier ? { tier: parseTaskTierStrict(String(opts.tier)) } : {}),
+          ...(opts.planMode ? { planMode: parsePlanModeStrict(String(opts.planMode)) } : {}),
+          ...(opts.execMode ? { executionMode: parseExecutionModeStrict(String(opts.execMode)) } : {}),
+          ...(opts.verifyMode
+            ? { verificationMode: parseVerificationModeStrict(String(opts.verifyMode)) }
+            : {}),
+          ...(opts.requireExplore !== undefined
+            ? { requireExplore: Boolean(opts.requireExplore) }
+            : {}),
+        };
+        const updated = app.planner.updateTaskPolicy(taskRef, patch, {
+          ...(opts.reason ? { reason: String(opts.reason) } : {}),
+          actor: 'user',
+        });
+        const allowedNextStatuses = app.planner.getAllowedNextStatuses(updated.id);
+        if (opts.json) {
+          printJson({ task: updated, allowedNextStatuses });
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Updated policy for ${updated.code}`)}: tier=${updated.tier} policy=${formatTaskPolicyCompact(updated.policy)} (next: ${allowedNextStatuses.join(', ')})\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('transition <taskRef> <toStatus>')
+    .description('Transition a task through the unified state machine (enforcing policy gates)')
+    .option('-r, --reason <text>', 'Reason for transition')
+    .option('--verification <summary>', 'Verification summary when moving to verifying/completed')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, toStatusRaw: string, opts) => {
+      await withApp(async (app) => {
+        const toStatus = parseTaskStatusStrict(toStatusRaw);
+        const res = app.planner.transitionTask(taskRef, toStatus, {
+          ...(opts.reason ? { reason: String(opts.reason) } : {}),
+          ...(opts.verification ? { verificationSummary: String(opts.verification) } : {}),
+          actor: 'user',
+        });
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Task ${res.task.code} -> ${res.task.status}`)}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('complete <taskRef>')
+    .description('Complete a task (strict verification requires --verification summary)')
+    .option('--verification <summary>', 'Verification evidence / test summary')
+    .option('-r, --reason <text>', 'Completion reason')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const completed = app.planner.completeTask(taskRef, {
+          ...(opts.verification ? { verificationSummary: String(opts.verification) } : {}),
+          ...(opts.reason ? { reason: String(opts.reason) } : {}),
+          actor: 'user',
+        });
+        if (opts.json) {
+          printJson(completed);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Completed task ${completed.code}`)}${completed.verificationSummary ? `: ${completed.verificationSummary}` : ''}\n`,
+        );
       });
     });
 
@@ -1021,10 +1155,11 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   taskCmd
     .command('run <taskRef>')
-    .description('Execute task subtasks in DAG order using each subtask bound agent + model')
+    .description('Execute task (direct execution for direct policy with no subtasks, or subtask DAG)')
     .option('-c, --concurrency <n>', 'Max parallel subtasks', '1')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto', 'ask')
     .option('--continue-on-error', 'Continue independent branches if a subtask fails')
+    .option('--verify-gate', 'Stop in verifying status instead of auto-completing')
     .option('--thinking', 'Render thinking stream')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {
@@ -1039,6 +1174,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           concurrency,
           permissionMode,
           continueOnError: Boolean(opts.continueOnError),
+          enterVerifying: Boolean(opts.verifyGate),
+          ...(renderer ? { onDirectEvent: (ev) => renderer.onEvent(ev) } : {}),
           onSubtaskStart: (sub, agentRef, model) => {
             if (!opts.json) {
               process.stdout.write(
@@ -1061,10 +1198,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             }
           },
         });
+        renderer?.flush();
 
         if (opts.json) {
           printJson(res);
           return;
+        }
+        if (res.directSummary) {
+          process.stdout.write(`\n${res.directSummary}\n`);
         }
         process.stdout.write(
           `\n${fmt.bold(`Task ${res.task.code} -> ${res.task.status}`)}\n`,

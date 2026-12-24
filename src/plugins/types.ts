@@ -6,11 +6,22 @@ import type {
   OutputMode,
   PermissionMode,
   ReasoningEffort,
+  Task,
+  TaskExecutionPolicy,
+  TaskStatus,
+  TaskTier,
   TodoScopeType,
   WorkMode,
 } from '../domain/types.js';
 
 export type AgentMode = 'chat' | 'orchestrator' | 'subtask';
+
+export type TrackerToolSignal =
+  | { readonly kind: 'todo_updated'; readonly scopeType: TodoScopeType; readonly scopeId: string; readonly totalCount: number }
+  | { readonly kind: 'consult_role'; readonly role: string }
+  | { readonly kind: 'delegate_role'; readonly role: string }
+  | { readonly kind: 'checkpoint_saved'; readonly taskId: string }
+  | { readonly kind: 'task_mutated'; readonly taskId: string; readonly action: string };
 
 /**
  * Permission tier for plugin tools (encodes D-5 / Q2 policy):
@@ -39,6 +50,10 @@ export interface LiveOrcStateSnapshot {
     readonly code: string;
     readonly title: string;
     readonly status: string;
+    readonly tier: TaskTier;
+    readonly policy: TaskExecutionPolicy;
+    readonly autoCreated: boolean;
+    readonly allowedNextStatuses: readonly TaskStatus[];
     readonly activePlanVersion: number | null;
     readonly subtaskCount: number;
     readonly completedSubtaskCount: number;
@@ -90,6 +105,10 @@ export interface AgentPluginContext {
   readonly outputMode?: OutputMode;
   readonly processControl?: OrcProcessControlPort;
   readonly onAskPermission?: InteractivePermissionPrompt;
+  readonly getActiveTaskId?: () => string | undefined;
+  readonly getActiveTaskCode?: () => string | undefined;
+  readonly onTaskFocused?: (task: Task | null) => void;
+  readonly onTrackerSignal?: (signal: TrackerToolSignal) => void;
 }
 
 export interface RegisteredPluginTool extends HarnessTool {

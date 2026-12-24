@@ -13,8 +13,10 @@ import {
   type SpecialistRoleId,
 } from '../domain/roles.js';
 import {
+  evaluateTaskTransition,
   formatBinding,
   parseBindingSpec,
+  taskStatusToCheckpointStage,
   type AgentBinding,
   type OutputMode,
   type PermissionMode,
@@ -25,6 +27,8 @@ import {
   type Task,
   type TaskCheckpoint,
   type TaskPlan,
+  type TaskStatus,
+  type TaskTransitionRecord,
   type WorkerEntry,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
@@ -69,7 +73,9 @@ export interface RunTaskOptions extends SubtaskRunCallbacks {
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
   readonly continueOnError?: boolean;
+  readonly enterVerifying?: boolean;
   readonly signal?: AbortSignal;
+  readonly onDirectEvent?: (event: HarnessEvent) => void | Promise<void>;
 }
 
 export interface TaskOverview {
@@ -77,6 +83,8 @@ export interface TaskOverview {
   readonly plan?: TaskPlan;
   readonly subtasks: readonly Subtask[];
   readonly recentRuns: readonly RunRecord[];
+  readonly transitions: readonly TaskTransitionRecord[];
+  readonly allowedNextStatuses: readonly TaskStatus[];
 }
 
 function extractJsonArrayFromText(text: string): unknown {
@@ -130,11 +138,15 @@ export class Orchestrator {
     const plan = this.store.getTaskPlan(task.id, task.activePlanVersion ?? undefined);
     const subtasks = this.store.listSubtasks(task.id);
     const recentRuns = this.store.listRuns({ taskId: task.id, limit: 20 });
+    const transitions = this.store.listTaskTransitions(task.id, 30);
+    const allowedNextStatuses = this.planner.getAllowedNextStatuses(task.id);
     return {
       task,
       ...(plan ? { plan } : {}),
       subtasks,
       recentRuns,
+      transitions,
+      allowedNextStatuses,
     };
   }
 
@@ -523,6 +535,123 @@ export class Orchestrator {
     }
   }
 
+  private async runDirectTask(
+    task: Task,
+    options: RunTaskOptions,
+  ): Promise<{
+    readonly task: Task;
+    readonly subtasks: readonly Subtask[];
+    readonly failedKeys: readonly string[];
+    readonly directSummary?: string;
+    readonly directArtifacts?: readonly string[];
+  }> {
+    this.planner.transitionTask(task.id, 'running', {
+      reason: `Direct execution started (${task.tier} · ${task.policy.planMode}/${task.policy.executionMode}/${task.policy.verificationMode})`,
+      actor: 'orchestrator',
+    });
+
+    const plan = this.store.getTaskPlan(task.id, task.activePlanVersion ?? undefined);
+    const briefLines = [
+      `# Direct Task Execution: ${task.code} — ${task.title}`,
+      `Working Directory: ${task.cwd}`,
+      `Tier: ${task.tier} | Policy: ${task.policy.planMode}/${task.policy.executionMode}/${task.policy.verificationMode}`,
+      '',
+      '## Problem / Goal',
+      task.problem,
+    ];
+    if (plan) {
+      briefLines.push('', `## Plan v${plan.version}`, plan.markdown);
+    }
+    briefLines.push(
+      '',
+      '## Reporting Requirement',
+      'Execute the task cleanly and verify your result. End with a concise `## Summary` describing changes and verification performed, and list touched files on a line starting with `ARTIFACTS: path1, path2`.',
+    );
+
+    try {
+      const res = await this.chat.sendMessage({
+        sessionId: task.orchestratorSessionId,
+        input: briefLines.join('\n'),
+        disableOutputMode: true,
+        disablePlugins: true,
+        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.onDirectEvent ? { onEvent: options.onDirectEvent } : {}),
+        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+      });
+
+      const summary = extractSummaryFromOutput(res.reply.content);
+      const artifacts = extractArtifactsFromOutput(res.reply.content);
+
+      const finalTask = options.signal?.aborted
+        ? this.planner.transitionTask(task.id, 'paused', {
+            reason: 'Direct execution aborted by signal',
+            actor: 'system',
+          }).task
+        : options.enterVerifying
+          ? this.planner.transitionTask(task.id, 'verifying', {
+              verificationSummary: summary,
+              reason: 'Direct execution finished; awaiting verification',
+              actor: 'orchestrator',
+            }).task
+          : this.planner.completeTask(task.id, {
+              verificationSummary: summary || 'Direct execution completed',
+              reason: 'Direct execution completed and verified',
+              actor: 'orchestrator',
+            });
+
+      if (this.checkpoints) {
+        const latest = this.store.getLatestTaskCheckpoint(task.id);
+        this.checkpoints.saveCheckpoint(task.id, {
+          stage: taskStatusToCheckpointStage(finalTask.status),
+          ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+          ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+          decisions: latest?.decisions ?? [],
+          blockers: [],
+          nextAction:
+            finalTask.status === 'completed'
+              ? 'Task completed via direct execution.'
+              : finalTask.status === 'verifying'
+                ? 'Verify acceptance criteria and mark task complete.'
+                : 'Resume direct execution from breakpoint.',
+          contextSummary: summary || `Direct run finished (${finalTask.status}).`,
+        });
+      }
+
+      return {
+        task: finalTask,
+        subtasks: [],
+        failedKeys: [],
+        directSummary: summary,
+        directArtifacts: artifacts,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const failedTask = this.planner.transitionTask(task.id, 'failed', {
+        reason: `Direct execution failed: ${message}`,
+        actor: 'system',
+      }).task;
+      if (this.checkpoints) {
+        const latest = this.store.getLatestTaskCheckpoint(task.id);
+        this.checkpoints.saveCheckpoint(task.id, {
+          stage: 'failed',
+          ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+          ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+          decisions: latest?.decisions ?? [],
+          blockers: [message],
+          nextAction: 'Inspect error and retry or escalate task policy.',
+          contextSummary: `Direct run failed: ${message}`,
+        });
+      }
+      return {
+        task: failedTask,
+        subtasks: [],
+        failedKeys: ['DIRECT'],
+      };
+    }
+  }
+
   async runTask(
     taskRef: string,
     options: RunTaskOptions = {},
@@ -530,12 +659,26 @@ export class Orchestrator {
     readonly task: Task;
     readonly subtasks: readonly Subtask[];
     readonly failedKeys: readonly string[];
+    readonly directSummary?: string;
+    readonly directArtifacts?: readonly string[];
   }> {
     const task = this.planner.getTask(taskRef);
+
+    // Enforce unified state-machine & policy gate before entering 'running'
+    const gate = evaluateTaskTransition(task, 'running', this.planner.buildTransitionContext(task.id));
+    if (!gate.allowed) {
+      throw new Error(
+        `Cannot run task '${task.code}' from status '${task.status}': ${gate.reason}${gate.suggestion ? ` ${gate.suggestion}` : ''}`,
+      );
+    }
+
     const initialSubtasks = this.store.listSubtasks(task.id);
     if (initialSubtasks.length === 0) {
+      if (task.policy.executionMode === 'direct') {
+        return this.runDirectTask(task, options);
+      }
       throw new Error(
-        `Task '${task.code}' has no subtasks. Run 'orc task split ${task.code}' or 'orc subtask add' first.`,
+        `Task '${task.code}' has no subtasks (executionMode=dag). Run 'orc task split ${task.code}', 'orc subtask add', or switch executionMode to 'direct' via 'orc task policy ${task.code} --exec-mode direct'.`,
       );
     }
 
@@ -548,13 +691,19 @@ export class Orchestrator {
 
     const concurrency = Math.max(1, options.concurrency ?? 1);
     const continueOnError = options.continueOnError ?? false;
-    this.store.updateTask(task.id, { status: 'running' });
+    this.planner.transitionTask(task.id, 'running', {
+      reason: `DAG execution started (${initialSubtasks.length} subtask(s))`,
+      actor: 'orchestrator',
+    });
 
     const failedKeys: string[] = [];
 
     while (true) {
       if (options.signal?.aborted) {
-        this.store.updateTask(task.id, { status: 'paused' });
+        this.planner.transitionTask(task.id, 'paused', {
+          reason: 'DAG execution interrupted by signal',
+          actor: 'system',
+        });
         break;
       }
 
@@ -605,33 +754,54 @@ export class Orchestrator {
     );
     const anyFailed = finalSubtasks.some((s) => s.status === 'failed');
 
-    const finalTaskStatus = options.signal?.aborted
-      ? 'paused'
-      : allDone
-        ? 'completed'
-        : anyFailed
-          ? 'failed'
-          : 'paused';
+    const doneCount = finalSubtasks.filter(
+      (s) => s.status === 'completed' || s.status === 'skipped',
+    ).length;
 
-    const updatedTask = this.store.updateTask(task.id, { status: finalTaskStatus });
+    let updatedTask: Task;
+    if (options.signal?.aborted) {
+      updatedTask = this.planner.transitionTask(task.id, 'paused', {
+        reason: 'DAG execution paused after abort signal',
+        actor: 'system',
+      }).task;
+    } else if (allDone) {
+      const verificationSummary = `All ${doneCount}/${finalSubtasks.length} subtask(s) completed cleanly.`;
+      updatedTask = options.enterVerifying
+        ? this.planner.transitionTask(task.id, 'verifying', {
+            verificationSummary,
+            reason: 'All subtasks completed; awaiting final verification',
+            actor: 'orchestrator',
+          }).task
+        : this.planner.completeTask(task.id, {
+            verificationSummary,
+            reason: 'All DAG subtasks completed and verified',
+            actor: 'orchestrator',
+          });
+    } else if (anyFailed) {
+      updatedTask = this.planner.transitionTask(task.id, 'failed', {
+        reason: `Subtask(s) failed: ${failedKeys.join(', ')}`,
+        actor: 'system',
+      }).task;
+    } else {
+      updatedTask = this.planner.transitionTask(task.id, 'paused', {
+        reason: `DAG paused with ${doneCount}/${finalSubtasks.length} subtask(s) completed`,
+        actor: 'system',
+      }).task;
+    }
+
+    const finalTaskStatus = updatedTask.status;
     if (this.checkpoints) {
-      const doneCount = finalSubtasks.filter(
-        (s) => s.status === 'completed' || s.status === 'skipped',
-      ).length;
       const latest = this.store.getLatestTaskCheckpoint(task.id);
       const nextAction =
         finalTaskStatus === 'completed'
           ? 'All subtasks completed; verify acceptance criteria and summarize.'
-          : finalTaskStatus === 'failed'
-            ? `Inspect failed subtask(s): ${failedKeys.join(', ')} and retry or reassign worker.`
-            : 'Resume remaining subtasks from breakpoint.';
-      this.checkpoints.saveCheckpoint(task.id, {
-        stage:
-          finalTaskStatus === 'completed'
-            ? 'completed'
+          : finalTaskStatus === 'verifying'
+            ? 'Verify combined acceptance criteria and call completeTask.'
             : finalTaskStatus === 'failed'
-              ? 'failed'
-              : 'paused',
+              ? `Inspect failed subtask(s): ${failedKeys.join(', ')} and retry or reassign worker.`
+              : 'Resume remaining subtasks from breakpoint.';
+      this.checkpoints.saveCheckpoint(task.id, {
+        stage: taskStatusToCheckpointStage(finalTaskStatus),
         ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
         ...(latest?.criterion ? { criterion: latest.criterion } : {}),
         decisions: latest?.decisions ?? [],
@@ -667,7 +837,19 @@ export class Orchestrator {
         this.store.updateSubtask(sub.id, { status: 'ready' });
       }
     }
+    const prevStatus = task.status;
     const updated = this.store.updateTask(task.id, { status: 'paused' });
+    if (prevStatus !== 'paused') {
+      this.store.recordTaskTransition({
+        taskId: task.id,
+        fromStatus: prevStatus,
+        toStatus: 'paused',
+        fromTier: task.tier,
+        toTier: updated.tier,
+        reason: reason?.trim() || 'Paused task',
+        actor: 'user',
+      });
+    }
     const latest = this.store.getLatestTaskCheckpoint(task.id);
     const checkpoint = this.checkpoints?.saveCheckpoint(task.id, {
       stage: 'paused',
@@ -711,6 +893,15 @@ export class Orchestrator {
 
     if (task.status === 'running' && recoveredSubtaskKeys.length > 0) {
       this.store.updateTask(task.id, { status: 'paused' });
+      this.store.recordTaskTransition({
+        taskId: task.id,
+        fromStatus: 'running',
+        toStatus: 'paused',
+        fromTier: task.tier,
+        toTier: task.tier,
+        reason: `Recovered interrupted subtask(s): ${recoveredSubtaskKeys.join(', ')}`,
+        actor: 'system',
+      });
     }
 
     if (!this.checkpoints) {
@@ -818,7 +1009,22 @@ export class Orchestrator {
       allSubs.length > 0 &&
       allSubs.every((s) => s.status === 'completed' || s.status === 'skipped')
     ) {
-      this.store.updateTask(task.id, { status: 'completed' });
+      const latestTask = this.planner.getTask(task.id);
+      if (latestTask.status !== 'completed') {
+        this.store.updateTask(task.id, {
+          status: 'completed',
+          verificationSummary: `All ${allSubs.length}/${allSubs.length} subtask(s) completed.`,
+        });
+        this.store.recordTaskTransition({
+          taskId: task.id,
+          fromStatus: latestTask.status,
+          toStatus: 'completed',
+          fromTier: latestTask.tier,
+          toTier: latestTask.tier,
+          reason: `Marked final subtask ${subtask.key} completed`,
+          actor: 'user',
+        });
+      }
     }
     return updated;
   }

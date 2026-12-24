@@ -1,8 +1,72 @@
 import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
 import type { OutputMode } from './output-mode.js';
 import type { RoleDelegationMode, RoleDelegationStatus, RoleId, SpecialistRoleId } from './roles.js';
+import type {
+  TaskExecutionMode,
+  TaskExecutionPolicy,
+  TaskLifecycleStage,
+  TaskPlanMode,
+  TaskStatus,
+  TaskTier,
+  TaskTransitionActor,
+  TaskTransitionRecord,
+  TaskVerificationMode,
+} from './task-state-machine.js';
 
 export type { OutputMode } from './output-mode.js';
+export {
+  buildDynamicStageRail,
+  canTransitionTask,
+  checkpointStageToTaskStatus,
+  DEFAULT_TASK_TIER,
+  evaluateTaskTransition,
+  formatTaskPolicyCompact,
+  getAllowedNextStatuses,
+  inferTierFromPolicy,
+  isTaskExecutionMode,
+  isTaskPlanMode,
+  isTaskStatus,
+  isTaskTier,
+  isTaskVerificationMode,
+  normalizeStoredTaskPolicy,
+  normalizeTaskTier,
+  parseExecutionModeStrict,
+  parsePlanModeStrict,
+  parseTaskStatusStrict,
+  parseTaskTierStrict,
+  parseVerificationModeStrict,
+  resolveTaskPolicy,
+  TASK_EXECUTION_MODES,
+  TASK_PLAN_MODES,
+  TASK_STATUSES,
+  TASK_TIER_PRESETS,
+  TASK_TIERS,
+  TASK_VERIFICATION_MODES,
+  taskStatusToCheckpointStage,
+  VALID_TASK_TRANSITIONS,
+  type DynamicStageNode,
+  type TaskExecutionMode,
+  type TaskExecutionPolicy,
+  type TaskExecutionPolicyPatch,
+  type TaskLifecycleStage,
+  type TaskPlanMode,
+  type TaskStatus,
+  type TaskTier,
+  type TaskTransitionActor,
+  type TaskTransitionContext,
+  type TaskTransitionEvaluation,
+  type TaskTransitionRecord,
+  type TaskVerificationMode,
+} from './task-state-machine.js';
+export {
+  assessInTurnEscalation,
+  assessOrchestratorInput,
+  extractSuggestedTaskTitle,
+  type InTurnEscalationObservation,
+  type TaskIntakeAssessment,
+  type TaskIntakeClassification,
+  type TaskIntakeConfidence,
+} from './task-intake.js';
 
 export type {
   CouncilConfig,
@@ -55,6 +119,7 @@ export interface UiPreferences {
   readonly llmHarnessKind: LlmHarnessKind;
   readonly workMode: ConversationMode;
   readonly lastBoardTab?: BoardTab;
+  readonly autoTrackOrchestratorTasks: boolean;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
@@ -66,6 +131,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   llmHarnessKind: 'native',
   workMode: 'chat',
   lastBoardTab: 'tasks',
+  autoTrackOrchestratorTasks: true,
 };
 
 export interface Domain {
@@ -159,17 +225,6 @@ export interface StoredMessage {
   readonly createdAt: string;
 }
 
-export type TaskStatus =
-  | 'draft'
-  | 'planning'
-  | 'plan_ready'
-  | 'approved'
-  | 'running'
-  | 'paused'
-  | 'completed'
-  | 'failed'
-  | 'cancelled';
-
 export interface PlanSections {
   readonly analysis: string;
   readonly steps: string;
@@ -196,6 +251,11 @@ export interface Task {
   readonly title: string;
   readonly problem: string;
   readonly status: TaskStatus;
+  readonly tier: TaskTier;
+  readonly policy: TaskExecutionPolicy;
+  readonly autoCreated: boolean;
+  readonly routeReason?: string;
+  readonly verificationSummary?: string;
   readonly cwd: string;
   readonly originSessionId?: string;
   readonly orchestratorSessionId: string;
@@ -298,17 +358,6 @@ export interface TodoSummary {
   readonly cancelled: number;
 }
 
-export type TaskLifecycleStage =
-  | 'intent'
-  | 'planning'
-  | 'plan_review'
-  | 'splitting'
-  | 'executing'
-  | 'paused'
-  | 'verifying'
-  | 'completed'
-  | 'failed';
-
 export interface TaskCheckpoint {
   readonly id: string;
   readonly taskId: string;
@@ -352,23 +401,6 @@ export interface WorkerEntry {
 
 export interface OrcSettingsBundle {
   readonly harnix: HarnixSettings;
-}
-
-const VALID_TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
-  draft: ['planning', 'cancelled'],
-  planning: ['plan_ready', 'failed', 'cancelled'],
-  plan_ready: ['planning', 'approved', 'cancelled'],
-  approved: ['planning', 'running', 'cancelled'],
-  running: ['paused', 'completed', 'failed', 'cancelled'],
-  paused: ['running', 'planning', 'cancelled'],
-  completed: ['planning', 'running'],
-  failed: ['planning', 'running', 'cancelled'],
-  cancelled: ['draft', 'planning'],
-};
-
-export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
-  if (from === to) return true;
-  return VALID_TASK_TRANSITIONS[from].includes(to);
 }
 
 /**

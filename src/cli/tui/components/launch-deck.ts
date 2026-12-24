@@ -24,18 +24,26 @@ export interface LaunchDeckData {
 
 function statusBadge(status: Task['status']): string {
   switch (status) {
+    case 'exploring':
+      return palette.info('exploring');
     case 'running':
       return palette.warn('running');
+    case 'verifying':
+      return palette.chat('verifying');
     case 'plan_ready':
       return palette.task('plan_ready');
     case 'approved':
       return palette.info('approved');
     case 'completed':
       return palette.ok('done');
+    case 'blocked':
+      return palette.err('blocked');
     case 'failed':
       return palette.err('failed');
     case 'paused':
       return palette.warn('paused');
+    case 'cancelled':
+      return palette.subtle('cancelled');
     default:
       return palette.muted(status);
   }
@@ -134,8 +142,9 @@ export class LaunchDeckComponent implements Component {
     } else {
       for (const task of openTasks) {
         const ver = task.activePlanVersion ? palette.subtle(` v${task.activePlanVersion}`) : '';
+        const tierTag = task.tier ? palette.subtle(`[${task.tier[0]!.toUpperCase()}] `) : '';
         colTasks.push(
-          `${palette.bold(palette.task(task.code))} ${statusBadge(task.status)}${ver} ${palette.ink(task.title)}`,
+          `${palette.bold(palette.task(task.code))} ${tierTag}${statusBadge(task.status)}${ver} ${palette.ink(task.title)}`,
         );
       }
     }

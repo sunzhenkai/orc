@@ -1,6 +1,7 @@
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   formatBinding,
+  formatTaskPolicyCompact,
   type Subtask,
   type Task,
   type TaskCheckpoint,
@@ -87,10 +88,18 @@ export class CheckpointService {
     );
     const todos = this.todos.getTree('task', task.id);
 
+    const allowedNext = this.planner.getAllowedNextStatuses(task.id);
     const lines: string[] = [
       `# Breakpoint Resume Snapshot: ${task.code} — ${task.title}`,
-      `Status: ${task.status} | CWD: ${task.cwd}`,
+      `Status: ${task.status} | Tier: ${task.tier} | Policy: ${formatTaskPolicyCompact(task.policy)}${task.autoCreated ? ' | Auto-tracked' : ''} | CWD: ${task.cwd}`,
+      `Allowed Next Statuses: ${allowedNext.join(', ') || '(terminal)'}`,
     ];
+    if (task.routeReason) {
+      lines.push(`Route Rationale: ${task.routeReason}`);
+    }
+    if (task.verificationSummary) {
+      lines.push(`Verification Summary: ${task.verificationSummary}`);
+    }
 
     if (checkpoint) {
       lines.push(`Checkpoint: v${checkpoint.version} (stage=${checkpoint.stage}, at ${checkpoint.createdAt})`);

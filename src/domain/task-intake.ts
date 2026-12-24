@@ -1,0 +1,385 @@
+import {
+  inferTierFromPolicy,
+  resolveTaskPolicy,
+  type TaskExecutionPolicy,
+  type TaskTier,
+} from './task-state-machine.js';
+
+export type TaskIntakeClassification = 'conversation' | 'task_candidate' | 'long_horizon_task';
+export type TaskIntakeConfidence = 'low' | 'medium' | 'high';
+
+export interface TaskIntakeAssessment {
+  readonly classification: TaskIntakeClassification;
+  readonly shouldAutoCreate: boolean;
+  readonly recommendedTier: TaskTier;
+  readonly recommendedPolicy: TaskExecutionPolicy;
+  readonly suggestedTitle: string;
+  readonly confidence: TaskIntakeConfidence;
+  readonly signals: readonly string[];
+  readonly routeReason: string;
+}
+
+export interface InTurnEscalationObservation {
+  readonly todoCount: number;
+  readonly writeDelegationCount: number;
+  readonly mutatingToolCallCount: number;
+  readonly consultRoleCount: number;
+  readonly userInput: string;
+}
+
+const PURE_CONVERSATION_EXACT = new Set([
+  'hi',
+  'hello',
+  'hey',
+  'thanks',
+  'thank you',
+  'ok',
+  'okay',
+  'yes',
+  'no',
+  'sure',
+  'continue',
+  'go on',
+  '你好',
+  '您好',
+  '谢谢',
+  '好的',
+  '好',
+  '行',
+  '确认',
+  '继续',
+  '收到',
+  '明白',
+  '嗯',
+  '是的',
+  '可以',
+]);
+
+const READONLY_ROLE_PREFIX = /^@(?:explorer|oracle|council)\b/iu;
+
+const PURE_QA_PATTERNS: readonly RegExp[] = [
+  /^(?:解释|说明|介绍|讲讲|讲解|聊聊|总结|什么是|什么叫|为何|为什么|怎么看|如何理解|查看|列出|看看|检查一下|有没有|是不是|能否解释)/u,
+  /^(?:explain|what\s+is|what\s+are|why\s+does|why\s+is|how\s+does|how\s+do|describe|summarize|list|show\s+me|tell\s+me|check\s+if)\b/iu,
+  /(?:干嘛的|干什么的|做什么的|是什么意思|怎么工作的|有什么区别|有哪些)[？?。!！\s]*$/u,
+];
+
+const ZH_DELIVERY_ACTION_RE =
+  /(?:实现|新增|增加|添加|构建|搭建|开发|重构|改造|迁移|升级|修复|修一下|解决|制定|设计|接入|集成|支持|完善|补齐|补充|优化|重写|拆分|拆解|编写|加上|做成|落盘|自动创建|自动跟踪)/gu;
+const EN_DELIVERY_ACTION_RE =
+  /\b(?:implement|add|build|create|refactor|migrate|upgrade|fix|resolve|design|integrate|support|optimize|rewrite|split|decompose|write|introduce|enable|automate|track)\b/giu;
+
+const DELIVERY_ACTION_PATTERNS: readonly RegExp[] = [
+  new RegExp(ZH_DELIVERY_ACTION_RE.source, 'u'),
+  new RegExp(EN_DELIVERY_ACTION_RE.source, 'iu'),
+];
+
+const COMPLEX_SIGNALS: readonly { readonly id: string; readonly re: RegExp }[] = [
+  { id: 'state_machine', re: /(?:状态机|state\s*machine|lifecycle\s+state)/iu },
+  { id: 'architecture', re: /(?:架构|系统设计|architecture|subsystem|redesign|重构整个|全面重构|大重构)/iu },
+  { id: 'migration', re: /(?:迁移|schema|migration|数据库变更|表结构|兼容旧库|sql\s*迁移)/iu },
+  { id: 'multi_surface', re: /(?:全链路|跨模块|前后端|端到端|e2e|multi-?agent|multi-?module|dag|子任务|看板|board|tui.*cli|cli.*tui)/iu },
+  { id: 'auto_tracking', re: /(?:长程任务|自动创建.*跟踪|自动建单|断点续跑|long-?horizon|auto-?track)/iu },
+];
+
+const MEDIUM_SIGNALS: readonly { readonly id: string; readonly re: RegExp }[] = [
+  { id: 'testing', re: /(?:测试|单测|回归|验收|vitest|pytest|test\s+suite|unit\s+test)/iu },
+  { id: 'interface', re: /(?:接口|api|cli|tui|repl|插件|plugin|mcp|ipc|协议|契约|contract)/iu },
+  { id: 'compat', re: /(?:兼容|向后兼容|回滚|权限|安全|concurrency|并发|幂等)/iu },
+];
+
+const EXPLORE_SIGNALS: readonly RegExp[] = [
+  /(?:排查|定位|根因|调试|为什么报错|报错|异常|崩溃|flaky|性能瓶颈|慢查询|先摸底|先分析|investigate|diagnose|debug|root\s*cause|troubleshoot|why\s+is.*failing)/iu,
+];
+
+const MULTI_STEP_LIST_PATTERNS: readonly RegExp[] = [
+  /(?:^|\s|[：:；;])\s*1[.、)\s].{2,}(?:\s|[；;，,])\s*2[.、)\s]/su,
+  /①.{2,}②/su,
+  /(?:首先|第一).{2,}(?:然后|其次|第二)/su,
+  /\b(?:first|step\s*1)\b.{3,}\b(?:then|second|step\s*2)\b/isu,
+];
+
+export function extractSuggestedTaskTitle(rawInput: string): string {
+  const firstLine = rawInput
+    .replace(/\r\n/gu, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l.length > 0) ?? '';
+
+  const cleaned = firstLine
+    .replace(/^(?:帮我|请帮我|麻烦帮我|请|我想让你|我想|需要你|需要|please\s+|can\s+you\s+|could\s+you\s+)/iu, '')
+    .replace(/^[\d一二三四五]+[.、):：\s]+/u, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+
+  const candidate = cleaned || firstLine || 'Orchestrated Task';
+  if (candidate.length <= 60) return candidate;
+  return `${candidate.slice(0, 57).trimEnd()}...`;
+}
+
+function countDeliveryMatches(text: string): number {
+  let count = 0;
+  const zhMatches = text.match(ZH_DELIVERY_ACTION_RE);
+  const enMatches = text.match(EN_DELIVERY_ACTION_RE);
+  if (zhMatches) count += new Set(zhMatches).size;
+  if (enMatches) count += new Set(enMatches.map((m) => m.toLowerCase())).size;
+  return count;
+}
+
+function hasMultiClauseStructure(text: string): boolean {
+  if (MULTI_STEP_LIST_PATTERNS.some((re) => re.test(text))) return true;
+  const bulletLines = text
+    .split(/\r?\n/u)
+    .filter((line) => /^\s*(?:[-*•]|\d+[.)、])\s+\S/u.test(line));
+  if (bulletLines.length >= 2) return true;
+  const clauses = text
+    .split(/[;；\n]+/u)
+    .map((c) => c.trim())
+    .filter((c) => c.length >= 6);
+  if (clauses.length >= 2 && clauses.filter((c) => DELIVERY_ACTION_PATTERNS.some((re) => re.test(c))).length >= 2) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Deterministic, zero-latency analyzer for Orchestrator mode prompts.
+ * Distinguishes pure Q&A / short conversation from multi-step / long-horizon engineering tasks,
+ * and proposes an initial Execution Policy + preset tier label (`simple` / `medium` / `complex`).
+ */
+export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment {
+  const text = rawInput.trim();
+  const title = extractSuggestedTaskTitle(text);
+
+  if (!text || text.startsWith('/') || text.startsWith('!') || READONLY_ROLE_PREFIX.test(text)) {
+    return {
+      classification: 'conversation',
+      shouldAutoCreate: false,
+      recommendedTier: 'simple',
+      recommendedPolicy: resolveTaskPolicy('simple'),
+      suggestedTitle: title,
+      confidence: 'high',
+      signals: ['command_or_direct_readonly_role'],
+      routeReason: '命令或单次只读角色调用，不创建任务。',
+    };
+  }
+
+  const normalizedLower = text.toLowerCase().replace(/[。！!？?,.，\s]+$/gu, '');
+  if (PURE_CONVERSATION_EXACT.has(normalizedLower)) {
+    return {
+      classification: 'conversation',
+      shouldAutoCreate: false,
+      recommendedTier: 'simple',
+      recommendedPolicy: resolveTaskPolicy('simple'),
+      suggestedTitle: title,
+      confidence: 'high',
+      signals: ['short_conversation'],
+      routeReason: '简短对话或确认语，不创建任务。',
+    };
+  }
+
+  const actionVerbCount = countDeliveryMatches(text);
+  const hasDeliveryAction = actionVerbCount > 0;
+  const isPureQa = PURE_QA_PATTERNS.some((re) => re.test(text));
+  const needsExplore = EXPLORE_SIGNALS.some((re) => re.test(text));
+
+  if (isPureQa && !hasDeliveryAction) {
+    return {
+      classification: 'conversation',
+      shouldAutoCreate: false,
+      recommendedTier: 'simple',
+      recommendedPolicy: resolveTaskPolicy('simple'),
+      suggestedTitle: title,
+      confidence: 'high',
+      signals: ['pure_qa_without_delivery_intent'],
+      routeReason: '纯问答/代码解释请求，不创建任务。',
+    };
+  }
+
+  // Score complexity & long-horizon signals
+  const signals: string[] = [];
+  let score = 0;
+
+  if (hasDeliveryAction) {
+    signals.push(`delivery_actions:${actionVerbCount}`);
+    score += actionVerbCount >= 2 ? 3 : 1;
+  }
+
+  const multiClause = hasMultiClauseStructure(text);
+  if (multiClause) {
+    signals.push('multi_step_structure');
+    score += 3;
+  }
+
+  const matchedComplex: string[] = [];
+  for (const item of COMPLEX_SIGNALS) {
+    if (item.re.test(text)) {
+      matchedComplex.push(item.id);
+      signals.push(`complex:${item.id}`);
+    }
+  }
+  score += Math.min(6, matchedComplex.length * 2);
+
+  const matchedMedium: string[] = [];
+  for (const item of MEDIUM_SIGNALS) {
+    if (item.re.test(text)) {
+      matchedMedium.push(item.id);
+      signals.push(`medium:${item.id}`);
+    }
+  }
+  score += Math.min(3, matchedMedium.length);
+
+  if (needsExplore) {
+    signals.push('needs_explore');
+    score += 1;
+  }
+
+  if (text.length >= 80) {
+    signals.push('detailed_spec');
+    score += 2;
+  } else if (text.length >= 42) {
+    signals.push('moderate_detail');
+    score += 1;
+  }
+
+  // Non-action conversational text with low score
+  if (!hasDeliveryAction && !needsExplore && score < 3) {
+    return {
+      classification: 'conversation',
+      shouldAutoCreate: false,
+      recommendedTier: 'simple',
+      recommendedPolicy: resolveTaskPolicy('simple'),
+      suggestedTitle: title,
+      confidence: 'medium',
+      signals: signals.length > 0 ? signals : ['no_delivery_signal'],
+      routeReason: '未检测到明确工程交付或长程执行意图，保持对话模式。',
+    };
+  }
+
+  // Clear long-horizon / multi-step delivery task -> auto-create before turn
+  const isLongHorizon =
+    (hasDeliveryAction && (score >= 4 || multiClause || matchedComplex.length >= 1)) ||
+    (needsExplore && hasDeliveryAction && score >= 3);
+
+  if (!isLongHorizon) {
+    // Ambiguous / short action request -> let model execute; in-turn tracker escalates if it turns multi-step
+    const candidatePolicy = resolveTaskPolicy('simple', {
+      ...(needsExplore ? { requireExplore: true } : {}),
+    });
+    return {
+      classification: 'task_candidate',
+      shouldAutoCreate: false,
+      recommendedTier: 'simple',
+      recommendedPolicy: candidatePolicy,
+      suggestedTitle: title,
+      confidence: 'medium',
+      signals,
+      routeReason: '简短单点操作，先轻量响应；若回合内展开多步或写操作则自动建单跟踪。',
+    };
+  }
+
+  // Synthesize intelligent dynamic policy + tier preset
+  const wantsComplex =
+    matchedComplex.length >= 2 ||
+    (matchedComplex.length >= 1 && (multiClause || actionVerbCount >= 2 || matchedMedium.length >= 1)) ||
+    score >= 8;
+
+  if (wantsComplex) {
+    const policy = resolveTaskPolicy('complex', {
+      requireExplore: true,
+    });
+    return {
+      classification: 'long_horizon_task',
+      shouldAutoCreate: true,
+      recommendedTier: 'complex',
+      recommendedPolicy: policy,
+      suggestedTitle: title,
+      confidence: 'high',
+      signals,
+      routeReason: `检测到复杂/跨模块长程需求（${signals.slice(0, 3).join(', ')}），推荐 formal 方案审批 + DAG 编排 + 严格验收。`,
+    };
+  }
+
+  const wantsMedium =
+    multiClause ||
+    actionVerbCount >= 2 ||
+    matchedMedium.length >= 1 ||
+    matchedComplex.length >= 1 ||
+    score >= 4;
+
+  if (wantsMedium) {
+    const policy = resolveTaskPolicy('medium', {
+      ...(needsExplore ? { requireExplore: true } : {}),
+    });
+    return {
+      classification: 'long_horizon_task',
+      shouldAutoCreate: true,
+      recommendedTier: 'medium',
+      recommendedPolicy: policy,
+      suggestedTitle: title,
+      confidence: 'high',
+      signals,
+      routeReason: `检测到多步工程任务（${signals.slice(0, 3).join(', ')}），推荐轻量步骤规划 + 直接执行 + 严格验收（可随时升级 DAG/审批）。`,
+    };
+  }
+
+  const simplePolicy = resolveTaskPolicy('simple', {
+    ...(needsExplore ? { requireExplore: true } : {}),
+  });
+  return {
+    classification: 'long_horizon_task',
+    shouldAutoCreate: true,
+    recommendedTier: 'simple',
+    recommendedPolicy: simplePolicy,
+    suggestedTitle: title,
+    confidence: 'medium',
+    signals,
+    routeReason: '检测到明确单点任务，走轻量直通路径（可按新证据动态升级）。',
+  };
+}
+
+/**
+ * Computes an appropriate initial tier + policy when an initially short/ambiguous
+ * Orchestrator prompt escalates into multi-step execution mid-turn.
+ */
+export function assessInTurnEscalation(
+  obs: InTurnEscalationObservation,
+): {
+  readonly shouldEscalate: boolean;
+  readonly tier: TaskTier;
+  readonly policy: TaskExecutionPolicy;
+  readonly routeReason: string;
+} {
+  const triggered =
+    obs.todoCount >= 2 || obs.writeDelegationCount >= 1 || obs.mutatingToolCallCount >= 2;
+  if (!triggered) {
+    return {
+      shouldEscalate: false,
+      tier: 'simple',
+      policy: resolveTaskPolicy('simple'),
+      routeReason: '',
+    };
+  }
+
+  const reasons: string[] = [];
+  if (obs.todoCount >= 2) reasons.push(`建立 ${obs.todoCount} 项步骤树`);
+  if (obs.writeDelegationCount >= 1) reasons.push(`派发 ${obs.writeDelegationCount} 次专家实现`);
+  if (obs.mutatingToolCallCount >= 2) reasons.push(`执行 ${obs.mutatingToolCallCount} 次工作区变更/命令`);
+
+  const policy: TaskExecutionPolicy =
+    obs.todoCount >= 4 || obs.writeDelegationCount >= 2
+      ? resolveTaskPolicy('medium', {
+          ...(obs.consultRoleCount > 0 ? { requireExplore: true } : {}),
+        })
+      : resolveTaskPolicy('simple', {
+          verificationMode: obs.writeDelegationCount >= 1 || obs.todoCount >= 3 ? 'strict' : 'quick',
+          ...(obs.consultRoleCount > 0 ? { requireExplore: true } : {}),
+        });
+
+  const tier = inferTierFromPolicy(policy);
+  return {
+    shouldEscalate: true,
+    tier,
+    policy,
+    routeReason: `回合内触发长程执行信号（${reasons.join('、')}），已自动创建任务持续跟踪。`,
+  };
+}

@@ -8,27 +8,48 @@ import {
 } from '../domain/roles.js';
 import {
   formatBinding,
+  formatTaskPolicyCompact,
   parseBindingSpec,
+  parseExecutionModeStrict,
+  parsePlanModeStrict,
+  parseTaskStatusStrict,
+  parseTaskTierStrict,
+  parseVerificationModeStrict,
+  TASK_EXECUTION_MODES,
+  TASK_PLAN_MODES,
+  TASK_STATUSES,
+  TASK_TIERS,
+  TASK_VERIFICATION_MODES,
+  taskStatusToCheckpointStage,
   type TaskLifecycleStage,
 } from '../domain/types.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
 
 const VALID_STAGES = new Set<TaskLifecycleStage>([
   'intent',
+  'exploring',
   'planning',
   'plan_review',
   'splitting',
   'executing',
-  'paused',
   'verifying',
+  'paused',
+  'blocked',
   'completed',
   'failed',
+  'cancelled',
 ]);
+
+function resolveLiveTaskId(ctx: AgentPluginContext): string | undefined {
+  return ctx.getActiveTaskId?.() ?? ctx.taskId;
+}
 
 function resolveTargetTaskRef(ctx: AgentPluginContext, rawArg?: unknown): string {
   if (typeof rawArg === 'string' && rawArg.trim()) return rawArg.trim();
-  if (ctx.taskCode) return ctx.taskCode;
-  if (ctx.taskId) return ctx.taskId;
+  const code = ctx.getActiveTaskCode?.() ?? ctx.taskCode;
+  if (code) return code;
+  const id = ctx.getActiveTaskId?.() ?? ctx.taskId;
+  if (id) return id;
   throw new Error('No active task selected. Pass taskRef or create/select a task first.');
 }
 
@@ -50,18 +71,23 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     '  - Call `orch_consult_role` (`explorer` / `oracle`, read-only, supports `background: true`) for fast codebase reconnaissance, architecture advice, debugging, or code review.',
     '  - Call `orch_convene_council` (read-only, supports `background: true`) to ask multiple models in parallel and synthesize a consensus verdict on tough tradeoffs.',
     '  - Call `orch_delegate_role` (`designer` / `fixer`, supports `background: true`) for scoped UI/UX or coding execution, and `orch_check_delegations` (`wait: true`) to collect parallel background results.',
+    '- **Intelligent Dynamic Task Planning & Unified State Machine** (never force a rigid one-size-fits-all ceremony):',
+    '  - Every task shares ONE validated 12-state machine (`draft → exploring → planning → plan_ready → approved → running → verifying → completed`, plus `paused` / `blocked` / `failed` / `cancelled`) governed by 3 orthogonal policy axes: `planMode` (`none` | `light` | `formal`), `executionMode` (`direct` | `dag`), and `verificationMode` (`quick` | `strict`).',
+    '  - Presets (`simple`=`none/direct/quick`, `medium`=`light/direct/strict`, `complex`=`formal/dag/strict`) are starting defaults & display labels—NOT rigid cages. Mix dimensions freely and call `orch_update_task_policy` mid-flight whenever new evidence warrants upgrading (e.g. simple → complex) or simplifying (e.g. complex → simple).',
+    '  - Long-horizon/multi-step requests are auto-created and tracked automatically in Orchestrator mode; if an initial policy is too heavy or too light, adjust it immediately via `orch_update_task_policy` (or cancel via `orch_transition_task` if purely conversational).',
     '- **Own structured multi-step tasks autonomously**:',
-    '  1. Create or resume a task (`orch_create_task` / `orch_resume_task`) and maintain a clear step tree (`todo_set_tree` / `todo_upsert`).',
-    '  2. For non-trivial work, write a 4-section plan (`orch_save_plan`), align tradeoffs with the user, then approve (`orch_approve_plan`).',
-    '  3. Split into a subtask DAG (`orch_set_subtasks`), assign subtasks by role (`role:explorer`, `role:oracle`, `role:designer`, `role:fixer`) or explicit `harness:id@model` (`orch_assign_worker`), and run (`orch_run_task` / `orch_run_subtask`).',
-    '  4. **Always persist breakpoints** (`orch_save_checkpoint`) after intent confirmation, plan approval, subtask split, pause, blocker, or milestone completion.',
-    '- Ask the user only for real decisions, tradeoffs, plan approval, or risky/irreversible actions.',
+    '  1. Create, resume, or continue the active task (`orch_create_task` / `orch_resume_task`) and maintain a clear step tree (`todo_set_tree` / `todo_upsert`).',
+    '  2. Follow the task policy: for `planMode=none`, jump straight to execution; for `planMode=light`, outline concise steps/todos and run directly; for `planMode=formal`, write a 4-section plan (`orch_save_plan`), align tradeoffs with the user, and approve (`orch_approve_plan`) before entering `running`.',
+    '  3. For `executionMode=dag`, split into subtasks (`orch_set_subtasks`), assign roles (`role:explorer`, `role:oracle`, `role:designer`, `role:fixer`) or explicit `harness:id@model` (`orch_assign_worker`), and run (`orch_run_task` / `orch_run_subtask`). For `executionMode=direct`, execute or delegate directly without unnecessary DAG splitting.',
+    '  4. Advance lifecycle explicitly (`orch_transition_task`) and close verified work via `orch_complete_task` (strict verification requires concrete `verificationSummary`). **Always persist breakpoints** (`orch_save_checkpoint`) at major milestones.',
+    '- Ask the user only for real decisions, tradeoffs, formal plan approval, or risky/irreversible actions.',
   ];
 
   // Auto-inject active task breakpoint snapshot when resuming or working inside a task
-  if (ctx.taskId) {
+  const liveTaskId = resolveLiveTaskId(ctx);
+  if (liveTaskId) {
     try {
-      const snap = app.checkpoints.buildResumeSnapshot(ctx.taskId);
+      const snap = app.checkpoints.buildResumeSnapshot(liveTaskId);
       lines.push('', snap.resumePrompt);
     } catch {
       // Non-fatal if task was removed
@@ -75,7 +101,7 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
         `Active/resumable tasks in domain '${ctx.domainSlug}':`,
         ...open.map((t) => {
           const chk = app.store.getLatestTaskCheckpoint(t.id);
-          return `- ${t.code} (${t.status}) ${t.title}${chk ? ` · checkpoint v${chk.version} (${chk.stage}): ${chk.nextAction}` : ''}`;
+          return `- ${t.code} [${t.tier} · ${formatTaskPolicyCompact(t.policy)}] (${t.status}) ${t.title}${chk ? ` · checkpoint v${chk.version} (${chk.stage}): ${chk.nextAction}` : ''}`;
         }),
       );
     }
@@ -124,6 +150,9 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               code: t.code,
               title: t.title,
               status: t.status,
+              tier: t.tier,
+              policy: t.policy,
+              autoCreated: t.autoCreated,
               activePlanVersion: t.activePlanVersion,
               subtasks: { completed: done, total: subs.length },
               ...(chk
@@ -164,6 +193,8 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               content: JSON.stringify(
                 {
                   task: ov.task,
+                  allowedNextStatuses: ov.allowedNextStatuses,
+                  recentTransitions: ov.transitions.slice(-10),
                   plan: ov.plan
                     ? { version: ov.plan.version, status: ov.plan.status, markdown: ov.plan.markdown }
                     : null,
@@ -225,12 +256,37 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'orchestrator_plan',
         name: 'orch_create_task',
         description:
-          'Create a new structured task in the current domain, set it active, and write the initial breakpoint checkpoint.',
+          'Create a new structured task in the current domain with an initial preset tier (`simple`|`medium`|`complex`) and/or custom dynamic policy (`planMode`, `executionMode`, `verificationMode`), set it active, and write the initial breakpoint checkpoint.',
         parameters: {
           type: 'object',
           properties: {
             title: { type: 'string', description: 'Concise imperative task title' },
             problem: { type: 'string', description: 'Problem statement, context, and goal' },
+            tier: {
+              type: 'string',
+              enum: [...TASK_TIERS],
+              description: 'Initial default preset label: simple | medium | complex (default medium)',
+            },
+            planMode: {
+              type: 'string',
+              enum: [...TASK_PLAN_MODES],
+              description: 'Optional override: none | light | formal',
+            },
+            executionMode: {
+              type: 'string',
+              enum: [...TASK_EXECUTION_MODES],
+              description: 'Optional override: direct | dag',
+            },
+            verificationMode: {
+              type: 'string',
+              enum: [...TASK_VERIFICATION_MODES],
+              description: 'Optional override: quick | strict',
+            },
+            requireExplore: {
+              type: 'boolean',
+              description: 'Set true when codebase reconnaissance or root-cause diagnosis should run first',
+            },
+            routeReason: { type: 'string', description: 'Short rationale for chosen policy' },
             criterion: { type: 'string', description: 'Concrete checkable acceptance criterion' },
             confirmedIntent: { type: 'string', description: 'Aligned user intent summary' },
             cwd: { type: 'string', description: 'Optional working directory override' },
@@ -244,10 +300,34 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             if (!title || !problem) {
               return { content: 'Both title and problem are required.', isError: true };
             }
+            const tier =
+              typeof args['tier'] === 'string' && args['tier'].trim()
+                ? parseTaskTierStrict(args['tier'])
+                : undefined;
+            const policyPatch = {
+              ...(typeof args['planMode'] === 'string' && args['planMode'].trim()
+                ? { planMode: parsePlanModeStrict(args['planMode']) }
+                : {}),
+              ...(typeof args['executionMode'] === 'string' && args['executionMode'].trim()
+                ? { executionMode: parseExecutionModeStrict(args['executionMode']) }
+                : {}),
+              ...(typeof args['verificationMode'] === 'string' && args['verificationMode'].trim()
+                ? { verificationMode: parseVerificationModeStrict(args['verificationMode']) }
+                : {}),
+              ...(typeof args['requireExplore'] === 'boolean'
+                ? { requireExplore: args['requireExplore'] }
+                : {}),
+            };
+            const hasPolicyPatch = Object.keys(policyPatch).length > 0;
             const task = app.planner.createTask({
               domainSlug: ctx.domainSlug,
               title,
               problem,
+              ...(tier ? { tier } : {}),
+              ...(hasPolicyPatch ? { policy: policyPatch } : {}),
+              ...(typeof args['routeReason'] === 'string' && args['routeReason'].trim()
+                ? { routeReason: args['routeReason'].trim() }
+                : {}),
               cwd: typeof args['cwd'] === 'string' && args['cwd'].trim() ? args['cwd'].trim() : ctx.cwd,
             });
             const chk = app.checkpoints.saveCheckpoint(task.id, {
@@ -256,13 +336,260 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 ? { confirmedIntent: args['confirmedIntent'] }
                 : {}),
               ...(typeof args['criterion'] === 'string' ? { criterion: args['criterion'] } : {}),
-              nextAction: 'Draft structured 4-section plan or decompose into executable subtasks.',
+              nextAction:
+                task.policy.planMode === 'formal'
+                  ? 'Draft 4-section plan, align with user, and approve before executing.'
+                  : task.policy.planMode === 'light'
+                    ? 'Outline steps in todos, execute cleanly, and verify before completing.'
+                    : 'Execute directly and verify outcome.',
               contextSummary: problem,
             });
+            ctx.onTaskFocused?.(task);
+            ctx.onTrackerSignal?.({ kind: 'task_mutated', taskId: task.id, action: 'create_task' });
             ctx.processControl?.selectTask?.(task.code);
             ctx.processControl?.onStateChanged?.();
             return {
-              content: JSON.stringify({ ok: true, task, checkpoint: chk }, null, 2),
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  task,
+                  allowedNextStatuses: app.planner.getAllowedNextStatuses(task.id),
+                  checkpoint: chk,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const updateTaskPolicyTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'orchestrator_plan',
+        name: 'orch_update_task_policy',
+        description:
+          'Dynamically escalate, simplify, or customize a task execution policy mid-flight (tier preset and/or planMode, executionMode, verificationMode, requireExplore) while preserving all task context, todos, and checkpoints.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: { type: 'string', description: 'Optional task code/id (defaults to active task)' },
+            tier: {
+              type: 'string',
+              enum: [...TASK_TIERS],
+              description: 'Optional preset tier to apply: simple | medium | complex',
+            },
+            planMode: { type: 'string', enum: [...TASK_PLAN_MODES] },
+            executionMode: { type: 'string', enum: [...TASK_EXECUTION_MODES] },
+            verificationMode: { type: 'string', enum: [...TASK_VERIFICATION_MODES] },
+            requireExplore: { type: 'boolean' },
+            reason: { type: 'string', description: 'Evidence-based reason for adjusting the route' },
+          },
+        },
+        execute(args) {
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const patch = {
+              ...(typeof args['tier'] === 'string' && args['tier'].trim()
+                ? { tier: parseTaskTierStrict(args['tier']) }
+                : {}),
+              ...(typeof args['planMode'] === 'string' && args['planMode'].trim()
+                ? { planMode: parsePlanModeStrict(args['planMode']) }
+                : {}),
+              ...(typeof args['executionMode'] === 'string' && args['executionMode'].trim()
+                ? { executionMode: parseExecutionModeStrict(args['executionMode']) }
+                : {}),
+              ...(typeof args['verificationMode'] === 'string' && args['verificationMode'].trim()
+                ? { verificationMode: parseVerificationModeStrict(args['verificationMode']) }
+                : {}),
+              ...(typeof args['requireExplore'] === 'boolean'
+                ? { requireExplore: args['requireExplore'] }
+                : {}),
+            };
+            const updated = app.planner.updateTaskPolicy(ref, patch, {
+              ...(typeof args['reason'] === 'string' && args['reason'].trim()
+                ? { reason: args['reason'].trim() }
+                : {}),
+              actor: 'orchestrator',
+            });
+            ctx.onTrackerSignal?.({
+              kind: 'task_mutated',
+              taskId: updated.id,
+              action: 'update_policy',
+            });
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  taskCode: updated.code,
+                  tier: updated.tier,
+                  policy: updated.policy,
+                  allowedNextStatuses: app.planner.getAllowedNextStatuses(updated.id),
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const transitionTaskTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'orchestrator_plan',
+        name: 'orch_transition_task',
+        description:
+          'Transition a task through the unified state machine (enforcing policy gates such as formal plan approval and strict verification) and sync a matching checkpoint.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: { type: 'string', description: 'Optional task code/id (defaults to active task)' },
+            toStatus: {
+              type: 'string',
+              enum: [...TASK_STATUSES],
+              description: 'Target task status',
+            },
+            reason: { type: 'string', description: 'Why this transition occurred' },
+            verificationSummary: {
+              type: 'string',
+              description: 'Verification evidence/summary when moving to verifying or completed',
+            },
+            nextAction: { type: 'string', description: 'Optional next action for checkpoint' },
+          },
+          required: ['toStatus'],
+        },
+        execute(args) {
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const toStatus = parseTaskStatusStrict(String(args['toStatus'] ?? ''));
+            const reason =
+              typeof args['reason'] === 'string' && args['reason'].trim()
+                ? args['reason'].trim()
+                : undefined;
+            const verificationSummary =
+              typeof args['verificationSummary'] === 'string' && args['verificationSummary'].trim()
+                ? args['verificationSummary'].trim()
+                : undefined;
+            const res = app.planner.transitionTask(ref, toStatus, {
+              ...(reason ? { reason } : {}),
+              ...(verificationSummary ? { verificationSummary } : {}),
+              actor: 'orchestrator',
+            });
+            const latest = app.store.getLatestTaskCheckpoint(res.task.id);
+            app.checkpoints.saveCheckpoint(res.task.id, {
+              stage: taskStatusToCheckpointStage(res.task.status),
+              ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+              ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+              decisions: latest?.decisions ?? [],
+              blockers:
+                res.task.status === 'blocked' && reason
+                  ? [reason]
+                  : res.task.status === 'blocked'
+                    ? (latest?.blockers ?? ['Blocked waiting for external input'])
+                    : [],
+              nextAction:
+                (typeof args['nextAction'] === 'string' && args['nextAction'].trim()) ||
+                `Continue from status '${res.task.status}'.`,
+              contextSummary:
+                verificationSummary ||
+                reason ||
+                `Transitioned task ${res.task.code} to '${res.task.status}'.`,
+            });
+            ctx.onTrackerSignal?.({
+              kind: 'task_mutated',
+              taskId: res.task.id,
+              action: `transition:${res.task.status}`,
+            });
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  taskCode: res.task.code,
+                  status: res.task.status,
+                  tier: res.task.tier,
+                  allowedNextStatuses: app.planner.getAllowedNextStatuses(res.task.id),
+                  transitions: res.transitions,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const completeTaskTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'orchestrator_plan',
+        name: 'orch_complete_task',
+        description:
+          'Complete a task with verification evidence. Under strict verification mode, requires a concrete verificationSummary and records the verifying -> completed transition.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: { type: 'string' },
+            verificationSummary: {
+              type: 'string',
+              description: 'Concrete summary of tests/checks performed (required for strict verification)',
+            },
+            reason: { type: 'string' },
+          },
+        },
+        execute(args) {
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const verificationSummary =
+              typeof args['verificationSummary'] === 'string'
+                ? args['verificationSummary'].trim()
+                : undefined;
+            const reason =
+              typeof args['reason'] === 'string' && args['reason'].trim()
+                ? args['reason'].trim()
+                : undefined;
+            const completed = app.planner.completeTask(ref, {
+              ...(verificationSummary ? { verificationSummary } : {}),
+              ...(reason ? { reason } : {}),
+              actor: 'orchestrator',
+            });
+            const latest = app.store.getLatestTaskCheckpoint(completed.id);
+            app.checkpoints.saveCheckpoint(completed.id, {
+              stage: 'completed',
+              ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+              ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+              decisions: latest?.decisions ?? [],
+              blockers: [],
+              nextAction: 'Task completed.',
+              contextSummary:
+                verificationSummary || reason || `Completed task ${completed.code}.`,
+            });
+            ctx.onTrackerSignal?.({
+              kind: 'task_mutated',
+              taskId: completed.id,
+              action: 'complete_task',
+            });
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  taskCode: completed.code,
+                  status: completed.status,
+                  verificationSummary: completed.verificationSummary ?? null,
+                },
+                null,
+                2,
+              ),
               isError: false,
             };
           } catch (err) {
@@ -287,12 +614,14 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
           try {
             const raw = args['taskRef'];
             if (raw === null) {
+              ctx.onTaskFocused?.(null);
               ctx.processControl?.selectTask?.(null);
               ctx.processControl?.onStateChanged?.();
               return { content: JSON.stringify({ ok: true, activeTask: null }), isError: false };
             }
             const ref = typeof raw === 'string' ? raw.trim() : '';
             const task = app.planner.getTask(ref);
+            ctx.onTaskFocused?.(task);
             ctx.processControl?.selectTask?.(task.code);
             ctx.processControl?.onStateChanged?.();
             const snap = app.checkpoints.buildResumeSnapshot(task.id);
@@ -351,6 +680,17 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               status: 'plan_ready',
               activePlanVersion: plan.version,
             });
+            if (task.status !== 'plan_ready') {
+              app.store.recordTaskTransition({
+                taskId: task.id,
+                fromStatus: task.status,
+                toStatus: 'plan_ready',
+                fromTier: task.tier,
+                toTier: updatedTask.tier,
+                reason: `Saved 4-section Plan v${plan.version}`,
+                actor: 'orchestrator',
+              });
+            }
             const latest = app.store.getLatestTaskCheckpoint(task.id);
             app.checkpoints.saveCheckpoint(task.id, {
               stage: 'plan_review',
@@ -360,6 +700,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               nextAction: 'Review plan with user and approve before splitting into subtasks.',
               contextSummary: `Saved Plan v${plan.version} for ${task.code}.`,
             });
+            ctx.onTrackerSignal?.({ kind: 'task_mutated', taskId: task.id, action: 'save_plan' });
             ctx.processControl?.onStateChanged?.();
             return {
               content: JSON.stringify({ ok: true, task: updatedTask, planVersion: plan.version }, null, 2),
@@ -588,7 +929,20 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             taskRef: { type: 'string' },
             stage: {
               type: 'string',
-              enum: ['intent', 'planning', 'plan_review', 'splitting', 'executing', 'paused', 'verifying', 'completed', 'failed'],
+              enum: [
+                'intent',
+                'exploring',
+                'planning',
+                'plan_review',
+                'splitting',
+                'executing',
+                'verifying',
+                'paused',
+                'blocked',
+                'completed',
+                'failed',
+                'cancelled',
+              ],
             },
             confirmedIntent: { type: 'string' },
             criterion: { type: 'string' },
@@ -621,6 +975,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               nextAction: String(args['nextAction'] ?? ''),
               contextSummary: String(args['contextSummary'] ?? ''),
             });
+            ctx.onTrackerSignal?.({ kind: 'checkpoint_saved', taskId: chk.taskId });
             ctx.processControl?.onStateChanged?.();
             return { content: JSON.stringify({ ok: true, checkpoint: chk }, null, 2), isError: false };
           } catch (err) {
@@ -651,6 +1006,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             const snap = app.orchestrator.resumeTask(ref, {
               resetFailed: args['resetFailed'] === true,
             });
+            ctx.onTaskFocused?.(snap.task);
             ctx.processControl?.selectTask?.(snap.task.code);
             ctx.processControl?.onStateChanged?.();
             return {
@@ -976,12 +1332,14 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             if (!prompt) {
               return { content: 'prompt is required.', isError: true };
             }
+            ctx.onTrackerSignal?.({ kind: 'consult_role', role: roleRaw });
+            const liveTaskId = resolveLiveTaskId(ctx);
             if (args['background'] === true) {
               const dlg = app.delegations.dispatchBackground(roleRaw, prompt, {
                 domainSlug: ctx.domainSlug,
                 cwd: ctx.cwd,
                 parentSessionId: ctx.sessionId,
-                ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+                ...(liveTaskId ? { taskId: liveTaskId } : {}),
                 permissionMode: 'readonly',
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 onStateChanged: () => ctx.processControl?.onStateChanged?.(),
@@ -1006,7 +1364,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               domainSlug: ctx.domainSlug,
               cwd: ctx.cwd,
               parentSessionId: ctx.sessionId,
-              ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+              ...(liveTaskId ? { taskId: liveTaskId } : {}),
               mode: 'sync',
               permissionMode: 'readonly',
               ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
@@ -1058,13 +1416,15 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               typeof args['preset'] === 'string' && args['preset'].trim()
                 ? args['preset'].trim()
                 : undefined;
+            ctx.onTrackerSignal?.({ kind: 'consult_role', role: 'council' });
+            const liveTaskId = resolveLiveTaskId(ctx);
 
             if (args['background'] === true) {
               const dlg = app.delegations.dispatchBackground('council', prompt, {
                 domainSlug: ctx.domainSlug,
                 cwd: ctx.cwd,
                 parentSessionId: ctx.sessionId,
-                ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+                ...(liveTaskId ? { taskId: liveTaskId } : {}),
                 ...(preset ? { preset } : {}),
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 onStateChanged: () => ctx.processControl?.onStateChanged?.(),
@@ -1090,7 +1450,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               domainSlug: ctx.domainSlug,
               cwd: ctx.cwd,
               parentSessionId: ctx.sessionId,
-              ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+              ...(liveTaskId ? { taskId: liveTaskId } : {}),
               ...(preset ? { preset } : {}),
               ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
               signal: toolCtx.signal,
@@ -1155,13 +1515,15 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             }
             const prompt = typeof args['prompt'] === 'string' ? args['prompt'].trim() : '';
             if (!prompt) return { content: 'prompt is required.', isError: true };
+            ctx.onTrackerSignal?.({ kind: 'delegate_role', role: roleRaw });
+            const liveTaskId = resolveLiveTaskId(ctx);
 
             if (args['background'] === true) {
               const dlg = app.delegations.dispatchBackground(roleRaw, prompt, {
                 domainSlug: ctx.domainSlug,
                 cwd: ctx.cwd,
                 parentSessionId: ctx.sessionId,
-                ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+                ...(liveTaskId ? { taskId: liveTaskId } : {}),
                 permissionMode: ctx.permissionMode,
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
@@ -1188,7 +1550,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               domainSlug: ctx.domainSlug,
               cwd: ctx.cwd,
               parentSessionId: ctx.sessionId,
-              ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+              ...(liveTaskId ? { taskId: liveTaskId } : {}),
               mode: 'sync',
               permissionMode: ctx.permissionMode,
               ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
@@ -1297,6 +1659,9 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         delegateRoleTool,
         checkDelegationsTool,
         createTaskTool,
+        updateTaskPolicyTool,
+        transitionTaskTool,
+        completeTaskTool,
         selectTaskTool,
         savePlanTool,
         approvePlanTool,
