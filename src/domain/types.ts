@@ -420,6 +420,25 @@ export const TASK_HANDOFF_DELIVERY_STATES = [
 ] as const;
 export type TaskHandoffDeliveryState = (typeof TASK_HANDOFF_DELIVERY_STATES)[number];
 
+export const TASK_QUICK_ACTION_KINDS = [
+  'reply',
+  'complete',
+  'resume',
+  'inspect',
+  'dismiss',
+  'cancel',
+] as const;
+export type TaskQuickActionKind = (typeof TASK_QUICK_ACTION_KINDS)[number];
+
+export interface TaskQuickAction {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: TaskQuickActionKind;
+  readonly prompt?: string;
+  readonly description?: string;
+  readonly recommended?: boolean;
+}
+
 export interface TaskHandoff {
   readonly id: string;
   readonly domainId: string;
@@ -431,6 +450,7 @@ export interface TaskHandoff {
   readonly summaryMarkdown: string;
   readonly artifacts: readonly string[];
   readonly followUpHint?: string;
+  readonly quickActions?: readonly TaskQuickAction[];
   readonly summarySource: TaskHandoffSummarySource;
   readonly deliveryState: TaskHandoffDeliveryState;
   readonly digestedSessionId?: string;

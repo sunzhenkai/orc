@@ -39,7 +39,8 @@ import {
 } from '../theme.js';
 import { fitPrioritySegments, type StatusSegment } from './status-line.js';
 
-const BORDER_SENTINEL = '\u0000ORC_BORDER\u0000';
+export const EDITOR_BORDER_SENTINEL = '\u0000ORC_BORDER\u0000';
+const BORDER_SENTINEL = EDITOR_BORDER_SENTINEL;
 // eslint-disable-next-line no-control-regex
 const ESCAPE_OR_CURSOR_REGEX = /\x1b_[^\x07]*\x07|\x1b\[7m([\s\S]*?)\x1b\[0m|\x1b\[[0-9;?]*[A-Za-z]/gu;
 const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?!\/)/gu;
@@ -253,6 +254,120 @@ function isAutocompleteRetriggerKey(data: string): boolean {
   return true;
 }
 
+export function splitEditorRenderLines(
+  rawLines: readonly string[],
+  sentinel = EDITOR_BORDER_SENTINEL,
+): { readonly bodyLines: string[]; readonly autocompleteLines: string[] } {
+  const borderIndices: number[] = [];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    if (rawLines[i]!.includes(sentinel)) {
+      borderIndices.push(i);
+    }
+  }
+  const topBorderIdx = borderIndices[0] ?? 0;
+  const bottomBorderIdx = borderIndices[1] ?? Math.max(topBorderIdx + 1, rawLines.length - 1);
+  return {
+    bodyLines: rawLines.slice(topBorderIdx + 1, bottomBorderIdx),
+    autocompleteLines: rawLines.slice(bottomBorderIdx + 1),
+  };
+}
+
+/**
+ * Shared Orc `Editor` input handler used by both `ComposerDockComponent` and `TaskInboxOverlayComponent`.
+ * Preserves skill/role inline insertion, command/autoSubmit confirmation, sticky force-autocomplete
+ * dismissal, chained subcommand completions, and `$`/`/`/`@file` retriggers.
+ */
+export function handleOrcEditorInput(
+  editor: Editor,
+  data: string,
+  options: {
+    readonly skillNames: ReadonlySet<string>;
+    readonly autocompleteProvider?: AutocompleteProvider;
+  },
+): void {
+  const internal = editor as unknown as PiEditorInternalAccess;
+  const getSelectedItem = (): AutocompleteItem | null => {
+    if (!editor.isShowingAutocomplete()) return null;
+    return internal.autocompleteList?.getSelectedItem?.() ?? null;
+  };
+  const triggerAutocomplete = (): void => {
+    internal.tryTriggerAutocomplete?.(false);
+  };
+
+  const wasShowingAutocomplete = editor.isShowingAutocomplete();
+  if (wasShowingAutocomplete && getKeybindings().matches(data, 'tui.select.confirm')) {
+    const selected = getSelectedItem();
+    if (isSkillAutocompleteItem(selected) || isRoleAutocompleteItem(selected)) {
+      editor.handleInput('\t');
+      return;
+    }
+    if (isCommandAutocompleteItem(selected) || shouldAutoSubmitAutocompleteItem(selected)) {
+      editor.handleInput('\t');
+      editor.handleInput(data);
+      return;
+    }
+  }
+
+  const appliedTrailingSpaceCompletion =
+    wasShowingAutocomplete &&
+    (getKeybindings().matches(data, 'tui.input.tab') ||
+      getKeybindings().matches(data, 'tui.select.confirm')) &&
+    Boolean(getSelectedItem()?.value.endsWith(' '));
+
+  editor.handleInput(data);
+
+  // pi-tui's `requestAutocomplete({ force: true })` returns early without closing an
+  // already-open popup when `shouldTriggerFileCompletion` turns false (e.g. typing a space
+  // or deleting out of a path/command context after opening via Tab). Dismiss it and clear
+  // sticky force mode immediately so later edits never leak into cwd file listings.
+  if (wasShowingAutocomplete && editor.isShowingAutocomplete()) {
+    if (
+      internal.autocompleteState === 'force' &&
+      options.autocompleteProvider?.shouldTriggerFileCompletion
+    ) {
+      const cursor = editor.getCursor();
+      const lines = editor.getLines();
+      if (!options.autocompleteProvider.shouldTriggerFileCompletion(lines, cursor.line, cursor.col)) {
+        internal.cancelAutocomplete?.();
+        return;
+      }
+    }
+  }
+
+  // After accepting a subcommand completion that expects another argument (e.g. `$task use `),
+  // immediately open the next-stage completion list (e.g. fuzzy task list).
+  if (appliedTrailingSpaceCompletion && !editor.isShowingAutocomplete()) {
+    const cursor = editor.getCursor();
+    const lines = editor.getLines();
+    const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
+    if (extractCommandArgumentContext(cursor.line, textBeforeCursor) !== null) {
+      triggerAutocomplete();
+      return;
+    }
+  }
+
+  // Enable `$` built-in command completion (name + argument) at line start, `/` skill
+  // completion at line start/inline, and `@file` path continuation (e.g. after `/`),
+  // since pi-tui's stock Editor only auto-triggers `/`, `@`, and `#`.
+  if (!editor.isShowingAutocomplete() && isAutocompleteRetriggerKey(data)) {
+    const cursor = editor.getCursor();
+    const lines = editor.getLines();
+    const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
+    const cmdCtx = extractCommandTriggerContext(cursor.line, textBeforeCursor);
+    const cmdArgCtx = extractCommandArgumentContext(cursor.line, textBeforeCursor);
+    const skillCtx = extractSkillTriggerContext(textBeforeCursor);
+    const atFilePrefix = extractAtFileTriggerContext(textBeforeCursor);
+    if (
+      (cmdCtx && cmdCtx.atLineStart) ||
+      cmdArgCtx !== null ||
+      (skillCtx && options.skillNames.size > 0) ||
+      atFilePrefix !== null
+    ) {
+      triggerAutocomplete();
+    }
+  }
+}
+
 export interface ComposerInboxItem {
   readonly taskCode: string;
   readonly outcome: TaskHandoffOutcome;
@@ -375,94 +490,11 @@ export class ComposerDockComponent implements Component, Focusable {
     this.editor.invalidate();
   }
 
-  private getSelectedAutocompleteItem(): AutocompleteItem | null {
-    if (!this.editor.isShowingAutocomplete()) return null;
-    const internal = this.editor as unknown as PiEditorInternalAccess;
-    return internal.autocompleteList?.getSelectedItem?.() ?? null;
-  }
-
-  private triggerAutocomplete(): void {
-    const internal = this.editor as unknown as PiEditorInternalAccess;
-    internal.tryTriggerAutocomplete?.(false);
-  }
-
   handleInput(data: string): void {
-    // Control Enter confirmation when autocomplete is open:
-    // - skill/role items replace `/query` or `@query` with `/skill-name ` / `@role ` without submitting
-    // - command items (and safe auto-submit argument completions like `$task use P-2`) apply and submit immediately
-    const wasShowingAutocomplete = this.editor.isShowingAutocomplete();
-    if (wasShowingAutocomplete && getKeybindings().matches(data, 'tui.select.confirm')) {
-      const selected = this.getSelectedAutocompleteItem();
-      if (isSkillAutocompleteItem(selected) || isRoleAutocompleteItem(selected)) {
-        this.editor.handleInput('\t');
-        return;
-      }
-      if (isCommandAutocompleteItem(selected) || shouldAutoSubmitAutocompleteItem(selected)) {
-        this.editor.handleInput('\t');
-        this.editor.handleInput(data);
-        return;
-      }
-    }
-
-    const appliedTrailingSpaceCompletion =
-      wasShowingAutocomplete &&
-      (getKeybindings().matches(data, 'tui.input.tab') ||
-        getKeybindings().matches(data, 'tui.select.confirm')) &&
-      Boolean(this.getSelectedAutocompleteItem()?.value.endsWith(' '));
-
-    this.editor.handleInput(data);
-
-    // pi-tui's `requestAutocomplete({ force: true })` returns early without closing an
-    // already-open popup when `shouldTriggerFileCompletion` turns false (e.g. typing a space
-    // or deleting out of a path/command context after opening via Tab). Dismiss it and clear
-    // sticky force mode immediately so later edits never leak into cwd file listings.
-    if (wasShowingAutocomplete && this.editor.isShowingAutocomplete()) {
-      const internal = this.editor as unknown as PiEditorInternalAccess;
-      if (
-        internal.autocompleteState === 'force' &&
-        this.autocompleteProvider?.shouldTriggerFileCompletion
-      ) {
-        const cursor = this.editor.getCursor();
-        const lines = this.editor.getLines();
-        if (!this.autocompleteProvider.shouldTriggerFileCompletion(lines, cursor.line, cursor.col)) {
-          internal.cancelAutocomplete?.();
-          return;
-        }
-      }
-    }
-
-    // After accepting a subcommand completion that expects another argument (e.g. `$task use `),
-    // immediately open the next-stage completion list (e.g. fuzzy task list).
-    if (appliedTrailingSpaceCompletion && !this.editor.isShowingAutocomplete()) {
-      const cursor = this.editor.getCursor();
-      const lines = this.editor.getLines();
-      const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
-      if (extractCommandArgumentContext(cursor.line, textBeforeCursor) !== null) {
-        this.triggerAutocomplete();
-        return;
-      }
-    }
-
-    // Enable `$` built-in command completion (name + argument) at line start, `/` skill
-    // completion at line start/inline, and `@file` path continuation (e.g. after `/`),
-    // since pi-tui's stock Editor only auto-triggers `/`, `@`, and `#`.
-    if (!this.editor.isShowingAutocomplete() && isAutocompleteRetriggerKey(data)) {
-      const cursor = this.editor.getCursor();
-      const lines = this.editor.getLines();
-      const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
-      const cmdCtx = extractCommandTriggerContext(cursor.line, textBeforeCursor);
-      const cmdArgCtx = extractCommandArgumentContext(cursor.line, textBeforeCursor);
-      const skillCtx = extractSkillTriggerContext(textBeforeCursor);
-      const atFilePrefix = extractAtFileTriggerContext(textBeforeCursor);
-      if (
-        (cmdCtx && cmdCtx.atLineStart) ||
-        cmdArgCtx !== null ||
-        (skillCtx && this.skillNames.size > 0) ||
-        atFilePrefix !== null
-      ) {
-        this.triggerAutocomplete();
-      }
-    }
+    handleOrcEditorInput(this.editor, data, {
+      skillNames: this.skillNames,
+      ...(this.autocompleteProvider ? { autocompleteProvider: this.autocompleteProvider } : {}),
+    });
   }
 
   render(width: number): string[] {
@@ -472,18 +504,7 @@ export class ComposerDockComponent implements Component, Focusable {
     const track = getTrackStyle(this.status.mode);
 
     const rawLines = this.editor.render(contentAvail);
-    const borderIndices: number[] = [];
-    for (let i = 0; i < rawLines.length; i += 1) {
-      if (rawLines[i]!.includes(BORDER_SENTINEL)) {
-        borderIndices.push(i);
-      }
-    }
-
-    const topBorderIdx = borderIndices[0] ?? 0;
-    const bottomBorderIdx = borderIndices[1] ?? Math.max(topBorderIdx + 1, rawLines.length - 1);
-
-    const bodyLines = rawLines.slice(topBorderIdx + 1, bottomBorderIdx);
-    const autocompleteLines = rawLines.slice(bottomBorderIdx + 1);
+    const { bodyLines, autocompleteLines } = splitEditorRenderLines(rawLines, BORDER_SENTINEL);
 
     // Top embedded header: mode pill + domain/task context | agent + effort + permission
     const leftTop = `${track.accent('◆')} ${palette.bold(palette.ink(this.status.domainSlug))} ${palette.subtle('·')} ${track.accent(this.status.contextLabel)}`;
@@ -546,7 +567,7 @@ export class ComposerDockComponent implements Component, Focusable {
       const badge = hasAlert
         ? palette.bold(palette.stuck(`✦ ${inboxItems.length} 待处置`))
         : palette.bold(palette.task(`✦ ${inboxItems.length} 待处置`));
-      const hint = palette.subtle('Ctrl+N 处置 · $digest');
+      const hint = palette.subtle('Ctrl+N 处置 · $do 快处');
       const hintWidth = visibleWidth(hint);
       const innerAvail = Math.max(12, safeWidth - 2);
       const showHint = innerAvail - hintWidth - 2 >= 24;
@@ -640,7 +661,7 @@ export class ComposerDockComponent implements Component, Focusable {
                 : this.status.hasActiveTask
                   ? 'Continue task · $task complete · Ctrl+X main · Ctrl+N inbox'
                   : inboxItems.length > 0
-                    ? 'Ask anything · Ctrl+N inbox · $digest · $ cmds · / skills'
+                    ? 'Ask anything · Ctrl+N inbox · $do · $ cmds · / skills'
                     : 'Ask anything · $ cmds · / skills · @ role/file · ! shell',
           );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);

@@ -1,9 +1,27 @@
-import { Markdown, isKeyRepeat, matchesKey, visibleWidth, type Component } from '@mariozechner/pi-tui';
-import { formatOutcomeLabelZh } from '../../../app/task-handoff-service.js';
-import type { TaskHandoffView } from '../../../domain/types.js';
+import {
+  CURSOR_MARKER,
+  Editor,
+  Markdown,
+  isKeyRelease,
+  isKeyRepeat,
+  matchesKey,
+  visibleWidth,
+  type AutocompleteProvider,
+  type Component,
+  type Focusable,
+  type TUI,
+} from '@mariozechner/pi-tui';
+import {
+  formatOutcomeLabelZh,
+  resolveEffectiveQuickActions,
+} from '../../../app/task-handoff-service.js';
+import type { TaskHandoffView, TaskQuickAction } from '../../../domain/types.js';
+import { COMMAND_INVOKE_PREFIX } from '../commands.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
 import {
+  buildEditorTheme,
+  buildEmbeddedBorderLine,
   buildMarkdownTheme,
   fitWidth,
   formatDurationMs,
@@ -12,20 +30,51 @@ import {
   renderPanel,
   sanitizeInlineText,
 } from '../theme.js';
+import {
+  EDITOR_BORDER_SENTINEL,
+  handleOrcEditorInput,
+  highlightSkillTokensInEditorLine,
+  splitEditorRenderLines,
+} from './composer-dock.js';
+
+export interface TaskInboxFeedback {
+  readonly level: 'info' | 'ok' | 'warn' | 'err';
+  readonly message: string;
+}
+
+export type TaskInboxDetailView = 'summary' | 'full' | 'context';
+export type TaskInboxFocusArea = 'composer' | 'actions';
 
 export interface TaskInboxData {
   readonly domainSlug: string;
   readonly handoffs: readonly TaskHandoffView[];
   readonly busy: boolean;
-  /** Optional map from taskId to the task's latest full assistant reply for `e`/`Tab` full view. */
+  /** Optional map from taskId to the task's latest full assistant reply. */
   readonly fullReplyByTaskId?: ReadonlyMap<string, string>;
+  /** Optional map from taskId to rich task context markdown (meta + checkpoint + recent turns). */
+  readonly contextMarkdownByTaskId?: ReadonlyMap<string, string>;
+  /** True when a `!!<cmd>` shell output is queued to attach to the next reply. */
+  readonly hasPendingShellContext?: boolean;
+}
+
+export interface TaskInboxOverlayOptions {
+  readonly tui?: TUI;
+  readonly autocompleteProvider?: AutocompleteProvider;
+  readonly skillNames?: Iterable<string>;
+  readonly initialHistory?: readonly string[];
+  readonly onSelectionChanged?: (handoff: TaskHandoffView | undefined) => void;
 }
 
 export type TaskInboxAction =
   | { readonly type: 'close' }
   | { readonly type: 'digest_one'; readonly handoffId: string; readonly taskCode: string }
   | { readonly type: 'digest_all' }
-  | { readonly type: 'complete_task'; readonly handoffId: string; readonly taskCode: string }
+  | {
+      readonly type: 'complete_task';
+      readonly handoffId: string;
+      readonly taskCode: string;
+      readonly summary?: string;
+    }
   | {
       readonly type: 'reply_task';
       readonly handoffId: string;
@@ -35,7 +84,13 @@ export type TaskInboxAction =
   | { readonly type: 'resume_task'; readonly handoffId: string; readonly taskCode: string }
   | { readonly type: 'inspect_task'; readonly handoffId: string; readonly taskCode: string }
   | { readonly type: 'dismiss_one'; readonly handoffId: string; readonly taskCode: string }
-  | { readonly type: 'cancel_task'; readonly handoffId: string; readonly taskCode: string };
+  | { readonly type: 'cancel_task'; readonly handoffId: string; readonly taskCode: string }
+  | {
+      readonly type: 'run_command';
+      readonly handoffId: string;
+      readonly taskCode: string;
+      readonly rawInput: string;
+    };
 
 const mdTheme = buildMarkdownTheme();
 
@@ -67,13 +122,18 @@ function outcomeTag(h: TaskHandoffView): string {
   }
 }
 
-function isPrintableInput(data: string): boolean {
-  if (!data || data.startsWith('\x1b')) return false;
-  for (const ch of data) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return false;
+function formatFeedbackLine(feedback: TaskInboxFeedback): string {
+  const clean = sanitizeInlineText(feedback.message);
+  switch (feedback.level) {
+    case 'ok':
+      return `${palette.ok('✓')} ${palette.ok(clean)}`;
+    case 'warn':
+      return `${palette.warn('▲')} ${palette.warn(clean)}`;
+    case 'err':
+      return `${palette.err('✗')} ${palette.err(clean)}`;
+    default:
+      return `${palette.info('ℹ')} ${palette.info(clean)}`;
   }
-  return true;
 }
 
 function joinLeftRight(left: string, right: string, innerWidth: number): string {
@@ -88,72 +148,248 @@ function joinLeftRight(left: string, right: string, innerWidth: number): string 
   return fitWidth(`${fittedLeft}${' '.repeat(gap)}${right}`, innerWidth);
 }
 
+function clampEditorBodyWindow(
+  bodyLines: readonly string[],
+  maxRows: number,
+): { readonly lines: string[]; readonly startIdx: number } {
+  if (bodyLines.length <= maxRows) {
+    return { lines: [...bodyLines], startIdx: 0 };
+  }
+  let cursorIdx = bodyLines.findIndex(
+    (l) => l.includes(CURSOR_MARKER) || l.includes('\x1b[7m'),
+  );
+  if (cursorIdx === -1) cursorIdx = bodyLines.length - 1;
+  const startIdx = Math.max(
+    0,
+    Math.min(cursorIdx - maxRows + 1, bodyLines.length - maxRows),
+  );
+  return {
+    lines: bodyLines.slice(startIdx, startIdx + maxRows),
+    startIdx,
+  };
+}
+
+function actionIcon(action: TaskQuickAction): string {
+  switch (action.kind) {
+    case 'reply':
+      return action.recommended ? '★' : '▸';
+    case 'complete':
+      return '✓';
+    case 'resume':
+      return '↻';
+    case 'inspect':
+      return '↗';
+    case 'dismiss':
+      return '·';
+    case 'cancel':
+      return '✕';
+  }
+}
+
+function actionKeyHint(action: TaskQuickAction): string {
+  switch (action.kind) {
+    case 'reply':
+      return action.id;
+    case 'complete':
+      return 'd';
+    case 'resume':
+      return 'r';
+    case 'inspect':
+      return 'v';
+    case 'dismiss':
+      return 'm';
+    case 'cancel':
+      return 'x';
+  }
+}
+
+function formatActionChip(
+  action: TaskQuickAction,
+  selected: boolean,
+  barFocused: boolean,
+): string {
+  const key = actionKeyHint(action);
+  const icon = actionIcon(action);
+  const rawLabel = sanitizeInlineText(action.label);
+  const compactLabel =
+    action.kind === 'reply' && visibleWidth(rawLabel) > 18
+      ? fitWidth(rawLabel, 18).trimEnd()
+      : rawLabel;
+  const text = `${icon} ${key}:${compactLabel}`;
+  if (barFocused && selected) {
+    return palette.amberPill(` ${text} `);
+  }
+  if (action.kind === 'cancel') {
+    return palette.subtle(`[`) + palette.err(text) + palette.subtle(`]`);
+  }
+  if (action.kind === 'complete') {
+    return palette.subtle(`[`) + palette.ok(text) + palette.subtle(`]`);
+  }
+  if (action.recommended) {
+    return palette.subtle(`[`) + palette.bold(palette.task(text)) + palette.subtle(`]`);
+  }
+  if (action.kind === 'inspect') {
+    return palette.subtle(`[`) + palette.info(text) + palette.subtle(`]`);
+  }
+  return palette.subtle(`[`) + palette.ink(text) + palette.subtle(`]`);
+}
+
+function isPrintableChar(data: string): boolean {
+  if (!data || data.startsWith('\x1b')) return false;
+  const code = data.codePointAt(0) ?? 0;
+  return code >= 0x20 && code !== 0x7f;
+}
+
 /**
  * Interactive Task Handoff Inbox overlay (`Ctrl+N` / `$inbox`):
- * lets the user read Markdown-rendered, scrollable summaries (or full task replies) of
- * finished background turns/tasks and dispose of them right from the Main Session
- * (digest, complete, inline follow-up reply, resume/retry, inspect full transcript,
- * mark read, or cancel) without interrupting any ongoing conversation.
+ * - Always-visible full dialogue composer (`pi-tui` `Editor`) at the bottom, focused on open,
+ *   supporting `/skills`, `$` commands (with pinned task quick dispositions), `@role`/`@file`,
+ *   `!shell`, multiline `Shift+Enter`, paste, and input history.
+ * - Adaptive Quick Action Bar directly above the composer driven by `TaskHandoff.quickActions`
+ *   (reachable via `Shift+Tab` / empty-composer `Tab` or `$<id>` with zero typing conflict).
+ * - Scrollable 3-view task context pane (`简报` / `完整回复` / `任务上下文`, cycled via `Ctrl+O`
+ *   and scrolled via `PgUp`/`PgDn` or `Shift+↑/↓` without leaving the composer).
  */
-export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay {
+export class TaskInboxOverlayComponent implements Component, Focusable, HeightAwareOverlay {
   private data: TaskInboxData;
   private selectedIdx = 0;
   private detailScrollOffset = 0;
-  private lastDetailViewportHeight = 14;
-  private showFullReply = false;
+  private lastDetailViewportHeight = 12;
+  private viewMode: TaskInboxDetailView = 'summary';
+  private focusArea: TaskInboxFocusArea = 'composer';
+  private selectedActionIdx = 0;
   private mdCache: { readonly key: string; readonly component: Markdown } | undefined;
-  private replyDraft: string | undefined;
-  private replyTarget: TaskHandoffView | undefined;
   private maxHeightProvider: (() => number) | undefined;
+  private _focused = false;
+  private skillNames = new Set<string>();
+  private autocompleteProvider: AutocompleteProvider | undefined;
+  private feedback: TaskInboxFeedback | undefined;
+  private readonly draftByTaskId = new Map<string, string>();
+  private readonly editor: Editor;
+  private readonly onSelectionChanged:
+    | ((handoff: TaskHandoffView | undefined) => void)
+    | undefined;
 
   constructor(
     initial: TaskInboxData,
     private readonly onAction: (action: TaskInboxAction) => void,
     private readonly onChange: () => void,
+    options?: TaskInboxOverlayOptions,
   ) {
     this.data = initial;
+    this.onSelectionChanged = options?.onSelectionChanged;
+    if (options?.skillNames) {
+      this.skillNames = new Set(options.skillNames);
+    }
+
+    const editorTui: TUI =
+      options?.tui ??
+      ({
+        requestRender: () => this.onChange(),
+        terminal: { rows: 24 },
+      } as unknown as TUI);
+
+    this.editor = new Editor(
+      editorTui,
+      buildEditorTheme((s) => `${EDITOR_BORDER_SENTINEL}${s}`),
+      { paddingX: 0, autocompleteMaxVisible: 6 },
+    );
+
+    if (options?.autocompleteProvider) {
+      this.autocompleteProvider = options.autocompleteProvider;
+      this.editor.setAutocompleteProvider(options.autocompleteProvider);
+    }
+    if (options?.initialHistory) {
+      for (const entry of options.initialHistory) {
+        if (entry.trim()) {
+          this.editor.addToHistory(entry);
+        }
+      }
+    }
+
+    this.editor.onChange = () => {
+      const selected = this.getSelectedHandoff();
+      if (selected) {
+        const text = this.editor.getText();
+        if (text) {
+          this.draftByTaskId.set(selected.taskId, text);
+        } else {
+          this.draftByTaskId.delete(selected.taskId);
+        }
+      }
+      this.onChange();
+    };
+
+    this.editor.onSubmit = (rawText) => {
+      const selected = this.getSelectedHandoff();
+      if (!selected) return;
+      const trimmed = rawText.trim();
+      if (!trimmed) return;
+      this.editor.addToHistory(trimmed);
+      this.draftByTaskId.delete(selected.taskId);
+      this.editor.setText('');
+      this.feedback = undefined;
+      this.dispatchComposerSubmission(selected, trimmed);
+    };
+
+    this.resetSelectedActionToRecommended();
+  }
+
+  get focused(): boolean {
+    return this._focused;
+  }
+
+  set focused(value: boolean) {
+    this._focused = value;
+    this.syncEditorFocus();
   }
 
   setMaxHeightProvider(provider: () => number): void {
     this.maxHeightProvider = provider;
   }
 
-  updateData(next: TaskInboxData): void {
-    const prevSelectedId = this.data.handoffs[this.selectedIdx]?.id;
-    this.data = next;
-    if (this.replyTarget && !next.handoffs.some((h) => h.id === this.replyTarget?.id)) {
-      this.replyTarget = undefined;
-      this.replyDraft = undefined;
-    }
-    if (next.handoffs.length === 0) {
-      this.selectedIdx = 0;
-      this.detailScrollOffset = 0;
-      this.showFullReply = false;
-    } else if (prevSelectedId) {
-      const sameIdx = next.handoffs.findIndex((h) => h.id === prevSelectedId);
-      if (sameIdx >= 0) {
-        this.selectedIdx = sameIdx;
-      } else {
-        if (this.selectedIdx >= next.handoffs.length) {
-          this.selectedIdx = next.handoffs.length - 1;
-        }
-        this.detailScrollOffset = 0;
-        this.showFullReply = false;
-      }
-    } else if (this.selectedIdx >= next.handoffs.length) {
-      this.selectedIdx = next.handoffs.length - 1;
-      this.detailScrollOffset = 0;
-      this.showFullReply = false;
-    }
+  setAutocompleteProvider(provider: AutocompleteProvider): void {
+    this.autocompleteProvider = provider;
+    this.editor.setAutocompleteProvider(provider);
+  }
+
+  setSkillNames(names: Iterable<string>): void {
+    this.skillNames = new Set(names);
+  }
+
+  setFeedback(feedback: TaskInboxFeedback | undefined): void {
+    this.feedback = feedback;
     this.onChange();
+  }
+
+  getFeedback(): TaskInboxFeedback | undefined {
+    return this.feedback;
+  }
+
+  getComposerEditor(): Editor {
+    return this.editor;
+  }
+
+  getFocusArea(): TaskInboxFocusArea {
+    return this.focusArea;
+  }
+
+  getViewMode(): TaskInboxDetailView {
+    return this.viewMode;
   }
 
   getSelectedHandoff(): TaskHandoffView | undefined {
     return this.data.handoffs[this.selectedIdx];
   }
 
-  isReplying(): boolean {
-    return this.replyTarget !== undefined;
+  getSelectedQuickActions(): readonly TaskQuickAction[] {
+    const selected = this.getSelectedHandoff();
+    if (!selected) return [];
+    return resolveEffectiveQuickActions(selected);
+  }
+
+  getSelectedActionIndex(): number {
+    return this.selectedActionIdx;
   }
 
   getDetailScrollOffset(): number {
@@ -161,18 +397,132 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
   }
 
   isShowingFullReply(): boolean {
-    return this.showFullReply;
+    return this.viewMode === 'full';
   }
 
   invalidate(): void {
     this.mdCache?.component.invalidate();
+    this.editor.invalidate();
+  }
+
+  private syncEditorFocus(): void {
+    this.editor.focused =
+      this._focused && this.focusArea === 'composer' && this.data.handoffs.length > 0;
+  }
+
+  private setFocusArea(next: TaskInboxFocusArea): void {
+    if (this.focusArea === next) return;
+    if (next === 'actions' && this.editor.isShowingAutocomplete()) {
+      const internal = this.editor as unknown as { cancelAutocomplete?: () => void };
+      internal.cancelAutocomplete?.();
+    }
+    this.focusArea = next;
+    if (next === 'actions') {
+      this.resetSelectedActionToRecommended();
+    }
+    this.syncEditorFocus();
+    this.onChange();
+  }
+
+  private resetSelectedActionToRecommended(): void {
+    const actions = this.getSelectedQuickActions();
+    if (actions.length === 0) {
+      this.selectedActionIdx = 0;
+      return;
+    }
+    const recIdx = actions.findIndex((a) => a.recommended);
+    this.selectedActionIdx = recIdx >= 0 ? recIdx : 0;
+  }
+
+  updateData(next: TaskInboxData): void {
+    const prevSelected = this.data.handoffs[this.selectedIdx];
+    const prevSelectedId = prevSelected?.id;
+    const prevTaskId = prevSelected?.taskId;
+    if (prevTaskId) {
+      const currentDraft = this.editor.getText();
+      if (currentDraft) {
+        this.draftByTaskId.set(prevTaskId, currentDraft);
+      } else {
+        this.draftByTaskId.delete(prevTaskId);
+      }
+    }
+
+    this.data = next;
+    let selectionChanged = false;
+
+    if (next.handoffs.length === 0) {
+      this.selectedIdx = 0;
+      this.detailScrollOffset = 0;
+      this.viewMode = 'summary';
+      this.focusArea = 'composer';
+      this.editor.setText('');
+      selectionChanged = prevSelectedId !== undefined;
+    } else if (prevSelectedId) {
+      const sameIdx = next.handoffs.findIndex((h) => h.id === prevSelectedId);
+      if (sameIdx >= 0) {
+        this.selectedIdx = sameIdx;
+      } else {
+        const sameTaskIdx = prevTaskId
+          ? next.handoffs.findIndex((h) => h.taskId === prevTaskId)
+          : -1;
+        if (sameTaskIdx >= 0) {
+          this.selectedIdx = sameTaskIdx;
+        } else {
+          if (this.selectedIdx >= next.handoffs.length) {
+            this.selectedIdx = next.handoffs.length - 1;
+          }
+          this.detailScrollOffset = 0;
+          this.viewMode = 'summary';
+          selectionChanged = true;
+        }
+      }
+    } else if (this.selectedIdx >= next.handoffs.length) {
+      this.selectedIdx = next.handoffs.length - 1;
+      this.detailScrollOffset = 0;
+      this.viewMode = 'summary';
+      selectionChanged = true;
+    }
+
+    const nextSelected = this.getSelectedHandoff();
+    if (nextSelected && nextSelected.taskId !== prevTaskId) {
+      this.editor.setText(this.draftByTaskId.get(nextSelected.taskId) ?? '');
+      this.resetSelectedActionToRecommended();
+      selectionChanged = true;
+    } else {
+      const actions = this.getSelectedQuickActions();
+      if (this.selectedActionIdx >= actions.length) {
+        this.selectedActionIdx = Math.max(0, actions.length - 1);
+      }
+    }
+
+    this.syncEditorFocus();
+    if (selectionChanged) {
+      this.onSelectionChanged?.(nextSelected);
+    }
+    this.onChange();
   }
 
   private selectIndex(nextIdx: number): void {
-    if (nextIdx === this.selectedIdx) return;
+    if (nextIdx === this.selectedIdx || nextIdx < 0 || nextIdx >= this.data.handoffs.length) {
+      return;
+    }
+    const prev = this.getSelectedHandoff();
+    if (prev) {
+      const draft = this.editor.getText();
+      if (draft) {
+        this.draftByTaskId.set(prev.taskId, draft);
+      } else {
+        this.draftByTaskId.delete(prev.taskId);
+      }
+    }
     this.selectedIdx = nextIdx;
     this.detailScrollOffset = 0;
-    this.showFullReply = false;
+    this.viewMode = 'summary';
+    this.feedback = undefined;
+    const next = this.getSelectedHandoff();
+    this.editor.setText(next ? (this.draftByTaskId.get(next.taskId) ?? '') : '');
+    this.resetSelectedActionToRecommended();
+    this.onSelectionChanged?.(next);
     this.onChange();
   }
 
@@ -182,6 +532,181 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
       this.detailScrollOffset = next;
       this.onChange();
     }
+  }
+
+  private cycleViewMode(): void {
+    const selected = this.getSelectedHandoff();
+    if (!selected) return;
+    const resolved = this.resolveDetailMarkdown(selected);
+    const available: TaskInboxDetailView[] = ['summary'];
+    if (resolved.hasDistinctFullReply) available.push('full');
+    if (resolved.hasContext) available.push('context');
+    if (available.length <= 1) return;
+    const curIdx = available.indexOf(resolved.activeMode);
+    const nextMode = available[(curIdx + 1) % available.length]!;
+    this.viewMode = nextMode;
+    this.detailScrollOffset = 0;
+    this.onChange();
+  }
+
+  private executeQuickAction(selected: TaskHandoffView, action: TaskQuickAction): void {
+    this.feedback = undefined;
+    switch (action.kind) {
+      case 'reply': {
+        const prompt = (action.prompt ?? action.label).trim();
+        if (!prompt) return;
+        this.draftByTaskId.delete(selected.taskId);
+        this.editor.setText('');
+        this.onAction({
+          type: 'reply_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+          prompt,
+        });
+        return;
+      }
+      case 'complete':
+        this.onAction({
+          type: 'complete_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+      case 'resume':
+        this.onAction({
+          type: 'resume_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+      case 'inspect':
+        this.onAction({
+          type: 'inspect_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+      case 'dismiss':
+        this.onAction({
+          type: 'dismiss_one',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+      case 'cancel':
+        this.onAction({
+          type: 'cancel_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+    }
+  }
+
+  private dispatchComposerSubmission(selected: TaskHandoffView, trimmed: string): void {
+    if (trimmed.startsWith('!')) {
+      this.onAction({
+        type: 'run_command',
+        handoffId: selected.id,
+        taskCode: selected.taskCode,
+        rawInput: trimmed,
+      });
+      return;
+    }
+
+    if (trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
+      const spaceIdx = trimmed.indexOf(' ');
+      const cmd = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
+      const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
+
+      // Direct match against current handoff's quick action ID (e.g. `$1`, `$2`, `$done`, `$retry`, `$open`, `$ack`, `$cancel`)
+      const actions = resolveEffectiveQuickActions(selected);
+      const matchedQuick = actions.find((a) => a.id.toLowerCase() === cmd);
+      if (matchedQuick) {
+        if (matchedQuick.kind === 'complete' && rest) {
+          this.onAction({
+            type: 'complete_task',
+            handoffId: selected.id,
+            taskCode: selected.taskCode,
+            summary: rest,
+          });
+          return;
+        }
+        this.executeQuickAction(selected, matchedQuick);
+        return;
+      }
+
+      if (cmd === 'done' || cmd === 'complete') {
+        this.onAction({
+          type: 'complete_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+          ...(rest ? { summary: rest } : {}),
+        });
+        return;
+      }
+      if (cmd === 'open' || cmd === 'view' || cmd === 'inspect') {
+        this.onAction({
+          type: 'inspect_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+      }
+      if (cmd === 'retry' || cmd === 'resume') {
+        this.onAction({
+          type: 'resume_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+      }
+      if (cmd === 'ack' || cmd === 'read' || cmd === 'dismiss') {
+        this.onAction({
+          type: 'dismiss_one',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+      }
+      if (cmd === 'cancel') {
+        this.onAction({
+          type: 'cancel_task',
+          handoffId: selected.id,
+          taskCode: selected.taskCode,
+        });
+        return;
+      }
+      if (cmd === 'digest') {
+        if (rest.toLowerCase() === 'all') {
+          this.onAction({ type: 'digest_all' });
+        } else {
+          this.onAction({
+            type: 'digest_one',
+            handoffId: selected.id,
+            taskCode: selected.taskCode,
+          });
+        }
+        return;
+      }
+
+      // Any other `$...` command (`$perm`, `$think`, `$output`, `$model`, `$agent`, `$tpl:*`, etc.)
+      this.onAction({
+        type: 'run_command',
+        handoffId: selected.id,
+        taskCode: selected.taskCode,
+        rawInput: trimmed,
+      });
+      return;
+    }
+
+    // Plain message, `/skill ...`, `@role ...`, `@file ...` -> dispatch background follow-up to selected task!
+    this.onAction({
+      type: 'reply_task',
+      handoffId: selected.id,
+      taskCode: selected.taskCode,
+      prompt: trimmed,
+    });
   }
 
   private getMarkdownComponent(cacheKey: string, markdown: string): Markdown {
@@ -197,16 +722,33 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
   private resolveDetailMarkdown(selected: TaskHandoffView): {
     readonly markdown: string;
     readonly hasDistinctFullReply: boolean;
-    readonly showingFull: boolean;
+    readonly hasContext: boolean;
+    readonly activeMode: TaskInboxDetailView;
   } {
     const fullReply = this.data.fullReplyByTaskId?.get(selected.taskId)?.trim();
     const hasDistinctFullReply = Boolean(
       fullReply && fullReply !== selected.summaryMarkdown.trim(),
     );
-    const showingFull = this.showFullReply && hasDistinctFullReply;
-    let markdown = showingFull ? fullReply! : selected.summaryMarkdown;
+    const contextMd = this.data.contextMarkdownByTaskId?.get(selected.taskId)?.trim();
+    const hasContext = Boolean(contextMd);
+
+    let activeMode: TaskInboxDetailView = this.viewMode;
+    if (activeMode === 'full' && !hasDistinctFullReply) {
+      activeMode = hasContext ? 'context' : 'summary';
+    }
+    if (activeMode === 'context' && !hasContext) {
+      activeMode = 'summary';
+    }
+
+    let markdown =
+      activeMode === 'full'
+        ? fullReply!
+        : activeMode === 'context'
+          ? contextMd!
+          : selected.summaryMarkdown;
+
     if (
-      !showingFull &&
+      activeMode === 'summary' &&
       selected.artifacts.length > 0 &&
       !selected.summaryMarkdown.includes(selected.artifacts[0]!)
     ) {
@@ -216,193 +758,446 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
         .join(', ');
       markdown = `${markdown}\n\n**产物**：${artifactLinks}`;
     }
-    return { markdown, hasDistinctFullReply, showingFull };
+
+    return { markdown, hasDistinctFullReply, hasContext, activeMode };
   }
 
   handleInput(data: string): void {
-    // Inline quick follow-up reply input mode (stays in Main Session!)
-    if (this.replyTarget !== undefined) {
-      if (matchesKey(data, 'escape')) {
-        this.replyTarget = undefined;
-        this.replyDraft = undefined;
-        this.onChange();
-        return;
-      }
-      if (matchesKey(data, 'enter')) {
-        const prompt = (this.replyDraft ?? '').trim();
-        const target = this.replyTarget;
-        if (!prompt) {
-          this.replyTarget = undefined;
-          this.replyDraft = undefined;
-          this.onChange();
-          return;
-        }
-        this.replyTarget = undefined;
-        this.replyDraft = undefined;
-        this.onAction({
-          type: 'reply_task',
-          handoffId: target.id,
-          taskCode: target.taskCode,
-          prompt,
-        });
-        return;
-      }
-      if (matchesKey(data, 'backspace') || data === '\x7f' || data === '\b') {
-        const chars = Array.from(this.replyDraft ?? '');
-        chars.pop();
-        this.replyDraft = chars.join('');
-        this.onChange();
-        return;
-      }
-      if (matchesKey(data, 'ctrl+u')) {
-        this.replyDraft = '';
-        this.onChange();
-        return;
-      }
-      if (isPrintableInput(data)) {
-        this.replyDraft = `${this.replyDraft ?? ''}${data}`;
-        this.onChange();
-      }
-      return;
-    }
+    if (isKeyRelease(data)) return;
 
-    if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+n') || data === 'q' || data === 'Q') {
+    if (matchesKey(data, 'ctrl+n')) {
       if (isKeyRepeat(data)) return;
       this.onAction({ type: 'close' });
       return;
     }
 
     const count = this.data.handoffs.length;
-    if (count === 0) return;
+    if (count === 0) {
+      if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c') || data === 'q' || data === 'Q') {
+        if (isKeyRepeat(data)) return;
+        this.onAction({ type: 'close' });
+      }
+      return;
+    }
 
+    const selected = this.data.handoffs[this.selectedIdx]!;
+    const acOpen = this.focusArea === 'composer' && this.editor.isShowingAutocomplete();
     const pageStep = Math.max(4, this.lastDetailViewportHeight - 2);
-    if (matchesKey(data, 'pageDown') || data === ']') {
-      this.scrollDetail(pageStep);
+
+    // Always-on context cycling (`Ctrl+O`)
+    if (matchesKey(data, 'ctrl+o')) {
+      if (!isKeyRepeat(data)) {
+        this.cycleViewMode();
+      }
       return;
     }
-    if (matchesKey(data, 'pageUp') || data === '[') {
-      this.scrollDetail(-pageStep);
-      return;
-    }
-    if (matchesKey(data, 'shift+down') || data === 'J') {
+
+    // Always-on detail scrolling (`Shift+↑/↓` anytime; `PgUp/PgDn` whenever autocomplete is closed)
+    if (matchesKey(data, 'shift+down')) {
       this.scrollDetail(2);
       return;
     }
-    if (matchesKey(data, 'shift+up') || data === 'K') {
+    if (matchesKey(data, 'shift+up')) {
       this.scrollDetail(-2);
       return;
     }
+    if (!acOpen && matchesKey(data, 'pageDown')) {
+      this.scrollDetail(pageStep);
+      return;
+    }
+    if (!acOpen && matchesKey(data, 'pageUp')) {
+      this.scrollDetail(-pageStep);
+      return;
+    }
 
-    if (matchesKey(data, 'up') || data === 'k') {
-      if (count === 1) {
-        this.scrollDetail(-1);
-      } else {
+    // Always-on pending task switching (`Ctrl+↑/↓` and `Alt+1..9`)
+    if (matchesKey(data, 'ctrl+up')) {
+      if (count > 1) {
         this.selectIndex((this.selectedIdx - 1 + count) % count);
-      }
-      return;
-    }
-    if (matchesKey(data, 'down') || data === 'j') {
-      if (count === 1) {
-        this.scrollDetail(1);
       } else {
+        this.scrollDetail(-1);
+      }
+      return;
+    }
+    if (matchesKey(data, 'ctrl+down')) {
+      if (count > 1) {
         this.selectIndex((this.selectedIdx + 1) % count);
+      } else {
+        this.scrollDetail(1);
+      }
+      return;
+    }
+    for (let n = 1; n <= 9; n += 1) {
+      if (matchesKey(data, `alt+${n}` as Parameters<typeof matchesKey>[1])) {
+        if (n - 1 < count) {
+          this.selectIndex(n - 1);
+        }
+        return;
+      }
+    }
+
+    // Toggle focus between bottom Composer and Quick Action Bar (`Shift+Tab`)
+    if (matchesKey(data, 'shift+tab')) {
+      if (!isKeyRepeat(data)) {
+        this.setFocusArea(this.focusArea === 'composer' ? 'actions' : 'composer');
       }
       return;
     }
 
-    if (/^[1-9]$/u.test(data)) {
-      const idx = Number.parseInt(data, 10) - 1;
-      if (idx < count) {
-        this.selectIndex(idx);
+    // ---- Quick Action Bar focus mode ----
+    if (this.focusArea === 'actions') {
+      if (matchesKey(data, 'escape')) {
+        if (isKeyRepeat(data)) return;
+        if (this.editor.getText().length > 0) {
+          this.setFocusArea('composer');
+        } else {
+          this.onAction({ type: 'close' });
+        }
+        return;
+      }
+      if (matchesKey(data, 'ctrl+c')) {
+        if (isKeyRepeat(data)) return;
+        this.onAction({ type: 'close' });
+        return;
+      }
+      if (matchesKey(data, 'tab') || data === 'i' || data === 'I') {
+        this.setFocusArea('composer');
+        return;
+      }
+
+      const actions = resolveEffectiveQuickActions(selected);
+      if (matchesKey(data, 'left') || data === 'h') {
+        if (actions.length > 0) {
+          this.selectedActionIdx = (this.selectedActionIdx - 1 + actions.length) % actions.length;
+          this.onChange();
+        }
+        return;
+      }
+      if (matchesKey(data, 'right') || data === 'l') {
+        if (actions.length > 0) {
+          this.selectedActionIdx = (this.selectedActionIdx + 1) % actions.length;
+          this.onChange();
+        }
+        return;
+      }
+      if (matchesKey(data, 'enter') || data === ' ') {
+        const picked = actions[this.selectedActionIdx];
+        if (picked) {
+          this.executeQuickAction(selected, picked);
+        }
+        return;
+      }
+      if (matchesKey(data, 'up') || data === 'k') {
+        this.scrollDetail(-1);
+        return;
+      }
+      if (matchesKey(data, 'down') || data === 'j') {
+        this.scrollDetail(1);
+        return;
+      }
+      if (data === '[') {
+        this.scrollDetail(-pageStep);
+        return;
+      }
+      if (data === ']') {
+        this.scrollDetail(pageStep);
+        return;
+      }
+      if (data === 'e' || data === 'E') {
+        this.cycleViewMode();
+        return;
+      }
+      if (/^[1-3]$/u.test(data)) {
+        const matched = actions.find((a) => a.id === data);
+        if (matched) {
+          this.executeQuickAction(selected, matched);
+        }
+        return;
+      }
+      if (data === 'd' || data === 'D') {
+        this.onAction({ type: 'complete_task', handoffId: selected.id, taskCode: selected.taskCode });
+        return;
+      }
+      if (data === 'r' || data === 'R') {
+        this.onAction({ type: 'resume_task', handoffId: selected.id, taskCode: selected.taskCode });
+        return;
+      }
+      if (data === 'v' || data === 'V') {
+        this.onAction({ type: 'inspect_task', handoffId: selected.id, taskCode: selected.taskCode });
+        return;
+      }
+      if (data === 'm' || data === 'M') {
+        this.onAction({ type: 'dismiss_one', handoffId: selected.id, taskCode: selected.taskCode });
+        return;
+      }
+      if (data === 'x' || data === 'X') {
+        this.onAction({ type: 'cancel_task', handoffId: selected.id, taskCode: selected.taskCode });
+        return;
+      }
+      if (data === 'c' || data === 'C') {
+        this.onAction({ type: 'digest_one', handoffId: selected.id, taskCode: selected.taskCode });
+        return;
+      }
+      if (data === 'a' || data === 'A') {
+        this.onAction({ type: 'digest_all' });
+        return;
       }
       return;
     }
 
-    const selected = this.data.handoffs[this.selectedIdx];
-    if (!selected) return;
-
-    if (data === 'e' || data === 'E' || matchesKey(data, 'tab')) {
-      const fullReply = this.data.fullReplyByTaskId?.get(selected.taskId)?.trim();
-      if (fullReply && fullReply !== selected.summaryMarkdown.trim()) {
-        this.showFullReply = !this.showFullReply;
-        this.detailScrollOffset = 0;
+    // ---- Always-On Composer focus mode (default) ----
+    if (matchesKey(data, 'escape')) {
+      if (acOpen) {
+        handleOrcEditorInput(this.editor, data, {
+          skillNames: this.skillNames,
+          ...(this.autocompleteProvider ? { autocompleteProvider: this.autocompleteProvider } : {}),
+        });
         this.onChange();
+        return;
       }
+      if (isKeyRepeat(data)) return;
+      this.onAction({ type: 'close' });
       return;
     }
 
-    if (data === 'c' || data === 'C') {
-      this.onAction({
-        type: 'digest_one',
-        handoffId: selected.id,
-        taskCode: selected.taskCode,
-      });
+    if (matchesKey(data, 'ctrl+c')) {
+      if (acOpen) {
+        handleOrcEditorInput(this.editor, data, {
+          skillNames: this.skillNames,
+          ...(this.autocompleteProvider ? { autocompleteProvider: this.autocompleteProvider } : {}),
+        });
+        this.onChange();
+        return;
+      }
+      if (this.editor.getText().length > 0) {
+        this.editor.setText('');
+        this.draftByTaskId.delete(selected.taskId);
+        this.onChange();
+        return;
+      }
+      if (isKeyRepeat(data)) return;
+      this.onAction({ type: 'close' });
       return;
     }
-    if (data === 'a' || data === 'A') {
-      this.onAction({ type: 'digest_all' });
-      return;
+
+    const isEmpty = this.editor.getText().length === 0;
+    if (!acOpen && isEmpty) {
+      if (matchesKey(data, 'tab')) {
+        this.setFocusArea('actions');
+        return;
+      }
+      if (matchesKey(data, 'up')) {
+        if (count > 1) {
+          this.selectIndex((this.selectedIdx - 1 + count) % count);
+        } else {
+          this.scrollDetail(-1);
+        }
+        return;
+      }
+      if (matchesKey(data, 'down')) {
+        if (count > 1) {
+          this.selectIndex((this.selectedIdx + 1) % count);
+        } else {
+          this.scrollDetail(1);
+        }
+        return;
+      }
     }
-    if (data === 'd' || data === 'D') {
-      this.onAction({
-        type: 'complete_task',
-        handoffId: selected.id,
-        taskCode: selected.taskCode,
-      });
-      return;
+
+    if (this.feedback && isPrintableChar(data)) {
+      this.feedback = undefined;
     }
-    if (data === 'f' || data === 'F') {
-      this.replyTarget = selected;
-      this.replyDraft = '';
-      this.onChange();
-      return;
+
+    handleOrcEditorInput(this.editor, data, {
+      skillNames: this.skillNames,
+      ...(this.autocompleteProvider ? { autocompleteProvider: this.autocompleteProvider } : {}),
+    });
+    this.onChange();
+  }
+
+  private renderQuickActionBarLine(
+    selected: TaskHandoffView,
+    innerWidth: number,
+  ): string {
+    const actions = resolveEffectiveQuickActions(selected);
+    const barFocused = this.focusArea === 'actions';
+    const prefix = barFocused
+      ? palette.bold(palette.task('▸ 快捷处置 '))
+      : palette.muted('快捷处置 ');
+    const hintSuffix = barFocused
+      ? palette.subtle('  ←→/↵ · d/r/v/m/x · Shift+Tab 回输入')
+      : palette.subtle('  (Shift+Tab)');
+
+    const chips = actions.map((action, idx) =>
+      formatActionChip(action, idx === this.selectedActionIdx, barFocused),
+    );
+
+    const hintW = visibleWidth(hintSuffix);
+    const prefixW = visibleWidth(prefix);
+    const includeHint = innerWidth >= 56;
+    const chipBudget = Math.max(12, innerWidth - prefixW - (includeHint ? hintW : 0));
+
+    // Keep the focused chip visible if narrow terminals must clip chips
+    const renderedChips: string[] = [];
+    let used = 0;
+    let startIdx = 0;
+    if (barFocused && this.selectedActionIdx > 0) {
+      // Ensure selected chip fits within chipBudget
+      let probe = 0;
+      for (let i = 0; i <= this.selectedActionIdx; i += 1) {
+        probe += visibleWidth(chips[i]!) + (i > 0 ? 1 : 0);
+      }
+      if (probe > chipBudget) {
+        startIdx = this.selectedActionIdx;
+      }
     }
-    if (data === 'r' || data === 'R') {
-      this.onAction({
-        type: 'resume_task',
-        handoffId: selected.id,
-        taskCode: selected.taskCode,
-      });
-      return;
+
+    for (let i = startIdx; i < chips.length; i += 1) {
+      const chip = chips[i]!;
+      const sep = renderedChips.length > 0 ? 1 : 0;
+      const w = visibleWidth(chip);
+      if (renderedChips.length > 0 && used + sep + w > chipBudget) {
+        if (used + 2 <= chipBudget) {
+          renderedChips.push(palette.subtle('…'));
+        }
+        break;
+      }
+      renderedChips.push(chip);
+      used += sep + w;
     }
-    if (data === 'v' || data === 'V') {
-      this.onAction({
-        type: 'inspect_task',
-        handoffId: selected.id,
-        taskCode: selected.taskCode,
-      });
-      return;
+
+    const leftPart = `${prefix}${renderedChips.join(' ')}`;
+    return includeHint
+      ? joinLeftRight(leftPart, hintSuffix.trimStart(), innerWidth)
+      : fitWidth(leftPart, innerWidth);
+  }
+
+  private buildComposerSectionLines(
+    selected: TaskHandoffView,
+    innerWidth: number,
+    maxComposerRows: number,
+  ): string[] {
+    const out: string[] = [];
+    const safeInner = Math.max(16, innerWidth);
+    const frameInner = Math.max(8, safeInner - 4); // '│ ' + content + ' │'
+    const contentAvail = Math.max(6, frameInner - 2); // '› ' / '· '
+    const rawEditorLines = this.editor.render(contentAvail);
+    const { bodyLines: rawBodyLines, autocompleteLines: rawAcLines } = splitEditorRenderLines(
+      rawEditorLines,
+      EDITOR_BORDER_SENTINEL,
+    );
+
+    const hasAutocomplete = rawAcLines.length > 0;
+    const isEmpty = this.editor.getText().length === 0;
+    const isFocused = this.focusArea === 'composer';
+    const borderFn = isFocused ? palette.taskBorder : palette.border;
+    const shellTag = this.data.hasPendingShellContext
+      ? ` ${palette.info('· 📎shell')}`
+      : '';
+    const leftTop = `${palette.bold(isFocused ? palette.task(`◆ 对话 ${selected.taskCode}`) : palette.muted(`◇ 对话 ${selected.taskCode}`))}${shellTag}`;
+    const rightTop = palette.subtle('/ skill · $ 处置/命令 · @ 角色/文件 · ! shell');
+
+    out.push(
+      buildEmbeddedBorderLine({
+        width: safeInner,
+        leftCorner: '╭',
+        rightCorner: '╮',
+        leftLabel: leftTop,
+        rightLabel: rightTop,
+        borderFn,
+      }),
+    );
+
+    // Reserve rows for autocomplete (when open) + bottom frame border (1)
+    const minAcRows = hasAutocomplete ? Math.min(rawAcLines.length + 2, 5) : 0;
+    const maxBodyBudget = Math.max(
+      1,
+      Math.min(3, maxComposerRows - 2 - (hasAutocomplete ? minAcRows : 0)),
+    );
+    const effectiveBody = rawBodyLines.length > 0 ? rawBodyLines : [''];
+    const { lines: visibleBody, startIdx } = clampEditorBodyWindow(effectiveBody, maxBodyBudget);
+
+    for (let i = 0; i < visibleBody.length; i += 1) {
+      const absIdx = startIdx + i;
+      const prefix = absIdx === 0 ? (isFocused ? palette.task('› ') : palette.subtle('› ')) : palette.faint('· ');
+      let content = visibleBody[i]!;
+      if (isEmpty && absIdx === 0) {
+        const placeholder = palette.faint(
+          isFocused
+            ? '直接回复继续任务，或敲 $ 触发快捷处置 / Shift+Tab 切动作条…'
+            : '按 Shift+Tab / i 回到输入框继续对话…',
+        );
+        content = fitWidth(`${content.trimEnd()} ${placeholder}`, contentAvail);
+      } else {
+        content = highlightSkillTokensInEditorLine(content, this.skillNames);
+        content = fitWidth(content, contentAvail);
+      }
+      out.push(fitWidth(`${borderFn('│')} ${prefix}${content} ${borderFn('│')}`, safeInner));
     }
-    if (data === 'm' || data === 'M') {
-      this.onAction({
-        type: 'dismiss_one',
-        handoffId: selected.id,
-        taskCode: selected.taskCode,
-      });
-      return;
+
+    const bottomLeft = palette.subtle('Enter 后台继续 · Shift+Enter 换行');
+    const bottomRight = palette.subtle('Ctrl+O 上下文 · PgUp/Dn 滚屏');
+    out.push(
+      buildEmbeddedBorderLine({
+        width: safeInner,
+        leftCorner: '╰',
+        rightCorner: '╯',
+        leftLabel: bottomLeft,
+        rightLabel: bottomRight,
+        borderFn,
+      }),
+    );
+
+    const remainingRows = Math.max(0, maxComposerRows - out.length);
+    if (hasAutocomplete && remainingRows >= 3) {
+      const maxAcItems = Math.max(1, Math.min(rawAcLines.length, remainingRows - 2, 5));
+      out.push(
+        buildEmbeddedBorderLine({
+          width: safeInner,
+          leftCorner: '╭',
+          rightCorner: '╮',
+          leftLabel: palette.subtle('补全  ↑↓ 选择 · Tab/Enter 应用 · Esc 关闭'),
+          borderFn: palette.border,
+        }),
+      );
+      for (const acLine of rawAcLines.slice(0, maxAcItems)) {
+        out.push(
+          fitWidth(
+            `${palette.border('│')} ${fitWidth(acLine, frameInner)} ${palette.border('│')}`,
+            safeInner,
+          ),
+        );
+      }
+      out.push(
+        buildEmbeddedBorderLine({
+          width: safeInner,
+          leftCorner: '╰',
+          rightCorner: '╯',
+          borderFn: palette.border,
+        }),
+      );
     }
-    if (data === 'x' || data === 'X') {
-      this.onAction({
-        type: 'cancel_task',
-        handoffId: selected.id,
-        taskCode: selected.taskCode,
-      });
-    }
+
+    return out;
   }
 
   render(width: number): string[] {
     const safeWidth = Math.max(46, width);
     const padX = safeWidth >= 60 ? 2 : 1;
     const innerWidth = Math.max(30, safeWidth - 2 - padX * 2);
-    const maxHeight = Math.max(14, this.maxHeightProvider?.() ?? 30);
-    const innerBudget = Math.max(10, maxHeight - 2);
+    const maxHeight = Math.max(16, this.maxHeightProvider?.() ?? 32);
+    const innerBudget = Math.max(12, maxHeight - 2);
     const lines: string[] = [];
 
     const count = this.data.handoffs.length;
     if (count === 0) {
       lines.push('');
       lines.push(palette.ink('当前没有待处置的后台任务汇报。'));
-      lines.push(palette.muted('后台任务单轮或全任务结束后，主会话会自动总结并汇入这里等你处置。'));
+      lines.push(palette.muted('后台任务单轮或全任务结束后，会生成简报与快捷处置汇入主会话与这里。'));
+      if (this.feedback) {
+        lines.push('');
+        lines.push(fitWidth(formatFeedbackLine(this.feedback), innerWidth));
+      }
       lines.push('');
       return renderPanel({
         width: safeWidth,
@@ -417,83 +1212,90 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
       });
     }
 
-    const summarizedCount = this.data.handoffs.filter((h) => Boolean(h.digestedSessionId)).length;
-    const busyNote = this.data.busy
-      ? palette.warn('主会话繁忙：按 c/a 将排到本轮结束后执行，d/f/r/m 立即原地生效')
-      : summarizedCount > 0
-        ? palette.muted(`主会话已自动总结 ${summarizedCount}/${count} 项 · 可直接按 d 验收、f 追问或 m 标已读`)
-        : palette.muted('主会话就绪：可直接原地处置，或按 c/a 汇入主会话消化');
-    lines.push(fitWidth(busyNote, innerWidth));
-    lines.push(palette.border('─'.repeat(innerWidth)));
+    const acOpen = this.focusArea === 'composer' && this.editor.isShowingAutocomplete();
 
-    // Compact list (up to 6 visible rows)
-    const maxListRows = Math.min(count, Math.max(1, Math.min(6, Math.floor(innerBudget * 0.28))));
-    const listStart = Math.max(
-      0,
-      Math.min(this.selectedIdx - Math.floor(maxListRows / 2), count - maxListRows),
-    );
-    const visibleList = this.data.handoffs.slice(listStart, listStart + maxListRows);
+    // Multi-task compact selector list (hidden when only 1 pending task to maximize detail viewport)
+    if (count > 1) {
+      const maxListCap = acOpen ? 2 : 4;
+      const maxListRows = Math.min(
+        count,
+        Math.max(1, Math.min(maxListCap, Math.floor(innerBudget * 0.22))),
+      );
+      const listStart = Math.max(
+        0,
+        Math.min(this.selectedIdx - Math.floor(maxListRows / 2), count - maxListRows),
+      );
+      const visibleList = this.data.handoffs.slice(listStart, listStart + maxListRows);
 
-    for (let i = 0; i < visibleList.length; i += 1) {
-      const h = visibleList[i]!;
-      const absIdx = listStart + i;
-      const isSel = absIdx === this.selectedIdx;
-      const pointer = isSel ? palette.bold(palette.task('▸')) : ' ';
-      const num = absIdx < 9 ? palette.muted(`${absIdx + 1}`) : ' ';
-      const icon = outcomeIcon(h);
-      const code = palette.bold(isSel ? palette.task(h.taskCode) : palette.brightInk(h.taskCode));
-      const tag = outcomeTag(h);
-      const sumTag = h.digestedSessionId ? ` ${palette.ok('· 已总结')}` : '';
-      const age = (isSel ? palette.muted : palette.subtle)(formatRelativeTime(h.createdAt));
-      const title = sanitizeInlineText(h.taskTitle);
-      const row = `${pointer}${num} ${icon} ${code} [${tag}]${sumTag} ${isSel ? palette.brightInk(title) : palette.ink(title)} ${palette.subtle('·')} ${age}`;
-      const fitted = fitWidth(row, innerWidth);
-      lines.push(isSel ? palette.selectedRow(fitted) : fitted);
+      for (let i = 0; i < visibleList.length; i += 1) {
+        const h = visibleList[i]!;
+        const absIdx = listStart + i;
+        const isSel = absIdx === this.selectedIdx;
+        const pointer = isSel ? palette.bold(palette.task('▸')) : ' ';
+        const num = absIdx < 9 ? palette.muted(`${absIdx + 1}`) : ' ';
+        const icon = outcomeIcon(h);
+        const code = palette.bold(isSel ? palette.task(h.taskCode) : palette.brightInk(h.taskCode));
+        const tag = outcomeTag(h);
+        const sumTag = h.digestedSessionId ? ` ${palette.ok('· 已总结')}` : '';
+        const age = (isSel ? palette.muted : palette.subtle)(formatRelativeTime(h.createdAt));
+        const title = sanitizeInlineText(h.taskTitle);
+        const row = `${pointer}${num} ${icon} ${code} [${tag}]${sumTag} ${isSel ? palette.brightInk(title) : palette.ink(title)} ${palette.subtle('·')} ${age}`;
+        const fitted = fitWidth(row, innerWidth);
+        lines.push(isSel ? palette.selectedRow(fitted) : fitted);
+      }
+      lines.push(palette.border('─'.repeat(innerWidth)));
     }
 
-    lines.push(palette.border('─'.repeat(innerWidth)));
+    if (this.feedback) {
+      lines.push(fitWidth(formatFeedbackLine(this.feedback), innerWidth));
+    }
 
-    // Selected report detail header
     const selected = this.data.handoffs[this.selectedIdx]!;
     const detail = this.resolveDetailMarkdown(selected);
-    const srcTag = detail.showingFull
-      ? '完整回复'
-      : selected.summarySource === 'llm'
-        ? 'LLM 简报'
-        : '结构化提炼';
-    const durTag = selected.durationMs > 0 ? ` · ${formatDurationMs(selected.durationMs)}` : '';
-    const summarizedBadge = selected.digestedSessionId ? ` ${palette.emeraldPill(' 已总结 ')}` : '';
-    const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.taskCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.taskTitle)))}${summarizedBadge}  ${palette.muted(`(${selected.currentTaskStatus} · ${srcTag}${durTag})`)}`;
 
-    // Render Markdown detail lines
-    const cacheKey = `${selected.id}:${detail.showingFull ? 'full' : 'summary'}:${detail.markdown}`;
+    // Build bottom chrome (divider + Quick Action Bar + Always-On Composer) first so exact height is reserved
+    const minDetailRows = acOpen ? 2 : 4;
+    const headerReserve = acOpen && innerBudget < 22 ? 1 : 2;
+    const actionBarRows = 2; // divider + quick action bar
+    const maxComposerRows = Math.max(
+      3,
+      innerBudget - lines.length - headerReserve - minDetailRows - actionBarRows,
+    );
+    const quickBarLine = this.renderQuickActionBarLine(selected, innerWidth);
+    const composerLines = this.buildComposerSectionLines(selected, innerWidth, maxComposerRows);
+    const bottomBlock = [
+      palette.border('─'.repeat(innerWidth)),
+      quickBarLine,
+      ...composerLines,
+    ];
+
+    // Render scrollable Markdown context detail
+    const cacheKey = `${selected.id}:${detail.activeMode}:${detail.markdown}`;
     const md = this.getMarkdownComponent(cacheKey, detail.markdown);
-    const renderedSummaryLines = md.render(innerWidth);
-    // Trim trailing blank lines produced by paragraph spacing
+    const renderedDetailLines = md.render(innerWidth);
     while (
-      renderedSummaryLines.length > 1 &&
-      visibleWidth(renderedSummaryLines[renderedSummaryLines.length - 1]!.trim()) === 0
+      renderedDetailLines.length > 1 &&
+      visibleWidth(renderedDetailLines[renderedDetailLines.length - 1]!.trim()) === 0
     ) {
-      renderedSummaryLines.pop();
+      renderedDetailLines.pop();
     }
 
-    // Reserve space for detail header (1) + spacer (1) + optional reply bar (3)
-    const headerReserve = 2;
-    const footerReserve = this.replyTarget ? 3 : 0;
-    const maxDetailBudget = Math.max(4, innerBudget - lines.length - headerReserve - footerReserve);
-    // Maintain a spacious modal viewport even for short summaries so the dialog reads clearly
-    const desiredInnerHeight = Math.min(innerBudget, Math.max(18, Math.floor(innerBudget * 0.85)));
+    const maxDetailBudget = Math.max(
+      2,
+      innerBudget - lines.length - headerReserve - bottomBlock.length,
+    );
+    const desiredInnerHeight = Math.min(innerBudget, Math.max(20, Math.floor(innerBudget * 0.88)));
     const desiredDetailRows = Math.max(
-      4,
-      Math.min(maxDetailBudget, desiredInnerHeight - lines.length - headerReserve - footerReserve),
+      Math.min(4, maxDetailBudget),
+      Math.min(maxDetailBudget, desiredInnerHeight - lines.length - headerReserve - bottomBlock.length),
     );
     const detailViewportRows = Math.max(
       desiredDetailRows,
-      Math.min(maxDetailBudget, renderedSummaryLines.length),
+      Math.min(maxDetailBudget, renderedDetailLines.length),
     );
     this.lastDetailViewportHeight = detailViewportRows;
 
-    const totalDetailLines = renderedSummaryLines.length;
+    const totalDetailLines = renderedDetailLines.length;
     const rowsWhenAtBottom =
       totalDetailLines > detailViewportRows && detailViewportRows >= 3
         ? detailViewportRows - 1
@@ -503,7 +1305,6 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
       this.detailScrollOffset = maxScroll;
     }
 
-    // Compute exact visible rows & top/bottom overflow hints without overflowing detailViewportRows
     let finalHasAbove = false;
     let finalHasBelow = false;
     let visibleContentRows = detailViewportRows;
@@ -514,33 +1315,50 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
       visibleContentRows = Math.max(1, afterAbove - (finalHasBelow ? 1 : 0));
     }
 
-    const slice = renderedSummaryLines.slice(
+    const slice = renderedDetailLines.slice(
       this.detailScrollOffset,
       this.detailScrollOffset + visibleContentRows,
     );
 
-    const scrollMetaParts: string[] = [];
-    if (detail.hasDistinctFullReply) {
-      scrollMetaParts.push(detail.showingFull ? palette.info('[e] 回简报') : palette.info('[e] 完整回复'));
-    }
-    if (totalDetailLines > detailViewportRows) {
-      const startLine = this.detailScrollOffset + 1;
-      const endLine = Math.min(totalDetailLines, this.detailScrollOffset + slice.length);
-      scrollMetaParts.push(palette.muted(`${startLine}-${endLine}/${totalDetailLines} 行`));
-    } else {
-      scrollMetaParts.push(palette.subtle(`${totalDetailLines} 行`));
-    }
+    // Build detail header with 3-view tabs + scroll progress
+    const durTag = selected.durationMs > 0 ? ` · ${formatDurationMs(selected.durationMs)}` : '';
+    const summarizedBadge = selected.digestedSessionId ? ` ${palette.emeraldPill(' 已总结 ')}` : '';
+    const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.taskCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.taskTitle)))}${summarizedBadge} ${palette.muted(`(${selected.currentTaskStatus}${durTag})`)}`;
 
-    lines.push(joinLeftRight(detailLeft, scrollMetaParts.join(palette.subtle(' · ')), innerWidth));
-    lines.push('');
+    const tabParts: string[] = [
+      detail.activeMode === 'summary' ? palette.bold(palette.task('[简报]')) : palette.subtle('简报'),
+    ];
+    if (detail.hasDistinctFullReply) {
+      tabParts.push(
+        detail.activeMode === 'full' ? palette.bold(palette.info('[完整回复]')) : palette.subtle('完整回复'),
+      );
+    }
+    if (detail.hasContext) {
+      tabParts.push(
+        detail.activeMode === 'context' ? palette.bold(palette.info('[任务上下文]')) : palette.subtle('任务上下文'),
+      );
+    }
+    const lineMeta =
+      totalDetailLines > detailViewportRows
+        ? palette.muted(
+            `${this.detailScrollOffset + 1}-${Math.min(totalDetailLines, this.detailScrollOffset + slice.length)}/${totalDetailLines} 行`,
+          )
+        : palette.subtle(`${totalDetailLines} 行`);
+    const detailRight =
+      tabParts.length > 1
+        ? `${tabParts.join(' ')} ${palette.subtle('·')} ${lineMeta}`
+        : lineMeta;
+
+    lines.push(joinLeftRight(detailLeft, detailRight, innerWidth));
+    if (headerReserve >= 2) {
+      lines.push('');
+    }
 
     const renderedBodyBlock: string[] = [];
     if (finalHasAbove) {
       renderedBodyBlock.push(
         fitWidth(
-          palette.subtle(
-            `▲ 上方还有 ${this.detailScrollOffset} 行（${count === 1 ? '↑ / ' : ''}PgUp / [ 上滚）`,
-          ),
+          palette.subtle(`▲ 上方还有 ${this.detailScrollOffset} 行（PgUp / Shift+↑ 上滚）`),
           innerWidth,
         ),
       );
@@ -552,9 +1370,7 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
       const remBelow = Math.max(0, totalDetailLines - (this.detailScrollOffset + slice.length));
       renderedBodyBlock.push(
         fitWidth(
-          palette.subtle(
-            `▼ 下方还有 ${remBelow} 行（${count === 1 ? '↓ / ' : ''}PgDn / ] 下滚 · v 切入原会话）`,
-          ),
+          palette.subtle(`▼ 下方还有 ${remBelow} 行（PgDn / Shift+↓ 下滚 · Ctrl+O 更多上下文）`),
           innerWidth,
         ),
       );
@@ -563,28 +1379,24 @@ export class TaskInboxOverlayComponent implements Component, HeightAwareOverlay 
       renderedBodyBlock.push('');
     }
     lines.push(...renderedBodyBlock);
+    lines.push(...bottomBlock);
 
-    // Inline quick-reply bar when user pressed `f`
-    if (this.replyTarget) {
-      lines.push(palette.border('─'.repeat(innerWidth)));
-      const promptLine = `${palette.bold(palette.task(`追问 ${this.replyTarget.taskCode} ›`))} ${palette.brightInk(this.replyDraft ?? '')}${palette.task('█')}`;
-      lines.push(fitWidth(promptLine, innerWidth));
-      lines.push(
-        fitWidth(
-          palette.muted('Enter 立即后台发送并留在主会话 · Esc 取消输入 · Ctrl+U 清空'),
-          innerWidth,
-        ),
-      );
-    }
-
-    const leftTitle = `${palette.amberPill(' ✦ Task Inbox ')} ${palette.muted(`${count} 待处置 · ${this.data.domainSlug}`)}`;
+    const summarizedCount = this.data.handoffs.filter((h) => Boolean(h.digestedSessionId)).length;
+    const sumHint = summarizedCount > 0 ? ` · 已总结 ${summarizedCount}/${count}` : '';
+    const busyHint = this.data.busy ? ` · ${palette.warn('主会话繁忙')}` : '';
+    const leftTitle = `${palette.amberPill(' ✦ Task Inbox ')} ${palette.muted(`${count} 待处置 · ${this.data.domainSlug}${sumHint}`)}${busyHint}`;
     const rightTitle =
-      count > 1
-        ? palette.muted('↑↓/1-9 切换 · PgUp/Dn 滚动 · Esc 关闭')
-        : palette.muted('↑↓/PgUp/Dn 滚动 · e 全文 · Esc 关闭');
-    const leftFooter = this.replyTarget
-      ? palette.task(`原地追问 ${this.replyTarget.taskCode}（发送后不切离主会话）`)
-      : `${palette.muted('c')} ${palette.subtle('交主会话')}  ${palette.muted('a')} ${palette.subtle('全消化')}  ${palette.ok('d')} ${palette.subtle('验收完成')}  ${palette.task('f')} ${palette.subtle('追问')}  ${palette.muted('r')} ${palette.subtle('续跑')}  ${palette.info('e')} ${palette.subtle('全文')}  ${palette.muted('v')} ${palette.subtle('查看')}  ${palette.muted('m')} ${palette.subtle('已读')}  ${palette.err('x')} ${palette.subtle('取消')}`;
+      safeWidth < 86
+        ? palette.muted('Ctrl+↑↓ · PgUp/Dn · Esc')
+        : count > 1
+          ? palette.muted('Ctrl+↑↓ 切任务 · PgUp/Dn 滚屏 · Esc 关闭')
+          : palette.muted('PgUp/Dn 滚屏 · Ctrl+O 上下文 · Esc 关闭');
+    const leftFooter =
+      this.focusArea === 'actions'
+        ? palette.task(`快捷处置焦点 (${selected.taskCode}) · ←→/Enter 或 1-3/d/r/v/m/x · Shift+Tab 回输入框`)
+        : palette.subtle(
+            `对话 ${selected.taskCode} · 敲 $ 快捷处置/命令 · Shift+Tab 动作条 · Ctrl+O 展开上下文`,
+          );
 
     return renderPanel({
       width: safeWidth,

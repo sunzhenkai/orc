@@ -10,6 +10,8 @@ import {
   type TaskHandoffOutcome,
   type TaskHandoffSummarySource,
   type TaskHandoffView,
+  type TaskQuickAction,
+  type TaskStatus,
   type TaskTransitionActor,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
@@ -49,7 +51,286 @@ interface StructuredSummaryResult {
   readonly summaryMarkdown: string;
   readonly artifacts: readonly string[];
   readonly followUpHint: string;
+  readonly quickActions: readonly TaskQuickAction[];
   readonly summarySource: TaskHandoffSummarySource;
+}
+
+const MAX_CONTEXTUAL_REPLY_ACTIONS = 3;
+const CHOICE_CONTEXT_CUE_RE =
+  /(?:是否|请确认|请选择|请决定|选哪个|选项|方案|建议|回复|确认一下|需要确认|怎么处理|如何处理|choose|select|option|prefer|recommend|which\s+one|[?？])/iu;
+const RECOMMENDED_MARKER_RE =
+  /(?:^\s*[\[(（]?\s*(?:recommended|推荐)\s*[\])）]?\s*[:：-]?\s*|\s*[\[(（]\s*(?:recommended|推荐)\s*[\])）]\s*$)/iu;
+const COMPLETED_STEP_PREFIX_RE = /^(?:✓|✔|✅|\[x\]|已完成|done\b)/iu;
+
+function trimQuickActionLabel(raw: string, maxLen = 22): string {
+  const clean = stripMarkdownNoise(raw)
+    .replace(RECOMMENDED_MARKER_RE, '')
+    .replace(/^[-:：—–\s]+/u, '')
+    .trim();
+  if (!clean) return '';
+  // Prefer the lead phrase before parenthetical details, Chinese clause punctuation, or long dashes
+  const lead = clean.split(/[（(，；;]|——| — /u)[0]?.trim() || clean;
+  const target = lead.length >= 4 ? lead : clean;
+  if (target.length <= maxLen) return target;
+  return `${target.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+/**
+ * Deterministically extracts user-selectable reply options (e.g. `- [1] (Recommended) ...`,
+ * `- [2] ...`, or question-cued `1. ...` / `2. ...`) from raw task output so short turns
+ * and heuristic fallbacks still yield actionable, task-specific quick dispositions.
+ */
+export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAction[] {
+  if (!rawText || !rawText.trim()) return [];
+  const bounded = rawText.replace(/\r\n/gu, '\n').slice(0, 6000);
+  // Strip fenced code blocks so code samples never masquerade as choices
+  const withoutCode = bounded.replace(/```[\s\S]*?```/gu, '\n');
+  const lines = withoutCode.split('\n');
+
+  interface CandidateOption {
+    readonly num: number;
+    readonly text: string;
+    readonly bracketed: boolean;
+    readonly recommended: boolean;
+    readonly lineIdx: number;
+  }
+
+  const bracketRe =
+    /^\s*(?:[-*•]\s+)?(?:\*\*)?\[(\d)\](?:\*\*)?\s*(.+?)\s*$/u;
+  const numberedRe =
+    /^\s*(?:[-*•]\s+)?(?:选项|方案|Option\s*)?(\d)[.)、:：]\s+(.+?)\s*$/iu;
+
+  const parseCandidates = (useBracket: boolean): CandidateOption[] => {
+    const found: CandidateOption[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]!;
+      const m = useBracket ? bracketRe.exec(line) : numberedRe.exec(line);
+      if (!m?.[1] || !m[2]) continue;
+      const num = Number.parseInt(m[1], 10);
+      if (num < 1 || num > 9) continue;
+      const body = m[2].trim();
+      if (body.length < 2) continue;
+      if (!useBracket && COMPLETED_STEP_PREFIX_RE.test(body)) continue;
+      const recommended =
+        RECOMMENDED_MARKER_RE.test(body) || /(?:recommended|推荐)/iu.test(body.slice(0, 24));
+      found.push({
+        num,
+        text: body,
+        bracketed: useBracket,
+        recommended,
+        lineIdx: i,
+      });
+    }
+    return found;
+  };
+
+  const selectBestSequence = (candidates: readonly CandidateOption[]): CandidateOption[] => {
+    // Prefer the LAST sequential 1..k group (choices usually sit at the end of a reply)
+    let best: CandidateOption[] = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (candidates[i]!.num !== 1) continue;
+      const seq: CandidateOption[] = [candidates[i]!];
+      let expected = 2;
+      for (let j = i + 1; j < candidates.length && seq.length < MAX_CONTEXTUAL_REPLY_ACTIONS; j += 1) {
+        const next = candidates[j]!;
+        if (next.lineIdx - seq[seq.length - 1]!.lineIdx > 4) break;
+        if (next.num === expected) {
+          seq.push(next);
+          expected += 1;
+        } else if (next.num === 1) {
+          break;
+        }
+      }
+      if (seq.length >= 2) {
+        best = seq;
+      }
+    }
+    return best;
+  };
+
+  let chosen = selectBestSequence(parseCandidates(true));
+  if (chosen.length === 0) {
+    const numberedSeq = selectBestSequence(parseCandidates(false));
+    if (numberedSeq.length >= 2) {
+      const firstLineIdx = numberedSeq[0]!.lineIdx;
+      const precedingText = lines.slice(Math.max(0, firstLineIdx - 6), firstLineIdx).join('\n');
+      const hasCue =
+        numberedSeq.some((o) => o.recommended) ||
+        CHOICE_CONTEXT_CUE_RE.test(precedingText) ||
+        CHOICE_CONTEXT_CUE_RE.test(lines.slice(numberedSeq[numberedSeq.length - 1]!.lineIdx + 1).join('\n'));
+      if (hasCue) {
+        chosen = numberedSeq;
+      }
+    }
+  }
+
+  return chosen.slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS).map((opt) => {
+    const cleanFull = stripMarkdownNoise(opt.text).replace(RECOMMENDED_MARKER_RE, '').trim();
+    const label = trimQuickActionLabel(opt.text, 22) || `选项 ${opt.num}`;
+    return {
+      id: String(opt.num),
+      label,
+      kind: 'reply',
+      prompt: `选 ${opt.num}：${cleanFull || label}`,
+      description: clipText(cleanFull || label, 88),
+      ...(opt.recommended ? { recommended: true } : {}),
+    };
+  });
+}
+
+function normalizeContextualReplyActions(
+  rawActions: readonly {
+    readonly label: string;
+    readonly prompt: string;
+    readonly description?: string;
+    readonly recommended?: boolean;
+  }[],
+): TaskQuickAction[] {
+  const out: TaskQuickAction[] = [];
+  const seenPrompts = new Set<string>();
+  for (const item of rawActions) {
+    if (out.length >= MAX_CONTEXTUAL_REPLY_ACTIONS) break;
+    const prompt = item.prompt.trim();
+    const label = trimQuickActionLabel(item.label, 22);
+    if (!prompt || !label) continue;
+    const key = prompt.toLowerCase();
+    if (seenPrompts.has(key)) continue;
+    seenPrompts.add(key);
+    const id = String(out.length + 1);
+    out.push({
+      id,
+      label,
+      kind: 'reply',
+      prompt: clipText(prompt, 360),
+      ...(item.description?.trim() ? { description: clipText(item.description.trim(), 88) } : {}),
+      ...(item.recommended ? { recommended: true } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Builds the unified, state-adaptive quick disposition list shared by Main Session `$do`,
+ * auto-summary digest packets, and `Ctrl+N` Task Inbox.
+ */
+export function buildQuickActionsForHandoff(args: {
+  readonly taskStatus: TaskStatus;
+  readonly outcome: TaskHandoffOutcome;
+  readonly contextualReplies?: readonly TaskQuickAction[];
+}): TaskQuickAction[] {
+  const contextual = (args.contextualReplies ?? [])
+    .filter((a) => a.kind === 'reply' && Boolean(a.prompt?.trim()))
+    .slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS);
+
+  if (args.outcome === 'completed' || args.taskStatus === 'completed') {
+    return [
+      {
+        id: 'ack',
+        label: '标已读',
+        kind: 'dismiss',
+        description: '从待处置列表移除（任务已完成）',
+        recommended: true,
+      },
+      {
+        id: 'open',
+        label: '进任务',
+        kind: 'inspect',
+        description: '切入任务完整会话查看详情',
+      },
+    ];
+  }
+
+  const isFailedOrPaused =
+    args.outcome === 'failed' ||
+    args.taskStatus === 'failed' ||
+    args.taskStatus === 'paused' ||
+    args.outcome === 'blocked' ||
+    args.taskStatus === 'blocked';
+
+  if (isFailedOrPaused) {
+    const cappedReplies = contextual.slice(0, 2);
+    const hasRecReply = cappedReplies.some((r) => r.recommended);
+    return [
+      ...cappedReplies,
+      {
+        id: 'retry',
+        label: '重试续跑',
+        kind: 'resume',
+        description: '按断点或原目标重新续跑该任务',
+        ...(!hasRecReply && args.outcome !== 'blocked' ? { recommended: true } : {}),
+      },
+      {
+        id: 'open',
+        label: '进任务',
+        kind: 'inspect',
+        description: '切入任务完整会话查看报错与上下文',
+      },
+      {
+        id: 'ack',
+        label: '标已读',
+        kind: 'dismiss',
+        description: '移出待处置列表，保留任务原状态',
+      },
+      {
+        id: 'cancel',
+        label: '取消',
+        kind: 'cancel',
+        description: '取消该任务',
+      },
+    ];
+  }
+
+  const hasRecReply = contextual.some((r) => r.recommended);
+  return [
+    ...contextual,
+    {
+      id: 'done',
+      label: '验收完成',
+      kind: 'complete',
+      description: '确认验收并将任务标为 completed',
+      ...(!hasRecReply && contextual.length === 0 ? { recommended: true } : {}),
+    },
+    {
+      id: 'open',
+      label: '进任务',
+      kind: 'inspect',
+      description: '切入任务完整会话查看全貌',
+    },
+    {
+      id: 'ack',
+      label: '标已读',
+      kind: 'dismiss',
+      description: '仅清出待处置，不完结任务',
+    },
+    {
+      id: 'cancel',
+      label: '取消',
+      kind: 'cancel',
+      description: '取消该任务',
+    },
+  ];
+}
+
+/**
+ * Returns the persisted `quickActions` for a handoff, or synthesizes an equivalent list
+ * on the fly for pre-v7 SQLite rows and minimal test fixtures.
+ */
+export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly TaskQuickAction[] {
+  if (handoff.quickActions && handoff.quickActions.length > 0) {
+    return handoff.quickActions;
+  }
+  const contextualReplies = extractReplyQuickActionsFromText(handoff.summaryMarkdown);
+  return buildQuickActionsForHandoff({
+    taskStatus: handoff.currentTaskStatus,
+    outcome: handoff.outcome,
+    contextualReplies,
+  });
+}
+
+export function formatQuickActionsCompact(actions: readonly TaskQuickAction[]): string {
+  return actions
+    .map((a) => `[${a.id}] ${a.label}${a.recommended ? '（推荐）' : ''}`)
+    .join(' / ');
 }
 
 function stripMarkdownNoise(raw: string): string {
@@ -146,18 +427,18 @@ function classifyHandoffOutcome(
 
 function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
   if (outcome === 'failed') {
-    return '执行失败：可在收件箱按 r 重试续跑、f 补充追问，或 c 交主会话排障。';
+    return '执行失败：可在主会话用 $do 重试续跑，或按 Ctrl+N 直接对话/查看任务上下文。';
   }
   if (outcome === 'blocked') {
-    return '任务受阻待拍板：可按 c 交主会话讨论，或 f 直接回复补充信息。';
+    return '任务受阻待拍板：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接回复补充信息。';
   }
   if (outcome === 'completed') {
-    return '任务已完成：可按 c 汇入主会话收口，或 m 标已读。';
+    return '任务已完成：可在主会话用 $do 标已读，或按 Ctrl+N 查看详情。';
   }
   if (task.status === 'plan_ready') {
-    return '方案已就绪（任务未结束）：可按 v 查看/审批方案，或 c 交主会话对齐。';
+    return '方案已就绪（任务未结束）：可在主会话用 $do 进任务审批，或按 Ctrl+N 直接对话。';
   }
-  return '本轮对话已结束（任务尚未完结）：可按 d 验收完成、f 原地追问、或 c 交主会话消化。';
+  return '本轮对话已结束（任务尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。';
 }
 
 export function formatOutcomeLabelZh(outcome: TaskHandoffOutcome, taskStatus: Task['status']): string {
@@ -222,6 +503,12 @@ function parseLlmDistillationResponse(
   readonly conclusion: string;
   readonly outputs?: readonly string[];
   readonly nextStep?: string;
+  readonly quickActions?: readonly {
+    readonly label: string;
+    readonly prompt: string;
+    readonly description?: string;
+    readonly recommended?: boolean;
+  }[];
 } | null {
   const trimmed = rawText.trim();
   if (!trimmed) return null;
@@ -247,12 +534,35 @@ function parseLlmDistillationResponse(
         typeof parsed['nextStep'] === 'string' && parsed['nextStep'].trim()
           ? parsed['nextStep'].trim()
           : undefined;
+      const rawQuickActions = Array.isArray(parsed['quickActions'])
+        ? parsed['quickActions']
+            .map((entry) => {
+              if (!entry || typeof entry !== 'object') return null;
+              const rec = entry as Record<string, unknown>;
+              const label = typeof rec['label'] === 'string' ? rec['label'].trim() : '';
+              const prompt = typeof rec['prompt'] === 'string' ? rec['prompt'].trim() : '';
+              if (!label || !prompt) return null;
+              const description =
+                typeof rec['description'] === 'string' && rec['description'].trim()
+                  ? rec['description'].trim()
+                  : undefined;
+              const recommended = rec['recommended'] === true;
+              return {
+                label,
+                prompt,
+                ...(description ? { description } : {}),
+                ...(recommended ? { recommended: true } : {}),
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null)
+        : [];
       if (headline && conclusion) {
         return {
           headline: clipText(headline, 110),
           conclusion: clipText(conclusion, 800),
           ...(outputs.length > 0 ? { outputs: outputs.slice(0, 10) } : {}),
           ...(nextStep ? { nextStep: clipText(nextStep, 500) } : {}),
+          ...(rawQuickActions.length > 0 ? { quickActions: rawQuickActions.slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS) } : {}),
         };
       }
     } catch {
@@ -334,6 +644,14 @@ export class TaskHandoffService {
     }
     const artifactList = [...artifacts].slice(0, 12);
     const followUpHint = defaultFollowUpHint(task, outcome);
+    const contextualReplies = extractReplyQuickActionsFromText(
+      input.replyText ?? input.directSummary,
+    );
+    const quickActions = buildQuickActionsForHandoff({
+      taskStatus: task.status,
+      outcome,
+      contextualReplies,
+    });
 
     if (outcome === 'failed') {
       const errMsg = clipText(input.error?.trim() || '后台执行发生未知错误', 220);
@@ -351,6 +669,7 @@ export class TaskHandoffService {
         }),
         artifacts: artifactList,
         followUpHint,
+        quickActions,
         summarySource: 'heuristic',
       };
     }
@@ -369,6 +688,7 @@ export class TaskHandoffService {
         }),
         artifacts: artifactList,
         followUpHint,
+        quickActions,
         summarySource: 'heuristic',
       };
     }
@@ -410,6 +730,7 @@ export class TaskHandoffService {
         }),
         artifacts: artifactList,
         followUpHint,
+        quickActions,
         summarySource: 'heuristic',
       };
     }
@@ -437,6 +758,7 @@ export class TaskHandoffService {
       }),
       artifacts: artifactList,
       followUpHint,
+      quickActions,
       summarySource: 'heuristic',
     };
   }
@@ -514,8 +836,9 @@ export class TaskHandoffService {
       ORC_HANDOFF_SUMMARIZER_MARKER,
       '你是 orc 任务结果的人话简报提炼器。将后台任务的原始输出整理成面向主会话用户的清晰、完整、准确简体中文汇报。',
       '严格要求：',
-      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"核心结论，说清做完了什么/卡在哪与关键量化结果","outputs":["具体方案档位、改动明细、关键数字或文件路径，尽量保留关键选项，无则空数组"],"nextStep":"需要用户关注的风险、待确认选项或建议下一步，无则空字符串"}。',
-      '2. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
+      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"核心结论，说清做完了什么/卡在哪与关键量化结果","outputs":["具体方案档位、改动明细、关键数字或文件路径，尽量保留关键选项，无则空数组"],"nextStep":"需要用户关注的风险、待确认选项或建议下一步，无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台任务的明确指令","recommended":true}]}。',
+      '2. quickActions 最多 3 项，仅当原始输出中确实存在需要用户选择或拍板的选项/下一步时产出（否则空数组 []），不要编造“验收完成/标已读/取消”等通用按钮（系统会自动附加）。',
+      '3. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
     ].join('\n');
 
     const controller = new AbortController();
@@ -553,6 +876,17 @@ export class TaskHandoffService {
           ? heuristic.followUpHint
           : undefined);
 
+      const llmReplies = parsed.quickActions
+        ? normalizeContextualReplyActions(parsed.quickActions)
+        : [];
+      const contextualReplies =
+        llmReplies.length > 0 ? llmReplies : extractReplyQuickActionsFromText(rawReply);
+      const quickActions = buildQuickActionsForHandoff({
+        taskStatus: task.status,
+        outcome,
+        contextualReplies,
+      });
+
       return {
         headline: parsed.headline,
         summaryMarkdown: formatStructuredMarkdown({
@@ -562,6 +896,7 @@ export class TaskHandoffService {
         }),
         artifacts: heuristic.artifacts,
         followUpHint: nextStep ?? heuristic.followUpHint,
+        quickActions,
         summarySource: 'llm',
       };
     } catch {
@@ -623,6 +958,7 @@ export class TaskHandoffService {
       summaryMarkdown: chosen.summaryMarkdown,
       artifacts: chosen.artifacts,
       followUpHint: chosen.followUpHint,
+      quickActions: chosen.quickActions,
       summarySource: chosen.summarySource,
       deliveryState: input.deliveryState ?? 'pending',
       durationMs: input.durationMs,
@@ -839,6 +1175,7 @@ export class TaskHandoffService {
 
     const blocks = handoffs.map((h) => {
       const outcomeZh = formatOutcomeLabelZh(h.outcome, h.currentTaskStatus);
+      const actions = resolveEffectiveQuickActions(h);
       const lines = [
         `### ${h.taskCode}: ${h.taskTitle}`,
         options?.autoSummary
@@ -846,6 +1183,9 @@ export class TaskHandoffService {
           : `- 当前状态：${h.currentTaskStatus}（${outcomeZh}） | 摘要来源：${h.summarySource}`,
         h.summaryMarkdown,
       ];
+      if (actions.length > 0) {
+        lines.push(`- 可用快捷处置：${formatQuickActionsCompact(actions)}`);
+      }
       if (!options?.autoSummary && h.artifacts.length > 0) {
         lines.push(`- 产物：${h.artifacts.join(', ')}`);
       }
@@ -860,11 +1200,11 @@ export class TaskHandoffService {
           '',
           '请作为主会话 Orchestrator 给用户一条极简简体中文播报，只说两件事：',
           '1. 什么情况：一句话说明当前结果、进展或卡点/失败原因；',
-          '2. 需要用户干嘛：一句话说明需要用户确认或决定什么（无需额外决策时简说可验收/已读），让用户自行打开处置弹窗（Ctrl+N）处理。',
+          '2. 需要用户干嘛：一句话说明需要用户确认或决定什么（若有专属快捷处置选项可顺带点出编号与动作），并提示可在主会话直接回复、敲 `$do` 快捷处置，或按 `Ctrl+N` 打开处置弹窗对话/查看详情。',
           '严格要求：',
           '- 仅基于上方简报作答，禁止调用任何工具（不要调用 `orch_get_task_result`、不要跑 git/shell 命令、不要读文件或顺带展开未列出的其他任务）；',
           '- 单任务控制在 2-3 行内，多任务按任务编号各用 1-2 行列出；',
-          '- 不要列文件路径、file:// 链接、commit 列表、代码改动明细、长篇方案选项或处置弹窗快捷键说明。',
+          '- 不要列文件路径、file:// 链接、commit 列表、代码改动明细、长篇方案选项或处置弹窗快捷键教程。',
         ]
       : [
           '以下是后台任务传回主会话的结构化人话简报（注意：任务单次对话结束进入 verifying/plan_ready 等状态并不代表任务已完结，除非状态已明确为 completed）：',
@@ -873,7 +1213,7 @@ export class TaskHandoffService {
           '',
           '请作为主会话 Orchestrator 用简洁的简体中文向用户汇报两件事：',
           '1. 什么情况：每个任务当前结果/状态或卡点；',
-          '2. 需要用户干嘛：需要确认、决策或处理的事项（可打开处置弹窗 Ctrl+N 处理，无需展开快捷键教程）。',
+          '2. 需要用户干嘛：需要确认、决策或处理的事项（可提示主会话用 `$do` 快捷处置，或按 `Ctrl+N` 弹窗对话处理，无需展开快捷键教程）。',
           '保持精简，避免堆砌文件路径、代码细节和冗长选项；仅在简报信息不足或用户附加要求明确需要时，再调用 `orch_get_task_result` 按需拉取，不要臆测未核实内容。',
         ];
     if (options?.userNote?.trim()) {
@@ -897,10 +1237,12 @@ export class TaskHandoffService {
       '以下后台任务刚产出了人话简报并等待主会话感知（单次对话结束进入 verifying 不代表任务已完成）。若用户本轮消息涉及这些任务，请直接结合简报回答或协助调用 `orch_complete_task` / `orch_dispatch_task` / `orch_get_task_result` 处置；若用户本轮聊无关事项，简短响应用户主问题即可，无需强行展开：',
     ];
     for (const h of handoffs.slice(0, 6)) {
+      const actions = resolveEffectiveQuickActions(h);
       lines.push(
         '',
         `- **${h.taskCode}** (${h.taskTitle}) [${h.currentTaskStatus} · ${formatOutcomeLabelZh(h.outcome, h.currentTaskStatus)}]`,
         `  ${h.summaryMarkdown.replace(/\n/gu, '\n  ')}`,
+        ...(actions.length > 0 ? [`  可用快捷处置：${formatQuickActionsCompact(actions)}`] : []),
       );
     }
     return lines.join('\n');
@@ -941,6 +1283,7 @@ export class TaskHandoffService {
             headline: latestHandoff.headline,
             summaryMarkdown: latestHandoff.summaryMarkdown,
             artifacts: latestHandoff.artifacts,
+            quickActions: resolveEffectiveQuickActions(latestHandoff),
             summarySource: latestHandoff.summarySource,
             createdAt: latestHandoff.createdAt,
           }

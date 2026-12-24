@@ -132,7 +132,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       cwd: dir,
       tier: 'simple',
     });
-    store1.db.exec('DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version = 6;');
+    store1.db.exec('DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version >= 6;');
     store1.close();
 
     // Reopen -> migration v6 creates task_handoffs with clean FK integrity
@@ -422,17 +422,18 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         expect(inboxPlain).toContain('本轮结束·待处置');
         // Composer Inbox strip keeps action hints visible alongside previews
         const deckPlain = stripAnsi(ctrl.tui.render(130).join('\n'));
-        expect(deckPlain).toContain('Ctrl+N 处置 · $digest');
+        expect(deckPlain).toContain('Ctrl+N 处置 · $do 快处');
 
-        // Press 'd' on first selected item (P-2, newest) -> completes P-2 in-place while staying in Main Session!
+        // Shift+Tab -> Quick Action Bar -> press 'd' on first selected item (P-2, newest) -> completes P-2 in-place!
+        term.sendInput('\x1b[Z'); // Shift+Tab to Quick Action Bar
         term.sendInput('d');
         expect(app.planner.getTask('P-2').status).toBe('completed');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
         expect(ctrl.getActiveTask()).toBeUndefined();
         expect(ctrl.isInboxOverlayOpen()).toBe(true); // P-1 still pending in overlay
 
-        // Press 'f' on P-1 -> inline quick follow-up reply directly from Inbox without leaving Main Session!
-        term.sendInput('f');
+        // Shift+Tab back to always-on Composer on P-1 -> type reply directly & press Enter (no `f` needed)!
+        term.sendInput('\x1b[Z'); // Shift+Tab back to Composer
         term.sendInput('按方案清理 docker');
         term.sendInput('\r'); // Enter sends reply in background!
 
@@ -446,8 +447,9 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         expect(ctrl.getPendingHandoffCount()).toBe(1);
         expect(app.handoffs.getLatestForTask('P-1')!.summaryMarkdown).toContain('释放 32GB');
 
-        // Press Ctrl+N then 'v' to inspect P-1 full transcript, then Ctrl+X to jump right back to Main
+        // Press Ctrl+N then Shift+Tab + 'v' to inspect P-1 full transcript, then Ctrl+X to jump right back to Main
         term.sendInput('\x0e');
+        term.sendInput('\x1b[Z');
         term.sendInput('v');
         expect(ctrl.getActiveTask()?.code).toBe('P-1');
         expect(stripAnsi(ctrl.feed.render(100).join('\n'))).toContain('成功释放 32GB');
@@ -526,8 +528,9 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         // Pressing Ctrl+N while busy MUST NOT be blocked or interrupt the foreground turn
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
-        // Pressing 'a' (digest all) while busy closes overlay & queues `$digest all` cleanly!
-        term.sendInput('a');
+        // Submitting `$digest all` from the always-on Inbox composer while busy closes overlay & queues `$digest all`!
+        term.sendInput('$digest all');
+        term.sendInput('\r');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
         expect(ctrl.isBusy()).toBe(true);
         expect(ctrl.getQueuedInputs()).toEqual(['$digest all']);

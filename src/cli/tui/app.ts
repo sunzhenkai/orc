@@ -39,6 +39,10 @@ import type {
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
 import {
+  formatQuickActionsCompact,
+  resolveEffectiveQuickActions,
+} from '../../app/task-handoff-service.js';
+import {
   formatOutputModeDescription,
   parseOutputMode,
   toggleOutputMode,
@@ -51,6 +55,7 @@ import {
   type RoleId,
   type SingleBindingRoleId,
 } from '../../domain/roles.js';
+import { findReferencedTaskCodes } from '../../domain/task-intake.js';
 import {
   assessOrchestratorInput,
   formatBinding,
@@ -76,6 +81,7 @@ import {
   type Subtask,
   type Task,
   type TaskHandoffView,
+  type TaskQuickAction,
   type TodoScopeType,
   type WorkMode,
 } from '../../domain/types.js';
@@ -90,6 +96,7 @@ import {
   COMMAND_INVOKE_PREFIX,
   OrcAutocompleteProvider,
   ORC_SLASH_COMMANDS,
+  type PendingQuickDispositionSource,
 } from './commands.js';
 import { ApprovalCardComponent, type ApprovalOutcome } from './components/approval-card.js';
 import {
@@ -221,6 +228,7 @@ export function classifyBusySubmission(
     case 'expand':
     case 'sidebar':
     case 'inbox':
+    case 'do':
     case 'agents':
     case 'subtasks':
     case 'logs':
@@ -480,6 +488,8 @@ export class OrcTuiController {
   private readonly app: OrcApp;
   private readonly options: TuiOptions;
   private readonly autocomplete: OrcAutocompleteProvider;
+  private readonly inboxAutocomplete: OrcAutocompleteProvider;
+  private readonly inboxReplyHistory: string[] = [];
 
   private domain: Domain;
   private conversationMode: ConversationMode;
@@ -616,6 +626,7 @@ export class OrcTuiController {
 
     this.autocomplete = new OrcAutocompleteProvider(this.buildCompletionSources());
     this.composer.setAutocompleteProvider(this.autocomplete);
+    this.inboxAutocomplete = new OrcAutocompleteProvider(this.buildInboxCompletionSources());
 
     this.tui.addChild(this.workspaceLayout);
 
@@ -951,7 +962,20 @@ export class OrcTuiController {
     };
   }
 
-  private buildCompletionSources() {
+  private buildPendingQuickDispositions(): PendingQuickDispositionSource[] {
+    return this.app.handoffs.listPending(this.domain.slug).map((h) => ({
+      handoffId: h.id,
+      taskCode: h.taskCode,
+      taskTitle: h.taskTitle,
+      actions: resolveEffectiveQuickActions(h),
+    }));
+  }
+
+  private buildCompletionSources(options?: {
+    readonly scope?: 'main' | 'inbox';
+    readonly cwd?: string;
+    readonly inboxSelectedHandoff?: PendingQuickDispositionSource;
+  }) {
     const tasks = this.app.planner.listTasks(this.domain.slug);
     const runningTaskIds = new Set(
       this.app.backgroundTasks.listRunningViews().map((v) => v.taskId),
@@ -961,8 +985,10 @@ export class OrcTuiController {
       this.conversationMode === 'orchestrator'
         ? this.app.chat.listOrchestratorSessions(this.domain.slug)
         : this.app.chat.listChatSessions(this.domain.slug);
+    const pendingQuickDispositions = this.buildPendingQuickDispositions();
     return {
-      cwd: this.currentCwd(),
+      cwd: options?.cwd ?? this.currentCwd(),
+      ...(options?.scope ? { scope: options.scope } : {}),
       activeMode: this.currentAgentMode(),
       promptTemplates: this.workspaceSnapshot?.promptTemplates ?? [],
       acpCommands: this.acpCommands,
@@ -983,10 +1009,33 @@ export class OrcTuiController {
         isActive: this.activeTask?.id === t.id,
         isRunningBg: runningTaskIds.has(t.id),
       })),
+      pendingQuickDispositions,
+      ...(options?.inboxSelectedHandoff
+        ? { inboxSelectedHandoff: options.inboxSelectedHandoff }
+        : {}),
       subtaskKeys: subtasks.map((s) => s.key),
       providerIds: this.app.agents.listProviders().map((p) => p.id),
       sessionIds: sessions.map((s) => s.id),
     };
+  }
+
+  private buildInboxCompletionSources(selectedHandoff?: TaskHandoffView) {
+    const targetTask = selectedHandoff
+      ? this.app.store.getTaskById(selectedHandoff.taskId)
+      : undefined;
+    const inboxSelectedHandoff: PendingQuickDispositionSource | undefined = selectedHandoff
+      ? {
+          handoffId: selectedHandoff.id,
+          taskCode: selectedHandoff.taskCode,
+          taskTitle: selectedHandoff.taskTitle,
+          actions: resolveEffectiveQuickActions(selectedHandoff),
+        }
+      : undefined;
+    return this.buildCompletionSources({
+      scope: 'inbox',
+      cwd: targetTask?.cwd ?? this.currentCwd(),
+      ...(inboxSelectedHandoff ? { inboxSelectedHandoff } : {}),
+    });
   }
 
   private currentApprovalSourceMeta(): ApprovalSourceMeta | undefined {
@@ -1126,6 +1175,7 @@ export class OrcTuiController {
   private buildInboxData(): TaskInboxData {
     const handoffs = this.app.handoffs.listPending(this.domain.slug);
     const fullReplyByTaskId = new Map<string, string>();
+    const contextMarkdownByTaskId = new Map<string, string>();
     for (const h of handoffs) {
       if (fullReplyByTaskId.has(h.taskId)) continue;
       const task = this.app.store.getTaskById(h.taskId);
@@ -1138,22 +1188,78 @@ export class OrcTuiController {
           break;
         }
       }
+
+      // Build rich task context view: task metadata + checkpoint + subtasks + recent turns
+      const checkpoint = this.app.store.getLatestTaskCheckpoint(task.id);
+      const subtasks = this.app.store.listSubtasks(task.id);
+      const ctxParts: string[] = [
+        `### 任务概览`,
+        `- **编号 / 状态**：\`${task.code}\` · \`${task.status}\` · ${task.tier}（${formatTaskPolicyCompact(task.policy)}）`,
+        `- **目录**：\`${task.cwd}\``,
+        `- **原始目标**：${task.problem.replace(/\s+/gu, ' ').trim().slice(0, 320)}`,
+      ];
+      if (checkpoint) {
+        ctxParts.push(
+          `- **检查点 v${checkpoint.version}**（${checkpoint.stage}）：${checkpoint.nextAction}`,
+        );
+        if (checkpoint.blockers.length > 0) {
+          ctxParts.push(`- **阻塞项**：${checkpoint.blockers.join('；')}`);
+        }
+      }
+      if (h.artifacts.length > 0) {
+        ctxParts.push(`- **产物**：${h.artifacts.slice(0, 10).map((a) => `\`${a}\``).join(', ')}`);
+      }
+      if (subtasks.length > 0) {
+        ctxParts.push(
+          '',
+          `### 子任务（${subtasks.length}）`,
+          ...subtasks.slice(0, 8).map((s) => {
+            const detail = s.error
+              ? `失败：${s.error.slice(0, 120)}`
+              : s.summary
+                ? s.summary.replace(/\s+/gu, ' ').trim().slice(0, 140)
+                : s.status;
+            return `- **${s.key}** [${s.status}] ${s.title} — ${detail}`;
+          }),
+        );
+      }
+
+      const nonEmpty = messages.filter((m) => m.content.trim().length > 0);
+      if (nonEmpty.length > 0) {
+        const recent = nonEmpty.slice(-12);
+        const turnHeader =
+          nonEmpty.length > recent.length
+            ? `### 近期对话（最近 ${recent.length}/${nonEmpty.length} 条，执行 \`$open\` 可切入完整会话）`
+            : `### 任务对话（共 ${nonEmpty.length} 条）`;
+        ctxParts.push('', turnHeader);
+        for (const m of recent) {
+          const speaker =
+            m.role === 'user' ? '**👤 用户**' : m.role === 'assistant' ? '**✦ 助手**' : '**⚙ 系统**';
+          const body = m.content.trim();
+          const clipped = body.length > 1600 ? `${body.slice(0, 1599)}…` : body;
+          ctxParts.push('', `${speaker}：`, '', clipped);
+        }
+      }
+      contextMarkdownByTaskId.set(h.taskId, ctxParts.join('\n'));
     }
     return {
       domainSlug: this.domain.slug,
       handoffs,
       busy: this.busy,
       fullReplyByTaskId,
+      contextMarkdownByTaskId,
+      hasPendingShellContext: Boolean(this.pendingShellContext),
     };
   }
 
   refreshUi(): void {
     const taskRows = this.buildTaskRows();
     const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
+    const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
     this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
     this.missionStrip.update(this.buildMissionStripState(liveByTaskId));
     this.composer.setStatus(this.buildComposerStatus(liveByTaskId));
-    this.composer.setSkillNames((this.workspaceSnapshot?.skills ?? []).map((s) => s.name));
+    this.composer.setSkillNames(skillNames);
     this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
     this.statusLine.update(this.buildStatusLineState(taskRows));
     this.autocomplete.update(this.buildCompletionSources());
@@ -1161,7 +1267,11 @@ export class OrcTuiController {
       this.activeBoardOverlay.updateData(this.buildBoardData(taskRows, liveByTaskId));
     }
     if (this.activeInboxOverlay) {
+      this.activeInboxOverlay.setSkillNames(skillNames);
       this.activeInboxOverlay.updateData(this.buildInboxData());
+      this.inboxAutocomplete.update(
+        this.buildInboxCompletionSources(this.activeInboxOverlay.getSelectedHandoff()),
+      );
     }
     this.syncHerdrSession();
     this.tui.requestRender();
@@ -2122,13 +2232,207 @@ export class OrcTuiController {
   }
 
   private openTaskInboxOverlay(): void {
+    const initialData = this.buildInboxData();
+    const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
+    this.inboxAutocomplete.update(this.buildInboxCompletionSources(initialData.handoffs[0]));
     const overlay = new TaskInboxOverlayComponent(
-      this.buildInboxData(),
+      initialData,
       (action) => this.handleInboxAction(action),
       () => this.tui.requestRender(),
+      {
+        tui: this.tui,
+        autocompleteProvider: this.inboxAutocomplete,
+        skillNames,
+        initialHistory: this.inboxReplyHistory,
+        onSelectionChanged: (handoff) => {
+          this.inboxAutocomplete.update(this.buildInboxCompletionSources(handoff));
+        },
+      },
     );
     this.openOverlay(overlay, '92%', { maxHeightPct: 88, minWidth: 64 });
     this.activeInboxOverlay = overlay;
+  }
+
+  private recordInboxHistory(entry: string): void {
+    const clean = entry.trim();
+    if (!clean) return;
+    if (this.inboxReplyHistory[this.inboxReplyHistory.length - 1] === clean) return;
+    this.inboxReplyHistory.push(clean);
+    if (this.inboxReplyHistory.length > 50) {
+      this.inboxReplyHistory.splice(0, this.inboxReplyHistory.length - 50);
+    }
+  }
+
+  private refreshOrCloseInboxOverlay(): void {
+    if (!this.activeInboxOverlay) return;
+    const remaining = this.app.handoffs.listPending(this.domain.slug);
+    if (remaining.length === 0) {
+      this.closeOverlay();
+    } else {
+      this.activeInboxOverlay.updateData(this.buildInboxData());
+      this.inboxAutocomplete.update(
+        this.buildInboxCompletionSources(this.activeInboxOverlay.getSelectedHandoff()),
+      );
+    }
+  }
+
+  private async handleInboxInlineCommand(
+    taskCode: string,
+    rawInput: string,
+  ): Promise<void> {
+    const trimmed = rawInput.trim();
+    const overlay = this.activeInboxOverlay;
+    if (!trimmed) return;
+    this.recordInboxHistory(trimmed);
+
+    if (trimmed.startsWith('!')) {
+      const inject = trimmed.startsWith('!!');
+      const command = (inject ? trimmed.slice(2) : trimmed.slice(1)).trim();
+      if (!command) {
+        overlay?.setFeedback({
+          level: 'warn',
+          message: '用法：!<命令>（运行本地命令）或 !!<命令>（运行并附带输出到下条回复）',
+        });
+        return;
+      }
+      if (this.permissionMode === 'readonly') {
+        overlay?.setFeedback({
+          level: 'warn',
+          message: '当前为只读权限（perm:ro），无法在弹窗内执行本地 shell 命令。',
+        });
+        return;
+      }
+      const targetTask = this.app.store.getTaskByRef(taskCode);
+      const cwd = targetTask?.cwd ?? this.currentCwd();
+      overlay?.setFeedback({ level: 'info', message: `正在运行：${command.slice(0, 60)}…` });
+      try {
+        const res = await this.app.workspace.runLocalShell(cwd, command);
+        if (inject) {
+          const snippet = res.output.slice(0, 12_000);
+          this.pendingShellContext = `<local_shell_output command="${res.command}" exit_code="${res.exitCode}">\n${snippet}\n</local_shell_output>`;
+        }
+        const firstLine =
+          res.output
+            .replace(/\r\n/gu, '\n')
+            .split('\n')
+            .map((l) => l.trim())
+            .find((l) => l.length > 0) ?? '(no output)';
+        if (this.activeInboxOverlay === overlay) {
+          overlay?.updateData(this.buildInboxData());
+          overlay?.setFeedback({
+            level: res.exitCode === 0 ? 'ok' : 'err',
+            message: `${inject ? '📎已附带输出 · ' : ''}exit ${res.exitCode}: ${firstLine.slice(0, 90)}`,
+          });
+        }
+      } catch (err) {
+        if (this.activeInboxOverlay === overlay) {
+          overlay?.setFeedback({
+            level: 'err',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      return;
+    }
+
+    if (trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
+      const spaceIdx = trimmed.indexOf(' ');
+      const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
+      const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
+
+      if (cmdName.startsWith('tpl:')) {
+        const tplName = cmdName.slice(4);
+        const targetTask = this.app.store.getTaskByRef(taskCode);
+        try {
+          const expanded = await this.app.workspace.expandPromptTemplate(
+            targetTask?.cwd ?? this.currentCwd(),
+            tplName,
+            rest,
+          );
+          await this.replyToTaskInBackground(taskCode, expanded.prompt);
+          this.refreshOrCloseInboxOverlay();
+        } catch (err) {
+          overlay?.setFeedback({
+            level: 'err',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      if (cmdName === 'prompt') {
+        const pSpace = rest.indexOf(' ');
+        const tplName = pSpace >= 0 ? rest.slice(0, pSpace).trim() : rest;
+        const tplArgs = pSpace >= 0 ? rest.slice(pSpace + 1).trim() : '';
+        if (!tplName) {
+          overlay?.setFeedback({ level: 'warn', message: '用法：$prompt <template> [args] 或 $tpl:<name>' });
+          return;
+        }
+        const targetTask = this.app.store.getTaskByRef(taskCode);
+        try {
+          const expanded = await this.app.workspace.expandPromptTemplate(
+            targetTask?.cwd ?? this.currentCwd(),
+            tplName,
+            tplArgs,
+          );
+          await this.replyToTaskInBackground(taskCode, expanded.prompt);
+          this.refreshOrCloseInboxOverlay();
+        } catch (err) {
+          overlay?.setFeedback({
+            level: 'err',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      // Interactive pickers (`$model`, `$agent` with no args) need overlay slot
+      if ((cmdName === 'model' && !rest) || (cmdName === 'agent' && !rest)) {
+        if (this.busy) {
+          overlay?.setFeedback({
+            level: 'warn',
+            message: `主会话正忙，请直接传参数（如 $${cmdName} <id>）`,
+          });
+          return;
+        }
+        this.closeOverlay();
+        await this.handleSlashCommand(trimmed);
+        return;
+      }
+
+      if (
+        cmdName === 'perm' ||
+        cmdName === 'think' ||
+        cmdName === 'output' ||
+        cmdName === 'context' ||
+        cmdName === 'model' ||
+        cmdName === 'agent'
+      ) {
+        const beforeCount = this.feed.getItems().length;
+        await this.handleSlashCommand(trimmed);
+        const added = this.feed.getItems().slice(beforeCount);
+        const lastNotice = [...added].reverse().find((it) => it.kind === 'notice');
+        if (this.activeInboxOverlay === overlay) {
+          const tone =
+            lastNotice && lastNotice.kind === 'notice' && lastNotice.tone !== 'divider'
+              ? lastNotice.tone
+              : 'ok';
+          overlay?.setFeedback({
+            level: tone,
+            message:
+              lastNotice && lastNotice.kind === 'notice'
+                ? lastNotice.title
+                : `已执行 ${trimmed}`,
+          });
+        }
+        return;
+      }
+
+      overlay?.setFeedback({
+        level: 'warn',
+        message: `弹窗内暂不支持命令 $${cmdName}，敲 $ 查看当前任务的快捷处置与可用命令。`,
+      });
+    }
   }
 
   private handleInboxAction(action: TaskInboxAction): void {
@@ -2148,75 +2452,226 @@ export class OrcTuiController {
         return;
 
       case 'complete_task': {
-        this.completeTaskInUi(action.taskCode, undefined, { keepFocus: true });
-        const remaining = this.app.handoffs.listPending(this.domain.slug);
-        if (remaining.length === 0) {
-          this.closeOverlay();
-        } else {
-          this.activeInboxOverlay?.updateData(this.buildInboxData());
-        }
+        this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
+        this.refreshOrCloseInboxOverlay();
         return;
       }
 
       case 'reply_task': {
+        this.recordInboxHistory(action.prompt);
         void this.replyToTaskInBackground(action.taskCode, action.prompt);
-        const remaining = this.app.handoffs.listPending(this.domain.slug);
-        if (remaining.length === 0) {
-          this.closeOverlay();
-        } else {
-          this.activeInboxOverlay?.updateData(this.buildInboxData());
-        }
+        this.refreshOrCloseInboxOverlay();
         return;
       }
 
       case 'resume_task': {
         this.resumeTaskInUi(action.taskCode, { keepFocus: true });
-        const remaining = this.app.handoffs.listPending(this.domain.slug);
-        if (remaining.length === 0) {
-          this.closeOverlay();
-        } else {
-          this.activeInboxOverlay?.updateData(this.buildInboxData());
-        }
+        this.refreshOrCloseInboxOverlay();
         return;
       }
 
       case 'inspect_task':
-        this.closeOverlay();
         if (this.busy) {
-          this.feed.addNotice(
-            'warn',
-            'Cannot switch into task session while main turn is running',
-            'Wait for completion or press Esc to cancel.',
-          );
-          this.refreshUi();
+          this.activeInboxOverlay?.setFeedback({
+            level: 'warn',
+            message: '主会话正忙，暂不能切离当前视图；可先按 Ctrl+O 在弹窗内查看完整任务上下文。',
+          });
           return;
         }
+        this.closeOverlay();
         this.selectEntity({ kind: 'task', id: action.taskCode });
         return;
 
       case 'dismiss_one': {
         this.app.handoffs.markDismissed([action.handoffId], this.domain.slug);
-        const remaining = this.app.handoffs.listPending(this.domain.slug);
-        if (remaining.length === 0) {
-          this.closeOverlay();
-        } else {
-          this.activeInboxOverlay?.updateData(this.buildInboxData());
-        }
+        this.refreshOrCloseInboxOverlay();
         this.refreshUi();
         return;
       }
 
       case 'cancel_task': {
         this.cancelTaskInUi(action.taskCode, 'Cancelled from Task Inbox');
-        const remaining = this.app.handoffs.listPending(this.domain.slug);
-        if (remaining.length === 0) {
-          this.closeOverlay();
-        } else {
-          this.activeInboxOverlay?.updateData(this.buildInboxData());
-        }
+        this.refreshOrCloseInboxOverlay();
+        return;
+      }
+
+      case 'run_command': {
+        void this.handleInboxInlineCommand(action.taskCode, action.rawInput);
         return;
       }
     }
+  }
+
+  private resolveQuickActionToken(
+    actions: readonly TaskQuickAction[],
+    rawToken: string,
+  ): TaskQuickAction | undefined {
+    const tok = rawToken.trim().toLowerCase();
+    if (!tok) return undefined;
+    const exact = actions.find((a) => a.id.toLowerCase() === tok);
+    if (exact) return exact;
+    if (tok === 'complete' || tok === 'd') return actions.find((a) => a.kind === 'complete');
+    if (tok === 'resume' || tok === 'r') return actions.find((a) => a.kind === 'resume');
+    if (tok === 'view' || tok === 'inspect' || tok === 'v') {
+      return actions.find((a) => a.kind === 'inspect');
+    }
+    if (tok === 'read' || tok === 'dismiss' || tok === 'm') {
+      return actions.find((a) => a.kind === 'dismiss');
+    }
+    if (tok === 'x') return actions.find((a) => a.kind === 'cancel');
+    return undefined;
+  }
+
+  private executeQuickActionInUi(
+    handoff: TaskHandoffView,
+    action: TaskQuickAction,
+    options?: { readonly summaryOverride?: string },
+  ): void {
+    switch (action.kind) {
+      case 'reply': {
+        const prompt = (action.prompt ?? action.label).trim();
+        if (!prompt) return;
+        void this.replyToTaskInBackground(handoff.taskCode, prompt);
+        return;
+      }
+      case 'complete':
+        this.completeTaskInUi(handoff.taskCode, options?.summaryOverride, { keepFocus: true });
+        return;
+      case 'resume':
+        this.resumeTaskInUi(handoff.taskCode, { keepFocus: true });
+        return;
+      case 'inspect':
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            `Cannot enter ${handoff.taskCode} while main turn is running`,
+            'Press Ctrl+N then Ctrl+O to inspect full task context inline, or wait for main turn.',
+          );
+          this.refreshUi();
+          return;
+        }
+        this.selectEntity({ kind: 'task', id: handoff.taskCode });
+        return;
+      case 'dismiss':
+        this.app.handoffs.markDismissed([handoff.id], this.domain.slug);
+        this.feed.addNotice('ok', `Marked ${handoff.taskCode} handoff as read.`);
+        this.refreshUi();
+        return;
+      case 'cancel':
+        this.cancelTaskInUi(handoff.taskCode, 'Cancelled via $do');
+        return;
+    }
+  }
+
+  private openQuickDispositionPicker(handoffs: readonly TaskHandoffView[]): void {
+    const items: PickerItem<{
+      readonly handoff: TaskHandoffView;
+      readonly action: TaskQuickAction;
+    }>[] = [];
+    for (const h of handoffs) {
+      const actions = resolveEffectiveQuickActions(h);
+      for (const action of actions) {
+        items.push({
+          id: `${h.id}:${action.id}`,
+          group: h.taskCode,
+          label: `${action.id}  ${action.label}`,
+          description: action.description
+            ? `${action.description} · ${h.taskTitle}`
+            : h.taskTitle,
+          ...(action.recommended ? { badge: '推荐' } : {}),
+          value: { handoff: h, action },
+        });
+      }
+    }
+    const modal = new FuzzyPickerModal(
+      'Quick Dispose Pending Tasks ($do)',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        this.executeQuickActionInUi(picked.value.handoff, picked.value.action);
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      `${handoffs.length} pending task(s) · Enter executes immediately`,
+    );
+    this.openOverlay(modal, '84%');
+  }
+
+  private async handleQuickDoCommand(rest: string): Promise<void> {
+    const pending = this.app.handoffs.listPending(this.domain.slug);
+    if (pending.length === 0) {
+      this.feed.addNotice(
+        'info',
+        '当前没有待处置的后台任务汇报。',
+        '后台任务结束后会产出快捷处置，届时可直接使用 $do 或按 Ctrl+N 处理。',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    if (!rest) {
+      this.openQuickDispositionPicker(pending);
+      return;
+    }
+
+    const spaceIdx = rest.indexOf(' ');
+    const first = (spaceIdx >= 0 ? rest.slice(0, spaceIdx) : rest).trim();
+    const tail = spaceIdx >= 0 ? rest.slice(spaceIdx + 1).trim() : '';
+
+    // Check if first token matches a pending task code (e.g. `$do P-2 1` / `$do P-2 done`)
+    const matchedHandoff = pending.find(
+      (h) => h.taskCode.toLowerCase() === first.toLowerCase(),
+    );
+
+    if (matchedHandoff) {
+      const actions = resolveEffectiveQuickActions(matchedHandoff);
+      if (!tail) {
+        this.openQuickDispositionPicker([matchedHandoff]);
+        return;
+      }
+      const tailSpace = tail.indexOf(' ');
+      const actionTok = (tailSpace >= 0 ? tail.slice(0, tailSpace) : tail).trim();
+      const actionRest = tailSpace >= 0 ? tail.slice(tailSpace + 1).trim() : '';
+      const matchedAction = this.resolveQuickActionToken(actions, actionTok);
+      if (matchedAction) {
+        this.executeQuickActionInUi(matchedHandoff, matchedAction, {
+          ...(actionRest ? { summaryOverride: actionRest } : {}),
+        });
+        return;
+      }
+      // Freeform text after task code (e.g. `$do P-2 先不推，改下文案`) -> direct background reply
+      await this.replyToTaskInBackground(matchedHandoff.taskCode, tail);
+      return;
+    }
+
+    // Shorthand without task code when exactly 1 pending task exists (e.g. `$do 1`, `$do done`)
+    if (pending.length === 1) {
+      const only = pending[0]!;
+      const actions = resolveEffectiveQuickActions(only);
+      const matchedAction = this.resolveQuickActionToken(actions, first);
+      if (matchedAction) {
+        this.executeQuickActionInUi(only, matchedAction, {
+          ...(tail ? { summaryOverride: tail } : {}),
+        });
+        return;
+      }
+      // Allow shorthand `$do <freeform reply>` only? Keep explicit safety: warn with available actions
+      this.feed.addNotice(
+        'warn',
+        `未识别的快捷处置 '${first}'（当前待处置：${only.taskCode}）`,
+        `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${only.taskCode} <回复内容>`,
+      );
+      this.refreshUi();
+      return;
+    }
+
+    const codes = pending.map((h) => h.taskCode).join(', ');
+    this.feed.addNotice(
+      'warn',
+      `当前有 ${pending.length} 条待处置任务（${codes}），请指定任务编号`,
+      `示例：$do ${pending[0]!.taskCode} ${resolveEffectiveQuickActions(pending[0]!)[0]?.id ?? 'done'}，或直接输入 $do 打开快捷选择器。`,
+    );
+    this.refreshUi();
   }
 
   private completeTaskInUi(
@@ -2260,6 +2715,7 @@ export class OrcTuiController {
       this.app.handoffs.dismissForTask(target.id);
       await this.dispatchTaskInBackground(cleanPrompt, {
         taskRef: target.id,
+        cwd: target.cwd,
         autoCreated: false,
       });
     } catch (err) {
@@ -4637,10 +5093,14 @@ export class OrcTuiController {
     }
 
     // On the Orchestrator main dispatch deck: task requests dispatch immediately as non-blocking
-    // background tasks without stealing focus; pure short Q&A stays lightweight inline.
+    // background tasks without stealing focus; pure short Q&A or explicit dispositions referencing
+    // an existing pending task code (e.g. `让 P-2 选 1 推上去`) stay in Main Orchestrator.
     const autoTrackEnabled = this.app.getUiPreferences().autoTrackOrchestratorTasks;
     if (autoTrackEnabled && this.permissionMode !== 'readonly') {
-      const assessment = assessOrchestratorInput(userInput);
+      const pendingTaskCodes = this.app.handoffs
+        .listPending(this.domain.slug)
+        .map((h) => h.taskCode);
+      const assessment = assessOrchestratorInput(userInput, { pendingTaskCodes });
       if (assessment.shouldDispatchBackground) {
         await this.dispatchTaskInBackground(userInput, {
           assessment,
@@ -4657,6 +5117,7 @@ export class OrcTuiController {
     userInput: string,
     opts: {
       readonly taskRef?: string;
+      readonly cwd?: string;
       readonly title?: string;
       readonly problem?: string;
       readonly tier?: ReturnType<typeof parseTaskTierStrict>;
@@ -4664,7 +5125,8 @@ export class OrcTuiController {
       readonly autoCreated?: boolean;
     } = {},
   ): Promise<void> {
-    const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), userInput);
+    const effectiveCwd = opts.cwd ?? this.currentCwd();
+    const atRes = await this.app.workspace.resolveAtReferences(effectiveCwd, userInput);
     for (const w of atRes.warnings) {
       this.feed.addNotice('warn', w);
     }
@@ -4678,7 +5140,7 @@ export class OrcTuiController {
     const knownSkills =
       this.workspaceSnapshot?.skills ??
       (userInput.includes(SKILL_INVOKE_PREFIX)
-        ? await this.app.workspace.listSkills(this.currentCwd())
+        ? await this.app.workspace.listSkills(effectiveCwd)
         : []);
     const mentionedSkills = extractSkillMentionNames(
       userInput,
@@ -4698,7 +5160,7 @@ export class OrcTuiController {
       domainSlug: this.domain.slug,
       ...(opts.title ? { title: opts.title } : opts.assessment ? { title: opts.assessment.suggestedTitle } : {}),
       ...(opts.problem ? { problem: opts.problem } : { problem: userInput }),
-      cwd: this.currentCwd(),
+      cwd: effectiveCwd,
       ...(opts.tier
         ? { tier: opts.tier }
         : opts.assessment
@@ -5083,8 +5545,9 @@ export class OrcTuiController {
       }
 
       // Zero-friction next-turn ambient awareness in Main Orchestrator session:
-      // only inject pending reports that have NOT already been auto-summarized in Main Session,
-      // so already-summarized reports stay pending in `Ctrl+N` without duplicating context.
+      // 1) Inject unsummarized pending reports automatically (keeps summarized ones from duplicating on unrelated chats).
+      // 2) If the user explicitly references a pending task code (e.g. `让 P-2 选 1`), also inject that
+      //    referenced handoff's summary & quickActions so Orchestrator can dispose of it directly without creating a new task.
       const isMainOrchestratorTurn =
         this.conversationMode === 'orchestrator' && !this.activeTask && !this.attachedSubtask;
       const explicitDigestIds = turnOptions?.digestHandoffIds ?? [];
@@ -5092,7 +5555,26 @@ export class OrcTuiController {
         isMainOrchestratorTurn && explicitDigestIds.length === 0
           ? this.app.handoffs.listUnsummarizedPending(this.domain.slug)
           : [];
-      const ambientContext = this.app.handoffs.buildAmbientPendingContext(ambientHandoffs);
+      const contextHandoffs: TaskHandoffView[] = [...ambientHandoffs];
+      if (isMainOrchestratorTurn && explicitDigestIds.length === 0) {
+        const allPending = this.app.handoffs.listPending(this.domain.slug);
+        const referencedCodes = new Set(
+          findReferencedTaskCodes(
+            userInput,
+            allPending.map((h) => h.taskCode),
+          ).map((c) => c.toLowerCase()),
+        );
+        if (referencedCodes.size > 0) {
+          const seenIds = new Set(contextHandoffs.map((h) => h.id));
+          for (const h of allPending) {
+            if (referencedCodes.has(h.taskCode.toLowerCase()) && !seenIds.has(h.id)) {
+              seenIds.add(h.id);
+              contextHandoffs.push(h);
+            }
+          }
+        }
+      }
+      const ambientContext = this.app.handoffs.buildAmbientPendingContext(contextHandoffs);
 
       const knownSkills =
         this.workspaceSnapshot?.skills ??
@@ -5348,6 +5830,11 @@ export class OrcTuiController {
           }
           this.feed.addNotice('warn', 'Usage: $sidebar [show | hide | toggle | focus]');
           this.refreshUi();
+          return;
+        }
+
+        case 'do': {
+          await this.handleQuickDoCommand(rest);
           return;
         }
 

@@ -1,5 +1,6 @@
 import type { OrcApp } from '../app/orc-app.js';
 import type { ManualSubtaskInput } from '../app/orchestrator.js';
+import { resolveEffectiveQuickActions } from '../app/task-handoff-service.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
   isSpecialistRoleId,
@@ -1923,6 +1924,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                   headline: h.headline,
                   summaryMarkdown: h.summaryMarkdown,
                   artifacts: h.artifacts,
+                  quickActions: resolveEffectiveQuickActions(h),
                   summarySource: h.summarySource,
                   createdAt: h.createdAt,
                 })),
