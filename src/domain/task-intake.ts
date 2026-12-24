@@ -145,12 +145,50 @@ function hasMultiClauseStructure(text: string): boolean {
   return false;
 }
 
+export interface TaskIntakeContext {
+  readonly pendingTaskCodes?: readonly string[];
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+/**
+ * Returns candidate task codes (e.g. `P-2`, `W-1`) explicitly referenced in user input
+ * using ASCII token boundaries so codes embedded inside CJK text (`让P-2选1`) match
+ * while prefix collisions (`P-20`, `HTTP-2`) are rejected.
+ */
+export function findReferencedTaskCodes(
+  rawInput: string,
+  candidateCodes: readonly string[],
+): string[] {
+  const text = rawInput.trim();
+  if (!text || candidateCodes.length === 0) return [];
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const rawCode of candidateCodes) {
+    const code = rawCode.trim();
+    if (!code) continue;
+    const key = code.toLowerCase();
+    if (seen.has(key)) continue;
+    const re = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(code)}(?![A-Za-z0-9_-])`, 'iu');
+    if (re.test(text)) {
+      seen.add(key);
+      matched.push(code);
+    }
+  }
+  return matched;
+}
+
 /**
  * Deterministic, zero-latency analyzer for Orchestrator mode prompts.
  * Distinguishes pure Q&A / short conversation from multi-step / long-horizon engineering tasks,
  * and proposes an initial Execution Policy + preset tier label (`simple` / `medium` / `complex`).
  */
-export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment {
+export function assessOrchestratorInput(
+  rawInput: string,
+  context?: TaskIntakeContext,
+): TaskIntakeAssessment {
   const text = rawInput.trim();
   const title = extractSuggestedTaskTitle(text);
 
@@ -166,6 +204,23 @@ export function assessOrchestratorInput(rawInput: string): TaskIntakeAssessment 
       signals: ['command_or_direct_readonly_role'],
       routeReason: '命令或单次只读角色调用，不创建任务。',
     };
+  }
+
+  if (context?.pendingTaskCodes && context.pendingTaskCodes.length > 0) {
+    const referenced = findReferencedTaskCodes(text, context.pendingTaskCodes);
+    if (referenced.length > 0) {
+      return {
+        classification: 'conversation',
+        shouldAutoCreate: false,
+        shouldDispatchBackground: false,
+        recommendedTier: 'simple',
+        recommendedPolicy: resolveTaskPolicy('simple'),
+        suggestedTitle: title,
+        confidence: 'high',
+        signals: ['pending_task_disposition', ...referenced.map((c) => `ref:${c}`)],
+        routeReason: `提及已有待处置任务（${referenced.join(', ')}），留在主会话直接处置而不新建任务。`,
+      };
+    }
   }
 
   const normalizedLower = text.toLowerCase().replace(/[。！!？?,.，\s]+$/gu, '');

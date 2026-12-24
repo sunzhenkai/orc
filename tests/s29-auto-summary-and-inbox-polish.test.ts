@@ -213,16 +213,18 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         expect(ctrl.getPendingHandoffCount()).toBe(1);
         expect(app.handoffs.listUnsummarizedPending('personal')).toHaveLength(0);
 
-        // Opening Ctrl+N shows `已总结` badge & rendered Markdown without raw `**`
+        // Opening Ctrl+N shows `已总结` badge, always-on composer & quick actions without raw `**` or legacy `c 交主会话` clutter
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const inboxPlain = stripAnsi(ctrl.getInboxOverlay()!.render(126).join('\n'));
         expect(inboxPlain).toContain('已总结');
         expect(inboxPlain).not.toContain('**结论**');
-        expect(inboxPlain).toContain('c 交主会话');
+        expect(inboxPlain).toContain('快捷处置');
+        expect(inboxPlain).toContain('对话 P-1');
+        expect(inboxPlain).not.toContain('c 交主会话');
         expect(inboxPlain).not.toContain('↵/c');
 
-        // Pressing Enter inside Task Inbox browsing mode is a no-op (does NOT trigger digest_one or close modal)
+        // Pressing Enter with an empty composer is a no-op (does NOT trigger digest_one or close modal)
         term.sendInput('\r');
         term.sendInput('\n');
         term.sendInput('\x1b[13u');
@@ -241,8 +243,9 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         expect(regularMainCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Task Reports');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-        // Explicit `d` disposition inside Ctrl+N completes P-1 and clears pending count to 0
+        // Explicit Shift+Tab -> `d` disposition inside Ctrl+N completes P-1 and clears pending count to 0
         term.sendInput('\x0e');
+        term.sendInput('\x1b[Z');
         term.sendInput('d');
         expect(app.planner.getTask('P-1').status).toBe('completed');
         expect(ctrl.getPendingHandoffCount()).toBe(0);
@@ -383,7 +386,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(hof.summaryMarkdown).toContain('T2 构建产物与模型缓存');
       expect(hof.summaryMarkdown).toContain('T3 历史归档与退役服务');
       expect(hof.summaryMarkdown).toContain('T4 防反弹配置');
-      expect(hof.followUpHint).toContain('可按 d 验收完成');
+      expect(hof.followUpHint).toContain('$do');
       expect(hof.followUpHint).not.toContain('可按 k 验收完成');
     } finally {
       await app.close();
@@ -490,25 +493,28 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(initialPlain).not.toContain('**「T1');
       expect(initialPlain).toContain('已总结');
       expect(initialPlain).toContain('▼ 下方还有');
-      expect(initialPlain).toContain('c 交主会话');
+      expect(initialPlain).toContain('快捷处置');
+      expect(initialPlain).toContain('对话 P-3');
+      expect(initialPlain).not.toContain('c 交主会话');
       expect(initialPlain).not.toContain('↵/c');
       expect(initialLines.join('\n')).toContain('\x1b[1m');
 
-      // Enter in browsing mode does nothing; explicit `c` digests; Enter in `f` inline reply still submits
+      // Empty Enter in always-on composer does nothing; typing text + Enter immediately emits reply_task
       overlay.handleInput('\r');
       overlay.handleInput('\n');
       overlay.handleInput('\x1b[13u');
       expect(actions).toHaveLength(0);
 
-      overlay.handleInput('c');
-      expect(actions.map((a) => a.type)).toEqual(['digest_one']);
-
-      overlay.handleInput('f');
-      expect(overlay.isReplying()).toBe(true);
       overlay.handleInput('确认推送');
       overlay.handleInput('\r');
-      expect(overlay.isReplying()).toBe(false);
-      expect(actions[1]).toMatchObject({ type: 'reply_task', prompt: '确认推送' });
+      expect(actions).toHaveLength(1);
+      expect(actions[0]).toMatchObject({ type: 'reply_task', prompt: '确认推送' });
+
+      // Shift+Tab moves focus to Quick Action Bar where `c` still supports digest_one
+      overlay.handleInput('\x1b[Z');
+      expect(overlay.getFocusArea()).toBe('actions');
+      overlay.handleInput('c');
+      expect(actions.map((a) => a.type)).toEqual(['reply_task', 'digest_one']);
 
       // Empty state also matches backdrop background so rounded corners stay clean
       const emptyOverlay = new TaskInboxOverlayComponent(
@@ -524,8 +530,8 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         expect(line).not.toContain(palette.modalBgCode);
       }
 
-      // Scroll down via `]` -> reveals later items & top indicator; single item `down` also scrolls!
-      overlay.handleInput(']');
+      // Scroll down via PgDn (`\x1b[6~`) works regardless of focus -> reveals later items & top indicator
+      overlay.handleInput('\x1b[6~');
       expect(overlay.getDetailScrollOffset()).toBeGreaterThan(0);
       const scrolledLines = overlay.render(118);
       expect(scrolledLines.length).toBeLessThanOrEqual(28);
@@ -534,16 +540,16 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(scrolledPlain).toContain('条目 18');
 
       const offsetAfterPage = overlay.getDetailScrollOffset();
-      overlay.handleInput('k'); // single item: k scrolls detail up by 1
+      overlay.handleInput('k'); // in Action Bar focus: k scrolls detail up by 1
       expect(overlay.getDetailScrollOffset()).toBe(offsetAfterPage - 1);
 
-      // Toggle full reply via `e` -> shows full task reply & resets scroll to 0
-      overlay.handleInput('e');
+      // Toggle full reply via `Ctrl+O` -> shows full task reply & resets scroll to 0
+      overlay.handleInput('\x0f');
       expect(overlay.isShowingFullReply()).toBe(true);
       expect(overlay.getDetailScrollOffset()).toBe(0);
       const fullReplyPlain = stripAnsi(overlay.render(118).join('\n'));
       expect(fullReplyPlain).toContain('完整详细原始回复');
-      expect(fullReplyPlain).toContain('[e] 回简报');
+      expect(fullReplyPlain).toContain('[完整回复]');
 
       // 3. Unit-test dimBackdropLine (TrueColor + NO_COLOR fallback + image passthrough)
       const cjkBase = `  ${palette.bold(palette.ink('优先级：**在 lnv 落地 T1 安全速清** 141G/344G'))}`;

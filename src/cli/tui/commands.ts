@@ -20,6 +20,7 @@ import {
   type RoleId,
 } from '../../domain/roles.js';
 import { searchTaskCandidates, type TaskSearchCandidate } from '../../domain/task-search.js';
+import type { TaskQuickAction } from '../../domain/types.js';
 import type { AgentMode } from '../../plugins/types.js';
 
 export const COMMAND_INVOKE_PREFIX = '$';
@@ -315,6 +316,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
   { name: 'task', group: 'Workspace', argumentHint: '[list|show|use [query]|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|cancel|rm|prune|rename|policy|status|auto]', description: 'Manage, switch, run, reply, complete, digest, pause, resume, cancel, or delete tasks' },
+  { name: 'do', group: 'Workspace', argumentHint: '[<taskCode>] [<actionId|prompt>]', description: 'Quickly dispose of a pending task report right from Main Session (no modal)' },
   { name: 'inbox', group: 'Workspace', description: 'Open Task Inbox to review human summaries & dispose of finished background tasks (Ctrl+N)' },
   { name: 'digest', group: 'Workspace', argumentHint: '[<taskCode|all>] [:: <note>]', description: 'Digest pending background task summary report(s) into Main Orchestrator session (queues if busy)' },
   { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or return to Main Orchestrator session (Ctrl+X)' },
@@ -363,9 +365,17 @@ export interface TaskCompletionMeta extends TaskSearchCandidate {
   readonly isRunningBg?: boolean;
 }
 
+export interface PendingQuickDispositionSource {
+  readonly handoffId: string;
+  readonly taskCode: string;
+  readonly taskTitle: string;
+  readonly actions: readonly TaskQuickAction[];
+}
+
 export interface DynamicCompletionSources {
   readonly cwd: string;
   readonly fdPath?: string | null;
+  readonly scope?: 'main' | 'inbox';
   readonly activeMode?: AgentMode;
   readonly promptTemplates: readonly PromptTemplate[];
   readonly acpCommands: readonly HarnessSlashCommand[];
@@ -377,10 +387,23 @@ export interface DynamicCompletionSources {
   readonly domainSlugs: readonly string[];
   readonly taskCodes: readonly string[];
   readonly tasks?: readonly TaskCompletionMeta[];
+  readonly pendingQuickDispositions?: readonly PendingQuickDispositionSource[];
+  readonly inboxSelectedHandoff?: PendingQuickDispositionSource;
   readonly subtaskKeys: readonly string[];
   readonly providerIds: readonly string[];
   readonly sessionIds?: readonly string[];
 }
+
+const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
+  'digest',
+  'perm',
+  'think',
+  'output',
+  'model',
+  'agent',
+  'context',
+  'prompt',
+]);
 
 function scoreSubsequence(text: string, query: string): number {
   let qi = 0;
@@ -444,24 +467,69 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
   private buildProvider(sources: DynamicCompletionSources): CombinedAutocompleteProvider {
     const mode = sources.activeMode ?? 'chat';
-    const visibleCommands = ORC_SLASH_COMMANDS.filter(
-      (cmd) => !cmd.contextualModes || cmd.contextualModes.includes(mode),
-    );
+    const isInbox = sources.scope === 'inbox';
+    const slashItems: OrcAutocompleteItem[] = [];
+    const seenNames = new Set<string>();
 
-    const slashItems: OrcAutocompleteItem[] = visibleCommands.map((cmd) => {
-      const desc = `[${cmd.group}] ${cmd.description}`;
-      const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
-      return {
-        value: cmd.name,
-        label: cmd.name,
-        description: fullDesc,
-        kind: 'command',
-      };
-    });
+    if (isInbox) {
+      const selected = sources.inboxSelectedHandoff;
+      if (selected) {
+        for (const action of selected.actions) {
+          const cmdValue = action.id;
+          if (seenNames.has(cmdValue)) continue;
+          seenNames.add(cmdValue);
+          const star = action.recommended ? '★ ' : '';
+          const descText = action.description ?? action.label;
+          slashItems.push({
+            value: cmdValue,
+            label: `${cmdValue}  ${star}${action.label}`,
+            description: `[快捷处置 ${selected.taskCode}] ${descText}`,
+            kind: 'command',
+            autoSubmitOnConfirm: true,
+          });
+        }
+      }
+
+      const visibleCommands = ORC_SLASH_COMMANDS.filter(
+        (cmd) =>
+          INBOX_ALLOWED_GLOBAL_COMMANDS.has(cmd.name) &&
+          !seenNames.has(cmd.name) &&
+          (!cmd.contextualModes || cmd.contextualModes.includes(mode)),
+      );
+      for (const cmd of visibleCommands) {
+        seenNames.add(cmd.name);
+        const desc = `[${cmd.group}] ${cmd.description}`;
+        const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
+        slashItems.push({
+          value: cmd.name,
+          label: cmd.name,
+          description: fullDesc,
+          kind: 'command',
+        });
+      }
+    } else {
+      const visibleCommands = ORC_SLASH_COMMANDS.filter(
+        (cmd) => !cmd.contextualModes || cmd.contextualModes.includes(mode),
+      );
+
+      for (const cmd of visibleCommands) {
+        seenNames.add(cmd.name);
+        const desc = `[${cmd.group}] ${cmd.description}`;
+        const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
+        slashItems.push({
+          value: cmd.name,
+          label: cmd.name,
+          description: fullDesc,
+          kind: 'command',
+        });
+      }
+    }
 
     // Add prompt templates as `$tpl:<name>` shortcuts
     for (const tpl of sources.promptTemplates) {
       const tplName = `tpl:${tpl.name}`;
+      if (seenNames.has(tplName)) continue;
+      seenNames.add(tplName);
       const desc = `[Prompt:${tpl.scope}] ${tpl.description}`;
       slashItems.push({
         value: tplName,
@@ -472,7 +540,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
 
     // Merge ACP agent advertised commands (avoid duplicating built-in orc names)
-    const builtInNames = new Set(ORC_SLASH_COMMANDS.map((c) => c.name));
+    const builtInNames = new Set([...ORC_SLASH_COMMANDS.map((c) => c.name), ...seenNames]);
     for (const acpCmd of sources.acpCommands) {
       const cleanName = acpCmd.name.replace(/^\/+/u, '').trim();
       if (!cleanName || builtInNames.has(cleanName)) continue;
@@ -804,6 +872,33 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       // If user typed a task code or fuzzy title directly after `$task `, suggest `use <code>`
       const fuzzyUse = formatTaskTargetItems('use', argPrefix, { autoSubmit: true });
       return fuzzyUse.length > 0 ? fuzzyUse : null;
+    }
+    if (cmdName === 'do') {
+      const pending = sources.pendingQuickDispositions ?? [];
+      if (pending.length === 0) return null;
+      const items: OrcAutocompleteItem[] = [];
+      for (const entry of pending) {
+        const shortTitle = entry.taskTitle.replace(/\s+/gu, ' ').trim();
+        for (const action of entry.actions) {
+          const star = action.recommended ? '★ ' : '';
+          const desc = action.description
+            ? `${action.description}${shortTitle ? ` · ${shortTitle}` : ''}`
+            : shortTitle || action.label;
+          items.push({
+            value: `${entry.taskCode} ${action.id}`,
+            label: `${entry.taskCode} ${action.id}  ${star}${action.label}`,
+            description: desc,
+            autoSubmitOnConfirm: true,
+          });
+        }
+      }
+      const tokens = lower.split(/\s+/u).filter(Boolean);
+      if (tokens.length === 0) return items;
+      const matched = items.filter((item) => {
+        const haystack = `${item.value} ${item.label} ${item.description ?? ''}`.toLowerCase();
+        return tokens.every((tok) => haystack.includes(tok));
+      });
+      return matched.length > 0 ? matched : null;
     }
     if (cmdName === 'digest') {
       const taskEntries: readonly TaskCompletionMeta[] =

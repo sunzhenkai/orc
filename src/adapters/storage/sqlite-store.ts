@@ -34,10 +34,13 @@ import {
   type Task,
   type TaskCheckpoint,
   type TaskExecutionPolicy,
+  TASK_QUICK_ACTION_KINDS,
   type TaskHandoffDeliveryState,
   type TaskHandoffOutcome,
   type TaskHandoffSummarySource,
   type TaskHandoffView,
+  type TaskQuickAction,
+  type TaskQuickActionKind,
   type TaskLifecycleStage,
   type TaskPlan,
   type TaskPlanStatus,
@@ -80,6 +83,7 @@ function asNumber(v: unknown): number {
 const MIGRATIONS: readonly {
   readonly version: number;
   readonly disableForeignKeys?: boolean;
+  readonly skipIfColumnExists?: { readonly table: string; readonly column: string };
   readonly sql: string;
 }[] = [
   {
@@ -424,6 +428,13 @@ const MIGRATIONS: readonly {
       CREATE INDEX IF NOT EXISTS idx_task_handoffs_task ON task_handoffs(task_id, created_at DESC);
     `,
   },
+  {
+    version: 7,
+    skipIfColumnExists: { table: 'task_handoffs', column: 'quick_actions_json' },
+    sql: `
+      ALTER TABLE task_handoffs ADD COLUMN quick_actions_json TEXT NOT NULL DEFAULT '[]';
+    `,
+  },
 ];
 
 export interface SqliteStoreOptions {
@@ -479,7 +490,18 @@ export class SqliteStore {
       }
       this.db.exec('BEGIN;');
       try {
-        this.db.exec(migration.sql);
+        let shouldRunSql = true;
+        if (migration.skipIfColumnExists) {
+          const cols = this.db
+            .prepare(`PRAGMA table_info(${migration.skipIfColumnExists.table})`)
+            .all() as Array<{ name: string }>;
+          if (cols.some((c) => c.name === migration.skipIfColumnExists!.column)) {
+            shouldRunSql = false;
+          }
+        }
+        if (shouldRunSql) {
+          this.db.exec(migration.sql);
+        }
         this.db
           .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
           .run(migration.version, nowIso());
@@ -2160,11 +2182,49 @@ export class SqliteStore {
 
   // ---- Task Handoffs (Post-Turn / Post-Run Human-Readable Inbox Reports) ----
 
+  private parseQuickActions(raw: unknown): TaskQuickAction[] {
+    if (typeof raw !== 'string' || !raw.trim()) return [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(parsed)) return [];
+    const validKinds = new Set<string>(TASK_QUICK_ACTION_KINDS);
+    const out: TaskQuickAction[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+      const label = typeof rec['label'] === 'string' ? rec['label'].trim() : '';
+      const kind = typeof rec['kind'] === 'string' ? rec['kind'].trim() : '';
+      if (!id || !label || !validKinds.has(kind)) continue;
+      const prompt = typeof rec['prompt'] === 'string' && rec['prompt'].trim() ? rec['prompt'].trim() : undefined;
+      if (kind === 'reply' && !prompt) continue;
+      const description =
+        typeof rec['description'] === 'string' && rec['description'].trim()
+          ? rec['description'].trim()
+          : undefined;
+      const recommended = rec['recommended'] === true;
+      out.push({
+        id,
+        label,
+        kind: kind as TaskQuickActionKind,
+        ...(prompt !== undefined ? { prompt } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(recommended ? { recommended: true } : {}),
+      });
+    }
+    return out;
+  }
+
   private mapTaskHandoffView(row: Record<string, unknown>): TaskHandoffView {
     const originSessionId = asOptString(row['origin_session_id']);
     const followUpHint = asOptString(row['follow_up_hint']);
     const digestedSessionId = asOptString(row['digested_session_id']);
     const digestedMessageId = asOptString(row['digested_message_id']);
+    const quickActions = this.parseQuickActions(row['quick_actions_json']);
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
@@ -2176,6 +2236,7 @@ export class SqliteStore {
       summaryMarkdown: asString(row['summary_markdown']),
       artifacts: parseJson<string[]>(row['artifacts_json']) ?? [],
       ...(followUpHint !== undefined ? { followUpHint } : {}),
+      quickActions,
       summarySource: asString(row['summary_source']) as TaskHandoffSummarySource,
       deliveryState: asString(row['delivery_state']) as TaskHandoffDeliveryState,
       ...(digestedSessionId !== undefined ? { digestedSessionId } : {}),
@@ -2200,6 +2261,7 @@ export class SqliteStore {
     readonly summaryMarkdown: string;
     readonly artifacts?: readonly string[];
     readonly followUpHint?: string;
+    readonly quickActions?: readonly TaskQuickAction[];
     readonly summarySource: TaskHandoffSummarySource;
     readonly deliveryState?: TaskHandoffDeliveryState;
     readonly durationMs?: number;
@@ -2220,9 +2282,9 @@ export class SqliteStore {
         .prepare(`
           INSERT INTO task_handoffs (
             id, domain_id, task_id, origin_session_id, task_status, outcome,
-            headline, summary_markdown, artifacts_json, follow_up_hint,
+            headline, summary_markdown, artifacts_json, follow_up_hint, quick_actions_json,
             summary_source, delivery_state, duration_ms, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           id,
@@ -2235,6 +2297,7 @@ export class SqliteStore {
           input.summaryMarkdown,
           JSON.stringify(input.artifacts ?? []),
           input.followUpHint ?? null,
+          JSON.stringify(input.quickActions ?? []),
           input.summarySource,
           deliveryState,
           Math.max(0, Math.floor(input.durationMs ?? 0)),
