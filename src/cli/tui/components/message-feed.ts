@@ -12,6 +12,7 @@ import {
   sanitizeInlineText,
   type TrackMode,
 } from '../theme.js';
+import { SKILL_INVOKE_PREFIX } from '../../../adapters/workspace/workspace-inspector.js';
 import { highlightSkillTokensInPlainText } from './composer-dock.js';
 
 export interface ToolCallItem {
@@ -316,7 +317,7 @@ export class MessageFeedComponent implements Component {
     const bar = track.border('┃');
     const skillTag =
       item.activatedSkills && item.activatedSkills.length > 0
-        ? ` ${palette.subtle('[')}${item.activatedSkills.map((s) => palette.skillToken(`$${s}`)).join(palette.subtle(', '))}${palette.subtle(']')}`
+        ? ` ${palette.subtle('[')}${item.activatedSkills.map((s) => palette.skillToken(`${SKILL_INVOKE_PREFIX}${s}`)).join(palette.subtle(', '))}${palette.subtle(']')}`
         : '';
     const attachTag =
       item.attachedFiles && item.attachedFiles.length > 0

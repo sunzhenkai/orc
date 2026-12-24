@@ -160,7 +160,7 @@ describe('S20: Unified Task State Machine, Dynamic Execution Policy & Intelligen
       '解释一下 src/app/chat-service.ts 是干嘛的？',
       'What is WAL mode in SQLite?',
       '列出当前项目所有的插件',
-      '/board tasks',
+      '$board tasks',
       '@explorer 查找 sqlite 迁移位置',
       '@council SQLite vs Postgres?',
     ]) {
@@ -168,6 +168,13 @@ describe('S20: Unified Task State Machine, Dynamic Execution Policy & Intelligen
       expect(res.shouldAutoCreate, `Prompt should NOT auto-create: ${prompt}`).toBe(false);
       expect(res.classification).toBe('conversation');
     }
+
+    // Skill-prefixed (`/skill`) engineering prompt is NOT treated as a built-in command
+    const skillTaskRes = assessOrchestratorInput(
+      '/way2ship 帮我新增 /health 健康检查接口，并补充对应的单测和 CLI 展示',
+    );
+    expect(skillTaskRes.shouldAutoCreate).toBe(true);
+    expect(skillTaskRes.recommendedTier).toBe('medium');
 
     // Short ambiguous single fix -> task_candidate (waits for in-turn escalation)
     const shortFix = assessOrchestratorInput('修一下登录超时');

@@ -76,7 +76,7 @@ export class DiagnosticsService {
         category: 'binding',
         title: `Domain '${options.domain.slug}' has no ready agent binding`,
         detail: err instanceof Error ? err.message : String(err),
-        fixHint: 'Run /discover to sync local ACP agents or /model to choose a provider.',
+        fixHint: 'Run $discover to sync local ACP agents or $model to choose a provider.',
       });
     }
 
@@ -110,7 +110,7 @@ export class DiagnosticsService {
               ? `Environment variable ${provider.apiKeyEnv} is not set.`
               : 'No apiKeyEnv or local secret configured.',
           fixHint: isSenv
-            ? 'Unlock your senv session or run /senv sync to refresh.'
+            ? 'Unlock your senv session or run $senv sync to refresh.'
             : provider.apiKeyEnv
               ? `Export ${provider.apiKeyEnv} or run \`orc provider add ${provider.id} ...\`.`
               : `Run \`orc provider add ${provider.id} --api-key-env ...\`.`,
@@ -129,7 +129,7 @@ export class DiagnosticsService {
           category: 'acp',
           title: `ACP agent '${agent.id}' binary '${agent.command}' not found in PATH`,
           detail: `Configured command '${agent.command}' is currently unavailable.`,
-          fixHint: 'Run /discover to refresh installed local ACP agents.',
+          fixHint: 'Run $discover to refresh installed local ACP agents.',
         });
       }
     }
@@ -140,7 +140,7 @@ export class DiagnosticsService {
         category: 'acp',
         title: 'No providers or ACP agents configured yet',
         detail: 'orc needs at least one local ACP coding agent or LLM provider.',
-        fixHint: 'Run /discover to auto-detect installed coding agents.',
+        fixHint: 'Run $discover to auto-detect installed coding agents.',
       });
     }
 

@@ -69,14 +69,18 @@ import {
   type TodoScopeType,
   type WorkMode,
 } from '../../domain/types.js';
-import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
+import { isReadOnlyOrcSlashCommand, normalizeOrcCommand } from '../../plugins/orc-control-plugin.js';
 import type {
   AgentMode,
   LiveOrcStateSnapshot,
   OrcCommandExecutionResult,
   OrcProcessControlPort,
 } from '../../plugins/types.js';
-import { OrcAutocompleteProvider, ORC_SLASH_COMMANDS } from './commands.js';
+import {
+  COMMAND_INVOKE_PREFIX,
+  OrcAutocompleteProvider,
+  ORC_SLASH_COMMANDS,
+} from './commands.js';
 import { ApprovalCardComponent } from './components/approval-card.js';
 import {
   BoardOverlayComponent,
@@ -144,58 +148,11 @@ export type BusySubmissionDecision =
   | { readonly kind: 'unknown'; readonly command: string }
   | { readonly kind: 'blocked'; readonly command: string; readonly reason: string };
 
-const BUILT_IN_SLASH_NAMES = new Set([
-  'exit',
-  'quit',
-  'clear',
-  'expand',
-  'switch',
-  'board',
-  'sidebar',
-  'help',
-  'role',
-  'roles',
-  'council',
-  'think',
-  'perm',
-  'output',
-  'context',
-  'prompt',
-  'doctor',
-  'discover',
-  'provider',
-  'senv',
-  'engine',
-  'model',
-  'agent',
-  'agents',
-  'probe',
-  'domain',
-  'new',
-  'session',
-  'sessions',
-  'use',
-  'promote',
-  'task',
-  'plan',
-  'revise',
-  'approve',
-  'split',
-  'subtasks',
-  'assign',
-  'run',
-  'attach',
-  'back',
-  'done',
-  'retry',
-  'logs',
-]);
-
 /**
  * Classifies a submitted TUI input while a turn is already running (`busy === true`):
  * - `immediate`: safe non-blocking config mutation (takes effect next turn) or read-only / exit command
  * - `queue`: message / turn / shell input queued FIFO and sent automatically once the active turn finishes
- * - `unknown`: unrecognized `/command` (reported immediately without disrupting the active turn)
+ * - `unknown`: unrecognized `$command` (reported immediately without disrupting the active turn)
  * - `blocked`: session/mode/task mutation, modal picker, or busy-scanning command not safe mid-turn
  */
 export function classifyBusySubmission(
@@ -209,7 +166,7 @@ export function classifyBusySubmission(
       : { kind: 'immediate', affectsNextTurn: false };
   }
 
-  if (!trimmed.startsWith('/')) {
+  if (!trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
     const roleInvocation = parseRoleInvocation(trimmed);
     if (roleInvocation && !roleInvocation.prompt) {
       if (roleInvocation.roleId === 'orchestrator') {
@@ -264,8 +221,8 @@ export function classifyBusySubmission(
       if (!rest || lower === 'all' || lower === 'refresh') {
         return {
           kind: 'blocked',
-          command: '/model',
-          reason: 'Interactive model picker/probe is unavailable while busy; pass a model ID directly (e.g. /model <id>).',
+          command: '$model',
+          reason: 'Interactive model picker/probe is unavailable while busy; pass a model ID directly (e.g. $model <id>).',
         };
       }
       return { kind: 'immediate', affectsNextTurn: true };
@@ -275,8 +232,8 @@ export function classifyBusySubmission(
       if (!rest) {
         return {
           kind: 'blocked',
-          command: '/agent',
-          reason: 'Interactive agent picker is unavailable while busy; pass an agent spec directly (e.g. /agent acp:<id>).',
+          command: '$agent',
+          reason: 'Interactive agent picker is unavailable while busy; pass an agent spec directly (e.g. $agent acp:<id>).',
         };
       }
       const sub = rest.split(/\s+/u)[0]!.toLowerCase();
@@ -286,7 +243,7 @@ export function classifyBusySubmission(
       if (sub === 'discover' || sub === 'probe') {
         return {
           kind: 'blocked',
-          command: `/agent ${sub}`,
+          command: `$agent ${sub}`,
           reason: 'Scanning or probing agents is unavailable while a turn is running.',
         };
       }
@@ -296,7 +253,7 @@ export function classifyBusySubmission(
       }
       return {
         kind: 'blocked',
-        command: `/agent ${rest}`,
+        command: `$agent ${rest}`,
         reason: 'Unregistered agent lookup requires scanning and is unavailable while busy; use kind:id format or wait until idle.',
       };
     }
@@ -305,8 +262,8 @@ export function classifyBusySubmission(
       if (!rest) {
         return {
           kind: 'blocked',
-          command: '/provider',
-          reason: 'Interactive provider hub is unavailable while busy; use /provider use|enable|disable|remove <id>.',
+          command: '$provider',
+          reason: 'Interactive provider hub is unavailable while busy; use $provider use|enable|disable|remove <id>.',
         };
       }
       const parts = rest.split(/\s+/u);
@@ -320,7 +277,7 @@ export function classifyBusySubmission(
       if (sub === 'catalog' || sub === 'add' || sub === 'refresh' || sub === 'senv') {
         return {
           kind: 'blocked',
-          command: `/provider ${sub}`,
+          command: `$provider ${sub}`,
           reason: 'Provider catalog, refresh, and senv import commands are unavailable while busy.',
         };
       }
@@ -332,8 +289,8 @@ export function classifyBusySubmission(
       if (!rest) {
         return {
           kind: 'blocked',
-          command: '/role',
-          reason: 'Interactive role studio is unavailable while busy; pass a subcommand (e.g. /role set ...).',
+          command: '$role',
+          reason: 'Interactive role studio is unavailable while busy; pass a subcommand (e.g. $role set ...).',
         };
       }
       const tokens = rest.split(/\s+/u).filter(Boolean);
@@ -370,8 +327,8 @@ export function classifyBusySubmission(
       }
       return {
         kind: 'blocked',
-        command: '/assign',
-        reason: 'Interactive subtask/agent picker is unavailable while busy; pass /assign <key> <spec>.',
+        command: '$assign',
+        reason: 'Interactive subtask/agent picker is unavailable while busy; pass $assign <key> <spec>.',
       };
     }
 
@@ -383,8 +340,8 @@ export function classifyBusySubmission(
         ? { kind: 'queue' }
         : {
             kind: 'blocked',
-            command: '/prompt',
-            reason: 'Interactive prompt picker is unavailable while busy; pass /prompt <template> [args].',
+            command: '$prompt',
+            reason: 'Interactive prompt picker is unavailable while busy; pass $prompt <template> [args].',
           };
 
     case 'domain':
@@ -392,7 +349,7 @@ export function classifyBusySubmission(
         ? { kind: 'immediate', affectsNextTurn: false }
         : {
             kind: 'blocked',
-            command: '/domain',
+            command: '$domain',
             reason: 'Switching or creating domains is unavailable while a turn is running.',
           };
 
@@ -401,7 +358,7 @@ export function classifyBusySubmission(
         ? { kind: 'immediate', affectsNextTurn: false }
         : {
             kind: 'blocked',
-            command: '/session',
+            command: '$session',
             reason: 'Switching or creating sessions is unavailable while a turn is running.',
           };
 
@@ -414,14 +371,14 @@ export function classifyBusySubmission(
       }
       return {
         kind: 'blocked',
-        command: '/task',
+        command: '$task',
         reason: 'Switching or mutating tasks is unavailable while a turn is running.',
       };
 
     case 'clear':
       return {
         kind: 'blocked',
-        command: '/clear',
+        command: '$clear',
         reason: 'Clearing the feed is unavailable while a turn is streaming.',
       };
 
@@ -446,12 +403,12 @@ export function classifyBusySubmission(
     case 'doctor':
       return {
         kind: 'blocked',
-        command: `/${cmdName}`,
+        command: `$${cmdName}`,
         reason: 'Unavailable while a turn is running; wait for completion or press Esc to cancel.',
       };
 
     default: {
-      if (ctx.acpCommandNames?.has(cmdName) || ctx.skillNames?.has(cmdName)) {
+      if (ctx.acpCommandNames?.has(cmdName)) {
         return { kind: 'queue' };
       }
       return { kind: 'unknown', command: cmdName };
@@ -720,7 +677,7 @@ export class OrcTuiController {
         ...(r.binding.model ? { model: r.binding.model } : {}),
       };
     } catch {
-      return { label: 'unconfigured (/agent or /provider)' };
+      return { label: 'unconfigured ($agent or $provider)' };
     }
   }
 
@@ -981,7 +938,7 @@ export class OrcTuiController {
           return { consume: true };
         }
         this.lastCtrlCAt = now;
-        this.feed.addNotice('info', 'Press Ctrl+C again or run /exit to quit.');
+        this.feed.addNotice('info', 'Press Ctrl+C again or run $exit to quit.');
         this.tui.requestRender();
         return { consume: true };
       }
@@ -1225,7 +1182,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'info',
         'No tasks in this domain yet.',
-        'Switch to Orchestrator mode (Ctrl+K), use /promote, or run /task new <title> :: <problem>.',
+        'Switch to Orchestrator mode (Ctrl+K), use $promote, or run $task new <title> :: <problem>.',
       );
       this.refreshUi();
       return;
@@ -1510,7 +1467,8 @@ export class OrcTuiController {
       isReadOnlyCommand: (cmd: string) => isReadOnlyOrcSlashCommand(cmd),
       executeCommand: async (command: string): Promise<OrcCommandExecutionResult> => {
         const beforeCount = this.feed.getItems().length;
-        await this.handleSlashCommand(command);
+        const normalized = normalizeOrcCommand(command);
+        await this.handleSlashCommand(normalized);
         const items = this.feed.getItems().slice(beforeCount);
         const noticeTexts = items
           .filter((i): i is Extract<typeof i, { kind: 'notice' }> => i.kind === 'notice')
@@ -1721,7 +1679,7 @@ export class OrcTuiController {
       case 'retry_worker': {
         this.closeOverlay();
         this.selectEntity({ kind: 'task', id: action.taskCode });
-        void this.handleSlashCommand(`/retry ${action.subtaskKey}`);
+        void this.handleSlashCommand(`$retry ${action.subtaskKey}`);
         return;
       }
       case 'inspect_delegation': {
@@ -1805,7 +1763,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'ok',
         `Paused ${res.task.code} (checkpoint v${res.checkpoint?.version ?? 1} saved)`,
-        reason ? `Reason: ${reason}` : 'Resume anytime via /task resume or Ctrl+B Board.',
+        reason ? `Reason: ${reason}` : 'Resume anytime via $task resume or Ctrl+B Board.',
       );
       this.refreshUi();
     } catch (err) {
@@ -1851,7 +1809,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'ok',
             `Attached to ${this.activeTask.code}/${sub.key} (${sub.title})`,
-            'Messages go directly to this subtask agent. Use /done [summary] or /back.',
+            'Messages go directly to this subtask agent. Use $done [summary] or $back.',
           );
         }
       } else if (target.kind === 'session') {
@@ -1878,7 +1836,7 @@ export class OrcTuiController {
   }
 
   /**
-   * Dedicated Agent selector (Ctrl+G / /agent): cleanly separated from Model selection.
+   * Dedicated Agent selector (Ctrl+G / $agent): cleanly separated from Model selection.
    * Lists built-in harnesses (native / pi) + configured & auto-discovered local ACP agents
    * with Hela-style one-click sync & connect.
    */
@@ -1916,7 +1874,7 @@ export class OrcTuiController {
     // 1. Built-in LLM Harnesses (native / pi)
     const providerHint = activeProvider
       ? `provider: ${activeProvider.id} (${activeProvider.defaultModel})`
-      : 'no provider configured yet (/provider)';
+      : 'no provider configured yet ($provider)';
     items.push({
       id: 'builtin:native',
       group: 'BUILTIN',
@@ -2022,7 +1980,7 @@ export class OrcTuiController {
     }
 
     if (value === '__rescan_acp__') {
-      await this.handleSlashCommand('/discover');
+      await this.handleSlashCommand('$discover');
       void this.openAgentPicker(targetSubtaskKey);
       return;
     }
@@ -2040,7 +1998,7 @@ export class OrcTuiController {
           const kind = value.slice(8) as LlmHarnessKind;
           const activeProv = this.app.agents.getActiveProvider();
           if (!activeProv) {
-            throw new Error('No active LLM provider configured. Run /provider first.');
+            throw new Error('No active LLM provider configured. Run $provider first.');
           }
           binding = {
             harnessKind: kind,
@@ -2087,7 +2045,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'warn',
             `Switched default engine → ${kind}, but no LLM provider is configured yet.`,
-            'Run /provider to add from models.dev or import from senv.',
+            'Run $provider to add from models.dev or import from senv.',
           );
         }
       } else if (value.startsWith('connect:')) {
@@ -2128,7 +2086,7 @@ export class OrcTuiController {
   }
 
   /**
-   * Dedicated Model selector (Ctrl+L / /model): strictly lists models for the
+   * Dedicated Model selector (Ctrl+L / $model): strictly lists models for the
    * currently active agent (either active Provider models for native/pi, or
    * probed models advertised by the active ACP agent).
    */
@@ -2155,7 +2113,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'warn',
             `Could not load models for acp:${acpId}`,
-            `${err instanceof Error ? err.message : String(err)}\nYou can still specify a model directly via /model <modelId>, or switch agent with Ctrl+G.`,
+            `${err instanceof Error ? err.message : String(err)}\nYou can still specify a model directly via $model <modelId>, or switch agent with Ctrl+G.`,
           );
           this.refreshUi();
           return;
@@ -2284,7 +2242,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'warn',
         'No LLM providers configured for built-in harness.',
-        'Run /provider to add from models.dev or senv, or press Ctrl+G to connect a local ACP agent.',
+        'Run $provider to add from models.dev or senv, or press Ctrl+G to connect a local ACP agent.',
       );
       this.refreshUi();
       return;
@@ -2388,7 +2346,7 @@ export class OrcTuiController {
           return;
         }
         if (picked.value === '__refresh_catalog__') {
-          void this.handleSlashCommand('/provider refresh');
+          void this.handleSlashCommand('$provider refresh');
           return;
         }
         if (picked.value.startsWith('use:')) {
@@ -2542,7 +2500,7 @@ export class OrcTuiController {
       items,
       (picked) => {
         this.closeOverlay();
-        const cmd = picked.value === '__all__' ? '/provider senv --all' : `/provider senv ${picked.value}`;
+        const cmd = picked.value === '__all__' ? '$provider senv --all' : `$provider senv ${picked.value}`;
         void this.handleSlashCommand(cmd);
       },
       () => this.closeOverlay(),
@@ -2796,7 +2754,7 @@ export class OrcTuiController {
           `  Preset: ${r.council.activePreset} (all: ${r.council.presetNames.join(', ')}) · Master: ${r.council.effectiveMasterLabel}`,
         );
         if (r.council.seats.length === 0) {
-          lines.push('  Seats: (none — add via /role council add <name> <harness:id[@model]>)');
+          lines.push('  Seats: (none — add via $role council add <name> <harness:id[@model]>)');
         } else {
           for (const seat of r.council.seats) {
             lines.push(
@@ -2845,7 +2803,7 @@ export class OrcTuiController {
       if (!roleArg || !specArg) {
         this.feed.addNotice(
           'warn',
-          'Usage: /role set <orchestrator|explorer|oracle|designer|fixer> <harness:id[@model]|inherit> [--effort <off|low|medium|high>]',
+          'Usage: $role set <orchestrator|explorer|oracle|designer|fixer> <harness:id[@model]|inherit> [--effort <off|low|medium|high>]',
         );
         this.refreshUi();
         return;
@@ -2871,7 +2829,7 @@ export class OrcTuiController {
     if (sub === 'reset') {
       const target = (tokens[1] ?? '').toLowerCase();
       if (!target) {
-        this.feed.addNotice('warn', 'Usage: /role reset <role|all>');
+        this.feed.addNotice('warn', 'Usage: $role reset <role|all>');
         this.refreshUi();
         return;
       }
@@ -2977,13 +2935,13 @@ export class OrcTuiController {
       }
       this.feed.addNotice(
         'warn',
-        'Usage: /role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] | remove <name> | preset <name> | presets | clear]',
+        'Usage: $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] | remove <name> | preset <name> | presets | clear]',
       );
       this.refreshUi();
       return;
     }
 
-    // Convenience: `/role <roleId>` shows that role's detail
+    // Convenience: `$role <roleId>` shows that role's detail
     const directRole = this.app.roles.requireRoleId(sub);
     this.renderRoleOverviewNotice(directRole);
     this.refreshUi();
@@ -2991,13 +2949,13 @@ export class OrcTuiController {
 
   private openPlanViewer(): void {
     if (!this.activeTask) {
-      this.feed.addNotice('warn', 'No active task selected. Use Ctrl+B Board or /task use <code>.');
+      this.feed.addNotice('warn', 'No active task selected. Use Ctrl+B Board or $task use <code>.');
       this.refreshUi();
       return;
     }
     const plan = this.app.planner.getActivePlan(this.activeTask.id);
     if (!plan) {
-      this.feed.addNotice('warn', `Task ${this.activeTask.code} has no plan yet. Run /plan first.`);
+      this.feed.addNotice('warn', `Task ${this.activeTask.code} has no plan yet. Run $plan first.`);
       this.refreshUi();
       return;
     }
@@ -3014,14 +2972,14 @@ export class OrcTuiController {
             this.feed.addNotice(
               'ok',
               `Approved Plan v${res.plan.version} for ${this.activeTask.code}`,
-              'Next: run /split to decompose into heterogeneous subtasks.',
+              'Next: run $split to decompose into heterogeneous subtasks.',
             );
           } catch (err) {
             this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
           }
           this.refreshUi();
         } else if (action === 'revise') {
-          this.composer.editor.setText('/revise ');
+          this.composer.editor.setText('$revise ');
           this.tui.requestRender();
         }
       },
@@ -3035,13 +2993,13 @@ export class OrcTuiController {
     onPick: (subtaskKey: string) => void,
   ): void {
     if (!this.activeTask) {
-      this.feed.addNotice('warn', 'Select a task first (/task or Ctrl+B Board).');
+      this.feed.addNotice('warn', 'Select a task first ($task or Ctrl+B Board).');
       this.refreshUi();
       return;
     }
     const subtasks = this.app.orchestrator.listSubtasks(this.activeTask.id);
     if (subtasks.length === 0) {
-      this.feed.addNotice('warn', 'No subtasks yet — run /split after approving the plan.');
+      this.feed.addNotice('warn', 'No subtasks yet — run $split after approving the plan.');
       this.refreshUi();
       return;
     }
@@ -3203,8 +3161,8 @@ export class OrcTuiController {
       return;
     }
 
-    // Slash commands
-    if (trimmed.startsWith('/')) {
+    // Built-in commands (`$cmd ...`)
+    if (trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
       await this.handleSlashCommand(trimmed);
       return;
     }
@@ -3224,7 +3182,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'warn',
             'Usage: @council <question>  (or @council:<preset> <question>)',
-            'Configure seats via /role council add <name> <harness:id[@model]>',
+            'Configure seats via $role council add <name> <harness:id[@model]>',
           );
           this.refreshUi();
           return;
@@ -3253,30 +3211,12 @@ export class OrcTuiController {
     trimmed: string,
     options?: { readonly fromQueue?: boolean },
   ): Promise<void> {
-    let skillNames = this.workspaceSnapshot
-      ? new Set(this.workspaceSnapshot.skills.map((s) => s.name.toLowerCase()))
-      : undefined;
-
-    if (!skillNames && trimmed.startsWith('/')) {
-      const spaceIdx = trimmed.indexOf(' ');
-      const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
-      if (!BUILT_IN_SLASH_NAMES.has(cmdName) && !cmdName.startsWith('tpl:')) {
-        const loaded = await this.app.workspace.listSkills(this.currentCwd()).catch(() => []);
-        skillNames = new Set(loaded.map((s) => s.name.toLowerCase()));
-        if (!this.busy) {
-          await this.handleSubmit(trimmed, options);
-          return;
-        }
-      }
-    }
-
     const acpCommandNames = new Set(
       this.acpCommands.map((c) => c.name.replace(/^\/+/u, '').toLowerCase()),
     );
     const configuredAcpIds = new Set(Object.keys(this.app.agents.getHarnixSettings().acp.agents));
     const decision = classifyBusySubmission(trimmed, {
       acpCommandNames,
-      ...(skillNames ? { skillNames } : {}),
       configuredAcpIds,
     });
 
@@ -3293,8 +3233,8 @@ export class OrcTuiController {
     if (decision.kind === 'unknown') {
       this.feed.addNotice(
         'warn',
-        `Unknown command '/${decision.command}'`,
-        'Type / for commands, $ for skills, or /help for full reference.',
+        `Unknown command '${COMMAND_INVOKE_PREFIX}${decision.command}'`,
+        'Type $ for commands, / for skills, or $help for full reference.',
       );
       this.refreshUi();
       return;
@@ -3711,7 +3651,7 @@ export class OrcTuiController {
     const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
     const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
 
-    // Prompt template shorthand: /tpl:<name> [args]
+    // Prompt template shorthand: $tpl:<name> [args]
     if (cmdName.startsWith('tpl:')) {
       const tplName = cmdName.slice(4);
       try {
@@ -3760,7 +3700,7 @@ export class OrcTuiController {
             this.switchWorkMode(lower);
             return;
           }
-          this.feed.addNotice('warn', 'Usage: /switch [chat | orchestrator | board]');
+          this.feed.addNotice('warn', 'Usage: $switch [chat | orchestrator | board]');
           this.refreshUi();
           return;
         }
@@ -3775,7 +3715,7 @@ export class OrcTuiController {
             this.openBoardOverlay(lower);
             return;
           }
-          this.feed.addNotice('warn', 'Usage: /board [tasks | todos | workers]');
+          this.feed.addNotice('warn', 'Usage: $board [tasks | todos | workers]');
           this.refreshUi();
           return;
         }
@@ -3798,7 +3738,7 @@ export class OrcTuiController {
             this.setSidebarFocused(true);
             return;
           }
-          this.feed.addNotice('warn', 'Usage: /sidebar [show | hide | toggle | focus]');
+          this.feed.addNotice('warn', 'Usage: $sidebar [show | hide | toggle | focus]');
           this.refreshUi();
           return;
         }
@@ -3807,11 +3747,11 @@ export class OrcTuiController {
           const grouped = new Map<string, string[]>();
           for (const c of ORC_SLASH_COMMANDS) {
             const list = grouped.get(c.group) ?? [];
-            list.push(`/${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${c.description}`);
+            list.push(`${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${c.description}`);
             grouped.set(c.group, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Ctrl+T toggle task sidebar · Ctrl+R focus task sidebar · Ctrl+K switch mode · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab think · Esc cancel · / cmd · $ skill · @role/path · !cmd / !!cmd shell',
+            'Shortcuts: Ctrl+T toggle task sidebar · Ctrl+R focus task sidebar · Ctrl+K switch mode · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab think · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -3833,13 +3773,13 @@ export class OrcTuiController {
           if (!rest) {
             this.feed.addNotice(
               'warn',
-              'Usage: /council <question>  (or @council <question>)',
-              'Configure Council seats via /role council add <name> <harness:id[@model]>',
+              'Usage: $council <question>  (or @council <question>)',
+              'Configure Council seats via $role council add <name> <harness:id[@model]>',
             );
             this.refreshUi();
             return;
           }
-          await this.runCouncilTurn(rest, undefined, `/council ${rest}`);
+          await this.runCouncilTurn(rest, undefined, `$council ${rest}`);
           return;
         }
 
@@ -3851,7 +3791,7 @@ export class OrcTuiController {
             return;
           }
           if (!EFFORT_CYCLE.includes(rest as ReasoningEffort)) {
-            this.feed.addNotice('warn', 'Usage: /think [off | low | medium | high]');
+            this.feed.addNotice('warn', 'Usage: $think [off | low | medium | high]');
             this.refreshUi();
             return;
           }
@@ -3870,7 +3810,7 @@ export class OrcTuiController {
           } else if (PERM_CYCLE.includes(rest as PermissionMode)) {
             nextMode = rest as PermissionMode;
           } else {
-            this.feed.addNotice('warn', 'Usage: /perm [readonly | ask | auto]');
+            this.feed.addNotice('warn', 'Usage: $perm [readonly | ask | auto]');
             this.refreshUi();
             return;
           }
@@ -3886,7 +3826,7 @@ export class OrcTuiController {
           } else {
             const parsed = parseOutputMode(rest);
             if (!parsed) {
-              this.feed.addNotice('warn', 'Usage: /output [standard | minimal]');
+              this.feed.addNotice('warn', 'Usage: $output [standard | minimal]');
               this.refreshUi();
               return;
             }
@@ -3932,7 +3872,7 @@ export class OrcTuiController {
               `Prompt templates (${ws?.promptTemplates.length ?? 0}):`,
               ...(ws && ws.promptTemplates.length > 0
                 ? ws.promptTemplates.map(
-                    (t) => `  · /prompt ${t.name} (${t.scope}) — ${t.description}`,
+                    (t) => `  · $prompt ${t.name} (${t.scope}) — ${t.description}`,
                   )
                 : ['  (none)']),
             ];
@@ -3965,7 +3905,7 @@ export class OrcTuiController {
               })),
               (picked) => {
                 this.closeOverlay();
-                this.composer.editor.setText(`/prompt ${picked.value} `);
+                this.composer.editor.setText(`$prompt ${picked.value} `);
                 this.tui.requestRender();
               },
               () => this.closeOverlay(),
@@ -4009,8 +3949,8 @@ export class OrcTuiController {
         }
 
         case 'discover': {
-          // Compatibility alias for /agent discover
-          await this.handleSlashCommand('/agent discover');
+          // Compatibility alias for $agent discover
+          await this.handleSlashCommand('$agent discover');
           return;
         }
 
@@ -4034,7 +3974,7 @@ export class OrcTuiController {
                         `${p.id === activeId ? '●' : p.enabled ? '○' : '×'} ${p.id.padEnd(18)} ${p.defaultModel.padEnd(24)} (${p.models.length} models)  ${p.secretRef ?? (p.apiKeyEnv ? `env:${p.apiKeyEnv}` : '-')}`,
                     )
                     .join('\n')
-                : '(no providers configured — run /provider to add from models.dev or senv)';
+                : '(no providers configured — run $provider to add from models.dev or senv)';
             this.feed.addNotice('info', `Configured Providers (${providers.length})`, body);
             this.refreshUi();
             return;
@@ -4158,15 +4098,15 @@ export class OrcTuiController {
 
           this.feed.addNotice(
             'warn',
-            'Usage: /provider [list | use <id> | catalog [q] | add <catalogId> | senv [alias|--all] | refresh | enable|disable|remove <id>]',
+            'Usage: $provider [list | use <id> | catalog [q] | add <catalogId> | senv [alias|--all] | refresh | enable|disable|remove <id>]',
           );
           this.refreshUi();
           return;
         }
 
         case 'senv': {
-          // Compatibility redirect from removed /senv command to /provider senv
-          await this.handleSlashCommand(rest ? `/provider senv ${rest}` : '/provider senv');
+          // Compatibility redirect from removed $senv command to $provider senv
+          await this.handleSlashCommand(rest ? `$provider senv ${rest}` : '$provider senv');
           return;
         }
 
@@ -4201,7 +4141,7 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
-          this.feed.addNotice('warn', 'Usage: /engine [native | pi | acp]');
+          this.feed.addNotice('warn', 'Usage: $engine [native | pi | acp]');
           this.refreshUi();
           return;
         }
@@ -4237,7 +4177,7 @@ export class OrcTuiController {
             } else {
               const provId = active.providerId ?? this.app.agents.getActiveProviderId();
               if (!provId) {
-                throw new Error('No active provider configured. Run /provider first.');
+                throw new Error('No active provider configured. Run $provider first.');
               }
               this.bindingOverride = {
                 harnessKind: this.llmHarnessKind,
@@ -4266,7 +4206,7 @@ export class OrcTuiController {
             const lines = [
               `Default Harness: ${settings.defaultKind}`,
               `Providers: ${providers.map((p) => `${p.id}(${p.defaultModel})`).join(', ') || '(none)'}`,
-              `ACP Agents: ${acpEntries.map((a) => `${a.id}${a.id === settings.acp.defaultAgentId ? '*' : ''}`).join(', ') || '(none — run /agent discover)'}`,
+              `ACP Agents: ${acpEntries.map((a) => `${a.id}${a.id === settings.acp.defaultAgentId ? '*' : ''}`).join(', ') || '(none — run $agent discover)'}`,
             ];
             this.feed.addNotice('info', 'Configured Harnesses & Agents', lines.join('\n'));
             this.refreshUi();
@@ -4319,7 +4259,7 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
-          // Convenience shorthand: `/agent opencode` -> connect local ACP agent directly
+          // Convenience shorthand: `$agent opencode` -> connect local ACP agent directly
           const settings = this.app.agents.getHarnixSettings();
           if (!settings.acp.agents[rest] && this.discoveredAcpAgents.length === 0) {
             this.setBusy(true, 'Scanning local ACP agents');
@@ -4339,21 +4279,21 @@ export class OrcTuiController {
             await this.applyAgentSelection(`connect:${rest}`, discMap);
           } else {
             throw new Error(
-              `Unknown agent '${rest}'. Use /agent (Ctrl+G) to browse native, pi, and local ACP agents.`,
+              `Unknown agent '${rest}'. Use $agent (Ctrl+G) to browse native, pi, and local ACP agents.`,
             );
           }
           return;
         }
 
         case 'agents': {
-          // Compatibility alias for /agent list
-          await this.handleSlashCommand('/agent list');
+          // Compatibility alias for $agent list
+          await this.handleSlashCommand('$agent list');
           return;
         }
 
         case 'probe': {
-          // Compatibility alias for /agent probe
-          await this.handleSlashCommand(rest ? `/agent probe ${rest}` : '/agent probe');
+          // Compatibility alias for $agent probe
+          await this.handleSlashCommand(rest ? `$agent probe ${rest}` : '$agent probe');
           return;
         }
 
@@ -4398,7 +4338,7 @@ export class OrcTuiController {
             const created = this.app.domains.create({ slug, name });
             this.feed.addNotice('ok', `Created domain '${created.slug}' (${created.name})`);
           } else {
-            this.feed.addNotice('warn', 'Usage: /domain [list | use <slug> | new <slug> <name>]');
+            this.feed.addNotice('warn', 'Usage: $domain [list | use <slug> | new <slug> <name>]');
           }
           this.refreshUi();
           return;
@@ -4487,24 +4427,24 @@ export class OrcTuiController {
           }
           if (sub === 'new') {
             const title = parts.slice(1).join(' ').trim();
-            await this.handleSlashCommand(title ? `/new ${title}` : '/new');
+            await this.handleSlashCommand(title ? `$new ${title}` : '$new');
             return;
           }
-          this.feed.addNotice('warn', 'Usage: /session [list | use <session-id> | new [title]]');
+          this.feed.addNotice('warn', 'Usage: $session [list | use <session-id> | new [title]]');
           this.refreshUi();
           return;
         }
 
         case 'sessions': {
-          // Compatibility alias for /session
-          await this.handleSlashCommand('/session');
+          // Compatibility alias for $session
+          await this.handleSlashCommand('$session');
           return;
         }
 
         case 'use': {
-          // Compatibility alias for /session use <id>
+          // Compatibility alias for $session use <id>
           if (!rest) {
-            this.feed.addNotice('warn', 'Usage: /session use <session-id> (or run /session)');
+            this.feed.addNotice('warn', 'Usage: $session use <session-id> (or run $session)');
             this.refreshUi();
             return;
           }
@@ -4528,7 +4468,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'ok',
             `Promoted chat → Task ${this.activeTask.code}: ${this.activeTask.title}`,
-            'Switched to Orchestrator mode. Converse naturally or run /plan.',
+            'Switched to Orchestrator mode. Converse naturally or run $plan.',
           );
           this.refreshUi();
           return;
@@ -4592,7 +4532,7 @@ export class OrcTuiController {
               this.feed.addNotice(
                 'info',
                 `Orchestrator auto task tracking: ${enabled ? 'on' : 'off'}`,
-                'Use /task auto on|off to toggle automatic long-horizon task creation.',
+                'Use $task auto on|off to toggle automatic long-horizon task creation.',
               );
             } else if (arg === 'on' || arg === 'off') {
               const prefs = this.app.updateUiPreferences({
@@ -4603,7 +4543,7 @@ export class OrcTuiController {
                 `Orchestrator auto task tracking: ${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}`,
               );
             } else {
-              this.feed.addNotice('warn', 'Usage: /task auto [on|off]');
+              this.feed.addNotice('warn', 'Usage: $task auto [on|off]');
             }
           } else if (rest.startsWith('policy ')) {
             if (!this.activeTask) {
@@ -4674,7 +4614,7 @@ export class OrcTuiController {
           } else if (rest === 'resume' || rest.startsWith('resume ')) {
             const targetRef = rest.slice(6).trim() || this.activeTask?.code;
             if (!targetRef) {
-              this.feed.addNotice('warn', 'Usage: /task resume <code> (or pick a task in Ctrl+B Board)');
+              this.feed.addNotice('warn', 'Usage: $task resume <code> (or pick a task in Ctrl+B Board)');
             } else {
               this.resumeTaskInUi(targetRef);
               return;
@@ -4721,12 +4661,12 @@ export class OrcTuiController {
             this.feed.addNotice(
               'ok',
               `Created task ${this.activeTask.code} [${this.activeTask.tier} · ${formatTaskPolicyCompact(this.activeTask.policy)}]: ${this.activeTask.title}`,
-              'Switched to Orchestrator mode. Converse naturally, run /plan, or adjust via /task policy.',
+              'Switched to Orchestrator mode. Converse naturally, run $plan, or adjust via $task policy.',
             );
           } else {
             this.feed.addNotice(
               'warn',
-              'Usage: /task [list | new [--tier simple|medium|complex] <title> :: <problem> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | resume [code] | pause [reason] | exit]',
+              'Usage: $task [list | new [--tier simple|medium|complex] <title> :: <problem> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | resume [code] | pause [reason] | exit]',
             );
           }
           this.refreshUi();
@@ -4739,7 +4679,7 @@ export class OrcTuiController {
             return;
           }
           if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select or create a task first (/task new or /promote).');
+            this.feed.addNotice('warn', 'Select or create a task first ($task new or $promote).');
             this.refreshUi();
             return;
           }
@@ -4768,7 +4708,7 @@ export class OrcTuiController {
             this.feed.addNotice(
               'ok',
               `Plan v${res.plan.version} ready for ${this.activeTask.code}`,
-              'Press Ctrl+P to review sections, /revise <feedback> to iterate, or /approve.',
+              'Press Ctrl+P to review sections, $revise <feedback> to iterate, or $approve.',
             );
           } catch (err) {
             busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
@@ -4787,7 +4727,7 @@ export class OrcTuiController {
             return;
           }
           if (!rest) {
-            this.feed.addNotice('warn', 'Usage: /revise <feedback>');
+            this.feed.addNotice('warn', 'Usage: $revise <feedback>');
             this.refreshUi();
             return;
           }
@@ -4816,7 +4756,7 @@ export class OrcTuiController {
             this.feed.addNotice(
               'ok',
               `Plan v${res.plan.version} revised for ${this.activeTask.code}`,
-              'Press Ctrl+P to inspect or /approve when ready.',
+              'Press Ctrl+P to inspect or $approve when ready.',
             );
           } catch (err) {
             busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
@@ -4839,7 +4779,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'ok',
             `Approved Plan v${res.plan.version} for ${this.activeTask.code}`,
-            'Next: run /split to decompose into DAG subtasks.',
+            'Next: run $split to decompose into DAG subtasks.',
           );
           this.refreshUi();
           return;
@@ -4871,7 +4811,7 @@ export class OrcTuiController {
             this.feed.addNotice(
               'ok',
               `Split ${this.activeTask.code} into ${res.subtasks.length} subtask(s)`,
-              `${summary}\n\nUse /assign to customize per-subtask agent+model, then /run.`,
+              `${summary}\n\nUse $assign to customize per-subtask agent+model, then $run.`,
             );
           } catch (err) {
             busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
@@ -4897,7 +4837,7 @@ export class OrcTuiController {
                       `${s.key.padEnd(4)} ${s.status.padEnd(10)} ${(s.dependsOn.join(',') || '-').padEnd(8)} ${formatBinding(s.binding).padEnd(26)} ${s.title}`,
                   )
                   .join('\n')
-              : '(no subtasks yet — run /split)';
+              : '(no subtasks yet — run $split)';
           this.feed.addNotice('info', `Subtasks for ${this.activeTask.code}`, body);
           this.refreshUi();
           return;
@@ -5081,11 +5021,11 @@ export class OrcTuiController {
 
         case 'done': {
           if (!this.activeTask || !this.attachedSubtask) {
-            this.feed.addNotice('warn', 'Use /done while attached to a subtask (/attach <key>).');
+            this.feed.addNotice('warn', 'Use $done while attached to a subtask ($attach <key>).');
             this.refreshUi();
             return;
           }
-          const summary = rest || 'Completed interactively via /attach.';
+          const summary = rest || 'Completed interactively via $attach.';
           const completed = this.app.orchestrator.markSubtaskCompleted(
             this.activeTask.id,
             this.attachedSubtask.key,
@@ -5108,7 +5048,7 @@ export class OrcTuiController {
           const key = parts[0];
           const newSpec = parts[1];
           if (!key) {
-            this.feed.addNotice('warn', 'Usage: /retry <subtask-key> [kind:id[@model]]');
+            this.feed.addNotice('warn', 'Usage: $retry <subtask-key> [kind:id[@model]]');
             this.refreshUi();
             return;
           }
@@ -5165,29 +5105,20 @@ export class OrcTuiController {
         }
 
         default: {
-          // 1. If the command matches an ACP agent advertised slash command, forward as regular input
-          const isAcpCmd = this.acpCommands.some(
+          // If the command matches an ACP agent advertised slash command, forward with native `/` prefix
+          const matchedAcpCmd = this.acpCommands.find(
             (c) => c.name.replace(/^\/+/u, '').toLowerCase() === cmdName,
           );
-          if (isAcpCmd) {
-            await this.sendChatTurn(trimmed);
-            return;
-          }
-          // 2. If the user manually typed `/<skill-name> [args]`, rewrite to `$<skill-name> [args]` and run
-          const availableSkills =
-            this.workspaceSnapshot?.skills ?? (await this.app.workspace.listSkills(this.currentCwd()));
-          const matchedSkill = availableSkills.find((s) => s.name.toLowerCase() === cmdName);
-          if (matchedSkill) {
-            const rewritten = rest
-              ? `${SKILL_INVOKE_PREFIX}${matchedSkill.name} ${rest}`
-              : `${SKILL_INVOKE_PREFIX}${matchedSkill.name}`;
-            await this.sendChatTurn(rewritten);
+          if (matchedAcpCmd) {
+            const acpName = matchedAcpCmd.name.replace(/^\/+/u, '');
+            const forwarded = rest ? `/${acpName} ${rest}` : `/${acpName}`;
+            await this.sendChatTurn(forwarded);
             return;
           }
           this.feed.addNotice(
             'warn',
-            `Unknown command '/${cmdName}'`,
-            'Type / for commands, $ for skills, or /help for full reference.',
+            `Unknown command '${COMMAND_INVOKE_PREFIX}${cmdName}'`,
+            'Type $ for commands, / for skills, or $help for full reference.',
           );
           this.refreshUi();
         }

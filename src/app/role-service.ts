@@ -605,18 +605,18 @@ export class RoleService {
     for (const p of providers.slice(0, 2)) {
       const model = p.defaultModel;
       const name = seatNames[seatIdx - 1] ?? `seat${seatIdx}`;
-      hints.push(`  /role council add ${name} native:${p.id}@${model}`);
+      hints.push(`  $role council add ${name} native:${p.id}@${model}`);
       seatIdx += 1;
     }
     for (const a of acpAgents.slice(0, 2)) {
       const name = seatNames[seatIdx - 1] ?? `seat${seatIdx}`;
-      hints.push(`  /role council add ${name} acp:${a.id}`);
+      hints.push(`  $role council add ${name} acp:${a.id}`);
       seatIdx += 1;
     }
     if (hints.length === 0) {
       hints.push(
-        '  /role council add alpha native:<provider>@<model-a>',
-        '  /role council add beta acp:<agent-id>[@<model-b>]',
+        '  $role council add alpha native:<provider>@<model-a>',
+        '  $role council add beta acp:<agent-id>[@<model-b>]',
       );
     }
     hints.push('Or run one-shot CLI: orc council "<question>" --seats native:p@m1,acp:opencode');

@@ -5,13 +5,13 @@ Open-source, CLI-first, chat-native **multi-domain task orchestration workbench*
 `orc` unifies **general Chat** and **structured multi-agent task workflows** inside your terminal:
 
 - **Multi-domain workspaces** (`personal`, `work`, or custom domains) with isolated tasks, chat histories, working directories, system prompts, default agent bindings, and provider allowlists.
-- **Chat-first, dual-track UX**: chat freely in any domain, then promote a conversation into a structured task (`/promote`) without losing context.
+- **Chat-first, dual-track UX**: chat freely in any domain, then promote a conversation into a structured task (`$promote`) without losing context.
 - **Unified 12-state Task Machine & Intelligent Dynamic Policy Planning**: every task runs on one strongly-validated state machine (`draft → exploring → planning → plan_ready → approved → running → verifying → completed`, plus `paused`/`blocked`/`failed`/`cancelled`) governed by 3 orthogonal axes (`planMode`: `none|light|formal`, `executionMode`: `direct|dag`, `verificationMode`: `quick|strict`). `simple` / `medium` / `complex` serve as default presets and board badges—not rigid cages—allowing free mixing, subtask-free `direct` execution, and mid-flight escalation/downgrade without losing context, todos, or checkpoints.
-- **Orchestrator Long-Horizon Auto-Creation & Continuous Tracking**: in `Orchestrator` mode, multi-step / long-horizon prompts are automatically detected, created with an intelligent initial policy, focused in the TUI/REPL, and tracked end-to-end (dynamic state progression, automatic session→task todo migration on in-turn escalation, pause-on-cancel breakpoints, and deduplicated post-turn checkpoints), while `Chat` mode and pure Q&A never create spurious tasks (toggle anytime via `/task auto [on|off]`).
+- **Orchestrator Long-Horizon Auto-Creation & Continuous Tracking**: in `Orchestrator` mode, multi-step / long-horizon prompts are automatically detected, created with an intelligent initial policy, focused in the TUI/REPL, and tracked end-to-end (dynamic state progression, automatic session→task todo migration on in-turn escalation, pause-on-cancel breakpoints, and deduplicated post-turn checkpoints), while `Chat` mode and pure Q&A never create spurious tasks (toggle anytime via `$task auto [on|off]`).
 - **Heterogeneous multi-subtask DAG execution**: split an approved plan into dependent subtasks (`S1`, `S2`, ...) and bind **a different mature Agent + Model to each subtask** — mixing built-in LLM harnesses (`native`, `pi`) and local ACP coding agents (`opencode`, `claude-code`, `codex`, `kimi`, `cursor-agent`, `gemini-cli`, `qodercli`, `antigravity`, etc.).
-- **Human-in-the-loop safety & takeover**: inline approval prompts (`[y/a/n]`) for write/exec actions, upstream summary/artifact handoffs between heterogeneous agents, one-command retry with a stronger agent/model, and `/attach <subtask>` to converse directly with any subtask's dedicated agent session.
-- **Mission Deck terminal TUI** (powered by `@mariozechner/pi-tui` differential rendering with native scrollback preservation): explicit mode switching (`Ctrl+K` / `/switch` between **Chat**, **Orchestrator**, and **Board**), interactive 3-tab Mission Board (`Ctrl+B`: **Tasks** / **Todos** / **Workers**), unified **Agent Plugin** layer (live `orc` process command control across `native`/`pi`/`acp` via loopback IPC + MCP bridge, plus hierarchical multi-level **Todos** step tree plugin), sage **Orchestrator** mode with persistent breakpoint checkpoints & cross-restart resume, framed composer dock with telemetry, `/` mode-aware command completion, `$` skill completion, `@path` mentions, `!`/`!!` local shell, `Ctrl+G` agent picker, `Ctrl+L` pure model picker, and `Ctrl+P` 4-section plan reviewer.
-- **Six-Role Specialist Pantheon (`harness + model` per role) & `@council` multi-model consensus**: bind persistent `native` / `pi` / `acp` + `model` combinations to **Orchestrator**, **Explorer** (readonly reconnaissance), **Oracle** (readonly strategic advisor/reviewer), **Council** (parallel multi-seat inquiry + Master synthesis), **Designer** (UI/UX), and **Fixer** (bounded coding). Invoke `@council <question>` or `@explorer` / `@oracle` / `@designer` / `@fixer` directly in Chat/Orchestrator (coexisting with `@path`), configure via `/role` or `orc role`, or let `Orchestrator` dispatch parallel background experts and `role:<id>` subtasks visible live in **Board → Workers**.
+- **Human-in-the-loop safety & takeover**: inline approval prompts (`[y/a/n]`) for write/exec actions, upstream summary/artifact handoffs between heterogeneous agents, one-command retry with a stronger agent/model, and `$attach <subtask>` to converse directly with any subtask's dedicated agent session.
+- **Mission Deck terminal TUI** (powered by `@mariozechner/pi-tui` differential rendering with native scrollback preservation): explicit mode switching (`Ctrl+K` / `$switch` between **Chat**, **Orchestrator**, and **Board**), interactive 3-tab Mission Board (`Ctrl+B`: **Tasks** / **Todos** / **Workers**), unified **Agent Plugin** layer (live `orc` process command control across `native`/`pi`/`acp` via loopback IPC + MCP bridge, plus hierarchical multi-level **Todos** step tree plugin), sage **Orchestrator** mode with persistent breakpoint checkpoints & cross-restart resume, framed composer dock with telemetry, `$` mode-aware command completion, `/` skill completion, `@path` mentions, `!`/`!!` local shell, `Ctrl+G` agent picker, `Ctrl+L` pure model picker, and `Ctrl+P` 4-section plan reviewer.
+- **Six-Role Specialist Pantheon (`harness + model` per role) & `@council` multi-model consensus**: bind persistent `native` / `pi` / `acp` + `model` combinations to **Orchestrator**, **Explorer** (readonly reconnaissance), **Oracle** (readonly strategic advisor/reviewer), **Council** (parallel multi-seat inquiry + Master synthesis), **Designer** (UI/UX), and **Fixer** (bounded coding). Invoke `@council <question>` or `@explorer` / `@oracle` / `@designer` / `@fixer` directly in Chat/Orchestrator (coexisting with `@path`), configure via `$role` or `orc role`, or let `Orchestrator` dispatch parallel background experts and `role:<id>` subtasks visible live in **Board → Workers**.
 - **No reinvented agent runtime**: `orc`'s own agent capabilities and ACP process pooling run directly on `harnix`. Non-TTY environments or `--plain` / `ORC_PLAIN_REPL=1` gracefully fall back to the lightweight readline REPL, and all `--json` scriptable subcommands remain 100% intact.
 
 ## Architecture
@@ -21,7 +21,7 @@ src/
 ├── domain/     Pure types, task state transitions, 4-section plan validator, DAG cycle/ready solver
 ├── adapters/   node:sqlite storage (WAL + migrations), 0600 secret store, HarnixBridge (native/pi/acp), scoped local tools
 ├── app/        DomainService, AgentService, ChatService, PlannerService, Orchestrator (DAG + handoff + takeover)
-└── cli/        Interactive chat REPL (/domain, /promote, /plan, /split, /assign, /run, /attach) + scriptable subcommands (--json)
+└── cli/        Interactive chat REPL ($domain, $promote, $plan, $split, $assign, $run, $attach) + scriptable subcommands (--json)
 ```
 
 ## Requirements
@@ -81,31 +81,31 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `Ctrl+O` | Expand or collapse thinking blocks, tool cards, shell outputs & multi-level Todo tree |
 | `Shift+Tab` | Cycle reasoning effort (`off` → `low` → `medium` → `high`, persisted) |
 | `Esc` | Close overlay or gracefully cancel active run (`AbortController`) |
-| `/` | Mode-aware slash-command autocomplete (merges workspace prompts & ACP commands) |
-| `$` | Universal `$skill` autocomplete (works at line start or inline) |
+| `$` | Mode-aware built-in command autocomplete (merges workspace prompts & ACP commands) |
+| `/` | Universal `/skill` autocomplete (works at line start or inline) |
 | `@role` / `@path` | Specialist role (`@council`, `@explorer`, `@oracle`, `@designer`, `@fixer`, `@orchestrator`) & fuzzy workspace file autocomplete |
 | `!<cmd>` / `!!<cmd>` | Run local shell command in current `cwd` (`!!` also injects output into next turn) |
 
-### Slash Commands
+### Built-in Commands
 
 | Command | Action |
 |---|---|
 | *(plain text)* | Converse in active mode (`Chat` with live `orc` command control, or `Orchestrator` sage lifecycle driver) |
-| `/switch [chat\|orchestrator\|board]` | Switch work mode (`Ctrl+K`) |
-| `/board [tasks\|todos\|workers]` | Open interactive Tasks / Todos / Workers board (`Ctrl+B`) |
-| `/sidebar [show\|hide\|toggle\|focus]` | Show, hide, or focus the right Task Sidebar (`Ctrl+T` / `Ctrl+R`) |
-| `/domain [list\|use <slug>\|new <slug> <name>]` | Switch or create isolated domains |
-| `/session [list\|use <id>\|new [title]]` / `/new [title]` | Browse, resume, or start conversation sessions (replaces `/sessions` + `/use`) |
-| `/task [list\|new [--tier ...]\|use <code>\|show\|policy\|status\|complete\|auto [on\|off]\|resume\|pause\|exit]` | Inspect, focus, adjust dynamic policy/state, toggle auto-tracking, pause, or breakpoint-resume tasks |
-| `/agent [native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
-| `/model [all\|refresh\|<id>]` | Select model for the active agent (`Ctrl+L`) |
-| `/role [list\|set <role> <spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master |
-| `/council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
-| `/provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
-| `/think [off\|low\|medium\|high]` / `/perm [readonly\|ask\|auto]` / `/output [standard\|minimal]` | Switch reasoning effort, tool permission mode, and reply output mode (`standard` default vs `minimal` key facts / decisions / questions & choices) live |
-| `/promote` · `/plan [show]` · `/revise` · `/approve` · `/split` · `/subtasks` · `/assign` · `/run` · `/attach` · `/done` · `/back` · `/retry` · `/logs` | Contextual Task/DAG manual controls (auto-surfaced in Orchestrator/Task mode; normally driven automatically by Orchestrator) |
-| `/context [list\|on\|off]` / `/prompt <name> [args]` / `/doctor` | Inspect workspace context/skills/prompts and run diagnostics |
-| `/expand` / `/clear` / `/help` / `/exit` | Toggle detail/todo expansion, clear feed, help, quit |
+| `$switch [chat\|orchestrator\|board]` | Switch work mode (`Ctrl+K`) |
+| `$board [tasks\|todos\|workers]` | Open interactive Tasks / Todos / Workers board (`Ctrl+B`) |
+| `$sidebar [show\|hide\|toggle\|focus]` | Show, hide, or focus the right Task Sidebar (`Ctrl+T` / `Ctrl+R`) |
+| `$domain [list\|use <slug>\|new <slug> <name>]` | Switch or create isolated domains |
+| `$session [list\|use <id>\|new [title]]` / `$new [title]` | Browse, resume, or start conversation sessions (replaces `$sessions` + `$use`) |
+| `$task [list\|new [--tier ...]\|use <code>\|show\|policy\|status\|complete\|auto [on\|off]\|resume\|pause\|exit]` | Inspect, focus, adjust dynamic policy/state, toggle auto-tracking, pause, or breakpoint-resume tasks |
+| `$agent [native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
+| `$model [all\|refresh\|<id>]` | Select model for the active agent (`Ctrl+L`) |
+| `$role [list\|set <role> <spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master |
+| `$council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
+| `$provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
+| `$think [off\|low\|medium\|high]` / `$perm [readonly\|ask\|auto]` / `$output [standard\|minimal]` | Switch reasoning effort, tool permission mode, and reply output mode (`standard` default vs `minimal` key facts / decisions / questions & choices) live |
+| `$promote` · `$plan [show]` · `$revise` · `$approve` · `$split` · `$subtasks` · `$assign` · `$run` · `$attach` · `$done` · `$back` · `$retry` · `$logs` | Contextual Task/DAG manual controls (auto-surfaced in Orchestrator/Task mode; normally driven automatically by Orchestrator) |
+| `$context [list\|on\|off]` / `$prompt <name> [args]` / `$doctor` | Inspect workspace context/skills/prompts and run diagnostics |
+| `$expand` / `$clear` / `$help` / `$exit` | Toggle detail/todo expansion, clear feed, help, quit |
 
 ## Scriptable CLI Subcommands
 

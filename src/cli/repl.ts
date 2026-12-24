@@ -82,7 +82,7 @@ export function createTerminalPermissionPrompt(
 }
 
 function renderSubtaskTable(subtasks: readonly Subtask[]): string {
-  if (subtasks.length === 0) return fmt.dim('(No subtasks yet — run /split)');
+  if (subtasks.length === 0) return fmt.dim('(No subtasks yet — run $split)');
   return renderTable(
     ['Key', 'Status', 'Depends', 'Agent + Model', 'Title'],
     subtasks.map((s) => [
@@ -160,7 +160,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         });
         return formatBinding(r.binding);
       } catch {
-        return '(unconfigured — run /agents or orc provider add)';
+        return '(unconfigured — run $agents or orc provider add)';
       }
     })();
 
@@ -176,7 +176,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         `${modeTag}  ` +
         `agent=${fmt.green(resolvedPreview)}  ` +
         `output=${outputMode === 'minimal' ? fmt.yellow(outputMode) : fmt.dim(outputMode)}\n` +
-        `${fmt.dim('Chat naturally, or use /help for task, plan, subtask & agent commands. /exit to quit.')}\n\n`,
+        `${fmt.dim('Chat naturally, or use $help for task, plan, subtask & agent commands. $exit to quit.')}\n\n`,
     );
   };
 
@@ -186,39 +186,39 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     process.stdout.write(
       [
         fmt.bold('Domain & General Chat:'),
-        '  /domain [list|use <slug>|new <slug> <name>]   Manage & switch domains',
-        '  /new [title]                                  New general chat session',
-        '  /sessions                                     List chat sessions in current domain',
-        '  /use <session-id>                             Resume a chat session',
-        '  /promote [title]                              Promote current chat into a structured task',
+        '  $domain [list|use <slug>|new <slug> <name>]   Manage & switch domains',
+        '  $new [title]                                  New general chat session',
+        '  $sessions                                     List chat sessions in current domain',
+        '  $use <session-id>                             Resume a chat session',
+        '  $promote [title]                              Promote current chat into a structured task',
         '',
         fmt.bold('Task & Structured Planning:'),
-        '  /task [list|new <title> :: <problem>|use <code>|show|exit]',
-        '  /plan                                         Generate 4-section structured plan',
-        '  /revise <feedback>                            Revise current plan into next version',
-        '  /approve                                      Approve current plan version',
-        '  /split                                        Split approved plan into DAG subtasks',
+        '  $task [list|new <title> :: <problem>|use <code>|show|exit]',
+        '  $plan                                         Generate 4-section structured plan',
+        '  $revise <feedback>                            Revise current plan into next version',
+        '  $approve                                      Approve current plan version',
+        '  $split                                        Split approved plan into DAG subtasks',
         '',
         fmt.bold('Heterogeneous Subtasks & Takeover:'),
-        '  /subtasks                                     List subtasks with dependencies & bindings',
-        '  /assign <key> <kind:id[@model]>               Bind distinct agent + model to a subtask',
-        '  /run [concurrency]                            Run DAG subtasks with handoff & approval',
-        '  /attach <key>                                 Attach directly to a subtask agent session',
-        '  /back                                         Return from subtask to task / chat',
-        '  /done [summary]                               Mark attached subtask completed',
-        '  /retry <key> [kind:id[@model]]                Retry a failed subtask (optionally new agent)',
-        '  /logs [key]                                   Show recent runs & events',
+        '  $subtasks                                     List subtasks with dependencies & bindings',
+        '  $assign <key> <kind:id[@model]>               Bind distinct agent + model to a subtask',
+        '  $run [concurrency]                            Run DAG subtasks with handoff & approval',
+        '  $attach <key>                                 Attach directly to a subtask agent session',
+        '  $back                                         Return from subtask to task / chat',
+        '  $done [summary]                               Mark attached subtask completed',
+        '  $retry <key> [kind:id[@model]]                Retry a failed subtask (optionally new agent)',
+        '  $logs [key]                                   Show recent runs & events',
         '',
         fmt.bold('Harness, Roles & Agents:'),
-        '  /role [list|set <role> <spec|inherit>|reset <role|all>|council ...]  Configure 6 specialist roles & Council seats',
-        '  /council <question> | @council <question>     Parallel multi-model consensus synthesis',
+        '  $role [list|set <role> <spec|inherit>|reset <role|all>|council ...]  Configure 6 specialist roles & Council seats',
+        '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
-        '  /agent <kind:id[@model]>                      Override agent+model in this REPL',
-        '  /perm [readonly|ask|auto]                     Switch tool permission mode (inherited by tasks)',
-        '  /output [standard|minimal]                    Switch reply output mode (default: standard)',
-        '  /agents                                       Show harnix engines, providers & ACP agents',
-        '  /probe [native|pi|acp]                        Probe harness health',
-        '  /help | /exit                                 Help / Quit',
+        '  $agent <kind:id[@model]>                      Override agent+model in this REPL',
+        '  $perm [readonly|ask|auto]                     Switch tool permission mode (inherited by tasks)',
+        '  $output [standard|minimal]                    Switch reply output mode (default: standard)',
+        '  $agents                                       Show harnix engines, providers & ACP agents',
+        '  $probe [native|pi|acp]                        Probe harness health',
+        '  $help | $exit                                 Help / Quit',
         '',
       ].join('\n'),
     );
@@ -258,14 +258,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       const trimmed = line.trim();
       if (!trimmed) continue;
 
-      if (trimmed === '/exit' || trimmed === '/quit') break;
-      if (trimmed === '/help') {
+      if (trimmed === '$exit' || trimmed === '$quit') break;
+      if (trimmed === '$help') {
         printHelp();
         continue;
       }
 
       try {
-        if (trimmed.startsWith('/domain')) {
+        if (trimmed.startsWith('$domain')) {
           const parts = trimmed.split(/\s+/u);
           const sub = parts[1] ?? 'list';
           if (sub === 'list') {
@@ -296,12 +296,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             const created = app.domains.create({ slug, name });
             process.stdout.write(`${fmt.green(`Created domain '${created.slug}'`)} (${created.name})\n\n`);
           } else {
-            process.stdout.write(`${fmt.yellow('Usage: /domain [list | use <slug> | new <slug> <name>]')}\n\n`);
+            process.stdout.write(`${fmt.yellow('Usage: $domain [list | use <slug> | new <slug> <name>]')}\n\n`);
           }
           continue;
         }
 
-        if (trimmed.startsWith('/new')) {
+        if (trimmed.startsWith('$new')) {
           const title = trimmed.slice(4).trim() || undefined;
           activeTask = undefined;
           attachedSubtask = undefined;
@@ -315,7 +315,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed === '/sessions') {
+        if (trimmed === '$sessions') {
           const sessions = app.chat.listChatSessions(domain.slug);
           process.stdout.write(
             `${renderTable(
@@ -332,7 +332,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/use ')) {
+        if (trimmed.startsWith('$use ')) {
           const targetId = trimmed.slice(5).trim();
           chatSession = app.chat.getSession(targetId);
           activeTask = undefined;
@@ -341,7 +341,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed === '/perm' || trimmed.startsWith('/perm ')) {
+        if (trimmed === '$perm' || trimmed.startsWith('$perm ')) {
           const arg = trimmed.slice(5).trim();
           if (!arg) {
             const nextIdx = (PERMISSION_MODES.indexOf(permissionMode) + 1) % PERMISSION_MODES.length;
@@ -360,7 +360,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/promote')) {
+        if (trimmed.startsWith('$promote')) {
           const title = trimmed.slice(8).trim() || undefined;
           activeTask = app.planner.promoteSessionToTask(chatSession.id, {
             ...(title ? { title } : {}),
@@ -370,12 +370,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           attachedSubtask = undefined;
           process.stdout.write(
             `${fmt.green(`Promoted chat to task ${activeTask.code}`)}: ${activeTask.title}\n` +
-              `${fmt.dim('Next: run /plan to generate a structured 4-section plan.')}\n\n`,
+              `${fmt.dim('Next: run $plan to generate a structured 4-section plan.')}\n\n`,
           );
           continue;
         }
 
-        if (trimmed.startsWith('/task')) {
+        if (trimmed.startsWith('$task')) {
           const rest = trimmed.slice(5).trim();
           if (!rest || rest === 'list') {
             const tasks = app.planner.listTasks(domain.slug);
@@ -392,7 +392,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                       t.title.slice(0, 44),
                     ]),
                   )}\n\n`
-                : `${fmt.dim('(No tasks in this domain — use /task new <title> :: <problem> or /promote)')}\n\n`,
+                : `${fmt.dim('(No tasks in this domain — use $task new <title> :: <problem> or $promote)')}\n\n`,
             );
           } else if (rest === 'exit') {
             activeTask = undefined;
@@ -400,7 +400,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             process.stdout.write(`${fmt.green(`Returned to general chat (${chatSession.id})`)}\n\n`);
           } else if (rest === 'show') {
             if (!activeTask) {
-              process.stdout.write(`${fmt.yellow('No active task selected. Use /task use <code>.')}\n\n`);
+              process.stdout.write(`${fmt.yellow('No active task selected. Use $task use <code>.')}\n\n`);
             } else {
               const ov = app.orchestrator.getOverview(activeTask.id);
               activeTask = ov.task;
@@ -429,7 +429,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 `${fmt.green(`Orchestrator auto task tracking set to ${next.autoTrackOrchestratorTasks ? 'on' : 'off'}`)}\n\n`,
               );
             } else {
-              process.stdout.write(`${fmt.yellow('Usage: /task auto [on|off]')}\n\n`);
+              process.stdout.write(`${fmt.yellow('Usage: $task auto [on|off]')}\n\n`);
             }
           } else if (rest.startsWith('policy ')) {
             if (!activeTask) {
@@ -517,15 +517,15 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             );
           } else {
             process.stdout.write(
-              `${fmt.yellow('Usage: /task [list | new <title> :: <problem> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | exit]')}\n\n`,
+              `${fmt.yellow('Usage: $task [list | new <title> :: <problem> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | exit]')}\n\n`,
             );
           }
           continue;
         }
 
-        if (trimmed === '/plan') {
+        if (trimmed === '$plan') {
           if (!activeTask) {
-            process.stdout.write(`${fmt.yellow('Select or create a task first (/task new or /promote).')}\n\n`);
+            process.stdout.write(`${fmt.yellow('Select or create a task first ($task new or $promote).')}\n\n`);
             continue;
           }
           const renderer = createStreamRenderer({
@@ -541,12 +541,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           renderer.flush();
           activeTask = res.task;
           process.stdout.write(
-            `${fmt.green(`Plan v${res.plan.version} ready for ${activeTask.code}`)} — review above, then /revise <feedback> or /approve.\n\n`,
+            `${fmt.green(`Plan v${res.plan.version} ready for ${activeTask.code}`)} — review above, then $revise <feedback> or $approve.\n\n`,
           );
           continue;
         }
 
-        if (trimmed.startsWith('/revise ')) {
+        if (trimmed.startsWith('$revise ')) {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -565,12 +565,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           renderer.flush();
           activeTask = res.task;
           process.stdout.write(
-            `${fmt.green(`Plan v${res.plan.version} updated for ${activeTask.code}`)} — run /approve when satisfied.\n\n`,
+            `${fmt.green(`Plan v${res.plan.version} updated for ${activeTask.code}`)} — run $approve when satisfied.\n\n`,
           );
           continue;
         }
 
-        if (trimmed === '/approve') {
+        if (trimmed === '$approve') {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -578,12 +578,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const res = app.planner.approvePlan(activeTask.id);
           activeTask = res.task;
           process.stdout.write(
-            `${fmt.green(`Approved Plan v${res.plan.version} for ${activeTask.code}`)} — next: /split\n\n`,
+            `${fmt.green(`Approved Plan v${res.plan.version} for ${activeTask.code}`)} — next: $split\n\n`,
           );
           continue;
         }
 
-        if (trimmed === '/split') {
+        if (trimmed === '$split') {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -596,12 +596,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           process.stdout.write(
             `${fmt.green(`Split ${activeTask.code} into ${res.subtasks.length} subtask(s):`)}\n` +
               `${renderSubtaskTable(res.subtasks)}\n` +
-              `${fmt.dim('Use /assign <key> <kind:id[@model]> to customize per-subtask agent+model, then /run.')}\n\n`,
+              `${fmt.dim('Use $assign <key> <kind:id[@model]> to customize per-subtask agent+model, then $run.')}\n\n`,
           );
           continue;
         }
 
-        if (trimmed === '/subtasks') {
+        if (trimmed === '$subtasks') {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -611,7 +611,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/assign ')) {
+        if (trimmed.startsWith('$assign ')) {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -620,7 +620,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const key = parts[1];
           const spec = parts[2];
           if (!key || !spec) {
-            process.stdout.write(`${fmt.yellow('Usage: /assign <subtask-key> <kind:id[@model]|inherit>')}\n\n`);
+            process.stdout.write(`${fmt.yellow('Usage: $assign <subtask-key> <kind:id[@model]|inherit>')}\n\n`);
             continue;
           }
           const parsedRole = parseRoleAssignReference(spec);
@@ -644,7 +644,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/run')) {
+        if (trimmed.startsWith('$run')) {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -684,7 +684,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/attach ')) {
+        if (trimmed.startsWith('$attach ')) {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -698,12 +698,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           attachedSubtask = sub;
           process.stdout.write(
             `${fmt.magenta(`Attached to ${activeTask.code}/${sub.key}`)} (${sub.title} | ${formatBinding(sub.binding)})\n` +
-              `${fmt.dim('Messages now go directly to this subtask agent. Use /done [summary] or /back to exit.')}\n\n`,
+              `${fmt.dim('Messages now go directly to this subtask agent. Use $done [summary] or $back to exit.')}\n\n`,
           );
           continue;
         }
 
-        if (trimmed === '/back') {
+        if (trimmed === '$back') {
           if (attachedSubtask) {
             attachedSubtask = undefined;
             process.stdout.write(`${fmt.green(`Returned to task ${activeTask?.code}`)}\n\n`);
@@ -714,12 +714,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/done')) {
+        if (trimmed.startsWith('$done')) {
           if (!activeTask || !attachedSubtask) {
-            process.stdout.write(`${fmt.yellow('Use /done while attached to a subtask (/attach <key>).')}\n\n`);
+            process.stdout.write(`${fmt.yellow('Use $done while attached to a subtask ($attach <key>).')}\n\n`);
             continue;
           }
-          const summary = trimmed.slice(5).trim() || 'Completed interactively via /attach.';
+          const summary = trimmed.slice(5).trim() || 'Completed interactively via $attach.';
           attachedSubtask = app.orchestrator.markSubtaskCompleted(
             activeTask.id,
             attachedSubtask.key,
@@ -732,7 +732,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/retry ')) {
+        if (trimmed.startsWith('$retry ')) {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -741,7 +741,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const key = parts[1];
           const newSpec = parts[2];
           if (!key) {
-            process.stdout.write(`${fmt.yellow('Usage: /retry <subtask-key> [kind:id[@model]]')}\n\n`);
+            process.stdout.write(`${fmt.yellow('Usage: $retry <subtask-key> [kind:id[@model]]')}\n\n`);
             continue;
           }
           const renderer = createStreamRenderer({
@@ -762,7 +762,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/logs')) {
+        if (trimmed.startsWith('$logs')) {
           if (!activeTask) {
             process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
             continue;
@@ -787,21 +787,21 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/agent ')) {
+        if (trimmed.startsWith('$agent ')) {
           const spec = trimmed.slice(7).trim();
           bindingOverride = parseBindingSpec(spec, { permissionMode });
           process.stdout.write(`${fmt.green(`Agent override set to ${formatBinding(bindingOverride)}`)}\n\n`);
           continue;
         }
 
-        if (trimmed === '/output' || trimmed.startsWith('/output ')) {
+        if (trimmed === '$output' || trimmed.startsWith('$output ')) {
           const arg = trimmed.slice(7).trim();
           if (!arg) {
             outputMode = toggleOutputMode(outputMode);
           } else {
             const parsed = parseOutputMode(arg);
             if (!parsed) {
-              process.stdout.write(`${fmt.yellow('Usage: /output [standard | minimal]')}\n\n`);
+              process.stdout.write(`${fmt.yellow('Usage: $output [standard | minimal]')}\n\n`);
               continue;
             }
             outputMode = parsed;
@@ -813,7 +813,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed === '/agents') {
+        if (trimmed === '$agents') {
           const settings = app.agents.getHarnixSettings();
           const providers = app.agents.listProviders();
           const acpEntries = Object.values(settings.acp.agents);
@@ -827,7 +827,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/probe')) {
+        if (trimmed.startsWith('$probe')) {
           const kindArg = trimmed.split(/\s+/u)[1] as 'native' | 'pi' | 'acp' | undefined;
           const res = await withWorking(() =>
             app.agents.probe({
@@ -841,7 +841,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed.startsWith('/role') || trimmed === '/roles') {
+        if (trimmed.startsWith('$role') || trimmed === '$roles') {
           const tokens = trimmed.split(/\s+/u).slice(1);
           const sub = (tokens[0] ?? 'list').toLowerCase();
           if (sub === 'list' || sub === 'ls') {
@@ -902,13 +902,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             }
           } else {
             process.stdout.write(
-              `${fmt.yellow('Usage: /role [list | set <role> <spec|inherit> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
+              `${fmt.yellow('Usage: $role [list | set <role> <spec|inherit> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
             );
           }
           continue;
         }
 
-        if (trimmed.startsWith('/council ')) {
+        if (trimmed.startsWith('$council ')) {
           const q = trimmed.slice(9).trim();
           const renderer = createStreamRenderer({
             ...(options.showThinking ? { showThinking: true } : {}),

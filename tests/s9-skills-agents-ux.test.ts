@@ -305,15 +305,23 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
     expect(collisions).toHaveLength(1);
     expect(collisions[0]?.name).toBe('repo-guide');
 
-    // Explicit $skill resolution expands known skills only and ignores $HOME / $PATH / $100
+    // Explicit /skill resolution expands known skills only and ignores file paths & unknown tokens
     const resolved = await resolveSkillReferences(
       subDir,
-      'Please run $global-audit with $HOME and $100 budget',
+      'Please run /global-audit on /usr/bin and /unknown-token with $HOME',
       { skills },
     );
     expect(resolved.references.map((r) => r.skill.name)).toEqual(['global-audit']);
     expect(resolved.augmentedInput).toContain('<activated_skill name="global-audit"');
     expect(resolved.augmentedInput).toContain('Check secrets carefully.');
+
+    // Even when a skill happens to share a name with a leading path segment, `/repo-guide/foo` is NOT expanded
+    const pathCollision = await resolveSkillReferences(
+      subDir,
+      'Inspect /repo-guide/README.md without triggering skill',
+      { skills },
+    );
+    expect(pathCollision.references).toEqual([]);
   });
 
   it('allows read_file/list_dir on discovered skill roots (read-only) while keeping write_file locked to cwd', async () => {
@@ -384,7 +392,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
     expect(writeSkill.content).toContain('escapes workspace root');
   });
 
-  it('loads AGENTS.md + universal skills for native & pi, and universal skills + multi-turn $skill for real ACP', async () => {
+  it('loads AGENTS.md + universal skills for native & pi, and universal skills + multi-turn /skill for real ACP', async () => {
     const projectDir = await makeTempDir('orc-s9-real-proj-');
     const fakeHome = await makeTempDir('orc-s9-real-home-');
     const acpLogFile = path.join(projectDir, 'acp-prompts.jsonl');
@@ -444,7 +452,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       const nativeSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
       const nativeRes = await app.chat.sendMessage({
         sessionId: nativeSession.id,
-        input: '$code-audit inspect src/index.ts',
+        input: '/code-audit inspect src/index.ts',
         overrideBinding: { harnessKind: 'native', providerId: 'mock-openai', model: 'gpt-mock' },
       });
       expect(nativeRes.activatedSkills).toEqual(['code-audit']);
@@ -460,14 +468,14 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Persisted SQLite history stays clean (does not embed expanded SKILL.md body)
       const storedNativeMsgs = app.chat.listMessages(nativeSession.id);
-      expect(storedNativeMsgs[0]?.content).toBe('$code-audit inspect src/index.ts');
+      expect(storedNativeMsgs[0]?.content).toBe('/code-audit inspect src/index.ts');
       expect(storedNativeMsgs[0]?.content).not.toContain('AUDIT_SKILL_INSTRUCTIONS_V1');
 
       // 2. Built-in Pi harness: also receives AGENTS.md + <available_skills> + <activated_skill>
       const piSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
       await app.chat.sendMessage({
         sessionId: piSession.id,
-        input: '$code-audit check pi path',
+        input: '/code-audit check pi path',
         overrideBinding: { harnessKind: 'pi', providerId: 'mock-openai', model: 'gpt-mock' },
       });
 
@@ -483,7 +491,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // 3. Real ACP harness across 2 turns:
       //    Turn 1 receives <available_skills> without duplicating workspace AGENTS.md
-      //    Turn 2 (historyReplayed === true) still receives full <activated_skill> on explicit $code-audit
+      //    Turn 2 (historyReplayed === true) still receives full <activated_skill> on explicit /code-audit
       const acpSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
       await app.chat.sendMessage({
         sessionId: acpSession.id,
@@ -492,7 +500,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       });
       await app.chat.sendMessage({
         sessionId: acpSession.id,
-        input: '$code-audit review second turn',
+        input: '/code-audit review second turn',
         overrideBinding: { harnessKind: 'acp', acpAgentId: 'capture-acp' },
       });
 
@@ -515,7 +523,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
     }
   });
 
-  it('triggers / for commands only and $ for skills at start & inline, avoids early Enter submit, colors skill tokens in composer & feed, and supports /skill fallback', async () => {
+  it('triggers $ for commands only and / for skills at start & inline, avoids early Enter submit for skills, submits $cmd on Enter, colors skill tokens in composer & feed, and resolves direct /skill input', async () => {
     const projectDir = await makeTempDir('orc-s9-tui-proj-');
     const fakeHome = await makeTempDir('orc-s9-tui-home-');
 
@@ -553,70 +561,81 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       const runPromise = ctrl.run();
       await ctrl.refreshWorkspaceAndDiagnostics();
 
-      // 0. Leading `/` lists built-in commands ONLY (never mixes in `$skill` items)
-      term.sendInput('/');
+      // 0. Leading `$` lists built-in commands ONLY (never mixes in `/skill` items)
+      term.sendInput('$');
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
-      const slashPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
-      expect(slashPopup).toContain('switch');
-      expect(slashPopup).not.toContain('$code-audit');
-      expect(slashPopup).not.toContain('[Skill:');
+      const cmdPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(cmdPopup).toContain('switch');
+      expect(cmdPopup).not.toContain('/code-audit');
+      expect(cmdPopup).not.toContain('[Skill:');
 
-      // Typing `/code-a` finds no command and closes autocomplete rather than showing skills
+      // Typing `$code-a` finds no command and closes autocomplete rather than showing skills
       for (const ch of 'code-a') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
-      // 1. Leading `$` opens skills list ONLY (excludes built-in commands)
-      term.sendInput('$');
+      // `$switch ` triggers argument completion automatically and Tab applies `orchestrator`
+      for (const ch of '$switch o') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      const argPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(argPopup).toContain('orchestrator');
+      term.sendInput('\t');
+      await waitTick();
+      expect(ctrl.composer.editor.getText()).toBe('$switch orchestrator');
+      ctrl.composer.editor.setText('');
+
+      // 1. Leading `/` opens skills list ONLY (excludes built-in commands)
+      term.sendInput('/');
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const allSkillsPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
-      expect(allSkillsPopup).toContain('$proj-helper');
-      expect(allSkillsPopup).toContain('$code-audit');
+      expect(allSkillsPopup).toContain('/proj-helper');
+      expect(allSkillsPopup).toContain('/code-audit');
       expect(allSkillsPopup).not.toContain('switch');
 
-      // Filtering `$code-a` + pressing Enter applies `$code-audit ` WITHOUT submitting
+      // Filtering `/code-a` + pressing Enter applies `/code-audit ` WITHOUT submitting
       for (const ch of 'code-a') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const popupPlain = stripAnsi(ctrl.composer.render(120).join('\n'));
-      expect(popupPlain).toContain('$code-audit');
+      expect(popupPlain).toContain('/code-audit');
       expect(popupPlain).toContain('[Skill:global]');
 
       // Press Enter to select the highlighted skill
       term.sendInput('\r');
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
-      expect(ctrl.composer.editor.getText()).toBe('$code-audit ');
+      expect(ctrl.composer.editor.getText()).toBe('/code-audit ');
       expect(captured).toHaveLength(0); // Did NOT prematurely submit!
 
-      // Composer renders `$code-audit` with distinct vivid fuchsia ANSI color & valid width
+      // Composer renders `/code-audit` with distinct vivid fuchsia ANSI color & valid width
       const composerLines = ctrl.composer.render(120);
       for (const line of composerLines) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(120);
       }
       const rawComposer = composerLines.join('\n');
-      expect(rawComposer).toContain('\x1b[38;2;232;121;249m$code-audit\x1b[39m');
+      expect(rawComposer).toContain('\x1b[38;2;232;121;249m/code-audit\x1b[39m');
 
-      // 2. Inline `/` does NOT open skill completion; inline `$` filters universal skills & Tab applies `$proj-helper `
-      for (const ch of '再配合 /proj') term.sendInput(ch);
+      // 2. Inline `$` does NOT open completion; inline `/` filters universal skills & Tab applies `/proj-helper `
+      for (const ch of '再配合 $proj') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
 
-      // Replace `/proj` with `$proj`
+      // Replace `$proj` with `/proj`
       for (let i = 0; i < 5; i += 1) term.sendInput('\x7f');
-      for (const ch of '$proj') term.sendInput(ch);
+      for (const ch of '/proj') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const inlinePopup = stripAnsi(ctrl.composer.render(120).join('\n'));
-      expect(inlinePopup).toContain('$proj-helper');
+      expect(inlinePopup).toContain('/proj-helper');
       expect(inlinePopup).not.toContain('clear'); // Built-in commands excluded
 
       term.sendInput('\t');
       await waitTick();
-      expect(ctrl.composer.editor.getText()).toBe('$code-audit 再配合 $proj-helper ');
+      expect(ctrl.composer.editor.getText()).toBe('/code-audit 再配合 /proj-helper ');
 
       // Both skills are colored in the composer without breaking CJK width bounds
       const twoSkillLines = ctrl.composer.render(120);
@@ -624,11 +643,11 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
         expect(visibleWidth(line)).toBeLessThanOrEqual(120);
       }
       const twoSkillRaw = twoSkillLines.join('\n');
-      expect(twoSkillRaw).toContain('\x1b[38;2;232;121;249m$code-audit\x1b[39m');
-      expect(twoSkillRaw).toContain('\x1b[38;2;232;121;249m$proj-helper\x1b[39m');
+      expect(twoSkillRaw).toContain('\x1b[38;2;232;121;249m/code-audit\x1b[39m');
+      expect(twoSkillRaw).toContain('\x1b[38;2;232;121;249m/proj-helper\x1b[39m');
 
-      // Submit the composed message (with $HOME untouched and not falsely triggering completion)
-      for (const ch of '检查 $HOME') term.sendInput(ch);
+      // Submit the composed message (with /usr/bin and $HOME untouched and not falsely triggering completion)
+      for (const ch of '检查 /usr/bin $HOME') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       term.sendInput('\r');
@@ -642,18 +661,31 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Feed displays activated skill badge and colored skill tokens in user message
       const feedRaw = ctrl.feed.render(120).join('\n');
-      expect(feedRaw).toContain('\x1b[38;2;232;121;249m$code-audit\x1b[39m');
-      expect(feedRaw).toContain('\x1b[38;2;232;121;249m$proj-helper\x1b[39m');
+      expect(feedRaw).toContain('\x1b[38;2;232;121;249m/code-audit\x1b[39m');
+      expect(feedRaw).toContain('\x1b[38;2;232;121;249m/proj-helper\x1b[39m');
+      expect(feedRaw).not.toContain('\x1b[38;2;232;121;249m/usr\x1b[39m');
       expect(feedRaw).not.toContain('\x1b[38;2;232;121;249m$HOME\x1b[39m');
 
-      // 3. Built-in slash command `/clear` + Enter still submits immediately
-      for (const ch of '/clear') term.sendInput(ch);
+      // 3. Built-in command `$clear` + Enter still submits immediately
+      for (const ch of '$clear') term.sendInput(ch);
       await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       term.sendInput('\r');
       await waitTick(40);
       expect(ctrl.feed.getItems()).toHaveLength(0);
 
-      // 4. Esc closes `$` completion cleanly; Backspace from `$zzz` back to `$` reopens it
+      // 4. Esc closes `/` skill & `$` command completion cleanly; Backspace from `/zzz` or `$zzz` reopens it
+      for (const ch of '/zzz') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
+      for (let i = 0; i < 3; i += 1) term.sendInput('\x7f');
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      term.sendInput('\x1b');
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
+      ctrl.composer.editor.setText('');
+
       for (const ch of '$zzz') term.sendInput(ch);
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
@@ -671,10 +703,16 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
-      // 6. Direct `/<skill-name> ...` fallback invokes the skill instead of Unknown command
+      // 6. Direct `/<skill-name> ...` invokes the skill directly via chat turn
       await ctrl.handleSubmit('/code-audit 快速审查');
       expect(captured).toHaveLength(2);
       expect(captured[1]!.input).toContain('CODE_AUDIT_BODY');
+
+      // 7. Unknown `$cmd` reports clear built-in command hint pointing to `$` commands and `/` skills
+      await ctrl.handleSubmit('$nonexistent-cmd');
+      const unknownFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(unknownFeed).toContain("Unknown command '$nonexistent-cmd'");
+      expect(unknownFeed).toContain('Type $ for commands, / for skills, or $help');
 
       ctrl.stop();
       await runPromise;
@@ -686,22 +724,23 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
   it('preserves hardware cursor marker, reverse-video cursor cell, CJK width and NO_COLOR in highlightSkillTokensInEditorLine', () => {
     const known = new Set(['taskrail', 'way2fix']);
 
-    // Cursor placed right on 't' inside `$taskrail`
-    const lineWithCursor = `中文 $${CURSOR_MARKER}\x1b[7mt\x1b[0maskrail 和 $HOME`;
+    // Cursor placed right on 't' inside `/taskrail`
+    const lineWithCursor = `中文 /${CURSOR_MARKER}\x1b[7mt\x1b[0maskrail 和 /taskrail/sub 与 /unknown`;
     const highlighted = highlightSkillTokensInEditorLine(lineWithCursor, known);
 
     expect(highlighted).toContain(CURSOR_MARKER);
     expect(highlighted).toContain('\x1b[7m\x1b[1m\x1b[38;2;232;121;249mt\x1b[39m\x1b[22m\x1b[0m');
-    expect(highlighted).toContain('\x1b[38;2;232;121;249m$\x1b[39m');
+    expect(highlighted).toContain('\x1b[38;2;232;121;249m/\x1b[39m');
     expect(highlighted).toContain('\x1b[38;2;232;121;249maskrail\x1b[39m');
-    expect(highlighted).not.toContain('\x1b[38;2;232;121;249m$HOME');
+    expect(highlighted).not.toContain('\x1b[38;2;232;121;249m/taskrail\x1b[39m/sub');
+    expect(highlighted).not.toContain('\x1b[38;2;232;121;249m/unknown');
     expect(visibleWidth(highlighted)).toBe(visibleWidth(lineWithCursor));
     expect(stripAnsi(highlighted)).toBe(stripAnsi(lineWithCursor));
 
     // Respects NO_COLOR
     process.env['NO_COLOR'] = '1';
-    const noColorOut = highlightSkillTokensInEditorLine(`$taskrail \x1b[7m \x1b[0m`, known);
+    const noColorOut = highlightSkillTokensInEditorLine(`/taskrail \x1b[7m \x1b[0m`, known);
     expect(noColorOut).not.toContain('\x1b[38;2;');
-    expect(visibleWidth(noColorOut)).toBe(visibleWidth(`$taskrail \x1b[7m \x1b[0m`));
+    expect(visibleWidth(noColorOut)).toBe(visibleWidth(`/taskrail \x1b[7m \x1b[0m`));
   });
 });

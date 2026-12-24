@@ -487,23 +487,23 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       // 2. In TUI, switch to /perm auto -> create tasks via /task new, /promote & auto-tracking
       const term = new MemoryTerminal(130, 32);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
-      await ctrl.handleSubmit('/perm auto');
+      await ctrl.handleSubmit('$perm auto');
       expect(ctrl.getPermissionMode()).toBe('auto');
       expect(app.getUiPreferences().permissionMode).toBe('auto');
 
       // Manual /task new inherits 'auto'
-      await ctrl.handleSubmit('/task new --tier simple Auto Task :: Execute with auto');
+      await ctrl.handleSubmit('$task new --tier simple Auto Task :: Execute with auto');
       const autoTask = ctrl.getActiveTask()!;
       expect(autoTask.permissionMode).toBe('auto');
 
       // /promote inherits 'auto'
-      await ctrl.handleSubmit('/switch chat');
-      await ctrl.handleSubmit('/promote Promoted Auto Task');
+      await ctrl.handleSubmit('$switch chat');
+      await ctrl.handleSubmit('$promote Promoted Auto Task');
       const promotedTask = ctrl.getActiveTask()!;
       expect(promotedTask.permissionMode).toBe('auto');
 
       // Auto-created long-horizon task in Orchestrator inherits 'auto'
-      await ctrl.handleSubmit('/task exit');
+      await ctrl.handleSubmit('$task exit');
       await ctrl.handleSubmit(
         '请帮我分步骤重构整个订单结算模块：先调研现有表结构，再设计状态机与并发控制方案，最后补齐回归测试并验证。',
       );
@@ -513,9 +513,9 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
 
       // 3. Switch to /perm ask, create Ask Task, then switch back to Auto Task via sidebar:
       //    per D-1, TUI keeps current 'ask' permission mode (does not silently escalate to 'auto').
-      await ctrl.handleSubmit('/perm ask');
+      await ctrl.handleSubmit('$perm ask');
       expect(ctrl.getPermissionMode()).toBe('ask');
-      await ctrl.handleSubmit('/task new --tier simple Ask Task :: Execute with ask');
+      await ctrl.handleSubmit('$task new --tier simple Ask Task :: Execute with ask');
       const askTask = ctrl.getActiveTask()!;
       expect(askTask.permissionMode).toBe('ask');
 
@@ -561,20 +561,20 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
         objective: 'Inspect code',
         dependsOn: ['S2'],
       });
-      await ctrl.handleSubmit('/assign S1 native:openai@gpt-4o');
-      await ctrl.handleSubmit('/assign S2 role:fixer');
-      await ctrl.handleSubmit('/assign S3 role:explorer');
+      await ctrl.handleSubmit('$assign S1 native:openai@gpt-4o');
+      await ctrl.handleSubmit('$assign S2 role:fixer');
+      await ctrl.handleSubmit('$assign S3 role:explorer');
 
       // S1 binding must NOT freeze permissionMode='ask'
       const s1AfterAssign = app.orchestrator.listSubtasks(autoTask.code).find((s) => s.key === 'S1')!;
       expect(s1AfterAssign.binding?.permissionMode).toBeUndefined();
 
       // Now switch to /perm auto and run DAG -> S1 and S2 inherit 'auto', S3 stays hard 'readonly'
-      await ctrl.handleSubmit('/perm auto');
+      await ctrl.handleSubmit('$perm auto');
       expect(app.planner.getTask(autoTask.code).permissionMode).toBe('auto');
 
       bridge.calls.length = 0;
-      await ctrl.handleSubmit('/run');
+      await ctrl.handleSubmit('$run');
       const perms = bridge.calls.map((c) => c.binding.permissionMode);
       expect(perms).toEqual(['auto', 'auto', 'readonly']);
 

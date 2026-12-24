@@ -742,7 +742,7 @@ export class DelegationService {
       }
       if (seatResults.length === 1) {
         allWarnings.push(
-          `Council preset '${plan.preset}' has only 1 enabled seat; add more seats with '/role council add' for stronger multi-model consensus.`,
+          `Council preset '${plan.preset}' has only 1 enabled seat; add more seats with '$role council add' for stronger multi-model consensus.`,
         );
       }
 

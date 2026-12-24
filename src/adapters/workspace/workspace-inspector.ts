@@ -49,7 +49,7 @@ const MAX_SKILL_TOTAL_BYTES = 64 * 1024;
 const MAX_SKILLS_INDEX_BYTES = 12 * 1024;
 const MAX_ANCESTOR_DEPTH = 6;
 
-export const SKILL_INVOKE_PREFIX = '$';
+export const SKILL_INVOKE_PREFIX = '/';
 
 export interface GitWorkspaceStatus {
   readonly branch: string;
@@ -514,21 +514,24 @@ export function formatAvailableSkillsPrompt(
   }
 
   if (omitted > 0) {
-    lines.push(`- ... (${omitted} more skill(s) omitted due to index budget; invoke explicitly with $${'<skill-name>'})`);
+    lines.push(
+      `- ... (${omitted} more skill(s) omitted due to index budget; invoke explicitly with ${SKILL_INVOKE_PREFIX}<skill-name>)`,
+    );
   }
   lines.push('</available_skills>');
   return lines.join('\n');
 }
 
 /**
- * Extracts deduplicated `$skill-name` tokens from user text (optionally restricted to known skill names).
- * Only matches `$` at start-of-line or preceded by whitespace / `(`.
+ * Extracts deduplicated `/skill-name` tokens from user text (optionally restricted to known skill names).
+ * Only matches `/` at start-of-line or preceded by whitespace / `(` / `（`, and rejects path segments
+ * immediately followed by another `/` (e.g. `/usr/bin`).
  */
 export function extractSkillMentionNames(
   input: string,
   knownSkillNames?: ReadonlySet<string>,
 ): string[] {
-  const tokenRegex = /(?:^|[\s(])\$([A-Za-z0-9][A-Za-z0-9_.:-]*)/gu;
+  const tokenRegex = /(?:^|[\s(（])\/([A-Za-z0-9][A-Za-z0-9_.:-]*)(?!\/)/gu;
   const names: string[] = [];
   const seen = new Set<string>();
   let match: RegExpExecArray | null;
@@ -543,9 +546,9 @@ export function extractSkillMentionNames(
 }
 
 /**
- * Resolves explicit `$skill-name` invocations in user input against discovered universal skills.
- * Only tokens matching a discovered skill name are expanded, so shell vars like `$HOME` or `$PATH`
- * are untouched.
+ * Resolves explicit `/skill-name` invocations in user input against discovered universal skills.
+ * Only tokens matching a discovered skill name are expanded, so file paths like `/usr/bin` or
+ * unknown `/tokens` are untouched.
  */
 export async function resolveSkillReferences(
   cwd: string,
@@ -589,7 +592,7 @@ export async function resolveSkillReferences(
 
     if (totalBytes >= MAX_SKILL_TOTAL_BYTES) {
       warnings.push(
-        `Skipped $${skill.name}: total activated skill budget (${MAX_SKILL_TOTAL_BYTES} bytes) reached`,
+        `Skipped ${SKILL_INVOKE_PREFIX}${skill.name}: total activated skill budget (${MAX_SKILL_TOTAL_BYTES} bytes) reached`,
       );
       continue;
     }
@@ -602,7 +605,9 @@ export async function resolveSkillReferences(
       const content = slice.toString('utf8');
       totalBytes += slice.byteLength;
       if (truncated) {
-        warnings.push(`Skill $${skill.name} truncated from ${buf.byteLength} to ${allowedBytes} bytes`);
+        warnings.push(
+          `Skill ${SKILL_INVOKE_PREFIX}${skill.name} truncated from ${buf.byteLength} to ${allowedBytes} bytes`,
+        );
       }
       references.push({
         rawToken: `${SKILL_INVOKE_PREFIX}${skill.name}`,
@@ -613,7 +618,7 @@ export async function resolveSkillReferences(
       });
     } catch (err) {
       warnings.push(
-        `Failed to load skill $${skill.name} (${skill.displayPath}): ${
+        `Failed to load skill ${SKILL_INVOKE_PREFIX}${skill.name} (${skill.displayPath}): ${
           err instanceof Error ? err.message : String(err)
         }`,
       );

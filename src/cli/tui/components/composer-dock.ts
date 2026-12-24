@@ -8,11 +8,14 @@ import {
   type Focusable,
   type TUI,
 } from '@mariozechner/pi-tui';
+import { SKILL_INVOKE_PREFIX } from '../../../adapters/workspace/workspace-inspector.js';
 import { ROLE_MENTION_NAMES } from '../../../domain/role-mentions.js';
 import type { OutputMode, PermissionMode, ReasoningEffort } from '../../../domain/types.js';
 import {
+  extractCommandArgumentContext,
+  extractCommandTriggerContext,
   extractSkillTriggerContext,
-  extractSlashTriggerContext,
+  isCommandAutocompleteItem,
   isRoleAutocompleteItem,
   isSkillAutocompleteItem,
 } from '../commands.js';
@@ -32,7 +35,7 @@ const BORDER_SENTINEL = '\u0000ORC_BORDER\u0000';
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 // eslint-disable-next-line no-control-regex
 const ESCAPE_OR_CURSOR_REGEX = /\x1b_[^\x07]*\x07|\x1b\[7m([\s\S]*?)\x1b\[0m|\x1b\[[0-9;?]*[A-Za-z]/gu;
-const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(])(\$[A-Za-z0-9][A-Za-z0-9_.:-]*)/gu;
+const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?!\/)/gu;
 const ROLE_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(@[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)/gu;
 
 interface PiEditorInternalAccess {
@@ -60,7 +63,7 @@ function findTokenHighlightRanges(
 ): HighlightRange[] {
   const ranges: HighlightRange[] = [];
 
-  if (knownSkillNames.size > 0 && plain.includes('$')) {
+  if (knownSkillNames.size > 0 && plain.includes(SKILL_INVOKE_PREFIX)) {
     SKILL_TOKEN_MATCH_REGEX.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = SKILL_TOKEN_MATCH_REGEX.exec(plain)) !== null) {
@@ -99,7 +102,7 @@ function styleTokenKind(kind: 'skill' | 'role', text: string): string {
 }
 
 /**
- * Highlights known `$skill-name` and `@role` tokens inside a plain (un-styled) text line.
+ * Highlights known `/skill-name` and `@role` tokens inside a plain (un-styled) text line.
  */
 export function highlightSkillTokensInPlainText(
   text: string,
@@ -126,7 +129,7 @@ export function highlightSkillTokensInPlainText(
 }
 
 /**
- * Highlights known `$skill-name` and `@role` tokens in a rendered pi-tui Editor line while preserving
+ * Highlights known `/skill-name` and `@role` tokens in a rendered pi-tui Editor line while preserving
  * hardware cursor markers (APC `\x1b_pi:c\x07`), reverse-video cursor cells (`\x1b[7m...\x1b[0m`),
  * and exact visible column widths across ASCII and CJK text.
  */
@@ -134,7 +137,7 @@ export function highlightSkillTokensInEditorLine(
   renderedLine: string,
   knownSkillNames: ReadonlySet<string>,
 ): string {
-  const hasSkill = knownSkillNames.size > 0 && renderedLine.includes('$');
+  const hasSkill = knownSkillNames.size > 0 && renderedLine.includes(SKILL_INVOKE_PREFIX);
   const hasRole = renderedLine.includes('@');
   if (!hasSkill && !hasRole) {
     return renderedLine;
@@ -293,7 +296,7 @@ function formatOutputMode(mode: OutputMode): string {
 /**
  * Framed Mission Composer Dock: embeds mode/agent/effort/permission into the
  * rounded top border and cwd/git/token/telemetry into the bottom border,
- * wrapping pi-tui's Editor (multiline, bracketed paste, IME cursor, / cmds, $ skills, @ files).
+ * wrapping pi-tui's Editor (multiline, bracketed paste, IME cursor, $ cmds, / skills, @ files).
  */
 export class ComposerDockComponent implements Component, Focusable {
   readonly editor: Editor;
@@ -350,28 +353,35 @@ export class ComposerDockComponent implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    // Prevent pi-tui Editor's default Enter fall-through submit when confirming a skill/role completion:
-    // selecting a skill replaces `$query` with `$skill-name ` and keeps focus in the editor.
+    // Control Enter confirmation when autocomplete is open:
+    // - skill/role items replace `/query` or `@query` with `/skill-name ` / `@role ` without submitting
+    // - command items replace `$query` with `$cmd ` and submit immediately (matching pi-tui's command UX)
     if (this.editor.isShowingAutocomplete() && getKeybindings().matches(data, 'tui.select.confirm')) {
       const selected = this.getSelectedAutocompleteItem();
       if (isSkillAutocompleteItem(selected) || isRoleAutocompleteItem(selected)) {
         this.editor.handleInput('\t');
         return;
       }
+      if (isCommandAutocompleteItem(selected)) {
+        this.editor.handleInput('\t');
+        this.editor.handleInput(data);
+        return;
+      }
     }
 
     this.editor.handleInput(data);
 
-    // Enable `$` skill completion at line start, inline (after whitespace / `(` / `（`), and on
-    // subsequent lines (plus `/` command retriggering at line start), since pi-tui's stock Editor
-    // only auto-triggers `/`, `@`, and `#`.
+    // Enable `$` built-in command completion (name + argument) at line start and `/` skill
+    // completion at line start, inline (after whitespace / `(` / `（`), and on subsequent lines,
+    // since pi-tui's stock Editor only auto-triggers `/`, `@`, and `#`.
     if (!this.editor.isShowingAutocomplete() && isAutocompleteRetriggerKey(data)) {
       const cursor = this.editor.getCursor();
       const lines = this.editor.getLines();
       const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
-      const slashCtx = extractSlashTriggerContext(cursor.line, textBeforeCursor);
+      const cmdCtx = extractCommandTriggerContext(cursor.line, textBeforeCursor);
+      const cmdArgCtx = extractCommandArgumentContext(cursor.line, textBeforeCursor);
       const skillCtx = extractSkillTriggerContext(textBeforeCursor);
-      if ((slashCtx && slashCtx.atLineStart) || (skillCtx && this.skillNames.size > 0)) {
+      if ((cmdCtx && cmdCtx.atLineStart) || cmdArgCtx !== null || (skillCtx && this.skillNames.size > 0)) {
         this.triggerAutocomplete();
       }
     }
@@ -483,8 +493,8 @@ export class ComposerDockComponent implements Component, Focusable {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
           const hint = palette.faint(
             this.status.busy
-              ? 'Queue next message or run config /cmd (/perm, /think, /output…)'
-              : 'Ask anything · / cmds · $ skills · @ role/file · ! shell',
+              ? 'Queue next message or run config $cmd ($perm, $think, $output…)'
+              : 'Ask anything · $ cmds · / skills · @ role/file · ! shell',
           );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {

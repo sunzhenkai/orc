@@ -118,34 +118,34 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
 
     // Config-modifying commands: immediate + affectsNextTurn
     for (const cmd of [
-      '/perm',
-      '/perm auto',
-      '/think',
-      '/think high',
-      '/output',
-      '/output minimal',
-      '/context on',
-      '/context off',
-      '/engine',
-      '/engine pi',
-      '/model gpt-4.1',
-      '/model native:openai@gpt-4o',
-      '/agent native',
-      '/agent pi',
-      '/agent acp:antigravity@gemini-4-neon',
-      '/agent codex',
-      '/provider use openai',
-      '/provider enable openai',
-      '/provider disable openai',
-      '/provider remove openai',
-      '/role set explorer native:openai@gpt-4o',
-      '/role reset explorer',
-      '/role council preset fast',
-      '/role council master native:openai@gpt-4o',
-      '/role council add arch native:openai@gpt-4o',
-      '/role council remove arch',
-      '/role council clear',
-      '/assign S1 native:openai@gpt-4o',
+      '$perm',
+      '$perm auto',
+      '$think',
+      '$think high',
+      '$output',
+      '$output minimal',
+      '$context on',
+      '$context off',
+      '$engine',
+      '$engine pi',
+      '$model gpt-4.1',
+      '$model native:openai@gpt-4o',
+      '$agent native',
+      '$agent pi',
+      '$agent acp:antigravity@gemini-4-neon',
+      '$agent codex',
+      '$provider use openai',
+      '$provider enable openai',
+      '$provider disable openai',
+      '$provider remove openai',
+      '$role set explorer native:openai@gpt-4o',
+      '$role reset explorer',
+      '$role council preset fast',
+      '$role council master native:openai@gpt-4o',
+      '$role council add arch native:openai@gpt-4o',
+      '$role council remove arch',
+      '$role council clear',
+      '$assign S1 native:openai@gpt-4o',
     ]) {
       expect(classifyBusySubmission(cmd, ctx), cmd).toEqual({
         kind: 'immediate',
@@ -155,26 +155,26 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
 
     // Read-only / safe UI / exit commands: immediate + affectsNextTurn=false
     for (const cmd of [
-      '/expand',
-      '/help',
-      '/exit',
-      '/quit',
-      '/context',
-      '/context list',
-      '/agent list',
-      '/agents',
-      '/provider list',
-      '/role list',
-      '/role show explorer',
-      '/role explorer',
-      '/role council list',
-      '/domain list',
-      '/session list',
-      '/task list',
-      '/task show',
-      '/subtasks',
-      '/logs',
-      '/council',
+      '$expand',
+      '$help',
+      '$exit',
+      '$quit',
+      '$context',
+      '$context list',
+      '$agent list',
+      '$agents',
+      '$provider list',
+      '$role list',
+      '$role show explorer',
+      '$role explorer',
+      '$role council list',
+      '$domain list',
+      '$session list',
+      '$task list',
+      '$task show',
+      '$subtasks',
+      '$logs',
+      '$council',
       '!',
       '!!',
     ]) {
@@ -184,17 +184,17 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       });
     }
 
-    // Queueable messages / turns / shell commands
+    // Queueable messages / turns / shell commands / skills
     for (const input of [
       'follow up question',
       '看下 docker 镜像可以清哪些',
       '@explorer trace auth flow',
       '@council compare redis and nats',
       '@orchestrator split this work',
-      '/council compare redis and nats',
-      '/tpl:review src/app.ts',
-      '/prompt review src/app.ts',
-      '/compact',
+      '$council compare redis and nats',
+      '$tpl:review src/app.ts',
+      '$prompt review src/app.ts',
+      '$compact',
       '/my-skill inspect',
       '! echo hi',
       '!! git status -sb',
@@ -204,46 +204,46 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
 
     // Blocked interactive / session-mutating / setBusy-invoking commands
     for (const cmd of [
-      '/new',
-      '/switch chat',
-      '/board',
-      '/clear',
-      '/domain',
-      '/domain use work',
-      '/session',
-      '/session use s1',
-      '/task',
-      '/task new x :: y',
-      '/promote',
-      '/plan',
-      '/revise fix it',
-      '/approve',
-      '/split',
-      '/run',
-      '/attach S1',
-      '/back',
-      '/done',
-      '/retry S1',
-      '/doctor',
-      '/agent',
-      '/agent discover',
-      '/agent probe',
-      '/discover',
-      '/probe',
-      '/agent unregistered-acp',
-      '/model',
-      '/model all',
-      '/model refresh',
-      '/provider',
-      '/provider catalog',
-      '/provider add openai',
-      '/provider refresh',
-      '/provider senv',
-      '/senv',
-      '/role',
-      '/assign',
-      '/assign S1',
-      '/prompt',
+      '$new',
+      '$switch chat',
+      '$board',
+      '$clear',
+      '$domain',
+      '$domain use work',
+      '$session',
+      '$session use s1',
+      '$task',
+      '$task new x :: y',
+      '$promote',
+      '$plan',
+      '$revise fix it',
+      '$approve',
+      '$split',
+      '$run',
+      '$attach S1',
+      '$back',
+      '$done',
+      '$retry S1',
+      '$doctor',
+      '$agent',
+      '$agent discover',
+      '$agent probe',
+      '$discover',
+      '$probe',
+      '$agent unregistered-acp',
+      '$model',
+      '$model all',
+      '$model refresh',
+      '$provider',
+      '$provider catalog',
+      '$provider add openai',
+      '$provider refresh',
+      '$provider senv',
+      '$senv',
+      '$role',
+      '$assign',
+      '$assign S1',
+      '$prompt',
       '@orchestrator',
       '@explorer',
     ]) {
@@ -251,7 +251,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
     }
 
     // Unknown commands
-    expect(classifyBusySubmission('/premission auto', ctx)).toEqual({
+    expect(classifyBusySubmission('$premission auto', ctx)).toEqual({
       kind: 'unknown',
       command: 'premission',
     });
@@ -293,8 +293,8 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       await waitFor(() => calls.length === 1);
       expect(calls[0]!.permissionMode).toBe('ask');
 
-      // While turn 1 is still streaming, run /perm auto via real keyboard input + Enter
-      term.typeAndEnter('/perm auto');
+      // While turn 1 is still streaming, run $perm auto via real keyboard input + Enter
+      term.typeAndEnter('$perm auto');
       await waitFor(() => app.getUiPreferences().permissionMode === 'auto');
 
       // Turn 1 is still active, and /perm notice indicates next-turn effect
@@ -385,9 +385,9 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       expect(calls[0]!.effort).toBe('medium');
 
       // Apply multiple config commands while busy
-      await ctrl.handleSubmit('/think high');
-      await ctrl.handleSubmit('/output minimal');
-      await ctrl.handleSubmit('/model gpt-4.1');
+      await ctrl.handleSubmit('$think high');
+      await ctrl.handleSubmit('$output minimal');
+      await ctrl.handleSubmit('$model gpt-4.1');
 
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
       expect(app.getUiPreferences().outputMode).toBe('minimal');
@@ -593,14 +593,14 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       await waitFor(() => calls.length === 1);
 
       // Blocked & unknown commands do not cancel or corrupt busy state
-      await ctrl.handleSubmit('/new');
-      await ctrl.handleSubmit('/clear');
-      await ctrl.handleSubmit('/premission auto');
+      await ctrl.handleSubmit('$new');
+      await ctrl.handleSubmit('$clear');
+      await ctrl.handleSubmit('$premission auto');
 
       const rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
-      expect(rendered).toContain("Cannot run '/new' while busy");
-      expect(rendered).toContain("Cannot run '/clear' while busy");
-      expect(rendered).toContain("Unknown command '/premission'");
+      expect(rendered).toContain("Cannot run '$new' while busy");
+      expect(rendered).toContain("Cannot run '$clear' while busy");
+      expect(rendered).toContain("Unknown command '$premission'");
       expect(ctrl.getQueuedInputs()).toEqual([]);
 
       // Queue !! shell followed by chat message -> shell runs first and injects into chat turn 2

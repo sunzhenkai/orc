@@ -270,7 +270,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       lines.push(fitWidth(palette.subtle('No tasks yet.'), innerWidth));
       if (listBudget >= 3) {
         lines.push(fitWidth(palette.muted('Ctrl+K → Orchestrator'), innerWidth));
-        lines.push(fitWidth(palette.subtle('/task new or /promote'), innerWidth));
+        lines.push(fitWidth(palette.subtle('$task new or $promote'), innerWidth));
       }
     } else {
       const hasDetailRow = listBudget >= 3;

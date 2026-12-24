@@ -3,7 +3,6 @@ import {
   type AutocompleteItem,
   type AutocompleteProvider,
   type AutocompleteSuggestions,
-  type SlashCommand,
 } from '@mariozechner/pi-tui';
 import type { HarnessSlashCommand } from 'harnix';
 import {
@@ -19,12 +18,14 @@ import {
 } from '../../domain/roles.js';
 import type { AgentMode } from '../../plugins/types.js';
 
+export const COMMAND_INVOKE_PREFIX = '$';
+
 export interface OrcCommandMeta {
   readonly name: string;
   readonly group: 'Mode' | 'Workspace' | 'Task' | 'Agent' | 'System';
   readonly argumentHint?: string;
   readonly description: string;
-  /** When set, command only appears in `/` autocomplete in these modes (still callable directly). */
+  /** When set, command only appears in `$` autocomplete in these modes (still callable directly). */
   readonly contextualModes?: readonly AgentMode[];
 }
 
@@ -32,6 +33,14 @@ export interface OrcAutocompleteItem extends AutocompleteItem {
   readonly kind?: 'command' | 'prompt' | 'acp' | 'skill' | 'role';
   readonly skillName?: string;
   readonly roleId?: RoleId;
+}
+
+export function isCommandAutocompleteItem(
+  item: AutocompleteItem | null | undefined,
+): item is OrcAutocompleteItem & { readonly kind: 'command' | 'prompt' | 'acp' } {
+  if (!item || !('kind' in item)) return false;
+  const kind = (item as OrcAutocompleteItem).kind;
+  return kind === 'command' || kind === 'prompt' || kind === 'acp';
 }
 
 export function isSkillAutocompleteItem(
@@ -72,17 +81,17 @@ export function extractAtRoleTriggerContext(textBeforeCursor: string): AtRoleTri
 }
 
 export interface SkillTriggerContext {
-  readonly prefix: string; // includes leading '$', e.g. '$flow' or '$'
-  readonly query: string; // text after '$', e.g. 'flow' or ''
+  readonly prefix: string; // includes leading '/', e.g. '/flow' or '/'
+  readonly query: string; // text after '/', e.g. 'flow' or ''
 }
 
 /**
- * Extracts a `$` skill completion trigger right before cursor.
+ * Extracts a `/` skill completion trigger right before cursor.
  * Matches at start-of-line or immediately after whitespace / `(` / `（`,
- * and rejects repeated `$` or path separators (e.g. `$$`, `$foo/bar`, `foo$bar`).
+ * and rejects nested paths containing a second `/` (e.g. `/usr/bin`, `//comment`, `src/app`).
  */
 export function extractSkillTriggerContext(textBeforeCursor: string): SkillTriggerContext | null {
-  const match = /(?:^|[\s(（])(\$[^\s$/()（）]*)$/u.exec(textBeforeCursor);
+  const match = /(?:^|[\s(（])(\/[^\s/()（）]*)$/u.exec(textBeforeCursor);
   if (!match?.[1]) return null;
   const prefix = match[1];
   return {
@@ -91,22 +100,22 @@ export function extractSkillTriggerContext(textBeforeCursor: string): SkillTrigg
   };
 }
 
-export interface SlashTriggerContext {
-  readonly prefix: string; // includes leading '/', e.g. '/task'
-  readonly query: string; // text after '/', e.g. 'task'
+export interface CommandTriggerContext {
+  readonly prefix: string; // includes leading '$', e.g. '$task' or '$'
+  readonly query: string; // text after '$', e.g. 'task' or ''
   readonly atLineStart: boolean;
 }
 
 /**
- * Extracts a `/` command completion trigger right before cursor.
- * Matches only at start-of-line or immediately after whitespace / `(` and rejects
- * nested paths containing a second `/` (e.g. `/usr/bin` or `src/app`).
+ * Extracts a `$` built-in command completion trigger right before cursor.
+ * Matches at start-of-line or immediately after whitespace / `(` / `（`,
+ * and rejects repeated `$` or path separators (e.g. `$$`, `$foo/bar`, `price$100`).
  */
-export function extractSlashTriggerContext(
+export function extractCommandTriggerContext(
   cursorLine: number,
   textBeforeCursor: string,
-): SlashTriggerContext | null {
-  const match = /(?:^|[\s(])(\/[^\s/()]*)$/u.exec(textBeforeCursor);
+): CommandTriggerContext | null {
+  const match = /(?:^|[\s(（])(\$[^\s$/()（）]*)$/u.exec(textBeforeCursor);
   if (!match?.[1]) return null;
   const prefix = match[1];
   const tokenStart = textBeforeCursor.length - prefix.length;
@@ -119,13 +128,38 @@ export function extractSlashTriggerContext(
   };
 }
 
+export interface CommandArgumentContext {
+  readonly commandName: string;
+  readonly argumentText: string;
+}
+
 /**
- * Single-responsibility slash command catalog (converged from 31 overlapping commands):
- * - Mode: /switch (modes only), /board (Tasks / Todos / Workers)
- * - Workspace: /domain, /session (merges /sessions + /use), /new, /task, /back
- * - Agent: /agent (converges /engine + /agents + /discover + /probe), /model (pure), /provider, /think, /perm
- * - System: /context, /prompt, /doctor, /expand, /clear, /help, /exit
- * - Contextual Task/DAG power overrides: only shown in `/` autocomplete while in orchestrator/subtask mode
+ * Extracts `$command <argText>` context on the first editor line for built-in command argument completion.
+ */
+export function extractCommandArgumentContext(
+  cursorLine: number,
+  textBeforeCursor: string,
+): CommandArgumentContext | null {
+  if (cursorLine !== 0) return null;
+  const trimmedStart = textBeforeCursor.trimStart();
+  if (!trimmedStart.startsWith(COMMAND_INVOKE_PREFIX)) return null;
+  const spaceIdx = trimmedStart.indexOf(' ');
+  if (spaceIdx === -1) return null;
+  const commandName = trimmedStart.slice(1, spaceIdx).toLowerCase();
+  if (!commandName) return null;
+  return {
+    commandName,
+    argumentText: trimmedStart.slice(spaceIdx + 1),
+  };
+}
+
+/**
+ * Single-responsibility built-in command catalog (triggered via `$` at line start):
+ * - Mode: $switch (modes only), $board (Tasks / Todos / Workers)
+ * - Workspace: $domain, $session (merges $sessions + $use), $new, $task, $back
+ * - Agent: $agent (converges $engine + $agents + $discover + $probe), $model (pure), $provider, $think, $perm
+ * - System: $context, $prompt, $doctor, $expand, $clear, $help, $exit
+ * - Contextual Task/DAG power overrides: only shown in `$` autocomplete while in orchestrator/subtask mode
  */
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Mode & Boards
@@ -229,9 +263,9 @@ function scoreSlashEntry(
 }
 
 /**
- * Dynamic autocomplete provider combining orc's mode-aware slash commands,
- * workspace prompt templates, and ACP-advertised slash commands (triggered via `/` at line start),
- * universal skills (triggered via `$` at line start or inline, applied as `$skill-name`),
+ * Dynamic autocomplete provider combining orc's mode-aware built-in commands,
+ * workspace prompt templates, and ACP-advertised commands (triggered via `$` at line start),
+ * universal skills (triggered via `/` at line start or inline, applied as `/skill-name`),
  * specialist roles (`@role`), and `@file` path lookup.
  */
 export class OrcAutocompleteProvider implements AutocompleteProvider {
@@ -257,14 +291,6 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       (cmd) => !cmd.contextualModes || cmd.contextualModes.includes(mode),
     );
 
-    const commands: SlashCommand[] = visibleCommands.map((cmd) => ({
-      name: cmd.name,
-      description: `[${cmd.group}] ${cmd.description}`,
-      ...(cmd.argumentHint ? { argumentHint: cmd.argumentHint } : {}),
-      getArgumentCompletions: (argPrefix: string) =>
-        this.getArgumentCompletions(cmd.name, argPrefix, sources),
-    }));
-
     const slashItems: OrcAutocompleteItem[] = visibleCommands.map((cmd) => {
       const desc = `[${cmd.group}] ${cmd.description}`;
       const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
@@ -276,15 +302,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       };
     });
 
-    // Add prompt templates as `/tpl:<name>` shortcuts
+    // Add prompt templates as `$tpl:<name>` shortcuts
     for (const tpl of sources.promptTemplates) {
       const tplName = `tpl:${tpl.name}`;
       const desc = `[Prompt:${tpl.scope}] ${tpl.description}`;
-      commands.push({
-        name: tplName,
-        description: desc,
-        argumentHint: '[args]',
-      });
       slashItems.push({
         value: tplName,
         label: tplName,
@@ -300,11 +321,6 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       if (!cleanName || builtInNames.has(cleanName)) continue;
       builtInNames.add(cleanName);
       const desc = `[ACP] ${acpCmd.description ?? 'Agent slash command'}`;
-      commands.push({
-        name: cleanName,
-        description: desc,
-        ...(acpCmd.inputHint ? { argumentHint: acpCmd.inputHint } : {}),
-      });
       slashItems.push({
         value: cleanName,
         label: cleanName,
@@ -347,7 +363,9 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     });
 
     this.commandItems = slashItems;
-    return new CombinedAutocompleteProvider(commands, sources.cwd);
+    // Pass empty command list to CombinedAutocompleteProvider so pi-tui does not hijack `/`
+    // for built-in commands; inner provider is reserved exclusively for `@file` and path lookup.
+    return new CombinedAutocompleteProvider([], sources.cwd);
   }
 
   private filterSlashEntries(
@@ -557,22 +575,37 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     const currentLine = lines[cursorLine] ?? '';
     const textBeforeCursor = currentLine.slice(0, cursorCol);
 
-    const slashCtx = extractSlashTriggerContext(cursorLine, textBeforeCursor);
-    if (slashCtx) {
-      if (slashCtx.atLineStart) {
-        const filtered = this.filterSlashEntries(this.commandItems, slashCtx.query);
+    const cmdCtx = extractCommandTriggerContext(cursorLine, textBeforeCursor);
+    if (cmdCtx) {
+      if (cmdCtx.atLineStart) {
+        const filtered = this.filterSlashEntries(this.commandItems, cmdCtx.query);
         if (filtered.length === 0) return null;
-        return { items: filtered, prefix: slashCtx.prefix };
+        return { items: filtered, prefix: cmdCtx.prefix };
       }
       if (!options.force) return null;
     }
 
+    const cmdArgCtx = extractCommandArgumentContext(cursorLine, textBeforeCursor);
+    if (cmdArgCtx) {
+      const argItems = this.getArgumentCompletions(
+        cmdArgCtx.commandName,
+        cmdArgCtx.argumentText,
+        this.sources,
+      );
+      if (argItems && argItems.length > 0) {
+        return { items: argItems, prefix: cmdArgCtx.argumentText };
+      }
+    }
+
     const skillCtx = extractSkillTriggerContext(textBeforeCursor);
     if (skillCtx) {
-      if (this.skillItems.length === 0) return null;
-      const filtered = this.filterSlashEntries(this.skillItems, skillCtx.query);
-      if (filtered.length === 0) return null;
-      return { items: filtered, prefix: skillCtx.prefix };
+      if (this.skillItems.length > 0) {
+        const filtered = this.filterSlashEntries(this.skillItems, skillCtx.query);
+        if (filtered.length > 0) {
+          return { items: filtered, prefix: skillCtx.prefix };
+        }
+      }
+      if (!options.force) return null;
     }
 
     const atRoleCtx = extractAtRoleTriggerContext(textBeforeCursor);
@@ -599,6 +632,24 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     item: AutocompleteItem,
     prefix: string,
   ): { lines: string[]; cursorLine: number; cursorCol: number } {
+    if (isCommandAutocompleteItem(item)) {
+      const currentLine = lines[cursorLine] ?? '';
+      const startCol = Math.max(0, cursorCol - prefix.length);
+      const beforePrefix = currentLine.slice(0, startCol);
+      const afterCursor = currentLine.slice(cursorCol);
+      const token = `${COMMAND_INVOKE_PREFIX}${item.value}`;
+      const hasFollowingSpace = afterCursor.startsWith(' ');
+      const inserted = hasFollowingSpace ? token : `${token} `;
+      const newLine = `${beforePrefix}${inserted}${afterCursor}`;
+      const newLines = [...lines];
+      newLines[cursorLine] = newLine;
+      return {
+        lines: newLines,
+        cursorLine,
+        cursorCol: beforePrefix.length + token.length + 1,
+      };
+    }
+
     if (isSkillAutocompleteItem(item)) {
       const currentLine = lines[cursorLine] ?? '';
       const startCol = Math.max(0, cursorCol - prefix.length);
@@ -635,12 +686,44 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       };
     }
 
+    const currentLine = lines[cursorLine] ?? '';
+    const textBeforeCursor = currentLine.slice(0, cursorCol);
+    const cmdArgCtx = extractCommandArgumentContext(cursorLine, textBeforeCursor);
+    if (cmdArgCtx && prefix === cmdArgCtx.argumentText) {
+      const startCol = Math.max(0, cursorCol - prefix.length);
+      const beforePrefix = currentLine.slice(0, startCol);
+      const afterCursor = currentLine.slice(cursorCol);
+      const newLine = `${beforePrefix}${item.value}${afterCursor}`;
+      const newLines = [...lines];
+      newLines[cursorLine] = newLine;
+      return {
+        lines: newLines,
+        cursorLine,
+        cursorCol: beforePrefix.length + item.value.length,
+      };
+    }
+
     return this.inner.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
   }
 
   shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {
     const currentLine = lines[cursorLine] ?? '';
     const textBeforeCursor = currentLine.slice(0, cursorCol);
+    const cmdCtx = extractCommandTriggerContext(cursorLine, textBeforeCursor);
+    if (cmdCtx?.atLineStart) {
+      return true;
+    }
+    const cmdArgCtx = extractCommandArgumentContext(cursorLine, textBeforeCursor);
+    if (cmdArgCtx) {
+      const argItems = this.getArgumentCompletions(
+        cmdArgCtx.commandName,
+        cmdArgCtx.argumentText,
+        this.sources,
+      );
+      if (argItems && argItems.length > 0) {
+        return true;
+      }
+    }
     if (extractSkillTriggerContext(textBeforeCursor) && this.skillItems.length > 0) {
       return true;
     }
