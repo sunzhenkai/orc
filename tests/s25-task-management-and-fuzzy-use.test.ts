@@ -357,7 +357,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
 
       // Feed must NOT contain any ghost "Background task P-1 failed" error notice
       const feedPlain = stripAnsi(ctrl.feed.render(100).join('\n'));
-      expect(feedPlain).toContain('Aborted & deleted P-1');
+      expect(feedPlain).toContain('Deleted P-1');
       expect(feedPlain).not.toContain('Background task P-1 failed');
 
       ctrl.stop();
@@ -397,7 +397,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       const firstSelected = ctrl.taskSidebar.getSelectedTask()!.task.code;
       term.sendInput('x');
       const armedSidebar = stripAnsi(ctrl.taskSidebar.render(32, 20).join('\n'));
-      expect(armedSidebar).toContain(`Abort & delete ${firstSelected}`);
+      expect(armedSidebar).toContain(`Delete ${firstSelected}?`);
       expect(ctrl.isTaskSidebarFocused()).toBe(true);
 
       // Esc cancels abort confirmation while keeping sidebar focused
@@ -427,7 +427,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
 
       capturedBoard!.handleInput('x');
       const armedBoard = stripAnsi(capturedBoard!.render(110).join('\n'));
-      expect(armedBoard).toContain(`Abort & delete ${boardTopCode}?`);
+      expect(armedBoard).toContain(`Delete ${boardTopCode}?`);
 
       capturedBoard!.handleInput('n');
       expect(ctrl.tui.hasOverlay()).toBe(true); // Board stayed open!
@@ -602,7 +602,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
 
       const replPlain = stripAnsi(replOut.join(''));
       expect(replPlain).toContain(`Switched to task ${replTarget.code}`);
-      expect(replPlain).toContain(`Aborted & deleted task ${replTarget.code}`);
+      expect(replPlain).toContain(`Deleted task ${replTarget.code}`);
       expect(app.store.getTaskByRef(replTarget.code)).toBeUndefined();
 
       // Orchestrator plugin `orch_abort_task` deletes pluginTarget cleanly

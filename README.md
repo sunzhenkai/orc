@@ -96,7 +96,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$sidebar [show\|hide\|toggle\|focus]` | Show, hide, or focus the right Task Sidebar (`Ctrl+T` / `Ctrl+R`) |
 | `$domain [list\|use <slug>\|new <slug> <name>]` | Switch or create isolated domains |
 | `$session [list\|use <id>\|new [title]]` / `$new [title]` | Browse, resume, or start conversation sessions (replaces `$sessions` + `$use`) |
-| `$task [list\|use [query]\|abort [query]\|cancel [query]\|prune [--all]\|rename [code] <title>\|new [--tier ...]\|bg <prompt>\|show [query]\|policy\|status\|complete\|auto [on\|off]\|resume [query]\|pause\|exit]` | Manage, fuzzy-switch, abort/delete, cancel, prune, rename, dispatch background tasks, adjust policy/state, pause, or resume tasks |
+| `$task [list\|show\|use [query]\|exit\|new [--tier ...]\|bg <prompt>\|run [query] [--bg]\|pause\|resume [query] [:: <note>]\|complete\|cancel [query]\|rm [query]\|prune [--all]\|rename\|policy\|status\|auto [on\|off]]` | Manage, inspect, switch, run, pause, resume, cancel, delete, or prune tasks (`abort`/`delete`/`del` kept as hidden aliases of `rm`) |
 | `$agent [native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `$model [all\|refresh\|<id>]` | Select model for the active agent (`Ctrl+L`) |
 | `$role [list\|set <role> <spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master |
@@ -147,10 +147,12 @@ orc task split W-1
 orc subtask assign W-1 S1 role:explorer
 orc subtask assign W-1 S2 role:fixer
 orc task run W-1 --permission auto
+orc task pause W-1 --reason "waiting on API spec"
+orc task resume W-1         # recover breakpoint & auto-continue (--no-run for snapshot only)
 orc task show W-1
 orc task rename W-1 "Add Redis token bucket rate limiter"
-orc task abort W-1          # stop & permanently delete (aliases: delete, rm)
-orc task prune              # remove completed & cancelled tasks (--all includes failed)
+orc task rm W-1             # stop & permanently delete (aliases: delete, del, abort)
+orc task prune              # remove completed & cancelled tasks (--all / --failed includes failed)
 ```
 
 ## End-to-End Heterogeneous Multi-Agent Example

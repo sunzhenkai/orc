@@ -372,14 +372,23 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       const attachedRender = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(attachedRender).toContain(`${task.code}/S1 [attach]`);
 
-      // Also test Board Tasks tab 'Enter' breakpoint-resume flow
+      // Also test Board Tasks tab 'Enter' (use/inspect) and 'r' (resume & run) flow
       await ctrl.handleSubmit('$board tasks');
       expect(capturedBoard).toBeDefined();
       capturedBoard!.handleInput('\r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
       expect(ctrl.getConversationMode()).toBe('orchestrator');
+      const enteredRender = stripAnsi(ctrl.tui.render(124).join('\n'));
+      expect(enteredRender).toContain(`Entered task ${task.code}`);
+
+      await ctrl.handleSubmit('$board tasks');
+      expect(capturedBoard).toBeDefined();
+      capturedBoard!.handleInput('r');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      expect(ctrl.getConversationMode()).toBe('orchestrator');
       const resumedRender = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(resumedRender).toContain(`Resumed ${task.code}`);
+      await app.backgroundTasks.waitForTasks([task.id]);
 
       ctrl.stop();
     } finally {

@@ -1532,15 +1532,7 @@ export class OrcTuiController {
     }
     try {
       const target = this.app.planner.getTask(taskCode);
-      const latestChk = this.app.checkpoints.getLatest(target.id);
-      if (
-        latestChk &&
-        (target.status === 'paused' || target.status === 'failed' || target.status === 'blocked')
-      ) {
-        this.resumeTaskInUi(target.code);
-      } else {
-        this.selectEntity({ kind: 'task', id: target.code });
-      }
+      this.selectEntity({ kind: 'task', id: target.code });
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
@@ -1567,6 +1559,19 @@ export class OrcTuiController {
         }
         this.setSidebarFocused(false);
         this.switchToTaskFromSidebar(action.taskCode);
+        return;
+      case 'resume_task':
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            'Cannot resume task while a turn is running',
+            'Wait for completion or press Esc to cancel.',
+          );
+          this.refreshUi();
+          return;
+        }
+        this.setSidebarFocused(false);
+        this.resumeTaskInUi(action.taskCode);
         return;
       case 'pause_task':
         if (this.busy) {
@@ -2187,6 +2192,10 @@ export class OrcTuiController {
         this.lastBoardTab = action.tab;
         this.app.updateUiPreferences({ lastBoardTab: action.tab });
         return;
+      case 'select_task':
+        this.closeOverlay();
+        this.selectEntity({ kind: 'task', id: action.taskCode });
+        return;
       case 'resume_task':
         this.closeOverlay();
         this.resumeTaskInUi(action.taskCode);
@@ -2264,38 +2273,218 @@ export class OrcTuiController {
     }
   }
 
-  private resumeTaskInUi(taskRef: string): void {
+  private resumeTaskInUi(
+    taskRef: string,
+    options?: { readonly prompt?: string; readonly resetFailed?: boolean },
+  ): void {
     try {
-      const snap = this.app.orchestrator.resumeTask(taskRef);
-      this.activeTask = snap.task;
+      const target = this.app.planner.getTask(taskRef);
+      const res = this.app.backgroundTasks.dispatchResumeTask({
+        taskRef: target.id,
+        ...(options?.prompt ? { prompt: options.prompt } : {}),
+        ...(options?.resetFailed !== undefined ? { resetFailed: options.resetFailed } : {}),
+        ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+        agentLabel: this.resolveActiveAgentLabel(),
+        permissionMode: this.permissionMode,
+        reasoningEffort: this.reasoningEffort,
+        outputMode: this.outputMode,
+        injectWorkspaceContext: this.injectWorkspaceContext,
+        processControl: this.buildProcessControlPort(),
+        mcpProvider: this.buildTaskMcpProvider(),
+        onAskPermission: this.createPermissionPrompt({
+          taskId: target.id,
+          taskCode: target.code,
+          taskTitle: target.title,
+        }),
+      });
+      this.activeTask = res.task;
       this.attachedSubtask = undefined;
       this.conversationMode = 'orchestrator';
       this.app.updateUiPreferences({ workMode: 'orchestrator' });
       this.orchestratorSession = this.app.chat.bindSessionTask(
         this.orchestratorSession.id,
-        snap.task.id,
+        res.task.id,
       );
-      this.loadActiveSessionHistory();
-      const details = [
-        snap.checkpoint
-          ? `Checkpoint v${snap.checkpoint.version} (${snap.checkpoint.stage}) → ${snap.checkpoint.nextAction}`
-          : `Status: ${snap.task.status}`,
-        snap.subtasks.length > 0
-          ? `Subtasks: ${snap.completedSubtasks.length}/${snap.subtasks.length} completed (${snap.remainingSubtasks.length} remaining)`
-          : 'No subtasks split yet.',
-        ...(snap.recoveredSubtaskKeys.length > 0
-          ? [`Recovered interrupted subtask(s): ${snap.recoveredSubtaskKeys.join(', ')}`]
-          : []),
-        ...(snap.todos.flat.length > 0
-          ? [`Todos: ${snap.todos.summary.completed}/${snap.todos.summary.total} steps done`]
-          : []),
-      ].join('\n');
-      this.feed.addNotice('ok', `Resumed ${snap.task.code}: ${snap.task.title}`, details);
+      const liveView = this.app.backgroundTasks.getLiveView(res.task.id);
+      this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
+
+      const snap = res.snapshot;
+      const detailsLines: string[] = [];
+      if (res.mode === 'already_running') {
+        detailsLines.push(
+          res.handle.queuedFollowUp
+            ? `Task is already running in background; queued follow-up #${res.handle.queuePosition}.`
+            : 'Task is already running in background; live stream attached below (Esc pauses, u returns to main deck).',
+        );
+      } else {
+        if (snap?.checkpoint) {
+          detailsLines.push(
+            `Checkpoint v${snap.checkpoint.version} (${snap.checkpoint.stage}) → ${snap.checkpoint.nextAction}`,
+          );
+        } else {
+          detailsLines.push(`Status: ${res.task.status}`);
+        }
+        if (snap && snap.subtasks.length > 0) {
+          detailsLines.push(
+            `Subtasks: ${snap.completedSubtasks.length}/${snap.subtasks.length} completed (${snap.remainingSubtasks.length} remaining)`,
+          );
+        }
+        if (snap && snap.recoveredSubtaskKeys.length > 0) {
+          detailsLines.push(
+            `Recovered interrupted subtask(s): ${snap.recoveredSubtaskKeys.join(', ')}`,
+          );
+        }
+        if (snap && snap.todos.flat.length > 0) {
+          detailsLines.push(
+            `Todos: ${snap.todos.summary.completed}/${snap.todos.summary.total} steps done`,
+          );
+        }
+        detailsLines.push(
+          res.mode === 'dag_run'
+            ? 'Continuing remaining DAG subtasks in background (Esc pauses, u returns to main deck).'
+            : 'Continuing from breakpoint in background (Esc pauses, u returns to main deck).',
+        );
+      }
+
+      const headline =
+        res.mode === 'already_running'
+          ? `Attached to running ${res.task.code}: ${res.task.title}`
+          : `Resumed ${res.task.code}: ${res.task.title}`;
+      this.feed.addNotice('ok', headline, detailsLines.join('\n'));
+      if (liveView) {
+        this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+      }
+      this.syncWorkingIndicators();
       void this.refreshWorkspaceAndDiagnostics();
       this.refreshUi();
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
+    }
+  }
+
+  private async runTaskInUi(
+    target: Task,
+    options: { readonly bg: boolean; readonly concurrency: number },
+  ): Promise<void> {
+    if (this.activeTask?.id !== target.id) {
+      this.activeTask = target;
+      this.attachedSubtask = undefined;
+      this.conversationMode = 'orchestrator';
+      this.app.updateUiPreferences({ workMode: 'orchestrator' });
+      this.orchestratorSession = this.app.chat.bindSessionTask(
+        this.orchestratorSession.id,
+        target.id,
+      );
+      this.loadActiveSessionHistory({ deferLiveAttach: options.bg });
+    }
+
+    if (options.bg) {
+      try {
+        const handle = this.app.backgroundTasks.dispatchRunTask({
+          taskRef: target.id,
+          concurrency: options.concurrency,
+          permissionMode: this.permissionMode,
+          reasoningEffort: this.reasoningEffort,
+          agentLabel: this.resolveActiveAgentLabel(),
+          onAskPermission: this.createPermissionPrompt({
+            taskId: target.id,
+            taskCode: target.code,
+            taskTitle: target.title,
+          }),
+        });
+        this.activeTask = handle.task;
+        this.feed.addNotice(
+          'ok',
+          `Started ${target.code} in background (c=${options.concurrency})`,
+          'Main window remains unblocked; press Ctrl+R to inspect or u to return to Orchestrator deck.',
+        );
+        const liveView = this.app.backgroundTasks.getLiveView(target.id);
+        if (liveView) {
+          this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+        }
+        this.syncWorkingIndicators();
+        this.refreshUi();
+      } catch (err) {
+        this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        this.refreshUi();
+      }
+      return;
+    }
+
+    const ac = new AbortController();
+    this.activeAbort = ac;
+    let busyOutcome: BusyOutcome = 'completed';
+    this.setBusy(true, `Running ${target.code} (c=${options.concurrency})`);
+    const feedBySubtask = new Map<string, AssistantFeedItem>();
+
+    try {
+      const res = await this.app.orchestrator.runTask(target.id, {
+        concurrency: options.concurrency,
+        permissionMode: this.permissionMode,
+        reasoningEffort: this.reasoningEffort,
+        signal: ac.signal,
+        onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
+        onSubtaskStart: (sub, agentRef, model) => {
+          this.runningSinceBySubtaskKey.set(sub.key, Date.now());
+          const label = `[${sub.key}] ${agentRef}${model ? `@${model}` : ''}`;
+          this.feed.addNotice('divider', `Subtask ${sub.key}: ${sub.title}`);
+          const item = this.feed.startAssistantMessage(label);
+          feedBySubtask.set(sub.key, item);
+          this.missionStrip.update(this.buildMissionStripState());
+          this.tui.requestRender();
+        },
+        onSubtaskEvent: (sub, ev) => {
+          const item = feedBySubtask.get(sub.key);
+          if (item) {
+            this.attachStreamToFeedItem(item, sub.key)(ev);
+          }
+        },
+        onSubtaskFinish: (sub, warnings) => {
+          const started = this.runningSinceBySubtaskKey.get(sub.key);
+          this.runningSinceBySubtaskKey.delete(sub.key);
+          this.activeToolBySubtaskKey.delete(sub.key);
+          const item = feedBySubtask.get(sub.key);
+          if (item) {
+            item.status = 'done';
+            if (started) item.durationMs = Date.now() - started;
+            item.warnings.push(...warnings);
+          }
+          this.feed.addNotice('ok', `[${sub.key}] completed`);
+          this.missionStrip.update(this.buildMissionStripState());
+          this.tui.requestRender();
+        },
+        onSubtaskError: (sub, err) => {
+          this.runningSinceBySubtaskKey.delete(sub.key);
+          this.activeToolBySubtaskKey.delete(sub.key);
+          const item = feedBySubtask.get(sub.key);
+          if (item) {
+            item.status = 'error';
+            item.errorMessage = err;
+          }
+          this.feed.addNotice('err', `[${sub.key}] failed: ${err}`);
+          this.missionStrip.update(this.buildMissionStripState());
+          this.tui.requestRender();
+        },
+      });
+      this.activeTask = res.task;
+      if (ac.signal.aborted) {
+        busyOutcome = 'cancelled';
+      } else if (res.failedKeys.length > 0) {
+        busyOutcome = 'error';
+      }
+      this.feed.addNotice(
+        res.failedKeys.length === 0 ? 'ok' : 'warn',
+        `Task ${this.activeTask.code} finished → ${this.activeTask.status}`,
+        res.directSummary,
+      );
+    } catch (err) {
+      busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+    } finally {
+      this.runningSinceBySubtaskKey.clear();
+      this.activeToolBySubtaskKey.clear();
+      this.setBusy(false, '', busyOutcome);
     }
   }
 
@@ -2348,7 +2537,7 @@ export class OrcTuiController {
       if (wasActive) extras.push('focus cleared');
       this.feed.addNotice(
         'ok',
-        `Aborted & deleted ${res.task.code}: ${res.task.title}`,
+        `Deleted ${res.task.code}: ${res.task.title}`,
         extras.length > 0 ? extras.join(' · ') : undefined,
       );
       this.syncWorkingIndicators();
@@ -2369,7 +2558,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'ok',
         `Cancelled ${res.task.code}${res.wasRunning ? ' (background run stopped)' : ''}: ${res.task.title}`,
-        reason ? `Reason: ${reason}` : 'History preserved. Use $task abort to delete permanently.',
+        reason ? `Reason: ${reason}` : 'History preserved. Use $task rm to delete permanently.',
       );
       this.syncWorkingIndicators();
       this.refreshUi();
@@ -2430,10 +2619,24 @@ export class OrcTuiController {
         );
         const liveView = this.app.backgroundTasks.getLiveView(this.activeTask.id);
         this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
+        let detail: string | undefined;
+        if (liveView) {
+          detail = 'Live background stream attached below (Esc pauses, u returns to main deck).';
+        } else if (
+          this.activeTask.status === 'paused' ||
+          this.activeTask.status === 'failed' ||
+          this.activeTask.status === 'blocked'
+        ) {
+          const latestChk = this.app.checkpoints.getLatest(this.activeTask.id);
+          const statusLead = latestChk
+            ? `${this.activeTask.status} · Checkpoint v${latestChk.version} (${latestChk.stage}) → ${latestChk.nextAction}`
+            : `Status: ${this.activeTask.status}`;
+          detail = `${statusLead}\nRun $task resume (or press R in Sidebar/Board) to continue.`;
+        }
         this.feed.addNotice(
           'ok',
           `Entered task ${this.activeTask.code}: ${this.activeTask.title}`,
-          liveView ? 'Live background stream attached below (Esc pauses, u returns to main deck).' : undefined,
+          detail,
         );
         if (liveView) {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
@@ -5386,22 +5589,98 @@ export class OrcTuiController {
               );
             }
           } else if (rest === 'resume' || rest.startsWith('resume ')) {
-            const targetQuery = rest.slice(6).trim();
-            if (!targetQuery) {
+            const rawArg = rest.slice(6).trim();
+            const sepIdx = rawArg.indexOf('::');
+            let head = (sepIdx >= 0 ? rawArg.slice(0, sepIdx) : rawArg).trim();
+            const resumePrompt = sepIdx >= 0 ? rawArg.slice(sepIdx + 2).trim() || undefined : undefined;
+            const retryFailed = /(?:^|\s)--retry-failed(?:\s|$)/u.test(head);
+            if (retryFailed) {
+              head = head.replace(/(?:^|\s)--retry-failed(?:\s|$)/gu, ' ').trim();
+            }
+            const resumeOpts = {
+              ...(resumePrompt ? { prompt: resumePrompt } : {}),
+              ...(retryFailed ? { resetFailed: true } : {}),
+            };
+            if (!head) {
               if (this.activeTask) {
-                this.resumeTaskInUi(this.activeTask.code);
+                this.resumeTaskInUi(this.activeTask.code, resumeOpts);
               } else {
                 this.openTaskQuickPicker({
                   title: `Resume Task (${this.domain.slug})`,
-                  onSelect: (code) => this.resumeTaskInUi(code),
+                  onSelect: (code) => this.resumeTaskInUi(code, resumeOpts),
                 });
               }
               return;
             }
-            this.resolveTaskForTuiAction(targetQuery, {
+            this.resolveTaskForTuiAction(head, {
               pickerTitle: `Resume Task (${this.domain.slug})`,
-              onResolved: (t) => this.resumeTaskInUi(t.code),
+              onResolved: (t) => this.resumeTaskInUi(t.code, resumeOpts),
             });
+            return;
+          } else if (rest === 'run' || rest.startsWith('run ')) {
+            const rawArg = rest.slice(3).trim();
+            const tokens = rawArg ? rawArg.split(/\s+/u).filter(Boolean) : [];
+            let runInBg = false;
+            let concurrency = 1;
+            const queryTokens: string[] = [];
+            for (let i = 0; i < tokens.length; i += 1) {
+              const tok = tokens[i]!;
+              if (tok === '--bg' || tok === '--background') {
+                runInBg = true;
+              } else if ((tok === '-c' || tok === '--concurrency') && tokens[i + 1]) {
+                const parsed = Number.parseInt(tokens[i + 1]!, 10);
+                if (!Number.isNaN(parsed) && parsed >= 1) concurrency = parsed;
+                i += 1;
+              } else if (
+                queryTokens.length === 0 &&
+                i === tokens.length - 1 &&
+                /^\d+$/u.test(tok) &&
+                this.activeTask
+              ) {
+                concurrency = Math.max(1, Number.parseInt(tok, 10));
+              } else {
+                queryTokens.push(tok);
+              }
+            }
+            const targetQuery = queryTokens.join(' ').trim();
+            if (!targetQuery) {
+              if (this.activeTask) {
+                await this.runTaskInUi(this.activeTask, { bg: runInBg, concurrency });
+              } else {
+                this.openTaskQuickPicker({
+                  title: `Run Task (${this.domain.slug})`,
+                  onSelect: (code) => {
+                    const target = this.app.planner.getTask(code);
+                    void this.runTaskInUi(target, { bg: runInBg, concurrency });
+                  },
+                });
+              }
+              return;
+            }
+            const resolved = this.app.planner.resolveTaskQuery(targetQuery, {
+              domainSlug: this.domain.slug,
+            });
+            if (resolved.kind === 'exact' || resolved.kind === 'unique') {
+              await this.runTaskInUi(resolved.task, { bg: runInBg, concurrency });
+              return;
+            }
+            if (resolved.kind === 'ambiguous') {
+              this.openTaskQuickPicker({
+                title: `Run Task (${this.domain.slug})`,
+                initialQuery: targetQuery,
+                onSelect: (code) => {
+                  const target = this.app.planner.getTask(code);
+                  void this.runTaskInUi(target, { bg: runInBg, concurrency });
+                },
+              });
+              return;
+            }
+            this.feed.addNotice(
+              'warn',
+              `No task matching '${targetQuery}' in domain '${this.domain.slug}'.`,
+              'Use $task list or $task use to browse all tasks.',
+            );
+            this.refreshUi();
             return;
           } else if (rest === 'pause' || rest.startsWith('pause ')) {
             const arg = rest.slice(5).trim();
@@ -5433,14 +5712,14 @@ export class OrcTuiController {
               onResolved: (t) => this.pauseTaskInUi(t.code),
             });
             return;
-          } else if (/^(?:abort|rm|delete|del)(?:\s+.*)?$/iu.test(rest)) {
-            const targetQuery = rest.replace(/^(?:abort|rm|delete|del)\s*/iu, '').trim();
+          } else if (/^(?:rm|delete|del|abort)(?:\s+.*)?$/iu.test(rest)) {
+            const targetQuery = rest.replace(/^(?:rm|delete|del|abort)\s*/iu, '').trim();
             if (!targetQuery) {
               if (this.activeTask) {
                 this.abortTaskInUi(this.activeTask.code);
               } else {
                 this.openTaskQuickPicker({
-                  title: `Abort & Delete Task (${this.domain.slug})`,
+                  title: `Delete Task (${this.domain.slug})`,
                   subtitle: 'permanent',
                   onSelect: (code) => this.abortTaskInUi(code),
                 });
@@ -5448,7 +5727,7 @@ export class OrcTuiController {
               return;
             }
             this.resolveTaskForTuiAction(targetQuery, {
-              pickerTitle: `Abort & Delete Task (${this.domain.slug})`,
+              pickerTitle: `Delete Task (${this.domain.slug})`,
               pickerSubtitle: 'permanent',
               onResolved: (t) => this.abortTaskInUi(t.code),
             });
@@ -5598,7 +5877,7 @@ export class OrcTuiController {
           } else {
             this.feed.addNotice(
               'warn',
-              'Usage: $task [list | use [query] | abort [query] | rm [query] | cancel [query] | prune [--all] | rename [code] <title> | new [--tier ...] <title> [:: <problem>] | bg [--tier ...] <prompt> | show [query] | policy <...> | status <next> | complete [summary] | auto [on|off] | resume [query] | pause [code|reason] | exit]',
+              'Usage: $task [list | show [query] | use [query] | exit | new [--tier ...] <title> [:: <problem>] | bg [--tier ...] <prompt> | run [query] [--bg] | pause [code|reason] | resume [query] [:: <note>] | complete [summary] | cancel [query] | rm [query] | prune [--all] | rename [code] <title> | policy <...> | status <next> | auto [on|off]]',
             );
           }
           this.refreshUi();
@@ -5832,106 +6111,7 @@ export class OrcTuiController {
           const concToken = runTokens.find((t) => !t.startsWith('--'));
           const concArg = Number.parseInt(concToken || '1', 10);
           const concurrency = Number.isNaN(concArg) || concArg < 1 ? 1 : concArg;
-
-          if (runInBg) {
-            const target = this.activeTask;
-            const handle = this.app.backgroundTasks.dispatchRunTask({
-              taskRef: target.id,
-              concurrency,
-              permissionMode: this.permissionMode,
-              reasoningEffort: this.reasoningEffort,
-              agentLabel: this.resolveActiveAgentLabel(),
-              onAskPermission: this.createPermissionPrompt({
-                taskId: target.id,
-                taskCode: target.code,
-                taskTitle: target.title,
-              }),
-            });
-            this.activeTask = handle.task;
-            this.feed.addNotice(
-              'ok',
-              `Started ${target.code} in background (c=${concurrency})`,
-              'Main window remains unblocked; press Ctrl+R to inspect or u to return to Orchestrator deck.',
-            );
-            this.syncWorkingIndicators();
-            this.refreshUi();
-            return;
-          }
-
-          const ac = new AbortController();
-          this.activeAbort = ac;
-          let busyOutcome: BusyOutcome = 'completed';
-          this.setBusy(true, `Running ${this.activeTask.code} DAG (c=${concurrency})`);
-          const feedBySubtask = new Map<string, AssistantFeedItem>();
-
-          try {
-            const res = await this.app.orchestrator.runTask(this.activeTask.id, {
-              concurrency,
-              permissionMode: this.permissionMode,
-              reasoningEffort: this.reasoningEffort,
-              signal: ac.signal,
-              onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
-              onSubtaskStart: (sub, agentRef, model) => {
-                this.runningSinceBySubtaskKey.set(sub.key, Date.now());
-                const label = `[${sub.key}] ${agentRef}${model ? `@${model}` : ''}`;
-                this.feed.addNotice('divider', `Subtask ${sub.key}: ${sub.title}`);
-                const item = this.feed.startAssistantMessage(label);
-                feedBySubtask.set(sub.key, item);
-                this.missionStrip.update(this.buildMissionStripState());
-                this.tui.requestRender();
-              },
-              onSubtaskEvent: (sub, ev) => {
-                const item = feedBySubtask.get(sub.key);
-                if (item) {
-                  this.attachStreamToFeedItem(item, sub.key)(ev);
-                }
-              },
-              onSubtaskFinish: (sub, warnings) => {
-                const started = this.runningSinceBySubtaskKey.get(sub.key);
-                this.runningSinceBySubtaskKey.delete(sub.key);
-                this.activeToolBySubtaskKey.delete(sub.key);
-                const item = feedBySubtask.get(sub.key);
-                if (item) {
-                  item.status = 'done';
-                  if (started) item.durationMs = Date.now() - started;
-                  item.warnings.push(...warnings);
-                }
-                this.feed.addNotice('ok', `[${sub.key}] completed`);
-                this.missionStrip.update(this.buildMissionStripState());
-                this.tui.requestRender();
-              },
-              onSubtaskError: (sub, err) => {
-                this.runningSinceBySubtaskKey.delete(sub.key);
-                this.activeToolBySubtaskKey.delete(sub.key);
-                const item = feedBySubtask.get(sub.key);
-                if (item) {
-                  item.status = 'error';
-                  item.errorMessage = err;
-                }
-                this.feed.addNotice('err', `[${sub.key}] failed: ${err}`);
-                this.missionStrip.update(this.buildMissionStripState());
-                this.tui.requestRender();
-              },
-            });
-            this.activeTask = res.task;
-            if (ac.signal.aborted) {
-              busyOutcome = 'cancelled';
-            } else if (res.failedKeys.length > 0) {
-              busyOutcome = 'error';
-            }
-            this.feed.addNotice(
-              res.failedKeys.length === 0 ? 'ok' : 'warn',
-              `Task ${this.activeTask.code} finished → ${this.activeTask.status}`,
-              res.directSummary,
-            );
-          } catch (err) {
-            busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
-            throw err;
-          } finally {
-            this.runningSinceBySubtaskKey.clear();
-            this.activeToolBySubtaskKey.clear();
-            this.setBusy(false, '', busyOutcome);
-          }
+          await this.runTaskInUi(this.activeTask, { bg: runInBg, concurrency });
           return;
         }
 

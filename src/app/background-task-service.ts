@@ -21,10 +21,10 @@ import {
 import type { OrcProcessControlPort } from '../plugins/types.js';
 import type { AgentService } from './agent-service.js';
 import type { ChatService } from './chat-service.js';
-import type { CheckpointService } from './checkpoint-service.js';
+import type { CheckpointService, TaskResumeSnapshot } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
-import type { Orchestrator } from './orchestrator.js';
+import type { Orchestrator, SubtaskRunCallbacks } from './orchestrator.js';
 import type { PlannerService } from './planner-service.js';
 
 export interface BackgroundTaskLiveTool {
@@ -114,6 +114,7 @@ export interface DispatchBackgroundTaskTurnOptions {
   readonly injectWorkspaceContext?: boolean;
   readonly processControl?: OrcProcessControlPort;
   readonly mcpProvider?: (task: Task) => Promise<TaskMcpBridgePayload | undefined>;
+  readonly onEvent?: (event: HarnessEvent) => void;
   readonly onAskPermission?: InteractivePermissionPrompt;
 }
 
@@ -125,7 +126,45 @@ export interface DispatchBackgroundRunTaskOptions {
   readonly continueOnError?: boolean;
   readonly enterVerifying?: boolean;
   readonly agentLabel?: string;
+  readonly onDirectEvent?: (event: HarnessEvent) => void;
+  readonly onSubtaskStart?: SubtaskRunCallbacks['onSubtaskStart'];
+  readonly onSubtaskEvent?: SubtaskRunCallbacks['onSubtaskEvent'];
+  readonly onSubtaskFinish?: SubtaskRunCallbacks['onSubtaskFinish'];
+  readonly onSubtaskError?: SubtaskRunCallbacks['onSubtaskError'];
   readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+export interface DispatchBackgroundResumeTaskOptions {
+  readonly taskRef: string;
+  /** Optional guidance for breakpoint resume (forces an orchestrator turn instead of direct DAG run). */
+  readonly prompt?: string;
+  /** Reset failed subtasks back to ready before resuming. Defaults to true when task status is 'failed'. */
+  readonly resetFailed?: boolean;
+  readonly concurrency?: number;
+  readonly continueOnError?: boolean;
+  readonly enterVerifying?: boolean;
+  readonly overrideBinding?: AgentBinding;
+  readonly agentLabel?: string;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
+  readonly injectWorkspaceContext?: boolean;
+  readonly processControl?: OrcProcessControlPort;
+  readonly mcpProvider?: (task: Task) => Promise<TaskMcpBridgePayload | undefined>;
+  readonly onEvent?: (event: HarnessEvent) => void;
+  readonly onDirectEvent?: (event: HarnessEvent) => void;
+  readonly onSubtaskStart?: SubtaskRunCallbacks['onSubtaskStart'];
+  readonly onSubtaskEvent?: SubtaskRunCallbacks['onSubtaskEvent'];
+  readonly onSubtaskFinish?: SubtaskRunCallbacks['onSubtaskFinish'];
+  readonly onSubtaskError?: SubtaskRunCallbacks['onSubtaskError'];
+  readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+export interface BackgroundTaskResumeResult {
+  readonly task: Task;
+  readonly mode: 'already_running' | 'dag_run' | 'turn';
+  readonly snapshot?: TaskResumeSnapshot & { readonly recoveredSubtaskKeys: readonly string[] };
+  readonly handle: BackgroundTaskHandle;
 }
 
 export interface BackgroundTaskHandle {
@@ -148,6 +187,7 @@ interface QueuedFollowUpTurn {
   readonly injectWorkspaceContext?: boolean;
   readonly processControl?: OrcProcessControlPort;
   readonly mcpProvider?: (task: Task) => Promise<TaskMcpBridgePayload | undefined>;
+  readonly onEvent?: (event: HarnessEvent) => void;
   readonly onAskPermission?: InteractivePermissionPrompt;
 }
 
@@ -617,6 +657,7 @@ export class BackgroundTaskService {
           : {}),
         ...(options.processControl ? { processControl: options.processControl } : {}),
         ...(options.mcpProvider ? { mcpProvider: options.mcpProvider } : {}),
+        ...(options.onEvent ? { onEvent: options.onEvent } : {}),
         ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
       });
       this.emit({
@@ -650,6 +691,7 @@ export class BackgroundTaskService {
         : {}),
       ...(options.processControl ? { processControl: options.processControl } : {}),
       ...(options.mcpProvider ? { mcpProvider: options.mcpProvider } : {}),
+      ...(options.onEvent ? { onEvent: options.onEvent } : {}),
       ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
     };
 
@@ -781,6 +823,7 @@ export class BackgroundTaskService {
               onEvent: (ev) => {
                 if (job.deleted) return;
                 applyHarnessEventToStream(job, ev);
+                currentTurn?.onEvent?.(ev);
                 this.emit({
                   kind: 'updated',
                   taskId: job.taskId,
@@ -1014,6 +1057,7 @@ export class BackgroundTaskService {
           onDirectEvent: (ev) => {
             if (job.deleted) return;
             applyHarnessEventToStream(job, ev);
+            options.onDirectEvent?.(ev);
             this.emit({
               kind: 'updated',
               taskId: job.taskId,
@@ -1024,6 +1068,7 @@ export class BackgroundTaskService {
           onSubtaskStart: (sub, agentRef, model) => {
             if (job.deleted) return;
             job.activeToolName = `${sub.key}:${agentRef}${model ? `@${model}` : ''}`;
+            options.onSubtaskStart?.(sub, agentRef, model);
             this.emit({
               kind: 'updated',
               taskId: job.taskId,
@@ -1031,9 +1076,10 @@ export class BackgroundTaskService {
               view: this.buildLiveView(job),
             });
           },
-          onSubtaskEvent: (_sub, ev) => {
+          onSubtaskEvent: (sub, ev) => {
             if (job.deleted) return;
             applyHarnessEventToStream(job, ev);
+            options.onSubtaskEvent?.(sub, ev);
             this.emit({
               kind: 'updated',
               taskId: job.taskId,
@@ -1041,9 +1087,10 @@ export class BackgroundTaskService {
               view: this.buildLiveView(job),
             });
           },
-          onSubtaskFinish: () => {
+          onSubtaskFinish: (sub, warnings) => {
             if (job.deleted) return;
             job.activeToolName = undefined;
+            options.onSubtaskFinish?.(sub, warnings);
             this.emit({
               kind: 'updated',
               taskId: job.taskId,
@@ -1051,10 +1098,11 @@ export class BackgroundTaskService {
               view: this.buildLiveView(job),
             });
           },
-          onSubtaskError: (_sub, err) => {
+          onSubtaskError: (sub, err) => {
             if (job.deleted) return;
             job.activeToolName = undefined;
             job.stream.warnings.push(err);
+            options.onSubtaskError?.(sub, err);
             this.emit({
               kind: 'updated',
               taskId: job.taskId,
@@ -1121,6 +1169,133 @@ export class BackgroundTaskService {
       queuedFollowUp: false,
       queuePosition: 0,
       promise: job.promise,
+    };
+  }
+
+  /**
+   * Recovers a task from its persisted breakpoint and automatically resumes execution
+   * in the background:
+   * - If already running in background: returns the live handle idempotently (or queues optional prompt).
+   * - If unfinished DAG subtasks exist (no custom prompt & transition to 'running' allowed):
+   *   resumes remaining DAG subtasks via `dispatchRunTask()`.
+   * - Otherwise: dispatches a breakpoint-continuation turn on the task's isolated orchestrator
+   *   session via `dispatchTaskTurn()` (system prompt automatically injects `resumePrompt`).
+   */
+  dispatchResumeTask(options: DispatchBackgroundResumeTaskOptions): BackgroundTaskResumeResult {
+    const task = this.planner.getTask(options.taskRef);
+    const customPrompt = options.prompt?.trim();
+    const existing = this.activeJobs.get(task.id);
+    if (existing) {
+      if (customPrompt) {
+        const handle = this.dispatchTaskTurn({
+          taskRef: task.id,
+          input: customPrompt,
+          displayInput: customPrompt,
+          ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+          ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
+          ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+          ...(options.injectWorkspaceContext !== undefined
+            ? { injectWorkspaceContext: options.injectWorkspaceContext }
+            : {}),
+          ...(options.processControl ? { processControl: options.processControl } : {}),
+          ...(options.mcpProvider ? { mcpProvider: options.mcpProvider } : {}),
+          ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+          ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+        });
+        return {
+          task: handle.task,
+          mode: 'already_running',
+          handle,
+        };
+      }
+      const freshTask = this.store.getTaskById(task.id) ?? task;
+      return {
+        task: freshTask,
+        mode: 'already_running',
+        handle: {
+          task: freshTask,
+          queuedFollowUp: false,
+          queuePosition: 0,
+          promise: existing.promise,
+        },
+      };
+    }
+
+    const resetFailed = options.resetFailed ?? task.status === 'failed';
+    const snapshot = this.orchestrator.resumeTask(task.id, { resetFailed });
+
+    const canRunDag =
+      !customPrompt &&
+      snapshot.remainingSubtasks.length > 0 &&
+      evaluateTaskTransition(
+        snapshot.task,
+        'running',
+        this.planner.buildTransitionContext(snapshot.task.id),
+      ).allowed;
+
+    if (canRunDag) {
+      const handle = this.dispatchRunTask({
+        taskRef: snapshot.task.id,
+        ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options.continueOnError !== undefined
+          ? { continueOnError: options.continueOnError }
+          : {}),
+        ...(options.enterVerifying !== undefined
+          ? { enterVerifying: options.enterVerifying }
+          : {}),
+        ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
+        ...(options.onDirectEvent ? { onDirectEvent: options.onDirectEvent } : {}),
+        ...(options.onSubtaskStart ? { onSubtaskStart: options.onSubtaskStart } : {}),
+        ...(options.onSubtaskEvent ? { onSubtaskEvent: options.onSubtaskEvent } : {}),
+        ...(options.onSubtaskFinish ? { onSubtaskFinish: options.onSubtaskFinish } : {}),
+        ...(options.onSubtaskError ? { onSubtaskError: options.onSubtaskError } : {}),
+        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+      });
+      return {
+        task: handle.task,
+        mode: 'dag_run',
+        snapshot,
+        handle,
+      };
+    }
+
+    const nextAction = snapshot.checkpoint?.nextAction?.trim();
+    const displayInput = customPrompt
+      ? `Resume ${snapshot.task.code}: ${customPrompt}`
+      : nextAction
+        ? `Resume ${snapshot.task.code} — ${nextAction}`
+        : `Resume ${snapshot.task.code}`;
+    const input = customPrompt
+      ? `Resume task ${snapshot.task.code} from the persisted breakpoint.\n\nUser instruction: ${customPrompt}`
+      : `Resume task ${snapshot.task.code} from the persisted breakpoint and continue execution according to the Breakpoint Resume Snapshot in the system prompt.${nextAction ? ` Next action: ${nextAction}` : ''} Do not redo completed work.`;
+
+    const handle = this.dispatchTaskTurn({
+      taskRef: snapshot.task.id,
+      input,
+      displayInput,
+      ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+      ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
+      ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+      ...(options.injectWorkspaceContext !== undefined
+        ? { injectWorkspaceContext: options.injectWorkspaceContext }
+        : {}),
+      ...(options.processControl ? { processControl: options.processControl } : {}),
+      ...(options.mcpProvider ? { mcpProvider: options.mcpProvider } : {}),
+      ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+      ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+    });
+
+    return {
+      task: handle.task,
+      mode: 'turn',
+      snapshot,
+      handle,
     };
   }
 

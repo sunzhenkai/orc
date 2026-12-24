@@ -193,7 +193,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $promote [title]                              Promote current chat into a structured task',
         '',
         fmt.bold('Task & Structured Planning:'),
-        '  $task [list|use <query>|abort [query]|cancel [query]|prune|rename|new|show|exit]',
+        '  $task [list|show|use|exit|new|run|pause|resume|complete|cancel|rm|prune|rename|policy|status|auto]',
         '  $plan                                         Generate 4-section structured plan',
         '  $revise <feedback>                            Revise current plan into next version',
         '  $approve                                      Approve current plan version',
@@ -497,13 +497,162 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               });
               process.stdout.write(`${fmt.green(`Completed task ${activeTask.code}`)}\n\n`);
             }
-          } else if (/^(?:abort|rm|delete|del)(?:\s+.*)?$/iu.test(rest)) {
-            const targetQuery = rest.replace(/^(?:abort|rm|delete|del)\s*/iu, '').trim();
+          } else if (rest === 'pause' || rest.startsWith('pause ')) {
+            const arg = rest.slice(5).trim();
+            let target: Task | undefined;
+            let reason: string | undefined;
+            if (!arg) {
+              target = activeTask;
+            } else {
+              const sp = arg.indexOf(' ');
+              const firstTok = sp >= 0 ? arg.slice(0, sp) : arg;
+              const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
+              const exact = app.store.getTaskByRef(firstTok);
+              if (exact) {
+                target = exact;
+                reason = tail || undefined;
+              } else if (activeTask) {
+                target = activeTask;
+                reason = arg;
+              } else {
+                target = app.planner.resolveTaskOrThrow(arg, { domainSlug: domain.slug });
+              }
+            }
+            if (!target) {
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task pause [code|query] [reason]')}\n\n`);
+            } else {
+              const res = app.backgroundTasks.pauseOrCancelTask(target.id, reason);
+              if (activeTask?.id === res.task.id) {
+                activeTask = res.task;
+              }
+              const chk = app.checkpoints.getLatest(res.task.id);
+              process.stdout.write(
+                `${fmt.green(`Paused task ${res.task.code}`)}${chk ? ` (checkpoint v${chk.version} saved)` : ''}\n\n`,
+              );
+            }
+          } else if (rest === 'resume' || rest.startsWith('resume ')) {
+            const rawArg = rest.slice(6).trim();
+            const sepIdx = rawArg.indexOf('::');
+            let head = (sepIdx >= 0 ? rawArg.slice(0, sepIdx) : rawArg).trim();
+            const resumePrompt = sepIdx >= 0 ? rawArg.slice(sepIdx + 2).trim() || undefined : undefined;
+            const retryFailed = /(?:^|\s)--retry-failed(?:\s|$)/u.test(head);
+            if (retryFailed) {
+              head = head.replace(/(?:^|\s)--retry-failed(?:\s|$)/gu, ' ').trim();
+            }
+            const target = head
+              ? app.planner.resolveTaskOrThrow(head, { domainSlug: domain.slug })
+              : activeTask;
+            if (!target) {
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task resume [code|query] [:: <note>]')}\n\n`);
+            } else {
+              activeTask = target;
+              attachedSubtask = undefined;
+              const renderer = createStreamRenderer({
+                ...(options.showThinking ? { showThinking: true } : {}),
+              });
+              const resumed = app.backgroundTasks.dispatchResumeTask({
+                taskRef: target.id,
+                ...(resumePrompt ? { prompt: resumePrompt } : {}),
+                ...(retryFailed ? { resetFailed: true } : {}),
+                permissionMode,
+                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                onAskPermission,
+                onEvent: (ev) => renderer.onEvent(ev),
+                onDirectEvent: (ev) => renderer.onEvent(ev),
+                onSubtaskStart: (sub, agentRef, model) => {
+                  process.stdout.write(
+                    `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                  );
+                },
+                onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
+                onSubtaskFinish: (sub, warnings) => {
+                  renderer.flush();
+                  for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                  process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+                },
+                onSubtaskError: (sub, err) => {
+                  renderer.flush();
+                  process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+                },
+              });
+              const finalTask = await withWorking(() => resumed.handle.promise);
+              renderer.flush();
+              activeTask = finalTask;
+              process.stdout.write(
+                `\n${fmt.bold(`Resumed ${finalTask.code} (${resumed.mode}) -> ${finalTask.status}`)}\n\n`,
+              );
+            }
+          } else if (rest === 'run' || rest.startsWith('run ')) {
+            const rawArg = rest.slice(3).trim();
+            const tokens = rawArg ? rawArg.split(/\s+/u).filter(Boolean) : [];
+            let concurrency = 1;
+            const queryTokens: string[] = [];
+            for (let i = 0; i < tokens.length; i += 1) {
+              const tok = tokens[i]!;
+              if ((tok === '-c' || tok === '--concurrency') && tokens[i + 1]) {
+                const parsed = Number.parseInt(tokens[i + 1]!, 10);
+                if (!Number.isNaN(parsed) && parsed >= 1) concurrency = parsed;
+                i += 1;
+              } else if (
+                queryTokens.length === 0 &&
+                i === tokens.length - 1 &&
+                /^\d+$/u.test(tok) &&
+                activeTask
+              ) {
+                concurrency = Math.max(1, Number.parseInt(tok, 10));
+              } else {
+                queryTokens.push(tok);
+              }
+            }
+            const targetQuery = queryTokens.join(' ').trim();
             const target = targetQuery
               ? app.planner.resolveTaskOrThrow(targetQuery, { domainSlug: domain.slug })
               : activeTask;
             if (!target) {
-              process.stdout.write(`${fmt.yellow('No active task. Usage: $task abort <code|query>')}\n\n`);
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task run [code|query] [concurrency]')}\n\n`);
+            } else {
+              activeTask = target;
+              attachedSubtask = undefined;
+              const renderer = createStreamRenderer({
+                ...(options.showThinking ? { showThinking: true } : {}),
+              });
+              const res = await withWorking(() =>
+                app.orchestrator.runTask(target.id, {
+                  concurrency,
+                  permissionMode,
+                  onAskPermission,
+                  onDirectEvent: (ev) => renderer.onEvent(ev),
+                  onSubtaskStart: (sub, agentRef, model) => {
+                    process.stdout.write(
+                      `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                    );
+                  },
+                  onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
+                  onSubtaskFinish: (sub, warnings) => {
+                    renderer.flush();
+                    for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                    process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+                  },
+                  onSubtaskError: (sub, err) => {
+                    renderer.flush();
+                    process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+                  },
+                }),
+              );
+              renderer.flush();
+              activeTask = res.task;
+              process.stdout.write(
+                `\n${fmt.bold(`Task ${activeTask.code} finished with status: ${activeTask.status}`)}\n` +
+                  `${renderSubtaskTable(res.subtasks)}\n\n`,
+              );
+            }
+          } else if (/^(?:rm|delete|del|abort)(?:\s+.*)?$/iu.test(rest)) {
+            const targetQuery = rest.replace(/^(?:rm|delete|del|abort)\s*/iu, '').trim();
+            const target = targetQuery
+              ? app.planner.resolveTaskOrThrow(targetQuery, { domainSlug: domain.slug })
+              : activeTask;
+            if (!target) {
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task rm <code|query>')}\n\n`);
             } else {
               const res = app.backgroundTasks.abortTask(target.id);
               if (activeTask?.id === res.task.id) {
@@ -511,7 +660,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 attachedSubtask = undefined;
               }
               process.stdout.write(
-                `${fmt.green(`Aborted & deleted task ${res.task.code}`)}: ${res.task.title}\n\n`,
+                `${fmt.green(`Deleted task ${res.task.code}`)}: ${res.task.title}\n\n`,
               );
             }
           } else if (rest === 'cancel' || rest.startsWith('cancel ')) {
@@ -628,7 +777,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               }
             }
           } else if (rest.startsWith('new ')) {
-            const body = rest.slice(4).trim();
+            let body = rest.slice(4).trim();
+            let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
+            const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
+            if (tierFlagMatch?.[1]) {
+              tier = parseTaskTierStrict(tierFlagMatch[1]);
+              body = body.slice(tierFlagMatch[0].length).trim();
+            }
             const sepIdx = body.indexOf('::');
             const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
             const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
@@ -636,6 +791,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               domainSlug: domain.slug,
               title,
               problem,
+              ...(tier ? { tier } : {}),
               permissionMode,
               ...(options.cwd ? { cwd: options.cwd } : {}),
               ...(bindingOverride ? { binding: bindingOverride } : {}),
@@ -646,7 +802,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             );
           } else {
             process.stdout.write(
-              `${fmt.yellow('Usage: $task [list | use <code|query> | abort [query] | cancel [query] | prune [--all] | rename [code] <title> | new <title> :: <problem> | show [query] | policy <...> | status <next> | complete [summary] | auto [on|off] | exit]')}\n\n`,
+              `${fmt.yellow('Usage: $task [list | show [query] | use <code|query> | exit | new [--tier ...] <title> [:: <problem>] | run [query] [c] | pause [query] [reason] | resume [query] [:: <note>] | complete [summary] | cancel [query] | rm [query] | prune [--all] | rename [code] <title> | policy <...> | status <next> | auto [on|off]]')}\n\n`,
             );
           }
           continue;

@@ -1023,6 +1023,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   taskCmd
     .command('transition <taskRef> <toStatus>')
+    .alias('status')
     .description('Transition a task through the unified state machine (enforcing policy gates)')
     .option('-r, --reason <text>', 'Reason for transition')
     .option('--verification <summary>', 'Verification summary when moving to verifying/completed')
@@ -1069,9 +1070,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   taskCmd
-    .command('abort <taskRef>')
-    .aliases(['delete', 'rm'])
-    .description('Abort (stop if running) and permanently delete a task and its plans, subtasks, todos & checkpoints')
+    .command('rm <taskRef>')
+    .aliases(['delete', 'del', 'abort'])
+    .description('Stop (if running) and permanently delete a task and its plans, subtasks, todos & checkpoints')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {
@@ -1085,7 +1086,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Aborted & deleted task ${res.task.code}`)}: ${res.task.title}\n`,
+          `${fmt.green(`Deleted task ${res.task.code}`)}: ${res.task.title}\n`,
         );
       });
     });
@@ -1142,12 +1143,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Delete all completed and cancelled tasks in the current (or specified) domain')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--all', 'Also delete failed tasks')
+    .option('--failed', 'Alias of --all: also delete failed tasks')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
         const deleted = app.backgroundTasks.pruneClosedTasks({
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
-          includeFailed: Boolean(opts.all),
+          includeFailed: Boolean(opts.all || opts.failed),
         });
         if (opts.json) {
           printJson({ deleted, count: deleted.length });
@@ -1333,6 +1335,133 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           `\n${fmt.bold(`Task ${res.task.code} -> ${res.task.status}`)}\n`,
         );
         if (res.failedKeys.length > 0) process.exitCode = 1;
+      });
+    });
+
+  taskCmd
+    .command('pause <taskRef>')
+    .description('Pause a task and persist a breakpoint checkpoint')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .option('-r, --reason <text>', 'Reason for pausing')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const res = app.orchestrator.pauseTask(
+          resolved.id,
+          opts.reason ? String(opts.reason) : undefined,
+        );
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Paused task ${res.task.code}`)}${res.checkpoint ? ` (checkpoint v${res.checkpoint.version} saved)` : ''}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('resume <taskRef>')
+    .description('Recover a task from its breakpoint and automatically continue execution (pass --no-run for snapshot only)')
+    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .option('--no-run', 'Only recover interrupted subtasks and print breakpoint snapshot without executing')
+    .option('--retry-failed', 'Reset failed subtasks back to ready before resuming')
+    .option('--prompt <text>', 'Optional follow-up instruction when resuming')
+    .option('-c, --concurrency <n>', 'Max parallel subtasks (for DAG tasks)', '1')
+    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
+    .option('--continue-on-error', 'Continue independent branches if a subtask fails')
+    .option('--verify-gate', 'Stop in verifying status instead of auto-completing')
+    .option('--thinking', 'Render thinking stream')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const resetFailed = opts.retryFailed
+          ? true
+          : resolved.status === 'failed';
+
+        if (opts.run === false) {
+          const snap = app.orchestrator.resumeTask(resolved.id, { resetFailed });
+          if (opts.json) {
+            printJson({ mode: 'snapshot_only', ...snap });
+            return;
+          }
+          process.stdout.write(
+            `${fmt.green(`Recovered breakpoint for ${snap.task.code}`)} (${snap.task.status})\n` +
+              (snap.checkpoint
+                ? `Checkpoint v${snap.checkpoint.version} (${snap.checkpoint.stage}) -> ${snap.checkpoint.nextAction}\n`
+                : '') +
+              (snap.recoveredSubtaskKeys.length > 0
+                ? `Recovered subtasks: ${snap.recoveredSubtaskKeys.join(', ')}\n`
+                : '') +
+              (snap.subtasks.length > 0
+                ? `Subtasks: ${snap.completedSubtasks.length}/${snap.subtasks.length} completed (${snap.remainingSubtasks.length} remaining)\n`
+                : ''),
+          );
+          return;
+        }
+
+        const concurrency = Math.max(1, Number.parseInt(String(opts.concurrency), 10) || 1);
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
+        const renderer = opts.json
+          ? undefined
+          : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
+
+        const resumed = app.backgroundTasks.dispatchResumeTask({
+          taskRef: resolved.id,
+          resetFailed,
+          ...(opts.prompt ? { prompt: String(opts.prompt) } : {}),
+          concurrency,
+          ...(permissionMode ? { permissionMode } : {}),
+          continueOnError: Boolean(opts.continueOnError),
+          enterVerifying: Boolean(opts.verifyGate),
+          ...(renderer
+            ? {
+                onEvent: (ev) => renderer.onEvent(ev),
+                onDirectEvent: (ev) => renderer.onEvent(ev),
+                onSubtaskStart: (sub, agentRef, model) => {
+                  process.stdout.write(
+                    `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                  );
+                },
+                onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
+                onSubtaskFinish: (sub, warnings) => {
+                  renderer.flush();
+                  for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                  process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+                },
+                onSubtaskError: (sub, err) => {
+                  renderer.flush();
+                  process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+                },
+              }
+            : {}),
+        });
+
+        const finalTask = await resumed.handle.promise;
+        renderer?.flush();
+        const finalSubtasks = app.store.listSubtasks(finalTask.id);
+
+        if (opts.json) {
+          printJson({
+            mode: resumed.mode,
+            task: finalTask,
+            recoveredSubtaskKeys: resumed.snapshot?.recoveredSubtaskKeys ?? [],
+            subtasks: finalSubtasks,
+          });
+          return;
+        }
+        process.stdout.write(
+          `\n${fmt.bold(`Resumed ${finalTask.code} (${resumed.mode}) -> ${finalTask.status}`)}\n`,
+        );
+        if (finalTask.status === 'failed') process.exitCode = 1;
       });
     });
 

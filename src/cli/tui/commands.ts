@@ -181,7 +181,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
-  { name: 'task', group: 'Workspace', argumentHint: '[list|use <query>|abort [query]|cancel [query]|prune|rename|new|bg|show|policy|status|complete|auto|resume|pause|exit]', description: 'Manage, fuzzy-switch, abort/delete, prune, dispatch, pause, or resume tasks' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|show|use [query]|exit|new|bg|run|pause|resume|complete|cancel|rm|prune|rename|policy|status|auto]', description: 'Manage, switch, run, pause, resume, cancel, delete, or prune tasks' },
   { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or clear active task focus' },
 
   // Agent & Runtime
@@ -576,7 +576,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         });
       };
 
-      const targetSubMatch = /^(use|abort|delete|del|rm|cancel|pause|resume|show|rename)\s+(.*)$/iu.exec(
+      const targetSubMatch = /^(use|run|rm|delete|del|abort|cancel|pause|resume|show|rename)\s+(.*)$/iu.exec(
         argPrefix,
       );
       if (targetSubMatch?.[1]) {
@@ -591,21 +591,21 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       }
 
       const subCommands: OrcAutocompleteItem[] = [
-        { value: 'use ', label: 'use', description: 'Switch or fuzzy-search a task (by code or title)' },
-        { value: 'abort ', label: 'abort', description: 'Stop (if running) and permanently delete a task' },
-        { value: 'rm ', label: 'rm', description: 'Alias of abort: stop and delete a task' },
+        { value: 'use ', label: 'use', description: 'Switch focus to a task to inspect (does not run)' },
+        { value: 'resume', label: 'resume', description: 'Resume task from breakpoint and continue running' },
+        { value: 'pause', label: 'pause', description: 'Pause active or specified task and save checkpoint' },
+        { value: 'run ', label: 'run', description: 'Run active or specified task (supports --bg)' },
+        { value: 'bg ', label: 'bg', description: 'Create and run a non-blocking background task' },
+        { value: 'new ', label: 'new', description: 'Create a new task (<title> [:: <problem>])' },
+        { value: 'rm ', label: 'rm', description: 'Stop (if running) and permanently delete a task' },
         { value: 'cancel ', label: 'cancel', description: 'Mark a task cancelled (keep history)' },
         { value: 'prune', label: 'prune', description: 'Delete all completed & cancelled tasks (--all includes failed)' },
         { value: 'rename ', label: 'rename', description: 'Rename active or specified task' },
         { value: 'list', label: 'list', description: 'List tasks with tier, status & policy' },
-        { value: 'new ', label: 'new', description: 'Create a new task (<title> [:: <problem>])' },
-        { value: 'bg ', label: 'bg', description: 'Create and run a non-blocking background task' },
         { value: 'show', label: 'show', description: 'Show active or specified task overview & history' },
-        { value: 'pause', label: 'pause', description: 'Pause active or specified task and save checkpoint' },
-        { value: 'resume', label: 'resume', description: 'Breakpoint-resume active or specified task' },
+        { value: 'complete', label: 'complete', description: 'Complete active task with verification summary' },
         { value: 'policy ', label: 'policy', description: 'Adjust tier preset or plan/exec/verify policy mid-flight' },
         { value: 'status ', label: 'status', description: 'Transition active task through state machine' },
-        { value: 'complete', label: 'complete', description: 'Complete active task with verification summary' },
         { value: 'auto ', label: 'auto', description: 'Toggle Orchestrator long-horizon auto task tracking (on|off)' },
         { value: 'exit', label: 'exit', description: 'Clear active task focus' },
       ];
@@ -622,10 +622,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       );
       if (
         trimmedLower === 'use' ||
-        trimmedLower === 'abort' ||
+        trimmedLower === 'run' ||
         trimmedLower === 'rm' ||
         trimmedLower === 'delete' ||
         trimmedLower === 'del' ||
+        trimmedLower === 'abort' ||
         trimmedLower === 'cancel' ||
         trimmedLower === 'pause' ||
         trimmedLower === 'resume' ||
