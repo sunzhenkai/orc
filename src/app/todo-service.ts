@@ -342,4 +342,16 @@ export class TodoService {
     if (!existing) return false;
     return this.store.deleteTodo(existing.id);
   }
+
+  /**
+   * Moves all todo steps from one scope (e.g. a session scope) into another (e.g. an auto-created task).
+   */
+  rebindScope(
+    fromScopeType: TodoScopeType,
+    fromScopeId: string,
+    toScopeType: TodoScopeType,
+    toScopeId: string,
+  ): number {
+    return this.store.rebindTodosScope(fromScopeType, fromScopeId, toScopeType, toScopeId);
+  }
 }

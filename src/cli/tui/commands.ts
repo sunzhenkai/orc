@@ -136,7 +136,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
-  { name: 'task', group: 'Workspace', argumentHint: '[list|new <title> :: <problem>|use <code>|show|resume [code]|pause [reason]|exit]', description: 'Inspect, switch, pause, or breakpoint-resume tasks' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|new|use <code>|show|policy|status|complete|auto [on|off]|resume|pause|exit]', description: 'Inspect, switch, adjust policy/state, toggle auto-track, pause, or resume tasks' },
   { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or clear active task focus' },
 
   // Agent & Runtime
@@ -497,8 +497,12 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
     if (cmdName === 'task') {
       return filterItems([
-        { value: 'list', label: 'list', description: 'List tasks in current domain' },
-        { value: 'show', label: 'show', description: 'Show active task overview' },
+        { value: 'list', label: 'list', description: 'List tasks with tier, status & policy' },
+        { value: 'show', label: 'show', description: 'Show active task overview & transition history' },
+        { value: 'policy', label: 'policy', description: 'Adjust tier preset or plan/exec/verify policy mid-flight' },
+        { value: 'status', label: 'status', description: 'Transition active task through state machine' },
+        { value: 'complete', label: 'complete', description: 'Complete active task with verification summary' },
+        { value: 'auto', label: 'auto', description: 'Toggle Orchestrator long-horizon auto task tracking (on|off)' },
         { value: 'resume', label: 'resume', description: 'Breakpoint-resume active or specified task' },
         { value: 'pause', label: 'pause', description: 'Pause active task and persist checkpoint' },
         { value: 'exit', label: 'exit', description: 'Clear active task focus' },

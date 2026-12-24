@@ -6,7 +6,8 @@ Open-source, CLI-first, chat-native **multi-domain task orchestration workbench*
 
 - **Multi-domain workspaces** (`personal`, `work`, or custom domains) with isolated tasks, chat histories, working directories, system prompts, default agent bindings, and provider allowlists.
 - **Chat-first, dual-track UX**: chat freely in any domain, then promote a conversation into a structured task (`/promote`) without losing context.
-- **Structured 4-section planning gate**: problem statements are turned into versioned Markdown plans enforcing **Problem Analysis (`问题分析`), Implementation Steps (`实施步骤`), Risks & Mitigations (`风险与应对`), and Acceptance Criteria (`验收标准`)** with `/revise` and `/approve`.
+- **Unified 12-state Task Machine & Intelligent Dynamic Policy Planning**: every task runs on one strongly-validated state machine (`draft → exploring → planning → plan_ready → approved → running → verifying → completed`, plus `paused`/`blocked`/`failed`/`cancelled`) governed by 3 orthogonal axes (`planMode`: `none|light|formal`, `executionMode`: `direct|dag`, `verificationMode`: `quick|strict`). `simple` / `medium` / `complex` serve as default presets and board badges—not rigid cages—allowing free mixing, subtask-free `direct` execution, and mid-flight escalation/downgrade without losing context, todos, or checkpoints.
+- **Orchestrator Long-Horizon Auto-Creation & Continuous Tracking**: in `Orchestrator` mode, multi-step / long-horizon prompts are automatically detected, created with an intelligent initial policy, focused in the TUI/REPL, and tracked end-to-end (dynamic state progression, automatic session→task todo migration on in-turn escalation, pause-on-cancel breakpoints, and deduplicated post-turn checkpoints), while `Chat` mode and pure Q&A never create spurious tasks (toggle anytime via `/task auto [on|off]`).
 - **Heterogeneous multi-subtask DAG execution**: split an approved plan into dependent subtasks (`S1`, `S2`, ...) and bind **a different mature Agent + Model to each subtask** — mixing built-in LLM harnesses (`native`, `pi`) and local ACP coding agents (`opencode`, `claude-code`, `codex`, `kimi`, `cursor-agent`, `gemini-cli`, `qodercli`, `antigravity`, etc.).
 - **Human-in-the-loop safety & takeover**: inline approval prompts (`[y/a/n]`) for write/exec actions, upstream summary/artifact handoffs between heterogeneous agents, one-command retry with a stronger agent/model, and `/attach <subtask>` to converse directly with any subtask's dedicated agent session.
 - **Mission Deck terminal TUI** (powered by `@mariozechner/pi-tui` differential rendering with native scrollback preservation): explicit mode switching (`Ctrl+K` / `/switch` between **Chat**, **Orchestrator**, and **Board**), interactive 3-tab Mission Board (`Ctrl+B`: **Tasks** / **Todos** / **Workers**), unified **Agent Plugin** layer (live `orc` process command control across `native`/`pi`/`acp` via loopback IPC + MCP bridge, plus hierarchical multi-level **Todos** step tree plugin), sage **Orchestrator** mode with persistent breakpoint checkpoints & cross-restart resume, framed composer dock with telemetry, `/` mode-aware command completion, `$` skill completion, `@path` mentions, `!`/`!!` local shell, `Ctrl+G` agent picker, `Ctrl+L` pure model picker, and `Ctrl+P` 4-section plan reviewer.
@@ -92,7 +93,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `/board [tasks\|todos\|workers]` | Open interactive Tasks / Todos / Workers board (`Ctrl+B`) |
 | `/domain [list\|use <slug>\|new <slug> <name>]` | Switch or create isolated domains |
 | `/session [list\|use <id>\|new [title]]` / `/new [title]` | Browse, resume, or start conversation sessions (replaces `/sessions` + `/use`) |
-| `/task [list\|new <title> :: <problem>\|use <code>\|show\|resume [code]\|pause [reason]\|exit]` | Inspect, focus, pause, or breakpoint-resume structured tasks |
+| `/task [list\|new [--tier ...]\|use <code>\|show\|policy\|status\|complete\|auto [on\|off]\|resume\|pause\|exit]` | Inspect, focus, adjust dynamic policy/state, toggle auto-tracking, pause, or breakpoint-resume tasks |
 | `/agent [native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `/model [all\|refresh\|<id>]` | Select model for the active agent (`Ctrl+L`) |
 | `/role [list\|set <role> <spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master |
@@ -132,8 +133,11 @@ orc role council add-seat beta acp:opencode@claude-sonnet-4 --focus "architectur
 orc council "Should we use SQLite or Postgres for local state?" --json
 orc role run explorer "Map all SQLite migrations in src/"
 
-# Full structured task workflow
-orc task new "Add rate limiter" --problem "Protect /api/login with token bucket rate limiting"
+# Full structured task workflow (supports --tier simple|medium|complex & dynamic policy adjustment)
+orc task new "Add rate limiter" --tier complex --problem "Protect /api/login with token bucket rate limiting"
+orc task policy W-1 --plan-mode light --exec-mode direct --reason "Single-module scope"
+orc task transition W-1 running --reason "Starting implementation"
+orc task complete W-1 --verification "Unit & integration tests passing"
 orc task plan W-1
 orc task approve W-1
 orc task split W-1

@@ -19,6 +19,7 @@ import { DomainService } from './domain-service.js';
 import { Orchestrator } from './orchestrator.js';
 import { PlannerService } from './planner-service.js';
 import { RoleService } from './role-service.js';
+import { TaskTrackerService } from './task-tracker-service.js';
 import { TodoService } from './todo-service.js';
 import { WorkspaceService } from './workspace-service.js';
 
@@ -46,6 +47,7 @@ export class OrcApp {
   readonly planner: PlannerService;
   readonly todos: TodoService;
   readonly checkpoints: CheckpointService;
+  readonly tracker: TaskTrackerService;
   readonly orchestrator: Orchestrator;
   readonly plugins: AgentPluginRegistry;
   readonly workspace: WorkspaceService;
@@ -94,6 +96,8 @@ export class OrcApp {
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
     this.todos = new TodoService(this.store);
     this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
+    this.tracker = new TaskTrackerService(this.store, this.planner, this.todos, this.checkpoints);
+    this.chat.setTaskTracker(this.tracker);
     this.orchestrator = new Orchestrator(
       this.store,
       this.agents,

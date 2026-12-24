@@ -6,12 +6,25 @@ import type {
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
+  assessOrchestratorInput,
   canTransitionTask,
+  evaluateTaskTransition,
+  getAllowedNextStatuses,
+  inferTierFromPolicy,
+  resolveTaskPolicy,
+  TASK_TIER_PRESETS,
   type AgentBinding,
   type PermissionMode,
   type ReasoningEffort,
   type Task,
+  type TaskExecutionPolicy,
+  type TaskExecutionPolicyPatch,
   type TaskPlan,
+  type TaskStatus,
+  type TaskTier,
+  type TaskTransitionActor,
+  type TaskTransitionContext,
+  type TaskTransitionRecord,
 } from '../domain/types.js';
 import type { ChatService } from './chat-service.js';
 import type { DomainService } from './domain-service.js';
@@ -40,8 +53,30 @@ export interface CreateTaskOptions {
   readonly title: string;
   readonly problem: string;
   readonly cwd?: string;
+  readonly tier?: TaskTier;
+  readonly policy?: Partial<TaskExecutionPolicy>;
+  readonly autoCreated?: boolean;
+  readonly routeReason?: string;
   readonly originSessionId?: string;
   readonly binding?: AgentBinding;
+}
+
+export interface TransitionTaskOptions {
+  readonly reason?: string;
+  readonly actor?: TaskTransitionActor;
+  readonly verificationSummary?: string;
+  readonly allowAutoVerifyStep?: boolean;
+}
+
+export interface UpdateTaskPolicyOptions {
+  readonly reason?: string;
+  readonly actor?: TaskTransitionActor;
+}
+
+export interface CompleteTaskOptions {
+  readonly verificationSummary?: string;
+  readonly reason?: string;
+  readonly actor?: TaskTransitionActor;
 }
 
 export interface GeneratePlanOptions {
@@ -64,12 +99,21 @@ export class PlannerService {
   createTask(options: CreateTaskOptions): Task {
     const domain = this.domains.resolve(options.domainSlug);
     const cwd = this.domains.resolveCwd(domain, options.cwd);
+    const tier =
+      options.tier ??
+      (options.policy
+        ? inferTierFromPolicy(resolveTaskPolicy('medium', options.policy))
+        : 'medium');
     return this.store.createTask({
       domainId: domain.id,
       domainSlug: domain.slug,
       title: options.title.trim(),
       problem: options.problem.trim(),
       cwd,
+      tier,
+      ...(options.policy ? { policy: options.policy } : {}),
+      ...(options.autoCreated !== undefined ? { autoCreated: options.autoCreated } : {}),
+      ...(options.routeReason ? { routeReason: options.routeReason } : {}),
       ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
       ...(options.binding ? { orchestratorBinding: options.binding } : {}),
     });
@@ -81,6 +125,9 @@ export class PlannerService {
       readonly title?: string;
       readonly problem?: string;
       readonly cwd?: string;
+      readonly tier?: TaskTier;
+      readonly policy?: Partial<TaskExecutionPolicy>;
+      readonly routeReason?: string;
       readonly binding?: AgentBinding;
     },
   ): Task {
@@ -92,12 +139,27 @@ export class PlannerService {
     const problem = options?.problem?.trim() || transcript || session.title;
     const title = options?.title?.trim() || session.title || 'Promoted Task';
 
+    let tier = options?.tier;
+    let policy = options?.policy;
+    let routeReason = options?.routeReason;
+    if (!tier && !policy) {
+      const assessed = assessOrchestratorInput(problem);
+      if (assessed.classification !== 'conversation') {
+        tier = assessed.recommendedTier;
+        policy = assessed.recommendedPolicy;
+        routeReason = routeReason ?? assessed.routeReason;
+      }
+    }
+
     return this.store.createTask({
       domainId: domain.id,
       domainSlug: domain.slug,
       title,
       problem,
       cwd: options?.cwd ?? session.cwd,
+      ...(tier ? { tier } : {}),
+      ...(policy ? { policy } : {}),
+      ...(routeReason ? { routeReason } : {}),
       originSessionId: session.id,
       ...(options?.binding
         ? { orchestratorBinding: options.binding }
@@ -105,6 +167,165 @@ export class PlannerService {
           ? { orchestratorBinding: session.binding }
           : {}),
     });
+  }
+
+  buildTransitionContext(
+    taskId: string,
+    extra?: Partial<TaskTransitionContext>,
+  ): TaskTransitionContext {
+    const plan = this.store.getTaskPlan(taskId);
+    const subtasks = this.store.listSubtasks(taskId);
+    return {
+      hasApprovedPlan: plan?.status === 'approved',
+      hasPendingDraftPlan: plan?.status === 'draft',
+      subtaskCount: subtasks.length,
+      ...(extra ?? {}),
+    };
+  }
+
+  getAllowedNextStatuses(taskRef: string): readonly TaskStatus[] {
+    const task = this.getTask(taskRef);
+    return getAllowedNextStatuses(task, this.buildTransitionContext(task.id));
+  }
+
+  listTaskTransitions(taskRef: string, limit = 50): TaskTransitionRecord[] {
+    const task = this.getTask(taskRef);
+    return this.store.listTaskTransitions(task.id, limit);
+  }
+
+  transitionTask(
+    taskRef: string,
+    toStatus: TaskStatus,
+    options: TransitionTaskOptions = {},
+  ): { readonly task: Task; readonly transitions: readonly TaskTransitionRecord[] } {
+    const task = this.getTask(taskRef);
+    const verificationSummary = options.verificationSummary?.trim();
+    const ctx = this.buildTransitionContext(task.id, {
+      hasVerificationEvidence: Boolean(verificationSummary || task.verificationSummary?.trim()),
+      ...(options.allowAutoVerifyStep !== undefined
+        ? { allowAutoVerifyStep: options.allowAutoVerifyStep }
+        : {}),
+    });
+
+    const evalRes = evaluateTaskTransition(task, toStatus, ctx);
+    if (!evalRes.allowed) {
+      throw new Error(
+        `Cannot transition task '${task.code}' from '${task.status}' to '${toStatus}': ${evalRes.reason}${evalRes.suggestion ? ` ${evalRes.suggestion}` : ''}`,
+      );
+    }
+
+    const recorded: TaskTransitionRecord[] = [];
+    if (task.status === toStatus) {
+      const updated =
+        verificationSummary && verificationSummary !== task.verificationSummary
+          ? this.store.updateTask(task.id, { verificationSummary })
+          : task;
+      return { task: updated, transitions: recorded };
+    }
+
+    const actor = options.actor ?? 'system';
+    let currentStatus = task.status;
+
+    if (evalRes.impliedIntermediateStatus) {
+      const mid = evalRes.impliedIntermediateStatus;
+      this.store.updateTask(task.id, {
+        status: mid,
+        ...(verificationSummary ? { verificationSummary } : {}),
+      });
+      recorded.push(
+        this.store.recordTaskTransition({
+          taskId: task.id,
+          fromStatus: currentStatus,
+          toStatus: mid,
+          fromTier: task.tier,
+          toTier: task.tier,
+          reason: options.reason ? `${options.reason} (auto-verify step)` : 'Auto-entered verifying stage',
+          actor,
+        }),
+      );
+      currentStatus = mid;
+    }
+
+    const updated = this.store.updateTask(task.id, {
+      status: toStatus,
+      ...(verificationSummary ? { verificationSummary } : {}),
+    });
+    recorded.push(
+      this.store.recordTaskTransition({
+        taskId: task.id,
+        fromStatus: currentStatus,
+        toStatus,
+        fromTier: task.tier,
+        toTier: updated.tier,
+        ...(options.reason ? { reason: options.reason } : {}),
+        actor,
+      }),
+    );
+
+    return { task: updated, transitions: recorded };
+  }
+
+  /**
+   * Dynamically upgrades, downgrades, or customizes a task's Execution Policy & tier label
+   * mid-flight without losing task context, plans, todos, or checkpoints.
+   */
+  updateTaskPolicy(
+    taskRef: string,
+    patch: TaskExecutionPolicyPatch,
+    options: UpdateTaskPolicyOptions = {},
+  ): Task {
+    const task = this.getTask(taskRef);
+    const hasDimensionPatch =
+      patch.planMode !== undefined ||
+      patch.executionMode !== undefined ||
+      patch.verificationMode !== undefined ||
+      patch.requireExplore !== undefined;
+
+    const basePolicy = patch.tier ? TASK_TIER_PRESETS[patch.tier] : task.policy;
+    const nextPolicy: TaskExecutionPolicy = {
+      planMode: patch.planMode ?? basePolicy.planMode,
+      executionMode: patch.executionMode ?? basePolicy.executionMode,
+      verificationMode: patch.verificationMode ?? basePolicy.verificationMode,
+      ...(patch.requireExplore !== undefined
+        ? patch.requireExplore
+          ? { requireExplore: true }
+          : {}
+        : basePolicy.requireExplore
+          ? { requireExplore: true }
+          : {}),
+    };
+    const nextTier: TaskTier =
+      patch.tier ?? (hasDimensionPatch ? inferTierFromPolicy(nextPolicy) : task.tier);
+
+    const updated = this.store.updateTask(task.id, {
+      tier: nextTier,
+      policy: nextPolicy,
+      ...(options.reason?.trim() ? { routeReason: options.reason.trim() } : {}),
+    });
+
+    this.store.recordTaskTransition({
+      taskId: task.id,
+      fromStatus: task.status,
+      toStatus: updated.status,
+      fromTier: task.tier,
+      toTier: updated.tier,
+      reason:
+        options.reason?.trim() ||
+        `Policy updated: ${task.tier} -> ${updated.tier} (${nextPolicy.planMode}/${nextPolicy.executionMode}/${nextPolicy.verificationMode})`,
+      actor: options.actor ?? 'system',
+    });
+
+    return updated;
+  }
+
+  completeTask(taskRef: string, options: CompleteTaskOptions = {}): Task {
+    const res = this.transitionTask(taskRef, 'completed', {
+      ...(options.verificationSummary ? { verificationSummary: options.verificationSummary } : {}),
+      reason: options.reason ?? 'Task verified and completed',
+      actor: options.actor ?? 'system',
+      allowAutoVerifyStep: true,
+    });
+    return res.task;
   }
 
   getTask(ref: string): Task {
@@ -137,7 +358,10 @@ export class PlannerService {
     if (!canTransitionTask(task.status, 'planning')) {
       throw new Error(`Cannot plan task '${task.code}' from status '${task.status}'.`);
     }
-    this.store.updateTask(task.id, { status: 'planning' });
+    this.transitionTask(task.id, 'planning', {
+      reason: 'Generating structured 4-section plan',
+      actor: 'orchestrator',
+    });
 
     const prompt = [
       `Task: ${task.code} — ${task.title}`,
@@ -163,7 +387,10 @@ export class PlannerService {
       throw new Error(`Task '${task.code}' has no existing plan to revise. Run plan generation first.`);
     }
 
-    this.store.updateTask(task.id, { status: 'planning' });
+    this.transitionTask(task.id, 'planning', {
+      reason: `Revising Plan v${currentPlan.version}`,
+      actor: 'orchestrator',
+    });
     const prompt = [
       `Please revise Plan v${currentPlan.version} for task ${task.code} based on this feedback:`,
       feedback.trim(),
@@ -228,7 +455,10 @@ export class PlannerService {
       }
 
       if (!parsed.valid || !parsed.sections) {
-        this.store.updateTask(task.id, { status: 'failed' });
+        this.transitionTask(task.id, 'failed', {
+          reason: `Plan validation failed (missing: ${parsed.missingSections.join(', ')})`,
+          actor: 'system',
+        });
         throw new Error(
           `Generated plan failed validation. Missing required section(s): ${parsed.missingSections.join(', ')}`,
         );
@@ -239,15 +469,34 @@ export class PlannerService {
         markdown,
         sections: parsed.sections,
       });
+      const prev = this.getTask(task.id);
       const updatedTask = this.store.updateTask(task.id, {
         status: 'plan_ready',
         activePlanVersion: plan.version,
+      });
+      this.store.recordTaskTransition({
+        taskId: task.id,
+        fromStatus: prev.status,
+        toStatus: 'plan_ready',
+        fromTier: prev.tier,
+        toTier: updatedTask.tier,
+        reason: `Plan v${plan.version} ready for review`,
+        actor: 'orchestrator',
       });
       return { task: updatedTask, plan, warnings };
     } catch (err) {
       const latest = this.store.getTaskById(task.id);
       if (latest && latest.status === 'planning') {
         this.store.updateTask(task.id, { status: 'failed' });
+        this.store.recordTaskTransition({
+          taskId: task.id,
+          fromStatus: 'planning',
+          toStatus: 'failed',
+          fromTier: latest.tier,
+          toTier: latest.tier,
+          reason: err instanceof Error ? err.message : String(err),
+          actor: 'system',
+        });
       }
       throw err;
     }
@@ -259,7 +508,20 @@ export class PlannerService {
     if (targetVersion === null) {
       throw new Error(`Task '${task.code}' has no plan yet. Generate a plan before approving.`);
     }
+    const prevStatus = task.status;
     const plan = this.store.approveTaskPlan(task.id, targetVersion);
-    return { task: this.getTask(task.id), plan };
+    const updated = this.getTask(task.id);
+    if (prevStatus !== 'approved') {
+      this.store.recordTaskTransition({
+        taskId: task.id,
+        fromStatus: prevStatus,
+        toStatus: 'approved',
+        fromTier: task.tier,
+        toTier: updated.tier,
+        reason: `Approved Plan v${plan.version}`,
+        actor: 'user',
+      });
+    }
+    return { task: updated, plan };
   }
 }

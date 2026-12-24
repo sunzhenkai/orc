@@ -12,11 +12,13 @@ function resolveTodoScope(
     const task = planner.getTask(explicitTaskRef.trim());
     return { scopeType: 'task', scopeId: task.id, label: `task ${task.code}` };
   }
-  if (ctx.taskId) {
+  const activeTaskId = ctx.getActiveTaskId?.() ?? ctx.taskId;
+  const activeTaskCode = ctx.getActiveTaskCode?.() ?? ctx.taskCode;
+  if (activeTaskId) {
     return {
       scopeType: 'task',
-      scopeId: ctx.taskId,
-      label: ctx.taskCode ? `task ${ctx.taskCode}` : `task ${ctx.taskId}`,
+      scopeId: activeTaskId,
+      label: activeTaskCode ? `task ${activeTaskCode}` : `task ${activeTaskId}`,
     };
   }
   return {
@@ -153,6 +155,12 @@ export function createTodosPlugin(todos: TodoService, planner: PlannerService): 
             const scope = resolveTodoScope(ctx, planner, args['taskRef']);
             const nodes = parseTreeInputs(args['nodes']);
             const snap = todos.setTree(scope.scopeType, scope.scopeId, nodes);
+            ctx.onTrackerSignal?.({
+              kind: 'todo_updated',
+              scopeType: scope.scopeType,
+              scopeId: scope.scopeId,
+              totalCount: snap.summary.total,
+            });
             ctx.processControl?.onTodosChanged?.(scope.scopeType, scope.scopeId);
             return {
               content: JSON.stringify(
@@ -219,8 +227,14 @@ export function createTodosPlugin(todos: TodoService, planner: PlannerService): 
                 : {}),
               ...(typeof args['position'] === 'number' ? { position: args['position'] } : {}),
             });
-            ctx.processControl?.onTodosChanged?.(scope.scopeType, scope.scopeId);
             const snap = todos.getTree(scope.scopeType, scope.scopeId);
+            ctx.onTrackerSignal?.({
+              kind: 'todo_updated',
+              scopeType: scope.scopeType,
+              scopeId: scope.scopeId,
+              totalCount: snap.summary.total,
+            });
+            ctx.processControl?.onTodosChanged?.(scope.scopeType, scope.scopeId);
             return {
               content: JSON.stringify(
                 {

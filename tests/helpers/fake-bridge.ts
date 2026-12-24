@@ -15,7 +15,12 @@ import type {
 export type FakeHandler = (
   request: ExecuteAgentRequest,
   callIndex: number,
-) => Promise<{ readonly text: string; readonly thinking?: string; readonly warnings?: readonly string[] }>;
+) => Promise<{
+  readonly text: string;
+  readonly thinking?: string;
+  readonly warnings?: readonly string[];
+  readonly stopReason?: 'completed' | 'cancelled' | 'error';
+}>;
 
 export class FakeBridge implements AgentExecutionPort {
   readonly calls: ExecuteAgentRequest[] = [];
@@ -91,7 +96,7 @@ export class FakeBridge implements AgentExecutionPort {
         sessionId: request.sessionId,
         text: out.text,
         ...(out.thinking ? { thinking: out.thinking } : {}),
-        stopReason: 'completed',
+        stopReason: out.stopReason ?? 'completed',
         messages: [
           { role: 'user', content: request.input },
           { role: 'assistant', content: out.text },

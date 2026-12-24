@@ -1,11 +1,14 @@
 import type { Component } from '@mariozechner/pi-tui';
 import type { TodoTreeSnapshot } from '../../../app/todo-service.js';
 import {
+  buildDynamicStageRail,
   formatBinding,
+  formatTaskPolicyCompact,
   type Subtask,
   type Task,
   type TaskCheckpoint,
   type TaskPlan,
+  type TaskTier,
   type TodoStatus,
   type TodoTreeNode,
 } from '../../../domain/types.js';
@@ -58,30 +61,26 @@ function styledTodoIcon(status: TodoStatus): string {
   }
 }
 
+function tierBadge(tier?: TaskTier): string {
+  switch (tier) {
+    case 'simple':
+      return palette.ok('[simple]');
+    case 'complex':
+      return palette.task('[complex]');
+    default:
+      return palette.info('[medium]');
+  }
+}
+
 function renderStageRail(task: Task, plan: TaskPlan | undefined, subtasks: readonly Subtask[]): string {
-  const doneCount = subtasks.filter((s) => s.status === 'completed' || s.status === 'skipped').length;
-  const stageIdx = (() => {
-    if (task.status === 'completed') return 4;
-    if (task.status === 'running' || task.status === 'paused' || task.status === 'failed') return 3;
-    if (subtasks.length > 0) return 3;
-    if (task.status === 'approved' || plan?.status === 'approved') return 2;
-    if (task.status === 'plan_ready' || task.status === 'planning' || plan) return 1;
-    return 0;
-  })();
-
-  const stages = [
-    'Draft',
-    plan ? `Plan v${plan.version}` : 'Plan',
-    'Approved',
-    subtasks.length > 0 ? `DAG ${doneCount}/${subtasks.length}` : 'Split/Run',
-    'Done',
-  ];
-
-  return stages
-    .map((label, idx) => {
-      if (idx < stageIdx) return palette.ok(`✓ ${label}`);
-      if (idx === stageIdx) return palette.bold(palette.task(`● ${label}`));
-      return palette.subtle(label);
+  const nodes = buildDynamicStageRail(task, plan, subtasks);
+  return nodes
+    .map((node) => {
+      if (node.state === 'completed') return palette.ok(`✓ ${node.label}`);
+      if (node.state === 'failed') return palette.bold(palette.err(`✗ ${node.label}`));
+      if (node.state === 'blocked') return palette.bold(palette.warn(`▪ ${node.label}`));
+      if (node.state === 'active') return palette.bold(palette.task(`● ${node.label}`));
+      return palette.subtle(node.label);
     })
     .join(palette.faint(' ▸ '));
 }
@@ -94,17 +93,37 @@ function nextActionHint(
   checkpoint?: TaskCheckpoint,
 ): string {
   if (attachedKey) return 'Attached takeover · /done [summary] · /back';
+  if (task.status === 'blocked') {
+    return checkpoint?.blockers[0]
+      ? `Blocked: ${checkpoint.blockers[0]}`
+      : 'Task blocked · resolve blocker then /task status running';
+  }
+  if (task.status === 'verifying') {
+    return 'Verify acceptance criteria · /task complete <verification summary>';
+  }
+  if (task.status === 'completed') {
+    return task.verificationSummary
+      ? `Completed · ${task.verificationSummary.slice(0, 72)}`
+      : 'Task completed · /task exit to clear focus';
+  }
   if (checkpoint?.nextAction && (task.status === 'paused' || task.status === 'draft')) {
     return `Checkpoint v${checkpoint.version} (${checkpoint.stage}): ${checkpoint.nextAction}`;
   }
-  if (!plan) return 'Describe goals to Orchestrator, or run /plan · Ctrl+B board';
-  if (plan.status !== 'approved') return 'Ctrl+P review plan · /revise · /approve';
-  if (subtasks.length === 0) return 'Ask Orchestrator to split & assign, or run /split';
-  const hasFailed = subtasks.some((s) => s.status === 'failed');
-  if (hasFailed) return 'Next: /retry <key> · /attach <key> · Ctrl+B workers';
-  const allDone = subtasks.every((s) => s.status === 'completed' || s.status === 'skipped');
-  if (allDone) return 'All subtasks done · /task exit to clear focus';
-  return 'Ctrl+B board · /run · /attach <key>';
+  if (task.policy.planMode === 'formal' && !plan) {
+    return 'Formal plan required · ask Orchestrator or run /plan · /task policy to adjust';
+  }
+  if (plan && plan.status !== 'approved') return 'Ctrl+P review plan · /revise · /approve';
+  if (task.policy.executionMode === 'dag' && subtasks.length === 0) {
+    return 'DAG mode · ask Orchestrator to split & assign, or run /split';
+  }
+  if (subtasks.length > 0) {
+    const hasFailed = subtasks.some((s) => s.status === 'failed');
+    if (hasFailed) return 'Next: /retry <key> · /attach <key> · Ctrl+B workers';
+    const allDone = subtasks.every((s) => s.status === 'completed' || s.status === 'skipped');
+    if (allDone) return 'All subtasks done · /task exit to clear focus';
+    return 'Ctrl+B board · /run · /attach <key>';
+  }
+  return `Policy ${formatTaskPolicyCompact(task.policy)} · converse with Orchestrator or /run · /task policy`;
 }
 
 function renderTodoTreeRows(
@@ -196,7 +215,8 @@ export class MissionStripComponent implements Component {
 
     if (task) {
       const rail = renderStageRail(task, plan, subtasks);
-      const header = `${bar} ${track.accent(`◆ ${task.code}`)} ${palette.bold(palette.ink(task.title))}  ${rail}`;
+      const autoTag = task.autoCreated ? ` ${palette.subtle('auto')}` : '';
+      const header = `${bar} ${track.accent(`◆ ${task.code}`)} ${tierBadge(task.tier)}${autoTag} ${palette.bold(palette.ink(task.title))}  ${rail}`;
       lines.push(fitWidth(header, safeWidth));
 
       if (subtasks.length > 0) {

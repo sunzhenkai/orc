@@ -47,12 +47,19 @@ import {
 } from '../../domain/roles.js';
 import {
   formatBinding,
+  formatTaskPolicyCompact,
   parseBindingSpec,
+  parseExecutionModeStrict,
+  parsePlanModeStrict,
+  parseTaskStatusStrict,
+  parseTaskTierStrict,
+  parseVerificationModeStrict,
   type AgentBinding,
   type BoardTab,
   type ConversationMode,
   type Domain,
   type LlmHarnessKind,
+  type TaskExecutionPolicyPatch,
   type OutputMode,
   type PermissionMode,
   type ReasoningEffort,
@@ -390,13 +397,17 @@ export function classifyBusySubmission(
           };
 
     case 'task':
-      return rest === 'list' || rest === 'show'
-        ? { kind: 'immediate', affectsNextTurn: false }
-        : {
-            kind: 'blocked',
-            command: '/task',
-            reason: 'Switching or mutating tasks is unavailable while a turn is running.',
-          };
+      if (rest === 'list' || rest === 'show') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      if (rest === 'auto' || rest.startsWith('auto ')) {
+        return { kind: 'immediate', affectsNextTurn: rest.startsWith('auto ') };
+      }
+      return {
+        kind: 'blocked',
+        command: '/task',
+        reason: 'Switching or mutating tasks is unavailable while a turn is running.',
+      };
 
     case 'clear':
       return {
@@ -1162,6 +1173,10 @@ export class OrcTuiController {
                   code: this.activeTask.code,
                   title: this.activeTask.title,
                   status: this.activeTask.status,
+                  tier: this.activeTask.tier,
+                  policy: this.activeTask.policy,
+                  autoCreated: this.activeTask.autoCreated,
+                  allowedNextStatuses: this.app.planner.getAllowedNextStatuses(this.activeTask.id),
                   activePlanVersion: this.activeTask.activePlanVersion,
                   subtaskCount: activeTaskSubs.length,
                   completedSubtaskCount: activeTaskSubs.filter(
@@ -3352,7 +3367,21 @@ export class OrcTuiController {
               onAskPermission,
             });
 
-      if (!this.activeTask) {
+      if (result.autoCreatedTask) {
+        const tracked = result.activeTask ?? result.autoCreatedTask;
+        this.activeTask = tracked;
+        this.orchestratorSession = result.session;
+        this.feed.addNotice(
+          'info',
+          `Auto-tracked task ${tracked.code} [${tracked.tier} · ${formatTaskPolicyCompact(tracked.policy)}]: ${tracked.title}`,
+          tracked.routeReason,
+        );
+      } else if (result.activeTask) {
+        this.activeTask = result.activeTask;
+        if (this.conversationMode === 'orchestrator') {
+          this.orchestratorSession = result.session;
+        }
+      } else if (!this.activeTask) {
         if (this.conversationMode === 'orchestrator') {
           this.orchestratorSession = result.session;
         } else {
@@ -4236,7 +4265,7 @@ export class OrcTuiController {
                 ? tasks
                     .map(
                       (t) =>
-                        `${this.activeTask?.id === t.id ? '●' : '○'} ${t.code.padEnd(6)} ${t.status.padEnd(11)} ${t.activePlanVersion ? `v${t.activePlanVersion}` : '-'.padEnd(2)}  ${t.title}`,
+                        `${this.activeTask?.id === t.id ? '●' : '○'} ${(t.autoCreated ? `${t.code}*` : t.code).padEnd(7)} [${t.tier.slice(0, 1).toUpperCase()}] ${t.status.padEnd(11)} ${formatTaskPolicyCompact(t.policy).padEnd(20)} ${t.activePlanVersion ? `v${t.activePlanVersion}` : '-'.padEnd(2)}  ${t.title}`,
                     )
                     .join('\n')
                 : '(no tasks in this domain)';
@@ -4263,13 +4292,103 @@ export class OrcTuiController {
               const chk = this.app.checkpoints.getLatest(ov.task.id);
               this.activeTask = ov.task;
               const lines = [
-                `Status: ${ov.task.status}  |  CWD: ${ov.task.cwd}`,
+                `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
+                `Status: ${ov.task.status}  |  Next: ${ov.allowedNextStatuses.join(', ') || '(none)'}`,
+                `CWD: ${ov.task.cwd}`,
                 `Problem: ${ov.task.problem}`,
+                ...(ov.task.routeReason ? [`Route: ${ov.task.routeReason}`] : []),
+                ...(ov.task.verificationSummary ? [`Verification: ${ov.task.verificationSummary}`] : []),
                 ov.plan ? `Plan: v${ov.plan.version} (${ov.plan.status}) — press Ctrl+P to inspect` : 'Plan: none',
-                `Subtasks: ${ov.subtasks.length}`,
+                `Subtasks: ${ov.subtasks.length}  |  Transitions: ${ov.transitions.length}`,
                 ...(chk ? [`Checkpoint: v${chk.version} (${chk.stage}) → ${chk.nextAction}`] : []),
               ];
               this.feed.addNotice('info', `${ov.task.code}: ${ov.task.title}`, lines.join('\n'));
+            }
+          } else if (rest === 'auto' || rest.startsWith('auto ')) {
+            const arg = rest.slice(4).trim().toLowerCase();
+            if (!arg) {
+              const enabled = this.app.getUiPreferences().autoTrackOrchestratorTasks;
+              this.feed.addNotice(
+                'info',
+                `Orchestrator auto task tracking: ${enabled ? 'on' : 'off'}`,
+                'Use /task auto on|off to toggle automatic long-horizon task creation.',
+              );
+            } else if (arg === 'on' || arg === 'off') {
+              const prefs = this.app.updateUiPreferences({
+                autoTrackOrchestratorTasks: arg === 'on',
+              });
+              this.feed.addNotice(
+                'ok',
+                `Orchestrator auto task tracking: ${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}`,
+              );
+            } else {
+              this.feed.addNotice('warn', 'Usage: /task auto [on|off]');
+            }
+          } else if (rest.startsWith('policy ')) {
+            if (!this.activeTask) {
+              this.feed.addNotice('warn', 'No active task selected.');
+            } else {
+              const tokens = rest.slice(7).trim().split(/\s+/u).filter(Boolean);
+              const patch: Record<string, unknown> = {};
+              const reasonParts: string[] = [];
+              for (const tok of tokens) {
+                if (tok === 'simple' || tok === 'medium' || tok === 'complex') {
+                  patch['tier'] = parseTaskTierStrict(tok);
+                } else if (tok.startsWith('tier=')) {
+                  patch['tier'] = parseTaskTierStrict(tok.slice(5));
+                } else if (tok.startsWith('plan=')) {
+                  patch['planMode'] = parsePlanModeStrict(tok.slice(5));
+                } else if (tok.startsWith('exec=')) {
+                  patch['executionMode'] = parseExecutionModeStrict(tok.slice(5));
+                } else if (tok.startsWith('verify=')) {
+                  patch['verificationMode'] = parseVerificationModeStrict(tok.slice(7));
+                } else {
+                  reasonParts.push(tok);
+                }
+              }
+              this.activeTask = this.app.planner.updateTaskPolicy(
+                this.activeTask.id,
+                patch as TaskExecutionPolicyPatch,
+                {
+                  ...(reasonParts.length > 0 ? { reason: reasonParts.join(' ') } : {}),
+                  actor: 'user',
+                },
+              );
+              this.feed.addNotice(
+                'ok',
+                `Updated ${this.activeTask.code} policy → ${this.activeTask.tier} (${formatTaskPolicyCompact(this.activeTask.policy)})`,
+              );
+            }
+          } else if (rest.startsWith('status ') || rest.startsWith('transition ')) {
+            if (!this.activeTask) {
+              this.feed.addNotice('warn', 'No active task selected.');
+            } else {
+              const body = rest.replace(/^(?:status|transition)\s+/u, '').trim();
+              const sp = body.indexOf(' ');
+              const targetRaw = sp >= 0 ? body.slice(0, sp) : body;
+              const reason = sp >= 0 ? body.slice(sp + 1).trim() : undefined;
+              const res = this.app.planner.transitionTask(
+                this.activeTask.id,
+                parseTaskStatusStrict(targetRaw),
+                { ...(reason ? { reason } : {}), actor: 'user' },
+              );
+              this.activeTask = res.task;
+              this.feed.addNotice('ok', `Task ${this.activeTask.code} → ${this.activeTask.status}`);
+            }
+          } else if (rest === 'complete' || rest.startsWith('complete ')) {
+            if (!this.activeTask) {
+              this.feed.addNotice('warn', 'No active task selected.');
+            } else {
+              const summary = rest.slice(8).trim() || undefined;
+              this.activeTask = this.app.planner.completeTask(this.activeTask.id, {
+                ...(summary ? { verificationSummary: summary } : {}),
+                actor: 'user',
+              });
+              this.feed.addNotice(
+                'ok',
+                `Completed task ${this.activeTask.code}`,
+                this.activeTask.verificationSummary,
+              );
             }
           } else if (rest === 'resume' || rest.startsWith('resume ')) {
             const targetRef = rest.slice(6).trim() || this.activeTask?.code;
@@ -4291,7 +4410,13 @@ export class OrcTuiController {
             this.selectEntity({ kind: 'task', id: rest.slice(4).trim() });
             return;
           } else if (rest.startsWith('new ')) {
-            const body = rest.slice(4).trim();
+            let body = rest.slice(4).trim();
+            let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
+            const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
+            if (tierFlagMatch?.[1]) {
+              tier = parseTaskTierStrict(tierFlagMatch[1]);
+              body = body.slice(tierFlagMatch[0].length).trim();
+            }
             const sepIdx = body.indexOf('::');
             const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
             const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
@@ -4299,6 +4424,7 @@ export class OrcTuiController {
               domainSlug: this.domain.slug,
               title,
               problem,
+              ...(tier ? { tier } : {}),
               ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
               ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
             });
@@ -4312,13 +4438,13 @@ export class OrcTuiController {
             this.feed.clear();
             this.feed.addNotice(
               'ok',
-              `Created task ${this.activeTask.code}: ${this.activeTask.title}`,
-              'Switched to Orchestrator mode. Converse naturally or run /plan.',
+              `Created task ${this.activeTask.code} [${this.activeTask.tier} · ${formatTaskPolicyCompact(this.activeTask.policy)}]: ${this.activeTask.title}`,
+              'Switched to Orchestrator mode. Converse naturally, run /plan, or adjust via /task policy.',
             );
           } else {
             this.feed.addNotice(
               'warn',
-              'Usage: /task [list | new <title> :: <problem> | use <code> | show | resume [code] | pause [reason] | exit]',
+              'Usage: /task [list | new [--tier simple|medium|complex] <title> :: <problem> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | resume [code] | pause [reason] | exit]',
             );
           }
           this.refreshUi();
@@ -4614,6 +4740,7 @@ export class OrcTuiController {
             this.feed.addNotice(
               res.failedKeys.length === 0 ? 'ok' : 'warn',
               `Task ${this.activeTask.code} finished → ${this.activeTask.status}`,
+              res.directSummary,
             );
           } catch (err) {
             busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';

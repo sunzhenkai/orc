@@ -15,12 +15,19 @@ import { parseRoleInvocation } from '../domain/role-mentions.js';
 import { parseRoleAssignReference } from '../domain/roles.js';
 import {
   formatBinding,
+  formatTaskPolicyCompact,
   parseBindingSpec,
+  parseExecutionModeStrict,
+  parsePlanModeStrict,
+  parseTaskStatusStrict,
+  parseTaskTierStrict,
+  parseVerificationModeStrict,
   type AgentBinding,
   type OutputMode,
   type PermissionMode,
   type Subtask,
   type Task,
+  type TaskExecutionPolicyPatch,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, renderTable } from './render.js';
 
@@ -351,12 +358,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             process.stdout.write(
               tasks.length > 0
                 ? `${renderTable(
-                    ['Code', 'Status', 'Plan', 'Title'],
+                    ['Code', 'Tier', 'Status', 'Policy', 'Plan', 'Title'],
                     tasks.map((t) => [
                       activeTask?.id === t.id ? `* ${t.code}` : t.code,
+                      t.tier,
                       t.status,
+                      formatTaskPolicyCompact(t.policy),
                       t.activePlanVersion ? `v${t.activePlanVersion}` : '-',
-                      t.title.slice(0, 48),
+                      t.title.slice(0, 44),
                     ]),
                   )}\n\n`
                 : `${fmt.dim('(No tasks in this domain — use /task new <title> :: <problem> or /promote)')}\n\n`,
@@ -372,7 +381,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const ov = app.orchestrator.getOverview(activeTask.id);
               activeTask = ov.task;
               process.stdout.write(
-                `${fmt.bold(`${ov.task.code}: ${ov.task.title}`)}  status=${fmt.yellow(ov.task.status)}  cwd=${ov.task.cwd}\n` +
+                `${fmt.bold(`${ov.task.code}: ${ov.task.title}`)}  tier=${fmt.cyan(ov.task.tier)}  status=${fmt.yellow(ov.task.status)}  policy=${formatTaskPolicyCompact(ov.task.policy)}${ov.task.autoCreated ? ' [auto]' : ''}  cwd=${ov.task.cwd}\n` +
+                  `allowed-next: ${ov.allowedNextStatuses.join(', ') || '(none)'}\n` +
                   `${fmt.dim(ov.task.problem)}\n\n`,
               );
               if (ov.plan) {
@@ -382,12 +392,87 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               }
               process.stdout.write(`${renderSubtaskTable(ov.subtasks)}\n\n`);
             }
+          } else if (rest === 'auto' || rest.startsWith('auto ')) {
+            const arg = rest.slice(4).trim().toLowerCase();
+            if (!arg) {
+              const enabled = app.getUiPreferences().autoTrackOrchestratorTasks;
+              process.stdout.write(
+                `Orchestrator auto task tracking: ${enabled ? fmt.green('on') : fmt.yellow('off')}\n\n`,
+              );
+            } else if (arg === 'on' || arg === 'off') {
+              const next = app.updateUiPreferences({ autoTrackOrchestratorTasks: arg === 'on' });
+              process.stdout.write(
+                `${fmt.green(`Orchestrator auto task tracking set to ${next.autoTrackOrchestratorTasks ? 'on' : 'off'}`)}\n\n`,
+              );
+            } else {
+              process.stdout.write(`${fmt.yellow('Usage: /task auto [on|off]')}\n\n`);
+            }
+          } else if (rest.startsWith('policy ')) {
+            if (!activeTask) {
+              process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            } else {
+              const tokens = rest.slice(7).trim().split(/\s+/u).filter(Boolean);
+              const patch: Record<string, unknown> = {};
+              const reasonParts: string[] = [];
+              for (const tok of tokens) {
+                if (tok === 'simple' || tok === 'medium' || tok === 'complex') {
+                  patch['tier'] = parseTaskTierStrict(tok);
+                } else if (tok.startsWith('tier=')) {
+                  patch['tier'] = parseTaskTierStrict(tok.slice(5));
+                } else if (tok.startsWith('plan=')) {
+                  patch['planMode'] = parsePlanModeStrict(tok.slice(5));
+                } else if (tok.startsWith('exec=')) {
+                  patch['executionMode'] = parseExecutionModeStrict(tok.slice(5));
+                } else if (tok.startsWith('verify=')) {
+                  patch['verificationMode'] = parseVerificationModeStrict(tok.slice(7));
+                } else {
+                  reasonParts.push(tok);
+                }
+              }
+              activeTask = app.planner.updateTaskPolicy(
+                activeTask.id,
+                patch as TaskExecutionPolicyPatch,
+                {
+                  ...(reasonParts.length > 0 ? { reason: reasonParts.join(' ') } : {}),
+                  actor: 'user',
+                },
+              );
+              process.stdout.write(
+                `${fmt.green(`Updated ${activeTask.code}`)}: tier=${activeTask.tier} policy=${formatTaskPolicyCompact(activeTask.policy)}\n\n`,
+              );
+            }
+          } else if (rest.startsWith('status ') || rest.startsWith('transition ')) {
+            if (!activeTask) {
+              process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            } else {
+              const body = rest.replace(/^(?:status|transition)\s+/u, '').trim();
+              const sp = body.indexOf(' ');
+              const targetRaw = sp >= 0 ? body.slice(0, sp) : body;
+              const reason = sp >= 0 ? body.slice(sp + 1).trim() : undefined;
+              const res = app.planner.transitionTask(activeTask.id, parseTaskStatusStrict(targetRaw), {
+                ...(reason ? { reason } : {}),
+                actor: 'user',
+              });
+              activeTask = res.task;
+              process.stdout.write(`${fmt.green(`Task ${activeTask.code} -> ${activeTask.status}`)}\n\n`);
+            }
+          } else if (rest === 'complete' || rest.startsWith('complete ')) {
+            if (!activeTask) {
+              process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+            } else {
+              const summary = rest.slice(8).trim() || undefined;
+              activeTask = app.planner.completeTask(activeTask.id, {
+                ...(summary ? { verificationSummary: summary } : {}),
+                actor: 'user',
+              });
+              process.stdout.write(`${fmt.green(`Completed task ${activeTask.code}`)}\n\n`);
+            }
           } else if (rest.startsWith('use ')) {
             const code = rest.slice(4).trim();
             activeTask = app.planner.getTask(code);
             attachedSubtask = undefined;
             process.stdout.write(
-              `${fmt.green(`Switched to task ${activeTask.code}`)} (${activeTask.title} | ${activeTask.status})\n\n`,
+              `${fmt.green(`Switched to task ${activeTask.code}`)} [${activeTask.tier}] (${activeTask.title} | ${activeTask.status})\n\n`,
             );
           } else if (rest.startsWith('new ')) {
             const body = rest.slice(4).trim();
@@ -403,12 +488,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             });
             attachedSubtask = undefined;
             process.stdout.write(
-              `${fmt.green(`Created task ${activeTask.code}`)}: ${activeTask.title}\n` +
-                `${fmt.dim('Next: /plan to generate a structured solution plan.')}\n\n`,
+              `${fmt.green(`Created task ${activeTask.code}`)} [${activeTask.tier} · ${formatTaskPolicyCompact(activeTask.policy)}]: ${activeTask.title}\n\n`,
             );
           } else {
             process.stdout.write(
-              `${fmt.yellow('Usage: /task [list | new <title> :: <problem> | use <code> | show | exit]')}\n\n`,
+              `${fmt.yellow('Usage: /task [list | new <title> :: <problem> | use <code> | show | policy <...> | status <next> | complete [summary] | auto [on|off] | exit]')}\n\n`,
             );
           }
           continue;
@@ -914,6 +998,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               }),
         );
         renderer.flush();
+        if (result.autoCreatedTask) {
+          activeTask = result.activeTask ?? result.autoCreatedTask;
+          process.stdout.write(
+            `${fmt.cyan(`[auto-tracked ${result.autoCreatedTask.code} (${result.autoCreatedTask.tier} · ${formatTaskPolicyCompact(result.autoCreatedTask.policy)}): ${result.autoCreatedTask.title}]`)}\n`,
+          );
+        } else if (result.activeTask) {
+          activeTask = result.activeTask;
+        }
         if (!activeTask) chatSession = result.session;
         for (const w of result.warnings) {
           process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);

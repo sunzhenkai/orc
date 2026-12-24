@@ -1,0 +1,15 @@
+# ADR 0004: Unified Task State Machine, Dynamic Execution Policy & Orchestrator Auto-Tracking
+
+- **Date**: 2026-12-24
+- **Status**: Accepted
+
+## Context
+Previously, `orc` enforced a single heavyweight lifecycle for all tasks (4-section plan approval + mandatory subtask DAG split), lacked explicit `exploring`, `verifying`, and `blocked` task states (leaving `Task.status` disconnected from `TaskCheckpoint.stage`), and relied solely on generic system-prompt reminders for Orchestrator mode to create and track tasks—while freezing `AgentPluginContext.taskId` before each turn so same-turn task creation could not bind subsequent `todo_*` or checkpoint calls.
+
+## Decisions
+1. **Unified 12-State Machine + 3-Axis Dynamic Execution Policy (`src/domain/task-state-machine.ts`, SQLite v4)**: Extend `TaskStatus` as a strict superset of the original 9 states by adding `exploring`, `verifying`, and `blocked`, alongside a `task_transitions` audit table and forward-compatible SQLite v4 migration that backfills legacy tasks (`complex` when a plan or subtasks already exist, `medium` otherwise). Govern runtime gates through three orthogonal policy axes (`planMode`: `none|light|formal`, `executionMode`: `direct|dag`, `verificationMode`: `quick|strict`) with `simple` / `medium` / `complex` serving as default strategy presets and board labels—never rigid cages—supporting free dimension mixing, direct subtask-free execution, and mid-flight escalation/downgrade via `updateTaskPolicy` / `orch_update_task_policy`.
+2. **Dual-Channel Orchestrator Auto-Creation & Continuous Tracking (`src/domain/task-intake.ts`, `src/app/task-tracker-service.ts`)**: Strictly scoped to `Orchestrator` mode (never `Chat` or `Subtask` mode, disabled under `readonly` or `autoTrackOrchestratorTasks: false`), combine a zero-latency deterministic pre-turn assessor (`assessOrchestratorInput`) for clear long-horizon/multi-step requests with in-turn execution-signal escalation (`todo_set_tree` ≥ 2 steps, write specialist delegation, or repeated workspace writes) that seamlessly migrates session-scoped todos into the auto-created task. Expose dynamic active-task getters/callbacks on `AgentPluginContext`, automatically advance `draft → exploring` / `running` on specialist/workspace tool activity, auto-pause on cancellation, and persist deduplicated post-turn checkpoints.
+3. **Policy-Aware UX & Full CLI/TUI/Board Parity**: Add `orch_update_task_policy`, `orch_transition_task`, and `orch_complete_task` plugin tools (propagated automatically to ACP agents via IPC/MCP), expose `orc task new --tier`, `orc task policy`, `orc task transition`, `orc task complete`, and `/task auto [on|off]`, and render dynamic policy-tailored stage rails in `MissionStrip` with compact tier/auto badges in `BoardOverlay` and `LaunchDeck`.
+
+## Verification
+- Covered by `tests/s20-task-state-machine.test.ts` and `tests/s21-orchestrator-auto-tracking.test.ts`, plus full regression (`pnpm typecheck && pnpm build && pnpm test`) across all 22 test files.

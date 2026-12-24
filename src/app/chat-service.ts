@@ -19,11 +19,13 @@ import {
   type ReasoningEffort,
   type Session,
   type StoredMessage,
+  type Task,
   type UiPreferences,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
 import type { RoleService } from './role-service.js';
+import type { OrchestratorTurnTracker, TaskTrackerService } from './task-tracker-service.js';
 import type { WorkspaceService } from './workspace-service.js';
 import {
   resolveToolTierFromMap,
@@ -75,6 +77,8 @@ export interface SendMessageResult {
   readonly usage: HarnessUsage;
   readonly warnings: readonly string[];
   readonly activatedSkills: readonly string[];
+  readonly activeTask?: Task;
+  readonly autoCreatedTask?: Task;
 }
 
 export function storedMessagesToHistory(messages: readonly StoredMessage[]): HarnessMessage[] {
@@ -97,6 +101,7 @@ export function storedMessagesToHistory(messages: readonly StoredMessage[]): Har
 
 export class ChatService {
   private readonly lastAppliedOutputModeBySession = new Map<string, OutputMode>();
+  private taskTracker: TaskTrackerService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -107,6 +112,10 @@ export class ChatService {
     private readonly plugins?: AgentPluginRegistry,
     private readonly roles?: RoleService,
   ) {}
+
+  setTaskTracker(tracker: TaskTrackerService): void {
+    this.taskTracker = tracker;
+  }
 
   createChatSession(options?: {
     readonly domainSlug?: string;
@@ -228,6 +237,11 @@ export class ChatService {
     return normalizeOutputMode(raw?.outputMode);
   }
 
+  private resolveAutoTrackOrchestratorTasks(): boolean {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return raw?.autoTrackOrchestratorTasks ?? DEFAULT_UI_PREFERENCES.autoTrackOrchestratorTasks;
+  }
+
   async sendMessage(options: SendMessageOptions): Promise<SendMessageResult> {
     const session = this.getSession(options.sessionId);
     const domain = this.store.getDomainById(session.domainId);
@@ -303,20 +317,43 @@ export class ChatService {
       content: persistedUserText,
     });
 
+    const effectivePermissionMode: PermissionMode =
+      resolved.binding.permissionMode ?? options.permissionMode ?? 'ask';
+
+    // Orchestrator automatic long-horizon task detection & continuous tracking (never in Chat or Subtask mode)
+    const initialBoundTaskId = options.activeTaskId ?? session.taskId;
+    const turnTracker: OrchestratorTurnTracker | undefined =
+      effectiveAgentMode === 'orchestrator' && !options.disablePlugins && this.taskTracker
+        ? this.taskTracker.beginTurn({
+            domainSlug: domain.slug,
+            sessionId: session.id,
+            cwd: session.cwd,
+            userInput: persistedUserText,
+            ...(initialBoundTaskId ? { initialTaskId: initialBoundTaskId } : {}),
+            permissionMode: effectivePermissionMode,
+            autoTrackEnabled: this.resolveAutoTrackOrchestratorTasks(),
+            ...(options.processControl ? { processControl: options.processControl } : {}),
+          })
+        : undefined;
+
+    const trackedTaskId = turnTracker?.getActiveTaskId() ?? initialBoundTaskId;
+
     const run = this.store.createRun({
       sessionId: session.id,
-      ...(session.taskId ? { taskId: session.taskId } : {}),
+      ...(trackedTaskId ? { taskId: trackedTaskId } : {}),
       ...(session.subtaskId ? { subtaskId: session.subtaskId } : {}),
       harnessKind: resolved.binding.harnessKind,
       agentRef: resolved.agentRef,
       ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
     });
+    turnTracker?.attachRun(run.id);
 
     const effectiveOutputMode: OutputMode = options.disableOutputMode
       ? 'standard'
       : (options.outputMode ?? this.resolveDefaultOutputMode());
-    const resolvedTaskId = options.activeTaskId ?? session.taskId;
+    const resolvedTaskId = turnTracker?.getActiveTaskId() ?? initialBoundTaskId;
     const resolvedTaskCode =
+      turnTracker?.getActiveTaskCode() ??
       options.activeTaskCode ??
       (resolvedTaskId ? this.store.getTaskById(resolvedTaskId)?.code : undefined);
     const pluginBundle =
@@ -330,10 +367,18 @@ export class ChatService {
             ...(resolvedTaskCode ? { taskCode: resolvedTaskCode } : {}),
             ...(options.subtaskKey ? { subtaskKey: options.subtaskKey } : {}),
             cwd: session.cwd,
-            permissionMode: resolved.binding.permissionMode ?? options.permissionMode ?? 'ask',
+            permissionMode: effectivePermissionMode,
             outputMode: effectiveOutputMode,
             ...(options.processControl ? { processControl: options.processControl } : {}),
             ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+            ...(turnTracker
+              ? {
+                  getActiveTaskId: () => turnTracker.getActiveTaskId(),
+                  getActiveTaskCode: () => turnTracker.getActiveTaskCode(),
+                  onTaskFocused: (task) => turnTracker.onTaskFocused(task),
+                  onTrackerSignal: (signal) => turnTracker.onTrackerSignal(signal),
+                }
+              : {}),
           })
         : undefined;
 
@@ -392,6 +437,7 @@ export class ChatService {
           ) {
             this.store.appendRunEvent(run.id, event.type, event as unknown as Record<string, unknown>);
           }
+          turnTracker?.onHarnessEvent(event);
           if (options.onEvent) {
             await options.onEvent(event);
           }
@@ -426,6 +472,11 @@ export class ChatService {
         usage: response.result.usage,
       });
 
+      const trackedOutcome = turnTracker?.finishTurn({
+        status: finalStatus,
+        replyText: response.result.text,
+      });
+
       return {
         session: this.getSession(session.id),
         reply,
@@ -435,11 +486,19 @@ export class ChatService {
         usage: response.result.usage,
         warnings: [...preWarnings, ...response.warnings],
         activatedSkills,
+        ...(trackedOutcome?.activeTask ? { activeTask: trackedOutcome.activeTask } : {}),
+        ...(trackedOutcome?.autoCreatedTask
+          ? { autoCreatedTask: trackedOutcome.autoCreatedTask }
+          : {}),
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.store.finishRun(run.id, { status: 'failed', error: message });
       this.store.appendRunEvent(run.id, 'run.error', { message });
+      turnTracker?.finishTurn({
+        status: options.signal?.aborted ? 'cancelled' : 'failed',
+        error: message,
+      });
       throw err;
     }
   }

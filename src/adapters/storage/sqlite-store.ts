@@ -3,37 +3,46 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { HarnessKind, HarnessUsage } from 'harnix';
-import type {
-  AgentBinding,
-  CouncilRunPayload,
-  CreateDomainInput,
-  Domain,
-  MessageRole,
-  PlanSections,
-  ProviderConfig,
-  ProviderKind,
-  RoleDelegationMode,
-  RoleDelegationRecord,
-  RoleDelegationStatus,
-  RoleId,
-  RunEventRecord,
-  RunRecord,
-  Session,
-  SessionKind,
-  SpecialistRoleId,
-  StoredMessage,
-  Subtask,
-  SubtaskStatus,
-  Task,
-  TaskCheckpoint,
-  TaskLifecycleStage,
-  TaskPlan,
-  TaskPlanStatus,
-  TaskStatus,
-  TodoItem,
-  TodoScopeType,
-  TodoStatus,
-  UpdateDomainInput,
+import {
+  DEFAULT_TASK_TIER,
+  normalizeStoredTaskPolicy,
+  normalizeTaskTier,
+  resolveTaskPolicy,
+  TASK_TIER_PRESETS,
+  type AgentBinding,
+  type CouncilRunPayload,
+  type CreateDomainInput,
+  type Domain,
+  type MessageRole,
+  type PlanSections,
+  type ProviderConfig,
+  type ProviderKind,
+  type RoleDelegationMode,
+  type RoleDelegationRecord,
+  type RoleDelegationStatus,
+  type RoleId,
+  type RunEventRecord,
+  type RunRecord,
+  type Session,
+  type SessionKind,
+  type SpecialistRoleId,
+  type StoredMessage,
+  type Subtask,
+  type SubtaskStatus,
+  type Task,
+  type TaskCheckpoint,
+  type TaskExecutionPolicy,
+  type TaskLifecycleStage,
+  type TaskPlan,
+  type TaskPlanStatus,
+  type TaskStatus,
+  type TaskTier,
+  type TaskTransitionActor,
+  type TaskTransitionRecord,
+  type TodoItem,
+  type TodoScopeType,
+  type TodoStatus,
+  type UpdateDomainInput,
 } from '../../domain/types.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
 
@@ -295,6 +304,84 @@ const MIGRATIONS: readonly {
       );
       CREATE INDEX IF NOT EXISTS idx_role_delegations_domain ON role_delegations(domain_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_role_delegations_task ON role_delegations(task_id, created_at DESC);
+    `,
+  },
+  {
+    version: 4,
+    disableForeignKeys: true,
+    sql: `
+      CREATE TABLE tasks_v4 (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        code TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        problem TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('draft','exploring','planning','plan_ready','approved','running','verifying','paused','blocked','completed','failed','cancelled')),
+        tier TEXT NOT NULL DEFAULT 'medium' CHECK (tier IN ('simple','medium','complex')),
+        policy_json TEXT NOT NULL DEFAULT '${JSON.stringify(TASK_TIER_PRESETS.medium)}',
+        auto_created INTEGER NOT NULL DEFAULT 0,
+        route_reason TEXT,
+        verification_summary TEXT,
+        cwd TEXT NOT NULL,
+        origin_session_id TEXT,
+        orchestrator_session_id TEXT NOT NULL,
+        active_plan_version INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO tasks_v4 (
+        id, domain_id, code, title, problem, status, tier, policy_json,
+        auto_created, route_reason, verification_summary,
+        cwd, origin_session_id, orchestrator_session_id, active_plan_version,
+        created_at, updated_at
+      )
+      SELECT
+        t.id,
+        t.domain_id,
+        t.code,
+        t.title,
+        t.problem,
+        t.status,
+        CASE
+          WHEN t.active_plan_version IS NOT NULL
+            OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id)
+          THEN 'complex'
+          ELSE 'medium'
+        END,
+        CASE
+          WHEN t.active_plan_version IS NOT NULL
+            OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id)
+          THEN '${JSON.stringify(TASK_TIER_PRESETS.complex)}'
+          ELSE '${JSON.stringify(TASK_TIER_PRESETS.medium)}'
+        END,
+        0,
+        NULL,
+        NULL,
+        t.cwd,
+        t.origin_session_id,
+        t.orchestrator_session_id,
+        t.active_plan_version,
+        t.created_at,
+        t.updated_at
+      FROM tasks t;
+
+      DROP TABLE tasks;
+      ALTER TABLE tasks_v4 RENAME TO tasks;
+      CREATE INDEX IF NOT EXISTS idx_tasks_domain ON tasks(domain_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS task_transitions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL,
+        from_tier TEXT NOT NULL,
+        to_tier TEXT NOT NULL,
+        reason TEXT,
+        actor TEXT NOT NULL DEFAULT 'system',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_transitions_task ON task_transitions(task_id, id ASC);
     `,
   },
 ];
@@ -855,7 +942,12 @@ export class SqliteStore {
 
   private mapTask(row: Record<string, unknown>): Task {
     const originSessionId = asOptString(row['origin_session_id']);
+    const routeReason = asOptString(row['route_reason']);
+    const verificationSummary = asOptString(row['verification_summary']);
     const rawPlanVer = row['active_plan_version'];
+    const tier = normalizeTaskTier(row['tier'], DEFAULT_TASK_TIER);
+    const parsedPolicy = parseJson<Partial<TaskExecutionPolicy>>(row['policy_json']);
+    const policy = normalizeStoredTaskPolicy(parsedPolicy, tier);
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
@@ -863,6 +955,11 @@ export class SqliteStore {
       title: asString(row['title']),
       problem: asString(row['problem']),
       status: asString(row['status']) as TaskStatus,
+      tier,
+      policy,
+      autoCreated: asNumber(row['auto_created']) === 1,
+      ...(routeReason !== undefined ? { routeReason } : {}),
+      ...(verificationSummary !== undefined ? { verificationSummary } : {}),
       cwd: asString(row['cwd']),
       ...(originSessionId !== undefined ? { originSessionId } : {}),
       orchestratorSessionId: asString(row['orchestrator_session_id']),
@@ -896,12 +993,18 @@ export class SqliteStore {
     readonly title: string;
     readonly problem: string;
     readonly cwd: string;
+    readonly tier?: TaskTier;
+    readonly policy?: Partial<TaskExecutionPolicy>;
+    readonly autoCreated?: boolean;
+    readonly routeReason?: string;
     readonly originSessionId?: string;
     readonly orchestratorBinding?: AgentBinding;
   }): Task {
     const id = newId('tsk');
     const code = this.nextTaskCode(input.domainSlug);
     const now = nowIso();
+    const tier = input.tier ?? DEFAULT_TASK_TIER;
+    const policy = resolveTaskPolicy(tier, input.policy);
     const orchSession = this.createSession({
       domainId: input.domainId,
       kind: 'task_orchestrator',
@@ -914,10 +1017,11 @@ export class SqliteStore {
     this.db
       .prepare(`
         INSERT INTO tasks (
-          id, domain_id, code, title, problem, status, cwd,
-          origin_session_id, orchestrator_session_id, active_plan_version,
+          id, domain_id, code, title, problem, status, tier, policy_json,
+          auto_created, route_reason, verification_summary,
+          cwd, origin_session_id, orchestrator_session_id, active_plan_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)
       `)
       .run(
         id,
@@ -925,6 +1029,10 @@ export class SqliteStore {
         code,
         input.title,
         input.problem,
+        tier,
+        JSON.stringify(policy),
+        input.autoCreated ? 1 : 0,
+        input.routeReason?.trim() || null,
         input.cwd,
         input.originSessionId ?? null,
         orchSession.id,
@@ -968,6 +1076,10 @@ export class SqliteStore {
       readonly title?: string;
       readonly problem?: string;
       readonly status?: TaskStatus;
+      readonly tier?: TaskTier;
+      readonly policy?: TaskExecutionPolicy;
+      readonly routeReason?: string | null;
+      readonly verificationSummary?: string | null;
       readonly cwd?: string;
       readonly activePlanVersion?: number | null;
     },
@@ -977,22 +1089,106 @@ export class SqliteStore {
     const now = nowIso();
     const nextPlanVer =
       patch.activePlanVersion === undefined ? existing.activePlanVersion : patch.activePlanVersion;
+    const nextTier = patch.tier ?? existing.tier;
+    const nextPolicy = patch.policy ?? existing.policy;
+    const nextRouteReason =
+      patch.routeReason === null
+        ? null
+        : patch.routeReason !== undefined
+          ? patch.routeReason
+          : (existing.routeReason ?? null);
+    const nextVerification =
+      patch.verificationSummary === null
+        ? null
+        : patch.verificationSummary !== undefined
+          ? patch.verificationSummary
+          : (existing.verificationSummary ?? null);
+
     this.db
       .prepare(`
         UPDATE tasks
-        SET title = ?, problem = ?, status = ?, cwd = ?, active_plan_version = ?, updated_at = ?
+        SET title = ?, problem = ?, status = ?, tier = ?, policy_json = ?,
+            route_reason = ?, verification_summary = ?, cwd = ?, active_plan_version = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
         patch.title ?? existing.title,
         patch.problem ?? existing.problem,
         patch.status ?? existing.status,
+        nextTier,
+        JSON.stringify(nextPolicy),
+        nextRouteReason,
+        nextVerification,
         patch.cwd ?? existing.cwd,
         nextPlanVer,
         now,
         id,
       );
     return this.getTaskById(id)!;
+  }
+
+  recordTaskTransition(input: {
+    readonly taskId: string;
+    readonly fromStatus: TaskStatus;
+    readonly toStatus: TaskStatus;
+    readonly fromTier: TaskTier;
+    readonly toTier: TaskTier;
+    readonly reason?: string;
+    readonly actor?: TaskTransitionActor;
+  }): TaskTransitionRecord {
+    const now = nowIso();
+    const res = this.db
+      .prepare(`
+        INSERT INTO task_transitions (
+          task_id, from_status, to_status, from_tier, to_tier, reason, actor, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        input.taskId,
+        input.fromStatus,
+        input.toStatus,
+        input.fromTier,
+        input.toTier,
+        input.reason?.trim() || null,
+        input.actor ?? 'system',
+        now,
+      );
+    const id = asNumber(res.lastInsertRowid);
+    return {
+      id,
+      taskId: input.taskId,
+      fromStatus: input.fromStatus,
+      toStatus: input.toStatus,
+      fromTier: input.fromTier,
+      toTier: input.toTier,
+      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      actor: input.actor ?? 'system',
+      createdAt: now,
+    };
+  }
+
+  listTaskTransitions(taskId: string, limit = 50): TaskTransitionRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM task_transitions WHERE task_id = ? ORDER BY id DESC LIMIT ?',
+      )
+      .all(taskId, limit) as Array<Record<string, unknown>>;
+    return rows
+      .reverse()
+      .map((row) => {
+        const reason = asOptString(row['reason']);
+        return {
+          id: asNumber(row['id']),
+          taskId: asString(row['task_id']),
+          fromStatus: asString(row['from_status']) as TaskStatus,
+          toStatus: asString(row['to_status']) as TaskStatus,
+          fromTier: normalizeTaskTier(row['from_tier']),
+          toTier: normalizeTaskTier(row['to_tier']),
+          ...(reason !== undefined ? { reason } : {}),
+          actor: (asOptString(row['actor']) ?? 'system') as TaskTransitionActor,
+          createdAt: asString(row['created_at']),
+        };
+      });
   }
 
   private mapTaskPlan(row: Record<string, unknown>): TaskPlan {
@@ -1318,6 +1514,19 @@ export class SqliteStore {
       );
   }
 
+  linkRunToTask(runId: string, taskId: string): void {
+    this.db.prepare('UPDATE runs SET task_id = ? WHERE id = ? AND task_id IS NULL').run(taskId, runId);
+  }
+
+  linkSessionDelegationsToTask(sessionId: string, taskId: string, sinceIso: string): number {
+    const res = this.db
+      .prepare(
+        'UPDATE role_delegations SET task_id = ? WHERE parent_session_id = ? AND task_id IS NULL AND created_at >= ?',
+      )
+      .run(taskId, sessionId, sinceIso);
+    return Number(res.changes);
+  }
+
   appendRunEvent(runId: string, type: string, payload: Record<string, unknown>): void {
     this.db
       .prepare('INSERT INTO run_events (run_id, type, payload_json, created_at) VALUES (?, ?, ?, ?)')
@@ -1561,6 +1770,22 @@ export class SqliteStore {
       throw err;
     }
     return this.listTodos(scopeType, scopeId);
+  }
+
+  rebindTodosScope(
+    fromScopeType: TodoScopeType,
+    fromScopeId: string,
+    toScopeType: TodoScopeType,
+    toScopeId: string,
+  ): number {
+    if (fromScopeType === toScopeType && fromScopeId === toScopeId) return 0;
+    const now = nowIso();
+    const res = this.db
+      .prepare(
+        'UPDATE task_todos SET scope_type = ?, scope_id = ?, updated_at = ? WHERE scope_type = ? AND scope_id = ?',
+      )
+      .run(toScopeType, toScopeId, now, fromScopeType, fromScopeId);
+    return Number(res.changes);
   }
 
   // ---- Task Checkpoints (Persistent Breakpoint Resume) ----
