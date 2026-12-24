@@ -1423,7 +1423,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           printJson(res);
           return;
         }
-        if (res.directSummary) {
+        if (!renderer?.hasWrittenText() && res.directReply) {
+          process.stdout.write(`${res.directReply.trimEnd()}\n`);
+        } else if (!res.directReply && res.directSummary) {
           process.stdout.write(`\n${res.directSummary}\n`);
         }
         process.stdout.write(

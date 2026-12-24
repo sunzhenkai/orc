@@ -1,4 +1,4 @@
-import type { HarnessEvent } from 'harnix';
+import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
@@ -75,7 +75,23 @@ export interface RunTaskOptions extends SubtaskRunCallbacks {
   readonly continueOnError?: boolean;
   readonly enterVerifying?: boolean;
   readonly signal?: AbortSignal;
+  readonly onDirectStart?: (task: Task) => void;
   readonly onDirectEvent?: (event: HarnessEvent) => void | Promise<void>;
+}
+
+export interface RunTaskResult {
+  readonly task: Task;
+  readonly subtasks: readonly Subtask[];
+  readonly failedKeys: readonly string[];
+  readonly directReply?: string;
+  readonly directThinking?: string;
+  readonly directSummary?: string;
+  readonly directArtifacts?: readonly string[];
+  readonly directAgentRef?: string;
+  readonly directModel?: string;
+  readonly directUsage?: HarnessUsage;
+  readonly directWarnings?: readonly string[];
+  readonly directError?: string;
 }
 
 export interface TaskOverview {
@@ -98,6 +114,10 @@ function extractJsonArrayFromText(text: string): unknown {
   return JSON.parse(candidate.slice(start, end + 1)) as unknown;
 }
 
+const PLACEHOLDER_ARTIFACT_RE = /^(?:none|\(none\)|n\/a|null|无|-)$/iu;
+const ARTIFACT_METADATA_LINE_RE =
+  /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:ARTIFACTS?|FILES?|OUTPUTS?)\s*[:：][^\r\n]*(?=\r?\n|$)/giu;
+
 function extractArtifactsFromOutput(text: string): string[] {
   const artifacts = new Set<string>();
   const lines = text.split(/\r?\n/u);
@@ -106,7 +126,7 @@ function extractArtifactsFromOutput(text: string): string[] {
     if (m?.[1]) {
       for (const piece of m[1].split(/[,;]/u)) {
         const cleaned = piece.replace(/[`'"]/gu, '').trim();
-        if (cleaned) artifacts.add(cleaned);
+        if (cleaned && !PLACEHOLDER_ARTIFACT_RE.test(cleaned)) artifacts.add(cleaned);
       }
     }
   }
@@ -114,11 +134,13 @@ function extractArtifactsFromOutput(text: string): string[] {
 }
 
 function extractSummaryFromOutput(text: string): string {
-  const m = /(?:^|\n)##?\s*(?:总结|摘要|Summary|Result)\s*\n+([\s\S]{10,800}?)(?:\n##?\s|$)/iu.exec(
-    text,
-  );
+  const m =
+    /(?:^|\n)##?\s*(?:总结|摘要|Summary|Result)\s*\n+([\s\S]{10,800}?)(?=\n##?\s|\n\s*(?:[-*]\s*)?(?:ARTIFACTS?|FILES?|OUTPUTS?)\s*[:：]|$)/iu.exec(
+      text,
+    );
   if (m?.[1]) return m[1].trim();
-  const trimmed = text.trim();
+  const cleaned = text.replace(ARTIFACT_METADATA_LINE_RE, '').trim();
+  const trimmed = cleaned || text.trim();
   return trimmed.length <= 600 ? trimmed : `${trimmed.slice(0, 597)}...`;
 }
 
@@ -554,17 +576,12 @@ export class Orchestrator {
   private async runDirectTask(
     task: Task,
     options: RunTaskOptions,
-  ): Promise<{
-    readonly task: Task;
-    readonly subtasks: readonly Subtask[];
-    readonly failedKeys: readonly string[];
-    readonly directSummary?: string;
-    readonly directArtifacts?: readonly string[];
-  }> {
-    this.planner.transitionTask(task.id, 'running', {
+  ): Promise<RunTaskResult> {
+    const runningTask = this.planner.transitionTask(task.id, 'running', {
       reason: `Direct execution started (${task.tier} · ${task.policy.planMode}/${task.policy.executionMode}/${task.policy.verificationMode})`,
       actor: 'orchestrator',
-    });
+    }).task;
+    options.onDirectStart?.(runningTask);
 
     const plan = this.store.getTaskPlan(task.id, task.activePlanVersion ?? undefined);
     const briefLines = [
@@ -651,8 +668,14 @@ export class Orchestrator {
         task: finalTask,
         subtasks: [],
         failedKeys: [],
+        directReply: res.reply.content,
+        ...(res.reply.thinking ? { directThinking: res.reply.thinking } : {}),
         directSummary: summary,
         directArtifacts: artifacts,
+        directAgentRef: res.agentRef,
+        ...(res.model ? { directModel: res.model } : {}),
+        directUsage: res.usage,
+        directWarnings: res.warnings,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -683,6 +706,7 @@ export class Orchestrator {
         task: failedTask,
         subtasks: [],
         failedKeys: ['DIRECT'],
+        directError: message,
       };
     }
   }
@@ -690,13 +714,7 @@ export class Orchestrator {
   async runTask(
     taskRef: string,
     options: RunTaskOptions = {},
-  ): Promise<{
-    readonly task: Task;
-    readonly subtasks: readonly Subtask[];
-    readonly failedKeys: readonly string[];
-    readonly directSummary?: string;
-    readonly directArtifacts?: readonly string[];
-  }> {
+  ): Promise<RunTaskResult> {
     const task = this.planner.getTask(taskRef);
 
     // Enforce unified state-machine & policy gate before entering 'running'
