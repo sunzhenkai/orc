@@ -314,6 +314,10 @@ function formatOutputMode(mode: OutputMode): string {
   return mode === 'minimal' ? palette.warn('out:min') : palette.subtle('out:std');
 }
 
+function compactAgentLabel(label: string): string {
+  return label.replace(/^(?:acp|native|pi):/u, '');
+}
+
 /**
  * Framed Mission Composer Dock: embeds mode/agent/effort/permission into the
  * rounded top border and cwd/git/token/telemetry into the bottom border,
@@ -478,6 +482,7 @@ export class ComposerDockComponent implements Component, Focusable {
             const sep = ` ${palette.subtle('·')} `;
             const bgCount = this.status.backgroundRunningCount ?? 0;
             const approvalCount = this.status.pendingApprovalCount ?? 0;
+            const compactAgent = compactAgentLabel(this.status.agentLabel);
             const segs: StatusSegment[] = [
               ...(approvalCount > 0
                 ? [{ id: 'approval', priority: 0, full: palette.bold(palette.stuck(`▲${approvalCount}`)) }]
@@ -485,8 +490,13 @@ export class ComposerDockComponent implements Component, Focusable {
               ...(bgCount > 0
                 ? [{ id: 'bg', priority: 0, full: palette.running(`bg:${bgCount}`) }]
                 : []),
-              { id: 'agent', priority: 2, full: palette.ink(this.status.agentLabel) },
-              { id: 'effort', priority: 1, full: formatEffort(this.status.reasoningEffort) },
+              {
+                id: 'agent',
+                priority: 1,
+                full: palette.ink(this.status.agentLabel),
+                ...(compactAgent !== this.status.agentLabel ? { compact: palette.ink(compactAgent) } : {}),
+              },
+              { id: 'effort', priority: 2, full: formatEffort(this.status.reasoningEffort) },
               { id: 'perm', priority: 0, full: formatPerm(this.status.permissionMode) },
               {
                 id: 'out',

@@ -505,6 +505,8 @@ export class OrcTuiController {
   private diagnosticsReport: DiagnosticsReport | undefined;
   private discoveredAcpAgents: readonly DiscoveredLocalAgent[] = [];
   private readonly acpModelsCache = new Map<string, ResolvedAcpModelsState>();
+  private readonly acpModelWarmAttempted = new Set<string>();
+  private acpModelWarmAbort: AbortController | undefined;
   private acpCommands: readonly HarnessSlashCommand[] = [];
   private pendingShellContext: string | undefined;
 
@@ -744,6 +746,7 @@ export class OrcTuiController {
     readonly providerId?: string;
     readonly acpAgentId?: string;
     readonly model?: string;
+    readonly effectiveModel?: string;
   } {
     try {
       const activeSession = this.currentSession();
@@ -767,12 +770,20 @@ export class OrcTuiController {
         r.binding.harnessKind === 'acp'
           ? r.binding.acpAgentId ?? 'default'
           : r.binding.providerId ?? 'default';
+      const explicitModel = r.binding.model;
+      const effectiveModel =
+        explicitModel ??
+        (r.binding.harnessKind === 'acp' && r.binding.acpAgentId
+          ? this.app.agents.getCachedAcpModelId(r.binding.acpAgentId, this.currentSessionId()) ??
+            this.acpModelsCache.get(r.binding.acpAgentId)?.currentModelId
+          : undefined);
       return {
-        label: `${r.binding.harnessKind}:${target}${r.binding.model ? `@${r.binding.model}` : ''}`,
+        label: `${r.binding.harnessKind}:${target}${effectiveModel ? `@${effectiveModel}` : ''}`,
         harnessKind: r.binding.harnessKind,
         ...(r.binding.providerId ? { providerId: r.binding.providerId } : {}),
         ...(r.binding.acpAgentId ? { acpAgentId: r.binding.acpAgentId } : {}),
-        ...(r.binding.model ? { model: r.binding.model } : {}),
+        ...(explicitModel ? { model: explicitModel } : {}),
+        ...(effectiveModel ? { effectiveModel } : {}),
       };
     } catch {
       return { label: 'unconfigured ($agent or $provider)' };
@@ -1187,9 +1198,45 @@ export class OrcTuiController {
         workspace: this.workspaceSnapshot,
       });
       this.refreshUi();
+      this.scheduleActiveAcpModelWarmup();
     } catch {
       // Non-fatal background refresh
     }
+  }
+
+  private scheduleActiveAcpModelWarmup(): void {
+    if (this.closed) return;
+    const activeInfo = this.resolveActiveBindingInfo();
+    if (
+      activeInfo.harnessKind !== 'acp' ||
+      !activeInfo.acpAgentId ||
+      activeInfo.effectiveModel ||
+      this.acpModelWarmAttempted.has(activeInfo.acpAgentId)
+    ) {
+      return;
+    }
+    const acpId = activeInfo.acpAgentId;
+    this.acpModelWarmAttempted.add(acpId);
+    const ac = new AbortController();
+    this.acpModelWarmAbort?.abort();
+    this.acpModelWarmAbort = ac;
+    void this.app.agents
+      .listAcpModels(acpId, this.currentCwd(), { signal: ac.signal })
+      .then((state) => {
+        if (this.closed || ac.signal.aborted) return;
+        this.acpModelsCache.set(acpId, state);
+        if (state.currentModelId) {
+          this.refreshUi();
+        }
+      })
+      .catch(() => {
+        // Non-fatal background warmup
+      })
+      .finally(() => {
+        if (this.acpModelWarmAbort === ac) {
+          this.acpModelWarmAbort = undefined;
+        }
+      });
   }
 
   private loadActiveSessionHistory(options?: { readonly deferLiveAttach?: boolean }): void {
@@ -3474,6 +3521,7 @@ export class OrcTuiController {
             forceLiveProbe: Boolean(pickerOpts?.forceRefresh),
           });
           this.acpModelsCache.set(acpId, state);
+          this.refreshUi();
         } catch (err) {
           this.feed.addNotice(
             'warn',
@@ -6982,6 +7030,10 @@ export class OrcTuiController {
     this.queuedInputs.length = 0;
     if (this.activeAbort) {
       this.activeAbort.abort();
+    }
+    if (this.acpModelWarmAbort) {
+      this.acpModelWarmAbort.abort();
+      this.acpModelWarmAbort = undefined;
     }
     if (this.spinnerTimer) {
       clearInterval(this.spinnerTimer);

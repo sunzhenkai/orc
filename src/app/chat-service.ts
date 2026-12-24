@@ -472,6 +472,9 @@ export class ChatService {
 
       if (resolved.binding.harnessKind === 'acp') {
         this.lastAppliedOutputModeBySession.set(session.id, effectiveOutputMode);
+        if (resolved.binding.acpAgentId && response.acpModels) {
+          this.agents.recordLiveAcpModels(resolved.binding.acpAgentId, response.acpModels);
+        }
       }
 
       if (response.remoteAcpSessionId && response.remoteAcpSessionId !== session.acpSessionId) {
@@ -502,12 +505,14 @@ export class ChatService {
         replyText: response.result.text,
       });
 
+      const effectiveModel = resolved.binding.model ?? response.acpModels?.currentModelId;
+
       return {
         session: this.getSession(session.id),
         reply,
         runId: run.id,
         agentRef: resolved.agentRef,
-        ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
         usage: response.result.usage,
         warnings: [...preWarnings, ...response.warnings],
         activatedSkills,

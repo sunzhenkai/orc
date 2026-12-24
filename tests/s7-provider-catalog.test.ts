@@ -434,6 +434,116 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       expect(modelPickerText).toContain('gemini-4-carbon');
       ctrl.tui.hideOverlay();
 
+      // After cold-start warmup / model resolution, composer dock displays acp:antigravity@gemini-4-neon
+      const composerWide = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(composerWide).toContain('acp:antigravity@gemini-4-neon');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('displays ACP effective model in composer dock from disk cache (even if >24h old), live turns, cold-start warmup, and narrow widths without marking default as explicit override', async () => {
+    const orcHome = await makeTempDir('orc-composer-acp-model-');
+    const cacheDir = path.join(orcHome, 'cache');
+    await fs.mkdir(cacheDir, { recursive: true });
+    // Seed a >24h stale disk cache entry for antigravity (matching real-world expiry)
+    await fs.writeFile(
+      path.join(cacheDir, 'acp-models.json'),
+      JSON.stringify({
+        antigravity: {
+          fetchedAt: '2020-01-01T00:00:00.000Z',
+          state: {
+            currentModelId: 'gemini-4-neon',
+            availableModels: [
+              { id: 'gemini-4-neon', name: 'Gemini Neon' },
+              { id: 'gemini-4-carbon', name: 'Gemini Carbon' },
+            ],
+            source: 'config_option',
+            configId: 'model',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const bridge = new FakeBridge(async () => ({ text: 'live turn ok' }));
+    let liveModelId: string | undefined;
+    bridge.getCachedAcpModels = (acpAgentId) =>
+      acpAgentId === 'antigravity' && liveModelId
+        ? {
+            currentModelId: liveModelId,
+            availableModels: [
+              { id: 'gemini-4-neon', name: 'Gemini Neon' },
+              { id: 'gemini-4-carbon', name: 'Gemini Carbon' },
+            ],
+            source: 'config_option',
+            configId: 'model',
+          }
+        : undefined;
+
+    const app = createOrcApp({ orcHome, homeDir: orcHome, bridge });
+    try {
+      app.agents.upsertAcpAgent(
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          enabled: true,
+          command: '/usr/bin/env',
+          args: ['agy', 'acp'],
+          envPassthrough: ['PATH', 'HOME'],
+          cwdPolicy: 'workspace',
+          initTimeoutMs: 10000,
+          promptTimeoutMs: 60000,
+          idleTimeoutMs: 60000,
+          permission: {
+            mode: 'ask',
+            allowRead: true,
+            allowSearch: true,
+            allowFetch: false,
+            allowWrite: false,
+            allowExecute: false,
+          },
+        },
+        true,
+      );
+      app.agents.setDefaultHarnessKind('acp');
+
+      const term = makeFakeTerminal();
+      const ctrl = new OrcTuiController(app, { cwd: orcHome, terminal: term });
+      ctrl.tui.start();
+
+      // 1. Immediately on startup (no $model override, >24h disk cache), composer dock shows full agent@model
+      const initialDock = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(initialDock).toContain('acp:antigravity@gemini-4-neon');
+
+      // 2. Narrow split-pane width compacts prefix (`acp:` -> omitted) so model still stays visible instead of vanishing
+      const narrowDock = stripAnsi(ctrl.composer.render(76).join('\n'));
+      expect(narrowDock).toContain('antigravity@gemini-4-neon');
+
+      // 3. Live ACP pool model immediately takes precedence over disk cache
+      liveModelId = 'gemini-4-carbon';
+      ctrl.refreshUi();
+      const liveDock = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(liveDock).toContain('acp:antigravity@gemini-4-carbon');
+
+      // 4. Ctrl+L picker still recognizes no explicit override (default entry shows active badge)
+      let capturedModal: FuzzyPickerModal<string> | undefined;
+      const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
+      ctrl.tui.showOverlay = ((comp, opts) => {
+        if (comp instanceof FuzzyPickerModal) {
+          capturedModal = comp as FuzzyPickerModal<string>;
+        }
+        return origShow(comp, opts);
+      }) as typeof ctrl.tui.showOverlay;
+
+      await ctrl.handleSubmit('$model');
+      expect(capturedModal).toBeDefined();
+      const pickerText = stripAnsi(capturedModal!.render(100).join('\n'));
+      expect(pickerText).toContain('default (');
+      ctrl.tui.hideOverlay();
+
       ctrl.stop();
     } finally {
       await app.close();

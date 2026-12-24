@@ -402,6 +402,8 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     });
     expect(asked).toEqual(['execute']);
     expect(askRes.reply.content).toContain('PERMISSION_OUTCOME=allow');
+    expect(askRes.model).toBe('acp-default');
+    expect(app.agents.getCachedAcpModelId('mock-acp', session.id)).toBe('acp-default');
 
     // 2. In `readonly` mode (e.g. /perm readonly or Explorer/Oracle roles), ACP execute MUST be denied without prompting
     const roAsked: string[] = [];

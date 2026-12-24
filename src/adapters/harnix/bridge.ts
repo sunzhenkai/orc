@@ -78,6 +78,7 @@ export interface ExecuteAgentRequest {
 export interface ExecuteAgentResponse {
   readonly result: HarnessRunResult;
   readonly remoteAcpSessionId?: string;
+  readonly acpModels?: AcpSessionModelsState;
   readonly warnings: readonly string[];
 }
 
@@ -92,6 +93,7 @@ export interface AgentExecutionPort {
     readonly cwd?: string;
     readonly signal?: AbortSignal;
   }): Promise<HarnessHealthCheckResult>;
+  getCachedAcpModels?(acpAgentId: string, sessionId?: string): AcpSessionModelsState | undefined;
   probeAcpModels(options: {
     readonly settings: HarnixSettings;
     readonly acpAgentId: string;
@@ -388,6 +390,26 @@ export class HarnixBridge implements AgentExecutionPort {
     });
   }
 
+  getCachedAcpModels(acpAgentId: string, sessionId?: string): AcpSessionModelsState | undefined {
+    if (sessionId) {
+      for (const entry of this.acpPool.values()) {
+        if (entry.acpAgentId !== acpAgentId) continue;
+        const sessionModels = entry.harness.getSessionModels(sessionId);
+        if (sessionModels && (sessionModels.availableModels.length > 0 || sessionModels.currentModelId)) {
+          return sessionModels;
+        }
+      }
+    }
+    for (const entry of this.acpPool.values()) {
+      if (entry.acpAgentId !== acpAgentId) continue;
+      const cached = entry.harness.getCachedModels();
+      if (cached && (cached.availableModels.length > 0 || cached.currentModelId)) {
+        return cached;
+      }
+    }
+    return undefined;
+  }
+
   async probeAcpModels(options: {
     readonly settings: HarnixSettings;
     readonly acpAgentId: string;
@@ -396,12 +418,9 @@ export class HarnixBridge implements AgentExecutionPort {
     readonly skipPoolCache?: boolean;
   }): Promise<AcpSessionModelsState> {
     if (!options.skipPoolCache) {
-      for (const entry of this.acpPool.values()) {
-        if (entry.acpAgentId !== options.acpAgentId) continue;
-        const cached = entry.harness.getCachedModels();
-        if (cached && (cached.availableModels.length > 0 || cached.currentModelId)) {
-          return cached;
-        }
+      const cached = this.getCachedAcpModels(options.acpAgentId);
+      if (cached) {
+        return cached;
       }
     }
     const normalized = normalizeHarnixSettings(options.settings);
@@ -699,9 +718,15 @@ export class HarnixBridge implements AgentExecutionPort {
       }
 
       const remoteAcpSessionId = harness.getRemoteSessionId(request.sessionId);
+      const sessionModels = harness.getSessionModels(request.sessionId) ?? harness.getCachedModels();
+      const acpModels =
+        sessionModels && (sessionModels.availableModels.length > 0 || sessionModels.currentModelId)
+          ? sessionModels
+          : undefined;
       return {
         result,
         ...(remoteAcpSessionId ? { remoteAcpSessionId } : {}),
+        ...(acpModels ? { acpModels } : {}),
         warnings,
       };
     }, request.signal);
