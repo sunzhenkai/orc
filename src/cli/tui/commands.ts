@@ -181,8 +181,10 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
-  { name: 'task', group: 'Workspace', argumentHint: '[list|show|use [query]|exit|new|bg|run|pause|resume|complete|cancel|rm|prune|rename|policy|status|auto]', description: 'Manage, switch, run, pause, resume, cancel, delete, or prune tasks' },
-  { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or clear active task focus' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|show|use [query]|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|cancel|rm|prune|rename|policy|status|auto]', description: 'Manage, switch, run, reply, complete, digest, pause, resume, cancel, or delete tasks' },
+  { name: 'inbox', group: 'Workspace', description: 'Open Task Inbox to review human summaries & dispose of finished background tasks (Ctrl+N)' },
+  { name: 'digest', group: 'Workspace', argumentHint: '[<taskCode|all>] [:: <note>]', description: 'Digest pending background task summary report(s) into Main Orchestrator session (queues if busy)' },
+  { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or return to Main Orchestrator session (Ctrl+X)' },
 
   // Agent & Runtime
   { name: 'agent', group: 'Agent', argumentHint: '[native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent, list harnesses, discover ACP or probe health (Ctrl+G)' },
@@ -576,16 +578,17 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         });
       };
 
-      const targetSubMatch = /^(use|run|rm|delete|del|abort|cancel|pause|resume|show|rename)\s+(.*)$/iu.exec(
+      const targetSubMatch = /^(use|run|rm|delete|del|abort|cancel|pause|resume|show|rename|reply|complete|ack|digest)\s+(.*)$/iu.exec(
         argPrefix,
       );
       if (targetSubMatch?.[1]) {
         const sub = targetSubMatch[1].toLowerCase();
         const query = targetSubMatch[2] ?? '';
-        const autoSubmit = sub === 'use' || sub === 'show' || sub === 'resume' || sub === 'pause';
+        const autoSubmit =
+          sub === 'use' || sub === 'show' || sub === 'resume' || sub === 'pause' || sub === 'ack' || sub === 'digest';
         const items = formatTaskTargetItems(sub, query, {
           autoSubmit,
-          trailingSpace: sub === 'rename',
+          trailingSpace: sub === 'rename' || sub === 'reply' || sub === 'complete',
         });
         return items.length > 0 ? items : null;
       }
@@ -595,19 +598,23 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'resume', label: 'resume', description: 'Resume task from breakpoint and continue running' },
         { value: 'pause', label: 'pause', description: 'Pause active or specified task and save checkpoint' },
         { value: 'run ', label: 'run', description: 'Run active or specified task (supports --bg)' },
-        { value: 'bg ', label: 'bg', description: 'Create and run a non-blocking background task' },
-        { value: 'new ', label: 'new', description: 'Create a new task (<title> [:: <problem>])' },
+        { value: 'reply ', label: 'reply', description: 'Send a background follow-up to a task without leaving Main Session' },
+        { value: 'complete ', label: 'complete', description: 'Complete active or specified task directly from Main Session' },
         { value: 'rm ', label: 'rm', description: 'Stop (if running) and permanently delete a task' },
+        { value: 'new ', label: 'new', description: 'Create a new task (<title> [:: <problem>])' },
+        { value: 'bg ', label: 'bg', description: 'Create and run a non-blocking background task' },
+        { value: 'inbox', label: 'inbox', description: 'Open Task Inbox to review & dispose of finished tasks (Ctrl+N)' },
+        { value: 'digest', label: 'digest', description: 'Digest pending background task summaries into Main Orchestrator session' },
+        { value: 'ack ', label: 'ack', description: 'Mark pending task handoff(s) read/dismissed (code or all)' },
         { value: 'cancel ', label: 'cancel', description: 'Mark a task cancelled (keep history)' },
         { value: 'prune', label: 'prune', description: 'Delete all completed & cancelled tasks (--all includes failed)' },
         { value: 'rename ', label: 'rename', description: 'Rename active or specified task' },
         { value: 'list', label: 'list', description: 'List tasks with tier, status & policy' },
         { value: 'show', label: 'show', description: 'Show active or specified task overview & history' },
-        { value: 'complete', label: 'complete', description: 'Complete active task with verification summary' },
         { value: 'policy ', label: 'policy', description: 'Adjust tier preset or plan/exec/verify policy mid-flight' },
         { value: 'status ', label: 'status', description: 'Transition active task through state machine' },
         { value: 'auto ', label: 'auto', description: 'Toggle Orchestrator long-horizon auto task tracking (on|off)' },
-        { value: 'exit', label: 'exit', description: 'Clear active task focus' },
+        { value: 'exit', label: 'exit', description: 'Return to Main Orchestrator session (Ctrl+X)' },
       ];
 
       const trimmedLower = lower.trim();
@@ -630,14 +637,21 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         trimmedLower === 'cancel' ||
         trimmedLower === 'pause' ||
         trimmedLower === 'resume' ||
-        trimmedLower === 'show'
+        trimmedLower === 'show' ||
+        trimmedLower === 'complete' ||
+        trimmedLower === 'reply' ||
+        trimmedLower === 'ack' ||
+        trimmedLower === 'digest'
       ) {
         const directTasks = formatTaskTargetItems(trimmedLower, '', {
           autoSubmit:
             trimmedLower === 'use' ||
             trimmedLower === 'show' ||
             trimmedLower === 'resume' ||
-            trimmedLower === 'pause',
+            trimmedLower === 'pause' ||
+            trimmedLower === 'ack' ||
+            trimmedLower === 'digest',
+          trailingSpace: trimmedLower === 'reply' || trimmedLower === 'complete',
         });
         return [...matchedSubs, ...directTasks];
       }
@@ -649,6 +663,21 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       // If user typed a task code or fuzzy title directly after `$task `, suggest `use <code>`
       const fuzzyUse = formatTaskTargetItems('use', argPrefix, { autoSubmit: true });
       return fuzzyUse.length > 0 ? fuzzyUse : null;
+    }
+    if (cmdName === 'digest') {
+      const taskEntries: readonly TaskCompletionMeta[] =
+        sources.tasks && sources.tasks.length > 0
+          ? sources.tasks
+          : sources.taskCodes.map((code) => ({ code, title: '', status: '' }));
+      const items: AutocompleteItem[] = [
+        { value: 'all', label: 'all', description: 'Digest all pending background task summaries into Main Session' },
+        ...taskEntries.map((t) => ({
+          value: t.code,
+          label: t.title ? `${t.code}  ${t.title}` : t.code,
+          description: `[${t.status}] Digest ${t.code} report into Main Session`,
+        })),
+      ];
+      return filterItems(items);
     }
     if (cmdName === 'assign') {
       return filterItems([

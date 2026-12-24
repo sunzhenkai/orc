@@ -243,14 +243,15 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       await ctrl.handleSubmit('你好');
       expect(app.planner.listTasks('personal').map((t) => t.code)).toEqual(['P-3', 'P-2', 'P-1']);
 
-      // Complete both background tasks -> auto-reconcile to completed with isolated histories
+      // Finish both background task turns -> land cleanly in 'verifying' (single turn != task complete)
+      // with isolated histories and persistent Inbox handoffs (no noisy raw feed notice)
       lnvGate.resolve('LNV 清理方案：清理 /data/docker build cache 可释放 32GB。');
       mbpGate.resolve('MBP 清理方案：清理 ~/Library/Caches 与 Xcode DerivedData 可释放 48GB。');
       await app.backgroundTasks.waitForTasks(['P-2', 'P-3']);
 
       expect(ctrl.getRunningBackgroundTaskCount()).toBe(0);
-      expect(app.planner.getTask('P-2').status).toBe('completed');
-      expect(app.planner.getTask('P-3').status).toBe('completed');
+      expect(app.planner.getTask('P-2').status).toBe('verifying');
+      expect(app.planner.getTask('P-3').status).toBe('verifying');
 
       const p2Msgs = app.chat.listMessages(p2.orchestratorSessionId);
       const p3Msgs = app.chat.listMessages(p3.orchestratorSessionId);
@@ -259,9 +260,11 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       expect(p3Msgs.map((m) => m.content).join('\n')).toContain('MBP 清理方案');
       expect(p3Msgs.map((m) => m.content).join('\n')).not.toContain('LNV 清理方案');
 
-      const afterPlain = stripAnsi(ctrl.feed.render(100).join('\n'));
-      expect(afterPlain).toContain('Background task P-2 (completed)');
-      expect(afterPlain).toContain('Background task P-3 (completed)');
+      expect(ctrl.getPendingHandoffCount()).toBe(2);
+      const afterScreen = stripAnsi(ctrl.tui.render(130).join('\n'));
+      expect(afterScreen).toContain('✦ 2 待处置');
+      expect(afterScreen).toContain('P-2');
+      expect(afterScreen).toContain('P-3');
 
       ctrl.stop();
     } finally {
@@ -376,10 +379,10 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       expect(app.planner.getTask('P-1').status).toBe('paused');
       expect(app.backgroundTasks.isTaskRunning(app.planner.getTask('P-2').id)).toBe(true);
 
-      // P-2 finishes cleanly unaffected by P-1's cancellation
+      // P-2 finishes turn cleanly unaffected by P-1's cancellation (lands in verifying awaiting disposition)
       p2Gate.resolve('MBP 方案已完成');
       await app.backgroundTasks.waitForTasks(['P-2']);
-      expect(app.planner.getTask('P-2').status).toBe('completed');
+      expect(app.planner.getTask('P-2').status).toBe('verifying');
 
       ctrl.stop();
     } finally {
@@ -489,7 +492,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       await app.backgroundTasks.waitForTasks(['P-3', 'P-4']);
       expect(outcomes.get('keep')).toBe('allow_once');
       expect(app.planner.getTask('P-3').status).toBe('paused');
-      expect(app.planner.getTask('P-4').status).toBe('completed');
+      expect(app.planner.getTask('P-4').status).toBe('verifying');
 
       ctrl.stop();
     } finally {
@@ -697,7 +700,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       await ctrl.handleSubmit('$task bg --tier simple 显式后台任务 :: 梳理显式清理方案');
       expect(ctrl.isBusy()).toBe(false);
       await app.backgroundTasks.waitForTasks(['P-1']);
-      expect(app.planner.getTask('P-1').status).toBe('completed');
+      expect(app.planner.getTask('P-1').status).toBe('verifying');
 
       // 3. readonly mode MUST NOT auto-create background tasks
       await ctrl.handleSubmit('$task auto on');
@@ -707,7 +710,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       await ctrl.handleSubmit('$perm ask');
 
       // 4. Orchestrator LLM fan-out via orch_dispatch_task + orch_check_tasks(wait: true):
-      //    simple converges to 'completed', medium (strict) converges to 'verifying' (never dangling 'running'!)
+      //    single conversational turns converge to 'verifying' (never dangling 'running', never premature 'completed')
       const orchSes = app.chat.getOrCreateOrchestratorSession(app.domains.resolve('personal'), dir);
       await app.chat.sendMessage({
         sessionId: orchSes.id,
@@ -717,7 +720,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
 
       const alpha = app.planner.listTasks('personal').find((t) => t.title === 'BG Alpha');
       const beta = app.planner.listTasks('personal').find((t) => t.title === 'BG Beta');
-      expect(alpha?.status).toBe('completed');
+      expect(alpha?.status).toBe('verifying');
       expect(beta?.status).toBe('verifying');
 
       ctrl.stop();
@@ -811,18 +814,18 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       expect(runningComposer).toContain('Esc pause');
       expect(runningComposer).toContain('Follow up on this task');
 
-      // Scenario 1: Focused background task P-1 completes -> composer clears stuck P-1 · run_command!
+      // Scenario 1: Focused background task P-1 finishes turn -> composer clears stuck P-1 · run_command!
       p1Gate.resolve('LNV 清理完成');
       await app.backgroundTasks.waitForTasks(['P-1']);
-      expect(app.planner.getTask('P-1').status).toBe('completed');
+      expect(app.planner.getTask('P-1').status).toBe('verifying');
 
       const completedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
-      expect(completedComposer).toContain('Orchestrator · P-1 · completed');
+      expect(completedComposer).toContain('Orchestrator · P-1 · verifying');
       expect(completedComposer).not.toContain('P-1 · run_command');
       expect(completedComposer).not.toContain('Esc pause');
       expect(completedComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
       expect(completedComposer).toContain('perm:ask');
-      expect(completedComposer).toContain('Ask anything');
+      expect(completedComposer).toContain('Ctrl+X main');
 
       // Scenario 2: Start P-2, focus it while running, then clear task focus -> composer clears P-2 · run_command
       await ctrl.handleSubmit('$task exit');

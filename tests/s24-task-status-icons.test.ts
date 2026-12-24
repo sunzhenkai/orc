@@ -449,10 +449,17 @@ describe('Slice 24: Unified Task Status Icons (Green Animated Running, Stuck/App
         expect(resumedPlain).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] P-2/u);
         expect(resumedPlain).not.toContain('▲ P-1');
 
-        // Phase 4: Finish both -> both flip cleanly to emerald green ✓
+        // Phase 4: Finish both turns -> land in ◎ verifying with ✦ inbox marker, then explicit complete flips to emerald green ✓
         p1PostPermHold.resolve('同步完成');
         p2Hold.resolve('清理方案完成');
         await app.backgroundTasks.waitForTasks(['P-1', 'P-2']);
+
+        const awaitingPlain = stripAnsi(ctrl.taskSidebar.render(32, 20).join('\n'));
+        expect(awaitingPlain).toContain('◎ ✦ P-1');
+        expect(awaitingPlain).toContain('◎ ✦ P-2');
+
+        await ctrl.handleSubmit('$task complete P-1');
+        await ctrl.handleSubmit('$task complete P-2');
 
         const doneRaw = ctrl.taskSidebar.render(32, 20).join('\n');
         const donePlain = stripAnsi(doneRaw);

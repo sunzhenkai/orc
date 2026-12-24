@@ -193,7 +193,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $promote [title]                              Promote current chat into a structured task',
         '',
         fmt.bold('Task & Structured Planning:'),
-        '  $task [list|show|use|exit|new|run|pause|resume|complete|cancel|rm|prune|rename|policy|status|auto]',
+        '  $task [list|show|use|exit|new|run|pause|resume|reply|complete|ack|inbox|digest|cancel|rm|prune|rename|policy|status|auto]',
+        '  $inbox                                        List pending human-readable background task reports',
+        '  $digest [code|all] [:: <note>]                Digest pending task reports into Main Orchestrator session',
         '  $plan                                         Generate 4-section structured plan',
         '  $revise <feedback>                            Revise current plan into next version',
         '  $approve                                      Approve current plan version',
@@ -486,16 +488,100 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               activeTask = res.task;
               process.stdout.write(`${fmt.green(`Task ${activeTask.code} -> ${activeTask.status}`)}\n\n`);
             }
-          } else if (rest === 'complete' || rest.startsWith('complete ')) {
-            if (!activeTask) {
-              process.stdout.write(`${fmt.yellow('Select a task first.')}\n\n`);
+          } else if (rest === 'inbox') {
+            const pending = app.handoffs.listPending(domain.slug);
+            if (pending.length === 0) {
+              process.stdout.write(`${fmt.dim('(No pending task handoffs)')}\n\n`);
             } else {
-              const summary = rest.slice(8).trim() || undefined;
-              activeTask = app.planner.completeTask(activeTask.id, {
+              for (const h of pending) {
+                process.stdout.write(
+                  `${fmt.bold(`${h.taskCode} [${h.currentTaskStatus}] ${h.taskTitle}`)} ${fmt.dim(`(${h.summarySource})`)}\n${h.summaryMarkdown}\n\n`,
+                );
+              }
+            }
+          } else if (rest === 'ack' || rest.startsWith('ack ')) {
+            const arg = rest.slice(3).trim();
+            const refs = arg ? arg.split(/[\s,]+/u).filter(Boolean) : [];
+            const targets = app.handoffs.resolveHandoffsForAction(
+              domain.slug,
+              refs.length === 0 || refs.some((r) => r.toLowerCase() === 'all') ? undefined : refs,
+            );
+            if (targets.length === 0) {
+              process.stdout.write(`${fmt.dim('(No pending task handoffs to acknowledge)')}\n\n`);
+            } else {
+              app.handoffs.markDismissed(
+                targets.map((h) => h.id),
+                domain.slug,
+              );
+              process.stdout.write(
+                `${fmt.green(`Marked ${targets.length} handoff(s) read:`)} ${targets.map((h) => h.taskCode).join(', ')}\n\n`,
+              );
+            }
+          } else if (rest === 'reply' || rest.startsWith('reply ')) {
+            const body = rest.slice(5).trim();
+            const sepIdx = body.indexOf('::');
+            const sp = body.indexOf(' ');
+            const targetQuery = sepIdx >= 0 ? body.slice(0, sepIdx).trim() : sp >= 0 ? body.slice(0, sp).trim() : '';
+            const followUpPrompt = sepIdx >= 0 ? body.slice(sepIdx + 2).trim() : sp >= 0 ? body.slice(sp + 1).trim() : '';
+            if (!targetQuery || !followUpPrompt) {
+              process.stdout.write(`${fmt.yellow('Usage: $task reply <code|query> [::] <follow-up prompt>')}\n\n`);
+            } else {
+              const target = app.planner.resolveTaskOrThrow(targetQuery, { domainSlug: domain.slug });
+              const renderer = createStreamRenderer({
+                ...(options.showThinking ? { showThinking: true } : {}),
+              });
+              const handle = app.backgroundTasks.dispatchTaskTurn({
+                taskRef: target.id,
+                input: followUpPrompt,
+                displayInput: followUpPrompt,
+                permissionMode,
+                outputMode,
+                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                onEvent: (ev) => renderer.onEvent(ev),
+                onAskPermission,
+              });
+              const finished = await withWorking(() => handle.promise);
+              renderer.flush();
+              process.stdout.write(
+                `\n${fmt.green(`Replied to ${finished.code}`)} -> ${finished.status}\n\n`,
+              );
+            }
+          } else if (rest === 'complete' || rest.startsWith('complete ')) {
+            const rawArg = rest.slice(8).trim();
+            let target: Task | undefined = activeTask;
+            let summary: string | undefined;
+            if (rawArg) {
+              const sepIdx = rawArg.indexOf('::');
+              const headPart = (sepIdx >= 0 ? rawArg.slice(0, sepIdx) : rawArg).trim();
+              const sepSummary = sepIdx >= 0 ? rawArg.slice(sepIdx + 2).trim() || undefined : undefined;
+              const sp = headPart.indexOf(' ');
+              const firstTok = sp >= 0 ? headPart.slice(0, sp) : headPart;
+              const restAfter = sp >= 0 ? headPart.slice(sp + 1).trim() || undefined : undefined;
+              const exact = app.store.getTaskByRef(firstTok);
+              if (exact) {
+                target = exact;
+                summary = sepSummary ?? restAfter;
+              } else if (sepIdx >= 0 && headPart) {
+                target = app.planner.resolveTaskOrThrow(headPart, { domainSlug: domain.slug });
+                summary = sepSummary;
+              } else if (activeTask) {
+                target = activeTask;
+                summary = rawArg;
+              } else {
+                target = app.planner.resolveTaskOrThrow(rawArg, { domainSlug: domain.slug });
+              }
+            }
+            if (!target) {
+              process.stdout.write(`${fmt.yellow('No active task. Usage: $task complete [code|query] [:: <summary>]')}\n\n`);
+            } else {
+              const completed = app.handoffs.completeTaskFromMain(target.id, {
                 ...(summary ? { verificationSummary: summary } : {}),
                 actor: 'user',
               });
-              process.stdout.write(`${fmt.green(`Completed task ${activeTask.code}`)}\n\n`);
+              if (activeTask?.id === completed.id) {
+                activeTask = completed;
+              }
+              process.stdout.write(`${fmt.green(`Completed task ${completed.code}`)}\n\n`);
             }
           } else if (rest === 'pause' || rest.startsWith('pause ')) {
             const arg = rest.slice(5).trim();
@@ -802,9 +888,71 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             );
           } else {
             process.stdout.write(
-              `${fmt.yellow('Usage: $task [list | show [query] | use <code|query> | exit | new [--tier ...] <title> [:: <problem>] | run [query] [c] | pause [query] [reason] | resume [query] [:: <note>] | complete [summary] | cancel [query] | rm [query] | prune [--all] | rename [code] <title> | policy <...> | status <next> | auto [on|off]]')}\n\n`,
+              `${fmt.yellow('Usage: $task [list | show [query] | use <code|query> | exit | new [--tier ...] <title> [:: <problem>] | run [query] [c] | pause [query] [reason] | resume [query] [:: <note>] | reply <code|query> <prompt> | complete [code|query] [summary] | ack [code|all] | inbox | cancel [query] | rm [query] | prune [--all] | rename [code] <title> | policy <...> | status <next> | auto [on|off]]')}\n\n`,
             );
           }
+          continue;
+        }
+
+        if (trimmed === '$inbox') {
+          const pending = app.handoffs.listPending(domain.slug);
+          if (pending.length === 0) {
+            process.stdout.write(`${fmt.dim('(No pending task handoffs)')}\n\n`);
+          } else {
+            for (const h of pending) {
+              process.stdout.write(
+                `${fmt.bold(`${h.taskCode} [${h.currentTaskStatus}] ${h.taskTitle}`)} ${fmt.dim(`(${h.summarySource})`)}\n${h.summaryMarkdown}\n\n`,
+              );
+            }
+          }
+          continue;
+        }
+
+        if (trimmed === '$digest' || trimmed.startsWith('$digest ')) {
+          const rawArg = trimmed.slice(7).trim();
+          const sepIdx = rawArg.indexOf('::');
+          const head = (sepIdx >= 0 ? rawArg.slice(0, sepIdx) : rawArg).trim();
+          const userNote = sepIdx >= 0 ? rawArg.slice(sepIdx + 2).trim() || undefined : undefined;
+          const refs = head ? head.split(/[\s,]+/u).filter(Boolean) : [];
+          const targets = app.handoffs.resolveHandoffsForAction(
+            domain.slug,
+            refs.length === 0 || refs.some((r) => r.toLowerCase() === 'all') ? undefined : refs,
+            { includeNonPendingForExplicitRef: refs.length > 0 && !refs.some((r) => r.toLowerCase() === 'all') },
+          );
+          if (targets.length === 0) {
+            process.stdout.write(`${fmt.dim('(No pending task handoffs to digest)')}\n\n`);
+            continue;
+          }
+          const orchSes = app.chat.getOrCreateOrchestratorSession(domain, options.cwd);
+          const packet = app.handoffs.buildMainSessionDigestPrompt(targets, {
+            ...(userNote ? { userNote } : {}),
+          });
+          const renderer = createStreamRenderer({
+            ...(options.showThinking ? { showThinking: true } : {}),
+          });
+          const res = await withWorking(() =>
+            app.chat.sendMessage({
+              sessionId: orchSes.id,
+              input: packet.input,
+              displayInput: packet.displayInput,
+              agentMode: 'orchestrator',
+              disableAutoTaskCreate: true,
+              permissionMode,
+              outputMode,
+              ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+              onEvent: renderer.onEvent,
+              onAskPermission,
+            }),
+          );
+          renderer.flush();
+          app.handoffs.markDigested(
+            targets.map((h) => h.id),
+            { sessionId: orchSes.id, messageId: res.reply.id },
+            domain.slug,
+          );
+          process.stdout.write(
+            `${fmt.green(`Digested ${targets.length} handoff(s):`)} ${targets.map((h) => h.taskCode).join(', ')}\n\n`,
+          );
           continue;
         }
 

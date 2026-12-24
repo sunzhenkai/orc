@@ -20,6 +20,7 @@ import { DomainService } from './domain-service.js';
 import { Orchestrator } from './orchestrator.js';
 import { PlannerService } from './planner-service.js';
 import { RoleService } from './role-service.js';
+import { TaskHandoffService } from './task-handoff-service.js';
 import { TaskTrackerService } from './task-tracker-service.js';
 import { TodoService } from './todo-service.js';
 import { WorkspaceService } from './workspace-service.js';
@@ -34,6 +35,7 @@ export interface CreateOrcAppOptions {
   readonly bridge?: AgentExecutionPort;
   readonly senvLoader?: SenvProviderLoader;
   readonly catalog?: ModelsDevCatalog;
+  readonly handoffDistillTimeoutMs?: number;
 }
 
 export class OrcApp {
@@ -48,6 +50,7 @@ export class OrcApp {
   readonly planner: PlannerService;
   readonly todos: TodoService;
   readonly checkpoints: CheckpointService;
+  readonly handoffs: TaskHandoffService;
   readonly tracker: TaskTrackerService;
   readonly orchestrator: Orchestrator;
   readonly backgroundTasks: BackgroundTaskService;
@@ -98,6 +101,17 @@ export class OrcApp {
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
     this.todos = new TodoService(this.store);
     this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
+    this.handoffs = new TaskHandoffService(
+      this.store,
+      this.domains,
+      this.agents,
+      this.bridge,
+      this.planner,
+      this.checkpoints,
+      ...(options.handoffDistillTimeoutMs !== undefined
+        ? [{ distillTimeoutMs: options.handoffDistillTimeoutMs }]
+        : []),
+    );
     this.tracker = new TaskTrackerService(this.store, this.planner, this.todos, this.checkpoints);
     this.chat.setTaskTracker(this.tracker);
     this.orchestrator = new Orchestrator(
@@ -119,6 +133,7 @@ export class OrcApp {
       this.checkpoints,
       this.orchestrator,
       this.delegations,
+      this.handoffs,
     );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 

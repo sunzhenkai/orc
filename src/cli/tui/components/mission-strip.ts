@@ -88,12 +88,12 @@ function nextActionHint(
       : 'Task blocked · resolve blocker then $task status running';
   }
   if (task.status === 'verifying') {
-    return 'Verify acceptance criteria · $task complete <verification summary>';
+    return '本轮结束·待处置 · 直接追问 · $task complete 完结 · $digest 交主会话 · Ctrl+X 回主会话';
   }
   if (task.status === 'completed') {
     return task.verificationSummary
-      ? `Completed · ${task.verificationSummary.slice(0, 72)}`
-      : 'Task completed · $task exit to clear focus';
+      ? `Completed · ${task.verificationSummary.slice(0, 60)} · Ctrl+X 回主会话`
+      : 'Task completed · Ctrl+X 回主会话';
   }
   if (checkpoint?.nextAction && (task.status === 'paused' || task.status === 'draft')) {
     return `Checkpoint v${checkpoint.version} (${checkpoint.stage}): ${checkpoint.nextAction}`;

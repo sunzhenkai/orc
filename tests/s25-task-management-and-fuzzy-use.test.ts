@@ -349,11 +349,11 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       expect(bridge.closedSessions).toContain(p1.orchestratorSessionId);
       expect(bridge.closedSessions).toContain(s1SessionId);
 
-      // Approve P-2 and finish it cleanly — completely unaffected by P-1's abort/deletion
+      // Approve P-2 and finish its turn cleanly — completely unaffected by P-1's abort/deletion
       term.sendInput('y');
       siblingGate.resolve('MBP 清理完成');
       await app.backgroundTasks.waitForTasks(['P-2']);
-      expect(app.planner.getTask('P-2').status).toBe('completed');
+      expect(app.planner.getTask('P-2').status).toBe('verifying');
 
       // Feed must NOT contain any ghost "Background task P-1 failed" error notice
       const feedPlain = stripAnsi(ctrl.feed.render(100).join('\n'));
