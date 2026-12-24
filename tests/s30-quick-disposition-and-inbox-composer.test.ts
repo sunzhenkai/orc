@@ -689,4 +689,313 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       else process.env['TERM'] = prevTerm;
     }
   });
+
+  it('preserves contextual quick actions on completed handoffs, extracts inline decision choices without false positives, and recovers persisted completed rows', () => {
+    // 1. buildQuickActionsForHandoff keeps contextual replies even when task/outcome is completed
+    const completedWithFollowUps = buildQuickActionsForHandoff({
+      taskStatus: 'completed',
+      outcome: 'completed',
+      contextualReplies: [
+        {
+          id: '1',
+          label: '清理已合入分支与空壳',
+          kind: 'reply',
+          prompt: '批量清理已合入且干净的分支与空壳目录',
+          recommended: true,
+        },
+        {
+          id: '2',
+          label: '联网 fetch 刷新远端',
+          kind: 'reply',
+          prompt: '先联网 fetch 刷新所有仓库的远端同步状态',
+        },
+      ],
+    });
+    expect(completedWithFollowUps.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+    expect(completedWithFollowUps[0]!.recommended).toBe(true);
+    expect(completedWithFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
+
+    // When contextualReplies exist without explicit recommended flag, ack still must not steal default focus
+    const completedUnstarredFollowUps = buildQuickActionsForHandoff({
+      taskStatus: 'completed',
+      outcome: 'completed',
+      contextualReplies: [
+        { id: '1', label: '清理第 1 组 8 项', kind: 'reply', prompt: '清理第 1 组 8 项' },
+        { id: '2', label: '仅删空壳目录', kind: 'reply', prompt: '仅删空壳目录' },
+      ],
+    });
+    expect(completedUnstarredFollowUps.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+    expect(completedUnstarredFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
+
+    // Completed with no contextual replies retains exact [ack(recommended), open] baseline
+    const completedPlain = buildQuickActionsForHandoff({
+      taskStatus: 'completed',
+      outcome: 'completed',
+      contextualReplies: [],
+    });
+    expect(completedPlain.map((a) => a.id)).toEqual(['ack', 'open']);
+    expect(completedPlain[0]!.recommended).toBe(true);
+
+    // 2. Inline numbered choices inside `需关注与下一步`
+    const p1NextStep =
+      '有两项待你拍板：1) 是否现在就批量清理「已合入且干净」的分支与空壳目录（需指定范围）；2) 是否先联网 fetch 刷新远端同步状态。另外 2 条未合入远端分支（app-media 的 fix/card-padding、cfg-cli 的 feat/owned-mode-upstream）需确认是合入还是废弃；5 个异常仓的未提交改动需确认取舍。';
+    const p1Inline = extractReplyQuickActionsFromText(p1NextStep);
+    expect(p1Inline).toHaveLength(2);
+    expect(p1Inline[0]).toMatchObject({ id: '1', kind: 'reply' });
+    expect(p1Inline[0]!.label).toContain('批量清理');
+    expect(p1Inline[0]!.label).not.toMatch(/^是否/u);
+    expect(p1Inline[0]!.prompt).toContain('批量清理');
+    expect(p1Inline[1]).toMatchObject({ id: '2', kind: 'reply' });
+    expect(p1Inline[1]!.label).toContain('fetch');
+    expect(p1Inline[1]!.prompt).toContain('fetch');
+    expect(p1Inline[1]!.prompt).not.toContain('另外 2 条未合入远端分支');
+
+    // Parenthesized inline choices `(1) ...；(2) ...`
+    const parenInline = extractReplyQuickActionsFromText(
+      '待确认：(1) 清理第 1 组 8 个可删 worktree；(2) 连同清理 5 个已合入本地分支。',
+    );
+    expect(parenInline).toHaveLength(2);
+    expect(parenInline[0]!.label).toContain('清理第 1 组');
+    expect(parenInline[1]!.label).toContain('连同清理');
+
+    // 3. Review Focus: false-positive guards (declarative steps, decimal versions, parenthetical ahead counts, P-3 no-action report)
+    expect(
+      extractReplyQuickActionsFromText('已完成两项修复：1) 修复了登录超时；2) 补充了单测。'),
+    ).toEqual([]);
+    expect(
+      extractReplyQuickActionsFromText('版本 1.0 和 2.0 都通过了，是否发布？'),
+    ).toEqual([]);
+    expect(
+      extractReplyQuickActionsFromText(
+        [
+          '- shared-skills 的两个 worktree 改动已由主工作区覆盖，建议主仓提交后再删',
+          '- 未合入主分支（5 个，platform-core 体系）：dashboard(ahead 1)、dashboard-god-view(ahead 2)、dashboard-topology-canvas/core(ahead 4) 未合入 master',
+        ].join('\n'),
+      ),
+    ).toEqual([]);
+    const p3NoAction =
+      '当前无需处置；若要彻底消除公网 22 端口的扫描噪声，可考虑将 SSH 迁移至内网隧道或改用非标端口（需你决定是否推进）。';
+    expect(extractReplyQuickActionsFromText(p3NoAction)).toEqual([]);
+
+    // 4. resolveEffectiveQuickActions recovers already-persisted completed handoffs (like live P-1) without affecting P-3
+    const persistedP1Like = {
+      id: 'hof_p1_persisted',
+      domainId: 'dom_1',
+      taskId: 'tsk_1',
+      taskCode: 'P-1',
+      taskTitle: '梳理 repos 代码仓库分支',
+      taskStatus: 'completed' as const,
+      currentTaskStatus: 'completed' as const,
+      outcome: 'completed' as const,
+      headline: '已完成 121 个仓库分支盘点',
+      summaryMarkdown: `**结论**：扫描 121 个仓库。\n\n**需关注与下一步**：${p1NextStep}`,
+      artifacts: [],
+      followUpHint: p1NextStep,
+      quickActions: [
+        { id: 'ack', label: '标已读', kind: 'dismiss' as const, recommended: true },
+        { id: 'open', label: '进任务', kind: 'inspect' as const },
+      ],
+      summarySource: 'llm' as const,
+      deliveryState: 'pending' as const,
+      durationMs: 85_000,
+      createdAt: '2026-12-24T16:51:32.669Z',
+      updatedAt: '2026-12-24T16:51:32.669Z',
+    };
+    const recoveredP1 = resolveEffectiveQuickActions(persistedP1Like);
+    expect(recoveredP1.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+    expect(recoveredP1.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
+
+    const persistedP3Like = {
+      ...persistedP1Like,
+      id: 'hof_p3_persisted',
+      taskCode: 'P-3',
+      taskTitle: '看下 edge-host 被爆破情况',
+      summaryMarkdown: `**结论**：零异常登录。\n\n**需关注与下一步**：${p3NoAction}`,
+      followUpHint: p3NoAction,
+    };
+    const resolvedP3 = resolveEffectiveQuickActions(persistedP3Like);
+    expect(resolvedP3.map((a) => a.id)).toEqual(['ack', 'open']);
+    expect(resolvedP3[0]!.recommended).toBe(true);
+  });
+
+  it('keeps LLM-distilled and nextStep-fallback quick actions on completed tasks and reopens completed tasks when triggered from Task Inbox or $do', async () => {
+    const dir = await makeTempDir('orc-s30-completed-quick-actions-');
+    const summarizerPrompts: string[] = [];
+    const followUpCalls: Array<{ input: string; sessionId: string }> = [];
+    const mainSummaryCalls: string[] = [];
+    let appRef: ReturnType<typeof createOrcApp> | undefined;
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        summarizerPrompts.push(req.systemPrompt);
+        if (req.input.includes('梳理 repos 代码仓库分支')) {
+          return {
+            text: JSON.stringify({
+              headline: '已完成 121 个仓库分支盘点：5 个异常仓与 3 个空壳目录待处理',
+              conclusion: '扫描 121 个仓库，116 个干净，5 个异常仓。',
+              outputs: ['app-media: 5 个已合入分支可清理', '3 个空壳 worktree 目录可清理'],
+              nextStep:
+                '有两项待你拍板：1) 是否现在就批量清理已合入分支与空壳目录；2) 是否先联网 fetch 刷新远端同步状态。',
+              quickActions: [
+                {
+                  label: '批量清理已合入分支',
+                  prompt: '批量清理所有已合入且干净的分支与空壳 worktree 目录',
+                  recommended: true,
+                },
+                {
+                  label: '联网 fetch 刷新远端',
+                  prompt: '先对 repos 仓库执行联网 fetch 刷新远端同步状态',
+                },
+              ],
+            }),
+          };
+        }
+        if (req.input.includes('看下哪些 worktree 已经合入可删除了')) {
+          // Simulate LLM returning empty quickActions while placing inline choices in nextStep
+          return {
+            text: JSON.stringify({
+              headline: '盘点 17 个 worktree：8 项可删，9 项需保留或待确认',
+              conclusion: '共盘点 17 项，8 项可直接删除。',
+              outputs: ['5 个 app-media 已合入 worktree', '3 个残留空壳目录'],
+              nextStep:
+                '待你拍板：1) 先清理第 1 组 8 项 worktree 与空壳目录；2) 连同清理对应的 5 个已合入本地分支。',
+              quickActions: [],
+            }),
+          };
+        }
+        return {
+          text: JSON.stringify({
+            headline: '后续动作已执行完毕',
+            conclusion: '已完成后续清理/拉取操作。',
+            outputs: [],
+            nextStep: '',
+            quickActions: [],
+          }),
+        };
+      }
+
+      if (req.input.includes('以下是后台任务传回主会话的结构化人话简报')) {
+        mainSummaryCalls.push(req.input);
+        return { text: '主会话自动总结完毕。' };
+      }
+
+      if (req.input.includes('梳理 repos 代码仓库分支')) {
+        // Simulate background agent calling `orch_complete_task` before returning its audit reply
+        appRef!.planner.completeTask('P-1', {
+          verificationSummary: '扫描 121 个 Git 仓库完成',
+          reason: 'Completed read-only branch audit',
+          actor: 'orchestrator',
+        });
+        return {
+          text: [
+            '## 仓库分支盘点结果',
+            '共扫描 121 个仓库，其中 116 个干净，5 个本地异常仓，3 个空壳 worktree 目录。'.repeat(6),
+            '',
+            '如需我现在批量清理其中「已合入且干净」的分支与空壳目录，或先联网 fetch 刷新远端同步状态，请直接点名范围。',
+          ].join('\n'),
+        };
+      }
+
+      if (req.input.includes('看下哪些 worktree 已经合入可删除了')) {
+        appRef!.planner.completeTask('P-2', {
+          verificationSummary: '扫描 17 个 worktree 完成',
+          reason: 'Completed read-only worktree audit',
+          actor: 'orchestrator',
+        });
+        return {
+          text: [
+            '## Worktree 盘点结果',
+            '共盘点 17 项，8 项可直接删除（5 个 app-media 已合入 + 3 个残留空壳），9 项暂不可删。'.repeat(6),
+            '',
+            '**建议动作**：确认后可先清理第 1 组的 8 项；如需连同清理对应的 5 个已合入本地分支，请一并告知。',
+          ].join('\n'),
+        };
+      }
+
+      followUpCalls.push({ input: req.input, sessionId: req.sessionId });
+      return { text: `已按指令执行后续操作：${req.input}` };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    appRef = app;
+    try {
+      seedProvider(app);
+      const term = new MemoryTerminal(140, 38);
+      const ctrl = new OrcTuiController(app, {
+        cwd: dir,
+        terminal: term,
+        autoSummaryDebounceMs: 25,
+      });
+      try {
+        void ctrl.run();
+        await ctrl.handleSubmit('$switch orchestrator');
+
+        // 1. Dispatch P-1 (completes itself as `completed`, LLM returns structured quickActions)
+        await ctrl.handleSubmit('梳理 repos 代码仓库分支');
+        await app.backgroundTasks.waitForTasks(['P-1']);
+        await waitFor(() => mainSummaryCalls.length === 1 && !ctrl.isBusy());
+
+        expect(summarizerPrompts[0]).toContain('completed');
+        const p1Task = app.planner.getTask('P-1');
+        expect(p1Task.status).toBe('completed');
+        const p1Handoff = app.handoffs.getLatestForTask('P-1')!;
+        expect(p1Handoff.outcome).toBe('completed');
+        expect(p1Handoff.quickActions.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+        expect(mainSummaryCalls[0]).toContain('[1] 批量清理已合入分支');
+        expect(mainSummaryCalls[0]).toContain('[2] 联网 fetch 刷新远端');
+
+        // Open Ctrl+N Task Inbox -> quick action bar shows contextual options & Shift+Tab focuses option 1
+        term.sendInput('\x0e');
+        expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        const overlay = ctrl.getInboxOverlay()!;
+        const inboxPlain = stripAnsi(overlay.render(124).join('\n'));
+        expect(inboxPlain).toContain('1:批量清理已合入分支');
+        expect(inboxPlain).toContain('2:联网 fetch 刷新');
+        term.sendInput('\x1b[Z'); // Shift+Tab -> Action Bar focus
+        expect(overlay.getFocusArea()).toBe('actions');
+        expect(overlay.getSelectedActionIndex()).toBe(0);
+
+        // Press `1` on Action Bar -> automatically reopens completed P-1 (`completed -> running`) and executes in original session!
+        term.sendInput('1');
+        await waitFor(() => followUpCalls.length === 1);
+        await app.backgroundTasks.waitForTasks(['P-1']);
+        expect(followUpCalls[0]!.sessionId).toBe(p1Task.orchestratorSessionId);
+        expect(followUpCalls[0]!.input).toContain('批量清理');
+        const p1Transitions = app.store.listTaskTransitions(p1Task.id);
+        expect(
+          p1Transitions.some((tr) => tr.fromStatus === 'completed' && tr.toStatus === 'running'),
+        ).toBe(true);
+
+        // Close overlay and dismiss P-1's second handoff so we test P-2 via `$do`
+        if (ctrl.isInboxOverlayOpen()) term.sendInput('\x1b');
+        app.handoffs.dismissForTask(p1Task.id);
+
+        // 2. Dispatch P-2 (completes itself as `completed`, LLM returns quickActions: [] with inline nextStep choices)
+        await ctrl.handleSubmit('看下哪些 worktree 已经合入可删除了');
+        await app.backgroundTasks.waitForTasks(['P-2']);
+        const p2Task = app.planner.getTask('P-2');
+        expect(p2Task.status).toBe('completed');
+        const p2Handoff = app.handoffs.getLatestForTask('P-2')!;
+        expect(p2Handoff.outcome).toBe('completed');
+        expect(p2Handoff.quickActions.map((a) => a.id)).toEqual(['1', '2', 'ack', 'open']);
+
+        // Trigger `$do P-2 2` with ZERO Main LLM calls -> reopens completed P-2 and runs option 2
+        const summaryCallsBeforeDo = mainSummaryCalls.length;
+        await ctrl.handleSubmit('$do P-2 2');
+        await waitFor(() => followUpCalls.length === 2);
+        await app.backgroundTasks.waitForTasks(['P-2']);
+        expect(mainSummaryCalls.length).toBe(summaryCallsBeforeDo);
+        expect(followUpCalls[1]!.sessionId).toBe(p2Task.orchestratorSessionId);
+        expect(followUpCalls[1]!.input).toContain('连同清理对应的 5 个已合入本地分支');
+        const p2Transitions = app.store.listTaskTransitions(p2Task.id);
+        expect(
+          p2Transitions.some((tr) => tr.fromStatus === 'completed' && tr.toStatus === 'running'),
+        ).toBe(true);
+      } finally {
+        ctrl.stop();
+      }
+    } finally {
+      await app.close();
+    }
+  });
 });

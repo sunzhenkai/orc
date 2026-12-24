@@ -59,10 +59,17 @@ interface StructuredSummaryResult {
 
 const MAX_CONTEXTUAL_REPLY_ACTIONS = 3;
 const CHOICE_CONTEXT_CUE_RE =
-  /(?:是否|请确认|请选择|请决定|选哪个|选项|方案|建议|回复|确认一下|需要确认|怎么处理|如何处理|choose|select|option|prefer|recommend|which\s+one|[?？])/iu;
+  /(?:是否|请确认|请选择|请决定|选哪个|选项|方案|建议|回复|确认一下|需要确认|待确认|拍板|请告知|请指定|可选|怎么处理|如何处理|怎么处置|如何处置|choose|select|option|prefer|recommend|which\s+one|[?？])/iu;
 const RECOMMENDED_MARKER_RE =
   /(?:^\s*[\[(（]?\s*(?:recommended|推荐)\s*[\])）]?\s*[:：-]?\s*|\s*[\[(（]\s*(?:recommended|推荐)\s*[\])）]\s*$)/iu;
 const COMPLETED_STEP_PREFIX_RE = /^(?:✓|✔|✅|\[x\]|已完成|done\b)/iu;
+const QUESTION_OPTION_PREFIX_RE = /^(?:是否(?:现在就?|直接|需要)?|要不要(?:现在就?|直接)?)\s*/u;
+
+function stripQuestionOptionLead(text: string): string {
+  const trimmed = text.trim();
+  const stripped = trimmed.replace(QUESTION_OPTION_PREFIX_RE, '').trim();
+  return stripped.length >= 3 ? stripped : trimmed;
+}
 
 function trimQuickActionLabel(raw: string, maxLen = 22): string {
   const clean = stripMarkdownNoise(raw)
@@ -79,8 +86,9 @@ function trimQuickActionLabel(raw: string, maxLen = 22): string {
 
 /**
  * Deterministically extracts user-selectable reply options (e.g. `- [1] (Recommended) ...`,
- * `- [2] ...`, or question-cued `1. ...` / `2. ...`) from raw task output so short turns
- * and heuristic fallbacks still yield actionable, task-specific quick dispositions.
+ * `- [2] ...`, question-cued `1. ...` / `2. ...`, or inline `1) ...；2) ...`) from raw task
+ * output or distilled nextStep text so short turns and fallbacks still yield actionable,
+ * task-specific quick dispositions.
  */
 export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAction[] {
   if (!rawText || !rawText.trim()) return [];
@@ -150,6 +158,138 @@ export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAct
     return best;
   };
 
+  const extractInlineNumberedChoices = (): CandidateOption[] => {
+    const inlineMarkerRe =
+      /(?<![\dA-Za-z_])(?:\[(\d)\]|[(（](\d)[)）]|(\d)[)）]|(\d)[.、](?=\s))/gu;
+    const trailingSentenceEndRe = /[。！？!?]|\.\s+(?=[A-Z\u4e00-\u9fff])/u;
+    const validAfterMarkerRe = /^(?:\s+|[\u4e00-\u9fffA-Za-z「『“"‘'【])/u;
+    const bulletLineRe = /^\s*[-*•]\s+/u;
+
+    const hasUnclosedParenBefore = (line: string, pos: number): boolean => {
+      let depth = 0;
+      let lastOpenIdx = -1;
+      for (let idx = 0; idx < pos; idx += 1) {
+        const ch = line[idx];
+        if (ch === '(' || ch === '（') {
+          depth += 1;
+          lastOpenIdx = idx;
+        } else if ((ch === ')' || ch === '）') && depth > 0) {
+          depth -= 1;
+        }
+      }
+      if (depth <= 0) return false;
+      // Allow inline numbered choices explicitly introduced inside parens like `（待确认：1) ...；2) ...）`
+      const between = line.slice(lastOpenIdx + 1, pos).trimEnd();
+      return !/[：:；;]$/.test(between);
+    };
+
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]!;
+      const markers: Array<{
+        readonly num: number;
+        readonly index: number;
+        readonly endIndex: number;
+        readonly bracketed: boolean;
+      }> = [];
+      let m: RegExpExecArray | null;
+      inlineMarkerRe.lastIndex = 0;
+      while ((m = inlineMarkerRe.exec(line)) !== null) {
+        const rawNum = m[1] ?? m[2] ?? m[3] ?? m[4];
+        if (!rawNum) continue;
+        const num = Number.parseInt(rawNum, 10);
+        if (num < 1 || num > 9) continue;
+        const endIndex = m.index + m[0].length;
+        // Reject closing parens of parenthetical annotations like `(ahead 1)、foo(ahead 2)`
+        if (m[3] && hasUnclosedParenBefore(line, m.index)) continue;
+        // Reject markers immediately followed by list/clause separators like `(ahead 1)、`
+        if (!validAfterMarkerRe.test(line.slice(endIndex))) continue;
+        markers.push({
+          num,
+          index: m.index,
+          endIndex,
+          bracketed: Boolean(m[1]),
+        });
+      }
+      if (markers.length < 2) continue;
+
+      let bestSeq: typeof markers = [];
+      for (let a = 0; a < markers.length; a += 1) {
+        if (markers[a]!.num !== 1) continue;
+        const seq = [markers[a]!];
+        let expected = 2;
+        for (let b = a + 1; b < markers.length && seq.length < MAX_CONTEXTUAL_REPLY_ACTIONS; b += 1) {
+          const next = markers[b]!;
+          if (next.index - seq[seq.length - 1]!.endIndex > 240) break;
+          if (next.num === expected) {
+            seq.push(next);
+            expected += 1;
+          } else if (next.num === 1) {
+            break;
+          }
+        }
+        if (seq.length >= 2) {
+          bestSeq = seq;
+        }
+      }
+      if (bestSeq.length < 2) continue;
+
+      const items: CandidateOption[] = [];
+      let valid = true;
+      for (let k = 0; k < bestSeq.length; k += 1) {
+        const cur = bestSeq[k]!;
+        let segment =
+          k + 1 < bestSeq.length
+            ? line.slice(cur.endIndex, bestSeq[k + 1]!.index)
+            : line.slice(cur.endIndex);
+        if (k + 1 === bestSeq.length) {
+          const endPos = segment.search(trailingSentenceEndRe);
+          if (endPos >= 0) {
+            segment = segment.slice(0, endPos);
+          }
+        }
+        const cleaned = segment
+          .trim()
+          .replace(/[；;，,、。.\s]+$/u, '')
+          .replace(/(?:[；;，,、\s]+)(?:或|或者|or|and)$/iu, '')
+          .trim();
+        if (cleaned.length < 2 || (!cur.bracketed && COMPLETED_STEP_PREFIX_RE.test(cleaned))) {
+          valid = false;
+          break;
+        }
+        const recommended =
+          RECOMMENDED_MARKER_RE.test(cleaned) || /(?:recommended|推荐)/iu.test(cleaned.slice(0, 24));
+        items.push({
+          num: cur.num,
+          text: cleaned,
+          bracketed: cur.bracketed,
+          recommended,
+          lineIdx: i,
+        });
+      }
+      if (!valid || items.length < 2) continue;
+
+      const prefixOnLine = line.slice(Math.max(0, bestSeq[0]!.index - 80), bestSeq[0]!.index);
+      // Do not bleed choice cues across sibling bullet lines (e.g. a prior bullet in `关键产出`)
+      const prevLines = bulletLineRe.test(line)
+        ? ''
+        : lines
+            .slice(Math.max(0, i - 2), i)
+            .filter((l) => !bulletLineRe.test(l))
+            .join('\n');
+      const itemsText = items.map((it) => it.text).join(' ');
+      const hasCue =
+        items.some((it) => it.recommended) ||
+        items.every((it) => it.bracketed) ||
+        CHOICE_CONTEXT_CUE_RE.test(prefixOnLine) ||
+        CHOICE_CONTEXT_CUE_RE.test(prevLines) ||
+        CHOICE_CONTEXT_CUE_RE.test(itemsText);
+      if (hasCue) {
+        return items;
+      }
+    }
+    return [];
+  };
+
   let chosen = selectBestSequence(parseCandidates(true));
   if (chosen.length === 0) {
     const numberedSeq = selectBestSequence(parseCandidates(false));
@@ -165,10 +305,14 @@ export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAct
       }
     }
   }
+  if (chosen.length === 0) {
+    chosen = extractInlineNumberedChoices();
+  }
 
   return chosen.slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS).map((opt) => {
-    const cleanFull = stripMarkdownNoise(opt.text).replace(RECOMMENDED_MARKER_RE, '').trim();
-    const label = trimQuickActionLabel(opt.text, 22) || `选项 ${opt.num}`;
+    const cleanRaw = stripMarkdownNoise(opt.text).replace(RECOMMENDED_MARKER_RE, '').trim();
+    const cleanFull = stripQuestionOptionLead(cleanRaw);
+    const label = trimQuickActionLabel(cleanFull, 22) || `选项 ${opt.num}`;
     return {
       id: String(opt.num),
       label,
@@ -225,13 +369,15 @@ export function buildQuickActionsForHandoff(args: {
     .slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS);
 
   if (args.outcome === 'completed' || args.taskStatus === 'completed') {
+    const hasRecReply = contextual.some((r) => r.recommended);
     return [
+      ...contextual,
       {
         id: 'ack',
         label: '标已读',
         kind: 'dismiss',
         description: '从待处置列表移除（任务已完成）',
-        recommended: true,
+        ...(!hasRecReply && contextual.length === 0 ? { recommended: true } : {}),
       },
       {
         id: 'open',
@@ -315,17 +461,40 @@ export function buildQuickActionsForHandoff(args: {
 
 /**
  * Returns the persisted `quickActions` for a handoff, or synthesizes an equivalent list
- * on the fly for pre-v7 SQLite rows and minimal test fixtures.
+ * on the fly for pre-v7 SQLite rows, minimal test fixtures, and legacy completed handoffs
+ * whose persisted actions omitted contextual replies present in their follow-up summary.
  */
 export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly TaskQuickAction[] {
+  const recoverFromSummary = (preferFollowUpOnly: boolean): TaskQuickAction[] => {
+    if (handoff.followUpHint?.trim()) {
+      const fromHint = extractReplyQuickActionsFromText(handoff.followUpHint);
+      if (fromHint.length > 0 || preferFollowUpOnly) return fromHint;
+    }
+    return extractReplyQuickActionsFromText(handoff.summaryMarkdown);
+  };
+
   if (handoff.quickActions && handoff.quickActions.length > 0) {
+    const hasReplyAction = handoff.quickActions.some((a) => a.kind === 'reply');
+    if (
+      !hasReplyAction &&
+      (handoff.outcome === 'completed' || handoff.currentTaskStatus === 'completed')
+    ) {
+      const recoveredReplies = recoverFromSummary(true);
+      if (recoveredReplies.length > 0) {
+        return buildQuickActionsForHandoff({
+          taskStatus: handoff.currentTaskStatus,
+          outcome: handoff.outcome,
+          contextualReplies: recoveredReplies,
+        });
+      }
+    }
     return handoff.quickActions;
   }
-  const contextualReplies = extractReplyQuickActionsFromText(handoff.summaryMarkdown);
+
   return buildQuickActionsForHandoff({
     taskStatus: handoff.currentTaskStatus,
     outcome: handoff.outcome,
-    contextualReplies,
+    contextualReplies: recoverFromSummary(false),
   });
 }
 
@@ -876,7 +1045,7 @@ export class TaskHandoffService {
       '你是 orc 任务结果的人话简报提炼器。将后台任务的原始输出整理成面向主会话用户的清晰、完整、准确简体中文汇报。',
       '严格要求：',
       '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"核心结论，说清做完了什么/卡在哪与关键量化结果","outputs":["具体方案档位、改动明细、关键数字或文件路径，尽量保留关键选项，无则空数组"],"nextStep":"需要用户关注的风险、待确认选项或建议下一步，无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台任务的明确指令","recommended":true}]}。',
-      '2. quickActions 最多 3 项，仅当原始输出中确实存在需要用户选择或拍板的选项/下一步时产出（否则空数组 []），不要编造“验收完成/标已读/取消”等通用按钮（系统会自动附加）。',
+      '2. quickActions 最多 3 项：即使任务当前状态为 completed，只要原始输出中存在具体可执行的后续操作建议、清理/拉取/提交/修复动作或需要用户选择/拍板的选项，都应提炼为可点选的 quickActions（仅在确实“无需处置”且没有具体建议下一步时才输出空数组 []）；不要编造“验收完成/标已读/取消”等通用按钮（系统会自动附加）。',
       '3. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
     ].join('\n');
 
@@ -919,7 +1088,14 @@ export class TaskHandoffService {
         ? normalizeContextualReplyActions(parsed.quickActions)
         : [];
       const contextualReplies =
-        llmReplies.length > 0 ? llmReplies : extractReplyQuickActionsFromText(rawReply);
+        llmReplies.length > 0
+          ? llmReplies
+          : (() => {
+              const fromNextStep = extractReplyQuickActionsFromText(parsed.nextStep);
+              return fromNextStep.length > 0
+                ? fromNextStep
+                : extractReplyQuickActionsFromText(rawReply);
+            })();
       const quickActions = buildQuickActionsForHandoff({
         taskStatus: task.status,
         outcome,
