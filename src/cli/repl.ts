@@ -39,6 +39,7 @@ import {
 import { parseRoleInvocation } from '../domain/role-mentions.js';
 import { parseRoleAssignReference } from '../domain/roles.js';
 import {
+  extractSuggestedTaskTitle,
   formatAgentPresetSpec,
   formatBinding,
   formatTaskPolicyCompact,
@@ -1445,7 +1446,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   });
                   const handle = app.backgroundTasks.dispatchTaskTurn({
                     domainSlug: domain.slug,
-                    title: subRest.slice(0, 72),
+                    title: extractSuggestedTaskTitle(subRest),
                     problem: subRest,
                     input: subRest,
                     displayInput: subRest,
@@ -1833,7 +1834,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   body = body.slice(tierFlagMatch[0].length).trim();
                 }
                 const sepIdx = body.indexOf('::');
-                const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+                const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+                const title =
+                  sepIdx >= 0
+                    ? rawTitle.replace(/\s+/gu, ' ').trim().slice(0, 80).trim() ||
+                      extractSuggestedTaskTitle(body)
+                    : extractSuggestedTaskTitle(rawTitle);
                 const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
                 activeTask = app.planner.createTask({
                   domainSlug: domain.slug,

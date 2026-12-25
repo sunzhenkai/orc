@@ -1,4 +1,4 @@
-import type { Component } from '@mariozechner/pi-tui';
+import { truncateToWidth, visibleWidth, type Component } from '@mariozechner/pi-tui';
 import type { TodoTreeSnapshot } from '../../../app/todo-service.js';
 import {
   buildDynamicStageRail,
@@ -230,10 +230,17 @@ export class MissionStripComponent implements Component {
       const presetTag = presetLabel ? ` ${palette.info(`[${presetLabel}]`)}` : '';
       const stuckTag = isSuspectedStuck ? ` ${palette.bold(palette.stuck(t('tui.mission.stuckTag')))}` : '';
       const codeStyled = isSuspectedStuck ? palette.bold(palette.stuck(task.code)) : track.accent(task.code);
+      const prefix = `${bar} ${taskIcon} ${codeStyled} ${tierBadge(task.tier)}${presetTag}${stuckTag}${autoTag} `;
+      const cleanTitle = sanitizeInlineText(task.title);
+      const availForTitleWithRail = safeWidth - visibleWidth(prefix) - visibleWidth(rail) - 2;
+      const shownTitle =
+        availForTitleWithRail >= 12 && visibleWidth(cleanTitle) > availForTitleWithRail
+          ? truncateToWidth(cleanTitle, availForTitleWithRail, '…', false)
+          : cleanTitle;
       const titleStyled = isSuspectedStuck
-        ? palette.bold(palette.stuck(task.title))
-        : palette.bold(palette.ink(task.title));
-      const header = `${bar} ${taskIcon} ${codeStyled} ${tierBadge(task.tier)}${presetTag}${stuckTag}${autoTag} ${titleStyled}  ${rail}`;
+        ? palette.bold(palette.stuck(shownTitle))
+        : palette.bold(palette.ink(shownTitle));
+      const header = `${prefix}${titleStyled}  ${rail}`;
       lines.push(fitWidth(header, safeWidth));
 
       if (subtasks.length > 0) {
@@ -299,6 +306,24 @@ export class MissionStripComponent implements Component {
             : '';
         const stuckHint = t('tui.mission.stuckHint', { prefix: livePrefix, dur: liveDur, reason });
         lines.push(fitWidth(`${bar} ${palette.stuck('→')} ${palette.bold(palette.stuck(stuckHint))}`, safeWidth));
+      } else if (liveMeta && !attachedSubtaskKey) {
+        const livePrefix = liveMeta.source === 'foreground' ? 'fg' : 'bg';
+        const liveDur = formatDurationMs(Math.max(0, Date.now() - liveMeta.startedAt));
+        const detail = liveMeta.waitingApproval
+          ? t('tui.mission.runningWaitingApproval')
+          : liveMeta.waitingSlot
+            ? t('tui.mission.runningQueuedSlot')
+            : liveMeta.activeToolName
+              ? ` · ${sanitizeInlineText(liveMeta.activeToolName)}`
+              : liveMeta.livenessNote
+                ? ` · ${sanitizeInlineText(liveMeta.livenessNote)}`
+                : '';
+        const runningHint = t('tui.mission.runningHint', {
+          prefix: livePrefix,
+          dur: liveDur,
+          detail,
+        });
+        lines.push(fitWidth(`${bar} ${palette.running('→')} ${palette.muted(runningHint)}`, safeWidth));
       } else {
         const hint = nextActionHint(task, plan, subtasks, attachedSubtaskKey, latestCheckpoint);
         lines.push(fitWidth(`${bar} ${palette.subtle('→')} ${palette.muted(hint)}`, safeWidth));
