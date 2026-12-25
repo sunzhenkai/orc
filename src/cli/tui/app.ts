@@ -3195,7 +3195,8 @@ export class OrcTuiController {
     const delayMs = Math.max(0, this.options.autoSummaryDebounceMs ?? 150);
     this.autoSummaryTimer = setTimeout(() => {
       this.autoSummaryTimer = undefined;
-      void this.runAutoSummaryIfEligible();
+      if (this.closed) return;
+      void this.runAutoSummaryIfEligible().catch(() => {});
     }, delayMs);
     this.autoSummaryTimer.unref?.();
   }
