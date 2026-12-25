@@ -6,12 +6,14 @@ import { createOrcApp, type OrcApp } from '../app/orc-app.js';
 import { requireOutputMode } from '../domain/output-mode.js';
 import { parseRoleAssignReference, type CouncilSeat } from '../domain/roles.js';
 import {
+  formatAgentPresetSpec,
   formatBinding,
   formatTaskPolicyCompact,
   parseBindingSpec,
   parseExecutionModeStrict,
   parsePermissionModeStrict,
   parsePlanModeStrict,
+  parseReasoningEffortStrict,
   parseTaskPhaseGateStrict,
   parseTaskPresetStrict,
   parseTaskStatusStrict,
@@ -79,10 +81,10 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const binding = opts.agent
-          ? parseBindingSpec(opts.agent, {
+          ? app.agents.resolveBindingOrPresetSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
               ...(permissionMode ? { permissionMode } : {}),
-            })
+            }).binding
           : undefined;
         await startInteractiveConsole(app, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
@@ -118,10 +120,10 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const binding = opts.agent
-          ? parseBindingSpec(opts.agent, {
+          ? app.agents.resolveBindingOrPresetSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
               ...(explicitPermission ? { permissionMode: explicitPermission } : {}),
-            })
+            }).binding
           : undefined;
 
         if (!message) {
@@ -840,6 +842,146 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         } else {
           process.stdout.write(`${fmt.dim('(No explicit model list advertised by this ACP agent)')}\n`);
         }
+      });
+    });
+
+  // ---- preset (Agent + Model + Effort Presets) ----
+  const presetCmd = program
+    .command('preset')
+    .description('Manage saved agent + model + reasoning effort presets (Shift+Tab quick switch)');
+
+  presetCmd
+    .command('list')
+    .description('List saved agent+model+effort presets in Shift+Tab cycle order')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const config = app.agents.getAgentPresetsConfig();
+        if (opts.json) {
+          printJson(config);
+          return;
+        }
+        if (config.presets.length === 0) {
+          process.stdout.write(
+            `${fmt.dim('(No presets configured — add one via `orc preset add <id> <spec> --effort <off|low|medium|high>`)')}\n`,
+          );
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['#', 'Preset', 'Binding + Effort', 'Label', 'Description'],
+            config.presets.map((p, idx) => [
+              String(idx + 1),
+              `${p.id === config.activePresetId ? '* ' : '  '}${p.id}`,
+              formatAgentPresetSpec(p),
+              p.label ?? '-',
+              p.description ?? '-',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  presetCmd
+    .command('add <id> <spec>')
+    .description('Add or update an agent+model+effort preset (`<native|pi|acp>:<id>[@model]`)')
+    .option('-m, --model <model>', 'Model id override')
+    .option('-e, --effort <level>', 'Reasoning effort: off | low | medium | high', 'medium')
+    .option('--label <text>', 'Optional display label')
+    .option('--desc <text>', 'Optional description')
+    .option('-d, --domain <slug>', 'Domain context for validation')
+    .option('--activate', 'Immediately activate this preset')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, spec: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const effort = parseReasoningEffortStrict(String(opts.effort));
+        const binding = parseBindingSpec(spec, {
+          ...(opts.model ? { model: String(opts.model) } : {}),
+        });
+        const saved = app.agents.saveAgentPreset({
+          id,
+          ...(opts.label ? { label: String(opts.label) } : {}),
+          binding,
+          reasoningEffort: effort,
+          ...(opts.desc ? { description: String(opts.desc) } : {}),
+          domain,
+        });
+        if (opts.activate) {
+          app.agents.activateAgentPreset(saved.id, { domain });
+          app.updateUiPreferences({
+            reasoningEffort: saved.reasoningEffort,
+            ...(saved.binding.harnessKind !== 'acp' ? { llmHarnessKind: saved.binding.harnessKind } : {}),
+          });
+        }
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}\n`,
+        );
+      });
+    });
+
+  presetCmd
+    .command('use <id>')
+    .description('Activate a saved preset as the default agent + model + reasoning effort')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const activated = app.agents.activateAgentPreset(id, { domain });
+        app.updateUiPreferences({
+          reasoningEffort: activated.preset.reasoningEffort,
+          ...(activated.preset.binding.harnessKind !== 'acp'
+            ? { llmHarnessKind: activated.preset.binding.harnessKind }
+            : {}),
+        });
+        if (opts.json) {
+          printJson(activated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Active preset -> '${activated.preset.id}'`)} (${formatAgentPresetSpec(activated.preset)})\n`,
+        );
+      });
+    });
+
+  presetCmd
+    .command('remove <id>')
+    .alias('rm')
+    .description('Delete a saved preset')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const res = app.agents.removeAgentPreset(id);
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${res.removed ? fmt.green(`Removed preset '${id}'`) : fmt.yellow(`Preset '${id}' not found`)}\n`,
+        );
+      });
+    });
+
+  presetCmd
+    .command('move <id> <position>')
+    .description('Reorder a saved preset (1-based position in Shift+Tab cycle)')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, positionRaw: string, opts) => {
+      await withApp(async (app) => {
+        const pos = Number.parseInt(positionRaw, 10);
+        const updated = app.agents.moveAgentPreset(id, pos);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Reordered presets -> ${updated.presets.map((p, idx) => `${idx + 1}.${p.id}`).join('  ')}`)}\n`,
+        );
       });
     });
 
@@ -1772,25 +1914,28 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   subtaskCmd
     .command('assign <taskRef> <subtaskKey> <agentSpec>')
-    .description('Bind a specific agent + model or specialist role (`role:<id>`) to a subtask (or "inherit" to reset)')
+    .description('Bind a preset, agent + model, or specialist role (`role:<id>`) to a subtask (or "inherit" to reset)')
     .option('-m, --model <model>', 'Model id override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
+    .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, subtaskKey: string, agentSpec: string, opts) => {
       await withApp(async (app) => {
         const parsedRole = parseRoleAssignReference(agentSpec);
+        const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const updated = parsedRole
           ? app.orchestrator.assignSubtaskRole(taskRef, subtaskKey, parsedRole)
           : app.orchestrator.assignSubtask(
               taskRef,
               subtaskKey,
-              agentSpec === 'inherit'
+              agentSpec.toLowerCase() === 'inherit'
                 ? null
-                : parseBindingSpec(agentSpec, {
+                : app.agents.resolveBindingOrPresetSpec(agentSpec, {
                     ...(opts.model ? { model: opts.model } : {}),
                     ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
-                  }),
-              ...(agentSpec === 'inherit' ? [{ roleId: null }] : []),
+                    ...(effort ? { reasoningEffort: effort } : {}),
+                  }).binding,
+              ...(agentSpec.toLowerCase() === 'inherit' ? [{ roleId: null }] : []),
             );
         if (opts.json) {
           printJson(updated);
@@ -1994,7 +2139,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   roleCmd
     .command('set <role> <spec>')
-    .description('Bind a role to `<native|pi|acp>:<id>[@model]` (or `inherit` to reset)')
+    .description('Bind a role to a saved preset (`<preset>` / `preset:<id>`), `<native|pi|acp>:<id>[@model]`, or `inherit`')
     .option('-m, --model <model>', 'Model id override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
     .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
@@ -2004,16 +2149,15 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .action(async (roleArg: string, spec: string, opts) => {
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
+        const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const binding: AgentBinding | null =
           spec.toLowerCase() === 'inherit'
             ? null
-            : {
-                ...parseBindingSpec(spec, {
-                  ...(opts.model ? { model: opts.model } : {}),
-                  ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
-                }),
-                ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
-              };
+            : app.agents.resolveBindingOrPresetSpec(spec, {
+                ...(opts.model ? { model: opts.model } : {}),
+                ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
+                ...(effort ? { reasoningEffort: effort } : {}),
+              }).binding;
         const updated = app.roles.setRoleBinding(roleArg, binding, {
           domain,
           ...(opts.prompt !== undefined ? { systemPromptOverride: String(opts.prompt) } : {}),
@@ -2136,7 +2280,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   roleCouncilCmd
     .command('master <spec>')
-    .description('Set Council synthesis Master binding (`<native|pi|acp>:<id>[@model]` or `inherit`)')
+    .description('Set Council synthesis Master binding (preset, `<native|pi|acp>:<id>[@model]`, or `inherit`)')
     .option('-m, --model <model>', 'Model override')
     .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
     .option('-d, --domain <slug>', 'Domain context')
@@ -2144,13 +2288,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .action(async (spec: string, opts) => {
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
+        const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const binding: AgentBinding | null =
           spec.toLowerCase() === 'inherit'
             ? null
-            : {
-                ...parseBindingSpec(spec, { ...(opts.model ? { model: opts.model } : {}) }),
-                ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
-              };
+            : app.agents.resolveBindingOrPresetSpec(spec, {
+                ...(opts.model ? { model: opts.model } : {}),
+                ...(effort ? { reasoningEffort: effort } : {}),
+              }).binding;
         const updated = app.roles.setCouncilMaster(binding, { domain });
         if (opts.json) {
           printJson(updated);
@@ -2164,7 +2309,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   roleCouncilCmd
     .command('add-seat <name> <spec>')
-    .description('Add or update a councillor seat (`<native|pi|acp>:<id>[@model]`)')
+    .description('Add or update a councillor seat (preset or `<native|pi|acp>:<id>[@model]`)')
     .option('-m, --model <model>', 'Model override')
     .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
     .option('--focus <text>', 'Optional councillor focus perspective')
@@ -2174,10 +2319,11 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .action(async (name: string, spec: string, opts) => {
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
-        const binding: AgentBinding = {
-          ...parseBindingSpec(spec, { ...(opts.model ? { model: opts.model } : {}) }),
-          ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
-        };
+        const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
+        const binding: AgentBinding = app.agents.resolveBindingOrPresetSpec(spec, {
+          ...(opts.model ? { model: opts.model } : {}),
+          ...(effort ? { reasoningEffort: effort } : {}),
+        }).binding;
         const updated = app.roles.setCouncilSeat(name, binding, {
           domain,
           ...(opts.preset ? { preset: opts.preset } : {}),

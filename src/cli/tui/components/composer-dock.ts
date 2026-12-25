@@ -379,6 +379,7 @@ export interface ComposerStatus {
   readonly hasActiveTask?: boolean;
   readonly domainSlug: string;
   readonly contextLabel: string;
+  readonly activePresetLabel?: string;
   readonly agentLabel: string;
   readonly reasoningEffort: ReasoningEffort;
   readonly permissionMode: PermissionMode;
@@ -540,6 +541,9 @@ export class ComposerDockComponent implements Component, Focusable {
                 : []),
               ...(bgCount > 0
                 ? [{ id: 'bg', priority: 0, full: palette.running(`bg:${bgCount}`) }]
+                : []),
+              ...(this.status.activePresetLabel
+                ? [{ id: 'preset', priority: 1, full: palette.task(`★${this.status.activePresetLabel}`) }]
                 : []),
               {
                 id: 'agent',

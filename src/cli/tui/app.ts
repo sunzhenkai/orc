@@ -58,18 +58,27 @@ import {
 import { findReferencedTaskCodes } from '../../domain/task-intake.js';
 import {
   DEFAULT_UI_PREFERENCES,
+  REASONING_EFFORT_OPTIONS,
   assessOrchestratorInput,
+  doesBindingMatchPreset,
+  findMatchingAgentPreset,
+  formatAgentPresetSpec,
   formatBinding,
   formatTaskPolicyCompact,
   formatTaskPresetBadge,
   getTaskLaunchPreset,
   parseBindingSpec,
   parsePresetLaunchArgs,
+  parsePresetReference,
+  parseReasoningEffortStrict,
   parseTaskPresetStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
   searchTaskCandidates,
+  stripBindingPermission,
+  toAgentPresetBinding,
   type AgentBinding,
+  type AgentPreset,
   type BoardTab,
   type ConversationMode,
   type Domain,
@@ -190,7 +199,44 @@ export interface BusySubmissionContext {
   readonly acpCommandNames?: ReadonlySet<string>;
   readonly skillNames?: ReadonlySet<string>;
   readonly configuredAcpIds?: ReadonlySet<string>;
+  readonly presetIds?: ReadonlySet<string>;
   readonly hasActiveTask?: boolean;
+}
+
+function splitQuotedArgs(raw: string): string[] {
+  const args: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < raw.length && raw[i + 1] === quote) {
+        cur += quote;
+        i += 1;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (cur.length > 0) {
+        args.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) {
+    args.push(cur);
+  }
+  return args;
 }
 
 export type BusySubmissionDecision =
@@ -310,7 +356,13 @@ export function classifyBusySubmission(
         };
       }
       const lower = rest.toLowerCase();
-      if (lower === 'native' || lower === 'pi' || rest.includes(':') || ctx.configuredAcpIds?.has(rest)) {
+      if (
+        lower === 'native' ||
+        lower === 'pi' ||
+        rest.includes(':') ||
+        ctx.configuredAcpIds?.has(rest) ||
+        ctx.presetIds?.has(lower)
+      ) {
         return { kind: 'immediate', affectsNextTurn: true };
       }
       return {
@@ -318,6 +370,22 @@ export function classifyBusySubmission(
         command: `$agent ${rest}`,
         reason: 'Unregistered agent lookup requires scanning and is unavailable while busy; use kind:id format or wait until idle.',
       };
+    }
+
+    case 'preset':
+    case 'presets': {
+      if (!rest) {
+        return {
+          kind: 'blocked',
+          command: '$preset',
+          reason: 'Interactive preset picker is unavailable while busy; use $preset list | use <id> | save <id> | next.',
+        };
+      }
+      const sub = rest.split(/\s+/u)[0]!.toLowerCase();
+      if (sub === 'list' || sub === 'ls') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      return { kind: 'immediate', affectsNextTurn: true };
     }
 
     case 'provider': {
@@ -561,6 +629,7 @@ export class OrcTuiController {
   >();
   private taskReturnMode: ConversationMode | undefined;
   private bindingOverride: AgentBinding | undefined;
+  private activePresetId: string | undefined;
   private permissionMode: PermissionMode;
   private reasoningEffort: ReasoningEffort;
   private outputMode: OutputMode;
@@ -617,7 +686,7 @@ export class OrcTuiController {
     const prefs = app.getUiPreferences();
     const harnixSettings = app.agents.getHarnixSettings();
     this.permissionMode = options.permissionMode ?? prefs.permissionMode;
-    this.reasoningEffort = prefs.reasoningEffort;
+    this.reasoningEffort = options.binding?.reasoningEffort ?? prefs.reasoningEffort;
     this.outputMode = options.outputMode ?? prefs.outputMode;
     this.llmHarnessKind =
       prefs.llmHarnessKind ?? (harnixSettings.defaultKind === 'pi' ? 'pi' : 'native');
@@ -661,6 +730,29 @@ export class OrcTuiController {
       }
     }
     this.bindingOverride = options.binding;
+    if (!options.binding) {
+      const savedPresetId = app.agents.getActiveAgentPresetId();
+      const savedPreset = savedPresetId ? app.agents.getAgentPreset(savedPresetId) : undefined;
+      if (savedPreset && savedPreset.binding.harnessKind === harnixSettings.defaultKind) {
+        const targetMatches =
+          savedPreset.binding.harnessKind === 'acp'
+            ? harnixSettings.acp.defaultAgentId === savedPreset.binding.acpAgentId
+            : (savedPreset.binding.harnessKind === 'native'
+                ? harnixSettings.native.providerInstanceId
+                : harnixSettings.pi.providerInstanceId) === savedPreset.binding.providerId;
+        if (targetMatches && savedPreset.reasoningEffort === this.reasoningEffort) {
+          try {
+            app.agents.validatePresetUsable(savedPreset, this.domain);
+            this.bindingOverride = toAgentPresetBinding(savedPreset, {
+              permissionMode: this.permissionMode,
+            });
+            this.activePresetId = savedPreset.id;
+          } catch {
+            // Preset is no longer usable; fall back cleanly to persisted harnixSettings
+          }
+        }
+      }
+    }
     this.herdr =
       options.herdrReporter ??
       (options.terminal ? createNoopHerdrAgentReporter() : createHerdrAgentReporter());
@@ -989,11 +1081,13 @@ export class OrcTuiController {
         ? [...activeLive.queuedFollowUps]
         : [...this.queuedInputs];
 
+    const activePreset = this.resolveActivePreset();
     return {
       mode,
       hasActiveTask: Boolean(this.activeTask),
       domainSlug: this.domain.slug,
       contextLabel,
+      ...(activePreset ? { activePresetLabel: activePreset.id } : {}),
       agentLabel: activeInfo.label,
       reasoningEffort: this.reasoningEffort,
       permissionMode: this.permissionMode,
@@ -1094,6 +1188,14 @@ export class OrcTuiController {
         id: r.id,
         bindingSummary: r.effectiveLabel,
       })),
+      agentPresets: (() => {
+        const activePreset = this.resolveActivePreset();
+        return this.app.agents.listAgentPresets().map((p) => ({
+          id: p.id,
+          summary: formatAgentPresetSpec(p),
+          ...(activePreset?.id === p.id ? { active: true } : {}),
+        }));
+      })(),
       domainSlugs: this.app.domains.list().map((d) => d.slug),
       taskCodes: tasks.map((t) => t.code),
       tasks: tasks.map((t) => ({
@@ -1730,7 +1832,7 @@ export class OrcTuiController {
       }
 
       if (matchesKey(data, 'shift+tab')) {
-        if (!repeated) this.cycleReasoningEffort();
+        if (!repeated) this.cycleAgentPreset();
         return { consume: true };
       }
 
@@ -1893,10 +1995,135 @@ export class OrcTuiController {
     this.tui.requestRender();
   }
 
+  private resolveActivePreset(): AgentPreset | undefined {
+    const presets = this.app.agents.listAgentPresets();
+    if (presets.length === 0) return undefined;
+    const activeInfo = this.resolveActiveBindingInfo();
+    return findMatchingAgentPreset(
+      presets,
+      {
+        ...(activeInfo.harnessKind ? { harnessKind: activeInfo.harnessKind } : {}),
+        ...(activeInfo.providerId ? { providerId: activeInfo.providerId } : {}),
+        ...(activeInfo.acpAgentId ? { acpAgentId: activeInfo.acpAgentId } : {}),
+        ...(activeInfo.model ? { model: activeInfo.model } : {}),
+        ...(activeInfo.effectiveModel ? { effectiveModel: activeInfo.effectiveModel } : {}),
+        reasoningEffort: this.reasoningEffort,
+      },
+      this.activePresetId,
+    );
+  }
+
+  private syncActivePresetState(): void {
+    const matched = this.resolveActivePreset();
+    this.activePresetId = matched?.id;
+    const storedId = this.app.agents.getActiveAgentPresetId();
+    if ((matched?.id ?? undefined) !== storedId) {
+      try {
+        this.app.agents.setActiveAgentPresetId(matched?.id ?? null);
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  private applyAgentPreset(
+    preset: AgentPreset,
+    options?: { readonly silent?: boolean },
+  ): void {
+    const { binding } = this.app.agents.activateAgentPreset(preset.id, {
+      domain: this.domain,
+      permissionMode: this.permissionMode,
+    });
+    this.bindingOverride = binding;
+    this.reasoningEffort = preset.reasoningEffort;
+    this.activePresetId = preset.id;
+    if (preset.binding.harnessKind === 'native' || preset.binding.harnessKind === 'pi') {
+      this.llmHarnessKind = preset.binding.harnessKind;
+      this.app.updateUiPreferences({
+        reasoningEffort: preset.reasoningEffort,
+        llmHarnessKind: preset.binding.harnessKind,
+      });
+    } else {
+      this.app.updateUiPreferences({ reasoningEffort: preset.reasoningEffort });
+    }
+    if (!options?.silent) {
+      this.feed.addNotice('ok', `Active preset → ${preset.id} (${formatAgentPresetSpec(preset)})`);
+    }
+    void this.refreshWorkspaceAndDiagnostics();
+    this.refreshUi();
+  }
+
+  private cycleAgentPreset(): void {
+    const presets = this.app.agents.listAgentPresets();
+    if (presets.length === 0) {
+      this.feed.addNotice(
+        'info',
+        'No agent+model+effort presets configured yet.',
+        'Save current config with $preset save <name>, or add one via $preset add <name> <harness:id[@model]> --effort <off|low|medium|high>.',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    const currentPreset = this.resolveActivePreset();
+    const currentIdx = currentPreset ? presets.findIndex((p) => p.id === currentPreset.id) : -1;
+
+    if (presets.length === 1 && currentIdx === 0) {
+      const only = presets[0]!;
+      try {
+        this.app.agents.validatePresetUsable(only, this.domain);
+        this.feed.addNotice(
+          'info',
+          `Preset '${only.id}' is the only configured preset (${formatAgentPresetSpec(only)}).`,
+          'Add another preset via $preset save <name> or $preset add <name> ... to cycle with Shift+Tab.',
+        );
+      } catch (err) {
+        this.feed.addNotice(
+          'warn',
+          `Preset '${only.id}' is currently unavailable: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      this.refreshUi();
+      return;
+    }
+
+    const skipped: string[] = [];
+    for (let offset = 1; offset <= presets.length; offset += 1) {
+      const candidate = presets[(currentIdx + offset + presets.length) % presets.length]!;
+      try {
+        this.applyAgentPreset(candidate, { silent: true });
+        if (skipped.length > 0) {
+          this.feed.addNotice(
+            'warn',
+            `Switched to preset '${candidate.id}' (skipped unavailable: ${skipped.join('; ')})`,
+          );
+          this.refreshUi();
+        }
+        return;
+      } catch (err) {
+        skipped.push(`${candidate.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    this.feed.addNotice(
+      'warn',
+      'No configured presets are currently available.',
+      skipped.join('\n'),
+    );
+    this.refreshUi();
+  }
+
   private cycleReasoningEffort(): void {
     const idx = EFFORT_CYCLE.indexOf(this.reasoningEffort);
     this.reasoningEffort = EFFORT_CYCLE[(idx + 1) % EFFORT_CYCLE.length]!;
+    if (this.bindingOverride) {
+      this.bindingOverride = {
+        ...this.bindingOverride,
+        reasoningEffort: this.reasoningEffort,
+      };
+    }
     this.app.updateUiPreferences({ reasoningEffort: this.reasoningEffort });
+    this.syncActivePresetState();
     this.refreshUi();
   }
 
@@ -4750,10 +4977,42 @@ export class OrcTuiController {
     const settings = this.app.agents.getHarnixSettings();
     const activeProvider = this.app.agents.getActiveProvider();
     const activeInfo = this.resolveActiveBindingInfo();
+    const activePreset = this.resolveActivePreset();
+    const savedPresets = this.app.agents.listAgentPresets();
+    const targetSubtask =
+      targetSubtaskKey && this.activeTask
+        ? this.app.store.getSubtaskByKey(this.activeTask.id, targetSubtaskKey)
+        : undefined;
     const configuredAcp = settings.acp.agents;
     const discoveredById = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
 
     const items: PickerItem<string>[] = [];
+
+    // 0. Saved Agent + Model + Effort Presets (pinned at very top for one-click switching)
+    for (const preset of savedPresets) {
+      const isMatched = targetSubtaskKey
+        ? Boolean(
+            targetSubtask?.binding &&
+              doesBindingMatchPreset(preset, {
+                harnessKind: targetSubtask.binding.harnessKind,
+                ...(targetSubtask.binding.providerId ? { providerId: targetSubtask.binding.providerId } : {}),
+                ...(targetSubtask.binding.acpAgentId ? { acpAgentId: targetSubtask.binding.acpAgentId } : {}),
+                ...(targetSubtask.binding.model ? { model: targetSubtask.binding.model } : {}),
+                ...(targetSubtask.binding.reasoningEffort
+                  ? { reasoningEffort: targetSubtask.binding.reasoningEffort }
+                  : {}),
+              }),
+          )
+        : activePreset?.id === preset.id;
+      items.push({
+        id: `preset:${preset.id}`,
+        group: 'PRESET',
+        label: preset.label ? `${preset.id} (${preset.label})` : preset.id,
+        description: [formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
+        ...(isMatched ? { badge: 'active' } : {}),
+        value: `preset:${preset.id}`,
+      });
+    }
 
     if (targetSubtaskKey) {
       items.push({
@@ -4818,8 +5077,15 @@ export class OrcTuiController {
       });
     }
 
-    // 3. Quick permission & ACP sync controls
+    // 3. Quick preset save, permission & ACP sync controls
     if (!targetSubtaskKey) {
+      items.push({
+        id: '__save_preset__',
+        group: 'PRESET',
+        label: '+ Save current agent+model+effort as preset…',
+        description: 'Pre-fill `$preset save <name>` to store current combo for Shift+Tab & quick switching',
+        value: '__save_preset__',
+      });
       items.push({
         id: '__cycle_perm_mode__',
         group: 'PERMISSION',
@@ -4864,6 +5130,12 @@ export class OrcTuiController {
     discoveredById: ReadonlyMap<string, DiscoveredLocalAgent>,
     targetSubtaskKey?: string,
   ): Promise<void> {
+    if (value === '__save_preset__') {
+      this.composer.editor.setText('$preset save ');
+      this.tui.requestRender();
+      return;
+    }
+
     if (value === '__cycle_perm_mode__') {
       const nextIdx = (PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length;
       this.setPermissionMode(PERM_CYCLE[nextIdx]!);
@@ -4880,6 +5152,29 @@ export class OrcTuiController {
     }
 
     try {
+      if (value.startsWith('preset:')) {
+        const presetId = value.slice(7);
+        const preset = this.app.agents.getAgentPreset(presetId);
+        if (!preset) {
+          throw new Error(`Agent preset '${presetId}' not found.`);
+        }
+        if (targetSubtaskKey && this.activeTask) {
+          const updated = this.app.orchestrator.assignSubtask(
+            this.activeTask.id,
+            targetSubtaskKey,
+            toAgentPresetBinding(preset),
+          );
+          this.feed.addNotice(
+            'ok',
+            `Assigned ${updated.key} → preset:${preset.id} (${formatBinding(updated.binding)})`,
+          );
+          this.refreshUi();
+          return;
+        }
+        this.applyAgentPreset(preset);
+        return;
+      }
+
       if (targetSubtaskKey && this.activeTask) {
         if (value === 'inherit') {
           const updated = this.app.orchestrator.assignSubtask(this.activeTask.id, targetSubtaskKey, null);
@@ -4972,10 +5267,307 @@ export class OrcTuiController {
           `Press Ctrl+L to pick models supported by ${id}.`,
         );
       }
+      this.syncActivePresetState();
       void this.refreshWorkspaceAndDiagnostics();
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
     }
+    this.refreshUi();
+  }
+
+  private openEffortPicker(options: {
+    readonly title: string;
+    readonly subtitle: string;
+    readonly currentEffort: ReasoningEffort;
+    readonly onSelect: (effort: ReasoningEffort) => void;
+    readonly onCancel: () => void;
+  }): void {
+    const items: PickerItem<ReasoningEffort>[] = REASONING_EFFORT_OPTIONS.map((opt) => ({
+      id: opt.value,
+      group: 'EFFORT',
+      label: opt.label,
+      description: opt.description,
+      ...(opt.value === options.currentEffort ? { badge: 'active' } : {}),
+      value: opt.value,
+    }));
+
+    const modal = new FuzzyPickerModal(
+      options.title,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        options.onSelect(picked.value);
+      },
+      () => {
+        this.closeOverlay();
+        options.onCancel();
+      },
+      () => this.tui.requestRender(),
+      options.subtitle,
+      undefined,
+      undefined,
+      options.currentEffort,
+    );
+    this.openOverlay(modal, '80%');
+  }
+
+  private openPresetPicker(): void {
+    const presets = this.app.agents.listAgentPresets();
+    const activePreset = this.resolveActivePreset();
+    const items: PickerItem<string>[] = [
+      ...presets.map((p, idx) => ({
+        id: `preset:${p.id}`,
+        group: `#${idx + 1}`,
+        label: p.label ? `${p.id} (${p.label})` : p.id,
+        description: [formatAgentPresetSpec(p), p.description].filter(Boolean).join(' · '),
+        ...(activePreset?.id === p.id ? { badge: 'active' } : {}),
+        value: `preset:${p.id}`,
+      })),
+      {
+        id: '__save_preset__',
+        group: 'ADD',
+        label: '+ Save current agent+model+effort as preset…',
+        description: 'Pre-fill `$preset save <name>` to store current combo for Shift+Tab',
+        value: '__save_preset__',
+      },
+    ];
+
+    const modal = new FuzzyPickerModal(
+      'Agent + Model + Effort Presets (Shift+Tab)',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        if (picked.value === '__save_preset__') {
+          this.composer.editor.setText('$preset save ');
+          this.tui.requestRender();
+          return;
+        }
+        const presetId = picked.value.slice(7);
+        const preset = this.app.agents.getAgentPreset(presetId);
+        if (!preset) {
+          this.feed.addNotice('err', `Agent preset '${presetId}' not found.`);
+          this.refreshUi();
+          return;
+        }
+        try {
+          this.applyAgentPreset(preset);
+        } catch (err) {
+          this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+          this.refreshUi();
+        }
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      presets.length > 0
+        ? `${presets.length} preset(s) · Shift+Tab cycles in order`
+        : 'No presets saved yet — save current combo below',
+      undefined,
+      undefined,
+      activePreset ? `preset:${activePreset.id}` : undefined,
+    );
+    this.openOverlay(modal, '84%');
+  }
+
+  private handlePresetSlashCommand(rest: string): void {
+    if (!rest) {
+      this.openPresetPicker();
+      return;
+    }
+
+    const tokens = splitQuotedArgs(rest);
+    const sub = (tokens[0] ?? '').toLowerCase();
+
+    if (sub === 'list' || sub === 'ls') {
+      const presets = this.app.agents.listAgentPresets();
+      const activePreset = this.resolveActivePreset();
+      if (presets.length === 0) {
+        this.feed.addNotice(
+          'info',
+          'Agent + Model + Effort Presets (0)',
+          'No presets saved yet.\n  $preset save <name> [--label "..."]\n  $preset add <name> <native|pi|acp>:<id>[@model] --effort <off|low|medium|high>',
+        );
+      } else {
+        const lines = presets.map((p, idx) => {
+          const mark = activePreset?.id === p.id ? '★' : ' ';
+          const labelPart = p.label ? ` (${p.label})` : '';
+          const descPart = p.description ? ` — ${p.description}` : '';
+          return `${mark} ${idx + 1}. ${p.id.padEnd(16)} ${formatAgentPresetSpec(p)}${labelPart}${descPart}`;
+        });
+        this.feed.addNotice(
+          'info',
+          `Agent + Model + Effort Presets (${presets.length} · Shift+Tab cycles)`,
+          lines.join('\n'),
+        );
+      }
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'next' || sub === 'cycle') {
+      this.cycleAgentPreset();
+      return;
+    }
+
+    if (sub === 'use') {
+      const id = tokens[1];
+      if (!id) {
+        this.feed.addNotice('warn', 'Usage: $preset use <name>');
+        this.refreshUi();
+        return;
+      }
+      const preset = this.app.agents.getAgentPreset(id);
+      if (!preset) {
+        throw new Error(`Agent preset '${id}' not found. Run $preset list to inspect saved presets.`);
+      }
+      this.applyAgentPreset(preset);
+      return;
+    }
+
+    if (sub === 'save') {
+      const id = tokens[1];
+      if (!id) {
+        this.feed.addNotice('warn', 'Usage: $preset save <name> [--label "..."] [--desc "..."]');
+        this.refreshUi();
+        return;
+      }
+      let label: string | undefined;
+      let description: string | undefined;
+      for (let i = 2; i < tokens.length; i += 1) {
+        if (tokens[i] === '--label' && tokens[i + 1]) {
+          label = tokens[i + 1];
+          i += 1;
+        } else if ((tokens[i] === '--desc' || tokens[i] === '--description') && tokens[i + 1]) {
+          description = tokens[i + 1];
+          i += 1;
+        }
+      }
+      const activeInfo = this.resolveActiveBindingInfo();
+      if (!activeInfo.harnessKind) {
+        throw new Error('No active agent or provider configured yet. Configure one with $agent or $provider first.');
+      }
+      const binding: AgentBinding =
+        activeInfo.harnessKind === 'acp'
+          ? {
+              harnessKind: 'acp',
+              ...(activeInfo.acpAgentId ? { acpAgentId: activeInfo.acpAgentId } : {}),
+              ...(activeInfo.model ?? activeInfo.effectiveModel
+                ? { model: activeInfo.model ?? activeInfo.effectiveModel }
+                : {}),
+            }
+          : {
+              harnessKind: activeInfo.harnessKind,
+              ...(activeInfo.providerId ? { providerId: activeInfo.providerId } : {}),
+              ...(activeInfo.model ? { model: activeInfo.model } : {}),
+            };
+      const saved = this.app.agents.saveAgentPreset({
+        id,
+        ...(label ? { label } : {}),
+        binding,
+        reasoningEffort: this.reasoningEffort,
+        ...(description ? { description } : {}),
+        domain: this.domain,
+        activate: true,
+      });
+      this.bindingOverride = toAgentPresetBinding(saved, { permissionMode: this.permissionMode });
+      this.activePresetId = saved.id;
+      this.feed.addNotice(
+        'ok',
+        `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}`,
+        'Use Shift+Tab to cycle presets, or pick it in Ctrl+G ($agent) and $role.',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'add' || sub === 'set') {
+      const id = tokens[1];
+      const spec = tokens[2];
+      if (!id || !spec) {
+        this.feed.addNotice(
+          'warn',
+          'Usage: $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|low|medium|high>] [--label "..."] [--desc "..."]',
+        );
+        this.refreshUi();
+        return;
+      }
+      let effort: ReasoningEffort = this.reasoningEffort;
+      let modelOverride: string | undefined;
+      let label: string | undefined;
+      let description: string | undefined;
+      for (let i = 3; i < tokens.length; i += 1) {
+        if ((tokens[i] === '--effort' || tokens[i] === '-e') && tokens[i + 1]) {
+          effort = parseReasoningEffortStrict(tokens[i + 1]!);
+          i += 1;
+        } else if ((tokens[i] === '--model' || tokens[i] === '-m') && tokens[i + 1]) {
+          modelOverride = tokens[i + 1];
+          i += 1;
+        } else if (tokens[i] === '--label' && tokens[i + 1]) {
+          label = tokens[i + 1];
+          i += 1;
+        } else if ((tokens[i] === '--desc' || tokens[i] === '--description') && tokens[i + 1]) {
+          description = tokens[i + 1];
+          i += 1;
+        }
+      }
+      const parsed = parseBindingSpec(spec, { ...(modelOverride ? { model: modelOverride } : {}) });
+      const saved = this.app.agents.saveAgentPreset({
+        id,
+        ...(label ? { label } : {}),
+        binding: parsed,
+        reasoningEffort: effort,
+        ...(description ? { description } : {}),
+        domain: this.domain,
+      });
+      this.syncActivePresetState();
+      this.feed.addNotice('ok', `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}`);
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'remove' || sub === 'rm' || sub === 'del' || sub === 'delete') {
+      const id = tokens[1];
+      if (!id) {
+        this.feed.addNotice('warn', 'Usage: $preset remove <name>');
+        this.refreshUi();
+        return;
+      }
+      const res = this.app.agents.removeAgentPreset(id);
+      this.syncActivePresetState();
+      this.feed.addNotice(
+        res.removed ? 'ok' : 'warn',
+        res.removed ? `Removed preset '${id}'.` : `Preset '${id}' not found.`,
+      );
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'move' || sub === 'mv') {
+      const id = tokens[1];
+      const posRaw = tokens[2];
+      if (!id || !posRaw) {
+        this.feed.addNotice('warn', 'Usage: $preset move <name> <position>');
+        this.refreshUi();
+        return;
+      }
+      const pos = Number.parseInt(posRaw, 10);
+      const updated = this.app.agents.moveAgentPreset(id, pos);
+      const order = updated.presets.map((p, idx) => `${idx + 1}.${p.id}`).join('  ');
+      this.feed.addNotice('ok', `Reordered presets → ${order}`);
+      this.refreshUi();
+      return;
+    }
+
+    // Bare shorthand: `$preset <id>` switches directly if `<id>` is a saved preset
+    const directPreset = this.app.agents.getAgentPreset(sub);
+    if (directPreset && tokens.length === 1) {
+      this.applyAgentPreset(directPreset);
+      return;
+    }
+
+    this.feed.addNotice(
+      'warn',
+      'Usage: $preset [list | use <name> | save <name> | add <name> <spec> [--effort <level>] | remove <name> | move <name> <pos> | next]',
+    );
     this.refreshUi();
   }
 
@@ -5057,29 +5649,57 @@ export class OrcTuiController {
             void this.openModelPicker(undefined, { forceRefresh: true });
             return;
           }
-          if (picked.value === '__acp_default__') {
-            this.bindingOverride = {
-              harnessKind: 'acp',
-              acpAgentId: acpId,
-              permissionMode: this.permissionMode,
-            };
-            this.feed.addNotice('ok', `Model reset to acp:${acpId} default`);
-          } else {
-            this.bindingOverride = {
-              harnessKind: 'acp',
-              acpAgentId: acpId,
-              model: picked.value,
-              permissionMode: this.permissionMode,
-            };
-            this.feed.addNotice('ok', `Active model → acp:${acpId}@${picked.value}`);
-          }
-          this.refreshUi();
+          const isDefault = picked.value === '__acp_default__';
+          const selectedModel = isDefault ? undefined : picked.value;
+          const nextBinding: AgentBinding = {
+            harnessKind: 'acp',
+            acpAgentId: acpId,
+            ...(selectedModel ? { model: selectedModel } : {}),
+            permissionMode: this.permissionMode,
+          };
+          const modelDisplay = selectedModel ? `acp:${acpId}@${selectedModel}` : `acp:${acpId} default`;
+          const keptEffort = this.reasoningEffort;
+          this.openEffortPicker({
+            title: `Select Effort (${modelDisplay})`,
+            subtitle: `Step 2/2 · Esc keeps think:${keptEffort}`,
+            currentEffort: keptEffort,
+            onSelect: (effort) => {
+              this.reasoningEffort = effort;
+              this.app.updateUiPreferences({ reasoningEffort: effort });
+              this.bindingOverride = {
+                ...nextBinding,
+                reasoningEffort: effort,
+              };
+              this.syncActivePresetState();
+              this.feed.addNotice(
+                'ok',
+                isDefault
+                  ? `Model reset to acp:${acpId} default · think:${effort}`
+                  : `Active model → acp:${acpId}@${selectedModel} · think:${effort}`,
+              );
+              this.refreshUi();
+            },
+            onCancel: () => {
+              this.bindingOverride = {
+                ...nextBinding,
+                reasoningEffort: keptEffort,
+              };
+              this.syncActivePresetState();
+              this.feed.addNotice(
+                'ok',
+                isDefault
+                  ? `Model reset to acp:${acpId} default (kept think:${keptEffort})`
+                  : `Active model → acp:${acpId}@${selectedModel} (kept think:${keptEffort})`,
+              );
+              this.refreshUi();
+            },
+          });
         },
         () => this.closeOverlay(),
         () => this.tui.requestRender(),
         state.availableModels.length > 0
-          ? `${state.availableModels.length} model(s) · ${sourceLabel}`
-          : 'No local or advertised model list found',
+          ? `Step 1/2 · ${state.availableModels.length} model(s) · ${sourceLabel}`
+          : 'Step 1/2 · No local or advertised model list found',
       );
       this.openOverlay(modal, '82%');
       return;
@@ -5144,10 +5764,10 @@ export class OrcTuiController {
     }
 
     const scopeSubtitle = pickerOpts?.allProviders
-      ? `All ${enabledProviders.length} providers · ${engine}`
+      ? `Step 1/2 · All ${enabledProviders.length} providers · ${engine}`
       : activeProvider
-        ? `Provider: ${activeProvider.id} · ${engine}`
-        : `Engine: ${engine}`;
+        ? `Step 1/2 · Provider: ${activeProvider.id} · ${engine}`
+        : `Step 1/2 · Engine: ${engine}`;
 
     const modal = new FuzzyPickerModal(
       targetSubtaskKey ? `Select Model for ${targetSubtaskKey}` : 'Select Model',
@@ -5160,24 +5780,76 @@ export class OrcTuiController {
         }
         try {
           const parsed = parseBindingSpec(picked.value, { permissionMode: this.permissionMode });
-          if (targetSubtaskKey && this.activeTask) {
-            const updated = this.app.orchestrator.assignSubtask(
-              this.activeTask.id,
-              targetSubtaskKey,
-              parsed,
-            );
-            this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
-          } else {
-            this.bindingOverride = parsed;
-            if (parsed.providerId) {
-              this.app.agents.useProvider(parsed.providerId);
+          const targetSubtask =
+            targetSubtaskKey && this.activeTask
+              ? this.app.store.getSubtaskByKey(this.activeTask.id, targetSubtaskKey)
+              : undefined;
+          const keptEffort: ReasoningEffort =
+            targetSubtaskKey && targetSubtask?.binding?.reasoningEffort
+              ? targetSubtask.binding.reasoningEffort
+              : this.reasoningEffort;
+
+          const applyModelAndEffort = (chosenEffort: ReasoningEffort | undefined): void => {
+            try {
+              if (targetSubtaskKey && this.activeTask) {
+                const subBinding: AgentBinding = {
+                  ...stripBindingPermission(parsed),
+                  ...(chosenEffort ? { reasoningEffort: chosenEffort } : {}),
+                };
+                const updated = this.app.orchestrator.assignSubtask(
+                  this.activeTask.id,
+                  targetSubtaskKey,
+                  subBinding,
+                );
+                this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
+              } else {
+                const finalEffort = chosenEffort ?? keptEffort;
+                if (chosenEffort) {
+                  this.reasoningEffort = chosenEffort;
+                  this.app.updateUiPreferences({ reasoningEffort: chosenEffort });
+                }
+                if (parsed.providerId) {
+                  this.app.agents.useProvider(parsed.providerId);
+                  if (parsed.model) {
+                    this.app.agents.updateHarnixSettings(
+                      parsed.harnessKind === 'pi'
+                        ? { pi: { providerInstanceId: parsed.providerId, model: parsed.model } }
+                        : { native: { providerInstanceId: parsed.providerId, model: parsed.model } },
+                    );
+                  }
+                }
+                this.bindingOverride = {
+                  ...parsed,
+                  reasoningEffort: finalEffort,
+                };
+                this.syncActivePresetState();
+                this.feed.addNotice(
+                  'ok',
+                  chosenEffort
+                    ? `Active model → ${formatBinding(this.bindingOverride)}`
+                    : `Active model → ${formatBinding(parsed)} (kept think:${keptEffort})`,
+                );
+              }
+            } catch (err) {
+              this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
             }
-            this.feed.addNotice('ok', `Active model → ${formatBinding(parsed)}`);
-          }
+            this.refreshUi();
+          };
+
+          const label = `${parsed.providerId ?? parsed.harnessKind}@${parsed.model ?? 'default'}`;
+          this.openEffortPicker({
+            title: targetSubtaskKey
+              ? `Select Effort for ${targetSubtaskKey} (${label})`
+              : `Select Effort (${label})`,
+            subtitle: `Step 2/2 · Esc keeps think:${keptEffort}`,
+            currentEffort: keptEffort,
+            onSelect: (effort) => applyModelAndEffort(effort),
+            onCancel: () => applyModelAndEffort(undefined),
+          });
         } catch (err) {
           this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+          this.refreshUi();
         }
-        this.refreshUi();
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
@@ -5265,6 +5937,7 @@ export class OrcTuiController {
         model: prov.defaultModel,
         permissionMode: this.permissionMode,
       };
+      this.syncActivePresetState();
       this.feed.addNotice(
         'ok',
         `Active provider → ${prov.id} (${prov.defaultModel}, ${prov.models.length} models)`,
@@ -5407,10 +6080,38 @@ export class OrcTuiController {
 
   private buildCandidateBindingItems(options: {
     readonly includeInherit?: boolean;
+    readonly currentBinding?: AgentBinding;
   } = {}): PickerItem<{ readonly kind: 'inherit' } | { readonly kind: 'binding'; readonly binding: AgentBinding }>[] {
     const items: PickerItem<
       { readonly kind: 'inherit' } | { readonly kind: 'binding'; readonly binding: AgentBinding }
     >[] = [];
+
+    // Saved Agent + Model + Effort presets pinned at very top for one-click role/council binding
+    const presets = this.app.agents.listAgentPresets();
+    for (const preset of presets) {
+      const binding = toAgentPresetBinding(preset);
+      const isCurrent = Boolean(
+        options.currentBinding &&
+          doesBindingMatchPreset(preset, {
+            harnessKind: options.currentBinding.harnessKind,
+            ...(options.currentBinding.providerId ? { providerId: options.currentBinding.providerId } : {}),
+            ...(options.currentBinding.acpAgentId ? { acpAgentId: options.currentBinding.acpAgentId } : {}),
+            ...(options.currentBinding.model ? { model: options.currentBinding.model } : {}),
+            ...(options.currentBinding.reasoningEffort
+              ? { reasoningEffort: options.currentBinding.reasoningEffort }
+              : {}),
+          }),
+      );
+      items.push({
+        id: `preset:${preset.id}`,
+        group: 'PRESET',
+        label: preset.label ? `${preset.id} (${preset.label})` : preset.id,
+        description: [formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
+        ...(isCurrent ? { badge: 'active' } : {}),
+        value: { kind: 'binding', binding },
+      });
+    }
+
     if (options.includeInherit) {
       items.push({
         id: 'inherit',
@@ -5484,7 +6185,11 @@ export class OrcTuiController {
 
   private openRoleBindingPicker(roleId: SingleBindingRoleId): void {
     const spec = BUILT_IN_ROLE_SPECS[roleId];
-    const items = this.buildCandidateBindingItems({ includeInherit: true });
+    const currentBinding = this.app.roles.getRoleBinding(roleId);
+    const items = this.buildCandidateBindingItems({
+      includeInherit: true,
+      ...(currentBinding ? { currentBinding } : {}),
+    });
     const modal = new FuzzyPickerModal(
       `Bind @${roleId} (${spec.name} · ${spec.titleZh})`,
       items,
@@ -5507,7 +6212,7 @@ export class OrcTuiController {
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      'Pick a harness+model combination (or inherit)',
+      'Pick a saved preset or harness+model combination (or inherit)',
     );
     this.openOverlay(modal, '86%');
   }
@@ -5569,7 +6274,10 @@ export class OrcTuiController {
           return;
         }
         if (picked.value.action === 'set_master') {
-          const candidates = this.buildCandidateBindingItems({ includeInherit: true });
+          const candidates = this.buildCandidateBindingItems({
+            includeInherit: true,
+            ...(council.masterBinding ? { currentBinding: council.masterBinding } : {}),
+          });
           const subModal = new FuzzyPickerModal(
             'Select Council Master (harness+model)',
             candidates,
@@ -5698,7 +6406,7 @@ export class OrcTuiController {
       if (!roleArg || !specArg) {
         this.feed.addNotice(
           'warn',
-          'Usage: $role set <orchestrator|explorer|oracle|designer|fixer> <harness:id[@model]|inherit> [--effort <off|low|medium|high>]',
+          'Usage: $role set <orchestrator|explorer|oracle|designer|fixer> <preset|harness:id[@model]|inherit> [--effort <off|low|medium|high>]',
         );
         this.refreshUi();
         return;
@@ -5706,15 +6414,14 @@ export class OrcTuiController {
       const effortIdx = tokens.indexOf('--effort');
       const effort =
         effortIdx >= 0 && tokens[effortIdx + 1]
-          ? (tokens[effortIdx + 1] as ReasoningEffort)
+          ? parseReasoningEffortStrict(tokens[effortIdx + 1]!)
           : undefined;
       const binding =
         specArg.toLowerCase() === 'inherit'
           ? null
-          : {
-              ...parseBindingSpec(specArg),
+          : this.app.agents.resolveBindingOrPresetSpec(specArg, {
               ...(effort ? { reasoningEffort: effort } : {}),
-            };
+            }).binding;
       const updated = this.app.roles.setRoleBinding(roleArg, binding, { domain: this.domain });
       this.feed.addNotice('ok', `Role @${updated.id} → ${updated.effectiveLabel}`);
       this.refreshUi();
@@ -5766,7 +6473,10 @@ export class OrcTuiController {
       }
       if (action === 'master' && tokens[2]) {
         const spec = tokens[2];
-        const binding = spec.toLowerCase() === 'inherit' ? null : parseBindingSpec(spec);
+        const binding =
+          spec.toLowerCase() === 'inherit'
+            ? null
+            : this.app.agents.resolveBindingOrPresetSpec(spec).binding;
         const updated = this.app.roles.setCouncilMaster(binding, { domain: this.domain });
         this.feed.addNotice(
           'ok',
@@ -5783,14 +6493,13 @@ export class OrcTuiController {
         const effortIdx = tokens.indexOf('--effort');
         const effort =
           effortIdx >= 0 && tokens[effortIdx + 1]
-            ? (tokens[effortIdx + 1] as ReasoningEffort)
+            ? parseReasoningEffortStrict(tokens[effortIdx + 1]!)
             : undefined;
         const focusIdx = tokens.indexOf('--focus');
         const focus = focusIdx >= 0 ? tokens.slice(focusIdx + 1).join(' ').trim() : undefined;
-        const binding: AgentBinding = {
-          ...parseBindingSpec(spec),
+        const binding: AgentBinding = this.app.agents.resolveBindingOrPresetSpec(spec, {
           ...(effort ? { reasoningEffort: effort } : {}),
-        };
+        }).binding;
         this.app.roles.setCouncilSeat(seatName, binding, {
           domain: this.domain,
           ...(preset ? { preset } : {}),
@@ -6279,9 +6988,11 @@ export class OrcTuiController {
       this.getNonSkillAcpCommands().map((c) => c.name.replace(/^\/+/u, '').toLowerCase()),
     );
     const configuredAcpIds = new Set(Object.keys(this.app.agents.getHarnixSettings().acp.agents));
+    const presetIds = new Set(this.app.agents.listAgentPresets().map((p) => p.id));
     const decision = classifyBusySubmission(trimmed, {
       acpCommandNames,
       configuredAcpIds,
+      presetIds,
       hasActiveTask: Boolean(this.activeTask),
     });
 
@@ -6973,7 +7684,7 @@ export class OrcTuiController {
             grouped.set(c.group, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Ctrl+N task inbox · Ctrl+X return main · Ctrl+T toggle task sidebar · Ctrl+R focus task sidebar · Ctrl+K switch mode · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab think · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
+            'Shortcuts: Ctrl+N task inbox · Ctrl+X return main · Ctrl+T toggle task sidebar · Ctrl+R focus task sidebar · Ctrl+K switch mode · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -6994,6 +7705,12 @@ export class OrcTuiController {
         case 'role':
         case 'roles': {
           await this.handleRoleSlashCommand(rest);
+          return;
+        }
+
+        case 'preset':
+        case 'presets': {
+          this.handlePresetSlashCommand(rest);
           return;
         }
 
@@ -7024,7 +7741,14 @@ export class OrcTuiController {
             return;
           }
           this.reasoningEffort = rest as ReasoningEffort;
+          if (this.bindingOverride) {
+            this.bindingOverride = {
+              ...this.bindingOverride,
+              reasoningEffort: this.reasoningEffort,
+            };
+          }
           this.app.updateUiPreferences({ reasoningEffort: this.reasoningEffort });
+          this.syncActivePresetState();
           this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`);
           this.refreshUi();
           return;
@@ -7270,6 +7994,7 @@ export class OrcTuiController {
                 model: added.defaultModel,
                 permissionMode: this.permissionMode,
               };
+              this.syncActivePresetState();
               this.feed.addNotice(
                 'ok',
                 `Added & activated '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
@@ -7309,6 +8034,7 @@ export class OrcTuiController {
                   model: active.defaultModel,
                   permissionMode: this.permissionMode,
                 };
+                this.syncActivePresetState();
               }
               const body = res.synced
                 .map((p) => `  ✓ ${p.id.padEnd(18)} ${p.defaultModel} (${p.models.length} models) [${p.secretRef ?? '-'}]`)
@@ -7348,6 +8074,7 @@ export class OrcTuiController {
             if (this.bindingOverride && this.bindingOverride.harnessKind !== 'acp') {
               this.bindingOverride = { ...this.bindingOverride, harnessKind: next };
             }
+            this.syncActivePresetState();
             this.feed.addNotice('ok', `LLM engine switched → ${next}`);
             this.refreshUi();
             return;
@@ -7359,6 +8086,7 @@ export class OrcTuiController {
             if (this.bindingOverride && this.bindingOverride.harnessKind !== 'acp') {
               this.bindingOverride = { ...this.bindingOverride, harnessKind: rest };
             }
+            this.syncActivePresetState();
             this.feed.addNotice('ok', `LLM engine → ${rest}`);
             this.refreshUi();
             return;
@@ -7366,6 +8094,7 @@ export class OrcTuiController {
           if (rest === 'acp') {
             this.app.agents.setDefaultHarnessKind('acp');
             this.bindingOverride = undefined;
+            this.syncActivePresetState();
             this.feed.addNotice('ok', 'Default harness → acp');
             this.refreshUi();
             return;
@@ -7416,6 +8145,7 @@ export class OrcTuiController {
               };
             }
           }
+          this.syncActivePresetState();
           this.feed.addNotice('ok', `Active model → ${formatBinding(this.bindingOverride)}`);
           this.refreshUi();
           return;
@@ -7432,8 +8162,11 @@ export class OrcTuiController {
             const settings = this.app.agents.getHarnixSettings();
             const providers = this.app.agents.listProviders();
             const acpEntries = Object.values(settings.acp.agents);
+            const presets = this.app.agents.listAgentPresets();
+            const activePreset = this.resolveActivePreset();
             const lines = [
               `Default Harness: ${settings.defaultKind}`,
+              `Presets: ${presets.map((p) => `${p.id}${p.id === activePreset?.id ? '*' : ''}(${formatAgentPresetSpec(p)})`).join(', ') || '(none — run $preset save <name>)'}`,
               `Providers: ${providers.map((p) => `${p.id}(${p.defaultModel})`).join(', ') || '(none)'}`,
               `ACP Agents: ${acpEntries.map((a) => `${a.id}${a.id === settings.acp.defaultAgentId ? '*' : ''}`).join(', ') || '(none — run $agent discover)'}`,
             ];
@@ -7479,13 +8212,28 @@ export class OrcTuiController {
             await this.applyAgentSelection(`builtin:${lower}`, new Map());
             return;
           }
+          const explicitPresetId = parsePresetReference(rest);
+          if (explicitPresetId !== undefined) {
+            const preset = this.app.agents.getAgentPreset(explicitPresetId);
+            if (!preset) {
+              throw new Error(`Agent preset '${explicitPresetId}' not found. Run $preset list to inspect saved presets.`);
+            }
+            this.applyAgentPreset(preset);
+            return;
+          }
           if (rest.includes(':')) {
             this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
             if (this.bindingOverride.providerId) {
               this.app.agents.useProvider(this.bindingOverride.providerId);
             }
+            this.syncActivePresetState();
             this.feed.addNotice('ok', `Active agent → ${formatBinding(this.bindingOverride)}`);
             this.refreshUi();
+            return;
+          }
+          const savedPreset = this.app.agents.getAgentPreset(rest);
+          if (savedPreset) {
+            this.applyAgentPreset(savedPreset);
             return;
           }
           // Convenience shorthand: `$agent opencode` -> connect local ACP agent directly
@@ -8470,12 +9218,15 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
-          const nextBinding = spec === 'inherit' ? null : parseBindingSpec(spec);
+          const nextBinding =
+            spec.toLowerCase() === 'inherit'
+              ? null
+              : this.app.agents.resolveBindingOrPresetSpec(spec).binding;
           const updated = this.app.orchestrator.assignSubtask(
             this.activeTask.id,
             key,
             nextBinding,
-            ...(spec === 'inherit' ? [{ roleId: null }] : []),
+            ...(spec.toLowerCase() === 'inherit' ? [{ roleId: null }] : []),
           );
           this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
           this.refreshUi();

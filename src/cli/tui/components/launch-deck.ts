@@ -185,7 +185,7 @@ export class LaunchDeckComponent implements Component {
         { id: 'board', priority: 6, full: `${palette.muted('Ctrl+B')} ${palette.subtle('board')}` },
         { id: 'agent', priority: 7, full: `${palette.muted('Ctrl+G')} ${palette.subtle('agent')}` },
         { id: 'model', priority: 8, full: `${palette.muted('Ctrl+L')} ${palette.subtle('model')}` },
-        { id: 'think', priority: 9, full: `${palette.muted('Shift+Tab')} ${palette.subtle('think')}` },
+        { id: 'preset', priority: 9, full: `${palette.muted('Shift+Tab')} ${palette.subtle('preset')}` },
       ],
       Math.max(8, safeWidth - 6),
       '  ',
