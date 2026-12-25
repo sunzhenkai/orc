@@ -26,6 +26,7 @@ export interface OrcIpcServerOptions {
   readonly registry: AgentPluginRegistry;
   readonly getContext: (scope?: IpcContextScope) => AgentPluginContext;
   readonly onAskPermission?: (scope?: IpcContextScope) => InteractivePermissionPrompt | undefined;
+  readonly isWorkspaceReadOnly?: (scope?: IpcContextScope) => boolean;
 }
 
 function readScopeHeaders(req: http.IncomingMessage): IpcContextScope | undefined {
@@ -100,6 +101,10 @@ export class OrcIpcServer {
     return this.configFilePath;
   }
 
+  clearSessionAllowedTiers(): void {
+    this.sessionAllowedTiers.clear();
+  }
+
   async start(): Promise<string> {
     if (this.boundUrl) return this.boundUrl;
     const server = http.createServer((req, res) => {
@@ -144,6 +149,7 @@ export class OrcIpcServer {
     if (!srv) return;
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
+      srv.closeAllConnections?.();
     });
   }
 
@@ -210,6 +216,13 @@ export class OrcIpcServer {
       return {
         allowed: false,
         reason: `Tool '${tool.name}' is blocked in readonly permission mode.`,
+      };
+    }
+
+    if (tool.tier === 'side_effect' && this.options.isWorkspaceReadOnly?.(scope)) {
+      return {
+        allowed: false,
+        reason: `Tool '${tool.name}' is blocked by the task workspace read-only phase gate.`,
       };
     }
 
@@ -322,12 +335,22 @@ export class OrcIpcServer {
         }
 
         const ac = new AbortController();
-        const result = await tool.execute(toolArgs, {
-          runId: `ipc_${crypto.randomUUID().slice(0, 8)}`,
-          sessionId: ctx.sessionId,
-          signal: ac.signal,
-        });
-        this.sendJson(res, 200, { ok: true, result });
+        const onClientClose = () => {
+          if (!res.writableEnded) ac.abort();
+        };
+        res.once('close', onClientClose);
+        try {
+          const result = await tool.execute(toolArgs, {
+            runId: `ipc_${crypto.randomUUID().slice(0, 8)}`,
+            sessionId: ctx.sessionId,
+            signal: ac.signal,
+          });
+          if (!res.writableEnded) {
+            this.sendJson(res, 200, { ok: true, result });
+          }
+        } finally {
+          res.off('close', onClientClose);
+        }
         return;
       }
 
@@ -351,11 +374,21 @@ export class OrcIpcServer {
           return;
         }
         const ac = new AbortController();
-        const result = await execTool.execute(
-          { command },
-          { runId: `ctl_${crypto.randomUUID().slice(0, 8)}`, sessionId: ctx.sessionId, signal: ac.signal },
-        );
-        this.sendJson(res, 200, { ok: !result.isError, result });
+        const onClientClose = () => {
+          if (!res.writableEnded) ac.abort();
+        };
+        res.once('close', onClientClose);
+        try {
+          const result = await execTool.execute(
+            { command },
+            { runId: `ctl_${crypto.randomUUID().slice(0, 8)}`, sessionId: ctx.sessionId, signal: ac.signal },
+          );
+          if (!res.writableEnded) {
+            this.sendJson(res, 200, { ok: !result.isError, result });
+          }
+        } finally {
+          res.off('close', onClientClose);
+        }
         return;
       }
 

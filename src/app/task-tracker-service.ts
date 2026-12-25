@@ -372,6 +372,9 @@ export class TaskTrackerService {
             }).task;
           }
           const latest = this.store.getLatestTaskCheckpoint(current.id);
+          const preservedFollowUps = (latest?.blockers ?? []).filter((b) =>
+            b.startsWith('Queued follow-up'),
+          );
           const progressBits = [
             outcome.progressSummary,
             outcome.partialText ? `部分输出：${compactSummary(outcome.partialText, 160)}` : undefined,
@@ -381,8 +384,11 @@ export class TaskTrackerService {
             ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
             ...(latest?.criterion ? { criterion: latest.criterion } : {}),
             decisions: latest?.decisions ?? [],
-            blockers: ['Turn cancelled by user'],
-            nextAction: 'Resume task from interrupted breakpoint.',
+            blockers: [...preservedFollowUps, 'Turn cancelled by user'],
+            nextAction:
+              preservedFollowUps.length > 0 && latest?.nextAction
+                ? latest.nextAction
+                : 'Resume task from interrupted breakpoint.',
             contextSummary:
               progressBits.length > 0
                 ? `Paused at status '${current.status}' after cancellation. ${progressBits.join('；')}`
@@ -468,13 +474,24 @@ export class TaskTrackerService {
 
           const latest = this.store.getLatestTaskCheckpoint(current.id);
           const stage = taskStatusToCheckpointStage(current.status);
-          const nextAction =
-            latest?.nextAction ||
-            (current.status === 'plan_ready'
+          const defaultNextAction =
+            current.status === 'plan_ready'
               ? 'Review and approve the plan before execution.'
               : current.status === 'verifying'
                 ? 'Verify acceptance criteria and complete the task.'
-                : 'Continue advancing active task steps.');
+                : current.status === 'exploring'
+                  ? 'Continue exploring context and confirm scope before executing.'
+                  : current.status === 'planning'
+                    ? 'Draft and validate the 4-section plan before execution.'
+                    : current.status === 'blocked'
+                      ? 'Resolve blockers before resuming execution.'
+                      : 'Continue advancing active task steps.';
+          const staleLatestAction =
+            !latest?.nextAction ||
+            latest.stage !== stage ||
+            /resume task from (interrupted|paused) breakpoint/iu.test(latest.nextAction) ||
+            /explore context, draft/iu.test(latest.nextAction);
+          const nextAction = staleLatestAction ? defaultNextAction : latest.nextAction;
 
           const isDuplicate =
             latest &&

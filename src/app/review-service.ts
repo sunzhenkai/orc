@@ -15,6 +15,7 @@ import {
   REVIEW_READONLY_TOOL_NAMES,
 } from '../adapters/git/git-review-adapter.js';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
+import { resolveOrcHome } from '../adapters/secrets/secret-store.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   buildBuiltinReviewPrompts,
@@ -106,6 +107,10 @@ export interface RunReviewOptions {
   readonly onProgress?: (stage: string) => void;
 }
 
+export interface ReviewServiceOptions {
+  readonly orcHome?: string;
+}
+
 function isoDateLocal(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -114,14 +119,35 @@ function isoDateLocal(): string {
   return `${y}-${m}-${d}`;
 }
 
+function localTimeStampCompact(): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  return `${hh}${mm}${ss}`;
+}
+
+function slugifyRepoDirName(repoName: string): string {
+  const cleaned = repoName
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/gu, '-')
+    .replace(/^[.-]+|[.-]+$/gu, '');
+  return cleaned || 'repo';
+}
+
 export class ReviewService {
+  private readonly orcHome: string | undefined;
+
   constructor(
     private readonly store: SqliteStore,
     private readonly domains: DomainService,
     private readonly agents: AgentService,
     private readonly roles: RoleService,
     private readonly bridge: AgentExecutionPort,
-  ) {}
+    options?: ReviewServiceOptions,
+  ) {
+    this.orcHome = options?.orcHome;
+  }
 
   getPreferences(): ReviewPreferences {
     const raw = this.store.getSetting<unknown>(REVIEW_PREFERENCES_KEY);
@@ -375,12 +401,37 @@ export class ReviewService {
     };
   }
 
+  private async allocateReportDir(
+    saveRoot: string,
+    date: string,
+    changeName: string,
+  ): Promise<string> {
+    const dateDir = path.join(saveRoot, date);
+    await fs.mkdir(dateDir, { recursive: true });
+    const baseName = `${changeName}-${localTimeStampCompact()}`;
+    for (let seq = 1; seq <= 999; seq += 1) {
+      const dirName = seq === 1 ? baseName : `${baseName}-${seq}`;
+      const candidate = path.join(dateDir, dirName);
+      try {
+        await fs.mkdir(candidate);
+        return candidate;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          continue;
+        }
+        throw err;
+      }
+    }
+    const fallback = path.join(dateDir, `${baseName}-${crypto.randomUUID().slice(0, 6)}`);
+    await fs.mkdir(fallback, { recursive: true });
+    return fallback;
+  }
+
   private async persistReport(
     report: ReviewReport,
     saveRoot: string,
   ): Promise<ReviewSavedFiles> {
-    const outDir = path.join(saveRoot, report.meta.date, report.meta.changeName);
-    await fs.mkdir(outDir, { recursive: true });
+    const outDir = await this.allocateReportDir(saveRoot, report.meta.date, report.meta.changeName);
 
     const rawPath = path.join(outDir, 'raw.json');
     const reviewPath = path.join(outDir, 'review.md');
@@ -389,14 +440,24 @@ export class ReviewService {
 
     const relToRepo = (abs: string): string => {
       const rel = path.relative(report.meta.gitRoot, abs);
-      return rel && !rel.startsWith('..') ? rel.split(path.sep).join('/') : abs;
+      return rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+        ? rel.split(path.sep).join('/')
+        : abs;
     };
 
     const reviewRelDisplay = relToRepo(reviewPath);
-    const fullMd = renderReviewFullMarkdown(report);
-    const summaryMd = renderReviewSummaryMarkdown(report, reviewRelDisplay);
+    const savedFiles: ReviewSavedFiles = {
+      outDir: relToRepo(outDir),
+      reviewPath: reviewRelDisplay,
+      summaryPath: relToRepo(summaryPath),
+      rawPath: relToRepo(rawPath),
+      indexPath: relToRepo(indexPath),
+    };
+    const reportWithFiles: ReviewReport = { ...report, savedFiles };
+    const fullMd = renderReviewFullMarkdown(reportWithFiles);
+    const summaryMd = renderReviewSummaryMarkdown(reportWithFiles, reviewRelDisplay);
 
-    await fs.writeFile(rawPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    await fs.writeFile(rawPath, `${JSON.stringify(reportWithFiles, null, 2)}\n`, 'utf8');
     await fs.writeFile(reviewPath, fullMd, 'utf8');
     await fs.writeFile(summaryPath, summaryMd, 'utf8');
 
@@ -406,17 +467,11 @@ export class ReviewService {
     } catch {
       existingIndex = undefined;
     }
-    const indexDocRel = `${report.meta.date}/${report.meta.changeName}/review.md`;
-    const nextIndex = updateReviewIndexMarkdown(existingIndex, report, indexDocRel);
+    const indexDocRel = `${report.meta.date}/${path.basename(outDir)}/review.md`;
+    const nextIndex = updateReviewIndexMarkdown(existingIndex, reportWithFiles, indexDocRel);
     await fs.writeFile(indexPath, nextIndex, 'utf8');
 
-    return {
-      outDir: relToRepo(outDir),
-      reviewPath: reviewRelDisplay,
-      summaryPath: relToRepo(summaryPath),
-      rawPath: relToRepo(rawPath),
-      indexPath: relToRepo(indexPath),
-    };
+    return savedFiles;
   }
 
   async runReview(options: RunReviewOptions = {}): Promise<ReviewReport> {
@@ -641,12 +696,20 @@ export class ReviewService {
       await this.bridge.closeSession(sessionId).catch(() => {});
     }
 
+    const isEmptyOutput = rawOutput.trim().length === 0;
     const parsed = parseReviewModelOutput(rawOutput, engine);
-    const allWarnings = [...new Set([...parsed.warnings, ...extraWarnings])];
+    const allWarnings = [
+      ...new Set([
+        ...parsed.warnings,
+        ...extraWarnings,
+        ...(isEmptyOutput ? ['Review engine returned empty output.'] : []),
+      ]),
+    ];
     const counts = countReviewPriorities(parsed.findings);
     const missingEvidence = findMissingReviewEvidence(parsed.findings);
 
     if (
+      !isEmptyOutput &&
       engine === 'builtin' &&
       parsed.structuredParsed &&
       parsed.findings.length === 0 &&
@@ -658,15 +721,16 @@ export class ReviewService {
     }
 
     const durationMs = Math.max(0, Date.now() - startedAt);
-    const message =
-      parsed.message ??
-      `${engine} review${acpCommand ? ` (${acpCommand})` : ''}: ${parsed.findings.length} finding(s) across ${preview.summary.reviewable} file(s)`;
+    const message = isEmptyOutput
+      ? `${engine} review${acpCommand ? ` (${acpCommand})` : ''}: empty output from review engine`
+      : (parsed.message ??
+        `${engine} review${acpCommand ? ` (${acpCommand})` : ''}: ${parsed.findings.length} finding(s) across ${preview.summary.reviewable} file(s)`);
 
     let report: ReviewReport = {
       engine,
       ...(acpCommand ? { acpCommand } : {}),
       ...(acpDiscoverySource ? { acpDiscoverySource } : {}),
-      status: 'complete',
+      status: isEmptyOutput ? 'empty' : 'complete',
       sessionId,
       agentRef: resolved.agentRef,
       ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
@@ -683,15 +747,15 @@ export class ReviewService {
       warnings: allWarnings,
       message,
       rawOutput,
-      structuredParsed: parsed.structuredParsed,
-      explicitNoFindings: parsed.explicitNoFindings,
+      structuredParsed: !isEmptyOutput && parsed.structuredParsed,
+      explicitNoFindings: !isEmptyOutput && parsed.explicitNoFindings,
     };
 
     const shouldSave = options.save ?? prefs.saveByDefault ?? false;
     if (shouldSave) {
       const saveRoot = options.saveDir?.trim()
         ? path.resolve(preview.gitRoot, options.saveDir.trim())
-        : path.join(preview.gitRoot, 'docs', 'reviews');
+        : path.join(resolveOrcHome(this.orcHome), 'reviews', slugifyRepoDirName(preview.repoName));
       const savedFiles = await this.persistReport(report, saveRoot);
       report = { ...report, savedFiles };
     }
