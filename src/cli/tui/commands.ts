@@ -312,7 +312,7 @@ export function extractCommandArgumentContext(
  * Single-responsibility built-in command catalog (triggered via `$` at line start):
  * - Mode: $switch (modes only), $board (Tasks / Todos / Workers)
  * - Workspace: $domain, $session (merges $sessions + $use), $new, $task, $back
- * - Agent: $agent (converges $engine + $agents + $discover + $probe), $model (pure), $provider, $think, $perm
+ * - Agent: $agent (converges $engine + $agents + $discover + $probe), $model (pure), $provider, $think, $permission
  * - System: $context, $prompt, $doctor, $expand, $clear, $help, $exit
  * - Contextual Task/DAG power overrides: only shown in `$` autocomplete while in orchestrator/subtask mode
  */
@@ -339,7 +339,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort (Shift+Tab)' },
-  { name: 'perm', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
+  { name: 'permission', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
   { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
 
   // Quick Task Launch Presets (all modes — non-blocking background dispatch)
@@ -555,7 +555,7 @@ const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
   'board',
   'sidebar',
   'digest',
-  'perm',
+  'permission',
   'think',
   'output',
   'model',
@@ -925,7 +925,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'high', label: 'high', description: 'Deep reasoning effort' },
       ]);
     }
-    if (cmdName === 'perm') {
+    if (cmdName === 'permission' || cmdName === 'perm') {
       return filterItems([
         { value: 'readonly', label: 'readonly', description: 'Block all writes & shell execution' },
         { value: 'ask', label: 'ask', description: 'Prompt interactively for side-effect actions' },

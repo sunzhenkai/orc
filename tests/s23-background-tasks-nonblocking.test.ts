@@ -704,10 +704,10 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
 
       // 3. readonly mode MUST NOT auto-create background tasks
       await ctrl.handleSubmit('$task auto on');
-      await ctrl.handleSubmit('$perm readonly');
+      await ctrl.handleSubmit('$permission readonly');
       await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
       expect(app.planner.listTasks('personal')).toHaveLength(1);
-      await ctrl.handleSubmit('$perm ask');
+      await ctrl.handleSubmit('$permission ask');
 
       // 4. Orchestrator LLM fan-out via orch_dispatch_task + orch_check_tasks(wait: true):
       //    single conversational turns converge to 'verifying' (never dangling 'running', never premature 'completed')
@@ -824,7 +824,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       expect(completedComposer).not.toContain('P-1 · run_command');
       expect(completedComposer).not.toContain('Esc pause');
       expect(completedComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
-      expect(completedComposer).toContain('perm:ask');
+      expect(completedComposer).toContain('permission:ask');
       expect(completedComposer).toContain('Ctrl+X main');
 
       // Scenario 2: Start P-2, focus it while running, then clear task focus -> composer clears P-2 · run_command
@@ -872,7 +872,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       const idleComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
       expect(idleComposer).not.toContain('Esc cancel');
       expect(idleComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
-      expect(idleComposer).toContain('perm:ask');
+      expect(idleComposer).toContain('permission:ask');
 
       ctrl.stop();
     } finally {

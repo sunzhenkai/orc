@@ -75,14 +75,14 @@ function compactTierTag(tier?: TaskTier): string {
   }
 }
 
-function compactPermLabel(mode: PermissionMode, short = false): string {
+function compactPermissionLabel(mode: PermissionMode, short = false): string {
   switch (mode) {
     case 'auto':
-      return palette.warn(short ? 'auto' : 'perm:auto');
+      return palette.warn(short ? 'auto' : 'permission:auto');
     case 'readonly':
-      return palette.info(short ? 'ro' : 'perm:ro');
+      return palette.info(short ? 'readonly' : 'permission:readonly');
     default:
-      return palette.ok(short ? 'ask' : 'perm:ask');
+      return palette.ok(short ? 'ask' : 'permission:ask');
   }
 }
 
@@ -338,10 +338,10 @@ export class TaskSidebarComponent implements Component, Focusable {
         full: palette.subtle(sanitizeInlineText(this.state.domainSlug)),
       },
       {
-        id: 'perm',
+        id: 'permission',
         priority: 2,
-        full: compactPermLabel(this.state.currentPermissionMode, false),
-        compact: compactPermLabel(this.state.currentPermissionMode, true),
+        full: compactPermissionLabel(this.state.currentPermissionMode, false),
+        compact: compactPermissionLabel(this.state.currentPermissionMode, true),
       },
       ...(pendingInboxCount > 0
         ? [

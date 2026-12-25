@@ -234,7 +234,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  $agent <kind:id[@model]>                      Override agent+model in this REPL',
-        '  $perm [readonly|ask|auto]                     Switch tool permission mode (inherited by tasks)',
+        '  $permission [readonly|ask|auto]               Switch tool permission mode (inherited by tasks)',
         '  $output [standard|minimal]                    Switch reply output mode (default: standard)',
         '  $agents                                       Show harnix engines, providers & ACP agents',
         '  $probe [native|pi|acp]                        Probe harness health',
@@ -361,8 +361,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
-        if (trimmed === '$perm' || trimmed.startsWith('$perm ')) {
-          const arg = trimmed.slice(5).trim();
+        if (
+          trimmed === '$permission' ||
+          trimmed.startsWith('$permission ') ||
+          trimmed === '$perm' ||
+          trimmed.startsWith('$perm ')
+        ) {
+          const arg = trimmed.replace(/^\$(?:permission|perm)\b/u, '').trim();
           if (!arg) {
             const nextIdx = (PERMISSION_MODES.indexOf(permissionMode) + 1) % PERMISSION_MODES.length;
             permissionMode = PERMISSION_MODES[nextIdx]!;

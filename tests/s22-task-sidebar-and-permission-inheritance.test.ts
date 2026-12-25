@@ -487,7 +487,7 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       // 2. In TUI, switch to /perm auto -> create tasks via /task new, /promote & auto-tracking
       const term = new MemoryTerminal(130, 32);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
-      await ctrl.handleSubmit('$perm auto');
+      await ctrl.handleSubmit('$permission auto');
       expect(ctrl.getPermissionMode()).toBe('auto');
       expect(app.getUiPreferences().permissionMode).toBe('auto');
 
@@ -518,7 +518,7 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
 
       // 3. Switch to /perm ask, create Ask Task, then switch back to Auto Task via sidebar:
       //    per D-1, TUI keeps current 'ask' permission mode (does not silently escalate to 'auto').
-      await ctrl.handleSubmit('$perm ask');
+      await ctrl.handleSubmit('$permission ask');
       expect(ctrl.getPermissionMode()).toBe('ask');
       await ctrl.handleSubmit('$task new --tier simple Ask Task :: Execute with ask');
       const askTask = ctrl.getActiveTask()!;
@@ -575,8 +575,8 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       const s1AfterAssign = app.orchestrator.listSubtasks(autoTask.code).find((s) => s.key === 'S1')!;
       expect(s1AfterAssign.binding?.permissionMode).toBeUndefined();
 
-      // Now switch to /perm auto and run DAG -> S1 and S2 inherit 'auto', S3 stays hard 'readonly'
-      await ctrl.handleSubmit('$perm auto');
+      // Now switch to $permission auto and run DAG -> S1 and S2 inherit 'auto', S3 stays hard 'readonly'
+      await ctrl.handleSubmit('$permission auto');
       expect(app.planner.getTask(autoTask.code).permissionMode).toBe('auto');
 
       bridge.calls.length = 0;

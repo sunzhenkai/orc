@@ -122,7 +122,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
         expect(plain).toContain('orc');
         expect(plain).toContain('personal');
         expect(plain).toContain('think:med');
-        expect(plain).toContain('perm:ask');
+        expect(plain).toContain('permission:ask');
         if (width >= 96) {
           expect(plain).toContain('WORKSPACE');
           expect(plain).toContain('ACTIVE TASKS');

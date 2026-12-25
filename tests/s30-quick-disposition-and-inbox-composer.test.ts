@@ -600,7 +600,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         term.sendInput('\x03');
 
-        // 6. `$` completion pins task quick actions and runs `$perm auto` inline without closing modal
+        // 6. `$` completion pins task quick actions and runs `$permission auto` inline without closing modal
         term.sendInput('$');
         await waitFor(() => overlay.getComposerEditor().isShowingAutocomplete());
         // Width/height safety across narrow & wide screens WHILE autocomplete popup is open!
@@ -623,7 +623,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(overlay.getComposerEditor().isShowingAutocomplete()).toBe(false);
         term.sendInput('\x03');
 
-        term.sendInput('$perm auto');
+        term.sendInput('$permission auto');
         term.sendInput('\r');
         await waitFor(() => overlay.getFeedback() !== undefined);
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
