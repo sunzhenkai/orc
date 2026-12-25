@@ -43,7 +43,9 @@ import {
   ReviewEmptyScopeError,
 } from '../../app/review-service.js';
 import {
+  composeQuickReplySubmission,
   formatQuickActionsCompact,
+  parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
 } from '../../app/task-handoff-service.js';
 import {
@@ -4216,25 +4218,18 @@ export class OrcTuiController {
     }
   }
 
-  private resolveQuickActionToken(
+  private executeMultiReplyQuickActionsInUi(
+    handoff: TaskHandoffView,
     actions: readonly TaskQuickAction[],
-    rawToken: string,
-  ): TaskQuickAction | undefined {
-    const tok = rawToken.trim().toLowerCase();
-    if (!tok) return undefined;
-    const exact = actions.find((a) => a.id.toLowerCase() === tok);
-    if (exact) return exact;
-    if (tok === 'complete' || tok === 'd') return actions.find((a) => a.kind === 'complete');
-    if (tok === 'archive' || tok === 'a') return actions.find((a) => a.kind === 'archive');
-    if (tok === 'resume' || tok === 'r') return actions.find((a) => a.kind === 'resume');
-    if (tok === 'view' || tok === 'inspect' || tok === 'v') {
-      return actions.find((a) => a.kind === 'inspect');
-    }
-    if (tok === 'read' || tok === 'dismiss' || tok === 'm') {
-      return actions.find((a) => a.kind === 'dismiss');
-    }
-    if (tok === 'x') return actions.find((a) => a.kind === 'cancel');
-    return undefined;
+    extraNote?: string,
+  ): void {
+    const composed = composeQuickReplySubmission(actions, extraNote);
+    if (!composed) return;
+    void this.replyToTaskInBackground(handoff.taskCode, composed.prompt, {
+      actionId: composed.actionId,
+      actionLabel: composed.actionLabel,
+      source: 'do',
+    });
   }
 
   private executeQuickActionInUi(
@@ -4244,11 +4239,11 @@ export class OrcTuiController {
   ): void {
     switch (action.kind) {
       case 'reply': {
-        const prompt = (action.prompt ?? action.label).trim();
-        if (!prompt) return;
-        void this.replyToTaskInBackground(handoff.taskCode, prompt, {
-          actionId: action.id,
-          actionLabel: action.label,
+        const composed = composeQuickReplySubmission([action], options?.summaryOverride);
+        if (!composed) return;
+        void this.replyToTaskInBackground(handoff.taskCode, composed.prompt, {
+          actionId: composed.actionId,
+          actionLabel: composed.actionLabel,
           source: 'do',
         });
         return;
@@ -4312,7 +4307,29 @@ export class OrcTuiController {
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      `${handoffs.length} pending task(s) · Enter executes immediately`,
+      `${handoffs.length} pending task(s) · Tab/Space 多选 · Enter 执行`,
+      undefined,
+      undefined,
+      undefined,
+      {
+        canToggle: (item) => item.value.action.kind === 'reply',
+        getIncompatibleReason: (candidate, selected) => {
+          const first = selected[0];
+          if (first && first.value.handoff.id !== candidate.value.handoff.id) {
+            return `多选仅支持同一任务（当前已选 ${first.value.handoff.taskCode}），请先提交或按 Backspace 清空。`;
+          }
+          return undefined;
+        },
+        onSubmitMultiple: (pickedItems) => {
+          this.closeOverlay();
+          const first = pickedItems[0];
+          if (!first) return;
+          this.executeMultiReplyQuickActionsInUi(
+            first.value.handoff,
+            pickedItems.map((p) => p.value.action),
+          );
+        },
+      },
     );
     this.openOverlay(modal, '84%');
   }
@@ -4338,7 +4355,7 @@ export class OrcTuiController {
     const first = (spaceIdx >= 0 ? rest.slice(0, spaceIdx) : rest).trim();
     const tail = spaceIdx >= 0 ? rest.slice(spaceIdx + 1).trim() : '';
 
-    // Check if first token matches a pending task code (e.g. `$do P-2 1` / `$do P-2 done`)
+    // Check if first token matches a pending task code (e.g. `$do P-2 1` / `$do P-2 1,2` / `$do P-2 done`)
     const matchedHandoff = pending.find(
       (h) => h.taskCode.toLowerCase() === first.toLowerCase(),
     );
@@ -4349,14 +4366,24 @@ export class OrcTuiController {
         this.openQuickDispositionPicker([matchedHandoff]);
         return;
       }
-      const tailSpace = tail.indexOf(' ');
-      const actionTok = (tailSpace >= 0 ? tail.slice(0, tailSpace) : tail).trim();
-      const actionRest = tailSpace >= 0 ? tail.slice(tailSpace + 1).trim() : '';
-      const matchedAction = this.resolveQuickActionToken(actions, actionTok);
-      if (matchedAction) {
-        this.executeQuickActionInUi(matchedHandoff, matchedAction, {
-          ...(actionRest ? { summaryOverride: actionRest } : {}),
+      const parsed = parseQuickActionSelectionSpec(actions, tail);
+      if (parsed.kind === 'multi_reply') {
+        this.executeMultiReplyQuickActionsInUi(matchedHandoff, parsed.actions, parsed.extraNote);
+        return;
+      }
+      if (parsed.kind === 'single') {
+        this.executeQuickActionInUi(matchedHandoff, parsed.action, {
+          ...(parsed.rest ? { summaryOverride: parsed.rest } : {}),
         });
+        return;
+      }
+      if (parsed.kind === 'error') {
+        this.feed.addNotice(
+          'warn',
+          parsed.message,
+          `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${matchedHandoff.taskCode} <回复内容>`,
+        );
+        this.refreshUi();
         return;
       }
       // Freeform text after task code (e.g. `$do P-2 先不推，改下文案`) -> direct background reply
@@ -4364,18 +4391,31 @@ export class OrcTuiController {
       return;
     }
 
-    // Shorthand without task code when exactly 1 pending task exists (e.g. `$do 1`, `$do done`)
+    // Shorthand without task code when exactly 1 pending task exists (e.g. `$do 1`, `$do 1,2`, `$do done`)
     if (pending.length === 1) {
       const only = pending[0]!;
       const actions = resolveEffectiveQuickActions(only);
-      const matchedAction = this.resolveQuickActionToken(actions, first);
-      if (matchedAction) {
-        this.executeQuickActionInUi(only, matchedAction, {
-          ...(tail ? { summaryOverride: tail } : {}),
+      const parsed = parseQuickActionSelectionSpec(actions, rest);
+      if (parsed.kind === 'multi_reply') {
+        this.executeMultiReplyQuickActionsInUi(only, parsed.actions, parsed.extraNote);
+        return;
+      }
+      if (parsed.kind === 'single') {
+        this.executeQuickActionInUi(only, parsed.action, {
+          ...(parsed.rest ? { summaryOverride: parsed.rest } : {}),
         });
         return;
       }
-      // Allow shorthand `$do <freeform reply>` only? Keep explicit safety: warn with available actions
+      if (parsed.kind === 'error') {
+        this.feed.addNotice(
+          'warn',
+          parsed.message,
+          `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${only.taskCode} <回复内容>`,
+        );
+        this.refreshUi();
+        return;
+      }
+      // Keep explicit safety: warn with available actions
       this.feed.addNotice(
         'warn',
         `未识别的快捷处置 '${first}'（当前待处置：${only.taskCode}）`,
