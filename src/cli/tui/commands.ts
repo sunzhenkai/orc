@@ -20,7 +20,15 @@ import {
   type RoleId,
 } from '../../domain/roles.js';
 import { searchTaskCandidates, type TaskSearchCandidate } from '../../domain/task-search.js';
-import type { TaskQuickAction } from '../../domain/types.js';
+import {
+  parseExecutionModeStrict,
+  parsePlanModeStrict,
+  parseTaskTierStrict,
+  parseVerificationModeStrict,
+  TASK_STATUSES,
+  type TaskExecutionPolicyPatch,
+  type TaskQuickAction,
+} from '../../domain/types.js';
 import type { AgentMode } from '../../plugins/types.js';
 
 export const COMMAND_INVOKE_PREFIX = '$';
@@ -355,6 +363,121 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'exit', group: 'System', description: 'Quit orc' },
 ];
 
+export type TaskContextShorthandName =
+  | 'archive'
+  | 'pause'
+  | 'resume'
+  | 'complete'
+  | 'cancel'
+  | 'rename'
+  | 'show'
+  | 'policy'
+  | 'status'
+  | 'ack';
+
+export interface TaskContextShorthandMeta extends OrcCommandMeta {
+  readonly name: TaskContextShorthandName;
+  readonly group: 'Task';
+}
+
+/**
+ * Current-task shorthand commands surfaced directly as `$<command>` (omitting `$task`)
+ * ONLY inside a task context (focused `activeTask` in TUI/REPL or selected task in Task Inbox).
+ *
+ * Intentionally excludes domain-wide, task-creation, cross-task, unsafe, or conflicting
+ * `$task` subcommands (`list`, `new`, `bg`, `use`, `exit`, `unarchive`, `archives`, `auto`,
+ * `reply`, `rm`/`delete`/`del`/`abort`/`prune`/`clean`).
+ */
+export const TASK_CONTEXT_SHORTHAND_COMMANDS: readonly TaskContextShorthandMeta[] = [
+  { name: 'archive', group: 'Task', argumentHint: '[reason]', description: 'Archive current task (move to 4.Archive)' },
+  { name: 'pause', group: 'Task', argumentHint: '[reason]', description: 'Pause current task and save checkpoint' },
+  { name: 'resume', group: 'Task', argumentHint: '[--retry-failed] [:: <note>]', description: 'Resume current task from breakpoint' },
+  { name: 'complete', group: 'Task', argumentHint: '[summary]', description: 'Complete current task directly' },
+  { name: 'cancel', group: 'Task', argumentHint: '[reason]', description: 'Cancel current task (keep history)' },
+  { name: 'rename', group: 'Task', argumentHint: '<new title>', description: 'Rename current task' },
+  { name: 'show', group: 'Task', description: 'Show current task overview & history' },
+  { name: 'policy', group: 'Task', argumentHint: '<tier|plan=...|exec=...|verify=...> [reason]', description: 'Adjust current task tier/policy mid-flight' },
+  { name: 'status', group: 'Task', argumentHint: '<nextStatus> [reason]', description: 'Transition current task through state machine' },
+  { name: 'ack', group: 'Task', description: 'Mark current task pending handoff read/dismissed' },
+];
+
+export const TASK_CONTEXT_SHORTHAND_NAME_SET: ReadonlySet<string> = new Set(
+  TASK_CONTEXT_SHORTHAND_COMMANDS.map((c) => c.name),
+);
+
+export function isTaskContextShorthandCommand(name: string): name is TaskContextShorthandName {
+  return TASK_CONTEXT_SHORTHAND_NAME_SET.has(name);
+}
+
+export interface ParsedTaskContextResumeArgs {
+  readonly resetFailed: boolean;
+  readonly prompt?: string;
+}
+
+/**
+ * Parses current-task `$resume [--retry-failed] [::] [note]` arguments without treating
+ * the first token as a cross-task target query.
+ */
+export function parseTaskContextResumeArgs(rawArg: string): ParsedTaskContextResumeArgs {
+  const trimmed = rawArg.trim();
+  if (!trimmed) return { resetFailed: false };
+
+  const sepIdx = trimmed.indexOf('::');
+  if (sepIdx >= 0) {
+    let head = trimmed.slice(0, sepIdx).trim();
+    const tail = trimmed.slice(sepIdx + 2).trim();
+    const resetFailed = /(?:^|\s)--retry-failed(?:\s|$)/u.test(head);
+    if (resetFailed) {
+      head = head.replace(/(?:^|\s)--retry-failed(?:\s|$)/gu, ' ').trim();
+    }
+    const prompt = [head, tail].filter(Boolean).join(' ').trim() || undefined;
+    return { resetFailed, ...(prompt ? { prompt } : {}) };
+  }
+
+  let rest = trimmed;
+  const resetFailed = /(?:^|\s)--retry-failed(?:\s|$)/u.test(rest);
+  if (resetFailed) {
+    rest = rest.replace(/(?:^|\s)--retry-failed(?:\s|$)/gu, ' ').trim();
+  }
+  return { resetFailed, ...(rest ? { prompt: rest } : {}) };
+}
+
+export function stripOptionalLeadingSeparator(rawArg: string): string | undefined {
+  const trimmed = rawArg.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.startsWith('::') ? trimmed.slice(2).trim() : trimmed;
+  return stripped || undefined;
+}
+
+export function parseTaskPolicyArguments(rawArg: string): {
+  readonly patch: TaskExecutionPolicyPatch;
+  readonly reason?: string;
+} {
+  const tokens = rawArg.trim().split(/\s+/u).filter(Boolean);
+  const patch: Record<string, unknown> = {};
+  const reasonParts: string[] = [];
+  for (const tok of tokens) {
+    if (tok === 'simple' || tok === 'medium' || tok === 'complex') {
+      patch['tier'] = parseTaskTierStrict(tok);
+    } else if (tok.startsWith('tier=')) {
+      patch['tier'] = parseTaskTierStrict(tok.slice(5));
+    } else if (tok.startsWith('plan=')) {
+      patch['planMode'] = parsePlanModeStrict(tok.slice(5));
+    } else if (tok.startsWith('exec=')) {
+      patch['executionMode'] = parseExecutionModeStrict(tok.slice(5));
+    } else if (tok.startsWith('verify=')) {
+      patch['verificationMode'] = parseVerificationModeStrict(tok.slice(7));
+    } else {
+      reasonParts.push(tok);
+    }
+  }
+  const reason = reasonParts.join(' ').trim() || undefined;
+  return {
+    patch: patch as TaskExecutionPolicyPatch,
+    ...(reason ? { reason } : {}),
+  };
+}
+
 export interface TaskCompletionMeta extends TaskSearchCandidate {
   readonly code: string;
   readonly title: string;
@@ -373,11 +496,19 @@ export interface PendingQuickDispositionSource {
   readonly actions: readonly TaskQuickAction[];
 }
 
+export interface ActiveTaskCompletionContext {
+  readonly code: string;
+  readonly title: string;
+  readonly status?: string;
+  readonly allowedNextStatuses?: readonly string[];
+}
+
 export interface DynamicCompletionSources {
   readonly cwd: string;
   readonly fdPath?: string | null;
   readonly scope?: 'main' | 'inbox';
   readonly activeMode?: AgentMode;
+  readonly activeTask?: ActiveTaskCompletionContext;
   readonly promptTemplates: readonly PromptTemplate[];
   readonly acpCommands: readonly HarnessSlashCommand[];
   readonly skills?: readonly DiscoveredSkill[];
@@ -534,6 +665,21 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         });
       }
 
+      if (selected) {
+        for (const cmd of TASK_CONTEXT_SHORTHAND_COMMANDS) {
+          if (seenNames.has(cmd.name)) continue;
+          seenNames.add(cmd.name);
+          const desc = `[当前任务 ${selected.taskCode}] ${cmd.description}`;
+          const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
+          slashItems.push({
+            value: cmd.name,
+            label: cmd.name,
+            description: fullDesc,
+            kind: 'command',
+          });
+        }
+      }
+
       const visibleCommands = ORC_SLASH_COMMANDS.filter(
         (cmd) =>
           INBOX_ALLOWED_GLOBAL_COMMANDS.has(cmd.name) &&
@@ -552,11 +698,28 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         });
       }
     } else {
+      if (sources.activeTask) {
+        const activeCode = sources.activeTask.code;
+        for (const cmd of TASK_CONTEXT_SHORTHAND_COMMANDS) {
+          if (seenNames.has(cmd.name)) continue;
+          seenNames.add(cmd.name);
+          const desc = `[Task ${activeCode}] ${cmd.description}`;
+          const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
+          slashItems.push({
+            value: cmd.name,
+            label: cmd.name,
+            description: fullDesc,
+            kind: 'command',
+          });
+        }
+      }
+
       const visibleCommands = ORC_SLASH_COMMANDS.filter(
         (cmd) => !cmd.contextualModes || cmd.contextualModes.includes(mode),
       );
 
       for (const cmd of visibleCommands) {
+        if (seenNames.has(cmd.name)) continue;
         seenNames.add(cmd.name);
         const desc = `[${cmd.group}] ${cmd.description}`;
         const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
@@ -1023,6 +1186,77 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           description: `Subtask ${k}`,
         })),
       );
+    }
+    const hasTaskContext = Boolean(
+      sources.activeTask || (sources.scope === 'inbox' && sources.inboxSelectedHandoff),
+    );
+    if (hasTaskContext && cmdName === 'policy') {
+      const policyOptions: readonly { readonly token: string; readonly desc: string; readonly axis: string }[] = [
+        { token: 'simple', desc: 'Preset: plan=none, exec=direct, verify=quick', axis: 'tier' },
+        { token: 'medium', desc: 'Preset: plan=light, exec=direct, verify=strict', axis: 'tier' },
+        { token: 'complex', desc: 'Preset: plan=formal, exec=dag, verify=strict', axis: 'tier' },
+        { token: 'plan=none', desc: 'Skip planning phase', axis: 'plan' },
+        { token: 'plan=light', desc: 'Lightweight plan before execution', axis: 'plan' },
+        { token: 'plan=formal', desc: 'Formal 4-section plan & approval', axis: 'plan' },
+        { token: 'exec=direct', desc: 'Direct execution without subtask DAG', axis: 'exec' },
+        { token: 'exec=dag', desc: 'Multi-subtask DAG execution', axis: 'exec' },
+        { token: 'verify=quick', desc: 'Lightweight completion verification', axis: 'verify' },
+        { token: 'verify=strict', desc: 'Strict verification before completion', axis: 'verify' },
+      ];
+      const lastSpace = argPrefix.lastIndexOf(' ');
+      const leading = lastSpace >= 0 ? argPrefix.slice(0, lastSpace + 1) : '';
+      const tokenQuery = (lastSpace >= 0 ? argPrefix.slice(lastSpace + 1) : argPrefix).toLowerCase();
+      const usedTokens = leading
+        .trim()
+        .split(/\s+/u)
+        .filter(Boolean)
+        .map((t) => t.toLowerCase());
+      const usedAxes = new Set<string>();
+      for (const tok of usedTokens) {
+        if (tok === 'simple' || tok === 'medium' || tok === 'complex' || tok.startsWith('tier=')) {
+          usedAxes.add('tier');
+        } else if (tok.startsWith('plan=')) {
+          usedAxes.add('plan');
+        } else if (tok.startsWith('exec=')) {
+          usedAxes.add('exec');
+        } else if (tok.startsWith('verify=')) {
+          usedAxes.add('verify');
+        }
+      }
+      const candidates = policyOptions
+        .filter((opt) => !usedAxes.has(opt.axis))
+        .filter((opt) => !tokenQuery || opt.token.includes(tokenQuery))
+        .map((opt) => ({
+          value: `${leading}${opt.token}`,
+          label: opt.token,
+          description: opt.desc,
+        }));
+      return candidates.length > 0 ? candidates : null;
+    }
+    if (hasTaskContext && cmdName === 'status') {
+      if (argPrefix.includes(' ')) return null;
+      const statuses =
+        sources.activeTask?.allowedNextStatuses && sources.activeTask.allowedNextStatuses.length > 0
+          ? sources.activeTask.allowedNextStatuses
+          : TASK_STATUSES;
+      const targetCode = sources.activeTask?.code ?? sources.inboxSelectedHandoff?.taskCode;
+      return filterItems(
+        statuses.map((st) => ({
+          value: st,
+          label: st,
+          description: targetCode ? `Transition ${targetCode} → ${st}` : `Transition current task → ${st}`,
+        })),
+      );
+    }
+    if (hasTaskContext && cmdName === 'resume') {
+      if (argPrefix.includes(' ')) return null;
+      return filterItems([
+        {
+          value: '--retry-failed',
+          label: '--retry-failed',
+          description: 'Reset failed subtasks and continue from breakpoint',
+        },
+      ]);
     }
     return null;
   }

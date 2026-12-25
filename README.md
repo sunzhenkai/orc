@@ -104,6 +104,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
 | `$think [off\|low\|medium\|high]` / `$perm [readonly\|ask\|auto]` / `$output [standard\|minimal]` | Switch reasoning effort, tool permission mode, and reply output mode (`standard` default vs `minimal` key facts / decisions / questions & choices) live |
 | `$promote` · `$plan [show]` · `$revise` · `$approve` · `$split` · `$subtasks` · `$assign` · `$run` · `$attach` · `$done` · `$back` · `$retry` · `$logs` | Contextual Task/DAG manual controls (auto-surfaced in Orchestrator/Task mode; normally driven automatically by Orchestrator) |
+| `$archive` · `$pause` · `$resume` · `$complete` · `$cancel` · `$rename` · `$show` · `$policy` · `$status` · `$ack` | Current-task shorthands (omits `$task`; auto-surfaced only inside a task context or `Ctrl+N` Task Inbox and strictly bound to the active/selected task) |
 | `$context [list\|on\|off]` / `$prompt <name> [args]` / `$doctor` | Inspect workspace context/skills/prompts and run diagnostics |
 | `$expand` / `$clear` / `$help` / `$exit` | Toggle detail/todo expansion, clear feed, help, quit |
 
