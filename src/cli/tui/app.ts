@@ -143,6 +143,11 @@ import {
   type TaskSidebarState,
 } from './components/task-sidebar.js';
 import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety.js';
+import {
+  DISABLE_MOUSE_TRACKING_SEQ,
+  ENABLE_MOUSE_TRACKING_SEQ,
+  isMouseInputSequence,
+} from './mouse.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
 import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
 
@@ -598,6 +603,7 @@ export class OrcTuiController {
   private backgroundUnsubscribe: (() => void) | undefined;
   private handoffUnsubscribe: (() => void) | undefined;
   private activeOverlay: OverlayHandle | undefined;
+  private mouseTrackingEnabled = false;
   private exitResolve: (() => void) | undefined;
   private closed = false;
   private readonly herdr: HerdrAgentReporter;
@@ -1625,6 +1631,12 @@ export class OrcTuiController {
         return undefined;
       }
 
+      // Only TaskInboxOverlayComponent opts into mouse tracking; swallow stray/late mouse
+      // sequences everywhere else (e.g., queued right as the inbox overlay closed or switched).
+      if (!this.activeInboxOverlay && isMouseInputSequence(data)) {
+        return { consume: true };
+      }
+
       // Let active modal overlays handle all input themselves
       if (this.tui.hasOverlay()) {
         return undefined;
@@ -2219,7 +2231,14 @@ export class OrcTuiController {
     this.tui.requestRender();
   }
 
+  private setMouseTrackingEnabled(enabled: boolean): void {
+    if (this.mouseTrackingEnabled === enabled) return;
+    this.mouseTrackingEnabled = enabled;
+    this.tui.terminal.write(enabled ? ENABLE_MOUSE_TRACKING_SEQ : DISABLE_MOUSE_TRACKING_SEQ);
+  }
+
   private closeOverlay(): void {
+    this.setMouseTrackingEnabled(false);
     this.activeBoardOverlay = undefined;
     this.activeInboxOverlay = undefined;
     if (this.activeOverlay) {
@@ -2512,6 +2531,7 @@ export class OrcTuiController {
     );
     this.openOverlay(overlay, '92%', { maxHeightPct: 88, minWidth: 64 });
     this.activeInboxOverlay = overlay;
+    this.setMouseTrackingEnabled(true);
   }
 
   private recordInboxHistory(entry: string): void {
@@ -8766,11 +8786,22 @@ export class OrcTuiController {
       const onSignal = () => {
         this.stop();
       };
+      const onExit = () => {
+        if (!this.mouseTrackingEnabled) return;
+        this.mouseTrackingEnabled = false;
+        try {
+          this.tui.terminal.write(DISABLE_MOUSE_TRACKING_SEQ);
+        } catch {
+          // Ignore stdout write errors during exit
+        }
+      };
       process.on('SIGTERM', onSignal);
       process.on('SIGHUP', onSignal);
+      process.on('exit', onExit);
       this.signalCleanup = () => {
         process.off('SIGTERM', onSignal);
         process.off('SIGHUP', onSignal);
+        process.off('exit', onExit);
       };
       this.herdr.start({
         sessionId: this.currentSessionId(),
@@ -8813,6 +8844,7 @@ export class OrcTuiController {
       void this.ipcServer.close();
       this.ipcServer = undefined;
     }
+    this.setMouseTrackingEnabled(false);
     this.tui.terminal.setProgress(false);
     this.tui.stop();
     this.exitResolve?.();

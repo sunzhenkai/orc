@@ -1,0 +1,92 @@
+/**
+ * Terminal mouse tracking protocol helpers (SGR 1006 + X10 1000 fallback).
+ * Scoped strictly to overlays that opt into mouse wheel scrolling so main-screen
+ * native scrollback and click-drag text selection stay untouched.
+ */
+
+export const ENABLE_MOUSE_TRACKING_SEQ = '\x1b[?1000h\x1b[?1006h';
+export const DISABLE_MOUSE_TRACKING_SEQ = '\x1b[?1006l\x1b[?1000l';
+export const MOUSE_WHEEL_SCROLL_LINES = 3;
+
+export type MouseInputKind =
+  | 'wheel_up'
+  | 'wheel_down'
+  | 'wheel_left'
+  | 'wheel_right'
+  | 'other';
+
+export interface ParsedMouseInput {
+  readonly kind: MouseInputKind;
+  readonly buttonCode: number;
+  readonly col: number;
+  readonly row: number;
+  readonly release: boolean;
+}
+
+// SGR extended mouse sequence: CSI < Cb ; Cx ; Cy M (press) or m (release)
+// eslint-disable-next-line no-control-regex
+const SGR_MOUSE_REGEX = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/u;
+
+function classifyMouseButton(cb: number, release: boolean): MouseInputKind {
+  // Wheel events set bit 6 (64), clear bit 7 (128: buttons 8-11) and bit 5 (32: motion),
+  // and arrive as press ('M') events rather than release ('m').
+  if (!release && (cb & 224) === 64) {
+    switch (cb & 3) {
+      case 0:
+        return 'wheel_up';
+      case 1:
+        return 'wheel_down';
+      case 2:
+        return 'wheel_left';
+      case 3:
+        return 'wheel_right';
+    }
+  }
+  return 'other';
+}
+
+/**
+ * Parses a single stdin sequence emitted by pi-tui's `StdinBuffer` as a mouse event.
+ * Supports SGR 1006 (`\x1b[<Cb;Cx;Cy[Mm]`) and legacy X10 (`\x1b[M` + 3 chars).
+ * Returns `null` for non-mouse input.
+ */
+export function parseMouseInput(data: string): ParsedMouseInput | null {
+  if (!data.startsWith('\x1b[')) return null;
+
+  const sgr = SGR_MOUSE_REGEX.exec(data);
+  if (sgr) {
+    const buttonCode = Number.parseInt(sgr[1]!, 10);
+    const col = Number.parseInt(sgr[2]!, 10);
+    const row = Number.parseInt(sgr[3]!, 10);
+    const release = sgr[4] === 'm';
+    return {
+      kind: classifyMouseButton(buttonCode, release),
+      buttonCode,
+      col,
+      row,
+      release,
+    };
+  }
+
+  // Legacy X10 mouse sequence: ESC [ M Cb Cx Cy (each encoded as value + 32)
+  if (data.startsWith('\x1b[M') && data.length === 6) {
+    const buttonCode = data.charCodeAt(3) - 32;
+    const col = data.charCodeAt(4) - 32;
+    const row = data.charCodeAt(5) - 32;
+    if (buttonCode >= 0) {
+      return {
+        kind: classifyMouseButton(buttonCode, false),
+        buttonCode,
+        col,
+        row,
+        release: (buttonCode & 3) === 3 && (buttonCode & 64) === 0,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function isMouseInputSequence(data: string): boolean {
+  return parseMouseInput(data) !== null;
+}
