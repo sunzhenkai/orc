@@ -47,6 +47,7 @@ async function startInteractiveConsole(
   app: OrcApp,
   options: ReplOptions & { readonly plain?: boolean },
 ): Promise<void> {
+  app.recoverStaleRuns();
   const useTui =
     !options.plain &&
     process.env['ORC_PLAIN_REPL'] !== '1' &&
@@ -66,12 +67,38 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .version('0.1.0')
     .enablePositionalOptions();
 
-  async function withApp<T>(fn: (app: OrcApp) => Promise<T>): Promise<T> {
+  async function withApp<T>(
+    fn: (app: OrcApp) => Promise<T>,
+    options: { readonly handleSignals?: boolean } = {},
+  ): Promise<T> {
     const app = appFactory();
+    const handleSignals = options.handleSignals !== false;
+    let shuttingDown = false;
+    const onSignal = (sig: NodeJS.Signals) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      const code = sig === 'SIGINT' ? 130 : 143;
+      void app
+        .close()
+        .catch(() => {})
+        .finally(() => {
+          process.exit(code);
+        });
+    };
+    if (handleSignals) {
+      process.once('SIGINT', onSignal);
+      process.once('SIGTERM', onSignal);
+    }
     try {
       return await fn(app);
     } finally {
-      await app.close();
+      if (handleSignals) {
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+      }
+      if (!shuttingDown) {
+        await app.close();
+      }
     }
   }
 
@@ -108,7 +135,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.thinking ? { showThinking: true } : {}),
           ...(opts.plain ? { plain: true } : {}),
         });
-      });
+      }, { handleSignals: false });
     });
 
   // ---- chat ----

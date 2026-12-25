@@ -1,9 +1,15 @@
+import crypto from 'node:crypto';
 import type { HarnessEvent, HarnessLivenessInfo, HarnessPlanEntry } from 'harnix';
 import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
 } from '../adapters/harnix/bridge.js';
-import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  LEASE_HEARTBEAT_INTERVAL_MS,
+  LEASE_STALE_TTL_MS,
+  TaskLeaseConflictError,
+  type SqliteStore,
+} from '../adapters/storage/sqlite-store.js';
 import { ConcurrencySemaphore } from '../domain/concurrency.js';
 import {
   assessOrchestratorInput,
@@ -97,6 +103,8 @@ function buildPermissionDenialRecoveryPrompt(
 
 export interface BackgroundTaskServiceOptions {
   readonly healthInspectCooldownMs?: number;
+  readonly instanceToken?: string;
+  readonly staleLeaseTtlMs?: number;
 }
 
 export interface BackgroundTaskLiveTool {
@@ -287,6 +295,8 @@ interface ActiveBackgroundTaskJob {
   readonly sessionId: string;
   readonly mode: 'turn' | 'run_task';
   readonly controller: AbortController;
+  readonly leaseToken: string;
+  leaseHeartbeatTimer?: ReturnType<typeof setInterval> | undefined;
   readonly startedAt: number;
   lastActivityAt: number;
   userInput: string;
@@ -525,6 +535,8 @@ export class BackgroundTaskService {
   private readonly listeners = new Set<(event: BackgroundTaskEvent) => void>();
   private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
   private readonly healthInspectCooldownMs: number;
+  private readonly instanceToken: string;
+  private readonly staleLeaseTtlMs: number;
 
   constructor(
     private readonly store: SqliteStore,
@@ -542,6 +554,56 @@ export class BackgroundTaskService {
   ) {
     this.healthInspectCooldownMs =
       options.healthInspectCooldownMs ?? DEFAULT_HEALTH_INSPECT_COOLDOWN_MS;
+    this.instanceToken =
+      options.instanceToken ?? `bginst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+  }
+
+  getActiveTaskIds(): ReadonlySet<string> {
+    return new Set(this.activeJobs.keys());
+  }
+
+  private acquireJobLease(task: Task): {
+    readonly leaseToken: string;
+    readonly heartbeatTimer: ReturnType<typeof setInterval>;
+  } {
+    const leaseToken = `${this.instanceToken}:bg:${crypto.randomUUID().slice(0, 8)}`;
+    const res = this.store.acquireTaskLease(
+      task.id,
+      process.pid,
+      leaseToken,
+      this.staleLeaseTtlMs,
+    );
+    if (!res.acquired) {
+      throw new TaskLeaseConflictError({
+        taskId: task.id,
+        taskCode: task.code,
+        ...(res.holderPid !== undefined ? { holderPid: res.holderPid } : {}),
+        ...(res.holderToken ? { holderToken: res.holderToken } : {}),
+        ...(res.heartbeatAt ? { heartbeatAt: res.heartbeatAt } : {}),
+      });
+    }
+    const heartbeatTimer = setInterval(() => {
+      try {
+        this.store.heartbeatTaskLease(task.id, leaseToken);
+      } catch {
+        // Ignore if store closed during shutdown
+      }
+    }, LEASE_HEARTBEAT_INTERVAL_MS);
+    heartbeatTimer.unref?.();
+    return { leaseToken, heartbeatTimer };
+  }
+
+  private releaseJobLease(job: ActiveBackgroundTaskJob): void {
+    if (job.leaseHeartbeatTimer) {
+      clearInterval(job.leaseHeartbeatTimer);
+      job.leaseHeartbeatTimer = undefined;
+    }
+    try {
+      this.store.releaseTaskLease(job.taskId, job.leaseToken);
+    } catch {
+      // Ignore if store closed during shutdown
+    }
   }
 
   private maybeTriggerHealthInspection(
@@ -1009,7 +1071,14 @@ export class BackgroundTaskService {
       };
     }
 
-    task = this.enterInitialRunningState(task);
+    const acquiredLease = this.acquireJobLease(task);
+    try {
+      task = this.enterInitialRunningState(task);
+    } catch (err) {
+      clearInterval(acquiredLease.heartbeatTimer);
+      this.store.releaseTaskLease(task.id, acquiredLease.leaseToken);
+      throw err;
+    }
     const controller = new AbortController();
     const initialTurn: QueuedFollowUpTurn = {
       input: cleanInput,
@@ -1037,6 +1106,8 @@ export class BackgroundTaskService {
       sessionId: task.orchestratorSessionId,
       mode: 'turn',
       controller,
+      leaseToken: acquiredLease.leaseToken,
+      leaseHeartbeatTimer: acquiredLease.heartbeatTimer,
       startedAt: now,
       lastActivityAt: now,
       userInput: displayInput,
@@ -1541,6 +1612,7 @@ export class BackgroundTaskService {
         if (this.activeJobs.get(task.id) === job) {
           this.activeJobs.delete(task.id);
         }
+        this.releaseJobLease(job);
         const pendingFollowUps = job.followUpQueue.splice(0);
         let droppedFollowUps: readonly string[] | undefined;
         if (
@@ -1670,6 +1742,7 @@ export class BackgroundTaskService {
 
     this.handoffs?.dismissForTask(task.id);
 
+    const acquiredLease = this.acquireJobLease(task);
     const controller = new AbortController();
     const runNow = Date.now();
     const job: ActiveBackgroundTaskJob = {
@@ -1678,6 +1751,8 @@ export class BackgroundTaskService {
       sessionId: task.orchestratorSessionId,
       mode: 'run_task',
       controller,
+      leaseToken: acquiredLease.leaseToken,
+      leaseHeartbeatTimer: acquiredLease.heartbeatTimer,
       startedAt: runNow,
       lastActivityAt: runNow,
       userInput: `$run ${task.code}`,
@@ -1738,6 +1813,7 @@ export class BackgroundTaskService {
             ? { enterVerifying: options.enterVerifying }
             : {}),
           signal: controller.signal,
+          leaseToken: job.leaseToken,
           ...(wrappedAsk ? { onAskPermission: wrappedAsk } : {}),
           onDirectEvent: (ev) => {
             if (job.deleted) return;
@@ -1906,6 +1982,7 @@ export class BackgroundTaskService {
         if (this.activeJobs.get(task.id) === job) {
           this.activeJobs.delete(task.id);
         }
+        this.releaseJobLease(job);
         const pendingFollowUps = job.followUpQueue.splice(0);
         let droppedFollowUps: readonly string[] | undefined;
         if (
@@ -2113,6 +2190,7 @@ export class BackgroundTaskService {
       job.archived = true;
       droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
       this.activeJobs.delete(task.id);
+      this.releaseJobLease(job);
       job.controller.abort();
       this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
     }
@@ -2176,6 +2254,7 @@ export class BackgroundTaskService {
       job.deleted = true;
       droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
       this.activeJobs.delete(task.id);
+      this.releaseJobLease(job);
       job.controller.abort();
       this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
     }
@@ -2217,6 +2296,7 @@ export class BackgroundTaskService {
       job.suspectedStuck = false;
       job.stream.suspectedStuck = false;
       droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
+      this.releaseJobLease(job);
       job.controller.abort();
       this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
     }
@@ -2301,6 +2381,7 @@ export class BackgroundTaskService {
     job.suspectedStuck = false;
     job.stream.suspectedStuck = false;
     const droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
+    this.releaseJobLease(job);
     job.controller.abort();
     void this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
     this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
