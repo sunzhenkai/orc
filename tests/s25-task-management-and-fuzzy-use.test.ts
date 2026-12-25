@@ -303,6 +303,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
 
       // Launch 2 concurrent background tasks (P-1 lnv, P-2 mbp)
       await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
+      await waitFor(() => askedCount === 1 && ctrl.getPendingApprovalCount() === 1);
       await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
       await waitFor(() => askedCount === 2 && ctrl.getPendingApprovalCount() === 2);
 
@@ -570,17 +571,17 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       expect(pruneJson.count).toBe(1);
       expect(pruneJson.deleted[0]?.code).toBe('P-2');
 
-      // `orc task abort 迁移` rejects unarchived P-1; archiving first then deleting succeeds!
+      // `orc task rm P-1 --yes` rejects unarchived P-1; archiving first then deleting by exact code + --yes succeeds!
       await expect(
-        cli.parseAsync(['node', 'orc', 'task', 'abort', '迁移', '--json']),
+        cli.parseAsync(['node', 'orc', 'task', 'rm', 'P-1', '--yes', '--json']),
       ).rejects.toThrow(/Archive it first/u);
 
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'archive', '迁移', '--json']);
       stdoutChunks.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'abort', '迁移', '--json']);
-      const abortJson = JSON.parse(stdoutChunks.join('')) as { task: { code: string } };
-      expect(abortJson.task.code).toBe('P-1');
+      await cli.parseAsync(['node', 'orc', 'task', 'rm', 'P-1', '--yes', '--json']);
+      const rmJson = JSON.parse(stdoutChunks.join('')) as { task: { code: string } };
+      expect(rmJson.task.code).toBe('P-1');
 
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'list', '--include-archived', '--json']);
@@ -649,7 +650,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
         await waitTick();
         input.write('$task archive\n');
         await waitTick();
-        input.write('$task abort 模糊切换\n');
+        input.write(`$task rm ${replTarget.code}\n`);
         await waitTick();
         input.write('$exit\n');
         await replPromise;

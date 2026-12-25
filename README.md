@@ -92,6 +92,8 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 |---|---|
 | `Ctrl+T` | Show or hide the right Task Sidebar (persisted; auto-folds below 96 columns) |
 | `Ctrl+R` | Focus/unfocus the right Task Sidebar (`↑↓`/`Enter` or `1-9` switch, `p` pause, `a` archive, `v` plan, `u` clear focus; falls back to quick picker on narrow terminals) |
+| `Ctrl+N` | Open Task Inbox (`$inbox`) to review human-readable finished task summaries & dispose without leaving Main Session |
+| `Ctrl+X` | Return from any task or subtask session back to the Main Orchestrator session |
 | `Ctrl+K` | Switch work mode (`Chat` / `Orchestrator` / `Board`) |
 | `Ctrl+B` | Open or close interactive Mission Board (`1.Tasks` / `2.Todos` / `3.Workers` / `4.Archive` — time-sorted, foldable archive with resume & sole TUI delete gate) |
 | `Ctrl+G` | Open Agent picker (pinned saved presets + `native` / `pi` / one-click auto-sync & connect local ACP agents) |
@@ -99,7 +101,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `Ctrl+P` | Open 4-section Structured Plan reviewer (`[A]` approve / `[R]` revise) |
 | `Ctrl+O` | Expand or collapse thinking blocks, tool cards, shell outputs & multi-level Todo tree |
 | `Shift+Tab` | Cycle saved `agent + model + effort` presets in order (persisted; use `$think` for standalone effort) |
-| `Esc` | Close overlay or gracefully cancel active run (`AbortController`) |
+| `Esc` | Close overlay, cancel active foreground turn (`AbortController`), or pause focused running background task |
 | `$` | Mode-aware built-in command autocomplete (merges workspace prompts & ACP commands) |
 | `/` | Universal `/skill` autocomplete (works at line start or inline) |
 | `@role` / `@path` | Specialist role (`@council`, `@explorer`, `@oracle`, `@designer`, `@fixer`, `@orchestrator`) & fuzzy workspace file autocomplete |
@@ -116,25 +118,29 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$domain [list\|use <slug>\|new <slug> <name>]` | Switch or create isolated domains |
 | `$session [list\|use <id>\|new [title]]` / `$new [title]` | Browse, resume, or start conversation sessions (replaces `$sessions` + `$use`) |
 | `$ship` · `$shape` · `$fix` · `$epic` · `$research` | Quick complexity/intent-aware task launch presets (non-blocking background dispatch in all modes): fast clear delivery (`$ship`), read-only intent & option alignment first (`$shape`, write-gated), root-cause fix + strict regression (`$fix`), formal 4-section plan approval + DAG (`$epic`, write-gated until approved), and read-only research (`$research`) |
-| `$task [list [--archived\|--all]\|show\|use [query]\|exit\|new [--preset ...] [--tier ...]\|bg [--preset ...] <prompt>\|run [query] [--bg]\|pause\|resume [query] [:: <note>]\|archive [query]\|unarchive [query]\|archives\|complete\|cancel [query]\|rename\|policy\|status\|auto [on\|off]]` | Manage, inspect, switch, run, pause, resume (including archived), archive, cancel, or rename tasks (deletion is gated to `4.Archive`; also supported inside `Ctrl+N` Task Inbox targeting the selected task) |
+| `$task [list [--archived\|--all]\|show\|use [query]\|exit\|new [--preset ...] [--tier ...]\|bg [--preset ...] <prompt>\|run [query] [--bg]\|pause\|resume [query] [:: <note>]\|reply <code\|query> <prompt>\|ack [code\|all]\|inbox\|digest [code\|all]\|archive [query]\|unarchive [query]\|archives\|complete\|cancel [query]\|rename\|policy\|status\|auto [on\|off]]` | Manage, inspect, switch, run, pause, resume (including archived), reply, ack, digest, archive, cancel, or rename tasks (deletion is gated to `4.Archive`; also supported inside `Ctrl+N` Task Inbox targeting the selected task) |
+| `$inbox` / `$do [<code> <action\|prompt>]` / `$digest [code\|all] [:: <note>]` | Inspect pending background task handoff reports (`Ctrl+N`), dispose directly from Main Session, or digest summaries into Main Orchestrator |
 | `$agent [<preset>\|native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent or preset, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `$model [all\|refresh\|<id>]` | Select model & reasoning effort for the active agent (`Ctrl+L`) |
-| `$preset [list\|use <id>\|save <id>\|add <id> <spec> [--effort <level>]\|remove <id>\|move <id> <pos>\|next]` | Manage and switch saved `agent + model + effort` presets (`Shift+Tab`) |
+| `$preset [list\|use <id>\|save <id>\|add <id> <spec> [--effort <level>]\|remove <id>\|move <id> <pos>\|next]` | Manage and switch saved `agent + model + effort` presets (`Shift+Tab`; respected across TUI, plain REPL, and CLI) |
 | `$role [list\|set <role> <preset\|spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master (supports pinned presets) |
 | `$council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
-| `$review [uncommitted\|branch\|commit <sha>\|range <a..b>\|inspect\|probe\|prefs] [--engine builtin\|acp] [--agent <spec>] [--save]` | Run read-only code review (builtin `way2cr`-style 7-dimension P0–P3 review or ACP native `/review`·`/review-branch`·`/review-commit`·`/code-review`) |
+| `$review [uncommitted\|branch\|commit <sha>\|range <a..b>\|inspect\|probe\|prefs] [--engine builtin\|acp] [--agent <spec>] [--save [--save-dir <dir>]]` | Run read-only code review (builtin `way2cr`-style 7-dimension P0–P3 review or ACP native `/review`·`/review-branch`·`/review-commit`·`/code-review`; `--save` defaults to `~/.orc/reviews/<repo>/` so reviewed repos stay clean) |
 | `$provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
 | `$think [off\|low\|medium\|high]` / `$permission [readonly\|ask\|auto]` / `$output [standard\|minimal]` | Switch reasoning effort, tool permission mode, and reply output mode (`standard` default vs `minimal` key facts / decisions / questions & choices) live |
 | `$promote` · `$plan [show]` · `$revise` · `$approve` · `$split` · `$subtasks` · `$assign` · `$run` · `$attach` · `$done` · `$back` · `$retry` · `$logs` | Contextual Task/DAG manual controls (auto-surfaced in Orchestrator/Task mode; normally driven automatically by Orchestrator) |
 | `$archive` · `$pause` · `$resume` · `$complete` · `$cancel` · `$rename` · `$show` · `$policy` · `$status` · `$ack` | Current-task shorthands (omits `$task`; auto-surfaced only inside a task context or `Ctrl+N` Task Inbox and strictly bound to the active/selected task) |
-| `$context [list\|on\|off]` / `$prompt <name> [args]` / `$doctor` | Inspect workspace context/skills/prompts and run diagnostics |
-| `$expand` / `$clear` / `$help` / `$exit` | Toggle detail/todo expansion, clear feed, help, quit |
+| `$context [list\|on\|off]` / `$prompt <name> [args]` / `$doctor` | Inspect workspace context/skills/prompts and run diagnostics (also available in plain REPL and `orc doctor [--json]`) |
+| `$expand` / `$clear` / `$help` / `$exit` | Toggle detail/todo expansion, clear feed, help, quit (asks confirmation if background tasks are still running; plain REPL shares the `$` command parser, rejects unknown `$` commands, and supports `Ctrl+C` turn abort) |
 
 ## Scriptable CLI Subcommands
 
 Every subcommand supports `--json` for automation and piping:
 
 ```bash
+# Diagnostics & health checks
+orc doctor --json
+
 # Multi-domain management
 orc domain list
 orc domain create oss --name "Open Source" --cwd ~/projects --agent acp:opencode
@@ -189,7 +195,7 @@ orc task show W-1
 orc task rename W-1 "Add Redis token bucket rate limiter"
 orc task archive W-1        # stop background run if any & move to 4.Archive (preserves history)
 orc task unarchive W-1      # restore archived task to active list
-orc task rm W-1             # permanently delete an archived task (aliases: delete, del, abort)
+orc task rm W-1 --yes       # permanently delete an archived task by exact code (aliases: delete, del; --yes required in non-TTY)
 orc task prune              # remove archived completed & cancelled tasks (--all / --failed includes failed)
 ```
 

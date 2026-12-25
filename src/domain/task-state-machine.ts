@@ -399,6 +399,64 @@ export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
   return VALID_TASK_TRANSITIONS[from].includes(to);
 }
 
+/**
+ * Returns true when an error or AbortSignal indicates caller-initiated cancellation/abort
+ * rather than a genuine execution failure.
+ */
+export function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (rec.name === 'AbortError' || rec.code === 'CANCELLED') return true;
+  if (typeof rec.message === 'string' && /\b(aborted|cancelled by caller)\b/iu.test(rec.message)) {
+    return true;
+  }
+  return false;
+}
+
+export interface EmptyOrInterruptedTurnInput {
+  readonly stopReason?: string;
+  readonly replyContent: string;
+  readonly deniedPermissions?: readonly {
+    readonly toolName?: string;
+    readonly toolTitle?: string;
+    readonly reason?: string;
+  }[];
+  readonly hasProgress?: boolean;
+}
+
+/**
+ * Detects agent turns that ended interrupted (cancelled/error stopReason) or produced empty
+ * content without verifiable progress, preventing false-positive task/subtask completions.
+ */
+export function detectEmptyOrInterruptedTurn(
+  input: EmptyOrInterruptedTurnInput,
+): { readonly reason: string } | null {
+  const stop = input.stopReason?.trim().toLowerCase();
+  if (stop === 'cancelled') {
+    return { reason: 'Execution turn stopped early (stopReason=cancelled).' };
+  }
+  if (stop === 'error') {
+    return { reason: 'Execution turn ended with error (stopReason=error).' };
+  }
+  if (!input.replyContent.trim() && !input.hasProgress) {
+    const denied = input.deniedPermissions ?? [];
+    if (denied.length > 0) {
+      const summary = denied
+        .slice(0, 3)
+        .map((d) => d.toolTitle || d.toolName || d.reason || 'permission_denied')
+        .join(', ');
+      return {
+        reason: `Execution turn returned empty output after permission denial (${summary}).`,
+      };
+    }
+    return {
+      reason: 'Execution turn returned empty output without producing a verifiable result.',
+    };
+  }
+  return null;
+}
+
 export interface TaskTransitionContext {
   readonly hasApprovedPlan?: boolean;
   readonly hasPendingDraftPlan?: boolean;

@@ -154,7 +154,7 @@ export interface ReviewReport {
   readonly engine: ReviewEngine;
   readonly acpCommand?: string;
   readonly acpDiscoverySource?: AcpReviewDiscoverySource;
-  readonly status: 'complete' | 'partial' | 'error';
+  readonly status: 'complete' | 'partial' | 'empty' | 'error';
   readonly sessionId: string;
   readonly agentRef: string;
   readonly model?: string;
@@ -659,7 +659,9 @@ export function renderReviewSummaryMarkdown(
     `方案：\`${schemeParts.join(' / ')}\``,
   ];
 
-  if (report.structuredParsed || report.explicitNoFindings) {
+  if (report.status === 'empty') {
+    lines.push('结论：审查引擎未返回任何输出（empty）');
+  } else if (report.structuredParsed || report.explicitNoFindings) {
     lines.push(`结论：${tallyLine}`);
   } else {
     lines.push('结论：原文审查报告（未解析为结构化 P0~P3 JSON，请直接查看下方全文）');
@@ -718,6 +720,18 @@ function codeBlockLines(code: string): string[] {
   return [fence, code.trimEnd(), fence, ''];
 }
 
+function yamlScalar(value: string): string {
+  if (!value) return '""';
+  if (/[:#[\]{}&*!|>'"%@`,?\r\n]/u.test(value) || /^\s|\s$/u.test(value)) {
+    return JSON.stringify(value);
+  }
+  return value;
+}
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\|/gu, '\\|').replace(/\r?\n/gu, ' ');
+}
+
 export function renderReviewFullMarkdown(report: ReviewReport): string {
   const counts = report.summary.counts;
   const tallyLine = REVIEW_PRIORITIES.filter(
@@ -728,20 +742,20 @@ export function renderReviewFullMarkdown(report: ReviewReport): string {
 
   const lines: string[] = [
     '---',
-    `repo: ${report.meta.repo}`,
-    `mode: ${report.meta.mode}`,
-    `date: ${report.meta.date}`,
-    `change_name: ${report.meta.changeName}`,
-    `branch: ${report.meta.branch}`,
-    `commit: ${report.meta.commit ?? ''}`,
-    `from: ${report.meta.from ?? ''}`,
-    `to: ${report.meta.to ?? ''}`,
-    `engine: ${report.engine}`,
-    `acp_command: ${report.acpCommand ?? ''}`,
-    `agent: ${report.agentRef}`,
-    `model: ${report.model ?? ''}`,
-    `session_id: ${report.sessionId}`,
-    `status: ${report.status}`,
+    `repo: ${yamlScalar(report.meta.repo)}`,
+    `mode: ${yamlScalar(report.meta.mode)}`,
+    `date: ${yamlScalar(report.meta.date)}`,
+    `change_name: ${yamlScalar(report.meta.changeName)}`,
+    `branch: ${yamlScalar(report.meta.branch)}`,
+    `commit: ${yamlScalar(report.meta.commit ?? '')}`,
+    `from: ${yamlScalar(report.meta.from ?? '')}`,
+    `to: ${yamlScalar(report.meta.to ?? '')}`,
+    `engine: ${yamlScalar(report.engine)}`,
+    `acp_command: ${yamlScalar(report.acpCommand ?? '')}`,
+    `agent: ${yamlScalar(report.agentRef)}`,
+    `model: ${yamlScalar(report.model ?? '')}`,
+    `session_id: ${yamlScalar(report.sessionId)}`,
+    `status: ${yamlScalar(report.status)}`,
     '---',
     '',
     `# Code Review · ${report.meta.changeName}`,
@@ -811,7 +825,7 @@ export function renderReviewFullMarkdown(report: ReviewReport): string {
   } else if (report.rawOutput.trim()) {
     lines.push(report.rawOutput.trim(), '');
   } else {
-    lines.push('No findings.', '');
+    lines.push('No output returned by review engine.', '');
   }
 
   if (report.warnings.length > 0) {
@@ -832,21 +846,35 @@ export function updateReviewIndexMarkdown(
     '| 日期 | change | 仓库 | 范围 | 引擎 | P0 | P1 | P2 | P3 | 文档 |',
     '|------|--------|------|------|------|----|----|----|----|------|',
   ];
-  const engineCell = report.acpCommand ? `${report.engine}(${report.acpCommand})` : report.engine;
+  const statusMark = report.status === 'empty' || report.status === 'error' ? ' ⚠' : '';
+  const engineCell = escapeMarkdownCell(
+    `${report.acpCommand ? `${report.engine}(${report.acpCommand})` : report.engine}${statusMark}`,
+  );
   const c = report.summary.counts;
-  const row = `| ${report.meta.date} | ${report.meta.changeName} | \`${report.meta.repo}\` | ${report.meta.mode} | ${engineCell} | ${c.P0} | ${c.P1} | ${c.P2} | ${c.P3} | [${report.meta.changeName}](${docRel}) |`;
+  const safeChange = escapeMarkdownCell(report.meta.changeName);
+  const safeRepo = escapeMarkdownCell(report.meta.repo);
+  const row = `| ${report.meta.date} | ${safeChange} | \`${safeRepo}\` | ${report.meta.mode} | ${engineCell} | ${c.P0} | ${c.P1} | ${c.P2} | ${c.P3} | [${safeChange}](${docRel}) |`;
 
   if (!existingContent) {
     return `${[...headerLines, row].join('\n')}\n`;
   }
-  const key = `| ${report.meta.date} | ${report.meta.changeName} |`;
-  const kept = existingContent
-    .split(/\r?\n/u)
-    .filter((ln) => ln.trim().length > 0 && !ln.startsWith(key));
-  if (kept.length < 3) {
+  const existingLines = existingContent.split(/\r?\n/u);
+  while (existingLines.length > 0 && existingLines[existingLines.length - 1] === '') {
+    existingLines.pop();
+  }
+  const hasTable = existingLines.some((ln) => ln.startsWith('|---'));
+  if (!hasTable) {
     return `${[...headerLines, row].join('\n')}\n`;
   }
-  return `${[...kept, row].join('\n')}\n`;
+  const docLinkNeedle = `(${docRel})`;
+  const existingIdx = existingLines.findIndex(
+    (ln) => ln.startsWith('| ') && ln.includes(docLinkNeedle),
+  );
+  if (existingIdx >= 0) {
+    existingLines[existingIdx] = row;
+    return `${existingLines.join('\n')}\n`;
+  }
+  return `${[...existingLines, row].join('\n')}\n`;
 }
 
 export function buildBuiltinReviewPrompts(

@@ -43,7 +43,9 @@ import {
   ReviewEmptyScopeError,
 } from '../../app/review-service.js';
 import {
+  composeQuickReplySubmission,
   formatQuickActionsCompact,
+  parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
 } from '../../app/task-handoff-service.js';
 import {
@@ -80,6 +82,7 @@ import {
   formatTaskPolicyCompact,
   formatTaskPresetBadge,
   getTaskLaunchPreset,
+  isTaskWorkspaceWriteGated,
   parseBindingSpec,
   parsePresetLaunchArgs,
   parsePresetReference,
@@ -239,6 +242,7 @@ export interface BusySubmissionContext {
   readonly configuredAcpIds?: ReadonlySet<string>;
   readonly presetIds?: ReadonlySet<string>;
   readonly hasActiveTask?: boolean;
+  readonly activeTaskCode?: string;
 }
 
 function splitQuotedArgs(raw: string): string[] {
@@ -580,7 +584,7 @@ export function classifyBusySubmission(
             reason: 'Switching or creating sessions is unavailable while a turn is running.',
           };
 
-    case 'task':
+    case 'task': {
       if (
         rest === 'list' ||
         rest.startsWith('list ') ||
@@ -588,7 +592,9 @@ export function classifyBusySubmission(
         rest.startsWith('show ') ||
         rest === 'inbox' ||
         rest === 'ack' ||
-        rest.startsWith('ack ')
+        rest.startsWith('ack ') ||
+        rest === 'bg' ||
+        rest.startsWith('bg ')
       ) {
         return { kind: 'immediate', affectsNextTurn: false };
       }
@@ -598,11 +604,31 @@ export function classifyBusySubmission(
       if (rest === 'auto' || rest.startsWith('auto ')) {
         return { kind: 'immediate', affectsNextTurn: rest.startsWith('auto ') };
       }
+      const sp = rest.indexOf(' ');
+      const taskSub = (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
+      const taskSubRest = sp >= 0 ? rest.slice(sp + 1).trim() : '';
+      if (
+        (taskSub === 'pause' ||
+          taskSub === 'cancel' ||
+          taskSub === 'archive' ||
+          taskSub === 'resume' ||
+          taskSub === 'reply') &&
+        taskSubRest.length > 0
+      ) {
+        const firstTarget = taskSubRest.split(/\s+/u)[0] ?? '';
+        const targetsActive =
+          Boolean(ctx.activeTaskCode) &&
+          firstTarget.toLowerCase() === ctx.activeTaskCode!.toLowerCase();
+        if (!targetsActive) {
+          return { kind: 'immediate', affectsNextTurn: false };
+        }
+      }
       return {
         kind: 'blocked',
         command: '$task',
-        reason: 'Switching or mutating tasks is unavailable while a turn is running.',
+        reason: 'Switching or mutating the active task is unavailable while a turn is running.',
       };
+    }
 
     case 'clear':
       return {
@@ -726,6 +752,8 @@ export class OrcTuiController {
   private injectWorkspaceContext: boolean;
   private expandDetails: boolean;
   private ipcServer: OrcIpcServer | undefined;
+  private ipcServerStartPromise: Promise<OrcIpcServer> | undefined;
+  private ipcClosePromise: Promise<void> | undefined;
   private activeBoardOverlay: BoardOverlayComponent | undefined;
   private activeInboxOverlay: TaskInboxOverlayComponent | undefined;
 
@@ -746,6 +774,7 @@ export class OrcTuiController {
   private spinnerTick = 0;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
   private lastCtrlCAt = 0;
+  private pendingExitConfirmAt = 0;
   private readonly queuedInputs: string[] = [];
   private queueDrainScheduled = false;
   private autoSummaryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -825,25 +854,17 @@ export class OrcTuiController {
     }
     this.bindingOverride = options.binding;
     if (!options.binding) {
-      const savedPresetId = app.agents.getActiveAgentPresetId();
-      const savedPreset = savedPresetId ? app.agents.getAgentPreset(savedPresetId) : undefined;
-      if (savedPreset && savedPreset.binding.harnessKind === harnixSettings.defaultKind) {
-        const targetMatches =
-          savedPreset.binding.harnessKind === 'acp'
-            ? harnixSettings.acp.defaultAgentId === savedPreset.binding.acpAgentId
-            : (savedPreset.binding.harnessKind === 'native'
-                ? harnixSettings.native.providerInstanceId
-                : harnixSettings.pi.providerInstanceId) === savedPreset.binding.providerId;
-        if (targetMatches && savedPreset.reasoningEffort === this.reasoningEffort) {
-          try {
-            app.agents.validatePresetUsable(savedPreset, this.domain);
-            this.bindingOverride = toAgentPresetBinding(savedPreset, {
-              permissionMode: this.permissionMode,
-            });
-            this.activePresetId = savedPreset.id;
-          } catch {
-            // Preset is no longer usable; fall back cleanly to persisted harnixSettings
-          }
+      const savedPreset = app.agents.getEffectiveActivePreset(harnixSettings);
+      if (savedPreset && savedPreset.reasoningEffort === this.reasoningEffort) {
+        try {
+          app.agents.validatePresetUsable(savedPreset, this.domain);
+          this.bindingOverride = toAgentPresetBinding(savedPreset, {
+            permissionMode: this.permissionMode,
+          });
+          this.activePresetId = savedPreset.id;
+        } catch {
+          // Preset is no longer usable; clear stale activePresetId and fall back cleanly
+          app.agents.setActiveAgentPresetId(null);
         }
       }
     }
@@ -1675,6 +1696,7 @@ export class OrcTuiController {
           .then((r) => r.discovered)
           .catch(() => this.discoveredAcpAgents),
       ]);
+      if (this.closed) return;
       this.workspaceSnapshot = workspace;
       this.discoveredAcpAgents = discovered;
       this.diagnosticsReport = this.app.diagnostics.inspect({
@@ -1685,8 +1707,21 @@ export class OrcTuiController {
       });
       this.refreshUi();
       this.scheduleActiveAcpModelWarmup();
-    } catch {
-      // Non-fatal background refresh
+    } catch (err) {
+      if (this.closed) return;
+      this.diagnosticsReport = {
+        items: [
+          {
+            severity: 'error',
+            category: 'workspace',
+            title: 'Workspace or diagnostics inspection failed',
+            detail: err instanceof Error ? err.message : String(err),
+          },
+        ],
+        readyAcpCount: 0,
+        readyProviderCount: 0,
+      };
+      this.refreshUi();
     }
   }
 
@@ -2191,7 +2226,7 @@ export class OrcTuiController {
         }
         const now = Date.now();
         if (now - this.lastCtrlCAt < 1500) {
-          this.stop();
+          this.requestGracefulExit('ctrl-c');
           return { consume: true };
         }
         this.lastCtrlCAt = now;
@@ -2274,27 +2309,57 @@ export class OrcTuiController {
       }
 
       if (matchesKey(data, 'ctrl+k')) {
-        if (!repeated && !this.busy) this.openModeSwitcher();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+K (mode switcher)');
+          } else {
+            this.openModeSwitcher();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+b')) {
-        if (!repeated && !this.busy) this.openBoardOverlay();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+B (Mission Board)');
+          } else {
+            this.openBoardOverlay();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+g')) {
-        if (!repeated && !this.busy) void this.openAgentPicker();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+G (agent picker)');
+          } else {
+            void this.openAgentPicker();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+l')) {
-        if (!repeated && !this.busy) void this.openModelPicker();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+L (model picker)');
+          } else {
+            void this.openModelPicker();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+p')) {
-        if (!repeated && !this.busy) this.openPlanViewer();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+P (plan reviewer)');
+          } else {
+            this.openPlanViewer();
+          }
+        }
         return { consume: true };
       }
 
@@ -2584,6 +2649,7 @@ export class OrcTuiController {
 
   private setPermissionMode(mode: PermissionMode): void {
     this.permissionMode = mode;
+    this.ipcServer?.clearSessionAllowedTiers();
     this.app.updateUiPreferences({ permissionMode: mode });
     if (this.bindingOverride) {
       this.bindingOverride = {
@@ -3199,6 +3265,20 @@ export class OrcTuiController {
     if (this.activeTask?.id === finished.task.id) {
       this.activeTask = finished.task;
     }
+    if (finished.droppedFollowUps && finished.droppedFollowUps.length > 0) {
+      const preview = finished.droppedFollowUps.map((q) => `• ${q}`).join('\n');
+      this.feed.addNotice(
+        'warn',
+        `任务 ${finished.task.code} ${finished.outcome === 'failed' ? '执行失败' : '已中止'}，${finished.droppedFollowUps.length} 条排队追加指令未执行`,
+        preview,
+      );
+      if (
+        this.activeTask?.id === finished.task.id &&
+        !this.composer.editor.getText().trim()
+      ) {
+        this.composer.editor.setText(finished.droppedFollowUps[0]!);
+      }
+    }
     this.syncWorkingIndicators();
     this.refreshUi();
     if (finished.outcome !== 'cancelled' && finished.handoff) {
@@ -3232,7 +3312,8 @@ export class OrcTuiController {
     const delayMs = Math.max(0, this.options.autoSummaryDebounceMs ?? 150);
     this.autoSummaryTimer = setTimeout(() => {
       this.autoSummaryTimer = undefined;
-      void this.runAutoSummaryIfEligible();
+      if (this.closed) return;
+      void this.runAutoSummaryIfEligible().catch(() => {});
     }, delayMs);
     this.autoSummaryTimer.unref?.();
   }
@@ -3596,10 +3677,14 @@ export class OrcTuiController {
 
         case 'complete': {
           const summary = stripOptionalLeadingSeparator(rest);
-          this.completeTaskInUi(target.code, summary, { keepFocus: true });
+          const res = this.completeTaskInUi(target.code, summary, { keepFocus: true });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${target.code}` });
+            overlay?.setFeedback(
+              res.ok
+                ? { level: 'ok', message: `已完成任务 ${res.task.code}` }
+                : { level: 'err', message: res.error },
+            );
           }
           return;
         }
@@ -4145,10 +4230,14 @@ export class OrcTuiController {
 
       case 'complete_task': {
         const overlay = this.activeInboxOverlay;
-        this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
+        const res = this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${action.taskCode}` });
+          overlay?.setFeedback(
+            res.ok
+              ? { level: 'ok', message: `已完成任务 ${res.task.code}` }
+              : { level: 'err', message: res.error },
+          );
         }
         return;
       }
@@ -4253,25 +4342,18 @@ export class OrcTuiController {
     }
   }
 
-  private resolveQuickActionToken(
+  private executeMultiReplyQuickActionsInUi(
+    handoff: TaskHandoffView,
     actions: readonly TaskQuickAction[],
-    rawToken: string,
-  ): TaskQuickAction | undefined {
-    const tok = rawToken.trim().toLowerCase();
-    if (!tok) return undefined;
-    const exact = actions.find((a) => a.id.toLowerCase() === tok);
-    if (exact) return exact;
-    if (tok === 'complete' || tok === 'd') return actions.find((a) => a.kind === 'complete');
-    if (tok === 'archive' || tok === 'a') return actions.find((a) => a.kind === 'archive');
-    if (tok === 'resume' || tok === 'r') return actions.find((a) => a.kind === 'resume');
-    if (tok === 'view' || tok === 'inspect' || tok === 'v') {
-      return actions.find((a) => a.kind === 'inspect');
-    }
-    if (tok === 'read' || tok === 'dismiss' || tok === 'm') {
-      return actions.find((a) => a.kind === 'dismiss');
-    }
-    if (tok === 'x') return actions.find((a) => a.kind === 'cancel');
-    return undefined;
+    extraNote?: string,
+  ): void {
+    const composed = composeQuickReplySubmission(actions, extraNote);
+    if (!composed) return;
+    void this.replyToTaskInBackground(handoff.taskCode, composed.prompt, {
+      actionId: composed.actionId,
+      actionLabel: composed.actionLabel,
+      source: 'do',
+    });
   }
 
   private executeQuickActionInUi(
@@ -4281,11 +4363,11 @@ export class OrcTuiController {
   ): void {
     switch (action.kind) {
       case 'reply': {
-        const prompt = (action.prompt ?? action.label).trim();
-        if (!prompt) return;
-        void this.replyToTaskInBackground(handoff.taskCode, prompt, {
-          actionId: action.id,
-          actionLabel: action.label,
+        const composed = composeQuickReplySubmission([action], options?.summaryOverride);
+        if (!composed) return;
+        void this.replyToTaskInBackground(handoff.taskCode, composed.prompt, {
+          actionId: composed.actionId,
+          actionLabel: composed.actionLabel,
           source: 'do',
         });
         return;
@@ -4349,7 +4431,29 @@ export class OrcTuiController {
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      `${handoffs.length} pending task(s) · Enter executes immediately`,
+      `${handoffs.length} pending task(s) · Tab/Space 多选 · Enter 执行`,
+      undefined,
+      undefined,
+      undefined,
+      {
+        canToggle: (item) => item.value.action.kind === 'reply',
+        getIncompatibleReason: (candidate, selected) => {
+          const first = selected[0];
+          if (first && first.value.handoff.id !== candidate.value.handoff.id) {
+            return `多选仅支持同一任务（当前已选 ${first.value.handoff.taskCode}），请先提交或按 Backspace 清空。`;
+          }
+          return undefined;
+        },
+        onSubmitMultiple: (pickedItems) => {
+          this.closeOverlay();
+          const first = pickedItems[0];
+          if (!first) return;
+          this.executeMultiReplyQuickActionsInUi(
+            first.value.handoff,
+            pickedItems.map((p) => p.value.action),
+          );
+        },
+      },
     );
     this.openOverlay(modal, '84%');
   }
@@ -4375,7 +4479,7 @@ export class OrcTuiController {
     const first = (spaceIdx >= 0 ? rest.slice(0, spaceIdx) : rest).trim();
     const tail = spaceIdx >= 0 ? rest.slice(spaceIdx + 1).trim() : '';
 
-    // Check if first token matches a pending task code (e.g. `$do P-2 1` / `$do P-2 done`)
+    // Check if first token matches a pending task code (e.g. `$do P-2 1` / `$do P-2 1,2` / `$do P-2 done`)
     const matchedHandoff = pending.find(
       (h) => h.taskCode.toLowerCase() === first.toLowerCase(),
     );
@@ -4386,14 +4490,24 @@ export class OrcTuiController {
         this.openQuickDispositionPicker([matchedHandoff]);
         return;
       }
-      const tailSpace = tail.indexOf(' ');
-      const actionTok = (tailSpace >= 0 ? tail.slice(0, tailSpace) : tail).trim();
-      const actionRest = tailSpace >= 0 ? tail.slice(tailSpace + 1).trim() : '';
-      const matchedAction = this.resolveQuickActionToken(actions, actionTok);
-      if (matchedAction) {
-        this.executeQuickActionInUi(matchedHandoff, matchedAction, {
-          ...(actionRest ? { summaryOverride: actionRest } : {}),
+      const parsed = parseQuickActionSelectionSpec(actions, tail);
+      if (parsed.kind === 'multi_reply') {
+        this.executeMultiReplyQuickActionsInUi(matchedHandoff, parsed.actions, parsed.extraNote);
+        return;
+      }
+      if (parsed.kind === 'single') {
+        this.executeQuickActionInUi(matchedHandoff, parsed.action, {
+          ...(parsed.rest ? { summaryOverride: parsed.rest } : {}),
         });
+        return;
+      }
+      if (parsed.kind === 'error') {
+        this.feed.addNotice(
+          'warn',
+          parsed.message,
+          `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${matchedHandoff.taskCode} <回复内容>`,
+        );
+        this.refreshUi();
         return;
       }
       // Freeform text after task code (e.g. `$do P-2 先不推，改下文案`) -> direct background reply
@@ -4401,18 +4515,31 @@ export class OrcTuiController {
       return;
     }
 
-    // Shorthand without task code when exactly 1 pending task exists (e.g. `$do 1`, `$do done`)
+    // Shorthand without task code when exactly 1 pending task exists (e.g. `$do 1`, `$do 1,2`, `$do done`)
     if (pending.length === 1) {
       const only = pending[0]!;
       const actions = resolveEffectiveQuickActions(only);
-      const matchedAction = this.resolveQuickActionToken(actions, first);
-      if (matchedAction) {
-        this.executeQuickActionInUi(only, matchedAction, {
-          ...(tail ? { summaryOverride: tail } : {}),
+      const parsed = parseQuickActionSelectionSpec(actions, rest);
+      if (parsed.kind === 'multi_reply') {
+        this.executeMultiReplyQuickActionsInUi(only, parsed.actions, parsed.extraNote);
+        return;
+      }
+      if (parsed.kind === 'single') {
+        this.executeQuickActionInUi(only, parsed.action, {
+          ...(parsed.rest ? { summaryOverride: parsed.rest } : {}),
         });
         return;
       }
-      // Allow shorthand `$do <freeform reply>` only? Keep explicit safety: warn with available actions
+      if (parsed.kind === 'error') {
+        this.feed.addNotice(
+          'warn',
+          parsed.message,
+          `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${only.taskCode} <回复内容>`,
+        );
+        this.refreshUi();
+        return;
+      }
+      // Keep explicit safety: warn with available actions
       this.feed.addNotice(
         'warn',
         `未识别的快捷处置 '${first}'（当前待处置：${only.taskCode}）`,
@@ -4435,7 +4562,7 @@ export class OrcTuiController {
     taskRef: string,
     verificationSummary?: string,
     options?: { readonly keepFocus?: boolean },
-  ): void {
+  ): { readonly ok: true; readonly task: Task } | { readonly ok: false; readonly error: string } {
     try {
       const completed = this.app.handoffs.completeTaskFromMain(taskRef, {
         ...(verificationSummary ? { verificationSummary } : {}),
@@ -4457,9 +4584,12 @@ export class OrcTuiController {
         { taskWindowBody: taskBody },
       );
       this.refreshUi();
+      return { ok: true, task: completed };
     } catch (err) {
-      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      this.feed.addNotice('err', message);
       this.refreshUi();
+      return { ok: false, error: message };
     }
   }
 
@@ -4562,83 +4692,122 @@ export class OrcTuiController {
 
   // ---- Mode Switcher, Board Overlay & Live Process Control ----
 
-  private async ensureIpcServer(): Promise<OrcIpcServer> {
-    if (!this.ipcServer) {
-      const resolveScopedPrompt = (scope?: IpcContextScope): InteractivePermissionPrompt => {
-        if (scope?.taskId || scope?.taskCode) {
-          const scopedTask = scope.taskId
-            ? this.app.store.getTaskById(scope.taskId)
-            : this.app.store.getTaskByRef(scope.taskCode!);
-          if (scopedTask) {
-            return this.createPermissionPrompt({
-              taskId: scopedTask.id,
-              taskCode: scopedTask.code,
-              taskTitle: scopedTask.title,
-            });
-          }
-        }
-        return this.createPermissionPrompt(
-          this.activeTask
-            ? {
-                taskId: this.activeTask.id,
-                taskCode: this.activeTask.code,
-                taskTitle: this.activeTask.title,
-              }
-            : undefined,
-        );
-      };
+  private isTaskWriteGatedById(taskId: string | undefined): boolean {
+    if (!taskId) return false;
+    const liveTask = this.app.store.getTaskById(taskId);
+    if (!liveTask) return false;
+    const plan = this.app.store.getTaskPlan(liveTask.id, liveTask.activePlanVersion ?? undefined);
+    return isTaskWorkspaceWriteGated(liveTask, {
+      hasApprovedPlan: plan?.status === 'approved',
+    });
+  }
 
-      this.ipcServer = new OrcIpcServer({
-        registry: this.app.plugins,
-        getContext: (scope?: IpcContextScope) => {
+  private async ensureIpcServer(): Promise<OrcIpcServer> {
+    if (this.ipcServer?.url) return this.ipcServer;
+    if (this.ipcServerStartPromise) return this.ipcServerStartPromise;
+
+    const startPromise = (async (): Promise<OrcIpcServer> => {
+      if (!this.ipcServer) {
+        const resolveScopedPrompt = (scope?: IpcContextScope): InteractivePermissionPrompt => {
           if (scope?.taskId || scope?.taskCode) {
             const scopedTask = scope.taskId
               ? this.app.store.getTaskById(scope.taskId)
               : this.app.store.getTaskByRef(scope.taskCode!);
             if (scopedTask) {
-              const scopedDomain = this.app.store.getDomainById(scopedTask.domainId) ?? this.domain;
-              const baseCtrl = this.buildProcessControlPort();
-              const bgProcessControl: OrcProcessControlPort = {
-                ...baseCtrl,
-                selectTask: () => this.refreshUi(),
-                switchMode: () => this.refreshUi(),
-              };
-              return {
-                mode: 'orchestrator',
-                domainId: scopedDomain.id,
-                domainSlug: scopedDomain.slug,
-                sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
+              return this.createPermissionPrompt({
                 taskId: scopedTask.id,
                 taskCode: scopedTask.code,
-                cwd: scopedTask.cwd,
-                permissionMode: scopedTask.permissionMode ?? this.permissionMode,
-                outputMode: this.outputMode,
-                processControl: bgProcessControl,
-                onAskPermission: resolveScopedPrompt(scope),
-              };
+                taskTitle: scopedTask.title,
+              });
             }
           }
-          return {
-            mode: this.currentAgentMode(),
-            domainId: this.domain.id,
-            domainSlug: this.domain.slug,
-            sessionId: scope?.sessionId ?? this.currentSessionId(),
-            ...(this.activeTask ? { taskId: this.activeTask.id, taskCode: this.activeTask.code } : {}),
-            ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
-            cwd: this.currentCwd(),
-            permissionMode: this.permissionMode,
-            outputMode: this.outputMode,
-            processControl: this.buildProcessControlPort(),
-            onAskPermission: resolveScopedPrompt(scope),
-          };
-        },
-        onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
-      });
+          return this.createPermissionPrompt(
+            this.activeTask
+              ? {
+                  taskId: this.activeTask.id,
+                  taskCode: this.activeTask.code,
+                  taskTitle: this.activeTask.title,
+                }
+              : undefined,
+          );
+        };
+
+        this.ipcServer = new OrcIpcServer({
+          registry: this.app.plugins,
+          getContext: (scope?: IpcContextScope) => {
+            if (scope?.taskId || scope?.taskCode) {
+              const scopedTask = scope.taskId
+                ? this.app.store.getTaskById(scope.taskId)
+                : this.app.store.getTaskByRef(scope.taskCode!);
+              if (scopedTask) {
+                const scopedDomain =
+                  this.app.store.getDomainById(scopedTask.domainId) ?? this.domain;
+                const baseCtrl = this.buildProcessControlPort();
+                const bgProcessControl: OrcProcessControlPort = {
+                  ...baseCtrl,
+                  selectTask: () => this.refreshUi(),
+                  switchMode: () => this.refreshUi(),
+                };
+                return {
+                  mode: 'orchestrator',
+                  domainId: scopedDomain.id,
+                  domainSlug: scopedDomain.slug,
+                  sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
+                  taskId: scopedTask.id,
+                  taskCode: scopedTask.code,
+                  cwd: scopedTask.cwd,
+                  permissionMode: scopedTask.permissionMode ?? this.permissionMode,
+                  outputMode: this.outputMode,
+                  processControl: bgProcessControl,
+                  onAskPermission: resolveScopedPrompt(scope),
+                };
+              }
+            }
+            return {
+              mode: this.currentAgentMode(),
+              domainId: this.domain.id,
+              domainSlug: this.domain.slug,
+              sessionId: scope?.sessionId ?? this.currentSessionId(),
+              ...(this.activeTask
+                ? { taskId: this.activeTask.id, taskCode: this.activeTask.code }
+                : {}),
+              ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
+              cwd: this.currentCwd(),
+              permissionMode: this.permissionMode,
+              outputMode: this.outputMode,
+              processControl: this.buildProcessControlPort(),
+              onAskPermission: resolveScopedPrompt(scope),
+            };
+          },
+          onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
+          isWorkspaceReadOnly: (scope?: IpcContextScope) => {
+            const targetId =
+              scope?.taskId ??
+              (scope?.taskCode ? this.app.store.getTaskByRef(scope.taskCode)?.id : undefined) ??
+              this.activeTask?.id;
+            return this.isTaskWriteGatedById(targetId);
+          },
+        });
+      }
+      const server = this.ipcServer;
+      if (!server.url) {
+        await server.start();
+      }
+      if (this.closed) {
+        this.ipcClosePromise = server.close().catch(() => {});
+        if (this.ipcServer === server) this.ipcServer = undefined;
+      }
+      return server;
+    })();
+
+    this.ipcServerStartPromise = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (this.ipcServerStartPromise === startPromise) {
+        this.ipcServerStartPromise = undefined;
+      }
     }
-    if (!this.ipcServer.url) {
-      await this.ipcServer.start();
-    }
-    return this.ipcServer;
   }
 
   private buildProcessControlPort(): OrcProcessControlPort {
@@ -7771,6 +7940,7 @@ export class OrcTuiController {
       configuredAcpIds,
       presetIds,
       hasActiveTask: Boolean(this.activeTask),
+      ...(this.activeTask ? { activeTaskCode: this.activeTask.code } : {}),
     });
 
     if (!options?.fromQueue) {
@@ -7858,13 +8028,19 @@ export class OrcTuiController {
       const onEvent = this.attachStreamToFeedItem(feedItem);
       const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
+      const activeTaskIdForSpecialist = this.activeTask?.id;
       const res = await this.app.delegations.runSpecialist(roleId, prompt, {
         domainSlug: this.domain.slug,
         cwd: this.currentCwd(),
         parentSessionId: this.currentSessionId(),
         persistToSessionId: this.currentSessionId(),
         displayInput,
-        ...(this.activeTask ? { taskId: this.activeTask.id } : {}),
+        ...(activeTaskIdForSpecialist
+          ? {
+              taskId: activeTaskIdForSpecialist,
+              isWorkspaceReadOnly: () => this.isTaskWriteGatedById(activeTaskIdForSpecialist),
+            }
+          : {}),
         mode: 'direct',
         permissionMode: this.permissionMode,
         reasoningEffort: this.reasoningEffort,
@@ -8937,7 +9113,7 @@ export class OrcTuiController {
       switch (cmdName) {
         case 'exit':
         case 'quit':
-          this.stop();
+          this.requestGracefulExit('exit', rest === '--force' || rest === '-f');
           return;
 
         case 'clear':
@@ -9298,13 +9474,18 @@ export class OrcTuiController {
               `All checks passed (ready ACP: ${rep?.readyAcpCount ?? 0}, providers: ${rep?.readyProviderCount ?? 0}).`,
             );
           } else {
+            const hasErrors = rep.items.some((i) => i.severity === 'error');
             const body = rep.items
               .map(
                 (i) =>
                   `[${i.severity.toUpperCase()}] ${i.title}\n  ${i.detail}${i.fixHint ? `\n  Fix: ${i.fixHint}` : ''}`,
               )
               .join('\n');
-            this.feed.addNotice('warn', `Diagnostics found ${rep.items.length} item(s)`, body);
+            this.feed.addNotice(
+              hasErrors ? 'err' : 'warn',
+              `Diagnostics found ${rep.items.length} item(s)`,
+              body,
+            );
           }
           this.refreshUi();
           return;
@@ -10975,6 +11156,76 @@ export class OrcTuiController {
       void this.refreshWorkspaceAndDiagnostics();
     });
     await (this.herdrReleasePromise ?? this.herdr.release());
+    if (this.ipcClosePromise) {
+      await this.ipcClosePromise;
+    }
+  }
+
+  private notifyBusyShortcutBlocked(label: string): void {
+    this.feed.addNotice(
+      'warn',
+      `${label} is unavailable while a turn is running`,
+      'Wait for completion or press Esc to cancel.',
+      { dedupKey: 'hint:busy-blocked', transient: true },
+    );
+    this.refreshUi();
+  }
+
+  private requestGracefulExit(trigger: 'exit' | 'ctrl-c', force = false): void {
+    const runningViews = this.app.backgroundTasks.listRunningViews();
+    const queuedFollowUpsCount = runningViews.reduce(
+      (sum, v) => sum + v.queuedFollowUps.length,
+      0,
+    );
+    if (runningViews.length === 0 && queuedFollowUpsCount === 0) {
+      this.stop();
+      return;
+    }
+
+    const now = Date.now();
+    if (!force && now - this.pendingExitConfirmAt >= 10_000) {
+      this.pendingExitConfirmAt = now;
+      const codes = runningViews.map((v) => v.taskCode).join(', ');
+      const followUpDetail =
+        queuedFollowUpsCount > 0
+          ? ` with ${queuedFollowUpsCount} queued follow-up(s)`
+          : '';
+      this.feed.addNotice(
+        'warn',
+        `${runningViews.length} background task(s) still running (${codes})${followUpDetail}`,
+        trigger === 'ctrl-c'
+          ? 'Press Ctrl+C twice again or run $exit within 10s to pause all background tasks and quit.'
+          : 'Run $exit again within 10s (or $exit --force) to pause all background tasks and quit.',
+        { dedupKey: 'hint:exit-confirm' },
+      );
+      this.refreshUi();
+      return;
+    }
+
+    for (const view of runningViews) {
+      const queuedPrompts = [...view.queuedFollowUps];
+      try {
+        this.app.backgroundTasks.pauseOrCancelTask(view.taskId, 'Paused on orc exit');
+        if (queuedPrompts.length > 0) {
+          const latest = this.app.checkpoints.getLatest(view.taskId);
+          this.app.checkpoints.saveCheckpoint(view.taskId, {
+            stage: 'paused',
+            ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+            ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+            decisions: latest?.decisions ?? [],
+            blockers: [
+              ...(latest?.blockers ?? []),
+              ...queuedPrompts.map((p) => `Queued follow-up preserved on exit: ${p}`),
+            ],
+            nextAction: `Resume and process queued follow-up: ${queuedPrompts[0]!}`,
+            contextSummary: `Paused on orc exit with ${queuedPrompts.length} queued follow-up(s) preserved.`,
+          });
+        }
+      } catch {
+        // Best-effort pause during shutdown
+      }
+    }
+    this.stop();
   }
 
   stop(): void {
@@ -11004,8 +11255,10 @@ export class OrcTuiController {
       this.spinnerTimer = undefined;
     }
     if (this.ipcServer) {
-      void this.ipcServer.close();
+      const srv = this.ipcServer;
       this.ipcServer = undefined;
+      this.ipcServerStartPromise = undefined;
+      this.ipcClosePromise = srv.close().catch(() => {});
     }
     this.setMouseTrackingEnabled(false);
     this.tui.terminal.setProgress(false);

@@ -465,7 +465,11 @@ function renderContextualQuickActionsSection(
   if (replyActions.length === 0) return [];
   const out: string[] = [];
   const hint = replyActions.map((a) => `$${a.id}`).join('/');
-  out.push(renderSectionHeader('快捷处置', palette.task, `(敲 ${hint} 或 Shift+Tab 选择)`));
+  const headerMeta =
+    replyActions.length >= 2
+      ? `(敲 ${hint} · 多选 $${replyActions[0]!.id},${replyActions[1]!.id} 或 Shift+Tab 空格勾选)`
+      : `(敲 ${hint} 或 Shift+Tab 选择)`;
+  out.push(renderSectionHeader('快捷处置', palette.task, headerMeta));
   for (const action of replyActions) {
     const token = palette.bold(palette.task(`$${action.id}`));
     const star = action.recommended ? `${palette.ok('★')} ` : '  ';
