@@ -590,16 +590,11 @@ export class MessageFeedComponent implements Component {
         }
       : rawItem;
     const lines: string[] = [];
-    const metaParts: string[] = [palette.muted(item.agentLabel)];
-    if (item.tokens && item.tokens > 0) metaParts.push(palette.subtle(`${formatTokenCount(item.tokens)} tok`));
-    if (item.durationMs !== undefined) metaParts.push(palette.subtle(formatDurationMs(item.durationMs)));
-    if (item.status === 'streaming') metaParts.push(palette.warn('streaming…'));
-    if (item.status === 'cancelled') metaParts.push(palette.warn('cancelled'));
-    if (item.status === 'error') metaParts.push(palette.err('failed'));
-
+    // Keep the top header line immutable across streaming updates/completion so long replies
+    // (> 1 viewport tall) never mutate lines above pi-tui's previousViewportTop and trigger \x1b[3J.
     lines.push(
       fitWidth(
-        `  ${palette.bold(palette.chat('◆ orc'))} ${palette.subtle('·')} ${metaParts.join(palette.subtle(' · '))}`,
+        `  ${palette.bold(palette.chat('◆ orc'))} ${palette.subtle('·')} ${palette.muted(item.agentLabel)}`,
         width,
       ),
     );
@@ -618,7 +613,9 @@ export class MessageFeedComponent implements Component {
           ),
         );
       } else {
-        lines.push(fitWidth(`    ${palette.thought('▾ Thinking')} ${palette.subtle(`(${charCount} chars)`)}`, width));
+        // Keep expanded Thinking header static (no live charCount) so long thinking streams do not
+        // mutate their top line once it scrolls above the visible viewport.
+        lines.push(fitWidth(`    ${palette.thought('▾ Thinking')}`, width));
         for (const raw of item.thinking.trim().split('\n')) {
           for (const w of wrapTextWithAnsi(palette.italic(palette.subtle(raw)), Math.max(16, bodyWidth - 4))) {
             lines.push(fitWidth(`      ${palette.thought('│')} ${w}`, width));
@@ -643,7 +640,7 @@ export class MessageFeedComponent implements Component {
           tool.durationMs !== undefined
             ? palette.subtle(` · ${formatDurationMs(tool.durationMs)}`)
             : tool.status === 'running'
-              ? palette.subtle(` · ${formatDurationMs(Date.now() - tool.startedAt)}`)
+              ? palette.subtle(' · running')
               : '';
 
         lines.push(
@@ -742,6 +739,19 @@ export class MessageFeedComponent implements Component {
       for (const el of wrapped.slice(0, 6)) {
         lines.push(fitWidth(`    ${el}`, width));
       }
+    }
+
+    // 7. Bottom status & telemetry footer (stays inside viewport at tail of long streaming replies)
+    const footerParts: string[] = [];
+    if (item.status === 'streaming') footerParts.push(palette.warn('streaming…'));
+    if (item.status === 'cancelled') footerParts.push(palette.warn('cancelled'));
+    if (item.status === 'error') footerParts.push(palette.err('failed'));
+    if (item.tokens && item.tokens > 0) footerParts.push(palette.subtle(`${formatTokenCount(item.tokens)} tok`));
+    if (item.durationMs !== undefined) footerParts.push(palette.subtle(formatDurationMs(item.durationMs)));
+    if (footerParts.length > 0) {
+      lines.push(
+        fitWidth(`    ${palette.subtle('·')} ${footerParts.join(palette.subtle(' · '))}`, width),
+      );
     }
 
     return lines;
