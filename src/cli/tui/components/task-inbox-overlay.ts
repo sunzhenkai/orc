@@ -136,7 +136,7 @@ function outcomeIcon(h: TaskHandoffView): string {
 }
 
 function outcomeTag(h: TaskHandoffView): string {
-  const label = formatOutcomeLabelZh(h.outcome, h.currentTaskStatus);
+  const label = formatOutcomeLabelZh(h.outcome, h.currentTaskStatus, h.taskPolicy);
   switch (h.outcome) {
     case 'completed':
       return palette.ok(label);
@@ -1514,8 +1514,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
     // Build detail header with 3-view tabs, explicit shortcut hint & scroll progress
     const durTag = selected.durationMs > 0 ? ` · ${formatDurationMs(selected.durationMs)}` : '';
+    const statusBadge = `[${outcomeTag(selected)}]`;
     const summarizedBadge = selected.digestedSessionId ? ` ${palette.emeraldPill(' 已总结 ')}` : '';
-    const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.taskCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.taskTitle)))}${summarizedBadge} ${palette.muted(`(${selected.currentTaskStatus}${durTag})`)}`;
+    const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.taskCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.taskTitle)))} ${statusBadge}${summarizedBadge} ${palette.muted(`(${selected.currentTaskStatus}${durTag})`)}`;
 
     const tabParts: string[] = [
       detail.activeMode === 'summary' ? palette.bold(palette.task('[简报]')) : palette.subtle('简报'),

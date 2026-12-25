@@ -17,6 +17,7 @@ import {
   type TaskTransitionActor,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
+import type { DeniedPermissionRecord } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DomainService } from './domain-service.js';
 import type { PlannerService } from './planner-service.js';
@@ -61,6 +62,8 @@ export interface RecordBackgroundFinishInput {
   readonly directSummary?: string;
   readonly directArtifacts?: readonly string[];
   readonly error?: string;
+  readonly interruptedReason?: string;
+  readonly deniedPermissions?: readonly DeniedPermissionRecord[];
   readonly durationMs: number;
   readonly deliveryState?: TaskHandoffDeliveryState;
   readonly onDistillingStart?: () => void;
@@ -454,7 +457,7 @@ export function buildQuickActionsForHandoff(args: {
         label: '重试续跑',
         kind: 'resume',
         description: '按断点或原目标重新续跑该任务',
-        ...(!hasRecReply && args.outcome !== 'blocked' ? { recommended: true } : {}),
+        ...(!hasRecReply ? { recommended: true } : {}),
       },
       {
         id: 'open',
@@ -488,25 +491,40 @@ export function buildQuickActionsForHandoff(args: {
   }
 
   const hasRecReply = contextual.some((r) => r.recommended);
-  const awaitingIntentConfirm =
-    args.taskStatus === 'exploring' && args.phaseGate === 'intent_confirm';
+  const isPlanReviewStage = args.taskStatus === 'plan_ready';
+  const isExploringPlanApproval =
+    args.taskStatus === 'exploring' && args.phaseGate === 'plan_approval';
+  const isPreExecutionStage =
+    args.taskStatus === 'draft' ||
+    args.taskStatus === 'exploring' ||
+    args.taskStatus === 'planning' ||
+    args.taskStatus === 'plan_ready' ||
+    args.taskStatus === 'approved';
+  const omitCompleteAction = isPlanReviewStage || isExploringPlanApproval;
+
   return [
     ...contextual,
-    {
-      id: 'done',
-      label: '验收完成',
-      kind: 'complete',
-      description: '确认验收并将任务标为 completed',
-      ...(!hasRecReply && contextual.length === 0 && !awaitingIntentConfirm
-        ? { recommended: true }
-        : {}),
-    },
+    ...(!omitCompleteAction
+      ? [
+          {
+            id: 'done',
+            label: '验收完成',
+            kind: 'complete' as const,
+            description: '确认验收并将任务标为 completed',
+            ...(!hasRecReply && contextual.length === 0 && !isPreExecutionStage
+              ? { recommended: true }
+              : {}),
+          },
+        ]
+      : []),
     {
       id: 'open',
       label: '进任务',
       kind: 'inspect',
-      description: '切入任务完整会话查看全貌',
-      ...(!hasRecReply && contextual.length === 0 && awaitingIntentConfirm
+      description: isPlanReviewStage
+        ? '切入任务审批 4 段方案（Ctrl+P / $approve）'
+        : '切入任务完整会话查看全貌',
+      ...(!hasRecReply && contextual.length === 0 && isPreExecutionStage
         ? { recommended: true }
         : {}),
     },
@@ -560,6 +578,7 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
         return buildQuickActionsForHandoff({
           taskStatus: handoff.currentTaskStatus,
           outcome: handoff.outcome,
+          ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
           contextualReplies: recoveredReplies,
         });
       }
@@ -569,6 +588,19 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
       return buildQuickActionsForHandoff({
         taskStatus: handoff.currentTaskStatus,
         outcome: handoff.outcome,
+        ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
+        contextualReplies: existingReplies,
+      });
+    }
+    const disallowComplete =
+      handoff.currentTaskStatus === 'plan_ready' ||
+      (handoff.currentTaskStatus === 'exploring' &&
+        handoff.taskPolicy?.phaseGate === 'plan_approval');
+    if (disallowComplete && handoff.quickActions.some((a) => a.kind === 'complete')) {
+      return buildQuickActionsForHandoff({
+        taskStatus: handoff.currentTaskStatus,
+        outcome: handoff.outcome,
+        ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
         contextualReplies: existingReplies,
       });
     }
@@ -578,6 +610,7 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
   return buildQuickActionsForHandoff({
     taskStatus: handoff.currentTaskStatus,
     outcome: handoff.outcome,
+    ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
     contextualReplies: recoverFromSummary(false),
   });
 }
@@ -718,6 +751,7 @@ export function formatOutcomeLabelZh(
       if (taskStatus === 'plan_ready') return '方案待审';
       if (taskStatus === 'exploring') {
         if (policy?.phaseGate === 'intent_confirm') return '意图待对齐';
+        if (policy?.phaseGate === 'plan_approval') return '探查中·待出方案';
         return '探查中·待确认';
       }
       if (taskStatus === 'paused') return '本轮暂停·待续';
@@ -1025,18 +1059,31 @@ export class TaskHandoffService {
 
     if (outcome === 'blocked') {
       const blocker =
+        input.interruptedReason?.trim() ||
         checkpoint?.blockers[0] ||
         stripMarkdownNoise(input.replyText ?? '') ||
         '需要外部决策或补充信息后继续';
+      const blockedOutputs: string[] = [];
+      if (input.deniedPermissions && input.deniedPermissions.length > 0) {
+        const deniedItems = input.deniedPermissions.slice(0, 4).map((d) => {
+          const title = d.toolTitle?.replace(/\s+/gu, ' ').trim();
+          const clipped = title && title.length > 60 ? `${title.slice(0, 59)}…` : title;
+          return `${d.toolName ?? 'tool'}${clipped ? `(${clipped})` : ''}${d.reason ? ` — ${d.reason}` : ''}`;
+        });
+        blockedOutputs.push(`被拦截工具：${deniedItems.join('；')}`);
+      }
+      if (artifactList.length > 0) {
+        blockedOutputs.push(`产物：${artifactList.join(', ')}`);
+      }
       return {
         headline: clipText(`受阻待确认：${blocker}`, 110),
         summaryMarkdown: formatStructuredMarkdown({
-          conclusion: `${task.code}（${task.title}）当前受阻：${clipText(blocker, 220)}`,
-          ...(artifactList.length > 0 ? { outputs: [`产物：${artifactList.join(', ')}`] } : {}),
-          nextStep: checkpoint?.nextAction ? clipText(checkpoint.nextAction, 180) : followUpHint,
+          conclusion: `${task.code}（${task.title}）当前受阻：${clipText(blocker, 260)}`,
+          ...(blockedOutputs.length > 0 ? { outputs: blockedOutputs } : {}),
+          nextStep: checkpoint?.nextAction ? clipText(checkpoint.nextAction, 200) : followUpHint,
         }),
         artifacts: artifactList,
-        followUpHint,
+        followUpHint: checkpoint?.nextAction ? clipText(checkpoint.nextAction, 200) : followUpHint,
         quickActions,
         summarySource: 'heuristic',
       };
@@ -1084,13 +1131,20 @@ export class TaskHandoffService {
       };
     }
 
+    const usableCheckpointSummary =
+      checkpoint?.contextSummary?.trim() &&
+      !/^Orchestrator turn synced\b/iu.test(checkpoint.contextSummary.trim())
+        ? checkpoint.contextSummary.trim()
+        : undefined;
+
     const rawSource =
+      input.interruptedReason?.trim() ||
       extractSummarySection(input.replyText) ||
       input.directSummary?.trim() ||
       input.replyText?.trim() ||
       task.verificationSummary?.trim() ||
-      checkpoint?.contextSummary?.trim() ||
-      `${task.code} 本轮执行已完成。`;
+      usableCheckpointSummary ||
+      `${task.code} 本轮执行已结束（当前状态：${task.status}）。`;
 
     const structuredConclusion = prepareStructuredMarkdownBody(rawSource, HEURISTIC_MARKDOWN_MAX_CHARS);
     const headlineBase = stripMarkdownNoise(rawSource) || `${task.code} 本轮执行已完成。`;
@@ -1559,7 +1613,7 @@ export class TaskHandoffService {
       : displayBase;
 
     const blocks = handoffs.map((h) => {
-      const outcomeZh = formatOutcomeLabelZh(h.outcome, h.currentTaskStatus);
+      const outcomeZh = formatOutcomeLabelZh(h.outcome, h.currentTaskStatus, h.taskPolicy);
       const actions = resolveEffectiveQuickActions(h);
       const lines = [
         `### ${h.taskCode}: ${h.taskTitle}`,
@@ -1625,7 +1679,7 @@ export class TaskHandoffService {
       const actions = resolveEffectiveQuickActions(h);
       lines.push(
         '',
-        `- **${h.taskCode}** (${h.taskTitle}) [${h.currentTaskStatus} · ${formatOutcomeLabelZh(h.outcome, h.currentTaskStatus)}]`,
+        `- **${h.taskCode}** (${h.taskTitle}) [${h.currentTaskStatus} · ${formatOutcomeLabelZh(h.outcome, h.currentTaskStatus, h.taskPolicy)}]`,
         `  ${h.summaryMarkdown.replace(/\n/gu, '\n  ')}`,
         ...(actions.length > 0 ? [`  可用快捷处置：${formatQuickActionsCompact(actions)}`] : []),
       );

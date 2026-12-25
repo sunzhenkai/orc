@@ -60,9 +60,18 @@ export interface SendMessageOptions {
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly disablePlugins?: boolean;
+  readonly skipUserMessagePersist?: boolean;
+  readonly skipEmptyAssistantMessagePersist?: boolean;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+export interface DeniedPermissionRecord {
+  readonly requestId: string;
+  readonly toolName?: string;
+  readonly toolTitle?: string;
+  readonly reason?: string;
 }
 
 export interface SessionUsageSummary {
@@ -83,6 +92,9 @@ export interface SendMessageResult {
   readonly usage: HarnessUsage;
   readonly warnings: readonly string[];
   readonly activatedSkills: readonly string[];
+  readonly deniedPermissions?: readonly DeniedPermissionRecord[];
+  readonly toolCallCount?: number;
+  readonly stopReason?: string;
   readonly activeTask?: Task;
   readonly autoCreatedTask?: Task;
 }
@@ -334,11 +346,13 @@ export class ChatService {
     }
 
     // Persist clean user input so expanded skill bodies do not bloat future history replays
-    this.store.appendMessage({
-      sessionId: session.id,
-      role: 'user',
-      content: persistedUserText,
-    });
+    if (!options.skipUserMessagePersist) {
+      this.store.appendMessage({
+        sessionId: session.id,
+        role: 'user',
+        content: persistedUserText,
+      });
+    }
 
     const effectivePermissionMode: PermissionMode =
       resolved.binding.permissionMode ?? options.permissionMode ?? 'ask';
@@ -468,6 +482,8 @@ export class ChatService {
     let toolStartedCount = 0;
     let toolCompletedCount = 0;
     const activeTools = new Map<string, string>();
+    const toolMetaById = new Map<string, { readonly toolName: string; readonly title?: string }>();
+    const deniedPermissions: DeniedPermissionRecord[] = [];
     const recentToolLabels: string[] = [];
 
     const formatToolLabel = (name: string, title?: string): string => {
@@ -517,11 +533,28 @@ export class ChatService {
             toolStartedCount += 1;
             const label = formatToolLabel(event.toolName, event.title);
             activeTools.set(event.toolCallId, label);
+            toolMetaById.set(event.toolCallId, {
+              toolName: event.toolName,
+              ...(event.title ? { title: event.title } : {}),
+            });
             recentToolLabels.push(label);
             if (recentToolLabels.length > 6) recentToolLabels.shift();
           } else if (event.type === 'tool.completed') {
             toolCompletedCount += 1;
             activeTools.delete(event.toolCallId);
+          } else if (event.type === 'permission.requested') {
+            toolMetaById.set(event.request.requestId, {
+              toolName: event.request.toolName,
+              ...(event.request.title ? { title: event.request.title } : {}),
+            });
+          } else if (event.type === 'permission.resolved' && event.decision.outcome === 'deny') {
+            const meta = toolMetaById.get(event.requestId);
+            deniedPermissions.push({
+              requestId: event.requestId,
+              ...(meta?.toolName ? { toolName: meta.toolName } : {}),
+              ...(meta?.title ? { toolTitle: meta.title } : {}),
+              ...(event.decision.reason ? { reason: event.decision.reason } : {}),
+            });
           }
 
           if (
@@ -559,13 +592,29 @@ export class ChatService {
         this.store.updateSession(session.id, { acpSessionId: response.remoteAcpSessionId });
       }
 
-      const reply = this.store.appendMessage({
-        sessionId: session.id,
-        role: 'assistant',
-        content: response.result.text,
-        ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
-        usage: response.result.usage,
-      });
+      const trimmedReplyText = response.result.text.trim();
+      const suppressEmptyReplyPersist =
+        Boolean(options.skipEmptyAssistantMessagePersist) &&
+        trimmedReplyText.length === 0 &&
+        deniedPermissions.length > 0;
+
+      const reply: StoredMessage = suppressEmptyReplyPersist
+        ? {
+            id: `ephemeral_${run.id}`,
+            sessionId: session.id,
+            role: 'assistant',
+            content: '',
+            ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
+            usage: response.result.usage,
+            createdAt: new Date().toISOString(),
+          }
+        : this.store.appendMessage({
+            sessionId: session.id,
+            role: 'assistant',
+            content: response.result.text,
+            ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
+            usage: response.result.usage,
+          });
 
       const finalStatus =
         response.result.stopReason === 'cancelled'
@@ -578,9 +627,19 @@ export class ChatService {
         usage: response.result.usage,
       });
 
+      const postWarnings = [...preWarnings, ...response.warnings];
+      if (trimmedReplyText.length === 0 && deniedPermissions.length > 0) {
+        const deniedDesc = deniedPermissions
+          .map((d) => `${d.toolName ?? 'tool'}${d.reason ? ` (${d.reason})` : ''}`)
+          .slice(0, 3)
+          .join(', ');
+        postWarnings.push(`Empty reply after permission denial: ${deniedDesc}`);
+      }
+
       const trackedOutcome = turnTracker?.finishTurn({
         status: finalStatus,
         replyText: response.result.text,
+        ...(deniedPermissions.length > 0 ? { deniedPermissions } : {}),
       });
 
       const effectiveModel = resolved.binding.model ?? response.acpModels?.currentModelId;
@@ -592,8 +651,11 @@ export class ChatService {
         agentRef: resolved.agentRef,
         ...(effectiveModel ? { model: effectiveModel } : {}),
         usage: response.result.usage,
-        warnings: [...preWarnings, ...response.warnings],
+        warnings: postWarnings,
         activatedSkills,
+        ...(deniedPermissions.length > 0 ? { deniedPermissions } : {}),
+        toolCallCount: toolStartedCount,
+        stopReason: response.result.stopReason,
         ...(trackedOutcome?.activeTask ? { activeTask: trackedOutcome.activeTask } : {}),
         ...(trackedOutcome?.autoCreatedTask
           ? { autoCreatedTask: trackedOutcome.autoCreatedTask }

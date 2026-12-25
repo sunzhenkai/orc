@@ -232,7 +232,7 @@ export function buildTaskPresetSystemDirective(
         return [
           `## Task Launch Preset: $shape (先对齐 · ${task.code} · 写门禁已开启)`,
           '- This task was launched because **intent or solution is not yet clear**.',
-          '- **Workspace writes/edits/commands are mechanically locked** (`phaseGate=intent_confirm`) until the user confirms direction. Do NOT try to modify files yet.',
+          '- **Workspace writes/edits and mutating or complex shell commands are mechanically locked** (`phaseGate=intent_confirm`) until the user confirms direction. Prefer dedicated read/search tools (`read_file`, `list_dir`, `orch_consult_role`) or simple read-only commands (`ls`, `find`, `rg`, `git status/log/diff`) without `$(...)`, redirections, or scripts; do NOT modify files yet.',
           '- Step 1 (current phase): Inspect existing code/context read-only (never ask what you can verify yourself), then deliver a concise alignment brief in the user language containing:',
           '  1. **目标与边界理解**：1–3 句复述你的理解与已核实的一手现状；',
           '  2. **关键未知 / 取舍**：仅列出真正需要用户拍板的 1–3 个核心点；',
@@ -260,7 +260,7 @@ export function buildTaskPresetSystemDirective(
         return [
           `## Task Launch Preset: $epic (重编排 · ${task.code} · 审批前禁写工作区)`,
           '- This task was explicitly launched as a **complex / multi-module orchestration task**.',
-          '- **Workspace writes/edits/commands are mechanically locked** (`phaseGate=plan_approval`) until a 4-section plan is approved.',
+          '- **Workspace writes/edits and mutating or complex shell commands are mechanically locked** (`phaseGate=plan_approval`) until a 4-section plan is approved. Prefer dedicated read/search tools (`read_file`, `list_dir`, `orch_consult_role`) or simple read-only commands (`ls`, `find`, `rg`, `git status/log/diff`) without `$(...)`, redirections, or scripts; a denied shell call on some ACP agents aborts the turn immediately.',
           '- Explore the codebase/architecture read-only (you may consult `@explorer` / `@oracle` / `@council`), then call `orch_save_plan` with all 4 sections (`## 问题分析`, `## 实施步骤`, `## 风险与应对`, `## 验收标准`) and highlight key tradeoffs for user approval (`Ctrl+P` / `$approve`). Do NOT write code before approval.',
         ].join('\n');
       }
@@ -274,7 +274,7 @@ export function buildTaskPresetSystemDirective(
         return [
           `## Task Launch Preset: $research (只读调研 · ${task.code} · 全程工作区只读)`,
           '- This task was launched as a **pure read-only research / reconnaissance task**.',
-          '- **Workspace writes/edits/commands are mechanically locked** (`phaseGate=readonly_only`). Never modify repository files or run mutating commands.',
+          '- **Workspace writes/edits and mutating or complex shell commands are mechanically locked** (`phaseGate=readonly_only`). Never modify repository files or run mutating/complex shell commands (avoid `$(...)`, redirections, or scripts); prefer dedicated read/search tools (`read_file`, `list_dir`, `orch_consult_role`) or simple read-only commands.',
           '- Gather firsthand evidence from code/docs (you may call `orch_consult_role` with `explorer`/`oracle` or `orch_convene_council`), then deliver a crisp findings report with exact file/symbol citations, tradeoffs, and clear recommendations (use `- [1] ...` / `- [2] ...` if proposing concrete next actions).',
           '- Save a checkpoint and call `orch_complete_task` once the research question is answered.',
         ].join('\n');
@@ -305,19 +305,19 @@ export function buildAcpTurnPhaseGateDirective(
   if (currentGate === 'intent_confirm') {
     return [
       '[Task Phase Gate Active: intent_confirm (工作区只读)]',
-      '当前处于意图与方案对齐阶段，工作区写操作被系统锁定；如需开始实施，须待用户确认后调用 `orch_update_task_policy(phaseGate="none")` 解锁。',
+      '当前处于意图与方案对齐阶段，工作区写操作及复杂/变更类 shell 命令被系统锁定（仅放行只读文件工具与简单只读查询命令，避免 `$()`/重定向）；如需开始实施，须待用户确认后调用 `orch_update_task_policy(phaseGate="none")` 解锁。',
     ].join('\n');
   }
   if (currentGate === 'plan_approval') {
     return [
       '[Task Phase Gate Active: plan_approval (审批前工作区只读)]',
-      '当前处于正式方案审批前阶段，工作区写操作被系统锁定；请先完成 4 段方案（`orch_save_plan`）并等待用户批准。',
+      '当前处于正式方案审批前阶段，工作区写操作及复杂/变更类 shell 命令被系统锁定（仅放行只读文件工具与简单只读查询命令，避免 `$()`/重定向）；请先完成 4 段方案（`orch_save_plan`）并等待用户批准。',
     ].join('\n');
   }
   if (currentGate === 'readonly_only') {
     return [
       '[Task Phase Gate Active: readonly_only (全程工作区只读)]',
-      '当前为纯只读调研任务，工作区写操作被系统锁定，仅做一手查证与结论回报。',
+      '当前为纯只读调研任务，工作区写操作及复杂/变更类 shell 命令被系统锁定（仅放行只读文件工具与简单只读查询命令，避免 `$()`/重定向），仅做一手查证与结论回报。',
     ].join('\n');
   }
   return undefined;

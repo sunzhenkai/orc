@@ -2284,6 +2284,14 @@ export class SqliteStore {
       taskTitle: asString(row['task_title']),
       taskTier: normalizeTaskTier(row['task_tier'], DEFAULT_TASK_TIER),
       currentTaskStatus: asString(row['current_task_status']) as TaskStatus,
+      ...(typeof row['task_policy_json'] === 'string' && row['task_policy_json'].trim()
+        ? {
+            taskPolicy: normalizeStoredTaskPolicy(
+              parseJson(row['task_policy_json']),
+              normalizeTaskTier(row['task_tier'], DEFAULT_TASK_TIER),
+            ),
+          }
+        : {}),
     };
   }
 
@@ -2351,7 +2359,7 @@ export class SqliteStore {
   getTaskHandoffById(id: string): TaskHandoffView | undefined {
     const row = this.db
       .prepare(`
-        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status
+        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status, t.policy_json AS task_policy_json
         FROM task_handoffs h
         INNER JOIN tasks t ON t.id = h.task_id
         WHERE h.id = ?
@@ -2363,7 +2371,7 @@ export class SqliteStore {
   getLatestTaskHandoff(taskId: string): TaskHandoffView | undefined {
     const row = this.db
       .prepare(`
-        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status
+        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status, t.policy_json AS task_policy_json
         FROM task_handoffs h
         INNER JOIN tasks t ON t.id = h.task_id
         WHERE h.task_id = ?
@@ -2398,7 +2406,7 @@ export class SqliteStore {
     const limit = filter?.limit ?? 50;
     const rows = this.db
       .prepare(`
-        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status
+        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status, t.policy_json AS task_policy_json
         FROM task_handoffs h
         INNER JOIN tasks t ON t.id = h.task_id
         ${where}

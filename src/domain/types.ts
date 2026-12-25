@@ -86,6 +86,10 @@ export {
   type TaskLaunchPresetSpec,
 } from './task-presets.js';
 export {
+  extractShellCommandFromRequest,
+  isSafeReadOnlyShellCommand,
+} from './readonly-shell.js';
+export {
   assessInTurnEscalation,
   assessOrchestratorInput,
   extractSuggestedTaskTitle,
@@ -516,6 +520,7 @@ export interface TaskHandoffView extends TaskHandoff {
   readonly taskTitle: string;
   readonly taskTier: TaskTier;
   readonly currentTaskStatus: TaskStatus;
+  readonly taskPolicy?: TaskExecutionPolicy;
 }
 
 export interface WorkerEntry {
