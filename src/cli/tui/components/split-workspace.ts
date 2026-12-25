@@ -1,4 +1,5 @@
 import { Container, visibleWidth, type Component } from '@mariozechner/pi-tui';
+import { t } from '../../../i18n/index.js';
 import { fitWidth, palette } from '../theme.js';
 import type { StatusLineComponent } from './status-line.js';
 import type { TaskSidebarComponent } from './task-sidebar.js';
@@ -51,15 +52,15 @@ export function computeSplitWidths(
 
 function renderFeedScrollBanner(width: number, linesBelow: number): string {
   const safeWidth = Math.max(1, width);
-  const full = `${palette.bold(palette.task(`▼ 下方还有 ${linesBelow} 行`))} ${palette.subtle('· 滚轮/PgDn 下滚 · Shift+End 到底')}`;
+  const full = `${palette.bold(palette.task(t('tui.split.moreBelowFull', { count: linesBelow })))} ${palette.subtle(t('tui.split.moreBelowHintFull'))}`;
   if (visibleWidth(full) + 2 <= safeWidth) {
     return fitWidth(` ${full}`, safeWidth);
   }
-  const compact = `${palette.bold(palette.task(`▼ 下方还有 ${linesBelow} 行`))} ${palette.subtle('· PgDn/Shift+End')}`;
+  const compact = `${palette.bold(palette.task(t('tui.split.moreBelowFull', { count: linesBelow })))} ${palette.subtle(t('tui.split.moreBelowHintCompact'))}`;
   if (visibleWidth(compact) + 2 <= safeWidth) {
     return fitWidth(` ${compact}`, safeWidth);
   }
-  return fitWidth(palette.bold(palette.task(`▼ +${linesBelow} 行`)), safeWidth);
+  return fitWidth(palette.bold(palette.task(t('tui.split.moreBelowMini', { count: linesBelow }))), safeWidth);
 }
 
 /**

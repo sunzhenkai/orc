@@ -28,6 +28,7 @@ const READONLY_COMMAND_PREFIXES: readonly string[] = [
   '$review probe',
   '$review prefs',
   '$board',
+  '$lang',
 ];
 
 export function normalizeOrcCommand(raw: string): string {
@@ -41,6 +42,8 @@ export function normalizeOrcCommand(raw: string): string {
 export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   const normalized = normalizeOrcCommand(raw).replace(/\s+/gu, ' ').toLowerCase();
   if (!normalized.startsWith('$')) return false;
+  if (normalized === '$lang' || normalized === '$lang show') return true;
+  if (normalized.startsWith('$lang ')) return false;
   return READONLY_COMMAND_PREFIXES.some(
     (prefix) => normalized === prefix || normalized.startsWith(`${prefix} `),
   );
@@ -64,7 +67,7 @@ export function createOrcControlPlugin(): AgentPlugin {
         '## Live orc Process Control (`orc_get_state`, `orc_exec_command`)',
         'You can inspect and control the currently running `orc` process directly:',
         '- Call `orc_get_state` to inspect active mode, domain, tasks, workers, agent/model, and todo progress.',
-        '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$switch orchestrator`, `$board workers`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$task list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
+        '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$switch orchestrator`, `$board workers`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$lang zh`, `$task list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
       ].join('\n');
     },
 

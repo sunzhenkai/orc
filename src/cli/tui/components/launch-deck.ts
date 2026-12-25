@@ -3,6 +3,7 @@ import type { WorkspaceSnapshot } from '../../../adapters/workspace/workspace-in
 import type { DiagnosticsReport } from '../../../app/diagnostics-service.js';
 import type { ConversationMode, Domain, Session, Task } from '../../../domain/types.js';
 import { formatTaskStatusBadge, resolveTaskVisualState } from '../task-status-icons.js';
+import { t } from '../../../i18n/index.js';
 import {
   buildEmbeddedBorderLine,
   fitWidth,
@@ -105,21 +106,21 @@ export class LaunchDeckComponent implements Component {
 
     const modeBadge =
       conversationMode === 'orchestrator'
-        ? palette.amberPill(' ORCHESTRATOR ')
-        : palette.activePill(' CHAT ');
+        ? palette.amberPill(t('tui.deck.modeOrchestrator'))
+        : palette.activePill(t('tui.deck.modeChat'));
     const colWorkspace: string[] = [
-      `${palette.bold(palette.chat('WORKSPACE'))}  ${modeBadge}`,
-      `${palette.subtle('agent ')}${palette.ink(activeAgentLabel)}`,
-      `${palette.subtle('loaded ')}${palette.ok(`${ctxCount} ctx`)} ${palette.subtle('·')} ${palette.ok(`${skillCount} skills`)} ${palette.subtle('·')} ${palette.ok(`${tplCount} prompts`)}`,
-      `${palette.subtle('context ')}${palette.muted(`~${ctxTok} init tok`)}`,
+      `${palette.bold(palette.chat(t('tui.deck.workspace')))}  ${modeBadge}`,
+      `${palette.subtle(t('tui.deck.agent'))}${palette.ink(activeAgentLabel)}`,
+      `${palette.subtle(t('tui.deck.loaded'))}${palette.ok(t('tui.deck.loadedSummary', { ctx: ctxCount, skills: skillCount, prompts: tplCount }))}`,
+      `${palette.subtle(t('tui.deck.context'))}${palette.muted(t('tui.deck.initTok', { tok: ctxTok }))}`,
     ];
 
     const openTasks = tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').slice(0, 3);
-    const colTasks: string[] = [palette.bold(palette.task('ACTIVE TASKS'))];
+    const colTasks: string[] = [palette.bold(palette.task(t('tui.deck.activeTasks')))];
     if (openTasks.length === 0) {
-      colTasks.push(palette.subtle('No active tasks in this domain'));
-      colTasks.push(`${palette.muted('$promote')} ${palette.subtle('or')} ${palette.muted('$task new')}`);
-      colTasks.push(palette.subtle('to enter 4-section plan + DAG flow'));
+      colTasks.push(palette.subtle(t('tui.deck.noActiveTasks')));
+      colTasks.push(`${palette.muted('$promote')} ${palette.subtle(t('tui.deck.or'))} ${palette.muted('$task new')}`);
+      colTasks.push(palette.subtle(t('tui.deck.enterPlanDag')));
     } else {
       for (const task of openTasks) {
         const ver = task.activePlanVersion ? palette.subtle(` v${task.activePlanVersion}`) : '';
@@ -130,7 +131,7 @@ export class LaunchDeckComponent implements Component {
         const visual = rawVisual === 'live_running' ? 'running_idle' : rawVisual;
         const badge =
           visual === 'suspected_stuck'
-            ? `${palette.bold(palette.stuck('▶'))} ${palette.bold(palette.stuck('stuck?'))}`
+            ? `${palette.bold(palette.stuck('▶'))} ${palette.bold(palette.stuck(t('tui.badge.stuck')))}`
             : formatTaskStatusBadge(visual, 0);
         colTasks.push(
           `${palette.bold(palette.task(task.code))} ${tierTag}${badge}${ver} ${palette.ink(task.title)}`,
@@ -140,9 +141,9 @@ export class LaunchDeckComponent implements Component {
 
     const readyAcp = diagnostics?.readyAcpCount ?? 0;
     const readyProv = diagnostics?.readyProviderCount ?? 0;
-    const colRecent: string[] = [palette.bold(palette.info('RECENT & ENGINES'))];
+    const colRecent: string[] = [palette.bold(palette.info(t('tui.deck.recentAndEngines')))];
     if (recentSessions.length === 0) {
-      colRecent.push(palette.subtle('Fresh chat session ready'));
+      colRecent.push(palette.subtle(t('tui.deck.freshChatReady')));
     } else {
       for (const ses of recentSessions.slice(0, 2)) {
         colRecent.push(
@@ -151,7 +152,7 @@ export class LaunchDeckComponent implements Component {
       }
     }
     colRecent.push(
-      `${palette.subtle('engines ')}${readyAcp > 0 ? palette.ok(`acp:${readyAcp}`) : palette.warn('acp:0')} ${palette.subtle('·')} ${readyProv > 0 ? palette.ok(`prov:${readyProv}`) : palette.subtle('prov:0')}`,
+      `${palette.subtle(t('tui.deck.engines'))}${readyAcp > 0 ? palette.ok(`acp:${readyAcp}`) : palette.warn('acp:0')} ${palette.subtle('·')} ${readyProv > 0 ? palette.ok(`prov:${readyProv}`) : palette.subtle('prov:0')}`,
     );
 
     const innerWidth = safeWidth - 4; // '│ ' + content + ' │'
@@ -180,16 +181,16 @@ export class LaunchDeckComponent implements Component {
 
     const shortcuts = fitPrioritySegments(
       [
-        { id: 'cmd', priority: 0, full: `${palette.muted('$')} ${palette.subtle('cmds')}` },
-        { id: 'skill', priority: 1, full: `${palette.muted('/')} ${palette.subtle('skills')}` },
-        { id: 'at', priority: 2, full: `${palette.muted('@')} ${palette.subtle('files')}` },
-        { id: 'bang', priority: 3, full: `${palette.muted('!')} ${palette.subtle('shell')}` },
-        { id: 'sidebar', priority: 4, full: `${palette.muted('Ctrl+T')} ${palette.subtle('tasks')}` },
-        { id: 'mode', priority: 5, full: `${palette.muted('Ctrl+K')} ${palette.subtle('mode')}` },
-        { id: 'board', priority: 6, full: `${palette.muted('Ctrl+B')} ${palette.subtle('board')}` },
-        { id: 'agent', priority: 7, full: `${palette.muted('Ctrl+G')} ${palette.subtle('agent')}` },
-        { id: 'model', priority: 8, full: `${palette.muted('Ctrl+L')} ${palette.subtle('model')}` },
-        { id: 'preset', priority: 9, full: `${palette.muted('Shift+Tab')} ${palette.subtle('preset')}` },
+        { id: 'cmd', priority: 0, full: `${palette.muted('$')} ${palette.subtle(t('tui.deck.shortcutCmds'))}` },
+        { id: 'skill', priority: 1, full: `${palette.muted('/')} ${palette.subtle(t('tui.deck.shortcutSkills'))}` },
+        { id: 'at', priority: 2, full: `${palette.muted('@')} ${palette.subtle(t('tui.deck.shortcutFiles'))}` },
+        { id: 'bang', priority: 3, full: `${palette.muted('!')} ${palette.subtle(t('tui.deck.shortcutShell'))}` },
+        { id: 'sidebar', priority: 4, full: `${palette.muted('Ctrl+T')} ${palette.subtle(t('tui.deck.shortcutTasks'))}` },
+        { id: 'mode', priority: 5, full: `${palette.muted('Ctrl+K')} ${palette.subtle(t('tui.deck.shortcutMode'))}` },
+        { id: 'board', priority: 6, full: `${palette.muted('Ctrl+B')} ${palette.subtle(t('tui.deck.shortcutBoard'))}` },
+        { id: 'agent', priority: 7, full: `${palette.muted('Ctrl+G')} ${palette.subtle(t('tui.deck.shortcutAgent'))}` },
+        { id: 'model', priority: 8, full: `${palette.muted('Ctrl+L')} ${palette.subtle(t('tui.deck.shortcutModel'))}` },
+        { id: 'preset', priority: 9, full: `${palette.muted('Shift+Tab')} ${palette.subtle(t('tui.deck.shortcutPreset'))}` },
       ],
       Math.max(8, safeWidth - 6),
       '  ',
@@ -222,7 +223,7 @@ export class LaunchDeckComponent implements Component {
       if (diagnostics.items.length > visibleItems.length) {
         lines.push(
           fitWidth(
-            `  ${palette.subtle(`… +${diagnostics.items.length - visibleItems.length} more — run $doctor for full report`)}`,
+            `  ${palette.subtle(t('tui.deck.diagMore', { count: diagnostics.items.length - visibleItems.length }))}`,
             safeWidth,
           ),
         );

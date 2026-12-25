@@ -33,6 +33,26 @@ import {
   type TaskQuickAction,
 } from '../../domain/types.js';
 import type { AgentMode } from '../../plugins/types.js';
+import { getLocalizedTaskPresetDescription, isTaskLaunchPresetCommand } from '../../domain/task-presets.js';
+import { hasMessageKey, t } from '../../i18n/index.js';
+
+export function localizeCommandGroup(group: OrcCommandMeta['group']): string {
+  const key = `cmd.group.${group}`;
+  return hasMessageKey(key) ? t(key) : group;
+}
+
+export function localizeOrcCommandDescription(cmd: OrcCommandMeta): string {
+  if (isTaskLaunchPresetCommand(cmd.name)) {
+    return getLocalizedTaskPresetDescription(cmd.name);
+  }
+  const key = `cmd.desc.${cmd.name}`;
+  return hasMessageKey(key) ? t(key) : cmd.description;
+}
+
+export function localizeTaskShorthandDescription(cmd: TaskContextShorthandMeta): string {
+  const key = `cmd.short.${cmd.name}`;
+  return hasMessageKey(key) ? t(key) : cmd.description;
+}
 
 export const COMMAND_INVOKE_PREFIX = '$';
 
@@ -343,6 +363,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort' },
   { name: 'permission', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
   { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
+  { name: 'lang', group: 'System', argumentHint: '[auto|zh|en|toggle]', description: 'Switch UI language: auto, zh-CN (zh), or en-US (en)' },
 
   // Quick Task Launch Presets (all modes — non-blocking background dispatch)
   ...TASK_LAUNCH_PRESETS.map(
@@ -672,7 +693,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           slashItems.push({
             value: cmdValue,
             label: `${cmdValue}  ${star}${action.label}`,
-            description: `[快捷处置 ${selected.taskCode}] ${descText}`,
+            description: t('cmd.inbox.quickPrefix', { code: selected.taskCode, desc: descText }),
             kind: 'command',
             autoSubmitOnConfirm: true,
           });
@@ -686,23 +707,23 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       }[] = [
         {
           value: 'view',
-          label: 'view  切换视图',
-          description: '[视图] 循环切换 简报 / 完整回复 / 任务上下文（快捷键 Ctrl+O / 空框 ←→）',
+          label: t('cmd.inbox.viewLabel'),
+          description: t('cmd.inbox.viewDesc'),
         },
         {
           value: 'full',
-          label: 'full  完整回复',
-          description: '[视图] 切换到完整回复视图（快捷键 Ctrl+O）',
+          label: t('cmd.inbox.fullLabel'),
+          description: t('cmd.inbox.fullDesc'),
         },
         {
           value: 'summary',
-          label: 'summary  简报',
-          description: '[视图] 切回结构化简报视图（快捷键 Ctrl+O）',
+          label: t('cmd.inbox.summaryLabel'),
+          description: t('cmd.inbox.summaryDesc'),
         },
         {
           value: 'ctx',
-          label: 'ctx  任务上下文',
-          description: '[视图] 切换到任务概览与近期对话视图（快捷键 Ctrl+O，或 $view context）',
+          label: t('cmd.inbox.ctxLabel'),
+          description: t('cmd.inbox.ctxDesc'),
         },
       ];
       for (const vc of inboxViewCommands) {
@@ -721,7 +742,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         for (const cmd of TASK_CONTEXT_SHORTHAND_COMMANDS) {
           if (seenNames.has(cmd.name)) continue;
           seenNames.add(cmd.name);
-          const desc = `[当前任务 ${selected.taskCode}] ${cmd.description}`;
+          const desc = t('cmd.inbox.currentTaskPrefix', {
+            code: selected.taskCode,
+            desc: localizeTaskShorthandDescription(cmd),
+          });
           const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
           slashItems.push({
             value: cmd.name,
@@ -740,7 +764,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       );
       for (const cmd of visibleCommands) {
         seenNames.add(cmd.name);
-        const desc = `[${cmd.group}] ${cmd.description}`;
+        const desc = `[${localizeCommandGroup(cmd.group)}] ${localizeOrcCommandDescription(cmd)}`;
         const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
         slashItems.push({
           value: cmd.name,
@@ -755,7 +779,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         for (const cmd of TASK_CONTEXT_SHORTHAND_COMMANDS) {
           if (seenNames.has(cmd.name)) continue;
           seenNames.add(cmd.name);
-          const desc = `[Task ${activeCode}] ${cmd.description}`;
+          const desc = t('cmd.inbox.currentTaskPrefix', {
+            code: activeCode,
+            desc: localizeTaskShorthandDescription(cmd),
+          });
           const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
           slashItems.push({
             value: cmd.name,
@@ -773,7 +800,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       for (const cmd of visibleCommands) {
         if (seenNames.has(cmd.name)) continue;
         seenNames.add(cmd.name);
-        const desc = `[${cmd.group}] ${cmd.description}`;
+        const desc = `[${localizeCommandGroup(cmd.group)}] ${localizeOrcCommandDescription(cmd)}`;
         const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
         slashItems.push({
           value: cmd.name,
@@ -927,30 +954,38 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
     if (cmdName === 'think') {
       return filterItems([
-        { value: 'off', label: 'off', description: 'Disable extended reasoning' },
-        { value: 'low', label: 'low', description: 'Fast minimal reasoning' },
-        { value: 'medium', label: 'medium', description: 'Balanced reasoning' },
-        { value: 'high', label: 'high', description: 'Deep reasoning effort' },
+        { value: 'off', label: 'off', description: t('cmd.arg.thinkOff') },
+        { value: 'low', label: 'low', description: t('cmd.arg.thinkLow') },
+        { value: 'medium', label: 'medium', description: t('cmd.arg.thinkMedium') },
+        { value: 'high', label: 'high', description: t('cmd.arg.thinkHigh') },
       ]);
     }
     if (cmdName === 'permission' || cmdName === 'perm') {
       return filterItems([
-        { value: 'readonly', label: 'readonly', description: 'Block all writes & shell execution' },
-        { value: 'ask', label: 'ask', description: 'Prompt interactively for side-effect actions' },
-        { value: 'auto', label: 'auto', description: 'Auto-approve workspace & control calls' },
+        { value: 'readonly', label: 'readonly', description: t('cmd.arg.permReadonly') },
+        { value: 'ask', label: 'ask', description: t('cmd.arg.permAsk') },
+        { value: 'auto', label: 'auto', description: t('cmd.arg.permAuto') },
       ]);
     }
     if (cmdName === 'output') {
       return filterItems([
-        { value: 'standard', label: 'standard', description: '标准模式：保持当前完整正常输出（默认）' },
-        { value: 'minimal', label: 'minimal', description: '极简模式：只说关键事实、结论与决策、问题，并给出选择' },
+        { value: 'standard', label: 'standard', description: t('cmd.arg.outputStandard') },
+        { value: 'minimal', label: 'minimal', description: t('cmd.arg.outputMinimal') },
+      ]);
+    }
+    if (cmdName === 'lang') {
+      return filterItems([
+        { value: 'auto', label: 'auto', description: t('lang.cmd.argAuto') },
+        { value: 'zh-CN', label: 'zh-CN', description: t('lang.cmd.argZh') },
+        { value: 'en-US', label: 'en-US', description: t('lang.cmd.argEn') },
+        { value: 'toggle', label: 'toggle', description: t('lang.cmd.argToggle') },
       ]);
     }
     if (cmdName === 'context') {
       return filterItems([
-        { value: 'list', label: 'list', description: 'Show loaded context files, skills & templates' },
-        { value: 'on', label: 'on', description: 'Auto-inject workspace context files' },
-        { value: 'off', label: 'off', description: 'Disable auto context injection' },
+        { value: 'list', label: 'list', description: t('cmd.arg.ctxList') },
+        { value: 'on', label: 'on', description: t('cmd.arg.ctxOn') },
+        { value: 'off', label: 'off', description: t('cmd.arg.ctxOff') },
       ]);
     }
     if (cmdName === 'provider') {

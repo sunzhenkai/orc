@@ -6,6 +6,7 @@ import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { buildCli } from '../src/cli/bin.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import {
@@ -431,14 +432,14 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
         const plain = stripAnsi(lines.join('\n'));
         expect(plain).toContain(tNew2.code);
         expect(plain).toContain('新任务二');
-        expect(plain).toContain('↓ 最新优先');
+        expect(plain).toContain(t('tui.board.sortDesc'));
       }
 
       // Toggle sort order via 's' -> oldest first (tOld rises to top!)
       board!.handleInput('s');
       expect(board!.getArchiveSortOrder()).toBe('asc');
       const ascPlain = stripAnsi(board!.render(118).join('\n'));
-      expect(ascPlain).toContain('↑ 最早优先');
+      expect(ascPlain).toContain(t('tui.board.sortAsc'));
       expect(ascPlain.indexOf(tOld.code)).toBeLessThan(ascPlain.indexOf(tNew2.code));
 
       // Collapse first date group (2026-12-23, containing tOld) via Enter -> hides tOld and shows [+1]
@@ -572,7 +573,7 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       term.sendInput('\r');
       await waitFor(() => inbox.getFeedback()?.level === 'warn');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
-      expect(inbox.getFeedback()?.message).toContain('为防误删');
+      expect(inbox.getFeedback()?.message).toContain(t('tui.app.deleteArchiveOnly').slice(0, 12));
       expect(app.store.getTaskByRef(firstCode)).toBeDefined();
 
       // 4. Review Focus #5: `$task archive` (even with autocomplete open!) submits on single Enter,
@@ -585,7 +586,9 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       expect(app.handoffs.listPending('personal')).toHaveLength(2);
       expect(inbox.getSelectedHandoff()?.taskCode).not.toBe(firstCode);
       expect(inbox.getFeedback()?.level).toBe('ok');
-      expect(inbox.getFeedback()?.message).toContain(`已归档 ${firstCode}`);
+      expect(inbox.getFeedback()?.message).toContain(
+        t('tui.app.archivedTask', { code: firstCode, title: '' }).trim(),
+      );
 
       // 5. Explicit `$task archive <otherCode>` archives the other task without touching currently selected task
       const currentCode = inbox.getSelectedHandoff()!.taskCode;

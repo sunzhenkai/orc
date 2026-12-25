@@ -6,6 +6,7 @@ import type { Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildPermissionHandler, type ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { buildCli } from '../src/cli/bin.js';
 import { startChatRepl } from '../src/cli/repl.js';
 import { OrcTuiController, classifyBusySubmission } from '../src/cli/tui/app.js';
@@ -143,7 +144,7 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
     expect(shape.policy.phaseGate).toBe('intent_confirm');
     expect(shape.policy.requireExplore).toBe(true);
     expect(formatTaskPolicyCompact(shape.policy)).toBe('light/direct/strict+explore+intent-gate');
-    expect(formatTaskPresetBadge(shape.policy, 'exploring')).toBe('shape·待对齐');
+    expect(formatTaskPresetBadge(shape.policy, 'exploring')).toBe(t('task.preset.badge.shapeAlign'));
 
     // intent_confirm blocks draft/exploring -> running until unlocked
     const shapeRunEval = evaluateTaskTransition(
@@ -171,7 +172,7 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
     expect(epic.policy.planMode).toBe('formal');
     expect(epic.policy.executionMode).toBe('dag');
     expect(epic.policy.phaseGate).toBe('plan_approval');
-    expect(formatTaskPresetBadge(epic.policy, 'exploring')).toBe('epic·待审');
+    expect(formatTaskPresetBadge(epic.policy, 'exploring')).toBe(t('task.preset.badge.epicReview'));
     expect(formatTaskPresetBadge(epic.policy, 'approved')).toBe('epic');
     expect(
       isTaskWorkspaceWriteGated(
@@ -190,7 +191,7 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
     expect(research.tier).toBe('simple');
     expect(research.policy.phaseGate).toBe('readonly_only');
     expect(formatTaskPolicyCompact(research.policy)).toBe('none/direct/quick+explore+ro');
-    expect(formatTaskPresetBadge(research.policy, 'exploring')).toBe('research·只读');
+    expect(formatTaskPresetBadge(research.policy, 'exploring')).toBe(t('task.preset.badge.researchRo'));
 
     // readonly_only blocks running, permits exploring -> verifying & exploring -> completed
     expect(
@@ -622,10 +623,10 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
       // Focus shapeTask and verify MissionStrip & TaskSidebar render compact preset badge
       await handleSlash(`$task use ${shapeTask!.code}`);
       const stripText = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
-      expect(stripText).toContain('[shape·待对齐]');
-      expect(stripText).toContain('意图与方案待对齐');
+      expect(stripText).toContain(`[${t('task.preset.badge.shapeAlign')}]`);
+      expect(stripText).toContain(t('tui.mission.gateIntentConfirm').split('·')[0]!.trim());
       const sidebarText = stripAnsi(ctrl.taskSidebar.render(34).join('\n'));
-      expect(sidebarText).toContain('shape·待对齐');
+      expect(sidebarText).toContain(t('task.preset.badge.shapeAlign'));
 
       // $task bg --preset fix and $task new --preset epic
       await handleSlash('$task bg --preset fix 排查内存泄漏');

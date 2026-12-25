@@ -1,4 +1,5 @@
 import type { SubtaskStatus, TaskStatus, WorkerEntry } from '../../domain/types.js';
+import { t } from '../../i18n/index.js';
 import { palette } from './theme.js';
 
 export const TASK_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
@@ -136,37 +137,37 @@ export function formatTaskStatusBadge(state: TaskVisualState, spinnerTick = 0): 
   const icon = formatTaskStatusIcon(state, spinnerTick);
   switch (state) {
     case 'live_running':
-      return `${icon} ${palette.running('running')}`;
+      return `${icon} ${palette.running(t('tui.badge.running'))}`;
     case 'waiting_approval':
-      return `${icon} ${palette.bold(palette.stuck('approval'))}`;
+      return `${icon} ${palette.bold(palette.stuck(t('tui.badge.approval')))}`;
     case 'suspected_stuck':
-      return `${icon} ${palette.bold(palette.stuck('stuck?'))}`;
+      return `${icon} ${palette.bold(palette.stuck(t('tui.badge.stuck')))}`;
     case 'waiting_slot':
-      return `${icon} ${palette.info('queued')}`;
+      return `${icon} ${palette.info(t('tui.badge.queued'))}`;
     case 'blocked':
-      return `${icon} ${palette.bold(palette.stuck('blocked'))}`;
+      return `${icon} ${palette.bold(palette.stuck(t('tui.badge.blocked')))}`;
     case 'running_idle':
-      return `${icon} ${palette.ok('running')}`;
+      return `${icon} ${palette.ok(t('tui.badge.running'))}`;
     case 'verifying':
-      return `${icon} ${palette.chat('verifying')}`;
+      return `${icon} ${palette.chat(t('tui.badge.verifying'))}`;
     case 'exploring':
-      return `${icon} ${palette.info('exploring')}`;
+      return `${icon} ${palette.info(t('tui.badge.exploring'))}`;
     case 'planning':
-      return `${icon} ${palette.info('planning')}`;
+      return `${icon} ${palette.info(t('tui.badge.planning'))}`;
     case 'plan_ready':
-      return `${icon} ${palette.warn('plan_ready')}`;
+      return `${icon} ${palette.warn(t('tui.badge.plan_ready'))}`;
     case 'approved':
-      return `${icon} ${palette.info('approved')}`;
+      return `${icon} ${palette.info(t('tui.badge.approved'))}`;
     case 'paused':
-      return `${icon} ${palette.muted('paused')}`;
+      return `${icon} ${palette.muted(t('tui.badge.paused'))}`;
     case 'completed':
-      return `${icon} ${palette.ok('done')}`;
+      return `${icon} ${palette.ok(t('tui.badge.done'))}`;
     case 'failed':
-      return `${icon} ${palette.err('failed')}`;
+      return `${icon} ${palette.err(t('tui.badge.failed'))}`;
     case 'cancelled':
-      return `${icon} ${palette.subtle('cancelled')}`;
+      return `${icon} ${palette.subtle(t('tui.badge.cancelled'))}`;
     default:
-      return `${icon} ${palette.subtle('draft')}`;
+      return `${icon} ${palette.subtle(t('tui.badge.draft'))}`;
   }
 }
 
@@ -201,25 +202,25 @@ export function formatWorkerStatusBadge(
 ): string {
   switch (status) {
     case 'running':
-      return `${palette.running(getSpinnerFrame(spinnerTick))} ${palette.running('run')}`;
+      return `${palette.running(getSpinnerFrame(spinnerTick))} ${palette.running(t('tui.worker.run'))}`;
     case 'waiting_approval':
-      return `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck('approval'))}`;
+      return `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(t('tui.worker.approval')))}`;
     case 'blocked':
-      return `${palette.bold(palette.stuck('!'))} ${palette.bold(palette.stuck('blocked'))}`;
+      return `${palette.bold(palette.stuck('!'))} ${palette.bold(palette.stuck(t('tui.worker.blocked')))}`;
     case 'completed':
-      return palette.ok('✓ done');
+      return palette.ok(`✓ ${t('tui.worker.done')}`);
     case 'failed':
-      return palette.err('✗ fail');
+      return palette.err(`✗ ${t('tui.worker.fail')}`);
     case 'paused':
-      return palette.muted('⏸ pause');
+      return palette.muted(`⏸ ${t('tui.worker.pause')}`);
     case 'skipped':
-      return palette.subtle('↷ skip');
+      return palette.subtle(`↷ ${t('tui.worker.skip')}`);
     case 'ready':
-      return palette.info('○ ready');
+      return palette.info(`○ ${t('tui.worker.ready')}`);
     case 'queued':
-      return palette.info('⋯ queue');
+      return palette.info(`⋯ ${t('tui.worker.queue')}`);
     case 'cancelled':
-      return palette.subtle('⊘ stop');
+      return palette.subtle(`⊘ ${t('tui.worker.stop')}`);
     default:
       return palette.subtle(`○ ${status}`);
   }

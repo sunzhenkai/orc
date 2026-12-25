@@ -1,5 +1,6 @@
 import { fuzzyFilter, matchesKey, type Component } from '@mariozechner/pi-tui';
 import type { HeightAwareOverlay } from '../layout-safety.js';
+import { t } from '../../../i18n/index.js';
 import { fitWidth, palette, renderPanel, sanitizeInlineText } from '../theme.js';
 
 export interface PickerItem<T = string> {
@@ -135,13 +136,13 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     const searchPrompt = `${palette.chat('› ')}${
       this.query
         ? palette.ink(sanitizeInlineText(this.query))
-        : palette.faint('Type to filter…')
+        : palette.faint(t('tui.picker.placeholder'))
     }${palette.chat('_')}`;
     lines.push(fitWidth(searchPrompt, innerWidth));
     lines.push(palette.border('─'.repeat(innerWidth)));
 
     if (this.filtered.length === 0) {
-      lines.push(fitWidth(palette.subtle('  No matching items'), innerWidth));
+      lines.push(fitWidth(palette.subtle(t('tui.picker.noMatches')), innerWidth));
     } else {
       const needsCounter = this.filtered.length > listBudget;
       const maxVisible = Math.max(1, needsCounter ? listBudget - 1 : listBudget);
@@ -180,7 +181,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       lines,
       leftTitle: palette.bold(palette.chat(`◆ ${sanitizeInlineText(this.title)}`)),
       ...(this.subtitle ? { rightTitle: palette.subtle(sanitizeInlineText(this.subtitle)) } : {}),
-      leftFooter: `${palette.muted('↑↓')} ${palette.subtle('move')}  ${palette.muted('Enter')} ${palette.subtle('select')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
+      leftFooter: `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))}  ${palette.muted('Enter')} ${palette.subtle(t('tui.picker.select'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.picker.close'))}`,
       borderFn: palette.chat,
       paddingX: padX,
       opaqueBg: true,

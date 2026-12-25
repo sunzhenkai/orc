@@ -1,4 +1,5 @@
 import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
+import type { LanguagePreference, Locale } from './i18n.js';
 import type { OutputMode } from './output-mode.js';
 import type { RoleDelegationMode, RoleDelegationStatus, RoleId, SpecialistRoleId } from './roles.js';
 import type {
@@ -16,6 +17,30 @@ import type {
 } from './task-state-machine.js';
 
 export type { OutputMode } from './output-mode.js';
+export {
+  DEFAULT_FALLBACK_LOCALE,
+  DEFAULT_LANGUAGE_PREFERENCE,
+  detectSystemLocale,
+  getActiveLocale,
+  isLanguagePreference,
+  isLocale,
+  LANGUAGE_PREFERENCES,
+  normalizeLanguagePreference,
+  onLocaleChange,
+  parseLanguagePreference,
+  parseLocale,
+  requireLanguagePreference,
+  resolveEffectiveLocale,
+  setActiveLocale,
+  SUPPORTED_LOCALES,
+  toggleLocale,
+  withLocale,
+  type LanguagePreference,
+  type Locale,
+  type LocaleResolutionSource,
+  type ResolvedLocaleInfo,
+  type ResolveLocaleOptions,
+} from './i18n.js';
 export { ConcurrencySemaphore } from './concurrency.js';
 export {
   buildDynamicStageRail,
@@ -75,6 +100,8 @@ export {
   buildAcpTurnPhaseGateDirective,
   buildTaskPresetSystemDirective,
   formatTaskPresetBadge,
+  getLocalizedTaskPresetDescription,
+  getLocalizedTaskPresetRouteReason,
   getTaskLaunchPreset,
   isTaskLaunchPresetCommand,
   parsePresetLaunchArgs,
@@ -196,6 +223,7 @@ export interface UiPreferences {
   readonly reasoningEffort: ReasoningEffort;
   readonly permissionMode: PermissionMode;
   readonly outputMode: OutputMode;
+  readonly language: LanguagePreference;
   readonly injectWorkspaceContext: boolean;
   readonly expandDetails: boolean;
   readonly activeProviderId?: string;
@@ -210,6 +238,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   reasoningEffort: 'medium',
   permissionMode: 'ask',
   outputMode: 'standard',
+  language: 'auto',
   injectWorkspaceContext: true,
   expandDetails: false,
   llmHarnessKind: 'native',

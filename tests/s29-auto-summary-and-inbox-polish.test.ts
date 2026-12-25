@@ -9,6 +9,7 @@ import type {
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { TaskInboxOverlayComponent } from '../src/cli/tui/components/task-inbox-overlay.js';
@@ -217,10 +218,10 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const inboxPlain = stripAnsi(ctrl.getInboxOverlay()!.render(126).join('\n'));
-        expect(inboxPlain).toContain('已总结');
+        expect(inboxPlain).toContain(t('tui.inbox.summarizedPill').trim());
         expect(inboxPlain).not.toContain('**结论**');
-        expect(inboxPlain).toContain('快捷处置');
-        expect(inboxPlain).toContain('对话 P-1');
+        expect(inboxPlain).toContain(t('tui.inbox.quickBarIdle').trim());
+        expect(inboxPlain).toContain(t('tui.inbox.chatTitle', { code: 'P-1' }).replace(/^◆\s*/u, ''));
         expect(inboxPlain).not.toContain('c 交主会话');
         expect(inboxPlain).not.toContain('↵/c');
 
@@ -491,10 +492,10 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       const initialPlain = stripAnsi(initialLines.join('\n'));
       expect(initialPlain).not.toContain('**结论**');
       expect(initialPlain).not.toContain('**「T1');
-      expect(initialPlain).toContain('已总结');
-      expect(initialPlain).toContain('▼ 下方还有');
-      expect(initialPlain).toContain('快捷处置');
-      expect(initialPlain).toContain('对话 P-3');
+      expect(initialPlain).toContain(t('tui.inbox.summarizedPill').trim());
+      expect(initialPlain).toContain('▼');
+      expect(initialPlain).toContain(t('tui.inbox.quickBarIdle').trim());
+      expect(initialPlain).toContain(t('tui.inbox.chatTitle', { code: 'P-3' }).replace(/^◆\s*/u, ''));
       expect(initialPlain).not.toContain('c 交主会话');
       expect(initialPlain).not.toContain('↵/c');
       expect(initialLines.join('\n')).toContain('\x1b[1m');
@@ -536,7 +537,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       const scrolledLines = overlay.render(118);
       expect(scrolledLines.length).toBeLessThanOrEqual(28);
       const scrolledPlain = stripAnsi(scrolledLines.join('\n'));
-      expect(scrolledPlain).toContain('▲ 上方还有');
+      expect(scrolledPlain).toContain(t('tui.inbox.moreAbove', { count: overlay.getDetailScrollOffset() }));
       expect(scrolledPlain).toContain('条目 18');
 
       const offsetAfterPage = overlay.getDetailScrollOffset();
@@ -549,7 +550,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(overlay.getDetailScrollOffset()).toBe(0);
       const fullReplyPlain = stripAnsi(overlay.render(118).join('\n'));
       expect(fullReplyPlain).toContain('完整详细原始回复');
-      expect(fullReplyPlain).toContain('[完整回复]');
+      expect(fullReplyPlain).toContain(`[${t('tui.inbox.tabFull')}]`);
 
       // 3. Unit-test dimBackdropLine (TrueColor + NO_COLOR fallback + image passthrough)
       const cjkBase = `  ${palette.bold(palette.ink('优先级：**在 lnv 落地 T1 安全速清** 141G/344G'))}`;

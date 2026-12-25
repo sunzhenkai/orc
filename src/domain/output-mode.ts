@@ -1,3 +1,6 @@
+import { getActiveLocale, type Locale } from './i18n.js';
+import { t, tFor } from '../i18n/index.js';
+
 export type OutputMode = 'standard' | 'minimal';
 
 export const OUTPUT_MODES: readonly OutputMode[] = ['standard', 'minimal'] as const;
@@ -28,6 +31,31 @@ export const MINIMAL_COUNCIL_MASTER_PROMPT = [
   '- **结论与决策**：直接给出最终推荐与核心理由。',
   '- **问题与分歧**：实质分歧、关键风险或失败席位。',
   '- **选择**：需要用户拍板时给出 2–3 个清晰选项（标注推荐项与核心取舍）。',
+].join('\n');
+
+export const MINIMAL_OUTPUT_MODE_PROMPT_EN = [
+  '## Output Mode: Minimal',
+  'You are running in **Minimal Output Mode**. Keep every reply ultra-concise and decision-oriented, matching the user language (default English when unspecified).',
+  'Include ONLY the applicable items below — omit any section that does not apply; no greetings, filler, background recap, step-by-step narration, or closing restatements:',
+  '- **Key Facts**: verified facts, evidence, paths, or metrics directly relevant to the current question.',
+  '- **Conclusion & Decision**: lead with the direct conclusion, completed action, or clear recommendation.',
+  '- **Questions / Risks**: real blockers, risks, uncertainties, or open questions (never omit failures or key risks for brevity).',
+  '- **Choices**: when user confirmation or tradeoff is required, provide 2–3 crisp mutually exclusive options (one line each, mark the recommended option and core tradeoff).',
+  'Use compact bullets (aim for one line per point). If the user explicitly asks for exact code, diff, or JSON, return it cleanly with minimal surrounding prose.',
+].join('\n');
+
+export const MINIMAL_COUNCIL_SEAT_PROMPT_EN = [
+  '## Output Mode: Minimal (Council Seat)',
+  'Respond strictly in compact bullet points covering only: Key Facts/Evidence, Conclusion & Recommendation, Major Risks/Questions, Options (if tradeoffs exist). No greetings, filler, or lengthy prose.',
+].join('\n');
+
+export const MINIMAL_COUNCIL_MASTER_PROMPT_EN = [
+  '## Output Mode: Minimal (Council Synthesis)',
+  'Override verbosity from the base synthesis template. Compress the Council verdict strictly into the applicable items below (cite seat names like `[alpha]` inline; omit filler and empty sections):',
+  '- **Key Facts & Consensus**: verified facts and points where seats agree.',
+  '- **Conclusion & Decision**: direct final recommendation and core rationale.',
+  '- **Questions & Disagreements**: substantive disagreements, key risks, or failed seats.',
+  '- **Choices**: when user decision is needed, give 2–3 clear options (mark recommended item & core tradeoff).',
 ].join('\n');
 
 export function isOutputMode(value: unknown): value is OutputMode {
@@ -76,24 +104,29 @@ export function toggleOutputMode(current: OutputMode): OutputMode {
   return current === 'minimal' ? 'standard' : 'minimal';
 }
 
-export function formatOutputModeDescription(mode: OutputMode): string {
+export function formatOutputModeDescription(
+  mode: OutputMode,
+  locale: Locale = getActiveLocale(),
+): string {
   return mode === 'minimal'
-    ? 'minimal (极简模式：仅输出关键事实、结论与决策、问题与选项)'
-    : 'standard (标准模式)';
+    ? tFor(locale, 'task.output.minimal')
+    : tFor(locale, 'task.output.standard');
 }
 
 export function buildOutputModeSystemPrompt(
   mode: OutputMode,
-  options?: { readonly context?: OutputModePromptContext },
+  options?: { readonly context?: OutputModePromptContext; readonly locale?: Locale },
 ): string | undefined {
   if (mode !== 'minimal') return undefined;
+  const locale = options?.locale ?? getActiveLocale();
+  const isZh = locale === 'zh-CN';
   switch (options?.context) {
     case 'council_seat':
-      return MINIMAL_COUNCIL_SEAT_PROMPT;
+      return isZh ? MINIMAL_COUNCIL_SEAT_PROMPT : MINIMAL_COUNCIL_SEAT_PROMPT_EN;
     case 'council_master':
-      return MINIMAL_COUNCIL_MASTER_PROMPT;
+      return isZh ? MINIMAL_COUNCIL_MASTER_PROMPT : MINIMAL_COUNCIL_MASTER_PROMPT_EN;
     default:
-      return MINIMAL_OUTPUT_MODE_PROMPT;
+      return isZh ? MINIMAL_OUTPUT_MODE_PROMPT : MINIMAL_OUTPUT_MODE_PROMPT_EN;
   }
 }
 
@@ -107,16 +140,10 @@ export function buildAcpTurnOutputModeDirective(
   previousMode?: OutputMode,
 ): string | undefined {
   if (mode === 'minimal') {
-    return [
-      '[Output Mode: Minimal (极简模式)]',
-      '本轮仅输出适用项：关键事实、结论与决策、问题、选择（需决策时给 2–3 个清晰选项并标推荐项）；省略客套、铺垫与过程复述。',
-    ].join('\n');
+    return t('prompt.output.minimalDirective');
   }
   if (previousMode === 'minimal') {
-    return [
-      '[Output Mode: Standard (标准模式)]',
-      '输出模式已切回标准模式：解除此前的极简输出限制，恢复正常完整回复。',
-    ].join('\n');
+    return t('prompt.output.standardDirective');
   }
   return undefined;
 }

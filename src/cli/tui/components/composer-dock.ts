@@ -27,6 +27,7 @@ import {
   shouldAutoSubmitAutocompleteItem,
 } from '../commands.js';
 import { getSpinnerFrame, TASK_SPINNER_FRAMES } from '../task-status-icons.js';
+import { t } from '../../../i18n/index.js';
 import {
   buildEditorTheme,
   buildEmbeddedBorderLine,
@@ -517,30 +518,30 @@ export class ComposerDockComponent implements Component, Focusable {
     const spinnerFrame = getSpinnerFrame(this.spinnerTick);
     const rightTop = this.status.busy
       ? this.status.busyWaitingApproval
-        ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.busyLabel ?? 'Waiting approval'))}${
+        ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.busyLabel ?? t('tui.composer.waitingApproval')))}${
             this.status.busyStartedAt
               ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
               : ''
           }`
         : this.status.busySuspectedStuck
-          ? `${palette.bold(palette.stuck(spinnerFrame))} ${palette.bold(palette.stuck(`⚠ ${this.status.busyLabel ?? 'Running'} stuck?`))}${
+          ? `${palette.bold(palette.stuck(spinnerFrame))} ${palette.bold(palette.stuck(`⚠ ${this.status.busyLabel ?? t('tui.composer.running')} ${t('tui.composer.stuckSuffix')}`))}${
               this.status.busyStartedAt
                 ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
                 : ''
-            } ${palette.subtle('· Esc cancel')}`
-          : `${palette.running(spinnerFrame)} ${palette.running(this.status.busyLabel ?? 'Running')}${
+            } ${palette.subtle(t('tui.composer.escCancel'))}`
+          : `${palette.running(spinnerFrame)} ${palette.running(this.status.busyLabel ?? t('tui.composer.running'))}${
               this.status.busyStartedAt
                 ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
                 : ''
-            } ${palette.subtle('· Esc cancel')}`
+            } ${palette.subtle(t('tui.composer.escCancel'))}`
       : this.status.activeTaskBackgroundStartedAt !== undefined
         ? this.status.activeTaskWaitingApproval
-          ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? 'Waiting approval'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+          ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? t('tui.composer.waitingApproval')))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(t('tui.composer.escPause'))}`
           : this.status.activeTaskSuspectedStuck
-            ? `${palette.bold(palette.stuck(spinnerFrame))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? '⚠ stuck?'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+            ? `${palette.bold(palette.stuck(spinnerFrame))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? `⚠ ${t('tui.composer.stuckSuffix')}`))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(t('tui.composer.escPause'))}`
             : this.status.activeTaskWaitingSlot
-              ? `${palette.info('⋯')} ${palette.info(this.status.activeTaskBackgroundLabel ?? 'Queued')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
-              : `${palette.running(spinnerFrame)} ${palette.running(this.status.activeTaskBackgroundLabel ?? 'Background')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+              ? `${palette.info('⋯')} ${palette.info(this.status.activeTaskBackgroundLabel ?? t('tui.composer.queued'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(t('tui.composer.escPause'))}`
+              : `${palette.running(spinnerFrame)} ${palette.running(this.status.activeTaskBackgroundLabel ?? t('tui.composer.background'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(t('tui.composer.escPause'))}`
         : (() => {
             const sep = ` ${palette.subtle('·')} `;
             const bgCount = this.status.backgroundRunningCount ?? 0;
@@ -593,9 +594,9 @@ export class ComposerDockComponent implements Component, Focusable {
     if (inboxItems.length > 0) {
       const hasAlert = inboxItems.some((i) => i.outcome === 'failed' || i.outcome === 'blocked');
       const badge = hasAlert
-        ? palette.bold(palette.stuck(`✦ ${inboxItems.length} 待处置`))
-        : palette.bold(palette.task(`✦ ${inboxItems.length} 待处置`));
-      const hint = palette.subtle('Ctrl+N 处置 · $do 快处');
+        ? palette.bold(palette.stuck(t('tui.composer.pendingBadge', { count: inboxItems.length })))
+        : palette.bold(palette.task(t('tui.composer.pendingBadge', { count: inboxItems.length })));
+      const hint = palette.subtle(t('tui.composer.pendingHint'));
       const hintWidth = visibleWidth(hint);
       const innerAvail = Math.max(12, safeWidth - 2);
       const showHint = innerAvail - hintWidth - 2 >= 24;
@@ -633,8 +634,8 @@ export class ComposerDockComponent implements Component, Focusable {
           width: safeWidth,
           leftCorner: '╭',
           rightCorner: '╮',
-          leftLabel: `${palette.info('⇢')} ${palette.bold(palette.ink(`Queued (${queued.length})`))} ${palette.subtle('· sends after current turn')}`,
-          rightLabel: palette.subtle('Esc cancels & restores'),
+          leftLabel: `${palette.info('⇢')} ${palette.bold(palette.ink(t('tui.composer.queuedHeader', { count: queued.length })))} ${palette.subtle(t('tui.composer.queuedSub'))}`,
+          rightLabel: palette.subtle(t('tui.composer.queuedEsc')),
           borderFn: palette.border,
         }),
       );
@@ -645,7 +646,7 @@ export class ComposerDockComponent implements Component, Focusable {
         out.push(`${palette.border('│')} ${fitWidth(row, innerWidth)} ${palette.border('│')}`);
       }
       if (queued.length > maxShown) {
-        const extra = palette.subtle(`  … +${queued.length - maxShown} more queued`);
+        const extra = palette.subtle(t('tui.composer.queuedMore', { count: queued.length - maxShown }));
         out.push(`${palette.border('│')} ${fitWidth(extra, innerWidth)} ${palette.border('│')}`);
       }
       out.push(
@@ -683,14 +684,14 @@ export class ComposerDockComponent implements Component, Focusable {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
           const hint = palette.faint(
             this.status.busy
-              ? 'Queue next message or run $inbox / $digest / $permission / $think…'
+              ? t('tui.composer.placeholderBusy')
               : this.status.activeTaskBackgroundStartedAt !== undefined
-                ? 'Follow up on this task · Ctrl+X main · Ctrl+R switch task'
+                ? t('tui.composer.placeholderTaskBg')
                 : this.status.hasActiveTask
-                  ? 'Continue task · $task complete · Ctrl+X main · Ctrl+N inbox'
+                  ? t('tui.composer.placeholderTask')
                   : inboxItems.length > 0
-                    ? 'Ask anything · Ctrl+N inbox · $do · $ cmds · / skills'
-                    : 'Ask anything · $ cmds · / skills · @ role/file · ! shell',
+                    ? t('tui.composer.placeholderInbox')
+                    : t('tui.composer.placeholderDefault'),
           );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {
@@ -741,7 +742,7 @@ export class ComposerDockComponent implements Component, Focusable {
           width: safeWidth,
           leftCorner: '╭',
           rightCorner: '╮',
-          leftLabel: palette.subtle('Completions  ↑↓ select · Tab/Enter apply · Esc close'),
+          leftLabel: palette.subtle(t('tui.composer.completionsHeader')),
           borderFn: palette.border,
         }),
       );

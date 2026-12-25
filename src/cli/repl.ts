@@ -16,6 +16,14 @@ import {
   toggleOutputMode,
 } from '../domain/output-mode.js';
 import {
+  getActiveLocale,
+  parseLanguagePreference,
+  setActiveLocale,
+  toggleLocale,
+  type LanguagePreference,
+} from '../domain/i18n.js';
+import { formatLanguageStatus, formatLocaleName, t } from '../i18n/index.js';
+import {
   parseReviewCommandArgs,
   renderReviewFullMarkdown,
   renderReviewSummaryMarkdown,
@@ -67,6 +75,7 @@ export interface ReplOptions {
   readonly binding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
   readonly outputMode?: OutputMode;
+  readonly language?: LanguagePreference;
   readonly cwd?: string;
   readonly showThinking?: boolean;
   readonly herdrReporter?: HerdrAgentReporter;
@@ -82,7 +91,7 @@ export function createTerminalPermissionPrompt(
     const preview =
       request.input !== undefined ? JSON.stringify(request.input).slice(0, 180) : '';
     process.stdout.write(
-      `\n${fmt.yellow('[Approval Required]')} tool=${fmt.bold(request.toolName)} kind=${inferredKind}` +
+      `\n${fmt.yellow(t('repl.approvalBanner'))} tool=${fmt.bold(request.toolName)} kind=${inferredKind}` +
         `${request.title ? ` (${request.title})` : ''}` +
         `${preview ? `\n  input: ${fmt.dim(preview)}` : ''}\n`,
     );
@@ -91,11 +100,7 @@ export function createTerminalPermissionPrompt(
       : `Approve ${request.toolName} (${inferredKind})`;
     const releaseBlocked = herdr?.enterBlocked(blockedMessage);
     try {
-      const answer = (
-        await rl.question(
-          fmt.yellow('  Allow? [y] once / [a] allow kind in session / [n] deny (default n): '),
-        )
-      )
+      const answer = (await rl.question(fmt.yellow(t('repl.approvalQuestion'))))
         .trim()
         .toLowerCase();
       if (answer === 'y' || answer === 'yes') return 'allow_once';
@@ -108,9 +113,15 @@ export function createTerminalPermissionPrompt(
 }
 
 function renderSubtaskTable(subtasks: readonly Subtask[]): string {
-  if (subtasks.length === 0) return fmt.dim('(No subtasks yet — run $split)');
+  if (subtasks.length === 0) return fmt.dim(t('repl.noSubtasks'));
   return renderTable(
-    ['Key', 'Status', 'Depends', 'Agent + Model', 'Title'],
+    [
+      t('cli.col.key'),
+      t('cli.col.status'),
+      t('cli.col.depends'),
+      t('cli.col.agentModel'),
+      t('cli.col.title'),
+    ],
     subtasks.map((s) => [
       s.key,
       s.status,
@@ -145,6 +156,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   let reasoningEffort: ReasoningEffort =
     options.binding?.reasoningEffort ?? app.getUiPreferences().reasoningEffort;
   let outputMode: OutputMode = options.outputMode ?? app.getUiPreferences().outputMode;
+  app.syncActiveLocale(options.language);
 
   const rl = readline.createInterface({
     input: options.input ?? process.stdin,
@@ -188,7 +200,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         });
         return formatBinding(r.binding);
       } catch {
-        return '(unconfigured — run $agents or orc provider add)';
+        return t('repl.unconfigured');
       }
     })();
 
@@ -203,8 +215,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         `domain=${fmt.cyan(domain.slug)}  ` +
         `${modeTag}  ` +
         `agent=${fmt.green(resolvedPreview)}  ` +
-        `output=${outputMode === 'minimal' ? fmt.yellow(outputMode) : fmt.dim(outputMode)}\n` +
-        `${fmt.dim('Chat naturally, or use $help for task, plan, subtask & agent commands. $exit to quit.')}\n\n`,
+        `output=${outputMode === 'minimal' ? fmt.yellow(outputMode) : fmt.dim(outputMode)}  ` +
+        `lang=${fmt.dim(getActiveLocale())}\n` +
+        `${fmt.dim(t('repl.bannerHint'))}\n\n`,
     );
   };
 
@@ -213,14 +226,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   const printHelp = () => {
     process.stdout.write(
       [
-        fmt.bold('Domain & General Chat:'),
+        fmt.bold(t('repl.help.secDomain')),
         '  $domain [list|use <slug>|new <slug> <name>]   Manage & switch domains',
         '  $new [title]                                  New general chat session',
         '  $sessions                                     List chat sessions in current domain',
         '  $use <session-id>                             Resume a chat session',
         '  $promote [title]                              Promote current chat into a structured task',
         '',
-        fmt.bold('Task & Structured Planning:'),
+        fmt.bold(t('repl.help.secTask')),
         '  $ship <goal>                                  Quick launch: clear lightweight task (direct ship)',
         '  $shape <idea>                                 Quick launch: clarify intent & options first (write-gated)',
         '  $fix <symptom>                                Quick launch: root-cause diagnosis before fix + strict verify',
@@ -235,7 +248,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $approve                                      Approve current plan version',
         '  $split                                        Split approved plan into DAG subtasks',
         '',
-        fmt.bold('Heterogeneous Subtasks & Takeover:'),
+        fmt.bold(t('repl.help.secSubtask')),
         '  $subtasks                                     List subtasks with dependencies & bindings',
         '  $assign <key> <kind:id[@model]>               Bind distinct agent + model to a subtask',
         '  $run [concurrency]                            Run DAG subtasks with handoff & approval',
@@ -245,7 +258,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $retry <key> [kind:id[@model]]                Retry a failed subtask (optionally new agent)',
         '  $logs [key]                                   Show recent runs & events',
         '',
-        fmt.bold('Harness, Roles & Agents:'),
+        fmt.bold(t('repl.help.secAgent')),
         '  $preset [list|use <id>|save <id>|add <id> <spec> [--effort <lvl>]|remove <id>|move <id> <pos>|next]  Manage agent+model+effort presets',
         '  $role [list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]  Configure 6 specialist roles & Council seats',
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
@@ -253,10 +266,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  $agent <preset|kind:id[@model]>               Override agent+model (or apply preset) in this REPL',
         '  $permission [readonly|ask|auto]               Switch tool permission mode (inherited by tasks)',
-        '  $output [standard|minimal]                    Switch reply output mode (default: standard)',
+        t('repl.help.outputLine'),
+        t('repl.help.langLine'),
         '  $agents                                       Show harnix engines, providers & ACP agents',
         '  $probe [native|pi|acp]                        Probe harness health',
-        '  $help | $exit                                 Help / Quit',
+        t('repl.help.helpExitLine'),
         '',
       ].join('\n'),
     );
@@ -1695,14 +1709,42 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           } else {
             const parsed = parseOutputMode(arg);
             if (!parsed) {
-              process.stdout.write(`${fmt.yellow('Usage: $output [standard | minimal]')}\n\n`);
+              process.stdout.write(`${fmt.yellow(t('repl.outputUsage'))}\n\n`);
               continue;
             }
             outputMode = parsed;
           }
           app.updateUiPreferences({ outputMode });
           process.stdout.write(
-            `${fmt.green(`Output mode -> ${formatOutputModeDescription(outputMode)}`)}\n\n`,
+            `${fmt.green(t('repl.outputUpdated', { desc: formatOutputModeDescription(outputMode) }))}\n\n`,
+          );
+          continue;
+        }
+
+        if (trimmed === '$lang' || trimmed.startsWith('$lang ')) {
+          const arg = trimmed.slice(5).trim();
+          const lower = arg.toLowerCase();
+          if (!arg || lower === 'show') {
+            const info = app.getLocaleInfo(options.language);
+            process.stdout.write(`${fmt.cyan(formatLanguageStatus(info))}\n\n`);
+            continue;
+          }
+          const nextPref: LanguagePreference | undefined =
+            lower === 'toggle' ? toggleLocale(getActiveLocale()) : parseLanguagePreference(arg);
+          if (!nextPref) {
+            process.stdout.write(`${fmt.yellow(t('lang.usage'))}\n\n`);
+            continue;
+          }
+          app.updateUiPreferences({ language: nextPref });
+          const effectiveLocale = nextPref === 'auto' ? app.getLocaleInfo().locale : nextPref;
+          setActiveLocale(effectiveLocale);
+          process.stdout.write(
+            `${fmt.green(
+              t('lang.updated', {
+                localeName: formatLocaleName(effectiveLocale, effectiveLocale),
+                pref: nextPref,
+              }),
+            )}\n\n`,
           );
           continue;
         }

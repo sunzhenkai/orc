@@ -4,6 +4,7 @@ import path from 'node:path';
 import { CURSOR_MARKER, StdinBuffer, visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import {
   copyTextToClipboard,
@@ -402,7 +403,9 @@ describe('Slice 44: TUI split-pane & overlay drag text selection and clipboard c
       expect(ctrl.selection.hasCommittedSelection()).toBe(true);
       const highlightedFrame = ctrl.tui.render(130);
       expect(highlightedFrame[leftAlphaRowIdx]).toContain(palette.selectionBgCode);
-      expect(stripAnsi(highlightedFrame[highlightedFrame.length - 1]!)).toContain('已复制');
+      expect(stripAnsi(highlightedFrame[highlightedFrame.length - 1]!)).toContain(
+        t('tui.app.copiedChars', { chars: 1 }).slice(0, 6),
+      );
 
       // Instinctive Ctrl+C re-copies and clears selection without triggering quit hint or touching composer
       ctrl.composer.editor.setText('keep draft');
