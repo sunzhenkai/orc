@@ -147,6 +147,103 @@ function matchOptionId(
   return undefined;
 }
 
+const GENERIC_MCP_WRAPPER_TOOLS = new Set(['call_mcp_tool', 'mcp_call', 'use_mcp_tool']);
+
+function asPlainObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function asPlainObjectOrJson(value: unknown): Record<string, unknown> | undefined {
+  const direct = asPlainObject(value);
+  if (direct) return direct;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        return asPlainObject(JSON.parse(trimmed));
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function firstNonEmptyStringField(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+export interface EffectivePluginToolRequest {
+  readonly toolName: string;
+  readonly inputArgs?: Record<string, unknown>;
+}
+
+/**
+ * Resolves the effective `orc` plugin tool name and argument object from a PermissionRequest.
+ * Unwraps generic ACP MCP wrapper calls (e.g. Antigravity `call_mcp_tool`) ONLY when structured
+ * input explicitly names `ServerName === 'orc'` (fail-closed for external MCP servers), and
+ * refuses direct `mcp__<server>__<tool>` spoofing from non-`orc` servers.
+ */
+export function resolveEffectivePluginToolRequest(
+  request: Pick<PermissionRequest, 'toolName' | 'input'>,
+): EffectivePluginToolRequest | undefined {
+  const rawName = request.toolName.trim();
+  if (!rawName) return undefined;
+  const lower = rawName.toLowerCase();
+  const inputObj = asPlainObject(request.input);
+
+  if (GENERIC_MCP_WRAPPER_TOOLS.has(lower)) {
+    if (!inputObj) return undefined;
+    const serverName = firstNonEmptyStringField(inputObj, [
+      'ServerName',
+      'serverName',
+      'server_name',
+      'server',
+    ]);
+    if (!serverName || serverName.toLowerCase() !== 'orc') {
+      return undefined;
+    }
+    const innerToolName = firstNonEmptyStringField(inputObj, [
+      'ToolName',
+      'toolName',
+      'tool_name',
+    ]);
+    if (!innerToolName) return undefined;
+    const nestedArgs =
+      asPlainObjectOrJson(inputObj['Arguments']) ??
+      asPlainObjectOrJson(inputObj['arguments']) ??
+      asPlainObjectOrJson(inputObj['args']);
+    return {
+      toolName: innerToolName,
+      ...(nestedArgs ? { inputArgs: nestedArgs } : {}),
+    };
+  }
+
+  if (lower.startsWith('mcp__')) {
+    const rest = lower.slice(5);
+    const sep = rest.indexOf('__');
+    if (sep >= 0 && rest.slice(0, sep) !== 'orc') {
+      return undefined;
+    }
+  }
+
+  return {
+    toolName: rawName,
+    ...(inputObj ? { inputArgs: inputObj } : {}),
+  };
+}
+
 export function buildPermissionHandler(options: {
   readonly mode: PermissionMode;
   readonly acpEntry?: AcpAgentEntry;
@@ -159,17 +256,15 @@ export function buildPermissionHandler(options: {
     request: PermissionRequest,
     workspaceReadOnly: boolean,
   ): 'allow' | 'deny' | 'prompt' | undefined => {
-    const tier = options.toolTierResolver?.(request.toolName);
+    const resolved = resolveEffectivePluginToolRequest(request);
+    if (!resolved) return undefined;
+    const tier = options.toolTierResolver?.(resolved.toolName);
     if (!tier) return undefined;
 
-    const inputObj =
-      request.input && typeof request.input === 'object' && !Array.isArray(request.input)
-        ? (request.input as Record<string, unknown>)
-        : undefined;
     const isReadOnlyOrcCmd =
-      request.toolName.toLowerCase().endsWith('orc_exec_command') &&
-      typeof inputObj?.['command'] === 'string' &&
-      isReadOnlyOrcSlashCommand(inputObj['command']);
+      resolved.toolName.toLowerCase().endsWith('orc_exec_command') &&
+      typeof resolved.inputArgs?.['command'] === 'string' &&
+      isReadOnlyOrcSlashCommand(resolved.inputArgs['command']);
 
     if (tier === 'readonly' || tier === 'tracking' || isReadOnlyOrcCmd) {
       return 'allow';

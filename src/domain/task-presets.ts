@@ -50,9 +50,8 @@ export const TASK_LAUNCH_PRESETS: readonly TaskLaunchPresetSpec[] = [
     policy: resolveTaskPolicy('medium', {
       requireExplore: true,
       preset: 'shape',
-      phaseGate: 'intent_confirm',
     }),
-    routeReason: '先对齐预设（$shape）：首轮只读摸底与意图澄清（写门禁锁定），待用户拍板后再实施。',
+    routeReason: '先对齐预设（$shape）：首轮探索并澄清意图与选项，用户拍板后再进入实施。',
     initialNextAction:
       'Read-only reconnaissance & intent alignment: present understanding, key unknowns, and 2-3 options; wait for user confirmation before editing.',
   },
@@ -190,7 +189,7 @@ export function formatTaskPresetBadge(
   const preset = policy?.preset;
   if (!preset) return undefined;
   const gate = policy?.phaseGate;
-  if (preset === 'shape' && gate === 'intent_confirm') {
+  if (preset === 'shape' && status === 'exploring') {
     return 'shape·待对齐';
   }
   if (
@@ -228,22 +227,21 @@ export function buildTaskPresetSystemDirective(
       ].join('\n');
 
     case 'shape':
-      if (effectiveGate === 'intent_confirm') {
+      if (task.status === 'exploring' || task.status === 'draft') {
         return [
-          `## Task Launch Preset: $shape (先对齐 · ${task.code} · 写门禁已开启)`,
+          `## Task Launch Preset: $shape (先对齐 · ${task.code})`,
           '- This task was launched because **intent or solution is not yet clear**.',
-          '- **Workspace writes/edits and mutating or complex shell commands are mechanically locked** (`phaseGate=intent_confirm`) until the user confirms direction. Prefer dedicated read/search tools (`read_file`, `list_dir`, `orch_consult_role`) or simple read-only commands (`ls`, `find`, `rg`, `git status/log/diff`) without `$(...)`, redirections, or scripts; do NOT modify files yet.',
-          '- Step 1 (current phase): Inspect existing code/context read-only (never ask what you can verify yourself), then deliver a concise alignment brief in the user language containing:',
+          '- Step 1 (current alignment turn): Inspect existing code/context read-only (never ask what you can verify yourself) and do **NOT** edit repository files yet. Deliver a concise alignment brief in the user language containing:',
           '  1. **目标与边界理解**：1–3 句复述你的理解与已核实的一手现状；',
           '  2. **关键未知 / 取舍**：仅列出真正需要用户拍板的 1–3 个核心点；',
           '  3. **可选方案**：给出 2–3 个清晰选项，使用 `- [1] (推荐) ...` / `- [2] ...` 格式（便于用户直接用 `$do` 或收件箱一键拍板）。',
           '- End this alignment turn cleanly in `exploring` awaiting user confirmation.',
-          '- **When the user confirms a direction in a follow-up**: immediately call `orch_update_task_policy` with `phaseGate: "none"` and pick the right complexity (`tier` / `planMode` / `executionMode` — downgrade to `simple` if trivial, keep `medium` for direct multi-step, or upgrade to `complex` for formal plan + DAG), then transition (`orch_transition_task`) and execute. If the user is only adding context and still deciding, keep `phaseGate: "intent_confirm"` and refine options without writing.',
+          '- **When the user confirms a direction in a follow-up**: adjust complexity via `orch_update_task_policy` if needed (downgrade to `simple` if trivial, keep `medium` for direct multi-step, or upgrade to `complex` for formal plan + DAG), transition (`orch_transition_task` → `running`), and execute directly. If the user is only adding context and still deciding, stay in `exploring` and refine options without writing.',
         ].join('\n');
       }
       return [
-        `## Task Launch Preset: $shape (${task.code} · 意图已对齐解锁)`,
-        '- Intent confirmation gate has been unlocked (`phaseGate=none`). Proceed with execution and verification according to the current task policy.',
+        `## Task Launch Preset: $shape (${task.code} · 意图已对齐)`,
+        '- Intent is aligned. Proceed with execution and verification according to the current task policy.',
       ].join('\n');
 
     case 'fix':
@@ -300,12 +298,6 @@ export function buildAcpTurnPhaseGateDirective(
     return [
       `[Task Phase Gate Unlocked: ${previousGate} -> none]`,
       '阶段写门禁已解除：现在允许按任务策略执行工作区修改、切换至 running 或推进后续实施。',
-    ].join('\n');
-  }
-  if (currentGate === 'intent_confirm') {
-    return [
-      '[Task Phase Gate Active: intent_confirm (工作区只读)]',
-      '当前处于意图与方案对齐阶段，工作区写操作及复杂/变更类 shell 命令被系统锁定（仅放行只读文件工具与简单只读查询命令，避免 `$()`/重定向）；如需开始实施，须待用户确认后调用 `orch_update_task_policy(phaseGate="none")` 解锁。',
     ].join('\n');
   }
   if (currentGate === 'plan_approval') {

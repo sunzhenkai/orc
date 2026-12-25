@@ -1,7 +1,7 @@
 import type { PermissionRequest } from 'harnix';
 
-const MAX_READONLY_COMMAND_LENGTH = 1024;
-const MAX_READONLY_COMMAND_SEGMENTS = 8;
+const MAX_READONLY_COMMAND_LENGTH = 2048;
+const MAX_READONLY_COMMAND_SEGMENTS = 16;
 
 const SIMPLE_READONLY_COMMANDS = new Set([
   'ls',
@@ -28,6 +28,15 @@ const SIMPLE_READONLY_COMMANDS = new Set([
   'grep',
   'egrep',
   'fgrep',
+  'jq',
+  'diff',
+  'cmp',
+  'comm',
+  'paste',
+  'rev',
+  'fold',
+  'expand',
+  'column',
 ]);
 
 const GIT_PURE_READONLY_SUBCOMMANDS = new Set([
@@ -35,6 +44,7 @@ const GIT_PURE_READONLY_SUBCOMMANDS = new Set([
   'log',
   'diff',
   'show',
+  'grep',
   'rev-parse',
   'ls-files',
   'ls-tree',
@@ -130,7 +140,10 @@ const GIT_CONFIG_FORBIDDEN_FLAGS = new Set([
 ]);
 
 const STDERR_DEVNULL_RE = /^2>\s*\/dev\/null(?=$|[\s;|&])/u;
+const STDERR_TO_STDOUT_RE = /^2>&1(?=$|[\s;|&])/u;
 const SAFE_COMMAND_NAME_RE = /^[a-z0-9._-]+$/iu;
+const SAFE_SED_PRINT_EXPR_RE =
+  /^(?:\d+|\$)(?:,(?:\d+|\$|\+\d+))?p(?:\s*;\s*(?:\d+|\$)(?:,(?:\d+|\$|\+\d+))?p)*(?:\s*;\s*(?:\d+|\$)q)?$/u;
 
 /**
  * Extracts a raw shell command string from structured PermissionRequest inputs
@@ -254,9 +267,10 @@ function tokenizeSafeReadOnlySegments(raw: string): string[][] | null {
       continue;
     }
 
-    // Allow standalone `2>/dev/null` or `2> /dev/null` stderr silencer only
+    // Allow standalone `2>/dev/null`, `2> /dev/null`, or `2>&1` stderr redirections only
     if (!hasToken && ch === '2' && trimmed[i + 1] === '>') {
-      const m = STDERR_DEVNULL_RE.exec(trimmed.slice(i));
+      const m =
+        STDERR_DEVNULL_RE.exec(trimmed.slice(i)) ?? STDERR_TO_STDOUT_RE.exec(trimmed.slice(i));
       if (m) {
         i += m[0].length - 1;
         continue;
@@ -332,7 +346,17 @@ function isSafeGitSegment(args: readonly string[]): boolean {
 
   if (GIT_PURE_READONLY_SUBCOMMANDS.has(sub)) {
     for (const a of subArgs) {
-      if (a === '-o' || a === '--output' || a.startsWith('--output=') || a === '--ext-diff') {
+      if (
+        a === '-o' ||
+        a === '--output' ||
+        a.startsWith('--output=') ||
+        a === '--ext-diff' ||
+        (sub === 'grep' &&
+          (a === '-O' ||
+            a === '--open-files-in-pager' ||
+            a.startsWith('--open-files-in-pager=') ||
+            hasShortFlagChar(a, 'O')))
+      ) {
         return false;
       }
     }
@@ -420,6 +444,68 @@ function isSafeGitSegment(args: readonly string[]): boolean {
   return false;
 }
 
+function isSafeCdSegment(args: readonly string[]): boolean {
+  let idx = 0;
+  while (idx < args.length && args[idx]!.startsWith('-')) {
+    const flag = args[idx]!;
+    if (flag === '--') {
+      idx += 1;
+      break;
+    }
+    if (flag === '-L' || flag === '-P') {
+      idx += 1;
+      continue;
+    }
+    return false;
+  }
+  return args.length - idx <= 1;
+}
+
+function isSafeReadOnlySedSegment(args: readonly string[]): boolean {
+  let sawQuiet = false;
+  const expressions: string[] = [];
+  const positionals: string[] = [];
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (afterDoubleDash) {
+      positionals.push(a);
+      continue;
+    }
+    if (a === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (a === '-n' || a === '--quiet' || a === '--silent') {
+      sawQuiet = true;
+      continue;
+    }
+    if (a === '-e' || a === '--expression') {
+      if (i + 1 >= args.length) return false;
+      expressions.push(args[i + 1]!);
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('--expression=')) {
+      expressions.push(a.slice('--expression='.length));
+      continue;
+    }
+    if (a.startsWith('-')) {
+      // Fail closed on any other flag (-i, -f, -r/-E combined with unknown chars, etc.)
+      return false;
+    }
+    positionals.push(a);
+  }
+
+  if (!sawQuiet) return false;
+  if (expressions.length === 0) {
+    if (positionals.length === 0) return false;
+    expressions.push(positionals[0]!);
+  }
+  return expressions.every((expr) => SAFE_SED_PRINT_EXPR_RE.test(expr.trim()));
+}
+
 function isSafeReadOnlySegment(tokens: readonly string[]): boolean {
   const cmd = tokens[0];
   if (!cmd || cmd.includes('=') || cmd.includes('/') || !SAFE_COMMAND_NAME_RE.test(cmd)) {
@@ -429,6 +515,14 @@ function isSafeReadOnlySegment(tokens: readonly string[]): boolean {
 
   if (SIMPLE_READONLY_COMMANDS.has(cmd)) {
     return true;
+  }
+
+  if (cmd === 'cd') {
+    return isSafeCdSegment(args);
+  }
+
+  if (cmd === 'sed') {
+    return isSafeReadOnlySedSegment(args);
   }
 
   if (cmd === 'date') {

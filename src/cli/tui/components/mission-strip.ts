@@ -88,14 +88,14 @@ function nextActionHint(
       ? `Blocked: ${checkpoint.blockers[0]}`
       : 'Task blocked · resolve blocker then $task status running';
   }
-  if (task.status === 'exploring' && task.policy.phaseGate === 'intent_confirm') {
-    return '意图与方案待对齐（工作区已锁定防误改）· 回复拍板或 $policy gate=none 解锁 · Ctrl+X 回主会话';
-  }
   if (task.status === 'exploring' && task.policy.phaseGate === 'readonly_only') {
     return '只读调研中（工作区只读）· 完成后可 $complete · $policy gate=none 可转实施';
   }
   if (task.status === 'exploring' && task.policy.phaseGate === 'plan_approval') {
     return '方案探查中（审批前工作区已锁定）· 等待 4 段方案就绪后 Ctrl+P 审批';
+  }
+  if (task.status === 'exploring' && task.policy.preset === 'shape') {
+    return '意图与方案待对齐 · 直接回复拍板后继续实施 · Ctrl+X 回主会话';
   }
   if (task.status === 'verifying') {
     return '本轮结束·待处置 · 直接追问 · $task complete 完结 · $digest 交主会话 · Ctrl+X 回主会话';
