@@ -85,7 +85,7 @@ export function createStreamRenderer(options?: {
         case 'permission.resolved':
           write(
             fmt.dim(
-              `  [perm] ${event.requestId}: ${event.decision.outcome}${event.decision.reason ? ` (${event.decision.reason})` : ''}\n`,
+              `  [permission] ${event.requestId}: ${event.decision.outcome}${event.decision.reason ? ` (${event.decision.reason})` : ''}\n`,
             ),
           );
           break;

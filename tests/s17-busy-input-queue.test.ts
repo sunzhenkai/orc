@@ -118,6 +118,8 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
 
     // Config-modifying commands: immediate + affectsNextTurn
     for (const cmd of [
+      '$permission',
+      '$permission auto',
       '$perm',
       '$perm auto',
       '$think',
@@ -293,8 +295,8 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       await waitFor(() => calls.length === 1);
       expect(calls[0]!.permissionMode).toBe('ask');
 
-      // While turn 1 is still streaming, run $perm auto via real keyboard input + Enter
-      term.typeAndEnter('$perm auto');
+      // While turn 1 is still streaming, run $permission auto via real keyboard input + Enter
+      term.typeAndEnter('$permission auto');
       await waitFor(() => app.getUiPreferences().permissionMode === 'auto');
 
       // Turn 1 is still active, and /perm notice indicates next-turn effect

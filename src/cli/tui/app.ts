@@ -260,6 +260,7 @@ export function classifyBusySubmission(
     case 'digest':
       return { kind: 'queue' };
 
+    case 'permission':
     case 'perm':
     case 'think':
     case 'output':
@@ -2558,7 +2559,7 @@ export class OrcTuiController {
       if (this.permissionMode === 'readonly') {
         overlay?.setFeedback({
           level: 'warn',
-          message: '当前为只读权限（perm:ro），无法在弹窗内执行本地 shell 命令。',
+          message: '当前为只读权限（permission:readonly），无法在弹窗内执行本地 shell 命令。',
         });
         return;
       }
@@ -2702,6 +2703,7 @@ export class OrcTuiController {
       }
 
       if (
+        cmdName === 'permission' ||
         cmdName === 'perm' ||
         cmdName === 'think' ||
         cmdName === 'output' ||
@@ -4800,7 +4802,7 @@ export class OrcTuiController {
     if (!targetSubtaskKey) {
       items.push({
         id: '__cycle_perm_mode__',
-        group: 'PERM',
+        group: 'PERMISSION',
         label: `Permission mode: ${this.permissionMode.toUpperCase()}`,
         description:
           this.permissionMode === 'readonly'
@@ -7008,6 +7010,7 @@ export class OrcTuiController {
           return;
         }
 
+        case 'permission':
         case 'perm': {
           let nextMode: PermissionMode;
           if (!rest) {
@@ -7016,7 +7019,7 @@ export class OrcTuiController {
           } else if (PERM_CYCLE.includes(rest as PermissionMode)) {
             nextMode = rest as PermissionMode;
           } else {
-            this.feed.addNotice('warn', 'Usage: $perm [readonly | ask | auto]');
+            this.feed.addNotice('warn', 'Usage: $permission [readonly | ask | auto]');
             this.refreshUi();
             return;
           }

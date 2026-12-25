@@ -832,7 +832,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
 
-      // Any other `$...` command (`$task ...`, `$board ...`, `$sidebar`, `$perm`, `$think`, `$output`, `$model`, `$agent`, `$tpl:*`, etc.)
+      // Any other `$...` command (`$task ...`, `$board ...`, `$sidebar`, `$permission`, `$think`, `$output`, `$model`, `$agent`, `$tpl:*`, etc.)
       this.onAction({
         type: 'run_command',
         handoffId: selected.id,

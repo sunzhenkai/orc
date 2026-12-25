@@ -417,14 +417,14 @@ function formatEffort(effort: ReasoningEffort): string {
   }
 }
 
-function formatPerm(mode: PermissionMode): string {
+function formatPermission(mode: PermissionMode): string {
   switch (mode) {
     case 'auto':
-      return palette.warn('perm:auto');
+      return palette.warn('permission:auto');
     case 'readonly':
-      return palette.info('perm:ro');
+      return palette.info('permission:readonly');
     default:
-      return palette.ok('perm:ask');
+      return palette.ok('permission:ask');
   }
 }
 
@@ -548,7 +548,7 @@ export class ComposerDockComponent implements Component, Focusable {
                 ...(compactAgent !== this.status.agentLabel ? { compact: palette.ink(compactAgent) } : {}),
               },
               { id: 'effort', priority: 2, full: formatEffort(this.status.reasoningEffort) },
-              { id: 'perm', priority: 0, full: formatPerm(this.status.permissionMode) },
+              { id: 'permission', priority: 0, full: formatPermission(this.status.permissionMode) },
               {
                 id: 'out',
                 priority: this.status.outputMode === 'minimal' ? 1 : 3,
@@ -655,7 +655,7 @@ export class ComposerDockComponent implements Component, Focusable {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
           const hint = palette.faint(
             this.status.busy
-              ? 'Queue next message or run $inbox / $digest / $perm / $think…'
+              ? 'Queue next message or run $inbox / $digest / $permission / $think…'
               : this.status.activeTaskBackgroundStartedAt !== undefined
                 ? 'Follow up on this task · Ctrl+X main · Ctrl+R switch task'
                 : this.status.hasActiveTask

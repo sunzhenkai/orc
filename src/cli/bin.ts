@@ -657,7 +657,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(`${fmt.bold('Configured ACP Agents:')}\n`);
         process.stdout.write(
           acpRows.length > 0
-            ? `${renderTable(['ID', 'Name', 'Command', 'Enabled', 'Perm', 'Timeout'], acpRows)}\n`
+            ? `${renderTable(['ID', 'Name', 'Command', 'Enabled', 'Permission', 'Timeout'], acpRows)}\n`
             : `${fmt.dim('(none — run `orc agent discover --sync`)')}\n`,
         );
       });
@@ -878,7 +878,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           tasks.length > 0
             ? `${renderTable(
-                ['Code', 'Tier', 'Status', 'Archived', 'Perm', 'Policy', 'Plan', 'Title', 'CWD'],
+                ['Code', 'Tier', 'Status', 'Archived', 'Permission', 'Policy', 'Plan', 'Title', 'CWD'],
                 tasks.map((t) => [
                   t.autoCreated ? `${t.code}*` : t.code,
                   t.tier,
@@ -991,7 +991,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(
-          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}${overview.task.archivedAt ? `  archived=${overview.task.archivedAt}` : ''}  perm=${overview.task.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
+          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}${overview.task.archivedAt ? `  archived=${overview.task.archivedAt}` : ''}  permission=${overview.task.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
             `allowed-next: ${overview.allowedNextStatuses.join(', ') || '(none)'}\n` +
             `cwd: ${overview.task.cwd}\n` +
             `problem: ${overview.task.problem}\n` +

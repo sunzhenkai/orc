@@ -670,7 +670,7 @@ export class MessageFeedComponent implements Component {
         if (this.expandDetails) {
           if (tool.deniedReason) {
             lines.push(
-              fitWidth(`        ${palette.err('perm:')} ${palette.err(sanitizeInlineText(tool.deniedReason))}`, width),
+              fitWidth(`        ${palette.err('permission:')} ${palette.err(sanitizeInlineText(tool.deniedReason))}`, width),
             );
           }
           if (tool.input !== undefined) {
