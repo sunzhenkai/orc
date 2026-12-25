@@ -2,7 +2,7 @@
   "name": "orc",
   "version": "0.1.0",
   "description": "Open-source, CLI-first, chat-native multi-domain task orchestration workbench powered by harnix",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "repository": {
     "type": "git",
