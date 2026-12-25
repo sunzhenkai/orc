@@ -437,6 +437,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
 
       await ctrl.handleSubmit('$switch orchestrator');
       await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
+      await waitFor(() => askedCount === 1 && ctrl.getPendingApprovalCount() === 1);
       await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
 
       await waitFor(() => askedCount === 2 && ctrl.getPendingApprovalCount() === 2);
@@ -474,6 +475,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       // Sub-scenario B: cancel task P-3 while its approval card is active -> P-4 immediately pops up!
       askedCount = 0;
       await ctrl.handleSubmit('梳理 cancel-me 磁盘清理方案');
+      await waitFor(() => askedCount === 1 && ctrl.getPendingApprovalCount() === 1);
       await ctrl.handleSubmit('梳理 keep-me 磁盘清理方案');
       await waitFor(() => askedCount === 2 && ctrl.getPendingApprovalCount() === 2);
 

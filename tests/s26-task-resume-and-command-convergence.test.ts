@@ -456,12 +456,12 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'archive', 'Remove Primary', '--json']);
       stdoutChunks.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'rm', 'Remove Primary', '--json']);
+      await cli.parseAsync(['node', 'orc', 'task', 'rm', rmPrimaryCode, '--yes', '--json']);
       expect(JSON.parse(stdoutChunks.join('')).task.code).toBe(rmPrimaryCode);
       stdoutChunks.length = 0;
       await cli.parseAsync(['node', 'orc', 'task', 'archive', 'Alias Del', '--json']);
       stdoutChunks.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'del', 'Alias Del', '--json']);
+      await cli.parseAsync(['node', 'orc', 'task', 'del', rmAliasCode, '--yes', '--json']);
       expect(JSON.parse(stdoutChunks.join('')).task.code).toBe(rmAliasCode);
     } finally {
       process.stdout.write = origWrite;
@@ -494,7 +494,7 @@ describe('Slice 26: Task resume auto-run, use/resume separation, rm convergence 
         await waitTick(80);
         input.write('$task archive Alpha\n');
         await waitTick(40);
-        input.write('$task rm Alpha\n');
+        input.write('$task rm P-2\n');
         await waitTick(40);
         input.write('$exit\n');
         await replPromise;

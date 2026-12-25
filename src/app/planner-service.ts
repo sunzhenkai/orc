@@ -5,6 +5,7 @@ import type {
 } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
+import { isAbortError } from '../domain/task-state-machine.js';
 import {
   assessOrchestratorInput,
   canTransitionTask,
@@ -702,7 +703,7 @@ export class PlannerService {
       let markdown = first.reply.content;
       let parsed = parseAndValidatePlan(markdown);
 
-      if (!parsed.valid) {
+      if (!parsed.valid && !options.signal?.aborted) {
         const repairPrompt = [
           `Your previous plan is missing required section(s): ${parsed.missingSections.join(', ')}.`,
           'Please output the complete revised Markdown plan with all 4 exact level-2 headings:',
@@ -729,6 +730,17 @@ export class PlannerService {
         parsed = parseAndValidatePlan(markdown);
       }
 
+      if (options.signal?.aborted) {
+        const latest = this.store.getTaskById(task.id);
+        if (latest && latest.status === 'planning') {
+          this.transitionTask(task.id, 'paused', {
+            reason: 'Plan generation aborted by caller',
+            actor: 'system',
+          });
+        }
+        throw new Error('Plan generation aborted by caller');
+      }
+
       if (!parsed.valid || !parsed.sections) {
         this.transitionTask(task.id, 'failed', {
           reason: `Plan validation failed (missing: ${parsed.missingSections.join(', ')})`,
@@ -744,32 +756,23 @@ export class PlannerService {
         markdown,
         sections: parsed.sections,
       });
-      const prev = this.getTask(task.id);
-      const updatedTask = this.store.updateTask(task.id, {
-        status: 'plan_ready',
-        activePlanVersion: plan.version,
-      });
-      this.store.recordTaskTransition({
-        taskId: task.id,
-        fromStatus: prev.status,
-        toStatus: 'plan_ready',
-        fromTier: prev.tier,
-        toTier: updatedTask.tier,
+      this.store.updateTask(task.id, { activePlanVersion: plan.version });
+      const updatedTask = this.transitionTask(task.id, 'plan_ready', {
         reason: `Plan v${plan.version} ready for review`,
         actor: 'orchestrator',
-      });
+      }).task;
       return { task: updatedTask, plan, warnings };
     } catch (err) {
       const latest = this.store.getTaskById(task.id);
       if (latest && latest.status === 'planning') {
-        this.store.updateTask(task.id, { status: 'failed' });
-        this.store.recordTaskTransition({
-          taskId: task.id,
-          fromStatus: 'planning',
-          toStatus: 'failed',
-          fromTier: latest.tier,
-          toTier: latest.tier,
-          reason: err instanceof Error ? err.message : String(err),
+        const targetStatus = isAbortError(err, options.signal) ? 'paused' : 'failed';
+        this.transitionTask(task.id, targetStatus, {
+          reason:
+            targetStatus === 'paused'
+              ? 'Plan generation cancelled by caller'
+              : err instanceof Error
+                ? err.message
+                : String(err),
           actor: 'system',
         });
       }
@@ -782,6 +785,14 @@ export class PlannerService {
     const targetVersion = version ?? task.activePlanVersion;
     if (targetVersion === null) {
       throw new Error(`Task '${task.code}' has no plan yet. Generate a plan before approving.`);
+    }
+    if (task.status !== 'draft' && task.status !== 'exploring') {
+      const gate = evaluateTaskTransition(task, 'approved', this.buildTransitionContext(task.id));
+      if (!gate.allowed) {
+        throw new Error(
+          `Cannot approve plan for task '${task.code}' from status '${task.status}': ${gate.reason}${gate.suggestion ? ` ${gate.suggestion}` : ''}`,
+        );
+      }
     }
     const prevStatus = task.status;
     const plan = this.store.approveTaskPlan(task.id, targetVersion);

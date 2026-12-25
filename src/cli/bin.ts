@@ -2,10 +2,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
+import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
+import type { DiagnosticsReport } from '../app/diagnostics-service.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -18,6 +22,10 @@ import {
   setActiveLocale,
   type LanguagePreference,
 } from '../domain/i18n.js';
+import {
+  formatWorkspaceInitGitignorePrompt,
+  formatWorkspaceInitReport,
+} from '../domain/orc-command.js';
 import { requireOutputMode } from '../domain/output-mode.js';
 import { formatLanguageStatus, formatLocaleName, t } from '../i18n/index.js';
 import {
@@ -52,13 +60,71 @@ import {
   type TaskExecutionPolicyPatch,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
-import { startChatRepl, type ReplOptions } from './repl.js';
+import { createTerminalPermissionPrompt, startChatRepl, type ReplOptions } from './repl.js';
 import { startMissionDeckTui } from './tui/app.js';
+
+function resolveCliBinding(
+  app: OrcApp,
+  opts: { readonly domain?: string; readonly agent?: string; readonly model?: string },
+  permissionMode?: PermissionMode,
+): AgentBinding | undefined {
+  if (opts.agent) {
+    return app.agents.resolveBindingOrPresetSpec(opts.agent, {
+      ...(opts.model ? { model: opts.model } : {}),
+      ...(permissionMode ? { permissionMode } : {}),
+    }).binding;
+  }
+  if (opts.model) {
+    const domain = app.domains.resolve(opts.domain);
+    const resolved = app.agents.resolveBinding({
+      domain,
+      ...(permissionMode ? { permissionModeOverride: permissionMode } : {}),
+    });
+    return {
+      ...resolved.binding,
+      model: String(opts.model).trim(),
+    };
+  }
+  return undefined;
+}
+
+async function withCliPermissionPrompt<T>(
+  permissionMode: PermissionMode | undefined,
+  isJson: boolean,
+  fn: (
+    onAskPermission: InteractivePermissionPrompt | undefined,
+    nonTtyWarning?: string,
+  ) => Promise<T>,
+): Promise<T> {
+  if (permissionMode !== 'ask') {
+    return fn(undefined);
+  }
+  const isInteractive = Boolean(process.stdin.isTTY && process.stdout.isTTY) && !isJson;
+  if (!isInteractive) {
+    const warn =
+      "Non-interactive execution with permissionMode='ask': write/exec tools require '--permission auto' or '--permission readonly'.";
+    if (!isJson) {
+      process.stderr.write(`${fmt.yellow(`Warning: ${warn}`)}\n`);
+    }
+    return fn(undefined, warn);
+  }
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    terminal: true,
+  });
+  try {
+    return await fn(createTerminalPermissionPrompt(rl));
+  } finally {
+    rl.close();
+  }
+}
 
 async function startInteractiveConsole(
   app: OrcApp,
   options: ReplOptions & { readonly plain?: boolean },
 ): Promise<void> {
+  app.recoverStaleRuns();
   const useTui =
     !options.plain &&
     process.env['ORC_PLAIN_REPL'] !== '1' &&
@@ -126,12 +192,38 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .version('0.1.0')
     .enablePositionalOptions();
 
-  async function withApp<T>(fn: (app: OrcApp) => Promise<T>): Promise<T> {
+  async function withApp<T>(
+    fn: (app: OrcApp) => Promise<T>,
+    options: { readonly handleSignals?: boolean } = {},
+  ): Promise<T> {
     const app = appFactory();
+    const handleSignals = options.handleSignals !== false;
+    let shuttingDown = false;
+    const onSignal = (sig: NodeJS.Signals) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      const code = sig === 'SIGINT' ? 130 : 143;
+      void app
+        .close()
+        .catch(() => {})
+        .finally(() => {
+          process.exit(code);
+        });
+    };
+    if (handleSignals) {
+      process.once('SIGINT', onSignal);
+      process.once('SIGTERM', onSignal);
+    }
     try {
       return await fn(app);
     } finally {
-      await app.close();
+      if (handleSignals) {
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+      }
+      if (!shuttingDown) {
+        await app.close();
+      }
     }
   }
 
@@ -155,12 +247,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const language = opts.lang ? requireLanguagePreference(String(opts.lang)) : undefined;
         if (language) app.syncActiveLocale(language);
-        const binding = opts.agent
-          ? app.agents.resolveBindingOrPresetSpec(opts.agent, {
-              ...(opts.model ? { model: opts.model } : {}),
-              ...(permissionMode ? { permissionMode } : {}),
-            }).binding
-          : undefined;
+        const binding = resolveCliBinding(app, opts, permissionMode);
         await startInteractiveConsole(app, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           ...(opts.session ? { sessionId: opts.session } : {}),
@@ -172,7 +259,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.thinking ? { showThinking: true } : {}),
           ...(opts.plain ? { plain: true } : {}),
         });
-      });
+      }, { handleSignals: false });
     });
 
   // ---- chat ----
@@ -198,12 +285,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const language = opts.lang ? requireLanguagePreference(String(opts.lang)) : undefined;
         if (language) app.syncActiveLocale(language);
-        const binding = opts.agent
-          ? app.agents.resolveBindingOrPresetSpec(opts.agent, {
-              ...(opts.model ? { model: opts.model } : {}),
-              ...(explicitPermission ? { permissionMode: explicitPermission } : {}),
-            }).binding
-          : undefined;
+        const binding = resolveCliBinding(app, opts, explicitPermission);
 
         if (!message) {
           await startInteractiveConsole(app, {
@@ -235,14 +317,20 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ? undefined
           : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
 
-        const result = await app.chat.sendMessage({
-          sessionId: session.id,
-          input: message,
-          ...(binding ? { overrideBinding: binding } : {}),
+        const result = await withCliPermissionPrompt(
           permissionMode,
-          ...(outputMode ? { outputMode } : {}),
-          ...(renderer ? { onEvent: renderer.onEvent } : {}),
-        });
+          Boolean(opts.json),
+          (onAskPermission) =>
+            app.chat.sendMessage({
+              sessionId: session.id,
+              input: message,
+              ...(binding ? { overrideBinding: binding } : {}),
+              permissionMode,
+              ...(outputMode ? { outputMode } : {}),
+              ...(renderer ? { onEvent: renderer.onEvent } : {}),
+              ...(onAskPermission ? { onAskPermission } : {}),
+            }),
+        );
         renderer?.flush();
 
         if (opts.json) {
@@ -255,7 +343,15 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             text: result.reply.content,
             usage: result.usage,
             warnings: result.warnings,
+            ...(result.deniedPermissions && result.deniedPermissions.length > 0
+              ? { deniedPermissions: result.deniedPermissions }
+              : {}),
+            ...(result.autoCreatedTask ? { autoCreatedTask: result.autoCreatedTask } : {}),
           });
+        } else if (result.deniedPermissions && result.deniedPermissions.length > 0) {
+          process.stderr.write(
+            `${fmt.yellow(`Denied ${result.deniedPermissions.length} permission request(s). Pass '--permission auto' to allow tool execution.`)}\n`,
+          );
         }
       });
     });
@@ -690,12 +786,21 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   providerCmd
     .command('remove <id>')
     .description('Remove a provider instance')
-    .action(async (id: string) => {
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
       await withApp(async (app) => {
         const removed = app.agents.removeProvider(id);
         if (!removed) {
-          process.stderr.write(`${fmt.yellow(`Provider '${id}' not found`)}\n`);
           process.exitCode = 1;
+          if (opts.json) {
+            printJson({ ok: false, id, removed: false, error: `Provider '${id}' not found` });
+            return;
+          }
+          process.stderr.write(`${fmt.yellow(`Provider '${id}' not found`)}\n`);
+          return;
+        }
+        if (opts.json) {
+          printJson({ ok: true, id, removed: true });
           return;
         }
         process.stdout.write(`${fmt.green(`Removed provider '${id}'`)}\n`);
@@ -740,7 +845,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           a.name,
           `${a.command} ${a.args.join(' ')}`.trim(),
           a.enabled ? 'yes' : 'no',
-          a.permission.allowWrite ? 'rw' : 'ro',
+          'via permissionMode',
           `prompt=${a.promptTimeoutMs === 0 ? 'off' : `${Math.round(a.promptTimeoutMs / 1000)}s`} idle=${Math.round(a.idleTimeoutMs / 1000)}s(${a.idleTimeoutAction ?? 'warn'})`,
         ]);
         process.stdout.write(`${fmt.bold('Configured ACP Agents:')}\n`);
@@ -789,15 +894,23 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--provider <id>', 'Bind provider instance id (for native/pi)')
     .option('--model <model>', 'Bind model id (for native/pi)')
     .option('--acp-agent <id>', 'Set default ACP agent id (for acp)')
-    .option('--readonly-only <bool>', 'Toggle ACP readonlyOnly guard (true|false)')
+    .option('--readonly-only [bool]', '[Deprecated] Use --permission readonly or $permission readonly instead')
     .option('--json', 'Output JSON')
     .action(async (kind: string, opts) => {
       await withApp(async (app) => {
         if (kind !== 'native' && kind !== 'pi' && kind !== 'acp') {
           throw new Error(`Invalid harness kind '${kind}'. Expected native, pi, or acp.`);
         }
+        if (opts.readonlyOnly !== undefined) {
+          throw new Error(
+            "Option '--readonly-only' has been removed because ACP permissions are controlled uniformly by permissionMode. Use '--permission readonly' (CLI) or '$permission readonly' (TUI/REPL).",
+          );
+        }
         let updated = app.agents.setDefaultHarnessKind(kind as HarnessKind);
         if (kind === 'native' && (opts.provider || opts.model)) {
+          if (opts.provider) {
+            app.agents.useProvider(opts.provider);
+          }
           updated = app.agents.updateHarnixSettings({
             native: {
               ...(opts.provider ? { providerInstanceId: opts.provider } : {}),
@@ -805,6 +918,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             },
           });
         } else if (kind === 'pi' && (opts.provider || opts.model)) {
+          if (opts.provider) {
+            app.agents.useProvider(opts.provider);
+          }
           updated = app.agents.updateHarnixSettings({
             pi: {
               ...(opts.provider ? { providerInstanceId: opts.provider } : {}),
@@ -873,11 +989,15 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--json', 'Output JSON')
     .action(async (kind: string | undefined, opts) => {
       await withApp(async (app) => {
+        if (kind !== undefined && kind !== 'native' && kind !== 'pi' && kind !== 'acp') {
+          throw new Error(`Invalid harness kind '${kind}'. Expected native, pi, or acp.`);
+        }
         const res = await app.agents.probe({
           ...(kind ? { kind: kind as HarnessKind } : {}),
           ...(opts.provider ? { providerId: opts.provider } : {}),
           ...(opts.acpAgent ? { acpAgentId: opts.acpAgent } : {}),
         });
+        if (!res.ok) process.exitCode = 1;
         if (opts.json) {
           printJson(res);
           return;
@@ -898,7 +1018,6 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             )}\n`,
           );
         }
-        if (!res.ok) process.exitCode = 1;
       });
     });
 
@@ -1502,17 +1621,52 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   taskCmd
     .command('rm <taskRef>')
-    .aliases(['delete', 'del', 'abort'])
-    .description('Permanently delete an archived task and its plans, subtasks, todos & checkpoints (requires archiving first)')
-    .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
+    .aliases(['delete', 'del'])
+    .description('Permanently delete an archived task by exact task code (requires archiving first and --yes in non-TTY)')
+    .option('-y, --yes', 'Confirm permanent deletion without interactive prompt')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
-          ...(opts.domain ? { domainSlug: opts.domain } : {}),
-          archived: 'all',
-        });
-        const res = app.backgroundTasks.abortTask(resolved.id);
+        const cleaned = taskRef.trim();
+        const exact = app.store.getTaskByRef(cleaned);
+        if (!exact) {
+          throw new Error(
+            `Exact task code '${taskRef}' not found. Permanent deletion requires an exact task code (e.g. P-1), not a fuzzy title query.`,
+          );
+        }
+        if (!exact.archivedAt) {
+          throw new Error(
+            `Cannot permanently delete active task '${exact.code}'. Archive it first via 'orc task archive ${exact.code}'.`,
+          );
+        }
+        if (!opts.yes) {
+          if (!process.stdin.isTTY || !process.stdout.isTTY || opts.json) {
+            throw new Error(
+              `Permanent deletion of archived task '${exact.code}' requires '--yes' in non-interactive or JSON mode.`,
+            );
+          }
+          const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout,
+            terminal: true,
+          });
+          try {
+            const answer = (
+              await rl.question(
+                fmt.yellow(`Permanently delete archived task ${exact.code} (${exact.title})? [y/N]: `),
+              )
+            )
+              .trim()
+              .toLowerCase();
+            if (answer !== 'y' && answer !== 'yes') {
+              process.stdout.write(`${fmt.dim('Deletion cancelled.')}\n`);
+              return;
+            }
+          } finally {
+            rl.close();
+          }
+        }
+        const res = app.backgroundTasks.abortTask(exact.id);
         if (opts.json) {
           printJson(res);
           return;
@@ -1726,36 +1880,48 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ? undefined
           : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
 
-        const res = await app.orchestrator.runTask(taskRef, {
-          concurrency,
-          ...(permissionMode ? { permissionMode } : {}),
-          continueOnError: Boolean(opts.continueOnError),
-          enterVerifying: Boolean(opts.verifyGate),
-          ...(renderer ? { onDirectEvent: (ev) => renderer.onEvent(ev) } : {}),
-          onSubtaskStart: (sub, agentRef, model) => {
-            if (!opts.json) {
-              process.stdout.write(
-                `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
-              );
-            }
-          },
-          ...(renderer ? { onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev) } : {}),
-          onSubtaskFinish: (sub, warnings) => {
-            if (!opts.json) {
-              renderer?.flush();
-              for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
-              process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
-            }
-          },
-          onSubtaskError: (sub, err) => {
-            if (!opts.json) {
-              renderer?.flush();
-              process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
-            }
-          },
-        });
+        const taskForPerm = app.store.getTaskByRef(taskRef);
+        const effectivePermissionMode: PermissionMode =
+          permissionMode ?? taskForPerm?.permissionMode ?? app.getUiPreferences().permissionMode;
+        const res = await withCliPermissionPrompt(
+          effectivePermissionMode,
+          Boolean(opts.json),
+          (onAskPermission) =>
+            app.orchestrator.runTask(taskRef, {
+              concurrency,
+              ...(permissionMode ? { permissionMode } : {}),
+              ...(onAskPermission ? { onAskPermission } : {}),
+              continueOnError: Boolean(opts.continueOnError),
+              enterVerifying: Boolean(opts.verifyGate),
+              ...(renderer ? { onDirectEvent: (ev) => renderer.onEvent(ev) } : {}),
+              onSubtaskStart: (sub, agentRef, model) => {
+                if (!opts.json) {
+                  process.stdout.write(
+                    `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                  );
+                }
+              },
+              ...(renderer ? { onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev) } : {}),
+              onSubtaskFinish: (sub, warnings) => {
+                if (!opts.json) {
+                  renderer?.flush();
+                  for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                  process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+                }
+              },
+              onSubtaskError: (sub, err) => {
+                if (!opts.json) {
+                  renderer?.flush();
+                  process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+                }
+              },
+            }),
+        );
         renderer?.flush();
 
+        if (res.failedKeys.length > 0 || res.task.status === 'failed') {
+          process.exitCode = 1;
+        }
         if (opts.json) {
           printJson(res);
           return;
@@ -1768,7 +1934,6 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           `\n${fmt.bold(`Task ${res.task.code} -> ${res.task.status}`)}\n`,
         );
-        if (res.failedKeys.length > 0) process.exitCode = 1;
       });
     });
 
@@ -1849,41 +2014,52 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ? undefined
           : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
 
-        const resumed = app.backgroundTasks.dispatchResumeTask({
-          taskRef: resolved.id,
-          resetFailed,
-          ...(opts.prompt ? { prompt: String(opts.prompt) } : {}),
-          concurrency,
-          ...(permissionMode ? { permissionMode } : {}),
-          continueOnError: Boolean(opts.continueOnError),
-          enterVerifying: Boolean(opts.verifyGate),
-          ...(renderer
-            ? {
-                onEvent: (ev) => renderer.onEvent(ev),
-                onDirectEvent: (ev) => renderer.onEvent(ev),
-                onSubtaskStart: (sub, agentRef, model) => {
-                  process.stdout.write(
-                    `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
-                  );
-                },
-                onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
-                onSubtaskFinish: (sub, warnings) => {
-                  renderer.flush();
-                  for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
-                  process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
-                },
-                onSubtaskError: (sub, err) => {
-                  renderer.flush();
-                  process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
-                },
-              }
-            : {}),
-        });
+        const effectivePermissionMode: PermissionMode =
+          permissionMode ?? resolved.permissionMode ?? app.getUiPreferences().permissionMode;
+        const { resumed, finalTask } = await withCliPermissionPrompt(
+          effectivePermissionMode,
+          Boolean(opts.json),
+          async (onAskPermission) => {
+            const dispatched = app.backgroundTasks.dispatchResumeTask({
+              taskRef: resolved.id,
+              resetFailed,
+              ...(opts.prompt ? { prompt: String(opts.prompt) } : {}),
+              concurrency,
+              ...(permissionMode ? { permissionMode } : {}),
+              ...(onAskPermission ? { onAskPermission } : {}),
+              continueOnError: Boolean(opts.continueOnError),
+              enterVerifying: Boolean(opts.verifyGate),
+              ...(renderer
+                ? {
+                    onEvent: (ev) => renderer.onEvent(ev),
+                    onDirectEvent: (ev) => renderer.onEvent(ev),
+                    onSubtaskStart: (sub, agentRef, model) => {
+                      process.stdout.write(
+                        `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                      );
+                    },
+                    onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
+                    onSubtaskFinish: (sub, warnings) => {
+                      renderer.flush();
+                      for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                      process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+                    },
+                    onSubtaskError: (sub, err) => {
+                      renderer.flush();
+                      process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+                    },
+                  }
+                : {}),
+            });
+            const doneTask = await dispatched.handle.promise;
+            return { resumed: dispatched, finalTask: doneTask };
+          },
+        );
 
-        const finalTask = await resumed.handle.promise;
         renderer?.flush();
         const finalSubtasks = app.store.listSubtasks(finalTask.id);
 
+        if (finalTask.status === 'failed') process.exitCode = 1;
         if (opts.json) {
           printJson({
             mode: resumed.mode,
@@ -1896,7 +2072,6 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           `\n${fmt.bold(`Resumed ${finalTask.code} (${resumed.mode}) -> ${finalTask.status}`)}\n`,
         );
-        if (finalTask.status === 'failed') process.exitCode = 1;
       });
     });
 
@@ -2306,19 +2481,28 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
           : app.getUiPreferences().permissionMode;
+        const reasoningEffort = opts.effort
+          ? parseReasoningEffortStrict(String(opts.effort))
+          : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         const renderer = opts.json
           ? undefined
           : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
-        const res = await app.delegations.runSpecialist(roleId, prompt, {
-          ...(opts.domain ? { domainSlug: opts.domain } : {}),
-          ...(opts.cwd ? { cwd: opts.cwd } : {}),
-          mode: 'direct',
+        const res = await withCliPermissionPrompt(
           permissionMode,
-          ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
-          ...(outputMode ? { outputMode } : {}),
-          ...(renderer ? { onEvent: renderer.onEvent } : {}),
-        });
+          Boolean(opts.json),
+          (onAskPermission) =>
+            app.delegations.runSpecialist(roleId, prompt, {
+              ...(opts.domain ? { domainSlug: opts.domain } : {}),
+              ...(opts.cwd ? { cwd: opts.cwd } : {}),
+              mode: 'direct',
+              permissionMode,
+              ...(reasoningEffort ? { reasoningEffort } : {}),
+              ...(outputMode ? { outputMode } : {}),
+              ...(renderer ? { onEvent: renderer.onEvent } : {}),
+              ...(onAskPermission ? { onAskPermission } : {}),
+            }),
+        );
         renderer?.flush();
         if (!opts.json && renderer && !renderer.hasWrittenText() && res.content) {
           process.stdout.write(`${res.content}\n`);
@@ -2478,13 +2662,16 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   roleCouncilCmd
     .command('use-preset <name>')
-    .description('Switch (or create) the active Council preset')
+    .description('Switch (or create with --create) the active Council preset')
+    .option('--create', 'Create the preset if it does not exist')
     .option('-d, --domain <slug>', 'Domain context')
     .option('--json', 'Output JSON')
     .action(async (name: string, opts) => {
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
-        const updated = app.roles.useCouncilPreset(name, domain);
+        const updated = app.roles.useCouncilPreset(name, domain, {
+          create: Boolean(opts.create),
+        });
         if (opts.json) {
           printJson(updated);
           return;
@@ -2511,6 +2698,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .action(async (promptParts: string[], opts) => {
       await withApp(async (app) => {
         const prompt = promptParts.join(' ').trim();
+        const reasoningEffort = opts.effort
+          ? parseReasoningEffortStrict(String(opts.effort))
+          : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         let seatOverrides: CouncilSeat[] | undefined;
         if (opts.seats) {
@@ -2536,7 +2726,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.preset ? { preset: opts.preset } : {}),
           ...(seatOverrides ? { seatOverrides } : {}),
           ...(masterOverride ? { masterOverride } : {}),
-          ...(opts.effort ? { reasoningEffort: opts.effort as ReasoningEffort } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(outputMode ? { outputMode } : {}),
           ...(!opts.json
             ? {
@@ -2666,10 +2856,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
           const summaryMarkdown = renderReviewSummaryMarkdown(report);
           const fullMarkdown = renderReviewFullMarkdown(report);
+          const reviewOk = report.status !== 'empty' && report.status !== 'error';
+          if (!reviewOk) {
+            process.exitCode = 1;
+          }
 
           if (opts.json) {
             printJson({
-              ok: true,
+              ok: reviewOk,
               report,
               summaryMarkdown,
               fullMarkdown,
@@ -2874,7 +3068,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   program
     .command('lang [preference]')
     .description(t('lang.cli.description'))
-    .option('--json', 'Output JSON')
+    .option('--json', t('cli.opt.json'))
     .action(async (preference: string | undefined, opts) => {
       await withApp(async (app) => {
         if (preference !== undefined) {
@@ -2904,6 +3098,125 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       });
     });
 
+  // ---- doctor ----
+  program
+    .command('doctor')
+    .description('Run workspace, credentials, ACP binary & skill collision diagnostics')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Working directory override')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const cwd = app.domains.resolveCwd(domain, opts.cwd);
+        let report: DiagnosticsReport;
+        try {
+          const workspace = await app.workspace.inspect(cwd);
+          report = app.diagnostics.inspect({ domain, workspace });
+        } catch (err) {
+          report = {
+            items: [
+              {
+                severity: 'error',
+                category: 'workspace',
+                title: 'Diagnostics inspection failed',
+                detail: err instanceof Error ? err.message : String(err),
+              },
+            ],
+            readyAcpCount: 0,
+            readyProviderCount: 0,
+          };
+        }
+        const hasErrors = report.items.some((i) => i.severity === 'error');
+        if (hasErrors) process.exitCode = 1;
+        if (opts.json) {
+          printJson({
+            ok: !hasErrors,
+            domain: domain.slug,
+            cwd,
+            ...report,
+          });
+          return;
+        }
+        if (report.items.length === 0) {
+          process.stdout.write(
+            `${fmt.green(`All checks passed (ready ACP: ${report.readyAcpCount}, providers: ${report.readyProviderCount}).`)}\n`,
+          );
+          return;
+        }
+        for (const item of report.items) {
+          const tag =
+            item.severity === 'error'
+              ? fmt.red('[ERROR]')
+              : item.severity === 'warn'
+                ? fmt.yellow('[WARN]')
+                : fmt.cyan('[INFO]');
+          process.stdout.write(
+            `${tag} ${item.title}\n  ${item.detail}${item.fixHint ? `\n  Fix: ${item.fixHint}` : ''}\n`,
+          );
+        }
+      });
+    });
+
+  // ---- init ----
+  program
+    .command('init')
+    .description('Initialize workspace temporary directories (.tmp/ & .worktrees/) and configure .gitignore')
+    .option('--cwd <dir>', 'Target workspace directory (default: current directory)')
+    .option('--gitignore', 'Automatically add .tmp/ & .worktrees/ to .gitignore when inside a git repo')
+    .option('--no-gitignore', 'Do not modify .gitignore')
+    .option('-y, --yes', 'Skip interactive prompts and accept defaults (adds to .gitignore)')
+    .option('--dry-run', 'Preview planned changes without creating directories or editing .gitignore')
+    .option('--json', 'Output structured JSON result')
+    .action(async (opts, cmd) => {
+      await withApp(async (app) => {
+        const targetCwd = opts.cwd ? String(opts.cwd) : process.cwd();
+        const dryRun = Boolean(opts.dryRun);
+        const gitignoreSource = cmd.getOptionValueSource?.('gitignore');
+        const explicitGitignore = gitignoreSource === 'cli';
+        let addToGitignore = explicitGitignore ? Boolean(opts.gitignore) : true;
+
+        if (
+          !dryRun &&
+          !explicitGitignore &&
+          !opts.yes &&
+          !opts.json &&
+          Boolean(process.stdin.isTTY && process.stdout.isTTY)
+        ) {
+          const inspection = await app.workspace.inspectWorkspaceInit(targetCwd);
+          if (inspection.isGitRepo && inspection.missingGitignoreEntries.length > 0) {
+            const rl = readline.createInterface({
+              input: process.stdin,
+              output: process.stdout,
+              terminal: true,
+            });
+            try {
+              const answer = (
+                await rl.question(
+                  `${fmt.yellow(formatWorkspaceInitGitignorePrompt(inspection))} [Y/n]: `,
+                )
+              )
+                .trim()
+                .toLowerCase();
+              addToGitignore = !(answer === 'n' || answer === 'no');
+            } finally {
+              rl.close();
+            }
+          }
+        }
+
+        const result = await app.workspace.initWorkspace(targetCwd, {
+          addToGitignore,
+          dryRun,
+        });
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        process.stdout.write(`${fmt.green(formatWorkspaceInitReport(result))}\n`);
+      });
+    });
+
   // ---- Internal MCP bridge & live process ctl fallback ----
   program
     .command('mcp-bridge', { hidden: true })
@@ -2915,25 +3228,53 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   program
     .command('ctl <command...>')
     .description(t('cli.cmd.ctl'))
-    .action(async (parts: string[]) => {
+    .option('--json', t('cli.opt.json'))
+    .action(async (parts: string[], opts) => {
       const cmd = parts.join(' ').trim();
       const res = await callLiveOrcCommand(cmd);
-      process.stdout.write(`${res.content}\n`);
       if (!res.ok) process.exitCode = 1;
+      if (opts.json) {
+        printJson(res);
+        return;
+      }
+      process.stdout.write(`${res.content}\n`);
     });
 
   return program;
 }
 
-const isEntrypoint =
-  process.argv[1] &&
-  (process.argv[1].endsWith('/bin.js') || process.argv[1].endsWith('/bin.ts'));
+export function isDirectCliEntrypoint(argv1: string | undefined): boolean {
+  if (!argv1) return false;
+  try {
+    return fs.realpathSync(argv1) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return argv1.endsWith('/bin.js') || argv1.endsWith('/bin.ts');
+  }
+}
 
-if (isEntrypoint) {
-  initCliLocale(process.argv.slice(2));
-  const cli = buildCli();
-  cli.parseAsync(process.argv).catch((err) => {
-    process.stderr.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n`);
+export async function runCliEntrypoint(
+  argv: readonly string[] = process.argv,
+  appFactory: () => OrcApp = () => createOrcApp(),
+): Promise<void> {
+  initCliLocale(argv.slice(2));
+  const cli = buildCli(appFactory);
+  try {
+    await cli.parseAsync([...argv]);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const code =
+      err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : 'CLI_ERROR';
     process.exitCode = 1;
-  });
+    if (argv.includes('--json')) {
+      printJson({ ok: false, error: { code, message } });
+    } else {
+      process.stderr.write(`${fmt.red(message)}\n`);
+    }
+  }
+}
+
+if (isDirectCliEntrypoint(process.argv[1])) {
+  void runCliEntrypoint(process.argv);
 }

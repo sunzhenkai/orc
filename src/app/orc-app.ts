@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
 import { AcpModelDiskCache } from '../adapters/acp/local-acp-models.js';
 import { ModelsDevCatalog } from '../adapters/catalog/models-dev-catalog.js';
 import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
 import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
-import { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { LEASE_STALE_TTL_MS, SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   normalizeLanguagePreference,
   resolveEffectiveLocale,
@@ -12,6 +14,7 @@ import {
   type ResolvedLocaleInfo,
 } from '../domain/i18n.js';
 import { normalizeOutputMode } from '../domain/output-mode.js';
+import { canTransitionTask } from '../domain/task-state-machine.js';
 import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
 import { createOrchestratorPlugin } from '../plugins/orchestrator-plugin.js';
@@ -48,9 +51,13 @@ export interface CreateOrcAppOptions {
   readonly handoffDistillTimeoutMs?: number;
   readonly healthInspectTimeoutMs?: number;
   readonly healthInspectCooldownMs?: number;
+  readonly recoverOnStart?: boolean;
+  readonly staleLeaseTtlMs?: number;
 }
 
 export class OrcApp {
+  readonly instanceToken: string;
+  readonly staleLeaseTtlMs: number;
   readonly store: SqliteStore;
   readonly secrets: SecretStore;
   readonly bridge: AgentExecutionPort;
@@ -73,6 +80,8 @@ export class OrcApp {
   readonly diagnostics: DiagnosticsService;
 
   constructor(options: CreateOrcAppOptions = {}) {
+    this.instanceToken = `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     this.store = new SqliteStore({
       ...(options.dbPath ? { dbPath: options.dbPath } : {}),
       ...(options.orcHome ? { orcHome: options.orcHome } : {}),
@@ -101,6 +110,7 @@ export class OrcApp {
       this.roles,
       this.bridge,
       this.workspace,
+      { instanceToken: this.instanceToken, staleLeaseTtlMs: this.staleLeaseTtlMs },
     );
     this.plugins = new AgentPluginRegistry();
     this.chat = new ChatService(
@@ -113,12 +123,15 @@ export class OrcApp {
       this.roles,
     );
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
+    const reviewOrcHome =
+      options.orcHome ?? (options.homeDir ? path.join(options.homeDir, '.orc') : undefined);
     this.review = new ReviewService(
       this.store,
       this.domains,
       this.agents,
       this.roles,
       this.bridge,
+      ...(reviewOrcHome ? [{ orcHome: reviewOrcHome }] : []),
     );
     this.todos = new TodoService(this.store);
     this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
@@ -152,6 +165,7 @@ export class OrcApp {
       this.checkpoints,
       this.roles,
       this.delegations,
+      { instanceToken: this.instanceToken, staleLeaseTtlMs: this.staleLeaseTtlMs },
     );
     this.backgroundTasks = new BackgroundTaskService(
       this.store,
@@ -165,16 +179,89 @@ export class OrcApp {
       this.delegations,
       this.handoffs,
       this.healthObserver,
-      ...(options.healthInspectCooldownMs !== undefined
-        ? [{ healthInspectCooldownMs: options.healthInspectCooldownMs }]
-        : []),
+      {
+        ...(options.healthInspectCooldownMs !== undefined
+          ? { healthInspectCooldownMs: options.healthInspectCooldownMs }
+          : {}),
+        instanceToken: this.instanceToken,
+        staleLeaseTtlMs: this.staleLeaseTtlMs,
+      },
     );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 
-    this.plugins.register(createOrcControlPlugin());
+    this.plugins.register(createOrcControlPlugin(this));
     this.plugins.register(createTodosPlugin(this.todos, this.planner));
     this.plugins.register(createOrchestratorPlugin(this));
     this.syncActiveLocale(options.language);
+
+    if (options.recoverOnStart) {
+      this.recoverStaleRuns();
+    }
+  }
+
+  /**
+   * Reclaims stale role delegations and in-flight tasks left behind by crashed/dead processes.
+   * Strictly checks PID liveness and lease heartbeat TTL so active runs in sibling processes are untouched.
+   */
+  recoverStaleRuns(): {
+    readonly recoveredDelegations: number;
+    readonly recoveredTaskIds: readonly string[];
+    readonly recoveredSubtaskCount: number;
+  } {
+    const recoveredDelegations = this.store.recoverStaleRoleDelegations({
+      activeIds: this.delegations.getActiveDelegationIds(),
+      selfOwnerToken: this.instanceToken,
+      staleTtlMs: this.staleLeaseTtlMs,
+    });
+
+    const staleTasks = this.store.listStaleInFlightTasks({
+      activeTaskIds: this.backgroundTasks.getActiveTaskIds(),
+      selfOwnerToken: this.instanceToken,
+      staleTtlMs: this.staleLeaseTtlMs,
+    });
+
+    const recoveredTaskIds: string[] = [];
+    let recoveredSubtaskCount = 0;
+
+    for (const task of staleTasks) {
+      const subtasks = this.store.listSubtasks(task.id);
+      const resetKeys: string[] = [];
+      for (const sub of subtasks) {
+        if (sub.status === 'running' || sub.status === 'waiting_approval') {
+          this.store.updateSubtask(sub.id, { status: 'ready', error: null });
+          resetKeys.push(sub.key);
+          recoveredSubtaskCount += 1;
+        }
+      }
+      this.store.releaseTaskLease(task.id);
+      if (canTransitionTask(task.status, 'paused') && task.status !== 'paused') {
+        const reason =
+          resetKeys.length > 0
+            ? `Recovered after previous process exit (reset subtask(s): ${resetKeys.join(', ')})`
+            : 'Recovered after previous process exit';
+        this.planner.transitionTask(task.id, 'paused', {
+          reason,
+          actor: 'system',
+        });
+        const latest = this.store.getLatestTaskCheckpoint(task.id);
+        this.checkpoints.saveCheckpoint(task.id, {
+          stage: 'paused',
+          ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+          ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+          decisions: latest?.decisions ?? [],
+          blockers: ['Previous orc process exited unexpectedly while task was active.'],
+          nextAction: 'Resume task from interrupted breakpoint.',
+          contextSummary: reason,
+        });
+        recoveredTaskIds.push(task.id);
+      }
+    }
+
+    return {
+      recoveredDelegations,
+      recoveredTaskIds,
+      recoveredSubtaskCount,
+    };
   }
 
   getUiPreferences(): UiPreferences {

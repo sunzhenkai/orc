@@ -191,10 +191,20 @@ export class AgentService {
     if (!/^[a-z0-9][a-z0-9_-]{0,47}$/u.test(id)) {
       throw new Error(`Invalid provider id '${input.id}'.`);
     }
-    let secretRef: string | undefined;
+    if (input.kind !== 'openai-compatible' && input.kind !== 'anthropic') {
+      throw new Error(
+        `Invalid provider kind '${String(input.kind)}'. Expected 'openai-compatible' or 'anthropic'.`,
+      );
+    }
+    const existing = this.store.getProvider(id);
+    let secretRef: string | undefined = existing?.secretRef;
+    let apiKeyEnv: string | undefined = existing?.apiKeyEnv;
     if (input.apiKey && input.apiKey.trim().length > 0) {
       secretRef = `provider:${id}:apiKey`;
       this.secrets.set(secretRef, input.apiKey.trim());
+    }
+    if (input.apiKeyEnv !== undefined) {
+      apiKeyEnv = input.apiKeyEnv.trim() || undefined;
     }
     const models = [
       ...new Set([input.defaultModel.trim(), ...(input.models ?? []).map((m) => m.trim())].filter(Boolean)),
@@ -204,15 +214,65 @@ export class AgentService {
       name: input.name.trim(),
       kind: input.kind,
       baseUrl: input.baseUrl.trim(),
-      ...(input.apiKeyEnv?.trim() ? { apiKeyEnv: input.apiKeyEnv.trim() } : {}),
+      ...(apiKeyEnv ? { apiKeyEnv } : {}),
       ...(secretRef ? { secretRef } : {}),
       defaultModel: input.defaultModel.trim(),
       models,
-      enabled: input.enabled ?? true,
+      enabled: input.enabled ?? existing?.enabled ?? true,
     });
   }
 
-  removeProvider(id: string): boolean {
+  private syncFallbackAfterProviderUnavailable(unavailableId: string): void {
+    const fallback = this.store.listProviders().find((p) => p.enabled && p.id !== unavailableId);
+    if (this.getActiveProviderId() === unavailableId || !this.getActiveProviderId()) {
+      this.store.setSetting(ACTIVE_PROVIDER_KEY, fallback?.id ?? null);
+    }
+    const settings = this.getHarnixSettings();
+    const nativeMatches = settings.native.providerInstanceId === unavailableId;
+    const piMatches = settings.pi.providerInstanceId === unavailableId;
+    if (nativeMatches || piMatches) {
+      if (fallback) {
+        this.updateHarnixSettings({
+          ...(nativeMatches
+            ? { native: { providerInstanceId: fallback.id, model: fallback.defaultModel } }
+            : {}),
+          ...(piMatches
+            ? { pi: { providerInstanceId: fallback.id, model: fallback.defaultModel } }
+            : {}),
+        });
+      } else {
+        const nextNative = { ...settings.native };
+        if (nativeMatches) {
+          delete nextNative.providerInstanceId;
+          delete nextNative.model;
+        }
+        const nextPi = { ...settings.pi };
+        if (piMatches) {
+          delete nextPi.providerInstanceId;
+          delete nextPi.model;
+        }
+        const cleaned = normalizeHarnixSettings({
+          ...settings,
+          native: nextNative,
+          pi: nextPi,
+        });
+        validateHarnixSettings(cleaned);
+        this.store.setSetting(HARNIX_SETTINGS_KEY, cleaned);
+      }
+    }
+    const activePresetId = this.getActiveAgentPresetId();
+    const activePreset = activePresetId ? this.getAgentPreset(activePresetId) : undefined;
+    if (
+      activePreset &&
+      activePreset.binding.harnessKind !== 'acp' &&
+      activePreset.binding.providerId === unavailableId
+    ) {
+      this.setActiveAgentPresetId(null);
+    }
+  }
+
+  removeProvider(idRaw: string): boolean {
+    const id = idRaw.trim().toLowerCase();
     const existing = this.store.getProvider(id);
     if (existing?.secretRef && !existing.secretRef.startsWith('senv:')) {
       this.secrets.delete(existing.secretRef);
@@ -224,17 +284,15 @@ export class AgentService {
         delete metaMap[id];
         this.store.setSetting(PROVIDER_MODEL_META_KEY, metaMap);
       }
-      if (this.getActiveProviderId() === id) {
-        const next = this.store.listProviders().find((p) => p.enabled);
-        this.store.setSetting(ACTIVE_PROVIDER_KEY, next?.id ?? null);
-      }
+      this.syncFallbackAfterProviderUnavailable(id);
     }
     return deleted;
   }
 
-  setProviderEnabled(id: string, enabled: boolean): ProviderConfig {
+  setProviderEnabled(idRaw: string, enabled: boolean): ProviderConfig {
+    const id = idRaw.trim().toLowerCase();
     const existing = this.store.getProvider(id);
-    if (!existing) throw new Error(`Provider '${id}' not found.`);
+    if (!existing) throw new Error(`Provider '${idRaw}' not found.`);
     const updated = this.store.upsertProvider({
       id: existing.id,
       name: existing.name,
@@ -246,9 +304,8 @@ export class AgentService {
       models: existing.models,
       enabled,
     });
-    if (!enabled && this.getActiveProviderId() === id) {
-      const fallback = this.store.listProviders().find((p) => p.enabled && p.id !== id);
-      this.store.setSetting(ACTIVE_PROVIDER_KEY, fallback?.id ?? null);
+    if (!enabled) {
+      this.syncFallbackAfterProviderUnavailable(id);
     }
     return updated;
   }
@@ -734,6 +791,57 @@ export class AgentService {
     return this.getAgentPresetsConfig().activePresetId;
   }
 
+  /**
+   * Returns the persisted active preset only when it still matches the current default harness
+   * settings (harness kind, target ACP/provider, and manual model override) and its target is usable.
+   * Used uniformly by TUI, plain REPL, and CLI so ACP preset model + reasoningEffort stay consistent.
+   */
+  getEffectiveActivePreset(settingsOverride?: HarnixSettings): AgentPreset | undefined {
+    const activeId = this.getActiveAgentPresetId();
+    if (!activeId) return undefined;
+    const preset = this.getAgentPreset(activeId);
+    if (!preset) {
+      this.setActiveAgentPresetId(null);
+      return undefined;
+    }
+    const settings = settingsOverride ?? this.getHarnixSettings();
+    if (preset.binding.harnessKind !== settings.defaultKind) {
+      return undefined;
+    }
+    if (preset.binding.harnessKind === 'acp') {
+      if (!preset.binding.acpAgentId || settings.acp.defaultAgentId !== preset.binding.acpAgentId) {
+        return undefined;
+      }
+      const acpEntry = settings.acp.agents[preset.binding.acpAgentId];
+      if (acpEntry && acpEntry.enabled === false) {
+        this.setActiveAgentPresetId(null);
+        return undefined;
+      }
+      return preset;
+    }
+
+    const kindSettings = preset.binding.harnessKind === 'native' ? settings.native : settings.pi;
+    if (
+      !preset.binding.providerId ||
+      kindSettings.providerInstanceId !== preset.binding.providerId
+    ) {
+      return undefined;
+    }
+    if (
+      preset.binding.model &&
+      kindSettings.model &&
+      kindSettings.model !== preset.binding.model
+    ) {
+      return undefined;
+    }
+    const provider = this.store.getProvider(preset.binding.providerId);
+    if (!provider || !provider.enabled) {
+      this.setActiveAgentPresetId(null);
+      return undefined;
+    }
+    return preset;
+  }
+
   setActiveAgentPresetId(idRaw: string | null): AgentPresetsConfig {
     const config = this.getAgentPresetsConfig();
     if (idRaw === null) {
@@ -979,6 +1087,8 @@ export class AgentService {
       options.sessionBinding ??
       options.domain.defaultBinding;
 
+    const fallbackPreset = base ? undefined : this.getEffectiveActivePreset(settings);
+
     const harnessKind: HarnessKind = base?.harnessKind ?? settings.defaultKind;
     const permissionMode: PermissionMode =
       options.permissionModeOverride ?? base?.permissionMode ?? 'ask';
@@ -990,12 +1100,28 @@ export class AgentService {
           `No ACP agent configured for domain '${options.domain.slug}'. Run 'orc agent discover --sync' or pass '--agent acp:<id>'.`,
         );
       }
+      const acpEntry = settings.acp.agents[acpAgentId];
+      if (acpEntry && acpEntry.enabled === false) {
+        throw new Error(`ACP agent '${acpAgentId}' is disabled.`);
+      }
+      const resolvedModel =
+        base?.model ??
+        (fallbackPreset?.binding.harnessKind === 'acp' &&
+        fallbackPreset.binding.acpAgentId === acpAgentId
+          ? fallbackPreset.binding.model
+          : undefined);
+      const resolvedEffort =
+        base?.reasoningEffort ??
+        (fallbackPreset?.binding.harnessKind === 'acp' &&
+        fallbackPreset.binding.acpAgentId === acpAgentId
+          ? fallbackPreset.reasoningEffort
+          : undefined);
       const binding: AgentBinding = {
         harnessKind: 'acp',
         acpAgentId,
-        ...(base?.model ? { model: base.model } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
         permissionMode,
-        ...(base?.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}),
+        ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
       };
       return {
         binding,
@@ -1033,13 +1159,22 @@ export class AgentService {
       throw new Error(`Provider '${candidateProviderId}' is disabled.`);
     }
 
-    const model = base?.model ?? kindSettings.model ?? provider.defaultModel;
+    const presetMatchesProvider =
+      fallbackPreset?.binding.harnessKind === harnessKind &&
+      fallbackPreset.binding.providerId === provider.id;
+    const model =
+      base?.model ??
+      (provider.id === kindSettings.providerInstanceId ? kindSettings.model : undefined) ??
+      (presetMatchesProvider ? fallbackPreset?.binding.model : undefined) ??
+      provider.defaultModel;
+    const resolvedEffort =
+      base?.reasoningEffort ?? (presetMatchesProvider ? fallbackPreset?.reasoningEffort : undefined);
     const binding: AgentBinding = {
       harnessKind,
       providerId: provider.id,
       model,
       permissionMode,
-      ...(base?.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}),
+      ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
     };
     return {
       binding,

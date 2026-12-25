@@ -88,6 +88,7 @@ import {
   formatTaskPolicyCompact,
   formatTaskPresetBadge,
   getTaskLaunchPreset,
+  isTaskWorkspaceWriteGated,
   parseBindingSpec,
   parsePresetLaunchArgs,
   parsePresetReference,
@@ -119,7 +120,17 @@ import {
   type TodoScopeType,
   type WorkMode,
 } from '../../domain/types.js';
-import { isReadOnlyOrcSlashCommand, normalizeOrcCommand } from '../../plugins/orc-control-plugin.js';
+import {
+  formatWorkspaceInitGitignorePrompt,
+  formatWorkspaceInitReport,
+  parseOrcCommandArgs,
+  wrapOrcPromptForTurn,
+} from '../../domain/orc-command.js';
+import {
+  formatOrcConfigSummary,
+  isReadOnlyOrcSlashCommand,
+  normalizeOrcCommand,
+} from '../../plugins/orc-control-plugin.js';
 import type {
   AgentMode,
   LiveOrcStateSnapshot,
@@ -197,7 +208,7 @@ import { ScreenSelectionManager } from './selection.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
 import { formatRelativeTime, formatTokenCount, palette, sanitizeInlineText, type TrackMode } from './theme.js';
 
-function resolveOrcBinPath(): string {
+export function resolveOrcBinPath(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(here, '../bin.js'),
@@ -241,6 +252,7 @@ export interface BusySubmissionContext {
   readonly configuredAcpIds?: ReadonlySet<string>;
   readonly presetIds?: ReadonlySet<string>;
   readonly hasActiveTask?: boolean;
+  readonly activeTaskCode?: string;
 }
 
 function splitQuotedArgs(raw: string): string[] {
@@ -503,6 +515,33 @@ export function classifyBusySubmission(
       };
     }
 
+    case 'orc': {
+      const parsedOrc = parseOrcCommandArgs(rest);
+      if (parsedOrc.kind === 'menu') {
+        return {
+          kind: 'blocked',
+          command: '$orc',
+          reason:
+            'Interactive $orc menu is unavailable while busy; pass $orc init --gitignore, $orc config, or $orc <prompt>.',
+        };
+      }
+      if (parsedOrc.kind === 'config') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      if (parsedOrc.kind === 'init') {
+        if (parsedOrc.dryRun || parsedOrc.addToGitignore !== undefined) {
+          return { kind: 'immediate', affectsNextTurn: false };
+        }
+        return {
+          kind: 'blocked',
+          command: '$orc init',
+          reason:
+            'Interactive .gitignore confirmation is unavailable while busy; pass $orc init --gitignore or $orc init --no-gitignore.',
+        };
+      }
+      return { kind: 'queue' };
+    }
+
     case 'council':
       return rest ? { kind: 'queue' } : { kind: 'immediate', affectsNextTurn: false };
 
@@ -556,7 +595,7 @@ export function classifyBusySubmission(
             reason: 'Switching or creating sessions is unavailable while a turn is running.',
           };
 
-    case 'task':
+    case 'task': {
       if (
         rest === 'list' ||
         rest.startsWith('list ') ||
@@ -564,7 +603,9 @@ export function classifyBusySubmission(
         rest.startsWith('show ') ||
         rest === 'inbox' ||
         rest === 'ack' ||
-        rest.startsWith('ack ')
+        rest.startsWith('ack ') ||
+        rest === 'bg' ||
+        rest.startsWith('bg ')
       ) {
         return { kind: 'immediate', affectsNextTurn: false };
       }
@@ -574,11 +615,31 @@ export function classifyBusySubmission(
       if (rest === 'auto' || rest.startsWith('auto ')) {
         return { kind: 'immediate', affectsNextTurn: rest.startsWith('auto ') };
       }
+      const sp = rest.indexOf(' ');
+      const taskSub = (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
+      const taskSubRest = sp >= 0 ? rest.slice(sp + 1).trim() : '';
+      if (
+        (taskSub === 'pause' ||
+          taskSub === 'cancel' ||
+          taskSub === 'archive' ||
+          taskSub === 'resume' ||
+          taskSub === 'reply') &&
+        taskSubRest.length > 0
+      ) {
+        const firstTarget = taskSubRest.split(/\s+/u)[0] ?? '';
+        const targetsActive =
+          Boolean(ctx.activeTaskCode) &&
+          firstTarget.toLowerCase() === ctx.activeTaskCode!.toLowerCase();
+        if (!targetsActive) {
+          return { kind: 'immediate', affectsNextTurn: false };
+        }
+      }
       return {
         kind: 'blocked',
         command: '$task',
-        reason: 'Switching or mutating tasks is unavailable while a turn is running.',
+        reason: 'Switching or mutating the active task is unavailable while a turn is running.',
       };
+    }
 
     case 'clear':
       return {
@@ -702,6 +763,8 @@ export class OrcTuiController {
   private injectWorkspaceContext: boolean;
   private expandDetails: boolean;
   private ipcServer: OrcIpcServer | undefined;
+  private ipcServerStartPromise: Promise<OrcIpcServer> | undefined;
+  private ipcClosePromise: Promise<void> | undefined;
   private activeBoardOverlay: BoardOverlayComponent | undefined;
   private activeInboxOverlay: TaskInboxOverlayComponent | undefined;
 
@@ -722,6 +785,7 @@ export class OrcTuiController {
   private spinnerTick = 0;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
   private lastCtrlCAt = 0;
+  private pendingExitConfirmAt = 0;
   private readonly queuedInputs: string[] = [];
   private queueDrainScheduled = false;
   private autoSummaryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -802,25 +866,17 @@ export class OrcTuiController {
     }
     this.bindingOverride = options.binding;
     if (!options.binding) {
-      const savedPresetId = app.agents.getActiveAgentPresetId();
-      const savedPreset = savedPresetId ? app.agents.getAgentPreset(savedPresetId) : undefined;
-      if (savedPreset && savedPreset.binding.harnessKind === harnixSettings.defaultKind) {
-        const targetMatches =
-          savedPreset.binding.harnessKind === 'acp'
-            ? harnixSettings.acp.defaultAgentId === savedPreset.binding.acpAgentId
-            : (savedPreset.binding.harnessKind === 'native'
-                ? harnixSettings.native.providerInstanceId
-                : harnixSettings.pi.providerInstanceId) === savedPreset.binding.providerId;
-        if (targetMatches && savedPreset.reasoningEffort === this.reasoningEffort) {
-          try {
-            app.agents.validatePresetUsable(savedPreset, this.domain);
-            this.bindingOverride = toAgentPresetBinding(savedPreset, {
-              permissionMode: this.permissionMode,
-            });
-            this.activePresetId = savedPreset.id;
-          } catch {
-            // Preset is no longer usable; fall back cleanly to persisted harnixSettings
-          }
+      const savedPreset = app.agents.getEffectiveActivePreset(harnixSettings);
+      if (savedPreset && savedPreset.reasoningEffort === this.reasoningEffort) {
+        try {
+          app.agents.validatePresetUsable(savedPreset, this.domain);
+          this.bindingOverride = toAgentPresetBinding(savedPreset, {
+            permissionMode: this.permissionMode,
+          });
+          this.activePresetId = savedPreset.id;
+        } catch {
+          // Preset is no longer usable; clear stale activePresetId and fall back cleanly
+          app.agents.setActiveAgentPresetId(null);
         }
       }
     }
@@ -1669,6 +1725,7 @@ export class OrcTuiController {
           .then((r) => r.discovered)
           .catch(() => this.discoveredAcpAgents),
       ]);
+      if (this.closed) return;
       this.workspaceSnapshot = workspace;
       this.discoveredAcpAgents = discovered;
       this.diagnosticsReport = this.app.diagnostics.inspect({
@@ -1679,8 +1736,21 @@ export class OrcTuiController {
       });
       this.refreshUi();
       this.scheduleActiveAcpModelWarmup();
-    } catch {
-      // Non-fatal background refresh
+    } catch (err) {
+      if (this.closed) return;
+      this.diagnosticsReport = {
+        items: [
+          {
+            severity: 'error',
+            category: 'workspace',
+            title: 'Workspace or diagnostics inspection failed',
+            detail: err instanceof Error ? err.message : String(err),
+          },
+        ],
+        readyAcpCount: 0,
+        readyProviderCount: 0,
+      };
+      this.refreshUi();
     }
   }
 
@@ -2185,7 +2255,7 @@ export class OrcTuiController {
         }
         const now = Date.now();
         if (now - this.lastCtrlCAt < 1500) {
-          this.stop();
+          this.requestGracefulExit('ctrl-c');
           return { consume: true };
         }
         this.lastCtrlCAt = now;
@@ -2268,27 +2338,57 @@ export class OrcTuiController {
       }
 
       if (matchesKey(data, 'ctrl+k')) {
-        if (!repeated && !this.busy) this.openModeSwitcher();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+K (mode switcher)');
+          } else {
+            this.openModeSwitcher();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+b')) {
-        if (!repeated && !this.busy) this.openBoardOverlay();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+B (Mission Board)');
+          } else {
+            this.openBoardOverlay();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+g')) {
-        if (!repeated && !this.busy) void this.openAgentPicker();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+G (agent picker)');
+          } else {
+            void this.openAgentPicker();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+l')) {
-        if (!repeated && !this.busy) void this.openModelPicker();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+L (model picker)');
+          } else {
+            void this.openModelPicker();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+p')) {
-        if (!repeated && !this.busy) this.openPlanViewer();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+P (plan reviewer)');
+          } else {
+            this.openPlanViewer();
+          }
+        }
         return { consume: true };
       }
 
@@ -2578,6 +2678,7 @@ export class OrcTuiController {
 
   private setPermissionMode(mode: PermissionMode): void {
     this.permissionMode = mode;
+    this.ipcServer?.clearSessionAllowedTiers();
     this.app.updateUiPreferences({ permissionMode: mode });
     if (this.bindingOverride) {
       this.bindingOverride = {
@@ -3200,6 +3301,20 @@ export class OrcTuiController {
     if (this.activeTask?.id === finished.task.id) {
       this.activeTask = finished.task;
     }
+    if (finished.droppedFollowUps && finished.droppedFollowUps.length > 0) {
+      const preview = finished.droppedFollowUps.map((q) => `• ${q}`).join('\n');
+      this.feed.addNotice(
+        'warn',
+        `任务 ${finished.task.code} ${finished.outcome === 'failed' ? '执行失败' : '已中止'}，${finished.droppedFollowUps.length} 条排队追加指令未执行`,
+        preview,
+      );
+      if (
+        this.activeTask?.id === finished.task.id &&
+        !this.composer.editor.getText().trim()
+      ) {
+        this.composer.editor.setText(finished.droppedFollowUps[0]!);
+      }
+    }
     this.syncWorkingIndicators();
     this.refreshUi();
     if (finished.outcome !== 'cancelled' && finished.handoff) {
@@ -3233,7 +3348,8 @@ export class OrcTuiController {
     const delayMs = Math.max(0, this.options.autoSummaryDebounceMs ?? 150);
     this.autoSummaryTimer = setTimeout(() => {
       this.autoSummaryTimer = undefined;
-      void this.runAutoSummaryIfEligible();
+      if (this.closed) return;
+      void this.runAutoSummaryIfEligible().catch(() => {});
     }, delayMs);
     this.autoSummaryTimer.unref?.();
   }
@@ -3597,10 +3713,14 @@ export class OrcTuiController {
 
         case 'complete': {
           const summary = stripOptionalLeadingSeparator(rest);
-          this.completeTaskInUi(target.code, summary, { keepFocus: true });
+          const res = this.completeTaskInUi(target.code, summary, { keepFocus: true });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: t('tui.app.completedTask', { code: target.code }) });
+            overlay?.setFeedback(
+              res.ok
+                ? { level: 'ok', message: t('tui.app.completedTask', { code: res.task.code }) }
+                : { level: 'err', message: res.error },
+            );
           }
           return;
         }
@@ -4156,10 +4276,14 @@ export class OrcTuiController {
 
       case 'complete_task': {
         const overlay = this.activeInboxOverlay;
-        this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
+        const res = this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${action.taskCode}` });
+          overlay?.setFeedback(
+            res.ok
+              ? { level: 'ok', message: `已完成任务 ${res.task.code}` }
+              : { level: 'err', message: res.error },
+          );
         }
         return;
       }
@@ -4446,7 +4570,7 @@ export class OrcTuiController {
     taskRef: string,
     verificationSummary?: string,
     options?: { readonly keepFocus?: boolean },
-  ): void {
+  ): { readonly ok: true; readonly task: Task } | { readonly ok: false; readonly error: string } {
     try {
       const completed = this.app.handoffs.completeTaskFromMain(taskRef, {
         ...(verificationSummary ? { verificationSummary } : {}),
@@ -4468,9 +4592,12 @@ export class OrcTuiController {
         { taskWindowBody: taskBody },
       );
       this.refreshUi();
+      return { ok: true, task: completed };
     } catch (err) {
-      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      this.feed.addNotice('err', message);
       this.refreshUi();
+      return { ok: false, error: message };
     }
   }
 
@@ -4573,83 +4700,122 @@ export class OrcTuiController {
 
   // ---- Mode Switcher, Board Overlay & Live Process Control ----
 
-  private async ensureIpcServer(): Promise<OrcIpcServer> {
-    if (!this.ipcServer) {
-      const resolveScopedPrompt = (scope?: IpcContextScope): InteractivePermissionPrompt => {
-        if (scope?.taskId || scope?.taskCode) {
-          const scopedTask = scope.taskId
-            ? this.app.store.getTaskById(scope.taskId)
-            : this.app.store.getTaskByRef(scope.taskCode!);
-          if (scopedTask) {
-            return this.createPermissionPrompt({
-              taskId: scopedTask.id,
-              taskCode: scopedTask.code,
-              taskTitle: scopedTask.title,
-            });
-          }
-        }
-        return this.createPermissionPrompt(
-          this.activeTask
-            ? {
-                taskId: this.activeTask.id,
-                taskCode: this.activeTask.code,
-                taskTitle: this.activeTask.title,
-              }
-            : undefined,
-        );
-      };
+  private isTaskWriteGatedById(taskId: string | undefined): boolean {
+    if (!taskId) return false;
+    const liveTask = this.app.store.getTaskById(taskId);
+    if (!liveTask) return false;
+    const plan = this.app.store.getTaskPlan(liveTask.id, liveTask.activePlanVersion ?? undefined);
+    return isTaskWorkspaceWriteGated(liveTask, {
+      hasApprovedPlan: plan?.status === 'approved',
+    });
+  }
 
-      this.ipcServer = new OrcIpcServer({
-        registry: this.app.plugins,
-        getContext: (scope?: IpcContextScope) => {
+  private async ensureIpcServer(): Promise<OrcIpcServer> {
+    if (this.ipcServer?.url) return this.ipcServer;
+    if (this.ipcServerStartPromise) return this.ipcServerStartPromise;
+
+    const startPromise = (async (): Promise<OrcIpcServer> => {
+      if (!this.ipcServer) {
+        const resolveScopedPrompt = (scope?: IpcContextScope): InteractivePermissionPrompt => {
           if (scope?.taskId || scope?.taskCode) {
             const scopedTask = scope.taskId
               ? this.app.store.getTaskById(scope.taskId)
               : this.app.store.getTaskByRef(scope.taskCode!);
             if (scopedTask) {
-              const scopedDomain = this.app.store.getDomainById(scopedTask.domainId) ?? this.domain;
-              const baseCtrl = this.buildProcessControlPort();
-              const bgProcessControl: OrcProcessControlPort = {
-                ...baseCtrl,
-                selectTask: () => this.refreshUi(),
-                switchMode: () => this.refreshUi(),
-              };
-              return {
-                mode: 'orchestrator',
-                domainId: scopedDomain.id,
-                domainSlug: scopedDomain.slug,
-                sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
+              return this.createPermissionPrompt({
                 taskId: scopedTask.id,
                 taskCode: scopedTask.code,
-                cwd: scopedTask.cwd,
-                permissionMode: scopedTask.permissionMode ?? this.permissionMode,
-                outputMode: this.outputMode,
-                processControl: bgProcessControl,
-                onAskPermission: resolveScopedPrompt(scope),
-              };
+                taskTitle: scopedTask.title,
+              });
             }
           }
-          return {
-            mode: this.currentAgentMode(),
-            domainId: this.domain.id,
-            domainSlug: this.domain.slug,
-            sessionId: scope?.sessionId ?? this.currentSessionId(),
-            ...(this.activeTask ? { taskId: this.activeTask.id, taskCode: this.activeTask.code } : {}),
-            ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
-            cwd: this.currentCwd(),
-            permissionMode: this.permissionMode,
-            outputMode: this.outputMode,
-            processControl: this.buildProcessControlPort(),
-            onAskPermission: resolveScopedPrompt(scope),
-          };
-        },
-        onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
-      });
+          return this.createPermissionPrompt(
+            this.activeTask
+              ? {
+                  taskId: this.activeTask.id,
+                  taskCode: this.activeTask.code,
+                  taskTitle: this.activeTask.title,
+                }
+              : undefined,
+          );
+        };
+
+        this.ipcServer = new OrcIpcServer({
+          registry: this.app.plugins,
+          getContext: (scope?: IpcContextScope) => {
+            if (scope?.taskId || scope?.taskCode) {
+              const scopedTask = scope.taskId
+                ? this.app.store.getTaskById(scope.taskId)
+                : this.app.store.getTaskByRef(scope.taskCode!);
+              if (scopedTask) {
+                const scopedDomain =
+                  this.app.store.getDomainById(scopedTask.domainId) ?? this.domain;
+                const baseCtrl = this.buildProcessControlPort();
+                const bgProcessControl: OrcProcessControlPort = {
+                  ...baseCtrl,
+                  selectTask: () => this.refreshUi(),
+                  switchMode: () => this.refreshUi(),
+                };
+                return {
+                  mode: 'orchestrator',
+                  domainId: scopedDomain.id,
+                  domainSlug: scopedDomain.slug,
+                  sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
+                  taskId: scopedTask.id,
+                  taskCode: scopedTask.code,
+                  cwd: scopedTask.cwd,
+                  permissionMode: scopedTask.permissionMode ?? this.permissionMode,
+                  outputMode: this.outputMode,
+                  processControl: bgProcessControl,
+                  onAskPermission: resolveScopedPrompt(scope),
+                };
+              }
+            }
+            return {
+              mode: this.currentAgentMode(),
+              domainId: this.domain.id,
+              domainSlug: this.domain.slug,
+              sessionId: scope?.sessionId ?? this.currentSessionId(),
+              ...(this.activeTask
+                ? { taskId: this.activeTask.id, taskCode: this.activeTask.code }
+                : {}),
+              ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
+              cwd: this.currentCwd(),
+              permissionMode: this.permissionMode,
+              outputMode: this.outputMode,
+              processControl: this.buildProcessControlPort(),
+              onAskPermission: resolveScopedPrompt(scope),
+            };
+          },
+          onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
+          isWorkspaceReadOnly: (scope?: IpcContextScope) => {
+            const targetId =
+              scope?.taskId ??
+              (scope?.taskCode ? this.app.store.getTaskByRef(scope.taskCode)?.id : undefined) ??
+              this.activeTask?.id;
+            return this.isTaskWriteGatedById(targetId);
+          },
+        });
+      }
+      const server = this.ipcServer;
+      if (!server.url) {
+        await server.start();
+      }
+      if (this.closed) {
+        this.ipcClosePromise = server.close().catch(() => {});
+        if (this.ipcServer === server) this.ipcServer = undefined;
+      }
+      return server;
+    })();
+
+    this.ipcServerStartPromise = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (this.ipcServerStartPromise === startPromise) {
+        this.ipcServerStartPromise = undefined;
+      }
     }
-    if (!this.ipcServer.url) {
-      await this.ipcServer.start();
-    }
-    return this.ipcServer;
   }
 
   private buildProcessControlPort(): OrcProcessControlPort {
@@ -4763,9 +4929,25 @@ export class OrcTuiController {
         this.refreshUi();
       },
       onStateChanged: () => {
-        this.refreshUi();
+        this.syncRuntimeStateFromApp();
       },
     };
+  }
+
+  private syncRuntimeStateFromApp(): void {
+    const prefs = this.app.getUiPreferences();
+    this.permissionMode = prefs.permissionMode;
+    this.reasoningEffort = prefs.reasoningEffort;
+    this.outputMode = prefs.outputMode;
+    this.injectWorkspaceContext = prefs.injectWorkspaceContext;
+    this.expandDetails = prefs.expandDetails;
+    this.showTaskSidebar = prefs.showTaskSidebar;
+    const latestActiveDomain = this.app.domains.getActive();
+    if (latestActiveDomain.id !== this.domain.id) {
+      this.domain = latestActiveDomain;
+    }
+    this.refreshUi();
+    void this.refreshWorkspaceAndDiagnostics();
   }
 
   private openModeSwitcher(): void {
@@ -7768,6 +7950,7 @@ export class OrcTuiController {
       configuredAcpIds,
       presetIds,
       hasActiveTask: Boolean(this.activeTask),
+      ...(this.activeTask ? { activeTaskCode: this.activeTask.code } : {}),
     });
 
     if (!options?.fromQueue) {
@@ -7855,13 +8038,19 @@ export class OrcTuiController {
       const onEvent = this.attachStreamToFeedItem(feedItem);
       const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
+      const activeTaskIdForSpecialist = this.activeTask?.id;
       const res = await this.app.delegations.runSpecialist(roleId, prompt, {
         domainSlug: this.domain.slug,
         cwd: this.currentCwd(),
         parentSessionId: this.currentSessionId(),
         persistToSessionId: this.currentSessionId(),
         displayInput,
-        ...(this.activeTask ? { taskId: this.activeTask.id } : {}),
+        ...(activeTaskIdForSpecialist
+          ? {
+              taskId: activeTaskIdForSpecialist,
+              isWorkspaceReadOnly: () => this.isTaskWriteGatedById(activeTaskIdForSpecialist),
+            }
+          : {}),
         mode: 'direct',
         permissionMode: this.permissionMode,
         reasoningEffort: this.reasoningEffort,
@@ -8325,6 +8514,161 @@ export class OrcTuiController {
     }
   }
 
+  private async executeOrcWorkspaceInit(
+    cwd: string,
+    addToGitignore: boolean,
+    dryRun: boolean,
+  ): Promise<void> {
+    try {
+      const result = await this.app.workspace.initWorkspace(cwd, { addToGitignore, dryRun });
+      const title = dryRun ? 'Workspace Init (Dry Run)' : 'Workspace Initialized';
+      this.feed.addNotice('ok', title, formatWorkspaceInitReport(result));
+      if (!dryRun) {
+        await this.refreshWorkspaceAndDiagnostics();
+      }
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private async runOrcWorkspaceInit(options: {
+    readonly addToGitignore?: boolean;
+    readonly dryRun?: boolean;
+  }): Promise<void> {
+    const cwd = this.currentCwd();
+    const dryRun = Boolean(options.dryRun);
+    if (dryRun || options.addToGitignore !== undefined) {
+      await this.executeOrcWorkspaceInit(cwd, options.addToGitignore ?? true, dryRun);
+      return;
+    }
+
+    const inspection = await this.app.workspace.inspectWorkspaceInit(cwd);
+    if (!inspection.isGitRepo || inspection.missingGitignoreEntries.length === 0) {
+      await this.executeOrcWorkspaceInit(cwd, true, false);
+      return;
+    }
+
+    const entriesLabel = inspection.missingGitignoreEntries.join(', ');
+    type GitignoreChoice = 'add' | 'skip';
+    const items: PickerItem<GitignoreChoice>[] = [
+      {
+        id: 'gitignore:add',
+        group: 'DEFAULT',
+        label: `Yes — add ${entriesLabel} to .gitignore`,
+        badge: 'default',
+        description: `Append ${entriesLabel} to ${inspection.gitignorePath}`,
+        value: 'add',
+      },
+      {
+        id: 'gitignore:skip',
+        group: 'SKIP',
+        label: 'No — create .tmp/ & .worktrees/ only',
+        description: 'Leave .gitignore unchanged',
+        value: 'skip',
+      },
+    ];
+
+    const modal = new FuzzyPickerModal<GitignoreChoice>(
+      'Init Workspace · Add to .gitignore?',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        void this.executeOrcWorkspaceInit(cwd, picked.value === 'add', false);
+      },
+      () => {
+        this.closeOverlay();
+        this.feed.addNotice('info', 'Workspace initialization cancelled.');
+        this.refreshUi();
+      },
+      () => this.tui.requestRender(),
+      formatWorkspaceInitGitignorePrompt(inspection),
+      undefined,
+      undefined,
+      'gitignore:add',
+    );
+    this.openOverlay(modal, '82%');
+  }
+
+  private async handleOrcSlashCommand(rest: string): Promise<void> {
+    const parsed = parseOrcCommandArgs(rest);
+    if (parsed.kind === 'menu') {
+      type OrcMenuAction = 'init' | 'config' | 'prompt';
+      const items: PickerItem<OrcMenuAction>[] = [
+        {
+          id: 'orc:init',
+          group: 'WORKSPACE',
+          label: 'init  Initialize workspace (.tmp/ & .worktrees/)',
+          description: 'Create temporary & worktree dirs; prompt for .gitignore in git repo',
+          value: 'init',
+        },
+        {
+          id: 'orc:config',
+          group: 'CONFIG',
+          label: 'config  Inspect current orc configuration',
+          description: 'Show preferences, harness, providers, presets, roles, domains & workspace',
+          value: 'config',
+        },
+        {
+          id: 'orc:prompt',
+          group: 'MCP',
+          label: '$orc <prompt>  Manage orc via internal MCP assistant',
+          description: 'Prefill "$orc " to configure orc or initialize workspace with natural language',
+          value: 'prompt',
+        },
+      ];
+      const modal = new FuzzyPickerModal<OrcMenuAction>(
+        'orc Internal Control & Workspace',
+        items,
+        (picked) => {
+          this.closeOverlay();
+          if (picked.value === 'init') {
+            void this.runOrcWorkspaceInit({});
+          } else if (picked.value === 'config') {
+            void this.handleOrcSlashCommand('config');
+          } else if (picked.value === 'prompt') {
+            this.composer.editor.setText('$orc ');
+            this.tui.requestRender();
+          }
+        },
+        () => this.closeOverlay(),
+        () => this.tui.requestRender(),
+        'Usage: $orc <prompt> | $orc init [--no-gitignore] | $orc config',
+      );
+      this.openOverlay(modal, '82%');
+      return;
+    }
+
+    if (parsed.kind === 'config') {
+      const summary = await formatOrcConfigSummary(this.app, this.currentCwd(), parsed.section);
+      this.feed.addNotice(
+        'info',
+        parsed.section === 'all' ? 'orc Configuration Snapshot' : `orc Config · ${parsed.section}`,
+        summary,
+      );
+      this.refreshUi();
+      return;
+    }
+
+    if (parsed.kind === 'init') {
+      await this.runOrcWorkspaceInit({
+        ...(parsed.addToGitignore !== undefined ? { addToGitignore: parsed.addToGitignore } : {}),
+        ...(parsed.dryRun ? { dryRun: true } : {}),
+      });
+      return;
+    }
+
+    const wrappedInput = wrapOrcPromptForTurn(parsed.prompt, {
+      cwd: this.currentCwd(),
+      domainSlug: this.domain.slug,
+    });
+    await this.sendChatTurn(wrappedInput, {
+      displayInput: `$orc ${parsed.prompt}`,
+      disableAutoTaskCreate: true,
+    });
+  }
+
   private async handleReviewSlashCommand(rest: string): Promise<void> {
     const parsed = parseReviewCommandArgs(rest);
 
@@ -8506,6 +8850,7 @@ export class OrcTuiController {
       readonly skipSkillDetection?: boolean;
       readonly autoSummary?: boolean;
       readonly disableAutoTaskCreate?: boolean;
+      readonly systemPromptOverride?: string;
     },
   ): Promise<void> {
     const ac = new AbortController();
@@ -8623,6 +8968,13 @@ export class OrcTuiController {
           ? `${ambientContext}\n\n${finalInput}`
           : finalInput;
 
+      const mergedSystemPromptOverride = [
+        ambientContext && activeInfo.harnessKind !== 'acp' ? ambientContext : undefined,
+        turnOptions?.systemPromptOverride,
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n') || undefined;
+
       const result =
         this.attachedSubtask && this.activeTask
           ? await this.app.orchestrator.chatWithSubtask(
@@ -8649,8 +9001,8 @@ export class OrcTuiController {
               ...(this.activeTask
                 ? { activeTaskId: this.activeTask.id, activeTaskCode: this.activeTask.code }
                 : {}),
-              ...(ambientContext && activeInfo.harnessKind !== 'acp'
-                ? { systemPromptOverride: ambientContext }
+              ...(mergedSystemPromptOverride
+                ? { systemPromptOverride: mergedSystemPromptOverride }
                 : {}),
               ...(turnOptions?.disableAutoTaskCreate ? { disableAutoTaskCreate: true } : {}),
               processControl,
@@ -8771,7 +9123,7 @@ export class OrcTuiController {
       switch (cmdName) {
         case 'exit':
         case 'quit':
-          this.stop();
+          this.requestGracefulExit('exit', rest === '--force' || rest === '-f');
           return;
 
         case 'clear':
@@ -8920,6 +9272,11 @@ export class OrcTuiController {
           }
           this.feed.addNotice('info', t('tui.app.helpTitle'), bodyLines.join('\n'));
           this.refreshUi();
+          return;
+        }
+
+        case 'orc': {
+          await this.handleOrcSlashCommand(rest);
           return;
         }
 
@@ -9171,13 +9528,18 @@ export class OrcTuiController {
               `All checks passed (ready ACP: ${rep?.readyAcpCount ?? 0}, providers: ${rep?.readyProviderCount ?? 0}).`,
             );
           } else {
+            const hasErrors = rep.items.some((i) => i.severity === 'error');
             const body = rep.items
               .map(
                 (i) =>
                   `[${i.severity.toUpperCase()}] ${i.title}\n  ${i.detail}${i.fixHint ? `\n  Fix: ${i.fixHint}` : ''}`,
               )
               .join('\n');
-            this.feed.addNotice('warn', `Diagnostics found ${rep.items.length} item(s)`, body);
+            this.feed.addNotice(
+              hasErrors ? 'err' : 'warn',
+              `Diagnostics found ${rep.items.length} item(s)`,
+              body,
+            );
           }
           this.refreshUi();
           return;
@@ -10848,6 +11210,76 @@ export class OrcTuiController {
       void this.refreshWorkspaceAndDiagnostics();
     });
     await (this.herdrReleasePromise ?? this.herdr.release());
+    if (this.ipcClosePromise) {
+      await this.ipcClosePromise;
+    }
+  }
+
+  private notifyBusyShortcutBlocked(label: string): void {
+    this.feed.addNotice(
+      'warn',
+      `${label} is unavailable while a turn is running`,
+      'Wait for completion or press Esc to cancel.',
+      { dedupKey: 'hint:busy-blocked', transient: true },
+    );
+    this.refreshUi();
+  }
+
+  private requestGracefulExit(trigger: 'exit' | 'ctrl-c', force = false): void {
+    const runningViews = this.app.backgroundTasks.listRunningViews();
+    const queuedFollowUpsCount = runningViews.reduce(
+      (sum, v) => sum + v.queuedFollowUps.length,
+      0,
+    );
+    if (runningViews.length === 0 && queuedFollowUpsCount === 0) {
+      this.stop();
+      return;
+    }
+
+    const now = Date.now();
+    if (!force && now - this.pendingExitConfirmAt >= 10_000) {
+      this.pendingExitConfirmAt = now;
+      const codes = runningViews.map((v) => v.taskCode).join(', ');
+      const followUpDetail =
+        queuedFollowUpsCount > 0
+          ? ` with ${queuedFollowUpsCount} queued follow-up(s)`
+          : '';
+      this.feed.addNotice(
+        'warn',
+        `${runningViews.length} background task(s) still running (${codes})${followUpDetail}`,
+        trigger === 'ctrl-c'
+          ? 'Press Ctrl+C twice again or run $exit within 10s to pause all background tasks and quit.'
+          : 'Run $exit again within 10s (or $exit --force) to pause all background tasks and quit.',
+        { dedupKey: 'hint:exit-confirm' },
+      );
+      this.refreshUi();
+      return;
+    }
+
+    for (const view of runningViews) {
+      const queuedPrompts = [...view.queuedFollowUps];
+      try {
+        this.app.backgroundTasks.pauseOrCancelTask(view.taskId, 'Paused on orc exit');
+        if (queuedPrompts.length > 0) {
+          const latest = this.app.checkpoints.getLatest(view.taskId);
+          this.app.checkpoints.saveCheckpoint(view.taskId, {
+            stage: 'paused',
+            ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+            ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+            decisions: latest?.decisions ?? [],
+            blockers: [
+              ...(latest?.blockers ?? []),
+              ...queuedPrompts.map((p) => `Queued follow-up preserved on exit: ${p}`),
+            ],
+            nextAction: `Resume and process queued follow-up: ${queuedPrompts[0]!}`,
+            contextSummary: `Paused on orc exit with ${queuedPrompts.length} queued follow-up(s) preserved.`,
+          });
+        }
+      } catch {
+        // Best-effort pause during shutdown
+      }
+    }
+    this.stop();
   }
 
   stop(): void {
@@ -10877,8 +11309,10 @@ export class OrcTuiController {
       this.spinnerTimer = undefined;
     }
     if (this.ipcServer) {
-      void this.ipcServer.close();
+      const srv = this.ipcServer;
       this.ipcServer = undefined;
+      this.ipcServerStartPromise = undefined;
+      this.ipcClosePromise = srv.close().catch(() => {});
     }
     this.setMouseTrackingEnabled(false);
     this.tui.terminal.setProgress(false);

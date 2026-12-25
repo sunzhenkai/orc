@@ -1,3 +1,24 @@
+import path from 'node:path';
+import type { HarnessKind } from 'harnix';
+import type { OrcApp } from '../app/orc-app.js';
+import {
+  formatWorkspaceInitReport,
+  isOrcConfigSection,
+  ORC_CONFIG_SECTIONS,
+  parseOrcCommandArgs,
+  type OrcConfigSection,
+} from '../domain/orc-command.js';
+import { requireOutputMode } from '../domain/output-mode.js';
+import { parseReviewEngineStrict } from '../domain/review.js';
+import {
+  formatAgentPresetSpec,
+  formatBinding,
+  parseBindingSpec,
+  parsePermissionModeStrict,
+  parseReasoningEffortStrict,
+  type ConversationMode,
+  type UiPreferences,
+} from '../domain/types.js';
 import type { AgentPlugin, RegisteredPluginTool } from './types.js';
 
 const FORBIDDEN_LIVE_COMMANDS = new Set(['exit', 'quit']);
@@ -5,6 +26,8 @@ const FORBIDDEN_LIVE_COMMANDS = new Set(['exit', 'quit']);
 const READONLY_COMMAND_PREFIXES: readonly string[] = [
   '$help',
   '$doctor',
+  '$orc config',
+  '$orc status',
   '$context list',
   '$domain list',
   '$session list',
@@ -49,29 +72,228 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   );
 }
 
+export function isReadOnlyOrcPluginInvocation(
+  toolName: string,
+  args?: Record<string, unknown>,
+): boolean {
+  const lower = toolName.toLowerCase();
+  if (lower.endsWith('orc_exec_command')) {
+    return typeof args?.['command'] === 'string' && isReadOnlyOrcSlashCommand(args['command']);
+  }
+  if (lower.endsWith('orc_init_workspace')) {
+    return args?.['dryRun'] === true;
+  }
+  return false;
+}
+
+export async function buildOrcConfigSnapshot(
+  app: OrcApp,
+  cwd: string,
+  section: OrcConfigSection = 'all',
+): Promise<Record<string, unknown>> {
+  const include = (name: Exclude<OrcConfigSection, 'all'>): boolean =>
+    section === 'all' || section === name;
+
+  const out: Record<string, unknown> = {
+    section,
+    cwd: path.resolve(cwd),
+  };
+
+  if (include('preferences')) {
+    out['preferences'] = app.getUiPreferences();
+  }
+
+  if (include('agents')) {
+    const settings = app.agents.getHarnixSettings();
+    out['agents'] = {
+      defaultKind: settings.defaultKind,
+      native: settings.native,
+      pi: settings.pi,
+      acp: {
+        defaultAgentId: settings.acp.defaultAgentId,
+        readonlyOnly: settings.acp.defaults.readonlyOnly,
+        agents: Object.values(settings.acp.agents).map((a) => ({
+          id: a.id,
+          name: a.name,
+          command: a.command,
+          args: a.args,
+          enabled: a.enabled,
+          allowWrite: a.permission.allowWrite,
+          promptTimeoutMs: a.promptTimeoutMs,
+          idleTimeoutMs: a.idleTimeoutMs,
+          idleTimeoutAction: a.idleTimeoutAction ?? 'warn',
+          initTimeoutMs: a.initTimeoutMs,
+        })),
+      },
+    };
+  }
+
+  if (include('providers')) {
+    const activeProviderId = app.agents.getActiveProviderId();
+    out['providers'] = {
+      activeProviderId: activeProviderId ?? null,
+      items: app.agents.listProviders().map((p) => ({
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        baseUrl: p.baseUrl,
+        defaultModel: p.defaultModel,
+        modelsCount: p.models.length,
+        models: p.models.slice(0, 20),
+        enabled: p.enabled,
+        keySource: p.apiKeyEnv
+          ? `env:${p.apiKeyEnv}`
+          : p.secretRef?.startsWith('senv:')
+            ? p.secretRef
+            : p.secretRef
+              ? 'local-secret'
+              : 'none',
+      })),
+    };
+  }
+
+  if (include('presets')) {
+    const presetCfg = app.agents.getAgentPresetsConfig();
+    out['presets'] = {
+      activePresetId: presetCfg.activePresetId ?? null,
+      items: presetCfg.presets.map((p) => ({
+        id: p.id,
+        label: p.label,
+        spec: formatAgentPresetSpec(p),
+        binding: p.binding,
+        reasoningEffort: p.reasoningEffort,
+        description: p.description,
+      })),
+    };
+  }
+
+  if (include('roles')) {
+    const domain = app.domains.getActive();
+    out['roles'] = {
+      items: app.roles.listRoles(domain).map((r) => ({
+        id: r.id,
+        name: r.spec.name,
+        inherited: r.inherited,
+        effectiveLabel: r.effectiveLabel,
+        configuredBinding: r.configuredBinding ? formatBinding(r.configuredBinding) : null,
+        systemPromptOverride: r.systemPromptOverride ?? null,
+      })),
+      council: app.roles.getCouncilConfig(),
+    };
+  }
+
+  if (include('domains')) {
+    out['domains'] = app.domains.list().map((d) => ({
+      slug: d.slug,
+      name: d.name,
+      isActive: d.isActive,
+      defaultCwd: d.defaultCwd ?? null,
+      defaultBinding: d.defaultBinding ? formatBinding(d.defaultBinding) : null,
+      allowedProviders: d.allowedProviders ?? null,
+      hasSystemPrompt: Boolean(d.systemPrompt?.trim()),
+    }));
+  }
+
+  if (include('review')) {
+    out['review'] = app.review.getPreferences();
+  }
+
+  if (include('workspace')) {
+    out['workspace'] = await app.workspace.inspectWorkspaceInit(cwd);
+  }
+
+  return out;
+}
+
+export async function formatOrcConfigSummary(
+  app: OrcApp,
+  cwd: string,
+  section: OrcConfigSection = 'all',
+): Promise<string> {
+  const snap = await buildOrcConfigSnapshot(app, cwd, section);
+  if (section !== 'all') {
+    return JSON.stringify(snap, null, 2);
+  }
+
+  const prefs = app.getUiPreferences();
+  const settings = app.agents.getHarnixSettings();
+  const activeDomain = app.domains.getActive();
+  const domains = app.domains.list();
+  const providers = app.agents.listProviders();
+  const presets = app.agents.getAgentPresetsConfig();
+  const roles = app.roles.listRoles(activeDomain);
+  const reviewPrefs = app.review.getPreferences();
+  const ws = await app.workspace.inspectWorkspaceInit(cwd);
+
+  const dirStatus = ws.directories
+    .map((d) => `${d.name}/${d.exists ? '✓' : '✗'}`)
+    .join('  ');
+  const gitSummary = ws.isGitRepo
+    ? ws.missingGitignoreEntries.length === 0
+      ? `git (.gitignore ✓)`
+      : `git (.gitignore missing: ${ws.missingGitignoreEntries.join(', ')})`
+    : 'not a git repo';
+
+  const lines: string[] = [
+    `Preferences: mode=${prefs.workMode}  permission=${prefs.permissionMode}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  autoTrack=${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}  sidebar=${prefs.showTaskSidebar ? 'on' : 'off'}`,
+    `Harness: default=${settings.defaultKind}  activeProvider=${app.agents.getActiveProviderId() ?? '-'}  acpDefault=${settings.acp.defaultAgentId ?? '-'}  acpReadonlyOnly=${settings.acp.defaults.readonlyOnly ? 'yes' : 'no'}`,
+    `Providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
+    `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
+    `Roles: ${roles.map((r) => `${r.id}=${r.effectiveLabel}`).join(' | ')}`,
+    `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd})`,
+    `Review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
+    `Workspace (${ws.cwd}): ${dirStatus}  ${gitSummary}`,
+  ];
+  return lines.join('\n');
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
 /**
- * Built-in Live Process Control Agent Plugin (`orc-control`):
- * empowers agents in both Chat and Orchestrator modes to inspect and invoke commands
- * directly on the currently running `orc` process.
+ * Built-in Live Process Control & Configuration Agent Plugin (`orc-control`):
+ * empowers agents in both Chat and Orchestrator modes to inspect and manage
+ * orc configuration, workspace initialization, and live process commands via internal MCP.
  */
-export function createOrcControlPlugin(): AgentPlugin {
+export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
   return {
     id: 'orc-control',
-    name: 'Live orc Process Control',
-    description: 'Inspect live orc state and invoke commands on the current running orc process',
+    name: 'Live orc Process & Config Control',
+    description:
+      'Inspect live orc state, read/update orc configuration, initialize workspaces, and invoke live orc commands',
     modes: ['chat', 'orchestrator'],
 
     buildSystemPrompt(ctx) {
-      if (!ctx.processControl) return undefined;
-      return [
-        '## Live orc Process Control (`orc_get_state`, `orc_exec_command`)',
-        'You can inspect and control the currently running `orc` process directly:',
-        '- Call `orc_get_state` to inspect active mode, domain, tasks, workers, agent/model, and todo progress.',
-        '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$switch orchestrator`, `$board workers`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$lang zh`, `$task list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
-      ].join('\n');
+      if (!ctx.processControl && !app) return undefined;
+      const lines = [
+        '## Live orc Process & Configuration Control (Internal MCP)',
+        'You can inspect and manage the currently running `orc` process and configuration directly:',
+      ];
+      if (ctx.processControl) {
+        lines.push(
+          '- Call `orc_get_state` to inspect active mode, domain, tasks, workers, agent/model, and todo progress.',
+        );
+      }
+      if (app) {
+        lines.push(
+          '- Call `orc_get_config` to read sanitized orc configuration (preferences, agents, providers, presets, roles, domains, review, workspace).',
+          '- Call `orc_update_config` to update orc preferences, default harness, providers, presets, roles, domains, ACP timeouts, or review preferences.',
+          '- Call `orc_init_workspace` to initialize `.tmp/` and `.worktrees/` in a workspace and optionally add them to `.gitignore` (default: true in git repos).',
+        );
+      }
+      if (ctx.processControl) {
+        lines.push(
+          '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$switch orchestrator`, `$board workers`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$lang zh`, `$task list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
+        );
+      }
+      return lines.join('\n');
     },
 
     createTools(ctx): readonly RegisteredPluginTool[] {
+      const tools: RegisteredPluginTool[] = [];
+
       const getStateTool: RegisteredPluginTool = {
         pluginId: 'orc-control',
         tier: 'readonly',
@@ -96,13 +318,538 @@ export function createOrcControlPlugin(): AgentPlugin {
           }
         },
       };
+      tools.push(getStateTool);
+
+      if (app) {
+        const getConfigTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'readonly',
+          name: 'orc_get_config',
+          description:
+            'Read sanitized orc configuration snapshot (never exposes secret values). Sections: all, preferences, agents, providers, presets, roles, domains, review, workspace.',
+          parameters: {
+            type: 'object',
+            properties: {
+              section: {
+                type: 'string',
+                enum: [...ORC_CONFIG_SECTIONS],
+                description: 'Configuration section to inspect (default: "all")',
+              },
+              cwd: {
+                type: 'string',
+                description: 'Optional workspace directory for workspace section (default: current cwd)',
+              },
+            },
+          },
+          async execute(args) {
+            try {
+              const rawSection =
+                typeof args['section'] === 'string' && args['section'].trim()
+                  ? args['section'].trim().toLowerCase()
+                  : 'all';
+              if (!isOrcConfigSection(rawSection)) {
+                return {
+                  content: `Invalid section '${rawSection}'. Expected one of: ${ORC_CONFIG_SECTIONS.join(', ')}.`,
+                  isError: true,
+                };
+              }
+              const targetCwd =
+                typeof args['cwd'] === 'string' && args['cwd'].trim()
+                  ? args['cwd'].trim()
+                  : ctx.cwd;
+              const snapshot = await buildOrcConfigSnapshot(app, targetCwd, rawSection);
+              return {
+                content: JSON.stringify(snapshot, null, 2),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(getConfigTool);
+
+        const updateConfigTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'side_effect',
+          name: 'orc_update_config',
+          description:
+            'Update orc configuration cleanly and notify the live orc process. Supports preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain (use/create/update), preset (use/save/remove), and role (set/reset/council).',
+          parameters: {
+            type: 'object',
+            properties: {
+              preferences: {
+                type: 'object',
+                description:
+                  'UI & runtime preferences patch: { workMode, permissionMode, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, autoTrackOrchestratorTasks, showTaskSidebar, llmHarnessKind }',
+              },
+              defaultHarness: {
+                type: 'string',
+                enum: ['native', 'pi', 'acp'],
+                description: 'Switch default harness kind',
+              },
+              activeProviderId: {
+                type: 'string',
+                description: 'Switch active LLM provider id',
+              },
+              providerEnabled: {
+                type: 'object',
+                description: 'Enable or disable a provider: { id: string, enabled: boolean }',
+              },
+              acpDefaultAgentId: {
+                type: 'string',
+                description: 'Set default ACP agent id',
+              },
+              acpReadonlyOnly: {
+                type: 'boolean',
+                description: 'Toggle ACP readonlyOnly guard',
+              },
+              acpTimeouts: {
+                type: 'object',
+                description:
+                  'Update ACP agent timeout settings: { agentId, promptTimeoutMs?, idleTimeoutMs?, initTimeoutMs?, idleTimeoutAction?: "warn"|"abort" }',
+              },
+              reviewPreferences: {
+                type: 'object',
+                description:
+                  'Update code review defaults: { defaultEngine?: "builtin"|"acp"|null, saveByDefault?: boolean }',
+              },
+              domain: {
+                type: 'object',
+                description:
+                  'Manage domains: { action: "use"|"create"|"update", slug, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders? }',
+              },
+              preset: {
+                type: 'object',
+                description:
+                  'Manage agent presets: { action: "use"|"save"|"remove", id, spec?, reasoningEffort?, label?, description?, activate? }',
+              },
+              role: {
+                type: 'object',
+                description:
+                  'Manage specialist roles: { action: "set"|"reset"|"reset_all", roleId?, spec?: string|null, systemPromptOverride?: string|null }',
+              },
+            },
+          },
+          execute(args) {
+            if (ctx.permissionMode === 'readonly') {
+              return {
+                content: 'Blocked orc_update_config in readonly permission mode.',
+                isError: true,
+              };
+            }
+            try {
+              const applied: string[] = [];
+
+              const prefsArg = asPlainObject(args['preferences']);
+              if (prefsArg) {
+                const patch: Partial<UiPreferences> = {};
+                if (prefsArg['workMode'] !== undefined) {
+                  const wm = String(prefsArg['workMode']).trim().toLowerCase();
+                  if (wm !== 'chat' && wm !== 'orchestrator') {
+                    throw new Error(`Invalid workMode '${wm}'. Expected 'chat' or 'orchestrator'.`);
+                  }
+                  (patch as Record<string, unknown>)['workMode'] = wm as ConversationMode;
+                }
+                if (prefsArg['permissionMode'] !== undefined) {
+                  (patch as Record<string, unknown>)['permissionMode'] =
+                    parsePermissionModeStrict(String(prefsArg['permissionMode']));
+                }
+                if (prefsArg['reasoningEffort'] !== undefined) {
+                  (patch as Record<string, unknown>)['reasoningEffort'] =
+                    parseReasoningEffortStrict(String(prefsArg['reasoningEffort']));
+                }
+                if (prefsArg['outputMode'] !== undefined) {
+                  (patch as Record<string, unknown>)['outputMode'] = requireOutputMode(
+                    String(prefsArg['outputMode']),
+                  );
+                }
+                if (typeof prefsArg['injectWorkspaceContext'] === 'boolean') {
+                  (patch as Record<string, unknown>)['injectWorkspaceContext'] =
+                    prefsArg['injectWorkspaceContext'];
+                }
+                if (typeof prefsArg['expandDetails'] === 'boolean') {
+                  (patch as Record<string, unknown>)['expandDetails'] = prefsArg['expandDetails'];
+                }
+                if (typeof prefsArg['autoTrackOrchestratorTasks'] === 'boolean') {
+                  (patch as Record<string, unknown>)['autoTrackOrchestratorTasks'] =
+                    prefsArg['autoTrackOrchestratorTasks'];
+                }
+                if (typeof prefsArg['showTaskSidebar'] === 'boolean') {
+                  (patch as Record<string, unknown>)['showTaskSidebar'] =
+                    prefsArg['showTaskSidebar'];
+                }
+                if (prefsArg['llmHarnessKind'] !== undefined) {
+                  const hk = String(prefsArg['llmHarnessKind']).trim().toLowerCase();
+                  if (hk !== 'native' && hk !== 'pi') {
+                    throw new Error(`Invalid llmHarnessKind '${hk}'. Expected 'native' or 'pi'.`);
+                  }
+                  (patch as Record<string, unknown>)['llmHarnessKind'] = hk;
+                }
+                if (Object.keys(patch).length > 0) {
+                  app.updateUiPreferences(patch);
+                  applied.push(`preferences(${Object.keys(patch).join(',')})`);
+                }
+              }
+
+              if (typeof args['defaultHarness'] === 'string' && args['defaultHarness'].trim()) {
+                const kind = args['defaultHarness'].trim().toLowerCase();
+                if (kind !== 'native' && kind !== 'pi' && kind !== 'acp') {
+                  throw new Error(`Invalid defaultHarness '${kind}'. Expected native, pi, or acp.`);
+                }
+                app.agents.setDefaultHarnessKind(kind as HarnessKind);
+                applied.push(`defaultHarness=${kind}`);
+              }
+
+              if (typeof args['activeProviderId'] === 'string' && args['activeProviderId'].trim()) {
+                const active = app.agents.useProvider(args['activeProviderId'].trim());
+                applied.push(`activeProviderId=${active.id}`);
+              }
+
+              const provEnableArg = asPlainObject(args['providerEnabled']);
+              if (provEnableArg) {
+                const id = typeof provEnableArg['id'] === 'string' ? provEnableArg['id'].trim() : '';
+                if (!id || typeof provEnableArg['enabled'] !== 'boolean') {
+                  throw new Error('providerEnabled requires { id: string, enabled: boolean }.');
+                }
+                const updated = app.agents.setProviderEnabled(id, provEnableArg['enabled']);
+                applied.push(`providerEnabled(${updated.id}=${updated.enabled})`);
+              }
+
+              if (
+                typeof args['acpDefaultAgentId'] === 'string' &&
+                args['acpDefaultAgentId'].trim()
+              ) {
+                const id = args['acpDefaultAgentId'].trim();
+                app.agents.updateHarnixSettings({ acp: { defaultAgentId: id } });
+                applied.push(`acpDefaultAgentId=${id}`);
+              }
+
+              if (typeof args['acpReadonlyOnly'] === 'boolean') {
+                app.agents.setAcpReadonlyOnly(args['acpReadonlyOnly']);
+                applied.push(`acpReadonlyOnly=${args['acpReadonlyOnly']}`);
+              }
+
+              const acpTimeoutArg = asPlainObject(args['acpTimeouts']);
+              if (acpTimeoutArg) {
+                const agentId =
+                  typeof acpTimeoutArg['agentId'] === 'string'
+                    ? acpTimeoutArg['agentId'].trim()
+                    : '';
+                if (!agentId) {
+                  throw new Error('acpTimeouts requires agentId.');
+                }
+                const patch: {
+                  promptTimeoutMs?: number;
+                  idleTimeoutMs?: number;
+                  initTimeoutMs?: number;
+                  idleTimeoutAction?: 'warn' | 'abort';
+                } = {};
+                if (typeof acpTimeoutArg['promptTimeoutMs'] === 'number') {
+                  patch.promptTimeoutMs = acpTimeoutArg['promptTimeoutMs'];
+                }
+                if (typeof acpTimeoutArg['idleTimeoutMs'] === 'number') {
+                  patch.idleTimeoutMs = acpTimeoutArg['idleTimeoutMs'];
+                }
+                if (typeof acpTimeoutArg['initTimeoutMs'] === 'number') {
+                  patch.initTimeoutMs = acpTimeoutArg['initTimeoutMs'];
+                }
+                if (
+                  acpTimeoutArg['idleTimeoutAction'] === 'warn' ||
+                  acpTimeoutArg['idleTimeoutAction'] === 'abort'
+                ) {
+                  patch.idleTimeoutAction = acpTimeoutArg['idleTimeoutAction'];
+                }
+                app.agents.updateAcpAgentTimeouts(agentId, patch);
+                applied.push(`acpTimeouts(${agentId})`);
+              }
+
+              const reviewArg = asPlainObject(args['reviewPreferences']);
+              if (reviewArg) {
+                const defaultEngine =
+                  reviewArg['defaultEngine'] === null
+                    ? null
+                    : typeof reviewArg['defaultEngine'] === 'string'
+                      ? parseReviewEngineStrict(reviewArg['defaultEngine'])
+                      : undefined;
+                const saveByDefault =
+                  typeof reviewArg['saveByDefault'] === 'boolean'
+                    ? reviewArg['saveByDefault']
+                    : undefined;
+                app.review.updatePreferences({
+                  ...(defaultEngine !== undefined ? { defaultEngine } : {}),
+                  ...(saveByDefault !== undefined ? { saveByDefault } : {}),
+                });
+                applied.push('reviewPreferences');
+              }
+
+              const domainArg = asPlainObject(args['domain']);
+              if (domainArg) {
+                const action = String(domainArg['action'] ?? '').trim().toLowerCase();
+                const slug = typeof domainArg['slug'] === 'string' ? domainArg['slug'].trim() : '';
+                if (!slug) throw new Error('domain operation requires slug.');
+                if (action === 'use') {
+                  const active = app.domains.use(slug);
+                  applied.push(`domain.use(${active.slug})`);
+                } else if (action === 'create') {
+                  const created = app.domains.create({
+                    slug,
+                    name:
+                      typeof domainArg['name'] === 'string' && domainArg['name'].trim()
+                        ? domainArg['name'].trim()
+                        : slug,
+                    ...(typeof domainArg['description'] === 'string'
+                      ? { description: domainArg['description'] }
+                      : {}),
+                    ...(typeof domainArg['defaultCwd'] === 'string' && domainArg['defaultCwd'].trim()
+                      ? { defaultCwd: domainArg['defaultCwd'].trim() }
+                      : {}),
+                    ...(typeof domainArg['systemPrompt'] === 'string'
+                      ? { systemPrompt: domainArg['systemPrompt'] }
+                      : {}),
+                    ...(typeof domainArg['defaultBindingSpec'] === 'string' &&
+                    domainArg['defaultBindingSpec'].trim()
+                      ? { defaultBinding: parseBindingSpec(domainArg['defaultBindingSpec']) }
+                      : {}),
+                    ...(Array.isArray(domainArg['allowedProviders'])
+                      ? {
+                          allowedProviders: domainArg['allowedProviders']
+                            .map((v) => String(v).trim())
+                            .filter(Boolean),
+                        }
+                      : {}),
+                  });
+                  applied.push(`domain.create(${created.slug})`);
+                } else if (action === 'update') {
+                  const updated = app.domains.update(slug, {
+                    ...(typeof domainArg['name'] === 'string' && domainArg['name'].trim()
+                      ? { name: domainArg['name'].trim() }
+                      : {}),
+                    ...(typeof domainArg['description'] === 'string'
+                      ? { description: domainArg['description'] }
+                      : {}),
+                    ...(domainArg['defaultCwd'] === null
+                      ? { defaultCwd: null }
+                      : typeof domainArg['defaultCwd'] === 'string' && domainArg['defaultCwd'].trim()
+                        ? { defaultCwd: domainArg['defaultCwd'].trim() }
+                        : {}),
+                    ...(typeof domainArg['systemPrompt'] === 'string'
+                      ? { systemPrompt: domainArg['systemPrompt'] }
+                      : {}),
+                    ...(domainArg['defaultBindingSpec'] === null
+                      ? { defaultBinding: null }
+                      : typeof domainArg['defaultBindingSpec'] === 'string' &&
+                          domainArg['defaultBindingSpec'].trim()
+                        ? { defaultBinding: parseBindingSpec(domainArg['defaultBindingSpec']) }
+                        : {}),
+                    ...(domainArg['allowedProviders'] === null
+                      ? { allowedProviders: null }
+                      : Array.isArray(domainArg['allowedProviders'])
+                        ? {
+                            allowedProviders: domainArg['allowedProviders']
+                              .map((v) => String(v).trim())
+                              .filter(Boolean),
+                          }
+                        : {}),
+                  });
+                  applied.push(`domain.update(${updated.slug})`);
+                } else {
+                  throw new Error(
+                    `Invalid domain action '${action}'. Expected 'use', 'create', or 'update'.`,
+                  );
+                }
+              }
+
+              const presetArg = asPlainObject(args['preset']);
+              if (presetArg) {
+                const action = String(presetArg['action'] ?? '').trim().toLowerCase();
+                const id = typeof presetArg['id'] === 'string' ? presetArg['id'].trim() : '';
+                if (!id) throw new Error('preset operation requires id.');
+                const activeDomain = app.domains.getActive();
+                if (action === 'use') {
+                  const res = app.agents.activateAgentPreset(id, { domain: activeDomain });
+                  applied.push(`preset.use(${res.preset.id})`);
+                } else if (action === 'save') {
+                  const spec =
+                    typeof presetArg['spec'] === 'string' ? presetArg['spec'].trim() : '';
+                  if (!spec) throw new Error('preset.save requires spec (e.g. native:openai@gpt-4o).');
+                  const binding = app.agents.resolveBindingOrPresetSpec(spec).binding;
+                  const effort = parseReasoningEffortStrict(
+                    typeof presetArg['reasoningEffort'] === 'string'
+                      ? presetArg['reasoningEffort']
+                      : app.getUiPreferences().reasoningEffort,
+                  );
+                  const saved = app.agents.saveAgentPreset({
+                    id,
+                    binding,
+                    reasoningEffort: effort,
+                    ...(typeof presetArg['label'] === 'string' ? { label: presetArg['label'] } : {}),
+                    ...(typeof presetArg['description'] === 'string'
+                      ? { description: presetArg['description'] }
+                      : {}),
+                    ...(typeof presetArg['activate'] === 'boolean'
+                      ? { activate: presetArg['activate'] }
+                      : {}),
+                    domain: activeDomain,
+                  });
+                  applied.push(`preset.save(${saved.id})`);
+                } else if (action === 'remove') {
+                  const res = app.agents.removeAgentPreset(id);
+                  if (!res.removed) {
+                    throw new Error(`Preset '${id}' not found.`);
+                  }
+                  applied.push(`preset.remove(${id})`);
+                } else {
+                  throw new Error(
+                    `Invalid preset action '${action}'. Expected 'use', 'save', or 'remove'.`,
+                  );
+                }
+              }
+
+              const roleArg = asPlainObject(args['role']);
+              if (roleArg) {
+                const action = String(roleArg['action'] ?? '').trim().toLowerCase();
+                const activeDomain = app.domains.getActive();
+                if (action === 'reset_all') {
+                  app.roles.resetAllRoles(activeDomain);
+                  applied.push('role.reset_all');
+                } else if (action === 'reset') {
+                  const roleId =
+                    typeof roleArg['roleId'] === 'string' ? roleArg['roleId'].trim() : '';
+                  if (!roleId) throw new Error('role.reset requires roleId.');
+                  app.roles.resetRole(roleId, activeDomain);
+                  applied.push(`role.reset(${roleId})`);
+                } else if (action === 'set') {
+                  const roleId =
+                    typeof roleArg['roleId'] === 'string' ? roleArg['roleId'].trim() : '';
+                  if (!roleId) throw new Error('role.set requires roleId.');
+                  const rawSpec = roleArg['spec'];
+                  const binding =
+                    rawSpec === null || rawSpec === 'inherit' || rawSpec === ''
+                      ? null
+                      : typeof rawSpec === 'string'
+                        ? app.agents.resolveBindingOrPresetSpec(rawSpec).binding
+                        : undefined;
+                  const promptOverride =
+                    roleArg['systemPromptOverride'] === null
+                      ? null
+                      : typeof roleArg['systemPromptOverride'] === 'string'
+                        ? roleArg['systemPromptOverride']
+                        : undefined;
+                  app.roles.setRoleBinding(roleId, binding ?? null, {
+                    domain: activeDomain,
+                    ...(promptOverride !== undefined
+                      ? { systemPromptOverride: promptOverride }
+                      : {}),
+                  });
+                  applied.push(`role.set(${roleId})`);
+                } else {
+                  throw new Error(
+                    `Invalid role action '${action}'. Expected 'set', 'reset', or 'reset_all'.`,
+                  );
+                }
+              }
+
+              if (applied.length === 0) {
+                return {
+                  content:
+                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role.',
+                  isError: true,
+                };
+              }
+
+              ctx.processControl?.onStateChanged?.();
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    applied,
+                    preferences: app.getUiPreferences(),
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(updateConfigTool);
+
+        const initWorkspaceTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'side_effect',
+          name: 'orc_init_workspace',
+          description:
+            'Initialize a workspace by creating `.tmp/` (temporary files) and `.worktrees/` (git worktrees). Inside a git repository, automatically adds missing entries to `.gitignore` by default (`addToGitignore: true`). Pass `dryRun: true` to inspect without modifying disk.',
+          parameters: {
+            type: 'object',
+            properties: {
+              cwd: {
+                type: 'string',
+                description: 'Target workspace directory (default: current active cwd)',
+              },
+              addToGitignore: {
+                type: 'boolean',
+                description:
+                  'When inside a git repository, add `.tmp/` and `.worktrees/` to `.gitignore` (default: true)',
+              },
+              dryRun: {
+                type: 'boolean',
+                description:
+                  'If true, inspect workspace and `.gitignore` coverage without creating directories or modifying files',
+              },
+            },
+          },
+          async execute(args) {
+            const dryRun = args['dryRun'] === true;
+            if (!dryRun && ctx.permissionMode === 'readonly') {
+              return {
+                content: 'Blocked orc_init_workspace in readonly permission mode (pass dryRun: true to inspect).',
+                isError: true,
+              };
+            }
+            try {
+              const targetCwd =
+                typeof args['cwd'] === 'string' && args['cwd'].trim()
+                  ? args['cwd'].trim()
+                  : ctx.cwd;
+              const addToGitignore =
+                typeof args['addToGitignore'] === 'boolean' ? args['addToGitignore'] : true;
+              const result = await app.workspace.initWorkspace(targetCwd, {
+                addToGitignore,
+                dryRun,
+              });
+              if (!dryRun) {
+                ctx.processControl?.onStateChanged?.();
+              }
+              return {
+                content: JSON.stringify(
+                  {
+                    ...result,
+                    summary: formatWorkspaceInitReport(result),
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(initWorkspaceTool);
+      }
 
       const execCommandTool: RegisteredPluginTool = {
         pluginId: 'orc-control',
         tier: 'side_effect',
         name: 'orc_exec_command',
         description:
-          'Execute an orc built-in command directly in the current running orc process (updates live TUI state immediately). Examples: "$switch orchestrator", "$board workers", "$domain use work", "$model gpt-4o", "$think high", "$output minimal", "$task list", "$doctor".',
+          'Execute an orc built-in command directly in the current running orc process (updates live TUI state immediately). Examples: "$switch orchestrator", "$board workers", "$domain use work", "$model gpt-4o", "$think high", "$output minimal", "$task list", "$doctor", "$orc config", "$orc init --gitignore".',
         parameters: {
           type: 'object',
           properties: {
@@ -122,12 +869,24 @@ export function createOrcControlPlugin(): AgentPlugin {
             return { content: 'Missing required argument: command', isError: true };
           }
           const normalized = normalizeOrcCommand(raw);
-          const head = normalized.slice(1).split(/\s+/u)[0]?.toLowerCase() ?? '';
+          const spaceIdx = normalized.indexOf(' ');
+          const head = (spaceIdx >= 0 ? normalized.slice(1, spaceIdx) : normalized.slice(1)).toLowerCase();
+          const rest = spaceIdx >= 0 ? normalized.slice(spaceIdx + 1).trim() : '';
           if (!head || FORBIDDEN_LIVE_COMMANDS.has(head)) {
             return {
               content: `Command '${normalized}' is blocked from agent invocation to protect the live orc process.`,
               isError: true,
             };
+          }
+          if (head === 'orc') {
+            const parsedOrc = parseOrcCommandArgs(rest);
+            if (parsedOrc.kind === 'prompt' || parsedOrc.kind === 'menu') {
+              return {
+                content:
+                  "Recursive '$orc <prompt>' is blocked inside orc_exec_command. Call orc_get_config, orc_update_config, orc_init_workspace, or a specific '$' command directly.",
+                isError: true,
+              };
+            }
           }
           const isReadOnly =
             ctx.processControl.isReadOnlyCommand?.(normalized) ??
@@ -149,8 +908,9 @@ export function createOrcControlPlugin(): AgentPlugin {
           }
         },
       };
+      tools.push(execCommandTool);
 
-      return [getStateTool, execCommandTool];
+      return tools;
     },
   };
 }
