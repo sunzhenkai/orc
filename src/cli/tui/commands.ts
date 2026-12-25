@@ -327,7 +327,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
   { name: 'task', group: 'Workspace', argumentHint: '[list|show|use [query]|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status|auto]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, or cancel tasks' },
-  { name: 'do', group: 'Workspace', argumentHint: '[<taskCode>] [<actionId|prompt>]', description: 'Quickly dispose of a pending task report right from Main Session (no modal)' },
+  { name: 'do', group: 'Workspace', argumentHint: '[<taskCode>] [<actionId|1,2|prompt>]', description: 'Quickly dispose of a pending task report from Main Session (supports multi-select 1,2 & picker)' },
   { name: 'inbox', group: 'Workspace', description: 'Open Task Inbox to review human summaries & dispose of finished background tasks (Ctrl+N)' },
   { name: 'digest', group: 'Workspace', argumentHint: '[<taskCode|all>] [:: <note>]', description: 'Digest pending background task summary report(s) into Main Orchestrator session (queues if busy)' },
   { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or return to Main Orchestrator session (Ctrl+X)' },
