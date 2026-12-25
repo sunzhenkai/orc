@@ -5,11 +5,18 @@ import {
   createHerdrAgentReporter,
   type HerdrAgentReporter,
 } from '../adapters/herdr/herdr-reporter.js';
+import { OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
 import type { OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
   ReviewEmptyScopeError,
 } from '../app/review-service.js';
+import {
+  formatWorkspaceInitGitignorePrompt,
+  formatWorkspaceInitReport,
+  parseOrcCommandArgs,
+  wrapOrcPromptForTurn,
+} from '../domain/orc-command.js';
 import {
   formatOutputModeDescription,
   parseOutputMode,
@@ -50,10 +57,16 @@ import {
   type TaskPreset,
 } from '../domain/types.js';
 import {
+  formatOrcConfigSummary,
+  isReadOnlyOrcSlashCommand,
+} from '../plugins/orc-control-plugin.js';
+import type { LiveOrcStateSnapshot, OrcProcessControlPort } from '../plugins/types.js';
+import {
   getTuiOnlyCommandHint,
   parseDollarCommand,
 } from './command-parity.js';
 import { createStreamRenderer, fmt, renderTable } from './render.js';
+import { resolveOrcBinPath } from './tui/app.js';
 import {
   isTaskContextShorthandCommand,
   parseTaskContextResumeArgs,
@@ -154,11 +167,114 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   let outputMode: OutputMode = options.outputMode ?? prefs.outputMode;
   let injectWorkspaceContext = prefs.injectWorkspaceContext;
 
+  const out = options.output ?? process.stdout;
   const rl = readline.createInterface({
     input: options.input ?? process.stdin,
-    output: options.output ?? process.stdout,
+    output: out,
     terminal: options.input ? false : Boolean(process.stdin.isTTY),
   });
+
+  let replIpcServer: OrcIpcServer | undefined;
+  const currentReplCwd = () => activeTask?.cwd ?? chatSession.cwd;
+  const syncReplPrefsFromApp = () => {
+    const prefs = app.getUiPreferences();
+    permissionMode = prefs.permissionMode;
+    reasoningEffort = prefs.reasoningEffort;
+    outputMode = prefs.outputMode;
+    const latestDomain = app.domains.getActive();
+    if (latestDomain.id !== domain.id) {
+      domain = latestDomain;
+      if (!activeTask) {
+        chatSession = app.chat.getOrCreateLatestChatSession(domain, options.cwd);
+      }
+    }
+  };
+  const buildReplProcessControl = (): OrcProcessControlPort => ({
+    getState(): LiveOrcStateSnapshot {
+      const scopeType = activeTask ? 'task' : 'session';
+      const scopeId = activeTask ? activeTask.id : chatSession.id;
+      const todoSnap = app.todos.getTree(scopeType, scopeId);
+      let activeAgentLabel = '(unconfigured)';
+      try {
+        const resolved = app.agents.resolveBinding({
+          domain,
+          ...(attachedSubtask?.binding
+            ? { subtaskBinding: attachedSubtask.binding }
+            : chatSession.binding
+              ? { sessionBinding: chatSession.binding }
+              : {}),
+          ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+          permissionModeOverride: permissionMode,
+        });
+        activeAgentLabel = formatBinding(resolved.binding);
+      } catch {
+        // leave unconfigured label
+      }
+      return {
+        workMode: activeTask ? 'orchestrator' : 'chat',
+        conversationMode: activeTask ? 'orchestrator' : 'chat',
+        domain: {
+          id: domain.id,
+          slug: domain.slug,
+          name: domain.name,
+          cwd: currentReplCwd(),
+        },
+        domains: app.domains.list().map((d) => ({
+          slug: d.slug,
+          name: d.name,
+          isActive: d.slug === domain.slug,
+        })),
+        sessionId: currentSessionId(),
+        sessionTitle: activeTask ? activeTask.title : chatSession.title,
+        activeAgentLabel,
+        permissionMode,
+        reasoningEffort,
+        outputMode,
+        todosSummary: {
+          scopeType,
+          scopeId,
+          total: todoSnap.summary.total,
+          completed: todoSnap.summary.completed,
+          inProgress: todoSnap.summary.inProgress,
+        },
+      };
+    },
+    isReadOnlyCommand: (cmd) => isReadOnlyOrcSlashCommand(cmd),
+    async executeCommand(command) {
+      return {
+        ok: false,
+        output: `Direct REPL slash dispatch for '${command}' is unavailable; use orc_get_config, orc_update_config, or orc_init_workspace instead.`,
+      };
+    },
+    onStateChanged: () => {
+      syncReplPrefsFromApp();
+    },
+  });
+  const ensureReplIpcServer = async (): Promise<OrcIpcServer> => {
+    if (!replIpcServer) {
+      replIpcServer = new OrcIpcServer({
+        registry: app.plugins,
+        getContext: () => ({
+          mode: activeTask ? 'orchestrator' : 'chat',
+          domainId: domain.id,
+          domainSlug: domain.slug,
+          sessionId: currentSessionId(),
+          ...(activeTask ? { taskId: activeTask.id, taskCode: activeTask.code } : {}),
+          ...(attachedSubtask ? { subtaskKey: attachedSubtask.key } : {}),
+          cwd: currentReplCwd(),
+          permissionMode,
+          outputMode,
+          processControl: buildReplProcessControl(),
+          onAskPermission,
+        }),
+        onAskPermission: () => onAskPermission,
+      });
+    }
+    if (!replIpcServer.url) {
+      await replIpcServer.start();
+    }
+    return replIpcServer;
+  };
 
   const herdr = options.herdrReporter ?? createHerdrAgentReporter();
   const currentCwd = () => activeTask?.cwd ?? chatSession.cwd;
@@ -298,6 +414,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $output [standard|minimal]                    Switch reply output mode (default: standard)',
         '',
         fmt.bold('Workspace & System:'),
+        '  $orc <prompt> | init [--no-gitignore] | config  Init workspace (.tmp/.worktrees) or manage orc via internal MCP',
         '  $context [list|on|off]                        Inspect workspace context/skills or toggle auto-injection',
         '  $prompt [template] [args] | $tpl:<name>       List or expand custom prompt templates (.orc/prompts/)',
         '  $doctor                                       Run workspace, credentials, ACP binary & skill diagnostics',
@@ -2619,6 +2736,103 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               continue;
             }
 
+            case 'orc': {
+              const parsedOrc = parseOrcCommandArgs(rest);
+              if (parsedOrc.kind === 'menu') {
+                out.write(
+                  `${fmt.bold('Usage:')}\n` +
+                    '  $orc init [--gitignore | --no-gitignore | --dry-run]   Initialize workspace (.tmp/ & .worktrees/)\n' +
+                    '  $orc config [section]                                  Inspect current orc configuration\n' +
+                    '  $orc <prompt>                                          Manage orc config & workspace via internal MCP\n\n',
+                );
+                continue;
+              }
+              if (parsedOrc.kind === 'config') {
+                const summary = await formatOrcConfigSummary(app, currentReplCwd(), parsedOrc.section);
+                out.write(`${summary}\n\n`);
+                continue;
+              }
+              if (parsedOrc.kind === 'init') {
+                const cwd = currentReplCwd();
+                let addToGitignore = parsedOrc.addToGitignore;
+                if (!parsedOrc.dryRun && addToGitignore === undefined) {
+                  const inspection = await app.workspace.inspectWorkspaceInit(cwd);
+                  if (inspection.isGitRepo && inspection.missingGitignoreEntries.length > 0) {
+                    const answer = (
+                      await rl.question(
+                        `${fmt.yellow(formatWorkspaceInitGitignorePrompt(inspection))} [Y/n]: `,
+                      )
+                    )
+                      .trim()
+                      .toLowerCase();
+                    addToGitignore = !(answer === 'n' || answer === 'no');
+                  } else {
+                    addToGitignore = true;
+                  }
+                }
+                const initRes = await app.workspace.initWorkspace(cwd, {
+                  addToGitignore: addToGitignore ?? true,
+                  ...(parsedOrc.dryRun ? { dryRun: true } : {}),
+                });
+                out.write(`${fmt.green(formatWorkspaceInitReport(initRes))}\n\n`);
+                continue;
+              }
+
+              const resolvedForOrc = app.agents.resolveBinding({
+                domain,
+                ...(chatSession.binding ? { sessionBinding: chatSession.binding } : {}),
+                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                permissionModeOverride: permissionMode,
+              });
+              let acpMcpServers: readonly unknown[] | undefined;
+              let acpEnvOverrides: Readonly<Record<string, string>> | undefined;
+              if (resolvedForOrc.binding.harnessKind === 'acp') {
+                try {
+                  const ipc = await ensureReplIpcServer();
+                  acpMcpServers = [ipc.buildMcpServerConfig(resolveOrcBinPath())];
+                  acpEnvOverrides = ipc.buildEnvOverrides();
+                } catch {
+                  // Non-fatal fallback
+                }
+              }
+              const wrappedInput = wrapOrcPromptForTurn(parsedOrc.prompt, {
+                cwd: currentReplCwd(),
+                domainSlug: domain.slug,
+              });
+              const renderer = createStreamRenderer({
+                ...(options.showThinking ? { showThinking: true } : {}),
+              });
+              const result = await withWorking((signal) =>
+                app.chat.sendMessage({
+                  sessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
+                  input: wrappedInput,
+                  displayInput: `$orc ${parsedOrc.prompt}`,
+                  disableAutoTaskCreate: true,
+                  processControl: buildReplProcessControl(),
+                  ...(acpMcpServers ? { mcpServers: acpMcpServers } : {}),
+                  ...(acpEnvOverrides ? { extraEnvOverrides: acpEnvOverrides } : {}),
+                  ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                  permissionMode,
+                  reasoningEffort,
+                  outputMode,
+                  injectWorkspaceContext,
+                  signal,
+                  onEvent: renderer.onEvent,
+                  onAskPermission,
+                }),
+              );
+              renderer.flush();
+              syncReplPrefsFromApp();
+              if (!activeTask) chatSession = result.session;
+              for (const w of result.warnings) {
+                out.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+              }
+              out.write(
+                `${fmt.dim(`[orc | ${result.agentRef}${result.model ? `@${result.model}` : ''} | run ${result.runId}]`)}\n\n`,
+              );
+              continue;
+            }
+
             default: {
               process.stdout.write(
                 `${fmt.red(`Unknown command '$${cmdName}'.`)} Run ${fmt.cyan('$help')} to list available commands.\n\n`,
@@ -2710,6 +2924,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     process.off('SIGTERM', onSignal);
     process.off('SIGHUP', onSignal);
     rl.close();
+    if (replIpcServer) {
+      await replIpcServer.close();
+    }
     await herdr.release();
   }
 }
