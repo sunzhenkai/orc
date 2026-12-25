@@ -160,6 +160,7 @@ export interface BackgroundTaskFinishedEvent {
   readonly summary?: string;
   readonly handoff?: TaskHandoffView;
   readonly error?: string;
+  readonly droppedFollowUps?: readonly string[];
   readonly durationMs: number;
 }
 
@@ -1466,7 +1467,6 @@ export class BackgroundTaskService {
         if (!aborted) job.stream.errorMessage = message;
         job.stream.durationMs = Date.now() - job.startedAt;
         job.activeToolName = undefined;
-        job.followUpQueue.length = 0;
         if (
           !job.deleted &&
           !job.archived &&
@@ -1484,7 +1484,9 @@ export class BackgroundTaskService {
           finalTask = this.store.getTaskById(task.id) ?? finalTask;
         }
       } finally {
-        if (usedAcp) {
+        const replacedByNewerJob =
+          this.activeJobs.has(task.id) && this.activeJobs.get(task.id) !== job;
+        if (usedAcp && !replacedByNewerJob) {
           await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
         }
         const latestForHandoff = this.store.getTaskById(finalTask.id);
@@ -1539,6 +1541,21 @@ export class BackgroundTaskService {
         if (this.activeJobs.get(task.id) === job) {
           this.activeJobs.delete(task.id);
         }
+        const pendingFollowUps = job.followUpQueue.splice(0);
+        let droppedFollowUps: readonly string[] | undefined;
+        if (
+          pendingFollowUps.length > 0 &&
+          finalOutcome === 'completed' &&
+          !job.deleted &&
+          !job.archived &&
+          !externallyStopped &&
+          !replacedByNewerJob &&
+          this.store.getTaskById(task.id)
+        ) {
+          this.launchQueuedFollowUps(task.id, pendingFollowUps, options.originSessionId);
+        } else if (pendingFollowUps.length > 0) {
+          droppedFollowUps = pendingFollowUps.map((q) => q.displayInput);
+        }
         if (!job.deleted && !job.archived) {
           this.emit({
             kind: 'finished',
@@ -1548,6 +1565,7 @@ export class BackgroundTaskService {
               ...(finalSummary ? { summary: finalSummary } : {}),
               ...(finalHandoff ? { handoff: finalHandoff } : {}),
               ...(finalError ? { error: finalError } : {}),
+              ...(droppedFollowUps && droppedFollowUps.length > 0 ? { droppedFollowUps } : {}),
               durationMs: Date.now() - job.startedAt,
             },
           });
@@ -1573,6 +1591,49 @@ export class BackgroundTaskService {
     };
   }
 
+  private launchQueuedFollowUps(
+    taskId: string,
+    pendingFollowUps: readonly QueuedFollowUpTurn[],
+    originSessionId?: string,
+  ): void {
+    const [first, ...rest] = pendingFollowUps;
+    if (!first) return;
+    try {
+      this.dispatchTaskTurn({
+        taskRef: taskId,
+        ...(originSessionId ? { originSessionId } : {}),
+        input: first.input,
+        displayInput: first.displayInput,
+        ...(first.attachedFiles ? { attachedFiles: first.attachedFiles } : {}),
+        ...(first.activatedSkills ? { activatedSkills: first.activatedSkills } : {}),
+        ...(first.overrideBinding ? { overrideBinding: first.overrideBinding } : {}),
+        ...(first.agentLabel ? { agentLabel: first.agentLabel } : {}),
+        ...(first.permissionMode ? { permissionMode: first.permissionMode } : {}),
+        ...(first.reasoningEffort ? { reasoningEffort: first.reasoningEffort } : {}),
+        ...(first.outputMode ? { outputMode: first.outputMode } : {}),
+        ...(first.injectWorkspaceContext !== undefined
+          ? { injectWorkspaceContext: first.injectWorkspaceContext }
+          : {}),
+        ...(first.processControl ? { processControl: first.processControl } : {}),
+        ...(first.mcpProvider ? { mcpProvider: first.mcpProvider } : {}),
+        ...(first.onEvent ? { onEvent: first.onEvent } : {}),
+        ...(first.onAskPermission ? { onAskPermission: first.onAskPermission } : {}),
+      });
+      const nextJob = this.activeJobs.get(taskId);
+      if (nextJob && rest.length > 0) {
+        nextJob.followUpQueue.push(...rest);
+        this.emit({
+          kind: 'updated',
+          taskId: nextJob.taskId,
+          taskCode: nextJob.taskCode,
+          view: this.buildLiveView(nextJob),
+        });
+      }
+    } catch {
+      // If task became unavailable before continuation could start, skip silently.
+    }
+  }
+
   /**
    * Runs an existing task via `Orchestrator.runTask()` (direct or DAG) asynchronously
    * in the background without blocking the foreground TUI/Orchestrator loop.
@@ -1580,7 +1641,13 @@ export class BackgroundTaskService {
   dispatchRunTask(options: DispatchBackgroundRunTaskOptions): BackgroundTaskHandle {
     const task = this.planner.getTask(options.taskRef);
     const existing = this.activeJobs.get(task.id);
-    if (existing) {
+    if (
+      existing &&
+      !existing.paused &&
+      !existing.cancelled &&
+      !existing.deleted &&
+      !existing.archived
+    ) {
       return {
         task: this.store.getTaskById(task.id) ?? task,
         queuedFollowUp: false,
@@ -1791,7 +1858,11 @@ export class BackgroundTaskService {
       } finally {
         job.stream.durationMs = Date.now() - job.startedAt;
         job.activeToolName = undefined;
-        await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
+        const replacedByNewerJob =
+          this.activeJobs.has(task.id) && this.activeJobs.get(task.id) !== job;
+        if (!replacedByNewerJob) {
+          await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
+        }
         const latestForRunHandoff = this.store.getTaskById(finalTask.id);
         const externallyStopped =
           Boolean(job.paused) ||
@@ -1835,6 +1906,21 @@ export class BackgroundTaskService {
         if (this.activeJobs.get(task.id) === job) {
           this.activeJobs.delete(task.id);
         }
+        const pendingFollowUps = job.followUpQueue.splice(0);
+        let droppedFollowUps: readonly string[] | undefined;
+        if (
+          pendingFollowUps.length > 0 &&
+          finalOutcome === 'completed' &&
+          !job.deleted &&
+          !job.archived &&
+          !externallyStopped &&
+          !replacedByNewerJob &&
+          this.store.getTaskById(task.id)
+        ) {
+          this.launchQueuedFollowUps(task.id, pendingFollowUps);
+        } else if (pendingFollowUps.length > 0) {
+          droppedFollowUps = pendingFollowUps.map((q) => q.displayInput);
+        }
         if (!job.deleted && !job.archived) {
           this.emit({
             kind: 'finished',
@@ -1844,6 +1930,7 @@ export class BackgroundTaskService {
               ...(finalSummary ? { summary: finalSummary } : {}),
               ...(finalHandoff ? { handoff: finalHandoff } : {}),
               ...(finalError ? { error: finalError } : {}),
+              ...(droppedFollowUps && droppedFollowUps.length > 0 ? { droppedFollowUps } : {}),
               durationMs: Date.now() - job.startedAt,
             },
           });
@@ -1881,7 +1968,13 @@ export class BackgroundTaskService {
     const task = this.planner.getTask(options.taskRef);
     const customPrompt = options.prompt?.trim();
     const existing = this.activeJobs.get(task.id);
-    if (existing) {
+    if (
+      existing &&
+      !existing.paused &&
+      !existing.cancelled &&
+      !existing.deleted &&
+      !existing.archived
+    ) {
       if (customPrompt) {
         const handle = this.dispatchTaskTurn({
           taskRef: task.id,

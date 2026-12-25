@@ -1443,6 +1443,26 @@ export class SqliteStore {
     const now = nowIso();
     this.db.exec('BEGIN;');
     try {
+      const taskRow = this.db
+        .prepare('SELECT status FROM tasks WHERE id = ?')
+        .get(taskId) as { status?: string } | undefined;
+      if (!taskRow?.status) {
+        throw new Error(`Task '${taskId}' not found`);
+      }
+      const allowedForApproval = new Set([
+        'draft',
+        'exploring',
+        'planning',
+        'plan_ready',
+        'approved',
+        'paused',
+        'blocked',
+      ]);
+      if (!allowedForApproval.has(taskRow.status)) {
+        throw new Error(
+          `Cannot approve plan for task '${taskId}' while status is '${taskRow.status}'.`,
+        );
+      }
       this.db
         .prepare("UPDATE task_plans SET status = 'superseded' WHERE task_id = ? AND version != ?")
         .run(taskId, version);

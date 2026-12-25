@@ -3162,6 +3162,20 @@ export class OrcTuiController {
     if (this.activeTask?.id === finished.task.id) {
       this.activeTask = finished.task;
     }
+    if (finished.droppedFollowUps && finished.droppedFollowUps.length > 0) {
+      const preview = finished.droppedFollowUps.map((q) => `• ${q}`).join('\n');
+      this.feed.addNotice(
+        'warn',
+        `任务 ${finished.task.code} ${finished.outcome === 'failed' ? '执行失败' : '已中止'}，${finished.droppedFollowUps.length} 条排队追加指令未执行`,
+        preview,
+      );
+      if (
+        this.activeTask?.id === finished.task.id &&
+        !this.composer.editor.getText().trim()
+      ) {
+        this.composer.editor.setText(finished.droppedFollowUps[0]!);
+      }
+    }
     this.syncWorkingIndicators();
     this.refreshUi();
     if (finished.outcome !== 'cancelled' && finished.handoff) {
@@ -3560,10 +3574,14 @@ export class OrcTuiController {
 
         case 'complete': {
           const summary = stripOptionalLeadingSeparator(rest);
-          this.completeTaskInUi(target.code, summary, { keepFocus: true });
+          const res = this.completeTaskInUi(target.code, summary, { keepFocus: true });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${target.code}` });
+            overlay?.setFeedback(
+              res.ok
+                ? { level: 'ok', message: `已完成任务 ${res.task.code}` }
+                : { level: 'err', message: res.error },
+            );
           }
           return;
         }
@@ -4109,10 +4127,14 @@ export class OrcTuiController {
 
       case 'complete_task': {
         const overlay = this.activeInboxOverlay;
-        this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
+        const res = this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${action.taskCode}` });
+          overlay?.setFeedback(
+            res.ok
+              ? { level: 'ok', message: `已完成任务 ${res.task.code}` }
+              : { level: 'err', message: res.error },
+          );
         }
         return;
       }
@@ -4399,7 +4421,7 @@ export class OrcTuiController {
     taskRef: string,
     verificationSummary?: string,
     options?: { readonly keepFocus?: boolean },
-  ): void {
+  ): { readonly ok: true; readonly task: Task } | { readonly ok: false; readonly error: string } {
     try {
       const completed = this.app.handoffs.completeTaskFromMain(taskRef, {
         ...(verificationSummary ? { verificationSummary } : {}),
@@ -4421,9 +4443,12 @@ export class OrcTuiController {
         { taskWindowBody: taskBody },
       );
       this.refreshUi();
+      return { ok: true, task: completed };
     } catch (err) {
-      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      this.feed.addNotice('err', message);
       this.refreshUi();
+      return { ok: false, error: message };
     }
   }
 
