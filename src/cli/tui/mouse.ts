@@ -1,7 +1,7 @@
 /**
  * Terminal alternate-screen and mouse tracking protocol helpers (SGR 1006 + X10 1000 fallback).
  * Keeps the TUI inside a fixed-height viewport so main-session scrolling never drags the right
- * Task Sidebar or bottom dock, while routing wheel events by pane and swallowing stray clicks.
+ * Task Sidebar or bottom dock, while routing wheel & sidebar click events by pane and swallowing stray events.
  */
 
 export const ENTER_ALT_SCREEN_SEQ = '\x1b[?1049h\x1b[H';
@@ -9,6 +9,7 @@ export const EXIT_ALT_SCREEN_SEQ = '\x1b[?1049l';
 export const ENABLE_MOUSE_TRACKING_SEQ = '\x1b[?1000h\x1b[?1006h';
 export const DISABLE_MOUSE_TRACKING_SEQ = '\x1b[?1006l\x1b[?1000l';
 export const MOUSE_WHEEL_SCROLL_LINES = 3;
+export const MOUSE_DOUBLE_CLICK_MS = 450;
 
 export type MouseInputKind =
   | 'wheel_up'
@@ -76,17 +77,26 @@ export function parseMouseInput(data: string): ParsedMouseInput | null {
     const col = data.charCodeAt(4) - 32;
     const row = data.charCodeAt(5) - 32;
     if (buttonCode >= 0) {
+      const release = (buttonCode & 3) === 3 && (buttonCode & 64) === 0;
       return {
-        kind: classifyMouseButton(buttonCode, false),
+        kind: classifyMouseButton(buttonCode, release),
         buttonCode,
         col,
         row,
-        release: (buttonCode & 3) === 3 && (buttonCode & 64) === 0,
+        release,
       };
     }
   }
 
   return null;
+}
+
+/**
+ * Returns true for an unmodified primary (left) mouse button press.
+ * Releases, drags/motion, wheel events, modifier-clicks, and middle/right clicks return false.
+ */
+export function isLeftMousePress(mouse: ParsedMouseInput): boolean {
+  return !mouse.release && mouse.buttonCode === 0;
 }
 
 export function isMouseInputSequence(data: string): boolean {
