@@ -1,4 +1,4 @@
-# ADR 0014: ACP MCP Permission Unwrapping & Phase-Gate Slimming
+# ADR 0015: ACP MCP Permission Unwrapping & Phase-Gate Slimming
 
 - **Date**: 2026-12-25
 - **Status**: Accepted (refines ADR 0011 and ADR 0013)
