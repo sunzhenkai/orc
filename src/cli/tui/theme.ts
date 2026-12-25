@@ -64,6 +64,8 @@ export const palette = {
   modalBgCode: '\x1b[48;2;26;36;54m', // #1a2436 elevated dark slate surface
   backdropBgCode: '\x1b[48;2;9;13;21m', // #090d15 calm dimmed overlay backdrop
   backdropFgCode: '\x1b[2;38;2;74;88;110m', // muted slate foreground for dimmed background
+  selectionBgCode: '\x1b[48;2;51;92;148m', // #335c94 crisp text selection background
+  selectionFgCode: '\x1b[38;2;248;250;252m', // #f8fafc high-contrast text selection ink
   surfacePill: (s: string) => bg(30, 41, 59, fg(226, 232, 240, s)),
   activePill: (s: string) => bg(14, 116, 144, fg(240, 249, 255, s)),
   amberPill: (s: string) => bg(120, 53, 15, fg(254, 243, 199, s)),

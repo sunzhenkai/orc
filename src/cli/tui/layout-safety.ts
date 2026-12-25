@@ -8,16 +8,16 @@ export interface HeightAwareOverlay {
 const SEGMENT_RESET = '\x1b[0m\x1b]8;;\x07';
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
-function isTerminalImageLine(line: string): boolean {
+export function isTerminalImageLine(line: string): boolean {
   return line.includes('\x1b_G') || line.includes('\x1b]1337;File=');
 }
 
-interface ExtractedAnsi {
+export interface ExtractedAnsi {
   readonly code: string;
   readonly length: number;
 }
 
-function extractAnsiAt(str: string, pos: number): ExtractedAnsi | null {
+export function extractAnsiAt(str: string, pos: number): ExtractedAnsi | null {
   if (pos >= str.length || str[pos] !== '\x1b') return null;
   const next = str[pos + 1];
   if (next === '[') {
@@ -66,7 +66,7 @@ function parseOsc8(code: string): ActiveHyperlink | null | undefined {
   return { params, url, terminator };
 }
 
-class SgrStateTracker {
+export class SgrStateTracker {
   private bold = false;
   private dim = false;
   private italic = false;
@@ -195,7 +195,7 @@ class SgrStateTracker {
     }
   }
 
-  getActiveCodes(): string {
+  getActiveSgrCodes(): string {
     const codes: string[] = [];
     if (this.bold) codes.push('1');
     if (this.dim) codes.push('2');
@@ -207,7 +207,11 @@ class SgrStateTracker {
     if (this.strikethrough) codes.push('9');
     if (this.fgColor) codes.push(this.fgColor);
     if (this.bgColor) codes.push(this.bgColor);
-    let out = codes.length > 0 ? `\x1b[${codes.join(';')}m` : '';
+    return codes.length > 0 ? `\x1b[${codes.join(';')}m` : '';
+  }
+
+  getActiveCodes(): string {
+    let out = this.getActiveSgrCodes();
     if (this.hyperlink) {
       out += `\x1b]8;${this.hyperlink.params};${this.hyperlink.url}${this.hyperlink.terminator}`;
     }
@@ -396,6 +400,25 @@ export function dimBackdropLine(line: string, totalWidth: number): string {
   return `${palette.backdropBgCode}${palette.backdropFgCode}${clamped.text}${' '.repeat(pad)}\x1b[0m`;
 }
 
+export interface OverlayFrameRect {
+  readonly col: number;
+  readonly row: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface CapturedTuiFrame {
+  readonly lines: readonly string[];
+  readonly termWidth: number;
+  readonly termHeight: number;
+  readonly overlayRect?: OverlayFrameRect;
+}
+
+export interface TuiRenderSelectionHooks {
+  onFrameCaptured(frame: CapturedTuiFrame): void;
+  applySelectionHighlight(lines: string[], viewportStart: number, termWidth: number): string[];
+}
+
 interface PiTuiCompositeHook {
   compositeLineAt: (
     baseLine: string,
@@ -412,13 +435,14 @@ interface PiTuiCompositeHook {
  * 1. Sanitizes every base rendered line against raw CR/LF/TAB/cursor-CSI and clamps width.
  * 2. Replaces `compositeLineAt` with wide-char-safe `compositeOverlayLine` to eliminate CJK overlay jitter.
  * 3. Wraps `compositeOverlays` to apply a calm backdrop scrim across the visible viewport while an overlay is open.
+ * 4. Optionally captures pre-highlight viewport frames and applies active text-selection highlights.
  */
-export function installTuiLayoutGuards(tui: TUI): void {
+export function installTuiLayoutGuards(tui: TUI, selectionHooks?: TuiRenderSelectionHooks): void {
   const baseRender = tui.render.bind(tui);
   tui.render = (width: number): string[] => {
     const rawLines = baseRender(width);
     const maxWidth = Math.max(1, width);
-    return rawLines.map((line) => {
+    const sanitizedLines = rawLines.map((line) => {
       if (isTerminalImageLine(line)) return line;
       const sanitized = sanitizeTerminalLine(line);
       if (visibleWidth(sanitized) <= maxWidth) {
@@ -426,6 +450,18 @@ export function installTuiLayoutGuards(tui: TUI): void {
       }
       return truncateToWidth(sanitized, maxWidth, '…', false);
     });
+    if (selectionHooks && !tui.hasOverlay()) {
+      const termHeight = Math.max(1, tui.terminal.rows || sanitizedLines.length);
+      const viewportStart = Math.max(0, sanitizedLines.length - termHeight);
+      const viewportLines = sanitizedLines.slice(viewportStart);
+      selectionHooks.onFrameCaptured({
+        lines: viewportLines,
+        termWidth: maxWidth,
+        termHeight,
+      });
+      return selectionHooks.applySelectionHighlight(sanitizedLines, viewportStart, maxWidth);
+    }
+    return sanitizedLines;
   };
 
   const hook = tui as unknown as PiTuiCompositeHook;
@@ -450,7 +486,58 @@ export function installTuiLayoutGuards(tui: TUI): void {
       for (let idx = viewportStart; idx < dimmed.length; idx += 1) {
         dimmed[idx] = dimBackdropLine(dimmed[idx]!, termWidth);
       }
-      return origCompositeOverlays(dimmed, termWidth, termHeight);
+
+      if (!selectionHooks) {
+        return origCompositeOverlays(dimmed, termWidth, termHeight);
+      }
+
+      let lastOverlayCol: number | undefined;
+      let lastOverlayWidth = 0;
+      const prevCompositeLineAt = hook.compositeLineAt;
+      hook.compositeLineAt = (baseLine, overlayLine, startCol, overlayWidth, totalWidth) => {
+        lastOverlayCol = startCol;
+        lastOverlayWidth = overlayWidth;
+        return prevCompositeLineAt(baseLine, overlayLine, startCol, overlayWidth, totalWidth);
+      };
+
+      let composited: string[];
+      try {
+        composited = origCompositeOverlays(dimmed, termWidth, termHeight);
+      } finally {
+        hook.compositeLineAt = prevCompositeLineAt;
+      }
+
+      const compositedViewportStart = Math.max(0, composited.length - termHeight);
+      const viewportLines = composited.slice(compositedViewportStart);
+
+      let firstOverlayRow = -1;
+      let lastOverlayRow = -1;
+      for (let r = 0; r < viewportLines.length; r += 1) {
+        const compIdx = compositedViewportStart + r;
+        const baseRef = compIdx < dimmed.length ? dimmed[compIdx] : '';
+        if (composited[compIdx] !== baseRef) {
+          if (firstOverlayRow === -1) firstOverlayRow = r;
+          lastOverlayRow = r;
+        }
+      }
+
+      const overlayRect: OverlayFrameRect | undefined =
+        lastOverlayCol !== undefined && lastOverlayWidth > 0 && firstOverlayRow !== -1
+          ? {
+              col: Math.max(0, lastOverlayCol),
+              row: firstOverlayRow,
+              width: lastOverlayWidth,
+              height: lastOverlayRow - firstOverlayRow + 1,
+            }
+          : undefined;
+
+      selectionHooks.onFrameCaptured({
+        lines: viewportLines,
+        termWidth,
+        termHeight,
+        ...(overlayRect ? { overlayRect } : {}),
+      });
+      return selectionHooks.applySelectionHighlight(composited, compositedViewportStart, termWidth);
     };
   }
 }

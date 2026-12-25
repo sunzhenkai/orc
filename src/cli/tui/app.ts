@@ -169,16 +169,20 @@ import {
   type TaskSidebarLiveMeta,
   type TaskSidebarState,
 } from './components/task-sidebar.js';
+import { copyTextToClipboard, type ClipboardCopyResult } from './clipboard.js';
 import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety.js';
 import {
   DISABLE_MOUSE_TRACKING_SEQ,
   ENABLE_MOUSE_TRACKING_SEQ,
   ENTER_ALT_SCREEN_SEQ,
   EXIT_ALT_SCREEN_SEQ,
+  isLeftMouseDrag,
   isLeftMousePress,
+  isLeftMouseRelease,
   MOUSE_WHEEL_SCROLL_LINES,
   parseMouseInput,
 } from './mouse.js';
+import { ScreenSelectionManager } from './selection.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
 import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
 
@@ -206,6 +210,8 @@ export interface TuiOptions {
   readonly showThinking?: boolean;
   readonly terminal?: Terminal;
   readonly herdrReporter?: HerdrAgentReporter;
+  /** Optional custom clipboard writer (tests can inject this to capture copied text). */
+  readonly clipboardWriter?: (text: string) => ClipboardCopyResult;
   /** Automatically trigger a Main Orchestrator summary when background tasks finish while Main is idle (default: true). */
   readonly autoSummaryOnFinish?: boolean;
   /** Debounce window in milliseconds to coalesce concurrent background task completions into one Main summary (default: 150). */
@@ -647,6 +653,7 @@ export class OrcTuiController {
   readonly taskSidebar: TaskSidebarComponent;
   readonly statusLine: StatusLineComponent;
   readonly workspaceLayout: SplitWorkspaceComponent;
+  readonly selection = new ScreenSelectionManager();
 
   private readonly app: OrcApp;
   private readonly options: TuiOptions;
@@ -719,6 +726,9 @@ export class OrcTuiController {
   private activeOverlay: OverlayHandle | undefined;
   private mouseTrackingEnabled = false;
   private altScreenEnabled = false;
+  private copyNoticeText: string | undefined;
+  private copyNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingFallbackSidebarPress: { readonly col: number; readonly row: number } | undefined;
   private exitResolve: (() => void) | undefined;
   private closed = false;
   private readonly herdr: HerdrAgentReporter;
@@ -805,7 +815,14 @@ export class OrcTuiController {
 
     const terminal = options.terminal ?? new ProcessTerminal();
     this.tui = new TUI(terminal, true);
-    installTuiLayoutGuards(this.tui);
+    installTuiLayoutGuards(this.tui, {
+      onFrameCaptured: (frame) => {
+        const split = computeSplitWidths(frame.termWidth, this.showTaskSidebar);
+        this.selection.captureFrame(frame, split, 1);
+      },
+      applySelectionHighlight: (lines, viewportStart, termWidth) =>
+        this.selection.applyHighlight(lines, viewportStart, termWidth),
+    });
     const origTuiStart = this.tui.start.bind(this.tui);
     this.tui.start = () => {
       this.enterAltScreen();
@@ -1485,6 +1502,7 @@ export class OrcTuiController {
       pendingHandoffHasAlert: pendingHandoffs.some(
         (h) => h.outcome === 'failed' || h.outcome === 'blocked',
       ),
+      ...(this.copyNoticeText ? { copyNotice: this.copyNoticeText } : {}),
     };
   }
 
@@ -1940,23 +1958,22 @@ export class OrcTuiController {
         return undefined;
       }
 
-      // Route mouse wheel & Task Sidebar double-click events by pane and swallow other mouse
-      // sequences so they never pollute composer/overlay inputs or drag the pinned right Task Sidebar.
+      // Route mouse wheel, Task Sidebar double-click, and split-pane/overlay drag selection.
       const mouse = parseMouseInput(data);
       if (mouse) {
-        if (this.tui.hasOverlay()) {
-          if (!mouse.release) {
-            this.taskSidebar.clearClickState();
-          }
-          if (this.activeInboxOverlay) {
-            return undefined;
-          }
-          return { consume: true };
-        }
-        const termWidth = this.tui.terminal.columns || 80;
-        const geom = computeSplitWidths(termWidth, this.showTaskSidebar);
-        const overSidebar = geom.splitActive && mouse.col > geom.mainWidth + geom.gapWidth;
+        const overlayOpen = this.tui.hasOverlay();
         if (mouse.kind === 'wheel_up' || mouse.kind === 'wheel_down') {
+          this.clearSelection(true);
+          if (overlayOpen) {
+            this.taskSidebar.clearClickState();
+            if (this.activeInboxOverlay) {
+              return undefined;
+            }
+            return { consume: true };
+          }
+          const termWidth = this.tui.terminal.columns || 80;
+          const geom = computeSplitWidths(termWidth, this.showTaskSidebar);
+          const overSidebar = geom.splitActive && mouse.col > geom.mainWidth + geom.gapWidth;
           if (overSidebar) {
             const moved = this.taskSidebar.scrollBy(mouse.kind === 'wheel_up' ? -1 : 1);
             if (moved) {
@@ -1971,19 +1988,116 @@ export class OrcTuiController {
               this.tui.requestRender();
             }
           }
-        } else if (isLeftMousePress(mouse)) {
-          if (overSidebar) {
-            this.taskSidebar.handleRowClick(mouse.row);
-          } else {
+          return { consume: true };
+        }
+
+        const frameMatchesMode = this.selection.hasOverlayFrame() === overlayOpen;
+
+        if (isLeftMousePress(mouse)) {
+          this.pendingFallbackSidebarPress = undefined;
+          if (overlayOpen) {
             this.taskSidebar.clearClickState();
+            if (frameMatchesMode && this.selection.getPanes().length > 0) {
+              const res = this.selection.handleLeftPress(mouse.col, mouse.row);
+              if (res.changed) this.tui.requestRender();
+            } else {
+              this.clearSelection(true);
+            }
+            return { consume: true };
           }
-        } else if (!mouse.release) {
+
+          if (frameMatchesMode && this.selection.getPanes().length > 0) {
+            const res = this.selection.handleLeftPress(mouse.col, mouse.row);
+            if (res.paneId !== 'sidebar') {
+              this.taskSidebar.clearClickState();
+            }
+            if (res.changed) this.tui.requestRender();
+          } else {
+            this.clearSelection(true);
+            const termWidth = this.tui.terminal.columns || 80;
+            const geom = computeSplitWidths(termWidth, this.showTaskSidebar);
+            const overSidebar = geom.splitActive && mouse.col > geom.mainWidth + geom.gapWidth;
+            if (overSidebar) {
+              this.pendingFallbackSidebarPress = { col: mouse.col, row: mouse.row };
+            } else {
+              this.taskSidebar.clearClickState();
+            }
+          }
+          return { consume: true };
+        }
+
+        if (isLeftMouseDrag(mouse)) {
+          if (this.pendingFallbackSidebarPress) {
+            if (
+              mouse.col !== this.pendingFallbackSidebarPress.col ||
+              mouse.row !== this.pendingFallbackSidebarPress.row
+            ) {
+              this.pendingFallbackSidebarPress = undefined;
+              this.taskSidebar.clearClickState();
+            }
+            return { consume: true };
+          }
+          if (frameMatchesMode) {
+            const res = this.selection.handleLeftDrag(mouse.col, mouse.row);
+            if (res.startedDragging) {
+              this.taskSidebar.clearClickState();
+            }
+            if (res.changed) this.tui.requestRender();
+          }
+          return { consume: true };
+        }
+
+        if (isLeftMouseRelease(mouse)) {
+          if (this.pendingFallbackSidebarPress) {
+            const press = this.pendingFallbackSidebarPress;
+            this.pendingFallbackSidebarPress = undefined;
+            if (!overlayOpen && press.col === mouse.col && press.row === mouse.row) {
+              this.taskSidebar.handleRowClick(mouse.row);
+            } else {
+              this.taskSidebar.clearClickState();
+            }
+            return { consume: true };
+          }
+          if (frameMatchesMode) {
+            const res = this.selection.handleLeftRelease(mouse.col, mouse.row);
+            if (res.kind === 'selection' && res.text) {
+              this.taskSidebar.clearClickState();
+              this.copySelectedText(res.text);
+              this.tui.requestRender();
+            } else if (res.kind === 'click' && !overlayOpen && res.paneId === 'sidebar') {
+              this.taskSidebar.handleRowClick(mouse.row);
+            } else if (!overlayOpen && res.paneId !== 'sidebar') {
+              this.taskSidebar.clearClickState();
+            }
+            if (res.changed) this.tui.requestRender();
+          }
+          return { consume: true };
+        }
+
+        if (!mouse.release) {
           this.taskSidebar.clearClickState();
+          this.clearSelection(true);
         }
         return { consume: true };
       }
 
       this.taskSidebar.clearClickState();
+
+      // Re-copy & clear committed text selection on Ctrl+C so muscle memory never cancels/quits.
+      if (matchesKey(data, 'ctrl+c') && this.selection.hasCommittedSelection()) {
+        if (!isKeyRepeat(data)) {
+          const selectedText = this.selection.getCommittedText();
+          if (selectedText) {
+            this.copySelectedText(selectedText);
+          }
+          this.clearSelection(true);
+        }
+        return { consume: true };
+      }
+
+      if (this.selection.hasSelection()) {
+        this.clearSelection(true);
+      }
 
       // Let active modal overlays handle all input themselves
       if (this.tui.hasOverlay()) {
@@ -2741,6 +2855,7 @@ export class OrcTuiController {
     options?: { readonly maxHeightPct?: number; readonly minWidth?: number },
   ): void {
     this.clearAutoSummaryTimer();
+    this.clearSelection();
     this.closeOverlay();
     if (this.sidebarFocused) {
       this.sidebarFocused = false;
@@ -2779,7 +2894,53 @@ export class OrcTuiController {
     this.tui.terminal.write(enabled ? ENABLE_MOUSE_TRACKING_SEQ : DISABLE_MOUSE_TRACKING_SEQ);
   }
 
+  private clearSelection(requestRender = false): boolean {
+    this.pendingFallbackSidebarPress = undefined;
+    const hadVisual = this.selection.clear();
+    if (hadVisual && requestRender) {
+      this.tui.requestRender();
+    }
+    return hadVisual;
+  }
+
+  private clearCopyNoticeTimer(): void {
+    if (this.copyNoticeTimer) {
+      clearTimeout(this.copyNoticeTimer);
+      this.copyNoticeTimer = undefined;
+    }
+  }
+
+  private showCopyNotice(charCount: number, lineCount: number): void {
+    this.clearCopyNoticeTimer();
+    this.copyNoticeText =
+      lineCount > 1
+        ? `✓ 已复制 ${lineCount} 行 · ${charCount} 字`
+        : `✓ 已复制 ${charCount} 字`;
+    this.statusLine.update(this.buildStatusLineState());
+    this.tui.requestRender();
+    this.copyNoticeTimer = setTimeout(() => {
+      this.copyNoticeTimer = undefined;
+      if (this.closed) return;
+      this.copyNoticeText = undefined;
+      this.statusLine.update(this.buildStatusLineState());
+      this.tui.requestRender();
+    }, 2500);
+    this.copyNoticeTimer.unref?.();
+  }
+
+  private copySelectedText(text: string): ClipboardCopyResult {
+    const result = this.options.clipboardWriter
+      ? this.options.clipboardWriter(text)
+      : copyTextToClipboard(text, {
+          writeTerminal: (seq) => this.tui.terminal.write(seq),
+          enableNativeFallback: !this.options.terminal,
+        });
+    this.showCopyNotice(result.charCount, result.lineCount);
+    return result;
+  }
+
   private closeOverlay(): void {
+    this.clearSelection();
     this.activeBoardOverlay = undefined;
     this.activeInboxOverlay = undefined;
     if (this.activeOverlay) {
@@ -10563,6 +10724,8 @@ export class OrcTuiController {
     this.cancelAllPendingApprovals();
     this.herdrReleasePromise = this.herdr.release();
     this.clearAutoSummaryTimer();
+    this.clearCopyNoticeTimer();
+    this.clearSelection();
     this.queuedInputs.length = 0;
     if (this.activeAbort) {
       this.activeAbort.abort();

@@ -20,6 +20,7 @@ export interface StatusLineState {
   readonly suspectedStuckCount?: number;
   readonly pendingHandoffCount?: number;
   readonly pendingHandoffHasAlert?: boolean;
+  readonly copyNotice?: string;
 }
 
 export interface StatusLineRenderHints {
@@ -134,6 +135,7 @@ export class StatusLineComponent implements Component {
       suspectedStuckCount = 0,
       pendingHandoffCount = 0,
       pendingHandoffHasAlert = false,
+      copyNotice,
     } = this.state;
     const narrowFolded = Boolean(hints.narrowFolded);
     const splitActive = hints.splitActive ?? (sidebarEnabled && !narrowFolded);
@@ -267,10 +269,13 @@ export class StatusLineComponent implements Component {
         : '';
     const taskCountBadge =
       totalTaskCount > 0 ? palette.subtle(`tasks ${openTaskCount}/${totalTaskCount}`) : '';
+    const copyBadge = copyNotice ? palette.emeraldPill(` ${copyNotice} `) : '';
 
     const rightBadge = sidebarFocused
-      ? `${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.running('busy')}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${stuckBadge ? ` ${stuckBadge}` : ''}${inboxBadge ? ` ${inboxBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
-      : [approvalBadge, stuckBadge, inboxBadge, bgBadge, taskCountBadge].filter(Boolean).join(palette.subtle(' · ')) || undefined;
+      ? `${copyBadge ? `${copyBadge} ` : ''}${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.running('busy')}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${stuckBadge ? ` ${stuckBadge}` : ''}${inboxBadge ? ` ${inboxBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
+      : [copyBadge, approvalBadge, stuckBadge, inboxBadge, bgBadge, taskCountBadge]
+          .filter(Boolean)
+          .join(palette.subtle(' · ')) || undefined;
 
     return {
       leftSegments,
