@@ -66,6 +66,13 @@ export interface ExecuteAgentRequest {
   readonly tools?: readonly HarnessTool[];
   readonly extraTools?: readonly HarnessTool[];
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
+  /**
+   * Dynamic per-tool-call phase gate check. When true (and mode !== 'readonly'), workspace
+   * write/edit/delete/exec tools and `side_effect` plugins are denied while `readonly`,
+   * `tracking`, and `orchestrator_plan` tools remain allowed so agents can explore, save
+   * plans/checkpoints, and unlock the gate once confirmed.
+   */
+  readonly isWorkspaceReadOnly?: () => boolean;
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
@@ -129,11 +136,13 @@ export function buildPermissionHandler(options: {
   readonly mode: PermissionMode;
   readonly acpEntry?: AcpAgentEntry;
   readonly acpReadonlyOnly?: boolean;
+  readonly isWorkspaceReadOnly?: () => boolean;
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
   readonly onAsk?: InteractivePermissionPrompt;
 }): PermissionHandler {
   const resolvePluginDecision = (
     request: PermissionRequest,
+    workspaceReadOnly: boolean,
   ): 'allow' | 'deny' | 'prompt' | undefined => {
     const tier = options.toolTierResolver?.(request.toolName);
     if (!tier) return undefined;
@@ -157,7 +166,56 @@ export function buildPermissionHandler(options: {
       return 'allow';
     }
     // tier === 'side_effect'
+    if (workspaceReadOnly) {
+      return 'deny';
+    }
     return options.mode === 'auto' ? 'allow' : 'prompt';
+  };
+
+  let cachedWorkspaceReadonlyBase: PermissionHandler | undefined;
+  const getWorkspaceReadonlyBase = (): PermissionHandler => {
+    if (!cachedWorkspaceReadonlyBase) {
+      cachedWorkspaceReadonlyBase = options.acpEntry
+        ? createPolicyPermissionHandler({
+            ...options.acpEntry.permission,
+            readonlyOnly: true,
+          })
+        : createPermissionHandlerForMode('readonly');
+    }
+    return cachedWorkspaceReadonlyBase;
+  };
+
+  const evaluateWorkspacePhaseGate = async (
+    request: PermissionRequest,
+    signal: AbortSignal,
+    pluginDecision: 'allow' | 'deny' | 'prompt' | undefined,
+  ): Promise<PermissionDecision> => {
+    if (pluginDecision === 'allow') {
+      const optionId = matchOptionId(request, 'allow_once');
+      return {
+        outcome: 'allow',
+        ...(optionId ? { optionId } : {}),
+        reason: 'plugin_allowed_in_phase_gate',
+      };
+    }
+    if (pluginDecision === 'deny') {
+      const optionId = matchOptionId(request, 'reject_once');
+      return {
+        outcome: 'deny',
+        ...(optionId ? { optionId } : {}),
+        reason: 'plugin_denied_in_phase_gate',
+      };
+    }
+    const baseDecision = await getWorkspaceReadonlyBase()(request, signal);
+    if (baseDecision.outcome === 'deny') {
+      const optionId = baseDecision.optionId ?? matchOptionId(request, 'reject_once');
+      return {
+        outcome: 'deny',
+        ...(optionId ? { optionId } : {}),
+        reason: 'workspace_readonly_phase_gate',
+      };
+    }
+    return baseDecision;
   };
 
   if (options.mode === 'readonly') {
@@ -168,7 +226,7 @@ export function buildPermissionHandler(options: {
         })
       : createPermissionHandlerForMode('readonly');
     return async (request, signal) => {
-      const pluginDecision = resolvePluginDecision(request);
+      const pluginDecision = resolvePluginDecision(request, true);
       if (pluginDecision === 'allow') {
         const optionId = matchOptionId(request, 'allow_once');
         return {
@@ -198,7 +256,11 @@ export function buildPermissionHandler(options: {
           })
         : createPermissionHandlerForMode('allow_all');
     return async (request, signal) => {
-      const pluginDecision = resolvePluginDecision(request);
+      const workspaceReadOnly = Boolean(options.isWorkspaceReadOnly?.());
+      const pluginDecision = resolvePluginDecision(request, workspaceReadOnly);
+      if (workspaceReadOnly) {
+        return evaluateWorkspacePhaseGate(request, signal, pluginDecision);
+      }
       if (pluginDecision === 'allow') {
         const optionId = matchOptionId(request, 'allow_once');
         return {
@@ -212,10 +274,17 @@ export function buildPermissionHandler(options: {
   }
 
   // 'ask' mode: auto-allow read/search/fetch/think + readonly/tracking/orchestrator_plan plugins;
-  // prompt for edit/write/delete/execute/side_effect plugins
+  // prompt for edit/write/delete/execute/side_effect plugins (or enforce workspace phase gate)
   const allowedKinds = new Set<string>();
-  return async (request: PermissionRequest): Promise<PermissionDecision> => {
-    const pluginDecision = resolvePluginDecision(request);
+  return async (
+    request: PermissionRequest,
+    signal: AbortSignal,
+  ): Promise<PermissionDecision> => {
+    const workspaceReadOnly = Boolean(options.isWorkspaceReadOnly?.());
+    const pluginDecision = resolvePluginDecision(request, workspaceReadOnly);
+    if (workspaceReadOnly) {
+      return evaluateWorkspacePhaseGate(request, signal, pluginDecision);
+    }
     if (pluginDecision === 'allow') {
       const optionId = matchOptionId(request, 'allow_once');
       return {
@@ -596,6 +665,7 @@ export class HarnixBridge implements AgentExecutionPort {
 
       const onPermission = buildPermissionHandler({
         mode: permissionMode,
+        ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
         ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
@@ -651,6 +721,7 @@ export class HarnixBridge implements AgentExecutionPort {
         mode: permissionMode,
         acpEntry: entry,
         acpReadonlyOnly: permissionMode === 'readonly',
+        ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
         ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });

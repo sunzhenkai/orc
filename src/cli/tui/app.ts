@@ -61,7 +61,11 @@ import {
   assessOrchestratorInput,
   formatBinding,
   formatTaskPolicyCompact,
+  formatTaskPresetBadge,
+  getTaskLaunchPreset,
   parseBindingSpec,
+  parsePresetLaunchArgs,
+  parseTaskPresetStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
   searchTaskCandidates,
@@ -80,6 +84,7 @@ import {
   type Task,
   type TaskArchiveFilter,
   type TaskHandoffView,
+  type TaskPreset,
   type TaskQuickAction,
   type TodoScopeType,
   type WorkMode,
@@ -244,6 +249,11 @@ export function classifyBusySubmission(
     case 'agents':
     case 'subtasks':
     case 'logs':
+    case 'ship':
+    case 'shape':
+    case 'fix':
+    case 'epic':
+    case 'research':
       return { kind: 'immediate', affectsNextTurn: false };
 
     case 'digest':
@@ -6123,6 +6133,7 @@ export class OrcTuiController {
       readonly cwd?: string;
       readonly title?: string;
       readonly problem?: string;
+      readonly preset?: TaskPreset;
       readonly tier?: ReturnType<typeof parseTaskTierStrict>;
       readonly assessment?: TaskIntakeAssessment;
       readonly autoCreated?: boolean;
@@ -6164,9 +6175,10 @@ export class OrcTuiController {
       ...(opts.title ? { title: opts.title } : opts.assessment ? { title: opts.assessment.suggestedTitle } : {}),
       ...(opts.problem ? { problem: opts.problem } : { problem: userInput }),
       cwd: effectiveCwd,
+      ...(opts.preset ? { preset: opts.preset } : {}),
       ...(opts.tier
         ? { tier: opts.tier }
-        : opts.assessment
+        : !opts.preset && opts.assessment
           ? { tier: opts.assessment.recommendedTier, policy: opts.assessment.recommendedPolicy }
           : {}),
       autoCreated: opts.autoCreated ?? false,
@@ -6209,12 +6221,18 @@ export class OrcTuiController {
         }
       }
     } else {
-      this.feed.addUserMessage(userInput, this.currentTrackMode(), attachedFiles, mentionedSkills, [
-        { code: handle.task.code, title: handle.task.title },
-      ]);
+      if (!this.busy) {
+        this.feed.addUserMessage(userInput, this.currentTrackMode(), attachedFiles, mentionedSkills, [
+          { code: handle.task.code, title: handle.task.title },
+        ]);
+      }
+      const presetBadge = formatTaskPresetBadge(handle.task.policy, handle.task.status);
+      const badgeStr = presetBadge ? `${presetBadge} · ${handle.task.tier}` : handle.task.tier;
       const label = handle.task.autoCreated
-        ? `Auto-tracked task ${handle.task.code} [${handle.task.tier}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${handle.task.title}`
-        : `Dispatched background task ${handle.task.code} [${handle.task.tier}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`;
+        ? `Auto-tracked task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${handle.task.title}`
+        : opts.preset
+          ? `Dispatched $${opts.preset} task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`
+          : `Dispatched background task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`;
       const bodyParts = [
         ...(handle.task.routeReason ? [handle.task.routeReason] : []),
         'Running in background — main window stays ready; press Ctrl+R to view live output.',
@@ -6872,6 +6890,28 @@ export class OrcTuiController {
           }
           this.feed.addNotice('warn', 'Usage: $sidebar [show | hide | toggle | focus]');
           this.refreshUi();
+          return;
+        }
+
+        case 'ship':
+        case 'shape':
+        case 'fix':
+        case 'epic':
+        case 'research': {
+          const preset = cmdName as TaskPreset;
+          const spec = getTaskLaunchPreset(preset);
+          const parsed = parsePresetLaunchArgs(rest);
+          if (!parsed) {
+            this.feed.addNotice('warn', spec.usage, spec.description);
+            this.refreshUi();
+            return;
+          }
+          await this.dispatchTaskInBackground(parsed.prompt, {
+            preset,
+            title: parsed.title,
+            problem: parsed.problem,
+            autoCreated: false,
+          });
           return;
         }
 
@@ -8107,13 +8147,27 @@ export class OrcTuiController {
           } else if (rest.startsWith('bg ')) {
             let body = rest.slice(3).trim();
             let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
-            const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
-            if (tierFlagMatch?.[1]) {
-              tier = parseTaskTierStrict(tierFlagMatch[1]);
-              body = body.slice(tierFlagMatch[0].length).trim();
+            let preset: TaskPreset | undefined;
+            while (true) {
+              const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
+              if (tierFlagMatch?.[1]) {
+                tier = parseTaskTierStrict(tierFlagMatch[1]);
+                body = body.slice(tierFlagMatch[0].length).trim();
+                continue;
+              }
+              const presetFlagMatch = /^--preset\s+(\S+)\s+/u.exec(body);
+              if (presetFlagMatch?.[1]) {
+                preset = parseTaskPresetStrict(presetFlagMatch[1]);
+                body = body.slice(presetFlagMatch[0].length).trim();
+                continue;
+              }
+              break;
             }
             if (!body) {
-              this.feed.addNotice('warn', 'Usage: $task bg [--tier simple|medium|complex] <title> [:: <problem>]');
+              this.feed.addNotice(
+                'warn',
+                'Usage: $task bg [--preset ship|shape|fix|epic|research] [--tier simple|medium|complex] <title> [:: <problem>]',
+              );
               this.refreshUi();
               return;
             }
@@ -8123,6 +8177,7 @@ export class OrcTuiController {
             await this.dispatchTaskInBackground(problem, {
               title,
               problem,
+              ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
               autoCreated: false,
             });
@@ -8130,10 +8185,21 @@ export class OrcTuiController {
           } else if (rest.startsWith('new ')) {
             let body = rest.slice(4).trim();
             let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
-            const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
-            if (tierFlagMatch?.[1]) {
-              tier = parseTaskTierStrict(tierFlagMatch[1]);
-              body = body.slice(tierFlagMatch[0].length).trim();
+            let preset: TaskPreset | undefined;
+            while (true) {
+              const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
+              if (tierFlagMatch?.[1]) {
+                tier = parseTaskTierStrict(tierFlagMatch[1]);
+                body = body.slice(tierFlagMatch[0].length).trim();
+                continue;
+              }
+              const presetFlagMatch = /^--preset\s+(\S+)\s+/u.exec(body);
+              if (presetFlagMatch?.[1]) {
+                preset = parseTaskPresetStrict(presetFlagMatch[1]);
+                body = body.slice(presetFlagMatch[0].length).trim();
+                continue;
+              }
+              break;
             }
             const sepIdx = body.indexOf('::');
             const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
@@ -8143,6 +8209,7 @@ export class OrcTuiController {
               domainSlug: this.domain.slug,
               title,
               problem,
+              ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
               permissionMode: this.permissionMode,
               ...(this.options.cwd ? { cwd: this.options.cwd } : {}),

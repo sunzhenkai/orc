@@ -23,8 +23,11 @@ import { searchTaskCandidates, type TaskSearchCandidate } from '../../domain/tas
 import {
   parseExecutionModeStrict,
   parsePlanModeStrict,
+  parseTaskPhaseGateStrict,
+  parseTaskPresetStrict,
   parseTaskTierStrict,
   parseVerificationModeStrict,
+  TASK_LAUNCH_PRESETS,
   TASK_STATUSES,
   type TaskExecutionPolicyPatch,
   type TaskQuickAction,
@@ -339,6 +342,16 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'perm', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
   { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
 
+  // Quick Task Launch Presets (all modes — non-blocking background dispatch)
+  ...TASK_LAUNCH_PRESETS.map(
+    (preset): OrcCommandMeta => ({
+      name: preset.command,
+      group: 'Task',
+      argumentHint: preset.argumentHint,
+      description: preset.description,
+    }),
+  ),
+
   // Contextual Task / DAG manual overrides (surfaced in Orchestrator / Subtask mode)
   { name: 'promote', group: 'Task', argumentHint: '[title]', description: 'Promote current chat into a structured task & enter Orchestrator', contextualModes: ['chat', 'orchestrator'] },
   { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate or review 4-section plan (Ctrl+P)', contextualModes: ['orchestrator'] },
@@ -461,12 +474,22 @@ export function parseTaskPolicyArguments(rawArg: string): {
       patch['tier'] = parseTaskTierStrict(tok);
     } else if (tok.startsWith('tier=')) {
       patch['tier'] = parseTaskTierStrict(tok.slice(5));
+    } else if (tok.startsWith('preset=')) {
+      const val = tok.slice(7).trim().toLowerCase();
+      patch['preset'] = val === 'none' || val === 'clear' ? null : parseTaskPresetStrict(val);
     } else if (tok.startsWith('plan=')) {
       patch['planMode'] = parsePlanModeStrict(tok.slice(5));
     } else if (tok.startsWith('exec=')) {
       patch['executionMode'] = parseExecutionModeStrict(tok.slice(5));
     } else if (tok.startsWith('verify=')) {
       patch['verificationMode'] = parseVerificationModeStrict(tok.slice(7));
+    } else if (tok.startsWith('gate=')) {
+      patch['phaseGate'] = parseTaskPhaseGateStrict(tok.slice(5));
+    } else if (tok.startsWith('explore=')) {
+      const val = tok.slice(8).trim().toLowerCase();
+      if (val === 'true' || val === 'on' || val === '1') patch['requireExplore'] = true;
+      else if (val === 'false' || val === 'off' || val === '0') patch['requireExplore'] = false;
+      else throw new Error(`Invalid explore value '${val}'. Expected true or false.`);
     } else {
       reasonParts.push(tok);
     }
@@ -1195,6 +1218,15 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { token: 'simple', desc: 'Preset: plan=none, exec=direct, verify=quick', axis: 'tier' },
         { token: 'medium', desc: 'Preset: plan=light, exec=direct, verify=strict', axis: 'tier' },
         { token: 'complex', desc: 'Preset: plan=formal, exec=dag, verify=strict', axis: 'tier' },
+        { token: 'gate=none', desc: 'Unlock workspace write phase gate', axis: 'gate' },
+        { token: 'gate=intent_confirm', desc: 'Lock workspace writes until intent confirmed', axis: 'gate' },
+        { token: 'gate=plan_approval', desc: 'Lock workspace writes until plan approved', axis: 'gate' },
+        { token: 'gate=readonly_only', desc: 'Keep workspace permanently read-only', axis: 'gate' },
+        { token: 'preset=ship', desc: 'Switch to $ship fast-delivery preset', axis: 'preset' },
+        { token: 'preset=shape', desc: 'Switch to $shape intent-alignment preset', axis: 'preset' },
+        { token: 'preset=fix', desc: 'Switch to $fix root-cause fix preset', axis: 'preset' },
+        { token: 'preset=epic', desc: 'Switch to $epic formal-plan + DAG preset', axis: 'preset' },
+        { token: 'preset=research', desc: 'Switch to $research read-only preset', axis: 'preset' },
         { token: 'plan=none', desc: 'Skip planning phase', axis: 'plan' },
         { token: 'plan=light', desc: 'Lightweight plan before execution', axis: 'plan' },
         { token: 'plan=formal', desc: 'Formal 4-section plan & approval', axis: 'plan' },
@@ -1215,6 +1247,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       for (const tok of usedTokens) {
         if (tok === 'simple' || tok === 'medium' || tok === 'complex' || tok.startsWith('tier=')) {
           usedAxes.add('tier');
+        } else if (tok.startsWith('gate=')) {
+          usedAxes.add('gate');
+        } else if (tok.startsWith('preset=')) {
+          usedAxes.add('preset');
         } else if (tok.startsWith('plan=')) {
           usedAxes.add('plan');
         } else if (tok.startsWith('exec=')) {

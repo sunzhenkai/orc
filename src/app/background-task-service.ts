@@ -9,6 +9,7 @@ import {
   assessOrchestratorInput,
   evaluateTaskTransition,
   extractSuggestedTaskTitle,
+  resolvePresetLaunchConfig,
   taskStatusToCheckpointStage,
   type AgentBinding,
   type OutputMode,
@@ -17,6 +18,7 @@ import {
   type Task,
   type TaskExecutionPolicy,
   type TaskHandoffView,
+  type TaskPreset,
   type TaskTier,
 } from '../domain/types.js';
 import type { OrcProcessControlPort } from '../plugins/types.js';
@@ -116,6 +118,7 @@ export interface DispatchBackgroundTaskTurnOptions {
   readonly title?: string;
   readonly problem?: string;
   readonly cwd?: string;
+  readonly preset?: TaskPreset;
   readonly tier?: TaskTier;
   readonly policy?: Partial<TaskExecutionPolicy>;
   readonly autoCreated?: boolean;
@@ -651,11 +654,18 @@ export class BackgroundTaskService {
     const fresh = this.store.getTaskById(task.id) ?? task;
     if (fresh.status === 'running') return fresh;
 
-    const runEval = evaluateTaskTransition(
-      fresh,
-      'running',
-      this.planner.buildTransitionContext(fresh.id),
-    );
+    const transitionCtx = this.planner.buildTransitionContext(fresh.id);
+    if (fresh.status === 'draft' && fresh.policy.requireExplore) {
+      const exploreEval = evaluateTaskTransition(fresh, 'exploring', transitionCtx);
+      if (exploreEval.allowed) {
+        return this.planner.transitionTask(fresh.id, 'exploring', {
+          reason: 'Background task exploration started',
+          actor: 'orchestrator',
+        }).task;
+      }
+    }
+
+    const runEval = evaluateTaskTransition(fresh, 'running', transitionCtx);
     if (runEval.allowed) {
       return this.planner.transitionTask(fresh.id, 'running', {
         reason: 'Background task started',
@@ -663,11 +673,7 @@ export class BackgroundTaskService {
       }).task;
     }
 
-    const exploreEval = evaluateTaskTransition(
-      fresh,
-      'exploring',
-      this.planner.buildTransitionContext(fresh.id),
-    );
+    const exploreEval = evaluateTaskTransition(fresh, 'exploring', transitionCtx);
     if (exploreEval.allowed) {
       return this.planner.transitionTask(fresh.id, 'exploring', {
         reason: 'Background task exploration/planning started',
@@ -761,6 +767,22 @@ export class BackgroundTaskService {
           actor: 'auto_tracker',
         }).task;
       }
+    } else if (current.status === 'exploring' && current.policy.phaseGate === 'readonly_only') {
+      const summary = compactSummary(replyText, 240);
+      current = this.planner.transitionTask(current.id, 'verifying', {
+        reason: 'Read-only research turn finished; awaiting user review or completion',
+        actor: 'auto_tracker',
+      }).task;
+      const latest = this.store.getLatestTaskCheckpoint(current.id);
+      this.checkpoints.saveCheckpoint(current.id, {
+        stage: 'verifying',
+        ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+        ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+        decisions: latest?.decisions ?? [],
+        blockers: [],
+        nextAction: 'Review research findings: complete task, follow up, or unlock execution.',
+        contextSummary: summary || `Research turn finished for ${current.code}; awaiting review.`,
+      });
     }
 
     return this.store.getTaskById(current.id) ?? current;
@@ -785,32 +807,43 @@ export class BackgroundTaskService {
       this.handoffs?.dismissForTask(task.id);
     } else {
       const assessed = assessOrchestratorInput(displayInput);
+      const presetConfig = options.preset
+        ? resolvePresetLaunchConfig(options.preset, {
+            ...(options.tier ? { tier: options.tier } : {}),
+            ...(options.policy ? { policy: options.policy } : {}),
+            ...(options.routeReason ? { routeReason: options.routeReason } : {}),
+          })
+        : undefined;
       const title = options.title?.trim() || assessed.suggestedTitle || extractSuggestedTaskTitle(displayInput);
       const problem = options.problem?.trim() || displayInput;
-      const explicitTier = options.tier;
+      const explicitTier = presetConfig?.tier ?? options.tier;
       const effectivePolicy =
-        options.policy ?? (explicitTier ? undefined : assessed.recommendedPolicy);
+        presetConfig?.policy ??
+        options.policy ??
+        (explicitTier ? undefined : assessed.recommendedPolicy);
       task = this.planner.createTask({
         ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
         title,
         problem,
         ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.preset ? { preset: options.preset } : {}),
         tier: explicitTier ?? assessed.recommendedTier,
         ...(effectivePolicy ? { policy: effectivePolicy } : {}),
         ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
         autoCreated: options.autoCreated ?? false,
-        routeReason: options.routeReason ?? assessed.routeReason,
+        routeReason: presetConfig?.routeReason ?? options.routeReason ?? assessed.routeReason,
         ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
         ...(options.overrideBinding ? { binding: options.overrideBinding } : {}),
       });
       this.checkpoints.saveCheckpoint(task.id, {
         stage: 'intent',
         nextAction:
-          task.policy.planMode === 'formal'
+          presetConfig?.spec.initialNextAction ??
+          (task.policy.planMode === 'formal'
             ? 'Explore context, draft 4-section plan, align tradeoffs, and approve before executing.'
             : task.policy.planMode === 'light'
               ? 'Outline steps, execute cleanly, and verify before completing.'
-              : 'Execute directly in background and summarize result.',
+              : 'Execute directly in background and summarize result.'),
         contextSummary: task.routeReason ?? problem,
       });
     }

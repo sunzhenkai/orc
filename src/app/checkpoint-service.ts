@@ -1,7 +1,9 @@
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
+  buildTaskPresetSystemDirective,
   formatBinding,
   formatTaskPolicyCompact,
+  resolveEffectivePhaseGate,
   type Subtask,
   type Task,
   type TaskCheckpoint,
@@ -89,11 +91,19 @@ export class CheckpointService {
     const todos = this.todos.getTree('task', task.id);
 
     const allowedNext = this.planner.getAllowedNextStatuses(task.id);
+    const hasApprovedPlan = plan?.status === 'approved';
+    const effectiveGate = resolveEffectivePhaseGate(task, { hasApprovedPlan });
+    const presetTag = task.policy.preset ? ` | Preset: $${task.policy.preset}` : '';
+    const gateTag = effectiveGate !== 'none' ? ` | Phase Gate: ${effectiveGate} (workspace read-only)` : '';
     const lines: string[] = [
       `# Breakpoint Resume Snapshot: ${task.code} — ${task.title}`,
-      `Status: ${task.status} | Tier: ${task.tier} | Policy: ${formatTaskPolicyCompact(task.policy)}${task.autoCreated ? ' | Auto-tracked' : ''} | CWD: ${task.cwd}`,
+      `Status: ${task.status} | Tier: ${task.tier}${presetTag}${gateTag} | Policy: ${formatTaskPolicyCompact(task.policy)}${task.autoCreated ? ' | Auto-tracked' : ''} | CWD: ${task.cwd}`,
       `Allowed Next Statuses: ${allowedNext.join(', ') || '(terminal)'}`,
     ];
+    const presetDirective = buildTaskPresetSystemDirective(task, { hasApprovedPlan });
+    if (presetDirective) {
+      lines.push('', presetDirective);
+    }
     if (task.routeReason) {
       lines.push(`Route Rationale: ${task.routeReason}`);
     }

@@ -10,9 +10,12 @@ import {
   canTransitionTask,
   DEFAULT_UI_PREFERENCES,
   evaluateTaskTransition,
+  formatTaskPolicyCompact,
   getAllowedNextStatuses,
+  getTaskLaunchPreset,
   inferTierFromPolicy,
   normalizePermissionMode,
+  resolvePresetLaunchConfig,
   resolveTaskPolicy,
   resolveTaskQueryFromList,
   searchTaskCandidates,
@@ -25,6 +28,7 @@ import {
   type TaskExecutionPolicy,
   type TaskExecutionPolicyPatch,
   type TaskPlan,
+  type TaskPreset,
   type TaskQueryResolution,
   type TaskSearchMatch,
   type TaskStatus,
@@ -63,6 +67,7 @@ export interface CreateTaskOptions {
   readonly title: string;
   readonly problem: string;
   readonly cwd?: string;
+  readonly preset?: TaskPreset;
   readonly tier?: TaskTier;
   readonly policy?: Partial<TaskExecutionPolicy>;
   readonly permissionMode?: PermissionMode;
@@ -127,11 +132,21 @@ export class PlannerService {
   createTask(options: CreateTaskOptions): Task {
     const domain = this.domains.resolve(options.domainSlug);
     const cwd = this.domains.resolveCwd(domain, options.cwd);
+    const resolvedPreset = options.preset
+      ? resolvePresetLaunchConfig(options.preset, {
+          ...(options.tier ? { tier: options.tier } : {}),
+          ...(options.policy ? { policy: options.policy } : {}),
+          ...(options.routeReason ? { routeReason: options.routeReason } : {}),
+        })
+      : undefined;
     const tier =
+      resolvedPreset?.tier ??
       options.tier ??
       (options.policy
         ? inferTierFromPolicy(resolveTaskPolicy('medium', options.policy))
         : 'medium');
+    const effectivePolicy = resolvedPreset?.policy ?? options.policy;
+    const effectiveRouteReason = resolvedPreset?.routeReason ?? options.routeReason;
     const permissionMode =
       options.permissionMode ?? options.binding?.permissionMode ?? this.resolveDefaultPermissionMode();
     return this.store.createTask({
@@ -141,10 +156,10 @@ export class PlannerService {
       problem: options.problem.trim(),
       cwd,
       tier,
-      ...(options.policy ? { policy: options.policy } : {}),
+      ...(effectivePolicy ? { policy: effectivePolicy } : {}),
       permissionMode,
       ...(options.autoCreated !== undefined ? { autoCreated: options.autoCreated } : {}),
-      ...(options.routeReason ? { routeReason: options.routeReason } : {}),
+      ...(effectiveRouteReason ? { routeReason: effectiveRouteReason } : {}),
       ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
       ...(options.binding ? { orchestratorBinding: options.binding } : {}),
     });
@@ -318,23 +333,51 @@ export class PlannerService {
       patch.planMode !== undefined ||
       patch.executionMode !== undefined ||
       patch.verificationMode !== undefined ||
-      patch.requireExplore !== undefined;
+      patch.requireExplore !== undefined ||
+      patch.preset !== undefined ||
+      patch.phaseGate !== undefined;
 
-    const basePolicy = patch.tier ? TASK_TIER_PRESETS[patch.tier] : task.policy;
+    const presetSpec = patch.preset ? getTaskLaunchPreset(patch.preset) : undefined;
+    const basePolicy = patch.tier
+      ? TASK_TIER_PRESETS[patch.tier]
+      : presetSpec
+        ? presetSpec.policy
+        : task.policy;
+    const nextPlanMode = patch.planMode ?? basePolicy.planMode;
+    const nextExecutionMode = patch.executionMode ?? basePolicy.executionMode;
+    const nextVerificationMode = patch.verificationMode ?? basePolicy.verificationMode;
+    const nextRequireExplore =
+      patch.requireExplore !== undefined ? patch.requireExplore : basePolicy.requireExplore;
+    const nextPreset =
+      patch.preset === null ? undefined : (patch.preset ?? task.policy.preset);
+
+    const rawNextPhaseGate =
+      patch.phaseGate !== undefined
+        ? patch.phaseGate
+        : presetSpec
+          ? presetSpec.policy.phaseGate
+          : task.policy.phaseGate === 'plan_approval' && nextPlanMode !== 'formal'
+            ? 'none'
+            : task.policy.phaseGate;
+
     const nextPolicy: TaskExecutionPolicy = {
-      planMode: patch.planMode ?? basePolicy.planMode,
-      executionMode: patch.executionMode ?? basePolicy.executionMode,
-      verificationMode: patch.verificationMode ?? basePolicy.verificationMode,
-      ...(patch.requireExplore !== undefined
-        ? patch.requireExplore
-          ? { requireExplore: true }
-          : {}
-        : basePolicy.requireExplore
-          ? { requireExplore: true }
-          : {}),
+      planMode: nextPlanMode,
+      executionMode: nextExecutionMode,
+      verificationMode: nextVerificationMode,
+      ...(nextRequireExplore ? { requireExplore: true } : {}),
+      ...(nextPreset ? { preset: nextPreset } : {}),
+      ...(rawNextPhaseGate && rawNextPhaseGate !== 'none' ? { phaseGate: rawNextPhaseGate } : {}),
     };
     const nextTier: TaskTier =
-      patch.tier ?? (hasDimensionPatch ? inferTierFromPolicy(nextPolicy) : task.tier);
+      patch.tier ??
+      (presetSpec &&
+      patch.planMode === undefined &&
+      patch.executionMode === undefined &&
+      patch.verificationMode === undefined
+        ? presetSpec.tier
+        : hasDimensionPatch
+          ? inferTierFromPolicy(nextPolicy)
+          : task.tier);
 
     const updated = this.store.updateTask(task.id, {
       tier: nextTier,
@@ -350,7 +393,7 @@ export class PlannerService {
       toTier: updated.tier,
       reason:
         options.reason?.trim() ||
-        `Policy updated: ${task.tier} -> ${updated.tier} (${nextPolicy.planMode}/${nextPolicy.executionMode}/${nextPolicy.verificationMode})`,
+        `Policy updated: ${task.tier} -> ${updated.tier} (${formatTaskPolicyCompact(nextPolicy)})`,
       actor: options.actor ?? 'system',
     });
 

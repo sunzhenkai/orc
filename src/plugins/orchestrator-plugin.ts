@@ -13,11 +13,15 @@ import {
   parseBindingSpec,
   parseExecutionModeStrict,
   parsePlanModeStrict,
+  parseTaskPhaseGateStrict,
+  parseTaskPresetStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
   parseVerificationModeStrict,
   TASK_EXECUTION_MODES,
+  TASK_PHASE_GATES,
   TASK_PLAN_MODES,
+  TASK_PRESETS,
   TASK_STATUSES,
   TASK_TIERS,
   TASK_VERIFICATION_MODES,
@@ -75,7 +79,7 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     '  - Call `orch_delegate_role` (`designer` / `fixer`, supports `background: true`) for scoped UI/UX or coding execution, and `orch_check_delegations` (`wait: true`) to collect parallel background results.',
     '- **Intelligent Dynamic Task Planning & Unified State Machine** (never force a rigid one-size-fits-all ceremony):',
     '  - Every task shares ONE validated 12-state machine (`draft → exploring → planning → plan_ready → approved → running → verifying → completed`, plus `paused` / `blocked` / `failed` / `cancelled`) governed by 3 orthogonal policy axes: `planMode` (`none` | `light` | `formal`), `executionMode` (`direct` | `dag`), and `verificationMode` (`quick` | `strict`).',
-    '  - Presets (`simple`=`none/direct/quick`, `medium`=`light/direct/strict`, `complex`=`formal/dag/strict`) are starting defaults & display labels—NOT rigid cages. Mix dimensions freely and call `orch_update_task_policy` mid-flight whenever new evidence warrants upgrading (e.g. simple → complex) or simplifying (e.g. complex → simple).',
+    '  - Presets (`simple`=`none/direct/quick`, `medium`=`light/direct/strict`, `complex`=`formal/dag/strict`) are starting defaults & display labels—NOT rigid cages. Mix dimensions freely and call `orch_update_task_policy` mid-flight whenever new evidence warrants upgrading (e.g. simple → complex) or simplifying (e.g. complex → simple). Task launch presets (`$ship`, `$shape`, `$fix`, `$epic`, `$research`) may also enable a workspace write phase gate (`intent_confirm`, `plan_approval`, `readonly_only`); unlock `intent_confirm` via `orch_update_task_policy({ phaseGate: "none", ... })` once the user confirms direction.',
     '  - Long-horizon/multi-step requests are auto-created and tracked automatically in Orchestrator mode; if an initial policy is too heavy or too light, adjust it immediately via `orch_update_task_policy` (or cancel via `orch_transition_task` if purely conversational).',
     '- **Non-blocking Parallel Background Tasks & Human-Readable Handoffs**: When the user asks for multiple independent tasks (or wants work done without blocking the main Orchestrator deck), call `orch_dispatch_task` once per independent task to launch concurrent background tasks on isolated task sessions and return immediately. Note that a single background conversational turn ending moves a task to `verifying` (awaiting disposition) rather than auto-completing it unless `orch_complete_task` is explicitly called. Inspect pending/recent human summaries via `orch_list_handoffs`, fetch detailed results or bounded transcripts on demand via `orch_get_task_result`, acknowledge handled reports via `orch_ack_handoff`, or inspect/await running tasks via `orch_check_tasks`.',
     '- **Own structured multi-step tasks autonomously**:',
@@ -275,6 +279,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
           properties: {
             title: { type: 'string', description: 'Concise imperative task title' },
             problem: { type: 'string', description: 'Problem statement, context, and goal' },
+            preset: {
+              type: 'string',
+              enum: [...TASK_PRESETS],
+              description: 'Optional task launch preset: ship | shape | fix | epic | research',
+            },
             tier: {
               type: 'string',
               enum: [...TASK_TIERS],
@@ -299,6 +308,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               type: 'boolean',
               description: 'Set true when codebase reconnaissance or root-cause diagnosis should run first',
             },
+            phaseGate: {
+              type: 'string',
+              enum: [...TASK_PHASE_GATES],
+              description: 'Optional workspace write gate: none | intent_confirm | plan_approval | readonly_only',
+            },
             routeReason: { type: 'string', description: 'Short rationale for chosen policy' },
             criterion: { type: 'string', description: 'Concrete checkable acceptance criterion' },
             confirmedIntent: { type: 'string', description: 'Aligned user intent summary' },
@@ -313,6 +327,10 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             if (!title || !problem) {
               return { content: 'Both title and problem are required.', isError: true };
             }
+            const preset =
+              typeof args['preset'] === 'string' && args['preset'].trim()
+                ? parseTaskPresetStrict(args['preset'])
+                : undefined;
             const tier =
               typeof args['tier'] === 'string' && args['tier'].trim()
                 ? parseTaskTierStrict(args['tier'])
@@ -330,12 +348,16 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               ...(typeof args['requireExplore'] === 'boolean'
                 ? { requireExplore: args['requireExplore'] }
                 : {}),
+              ...(typeof args['phaseGate'] === 'string' && args['phaseGate'].trim()
+                ? { phaseGate: parseTaskPhaseGateStrict(args['phaseGate']) }
+                : {}),
             };
             const hasPolicyPatch = Object.keys(policyPatch).length > 0;
             const task = app.planner.createTask({
               domainSlug: ctx.domainSlug,
               title,
               problem,
+              ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
               ...(hasPolicyPatch ? { policy: policyPatch } : {}),
               permissionMode: ctx.permissionMode,
@@ -391,6 +413,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
           type: 'object',
           properties: {
             taskRef: { type: 'string', description: 'Optional task code/id (defaults to active task)' },
+            preset: {
+              type: 'string',
+              enum: [...TASK_PRESETS],
+              description: 'Optional launch preset to apply: ship | shape | fix | epic | research',
+            },
             tier: {
               type: 'string',
               enum: [...TASK_TIERS],
@@ -400,6 +427,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             executionMode: { type: 'string', enum: [...TASK_EXECUTION_MODES] },
             verificationMode: { type: 'string', enum: [...TASK_VERIFICATION_MODES] },
             requireExplore: { type: 'boolean' },
+            phaseGate: {
+              type: 'string',
+              enum: [...TASK_PHASE_GATES],
+              description:
+                'Update workspace write phase gate: none (unlock execution) | intent_confirm | plan_approval | readonly_only',
+            },
             reason: { type: 'string', description: 'Evidence-based reason for adjusting the route' },
           },
         },
@@ -407,6 +440,9 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
           try {
             const ref = resolveTargetTaskRef(ctx, args['taskRef']);
             const patch = {
+              ...(typeof args['preset'] === 'string' && args['preset'].trim()
+                ? { preset: parseTaskPresetStrict(args['preset']) }
+                : {}),
               ...(typeof args['tier'] === 'string' && args['tier'].trim()
                 ? { tier: parseTaskTierStrict(args['tier']) }
                 : {}),
@@ -421,6 +457,9 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 : {}),
               ...(typeof args['requireExplore'] === 'boolean'
                 ? { requireExplore: args['requireExplore'] }
+                : {}),
+              ...(typeof args['phaseGate'] === 'string' && args['phaseGate'].trim()
+                ? { phaseGate: parseTaskPhaseGateStrict(args['phaseGate']) }
                 : {}),
             };
             const updated = app.planner.updateTaskPolicy(ref, patch, {
@@ -1325,6 +1364,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             },
             title: { type: 'string', description: 'Concise imperative task title (for new tasks)' },
             prompt: { type: 'string', description: 'Executable task prompt/instruction' },
+            preset: {
+              type: 'string',
+              enum: [...TASK_PRESETS],
+              description: 'Optional task launch preset: ship | shape | fix | epic | research',
+            },
             tier: {
               type: 'string',
               enum: [...TASK_TIERS],
@@ -1348,6 +1392,10 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               typeof args['title'] === 'string' && args['title'].trim()
                 ? args['title'].trim()
                 : undefined;
+            const preset =
+              typeof args['preset'] === 'string' && args['preset'].trim()
+                ? parseTaskPresetStrict(args['preset'])
+                : undefined;
             const tier =
               typeof args['tier'] === 'string' && args['tier'].trim()
                 ? parseTaskTierStrict(args['tier'])
@@ -1362,6 +1410,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               input: prompt,
               displayInput: prompt,
               cwd,
+              ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
               permissionMode: ctx.permissionMode,
               ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),

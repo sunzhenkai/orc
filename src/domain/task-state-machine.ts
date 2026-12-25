@@ -12,6 +12,17 @@ export type TaskExecutionMode = (typeof TASK_EXECUTION_MODES)[number];
 export const TASK_VERIFICATION_MODES = ['quick', 'strict'] as const;
 export type TaskVerificationMode = (typeof TASK_VERIFICATION_MODES)[number];
 
+export const TASK_PRESETS = ['ship', 'shape', 'fix', 'epic', 'research'] as const;
+export type TaskPreset = (typeof TASK_PRESETS)[number];
+
+export const TASK_PHASE_GATES = [
+  'none',
+  'intent_confirm',
+  'plan_approval',
+  'readonly_only',
+] as const;
+export type TaskPhaseGate = (typeof TASK_PHASE_GATES)[number];
+
 export const TASK_STATUSES = [
   'draft',
   'exploring',
@@ -49,14 +60,18 @@ export interface TaskExecutionPolicy {
   readonly executionMode: TaskExecutionMode;
   readonly verificationMode: TaskVerificationMode;
   readonly requireExplore?: boolean;
+  readonly preset?: TaskPreset;
+  readonly phaseGate?: TaskPhaseGate;
 }
 
 export interface TaskExecutionPolicyPatch {
   readonly tier?: TaskTier;
+  readonly preset?: TaskPreset | null;
   readonly planMode?: TaskPlanMode;
   readonly executionMode?: TaskExecutionMode;
   readonly verificationMode?: TaskVerificationMode;
   readonly requireExplore?: boolean;
+  readonly phaseGate?: TaskPhaseGate;
 }
 
 export interface TaskTransitionRecord {
@@ -114,6 +129,14 @@ export function isTaskVerificationMode(value: unknown): value is TaskVerificatio
   );
 }
 
+export function isTaskPreset(value: unknown): value is TaskPreset {
+  return typeof value === 'string' && (TASK_PRESETS as readonly string[]).includes(value);
+}
+
+export function isTaskPhaseGate(value: unknown): value is TaskPhaseGate {
+  return typeof value === 'string' && (TASK_PHASE_GATES as readonly string[]).includes(value);
+}
+
 export function normalizeTaskTier(raw: unknown, fallback: TaskTier = DEFAULT_TASK_TIER): TaskTier {
   if (typeof raw !== 'string') return fallback;
   const cleaned = raw.trim().toLowerCase();
@@ -168,6 +191,26 @@ export function parseVerificationModeStrict(raw: string): TaskVerificationMode {
   return cleaned;
 }
 
+export function parseTaskPresetStrict(raw: string): TaskPreset {
+  const cleaned = raw.trim().toLowerCase();
+  if (!isTaskPreset(cleaned)) {
+    throw new Error(
+      `Invalid task preset '${raw}'. Expected one of: ${TASK_PRESETS.join(', ')}.`,
+    );
+  }
+  return cleaned;
+}
+
+export function parseTaskPhaseGateStrict(raw: string): TaskPhaseGate {
+  const cleaned = raw.trim().toLowerCase();
+  if (!isTaskPhaseGate(cleaned)) {
+    throw new Error(
+      `Invalid phaseGate '${raw}'. Expected one of: ${TASK_PHASE_GATES.join(', ')}.`,
+    );
+  }
+  return cleaned;
+}
+
 /**
  * Resolves a complete TaskExecutionPolicy from a base tier preset plus optional per-dimension overrides.
  */
@@ -180,11 +223,15 @@ export function resolveTaskPolicy(
   const executionMode = overrides?.executionMode ?? base.executionMode;
   const verificationMode = overrides?.verificationMode ?? base.verificationMode;
   const requireExplore = overrides?.requireExplore ?? base.requireExplore;
+  const preset = overrides?.preset ?? base.preset;
+  const phaseGate = overrides?.phaseGate ?? base.phaseGate;
   return {
     planMode,
     executionMode,
     verificationMode,
     ...(requireExplore ? { requireExplore: true } : {}),
+    ...(preset ? { preset } : {}),
+    ...(phaseGate && phaseGate !== 'none' ? { phaseGate } : {}),
   };
 }
 
@@ -196,6 +243,7 @@ export function normalizeStoredTaskPolicy(
     return resolveTaskPolicy(tier);
   }
   const obj = raw as Record<string, unknown>;
+  const rawPhaseGate = isTaskPhaseGate(obj['phaseGate']) ? obj['phaseGate'] : undefined;
   return resolveTaskPolicy(tier, {
     ...(isTaskPlanMode(obj['planMode']) ? { planMode: obj['planMode'] } : {}),
     ...(isTaskExecutionMode(obj['executionMode']) ? { executionMode: obj['executionMode'] } : {}),
@@ -203,7 +251,38 @@ export function normalizeStoredTaskPolicy(
       ? { verificationMode: obj['verificationMode'] }
       : {}),
     ...(typeof obj['requireExplore'] === 'boolean' ? { requireExplore: obj['requireExplore'] } : {}),
+    ...(isTaskPreset(obj['preset']) ? { preset: obj['preset'] } : {}),
+    ...(rawPhaseGate && rawPhaseGate !== 'none' ? { phaseGate: rawPhaseGate } : {}),
   });
+}
+
+export function resolveEffectivePhaseGate(
+  task: Pick<Task, 'status' | 'policy'>,
+  ctx?: { readonly hasApprovedPlan?: boolean },
+): TaskPhaseGate {
+  const gate = task.policy.phaseGate ?? 'none';
+  if (gate === 'readonly_only') return 'readonly_only';
+  if (gate === 'intent_confirm') return 'intent_confirm';
+  if (gate === 'plan_approval') {
+    if (
+      ctx?.hasApprovedPlan ||
+      task.status === 'approved' ||
+      task.status === 'running' ||
+      task.status === 'verifying' ||
+      task.status === 'completed'
+    ) {
+      return 'none';
+    }
+    return 'plan_approval';
+  }
+  return 'none';
+}
+
+export function isTaskWorkspaceWriteGated(
+  task: Pick<Task, 'status' | 'policy'>,
+  ctx?: { readonly hasApprovedPlan?: boolean },
+): boolean {
+  return resolveEffectivePhaseGate(task, ctx) !== 'none';
 }
 
 /**
@@ -227,7 +306,15 @@ export function inferTierFromPolicy(policy: TaskExecutionPolicy): TaskTier {
 export function formatTaskPolicyCompact(policy?: Partial<TaskExecutionPolicy>): string {
   const normalized = normalizeStoredTaskPolicy(policy, DEFAULT_TASK_TIER);
   const explore = normalized.requireExplore ? '+explore' : '';
-  return `${normalized.planMode}/${normalized.executionMode}/${normalized.verificationMode}${explore}`;
+  const gate =
+    normalized.phaseGate === 'intent_confirm'
+      ? '+intent-gate'
+      : normalized.phaseGate === 'plan_approval'
+        ? '+plan-gate'
+        : normalized.phaseGate === 'readonly_only'
+          ? '+ro'
+          : '';
+  return `${normalized.planMode}/${normalized.executionMode}/${normalized.verificationMode}${explore}${gate}`;
 }
 
 /**
@@ -298,7 +385,7 @@ export function checkpointStageToTaskStatus(stage: TaskLifecycleStage): TaskStat
  */
 export const VALID_TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
   draft: ['exploring', 'planning', 'running', 'paused', 'blocked', 'cancelled'],
-  exploring: ['planning', 'running', 'paused', 'blocked', 'failed', 'cancelled'],
+  exploring: ['planning', 'running', 'verifying', 'completed', 'paused', 'blocked', 'failed', 'cancelled'],
   planning: ['exploring', 'plan_ready', 'approved', 'running', 'paused', 'blocked', 'failed', 'cancelled'],
   plan_ready: ['exploring', 'planning', 'approved', 'paused', 'blocked', 'cancelled'],
   approved: ['exploring', 'planning', 'running', 'paused', 'blocked', 'cancelled'],
@@ -352,9 +439,27 @@ export function evaluateTaskTransition(
     };
   }
 
-  // Gate 1: Entering 'running' requires formal plan approval when planMode is 'formal',
-  // OR when an explicit draft 4-section plan is currently waiting in 'plan_ready'.
+  // Gate 1: Entering 'running' requires active phase gates to be cleared (readonly_only /
+  // intent_confirm / formal plan approval), and blocks bypassing a pending draft plan.
   if (to === 'running') {
+    if (task.policy.phaseGate === 'readonly_only') {
+      return {
+        allowed: false,
+        reason:
+          "Policy enforces read-only research mode (phaseGate=readonly_only); cannot enter 'running'.",
+        suggestion:
+          "Complete research from 'exploring'/'verifying', or unlock execution via orch_update_task_policy (phaseGate='none').",
+      };
+    }
+    if (task.policy.phaseGate === 'intent_confirm') {
+      return {
+        allowed: false,
+        reason:
+          "Policy requires intent alignment and user confirmation (phaseGate=intent_confirm) before entering 'running'.",
+        suggestion:
+          "Align intent and options with the user first, then unlock via orch_update_task_policy (phaseGate='none') before transitioning to 'running'.",
+      };
+    }
     if (task.policy.planMode === 'formal' && !ctx.hasApprovedPlan) {
       return {
         allowed: false,
@@ -387,7 +492,7 @@ export function evaluateTaskTransition(
       ctx.hasVerificationEvidence || (task.verificationSummary && task.verificationSummary.trim().length > 0),
     );
     if (task.policy.verificationMode === 'strict') {
-      if (task.status === 'running') {
+      if (task.status === 'running' || task.status === 'exploring') {
         if (ctx.allowAutoVerifyStep && hasEvidence) {
           return { allowed: true, impliedIntermediateStatus: 'verifying' };
         }
@@ -438,6 +543,7 @@ export function buildDynamicStageRail(
   subtasks: readonly Subtask[],
 ): readonly DynamicStageNode[] {
   const doneSubs = subtasks.filter((s) => s.status === 'completed' || s.status === 'skipped').length;
+  const isReadonlyResearch = task.policy.phaseGate === 'readonly_only';
   const includeExplore = Boolean(task.policy.requireExplore || task.status === 'exploring');
   const includePlan = Boolean(
     task.policy.planMode !== 'none' ||
@@ -452,6 +558,7 @@ export function buildDynamicStageRail(
       task.status === 'plan_ready' ||
       task.status === 'approved',
   );
+  const includeRun = !isReadonlyResearch || subtasks.length > 0 || task.status === 'running';
   const includeVerify = Boolean(
     task.policy.verificationMode === 'strict' || task.status === 'verifying',
   );
@@ -460,7 +567,8 @@ export function buildDynamicStageRail(
     { id: 'draft', label: 'Draft' },
   ];
   if (includeExplore) {
-    nodes.push({ id: 'explore', label: 'Explore' });
+    const exploreLabel = task.policy.phaseGate === 'intent_confirm' ? 'Align' : 'Explore';
+    nodes.push({ id: 'explore', label: exploreLabel });
   }
   if (includePlan) {
     const planLabel = plan
@@ -473,13 +581,15 @@ export function buildDynamicStageRail(
   if (includeApprove) {
     nodes.push({ id: 'approve', label: 'Approved' });
   }
-  const runLabel =
-    subtasks.length > 0
-      ? `DAG ${doneSubs}/${subtasks.length}`
-      : task.policy.executionMode === 'dag'
-        ? 'Split/Run'
-        : 'Run';
-  nodes.push({ id: 'run', label: runLabel });
+  if (includeRun) {
+    const runLabel =
+      subtasks.length > 0
+        ? `DAG ${doneSubs}/${subtasks.length}`
+        : task.policy.executionMode === 'dag'
+          ? 'Split/Run'
+          : 'Run';
+    nodes.push({ id: 'run', label: runLabel });
+  }
   if (includeVerify) {
     nodes.push({ id: 'verify', label: 'Verify' });
   }
@@ -490,18 +600,22 @@ export function buildDynamicStageRail(
       case 'completed':
         return 'done';
       case 'verifying':
-        return includeVerify ? 'verify' : 'run';
+        return includeVerify ? 'verify' : includeRun ? 'run' : includeExplore ? 'explore' : 'draft';
       case 'running':
       case 'paused':
       case 'failed':
       case 'blocked':
-        return subtasks.length > 0 || task.status === 'running' || task.status === 'failed'
+        return includeRun && (subtasks.length > 0 || task.status === 'running' || task.status === 'failed')
           ? 'run'
           : plan && plan.status !== 'approved'
             ? 'plan'
-            : 'run';
+            : includeRun
+              ? 'run'
+              : includeExplore
+                ? 'explore'
+                : 'draft';
       case 'approved':
-        return includeApprove ? 'approve' : 'run';
+        return includeApprove ? 'approve' : includeRun ? 'run' : 'draft';
       case 'plan_ready':
       case 'planning':
         return includePlan ? 'plan' : 'draft';
