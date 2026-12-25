@@ -192,6 +192,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
         apiKey: 'unit-test-key',
       });
       app.agents.setDefaultHarnessKind('native');
+      app.updateUiPreferences({ workMode: 'chat' });
 
       const term = new MemoryTerminal(120, 36);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });

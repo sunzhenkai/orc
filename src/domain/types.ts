@@ -161,7 +161,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   injectWorkspaceContext: true,
   expandDetails: false,
   llmHarnessKind: 'native',
-  workMode: 'chat',
+  workMode: 'orchestrator',
   lastBoardTab: 'tasks',
   autoTrackOrchestratorTasks: true,
   showTaskSidebar: true,

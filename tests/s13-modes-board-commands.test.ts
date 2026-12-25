@@ -82,13 +82,14 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
     const app1 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
       // Seed multiple domains, chat sessions & tasks that USED to flood Quick Switcher
-      app1.chat.createChatSession({ domainSlug: 'personal', title: 'commit & push' });
+      const chatSession = app1.chat.createChatSession({ domainSlug: 'personal', title: 'commit & push' });
       app1.planner.createTask({ domainSlug: 'personal', title: 'Seeded Task', problem: 'Testing' });
 
       const term = new MemoryTerminal(124, 36);
       const ctrl = new OrcTuiController(app1, { cwd: dir, terminal: term });
-      // D-4: First launch defaults to Chat mode
-      expect(ctrl.getConversationMode()).toBe('chat');
+      // First launch defaults to Orchestrator mode
+      expect(ctrl.getConversationMode()).toBe('orchestrator');
+      expect(app1.getUiPreferences().workMode).toBe('orchestrator');
 
       let capturedModal: FuzzyPickerModal<unknown> | undefined;
       const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
@@ -114,20 +115,30 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(switcherText).not.toContain('Seeded Task');
 
       ctrl.tui.hideOverlay();
-      await ctrl.handleSubmit('$switch orchestrator');
-      expect(ctrl.getConversationMode()).toBe('orchestrator');
-      expect(app1.getUiPreferences().workMode).toBe('orchestrator');
+      // Resuming an explicit chat session enters Chat mode even while default workMode is Orchestrator
+      const termChatResume = new MemoryTerminal(124, 36);
+      const ctrlChatResume = new OrcTuiController(app1, {
+        cwd: dir,
+        sessionId: chatSession.id,
+        terminal: termChatResume,
+      });
+      expect(ctrlChatResume.getConversationMode()).toBe('chat');
+      ctrlChatResume.stop();
+
+      await ctrl.handleSubmit('$switch chat');
+      expect(ctrl.getConversationMode()).toBe('chat');
+      expect(app1.getUiPreferences().workMode).toBe('chat');
       ctrl.stop();
     } finally {
       await app1.close();
     }
 
-    // Restarting orc remembers last mode ('orchestrator')
+    // Restarting orc remembers last mode ('chat')
     const app2 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
       const term2 = new MemoryTerminal(124, 36);
       const ctrl2 = new OrcTuiController(app2, { cwd: dir, terminal: term2 });
-      expect(ctrl2.getConversationMode()).toBe('orchestrator');
+      expect(ctrl2.getConversationMode()).toBe('chat');
       ctrl2.stop();
     } finally {
       await app2.close();
@@ -303,6 +314,7 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
         },
       ]);
 
+      app.updateUiPreferences({ workMode: 'chat' });
       const term = new MemoryTerminal(124, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       let capturedBoard: BoardOverlayComponent | undefined;
