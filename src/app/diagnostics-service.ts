@@ -9,7 +9,7 @@ export type DiagnosticSeverity = 'info' | 'warn' | 'error';
 
 export interface DiagnosticItem {
   readonly severity: DiagnosticSeverity;
-  readonly category: 'binding' | 'provider' | 'acp' | 'skill';
+  readonly category: 'binding' | 'provider' | 'acp' | 'skill' | 'workspace';
   readonly title: string;
   readonly detail: string;
   readonly fixHint?: string;

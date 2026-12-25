@@ -1,0 +1,117 @@
+import { TASK_LAUNCH_PRESETS } from '../domain/types.js';
+import {
+  ORC_SLASH_COMMANDS,
+  TASK_CONTEXT_SHORTHAND_COMMANDS,
+} from './tui/commands.js';
+
+export interface ParsedDollarCommand {
+  readonly raw: string;
+  readonly name: string;
+  readonly rest: string;
+}
+
+/**
+ * Parses a `$command [args]` line strictly at a whitespace boundary so prefixes like
+ * `$task-foo` or `$runnable` never collide with `$task` or `$run`, while currency literals
+ * (`$100`, `$$`) remain ordinary chat text.
+ */
+export function parseDollarCommand(raw: string): ParsedDollarCommand | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('$') || trimmed.startsWith('$$')) {
+    return null;
+  }
+  const match = /^\$([A-Za-z][A-Za-z0-9:_-]*)(?:\s+([\s\S]*))?$/u.exec(trimmed);
+  if (!match?.[1]) {
+    return null;
+  }
+  return {
+    raw: trimmed,
+    name: match[1].toLowerCase(),
+    rest: (match[2] ?? '').trim(),
+  };
+}
+
+export type CommandSurfaceSupport = 'tui_and_repl' | 'tui_only';
+
+export interface CommandParityEntry {
+  readonly name: string;
+  readonly surface: CommandSurfaceSupport;
+  readonly aliases?: readonly string[];
+  readonly tuiOnlyAlternative?: string;
+}
+
+export const TUI_ONLY_COMMAND_ALTERNATIVES: Readonly<Record<string, string>> = {
+  switch:
+    'Interactive work-mode switcher is TUI-only (launch `orc` in a TTY without `--plain`). In plain REPL, use `$task use` / `$task exit` to move between chat and task contexts.',
+  board:
+    'Interactive Mission Board overlay is TUI-only. In plain REPL, use `$task list`, `$task archives`, or `$logs`.',
+  sidebar:
+    'Task Sidebar layout is TUI-only. In plain REPL, use `$task list` and `$task use <code|query>`.',
+  clear:
+    'Interactive feed clearing is TUI-only (your terminal scrollback is unaffected in plain REPL).',
+  expand:
+    'Detail card expansion is TUI-only. Start plain REPL with `--thinking` to print reasoning output.',
+};
+
+export const TUI_ONLY_COMMAND_SET: ReadonlySet<string> = new Set(
+  Object.keys(TUI_ONLY_COMMAND_ALTERNATIVES),
+);
+
+/**
+ * Canonical compatibility aliases shared by TUI and plain REPL.
+ */
+export const COMMAND_ALIASES: Readonly<Record<string, string>> = {
+  quit: 'exit',
+  perm: 'permission',
+  sessions: 'session',
+  use: 'session',
+  agents: 'agent',
+  discover: 'agent',
+  probe: 'agent',
+  presets: 'preset',
+  roles: 'role',
+  senv: 'provider',
+};
+
+/**
+ * Canonical parity table derived from `ORC_SLASH_COMMANDS`, explicitly classifying
+ * every top-level `$` command as either supported in both TUI & plain REPL or TUI-only.
+ */
+export const COMMAND_PARITY_TABLE: readonly CommandParityEntry[] = ORC_SLASH_COMMANDS.map((cmd) => {
+  const aliases = Object.entries(COMMAND_ALIASES)
+    .filter(([, target]) => target === cmd.name)
+    .map(([alias]) => alias);
+  const tuiOnlyAlternative = TUI_ONLY_COMMAND_ALTERNATIVES[cmd.name];
+  return {
+    name: cmd.name,
+    surface: tuiOnlyAlternative ? 'tui_only' : 'tui_and_repl',
+    ...(aliases.length > 0 ? { aliases } : {}),
+    ...(tuiOnlyAlternative ? { tuiOnlyAlternative } : {}),
+  };
+});
+
+export const TASK_LAUNCH_PRESET_COMMAND_SET: ReadonlySet<string> = new Set(
+  TASK_LAUNCH_PRESETS.map((p) => p.command),
+);
+
+export const TASK_SHORTHAND_COMMAND_SET: ReadonlySet<string> = new Set(
+  TASK_CONTEXT_SHORTHAND_COMMANDS.map((c) => c.name),
+);
+
+export const KNOWN_DOLLAR_COMMAND_SET: ReadonlySet<string> = new Set([
+  ...COMMAND_PARITY_TABLE.map((c) => c.name),
+  ...Object.keys(COMMAND_ALIASES),
+  ...TASK_LAUNCH_PRESET_COMMAND_SET,
+  ...TASK_SHORTHAND_COMMAND_SET,
+]);
+
+export function getTuiOnlyCommandHint(name: string): string | undefined {
+  return TUI_ONLY_COMMAND_ALTERNATIVES[name.trim().toLowerCase()];
+}
+
+export function isKnownDollarCommand(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower.startsWith('tpl:') && lower.length > 4) return true;
+  return KNOWN_DOLLAR_COMMAND_SET.has(lower);
+}

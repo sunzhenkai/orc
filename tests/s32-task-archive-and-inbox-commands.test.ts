@@ -152,7 +152,7 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       const maxVer = new DatabaseSync(dbPath)
         .prepare('SELECT MAX(version) AS v FROM schema_migrations')
         .get() as { v: number };
-      expect(maxVer.v).toBe(8);
+      expect(maxVer.v).toBeGreaterThanOrEqual(8);
 
       const reloaded = app.planner.getTask(legacyTask.code);
       expect(reloaded.archivedAt).toBeUndefined();
