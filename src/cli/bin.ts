@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import readline from 'node:readline/promises';
 import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
@@ -7,6 +8,10 @@ import {
   ReviewDisambiguationError,
   ReviewEmptyScopeError,
 } from '../app/review-service.js';
+import {
+  formatWorkspaceInitGitignorePrompt,
+  formatWorkspaceInitReport,
+} from '../domain/orc-command.js';
 import { requireOutputMode } from '../domain/output-mode.js';
 import {
   parseReviewEngineStrict,
@@ -2786,6 +2791,65 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(`${fmt.green('Reset review preferences to defaults.')}\n`);
+      });
+    });
+
+  // ---- init ----
+  program
+    .command('init')
+    .description('Initialize workspace temporary directories (.tmp/ & .worktrees/) and configure .gitignore')
+    .option('--cwd <dir>', 'Target workspace directory (default: current directory)')
+    .option('--gitignore', 'Automatically add .tmp/ & .worktrees/ to .gitignore when inside a git repo')
+    .option('--no-gitignore', 'Do not modify .gitignore')
+    .option('-y, --yes', 'Skip interactive prompts and accept defaults (adds to .gitignore)')
+    .option('--dry-run', 'Preview planned changes without creating directories or editing .gitignore')
+    .option('--json', 'Output structured JSON result')
+    .action(async (opts, cmd) => {
+      await withApp(async (app) => {
+        const targetCwd = opts.cwd ? String(opts.cwd) : process.cwd();
+        const dryRun = Boolean(opts.dryRun);
+        const gitignoreSource = cmd.getOptionValueSource?.('gitignore');
+        const explicitGitignore = gitignoreSource === 'cli';
+        let addToGitignore = explicitGitignore ? Boolean(opts.gitignore) : true;
+
+        if (
+          !dryRun &&
+          !explicitGitignore &&
+          !opts.yes &&
+          !opts.json &&
+          Boolean(process.stdin.isTTY && process.stdout.isTTY)
+        ) {
+          const inspection = await app.workspace.inspectWorkspaceInit(targetCwd);
+          if (inspection.isGitRepo && inspection.missingGitignoreEntries.length > 0) {
+            const rl = readline.createInterface({
+              input: process.stdin,
+              output: process.stdout,
+              terminal: true,
+            });
+            try {
+              const answer = (
+                await rl.question(
+                  `${fmt.yellow(formatWorkspaceInitGitignorePrompt(inspection))} [Y/n]: `,
+                )
+              )
+                .trim()
+                .toLowerCase();
+              addToGitignore = !(answer === 'n' || answer === 'no');
+            } finally {
+              rl.close();
+            }
+          }
+        }
+
+        const result = await app.workspace.initWorkspace(targetCwd, {
+          addToGitignore,
+          dryRun,
+        });
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        process.stdout.write(`${fmt.green(formatWorkspaceInitReport(result))}\n`);
       });
     });
 

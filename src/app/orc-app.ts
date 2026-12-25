@@ -163,7 +163,7 @@ export class OrcApp {
     );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 
-    this.plugins.register(createOrcControlPlugin());
+    this.plugins.register(createOrcControlPlugin(this));
     this.plugins.register(createTodosPlugin(this.todos, this.planner));
     this.plugins.register(createOrchestratorPlugin(this));
   }

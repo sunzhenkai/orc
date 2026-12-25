@@ -1,0 +1,167 @@
+import type {
+  WorkspaceInitInspection,
+  WorkspaceInitResult,
+} from '../adapters/workspace/workspace-inspector.js';
+
+export const ORC_CONFIG_SECTIONS = [
+  'all',
+  'preferences',
+  'agents',
+  'providers',
+  'presets',
+  'roles',
+  'domains',
+  'review',
+  'workspace',
+] as const;
+
+export type OrcConfigSection = (typeof ORC_CONFIG_SECTIONS)[number];
+
+export function isOrcConfigSection(value: string): value is OrcConfigSection {
+  return (ORC_CONFIG_SECTIONS as readonly string[]).includes(value);
+}
+
+export type ParsedOrcCommand =
+  | { readonly kind: 'menu' }
+  | {
+      readonly kind: 'init';
+      /** Explicit user override: true = add, false = skip, undefined = prompt if git repo has missing entries (default add). */
+      readonly addToGitignore?: boolean;
+      readonly dryRun?: boolean;
+    }
+  | {
+      readonly kind: 'config';
+      readonly section: OrcConfigSection;
+    }
+  | {
+      readonly kind: 'prompt';
+      readonly prompt: string;
+    };
+
+/**
+ * Parses `$orc <rest>` arguments.
+ * - Empty -> interactive menu / usage
+ * - `init [--gitignore | --no-gitignore | --yes | -y | --dry-run]` -> direct workspace init
+ * - `config [section]` / `status` -> fast local config snapshot (no LLM call)
+ * - Anything else (including natural-language sentences starting with `init` or `config`) -> `$orc {prompt}`
+ */
+export function parseOrcCommandArgs(rawRest: string): ParsedOrcCommand {
+  const trimmed = rawRest.trim();
+  if (!trimmed) {
+    return { kind: 'menu' };
+  }
+
+  const tokens = trimmed.split(/\s+/u).filter(Boolean);
+  const head = (tokens[0] ?? '').toLowerCase();
+
+  if (head === 'init') {
+    let addToGitignore: boolean | undefined;
+    let dryRun = false;
+    let allKnownFlags = true;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i]!.toLowerCase();
+      if (tok === '--gitignore' || tok === '--yes' || tok === '-y') {
+        addToGitignore = true;
+      } else if (tok === '--no-gitignore') {
+        addToGitignore = false;
+      } else if (tok === '--dry-run') {
+        dryRun = true;
+      } else {
+        allKnownFlags = false;
+        break;
+      }
+    }
+    if (allKnownFlags) {
+      return {
+        kind: 'init',
+        ...(addToGitignore !== undefined ? { addToGitignore } : {}),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
+  }
+
+  if (head === 'status' && tokens.length === 1) {
+    return { kind: 'config', section: 'all' };
+  }
+
+  if (head === 'config') {
+    if (tokens.length === 1) {
+      return { kind: 'config', section: 'all' };
+    }
+    const maybeSection = (tokens[1] ?? '').toLowerCase();
+    if (tokens.length === 2 && isOrcConfigSection(maybeSection)) {
+      return { kind: 'config', section: maybeSection };
+    }
+  }
+
+  return { kind: 'prompt', prompt: trimmed };
+}
+
+export function formatWorkspaceInitReport(result: WorkspaceInitResult): string {
+  const lines: string[] = [];
+  const prefix = result.dryRun ? '[Dry Run] ' : '';
+  lines.push(`${prefix}Workspace: ${result.cwd}`);
+
+  for (const dir of result.directories) {
+    const statusLabel =
+      dir.status === 'created'
+        ? 'created'
+        : dir.status === 'would_create'
+          ? 'would create'
+          : 'exists';
+    lines.push(`  • ${dir.name}/ (${statusLabel}) — ${dir.purpose}`);
+  }
+
+  if (!result.isGitRepo) {
+    lines.push('  • Git: not inside a git repository (.gitignore skipped)');
+  } else if (result.gitignoreStatus === 'updated') {
+    lines.push(
+      `  • .gitignore: added ${result.addedGitignoreEntries.join(', ')} -> ${result.gitignorePath}`,
+    );
+  } else if (result.gitignoreStatus === 'already_ignored') {
+    lines.push(`  • .gitignore: already ignores .tmp/ and .worktrees/ (${result.gitignorePath})`);
+  } else if (result.gitignoreStatus === 'skipped') {
+    lines.push(
+      `  • .gitignore: skipped by choice (missing: ${result.missingGitignoreEntries.join(', ')})`,
+    );
+  } else if (result.gitignoreStatus === 'would_update') {
+    lines.push(
+      `  • .gitignore: would add ${result.missingGitignoreEntries.join(', ')} -> ${result.gitignorePath}`,
+    );
+  }
+
+  return lines.join('\n');
+}
+
+export function formatWorkspaceInitGitignorePrompt(
+  inspection: WorkspaceInitInspection,
+): string {
+  const entries = inspection.missingGitignoreEntries.join(', ');
+  return `Detected Git repository (${inspection.gitRoot ?? inspection.cwd}). Add ${entries} to .gitignore? (default: yes)`;
+}
+
+export function buildOrcAssistantDirective(options: {
+  readonly cwd: string;
+  readonly domainSlug: string;
+}): string {
+  return [
+    '## `$orc` Internal Management Mode',
+    `You were invoked explicitly via \`$orc\` to manage **orc itself** (workspace initialization, configuration, preferences, agents/models/providers/presets/roles/domains, or live runtime commands) for cwd \`${options.cwd}\` in domain \`${options.domainSlug}\`.`,
+    'Rules for this turn:',
+    '- Use orc\'s built-in internal MCP / plugin tools directly instead of editing unrelated project code or creating business tasks:',
+    '  1. `orc_get_state` — inspect live mode, domain, session, active task, agent/model, permission/effort/output mode, and todos.',
+    '  2. `orc_get_config` — read sanitized orc configuration (`preferences`, `agents`, `providers`, `presets`, `roles`, `domains`, `review`, `workspace`, or `all`).',
+    '  3. `orc_update_config` — update orc configuration cleanly (preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role).',
+    '  4. `orc_init_workspace` — initialize a workspace by creating `.tmp/` (temporary files) and `.worktrees/` (git worktrees); inside a git repo, `addToGitignore` defaults to `true` (pass `dryRun: true` first only if the user explicitly asked to preview or be prompted before touching `.gitignore`).',
+    '  5. `orc_exec_command` — execute any orc `$` built-in command in the live process (e.g. `$switch`, `$domain`, `$agent`, `$model`, `$preset`, `$role`, `$provider`, `$think`, `$permission`, `$output`, `$doctor`).',
+    '- Never expose plaintext API keys or secrets.',
+    '- Keep your reply concise and report concrete tool results and updated configuration values.',
+  ].join('\n');
+}
+
+export function wrapOrcPromptForTurn(
+  prompt: string,
+  options: { readonly cwd: string; readonly domainSlug: string },
+): string {
+  return `${buildOrcAssistantDirective(options)}\n\n[User $orc Request]\n${prompt.trim()}`;
+}
