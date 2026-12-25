@@ -40,7 +40,10 @@ import {
   extractShellCommandFromRequest,
   isSafeReadOnlyShellCommand,
 } from '../../domain/types.js';
-import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
+import {
+  isReadOnlyOrcPluginInvocation,
+  isReadOnlyOrcSlashCommand,
+} from '../../plugins/orc-control-plugin.js';
 import type { PluginToolTier } from '../../plugins/types.js';
 import {
   ORC_NON_INTERACTIVE_ENV_DEFAULTS,
@@ -262,9 +265,10 @@ export function buildPermissionHandler(options: {
     if (!tier) return undefined;
 
     const isReadOnlyOrcCmd =
-      resolved.toolName.toLowerCase().endsWith('orc_exec_command') &&
-      typeof resolved.inputArgs?.['command'] === 'string' &&
-      isReadOnlyOrcSlashCommand(resolved.inputArgs['command']);
+      (resolved.toolName.toLowerCase().endsWith('orc_exec_command') &&
+        typeof resolved.inputArgs?.['command'] === 'string' &&
+        isReadOnlyOrcSlashCommand(resolved.inputArgs['command'])) ||
+      isReadOnlyOrcPluginInvocation(resolved.toolName, resolved.inputArgs);
 
     if (tier === 'readonly' || tier === 'tracking' || isReadOnlyOrcCmd) {
       return 'allow';
