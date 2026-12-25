@@ -14,6 +14,7 @@ import {
 import {
   composeQuickReplySubmission,
   formatOutcomeLabelZh,
+  isGenericFollowUpBoilerplate,
   parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
 } from '../../../app/task-handoff-service.js';
@@ -273,6 +274,36 @@ function formatActionChip(
     return palette.subtle(`[`) + palette.info(text) + palette.subtle(`]`);
   }
   return palette.subtle(`[`) + palette.ink(text) + palette.subtle(`]`);
+}
+
+function normalizeForSummaryComparison(text: string): string {
+  return text.replace(/\r\n/gu, '\n').replace(/\n{3,}/gu, '\n\n').trim();
+}
+
+/**
+ * Determines whether the task's latest raw reply contains meaningful content beyond
+ * what the summary view already displays. Heuristic summaries that merely wrap a short
+ * reply in `**结论**：` (optionally followed by legacy boilerplate next-step text) are
+ * treated as identical so the redundant `完整回复` tab is suppressed.
+ */
+export function isFullReplyDistinctFromSummary(
+  fullReply: string | undefined,
+  summaryMarkdown: string,
+): boolean {
+  const normFull = normalizeForSummaryComparison(fullReply ?? '');
+  if (!normFull) return false;
+  const normSummary = normalizeForSummaryComparison(summaryMarkdown);
+  if (normSummary === normFull) return false;
+
+  let stripped = normSummary;
+  const trailingNext = /\n+\*\*(?:需关注与下一步|Next(?: Steps?)?|Pending Confirmation)\*\*\s*[:：]\s*([\s\S]+)$/iu.exec(
+    stripped,
+  );
+  if (trailingNext?.[1] && isGenericFollowUpBoilerplate(trailingNext[1])) {
+    stripped = stripped.slice(0, trailingNext.index).trim();
+  }
+  stripped = stripped.replace(/^\*\*(?:结论|Conclusion)\*\*\s*[:：]\s*/iu, '').trim();
+  return stripped !== normFull;
 }
 
 function isPrintableChar(data: string): boolean {
@@ -986,8 +1017,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     readonly activeMode: TaskInboxDetailView;
   } {
     const fullReply = this.data.fullReplyByTaskId?.get(selected.taskId)?.trim();
-    const hasDistinctFullReply = Boolean(
-      fullReply && fullReply !== selected.summaryMarkdown.trim(),
+    const hasDistinctFullReply = isFullReplyDistinctFromSummary(
+      fullReply,
+      selected.summaryMarkdown,
     );
     const contextMd = this.data.contextMarkdownByTaskId?.get(selected.taskId)?.trim();
     const hasContext = Boolean(contextMd);
@@ -1665,10 +1697,15 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     );
 
     // Build detail header with 3-view tabs, explicit shortcut hint & scroll progress
-    const durTag = selected.durationMs > 0 ? ` · ${formatDurationMs(selected.durationMs)}` : '';
+    const durTag =
+      selected.durationMs > 0
+        ? ` ${palette.subtle(`· ${formatDurationMs(selected.durationMs)}`)}`
+        : '';
     const statusBadge = `[${outcomeTag(selected)}]`;
-    const summarizedBadge = selected.digestedSessionId ? ` ${palette.emeraldPill(t('tui.inbox.summarizedPill'))}` : '';
-    const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.taskCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.taskTitle)))} ${statusBadge}${summarizedBadge} ${palette.muted(`(${selected.currentTaskStatus}${durTag})`)}`;
+    const summarizedBadge = selected.digestedSessionId
+      ? ` ${palette.subtle(`· ${t('tui.inbox.summarizedPill').trim()}`)}`
+      : '';
+    const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.taskCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.taskTitle)))} ${statusBadge}${summarizedBadge}${durTag}`;
 
     const tabSummary = t('tui.inbox.tabSummary');
     const tabFull = t('tui.inbox.tabFull');
@@ -1695,23 +1732,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               total: totalDetailLines,
             }),
           )
-        : palette.subtle(t('tui.inbox.linesCount', { count: totalDetailLines }));
+        : '';
     const isEmptyComposer = this.focusArea === 'composer' && this.editor.getText().length === 0;
-    const switchHintShort =
-      this.focusArea === 'actions'
-        ? 'Ctrl+O/e'
-        : isEmptyComposer
-          ? 'Ctrl+O/←→'
-          : 'Ctrl+O';
+    const switchHintShort = isEmptyComposer ? 'Ctrl+O/←→' : 'Ctrl+O';
     const switchHintLong = t('tui.inbox.switchHint', { keys: switchHintShort });
     const tabsInline = tabParts.join(' ');
+    const metaSuffix = lineMeta ? ` ${palette.subtle('·')} ${lineMeta}` : '';
     const detailRightFull =
       tabParts.length > 1
-        ? `${tabsInline} ${palette.muted(`(${switchHintShort})`)} ${palette.subtle('·')} ${lineMeta}`
+        ? `${tabsInline} ${palette.muted(`(${switchHintShort})`)}${metaSuffix}`
         : lineMeta;
     const detailRightCompact =
       tabParts.length > 1
-        ? `${tabsInline} ${palette.muted('(Ctrl+O)')} ${palette.subtle('·')} ${lineMeta}`
+        ? `${tabsInline} ${palette.muted('(Ctrl+O)')}${metaSuffix}`
         : lineMeta;
 
     if (tabParts.length <= 1) {

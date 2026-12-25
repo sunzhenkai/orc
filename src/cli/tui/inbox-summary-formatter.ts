@@ -1,4 +1,5 @@
 import { Markdown, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@mariozechner/pi-tui';
+import { isGenericFollowUpBoilerplate } from '../../app/task-handoff-service.js';
 import type { TaskQuickAction } from '../../domain/types.js';
 import { normalizeMarkdownForTerminal } from './markdown-utils.js';
 import { t } from '../../i18n/index.js';
@@ -616,7 +617,7 @@ export function renderInboxSummaryLines(options: {
   }
 
   const nextStepText = (byKind.get('nextStep') ?? []).join('\n').trim();
-  if (nextStepText) {
+  if (nextStepText && !isGenericFollowUpBoilerplate(nextStepText)) {
     const hasBlockMd = /(?:^|\n)\s*(?:[-*•]|\d+[.)]|```)/u.test(nextStepText);
     const bodyLines = hasBlockMd
       ? renderMarkdownBlock(nextStepText, width, 2, mdTheme)

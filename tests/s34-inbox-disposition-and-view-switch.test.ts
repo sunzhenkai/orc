@@ -15,8 +15,10 @@ import { OrcTuiController } from '../src/cli/tui/app.js';
 import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
 import {
   TaskInboxOverlayComponent,
+  isFullReplyDistinctFromSummary,
   type TaskInboxAction,
 } from '../src/cli/tui/components/task-inbox-overlay.js';
+import { normalizeMarkdownForTerminal } from '../src/cli/tui/markdown-utils.js';
 import {
   parseStructuredDispositionBullet,
   renderInboxSummaryLines,
@@ -613,6 +615,108 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       } finally {
         ctrl.stop();
       }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('eliminates inbox boilerplate nextStep, redundant header noise, duplicate Full Reply tab on short heuristic wraps, and raw file:/// URLs', async () => {
+    // 1. Markdown file:// link simplification preserves https links, #L anchors, inline code, and fenced code
+    expect(
+      normalizeMarkdownForTerminal(
+        '已将 [orc](file:///home/wii/code/repos/github/sunzhenkai/orc) 推送，详见 [app.ts](file:///tmp/app.ts#L10-L20) 与 [Docs](https://example.com)，代码 `[raw](file:///tmp/a)` 不变。',
+      ),
+    ).toBe(
+      '已将 orc 推送，详见 app.ts#L10-L20 与 [Docs](https://example.com)，代码 `[raw](file:///tmp/a)` 不变。',
+    );
+    expect(
+      normalizeMarkdownForTerminal('```md\n[in-fence](file:///tmp/x)\n```'),
+    ).toBe('```md\n[in-fence](file:///tmp/x)\n```');
+
+    // 2. Short heuristic summary vs full reply deduplication (both new and legacy persisted formats)
+    const shortReply =
+      '已将 [orc](file:///home/wii/code/repos/github/sunzhenkai/orc) 的 `main` 分支推送至 `origin/main`（`7719edb..4f26747`），本地与远端已完全同步且工作区干净。';
+    const legacyWrapped = [
+      `**结论**：${shortReply}`,
+      '',
+      '**需关注与下一步**：本轮对话已结束（任务尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。',
+    ].join('\n');
+    expect(isFullReplyDistinctFromSummary(shortReply, `**结论**：${shortReply}`)).toBe(false);
+    expect(isFullReplyDistinctFromSummary(shortReply, legacyWrapped)).toBe(false);
+    expect(
+      isFullReplyDistinctFromSummary(`${shortReply}\n\n补充详细日志…`, `**结论**：${shortReply}`),
+    ).toBe(true);
+
+    // 3. TaskInboxOverlay suppresses boilerplate nextStep, duplicate raw status, non-scrollable line count, Ctrl+O/e, redundant Full tab, and raw file:/// URLs
+    const legacyHandoff = makeHandoffFixture({
+      taskCode: 'P-26',
+      taskTitle: 'orc : 支持中英文',
+      taskStatus: 'verifying',
+      currentTaskStatus: 'verifying',
+      outcome: 'awaiting_action',
+      summarySource: 'heuristic',
+      durationMs: 28_100,
+      summaryMarkdown: legacyWrapped,
+    });
+    const overlay = new TaskInboxOverlayComponent(
+      {
+        domainSlug: 'personal',
+        handoffs: [legacyHandoff],
+        busy: false,
+        fullReplyByTaskId: new Map([[legacyHandoff.taskId, shortReply]]),
+        contextMarkdownByTaskId: new Map([[legacyHandoff.taskId, '### 任务概览\n- P-26']]),
+      },
+      () => {},
+      () => {},
+    );
+    overlay.setMaxHeightProvider(() => 28);
+    // Even in actions focus, header must not advertise focus-dependent `Ctrl+O/e`
+    overlay.handleInput('\x1b[Z');
+    const rendered = overlay.render(126).map(stripAnsi).join('\n');
+    expect(rendered).toContain(`[${t('task.outcome.awaiting')}]`);
+    expect(rendered).toContain(t('tui.inbox.summarizedPill').trim());
+    expect(rendered).toContain('28.1s');
+    expect(rendered).not.toContain('(verifying');
+    expect(rendered).not.toContain('Ctrl+O/e');
+    expect(rendered).not.toContain(t('tui.inbox.tabFull'));
+    expect(rendered).toContain(t('tui.inbox.tabContext'));
+    expect(rendered).not.toContain('file:///');
+    expect(rendered).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
+    expect(rendered).not.toContain('可在主会话用 $do');
+    expect(rendered).not.toMatch(/· \d+ (?:行|lines)/u);
+
+    // 4. Fresh heuristic awaiting_action handoff omits generic boilerplate from summaryMarkdown
+    const dir = await makeTempDir('orc-s34-short-heuristic-');
+    const bridge = new FakeBridge(async (req) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        return {
+          text: JSON.stringify({
+            headline: '已完成推送',
+            conclusion: '本地与远端已完全同步。',
+            dispositions: [],
+            outputs: [],
+            nextStep: '',
+            quickActions: [],
+          }),
+        };
+      }
+      return { text: shortReply };
+    });
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const h = app.backgroundTasks.dispatchTaskTurn({
+        title: '推送 main',
+        input: 'push main',
+        tier: 'simple',
+      });
+      await h.promise;
+      const hof = app.handoffs.getLatestForTask(h.task.id)!;
+      expect(hof.outcome).toBe('awaiting_action');
+      expect(hof.summarySource).toBe('heuristic');
+      expect(hof.summaryMarkdown).not.toContain('**需关注与下一步**');
+      expect(hof.summaryMarkdown).not.toContain('可在主会话用 $do');
+      expect(hof.summaryMarkdown).not.toContain('Ctrl+N');
     } finally {
       await app.close();
     }
