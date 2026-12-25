@@ -372,6 +372,9 @@ export class TaskTrackerService {
             }).task;
           }
           const latest = this.store.getLatestTaskCheckpoint(current.id);
+          const preservedFollowUps = (latest?.blockers ?? []).filter((b) =>
+            b.startsWith('Queued follow-up'),
+          );
           const progressBits = [
             outcome.progressSummary,
             outcome.partialText ? `部分输出：${compactSummary(outcome.partialText, 160)}` : undefined,
@@ -381,8 +384,11 @@ export class TaskTrackerService {
             ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
             ...(latest?.criterion ? { criterion: latest.criterion } : {}),
             decisions: latest?.decisions ?? [],
-            blockers: ['Turn cancelled by user'],
-            nextAction: 'Resume task from interrupted breakpoint.',
+            blockers: [...preservedFollowUps, 'Turn cancelled by user'],
+            nextAction:
+              preservedFollowUps.length > 0 && latest?.nextAction
+                ? latest.nextAction
+                : 'Resume task from interrupted breakpoint.',
             contextSummary:
               progressBits.length > 0
                 ? `Paused at status '${current.status}' after cancellation. ${progressBits.join('；')}`
