@@ -217,6 +217,30 @@ async function waitTick(ms = 30): Promise<void> {
   await new Promise((r) => setTimeout(r, ms));
 }
 
+function createDeferred<T>(): {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error('Timed out waiting for condition in s9 test');
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 const originalTerm = process.env['TERM'];
 const originalNoColor = process.env['NO_COLOR'];
 
@@ -546,6 +570,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: fakeHome, bridge });
+    let ctrl: OrcTuiController | undefined;
     try {
       app.agents.addProvider({
         id: 'openai',
@@ -558,13 +583,17 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       app.agents.setDefaultHarnessKind('native');
 
       const term = new MemoryTerminal(120, 36);
-      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      ctrl = new OrcTuiController(app, {
+        cwd: projectDir,
+        terminal: term,
+        autoSummaryOnFinish: false,
+      });
       const runPromise = ctrl.run();
       await ctrl.refreshWorkspaceAndDiagnostics();
 
       // 0. Leading `$` lists built-in commands ONLY (never mixes in `/skill` items)
       term.sendInput('$');
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const cmdPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(cmdPopup).toContain('switch');
@@ -573,24 +602,24 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Typing `$code-a` finds no command and closes autocomplete rather than showing skills
       for (const ch of 'code-a') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => !ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
       // `$switch ` triggers argument completion automatically and Tab applies `orchestrator`
       for (const ch of '$switch o') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const argPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(argPopup).toContain('orchestrator');
       term.sendInput('\t');
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.getText() === '$switch orchestrator');
       expect(ctrl.composer.editor.getText()).toBe('$switch orchestrator');
       ctrl.composer.editor.setText('');
 
       // 1. Leading `/` opens skills list ONLY (excludes built-in commands)
       term.sendInput('/');
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const allSkillsPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(allSkillsPopup).toContain('/proj-helper');
@@ -599,7 +628,11 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Filtering `/code-a` + pressing Enter applies `/code-audit ` WITHOUT submitting
       for (const ch of 'code-a') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => {
+        if (!ctrl.composer.editor.isShowingAutocomplete()) return false;
+        const p = stripAnsi(ctrl.composer.render(120).join('\n'));
+        return p.includes('/code-audit') && !p.includes('/proj-helper');
+      });
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const popupPlain = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(popupPlain).toContain('/code-audit');
@@ -607,7 +640,11 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Press Enter to select the highlighted skill
       term.sendInput('\r');
-      await waitTick();
+      await waitFor(
+        () =>
+          !ctrl.composer.editor.isShowingAutocomplete() &&
+          ctrl.composer.editor.getText() === '/code-audit ',
+      );
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       expect(ctrl.composer.editor.getText()).toBe('/code-audit ');
       expect(captured).toHaveLength(0); // Did NOT prematurely submit!
@@ -628,14 +665,14 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       // Replace `$proj` with `/proj`
       for (let i = 0; i < 5; i += 1) term.sendInput('\x7f');
       for (const ch of '/proj') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const inlinePopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(inlinePopup).toContain('/proj-helper');
       expect(inlinePopup).not.toContain('clear'); // Built-in commands excluded
 
       term.sendInput('\t');
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.getText() === '/code-audit 再配合 /proj-helper ');
       expect(ctrl.composer.editor.getText()).toBe('/code-audit 再配合 /proj-helper ');
 
       // Both skills are colored in the composer without breaking CJK width bounds
@@ -652,7 +689,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       term.sendInput('\r');
-      await waitTick(50);
+      await waitFor(() => captured.length >= 1 && app.backgroundTasks.getRunningCount() === 0);
 
       expect(captured).toHaveLength(1);
       expect(captured[0]!.input).toContain('CODE_AUDIT_BODY');
@@ -669,32 +706,32 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // 3. Built-in command `$clear` + Enter still submits immediately
       for (const ch of '$clear') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       term.sendInput('\r');
-      await waitTick(40);
+      await waitFor(() => ctrl.feed.getItems().length === 0);
       expect(ctrl.feed.getItems()).toHaveLength(0);
 
       // 4. Esc closes `/` skill & `$` command completion cleanly; Backspace from `/zzz` or `$zzz` reopens it
       for (const ch of '/zzz') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => !ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       for (let i = 0; i < 3; i += 1) term.sendInput('\x7f');
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       term.sendInput('\x1b');
-      await waitTick();
+      await waitFor(() => !ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
       for (const ch of '$zzz') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => !ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       for (let i = 0; i < 3; i += 1) term.sendInput('\x7f');
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       term.sendInput('\x1b');
-      await waitTick();
+      await waitFor(() => !ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
@@ -706,6 +743,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // 6. Direct `/<skill-name> ...` invokes the skill directly via chat turn
       await ctrl.handleSubmit('/code-audit 快速审查');
+      await waitFor(() => captured.length >= 2 && app.backgroundTasks.getRunningCount() === 0);
       expect(captured).toHaveLength(2);
       expect(captured[1]!.input).toContain('CODE_AUDIT_BODY');
 
@@ -718,6 +756,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       ctrl.stop();
       await runPromise;
     } finally {
+      ctrl?.stop();
       await app.close();
     }
   });
@@ -801,7 +840,8 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
     // 2. End-to-end TUI controller: agent.commands_updated, $ completion, direct submit, /skill submit, and busy queue
     const captured: ExecuteAgentRequest[] = [];
-    let releaseBusyTurn: (() => void) | undefined;
+    const busyTurnEntered = createDeferred<void>();
+    const busyTurnRelease = createDeferred<void>();
     const bridge = new FakeBridge(async (req, idx) => {
       captured.push(req);
       if (idx === 0) {
@@ -813,14 +853,14 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
         });
       }
       if (req.input.includes('HOLD_BUSY_TURN')) {
-        await new Promise<void>((resolve) => {
-          releaseBusyTurn = resolve;
-        });
+        busyTurnEntered.resolve();
+        await busyTurnRelease.promise;
       }
       return { text: `ok:${idx}` };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: fakeHome, bridge });
+    let ctrl: OrcTuiController | undefined;
     try {
       app.agents.addProvider({
         id: 'openai',
@@ -833,7 +873,11 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       app.agents.setDefaultHarnessKind('native');
 
       const term = new MemoryTerminal(120, 36);
-      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      ctrl = new OrcTuiController(app, {
+        cwd: projectDir,
+        terminal: term,
+        autoSummaryOnFinish: false,
+      });
       const runPromise = ctrl.run();
       await ctrl.refreshWorkspaceAndDiagnostics();
 
@@ -843,7 +887,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Typing `$task` lists built-in `task` but never leaks ACP-advertised `taskflow` or `project-ask`
       for (const ch of '$task') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const taskPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(taskPopup).toContain('task');
@@ -854,7 +898,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Typing `$comp` still surfaces genuine non-skill ACP command `compact`
       for (const ch of '$comp') term.sendInput(ch);
-      await waitTick();
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const compactPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(compactPopup).toContain('compact');
@@ -874,18 +918,19 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Direct `/taskflow` still triggers the universal skill
       await ctrl.handleSubmit('/taskflow execute');
+      await waitFor(() => captured.length >= 3 && app.backgroundTasks.getRunningCount() === 0);
       expect(captured).toHaveLength(3);
       expect(captured[2]!.input).toContain('TASKFLOW_BODY');
 
       // While busy: `$taskflow` is rejected as unknown (not queued), while `$compact` is queued and executed
       const busyTurn = ctrl.handleSubmit('HOLD_BUSY_TURN');
-      await waitTick(30);
+      await busyTurnEntered.promise;
       await ctrl.handleSubmit('$taskflow while busy');
       await ctrl.handleSubmit('$compact queued');
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain("Unknown command '$taskflow'");
-      releaseBusyTurn?.();
+      busyTurnRelease.resolve();
       await busyTurn;
-      await waitTick(60);
+      await waitFor(() => captured.length >= 5);
 
       expect(captured).toHaveLength(5);
       expect(captured[4]!.input).toBe('/compact queued');
@@ -893,6 +938,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       ctrl.stop();
       await runPromise;
     } finally {
+      ctrl?.stop();
       await app.close();
     }
   });

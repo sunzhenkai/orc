@@ -4,7 +4,11 @@ import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
 } from '../adapters/harnix/bridge.js';
-import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  LEASE_HEARTBEAT_INTERVAL_MS,
+  LEASE_STALE_TTL_MS,
+  type SqliteStore,
+} from '../adapters/storage/sqlite-store.js';
 import {
   BUILT_IN_ROLE_SPECS,
   type CouncilRunPayload,
@@ -98,6 +102,7 @@ export interface RunSpecialistOptions {
   readonly overrideBinding?: AgentBinding;
   readonly extraSystemPrompt?: string;
   readonly injectWorkspaceContext?: boolean;
+  readonly isWorkspaceReadOnly?: () => boolean;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
@@ -138,6 +143,7 @@ export interface RunCouncilOptions extends CouncilCallbacks {
   readonly reasoningEffort?: ReasoningEffort;
   readonly outputMode?: OutputMode;
   readonly injectWorkspaceContext?: boolean;
+  readonly isWorkspaceReadOnly?: () => boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -158,9 +164,17 @@ interface ActiveBackgroundJob {
   readonly promise: Promise<void>;
 }
 
+export interface DelegationServiceOptions {
+  readonly instanceToken?: string;
+  readonly staleLeaseTtlMs?: number;
+}
+
 export class DelegationService {
   private readonly activeJobs = new Map<string, ActiveBackgroundJob>();
+  private readonly activeHeartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
+  private readonly instanceToken: string;
+  private readonly staleLeaseTtlMs: number;
 
   constructor(
     private readonly store: SqliteStore,
@@ -168,9 +182,41 @@ export class DelegationService {
     private readonly roles: RoleService,
     private readonly bridge: AgentExecutionPort,
     private readonly workspace?: WorkspaceService,
+    options: DelegationServiceOptions = {},
   ) {
-    // Reclaim any stale running/queued delegation rows left over from a previous crashed process
-    this.store.recoverStaleRoleDelegations();
+    this.instanceToken =
+      options.instanceToken ?? `dlginst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+    // Safely reclaim only dead-PID / expired / unowned delegations without disturbing live sibling processes
+    this.store.recoverStaleRoleDelegations({
+      selfOwnerToken: this.instanceToken,
+      staleTtlMs: this.staleLeaseTtlMs,
+    });
+  }
+
+  getActiveDelegationIds(): ReadonlySet<string> {
+    return new Set([...this.activeJobs.keys(), ...this.activeHeartbeatTimers.keys()]);
+  }
+
+  private startDelegationHeartbeat(delegationId: string): void {
+    if (this.activeHeartbeatTimers.has(delegationId)) return;
+    const timer = setInterval(() => {
+      try {
+        this.store.heartbeatRoleDelegationLease(delegationId, this.instanceToken);
+      } catch {
+        // Ignore if store closed during shutdown
+      }
+    }, LEASE_HEARTBEAT_INTERVAL_MS);
+    timer.unref?.();
+    this.activeHeartbeatTimers.set(delegationId, timer);
+  }
+
+  private stopDelegationHeartbeat(delegationId: string): void {
+    const timer = this.activeHeartbeatTimers.get(delegationId);
+    if (timer) {
+      clearInterval(timer);
+      this.activeHeartbeatTimers.delete(delegationId);
+    }
   }
 
   private resolveDefaultOutputMode(): OutputMode {
@@ -306,9 +352,12 @@ export class DelegationService {
         prompt: cleanPrompt,
         bindingLabel,
         status: 'running',
+        ownerPid: process.pid,
+        ownerToken: this.instanceToken,
       });
       options.onStateChanged?.();
     }
+    this.startDelegationHeartbeat(delegationId);
 
     const runSessionId = options.persistToSessionId ?? options.parentSessionId;
     const trackedRun =
@@ -362,6 +411,9 @@ export class DelegationService {
             ? { readonlyAllowedRoots: prepared.readonlyAllowedRoots }
             : {}),
           reasoningEffort: resolved.effectiveReasoningEffort,
+          ...(options.isWorkspaceReadOnly
+            ? { isWorkspaceReadOnly: options.isWorkspaceReadOnly }
+            : {}),
           ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.onEvent ? { onEvent: options.onEvent } : {}),
@@ -436,6 +488,7 @@ export class DelegationService {
       options.onStateChanged?.();
       throw err;
     } finally {
+      this.stopDelegationHeartbeat(delegationId);
       if (resolved.binding.harnessKind === 'acp') {
         try {
           await this.bridge.closeSession(ephemeralSessionId);
@@ -486,9 +539,12 @@ export class DelegationService {
         prompt: cleanPrompt,
         bindingLabel: bindingSummary,
         status: 'running',
+        ownerPid: process.pid,
+        ownerToken: this.instanceToken,
       });
       options.onStateChanged?.();
     }
+    this.startDelegationHeartbeat(delegationId);
 
     const runSessionId = options.persistToSessionId ?? options.parentSessionId;
     const trackedRun =
@@ -637,21 +693,42 @@ export class DelegationService {
         }),
       );
 
-      const seatResults: CouncilSeatResult[] = seatSettled.map((settled, idx) => {
-        if (settled.status === 'fulfilled') return settled.value;
-        const entry = plan.seats[idx]!;
+      const preFailedSeatResults: CouncilSeatResult[] = (plan.failedSeats ?? []).map((f) => {
+        allWarnings.push(`Council seat [${f.seat.name}] skipped (${f.error})`);
         return {
-          name: entry.seat.name,
-          ...(entry.seat.focus ? { focus: entry.seat.focus } : {}),
-          bindingLabel: entry.bindingLabel,
-          agentRef: entry.resolved.agentRef,
-          ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
-          status: options.signal?.aborted ? 'cancelled' : 'failed',
-          error: settled.reason instanceof Error ? settled.reason.message : String(settled.reason),
+          name: f.seat.name,
+          ...(f.seat.focus ? { focus: f.seat.focus } : {}),
+          bindingLabel: f.bindingLabel,
+          agentRef:
+            f.seat.binding.harnessKind === 'acp'
+              ? `acp:${f.seat.binding.acpAgentId ?? 'unknown'}`
+              : `${f.seat.binding.harnessKind}:${f.seat.binding.providerId ?? 'unknown'}`,
+          ...(f.seat.binding.model ? { model: f.seat.binding.model } : {}),
+          status: 'failed',
+          error: f.error,
           durationMs: 0,
           warnings: [],
         };
       });
+
+      const seatResults: CouncilSeatResult[] = [
+        ...preFailedSeatResults,
+        ...seatSettled.map((settled, idx): CouncilSeatResult => {
+          if (settled.status === 'fulfilled') return settled.value;
+          const entry = plan.seats[idx]!;
+          return {
+            name: entry.seat.name,
+            ...(entry.seat.focus ? { focus: entry.seat.focus } : {}),
+            bindingLabel: entry.bindingLabel,
+            agentRef: entry.resolved.agentRef,
+            ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
+            status: options.signal?.aborted ? 'cancelled' : 'failed',
+            error: settled.reason instanceof Error ? settled.reason.message : String(settled.reason),
+            durationMs: 0,
+            warnings: [],
+          };
+        }),
+      ];
 
       for (const s of seatResults) {
         allWarnings.push(...s.warnings);
@@ -800,6 +877,29 @@ export class DelegationService {
         allWarnings.push(...masterRes.warnings);
       } catch (err) {
         if (options.signal?.aborted) {
+          const abortMsg = err instanceof Error ? err.message : 'Council synthesis cancelled.';
+          const payload: CouncilRunPayload = {
+            preset: plan.preset,
+            masterLabel: plan.master.bindingLabel,
+            masterAgentRef: plan.master.resolved.agentRef,
+            ...(plan.master.resolved.binding.model
+              ? { masterModel: plan.master.resolved.binding.model }
+              : {}),
+            masterStatus: 'failed',
+            masterError: abortMsg,
+            seats: seatResults,
+          };
+          this.store.updateRoleDelegation(delegationId, {
+            status: 'cancelled',
+            councilPayload: payload,
+            error: abortMsg,
+            durationMs: Date.now() - startedAt,
+            finishedAt: new Date().toISOString(),
+          });
+          if (trackedRun) {
+            this.store.finishRun(trackedRun.id, { status: 'cancelled', error: abortMsg });
+          }
+          options.onStateChanged?.();
           throw err;
         }
         masterStatus = 'fallback_raw';
@@ -883,6 +983,8 @@ export class DelegationService {
         options.onStateChanged?.();
       }
       throw err;
+    } finally {
+      this.stopDelegationHeartbeat(delegationId);
     }
   }
 
@@ -939,7 +1041,10 @@ export class DelegationService {
       prompt: cleanPrompt,
       bindingLabel: initialBindingLabel,
       status: 'running',
+      ownerPid: process.pid,
+      ownerToken: this.instanceToken,
     });
+    this.startDelegationHeartbeat(delegationId);
     options.onStateChanged?.();
 
     const controller = new AbortController();
@@ -1073,6 +1178,9 @@ export class DelegationService {
     }
     if (jobs.length > 0) {
       await Promise.allSettled(jobs.map((j) => j.promise));
+    }
+    for (const id of [...this.activeHeartbeatTimers.keys()]) {
+      this.stopDelegationHeartbeat(id);
     }
   }
 }

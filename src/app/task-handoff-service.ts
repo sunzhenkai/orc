@@ -1,5 +1,6 @@
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { canTransitionTask } from '../domain/task-state-machine.js';
 import {
   formatTaskPolicyCompact,
   taskStatusToCheckpointStage,
@@ -78,13 +79,148 @@ interface StructuredSummaryResult {
   readonly summarySource: TaskHandoffSummarySource;
 }
 
-const MAX_CONTEXTUAL_REPLY_ACTIONS = 3;
+const MAX_CONTEXTUAL_REPLY_ACTIONS = 5;
+const MAX_RAW_LLM_QUICK_ACTIONS = 8;
 const CHOICE_CONTEXT_CUE_RE =
   /(?:是否|请确认|请选择|请决定|选哪个|选项|方案|建议|回复|确认一下|需要确认|待确认|拍板|请告知|请指定|可选|怎么处理|如何处理|怎么处置|如何处置|choose|select|option|prefer|recommend|which\s+one|[?？])/iu;
 const RECOMMENDED_MARKER_RE =
   /(?:^\s*[\[(（]?\s*(?:recommended|推荐)\s*[\])）]?\s*[:：-]?\s*|\s*[\[(（]\s*(?:recommended|推荐)\s*[\])）]\s*$)/iu;
 const COMPLETED_STEP_PREFIX_RE = /^(?:✓|✔|✅|\[x\]|已完成|done\b)/iu;
 const QUESTION_OPTION_PREFIX_RE = /^(?:是否(?:现在就?|直接|需要)?|要不要(?:现在就?|直接)?)\s*/u;
+
+const GENERIC_PLACEHOLDER_LABEL_RE =
+  /^(?:其他|自定义|手动输入|自行补充|自行输入|自行处理|无|暂无|忽略|跳过|不用了|算了|暂不处理|先不处理|稍后再说|以后再说|无操作|none|other|custom|skip|ignore|later)(?:[（(][^）)]*[）)])?$/iu;
+const NUMBERED_FALLBACK_LABEL_RE = /^(?:选项|option)\s*\d+$/iu;
+const OPEN_FILL_IN_BLANK_END_RE = /[:：]\s*(?:…|\.{2,}|_+|<[^>]*>|\[[^\]]*\])?\s*$/u;
+const SHORT_ELLIPSIS_END_RE = /(?:…|\.{3,})\s*$/u;
+const TEMPLATE_SLOT_RE =
+  /(?:<[^>\n]{1,24}(?:填写|输入|路径|内容|原因|说明|要求|名称|placeholder|todo)[^>\n]{0,12}>|\[(?:请填写|待填写|填入|在此输入|your\s+[^\]]+)\]|（(?:请填写|请补充|待填写|待补充|填入[^）]*)）|\((?:请填写|请补充|待填写|fill\s+in[^)]*)\)|_{3,})/iu;
+const UNPROVIDED_USER_SPEC_RE =
+  /(?:按我的(?:新)?(?:要求|想法|偏好|说明|期望)|按以下(?:要求|路径|说明|内容)|(?:具体)?(?:期望|要求|路径|截图路径|修改内容)如下|等我(?:提供|补充|发你|给).{0,12}(?:路径|截图|内容|要求)|我(?:来)?提供.{0,12}(?:路径|截图|内容|信息))/u;
+const CONCRETE_PATH_RE = /(?:~\/|\/[\w.-]+\/[\w./-]+|\.(?:png|jpe?g|webp|gif|svg|md|ts|tsx|js|json|yaml|yml)\b)/iu;
+
+const PASSIVE_OR_NOOP_CUE_RE =
+  /(?:暂不|先不|先别|不要|不用|不需要|不需|无需|无须|不必|不再|不做|不打算|不准备|暂缓|保持现状|保留现状|保留本地|保留原样|保留工作区|保留(?:该|本地)?分支|先不动|先留着|稍后再|以后再|等我|我先(?:本地|自己|自行)?(?:预览|验证|检查|看看|确认|看下|试下|测试|新开|重启)|我现在(?:新开|重启)|我(?:新开|重启|自行|自己)|如仍有.*我会反馈|本轮(?:关闭|结束)|任务结束|直接结束|直接验收完成|无需(?:额外|再|进一步)?(?:操作|处理)|不用再处理|确认.*无误|已确认.*无误|标记?已读|not\s+now|keep\s+as\s+is|do\s+nothing|leave\s+as\s+is|no\s+action)/iu;
+const USER_SELF_CLAUSE_RE =
+  /^(?:(?:我|用户)(?:先|现在|自己|自行|稍后|随后|复核后|新开|重启|来)|等我|如仍有.*我会反馈)/u;
+const EXPLICIT_AGENT_REQUEST_RE = /(?:请你|请先|请告知|请说明|请输出|请给|给我看|帮我|由你)/u;
+const NEGATED_ACTION_FRAGMENT_RE =
+  /(?:暂不|先不|先别|不要|不用|不需要|不需|无需|无须|不必|不再|不做|不打算|不准备|暂缓)[^，,；;。！？!?\n]*/gu;
+const PURE_CLOSING_OR_PASSIVE_CLAUSE_RE =
+  /^(?:(?:仅|只|先|暂时|先只|都先|就先|先别)?(?:保持现状|保留现状|保留本地|保留原样|保留工作区|保留(?:该|本地)?分支|先不动|不动|先留着|暂不处理|先不处理|稍后再|以后再|直接结束|本轮(?:关闭|结束)|任务结束|直接验收完成|标记?已读|确认(?:结果)?(?:无误)?|已确认.*无误|无需(?:额外|再|进一步)?(?:操作|处理)|不用再处理|即可|再说)|.{0,24}(?:都?先?保留(?:在?工作区|本地|现状|原样|(?:该|本地)?分支)|先保留不(?:清理|删除|提交|推送)|都先不动|先不动|先留着)|(?:选\s*\d+\s*[:：]?\s*)?(?:暂不|先不|先别|不要|不用|不需要|不需|无需|无须|不必|不再|不做|不打算|不准备|暂缓)).*$/iu;
+const FOLLOW_UP_IMPERATIVE_RE =
+  /(?:请|并|且|同时|顺便|额外|先给我|给我)(?:先|再|一并|直接|继续)?(?:提交|推送|清理|删除|修复|修改|调整|执行|输出|说明|展示|检查|查看|评估|分析|拉取|恢复|创建|汇报|告知)/u;
+const PAST_PARTICIPLE_VERB_RE =
+  /已(?:构建|提交|推送|合入|完成|修改|清理|删除|验证|确认|通过|生效|创建|生成|发布|上线|扫描|核对|定位)/gu;
+const CONCRETE_AGENT_ACTION_RE =
+  /(?:commit|push|diff|fetch|pull|stash|checkout|reset|revert|merge|rebase|build|test|lint|deploy|sync|scan|prune|clean|\brm\b|i18n|grepom|提交|推送|拉取|清理|删除|丢弃|修复|修改|改写|改一下|改下|调整|重构|实现|落地|落位|执行|运行|构建|发版|发布|上线|部署|测试|复验|压测|重试|继续|续跑|放行|解锁|批准|授权|创建|新建|写入|补充|新增|增加|添加|补齐|隐藏|切换|合并|回滚|评估|分析|排查|诊断|检查|核查|扫描|盘点|调研|列出|展示|输出|给我看|看下|查看|说明|解释|告知|汇报|提供|给出|起草|整理|拆分|规划|设计|撰写|phase\s*\d|阶段\s*\d)/iu;
+
+/**
+ * Returns true when a contextual reply action is a low-value placeholder that should not
+ * clutter Quick Dispositions:
+ * - Empty or generic fallback labels (`其他`, `自定义`, `选项 1` without substance)
+ * - Fill-in-the-blank incomplete prompts ending in `:` / `…` or referring to unprovided input
+ * - Pure no-op / deferral / keep-as-is / user-only self-actions / system-button duplicates
+ *
+ * Preserves actionable options that contain a negation clause alongside concrete agent work
+ * (e.g. `仅本地 commit，暂不 push`, `先仅输出诊断报告暂不修改代码`, `暂缓发版，请先说明风险点`).
+ */
+export function isPlaceholderQuickReplyAction(action: {
+  readonly label?: string;
+  readonly prompt?: string;
+  readonly description?: string;
+}): boolean {
+  const rawLabel = stripMarkdownNoise(action.label ?? '')
+    .replace(RECOMMENDED_MARKER_RE, '')
+    .trim();
+  const rawPrompt = (action.prompt ?? '')
+    .replace(/^\s*(?:\[\d+\]|选\s*\d+\s*[:：]?)\s*/u, '')
+    .trim();
+  const cleanPrompt = stripMarkdownNoise(rawPrompt);
+
+  if (!rawLabel || !cleanPrompt) return true;
+  if (GENERIC_PLACEHOLDER_LABEL_RE.test(rawLabel)) return true;
+  if (NUMBERED_FALLBACK_LABEL_RE.test(rawLabel) && NUMBERED_FALLBACK_LABEL_RE.test(cleanPrompt)) {
+    return true;
+  }
+
+  // Incomplete / fill-in-the-blank prompt that cannot be dispatched as-is
+  if (OPEN_FILL_IN_BLANK_END_RE.test(rawPrompt)) return true;
+  if (rawPrompt.length < 200 && SHORT_ELLIPSIS_END_RE.test(rawPrompt)) return true;
+  if (TEMPLATE_SLOT_RE.test(rawPrompt)) return true;
+  if (UNPROVIDED_USER_SPEC_RE.test(cleanPrompt) && !CONCRETE_PATH_RE.test(cleanPrompt)) {
+    return true;
+  }
+
+  // Fast path: if neither prompt nor label contains any passive/deferral/user-self/closing cue, keep
+  if (!PASSIVE_OR_NOOP_CUE_RE.test(cleanPrompt) && !PASSIVE_OR_NOOP_CUE_RE.test(rawLabel)) {
+    return false;
+  }
+
+  // Evaluate clause-by-clause: keep if at least one clause requests concrete agent work
+  const clauses = cleanPrompt
+    .split(/[，,；;。！？!?\n]+/u)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  for (const clause of clauses) {
+    if (USER_SELF_CLAUSE_RE.test(clause) && !EXPLICIT_AGENT_REQUEST_RE.test(clause)) {
+      continue;
+    }
+    if (
+      PURE_CLOSING_OR_PASSIVE_CLAUSE_RE.test(clause) &&
+      !FOLLOW_UP_IMPERATIVE_RE.test(clause)
+    ) {
+      continue;
+    }
+    const withoutNegated = clause
+      .replace(NEGATED_ACTION_FRAGMENT_RE, ' ')
+      .replace(PAST_PARTICIPLE_VERB_RE, ' ')
+      .trim();
+    if (!withoutNegated) continue;
+    if (
+      PURE_CLOSING_OR_PASSIVE_CLAUSE_RE.test(withoutNegated) &&
+      !FOLLOW_UP_IMPERATIVE_RE.test(withoutNegated)
+    ) {
+      continue;
+    }
+    if (CONCRETE_AGENT_ACTION_RE.test(withoutNegated)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function sanitizeContextualReplyActions(
+  replies: readonly TaskQuickAction[],
+  maxCount = MAX_CONTEXTUAL_REPLY_ACTIONS,
+): TaskQuickAction[] {
+  const out: TaskQuickAction[] = [];
+  const seenPrompts = new Set<string>();
+  for (const item of replies) {
+    if (out.length >= maxCount) break;
+    if (item.kind !== 'reply') continue;
+    const prompt = (item.prompt ?? '').trim();
+    const label = trimQuickActionLabel(item.label, 22);
+    if (!prompt || !label) continue;
+    if (isPlaceholderQuickReplyAction({ label, prompt, ...(item.description ? { description: item.description } : {}) })) {
+      continue;
+    }
+    const key = prompt.toLowerCase();
+    if (seenPrompts.has(key)) continue;
+    seenPrompts.add(key);
+    out.push({
+      id: String(out.length + 1),
+      label,
+      kind: 'reply',
+      prompt: clipText(prompt, 360),
+      ...(item.description?.trim() ? { description: clipText(item.description.trim(), 88) } : {}),
+      ...(item.recommended ? { recommended: true } : {}),
+    });
+  }
+  return out;
+}
 
 function stripQuestionOptionLead(text: string): string {
   const trimmed = text.trim();
@@ -162,7 +298,7 @@ export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAct
       if (candidates[i]!.num !== 1) continue;
       const seq: CandidateOption[] = [candidates[i]!];
       let expected = 2;
-      for (let j = i + 1; j < candidates.length && seq.length < MAX_CONTEXTUAL_REPLY_ACTIONS; j += 1) {
+      for (let j = i + 1; j < candidates.length && seq.length < MAX_RAW_LLM_QUICK_ACTIONS; j += 1) {
         const next = candidates[j]!;
         if (next.lineIdx - seq[seq.length - 1]!.lineIdx > 4) break;
         if (next.num === expected) {
@@ -238,7 +374,7 @@ export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAct
         if (markers[a]!.num !== 1) continue;
         const seq = [markers[a]!];
         let expected = 2;
-        for (let b = a + 1; b < markers.length && seq.length < MAX_CONTEXTUAL_REPLY_ACTIONS; b += 1) {
+        for (let b = a + 1; b < markers.length && seq.length < MAX_RAW_LLM_QUICK_ACTIONS; b += 1) {
           const next = markers[b]!;
           if (next.index - seq[seq.length - 1]!.endIndex > 240) break;
           if (next.num === expected) {
@@ -330,19 +466,22 @@ export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAct
     chosen = extractInlineNumberedChoices();
   }
 
-  return chosen.slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS).map((opt) => {
+  const rawExtracted: TaskQuickAction[] = [];
+  for (const opt of chosen) {
     const cleanRaw = stripMarkdownNoise(opt.text).replace(RECOMMENDED_MARKER_RE, '').trim();
     const cleanFull = stripQuestionOptionLead(cleanRaw);
-    const label = trimQuickActionLabel(cleanFull, 22) || `选项 ${opt.num}`;
-    return {
+    const label = trimQuickActionLabel(cleanFull, 22);
+    if (!label) continue;
+    rawExtracted.push({
       id: String(opt.num),
       label,
       kind: 'reply',
       prompt: `选 ${opt.num}：${cleanFull || label}`,
       description: clipText(cleanFull || label, 88),
       ...(opt.recommended ? { recommended: true } : {}),
-    };
-  });
+    });
+  }
+  return sanitizeContextualReplyActions(rawExtracted, MAX_CONTEXTUAL_REPLY_ACTIONS);
 }
 
 function normalizeContextualReplyActions(
@@ -353,27 +492,21 @@ function normalizeContextualReplyActions(
     readonly recommended?: boolean;
   }[],
 ): TaskQuickAction[] {
-  const out: TaskQuickAction[] = [];
-  const seenPrompts = new Set<string>();
+  const candidates: TaskQuickAction[] = [];
   for (const item of rawActions) {
-    if (out.length >= MAX_CONTEXTUAL_REPLY_ACTIONS) break;
     const prompt = item.prompt.trim();
     const label = trimQuickActionLabel(item.label, 22);
     if (!prompt || !label) continue;
-    const key = prompt.toLowerCase();
-    if (seenPrompts.has(key)) continue;
-    seenPrompts.add(key);
-    const id = String(out.length + 1);
-    out.push({
-      id,
+    candidates.push({
+      id: String(candidates.length + 1),
       label,
       kind: 'reply',
-      prompt: clipText(prompt, 360),
-      ...(item.description?.trim() ? { description: clipText(item.description.trim(), 88) } : {}),
+      prompt,
+      ...(item.description?.trim() ? { description: item.description.trim() } : {}),
       ...(item.recommended ? { recommended: true } : {}),
     });
   }
-  return out;
+  return sanitizeContextualReplyActions(candidates, MAX_CONTEXTUAL_REPLY_ACTIONS);
 }
 
 /**
@@ -386,9 +519,10 @@ export function buildQuickActionsForHandoff(args: {
   readonly phaseGate?: TaskPhaseGate;
   readonly contextualReplies?: readonly TaskQuickAction[];
 }): TaskQuickAction[] {
-  const contextual = (args.contextualReplies ?? [])
-    .filter((a) => a.kind === 'reply' && Boolean(a.prompt?.trim()))
-    .slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS);
+  const contextual = sanitizeContextualReplyActions(
+    args.contextualReplies ?? [],
+    MAX_CONTEXTUAL_REPLY_ACTIONS,
+  );
 
   if (args.outcome === 'completed' || args.taskStatus === 'completed') {
     const hasRecReply = contextual.some((r) => r.recommended);
@@ -500,7 +634,8 @@ export function buildQuickActionsForHandoff(args: {
     args.taskStatus === 'planning' ||
     args.taskStatus === 'plan_ready' ||
     args.taskStatus === 'approved';
-  const omitCompleteAction = isPlanReviewStage || isExploringPlanApproval;
+  const omitCompleteAction =
+    !canTransitionTask(args.taskStatus, 'completed') || isExploringPlanApproval;
 
   return [
     ...contextual,
@@ -569,10 +704,19 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
 
   if (handoff.quickActions && handoff.quickActions.length > 0) {
     const existingReplies = handoff.quickActions.filter((a) => a.kind === 'reply');
-    const hasReplyAction = existingReplies.length > 0;
+    const filteredReplies = sanitizeContextualReplyActions(
+      existingReplies,
+      MAX_CONTEXTUAL_REPLY_ACTIONS,
+    );
+    const repliesChanged =
+      filteredReplies.length !== existingReplies.length ||
+      filteredReplies.some(
+        (a, idx) =>
+          a.id !== existingReplies[idx]?.id || a.label !== existingReplies[idx]?.label,
+      );
     const isCompleted =
       handoff.outcome === 'completed' || handoff.currentTaskStatus === 'completed';
-    if (!hasReplyAction && isCompleted) {
+    if (filteredReplies.length === 0 && isCompleted) {
       const recoveredReplies = recoverFromSummary(true);
       if (recoveredReplies.length > 0) {
         return buildQuickActionsForHandoff({
@@ -589,11 +733,11 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
         taskStatus: handoff.currentTaskStatus,
         outcome: handoff.outcome,
         ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
-        contextualReplies: existingReplies,
+        contextualReplies: filteredReplies,
       });
     }
     const disallowComplete =
-      handoff.currentTaskStatus === 'plan_ready' ||
+      !canTransitionTask(handoff.currentTaskStatus, 'completed') ||
       (handoff.currentTaskStatus === 'exploring' &&
         handoff.taskPolicy?.phaseGate === 'plan_approval');
     if (disallowComplete && handoff.quickActions.some((a) => a.kind === 'complete')) {
@@ -601,7 +745,15 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
         taskStatus: handoff.currentTaskStatus,
         outcome: handoff.outcome,
         ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
-        contextualReplies: existingReplies,
+        contextualReplies: filteredReplies,
+      });
+    }
+    if (repliesChanged) {
+      return buildQuickActionsForHandoff({
+        taskStatus: handoff.currentTaskStatus,
+        outcome: handoff.outcome,
+        ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
+        contextualReplies: filteredReplies,
       });
     }
     return handoff.quickActions;
@@ -613,6 +765,232 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
     ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
     contextualReplies: recoverFromSummary(false),
   });
+}
+
+export function resolveQuickActionToken(
+  actions: readonly TaskQuickAction[],
+  rawToken: string,
+  options?: { readonly allowAliases?: boolean },
+): TaskQuickAction | undefined {
+  const tok = rawToken.trim().toLowerCase();
+  if (!tok) return undefined;
+  const exact = actions.find((a) => a.id.toLowerCase() === tok);
+  if (exact) return exact;
+  if (options?.allowAliases === false) return undefined;
+  if (tok === 'complete' || tok === 'd') return actions.find((a) => a.kind === 'complete');
+  if (tok === 'archive' || tok === 'a') return actions.find((a) => a.kind === 'archive');
+  if (tok === 'resume' || tok === 'r') return actions.find((a) => a.kind === 'resume');
+  if (tok === 'view' || tok === 'inspect' || tok === 'v') {
+    return actions.find((a) => a.kind === 'inspect');
+  }
+  if (tok === 'read' || tok === 'dismiss' || tok === 'm') {
+    return actions.find((a) => a.kind === 'dismiss');
+  }
+  if (tok === 'x') return actions.find((a) => a.kind === 'cancel');
+  return undefined;
+}
+
+export type QuickActionSelectionParseResult =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'single'; readonly action: TaskQuickAction; readonly rest: string }
+  | {
+      readonly kind: 'multi_reply';
+      readonly actions: readonly TaskQuickAction[];
+      readonly extraNote: string;
+    }
+  | { readonly kind: 'error'; readonly message: string };
+
+const MULTI_ACTION_DELIM_LEAD_RE =
+  /^([^\s,+、，&]+(?:\s*[,+、，&]\s*[^\s,+、，&]+)+)(?:\s+([\s\S]*))?$/u;
+const BARE_DIGIT_TOKEN_RE = /^\d+$/u;
+
+/**
+ * Parses a quick-disposition selector expression into either:
+ * - a single matched action (`1`, `done`, `1 补充说明`, `done 验收结论`),
+ * - multiple deduplicated `reply` actions (`1,2`, `1+2`, `1、2`, `1, 2`, `1 2`, `1,2 补充说明`),
+ * - an explicit validation error (e.g. mixing system actions `1,done` or unknown reply ID `1,9`),
+ * - or `none` when the input is freeform text / non-action command.
+ */
+export function parseQuickActionSelectionSpec(
+  actions: readonly TaskQuickAction[],
+  rawInput: string,
+  options?: { readonly allowAliases?: boolean },
+): QuickActionSelectionParseResult {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return { kind: 'none' };
+
+  const allowAliases = options?.allowAliases ?? true;
+  const replyActions = actions.filter((a) => a.kind === 'reply');
+  const replyById = new Map(replyActions.map((a) => [a.id.toLowerCase(), a]));
+  const availableReplyIds = replyActions.map((a) => a.id).join('/');
+
+  const isActionLikeSegment = (seg: string): boolean =>
+    Boolean(resolveQuickActionToken(actions, seg, { allowAliases: true })) ||
+    BARE_DIGIT_TOKEN_RE.test(seg);
+
+  // 1. Delimiter-joined multi-select expressions (`1,2`, `1+2`, `1、2`, `1, 2 补充说明`, `1,done`, `1,9`)
+  const delimMatch = MULTI_ACTION_DELIM_LEAD_RE.exec(trimmed);
+  if (delimMatch?.[1]) {
+    const rawChain = delimMatch[1];
+    const trailingAfterChain = (delimMatch[2] ?? '').trim();
+    const segments = rawChain
+      .split(/\s*[,+、，&]\s*/u)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (segments.length >= 2 && isActionLikeSegment(segments[0]!)) {
+      // Distinguish `1，先只改本地` (single reply + Chinese comma + freeform note) from true multi-select
+      if (isActionLikeSegment(segments[1]!)) {
+        const picked: TaskQuickAction[] = [];
+        const seen = new Set<string>();
+        const invalidIds: string[] = [];
+        const nonReplyTokens: string[] = [];
+        let noteParts: string[] = [];
+
+        for (let i = 0; i < segments.length; i += 1) {
+          const seg = segments[i]!;
+          const resolved = resolveQuickActionToken(actions, seg, { allowAliases: true });
+          if (resolved) {
+            if (resolved.kind !== 'reply') {
+              nonReplyTokens.push(resolved.id);
+            } else if (!seen.has(resolved.id)) {
+              seen.add(resolved.id);
+              picked.push(resolved);
+            }
+          } else if (BARE_DIGIT_TOKEN_RE.test(seg)) {
+            invalidIds.push(seg);
+          } else {
+            // Remaining segments after valid action tokens belong to trailing freeform note
+            noteParts = segments.slice(i);
+            break;
+          }
+        }
+
+        if (nonReplyTokens.length > 0) {
+          const example =
+            replyActions.length >= 2 ? `${replyActions[0]!.id},${replyActions[1]!.id}` : '1,2';
+          return {
+            kind: 'error',
+            message: `多选仅支持业务回复选项（如 ${example}），系统动作 [${nonReplyTokens.join('/')}] 请单独执行。`,
+          };
+        }
+        if (invalidIds.length > 0) {
+          const availHint = availableReplyIds ? `（当前可选：${availableReplyIds}）` : '（当前无业务回复选项）';
+          return {
+            kind: 'error',
+            message: `未找到快捷回复选项：${invalidIds.join(', ')}${availHint}`,
+          };
+        }
+        const extraNote = [...noteParts, trailingAfterChain].filter(Boolean).join(' ').trim();
+        if (picked.length >= 2) {
+          return { kind: 'multi_reply', actions: picked, extraNote };
+        }
+        if (picked.length === 1) {
+          return { kind: 'single', action: picked[0]!, rest: extraNote };
+        }
+      } else {
+        const firstResolved = resolveQuickActionToken(actions, segments[0]!, { allowAliases });
+        if (firstResolved) {
+          const rest = [segments.slice(1).join('，'), trailingAfterChain]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+          return { kind: 'single', action: firstResolved, rest };
+        }
+      }
+    }
+  }
+
+  // 2. Single token or whitespace-separated leading reply IDs (`1`, `1 2`, `1 2 补充说明`, `done 摘要`)
+  const firstSpace = trimmed.search(/\s/u);
+  const firstTok = firstSpace >= 0 ? trimmed.slice(0, firstSpace) : trimmed;
+  const firstRest = firstSpace >= 0 ? trimmed.slice(firstSpace).trim() : '';
+  const firstAction = resolveQuickActionToken(actions, firstTok, { allowAliases });
+  if (!firstAction) {
+    return { kind: 'none' };
+  }
+  if (firstAction.kind !== 'reply' || !firstRest) {
+    return { kind: 'single', action: firstAction, rest: firstRest };
+  }
+
+  // Consume additional whitespace-separated reply IDs at the start of `firstRest`
+  const picked: TaskQuickAction[] = [firstAction];
+  const seen = new Set<string>([firstAction.id]);
+  let cursor = firstRest;
+  while (cursor.length > 0) {
+    const nextSpace = cursor.search(/\s/u);
+    const tok = nextSpace >= 0 ? cursor.slice(0, nextSpace) : cursor;
+    const reply = replyById.get(tok.toLowerCase());
+    if (!reply) break;
+    if (!seen.has(reply.id)) {
+      seen.add(reply.id);
+      picked.push(reply);
+    }
+    cursor = nextSpace >= 0 ? cursor.slice(nextSpace).trim() : '';
+  }
+
+  // Guard against bare-digit typos like `$1 9` or `$1 2 9` becoming an accidental note
+  if (cursor.length > 0) {
+    const remainingTokens = cursor.split(/\s+/u).filter(Boolean);
+    if (remainingTokens.length > 0 && remainingTokens.every((t) => BARE_DIGIT_TOKEN_RE.test(t))) {
+      const availHint = availableReplyIds ? `（当前可选：${availableReplyIds}）` : '（当前无业务回复选项）';
+      return {
+        kind: 'error',
+        message: `未找到快捷回复选项：${remainingTokens.join(', ')}${availHint}`,
+      };
+    }
+  }
+
+  if (picked.length >= 2) {
+    return { kind: 'multi_reply', actions: picked, extraNote: cursor };
+  }
+  return { kind: 'single', action: firstAction, rest: cursor };
+}
+
+export interface ComposedQuickReplySubmission {
+  readonly prompt: string;
+  readonly actionId: string;
+  readonly actionLabel: string;
+}
+
+/**
+ * Formats one or more selected `reply` quick actions (plus optional freeform note)
+ * into a single background follow-up prompt and unified disposition metadata (`actionId`/`actionLabel`).
+ */
+export function composeQuickReplySubmission(
+  selectedReplies: readonly TaskQuickAction[],
+  extraNote?: string,
+): ComposedQuickReplySubmission | undefined {
+  const replies = selectedReplies.filter((a) => a.kind === 'reply');
+  if (replies.length === 0) return undefined;
+  const note = extraNote?.trim();
+
+  if (replies.length === 1) {
+    const only = replies[0]!;
+    const basePrompt = (only.prompt ?? only.label).trim();
+    if (!basePrompt) return undefined;
+    return {
+      prompt: note ? `${basePrompt}\n补充要求：${note}` : basePrompt,
+      actionId: only.id,
+      actionLabel: only.label,
+    };
+  }
+
+  const lines: string[] = [`合并执行以下 ${replies.length} 项快捷处置：`];
+  for (let i = 0; i < replies.length; i += 1) {
+    const action = replies[i]!;
+    const p = (action.prompt ?? action.label).trim();
+    const detail = p && p !== action.label ? `${action.label} — ${p}` : action.label;
+    lines.push(`${i + 1}. [${action.id}] ${detail}`);
+  }
+  if (note) {
+    lines.push(`补充要求：${note}`);
+  }
+  return {
+    prompt: lines.join('\n'),
+    actionId: replies.map((a) => a.id).join('+'),
+    actionLabel: replies.map((a) => a.label).join(' + '),
+  };
 }
 
 export function formatQuickActionsCompact(actions: readonly TaskQuickAction[]): string {
@@ -933,7 +1311,7 @@ function parseLlmDistillationResponse(
           ...(rawDispositions.length > 0 ? { dispositions: rawDispositions.slice(0, 10) } : {}),
           ...(outputs.length > 0 ? { outputs: outputs.slice(0, 10) } : {}),
           ...(nextStep ? { nextStep: clipText(nextStep, 500) } : {}),
-          ...(rawQuickActions.length > 0 ? { quickActions: rawQuickActions.slice(0, MAX_CONTEXTUAL_REPLY_ACTIONS) } : {}),
+          ...(rawQuickActions.length > 0 ? { quickActions: rawQuickActions.slice(0, MAX_RAW_LLM_QUICK_ACTIONS) } : {}),
         };
       }
     } catch {
@@ -1267,7 +1645,7 @@ export class TaskHandoffService {
       '严格要求：',
       '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"outputs":["未被 dispositions 覆盖的补充事实、改动明细或文件路径，无则空数组"],"nextStep":"只写需要用户拍板/确认的点或建议下一步（1-2句），无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台任务的明确指令","recommended":true}]}。',
       '2. 只要原文包含针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户二选一的方案，务必放入 dispositions（按对象逐条拆清 target/tag/action/reason，不要把“诊断+方案+命令”揉进 outputs 长句里）；确无处置动作时 dispositions 为空数组 []。',
-      '3. quickActions 最多 3 项：即使任务当前状态为 completed，只要原始输出中存在具体可执行的后续操作建议、清理/拉取/提交/修复动作或需要用户选择/拍板的选项，都应提炼为可点选的 quickActions（仅在确实“无需处置”且没有具体建议下一步时才输出空数组 []）；不要编造“验收完成/标已读/归档/取消”等通用按钮（系统会自动附加）。',
+      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台任务执行实质动作的业务回复项（即使任务状态为 completed，只要存在具体可执行的后续操作、清理/拉取/提交/修复/核查动作或需拍板的实质方案，也应提炼；支持多选组合时将独立可选方案拆清；确实无可执行动作时输出空数组 []）。严格禁止输出任何无用占位项：不要编造“验收完成/标已读/归档/取消”等通用系统按钮（系统会自动附加）；不要输出“暂不推送/先不提交/保持现状/先不动/保留本地/我先本地预览/我新开会话/确认并结束本轮”等无实质动作或用户自操作项；不要输出需要用户额外填空的残缺项（如“我提供路径：”“具体期望是：…”“按我的新要求调整”）。',
       '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
     ].join('\n');
 
