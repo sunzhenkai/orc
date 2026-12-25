@@ -171,8 +171,9 @@ describe('S33: You header task id + title badge', () => {
     expect(multiHeader).toContain('P-2 · 清理缓存');
     expect(multiHeader).toContain('P-3 · 修单测');
     expect(multiHeader).toContain('+1');
+    expect(plainLines.some((l) => l.includes('自动合并总结 4 条后台任务汇报'))).toBe(false);
 
-    // loadHistory resolves per-message task refs via callback
+    // loadHistory resolves per-message task refs via callback and omits redundant auto-summary body when badge is shown
     const liveFeed = new MessageFeedComponent();
     liveFeed.loadHistory(
       [
@@ -185,6 +186,13 @@ describe('S33: You header task id + title badge', () => {
         },
         {
           id: 'm2',
+          sessionId: 'ses_main',
+          role: 'user',
+          content: '自动总结后台任务汇报：P-99 (已删除任务)',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'm3',
           sessionId: 'ses_main',
           role: 'user',
           content: '普通聊天',
@@ -200,6 +208,9 @@ describe('S33: You header task id + title badge', () => {
     );
     const histPlain = liveFeed.render(100).map((l) => stripAnsi(l).trimEnd());
     expect(histPlain).toContain('┃ You [P-4 · /commit-push]');
+    expect(histPlain.some((l) => l.includes('自动总结后台任务汇报：P-4 (/commit-push)'))).toBe(false);
+    // Fallback: when task ref cannot be resolved, keep body text so the You header is not left bare
+    expect(histPlain).toContain('┃ 自动总结后台任务汇报：P-99 (已删除任务)');
     expect(histPlain).toContain('┃ You');
   });
 
@@ -326,21 +337,22 @@ describe('S33: You header task id + title badge', () => {
           header: '┃ You [P-1 · /commit-push]',
           body: '┃ 归档变更并提交',
         });
-        // First auto-summary (concrete task badge, no spurious [/commit-push] skill tag)
+        // First auto-summary (concrete task badge, no spurious [/commit-push] skill tag, no duplicate body line)
         expect(headerBodyPairs[1]).toEqual({
           header: '┃ You [P-1 · /commit-push]',
-          body: '┃ 自动总结后台任务汇报：P-1 (/commit-push)',
+          body: '',
         });
         // $do 1 background reply
         expect(headerBodyPairs[2]).toEqual({
           header: '┃ You [P-1 · /commit-push]',
           body: '┃ 选 1：确认执行：grepom push -- -u origin HEAD，将当前 main 分支（bbfa8aa）推送到 origin/main',
         });
-        // Second auto-summary
+        // Second auto-summary (omits duplicate body line)
         expect(headerBodyPairs[3]).toEqual({
           header: '┃ You [P-1 · /commit-push]',
-          body: '┃ 自动总结后台任务汇报：P-1 (/commit-push)',
+          body: '',
         });
+        expect(feedLines.some((l) => l.includes('自动总结后台任务汇报：P-1'))).toBe(false);
         // Explicit reference to P-1 in Main Session
         expect(headerBodyPairs[4]).toEqual({
           header: '┃ You [P-1 · /commit-push]',
@@ -370,11 +382,10 @@ describe('S33: You header task id + title badge', () => {
         }
         expect(
           reloadedPairs.some(
-            (p) =>
-              p.header === '┃ You [P-1 · /commit-push]' &&
-              p.body === '┃ 自动总结后台任务汇报：P-1 (/commit-push)',
+            (p) => p.header === '┃ You [P-1 · /commit-push]' && p.body === '',
           ),
         ).toBe(true);
+        expect(reloadedMainLines.some((l) => l.includes('自动总结后台任务汇报：P-1'))).toBe(false);
         expect(
           reloadedPairs.some(
             (p) =>
