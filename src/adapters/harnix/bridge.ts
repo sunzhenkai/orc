@@ -35,7 +35,11 @@ import {
   type PermissionRequest,
 } from 'harnix';
 import type { AgentBinding, PermissionMode, ProviderConfig, ReasoningEffort } from '../../domain/types.js';
-import { ConcurrencySemaphore } from '../../domain/concurrency.js';
+import {
+  ConcurrencySemaphore,
+  extractShellCommandFromRequest,
+  isSafeReadOnlyShellCommand,
+} from '../../domain/types.js';
 import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
 import type { PluginToolTier } from '../../plugins/types.js';
 import {
@@ -218,6 +222,18 @@ export function buildPermissionHandler(options: {
     }
     const baseDecision = await getWorkspaceReadonlyBase()(request, signal);
     if (baseDecision.outcome === 'deny') {
+      const kind = inferToolKind(request.toolName, request.toolKind);
+      if (kind === 'execute') {
+        const rawCmd = extractShellCommandFromRequest(request);
+        if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
+          const allowOptionId = matchOptionId(request, 'allow_once');
+          return {
+            outcome: 'allow',
+            ...(allowOptionId ? { optionId: allowOptionId } : {}),
+            reason: 'phase_gate_readonly_shell_allowed',
+          };
+        }
+      }
       const optionId = baseDecision.optionId ?? matchOptionId(request, 'reject_once');
       return {
         outcome: 'deny',

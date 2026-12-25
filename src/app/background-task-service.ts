@@ -7,6 +7,7 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { ConcurrencySemaphore } from '../domain/concurrency.js';
 import {
   assessOrchestratorInput,
+  canTransitionTask,
   evaluateTaskTransition,
   extractSuggestedTaskTitle,
   resolvePresetLaunchConfig,
@@ -23,7 +24,7 @@ import {
 } from '../domain/types.js';
 import type { OrcProcessControlPort } from '../plugins/types.js';
 import type { AgentService } from './agent-service.js';
-import type { ChatService } from './chat-service.js';
+import type { ChatService, DeniedPermissionRecord } from './chat-service.js';
 import type { CheckpointService, TaskResumeSnapshot } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
@@ -38,6 +39,44 @@ import type {
 } from './task-health-observer.js';
 
 const DEFAULT_HEALTH_INSPECT_COOLDOWN_MS = 180_000;
+const MAX_PERMISSION_DENIAL_AUTO_RECOVERIES = 1;
+
+function formatDeniedPermissionsSummary(denied: readonly DeniedPermissionRecord[]): string {
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const d of denied) {
+    const tool = d.toolName?.trim() || 'tool';
+    const title = d.toolTitle?.replace(/\s+/gu, ' ').trim();
+    const clippedTitle =
+      title && title.length > 56 ? `${title.slice(0, 55)}…` : title;
+    const reason = d.reason?.trim();
+    const entry = `${tool}${clippedTitle ? `(${clippedTitle})` : ''}${reason ? ` [${reason}]` : ''}`;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    items.push(entry);
+    if (items.length >= 4) break;
+  }
+  return items.join('；');
+}
+
+function buildPermissionDenialRecoveryPrompt(
+  task: Task,
+  denied: readonly DeniedPermissionRecord[],
+): string {
+  const deniedList = formatDeniedPermissionsSummary(denied);
+  const planHint =
+    task.policy.phaseGate === 'plan_approval'
+      ? '当前为正式方案审批前阶段，探查完成后请直接调用 `orch_save_plan` 保存完整 4 段方案（## 问题分析 / ## 实施步骤 / ## 风险与应对 / ## 验收标准），并向用户汇总关键取舍。'
+      : task.policy.phaseGate === 'intent_confirm'
+        ? '当前为意图与方案对齐阶段，请直接复用已查证信息向用户给出目标理解与 2–3 个清晰选项（`- [1] (推荐) ...`）。'
+        : '请直接复用已查证信息完成当前只读阶段目标并给出完整回复。';
+  return [
+    '[自动续跑提示 · 阶段权限门禁拦截恢复]',
+    `上一轮因工作区只读阶段门禁拦截了以下工具调用，导致回合提前空回复结束：${deniedList}`,
+    '请勿再调用被拦截的写操作或复杂 shell 命令（避免 `$()`、反引号、变量展开、重定向与脚本执行）。',
+    `请直接复用上一轮已经读取到的上下文，仅使用只读文件/搜索工具、简单只读查询命令与 \`orch_*\` 编排工具继续。${planHint}`,
+  ].join('\n');
+}
 
 export interface BackgroundTaskServiceOptions {
   readonly healthInspectCooldownMs?: number;
@@ -934,6 +973,8 @@ export class BackgroundTaskService {
       let finalSummary: string | undefined;
       let finalReplyText: string | undefined;
       let finalError: string | undefined;
+      let finalInterruptedReason: string | undefined;
+      let finalDeniedPermissions: readonly DeniedPermissionRecord[] | undefined;
       let finalHandoff: TaskHandoffView | undefined;
       let usedAcp = false;
 
@@ -946,6 +987,12 @@ export class BackgroundTaskService {
 
           const latestTask = this.store.getTaskById(task.id) ?? finalTask;
           finalTask = this.enterInitialRunningState(latestTask);
+          const planBeforeTurn = this.store.getTaskPlan(
+            finalTask.id,
+            finalTask.activePlanVersion ?? undefined,
+          );
+          finalInterruptedReason = undefined;
+          finalDeniedPermissions = undefined;
           job.userInput = currentTurn.displayInput;
           job.activatedSkills = currentTurn.activatedSkills;
           job.attachedFiles = currentTurn.attachedFiles;
@@ -1019,11 +1066,16 @@ export class BackgroundTaskService {
           });
 
           const turnStartedAt = Date.now();
-          const runTurn = async () =>
+          const runTurnWith = async (opts: {
+            readonly input: string;
+            readonly displayInput: string;
+            readonly skipUserMessagePersist?: boolean;
+            readonly skipEmptyAssistantMessagePersist?: boolean;
+          }) =>
             this.chat.sendMessage({
               sessionId: finalTask.orchestratorSessionId,
-              input: currentTurn!.input,
-              displayInput: currentTurn!.displayInput,
+              input: opts.input,
+              displayInput: opts.displayInput,
               agentMode: 'orchestrator',
               activeTaskId: finalTask.id,
               activeTaskCode: finalTask.code,
@@ -1042,6 +1094,10 @@ export class BackgroundTaskService {
               ...(currentTurn!.outputMode ? { outputMode: currentTurn!.outputMode } : {}),
               ...(currentTurn!.injectWorkspaceContext !== undefined
                 ? { injectWorkspaceContext: currentTurn!.injectWorkspaceContext }
+                : {}),
+              ...(opts.skipUserMessagePersist ? { skipUserMessagePersist: true } : {}),
+              ...(opts.skipEmptyAssistantMessagePersist
+                ? { skipEmptyAssistantMessagePersist: true }
                 : {}),
               signal: controller.signal,
               onEvent: (ev) => {
@@ -1066,8 +1122,15 @@ export class BackgroundTaskService {
             Boolean(resolvedBinding.binding.acpAgentId);
           if (isAcp) usedAcp = true;
 
-          let res;
-          if (isAcp) {
+          const executeAttempt = async (opts: {
+            readonly input: string;
+            readonly displayInput: string;
+            readonly skipUserMessagePersist?: boolean;
+            readonly skipEmptyAssistantMessagePersist?: boolean;
+          }) => {
+            if (!isAcp) {
+              return runTurnWith(opts);
+            }
             const maxConcurrent = Math.max(1, resolvedBinding.settings.acp.maxConcurrentSessions);
             const sem = this.getAcpSemaphore(resolvedBinding.binding.acpAgentId!, maxConcurrent);
             if (sem.activeCount >= maxConcurrent) {
@@ -1080,7 +1143,7 @@ export class BackgroundTaskService {
               });
             }
             try {
-              res = await sem.run(async () => {
+              return await sem.run(async () => {
                 if (job.waitingSlot) {
                   job.waitingSlot = false;
                   this.emit({
@@ -1090,22 +1153,89 @@ export class BackgroundTaskService {
                     view: this.buildLiveView(job),
                   });
                 }
-                return runTurn();
+                return runTurnWith(opts);
               }, controller.signal);
             } finally {
               job.waitingSlot = false;
             }
-          } else {
-            res = await runTurn();
+          };
+
+          let res = await executeAttempt({
+            input: currentTurn.input,
+            displayInput: currentTurn.displayInput,
+            skipEmptyAssistantMessagePersist: true,
+          });
+
+          const allDeniedPermissions: DeniedPermissionRecord[] = [
+            ...(res.deniedPermissions ?? []),
+          ];
+          let accumulatedToolCalls = res.toolCallCount ?? 0;
+          let accumulatedTokens =
+            res.usage.totalTokens ??
+            ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
+          let recoveryCount = 0;
+
+          const didAdvanceTaskWithoutReply = (candidateTask: Task): boolean => {
+            const planAfter = this.store.getTaskPlan(
+              candidateTask.id,
+              candidateTask.activePlanVersion ?? undefined,
+            );
+            return (
+              candidateTask.status === 'plan_ready' ||
+              candidateTask.status === 'verifying' ||
+              candidateTask.status === 'completed' ||
+              Boolean(planAfter && planAfter.version !== planBeforeTurn?.version)
+            );
+          };
+
+          // Bounded same-session auto-recovery when a permission denial (e.g. workspace phaseGate
+          // on ACP agents like Antigravity) causes an immediate empty end_turn.
+          while (
+            recoveryCount < MAX_PERMISSION_DENIAL_AUTO_RECOVERIES &&
+            !res.reply.content.trim() &&
+            (res.deniedPermissions?.length ?? 0) > 0 &&
+            !controller.signal.aborted &&
+            !job.deleted &&
+            !job.archived
+          ) {
+            const liveTaskNow = this.store.getTaskById(finalTask.id);
+            if (!liveTaskNow || didAdvanceTaskWithoutReply(liveTaskNow)) {
+              break;
+            }
+            recoveryCount += 1;
+            job.stream.warnings.push(...res.warnings);
+            job.stream.livenessNote = '工具被门禁拦截，自动只读续跑中…';
+            this.emit({
+              kind: 'updated',
+              taskId: job.taskId,
+              taskCode: job.taskCode,
+              view: this.buildLiveView(job),
+            });
+
+            const recoveryPrompt = buildPermissionDenialRecoveryPrompt(
+              liveTaskNow,
+              res.deniedPermissions!,
+            );
+            res = await executeAttempt({
+              input: recoveryPrompt,
+              displayInput: `[自动只读续跑] ${liveTaskNow.code}`,
+              skipUserMessagePersist: true,
+              skipEmptyAssistantMessagePersist: false,
+            });
+            if (res.deniedPermissions?.length) {
+              allDeniedPermissions.push(...res.deniedPermissions);
+            }
+            accumulatedToolCalls += res.toolCallCount ?? 0;
+            accumulatedTokens +=
+              res.usage.totalTokens ??
+              ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
+            job.stream.livenessNote = undefined;
           }
 
           job.stream.agentLabel = `${res.agentRef}${res.model ? `@${res.model}` : ''}`;
           if (!job.stream.text && res.reply.content) job.stream.text = res.reply.content;
           if (!job.stream.thinking && res.reply.thinking) job.stream.thinking = res.reply.thinking;
-          const totalTok =
-            res.usage.totalTokens ??
-            ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
-          if (totalTok > 0) job.stream.tokens = totalTok;
+          if (accumulatedTokens > 0) job.stream.tokens = accumulatedTokens;
           job.stream.durationMs = Date.now() - turnStartedAt;
           job.stream.warnings.push(...res.warnings);
           job.stream.status = controller.signal.aborted ? 'cancelled' : 'done';
@@ -1129,6 +1259,47 @@ export class BackgroundTaskService {
           const nextQueued = job.followUpQueue.shift();
           if (nextQueued) {
             currentTurn = nextQueued;
+            continue;
+          }
+
+          const postTurnTask = this.store.getTaskById(finalTask.id) ?? finalTask;
+          const emptyWithoutProgress =
+            !res.reply.content.trim() && !didAdvanceTaskWithoutReply(postTurnTask);
+
+          if (emptyWithoutProgress) {
+            const interruptedReason =
+              allDeniedPermissions.length > 0
+                ? `后台回合因阶段权限门禁拦截提前空回复中断（被拒：${formatDeniedPermissionsSummary(allDeniedPermissions)}）${recoveryCount > 0 ? '，自动只读续跑 1 次后仍未产生回复' : ''}。`
+                : `后台回合提前结束且未产生正文输出（当前停留在 ${postTurnTask.status}${accumulatedToolCalls > 0 ? `，已调用 ${accumulatedToolCalls} 次工具` : ''}）。`;
+            finalInterruptedReason = interruptedReason;
+            finalDeniedPermissions =
+              allDeniedPermissions.length > 0 ? allDeniedPermissions : undefined;
+            finalSummary = interruptedReason;
+
+            if (canTransitionTask(postTurnTask.status, 'blocked') && postTurnTask.status !== 'blocked') {
+              finalTask = this.planner.transitionTask(postTurnTask.id, 'blocked', {
+                reason: compactSummary(interruptedReason, 180),
+                actor: 'auto_tracker',
+              }).task;
+            } else {
+              finalTask = postTurnTask;
+            }
+            const latestCp = this.store.getLatestTaskCheckpoint(finalTask.id);
+            const nextHint =
+              allDeniedPermissions.length > 0
+                ? '可按 r 重试续跑，或在 Ctrl+N 指示避开被拒命令；若确需解除只读门禁，可进任务执行 $policy gate=none。'
+                : '可按 r 重试续跑，或按 v 进任务查看运行记录后继续。';
+            this.checkpoints.saveCheckpoint(finalTask.id, {
+              stage: taskStatusToCheckpointStage(finalTask.status),
+              ...(latestCp?.confirmedIntent ? { confirmedIntent: latestCp.confirmedIntent } : {}),
+              ...(latestCp?.criterion ? { criterion: latestCp.criterion } : {}),
+              decisions: latestCp?.decisions ?? [],
+              blockers: [interruptedReason],
+              nextAction: nextHint,
+              contextSummary: interruptedReason,
+            });
+            finalOutcome = 'completed';
+            currentTurn = undefined;
             continue;
           }
 
@@ -1180,6 +1351,10 @@ export class BackgroundTaskService {
               ...(failurePartialText ? { partialReplyText: failurePartialText } : {}),
               ...(failureProgress ? { progressSummary: failureProgress } : {}),
               ...(finalError ? { error: finalError } : {}),
+              ...(finalInterruptedReason ? { interruptedReason: finalInterruptedReason } : {}),
+              ...(finalDeniedPermissions && finalDeniedPermissions.length > 0
+                ? { deniedPermissions: finalDeniedPermissions }
+                : {}),
               durationMs: Date.now() - job.startedAt,
               onDistillingStart: () => {
                 job.stream.livenessNote = '整理人话汇报中…';

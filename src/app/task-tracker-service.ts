@@ -48,6 +48,12 @@ export interface FinishOrchestratorTurnOutcome {
   readonly partialText?: string;
   readonly progressSummary?: string;
   readonly error?: string;
+  readonly deniedPermissions?: readonly {
+    readonly requestId: string;
+    readonly toolName?: string;
+    readonly toolTitle?: string;
+    readonly reason?: string;
+  }[];
 }
 
 export interface FinishOrchestratorTurnResult {
@@ -108,6 +114,8 @@ export class TaskTrackerService {
     let consultRoleCount = 0;
     let explicitCheckpointSaved = false;
     let hadMeaningfulProgress = false;
+    const mutatingToolCallIds = new Set<string>();
+    const deniedPermissionRequestIds = new Set<string>();
 
     const bindActiveTask = (task: Task): void => {
       activeTask = task;
@@ -306,11 +314,17 @@ export class TaskTrackerService {
       },
 
       onHarnessEvent: (event: HarnessEvent) => {
+        if (event.type === 'permission.resolved') {
+          if (event.decision.outcome === 'deny') {
+            deniedPermissionRequestIds.add(event.requestId);
+          }
+          return;
+        }
         if (event.type !== 'tool.started') return;
         const normalized = normalizePluginToolName(event.toolName);
         if (MUTATING_WORKSPACE_TOOL_NAMES.has(normalized)) {
           mutatingToolCallCount += 1;
-          hadMeaningfulProgress = true;
+          mutatingToolCallIds.add(event.toolCallId);
           tryEscalateInTurn();
           tryAutoAdvance('running', `Workspace tool '${normalized}' invoked`);
         }
@@ -407,9 +421,18 @@ export class TaskTrackerService {
           };
         }
 
-        // Completed turn: auto-sync progress checkpoint if meaningful progress happened
+        // Completed turn: auto-sync progress checkpoint only when genuine progress happened
+        // (do NOT treat denied workspace tool calls as progress, and never overwrite an existing
+        // checkpoint with a synthetic empty-reply placeholder like "Orchestrator turn synced").
+        const executedMutatingCount = [...mutatingToolCallIds].filter(
+          (id) => !deniedPermissionRequestIds.has(id),
+        ).length;
+        const effectiveProgress = hadMeaningfulProgress || executedMutatingCount > 0;
+        const replyExcerpt = outcome.replyText ? compactSummary(outcome.replyText, 180) : '';
+        const deniedList = outcome.deniedPermissions ?? [];
+
         if (
-          (hadMeaningfulProgress || Boolean(autoCreatedTask)) &&
+          (effectiveProgress || Boolean(autoCreatedTask)) &&
           !explicitCheckpointSaved &&
           current.status !== 'completed' &&
           current.status !== 'cancelled'
@@ -419,6 +442,19 @@ export class TaskTrackerService {
           const doneSubs = subtasks.filter(
             (s) => s.status === 'completed' || s.status === 'skipped',
           ).length;
+          const hasStructuredProgress = todoSnap.summary.total > 0 || subtasks.length > 0;
+
+          if (!replyExcerpt && (deniedList.length > 0 || !hasStructuredProgress)) {
+            // Skip synthetic empty-turn checkpoint overwrite; let background recovery or blocker
+            // handling record an explicit diagnostic checkpoint if the turn remains empty.
+            const refreshed = this.store.getTaskById(current.id);
+            input.processControl?.onStateChanged?.();
+            return {
+              ...(refreshed ? { activeTask: refreshed } : {}),
+              ...(autoCreatedTask ? { autoCreatedTask } : {}),
+            };
+          }
+
           const progressBits: string[] = [`status=${current.status}`];
           if (todoSnap.summary.total > 0) {
             progressBits.push(`todos=${todoSnap.summary.completed}/${todoSnap.summary.total}`);
@@ -426,10 +462,9 @@ export class TaskTrackerService {
           if (subtasks.length > 0) {
             progressBits.push(`subtasks=${doneSubs}/${subtasks.length}`);
           }
-          const replyExcerpt = outcome.replyText ? compactSummary(outcome.replyText, 180) : '';
           const contextSummary = replyExcerpt
             ? `[${progressBits.join(' · ')}] ${replyExcerpt}`
-            : `Orchestrator turn synced (${progressBits.join(' · ')}).`;
+            : `已更新任务进度（${progressBits.join(' · ')}）。`;
 
           const latest = this.store.getLatestTaskCheckpoint(current.id);
           const stage = taskStatusToCheckpointStage(current.status);
