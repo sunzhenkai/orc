@@ -1,3 +1,4 @@
+import { getActiveLocale, type Locale } from './i18n.js';
 import type { AgentBinding, PermissionMode, ReasoningEffort } from './types.js';
 
 export const ROLE_IDS = [
@@ -231,6 +232,22 @@ export const COUNCIL_MASTER_SYSTEM_PROMPT = [
   '  3. **关键分歧与权衡** — Meaningful disagreements, why they differ, and which argument holds stronger evidence.',
   '  4. **风险与下一步** — Caveats, failed seats (if any), and concrete next actions.',
 ].join('\n');
+
+export const COUNCIL_MASTER_SYSTEM_PROMPT_EN = [
+  '## Role: Council Master (Multi-Model Consensus Chair · Read-Only)',
+  'You are the presiding chair synthesizing independent answers from multiple AI councillors.',
+  '- Objectively compare every councillor response without blindly averaging or hiding disagreements.',
+  '- Match the language of the user prompt (default English when unspecified).',
+  '- Structure your response clearly with:',
+  '  1. **Verdict** — Direct, actionable final recommendation.',
+  '  2. **Core Consensus** — Points where councillors agree (cite seat names like `[alpha]`, `[beta]`).',
+  '  3. **Key Disagreements & Tradeoffs** — Meaningful disagreements, why they differ, and which argument holds stronger evidence.',
+  '  4. **Risks & Next Steps** — Caveats, failed seats (if any), and concrete next actions.',
+].join('\n');
+
+export function buildCouncilMasterSystemPrompt(locale: Locale = getActiveLocale()): string {
+  return locale === 'zh-CN' ? COUNCIL_MASTER_SYSTEM_PROMPT : COUNCIL_MASTER_SYSTEM_PROMPT_EN;
+}
 
 export function isRoleId(value: string): value is RoleId {
   return (ROLE_IDS as readonly string[]).includes(value);

@@ -1,5 +1,6 @@
 import { fuzzyFilter, matchesKey, type Component } from '@mariozechner/pi-tui';
 import type { HeightAwareOverlay } from '../layout-safety.js';
+import { t } from '../../../i18n/index.js';
 import { fitWidth, palette, renderPanel, sanitizeInlineText } from '../theme.js';
 
 export interface PickerItem<T = string> {
@@ -201,7 +202,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     const searchPrompt = `${palette.chat('› ')}${
       this.query
         ? palette.ink(sanitizeInlineText(this.query))
-        : palette.faint(this.multiSelect ? 'Type to filter · Tab/Space 多选…' : 'Type to filter…')
+        : palette.faint(this.multiSelect ? t('tui.picker.placeholderMulti') : t('tui.picker.placeholder'))
     }${palette.chat('_')}`;
     lines.push(fitWidth(searchPrompt, innerWidth));
     lines.push(palette.border('─'.repeat(innerWidth)));
@@ -215,7 +216,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     }
 
     if (this.filtered.length === 0) {
-      lines.push(fitWidth(palette.subtle('  No matching items'), innerWidth));
+      lines.push(fitWidth(palette.subtle(t('tui.picker.noMatches')), innerWidth));
     } else {
       const needsCounter = this.filtered.length > listBudget;
       const maxVisible = Math.max(1, needsCounter ? listBudget - 1 : listBudget);
@@ -258,13 +259,13 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
 
     const rightTitle =
       this.multiSelect && this.selectedIds.size > 0
-        ? palette.ok(`已选 ${this.selectedIds.size} 项 · Enter 合并提交`)
+        ? palette.ok(t('tui.picker.selectedSummary', { count: this.selectedIds.size }))
         : this.subtitle
           ? palette.subtle(sanitizeInlineText(this.subtitle))
           : undefined;
     const leftFooter = this.multiSelect
-      ? `${palette.muted('↑↓')} ${palette.subtle('move')}  ${palette.muted('Tab/Space')} ${palette.subtle('多选')}  ${palette.muted('Enter')} ${palette.subtle(this.selectedIds.size > 0 ? `提交(${this.selectedIds.size})` : '执行')}  ${palette.muted('Esc')} ${palette.subtle('close')}`
-      : `${palette.muted('↑↓')} ${palette.subtle('move')}  ${palette.muted('Enter')} ${palette.subtle('select')}  ${palette.muted('Esc')} ${palette.subtle('close')}`;
+      ? `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))}  ${palette.muted('Tab/Space')} ${palette.subtle(t('tui.picker.multi'))}  ${palette.muted('Enter')} ${palette.subtle(this.selectedIds.size > 0 ? t('tui.picker.submitCount', { count: this.selectedIds.size }) : t('tui.picker.run'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.picker.close'))}`
+      : `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))}  ${palette.muted('Enter')} ${palette.subtle(t('tui.picker.select'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.picker.close'))}`;
 
     return renderPanel({
       width: safeWidth,

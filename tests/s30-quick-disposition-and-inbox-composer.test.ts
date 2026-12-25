@@ -10,6 +10,7 @@ import type {
 } from '../src/adapters/harnix/bridge.js';
 import { SqliteStore } from '../src/adapters/storage/sqlite-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import {
   ORC_HANDOFF_SUMMARIZER_MARKER,
   buildQuickActionsForHandoff,
@@ -573,8 +574,8 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         }
         expect(sawContext).toBe(true);
         const ctxPlain = stripAnsi(overlay.render(118).join('\n'));
-        expect(ctxPlain).toContain('[任务上下文]');
-        expect(ctxPlain).toContain('任务概览');
+        expect(ctxPlain).toContain(`[${t('tui.inbox.tabContext')}]`);
+        expect(ctxPlain).toContain(t('tui.app.ctxHeadingOverview').replace(/^###\s*/u, ''));
         expect(ctxPlain).toContain('任务二检查');
 
         // 4. Switch tasks via Ctrl+Down to P-1 and back to P-2 -> per-task draft preserved!

@@ -1,6 +1,7 @@
 import { matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { PermissionRequest } from 'harnix';
 import type { HeightAwareOverlay } from '../layout-safety.js';
+import { t, type MessageKey } from '../../../i18n/index.js';
 import {
   fitWidth,
   palette,
@@ -25,12 +26,12 @@ const MAX_WRAPPED_PREVIEW_LINES = 400;
 const OPTIONS: ReadonlyArray<{
   readonly key: string;
   readonly outcome: ApprovalOutcome;
-  readonly label: string;
-  readonly desc: string;
+  readonly labelKey: MessageKey;
+  readonly descKey: MessageKey;
 }> = [
-  { key: 'Y', outcome: 'allow_once', label: 'Allow once', desc: 'Approve only this single call' },
-  { key: 'A', outcome: 'allow_kind', label: 'Allow kind in session', desc: 'Auto-allow same tool kind this session' },
-  { key: 'N', outcome: 'deny', label: 'Deny', desc: 'Reject this action (Esc also denies)' },
+  { key: 'Y', outcome: 'allow_once', labelKey: 'tui.approval.optAllowOnce', descKey: 'tui.approval.optAllowOnceDesc' },
+  { key: 'A', outcome: 'allow_kind', labelKey: 'tui.approval.optAllowKind', descKey: 'tui.approval.optAllowKindDesc' },
+  { key: 'N', outcome: 'deny', labelKey: 'tui.approval.optDeny', descKey: 'tui.approval.optDenyDesc' },
 ];
 
 /**
@@ -123,7 +124,7 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
 
     body.push(
       fitWidth(
-        `${palette.subtle('Tool ')}${palette.bold(palette.ink(safeToolName))}  ${palette.subtle('Kind ')}${palette.warn(safeKind)}${
+        `${palette.subtle(t('tui.approval.tool'))}${palette.bold(palette.ink(safeToolName))}  ${palette.subtle(t('tui.approval.kind'))}${palette.warn(safeKind)}${
           safeTitle ? `  ${palette.muted(safeTitle)}` : ''
         }`,
         innerWidth,
@@ -178,8 +179,12 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
           const totalTag = `${wrappedPreview.length}${rawTruncated ? '+' : ''}`;
           const rangeStart = this.scrollOffset + 1;
           const rangeEnd = this.scrollOffset + slice.length;
-          const scrollHint = isScrollable ? ' · PgUp/PgDn scroll' : '';
-          body.push(palette.subtle(`  … lines ${rangeStart}-${rangeEnd}/${totalTag}${scrollHint}`));
+          const scrollHint = isScrollable ? t('tui.approval.scrollHint') : '';
+          body.push(
+            palette.subtle(
+              t('tui.approval.linesRange', { start: rangeStart, end: rangeEnd, total: totalTag, scrollHint }),
+            ),
+          );
         }
         body.push('');
       } else if (remaining === 3) {
@@ -195,7 +200,11 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
           isScrollable = maxScroll > 0;
           const totalTag = `${wrappedPreview.length}${rawTruncated ? '+' : ''}`;
           const scrollHint = isScrollable ? ' · PgUp/PgDn' : '';
-          body.push(palette.subtle(`  … line ${this.scrollOffset + 1}/${totalTag}${scrollHint}`));
+          body.push(
+            palette.subtle(
+              t('tui.approval.linePos', { pos: this.scrollOffset + 1, total: totalTag, scrollHint }),
+            ),
+          );
         }
         body.push('');
       } else if (remaining === 2) {
@@ -218,9 +227,11 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       const opt = OPTIONS[i]!;
       const active = i === this.selectedIndex;
       const badge = active ? palette.amberPill(` ${opt.key} `) : palette.surfacePill(` ${opt.key} `);
-      const label = active ? palette.bold(palette.ink(opt.label)) : palette.muted(opt.label);
+      const labelText = t(opt.labelKey);
+      const descText = t(opt.descKey);
+      const label = active ? palette.bold(palette.ink(labelText)) : palette.muted(labelText);
       const cursor = active ? palette.task('▸ ') : '  ';
-      body.push(fitWidth(`${cursor}${badge} ${label}  ${palette.subtle(opt.desc)}`, innerWidth));
+      body.push(fitWidth(`${cursor}${badge} ${label}  ${palette.subtle(descText)}`, innerWidth));
     }
 
     const safeSource = this.options?.sourceLabel
@@ -232,8 +243,8 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
         : this.options?.queueStatus;
     const safeQueue = rawQueue ? sanitizeInlineText(rawQueue) : '';
     const leftTitle = safeSource
-      ? `${palette.bold(palette.warn('▲ Approval'))} ${palette.task(safeSource)}`
-      : palette.bold(palette.warn('▲ Approval Required'));
+      ? `${palette.bold(palette.warn(t('tui.approval.titleSource')))} ${palette.task(safeSource)}`
+      : palette.bold(palette.warn(t('tui.approval.titleDefault')));
     const rightTitle = safeQueue
       ? `${palette.warn(safeQueue)} ${palette.subtle('· Y/A/N')}`
       : palette.subtle('Y / A / N · ↑↓ Enter');
@@ -243,7 +254,7 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       lines: body,
       leftTitle,
       rightTitle,
-      ...(isScrollable ? { leftFooter: palette.subtle('PgUp/PgDn scroll preview') } : {}),
+      ...(isScrollable ? { leftFooter: palette.subtle(t('tui.approval.footerScroll')) } : {}),
       borderFn: palette.task,
       paddingX: padX,
       opaqueBg: true,

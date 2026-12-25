@@ -7,6 +7,7 @@ import {
   type TaskTier,
 } from '../../../domain/types.js';
 import { MOUSE_DOUBLE_CLICK_MS } from '../mouse.js';
+import { t } from '../../../i18n/index.js';
 import {
   formatTaskStatusIcon,
   resolveTaskVisualState,
@@ -371,7 +372,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       data === '\x1b[3~' ||
       matchesKey(data, 'backspace')
     ) {
-      this.deleteBlockedHint = '防误删：按 a 归档，在归档页(Ctrl+B→4)删除';
+      this.deleteBlockedHint = t('tui.sidebar.deleteBlockedHint');
       this.onChange();
       return;
     }
@@ -491,10 +492,10 @@ export class TaskSidebarComponent implements Component, Focusable {
     if (totalCount === 0) {
       this.lastWindowStart = 0;
       this.lastViewportCapacity = Math.max(1, listBudget);
-      lines.push(fitWidth(palette.subtle('No tasks yet.'), innerWidth));
+      lines.push(fitWidth(palette.subtle(t('tui.sidebar.noTasks')), innerWidth));
       if (listBudget >= 3) {
-        lines.push(fitWidth(palette.muted('Ctrl+K → Orchestrator'), innerWidth));
-        lines.push(fitWidth(palette.subtle('$task new or $promote'), innerWidth));
+        lines.push(fitWidth(palette.muted(t('tui.sidebar.hintSwitchOrch')), innerWidth));
+        lines.push(fitWidth(palette.subtle(t('tui.sidebar.hintCreateTask')), innerWidth));
       }
     } else {
       const hasDetailRow = listBudget >= 3;
@@ -572,7 +573,7 @@ export class TaskSidebarComponent implements Component, Focusable {
 
       if (needsCounter) {
         lines.push(
-          fitWidth(palette.subtle(`  (${sel + 1}/${totalCount} · ↑↓ scroll)`), innerWidth),
+          fitWidth(palette.subtle(t('tui.sidebar.scrollCounter', { current: sel + 1, total: totalCount })), innerWidth),
         );
       }
 
@@ -588,10 +589,10 @@ export class TaskSidebarComponent implements Component, Focusable {
         } else {
           const focusedRow = this.orderedTasks[sel];
           if (focusedRow) {
-            const t = focusedRow.task;
-            const live = this.state.liveByTaskId?.get(t.id);
+            const task = focusedRow.task;
+            const live = this.state.liveByTaskId?.get(task.id);
             const visualState = resolveTaskVisualState(
-              t.status,
+              task.status,
               live,
               Boolean(focusedRow.hasWaitingApprovalSubtask),
             );
@@ -599,22 +600,22 @@ export class TaskSidebarComponent implements Component, Focusable {
               focusedRow.totalSubtasks > 0
                 ? ` · sub ${focusedRow.completedSubtasks}/${focusedRow.totalSubtasks}`
                 : '';
-            const permPart = t.permissionMode ? ` · ${t.permissionMode}` : '';
-            const presetLabel = formatTaskPresetBadge(t.policy, t.status);
+            const permPart = task.permissionMode ? ` · ${task.permissionMode}` : '';
+            const presetLabel = formatTaskPresetBadge(task.policy, task.status);
             const presetPart = presetLabel ? ` · ${presetLabel}` : '';
             const stageLabel = focusedRow.latestCheckpoint
               ? sanitizeInlineText(focusedRow.latestCheckpoint.stage)
               : '';
-            const chkPart = stageLabel && stageLabel !== t.status ? ` · ${stageLabel}` : '';
+            const chkPart = stageLabel && stageLabel !== task.status ? ` · ${stageLabel}` : '';
             const livePrefix = live?.source === 'foreground' ? 'fg' : 'bg';
             const liveDur = live ? formatDurationMs(Date.now() - live.startedAt) : '';
 
-            const pendingHandoff = this.state.pendingHandoffByTaskId?.get(t.id);
+            const pendingHandoff = this.state.pendingHandoffByTaskId?.get(task.id);
             let styledDetail: string;
             if (visualState === 'waiting_approval') {
               const detail = live
-                ? `▲ waiting approval · ${livePrefix} ${liveDur}`
-                : `▲ waiting approval${subPart}`;
+                ? t('tui.sidebar.waitingApprovalLive', { prefix: livePrefix, dur: liveDur })
+                : t('tui.sidebar.waitingApprovalSub', { sub: subPart });
               styledDetail = palette.bold(palette.stuck(detail));
             } else if (visualState === 'suspected_stuck' && live) {
               const reasonText = live.stuckReason
@@ -623,10 +624,10 @@ export class TaskSidebarComponent implements Component, Focusable {
                   ? ` · ${sanitizeInlineText(live.livenessNote)}`
                   : '';
               styledDetail = palette.bold(
-                palette.stuck(`⚠ 疑似卡死 · ${livePrefix} ${liveDur}${reasonText} · p暂停/x取消`),
+                palette.stuck(t('tui.sidebar.stuckDetail', { prefix: livePrefix, dur: liveDur, reason: reasonText })),
               );
             } else if (visualState === 'waiting_slot' && live) {
-              styledDetail = palette.info(`⋯ queued · waiting slot (${liveDur})`);
+              styledDetail = palette.info(t('tui.sidebar.queuedSlot', { dur: liveDur }));
             } else if (visualState === 'live_running' && live) {
               const activity = live.activeToolName
                 ? ` · ${sanitizeInlineText(live.activeToolName)}`
@@ -637,23 +638,23 @@ export class TaskSidebarComponent implements Component, Focusable {
               styledDetail = palette.running(`${livePrefix} ${liveDur}${activity}${qPart}`);
             } else if (pendingHandoff) {
               const pendingText =
-                t.status === 'exploring' && t.policy.preset === 'shape'
-                  ? `✦ ${presetLabel ?? '待对齐'} · c 消化 · Ctrl+N`
-                  : `✦ 待处置(${presetLabel ?? t.status}) · c 消化 · y 完结`;
+                task.status === 'exploring' && task.policy.preset === 'shape'
+                  ? t('tui.sidebar.pendingAlign', { label: presetLabel ?? t('tui.sidebar.pendingAlignDefault') })
+                  : t('tui.sidebar.pendingDispose', { label: presetLabel ?? task.status });
               styledDetail = palette.bold(palette.task(pendingText));
             } else if (visualState === 'blocked') {
               const blocker = focusedRow.latestCheckpoint?.blockers[0]
                 ? ` · ${sanitizeInlineText(focusedRow.latestCheckpoint.blockers[0])}`
                 : '';
-              styledDetail = palette.bold(palette.stuck(`! blocked${blocker}${subPart}`));
+              styledDetail = palette.bold(palette.stuck(`! ${t('tui.badge.blocked')}${blocker}${subPart}`));
             } else if (visualState === 'failed') {
-              styledDetail = palette.err(`✗ failed${presetPart}${subPart}${permPart}`);
+              styledDetail = palette.err(`✗ ${t('tui.badge.failed')}${presetPart}${subPart}${permPart}`);
             } else if (visualState === 'plan_ready') {
-              styledDetail = palette.warn(`◆ plan_ready${presetPart} · Ctrl+P${permPart}`);
+              styledDetail = palette.warn(`◆ ${t('tui.badge.plan_ready')}${presetPart} · Ctrl+P${permPart}`);
             } else if (visualState === 'verifying') {
-              styledDetail = palette.chat(`◎ verifying${presetPart}${subPart}${permPart}`);
+              styledDetail = palette.chat(`◎ ${t('tui.badge.verifying')}${presetPart}${subPart}${permPart}`);
             } else {
-              styledDetail = palette.subtle(`${t.status}${presetPart}${subPart}${permPart}${chkPart}`);
+              styledDetail = palette.subtle(`${task.status}${presetPart}${subPart}${permPart}${chkPart}`);
             }
             lines.push(fitWidth(styledDetail, innerWidth));
           }
@@ -667,13 +668,13 @@ export class TaskSidebarComponent implements Component, Focusable {
     const clampedBody = lines.slice(0, innerHeight);
 
     const borderFn = this.focused ? palette.task : palette.border;
-    const leftTitle = `${palette.bold(this.focused ? palette.task('◆ Tasks') : palette.ink('◆ Tasks'))} ${palette.subtle(`${openCount}/${totalCount}`)}`;
-    const rightTitle = this.focused ? palette.amberPill(' FOCUS ') : palette.subtle('Ctrl+R');
+    const leftTitle = `${palette.bold(this.focused ? palette.task(t('tui.sidebar.title')) : palette.ink(t('tui.sidebar.title')))} ${palette.subtle(`${openCount}/${totalCount}`)}`;
+    const rightTitle = this.focused ? palette.amberPill(t('tui.sidebar.focusPill')) : palette.subtle('Ctrl+R');
     const leftFooter = this.deleteBlockedHint
-      ? palette.warn('a 归档 · Ctrl+B→4 归档页删除')
+      ? palette.warn(t('tui.sidebar.deleteBlockedFooter'))
       : this.focused
-        ? palette.subtle('↵ use · a archive · c digest · y done · r run')
-        : palette.subtle('Ctrl+T hide · Ctrl+N inbox');
+        ? palette.subtle(t('tui.sidebar.footerFocused'))
+        : palette.subtle(t('tui.sidebar.footerIdle'));
 
     return renderPanel({
       width: safeWidth,

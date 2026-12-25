@@ -1,6 +1,7 @@
 import { Markdown, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@mariozechner/pi-tui';
 import type { TaskQuickAction } from '../../domain/types.js';
 import { normalizeMarkdownForTerminal } from './markdown-utils.js';
+import { t } from '../../i18n/index.js';
 import { buildMarkdownTheme, palette } from './theme.js';
 
 type SummarySectionKind = 'conclusion' | 'dispositions' | 'outputs' | 'nextStep' | 'artifacts';
@@ -19,14 +20,14 @@ export interface ParsedDispositionCard {
 }
 
 const SECTION_HEADER_RE =
-  /^\s*(?:\*\*(结论|处置方案|关键产出|需关注与下一步|产物)\*\*\s*[:：]?|#{1,4}\s+(结论|处置方案|关键产出|需关注与下一步|产物)\s*[:：]?|(结论|处置方案|关键产出|需关注与下一步|产物)\s*[:：])\s*(.*)$/u;
+  /^\s*(?:\*\*(结论|处置方案|关键产出|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]?|#{1,4}\s+(结论|处置方案|关键产出|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：]?|(结论|处置方案|关键产出|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：])\s*(.*)$/iu;
 
 const BULLET_LINE_RE = /^\s*[-*•]\s+(.+)$/u;
 
 const INLINE_PLAN_SPLIT_RE =
   /^(.*?)[\s]*[；;。]\s*(处置方案|处理方案|方案二选一|方案三选一|方案可选|方案|建议方案|建议操作|建议动作|建议处理|建议处置|处理建议|处置建议|建议)\s*[:：]\s*(.+)$/u;
 
-const EXPLICIT_REASON_SPLIT_RE = /^(.*?)\s*(?:—|--)\s*(?:依据|原因)\s*[:：]\s*(.+)$/u;
+const EXPLICIT_REASON_SPLIT_RE = /^(.*?)\s*(?:—|--)\s*(?:依据|原因|Reason)\s*[:：]\s*(.+)$/iu;
 
 const DISPOSITION_TAG_PREFIX_RE = /^(?:\[([^\]\n]{1,20})\]|【([^】\n]{1,20})】)\s*[:：]?\s*(.*)$/u;
 
@@ -40,18 +41,14 @@ export function buildInboxMarkdownTheme(): MarkdownTheme {
 }
 
 function mapSectionName(name: string): SummarySectionKind {
-  switch (name) {
-    case '结论':
-      return 'conclusion';
-    case '处置方案':
-      return 'dispositions';
-    case '关键产出':
-      return 'outputs';
-    case '需关注与下一步':
-      return 'nextStep';
-    default:
-      return 'artifacts';
+  const lower = name.trim().toLowerCase();
+  if (lower === '结论' || lower === 'conclusion') return 'conclusion';
+  if (lower === '处置方案' || lower.startsWith('disposition')) return 'dispositions';
+  if (lower === '关键产出' || lower.startsWith('key output')) return 'outputs';
+  if (lower === '需关注与下一步' || lower.startsWith('next') || lower.startsWith('pending')) {
+    return 'nextStep';
   }
+  return 'artifacts';
 }
 
 function parseSummarySections(markdown: string): {
@@ -426,7 +423,7 @@ function renderDispositionCardLines(card: ParsedDispositionCard, width: number):
     const reasonStyled = styleInlineFormattedText(card.reason, palette.muted);
     out.push(
       ...wrapPrefixedLines(
-        `    ${palette.subtle('依据：')}`,
+        `    ${palette.subtle(t('tui.inboxFmt.reasonPrefix'))}`,
         '      ',
         reasonStyled,
         width,
@@ -467,9 +464,13 @@ function renderContextualQuickActionsSection(
   const hint = replyActions.map((a) => `$${a.id}`).join('/');
   const headerMeta =
     replyActions.length >= 2
-      ? `(敲 ${hint} · 多选 $${replyActions[0]!.id},${replyActions[1]!.id} 或 Shift+Tab 空格勾选)`
-      : `(敲 ${hint} 或 Shift+Tab 选择)`;
-  out.push(renderSectionHeader('快捷处置', palette.task, headerMeta));
+      ? t('tui.inboxFmt.secQuickActionsMultiHint', {
+          hint,
+          first: replyActions[0]!.id,
+          second: replyActions[1]!.id,
+        })
+      : t('tui.inboxFmt.secQuickActionsHint', { hint });
+  out.push(renderSectionHeader(t('tui.inboxFmt.secQuickActions'), palette.task, headerMeta));
   for (const action of replyActions) {
     const token = palette.bold(palette.task(`$${action.id}`));
     const star = action.recommended ? `${palette.ok('★')} ` : '  ';
@@ -522,7 +523,7 @@ export function renderInboxSummaryLines(options: {
         .map((a) => `\`${a}\``)
         .join(', ');
       if (lines.length > 0) lines.push('');
-      lines.push(renderSectionHeader('产物', palette.muted));
+      lines.push(renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted));
       lines.push(...renderMarkdownBlock(artifactLinks, width, 2, mdTheme));
     }
     return lines;
@@ -585,7 +586,7 @@ export function renderInboxSummaryLines(options: {
   const conclusionText = (byKind.get('conclusion') ?? []).join('\n').trim();
   if (conclusionText) {
     blocks.push([
-      renderSectionHeader('结论', palette.chat),
+      renderSectionHeader(t('tui.inboxFmt.secConclusion'), palette.chat),
       ...renderMarkdownBlock(conclusionText, width, 2, mdTheme),
     ]);
   }
@@ -593,9 +594,11 @@ export function renderInboxSummaryLines(options: {
   if (dispositionCards.length > 0 || dispositionFallbackLines.length > 0) {
     const dispBlock: string[] = [
       renderSectionHeader(
-        '处置方案',
+        t('tui.inboxFmt.secDispositions'),
         palette.task,
-        dispositionCards.length > 1 ? `(${dispositionCards.length} 项)` : undefined,
+        dispositionCards.length > 1
+          ? t('tui.inboxFmt.countItems', { count: dispositionCards.length })
+          : undefined,
       ),
     ];
     for (const card of dispositionCards) {
@@ -623,13 +626,13 @@ export function renderInboxSummaryLines(options: {
           styleInlineFormattedText(nextStepText, palette.brightInk, { highlightChoices: true }),
           width,
         );
-    blocks.push([renderSectionHeader('待确认 / 下一步', palette.stuck), ...bodyLines]);
+    blocks.push([renderSectionHeader(t('tui.inboxFmt.secNextStep'), palette.stuck), ...bodyLines]);
   }
 
   const outputText = remainingOutputLines.join('\n').trim();
   if (outputText) {
     blocks.push([
-      renderSectionHeader('关键产出', palette.info),
+      renderSectionHeader(t('tui.inboxFmt.secOutputs'), palette.info),
       ...renderMarkdownBlock(outputText, width, 2, mdTheme),
     ]);
   }
@@ -637,7 +640,7 @@ export function renderInboxSummaryLines(options: {
   const artifactsText = (byKind.get('artifacts') ?? []).join('\n').trim();
   if (artifactsText) {
     blocks.push([
-      renderSectionHeader('产物', palette.muted),
+      renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted),
       ...renderMarkdownBlock(artifactsText, width, 2, mdTheme),
     ]);
   } else if (
@@ -650,7 +653,7 @@ export function renderInboxSummaryLines(options: {
       .map((a) => `\`${a}\``)
       .join(', ');
     blocks.push([
-      renderSectionHeader('产物', palette.muted),
+      renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted),
       ...renderMarkdownBlock(artifactLinks, width, 2, mdTheme),
     ]);
   }

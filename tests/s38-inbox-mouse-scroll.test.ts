@@ -4,6 +4,7 @@ import path from 'node:path';
 import { StdinBuffer, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import {
@@ -188,8 +189,8 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     overlay.focused = true;
 
     const initialPlain = stripAnsi(overlay.render(110).join('\n'));
-    expect(initialPlain).toContain('滚轮');
-    expect(initialPlain).toContain('▼ 下方还有');
+    expect(initialPlain).toContain(t('tui.inbox.composerBottomRight'));
+    expect(initialPlain).toContain('▼');
 
     // Type draft text in composer and scroll with SGR wheel down/up without disturbing draft
     overlay.handleInput('保留草稿');
@@ -205,8 +206,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     expect(overlay.getDetailScrollOffset()).toBe(MOUSE_WHEEL_SCROLL_LINES);
 
     const scrolledPlain = stripAnsi(overlay.render(110).join('\n'));
-    expect(scrolledPlain).toContain('▲ 上方还有');
-    expect(scrolledPlain).toContain('滚轮 / PgUp / Shift+↑ 上滚');
+    expect(scrolledPlain).toContain(t('tui.inbox.moreAbove', { count: MOUSE_WHEEL_SCROLL_LINES }));
 
     // Inertial scroll down past bottom stays clamped so the very first wheel-up scrolls immediately
     for (let i = 0; i < 40; i += 1) {

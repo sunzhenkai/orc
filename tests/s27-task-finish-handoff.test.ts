@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { SqliteStore } from '../src/adapters/storage/sqlite-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
 import { buildCli } from '../src/cli/bin.js';
 import { startChatRepl } from '../src/cli/repl.js';
@@ -387,7 +388,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         expect(screenInP2).toContain('Ctrl+X main');
         expect(screenInP2).toContain('Ctrl+N inbox(1)');
         expect(screenInP2).toContain('✦ 1 ready');
-        expect(screenInP2).toContain('✦ 1 待处置');
+        expect(screenInP2).toContain(t('tui.composer.pendingBadge', { count: 1 }));
 
         // One-key Ctrl+X returns immediately to Orchestrator Main Session!
         term.sendInput('\x18'); // Ctrl+X
@@ -420,10 +421,10 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         expect(inboxPlain).toContain('Task Inbox');
         expect(inboxPlain).toContain('P-2');
         expect(inboxPlain).toContain('P-1');
-        expect(inboxPlain).toContain('本轮结束·待处置');
+        expect(inboxPlain).toContain(t('task.outcome.awaiting'));
         // Composer Inbox strip keeps action hints visible alongside previews
         const deckPlain = stripAnsi(ctrl.tui.render(130).join('\n'));
-        expect(deckPlain).toContain('Ctrl+N 处置 · $do 快处');
+        expect(deckPlain).toContain(t('tui.composer.pendingHint'));
 
         // Shift+Tab -> Quick Action Bar -> press 'd' on first selected item (P-2, newest) -> completes P-2 in-place!
         term.sendInput('\x1b[Z'); // Shift+Tab to Quick Action Bar

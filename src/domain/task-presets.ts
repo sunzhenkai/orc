@@ -1,4 +1,5 @@
 import { extractSuggestedTaskTitle } from './task-intake.js';
+import { t } from '../i18n/index.js';
 import {
   inferTierFromPolicy,
   isTaskPreset,
@@ -120,6 +121,14 @@ export function getTaskLaunchPreset(preset: TaskPreset): TaskLaunchPresetSpec {
   return TASK_LAUNCH_PRESET_MAP[preset];
 }
 
+export function getLocalizedTaskPresetDescription(preset: TaskPreset): string {
+  return t(`task.preset.desc.${preset}`);
+}
+
+export function getLocalizedTaskPresetRouteReason(preset: TaskPreset): string {
+  return t(`task.preset.route.${preset}`);
+}
+
 export function isTaskLaunchPresetCommand(name: string): name is TaskPreset {
   return isTaskPreset(name.trim().toLowerCase());
 }
@@ -150,7 +159,7 @@ export function resolvePresetLaunchConfig(
     spec,
     tier,
     policy: mergedPolicy,
-    routeReason: overrides?.routeReason?.trim() || spec.routeReason,
+    routeReason: overrides?.routeReason?.trim() || getLocalizedTaskPresetRouteReason(preset),
   };
 }
 
@@ -190,7 +199,7 @@ export function formatTaskPresetBadge(
   if (!preset) return undefined;
   const gate = policy?.phaseGate;
   if (preset === 'shape' && status === 'exploring') {
-    return 'shape·待对齐';
+    return t('task.preset.badge.shapeAlign');
   }
   if (
     preset === 'epic' &&
@@ -200,10 +209,10 @@ export function formatTaskPresetBadge(
     status !== 'verifying' &&
     status !== 'completed'
   ) {
-    return 'epic·待审';
+    return t('task.preset.badge.epicReview');
   }
   if (preset === 'research' && gate === 'readonly_only') {
-    return 'research·只读';
+    return t('task.preset.badge.researchRo');
   }
   return preset;
 }
@@ -295,22 +304,13 @@ export function buildAcpTurnPhaseGateDirective(
 ): string | undefined {
   if (currentGate === previousGate) return undefined;
   if (currentGate === 'none' && previousGate && previousGate !== 'none') {
-    return [
-      `[Task Phase Gate Unlocked: ${previousGate} -> none]`,
-      '阶段写门禁已解除：现在允许按任务策略执行工作区修改、切换至 running 或推进后续实施。',
-    ].join('\n');
+    return [`[Task Phase Gate Unlocked: ${previousGate} -> none]`, t('prompt.gate.unlocked')].join('\n');
   }
   if (currentGate === 'plan_approval') {
-    return [
-      '[Task Phase Gate Active: plan_approval (审批前工作区只读)]',
-      '当前处于正式方案审批前阶段，工作区写操作及复杂/变更类 shell 命令被系统锁定（仅放行只读文件工具与简单只读查询命令，避免 `$()`/重定向）；请先完成 4 段方案（`orch_save_plan`）并等待用户批准。',
-    ].join('\n');
+    return ['[Task Phase Gate Active: plan_approval]', t('prompt.gate.planApproval')].join('\n');
   }
   if (currentGate === 'readonly_only') {
-    return [
-      '[Task Phase Gate Active: readonly_only (全程工作区只读)]',
-      '当前为纯只读调研任务，工作区写操作及复杂/变更类 shell 命令被系统锁定（仅放行只读文件工具与简单只读查询命令，避免 `$()`/重定向），仅做一手查证与结论回报。',
-    ].join('\n');
+    return ['[Task Phase Gate Active: readonly_only]', t('prompt.gate.readonlyOnly')].join('\n');
   }
   return undefined;
 }

@@ -1,4 +1,5 @@
 import type { OrcApp } from '../app/orc-app.js';
+import { t } from '../i18n/index.js';
 import type { ManualSubtaskInput } from '../app/orchestrator.js';
 import { resolveEffectiveQuickActions } from '../app/task-handoff-service.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
@@ -70,7 +71,7 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
   const lines: string[] = [
     '## Orchestrator Mode (智者编排者 · 六角色专家调度)',
     'You are the Lead Orchestrator of `orc`. Speak like a calm, sharp sage:',
-    '- **Clear & concise**: Use plain, direct language matching the user (default Simplified Chinese if user writes Chinese). Lead with conclusions and choices; never dump internal tool names, database IDs, or ceremony jargon.',
+    t('prompt.langRule'),
     '- **Nail intent first**: Clarify the real goal, scope boundary, and concrete acceptance criteria concisely. Inspect existing code/tasks first—never ask what you can verify yourself.',
     '- **Delegate to the 6-role Specialist Pantheon** (each bound to its own `harness+model`):',
     ...roleLines,
