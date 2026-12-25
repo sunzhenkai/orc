@@ -565,6 +565,27 @@ const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
   'help',
 ]);
 
+/**
+ * Filters out ACP-advertised slash commands whose normalized name matches a discovered
+ * universal skill, so skills are surfaced and triggered strictly via `/` while genuine
+ * non-skill ACP agent commands remain available under `$`.
+ */
+export function filterNonSkillAcpCommands(
+  acpCommands: readonly HarnessSlashCommand[],
+  skills?: readonly Pick<DiscoveredSkill, 'name'>[],
+): readonly HarnessSlashCommand[] {
+  if (acpCommands.length === 0) return acpCommands;
+  const skillNames = new Set(
+    (skills ?? [])
+      .map((s) => s.name.trim().replace(/^\/+/u, '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  return acpCommands.filter((cmd) => {
+    const cleanName = cmd.name.trim().replace(/^\/+/u, '').trim().toLowerCase();
+    return Boolean(cleanName) && !skillNames.has(cleanName);
+  });
+}
+
 function scoreSubsequence(text: string, query: string): number {
   let qi = 0;
   let consecutive = 0;
@@ -769,12 +790,16 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       });
     }
 
-    // Merge ACP agent advertised commands (avoid duplicating built-in orc names)
-    const builtInNames = new Set([...ORC_SLASH_COMMANDS.map((c) => c.name), ...seenNames]);
-    for (const acpCmd of sources.acpCommands) {
-      const cleanName = acpCmd.name.replace(/^\/+/u, '').trim();
-      if (!cleanName || builtInNames.has(cleanName)) continue;
-      builtInNames.add(cleanName);
+    // Merge ACP agent advertised commands (avoid duplicating built-in orc names and discovered skills)
+    const builtInNames = new Set([
+      ...ORC_SLASH_COMMANDS.map((c) => c.name.toLowerCase()),
+      ...[...seenNames].map((n) => n.toLowerCase()),
+    ]);
+    for (const acpCmd of filterNonSkillAcpCommands(sources.acpCommands, sources.skills)) {
+      const cleanName = acpCmd.name.trim().replace(/^\/+/u, '').trim();
+      const lowerName = cleanName.toLowerCase();
+      if (!cleanName || builtInNames.has(lowerName)) continue;
+      builtInNames.add(lowerName);
       const desc = `[ACP] ${acpCmd.description ?? 'Agent slash command'}`;
       slashItems.push({
         value: cleanName,

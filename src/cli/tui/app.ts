@@ -101,6 +101,7 @@ import {
   OrcAutocompleteProvider,
   ORC_SLASH_COMMANDS,
   TASK_CONTEXT_SHORTHAND_COMMANDS,
+  filterNonSkillAcpCommands,
   isTaskContextShorthandCommand,
   parseTaskContextResumeArgs,
   parseTaskPolicyArguments,
@@ -1051,6 +1052,10 @@ export class OrcTuiController {
     };
   }
 
+  private getNonSkillAcpCommands(): readonly HarnessSlashCommand[] {
+    return filterNonSkillAcpCommands(this.acpCommands, this.workspaceSnapshot?.skills);
+  }
+
   private buildCompletionSources(options?: {
     readonly scope?: 'main' | 'inbox';
     readonly cwd?: string;
@@ -1076,7 +1081,7 @@ export class OrcTuiController {
       activeMode: this.currentAgentMode(),
       ...(activeTaskContext ? { activeTask: activeTaskContext } : {}),
       promptTemplates: this.workspaceSnapshot?.promptTemplates ?? [],
-      acpCommands: this.acpCommands,
+      acpCommands: this.getNonSkillAcpCommands(),
       skills: this.workspaceSnapshot?.skills ?? [],
       roleCompletions: this.app.roles.listRoles(this.domain).map((r) => ({
         id: r.id,
@@ -6249,7 +6254,7 @@ export class OrcTuiController {
     options?: { readonly fromQueue?: boolean },
   ): Promise<void> {
     const acpCommandNames = new Set(
-      this.acpCommands.map((c) => c.name.replace(/^\/+/u, '').toLowerCase()),
+      this.getNonSkillAcpCommands().map((c) => c.name.replace(/^\/+/u, '').toLowerCase()),
     );
     const configuredAcpIds = new Set(Object.keys(this.app.agents.getHarnixSettings().acp.agents));
     const decision = classifyBusySubmission(trimmed, {
@@ -8591,12 +8596,13 @@ export class OrcTuiController {
         }
 
         default: {
+          const activeAcpCommands = this.getNonSkillAcpCommands();
           if (isTaskContextShorthandCommand(cmdName)) {
             if (this.activeTask) {
               this.handleCurrentTaskShorthand(cmdName, rest);
               return;
             }
-            const matchedAcpOutsideTask = this.acpCommands.find(
+            const matchedAcpOutsideTask = activeAcpCommands.find(
               (c) => c.name.replace(/^\/+/u, '').toLowerCase() === cmdName,
             );
             if (matchedAcpOutsideTask) {
@@ -8614,7 +8620,7 @@ export class OrcTuiController {
             return;
           }
           // If the command matches an ACP agent advertised slash command, forward with native `/` prefix
-          const matchedAcpCmd = this.acpCommands.find(
+          const matchedAcpCmd = activeAcpCommands.find(
             (c) => c.name.replace(/^\/+/u, '').toLowerCase() === cmdName,
           );
           if (matchedAcpCmd) {
