@@ -112,7 +112,17 @@ import {
   type TodoScopeType,
   type WorkMode,
 } from '../../domain/types.js';
-import { isReadOnlyOrcSlashCommand, normalizeOrcCommand } from '../../plugins/orc-control-plugin.js';
+import {
+  formatWorkspaceInitGitignorePrompt,
+  formatWorkspaceInitReport,
+  parseOrcCommandArgs,
+  wrapOrcPromptForTurn,
+} from '../../domain/orc-command.js';
+import {
+  formatOrcConfigSummary,
+  isReadOnlyOrcSlashCommand,
+  normalizeOrcCommand,
+} from '../../plugins/orc-control-plugin.js';
 import type {
   AgentMode,
   LiveOrcStateSnapshot,
@@ -187,7 +197,7 @@ import { ScreenSelectionManager } from './selection.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
 import { formatRelativeTime, formatTokenCount, palette, sanitizeInlineText, type TrackMode } from './theme.js';
 
-function resolveOrcBinPath(): string {
+export function resolveOrcBinPath(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(here, '../bin.js'),
@@ -490,6 +500,33 @@ export function classifyBusySubmission(
         command: '$assign',
         reason: 'Interactive subtask/agent picker is unavailable while busy; pass $assign <key> <spec>.',
       };
+    }
+
+    case 'orc': {
+      const parsedOrc = parseOrcCommandArgs(rest);
+      if (parsedOrc.kind === 'menu') {
+        return {
+          kind: 'blocked',
+          command: '$orc',
+          reason:
+            'Interactive $orc menu is unavailable while busy; pass $orc init --gitignore, $orc config, or $orc <prompt>.',
+        };
+      }
+      if (parsedOrc.kind === 'config') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      if (parsedOrc.kind === 'init') {
+        if (parsedOrc.dryRun || parsedOrc.addToGitignore !== undefined) {
+          return { kind: 'immediate', affectsNextTurn: false };
+        }
+        return {
+          kind: 'blocked',
+          command: '$orc init',
+          reason:
+            'Interactive .gitignore confirmation is unavailable while busy; pass $orc init --gitignore or $orc init --no-gitignore.',
+        };
+      }
+      return { kind: 'queue' };
     }
 
     case 'council':
@@ -4842,9 +4879,25 @@ export class OrcTuiController {
         this.refreshUi();
       },
       onStateChanged: () => {
-        this.refreshUi();
+        this.syncRuntimeStateFromApp();
       },
     };
+  }
+
+  private syncRuntimeStateFromApp(): void {
+    const prefs = this.app.getUiPreferences();
+    this.permissionMode = prefs.permissionMode;
+    this.reasoningEffort = prefs.reasoningEffort;
+    this.outputMode = prefs.outputMode;
+    this.injectWorkspaceContext = prefs.injectWorkspaceContext;
+    this.expandDetails = prefs.expandDetails;
+    this.showTaskSidebar = prefs.showTaskSidebar;
+    const latestActiveDomain = this.app.domains.getActive();
+    if (latestActiveDomain.id !== this.domain.id) {
+      this.domain = latestActiveDomain;
+    }
+    this.refreshUi();
+    void this.refreshWorkspaceAndDiagnostics();
   }
 
   private openModeSwitcher(): void {
@@ -8411,6 +8464,161 @@ export class OrcTuiController {
     }
   }
 
+  private async executeOrcWorkspaceInit(
+    cwd: string,
+    addToGitignore: boolean,
+    dryRun: boolean,
+  ): Promise<void> {
+    try {
+      const result = await this.app.workspace.initWorkspace(cwd, { addToGitignore, dryRun });
+      const title = dryRun ? 'Workspace Init (Dry Run)' : 'Workspace Initialized';
+      this.feed.addNotice('ok', title, formatWorkspaceInitReport(result));
+      if (!dryRun) {
+        await this.refreshWorkspaceAndDiagnostics();
+      }
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private async runOrcWorkspaceInit(options: {
+    readonly addToGitignore?: boolean;
+    readonly dryRun?: boolean;
+  }): Promise<void> {
+    const cwd = this.currentCwd();
+    const dryRun = Boolean(options.dryRun);
+    if (dryRun || options.addToGitignore !== undefined) {
+      await this.executeOrcWorkspaceInit(cwd, options.addToGitignore ?? true, dryRun);
+      return;
+    }
+
+    const inspection = await this.app.workspace.inspectWorkspaceInit(cwd);
+    if (!inspection.isGitRepo || inspection.missingGitignoreEntries.length === 0) {
+      await this.executeOrcWorkspaceInit(cwd, true, false);
+      return;
+    }
+
+    const entriesLabel = inspection.missingGitignoreEntries.join(', ');
+    type GitignoreChoice = 'add' | 'skip';
+    const items: PickerItem<GitignoreChoice>[] = [
+      {
+        id: 'gitignore:add',
+        group: 'DEFAULT',
+        label: `Yes — add ${entriesLabel} to .gitignore`,
+        badge: 'default',
+        description: `Append ${entriesLabel} to ${inspection.gitignorePath}`,
+        value: 'add',
+      },
+      {
+        id: 'gitignore:skip',
+        group: 'SKIP',
+        label: 'No — create .tmp/ & .worktrees/ only',
+        description: 'Leave .gitignore unchanged',
+        value: 'skip',
+      },
+    ];
+
+    const modal = new FuzzyPickerModal<GitignoreChoice>(
+      'Init Workspace · Add to .gitignore?',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        void this.executeOrcWorkspaceInit(cwd, picked.value === 'add', false);
+      },
+      () => {
+        this.closeOverlay();
+        this.feed.addNotice('info', 'Workspace initialization cancelled.');
+        this.refreshUi();
+      },
+      () => this.tui.requestRender(),
+      formatWorkspaceInitGitignorePrompt(inspection),
+      undefined,
+      undefined,
+      'gitignore:add',
+    );
+    this.openOverlay(modal, '82%');
+  }
+
+  private async handleOrcSlashCommand(rest: string): Promise<void> {
+    const parsed = parseOrcCommandArgs(rest);
+    if (parsed.kind === 'menu') {
+      type OrcMenuAction = 'init' | 'config' | 'prompt';
+      const items: PickerItem<OrcMenuAction>[] = [
+        {
+          id: 'orc:init',
+          group: 'WORKSPACE',
+          label: 'init  Initialize workspace (.tmp/ & .worktrees/)',
+          description: 'Create temporary & worktree dirs; prompt for .gitignore in git repo',
+          value: 'init',
+        },
+        {
+          id: 'orc:config',
+          group: 'CONFIG',
+          label: 'config  Inspect current orc configuration',
+          description: 'Show preferences, harness, providers, presets, roles, domains & workspace',
+          value: 'config',
+        },
+        {
+          id: 'orc:prompt',
+          group: 'MCP',
+          label: '$orc <prompt>  Manage orc via internal MCP assistant',
+          description: 'Prefill "$orc " to configure orc or initialize workspace with natural language',
+          value: 'prompt',
+        },
+      ];
+      const modal = new FuzzyPickerModal<OrcMenuAction>(
+        'orc Internal Control & Workspace',
+        items,
+        (picked) => {
+          this.closeOverlay();
+          if (picked.value === 'init') {
+            void this.runOrcWorkspaceInit({});
+          } else if (picked.value === 'config') {
+            void this.handleOrcSlashCommand('config');
+          } else if (picked.value === 'prompt') {
+            this.composer.editor.setText('$orc ');
+            this.tui.requestRender();
+          }
+        },
+        () => this.closeOverlay(),
+        () => this.tui.requestRender(),
+        'Usage: $orc <prompt> | $orc init [--no-gitignore] | $orc config',
+      );
+      this.openOverlay(modal, '82%');
+      return;
+    }
+
+    if (parsed.kind === 'config') {
+      const summary = await formatOrcConfigSummary(this.app, this.currentCwd(), parsed.section);
+      this.feed.addNotice(
+        'info',
+        parsed.section === 'all' ? 'orc Configuration Snapshot' : `orc Config · ${parsed.section}`,
+        summary,
+      );
+      this.refreshUi();
+      return;
+    }
+
+    if (parsed.kind === 'init') {
+      await this.runOrcWorkspaceInit({
+        ...(parsed.addToGitignore !== undefined ? { addToGitignore: parsed.addToGitignore } : {}),
+        ...(parsed.dryRun ? { dryRun: true } : {}),
+      });
+      return;
+    }
+
+    const wrappedInput = wrapOrcPromptForTurn(parsed.prompt, {
+      cwd: this.currentCwd(),
+      domainSlug: this.domain.slug,
+    });
+    await this.sendChatTurn(wrappedInput, {
+      displayInput: `$orc ${parsed.prompt}`,
+      disableAutoTaskCreate: true,
+    });
+  }
+
   private async handleReviewSlashCommand(rest: string): Promise<void> {
     const parsed = parseReviewCommandArgs(rest);
 
@@ -8592,6 +8800,7 @@ export class OrcTuiController {
       readonly skipSkillDetection?: boolean;
       readonly autoSummary?: boolean;
       readonly disableAutoTaskCreate?: boolean;
+      readonly systemPromptOverride?: string;
     },
   ): Promise<void> {
     const ac = new AbortController();
@@ -8709,6 +8918,13 @@ export class OrcTuiController {
           ? `${ambientContext}\n\n${finalInput}`
           : finalInput;
 
+      const mergedSystemPromptOverride = [
+        ambientContext && activeInfo.harnessKind !== 'acp' ? ambientContext : undefined,
+        turnOptions?.systemPromptOverride,
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n') || undefined;
+
       const result =
         this.attachedSubtask && this.activeTask
           ? await this.app.orchestrator.chatWithSubtask(
@@ -8735,8 +8951,8 @@ export class OrcTuiController {
               ...(this.activeTask
                 ? { activeTaskId: this.activeTask.id, activeTaskCode: this.activeTask.code }
                 : {}),
-              ...(ambientContext && activeInfo.harnessKind !== 'acp'
-                ? { systemPromptOverride: ambientContext }
+              ...(mergedSystemPromptOverride
+                ? { systemPromptOverride: mergedSystemPromptOverride }
                 : {}),
               ...(turnOptions?.disableAutoTaskCreate ? { disableAutoTaskCreate: true } : {}),
               processControl,
@@ -9003,6 +9219,11 @@ export class OrcTuiController {
           }
           this.feed.addNotice('info', 'orc Mission Deck Help', bodyLines.join('\n'));
           this.refreshUi();
+          return;
+        }
+
+        case 'orc': {
+          await this.handleOrcSlashCommand(rest);
           return;
         }
 

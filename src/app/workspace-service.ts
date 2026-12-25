@@ -8,7 +8,9 @@ import {
   discoverPromptTemplates,
   discoverSkills,
   formatAvailableSkillsPrompt,
+  initWorkspace,
   inspectWorkspace,
+  inspectWorkspaceInit,
   listWorkspaceFiles,
   resolveAtFileReferences,
   resolveSkillReferences,
@@ -17,6 +19,8 @@ import {
   type PromptTemplate,
   type ResolveAtReferencesResult,
   type ResolveSkillReferencesResult,
+  type WorkspaceInitInspection,
+  type WorkspaceInitResult,
   type WorkspaceSnapshot,
 } from '../adapters/workspace/workspace-inspector.js';
 
@@ -51,6 +55,17 @@ export class WorkspaceService {
 
   async inspect(cwd: string): Promise<WorkspaceSnapshot> {
     return inspectWorkspace(cwd, this.options);
+  }
+
+  async inspectWorkspaceInit(cwd: string): Promise<WorkspaceInitInspection> {
+    return inspectWorkspaceInit(cwd);
+  }
+
+  async initWorkspace(
+    cwd: string,
+    options?: { readonly addToGitignore?: boolean; readonly dryRun?: boolean },
+  ): Promise<WorkspaceInitResult> {
+    return initWorkspace(cwd, options);
   }
 
   async listFiles(cwd: string, limit = 400): Promise<string[]> {

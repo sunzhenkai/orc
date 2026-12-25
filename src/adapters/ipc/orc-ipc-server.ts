@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { HarnessToolResult, PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
-import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
+import {
+  isReadOnlyOrcPluginInvocation,
+  isReadOnlyOrcSlashCommand,
+} from '../../plugins/orc-control-plugin.js';
 import type { AgentPluginRegistry } from '../../plugins/registry.js';
 import type { AgentPluginContext, RegisteredPluginTool } from '../../plugins/types.js';
 
@@ -203,10 +206,11 @@ export class OrcIpcServer {
     scope?: IpcContextScope,
   ): Promise<{ allowed: boolean; reason?: string }> {
     const isReadonlyExec =
-      tool.name === 'orc_exec_command' &&
-      typeof args['command'] === 'string' &&
-      (ctx.processControl?.isReadOnlyCommand?.(args['command']) ??
-        isReadOnlyOrcSlashCommand(args['command']));
+      (tool.name === 'orc_exec_command' &&
+        typeof args['command'] === 'string' &&
+        (ctx.processControl?.isReadOnlyCommand?.(args['command']) ??
+          isReadOnlyOrcSlashCommand(args['command']))) ||
+      isReadOnlyOrcPluginInvocation(tool.name, args);
 
     if (tool.tier === 'readonly' || tool.tier === 'tracking' || isReadonlyExec) {
       return { allowed: true };
