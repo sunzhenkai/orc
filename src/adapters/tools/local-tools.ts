@@ -1,14 +1,118 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { HarnessTool } from 'harnix';
 import { stripHerdrEnv } from '../herdr/herdr-reporter.js';
 
-const execFileAsync = promisify(execFile);
 const MAX_READ_BYTES = 128 * 1024;
 const MAX_CMD_OUTPUT_BYTES = 64 * 1024;
+
+interface NonInteractiveExecResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly timedOut: boolean;
+  readonly aborted: boolean;
+}
+
+function runNonInteractiveShell(
+  command: string,
+  options: {
+    readonly cwd: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly timeoutMs: number;
+    readonly maxBufferBytes: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<NonInteractiveExecResult> {
+  return new Promise((resolve, reject) => {
+    // Close stdin ('ignore' -> /dev/null) so commands reading stdin hit EOF immediately
+    // instead of blocking until timeout in headless agent turns.
+    const child = spawn('sh', ['-c', command], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+
+    const killChild = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const hardTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 300);
+      hardTimer.unref?.();
+    };
+
+    const finish = (res: NonInteractiveExecResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      resolve(res);
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killChild();
+    };
+    if (options.signal?.aborted) {
+      onAbort();
+    } else {
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killChild();
+    }, options.timeoutMs);
+    timer.unref?.();
+
+    const appendChunk = (target: Buffer[], chunk: Buffer) => {
+      if (totalBytes >= options.maxBufferBytes) return;
+      const remaining = options.maxBufferBytes - totalBytes;
+      target.push(chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk);
+      totalBytes += Math.min(chunk.byteLength, remaining);
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => appendChunk(stdoutChunks, chunk));
+    child.stderr?.on('data', (chunk: Buffer) => appendChunk(stderrChunks, chunk));
+
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+
+    child.once('close', (code, sig) => {
+      finish({
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        exitCode: code,
+        signal: sig,
+        timedOut,
+        aborted,
+      });
+    });
+  });
+}
 
 function expandTilde(target: string, homeDir: string): string {
   if (target === '~') return homeDir;
@@ -200,26 +304,37 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
             ? Math.min(args['timeoutMs'], 60_000)
             : 30_000;
         try {
-          const { stdout, stderr } = await execFileAsync('sh', ['-c', command], {
+          const res = await runNonInteractiveShell(command, {
             cwd: root,
             env: stripHerdrEnv(process.env),
-            timeout: timeoutMs,
-            maxBuffer: MAX_CMD_OUTPUT_BYTES * 2,
-            signal: ctx.signal,
+            timeoutMs,
+            maxBufferBytes: MAX_CMD_OUTPUT_BYTES * 2,
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
           });
-          const combined = [stdout, stderr ? `[stderr]\n${stderr}` : '']
-            .filter(Boolean)
-            .join('\n')
-            .slice(0, MAX_CMD_OUTPUT_BYTES);
-          return { content: combined || '(exit 0, no output)', isError: false };
-        } catch (err) {
-          const e = err as { message?: string; stdout?: string; stderr?: string; code?: number };
+          if (res.exitCode === 0 && !res.timedOut && !res.aborted) {
+            const combined = [res.stdout, res.stderr ? `[stderr]\n${res.stderr}` : '']
+              .filter(Boolean)
+              .join('\n')
+              .slice(0, MAX_CMD_OUTPUT_BYTES);
+            return { content: combined || '(exit 0, no output)', isError: false };
+          }
+          const reason = res.timedOut
+            ? `Command timed out after ${timeoutMs}ms`
+            : res.aborted
+              ? 'Command aborted'
+              : `Command failed (exit ${res.exitCode ?? res.signal ?? 'error'})`;
           const parts = [
-            `Command failed (exit ${e.code ?? 'error'}): ${e.message ?? String(err)}`,
-            e.stdout ? `[stdout]\n${e.stdout}` : '',
-            e.stderr ? `[stderr]\n${e.stderr}` : '',
+            reason,
+            res.stdout ? `[stdout]\n${res.stdout}` : '',
+            res.stderr ? `[stderr]\n${res.stderr}` : '',
           ].filter(Boolean);
           return { content: parts.join('\n').slice(0, MAX_CMD_OUTPUT_BYTES), isError: true };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return {
+            content: `Command failed: ${message}`.slice(0, MAX_CMD_OUTPUT_BYTES),
+            isError: true,
+          };
         }
       },
     };

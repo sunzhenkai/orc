@@ -184,7 +184,7 @@ import {
 } from './mouse.js';
 import { ScreenSelectionManager } from './selection.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
-import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
+import { formatRelativeTime, formatTokenCount, palette, sanitizeInlineText, type TrackMode } from './theme.js';
 
 function resolveOrcBinPath(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -714,6 +714,7 @@ export class OrcTuiController {
   private autoSummaryTimer: ReturnType<typeof setTimeout> | undefined;
   private autoSummaryRunning = false;
   private readonly autoSummaryAttemptedIds = new Set<string>();
+  private readonly notifiedStuckAlertKeyByTaskId = new Map<string, string>();
 
   private readonly runningSinceBySubtaskKey = new Map<string, number>();
   private readonly activeToolBySubtaskKey = new Map<string, string>();
@@ -3098,12 +3099,50 @@ export class OrcTuiController {
       return;
     }
     if (ev.kind === 'cancelled') {
+      this.notifiedStuckAlertKeyByTaskId.delete(ev.taskId);
       this.cancelPendingApprovalsForTask(ev.taskId);
       this.syncWorkingIndicators();
       this.refreshUi();
       return;
     }
     if (ev.kind === 'updated') {
+      if (ev.view.suspectedStuck) {
+        const verdict = ev.view.healthAssessment?.verdict ?? (ev.view.lastLiveness?.waitingForInput ? 'waiting_input' : 'stuck');
+        const blockedChild =
+          ev.view.lastLiveness?.blockedChildren?.find((c) => c.waitingForInput) ??
+          ev.view.lastLiveness?.blockedChildren?.[0];
+        const alertKey = `${verdict}:${blockedChild?.pid ?? 'none'}`;
+        if (this.notifiedStuckAlertKeyByTaskId.get(ev.taskId) !== alertKey) {
+          this.notifiedStuckAlertKeyByTaskId.set(ev.taskId, alertKey);
+          // Emit a single deduped, non-intrusive warning in Main Session when the user is not
+          // already watching this task so interactive-prompt hangs do not go unnoticed silently.
+          if (
+            this.conversationMode === 'orchestrator' &&
+            !this.activeTask &&
+            !this.attachedSubtask
+          ) {
+            const isWaitingInput =
+              verdict === 'waiting_input' || Boolean(ev.view.lastLiveness?.waitingForInput);
+            const reason =
+              ev.view.healthAssessment?.reason ??
+              ev.view.lastLiveness?.message ??
+              ev.view.stream.livenessNote ??
+              '任务静默无进展';
+            const childHint =
+              blockedChild && !reason.includes(String(blockedChild.pid))
+                ? ` [${blockedChild.command} · PID ${blockedChild.pid}]`
+                : '';
+            this.feed.addNotice(
+              'warn',
+              `⚠ 后台任务 ${ev.taskCode} ${isWaitingInput ? '疑似卡在交互提示' : '疑似卡死'}`,
+              `${sanitizeInlineText(reason)}${childHint} — 按 Ctrl+R 选中按 p 暂停清理子进程，或用 $task pause ${ev.taskCode} 后带非交互参数续跑。`,
+              { dedupKey: `stuck-alert:${ev.taskId}` },
+            );
+          }
+        }
+      } else {
+        this.notifiedStuckAlertKeyByTaskId.delete(ev.taskId);
+      }
       if (this.activeTask?.id === ev.taskId && !this.attachedSubtask) {
         if (!this.feed.hasAttachedLiveStream(ev.view.stream)) {
           this.loadActiveSessionHistory();
@@ -3118,6 +3157,7 @@ export class OrcTuiController {
     // When the Main Orchestrator view is idle with no open overlay, auto-summarize finished reports
     // in Main Session (debounced) while keeping them pending in `Ctrl+N` until explicitly disposed.
     const finished = ev.event;
+    this.notifiedStuckAlertKeyByTaskId.delete(finished.task.id);
     this.cancelPendingApprovalsForTask(finished.task.id);
     if (this.activeTask?.id === finished.task.id) {
       this.activeTask = finished.task;
@@ -7319,12 +7359,16 @@ export class OrcTuiController {
           break;
         case 'agent.liveness': {
           const prevStuck = Boolean(feedItem.suspectedStuck);
+          const fgWaitingInput = Boolean(
+            event.liveness.waitingForInput ||
+              event.liveness.blockedChildren?.some((c) => c.waitingForInput),
+          );
           feedItem.livenessNote =
             event.liveness.status === 'active'
               ? undefined
               : (event.liveness.message ?? 'ACP agent active');
           feedItem.suspectedStuck =
-            event.liveness.status === 'suspected_stuck' ? true : undefined;
+            event.liveness.status === 'suspected_stuck' || fgWaitingInput ? true : undefined;
           if (Boolean(feedItem.suspectedStuck) !== prevStuck) {
             this.refreshUi();
           }

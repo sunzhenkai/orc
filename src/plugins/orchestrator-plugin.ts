@@ -88,6 +88,7 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     '  3. For `executionMode=dag`, split into subtasks (`orch_set_subtasks`), assign roles (`role:explorer`, `role:oracle`, `role:designer`, `role:fixer`) or explicit `harness:id@model` (`orch_assign_worker`), and run (`orch_run_task` / `orch_run_subtask`). For `executionMode=direct`, execute or delegate directly without unnecessary DAG splitting.',
     '  4. Advance lifecycle explicitly (`orch_transition_task`) and close verified work via `orch_complete_task` (strict verification requires concrete `verificationSummary`). **Always persist breakpoints** (`orch_save_checkpoint`) at major milestones.',
     '- Ask the user only for real decisions, tradeoffs, formal plan approval, or risky/irreversible actions.',
+    '- **Non-interactive CLI discipline (background & subtask turns)**: Background tasks and subtasks have NO human attached to a terminal even if an ACP runner allocates a PTY. Always pass explicit non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for every CLI command that could prompt for `[y/N]` confirmation, password, or pager — never launch a command that blocks waiting on stdin.',
   ];
 
   // Auto-inject active task breakpoint snapshot when resuming or working inside a task
@@ -530,7 +531,66 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               typeof args['verificationSummary'] === 'string' && args['verificationSummary'].trim()
                 ? args['verificationSummary'].trim()
                 : undefined;
-            const res = app.planner.transitionTask(ref, toStatus, {
+
+            const targetTask = app.planner.resolveTaskOrThrow(ref, { domainSlug: ctx.domainSlug });
+            const isSelfTask =
+              targetTask.id === resolveLiveTaskId(ctx) &&
+              targetTask.orchestratorSessionId === ctx.sessionId;
+            if (!isSelfTask && app.backgroundTasks.isTaskRunning(targetTask.id)) {
+              if (toStatus === 'paused') {
+                const paused = app.backgroundTasks.pauseOrCancelTask(targetTask.id, reason);
+                ctx.onTrackerSignal?.({
+                  kind: 'task_mutated',
+                  taskId: paused.task.id,
+                  action: 'transition:paused',
+                });
+                ctx.processControl?.onStateChanged?.();
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: true,
+                      taskCode: paused.task.code,
+                      status: paused.task.status,
+                      tier: paused.task.tier,
+                      wasRunning: paused.wasRunning,
+                      droppedFollowUps: paused.droppedFollowUps,
+                      cancelledDelegations: paused.cancelledDelegations,
+                      allowedNextStatuses: app.planner.getAllowedNextStatuses(paused.task.id),
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+              if (toStatus === 'cancelled') {
+                const cancelled = app.backgroundTasks.cancelTask(targetTask.id, reason);
+                ctx.onTrackerSignal?.({
+                  kind: 'task_mutated',
+                  taskId: cancelled.task.id,
+                  action: 'transition:cancelled',
+                });
+                ctx.processControl?.onStateChanged?.();
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: true,
+                      taskCode: cancelled.task.code,
+                      status: cancelled.task.status,
+                      tier: cancelled.task.tier,
+                      wasRunning: cancelled.wasRunning,
+                      droppedFollowUps: cancelled.droppedFollowUps,
+                      allowedNextStatuses: app.planner.getAllowedNextStatuses(cancelled.task.id),
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+            }
+
+            const res = app.planner.transitionTask(targetTask.id, toStatus, {
               ...(reason ? { reason } : {}),
               ...(verificationSummary ? { verificationSummary } : {}),
               actor: 'orchestrator',
@@ -1153,7 +1213,8 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         pluginId: 'orchestrator',
         tier: 'orchestrator_plan',
         name: 'orch_pause_task',
-        description: 'Pause a task cleanly and persist a breakpoint checkpoint.',
+        description:
+          'Pause a task cleanly, stop any active background run and its ACP/descendant processes (when pausing another task), cancel task delegations, and persist a breakpoint checkpoint.',
         parameters: {
           type: 'object',
           properties: {
@@ -1164,12 +1225,37 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         execute(args) {
           try {
             const ref = resolveTargetTaskRef(ctx, args['taskRef']);
-            const res = app.orchestrator.pauseTask(
-              ref,
-              typeof args['reason'] === 'string' ? args['reason'] : undefined,
-            );
+            const target = app.planner.resolveTaskOrThrow(ref, { domainSlug: ctx.domainSlug });
+            const reason = typeof args['reason'] === 'string' ? args['reason'] : undefined;
+            const isSelfTask =
+              target.id === resolveLiveTaskId(ctx) &&
+              target.orchestratorSessionId === ctx.sessionId;
+            if (!isSelfTask) {
+              const stopped = app.backgroundTasks.pauseOrCancelTask(target.id, reason);
+              const checkpoint = app.store.getLatestTaskCheckpoint(stopped.task.id);
+              ctx.processControl?.onStateChanged?.();
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    wasRunning: stopped.wasRunning,
+                    droppedFollowUps: stopped.droppedFollowUps,
+                    cancelledDelegations: stopped.cancelledDelegations,
+                    task: stopped.task,
+                    ...(checkpoint ? { checkpoint } : {}),
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            }
+            const res = app.orchestrator.pauseTask(target.id, reason);
             ctx.processControl?.onStateChanged?.();
-            return { content: JSON.stringify({ ok: true, ...res }, null, 2), isError: false };
+            return {
+              content: JSON.stringify({ ok: true, wasRunning: false, ...res }, null, 2),
+              isError: false,
+            };
           } catch (err) {
             return { content: err instanceof Error ? err.message : String(err), isError: true };
           }
@@ -1502,8 +1588,13 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                             toolCount: live.stream.tools.length,
                             recentTools: live.stream.tools.slice(-5).map((tool) => ({
                               name: tool.name,
-                              ...(tool.title ? { title: tool.title.slice(0, 80) } : {}),
+                              ...(tool.title
+                                ? { title: tool.title.slice(0, tool.status === 'running' ? 240 : 120) }
+                                : {}),
                               status: tool.status,
+                              ...(tool.status === 'running' && tool.output
+                                ? { outputTail: tool.output.slice(-240) }
+                                : {}),
                               ...(tool.durationMs !== undefined ? { durationMs: tool.durationMs } : {}),
                             })),
                           }
@@ -1511,6 +1602,14 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                       ...(live?.activeToolName ? { activeTool: live.activeToolName } : {}),
                       ...(live?.waitingApproval ? { waitingApproval: true } : {}),
                       ...(live?.suspectedStuck ? { suspectedStuck: true } : {}),
+                      ...(live?.lastLiveness?.waitingForInput ||
+                      live?.healthAssessment?.verdict === 'waiting_input'
+                        ? { waitingForInput: true }
+                        : {}),
+                      ...(live?.lastLiveness?.blockedChildren &&
+                      live.lastLiveness.blockedChildren.length > 0
+                        ? { blockedChildren: live.lastLiveness.blockedChildren }
+                        : {}),
                       ...(live?.lastLiveness ? { liveness: live.lastLiveness } : {}),
                       ...(live?.healthAssessment ? { healthAssessment: live.healthAssessment } : {}),
                       ...(t.verificationSummary ? { verificationSummary: t.verificationSummary } : {}),
