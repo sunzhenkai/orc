@@ -1181,7 +1181,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--exec-mode <mode>', 'Execution policy override: direct | dag')
     .option('--verify-mode <mode>', 'Verification policy override: quick | strict')
     .option('--require-explore', 'Require/enable reconnaissance phase')
-    .option('--phase-gate <gate>', 'Workspace write gate: none | intent_confirm | plan_approval | readonly_only')
+    .option('--phase-gate <gate>', 'Workspace write gate: none | plan_approval | readonly_only')
     .option('--permission <mode>', 'Permission mode: readonly | ask | auto (defaults to current preference)')
     .option('--cwd <dir>', 'Working directory')
     .option('-a, --agent <spec>', 'Orchestrator agent binding (<native|pi|acp>:<id>[@model])')
@@ -1322,7 +1322,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--verify-mode <mode>', 'Verification mode: quick | strict')
     .option('--require-explore', 'Enable reconnaissance phase')
     .option('--no-require-explore', 'Disable reconnaissance phase')
-    .option('--phase-gate <gate>', 'Workspace write gate: none | intent_confirm | plan_approval | readonly_only')
+    .option('--phase-gate <gate>', 'Workspace write gate: none | plan_approval | readonly_only')
     .option('-r, --reason <text>', 'Reason for adjusting policy')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {

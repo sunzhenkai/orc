@@ -1403,7 +1403,6 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { token: 'medium', desc: 'Preset: plan=light, exec=direct, verify=strict', axis: 'tier' },
         { token: 'complex', desc: 'Preset: plan=formal, exec=dag, verify=strict', axis: 'tier' },
         { token: 'gate=none', desc: 'Unlock workspace write phase gate', axis: 'gate' },
-        { token: 'gate=intent_confirm', desc: 'Lock workspace writes until intent confirmed', axis: 'gate' },
         { token: 'gate=plan_approval', desc: 'Lock workspace writes until plan approved', axis: 'gate' },
         { token: 'gate=readonly_only', desc: 'Keep workspace permanently read-only', axis: 'gate' },
         { token: 'preset=ship', desc: 'Switch to $ship fast-delivery preset', axis: 'preset' },

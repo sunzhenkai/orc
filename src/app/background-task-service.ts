@@ -90,9 +90,7 @@ function buildPermissionDenialRecoveryPrompt(
   const planHint =
     task.policy.phaseGate === 'plan_approval'
       ? '当前为正式方案审批前阶段，探查完成后请直接调用 `orch_save_plan` 保存完整 4 段方案（## 问题分析 / ## 实施步骤 / ## 风险与应对 / ## 验收标准），并向用户汇总关键取舍。'
-      : task.policy.phaseGate === 'intent_confirm'
-        ? '当前为意图与方案对齐阶段，请直接复用已查证信息向用户给出目标理解与 2–3 个清晰选项（`- [1] (推荐) ...`）。'
-        : '请直接复用已查证信息完成当前只读阶段目标并给出完整回复。';
+      : '请直接复用已查证信息完成当前只读阶段目标并给出完整回复。';
   return [
     '[自动续跑提示 · 阶段权限门禁拦截恢复]',
     `上一轮因工作区只读阶段门禁拦截了以下工具调用，导致回合提前空回复结束：${deniedList}`,
@@ -834,7 +832,7 @@ export class BackgroundTaskService {
 
   private enterInitialRunningState(task: Task): Task {
     const fresh = this.store.getTaskById(task.id) ?? task;
-    if (fresh.status === 'running') return fresh;
+    if (fresh.status === 'running' || fresh.status === 'exploring') return fresh;
 
     const transitionCtx = this.planner.buildTransitionContext(fresh.id);
     if (fresh.status === 'draft' && fresh.policy.requireExplore) {
@@ -1504,7 +1502,11 @@ export class BackgroundTaskService {
             const latestCp = this.store.getLatestTaskCheckpoint(finalTask.id);
             const nextHint =
               allDeniedPermissions.length > 0
-                ? '可按 r 重试续跑，或在 Ctrl+N 指示避开被拒命令；若确需解除只读门禁，可进任务执行 $policy gate=none。'
+                ? finalTask.policy.phaseGate === 'plan_approval'
+                  ? '可按 r 重试续跑，或在 Ctrl+N 指示避开被拒命令；方案就绪后请 Ctrl+P / $approve 审批，或执行 $policy plan=light 降级直接实施。'
+                  : finalTask.policy.phaseGate === 'readonly_only'
+                    ? '可按 r 重试续跑，或在 Ctrl+N 指示避开被拒命令；若确需从只读调研转为实施，可进任务执行 $policy gate=none。'
+                    : '可按 r 重试续跑，或在 Ctrl+N 指示避开被拒命令。'
                 : '可按 r 重试续跑，或按 v 进任务查看运行记录后继续。';
             this.checkpoints.saveCheckpoint(finalTask.id, {
               stage: taskStatusToCheckpointStage(finalTask.status),

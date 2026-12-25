@@ -79,7 +79,7 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     '  - Call `orch_delegate_role` (`designer` / `fixer`, supports `background: true`) for scoped UI/UX or coding execution, and `orch_check_delegations` (`wait: true`) to collect parallel background results.',
     '- **Intelligent Dynamic Task Planning & Unified State Machine** (never force a rigid one-size-fits-all ceremony):',
     '  - Every task shares ONE validated 12-state machine (`draft → exploring → planning → plan_ready → approved → running → verifying → completed`, plus `paused` / `blocked` / `failed` / `cancelled`) governed by 3 orthogonal policy axes: `planMode` (`none` | `light` | `formal`), `executionMode` (`direct` | `dag`), and `verificationMode` (`quick` | `strict`).',
-    '  - Presets (`simple`=`none/direct/quick`, `medium`=`light/direct/strict`, `complex`=`formal/dag/strict`) are starting defaults & display labels—NOT rigid cages. Mix dimensions freely and call `orch_update_task_policy` mid-flight whenever new evidence warrants upgrading (e.g. simple → complex) or simplifying (e.g. complex → simple). Task launch presets (`$ship`, `$shape`, `$fix`, `$epic`, `$research`) may also enable a workspace write phase gate (`intent_confirm`, `plan_approval`, `readonly_only`); unlock `intent_confirm` via `orch_update_task_policy({ phaseGate: "none", ... })` once the user confirms direction.',
+    '  - Presets (`simple`=`none/direct/quick`, `medium`=`light/direct/strict`, `complex`=`formal/dag/strict`) are starting defaults & display labels—NOT rigid cages. Mix dimensions freely and call `orch_update_task_policy` mid-flight whenever new evidence warrants upgrading (e.g. simple → complex) or simplifying (e.g. complex → simple). Task launch presets (`$ship`, `$shape`, `$fix`, `$epic`, `$research`) configure starting posture; `$epic` (`plan_approval`) and `$research` (`readonly_only`) also enforce a workspace write phase gate (`plan_approval` clears automatically once the formal plan is approved or `planMode` is downgraded).',
     '  - Long-horizon/multi-step requests are auto-created and tracked automatically in Orchestrator mode; if an initial policy is too heavy or too light, adjust it immediately via `orch_update_task_policy` (or cancel via `orch_transition_task` if purely conversational).',
     '- **Non-blocking Parallel Background Tasks & Human-Readable Handoffs**: When the user asks for multiple independent tasks (or wants work done without blocking the main Orchestrator deck), call `orch_dispatch_task` once per independent task to launch concurrent background tasks on isolated task sessions and return immediately. Note that a single background conversational turn ending moves a task to `verifying` (awaiting disposition) rather than auto-completing it unless `orch_complete_task` is explicitly called. Inspect pending/recent human summaries via `orch_list_handoffs`, fetch detailed results or bounded transcripts on demand via `orch_get_task_result`, acknowledge handled reports via `orch_ack_handoff`, or inspect/await running tasks via `orch_check_tasks`.',
     '- **Own structured multi-step tasks autonomously**:',
@@ -312,7 +312,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             phaseGate: {
               type: 'string',
               enum: [...TASK_PHASE_GATES],
-              description: 'Optional workspace write gate: none | intent_confirm | plan_approval | readonly_only',
+              description: 'Optional workspace write gate: none | plan_approval | readonly_only',
             },
             routeReason: { type: 'string', description: 'Short rationale for chosen policy' },
             criterion: { type: 'string', description: 'Concrete checkable acceptance criterion' },
@@ -432,7 +432,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               type: 'string',
               enum: [...TASK_PHASE_GATES],
               description:
-                'Update workspace write phase gate: none (unlock execution) | intent_confirm | plan_approval | readonly_only',
+                'Update workspace write phase gate: none (unlock execution) | plan_approval | readonly_only',
             },
             reason: { type: 'string', description: 'Evidence-based reason for adjusting the route' },
           },

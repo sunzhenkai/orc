@@ -186,11 +186,11 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      // Create a write-gated $shape task to verify @fixer receives isWorkspaceReadOnly=true
-      const shapeTask = app.planner.createTask({
-        title: 'Shape write-gated task',
-        problem: 'Clarify design before edits',
-        preset: 'shape',
+      // Create a write-gated $epic task (plan_approval) to verify @fixer receives isWorkspaceReadOnly=true
+      const gatedTask = app.planner.createTask({
+        title: 'Epic write-gated task',
+        problem: 'Design formal plan before edits',
+        preset: 'epic',
         cwd: dir,
       });
 
@@ -257,8 +257,8 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
         expect(plainCmds).toContain('Workspace Context');
         expect(plainCmds).toContain('All checks passed');
 
-        // Enter shape task and run @fixer -> forwards taskId, effort='high', and write gate
-        await sendAndWait(`$task use ${shapeTask.code}`, `Switched to task ${shapeTask.code}`);
+        // Enter write-gated $epic task and run @fixer -> forwards taskId, effort='high', and write gate
+        await sendAndWait(`$task use ${gatedTask.code}`, `Switched to task ${gatedTask.code}`);
         await sendAndWait('@fixer FIXER_GATE_CHECK', 'Fixer checked gate.');
         expect(observedSpecialistWriteGated).toBe(true);
         expect(observedSpecialistEffort).toBe('high');

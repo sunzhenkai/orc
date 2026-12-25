@@ -17,7 +17,6 @@ export type TaskPreset = (typeof TASK_PRESETS)[number];
 
 export const TASK_PHASE_GATES = [
   'none',
-  'intent_confirm',
   'plan_approval',
   'readonly_only',
 ] as const;
@@ -262,7 +261,6 @@ export function resolveEffectivePhaseGate(
 ): TaskPhaseGate {
   const gate = task.policy.phaseGate ?? 'none';
   if (gate === 'readonly_only') return 'readonly_only';
-  if (gate === 'intent_confirm') return 'intent_confirm';
   if (gate === 'plan_approval') {
     if (
       ctx?.hasApprovedPlan ||
@@ -307,13 +305,11 @@ export function formatTaskPolicyCompact(policy?: Partial<TaskExecutionPolicy>): 
   const normalized = normalizeStoredTaskPolicy(policy, DEFAULT_TASK_TIER);
   const explore = normalized.requireExplore ? '+explore' : '';
   const gate =
-    normalized.phaseGate === 'intent_confirm'
-      ? '+intent-gate'
-      : normalized.phaseGate === 'plan_approval'
-        ? '+plan-gate'
-        : normalized.phaseGate === 'readonly_only'
-          ? '+ro'
-          : '';
+    normalized.phaseGate === 'plan_approval'
+      ? '+plan-gate'
+      : normalized.phaseGate === 'readonly_only'
+        ? '+ro'
+        : '';
   return `${normalized.planMode}/${normalized.executionMode}/${normalized.verificationMode}${explore}${gate}`;
 }
 
@@ -498,7 +494,7 @@ export function evaluateTaskTransition(
   }
 
   // Gate 1: Entering 'running' requires active phase gates to be cleared (readonly_only /
-  // intent_confirm / formal plan approval), and blocks bypassing a pending draft plan.
+  // formal plan approval), and blocks bypassing a pending draft plan.
   if (to === 'running') {
     if (task.policy.phaseGate === 'readonly_only') {
       return {
@@ -507,15 +503,6 @@ export function evaluateTaskTransition(
           "Policy enforces read-only research mode (phaseGate=readonly_only); cannot enter 'running'.",
         suggestion:
           "Complete research from 'exploring'/'verifying', or unlock execution via orch_update_task_policy (phaseGate='none').",
-      };
-    }
-    if (task.policy.phaseGate === 'intent_confirm') {
-      return {
-        allowed: false,
-        reason:
-          "Policy requires intent alignment and user confirmation (phaseGate=intent_confirm) before entering 'running'.",
-        suggestion:
-          "Align intent and options with the user first, then unlock via orch_update_task_policy (phaseGate='none') before transitioning to 'running'.",
       };
     }
     if (task.policy.planMode === 'formal' && !ctx.hasApprovedPlan) {
@@ -625,7 +612,7 @@ export function buildDynamicStageRail(
     { id: 'draft', label: 'Draft' },
   ];
   if (includeExplore) {
-    const exploreLabel = task.policy.phaseGate === 'intent_confirm' ? 'Align' : 'Explore';
+    const exploreLabel = task.policy.preset === 'shape' ? 'Align' : 'Explore';
     nodes.push({ id: 'explore', label: exploreLabel });
   }
   if (includePlan) {

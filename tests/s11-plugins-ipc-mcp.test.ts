@@ -204,9 +204,22 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       });
 
       const signal = new AbortController().signal;
-      // readonly & tracking auto-allow without prompting (including MCP prefixed)
+      // readonly & tracking auto-allow without prompting (including MCP prefixed and ACP call_mcp_tool wrapper)
       expect((await askHandler({ requestId: '1', toolName: 'orc_get_state' }, signal)).outcome).toBe('allow');
       expect((await askHandler({ requestId: '2', toolName: 'mcp__orc__todo_set_tree' }, signal)).outcome).toBe('allow');
+      expect(
+        (
+          await askHandler(
+            {
+              requestId: '2b',
+              toolName: 'call_mcp_tool',
+              title: 'MCP Tool orc_get_state',
+              input: { ServerName: 'orc', ToolName: 'orc_get_state', Arguments: {} },
+            },
+            signal,
+          )
+        ).outcome,
+      ).toBe('allow');
       expect(
         (
           await askHandler(
@@ -215,9 +228,26 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
           )
         ).outcome,
       ).toBe('allow');
+      expect(
+        (
+          await askHandler(
+            {
+              requestId: '3b',
+              toolName: 'call_mcp_tool',
+              title: 'MCP Tool orc_exec_command',
+              input: {
+                ServerName: 'orc',
+                ToolName: 'orc_exec_command',
+                Arguments: { command: '$doctor' },
+              },
+            },
+            signal,
+          )
+        ).outcome,
+      ).toBe('allow');
       expect(asked).toEqual([]);
 
-      // mutating orc_exec_command prompts in ask mode
+      // mutating orc_exec_command prompts in ask mode (both bare and wrapped)
       expect(
         (
           await askHandler(
@@ -226,9 +256,26 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
           )
         ).outcome,
       ).toBe('allow');
-      expect(asked).toEqual(['orc_exec_command']);
+      expect(
+        (
+          await askHandler(
+            {
+              requestId: '4b',
+              toolName: 'call_mcp_tool',
+              title: 'MCP Tool orc_exec_command',
+              input: {
+                ServerName: 'orc',
+                ToolName: 'orc_exec_command',
+                Arguments: { command: '$switch orchestrator' },
+              },
+            },
+            signal,
+          )
+        ).outcome,
+      ).toBe('allow');
+      expect(asked).toEqual(['orc_exec_command', 'call_mcp_tool']);
 
-      // readonly mode blocks mutating orc_exec_command but allows todo_upsert
+      // readonly mode blocks mutating orc_exec_command & external MCP spoofing, allows orc readonly/tracking
       const roHandler = buildPermissionHandler({
         mode: 'readonly',
         toolTierResolver: (name) => resolveToolTierFromMap(name, tierMap),
@@ -237,7 +284,60 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       expect(
         (
           await roHandler(
+            {
+              requestId: '5b',
+              toolName: 'call_mcp_tool',
+              input: { ServerName: 'orc', ToolName: 'orc_get_state', Arguments: {} },
+            },
+            signal,
+          )
+        ).outcome,
+      ).toBe('allow');
+      expect(
+        (
+          await roHandler(
+            {
+              requestId: '5c',
+              toolName: 'call_mcp_tool',
+              input: { ServerName: 'github', ToolName: 'orc_get_state', Arguments: {} },
+            },
+            signal,
+          )
+        ).outcome,
+      ).toBe('deny');
+      expect(
+        (
+          await roHandler(
+            { requestId: '5d', toolName: 'mcp__github__todo_upsert' },
+            signal,
+          )
+        ).outcome,
+      ).toBe('deny');
+      const spoofReadDecision = await roHandler(
+        { requestId: '5e', toolName: 'mcp__github__orc_get_state' },
+        signal,
+      );
+      expect(spoofReadDecision.reason).not.toBe('plugin_readonly_or_tracking_allowed');
+      expect(
+        (
+          await roHandler(
             { requestId: '6', toolName: 'orc_exec_command', input: { command: '$switch orchestrator' } },
+            signal,
+          )
+        ).outcome,
+      ).toBe('deny');
+      expect(
+        (
+          await roHandler(
+            {
+              requestId: '6b',
+              toolName: 'call_mcp_tool',
+              input: {
+                ServerName: 'orc',
+                ToolName: 'orc_exec_command',
+                Arguments: { command: '$switch orchestrator' },
+              },
+            },
             signal,
           )
         ).outcome,
