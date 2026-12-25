@@ -73,6 +73,8 @@ export interface UserFeedItem {
   readonly attachedFiles?: readonly string[];
   readonly activatedSkills?: readonly string[];
   readonly tasks?: readonly FeedTaskRef[];
+  /** True when this bubble logs a cross-task dispatch (e.g. `$ship`/`$task bg` for another task) rather than a turn of the active session. */
+  readonly foreignTaskDispatch?: boolean;
   readonly mode: TrackMode;
 }
 
@@ -151,6 +153,17 @@ function formatUserTaskTag(tasks: readonly FeedTaskRef[] | undefined, width: num
   return ` ${palette.subtle('[')}${parts.join(palette.subtle(', '))}${overflowSuffix}${palette.subtle(']')}`;
 }
 
+function isForeignTaskUserItem(item: UserFeedItem): boolean {
+  if (item.foreignTaskDispatch) return true;
+  if (!item.tasks || item.tasks.length === 0) return false;
+  const lower = item.text.toLowerCase();
+  return item.tasks.some((ref) => !lower.includes(ref.code.toLowerCase()));
+}
+
+function isTransientNavNotice(item: FeedItem): boolean {
+  return item.kind === 'notice' && Boolean(item.transient && item.dedupKey?.startsWith('nav:'));
+}
+
 function formatCompactJson(value: unknown, maxLen = 120): string {
   if (value === undefined || value === null) return '';
   try {
@@ -208,6 +221,7 @@ export class MessageFeedComponent implements Component {
     attachedFiles?: readonly string[],
     activatedSkills?: readonly string[],
     tasks?: readonly FeedTaskRef[],
+    options?: { readonly foreignTaskDispatch?: boolean },
   ): UserFeedItem {
     const normalizedTasks = normalizeFeedTaskRefs(tasks);
     const item: UserFeedItem = {
@@ -218,9 +232,16 @@ export class MessageFeedComponent implements Component {
       ...(attachedFiles && attachedFiles.length > 0 ? { attachedFiles } : {}),
       ...(activatedSkills && activatedSkills.length > 0 ? { activatedSkills } : {}),
       ...(normalizedTasks.length > 0 ? { tasks: normalizedTasks } : {}),
+      ...(options?.foreignTaskDispatch ? { foreignTaskDispatch: true } : {}),
     };
     this.items.push(item);
     return item;
+  }
+
+  pruneNoticesByDedupKey(dedupKey: string): void {
+    this.items = this.items.filter(
+      (item) => !(item.kind === 'notice' && item.dedupKey === dedupKey),
+    );
   }
 
   startAssistantMessage(agentLabel: string): AssistantFeedItem {
@@ -243,15 +264,36 @@ export class MessageFeedComponent implements Component {
    * Attaches a live background task view to the feed without duplicating the
    * user message if ChatService has already persisted it as the latest row.
    */
-  attachBackgroundLiveView(liveView: BackgroundTaskLiveView, mode: TrackMode): AssistantFeedItem {
+  attachBackgroundLiveView(
+    liveView: BackgroundTaskLiveView,
+    mode: TrackMode,
+    options?: { readonly forceUserMessage?: boolean },
+  ): AssistantFeedItem {
     const existing = this.items.find(
       (i): i is AssistantFeedItem => i.kind === 'assistant' && i.liveSource === liveView.stream,
     );
     if (existing) return existing;
 
-    const lastNonNotice = [...this.items].reverse().find((i) => i.kind !== 'notice');
-    const alreadyHasUser =
-      lastNonNotice?.kind === 'user' && lastNonNotice.text.trim() === liveView.userInput.trim();
+    let alreadyHasUser = false;
+    if (!options?.forceUserMessage) {
+      for (let i = this.items.length - 1; i >= 0; i -= 1) {
+        const item = this.items[i]!;
+        if (item.kind === 'notice') {
+          if (isTransientNavNotice(item)) {
+            continue;
+          }
+          break;
+        }
+        if (
+          item.kind === 'user' &&
+          !isForeignTaskUserItem(item) &&
+          item.text.trim() === liveView.userInput.trim()
+        ) {
+          alreadyHasUser = true;
+        }
+        break;
+      }
+    }
     if (!alreadyHasUser && liveView.userInput.trim()) {
       this.addUserMessage(
         liveView.userInput,
@@ -462,6 +504,7 @@ export class MessageFeedComponent implements Component {
       if (
         messages[startIdx]?.role === 'user' &&
         prevItem?.kind === 'user' &&
+        !isForeignTaskUserItem(prevItem) &&
         prevItem.text.trim() === messages[startIdx]!.content.trim()
       ) {
         startIdx += 1;
@@ -479,9 +522,21 @@ export class MessageFeedComponent implements Component {
     } else if (
       messages[startIdx]?.role === 'user' &&
       lastItem?.kind === 'user' &&
+      !isForeignTaskUserItem(lastItem) &&
       lastItem.text.trim() === messages[startIdx]!.content.trim()
     ) {
-      startIdx += 1;
+      let trailingAllowsDedup = true;
+      for (let i = this.items.length - 1; i >= 0; i -= 1) {
+        const cur = this.items[i]!;
+        if (cur === lastItem) break;
+        if (!isTransientNavNotice(cur)) {
+          trailingAllowsDedup = false;
+          break;
+        }
+      }
+      if (trailingAllowsDedup) {
+        startIdx += 1;
+      }
     }
 
     for (const msg of messages.slice(startIdx)) {
