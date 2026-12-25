@@ -269,7 +269,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     ].join('\n');
 
     const bridge = new FakeBridge(async (req) => {
-      if (req.input.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
         return {
           text: JSON.stringify({
             headline: '已完成 35 个节点巡检，状态正常',

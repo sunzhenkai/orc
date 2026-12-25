@@ -132,14 +132,45 @@ function normalizeStrongDelimitersOnLine(line: string): string {
   return out;
 }
 
+const FILE_LINK_RE = /(!?)\[([^\]\n]+)\]\((file:\/\/[^)\s]+)\)/gu;
+
+function simplifyFileLinksOnLine(line: string): string {
+  if (!line.includes('](file://')) return line;
+  const codeSpans = collectInlineCodeSpans(line);
+  return line.replace(
+    FILE_LINK_RE,
+    (full: string, bang: string, rawLabel: string, url: string, offset: number) => {
+      if (bang || isInsideCodeSpan(offset, codeSpans)) {
+        return full;
+      }
+      const label = rawLabel.trim();
+      if (!label) return full;
+      const anchorMatch = /#(L\d+(?:-L?\d+)?)$/iu.exec(url);
+      if (anchorMatch?.[1]) {
+        const anchor = anchorMatch[1];
+        const digits = anchor.replace(/^L/iu, '').replace(/-L/iu, '-');
+        if (!label.includes('#L') && !label.includes(`:${digits}`)) {
+          if (label.startsWith('`') && label.endsWith('`') && label.length >= 2) {
+            return `\`${label.slice(1, -1)}#${anchor}\``;
+          }
+          return `${label}#${anchor}`;
+        }
+      }
+      return label;
+    },
+  );
+}
+
 /**
- * Preprocesses Markdown before handing it to `pi-tui`'s CommonMark `Markdown` renderer
- * so CJK + fullwidth punctuation adjacent to `**bold**` (e.g. `推进**「T1」**方案`, `**结论：**内容`)
- * satisfies CommonMark left/right-flanking delimiter rules instead of leaking raw `**`.
+ * Preprocesses Markdown before handing it to `pi-tui`'s CommonMark `Markdown` renderer:
+ * 1. Simplifies noisy local `[label](file:///...)` links (outside code spans/blocks) to clean
+ *    readable labels (preserving `#L...` line anchors when present).
+ * 2. Inserts spaces around CJK + fullwidth punctuation adjacent to `**bold**` so CommonMark
+ *    left/right-flanking delimiter rules succeed instead of leaking raw `**`.
  * Fenced code blocks and inline backtick code spans are preserved untouched.
  */
 export function normalizeMarkdownForTerminal(markdown: string): string {
-  if (!markdown || !markdown.includes('**')) return markdown;
+  if (!markdown || (!markdown.includes('**') && !markdown.includes('](file://'))) return markdown;
 
   const lines = markdown.split('\n');
   let activeFenceChar: '`' | '~' | null = null;
@@ -164,7 +195,7 @@ export function normalizeMarkdownForTerminal(markdown: string): string {
     if (activeFenceChar) {
       return line;
     }
-    return normalizeStrongDelimitersOnLine(line);
+    return normalizeStrongDelimitersOnLine(simplifyFileLinksOnLine(line));
   });
 
   return out.join('\n');

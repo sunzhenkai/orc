@@ -1093,6 +1093,15 @@ function classifyHandoffOutcome(
   return 'awaiting_action';
 }
 
+const GENERIC_FOLLOWUP_BOILERPLATE_RE =
+  /^(?:执行失败|任务受阻待拍板|任务已完成|方案已就绪（任务未结束）|方案探查中（审批前工作区已锁定）|意图与方案待确认|本轮对话已结束（任务尚未完结）)[:：][\s\S]*(?:\$do|Ctrl\+N)/u;
+
+export function isGenericFollowUpBoilerplate(text?: string): boolean {
+  const trimmed = text?.trim();
+  if (!trimmed) return false;
+  return GENERIC_FOLLOWUP_BOILERPLATE_RE.test(trimmed);
+}
+
 function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
   if (outcome === 'failed') {
     return '执行失败：可在主会话用 $do 重试续跑，或按 Ctrl+N 直接对话/查看任务上下文。';
@@ -1500,11 +1509,9 @@ export class TaskHandoffService {
         `已完成 ${doneCount}/${subtasks.length} 个子任务（当前状态：${task.status}）。`;
       const cleanConclusion = prepareStructuredMarkdownBody(conclusion, 1200);
       const nextStep =
-        outcome === 'awaiting_action'
-          ? followUpHint
-          : checkpoint?.nextAction && outcome !== 'completed'
-            ? clipText(checkpoint.nextAction, 320)
-            : undefined;
+        checkpoint?.nextAction && outcome !== 'completed' && outcome !== 'awaiting_action'
+          ? clipText(checkpoint.nextAction, 320)
+          : undefined;
       return {
         headline: clipText(stripMarkdownNoise(conclusion), 110),
         summaryMarkdown: formatStructuredMarkdown({
@@ -1545,7 +1552,6 @@ export class TaskHandoffService {
       summaryMarkdown: formatStructuredMarkdown({
         conclusion: structuredConclusion,
         ...(outputs.length > 0 ? { outputs } : {}),
-        ...(outcome === 'awaiting_action' ? { nextStep: followUpHint } : {}),
       }),
       artifacts: artifactList,
       followUpHint,
@@ -1690,7 +1696,7 @@ export class TaskHandoffService {
             ? [`涉及文件/产物：${heuristic.artifacts.slice(0, 8).join(', ')}`]
             : undefined;
       const nextStep =
-        parsed.nextStep || (outcome === 'awaiting_action' || outcome === 'failed' || outcome === 'blocked'
+        parsed.nextStep || (outcome === 'failed' || outcome === 'blocked'
           ? heuristic.followUpHint
           : undefined);
 
