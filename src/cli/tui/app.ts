@@ -1323,7 +1323,11 @@ export class OrcTuiController {
     const taskRows = this.buildTaskRows();
     const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
     const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
-    this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
+    // Freeze LaunchDeck once it has scrolled above the visible viewport so routine UI refreshes
+    // never mutate rows 0..7 and trigger pi-tui fullRender(true) (\x1b[2J\x1b[H\x1b[3J).
+    if (!this.workspaceLayout.hasScrolledAboveTop()) {
+      this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
+    }
     this.missionStrip.update(this.buildMissionStripState(liveByTaskId));
     this.composer.setStatus(this.buildComposerStatus(liveByTaskId));
     this.composer.setSkillNames(skillNames);
@@ -1537,6 +1541,7 @@ export class OrcTuiController {
     }
 
     if (switchedSession) {
+      this.workspaceLayout.resetScrollFloor();
       this.tui.requestRender(true);
     }
   }
@@ -1700,7 +1705,6 @@ export class OrcTuiController {
           this.composer.setStatus(this.buildComposerStatus(liveByTaskId));
           this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
           this.statusLine.update(this.buildStatusLineState(taskRows));
-          this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
           if (this.activeBoardOverlay) {
             this.activeBoardOverlay.updateData(this.buildBoardData(taskRows, liveByTaskId));
           }
@@ -1818,6 +1822,7 @@ export class OrcTuiController {
     this.expandDetails = !this.expandDetails;
     this.feed.setExpandDetails(this.expandDetails);
     this.app.updateUiPreferences({ expandDetails: this.expandDetails });
+    this.workspaceLayout.resetScrollFloor();
     this.refreshUi();
   }
 
@@ -6581,6 +6586,7 @@ export class OrcTuiController {
         case 'clear':
           this.feed.clear();
           this.saveCurrentFeedSnapshot();
+          this.workspaceLayout.resetScrollFloor();
           this.tui.requestRender(true);
           this.refreshUi();
           return;
@@ -7303,6 +7309,7 @@ export class OrcTuiController {
             this.feed.clear();
             this.feed.addNotice('ok', `Started new chat session ${this.chatSession.id}`);
           }
+          this.workspaceLayout.resetScrollFloor();
           this.tui.requestRender(true);
           this.refreshUi();
           return;

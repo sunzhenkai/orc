@@ -56,6 +56,10 @@ export class SplitWorkspaceComponent implements Component {
   readonly topColumn: Container;
   readonly bottomColumn: Container;
   private sidebarEnabled: boolean;
+  private highWaterBodyLines = 0;
+  private lastViewportStart = 0;
+  private lastRenderWidth = 0;
+  private lastRenderRows = 0;
 
   constructor(
     topChildren: readonly Component[],
@@ -81,7 +85,23 @@ export class SplitWorkspaceComponent implements Component {
   }
 
   setSidebarEnabled(enabled: boolean): void {
-    this.sidebarEnabled = enabled;
+    if (this.sidebarEnabled !== enabled) {
+      this.sidebarEnabled = enabled;
+      this.resetScrollFloor();
+    }
+  }
+
+  getLastViewportStart(): number {
+    return this.lastViewportStart;
+  }
+
+  hasScrolledAboveTop(): boolean {
+    return this.lastViewportStart > 0;
+  }
+
+  resetScrollFloor(): void {
+    this.highWaterBodyLines = 0;
+    this.lastViewportStart = 0;
   }
 
   isSplitActiveForWidth(width: number): boolean {
@@ -98,7 +118,20 @@ export class SplitWorkspaceComponent implements Component {
   private renderMainColumn(width: number, availBodyRows: number): string[] {
     const topLines = this.topColumn.render(width);
     const bottomLines = this.bottomColumn.render(width);
-    const padRows = Math.max(0, availBodyRows - topLines.length - bottomLines.length);
+    const naturalBodyLines = topLines.length + bottomLines.length;
+    const prevViewportStart = Math.max(0, this.highWaterBodyLines - availBodyRows);
+
+    // Keep total body height monotonic across minor shrinks (e.g. autocomplete closing,
+    // liveness note clearing, composer line deletion) so viewportStart never drops below
+    // pi-tui's previousViewportTop and triggers fullRender(true) (\x1b[3J). Release the
+    // floor if topLines shrank completely above the prior viewport (bulk collapse/clear).
+    if (naturalBodyLines < this.highWaterBodyLines && topLines.length <= prevViewportStart) {
+      this.highWaterBodyLines = naturalBodyLines;
+    }
+    const targetBodyRows = Math.max(availBodyRows, this.highWaterBodyLines, naturalBodyLines);
+    this.highWaterBodyLines = targetBodyRows;
+
+    const padRows = Math.max(0, targetBodyRows - naturalBodyLines);
     if (padRows === 0) {
       return [...topLines, ...bottomLines];
     }
@@ -108,6 +141,15 @@ export class SplitWorkspaceComponent implements Component {
   render(width: number): string[] {
     const safeWidth = Math.max(1, Math.floor(width));
     const termRows = Math.max(10, Math.floor(this.getTermRows() || 24));
+    if (
+      (this.lastRenderWidth !== 0 && this.lastRenderWidth !== safeWidth) ||
+      (this.lastRenderRows !== 0 && this.lastRenderRows !== termRows)
+    ) {
+      this.resetScrollFloor();
+    }
+    this.lastRenderWidth = safeWidth;
+    this.lastRenderRows = termRows;
+
     const geom = computeSplitWidths(safeWidth, this.sidebarEnabled);
     const statusLines = this.statusLine.render(safeWidth, {
       splitActive: geom.splitActive,
@@ -117,6 +159,7 @@ export class SplitWorkspaceComponent implements Component {
 
     if (!geom.splitActive) {
       const mainLines = this.renderMainColumn(safeWidth, availBodyRows);
+      this.lastViewportStart = Math.max(0, mainLines.length - availBodyRows);
       return [...mainLines, ...statusLines];
     }
 
@@ -125,6 +168,7 @@ export class SplitWorkspaceComponent implements Component {
 
     const totalBodyLines = Math.max(mainLines.length, sideLines.length);
     const viewportStart = Math.max(0, totalBodyLines - availBodyRows);
+    this.lastViewportStart = viewportStart;
     const sideAnchorStart = Math.max(viewportStart, totalBodyLines - sideLines.length);
 
     const out: string[] = [];

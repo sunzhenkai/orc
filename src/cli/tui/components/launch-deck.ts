@@ -34,13 +34,16 @@ export interface LaunchDeckData {
  */
 export class LaunchDeckComponent implements Component {
   private data: LaunchDeckData;
+  private snapshotNowMs: number;
 
   constructor(data: LaunchDeckData) {
     this.data = data;
+    this.snapshotNowMs = Date.now();
   }
 
   update(data: LaunchDeckData): void {
     this.data = data;
+    this.snapshotNowMs = Date.now();
   }
 
   invalidate(): void {
@@ -121,9 +124,12 @@ export class LaunchDeckComponent implements Component {
       for (const task of openTasks) {
         const ver = task.activePlanVersion ? palette.subtle(` v${task.activePlanVersion}`) : '';
         const tierTag = task.tier ? palette.subtle(`[${task.tier[0]!.toUpperCase()}] `) : '';
-        const visual = resolveTaskVisualState(task.status, this.data.liveByTaskId?.get(task.id));
+        const rawVisual = resolveTaskVisualState(task.status, this.data.liveByTaskId?.get(task.id));
+        // Never animate spinner frames in LaunchDeck: once scrolled above viewport, per-tick changes
+        // trigger pi-tui fullRender(true) (\x1b[2J\x1b[H\x1b[3J) and wipe native scrollback.
+        const visual = rawVisual === 'live_running' ? 'running_idle' : rawVisual;
         colTasks.push(
-          `${palette.bold(palette.task(task.code))} ${tierTag}${formatTaskStatusBadge(visual, this.data.spinnerTick ?? 0)}${ver} ${palette.ink(task.title)}`,
+          `${palette.bold(palette.task(task.code))} ${tierTag}${formatTaskStatusBadge(visual, 0)}${ver} ${palette.ink(task.title)}`,
         );
       }
     }
@@ -136,7 +142,7 @@ export class LaunchDeckComponent implements Component {
     } else {
       for (const ses of recentSessions.slice(0, 2)) {
         colRecent.push(
-          `${palette.chat('·')} ${palette.ink(ses.title)} ${palette.subtle(`(${formatRelativeTime(ses.updatedAt)})`)}`,
+          `${palette.chat('·')} ${palette.ink(ses.title)} ${palette.subtle(`(${formatRelativeTime(ses.updatedAt, this.snapshotNowMs)})`)}`,
         );
       }
     }
