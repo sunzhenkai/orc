@@ -692,7 +692,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           a.name,
           `${a.command} ${a.args.join(' ')}`.trim(),
           a.enabled ? 'yes' : 'no',
-          a.permission.allowWrite ? 'rw' : 'ro',
+          'via permissionMode',
           `prompt=${a.promptTimeoutMs === 0 ? 'off' : `${Math.round(a.promptTimeoutMs / 1000)}s`} idle=${Math.round(a.idleTimeoutMs / 1000)}s(${a.idleTimeoutAction ?? 'warn'})`,
         ]);
         process.stdout.write(`${fmt.bold('Configured ACP Agents:')}\n`);
@@ -741,15 +741,23 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--provider <id>', 'Bind provider instance id (for native/pi)')
     .option('--model <model>', 'Bind model id (for native/pi)')
     .option('--acp-agent <id>', 'Set default ACP agent id (for acp)')
-    .option('--readonly-only <bool>', 'Toggle ACP readonlyOnly guard (true|false)')
+    .option('--readonly-only [bool]', '[Deprecated] Use --permission readonly or $permission readonly instead')
     .option('--json', 'Output JSON')
     .action(async (kind: string, opts) => {
       await withApp(async (app) => {
         if (kind !== 'native' && kind !== 'pi' && kind !== 'acp') {
           throw new Error(`Invalid harness kind '${kind}'. Expected native, pi, or acp.`);
         }
+        if (opts.readonlyOnly !== undefined) {
+          throw new Error(
+            "Option '--readonly-only' has been removed because ACP permissions are controlled uniformly by permissionMode. Use '--permission readonly' (CLI) or '$permission readonly' (TUI/REPL).",
+          );
+        }
         let updated = app.agents.setDefaultHarnessKind(kind as HarnessKind);
         if (kind === 'native' && (opts.provider || opts.model)) {
+          if (opts.provider) {
+            app.agents.useProvider(opts.provider);
+          }
           updated = app.agents.updateHarnixSettings({
             native: {
               ...(opts.provider ? { providerInstanceId: opts.provider } : {}),
@@ -757,6 +765,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             },
           });
         } else if (kind === 'pi' && (opts.provider || opts.model)) {
+          if (opts.provider) {
+            app.agents.useProvider(opts.provider);
+          }
           updated = app.agents.updateHarnixSettings({
             pi: {
               ...(opts.provider ? { providerInstanceId: opts.provider } : {}),
@@ -2612,10 +2623,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
           const summaryMarkdown = renderReviewSummaryMarkdown(report);
           const fullMarkdown = renderReviewFullMarkdown(report);
+          const reviewOk = report.status !== 'empty' && report.status !== 'error';
+          if (!reviewOk) {
+            process.exitCode = 1;
+          }
 
           if (opts.json) {
             printJson({
-              ok: true,
+              ok: reviewOk,
               report,
               summaryMarkdown,
               fullMarkdown,

@@ -72,11 +72,18 @@ export interface McpBridgeOptions {
   readonly output?: NodeJS.WritableStream;
 }
 
+export const MAX_INFLIGHT_MCP_REQUESTS = 16;
+
 async function fetchIpcJson<T>(
   baseUrl: string,
   token: string,
   pathname: string,
-  init?: { readonly method?: 'GET' | 'POST'; readonly body?: unknown; readonly scope?: IpcContextScope },
+  init?: {
+    readonly method?: 'GET' | 'POST';
+    readonly body?: unknown;
+    readonly scope?: IpcContextScope;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<T> {
   const res = await fetch(`${baseUrl.replace(/\/+$/u, '')}${pathname}`, {
     method: init?.method ?? 'GET',
@@ -88,6 +95,7 @@ async function fetchIpcJson<T>(
       ...(init?.scope?.taskCode ? { 'X-Orc-Task-Code': init.scope.taskCode } : {}),
     },
     ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    ...(init?.signal ? { signal: init.signal } : {}),
   });
   return (await res.json()) as T;
 }
@@ -97,6 +105,7 @@ export async function handleMcpJsonRpcMessage(
   ipcUrl: string,
   ipcToken: string,
   scope?: IpcContextScope,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown> | null> {
   const method = msg.method ?? '';
   const hasId = msg.id !== undefined;
@@ -128,6 +137,7 @@ export async function handleMcpJsonRpcMessage(
   if (method === 'tools/list') {
     const data = await fetchIpcJson<IpcToolsResponse>(ipcUrl, ipcToken, '/tools', {
       ...(scope ? { scope } : {}),
+      ...(signal ? { signal } : {}),
     });
     if (!data.ok) {
       return {
@@ -161,6 +171,7 @@ export async function handleMcpJsonRpcMessage(
       method: 'POST',
       body: { name, arguments: args },
       ...(scope ? { scope } : {}),
+      ...(signal ? { signal } : {}),
     });
     if (!data.result) {
       return {
@@ -192,7 +203,8 @@ export async function handleMcpJsonRpcMessage(
 
 /**
  * Runs a lightweight newline-delimited JSON-RPC 2.0 stdio MCP server forwarding
- * `tools/list` and `tools/call` to the live parent `orc` process over loopback IPC.
+ * `tools/list` and `tools/call` concurrently to the live parent `orc` process over loopback IPC,
+ * with `notifications/cancelled` abort forwarding and serialized stdout writes.
  */
 export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Promise<void> {
   const { ipcUrl, ipcToken } = await resolveIpcCredentials(options);
@@ -202,6 +214,14 @@ export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Prom
   const output = options?.output ?? process.stdout;
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
 
+  const inFlightControllers = new Map<string, AbortController>();
+  const pendingPromises = new Set<Promise<void>>();
+  const writeJson = (obj: Record<string, unknown>): void => {
+    output.write(`${JSON.stringify(obj)}\n`);
+  };
+  const keyForId = (id: string | number | null | undefined): string | undefined =>
+    id === undefined || id === null ? undefined : `${typeof id}:${String(id)}`;
+
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -209,35 +229,75 @@ export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Prom
     try {
       parsed = JSON.parse(trimmed) as JsonRpcRequest;
     } catch {
-      output.write(
-        `${JSON.stringify({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: 'Parse error' },
-        })}\n`,
-      );
+      writeJson({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      });
       continue;
     }
 
-    try {
-      const response = await handleMcpJsonRpcMessage(parsed, ipcUrl, ipcToken, scope);
-      if (response) {
-        output.write(`${JSON.stringify(response)}\n`);
+    if (parsed.method === 'notifications/cancelled') {
+      const targetId = parsed.params?.['requestId'] as string | number | null | undefined;
+      const key = keyForId(targetId);
+      if (key) {
+        inFlightControllers.get(key)?.abort();
       }
-    } catch (err) {
+      continue;
+    }
+
+    if (pendingPromises.size >= MAX_INFLIGHT_MCP_REQUESTS) {
       if (parsed.id !== undefined) {
-        output.write(
-          `${JSON.stringify({
+        writeJson({
+          jsonrpc: '2.0',
+          id: parsed.id,
+          error: {
+            code: -32000,
+            message: `MCP bridge busy (max ${MAX_INFLIGHT_MCP_REQUESTS} concurrent requests exceeded)`,
+          },
+        });
+      }
+      continue;
+    }
+
+    const reqKey = keyForId(parsed.id);
+    const ac = new AbortController();
+    if (reqKey) {
+      inFlightControllers.set(reqKey, ac);
+    }
+
+    const task = (async () => {
+      try {
+        const response = await handleMcpJsonRpcMessage(parsed, ipcUrl, ipcToken, scope, ac.signal);
+        if (response && !ac.signal.aborted) {
+          writeJson(response);
+        }
+      } catch (err) {
+        if (!ac.signal.aborted && parsed.id !== undefined) {
+          writeJson({
             jsonrpc: '2.0',
             id: parsed.id,
             error: {
               code: -32000,
               message: err instanceof Error ? err.message : String(err),
             },
-          })}\n`,
-        );
+          });
+        }
+      } finally {
+        if (reqKey && inFlightControllers.get(reqKey) === ac) {
+          inFlightControllers.delete(reqKey);
+        }
       }
-    }
+    })();
+
+    pendingPromises.add(task);
+    void task.finally(() => {
+      pendingPromises.delete(task);
+    });
+  }
+
+  if (pendingPromises.size > 0) {
+    await Promise.allSettled([...pendingPromises]);
   }
 }
 

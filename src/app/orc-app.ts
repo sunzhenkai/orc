@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { AcpModelDiskCache } from '../adapters/acp/local-acp-models.js';
 import { ModelsDevCatalog } from '../adapters/catalog/models-dev-catalog.js';
 import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge.js';
@@ -114,12 +115,15 @@ export class OrcApp {
       this.roles,
     );
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
+    const reviewOrcHome =
+      options.orcHome ?? (options.homeDir ? path.join(options.homeDir, '.orc') : undefined);
     this.review = new ReviewService(
       this.store,
       this.domains,
       this.agents,
       this.roles,
       this.bridge,
+      ...(reviewOrcHome ? [{ orcHome: reviewOrcHome }] : []),
     );
     this.todos = new TodoService(this.store);
     this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
