@@ -39,6 +39,10 @@ import type {
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
 import {
+  ReviewDisambiguationError,
+  ReviewEmptyScopeError,
+} from '../../app/review-service.js';
+import {
   formatQuickActionsCompact,
   resolveEffectiveQuickActions,
 } from '../../app/task-handoff-service.js';
@@ -47,6 +51,15 @@ import {
   parseOutputMode,
   toggleOutputMode,
 } from '../../domain/output-mode.js';
+import {
+  parseReviewCommandArgs,
+  renderReviewFullMarkdown,
+  renderReviewSummaryMarkdown,
+  type GitReviewInspection,
+  type ParsedReviewCommand,
+  type ReviewEngine,
+  type ReviewScopeMode,
+} from '../../domain/review.js';
 import { parseRoleInvocation } from '../../domain/role-mentions.js';
 import {
   BUILT_IN_ROLE_SPECS,
@@ -471,6 +484,29 @@ export function classifyBusySubmission(
 
     case 'council':
       return rest ? { kind: 'queue' } : { kind: 'immediate', affectsNextTurn: false };
+
+    case 'review': {
+      if (!rest) {
+        return {
+          kind: 'blocked',
+          command: '$review',
+          reason:
+            'Interactive review picker is unavailable while busy; pass an explicit scope (e.g. $review uncommitted) to queue it.',
+        };
+      }
+      const sub = rest.split(/\s+/u)[0]!.toLowerCase();
+      if (sub === 'inspect' || sub === 'status' || sub === 'preview' || sub === 'prefs' || sub === 'pref') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      if (sub === 'probe') {
+        return {
+          kind: 'blocked',
+          command: '$review probe',
+          reason: 'Probing ACP review capabilities is unavailable while a turn is running.',
+        };
+      }
+      return { kind: 'queue' };
+    }
 
     case 'prompt':
       return rest
@@ -7323,6 +7359,450 @@ export class OrcTuiController {
     }
   }
 
+  private resolveCurrentReviewBinding(): AgentBinding | undefined {
+    const info = this.resolveActiveBindingInfo();
+    if (!info.harnessKind) return undefined;
+    return info.harnessKind === 'acp'
+      ? {
+          harnessKind: 'acp',
+          ...(info.acpAgentId ? { acpAgentId: info.acpAgentId } : {}),
+          ...(info.model ?? info.effectiveModel
+            ? { model: info.model ?? info.effectiveModel }
+            : {}),
+          permissionMode: 'readonly',
+          reasoningEffort: this.reasoningEffort,
+        }
+      : {
+          harnessKind: info.harnessKind,
+          ...(info.providerId ? { providerId: info.providerId } : {}),
+          ...(info.model ? { model: info.model } : {}),
+          permissionMode: 'readonly',
+          reasoningEffort: this.reasoningEffort,
+        };
+  }
+
+  private async openReviewEnginePicker(
+    scopeMode: ReviewScopeMode,
+    inspection: GitReviewInspection,
+    parsed: Extract<ParsedReviewCommand, { readonly action: 'run' }>,
+  ): Promise<void> {
+    const activeInfo = this.resolveActiveBindingInfo();
+    const prefs = this.app.review.getPreferences();
+    const caps = await this.app.review.probeAcpCapabilities({
+      domainSlug: this.domain.slug,
+      cwd: inspection.gitRoot,
+      ...(activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId
+        ? { liveAcpAgentId: activeInfo.acpAgentId, liveAcpCommands: this.acpCommands }
+        : {}),
+      probe: false,
+    });
+
+    interface EngineChoice {
+      readonly kind: 'run' | 'probe';
+      readonly engine?: ReviewEngine;
+      readonly agentSpec?: string;
+    }
+
+    const items: PickerItem<EngineChoice>[] = [
+      {
+        id: 'engine:builtin',
+        group: 'BUILTIN',
+        label: `Built-in way2cr review (${parsed.agentSpec ?? activeInfo.label})`,
+        description:
+          'Isolated readonly session · 7-dimension checklist · cross-file falsification · P0-P3 JSON report',
+        ...(prefs.defaultEngine !== 'acp' ? { badge: 'recommended' } : {}),
+        value: { kind: 'run', engine: 'builtin', ...(parsed.agentSpec ? { agentSpec: parsed.agentSpec } : {}) },
+      },
+    ];
+
+    const supportedCaps = caps.filter((c) => c.enabled && c.supported);
+    // Prioritize active ACP agent first if it supports native review
+    supportedCaps.sort((a, b) => {
+      const aActive = activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId === a.acpAgentId ? -1 : 0;
+      const bActive = activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId === b.acpAgentId ? -1 : 0;
+      if (aActive !== bActive) return aActive - bActive;
+      return a.acpAgentId.localeCompare(b.acpAgentId);
+    });
+
+    for (const cap of supportedCaps) {
+      const isCurrentAcp =
+        activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId === cap.acpAgentId;
+      items.push({
+        id: `engine:acp:${cap.acpAgentId}`,
+        group: 'ACP NATIVE',
+        label: `ACP native review · acp:${cap.acpAgentId} (${cap.supportedCommands.join(', ')})`,
+        description: `${cap.note ?? 'Native ACP review slash command'} · source: ${cap.discoverySource}`,
+        ...(isCurrentAcp ? { badge: 'active' } : prefs.defaultEngine === 'acp' ? { badge: 'default' } : {}),
+        value: {
+          kind: 'run',
+          engine: 'acp',
+          ...(!isCurrentAcp || parsed.agentSpec ? { agentSpec: `acp:${cap.acpAgentId}` } : {}),
+        },
+      });
+    }
+
+    if (caps.some((c) => c.enabled)) {
+      items.push({
+        id: 'engine:probe_acp',
+        group: 'PROBE',
+        label: 'Live-probe configured ACP agents for native /review commands…',
+        description: 'Run $review probe to discover available_commands_update from installed ACP adapters',
+        value: { kind: 'probe' },
+      });
+    }
+
+    const modal = new FuzzyPickerModal<EngineChoice>(
+      `Code Review Engine · ${inspection.repoName} (${scopeMode})`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        if (picked.value.kind === 'probe') {
+          void this.handleReviewSlashCommand('probe');
+          return;
+        }
+        const engine = picked.value.engine ?? 'builtin';
+        const effectiveAgent = picked.value.agentSpec ?? parsed.agentSpec;
+        const display = [
+          '$review',
+          scopeMode === 'default-branch' ? 'branch' : scopeMode,
+          `--engine ${engine}`,
+          effectiveAgent ? `--agent ${effectiveAgent}` : '',
+          parsed.save ? '--save' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        void this.runReviewTurn(
+          {
+            ...parsed,
+            mode: scopeMode,
+            engine,
+            ...(effectiveAgent ? { agentSpec: effectiveAgent } : {}),
+          },
+          display,
+        );
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      `${inspection.branch} · ${inspection.guidelines.length > 0 ? `guidelines: ${inspection.guidelines.join(', ')}` : 'no root guidelines'} · Esc cancel`,
+    );
+    this.openOverlay(modal, '86%');
+  }
+
+  private openReviewScopePicker(
+    inspection: GitReviewInspection,
+    parsed: Extract<ParsedReviewCommand, { readonly action: 'run' }>,
+  ): void {
+    interface ScopeChoice {
+      readonly kind: 'scope' | 'inspect' | 'probe' | 'prefill';
+      readonly mode?: ReviewScopeMode;
+      readonly text?: string;
+    }
+
+    const items: PickerItem<ScopeChoice>[] = [];
+    if (inspection.dirty) {
+      items.push({
+        id: 'scope:uncommitted',
+        group: 'SCOPE',
+        label: `Uncommitted working tree changes (${inspection.dirtyPaths.length} item${inspection.dirtyPaths.length === 1 ? '' : 's'})`,
+        description: 'Staged, unstaged & untracked files (read-only)',
+        ...(inspection.recommendation === 'uncommitted' ? { badge: 'recommended' } : {}),
+        value: { kind: 'scope', mode: 'uncommitted' },
+      });
+    }
+    if (inspection.aheadOfDefault > 0) {
+      items.push({
+        id: 'scope:default-branch',
+        group: 'SCOPE',
+        label: `Branch commits (${inspection.comparisonRef}..HEAD, ${inspection.aheadOfDefault} commit${inspection.aheadOfDefault === 1 ? '' : 's'})`,
+        description: `Compare '${inspection.branch}' against '${inspection.comparisonRef}' (read-only)`,
+        ...(inspection.recommendation === 'default-branch' ? { badge: 'recommended' } : {}),
+        value: { kind: 'scope', mode: 'default-branch' },
+      });
+    }
+    items.push(
+      {
+        id: 'scope:commit',
+        group: 'CUSTOM',
+        label: 'Review a specific commit ($review commit <sha>)',
+        description: 'Pre-fill composer to review a single commit hash',
+        value: { kind: 'prefill', text: '$review commit ' },
+      },
+      {
+        id: 'scope:range',
+        group: 'CUSTOM',
+        label: 'Review a custom ref range ($review range <from>..<to>)',
+        description: 'Pre-fill composer to review an explicit git range',
+        value: { kind: 'prefill', text: '$review range ' },
+      },
+      {
+        id: 'scope:inspect',
+        group: 'TOOLS',
+        label: 'Inspect git scope & guidelines only',
+        description: 'Run $review inspect without invoking a reviewer model',
+        value: { kind: 'inspect' },
+      },
+      {
+        id: 'scope:probe',
+        group: 'TOOLS',
+        label: 'Probe ACP native review commands',
+        description: 'Check configured ACP agents for /review / /code-review support',
+        value: { kind: 'probe' },
+      },
+    );
+
+    const modal = new FuzzyPickerModal<ScopeChoice>(
+      `Code Review Scope · ${inspection.repoName}`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        if (picked.value.kind === 'prefill' && picked.value.text) {
+          this.composer.editor.setText(picked.value.text);
+          this.tui.requestRender();
+          return;
+        }
+        if (picked.value.kind === 'inspect') {
+          void this.handleReviewSlashCommand('inspect');
+          return;
+        }
+        if (picked.value.kind === 'probe') {
+          void this.handleReviewSlashCommand('probe');
+          return;
+        }
+        if (picked.value.kind === 'scope' && picked.value.mode) {
+          if (parsed.engine) {
+            const display = `$review ${picked.value.mode === 'default-branch' ? 'branch' : picked.value.mode} --engine ${parsed.engine}`;
+            void this.runReviewTurn({ ...parsed, mode: picked.value.mode }, display);
+          } else {
+            void this.openReviewEnginePicker(picked.value.mode, inspection, parsed);
+          }
+        }
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      inspection.reason,
+    );
+    this.openOverlay(modal, '86%');
+  }
+
+  private async runReviewTurn(
+    parsed: Extract<ParsedReviewCommand, { readonly action: 'run' }>,
+    displayInput: string,
+  ): Promise<void> {
+    const ac = new AbortController();
+    this.activeAbort = ac;
+    const startedAt = Date.now();
+    this.setBusy(true, 'Review: preparing…');
+    let busyOutcome: BusyOutcome = 'completed';
+    let feedItem: AssistantFeedItem | undefined;
+
+    try {
+      this.feed.addUserMessage(displayInput, this.currentTrackMode());
+      const activeInfo = this.resolveActiveBindingInfo();
+      const activeBinding = this.resolveCurrentReviewBinding();
+      const engineHint = parsed.engine ?? this.app.review.getPreferences().defaultEngine ?? 'builtin';
+      feedItem = this.feed.startAssistantMessage(
+        `review[${engineHint} · ${parsed.agentSpec ?? activeInfo.label}]`,
+      );
+      const onEvent = this.attachStreamToFeedItem(feedItem);
+
+      const report = await this.app.review.runReview({
+        domainSlug: this.domain.slug,
+        cwd: parsed.cwd ?? this.currentCwd(),
+        ...(parsed.mode ? { mode: parsed.mode } : {}),
+        ...(parsed.commit ? { commit: parsed.commit } : {}),
+        ...(parsed.fromRef ? { fromRef: parsed.fromRef } : {}),
+        ...(parsed.toRef ? { toRef: parsed.toRef } : {}),
+        ...(parsed.exclude ? { exclude: parsed.exclude } : {}),
+        ...(parsed.engine ? { engine: parsed.engine } : {}),
+        ...(parsed.agentSpec ? { agentSpec: parsed.agentSpec } : {}),
+        ...(parsed.model ? { model: parsed.model } : {}),
+        reasoningEffort: parsed.effort ?? this.reasoningEffort,
+        ...(activeBinding ? { activeBinding } : {}),
+        ...(activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId
+          ? { liveAcpAgentId: activeInfo.acpAgentId, liveAcpCommands: this.acpCommands }
+          : {}),
+        ...(parsed.contextNote ? { contextNote: parsed.contextNote } : {}),
+        ...(parsed.save !== undefined ? { save: parsed.save } : {}),
+        ...(parsed.saveDir ? { saveDir: parsed.saveDir } : {}),
+        signal: ac.signal,
+        onEvent,
+        onProgress: (stage) => {
+          this.composer.updateStatus({ busyLabel: stage });
+          this.tui.requestRender();
+        },
+      });
+
+      const rendered = parsed.full
+        ? renderReviewFullMarkdown(report)
+        : renderReviewSummaryMarkdown(report);
+      feedItem.agentLabel = `review[${report.engine}${report.acpCommand ? `:${report.acpCommand}` : ''} · ${report.agentRef}${report.model ? `@${report.model}` : ''}]`;
+      feedItem.text = rendered.trimEnd();
+      if (report.findings.length > 0) {
+        feedItem.text += '\n\n> Tip: read-only review complete. Use `$fix ...` to hand findings to a fix task.';
+      }
+      feedItem.durationMs = Date.now() - startedAt;
+      if (report.savedFiles) {
+        feedItem.warnings.push(`Saved review artifacts -> ${report.savedFiles.outDir}`);
+      }
+      feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+      if (ac.signal.aborted) busyOutcome = 'cancelled';
+    } catch (err) {
+      busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (feedItem) {
+        feedItem.durationMs = Date.now() - startedAt;
+        if (ac.signal.aborted) {
+          feedItem.status = 'cancelled';
+        } else {
+          feedItem.status = 'error';
+          feedItem.errorMessage = formatAgentErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      } else if (!ac.signal.aborted) {
+        this.feed.addNotice(
+          'err',
+          formatAgentErrorMessage(err instanceof Error ? err.message : String(err)),
+        );
+      }
+    } finally {
+      this.setBusy(false, '', busyOutcome);
+    }
+  }
+
+  private async handleReviewSlashCommand(rest: string): Promise<void> {
+    const parsed = parseReviewCommandArgs(rest);
+
+    if (parsed.action === 'inspect') {
+      const inspection = await this.app.review.inspect({
+        domainSlug: this.domain.slug,
+        cwd: parsed.cwd ?? this.currentCwd(),
+      });
+      const body = [
+        `repo: ${inspection.repoName} (${inspection.gitRoot})`,
+        `branch: ${inspection.branch} (default: ${inspection.defaultBranch}, compare: ${inspection.comparisonRef})`,
+        `dirty: ${inspection.dirty ? `yes (${inspection.dirtyPaths.length} item(s))` : 'no'}`,
+        `ahead: ${inspection.aheadOfDefault} commit(s)`,
+        `guidelines: ${inspection.guidelines.length > 0 ? inspection.guidelines.join(', ') : '(none)'}`,
+        `recommendation: ${inspection.recommendation} — ${inspection.reason}`,
+      ].join('\n');
+      this.feed.addNotice('info', `Review Inspect · ${inspection.repoName}`, body);
+      this.refreshUi();
+      return;
+    }
+
+    if (parsed.action === 'probe') {
+      const activeInfo = this.resolveActiveBindingInfo();
+      const rawAgent = parsed.agentSpec?.trim();
+      const acpAgentId = rawAgent?.startsWith('acp:') ? rawAgent.slice(4) : rawAgent;
+      this.setBusy(true, 'Probing ACP review capabilities…');
+      try {
+        const caps = await this.app.review.probeAcpCapabilities({
+          domainSlug: this.domain.slug,
+          cwd: parsed.cwd ?? this.currentCwd(),
+          ...(acpAgentId ? { acpAgentId } : {}),
+          ...(activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId
+            ? { liveAcpAgentId: activeInfo.acpAgentId, liveAcpCommands: this.acpCommands }
+            : {}),
+        });
+        const body =
+          caps.length === 0
+            ? 'No ACP agents configured. Run `$agent discover` first.'
+            : caps
+                .map((c) => {
+                  const status = c.supported
+                    ? `supported (${c.supportedCommands.join(', ')})`
+                    : 'unsupported';
+                  const detail = c.error ?? c.note ?? '';
+                  return `- acp:${c.acpAgentId} · ${status} [${c.discoverySource}]${detail ? ` — ${detail}` : ''}`;
+                })
+                .join('\n');
+        this.feed.addNotice('info', 'ACP Native Review Capabilities', body);
+      } finally {
+        this.setBusy(false, '');
+      }
+      this.refreshUi();
+      return;
+    }
+
+    if (parsed.action === 'prefs') {
+      if (parsed.subAction === 'reset') {
+        this.app.review.resetPreferences();
+        this.feed.addNotice('ok', 'Review preferences reset to defaults (engine=builtin, save=off).');
+        this.refreshUi();
+        return;
+      }
+      if (parsed.subAction === 'set') {
+        const updated = this.app.review.updatePreferences({
+          ...(parsed.defaultEngine !== undefined ? { defaultEngine: parsed.defaultEngine } : {}),
+          ...(parsed.saveByDefault !== undefined ? { saveByDefault: parsed.saveByDefault } : {}),
+        });
+        this.feed.addNotice(
+          'ok',
+          `Review prefs updated → engine=${updated.defaultEngine ?? 'builtin (default)'} · save=${updated.saveByDefault ? 'on' : 'off'}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      const prefs = this.app.review.getPreferences();
+      this.feed.addNotice(
+        'info',
+        'Review Preferences',
+        `defaultEngine: ${prefs.defaultEngine ?? 'builtin (default)'}\nsaveByDefault: ${prefs.saveByDefault ? 'on' : 'off'}`,
+      );
+      this.refreshUi();
+      return;
+    }
+
+    // run action
+    const inspection = await this.app.review.inspect({
+      domainSlug: this.domain.slug,
+      cwd: parsed.cwd ?? this.currentCwd(),
+    });
+
+    if (parsed.interactive) {
+      if (inspection.recommendation === 'nothing') {
+        this.feed.addNotice(
+          'warn',
+          `Nothing to review in ${inspection.repoName}`,
+          `${inspection.reason}\nUse \`$review commit <sha>\` or \`$review range <from>..<to>\` to review historical changes.`,
+        );
+        this.refreshUi();
+        return;
+      }
+      this.openReviewScopePicker(inspection, parsed);
+      return;
+    }
+
+    if (!parsed.mode && !parsed.commit && !parsed.fromRef && !parsed.toRef) {
+      if (inspection.recommendation === 'ask') {
+        this.openReviewScopePicker(inspection, parsed);
+        return;
+      }
+      if (inspection.recommendation === 'nothing') {
+        this.feed.addNotice(
+          'warn',
+          `Nothing to review in ${inspection.repoName}`,
+          `${inspection.reason}\nUse \`$review commit <sha>\` or \`$review range <from>..<to>\`.`,
+        );
+        this.refreshUi();
+        return;
+      }
+    }
+
+    try {
+      await this.runReviewTurn(parsed, rest ? `$review ${rest}` : '$review');
+    } catch (err) {
+      if (err instanceof ReviewDisambiguationError) {
+        this.openReviewScopePicker(err.inspection, parsed);
+      } else if (err instanceof ReviewEmptyScopeError) {
+        this.feed.addNotice('warn', err.message);
+        this.refreshUi();
+      } else {
+        throw err;
+      }
+    }
+  }
+
   private async runLocalShellCommand(command: string, inject: boolean): Promise<void> {
     const entry = this.feed.startShellEntry(command, inject);
     const ac = new AbortController();
@@ -7807,6 +8287,11 @@ export class OrcTuiController {
             return;
           }
           await this.runCouncilTurn(rest, undefined, `$council ${rest}`);
+          return;
+        }
+
+        case 'review': {
+          await this.handleReviewSlashCommand(rest);
           return;
         }
 

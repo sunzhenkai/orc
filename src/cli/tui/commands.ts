@@ -338,6 +338,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'preset', group: 'Agent', argumentHint: '[list|use <id>|save <id>|add <id> <spec> [--effort <level>]|remove <id>|move <id> <pos>|next]', description: 'Manage or cycle agent+model+effort presets (Shift+Tab)' },
   { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 6 specialist roles & Council seats (presets or harness+model)' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
+  { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort' },
   { name: 'permission', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
@@ -1265,6 +1266,80 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         })),
       ];
       return filterItems(items);
+    }
+    if (cmdName === 'review') {
+      const lastSpace = argPrefix.lastIndexOf(' ');
+      const leading = lastSpace >= 0 ? argPrefix.slice(0, lastSpace + 1) : '';
+      const tokenQuery = (lastSpace >= 0 ? argPrefix.slice(lastSpace + 1) : argPrefix).toLowerCase();
+      const prevTokens = leading.trim().split(/\s+/u).filter(Boolean);
+      const prevTok = prevTokens[prevTokens.length - 1]?.toLowerCase();
+
+      if (prevTok === '--engine' || prevTok === '-e') {
+        const opts: OrcAutocompleteItem[] = [
+          { value: `${leading}builtin`, label: 'builtin', description: 'Built-in way2cr review (isolated readonly, P0-P3)' },
+          { value: `${leading}acp`, label: 'acp', description: 'ACP agent native review (/review, /review-branch, /code-review)' },
+        ];
+        const matched = opts.filter((i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery));
+        return matched.length > 0 ? matched : null;
+      }
+
+      if (prevTok === '--agent' || prevTok === '-a') {
+        const presetItems: OrcAutocompleteItem[] = (sources.agentPresets ?? []).map((p) => ({
+          value: `${leading}${p.id}`,
+          label: p.id,
+          description: `[Preset] ${p.summary}`,
+        }));
+        const roleItems: OrcAutocompleteItem[] = SPECIALIST_ROLE_IDS.map((r) => ({
+          value: `${leading}role:${r}`,
+          label: `role:${r}`,
+          description: `[Role] ${BUILT_IN_ROLE_SPECS[r].titleZh}`,
+        }));
+        const all = [...presetItems, ...roleItems];
+        const matched = all.filter(
+          (i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery),
+        );
+        return matched.length > 0 ? matched : null;
+      }
+
+      if (prevTokens[0]?.toLowerCase() === 'prefs') {
+        const prefsItems: OrcAutocompleteItem[] = [
+          { value: 'prefs show', label: 'show', description: 'Show current review preferences', autoSubmitOnConfirm: true },
+          { value: 'prefs engine builtin', label: 'engine builtin', description: 'Set default review engine to builtin', autoSubmitOnConfirm: true },
+          { value: 'prefs engine acp', label: 'engine acp', description: 'Set default review engine to acp', autoSubmitOnConfirm: true },
+          { value: 'prefs engine clear', label: 'engine clear', description: 'Clear persisted default review engine', autoSubmitOnConfirm: true },
+          { value: 'prefs save on', label: 'save on', description: 'Save review reports to docs/reviews/ by default', autoSubmitOnConfirm: true },
+          { value: 'prefs save off', label: 'save off', description: 'Do not persist review reports by default', autoSubmitOnConfirm: true },
+          { value: 'prefs reset', label: 'reset', description: 'Reset review preferences to defaults', autoSubmitOnConfirm: true },
+        ];
+        const subQuery = argPrefix.slice(5).trim().toLowerCase();
+        const matched = prefsItems.filter(
+          (i) => !subQuery || i.label.toLowerCase().includes(subQuery),
+        );
+        return matched.length > 0 ? matched : null;
+      }
+
+      const baseItems: OrcAutocompleteItem[] = [
+        ...(prevTokens.length === 0
+          ? [
+              { value: 'uncommitted', label: 'uncommitted', description: 'Review staged, unstaged & untracked changes' },
+              { value: 'branch', label: 'branch', description: 'Review commits ahead of default branch' },
+              { value: 'commit ', label: 'commit', description: 'Review a single commit (<sha>)' },
+              { value: 'range ', label: 'range', description: 'Review an explicit ref range (<from>..<to>)' },
+              { value: 'inspect', label: 'inspect', description: 'Inspect git scope, guidelines & recommendation', autoSubmitOnConfirm: true },
+              { value: 'probe', label: 'probe', description: 'Probe configured ACP agents for native review commands', autoSubmitOnConfirm: true },
+              { value: 'prefs ', label: 'prefs', description: 'Inspect or persist default engine / save preference' },
+            ]
+          : []),
+        { value: `${leading}--engine `, label: '--engine', description: 'Choose review engine: builtin | acp' },
+        { value: `${leading}--agent `, label: '--agent', description: 'Override reviewer binding (preset, spec, or role:oracle)' },
+        { value: `${leading}--save`, label: '--save', description: 'Save review.md, summary.md, raw.json & update INDEX.md' },
+        { value: `${leading}--full`, label: '--full', description: 'Render full detailed markdown report' },
+        { value: `${leading}-b `, label: '-b', description: 'Provide business context or review focus note' },
+      ];
+      const matched = baseItems.filter(
+        (i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery),
+      );
+      return matched.length > 0 ? matched : null;
     }
     if (cmdName === 'assign') {
       return filterItems([

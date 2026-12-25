@@ -19,6 +19,7 @@ import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
 import { Orchestrator } from './orchestrator.js';
 import { PlannerService } from './planner-service.js';
+import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
 import { TaskHandoffService } from './task-handoff-service.js';
 import { TaskHealthObserver } from './task-health-observer.js';
@@ -51,6 +52,7 @@ export class OrcApp {
   readonly delegations: DelegationService;
   readonly chat: ChatService;
   readonly planner: PlannerService;
+  readonly review: ReviewService;
   readonly todos: TodoService;
   readonly checkpoints: CheckpointService;
   readonly handoffs: TaskHandoffService;
@@ -103,6 +105,13 @@ export class OrcApp {
       this.roles,
     );
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
+    this.review = new ReviewService(
+      this.store,
+      this.domains,
+      this.agents,
+      this.roles,
+      this.bridge,
+    );
     this.todos = new TodoService(this.store);
     this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
     this.handoffs = new TaskHandoffService(
