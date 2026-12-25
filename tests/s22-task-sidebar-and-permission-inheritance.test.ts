@@ -150,10 +150,27 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       const wideLines = ctrl.tui.render(130);
       const geom130 = computeSplitWidths(130, true);
       expect(geom130.splitActive).toBe(true);
-      expect(geom130.sidebarWidth).toBe(39);
-      expect(geom130.mainWidth).toBe(90);
+      expect(geom130.sidebarWidth).toBe(33);
+      expect(geom130.mainWidth).toBe(96);
       expect(computeSplitWidths(MIN_SPLIT_WIDTH, true).sidebarWidth).toBe(28);
-      expect(computeSplitWidths(140, true).mainWidth).toBeGreaterThanOrEqual(96);
+      expect(computeSplitWidths(124, true)).toEqual({
+        splitActive: true,
+        mainWidth: 86,
+        sidebarWidth: 37,
+        gapWidth: 1,
+      });
+      expect(computeSplitWidths(125, true)).toEqual({
+        splitActive: true,
+        mainWidth: 96,
+        sidebarWidth: 28,
+        gapWidth: 1,
+      });
+      expect(computeSplitWidths(140, true)).toEqual({
+        splitActive: true,
+        mainWidth: 97,
+        sidebarWidth: 42,
+        gapWidth: 1,
+      });
       expect(computeSplitWidths(180, true).sidebarWidth).toBe(52);
       expect(wideLines.length).toBe(28);
 

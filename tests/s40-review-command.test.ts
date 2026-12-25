@@ -652,20 +652,19 @@ describe('s40: first-class review command (builtin way2cr + ACP native review)',
       expect(call0.input).toContain('Check resource cleanup');
       expect(bridge.closedSessions).toContain(call0.sessionId);
 
-      // Verify persisted artifacts exist
+      // Verify persisted artifacts exist under orcHome (without polluting the reviewed git repo)
       const savedReview = await fs.readFile(
-        path.join(repo, builtinReport.savedFiles!.reviewPath),
+        path.resolve(repo, builtinReport.savedFiles!.reviewPath),
         'utf8',
       );
       expect(savedReview).toContain('Resource handle not closed');
       const savedIndex = await fs.readFile(
-        path.join(repo, builtinReport.savedFiles!.indexPath),
+        path.resolve(repo, builtinReport.savedFiles!.indexPath),
         'utf8',
       );
       expect(savedIndex).toContain(builtinReport.meta.changeName);
-
-      // Clean up docs/reviews so git state stays controlled for next checks
-      await fs.rm(path.join(repo, 'docs'), { recursive: true, force: true });
+      expect(builtinReport.savedFiles!.outDir).not.toContain(path.join(repo, 'docs', 'reviews'));
+      await expect(fs.access(path.join(repo, 'docs', 'reviews'))).rejects.toThrow();
 
       // 2. Builtin review via role:oracle
       const oracleReport = await app.review.runReview({
