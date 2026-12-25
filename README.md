@@ -27,39 +27,58 @@ src/
 ## Requirements
 
 - **Node.js >= 22.5.0** (uses built-in `node:sqlite`, zero native C++ build dependencies)
-- **pnpm >= 10**
+- **pnpm >= 10** (auto-resolved via `pnpm`, `corepack`, or `npx` during one-line install)
+
+## Install
+
+One-line install (Linux / macOS):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sunzhenkai/orc/main/scripts/install.sh | bash
+```
+
+Installs the `orc` executable to `~/.local/bin/orc` (with app files in `~/.local/share/orc`). Re-run the same command anytime to update.
+
+Custom install options:
+
+```bash
+# System-wide install (binary in /usr/local/bin, app files in /usr/local/lib/orc)
+curl -fsSL https://raw.githubusercontent.com/sunzhenkai/orc/main/scripts/install.sh | sudo INSTALL_DIR=/usr/local/bin bash
+
+# Install a specific branch, tag, or commit
+curl -fsSL https://raw.githubusercontent.com/sunzhenkai/orc/main/scripts/install.sh | VERSION=v0.1.0 bash
+```
 
 ## Quick Start
 
-```bash
-pnpm install
-pnpm build
+After installing `orc` (or running `pnpm install && pnpm build` in a local checkout and replacing `orc` with `node dist/cli/bin.js`):
 
+```bash
 # Discover & sync locally installed mature ACP coding agents
-node dist/cli/bin.js agent discover --sync
+orc agent discover --sync
 
 # Or add any 3rd-party provider from the cached models.dev catalog (auto-fills URL, env & models)
-node dist/cli/bin.js provider catalog refresh
-node dist/cli/bin.js provider add-catalog deepseek
+orc provider catalog refresh
+orc provider add-catalog deepseek
 
 # Or import specific provider(s) from `senv ai provider` (zero plaintext keys on disk)
-node dist/cli/bin.js provider sync-senv api
+orc provider sync-senv api
 
 # Or add an OpenAI-compatible / Anthropic provider manually for native & pi harnesses
-node dist/cli/bin.js provider add openai \
+orc provider add openai \
   --kind openai-compatible \
   --base-url https://api.openai.com/v1 \
   --model gpt-4o \
   --api-key-env OPENAI_API_KEY
 
 # Launch the interactive chat & task console
-node dist/cli/bin.js
+orc
 ```
 
-To install `orc` globally from a local checkout:
+To install `orc` from a local checkout:
 
 ```bash
-pnpm build && npm link
+SOURCE_DIR=. ./scripts/install.sh
 orc
 ```
 
