@@ -9,6 +9,7 @@ import {
   formatOutcomeLabelZh,
   resolveEffectiveQuickActions,
 } from '../src/app/task-handoff-service.js';
+import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { TaskInboxOverlayComponent } from '../src/cli/tui/components/task-inbox-overlay.js';
 import {
   extractShellCommandFromRequest,
@@ -677,5 +678,222 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     expect(rendered).toContain('已总结');
     expect(rendered).not.toContain('d:验收完成');
     expect(rendered).toContain('v:进任务');
+  });
+
+  it('renders an in-place recovery marker between attempt tools and suppresses stale Empty reply warnings during and after successful auto-recovery', async () => {
+    const dir = await makeTempDir('orc-s42-live-recovery-ui-');
+    let releaseAttempt2: (() => void) | undefined;
+    const attempt2ToolDone = new Promise<void>((resolve) => {
+      releaseAttempt2 = resolve;
+    });
+    let allowAttempt2Finish: (() => void) | undefined;
+    const attempt2FinishGate = new Promise<void>((resolve) => {
+      allowAttempt2Finish = resolve;
+    });
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest, callIndex: number) => {
+      if (callIndex === 0) {
+        await req.onEvent?.({
+          type: 'tool.started',
+          runId: 'run_ui_1',
+          timestamp: new Date().toISOString(),
+          toolCallId: 'call_read_1',
+          toolName: 'read_file',
+          title: 'File clipboard.png',
+        });
+        await req.onEvent?.({
+          type: 'tool.completed',
+          runId: 'run_ui_1',
+          timestamp: new Date().toISOString(),
+          toolCallId: 'call_read_1',
+          toolName: 'read_file',
+          content: 'ok',
+          isError: false,
+        });
+        await req.onEvent?.({
+          type: 'tool.started',
+          runId: 'run_ui_1',
+          timestamp: new Date().toISOString(),
+          toolCallId: 'call_cmd_denied',
+          toolName: 'run_command',
+          title: 'ls -la $(which orc)',
+        });
+        await req.onEvent?.({
+          type: 'permission.resolved',
+          runId: 'run_ui_1',
+          timestamp: new Date().toISOString(),
+          requestId: 'call_cmd_denied',
+          decision: {
+            outcome: 'deny',
+            optionId: 'deny',
+            reason: 'workspace_readonly_phase_gate',
+          },
+        });
+        await req.onEvent?.({
+          type: 'tool.completed',
+          runId: 'run_ui_1',
+          timestamp: new Date().toISOString(),
+          toolCallId: 'call_cmd_denied',
+          toolName: 'run_command',
+          content: '{"output":""}',
+          isError: true,
+        });
+        return {
+          text: '',
+          thinking: 'Inspecting workspace.',
+          warnings: ['Custom bridge warning'],
+        };
+      }
+
+      await req.onEvent?.({
+        type: 'tool.started',
+        runId: 'run_ui_2',
+        timestamp: new Date().toISOString(),
+        toolCallId: 'call_find_ok',
+        toolName: 'run_command',
+        title: 'find /home/wii/code/repos -maxdepth 4 -iname "*orc*" -type d',
+      });
+      await req.onEvent?.({
+        type: 'tool.completed',
+        runId: 'run_ui_2',
+        timestamp: new Date().toISOString(),
+        toolCallId: 'call_find_ok',
+        toolName: 'run_command',
+        content: '/home/wii/code/repos/github/sunzhenkai/orc',
+        isError: false,
+      });
+      releaseAttempt2?.();
+      await attempt2FinishGate;
+      return {
+        text: '已完成只读分析。',
+        warnings: ['Custom bridge warning'],
+      };
+    });
+
+    const app = createOrcApp({ orcHome: dir, bridge });
+    try {
+      seedAcpAndProvider(app);
+      app.updateUiPreferences({ permissionMode: 'auto' });
+
+      const handle = app.backgroundTasks.dispatchTaskTurn({
+        preset: 'epic',
+        title: '排查 orc 侧边栏展示',
+        problem: '排查 orc 侧边栏展示',
+        input: '排查 orc 侧边栏展示',
+        cwd: dir,
+      });
+
+      await attempt2ToolDone;
+      const liveMid = app.backgroundTasks.getLiveView(handle.task.id)!;
+      expect(liveMid).toBeDefined();
+      expect(liveMid.stream.status).toBe('streaming');
+      expect(liveMid.stream.warnings).toEqual(['Custom bridge warning']);
+
+      const feed = new MessageFeedComponent();
+      feed.attachBackgroundLiveView(liveMid, 'task');
+      const midRendered = stripAnsi(feed.render(120).join('\n'));
+      expect(midRendered).not.toContain('Empty reply after permission denial');
+      expect(midRendered).toContain('streaming…');
+      expect(midRendered).toContain('↻ 工具被门禁拦截（run_command），已自动只读续跑');
+
+      const deniedIdx = midRendered.indexOf('denied: workspace_readonly_phase_gate');
+      const recoveryIdx = midRendered.indexOf('↻ 工具被门禁拦截（run_command），已自动只读续跑');
+      const findIdx = midRendered.indexOf('find /home/wii/code/repos');
+      expect(deniedIdx).toBeGreaterThan(-1);
+      expect(recoveryIdx).toBeGreaterThan(deniedIdx);
+      expect(findIdx).toBeGreaterThan(recoveryIdx);
+
+      allowAttempt2Finish?.();
+      await handle.promise;
+
+      expect(liveMid.stream.status).toBe('done');
+      expect(liveMid.stream.warnings).toEqual(['Custom bridge warning']);
+      const doneRendered = stripAnsi(feed.render(120).join('\n'));
+      expect(doneRendered).not.toContain('Empty reply after permission denial');
+      expect(doneRendered).toContain('↻ 工具被门禁拦截（run_command），已自动只读续跑');
+      expect(doneRendered).toContain('已完成只读分析。');
+      expect(doneRendered.split('Custom bridge warning').length - 1).toBe(1);
+    } finally {
+      allowAttempt2Finish?.();
+      await app.close();
+    }
+  });
+
+  it('surfaces Empty reply after permission denial once at turn completion only if auto-recovery still ends empty', async () => {
+    const dir = await makeTempDir('orc-s42-empty-recovery-warn-');
+
+    const runScenario = async (secondAttemptDenied: boolean) => {
+      let attempt2Ready: (() => void) | undefined;
+      const attempt2Started = new Promise<void>((resolve) => {
+        attempt2Ready = resolve;
+      });
+      let finishAttempt2: (() => void) | undefined;
+      const attempt2Gate = new Promise<void>((resolve) => {
+        finishAttempt2 = resolve;
+      });
+
+      const bridge = new FakeBridge(async (req: ExecuteAgentRequest, callIndex: number) => {
+        if (callIndex === 0 || secondAttemptDenied) {
+          await req.onEvent?.({
+            type: 'tool.started',
+            runId: `run_ew_${callIndex}`,
+            timestamp: new Date().toISOString(),
+            toolCallId: `call_ew_${callIndex}`,
+            toolName: 'run_command',
+            title: 'rm -rf tmp',
+          });
+          await req.onEvent?.({
+            type: 'permission.resolved',
+            runId: `run_ew_${callIndex}`,
+            timestamp: new Date().toISOString(),
+            requestId: `call_ew_${callIndex}`,
+            decision: {
+              outcome: 'deny',
+              optionId: 'deny',
+              reason: 'workspace_readonly_phase_gate',
+            },
+          });
+        }
+        if (callIndex === 1) {
+          attempt2Ready?.();
+          await attempt2Gate;
+        }
+        return { text: '' };
+      });
+
+      const app = createOrcApp({ orcHome: dir, bridge });
+      try {
+        seedAcpAndProvider(app);
+        app.updateUiPreferences({ permissionMode: 'auto' });
+        const handle = app.backgroundTasks.dispatchTaskTurn({
+          preset: 'epic',
+          title: `空续跑告警验证-${secondAttemptDenied ? 'double-deny' : 'silent-empty'}`,
+          problem: '空续跑告警验证',
+          input: '空续跑告警验证',
+          cwd: dir,
+        });
+
+        await attempt2Started;
+        const liveMid = app.backgroundTasks.getLiveView(handle.task.id)!;
+        expect(liveMid.stream.warnings.some((w) => w.includes('Empty reply after permission denial'))).toBe(
+          false,
+        );
+
+        finishAttempt2?.();
+        const finished = await handle.promise;
+        expect(finished.status).toBe('blocked');
+        const emptyDenialWarnings = liveMid.stream.warnings.filter((w) =>
+          w.startsWith('Empty reply after permission denial:'),
+        );
+        expect(emptyDenialWarnings).toHaveLength(1);
+        expect(emptyDenialWarnings[0]).toContain('run_command (workspace_readonly_phase_gate)');
+      } finally {
+        finishAttempt2?.();
+        await app.close();
+      }
+    };
+
+    await runScenario(false);
+    await runScenario(true);
   });
 });
