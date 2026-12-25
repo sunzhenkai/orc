@@ -6,6 +6,7 @@ import { HarnixError, type AcpAgentEntry, type HarnessEvent, type HarnixSettings
 import { HarnixBridge, type ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
 import {
   assessTaskHealthHeuristic,
@@ -441,7 +442,7 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     );
     const sidebarRendered = stripAnsi(sidebar.render(60, 12).join('\n'));
     expect(sidebarRendered).toContain('⚠1');
-    expect(sidebarRendered).toContain('⚠ 疑似卡死');
+    expect(sidebarRendered).toContain(t('tui.sidebar.stuckDetail', { prefix: 'bg', dur: '', reason: '' }).split('·')[0]!.trim());
     expect(sidebarRendered).toContain('进程静默无子进程');
 
     const statusLine = new StatusLineComponent({

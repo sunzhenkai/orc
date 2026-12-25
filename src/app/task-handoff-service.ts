@@ -21,12 +21,14 @@ import type { DeniedPermissionRecord } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DomainService } from './domain-service.js';
 import type { PlannerService } from './planner-service.js';
+import { t } from '../i18n/index.js';
 
 export const ORC_HANDOFF_SUMMARIZER_MARKER = '[orc:handoff-summarizer]';
 
-const AUTO_SUMMARY_SINGLE_DISPLAY_RE = /^自动总结后台任务汇报：[A-Za-z0-9]+-\d+\s+\([\s\S]*\)$/u;
+const AUTO_SUMMARY_SINGLE_DISPLAY_RE =
+  /^(?:自动总结后台任务汇报：|Auto-summarize background task report:\s*)[A-Za-z0-9]+-\d+\s+\([\s\S]*\)$/u;
 const AUTO_SUMMARY_BATCH_DISPLAY_RE =
-  /^自动合并总结\s+\d+\s+条后台任务汇报：[A-Za-z0-9]+-\d+(?:,\s*[A-Za-z0-9]+-\d+)+$/u;
+  /^(?:自动合并总结\s+\d+\s+条后台任务汇报：|Auto-summarize\s+\d+\s+background task reports:\s*)[A-Za-z0-9]+-\d+(?:,\s*[A-Za-z0-9]+-\d+)+$/u;
 
 /**
  * Returns true when `text` is a synthetic auto-summary display prompt whose task code(s) and
@@ -735,29 +737,37 @@ function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
   return '本轮对话已结束（任务尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。';
 }
 
-export function formatOutcomeLabelZh(
+export function formatOutcomeLabel(
   outcome: TaskHandoffOutcome,
   taskStatus: Task['status'],
   policy?: Partial<TaskExecutionPolicy>,
 ): string {
   switch (outcome) {
     case 'completed':
-      return '已完成';
+      return t('task.outcome.completed');
     case 'failed':
-      return '执行失败';
+      return t('task.outcome.failed');
     case 'blocked':
-      return '已阻塞';
+      return t('task.outcome.blocked');
     default:
-      if (taskStatus === 'plan_ready') return '方案待审';
+      if (taskStatus === 'plan_ready') return t('task.outcome.planReady');
       if (taskStatus === 'exploring') {
-        if (policy?.phaseGate === 'intent_confirm') return '意图待对齐';
-        if (policy?.phaseGate === 'plan_approval') return '探查中·待出方案';
-        return '探查中·待确认';
+        if (policy?.phaseGate === 'intent_confirm') return t('task.outcome.intentConfirm');
+        if (policy?.phaseGate === 'plan_approval') return t('task.outcome.planApproval');
+        return t('task.outcome.exploringConfirm');
       }
-      if (taskStatus === 'paused') return '本轮暂停·待续';
-      if (taskStatus === 'cancelled') return '已取消';
-      return '本轮结束·待处置';
+      if (taskStatus === 'paused') return t('task.outcome.paused');
+      if (taskStatus === 'cancelled') return t('task.outcome.cancelled');
+      return t('task.outcome.awaiting');
   }
+}
+
+export function formatOutcomeLabelZh(
+  outcome: TaskHandoffOutcome,
+  taskStatus: Task['status'],
+  policy?: Partial<TaskExecutionPolicy>,
+): string {
+  return formatOutcomeLabel(outcome, taskStatus, policy);
 }
 
 export interface HandoffDispositionItem {

@@ -2,6 +2,7 @@ import type { HarnixSettings } from 'harnix';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   BUILT_IN_ROLE_SPECS,
+  buildCouncilMasterSystemPrompt,
   COUNCIL_MASTER_SYSTEM_PROMPT,
   DEFAULT_COUNCIL_PRESET,
   DEFAULT_ROLE_PROFILES_CONFIG,
@@ -590,7 +591,7 @@ export class RoleService {
         effectiveReasoningEffort: masterEffort,
         ...(masterChoice.source !== 'override' ? { inheritedFrom: masterChoice.source } : {}),
       },
-      masterSystemPrompt: COUNCIL_MASTER_SYSTEM_PROMPT,
+      masterSystemPrompt: buildCouncilMasterSystemPrompt(),
     };
   }
 

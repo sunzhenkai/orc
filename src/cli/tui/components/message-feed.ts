@@ -26,6 +26,7 @@ import {
 } from '../theme.js';
 import { SKILL_INVOKE_PREFIX } from '../../../adapters/workspace/workspace-inspector.js';
 import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
+import { t } from '../../../i18n/index.js';
 import { highlightSkillTokensInPlainText } from './composer-dock.js';
 
 export interface ToolCallItem {
@@ -503,10 +504,20 @@ export class MessageFeedComponent implements Component {
     if (messages.length > recent.length) {
       this.addNotice(
         'divider',
-        `Showing latest ${recent.length} of ${messages.length} messages${label ? ` (${label})` : ''}`,
+        t('tui.feed.historyLatest', {
+          shown: recent.length,
+          total: messages.length,
+          label: label ? ` (${label})` : '',
+        }),
       );
     } else {
-      this.addNotice('divider', `Session History (${recent.length} messages)${label ? ` · ${label}` : ''}`);
+      this.addNotice(
+        'divider',
+        t('tui.feed.historyAll', {
+          count: recent.length,
+          label: label ? ` · ${label}` : '',
+        }),
+      );
     }
 
     for (const msg of recent) {
@@ -619,7 +630,7 @@ export class MessageFeedComponent implements Component {
         : '';
 
     const lines: string[] = [
-      fitWidth(`${bar} ${track.accent(palette.bold('You'))}${taskTag}${skillTag}${attachTag}`, width),
+      fitWidth(`${bar} ${track.accent(palette.bold(t('tui.feed.you')))}${taskTag}${skillTag}${attachTag}`, width),
     ];
     if (item.tasks && item.tasks.length > 0 && isAutoSummaryDisplayInput(item.text)) {
       return lines;
@@ -645,12 +656,12 @@ export class MessageFeedComponent implements Component {
 
   private renderShell(item: ShellFeedItem, width: number): string[] {
     const statusBadge = item.running
-      ? palette.warn('running…')
+      ? palette.warn(t('tui.feed.shellRunning'))
       : item.exitCode === 0
-        ? palette.ok('exit 0')
-        : palette.err(`exit ${item.exitCode ?? 1}`);
+        ? palette.ok(t('tui.feed.shellExit', { code: 0 }))
+        : palette.err(t('tui.feed.shellExit', { code: item.exitCode ?? 1 }));
     const durPart = item.durationMs !== undefined ? palette.subtle(` · ${formatDurationMs(item.durationMs)}`) : '';
-    const injectPart = item.injected ? ` ${palette.info('· injected')}` : '';
+    const injectPart = item.injected ? ` ${palette.info(t('tui.feed.shellInjected'))}` : '';
 
     const rawOutputLines = item.output ? item.output.split('\n') : [];
     const maxPreview = this.expandDetails ? 80 : 8;
@@ -658,7 +669,7 @@ export class MessageFeedComponent implements Component {
     const panelLines: string[] = [];
 
     if (shownLines.length === 0) {
-      panelLines.push(item.running ? palette.subtle('Executing…') : palette.subtle('(no output)'));
+      panelLines.push(item.running ? palette.subtle(t('tui.feed.shellExecuting')) : palette.subtle(t('tui.feed.shellNoOutput')));
     } else {
       for (const l of shownLines) {
         panelLines.push(palette.muted(l));
@@ -666,7 +677,7 @@ export class MessageFeedComponent implements Component {
       if (rawOutputLines.length > shownLines.length) {
         panelLines.push(
           palette.subtle(
-            `… +${rawOutputLines.length - shownLines.length} lines (Ctrl+O to expand)`,
+            t('tui.feed.shellMoreLines', { count: rawOutputLines.length - shownLines.length }),
           ),
         );
       }
@@ -721,14 +732,14 @@ export class MessageFeedComponent implements Component {
         const preview = item.thinking.replace(/\s+/gu, ' ').trim().slice(0, 64);
         lines.push(
           fitWidth(
-            `    ${palette.thought('▸ Thinking')} ${palette.subtle(`(${charCount} chars · Ctrl+O)`)} ${palette.faint(preview)}`,
+            `    ${palette.thought(t('tui.feed.thinkingCollapsed'))} ${palette.subtle(t('tui.feed.thinkingChars', { count: charCount }))} ${palette.faint(preview)}`,
             width,
           ),
         );
       } else {
         // Keep expanded Thinking header static (no live charCount) so long thinking streams do not
         // mutate their top line once it scrolls above the visible viewport.
-        lines.push(fitWidth(`    ${palette.thought('▾ Thinking')}`, width));
+        lines.push(fitWidth(`    ${palette.thought(t('tui.feed.thinkingExpanded'))}`, width));
         for (const raw of item.thinking.trim().split('\n')) {
           for (const w of wrapTextWithAnsi(palette.italic(palette.subtle(raw)), Math.max(16, bodyWidth - 4))) {
             lines.push(fitWidth(`      ${palette.thought('│')} ${w}`, width));
@@ -768,7 +779,7 @@ export class MessageFeedComponent implements Component {
           tool.durationMs !== undefined
             ? palette.subtle(` · ${formatDurationMs(tool.durationMs)}`)
             : tool.status === 'running'
-              ? palette.subtle(' · running')
+              ? palette.subtle(t('tui.feed.toolRunning'))
               : '';
 
         lines.push(
@@ -781,7 +792,7 @@ export class MessageFeedComponent implements Component {
         if (!this.expandDetails && tool.status === 'error') {
           const firstErrLine = sanitizeInlineText(
             tool.deniedReason
-              ? `denied: ${tool.deniedReason}`
+              ? t('tui.feed.toolDenied', { reason: tool.deniedReason })
               : tool.output?.split('\n').map((l) => l.trim()).find(Boolean) ?? '',
           ).slice(0, 120);
           if (firstErrLine) {
@@ -794,12 +805,12 @@ export class MessageFeedComponent implements Component {
         if (this.expandDetails) {
           if (tool.deniedReason) {
             lines.push(
-              fitWidth(`        ${palette.err('permission:')} ${palette.err(sanitizeInlineText(tool.deniedReason))}`, width),
+              fitWidth(`        ${palette.err(t('tui.feed.toolPermission'))} ${palette.err(sanitizeInlineText(tool.deniedReason))}`, width),
             );
           }
           if (tool.input !== undefined) {
             lines.push(
-              fitWidth(`        ${palette.subtle('in:')} ${palette.faint(formatCompactJson(tool.input, 100))}`, width),
+              fitWidth(`        ${palette.subtle(t('tui.feed.toolIn'))} ${palette.faint(formatCompactJson(tool.input, 100))}`, width),
             );
           }
           if (tool.output) {
@@ -809,7 +820,7 @@ export class MessageFeedComponent implements Component {
             }
             const totalOutLines = tool.output.split('\n').length;
             if (totalOutLines > 8) {
-              lines.push(fitWidth(`        ${palette.subtle(`… +${totalOutLines - 8} lines`)}`, width));
+              lines.push(fitWidth(`        ${palette.subtle(t('tui.feed.toolMoreLines', { count: totalOutLines - 8 }))}`, width));
             }
           }
         }
@@ -821,7 +832,7 @@ export class MessageFeedComponent implements Component {
 
     // 3. ACP internal plan entries (from plan.updated)
     if (item.planEntries.length > 0) {
-      lines.push(fitWidth(`    ${palette.task('◆ Agent Plan')}`, width));
+      lines.push(fitWidth(`    ${palette.task(t('tui.feed.agentPlan'))}`, width));
       for (const entry of item.planEntries.slice(0, 8)) {
         const st = entry.status.toLowerCase();
         const mark =
@@ -848,10 +859,10 @@ export class MessageFeedComponent implements Component {
     // 5. Live liveness status (shown only while streaming and silent)
     const msgWidth = Math.max(20, width - 6);
     if (item.status === 'streaming' && (item.livenessNote || item.suspectedStuck)) {
-      const noteText = sanitizeInlineText(item.livenessNote ?? '疑似无进展，请人工核查');
+      const noteText = sanitizeInlineText(item.livenessNote ?? t('tui.feed.stuckDefaultNote'));
       const formatted = item.suspectedStuck
-        ? palette.bold(palette.stuck(`⚠ ${noteText} · 按 p 暂停 / Ctrl+C 取消，或继续等待`))
-        : palette.muted(`⏳ ${noteText} · Ctrl+C to cancel`);
+        ? palette.bold(palette.stuck(t('tui.feed.stuckActionHint', { note: noteText })))
+        : palette.muted(t('tui.feed.livenessWaitHint', { note: noteText }));
       const wrapped = wrapTextWithAnsi(formatted, msgWidth);
       for (const wl of wrapped.slice(0, 3)) {
         lines.push(fitWidth(`    ${wl}`, width));
@@ -874,9 +885,9 @@ export class MessageFeedComponent implements Component {
 
     // 7. Bottom status & telemetry footer (stays inside viewport at tail of long streaming replies)
     const footerParts: string[] = [];
-    if (item.status === 'streaming') footerParts.push(palette.warn('streaming…'));
-    if (item.status === 'cancelled') footerParts.push(palette.warn('cancelled'));
-    if (item.status === 'error') footerParts.push(palette.err('failed'));
+    if (item.status === 'streaming') footerParts.push(palette.warn(t('tui.feed.streaming')));
+    if (item.status === 'cancelled') footerParts.push(palette.warn(t('tui.feed.cancelled')));
+    if (item.status === 'error') footerParts.push(palette.err(t('tui.feed.failed')));
     if (item.tokens && item.tokens > 0) footerParts.push(palette.subtle(`${formatTokenCount(item.tokens)} tok`));
     if (item.durationMs !== undefined) footerParts.push(palette.subtle(formatDurationMs(item.durationMs)));
     if (footerParts.length > 0) {

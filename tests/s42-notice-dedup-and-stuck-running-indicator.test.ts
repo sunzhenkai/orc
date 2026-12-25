@@ -9,6 +9,7 @@ import type {
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { ComposerDockComponent } from '../src/cli/tui/components/composer-dock.js';
 import { LaunchDeckComponent } from '../src/cli/tui/components/launch-deck.js';
@@ -246,15 +247,17 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
             // Live suspected_stuck task must keep an animated spinner across real 120ms ticks
             const initialSidebar = stripAnsi(ctrl.taskSidebar.render(56, 16).join('\n'));
             const initialStrip = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
+            const stuckTagEscaped = t('tui.mission.stuckTag').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+            const stripRe = new RegExp(`┃ ([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1 \\[simple\\] ${stuckTagEscaped}`, 'u');
             const sbMatch = initialSidebar.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1/u);
-            const stripMatch = initialStrip.match(/┃ ([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1 \[simple\] ⚠ 疑似卡死/u);
+            const stripMatch = initialStrip.match(stripRe);
             expect(sbMatch, initialSidebar).not.toBeNull();
             expect(stripMatch, initialStrip).not.toBeNull();
             await waitFor(() => {
               const nextSidebar = stripAnsi(ctrl.taskSidebar.render(56, 16).join('\n'));
               const nextStrip = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
               const nextSb = nextSidebar.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1/u);
-              const nextSt = nextStrip.match(/┃ ([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1 \[simple\] ⚠ 疑似卡死/u);
+              const nextSt = nextStrip.match(stripRe);
               return Boolean(
                 nextSb && nextSb[1] !== sbMatch![1] && nextSt && nextSt[1] !== stripMatch![1],
               );
@@ -403,7 +406,7 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
       const sbFrame0Raw = sidebar.render(64, 12).join('\n');
       const sbFrame0 = stripAnsi(sbFrame0Raw);
       expect(sbFrame0).toContain(`${getSpinnerFrame(0)} P-2`);
-      expect(sbFrame0).toContain('⚠ 疑似卡死 · bg 2m');
+      expect(sbFrame0).toContain(t('tui.sidebar.stuckDetail', { prefix: 'bg', dur: '2m', reason: '' }).split('· p')[0]!.trim());
       expect(sbFrame0Raw).toContain(`${ANSI_STUCK_ORANGE}${getSpinnerFrame(0)}`);
       expect(sbFrame0Raw).toContain(`${ANSI_STUCK_ORANGE}P-2`);
 
@@ -432,8 +435,8 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
       const stripPlain = stripAnsi(stripRaw);
       expect(stripRaw).toContain(`${ANSI_STUCK_ORANGE}┃`);
       expect(stripRaw).toContain(`${ANSI_STUCK_ORANGE}${getSpinnerFrame(4)}`);
-      expect(stripPlain).toContain(`┃ ${getSpinnerFrame(4)} P-2 [simple] ⚠ 疑似卡死`);
-      expect(stripPlain).toContain('⚠ 仍在运行 (bg 2m');
+      expect(stripPlain).toContain(`┃ ${getSpinnerFrame(4)} P-2 [simple] ${t('tui.mission.stuckTag')}`);
+      expect(stripPlain).toContain(t('tui.mission.stuckHint', { prefix: 'bg', dur: '2m', reason: '' }).split(')')[0]!);
 
       // 4. ComposerDock: orange animated spinner + orange stuck label (never green while suspected_stuck)
       const mockTui = new TUI(new MemoryTerminal(120, 30));

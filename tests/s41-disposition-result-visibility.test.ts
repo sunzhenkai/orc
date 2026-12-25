@@ -9,6 +9,7 @@ import type {
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 
@@ -262,7 +263,7 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         await ctrl.handleSubmit('$task use P-2');
         const p2Plain = feedText(ctrl);
         expect(p2Plain).toContain('Marked P-2 handoff as read: 清理缓存');
-        expect(p2Plain).toContain('已选择处置：已读');
+        expect(p2Plain).toContain(t('tui.app.dismissedBody').slice(0, 14));
 
         // Verify P-3's Task Window prints the complete disposition result!
         await ctrl.handleSubmit('$task use P-3');

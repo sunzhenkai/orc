@@ -2,16 +2,17 @@ import { Markdown, isKeyRepeat, matchesKey, type Component } from '@mariozechner
 import type { Task, TaskPlan } from '../../../domain/types.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
+import { t, type MessageKey } from '../../../i18n/index.js';
 import { buildMarkdownTheme, fitWidth, palette, renderPanel } from '../theme.js';
 
 export type PlanViewerAction = 'approve' | 'revise' | 'close';
 
-const TABS = [
-  { key: '0', label: '全文' },
-  { key: '1', label: '1.问题分析' },
-  { key: '2', label: '2.实施步骤' },
-  { key: '3', label: '3.风险与应对' },
-  { key: '4', label: '4.验收标准' },
+const TABS: readonly { readonly key: string; readonly labelKey: MessageKey }[] = [
+  { key: '0', labelKey: 'tui.plan.tabFull' },
+  { key: '1', labelKey: 'tui.plan.tabAnalysis' },
+  { key: '2', labelKey: 'tui.plan.tabSteps' },
+  { key: '3', labelKey: 'tui.plan.tabRisks' },
+  { key: '4', labelKey: 'tui.plan.tabAcceptance' },
 ] as const;
 
 const mdTheme = buildMarkdownTheme();
@@ -43,13 +44,13 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
   private currentMarkdown(): string {
     switch (this.activeTab) {
       case 1:
-        return `## 问题分析\n\n${this.plan.sections.analysis}`;
+        return `${t('tui.plan.headingAnalysis')}\n\n${this.plan.sections.analysis}`;
       case 2:
-        return `## 实施步骤\n\n${this.plan.sections.steps}`;
+        return `${t('tui.plan.headingSteps')}\n\n${this.plan.sections.steps}`;
       case 3:
-        return `## 风险与应对\n\n${this.plan.sections.risks}`;
+        return `${t('tui.plan.headingRisks')}\n\n${this.plan.sections.risks}`;
       case 4:
-        return `## 验收标准\n\n${this.plan.sections.acceptance}`;
+        return `${t('tui.plan.headingAcceptance')}\n\n${this.plan.sections.acceptance}`;
       default:
         return this.plan.markdown;
     }
@@ -114,9 +115,10 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
     const innerWidth = Math.max(4, safeWidth - 2 - padX * 2);
     const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 24;
 
-    const tabBar = TABS.map((t, idx) =>
-      idx === this.activeTab ? palette.amberPill(` ${t.label} `) : palette.subtle(` ${t.label} `),
-    ).join(' ');
+    const tabBar = TABS.map((tab, idx) => {
+      const label = t(tab.labelKey);
+      return idx === this.activeTab ? palette.amberPill(` ${label} `) : palette.subtle(` ${label} `);
+    }).join(' ');
 
     const md = new Markdown(normalizeMarkdownForTerminal(this.currentMarkdown()), 0, 0, mdTheme, {
       color: palette.ink,
@@ -132,9 +134,13 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
     const scrollTag =
       contentLines.length > maxViewport
         ? palette.subtle(
-            `lines ${this.scrollOffset + 1}-${Math.min(contentLines.length, this.scrollOffset + maxViewport)}/${contentLines.length}`,
+            t('tui.plan.linesRange', {
+              start: this.scrollOffset + 1,
+              end: Math.min(contentLines.length, this.scrollOffset + maxViewport),
+              total: contentLines.length,
+            }),
           )
-        : palette.subtle(`${contentLines.length} lines`);
+        : palette.subtle(t('tui.plan.linesCount', { count: contentLines.length }));
 
     const panelLines: string[] = [
       fitWidth(tabBar, innerWidth),
@@ -144,15 +150,15 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
 
     const statusPill =
       this.plan.status === 'approved'
-        ? palette.emeraldPill(' APPROVED ')
+        ? palette.emeraldPill(t('tui.plan.approvedPill'))
         : palette.amberPill(` ${this.plan.status.toUpperCase()} `);
 
     return renderPanel({
       width: safeWidth,
       lines: panelLines,
-      leftTitle: `${palette.bold(palette.task(`◆ ${this.task.code}`))} ${palette.ink(`Plan v${this.plan.version}`)} ${statusPill}`,
+      leftTitle: `${palette.bold(palette.task(`◆ ${this.task.code}`))} ${palette.ink(t('tui.plan.title', { version: this.plan.version }))} ${statusPill}`,
       rightTitle: scrollTag,
-      leftFooter: `${palette.muted('0-4/←→')} ${palette.subtle('section')}  ${palette.muted('↑↓')} ${palette.subtle('scroll')}  ${palette.ok('[A] approve')}  ${palette.task('[R] revise')}  ${palette.subtle('[Esc] close')}`,
+      leftFooter: `${palette.muted('0-4/←→')} ${palette.subtle(t('tui.plan.footerSection'))}  ${palette.muted('↑↓')} ${palette.subtle(t('tui.plan.footerScroll'))}  ${palette.ok(t('tui.plan.footerApprove'))}  ${palette.task(t('tui.plan.footerRevise'))}  ${palette.subtle(t('tui.plan.footerClose'))}`,
       borderFn: palette.task,
       paddingX: padX,
       opaqueBg: true,

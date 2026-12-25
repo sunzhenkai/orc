@@ -7,6 +7,7 @@ import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { handleMcpJsonRpcMessage } from '../src/adapters/ipc/mcp-bridge.js';
 import { OrcIpcServer } from '../src/adapters/ipc/orc-ipc-server.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { ApprovalCardComponent } from '../src/cli/tui/components/approval-card.js';
 import {
@@ -262,7 +263,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
 
       expect(ctrl.getPendingHandoffCount()).toBe(2);
       const afterScreen = stripAnsi(ctrl.tui.render(130).join('\n'));
-      expect(afterScreen).toContain('✦ 2 待处置');
+      expect(afterScreen).toContain(t('tui.composer.pendingBadge', { count: 2 }));
       expect(afterScreen).toContain('P-2');
       expect(afterScreen).toContain('P-3');
 

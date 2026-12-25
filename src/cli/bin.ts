@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
@@ -7,7 +11,15 @@ import {
   ReviewDisambiguationError,
   ReviewEmptyScopeError,
 } from '../app/review-service.js';
+import {
+  normalizeLanguagePreference,
+  requireLanguagePreference,
+  resolveEffectiveLocale,
+  setActiveLocale,
+  type LanguagePreference,
+} from '../domain/i18n.js';
 import { requireOutputMode } from '../domain/output-mode.js';
+import { formatLanguageStatus, formatLocaleName, t } from '../i18n/index.js';
 import {
   parseReviewEngineStrict,
   parseReviewScopeModeStrict,
@@ -58,11 +70,59 @@ async function startInteractiveConsole(
   await startChatRepl(app, options);
 }
 
+function extractCliLangArg(argv: readonly string[]): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    if (token === '--') break;
+    if (token === '--lang' && i + 1 < argv.length) {
+      return argv[i + 1];
+    }
+    if (token.startsWith('--lang=')) {
+      return token.slice('--lang='.length);
+    }
+  }
+  return undefined;
+}
+
+function peekPersistedLanguagePreference(env: NodeJS.ProcessEnv = process.env): LanguagePreference | undefined {
+  try {
+    const orcHome = env['ORC_HOME'] || path.join(os.homedir(), '.orc');
+    const dbPath = path.join(orcHome, 'orc.db');
+    if (!fs.existsSync(dbPath)) return undefined;
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db
+        .prepare('SELECT value_json FROM settings WHERE key = ?')
+        .get('ui_preferences') as { value_json?: string } | undefined;
+      if (!row?.value_json) return undefined;
+      const parsed = JSON.parse(row.value_json) as { language?: unknown };
+      return normalizeLanguagePreference(parsed.language);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+export function initCliLocale(argv: readonly string[] = process.argv.slice(2)): void {
+  const cliLang = extractCliLangArg(argv);
+  const preference =
+    cliLang === undefined && !process.env['ORC_LANG']
+      ? peekPersistedLanguagePreference()
+      : undefined;
+  const info = resolveEffectiveLocale({
+    ...(cliLang !== undefined ? { cliLang } : {}),
+    ...(preference !== undefined ? { preference } : {}),
+  });
+  setActiveLocale(info.locale);
+}
+
 export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Command {
   const program = new Command();
   program
     .name('orc')
-    .description('Open-source, CLI-first, chat-native multi-domain task orchestration workbench powered by harnix')
+    .description(t('cli.program.desc'))
     .version('0.1.0')
     .enablePositionalOptions();
 
@@ -77,21 +137,24 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   // Default command: interactive Mission Deck TUI (falls back to plain REPL when non-TTY or --plain)
   program
-    .option('-d, --domain <slug>', 'Target domain slug')
-    .option('-s, --session <id>', 'Resume a chat session')
-    .option('-a, --agent <spec>', 'Override agent binding (<native|pi|acp>:<id>[@model])')
-    .option('-m, --model <model>', 'Override model id')
-    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
-    .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
-    .option('--cwd <dir>', 'Working directory override')
-    .option('--thinking', 'Expand thinking/tool details by default')
-    .option('--plain', 'Use plain readline REPL instead of interactive TUI')
+    .option('-d, --domain <slug>', t('cli.opt.domain'))
+    .option('-s, --session <id>', t('cli.opt.session'))
+    .option('-a, --agent <spec>', t('cli.opt.agent'))
+    .option('-m, --model <model>', t('cli.opt.model'))
+    .option('-p, --permission <mode>', t('cli.opt.permission'))
+    .option('--output-mode <mode>', t('cli.opt.outputMode'))
+    .option('--lang <lang>', t('lang.cli.option'))
+    .option('--cwd <dir>', t('cli.opt.cwd'))
+    .option('--thinking', t('cli.opt.thinking'))
+    .option('--plain', t('cli.opt.plain'))
     .action(async (opts) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
           : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
+        const language = opts.lang ? requireLanguagePreference(String(opts.lang)) : undefined;
+        if (language) app.syncActiveLocale(language);
         const binding = opts.agent
           ? app.agents.resolveBindingOrPresetSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
@@ -104,6 +167,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(binding ? { binding } : {}),
           ...(permissionMode ? { permissionMode } : {}),
           ...(outputMode ? { outputMode } : {}),
+          ...(language ? { language } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(opts.thinking ? { showThinking: true } : {}),
           ...(opts.plain ? { plain: true } : {}),
@@ -114,23 +178,26 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   // ---- chat ----
   program
     .command('chat [message]')
-    .description('Start interactive chat or send a one-shot message')
-    .option('-d, --domain <slug>', 'Target domain slug')
-    .option('-s, --session <id>', 'Existing chat session id')
-    .option('-a, --agent <spec>', 'Agent binding (<native|pi|acp>:<id>[@model])')
-    .option('-m, --model <model>', 'Model id override')
-    .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
-    .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
-    .option('--cwd <dir>', 'Working directory override')
-    .option('--thinking', 'Render thinking/reasoning stream')
-    .option('--plain', 'Use plain readline REPL instead of interactive TUI')
-    .option('--json', 'Output structured JSON (one-shot mode)')
+    .description(t('cli.cmd.chat'))
+    .option('-d, --domain <slug>', t('cli.opt.domain'))
+    .option('-s, --session <id>', t('cli.opt.session'))
+    .option('-a, --agent <spec>', t('cli.opt.agent'))
+    .option('-m, --model <model>', t('cli.opt.model'))
+    .option('-p, --permission <mode>', t('cli.opt.permission'))
+    .option('--output-mode <mode>', t('cli.opt.outputMode'))
+    .option('--lang <lang>', t('lang.cli.option'))
+    .option('--cwd <dir>', t('cli.opt.cwd'))
+    .option('--thinking', t('cli.opt.thinking'))
+    .option('--plain', t('cli.opt.plain'))
+    .option('--json', t('cli.opt.json'))
     .action(async (message: string | undefined, opts) => {
       await withApp(async (app) => {
         const explicitPermission = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
           : undefined;
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
+        const language = opts.lang ? requireLanguagePreference(String(opts.lang)) : undefined;
+        if (language) app.syncActiveLocale(language);
         const binding = opts.agent
           ? app.agents.resolveBindingOrPresetSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
@@ -145,6 +212,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             ...(binding ? { binding } : {}),
             ...(explicitPermission ? { permissionMode: explicitPermission } : {}),
             ...(outputMode ? { outputMode } : {}),
+            ...(language ? { language } : {}),
             ...(opts.cwd ? { cwd: opts.cwd } : {}),
             ...(opts.thinking ? { showThinking: true } : {}),
             ...(opts.plain ? { plain: true } : {}),
@@ -193,12 +261,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   // ---- domain ----
-  const domainCmd = program.command('domain').description('Manage multi-domain workspaces (personal, work, custom)');
+  const domainCmd = program.command('domain').description(t('cli.cmd.domain'));
 
   domainCmd
     .command('list')
     .description('List all domains')
-    .option('--json', 'Output JSON')
+    .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
       await withApp(async (app) => {
         const domains = app.domains.list();
@@ -208,7 +276,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         process.stdout.write(
           `${renderTable(
-            ['Active', 'Slug', 'Name', 'Default Agent', 'Allowed Providers', 'Default CWD'],
+            [
+              t('cli.col.active'),
+              t('cli.col.slug'),
+              t('cli.col.name'),
+              t('cli.col.defaultAgent'),
+              t('cli.col.allowedProviders'),
+              t('cli.col.defaultCwd'),
+            ],
             domains.map((d) => [
               d.isActive ? '*' : '',
               d.slug,
@@ -312,7 +387,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   // ---- provider ----
-  const providerCmd = program.command('provider').description('Manage LLM providers for native/pi harnesses');
+  const providerCmd = program.command('provider').description(t('cli.cmd.provider'));
 
   providerCmd
     .command('list')
@@ -628,7 +703,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   // ---- agent ----
-  const agentCmd = program.command('agent').description('Manage harnix engines (native/pi/acp) and local ACP agents');
+  const agentCmd = program.command('agent').description(t('cli.cmd.agent'));
 
   agentCmd
     .command('list')
@@ -860,7 +935,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   // ---- preset (Agent + Model + Effort Presets) ----
   const presetCmd = program
     .command('preset')
-    .description('Manage saved agent + model + reasoning effort presets (Shift+Tab quick switch)');
+    .description(t('cli.cmd.preset'));
 
   presetCmd
     .command('list')
@@ -998,7 +1073,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   // ---- task ----
-  const taskCmd = program.command('task').description('Manage structured tasks, plans, and multi-agent DAG execution');
+  const taskCmd = program.command('task').description(t('cli.cmd.task'));
 
   taskCmd
     .command('list')
@@ -1856,7 +1931,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   // ---- subtask ----
-  const subtaskCmd = program.command('subtask').description('Inspect, bind heterogeneous agent+model, run, retry, or attach to subtasks');
+  const subtaskCmd = program.command('subtask').description(t('cli.cmd.subtask'));
 
   subtaskCmd
     .command('list <taskRef>')
@@ -2090,13 +2165,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   // ---- role (6-Role Pantheon & Council Configuration) ----
   const roleCmd = program
     .command('role')
-    .description('Manage the 6 specialist roles (orchestrator/explorer/oracle/council/designer/fixer) & harness+model bindings');
+    .description(t('cli.cmd.role'));
 
   roleCmd
     .command('list')
     .description('List all 6 specialist roles and their harness+model bindings')
     .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
-    .option('--json', 'Output JSON')
+    .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
@@ -2107,7 +2182,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         process.stdout.write(
           `${renderTable(
-            ['Role', 'Name', 'Policy', 'Binding / Seats', 'Summary'],
+            [
+              t('cli.col.role'),
+              t('cli.col.name'),
+              t('cli.col.policy'),
+              t('cli.col.bindingSeats'),
+              t('cli.col.summary'),
+            ],
             roles.map((r) => [
               `@${r.id}`,
               `${r.spec.name} (${r.spec.titleZh})`,
@@ -2494,7 +2575,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   // ---- review (Read-only code review: builtin way2cr + ACP native review) ----
   const reviewCmd = program
     .command('review [scope]')
-    .description('Run read-only code review (builtin way2cr engine or ACP native review)')
+    .description(t('cli.cmd.review'))
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--cwd <dir>', 'Target git repository or directory override')
     .option('-e, --engine <engine>', 'Review engine: builtin | acp')
@@ -2789,6 +2870,40 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       });
     });
 
+  // ---- lang ----
+  program
+    .command('lang [preference]')
+    .description(t('lang.cli.description'))
+    .option('--json', 'Output JSON')
+    .action(async (preference: string | undefined, opts) => {
+      await withApp(async (app) => {
+        if (preference !== undefined) {
+          const parsed = requireLanguagePreference(preference);
+          app.updateUiPreferences({ language: parsed });
+          const info = app.getLocaleInfo();
+          if (opts.json) {
+            printJson(info);
+            return;
+          }
+          process.stdout.write(
+            `${fmt.green(
+              t('lang.updated', {
+                localeName: formatLocaleName(info.locale, info.locale),
+                pref: parsed,
+              }),
+            )}\n`,
+          );
+          return;
+        }
+        const info = app.getLocaleInfo();
+        if (opts.json) {
+          printJson(info);
+          return;
+        }
+        process.stdout.write(`${formatLanguageStatus(info)}\n`);
+      });
+    });
+
   // ---- Internal MCP bridge & live process ctl fallback ----
   program
     .command('mcp-bridge', { hidden: true })
@@ -2799,7 +2914,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   program
     .command('ctl <command...>')
-    .description('Invoke a command on the currently running parent orc process via local IPC')
+    .description(t('cli.cmd.ctl'))
     .action(async (parts: string[]) => {
       const cmd = parts.join(' ').trim();
       const res = await callLiveOrcCommand(cmd);
@@ -2815,6 +2930,7 @@ const isEntrypoint =
   (process.argv[1].endsWith('/bin.js') || process.argv[1].endsWith('/bin.ts'));
 
 if (isEntrypoint) {
+  initCliLocale(process.argv.slice(2));
   const cli = buildCli();
   cli.parseAsync(process.argv).catch((err) => {
     process.stderr.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n`);

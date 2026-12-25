@@ -25,6 +25,7 @@ import {
   buildInboxMarkdownTheme,
   renderInboxSummaryLines,
 } from '../inbox-summary-formatter.js';
+import { t } from '../../../i18n/index.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
 import { MOUSE_WHEEL_SCROLL_LINES, parseMouseInput } from '../mouse.js';
@@ -601,7 +602,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (target === 'full' && !resolved.hasDistinctFullReply) {
       this.feedback = {
         level: 'info',
-        message: '当前任务无独立完整回复（简报已包含全部回复内容）。',
+        message: t('tui.inbox.noDistinctFullReply'),
       };
       this.onChange();
       return;
@@ -609,7 +610,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (target === 'context' && !resolved.hasContext) {
       this.feedback = {
         level: 'info',
-        message: '当前任务暂无更多任务上下文。',
+        message: t('tui.inbox.noMoreContext'),
       };
       this.onChange();
       return;
@@ -770,7 +771,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         } else {
           this.feedback = {
             level: 'warn',
-            message: '用法：$view [summary|full|context]（或按 Ctrl+O / 空框 ←→ 切换视图）',
+            message: t('tui.inbox.viewUsage'),
           };
           this.onChange();
         }
@@ -1189,11 +1190,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const actions = resolveEffectiveQuickActions(selected);
     const barFocused = this.focusArea === 'actions';
     const prefix = barFocused
-      ? palette.bold(palette.task('▸ 快捷处置 '))
-      : palette.muted('快捷处置 ');
+      ? palette.bold(palette.task(t('tui.inbox.quickBarActive')))
+      : palette.muted(t('tui.inbox.quickBarIdle'));
     const actionKeys = actions.map(actionKeyHint).join('/');
     const hintSuffix = barFocused
-      ? palette.subtle(`  ←→/↵ · e 切视图 · ${actionKeys} · Shift+Tab 回输入`)
+      ? palette.subtle(t('tui.inbox.quickBarHint', { keys: actionKeys }))
       : palette.subtle('  (Shift+Tab)');
 
     const chips = actions.map((action, idx) =>
@@ -1262,8 +1263,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const shellTag = this.data.hasPendingShellContext
       ? ` ${palette.info('· 📎shell')}`
       : '';
-    const leftTop = `${palette.bold(isFocused ? palette.task(`◆ 对话 ${selected.taskCode}`) : palette.muted(`◇ 对话 ${selected.taskCode}`))}${shellTag}`;
-    const rightTop = palette.subtle('/ skill · $ 处置/命令 · @ 角色/文件 · ! shell');
+    const leftTop = `${palette.bold(isFocused ? palette.task(t('tui.inbox.chatTitle', { code: selected.taskCode })) : palette.muted(t('tui.inbox.chatTitleIdle', { code: selected.taskCode })))}${shellTag}`;
+    const rightTop = palette.subtle(t('tui.inbox.composerRightTop'));
 
     out.push(
       buildEmbeddedBorderLine({
@@ -1292,8 +1293,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (isEmpty && absIdx === 0) {
         const placeholder = palette.faint(
           isFocused
-            ? '直接回复继续任务，或敲 $ 触发快捷处置 / Shift+Tab 切动作条…'
-            : '按 Shift+Tab / i 回到输入框继续对话…',
+            ? t('tui.inbox.composerPlaceholderActive')
+            : t('tui.inbox.composerPlaceholderIdle'),
         );
         content = fitWidth(`${content.trimEnd()} ${placeholder}`, contentAvail);
       } else {
@@ -1303,8 +1304,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       out.push(fitWidth(`${borderFn('│')} ${prefix}${content} ${borderFn('│')}`, safeInner));
     }
 
-    const bottomLeft = palette.subtle('Enter 后台继续 · Shift+Enter 换行');
-    const bottomRight = palette.subtle('Ctrl+O 切简报/完整 · 滚轮/PgUp/Dn 滚屏');
+    const bottomLeft = palette.subtle(t('tui.inbox.composerBottomLeft'));
+    const bottomRight = palette.subtle(t('tui.inbox.composerBottomRight'));
     out.push(
       buildEmbeddedBorderLine({
         width: safeInner,
@@ -1324,7 +1325,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           width: safeInner,
           leftCorner: '╭',
           rightCorner: '╮',
-          leftLabel: palette.subtle('补全  ↑↓ 选择 · Tab/Enter 应用 · Esc 关闭'),
+          leftLabel: palette.subtle(t('tui.inbox.completionsHeader')),
           borderFn: palette.border,
         }),
       );
@@ -1360,8 +1361,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const count = this.data.handoffs.length;
     if (count === 0) {
       lines.push('');
-      lines.push(palette.ink('当前没有待处置的后台任务汇报。'));
-      lines.push(palette.muted('后台任务单轮或全任务结束后，会生成简报与快捷处置汇入主会话与这里。'));
+      lines.push(palette.ink(t('tui.inbox.emptyTitle')));
+      lines.push(palette.muted(t('tui.inbox.emptyDesc')));
       if (this.feedback) {
         lines.push('');
         lines.push(fitWidth(formatFeedbackLine(this.feedback), innerWidth));
@@ -1371,8 +1372,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         width: safeWidth,
         lines,
         leftTitle: `${palette.amberPill(' ✦ Task Inbox ')} ${palette.muted(`(${this.data.domainSlug})`)}`,
-        rightTitle: palette.muted('Ctrl+N / Esc 关闭'),
-        leftFooter: palette.subtle('No pending reports'),
+        rightTitle: palette.muted(t('tui.inbox.emptyRightTitle')),
+        leftFooter: palette.subtle(t('tui.inbox.emptyFooter')),
         borderFn: palette.task,
         paddingX: padX,
         opaqueBg: true,
@@ -1404,7 +1405,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         const icon = outcomeIcon(h);
         const code = palette.bold(isSel ? palette.task(h.taskCode) : palette.brightInk(h.taskCode));
         const tag = outcomeTag(h);
-        const sumTag = h.digestedSessionId ? ` ${palette.ok('· 已总结')}` : '';
+        const sumTag = h.digestedSessionId ? ` ${palette.ok(t('tui.inbox.summarizedTag'))}` : '';
         const age = (isSel ? palette.muted : palette.subtle)(formatRelativeTime(h.createdAt));
         const title = sanitizeInlineText(h.taskTitle);
         const row = `${pointer}${num} ${icon} ${code} [${tag}]${sumTag} ${isSel ? palette.brightInk(title) : palette.ink(title)} ${palette.subtle('·')} ${age}`;
@@ -1515,28 +1516,35 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     // Build detail header with 3-view tabs, explicit shortcut hint & scroll progress
     const durTag = selected.durationMs > 0 ? ` · ${formatDurationMs(selected.durationMs)}` : '';
     const statusBadge = `[${outcomeTag(selected)}]`;
-    const summarizedBadge = selected.digestedSessionId ? ` ${palette.emeraldPill(' 已总结 ')}` : '';
+    const summarizedBadge = selected.digestedSessionId ? ` ${palette.emeraldPill(t('tui.inbox.summarizedPill'))}` : '';
     const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.taskCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.taskTitle)))} ${statusBadge}${summarizedBadge} ${palette.muted(`(${selected.currentTaskStatus}${durTag})`)}`;
 
+    const tabSummary = t('tui.inbox.tabSummary');
+    const tabFull = t('tui.inbox.tabFull');
+    const tabContext = t('tui.inbox.tabContext');
     const tabParts: string[] = [
-      detail.activeMode === 'summary' ? palette.bold(palette.task('[简报]')) : palette.subtle('简报'),
+      detail.activeMode === 'summary' ? palette.bold(palette.task(`[${tabSummary}]`)) : palette.subtle(tabSummary),
     ];
     if (detail.hasDistinctFullReply) {
       tabParts.push(
-        detail.activeMode === 'full' ? palette.bold(palette.info('[完整回复]')) : palette.subtle('完整回复'),
+        detail.activeMode === 'full' ? palette.bold(palette.info(`[${tabFull}]`)) : palette.subtle(tabFull),
       );
     }
     if (detail.hasContext) {
       tabParts.push(
-        detail.activeMode === 'context' ? palette.bold(palette.info('[任务上下文]')) : palette.subtle('任务上下文'),
+        detail.activeMode === 'context' ? palette.bold(palette.info(`[${tabContext}]`)) : palette.subtle(tabContext),
       );
     }
     const lineMeta =
       totalDetailLines > detailViewportRows
         ? palette.muted(
-            `${this.detailScrollOffset + 1}-${Math.min(totalDetailLines, this.detailScrollOffset + slice.length)}/${totalDetailLines} 行`,
+            t('tui.inbox.linesRange', {
+              start: this.detailScrollOffset + 1,
+              end: Math.min(totalDetailLines, this.detailScrollOffset + slice.length),
+              total: totalDetailLines,
+            }),
           )
-        : palette.subtle(`${totalDetailLines} 行`);
+        : palette.subtle(t('tui.inbox.linesCount', { count: totalDetailLines }));
     const isEmptyComposer = this.focusArea === 'composer' && this.editor.getText().length === 0;
     const switchHintShort =
       this.focusArea === 'actions'
@@ -1544,7 +1552,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         : isEmptyComposer
           ? 'Ctrl+O/←→'
           : 'Ctrl+O';
-    const switchHintLong = `${switchHintShort} 切换`;
+    const switchHintLong = t('tui.inbox.switchHint', { keys: switchHintShort });
     const tabsInline = tabParts.join(' ');
     const detailRightFull =
       tabParts.length > 1
@@ -1567,7 +1575,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
     } else if (headerReserve >= 2) {
       lines.push(fitWidth(detailLeft, innerWidth));
-      const tabStripWithHint = `${palette.subtle('视图 ')}${tabsInline} ${palette.muted(`(${switchHintLong})`)}`;
+      const tabStripWithHint = `${palette.subtle(t('tui.inbox.viewPrefix'))}${tabsInline} ${palette.muted(`(${switchHintLong})`)}`;
       const tabStripCompact = `${tabsInline} ${palette.muted('(Ctrl+O)')}`;
       const stripLeft =
         visibleWidth(tabStripWithHint) + visibleWidth(lineMeta) + 2 <= innerWidth
@@ -1586,7 +1594,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (finalHasAbove) {
       renderedBodyBlock.push(
         fitWidth(
-          palette.subtle(`▲ 上方还有 ${this.detailScrollOffset} 行（滚轮 / PgUp / Shift+↑ 上滚）`),
+          palette.subtle(t('tui.inbox.moreAbove', { count: this.detailScrollOffset })),
           innerWidth,
         ),
       );
@@ -1598,7 +1606,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const remBelow = Math.max(0, totalDetailLines - (this.detailScrollOffset + slice.length));
       renderedBodyBlock.push(
         fitWidth(
-          palette.subtle(`▼ 下方还有 ${remBelow} 行（滚轮 / PgDn / Shift+↓ 下滚 · Ctrl+O 切完整回复/上下文）`),
+          palette.subtle(t('tui.inbox.moreBelow', { count: remBelow })),
           innerWidth,
         ),
       );
@@ -1610,24 +1618,23 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     lines.push(...bottomBlock);
 
     const summarizedCount = this.data.handoffs.filter((h) => Boolean(h.digestedSessionId)).length;
-    const sumHint = summarizedCount > 0 ? ` · 已总结 ${summarizedCount}/${count}` : '';
-    const busyHint = this.data.busy ? ` · ${palette.warn('主会话繁忙')}` : '';
-    const leftTitle = `${palette.amberPill(' ✦ Task Inbox ')} ${palette.muted(`${count} 待处置 · ${this.data.domainSlug}${sumHint}`)}${busyHint}`;
+    const sumHint =
+      summarizedCount > 0
+        ? t('tui.inbox.summarizedCount', { done: summarizedCount, total: count })
+        : '';
+    const busyHint = this.data.busy ? ` · ${palette.warn(t('tui.inbox.mainBusy'))}` : '';
+    const leftTitle = `${palette.amberPill(' ✦ Task Inbox ')} ${palette.muted(t('tui.inbox.titleCount', { count, domain: this.data.domainSlug, sumHint }))}${busyHint}`;
     const rightTitle =
       safeWidth < 86
-        ? palette.muted('Ctrl+O 切视图 · PgUp/Dn · Esc')
+        ? palette.muted(t('tui.inbox.rightNarrow'))
         : count > 1
-          ? palette.muted('Ctrl+↑↓ 切任务 · Ctrl+O 切视图 · PgUp/Dn · Esc')
-          : palette.muted('PgUp/Dn 滚屏 · Ctrl+O 切视图 · Esc 关闭');
+          ? palette.muted(t('tui.inbox.rightMulti'))
+          : palette.muted(t('tui.inbox.rightSingle'));
     const footerActionKeys = resolveEffectiveQuickActions(selected).map(actionKeyHint).join('/');
     const leftFooter =
       this.focusArea === 'actions'
-        ? palette.task(
-            `快捷处置焦点 (${selected.taskCode}) · ←→/Enter 或 ${footerActionKeys} · e/Ctrl+O 切视图 · Shift+Tab 回输入框`,
-          )
-        : palette.subtle(
-            `对话 ${selected.taskCode} · 敲 $ 快捷处置/命令 · Shift+Tab 动作条 · Ctrl+O/←→ 切简报/完整回复`,
-          );
+        ? palette.task(t('tui.inbox.footerActions', { code: selected.taskCode, keys: footerActionKeys }))
+        : palette.subtle(t('tui.inbox.footerComposer', { code: selected.taskCode }));
 
     return renderPanel({
       width: safeWidth,

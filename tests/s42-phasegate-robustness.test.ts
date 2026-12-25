@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildPermissionHandler, type ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import {
   buildQuickActionsForHandoff,
   formatOutcomeLabelZh,
@@ -614,7 +615,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     expect(epicExploringActions[0]!.recommended).toBe(true);
     expect(
       formatOutcomeLabelZh('awaiting_action', 'exploring', { phaseGate: 'plan_approval' }),
-    ).toBe('探查中·待出方案');
+    ).toBe(t('task.outcome.planApproval'));
 
     // 3. exploring + intent_confirm ($shape) & plain exploring ($fix) -> never recommends done
     const plainExploringActions = buildQuickActionsForHandoff({
@@ -674,8 +675,8 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       () => {},
     );
     const rendered = stripAnsi(overlay.render(120).join('\n'));
-    expect(rendered).toContain('[探查中·待出方案]');
-    expect(rendered).toContain('已总结');
+    expect(rendered).toContain(`[${t('task.outcome.planApproval')}]`);
+    expect(rendered).toContain(t('tui.inbox.summarizedPill').trim());
     expect(rendered).not.toContain('d:验收完成');
     expect(rendered).toContain('v:进任务');
   });

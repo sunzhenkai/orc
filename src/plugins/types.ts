@@ -3,6 +3,8 @@ import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type {
   BoardTab,
   ConversationMode,
+  LanguagePreference,
+  Locale,
   OutputMode,
   PermissionMode,
   ReasoningEffort,
@@ -67,6 +69,8 @@ export interface LiveOrcStateSnapshot {
   readonly permissionMode: PermissionMode;
   readonly reasoningEffort: ReasoningEffort;
   readonly outputMode?: OutputMode;
+  readonly language?: LanguagePreference;
+  readonly effectiveLocale?: Locale;
   readonly todosSummary: {
     readonly scopeType: TodoScopeType;
     readonly scopeId: string;

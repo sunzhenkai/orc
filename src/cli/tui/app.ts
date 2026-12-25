@@ -52,6 +52,14 @@ import {
   toggleOutputMode,
 } from '../../domain/output-mode.js';
 import {
+  getActiveLocale,
+  parseLanguagePreference,
+  setActiveLocale,
+  toggleLocale,
+  type LanguagePreference,
+} from '../../domain/i18n.js';
+import { formatLanguageStatus, formatLocaleName, t } from '../../i18n/index.js';
+import {
   parseReviewCommandArgs,
   renderReviewFullMarkdown,
   renderReviewSummaryMarkdown,
@@ -125,6 +133,9 @@ import {
   TASK_CONTEXT_SHORTHAND_COMMANDS,
   filterNonSkillAcpCommands,
   isTaskContextShorthandCommand,
+  localizeCommandGroup,
+  localizeOrcCommandDescription,
+  localizeTaskShorthandDescription,
   parseTaskContextResumeArgs,
   parseTaskPolicyArguments,
   stripOptionalLeadingSeparator,
@@ -206,6 +217,7 @@ export interface TuiOptions {
   readonly binding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
   readonly outputMode?: OutputMode;
+  readonly language?: LanguagePreference;
   readonly cwd?: string;
   readonly showThinking?: boolean;
   readonly terminal?: Terminal;
@@ -343,6 +355,7 @@ export function classifyBusySubmission(
     case 'perm':
     case 'think':
     case 'output':
+    case 'lang':
     case 'engine':
       return { kind: 'immediate', affectsNextTurn: true };
 
@@ -745,6 +758,7 @@ export class OrcTuiController {
     this.permissionMode = options.permissionMode ?? prefs.permissionMode;
     this.reasoningEffort = options.binding?.reasoningEffort ?? prefs.reasoningEffort;
     this.outputMode = options.outputMode ?? prefs.outputMode;
+    this.app.syncActiveLocale(options.language);
     this.llmHarnessKind =
       prefs.llmHarnessKind ?? (harnixSettings.defaultKind === 'pi' ? 'pi' : 'native');
     this.injectWorkspaceContext = prefs.injectWorkspaceContext;
@@ -1528,29 +1542,42 @@ export class OrcTuiController {
       const checkpoint = this.app.store.getLatestTaskCheckpoint(task.id);
       const subtasks = this.app.store.listSubtasks(task.id);
       const ctxParts: string[] = [
-        `### 任务概览`,
-        `- **编号 / 状态**：\`${task.code}\` · \`${task.status}\` · ${task.tier}（${formatTaskPolicyCompact(task.policy)}）`,
-        `- **目录**：\`${task.cwd}\``,
-        `- **原始目标**：${task.problem.replace(/\s+/gu, ' ').trim().slice(0, 320)}`,
+        t('tui.app.ctxHeadingOverview'),
+        t('tui.app.ctxCodeStatus', {
+          code: task.code,
+          status: task.status,
+          tier: task.tier,
+          policy: formatTaskPolicyCompact(task.policy),
+        }),
+        t('tui.app.ctxDir', { cwd: task.cwd }),
+        t('tui.app.ctxGoal', { goal: task.problem.replace(/\s+/gu, ' ').trim().slice(0, 320) }),
       ];
       if (checkpoint) {
         ctxParts.push(
-          `- **检查点 v${checkpoint.version}**（${checkpoint.stage}）：${checkpoint.nextAction}`,
+          t('tui.app.ctxCheckpoint', {
+            version: checkpoint.version,
+            stage: checkpoint.stage,
+            nextAction: checkpoint.nextAction,
+          }),
         );
         if (checkpoint.blockers.length > 0) {
-          ctxParts.push(`- **阻塞项**：${checkpoint.blockers.join('；')}`);
+          ctxParts.push(t('tui.app.ctxBlockers', { blockers: checkpoint.blockers.join('; ') }));
         }
       }
       if (h.artifacts.length > 0) {
-        ctxParts.push(`- **产物**：${h.artifacts.slice(0, 10).map((a) => `\`${a}\``).join(', ')}`);
+        ctxParts.push(
+          t('tui.app.ctxArtifacts', {
+            artifacts: h.artifacts.slice(0, 10).map((a) => `\`${a}\``).join(', '),
+          }),
+        );
       }
       if (subtasks.length > 0) {
         ctxParts.push(
           '',
-          `### 子任务（${subtasks.length}）`,
+          t('tui.app.ctxSubtasks', { count: subtasks.length }),
           ...subtasks.slice(0, 8).map((s) => {
             const detail = s.error
-              ? `失败：${s.error.slice(0, 120)}`
+              ? t('tui.app.ctxSubtaskFailed', { error: s.error.slice(0, 120) })
               : s.summary
                 ? s.summary.replace(/\s+/gu, ' ').trim().slice(0, 140)
                 : s.status;
@@ -1564,15 +1591,19 @@ export class OrcTuiController {
         const recent = nonEmpty.slice(-12);
         const turnHeader =
           nonEmpty.length > recent.length
-            ? `### 近期对话（最近 ${recent.length}/${nonEmpty.length} 条，执行 \`$open\` 可切入完整会话）`
-            : `### 任务对话（共 ${nonEmpty.length} 条）`;
+            ? t('tui.app.ctxRecentTurns', { shown: recent.length, total: nonEmpty.length })
+            : t('tui.app.ctxAllTurns', { total: nonEmpty.length });
         ctxParts.push('', turnHeader);
         for (const m of recent) {
           const speaker =
-            m.role === 'user' ? '**👤 用户**' : m.role === 'assistant' ? '**✦ 助手**' : '**⚙ 系统**';
+            m.role === 'user'
+              ? t('tui.app.ctxRoleUser')
+              : m.role === 'assistant'
+                ? t('tui.app.ctxRoleAssistant')
+                : t('tui.app.ctxRoleSystem');
           const body = m.content.trim();
           const clipped = body.length > 1600 ? `${body.slice(0, 1599)}…` : body;
-          ctxParts.push('', `${speaker}：`, '', clipped);
+          ctxParts.push('', `${speaker}:`, '', clipped);
         }
       }
       contextMarkdownByTaskId.set(h.taskId, ctxParts.join('\n'));
@@ -1865,7 +1896,7 @@ export class OrcTuiController {
     for (const h of handoffs) {
       const task = this.app.store.getTaskById(h.taskId);
       const title = `Marked ${h.taskCode} handoff as read: ${h.taskTitle}`;
-      const body = '已选择处置：已读（已移出待处置列表）';
+      const body = t('tui.app.dismissedBody');
       if (task) {
         this.recordTaskDispositionNotice(task, 'ok', title, body);
       } else {
@@ -2158,7 +2189,7 @@ export class OrcTuiController {
           return { consume: true };
         }
         this.lastCtrlCAt = now;
-        this.feed.addNotice('info', 'Press Ctrl+C again or run $exit to quit.', undefined, {
+        this.feed.addNotice('info', t('tui.app.pressCtrlCAgain'), undefined, {
           dedupKey: 'hint:ctrl-c',
           transient: true,
         });
@@ -2386,7 +2417,7 @@ export class OrcTuiController {
   private cancelActiveRun(): void {
     if (!this.activeAbort) return;
     this.activeAbort.abort();
-    this.feed.addNotice('warn', 'Cancellation requested (Esc)…', undefined, {
+    this.feed.addNotice('warn', t('tui.app.cancelRequested'), undefined, {
       dedupKey: 'hint:cancel',
       transient: true,
     });
@@ -2915,8 +2946,8 @@ export class OrcTuiController {
     this.clearCopyNoticeTimer();
     this.copyNoticeText =
       lineCount > 1
-        ? `✓ 已复制 ${lineCount} 行 · ${charCount} 字`
-        : `✓ 已复制 ${charCount} 字`;
+        ? t('tui.app.copiedLines', { lines: lineCount, chars: charCount })
+        : t('tui.app.copiedChars', { chars: charCount });
     this.statusLine.update(this.buildStatusLineState());
     this.tui.requestRender();
     this.copyNoticeTimer = setTimeout(() => {
@@ -3134,8 +3165,15 @@ export class OrcTuiController {
                 : '';
             this.feed.addNotice(
               'warn',
-              `⚠ 后台任务 ${ev.taskCode} ${isWaitingInput ? '疑似卡在交互提示' : '疑似卡死'}`,
-              `${sanitizeInlineText(reason)}${childHint} — 按 Ctrl+R 选中按 p 暂停清理子进程，或用 $task pause ${ev.taskCode} 后带非交互参数续跑。`,
+              t('tui.app.stuckTitle', {
+                code: ev.taskCode,
+                kind: isWaitingInput ? t('tui.app.stuckWaitingInput') : t('tui.app.stuckDefault'),
+              }),
+              t('tui.app.stuckBody', {
+                reason: sanitizeInlineText(reason),
+                childHint,
+                code: ev.taskCode,
+              }),
               { dedupKey: `stuck-alert:${ev.taskId}` },
             );
           }
@@ -3516,7 +3554,7 @@ export class OrcTuiController {
   ): void {
     const target = this.app.store.getTaskByRef(selectedTaskCode);
     if (!target) {
-      overlay?.setFeedback({ level: 'warn', message: `未找到当前任务 ${selectedTaskCode}。` });
+      overlay?.setFeedback({ level: 'warn', message: t('tui.app.taskNotFoundCode', { code: selectedTaskCode }) });
       return;
     }
 
@@ -3528,7 +3566,7 @@ export class OrcTuiController {
           if (archived && this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
               level: 'ok',
-              message: `已归档 ${archived.code}: ${archived.title}`,
+              message: t('tui.app.archivedTask', { code: archived.code, title: archived.title }),
             });
           }
           return;
@@ -3538,7 +3576,7 @@ export class OrcTuiController {
           this.pauseTaskInUi(target.code, rest || undefined);
           if (this.activeInboxOverlay === overlay) {
             overlay?.updateData(this.buildInboxData());
-            overlay?.setFeedback({ level: 'ok', message: `已暂停任务 ${target.code}` });
+            overlay?.setFeedback({ level: 'ok', message: t('tui.app.pausedTask', { code: target.code }) });
           }
           return;
         }
@@ -3552,7 +3590,7 @@ export class OrcTuiController {
           });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: `已在后台恢复 ${target.code}` });
+            overlay?.setFeedback({ level: 'ok', message: t('tui.app.resumedTaskBg', { code: target.code }) });
           }
           return;
         }
@@ -3562,7 +3600,7 @@ export class OrcTuiController {
           this.completeTaskInUi(target.code, summary, { keepFocus: true });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${target.code}` });
+            overlay?.setFeedback({ level: 'ok', message: t('tui.app.completedTask', { code: target.code }) });
           }
           return;
         }
@@ -3571,14 +3609,14 @@ export class OrcTuiController {
           this.cancelTaskInUi(target.code, rest || 'Cancelled from Task Inbox');
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: `已取消任务 ${target.code}` });
+            overlay?.setFeedback({ level: 'ok', message: t('tui.app.cancelledTask', { code: target.code }) });
           }
           return;
         }
 
         case 'rename': {
           if (!rest) {
-            overlay?.setFeedback({ level: 'warn', message: '用法：$rename <新标题>' });
+            overlay?.setFeedback({ level: 'warn', message: t('tui.app.renameUsage') });
             return;
           }
           const renamed = this.app.planner.renameTask(target.id, rest);
@@ -3589,7 +3627,7 @@ export class OrcTuiController {
           if (this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
               level: 'ok',
-              message: `已重命名 ${renamed.code} → ${renamed.title}`,
+              message: t('tui.app.renamedTask', { code: renamed.code, title: renamed.title }),
             });
           }
           return;
@@ -3599,10 +3637,15 @@ export class OrcTuiController {
           this.showTaskOverviewInUi(target.id);
           this.refreshUi();
           if (this.activeInboxOverlay === overlay) {
-            const archivedTag = target.archivedAt ? ' · 已归档' : '';
+            const archivedTag = target.archivedAt ? t('tui.app.archivedTag') : '';
             overlay?.setFeedback({
               level: 'info',
-              message: `${target.code} [${target.status}${archivedTag}] ${target.title}（按 Ctrl+O 查看完整上下文）`,
+              message: t('tui.app.showTaskHint', {
+                code: target.code,
+                status: target.status,
+                archivedTag,
+                title: target.title,
+              }),
             });
           }
           return;
@@ -3612,7 +3655,7 @@ export class OrcTuiController {
           if (!rest) {
             overlay?.setFeedback({
               level: 'warn',
-              message: '用法：$policy <simple|medium|complex|plan=...|exec=...|verify=...>',
+              message: t('tui.app.policyUsage'),
             });
             return;
           }
@@ -3626,7 +3669,11 @@ export class OrcTuiController {
           if (this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
               level: 'ok',
-              message: `已更新 ${updated.code} 策略 → ${updated.tier} (${formatTaskPolicyCompact(updated.policy)})`,
+              message: t('tui.app.policyUpdated', {
+                code: updated.code,
+                tier: updated.tier,
+                policy: formatTaskPolicyCompact(updated.policy),
+              }),
             });
           }
           return;
@@ -3634,7 +3681,7 @@ export class OrcTuiController {
 
         case 'status': {
           if (!rest) {
-            overlay?.setFeedback({ level: 'warn', message: '用法：$status <nextStatus> [reason]' });
+            overlay?.setFeedback({ level: 'warn', message: t('tui.app.statusUsage') });
             return;
           }
           const argSp = rest.indexOf(' ');
@@ -3650,7 +3697,7 @@ export class OrcTuiController {
           if (this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
               level: 'ok',
-              message: `${res.task.code} 状态 → ${res.task.status}`,
+              message: t('tui.app.statusUpdated', { code: res.task.code, status: res.task.status }),
             });
           }
           return;
@@ -3659,12 +3706,12 @@ export class OrcTuiController {
         case 'ack': {
           const targets = this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [target.code]);
           if (targets.length === 0) {
-            overlay?.setFeedback({ level: 'info', message: `任务 ${target.code} 没有待标记已读的汇报。` });
+            overlay?.setFeedback({ level: 'info', message: t('tui.app.noPendingHandoff', { code: target.code }) });
           } else {
             this.dismissHandoffsInUi(targets);
             this.refreshOrCloseInboxOverlay();
             if (this.activeInboxOverlay === overlay) {
-              overlay?.setFeedback({ level: 'ok', message: `已标记已读：${target.code}` });
+              overlay?.setFeedback({ level: 'ok', message: t('tui.app.markedRead', { code: target.code }) });
             }
           }
           return;
@@ -3686,7 +3733,7 @@ export class OrcTuiController {
     if (!rest) {
       overlay?.setFeedback({
         level: 'info',
-        message: `当前选中 ${selectedTaskCode} · 用法：$task archive | rename <标题> | complete | resume | pause | cancel | show | policy | archives`,
+        message: t('tui.app.inboxTaskUsage', { code: selectedTaskCode }),
       });
       return;
     }
@@ -3709,13 +3756,15 @@ export class OrcTuiController {
       if (resolved.kind === 'ambiguous') {
         overlay?.setFeedback({
           level: 'warn',
-          message: `匹配到多个任务（${resolved.matches.slice(0, 4).map((m) => m.item.code).join(', ')}），请指定具体编号。`,
+          message: t('tui.app.ambiguousTasks', {
+            codes: resolved.matches.slice(0, 4).map((m) => m.item.code).join(', '),
+          }),
         });
         return undefined;
       }
       overlay?.setFeedback({
         level: 'warn',
-        message: `未找到任务 '${q}'。`,
+        message: t('tui.app.taskNotFoundQuery', { query: q }),
       });
       return undefined;
     };
@@ -3744,7 +3793,7 @@ export class OrcTuiController {
         if (archived && this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
             level: 'ok',
-            message: `已归档 ${archived.code}: ${archived.title}`,
+            message: t('tui.app.archivedTask', { code: archived.code, title: archived.title }),
           });
         }
         return;
@@ -3757,7 +3806,7 @@ export class OrcTuiController {
         if (restored && this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
             level: 'ok',
-            message: `已取消归档 ${restored.code}: ${restored.title}`,
+            message: t('tui.app.unarchivedTask', { code: restored.code, title: restored.title }),
           });
         }
         return;
@@ -3767,7 +3816,7 @@ export class OrcTuiController {
         if (this.busy) {
           overlay?.setFeedback({
             level: 'warn',
-            message: '主会话正忙，暂不能切至任务归档页。',
+            message: t('tui.app.busyArchiveBlocked'),
           });
           return;
         }
@@ -3786,8 +3835,7 @@ export class OrcTuiController {
       ) {
         overlay?.setFeedback({
           level: 'warn',
-          message:
-            '为防误删，仅支持在任务归档页面删除；请先执行 $task archive 归档，再通过 $board archive 在归档页删除。',
+          message: t('tui.app.deleteArchiveOnly'),
         });
         return;
       }
@@ -3797,7 +3845,7 @@ export class OrcTuiController {
           this.completeTaskInUi(selectedTaskCode, undefined, { keepFocus: true });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${selectedTaskCode}` });
+            overlay?.setFeedback({ level: 'ok', message: t('tui.app.completedTask', { code: selectedTaskCode }) });
           }
           return;
         }
@@ -3813,7 +3861,7 @@ export class OrcTuiController {
         this.completeTaskInUi(targetCode, summary, { keepFocus: true });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${targetCode}` });
+          overlay?.setFeedback({ level: 'ok', message: t('tui.app.completedTask', { code: targetCode }) });
         }
         return;
       }
@@ -3835,7 +3883,7 @@ export class OrcTuiController {
         });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已在后台恢复 ${target.code}` });
+          overlay?.setFeedback({ level: 'ok', message: t('tui.app.resumedTaskBg', { code: target.code }) });
         }
         return;
       }
@@ -3858,7 +3906,7 @@ export class OrcTuiController {
         this.pauseTaskInUi(targetCode, reason);
         if (this.activeInboxOverlay === overlay) {
           overlay?.updateData(this.buildInboxData());
-          overlay?.setFeedback({ level: 'ok', message: `已暂停任务 ${targetCode}` });
+          overlay?.setFeedback({ level: 'ok', message: t('tui.app.pausedTask', { code: targetCode }) });
         }
         return;
       }
@@ -4666,6 +4714,8 @@ export class OrcTuiController {
           permissionMode: this.permissionMode,
           reasoningEffort: this.reasoningEffort,
           outputMode: this.outputMode,
+          language: this.app.getUiPreferences().language,
+          effectiveLocale: getActiveLocale(),
           todosSummary: {
             scopeType: todoScope.scopeType,
             scopeId: todoScope.scopeId,
@@ -8847,9 +8897,12 @@ export class OrcTuiController {
         case 'help': {
           const grouped = new Map<string, string[]>();
           for (const c of ORC_SLASH_COMMANDS) {
-            const list = grouped.get(c.group) ?? [];
-            list.push(`${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${c.description}`);
-            grouped.set(c.group, list);
+            const groupLabel = localizeCommandGroup(c.group);
+            const list = grouped.get(groupLabel) ?? [];
+            list.push(
+              `${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${localizeOrcCommandDescription(c)}`,
+            );
+            grouped.set(groupLabel, list);
           }
           const bodyLines: string[] = [
             'Shortcuts: Ctrl+N task inbox · Ctrl+X return main · Ctrl+T toggle task sidebar · Ctrl+R focus task sidebar · Ctrl+K switch mode · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
@@ -8862,10 +8915,10 @@ export class OrcTuiController {
           bodyLines.push('[Task Context (active task shorthands)]');
           for (const c of TASK_CONTEXT_SHORTHAND_COMMANDS) {
             bodyLines.push(
-              `  ${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${c.description}`,
+              `  ${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${localizeTaskShorthandDescription(c)}`,
             );
           }
-          this.feed.addNotice('info', 'orc Mission Deck Help', bodyLines.join('\n'));
+          this.feed.addNotice('info', t('tui.app.helpTitle'), bodyLines.join('\n'));
           this.refreshUi();
           return;
         }
@@ -8970,6 +9023,47 @@ export class OrcTuiController {
             `Output mode → ${formatOutputModeDescription(this.outputMode)}`,
             undefined,
             { dedupKey: 'pref:output' },
+          );
+          this.refreshUi();
+          return;
+        }
+
+        case 'lang': {
+          const arg = rest.trim();
+          const lower = arg.toLowerCase();
+          if (!arg || lower === 'show') {
+            const info = this.app.getLocaleInfo(this.options.language);
+            this.feed.addNotice('info', formatLanguageStatus(info), undefined, {
+              dedupKey: 'pref:lang',
+            });
+            this.refreshUi();
+            return;
+          }
+          const nextPref: LanguagePreference | undefined =
+            lower === 'toggle' ? toggleLocale(getActiveLocale()) : parseLanguagePreference(arg);
+          if (!nextPref) {
+            this.feed.addNotice('warn', t('lang.usage'));
+            this.refreshUi();
+            return;
+          }
+          this.app.updateUiPreferences({ language: nextPref });
+          const effectiveLocale =
+            nextPref === 'auto' ? this.app.getLocaleInfo().locale : nextPref;
+          setActiveLocale(effectiveLocale);
+          this.launchDeck.invalidate();
+          this.missionStrip.invalidate();
+          this.taskSidebar.invalidate();
+          this.statusLine.invalidate();
+          this.composer.invalidate();
+          this.feed.invalidate();
+          this.feed.addNotice(
+            'ok',
+            t('lang.updated', {
+              localeName: formatLocaleName(effectiveLocale, effectiveLocale),
+              pref: nextPref,
+            }),
+            undefined,
+            { dedupKey: 'pref:lang' },
           );
           this.refreshUi();
           return;
