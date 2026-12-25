@@ -791,6 +791,57 @@ export class AgentService {
     return this.getAgentPresetsConfig().activePresetId;
   }
 
+  /**
+   * Returns the persisted active preset only when it still matches the current default harness
+   * settings (harness kind, target ACP/provider, and manual model override) and its target is usable.
+   * Used uniformly by TUI, plain REPL, and CLI so ACP preset model + reasoningEffort stay consistent.
+   */
+  getEffectiveActivePreset(settingsOverride?: HarnixSettings): AgentPreset | undefined {
+    const activeId = this.getActiveAgentPresetId();
+    if (!activeId) return undefined;
+    const preset = this.getAgentPreset(activeId);
+    if (!preset) {
+      this.setActiveAgentPresetId(null);
+      return undefined;
+    }
+    const settings = settingsOverride ?? this.getHarnixSettings();
+    if (preset.binding.harnessKind !== settings.defaultKind) {
+      return undefined;
+    }
+    if (preset.binding.harnessKind === 'acp') {
+      if (!preset.binding.acpAgentId || settings.acp.defaultAgentId !== preset.binding.acpAgentId) {
+        return undefined;
+      }
+      const acpEntry = settings.acp.agents[preset.binding.acpAgentId];
+      if (acpEntry && acpEntry.enabled === false) {
+        this.setActiveAgentPresetId(null);
+        return undefined;
+      }
+      return preset;
+    }
+
+    const kindSettings = preset.binding.harnessKind === 'native' ? settings.native : settings.pi;
+    if (
+      !preset.binding.providerId ||
+      kindSettings.providerInstanceId !== preset.binding.providerId
+    ) {
+      return undefined;
+    }
+    if (
+      preset.binding.model &&
+      kindSettings.model &&
+      kindSettings.model !== preset.binding.model
+    ) {
+      return undefined;
+    }
+    const provider = this.store.getProvider(preset.binding.providerId);
+    if (!provider || !provider.enabled) {
+      this.setActiveAgentPresetId(null);
+      return undefined;
+    }
+    return preset;
+  }
+
   setActiveAgentPresetId(idRaw: string | null): AgentPresetsConfig {
     const config = this.getAgentPresetsConfig();
     if (idRaw === null) {
@@ -1036,6 +1087,8 @@ export class AgentService {
       options.sessionBinding ??
       options.domain.defaultBinding;
 
+    const fallbackPreset = base ? undefined : this.getEffectiveActivePreset(settings);
+
     const harnessKind: HarnessKind = base?.harnessKind ?? settings.defaultKind;
     const permissionMode: PermissionMode =
       options.permissionModeOverride ?? base?.permissionMode ?? 'ask';
@@ -1051,12 +1104,24 @@ export class AgentService {
       if (acpEntry && acpEntry.enabled === false) {
         throw new Error(`ACP agent '${acpAgentId}' is disabled.`);
       }
+      const resolvedModel =
+        base?.model ??
+        (fallbackPreset?.binding.harnessKind === 'acp' &&
+        fallbackPreset.binding.acpAgentId === acpAgentId
+          ? fallbackPreset.binding.model
+          : undefined);
+      const resolvedEffort =
+        base?.reasoningEffort ??
+        (fallbackPreset?.binding.harnessKind === 'acp' &&
+        fallbackPreset.binding.acpAgentId === acpAgentId
+          ? fallbackPreset.reasoningEffort
+          : undefined);
       const binding: AgentBinding = {
         harnessKind: 'acp',
         acpAgentId,
-        ...(base?.model ? { model: base.model } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
         permissionMode,
-        ...(base?.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}),
+        ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
       };
       return {
         binding,
@@ -1094,16 +1159,22 @@ export class AgentService {
       throw new Error(`Provider '${candidateProviderId}' is disabled.`);
     }
 
+    const presetMatchesProvider =
+      fallbackPreset?.binding.harnessKind === harnessKind &&
+      fallbackPreset.binding.providerId === provider.id;
     const model =
       base?.model ??
       (provider.id === kindSettings.providerInstanceId ? kindSettings.model : undefined) ??
+      (presetMatchesProvider ? fallbackPreset?.binding.model : undefined) ??
       provider.defaultModel;
+    const resolvedEffort =
+      base?.reasoningEffort ?? (presetMatchesProvider ? fallbackPreset?.reasoningEffort : undefined);
     const binding: AgentBinding = {
       harnessKind,
       providerId: provider.id,
       model,
       permissionMode,
-      ...(base?.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}),
+      ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
     };
     return {
       binding,

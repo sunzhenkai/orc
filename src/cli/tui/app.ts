@@ -230,6 +230,7 @@ export interface BusySubmissionContext {
   readonly configuredAcpIds?: ReadonlySet<string>;
   readonly presetIds?: ReadonlySet<string>;
   readonly hasActiveTask?: boolean;
+  readonly activeTaskCode?: string;
 }
 
 function splitQuotedArgs(raw: string): string[] {
@@ -544,7 +545,7 @@ export function classifyBusySubmission(
             reason: 'Switching or creating sessions is unavailable while a turn is running.',
           };
 
-    case 'task':
+    case 'task': {
       if (
         rest === 'list' ||
         rest.startsWith('list ') ||
@@ -552,7 +553,9 @@ export function classifyBusySubmission(
         rest.startsWith('show ') ||
         rest === 'inbox' ||
         rest === 'ack' ||
-        rest.startsWith('ack ')
+        rest.startsWith('ack ') ||
+        rest === 'bg' ||
+        rest.startsWith('bg ')
       ) {
         return { kind: 'immediate', affectsNextTurn: false };
       }
@@ -562,11 +565,31 @@ export function classifyBusySubmission(
       if (rest === 'auto' || rest.startsWith('auto ')) {
         return { kind: 'immediate', affectsNextTurn: rest.startsWith('auto ') };
       }
+      const sp = rest.indexOf(' ');
+      const taskSub = (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
+      const taskSubRest = sp >= 0 ? rest.slice(sp + 1).trim() : '';
+      if (
+        (taskSub === 'pause' ||
+          taskSub === 'cancel' ||
+          taskSub === 'archive' ||
+          taskSub === 'resume' ||
+          taskSub === 'reply') &&
+        taskSubRest.length > 0
+      ) {
+        const firstTarget = taskSubRest.split(/\s+/u)[0] ?? '';
+        const targetsActive =
+          Boolean(ctx.activeTaskCode) &&
+          firstTarget.toLowerCase() === ctx.activeTaskCode!.toLowerCase();
+        if (!targetsActive) {
+          return { kind: 'immediate', affectsNextTurn: false };
+        }
+      }
       return {
         kind: 'blocked',
         command: '$task',
-        reason: 'Switching or mutating tasks is unavailable while a turn is running.',
+        reason: 'Switching or mutating the active task is unavailable while a turn is running.',
       };
+    }
 
     case 'clear':
       return {
@@ -712,6 +735,7 @@ export class OrcTuiController {
   private spinnerTick = 0;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
   private lastCtrlCAt = 0;
+  private pendingExitConfirmAt = 0;
   private readonly queuedInputs: string[] = [];
   private queueDrainScheduled = false;
   private autoSummaryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -791,25 +815,17 @@ export class OrcTuiController {
     }
     this.bindingOverride = options.binding;
     if (!options.binding) {
-      const savedPresetId = app.agents.getActiveAgentPresetId();
-      const savedPreset = savedPresetId ? app.agents.getAgentPreset(savedPresetId) : undefined;
-      if (savedPreset && savedPreset.binding.harnessKind === harnixSettings.defaultKind) {
-        const targetMatches =
-          savedPreset.binding.harnessKind === 'acp'
-            ? harnixSettings.acp.defaultAgentId === savedPreset.binding.acpAgentId
-            : (savedPreset.binding.harnessKind === 'native'
-                ? harnixSettings.native.providerInstanceId
-                : harnixSettings.pi.providerInstanceId) === savedPreset.binding.providerId;
-        if (targetMatches && savedPreset.reasoningEffort === this.reasoningEffort) {
-          try {
-            app.agents.validatePresetUsable(savedPreset, this.domain);
-            this.bindingOverride = toAgentPresetBinding(savedPreset, {
-              permissionMode: this.permissionMode,
-            });
-            this.activePresetId = savedPreset.id;
-          } catch {
-            // Preset is no longer usable; fall back cleanly to persisted harnixSettings
-          }
+      const savedPreset = app.agents.getEffectiveActivePreset(harnixSettings);
+      if (savedPreset && savedPreset.reasoningEffort === this.reasoningEffort) {
+        try {
+          app.agents.validatePresetUsable(savedPreset, this.domain);
+          this.bindingOverride = toAgentPresetBinding(savedPreset, {
+            permissionMode: this.permissionMode,
+          });
+          this.activePresetId = savedPreset.id;
+        } catch {
+          // Preset is no longer usable; clear stale activePresetId and fall back cleanly
+          app.agents.setActiveAgentPresetId(null);
         }
       }
     }
@@ -1641,6 +1657,7 @@ export class OrcTuiController {
           .then((r) => r.discovered)
           .catch(() => this.discoveredAcpAgents),
       ]);
+      if (this.closed) return;
       this.workspaceSnapshot = workspace;
       this.discoveredAcpAgents = discovered;
       this.diagnosticsReport = this.app.diagnostics.inspect({
@@ -1651,8 +1668,21 @@ export class OrcTuiController {
       });
       this.refreshUi();
       this.scheduleActiveAcpModelWarmup();
-    } catch {
-      // Non-fatal background refresh
+    } catch (err) {
+      if (this.closed) return;
+      this.diagnosticsReport = {
+        items: [
+          {
+            severity: 'error',
+            category: 'workspace',
+            title: 'Workspace or diagnostics inspection failed',
+            detail: err instanceof Error ? err.message : String(err),
+          },
+        ],
+        readyAcpCount: 0,
+        readyProviderCount: 0,
+      };
+      this.refreshUi();
     }
   }
 
@@ -2157,7 +2187,7 @@ export class OrcTuiController {
         }
         const now = Date.now();
         if (now - this.lastCtrlCAt < 1500) {
-          this.stop();
+          this.requestGracefulExit('ctrl-c');
           return { consume: true };
         }
         this.lastCtrlCAt = now;
@@ -2240,27 +2270,57 @@ export class OrcTuiController {
       }
 
       if (matchesKey(data, 'ctrl+k')) {
-        if (!repeated && !this.busy) this.openModeSwitcher();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+K (mode switcher)');
+          } else {
+            this.openModeSwitcher();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+b')) {
-        if (!repeated && !this.busy) this.openBoardOverlay();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+B (Mission Board)');
+          } else {
+            this.openBoardOverlay();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+g')) {
-        if (!repeated && !this.busy) void this.openAgentPicker();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+G (agent picker)');
+          } else {
+            void this.openAgentPicker();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+l')) {
-        if (!repeated && !this.busy) void this.openModelPicker();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+L (model picker)');
+          } else {
+            void this.openModelPicker();
+          }
+        }
         return { consume: true };
       }
 
       if (matchesKey(data, 'ctrl+p')) {
-        if (!repeated && !this.busy) this.openPlanViewer();
+        if (!repeated) {
+          if (this.busy) {
+            this.notifyBusyShortcutBlocked('Ctrl+P (plan reviewer)');
+          } else {
+            this.openPlanViewer();
+          }
+        }
         return { consume: true };
       }
 
@@ -7787,6 +7847,7 @@ export class OrcTuiController {
       configuredAcpIds,
       presetIds,
       hasActiveTask: Boolean(this.activeTask),
+      ...(this.activeTask ? { activeTaskCode: this.activeTask.code } : {}),
     });
 
     if (!options?.fromQueue) {
@@ -8796,7 +8857,7 @@ export class OrcTuiController {
       switch (cmdName) {
         case 'exit':
         case 'quit':
-          this.stop();
+          this.requestGracefulExit('exit', rest === '--force' || rest === '-f');
           return;
 
         case 'clear':
@@ -9152,13 +9213,18 @@ export class OrcTuiController {
               `All checks passed (ready ACP: ${rep?.readyAcpCount ?? 0}, providers: ${rep?.readyProviderCount ?? 0}).`,
             );
           } else {
+            const hasErrors = rep.items.some((i) => i.severity === 'error');
             const body = rep.items
               .map(
                 (i) =>
                   `[${i.severity.toUpperCase()}] ${i.title}\n  ${i.detail}${i.fixHint ? `\n  Fix: ${i.fixHint}` : ''}`,
               )
               .join('\n');
-            this.feed.addNotice('warn', `Diagnostics found ${rep.items.length} item(s)`, body);
+            this.feed.addNotice(
+              hasErrors ? 'err' : 'warn',
+              `Diagnostics found ${rep.items.length} item(s)`,
+              body,
+            );
           }
           this.refreshUi();
           return;
@@ -10832,6 +10898,73 @@ export class OrcTuiController {
     if (this.ipcClosePromise) {
       await this.ipcClosePromise;
     }
+  }
+
+  private notifyBusyShortcutBlocked(label: string): void {
+    this.feed.addNotice(
+      'warn',
+      `${label} is unavailable while a turn is running`,
+      'Wait for completion or press Esc to cancel.',
+      { dedupKey: 'hint:busy-blocked', transient: true },
+    );
+    this.refreshUi();
+  }
+
+  private requestGracefulExit(trigger: 'exit' | 'ctrl-c', force = false): void {
+    const runningViews = this.app.backgroundTasks.listRunningViews();
+    const queuedFollowUpsCount = runningViews.reduce(
+      (sum, v) => sum + v.queuedFollowUps.length,
+      0,
+    );
+    if (runningViews.length === 0 && queuedFollowUpsCount === 0) {
+      this.stop();
+      return;
+    }
+
+    const now = Date.now();
+    if (!force && now - this.pendingExitConfirmAt >= 10_000) {
+      this.pendingExitConfirmAt = now;
+      const codes = runningViews.map((v) => v.taskCode).join(', ');
+      const followUpDetail =
+        queuedFollowUpsCount > 0
+          ? ` with ${queuedFollowUpsCount} queued follow-up(s)`
+          : '';
+      this.feed.addNotice(
+        'warn',
+        `${runningViews.length} background task(s) still running (${codes})${followUpDetail}`,
+        trigger === 'ctrl-c'
+          ? 'Press Ctrl+C twice again or run $exit within 10s to pause all background tasks and quit.'
+          : 'Run $exit again within 10s (or $exit --force) to pause all background tasks and quit.',
+        { dedupKey: 'hint:exit-confirm' },
+      );
+      this.refreshUi();
+      return;
+    }
+
+    for (const view of runningViews) {
+      const queuedPrompts = [...view.queuedFollowUps];
+      try {
+        this.app.backgroundTasks.pauseOrCancelTask(view.taskId, 'Paused on orc exit');
+        if (queuedPrompts.length > 0) {
+          const latest = this.app.checkpoints.getLatest(view.taskId);
+          this.app.checkpoints.saveCheckpoint(view.taskId, {
+            stage: 'paused',
+            ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
+            ...(latest?.criterion ? { criterion: latest.criterion } : {}),
+            decisions: latest?.decisions ?? [],
+            blockers: [
+              ...(latest?.blockers ?? []),
+              ...queuedPrompts.map((p) => `Queued follow-up preserved on exit: ${p}`),
+            ],
+            nextAction: `Resume and process queued follow-up: ${queuedPrompts[0]!}`,
+            contextSummary: `Paused on orc exit with ${queuedPrompts.length} queued follow-up(s) preserved.`,
+          });
+        }
+      } catch {
+        // Best-effort pause during shutdown
+      }
+    }
+    this.stop();
   }
 
   stop(): void {

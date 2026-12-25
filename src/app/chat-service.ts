@@ -522,7 +522,9 @@ export class ChatService {
           : {}),
         ...(options.extraEnvOverrides ? { extraEnvOverrides: options.extraEnvOverrides } : {}),
         ...(readonlyAllowedRoots.length > 0 ? { readonlyAllowedRoots } : {}),
-        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options.reasoningEffort ?? resolved.binding.reasoningEffort
+          ? { reasoningEffort: options.reasoningEffort ?? resolved.binding.reasoningEffort }
+          : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onEvent: async (event) => {
