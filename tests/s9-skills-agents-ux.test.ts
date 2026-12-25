@@ -14,6 +14,7 @@ import {
 } from '../src/adapters/workspace/workspace-inspector.js';
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
+import { OrcAutocompleteProvider, filterNonSkillAcpCommands } from '../src/cli/tui/commands.js';
 import { highlightSkillTokensInEditorLine } from '../src/cli/tui/components/composer-dock.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
@@ -742,5 +743,157 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
     const noColorOut = highlightSkillTokensInEditorLine(`/taskrail \x1b[7m \x1b[0m`, known);
     expect(noColorOut).not.toContain('\x1b[38;2;');
     expect(visibleWidth(noColorOut)).toBe(visibleWidth(`/taskrail \x1b[7m \x1b[0m`));
+  });
+
+  it('filters ACP-advertised commands that collide with discovered skills out of $ completion, submission, and busy queue while keeping non-skill ACP commands', async () => {
+    const projectDir = await makeTempDir('orc-s9-acp-skill-proj-');
+    const fakeHome = await makeTempDir('orc-s9-acp-skill-home-');
+
+    await fs.mkdir(path.join(projectDir, '.agents', 'skills', 'project-ask'), { recursive: true });
+    await fs.writeFile(
+      path.join(projectDir, '.agents', 'skills', 'project-ask', 'SKILL.md'),
+      '---\nname: project-ask\ndescription: 项目知识库问答\n---\nPROJECT_ASK_BODY',
+    );
+    await fs.mkdir(path.join(fakeHome, '.agents', 'skills', 'taskflow'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.agents', 'skills', 'taskflow', 'SKILL.md'),
+      '---\nname: taskflow\ndescription: 代码执行与 worktree 隔离\n---\nTASKFLOW_BODY',
+    );
+
+    // 1. Direct helper & OrcAutocompleteProvider filtering (handles leading `/` and case differences)
+    const acpPayload = [
+      { name: '/taskflow', description: '代码执行与 worktree 隔离' },
+      { name: 'PROJECT-ASK', description: '项目知识库问答' },
+      { name: '/compact', description: 'Compact conversation history' },
+      { name: '  /  ', description: 'Malformed empty command' },
+    ];
+    const discovered = (await discoverSkills(projectDir, { homeDir: fakeHome })).skills;
+    expect(filterNonSkillAcpCommands(acpPayload, discovered).map((c) => c.name)).toEqual([
+      '/compact',
+    ]);
+
+    const ac = new OrcAutocompleteProvider({
+      cwd: projectDir,
+      activeMode: 'orchestrator',
+      promptTemplates: [],
+      acpCommands: acpPayload,
+      skills: discovered,
+      domainSlugs: ['personal'],
+      taskCodes: [],
+      subtaskKeys: [],
+      providerIds: ['openai'],
+    });
+    const signal = new AbortController().signal;
+    const dollarTask = await ac.getSuggestions(['$task'], 0, '$task'.length, { signal });
+    const dollarTaskValues = (dollarTask?.items ?? []).map((i) => i.value);
+    expect(dollarTaskValues).toContain('task');
+    expect(dollarTaskValues).not.toContain('taskflow');
+    expect(dollarTaskValues).not.toContain('PROJECT-ASK');
+
+    const dollarCompact = await ac.getSuggestions(['$comp'], 0, '$comp'.length, { signal });
+    expect(dollarCompact?.items.some((i) => i.value === 'compact' && i.description?.includes('[ACP]'))).toBe(
+      true,
+    );
+
+    const slashTask = await ac.getSuggestions(['/task'], 0, '/task'.length, { signal });
+    expect(slashTask?.items.some((i) => i.value === 'taskflow')).toBe(true);
+    expect(slashTask?.items.some((i) => i.value === 'compact')).toBe(false);
+
+    // 2. End-to-end TUI controller: agent.commands_updated, $ completion, direct submit, /skill submit, and busy queue
+    const captured: ExecuteAgentRequest[] = [];
+    let releaseBusyTurn: (() => void) | undefined;
+    const bridge = new FakeBridge(async (req, idx) => {
+      captured.push(req);
+      if (idx === 0) {
+        await req.onEvent?.({
+          type: 'agent.commands_updated',
+          runId: `fake_run_${idx}`,
+          timestamp: new Date().toISOString(),
+          commands: acpPayload,
+        });
+      }
+      if (req.input.includes('HOLD_BUSY_TURN')) {
+        await new Promise<void>((resolve) => {
+          releaseBusyTurn = resolve;
+        });
+      }
+      return { text: `ok:${idx}` };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: fakeHome, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      const runPromise = ctrl.run();
+      await ctrl.refreshWorkspaceAndDiagnostics();
+
+      // Seed ACP commands via real agent.commands_updated event on turn 0
+      await ctrl.handleSubmit('hello');
+      expect(captured).toHaveLength(1);
+
+      // Typing `$task` lists built-in `task` but never leaks ACP-advertised `taskflow` or `project-ask`
+      for (const ch of '$task') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      const taskPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(taskPopup).toContain('task');
+      expect(taskPopup).not.toContain('taskflow');
+      expect(taskPopup).not.toContain('project-ask');
+      expect(taskPopup).not.toContain('PROJECT-ASK');
+      ctrl.composer.editor.setText('');
+
+      // Typing `$comp` still surfaces genuine non-skill ACP command `compact`
+      for (const ch of '$comp') term.sendInput(ch);
+      await waitTick();
+      expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
+      const compactPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
+      expect(compactPopup).toContain('compact');
+      expect(compactPopup).toContain('[ACP]');
+      ctrl.composer.editor.setText('');
+
+      // Direct `$taskflow` submission is rejected instead of forwarding `/taskflow`
+      await ctrl.handleSubmit('$taskflow do something');
+      expect(captured).toHaveLength(1);
+      const afterSkillCmd = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(afterSkillCmd).toContain("Unknown command '$taskflow'");
+
+      // Direct `$compact` submission still forwards `/compact` to the agent
+      await ctrl.handleSubmit('$compact now');
+      expect(captured).toHaveLength(2);
+      expect(captured[1]!.input).toBe('/compact now');
+
+      // Direct `/taskflow` still triggers the universal skill
+      await ctrl.handleSubmit('/taskflow execute');
+      expect(captured).toHaveLength(3);
+      expect(captured[2]!.input).toContain('TASKFLOW_BODY');
+
+      // While busy: `$taskflow` is rejected as unknown (not queued), while `$compact` is queued and executed
+      const busyTurn = ctrl.handleSubmit('HOLD_BUSY_TURN');
+      await waitTick(30);
+      await ctrl.handleSubmit('$taskflow while busy');
+      await ctrl.handleSubmit('$compact queued');
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain("Unknown command '$taskflow'");
+      releaseBusyTurn?.();
+      await busyTurn;
+      await waitTick(60);
+
+      expect(captured).toHaveLength(5);
+      expect(captured[4]!.input).toBe('/compact queued');
+
+      ctrl.stop();
+      await runPromise;
+    } finally {
+      await app.close();
+    }
   });
 });
