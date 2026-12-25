@@ -57,6 +57,7 @@ import {
 } from '../../domain/roles.js';
 import { findReferencedTaskCodes } from '../../domain/task-intake.js';
 import {
+  DEFAULT_UI_PREFERENCES,
   assessOrchestratorInput,
   formatBinding,
   formatTaskPolicyCompact,
@@ -590,7 +591,9 @@ export class OrcTuiController {
       if (taskDomain) this.domain = taskDomain;
     }
 
-    this.conversationMode = this.activeTask ? 'orchestrator' : (prefs.workMode ?? 'chat');
+    this.conversationMode = this.activeTask
+      ? 'orchestrator'
+      : (prefs.workMode ?? DEFAULT_UI_PREFERENCES.workMode);
     this.orchestratorSession = app.chat.getOrCreateOrchestratorSession(this.domain, options.cwd);
     if (this.conversationMode === 'orchestrator' && !this.activeTask && this.orchestratorSession.taskId) {
       const boundTask = app.store.getTaskById(this.orchestratorSession.taskId);
@@ -607,9 +610,13 @@ export class OrcTuiController {
     this.chatSession = options.sessionId
       ? app.chat.getSession(options.sessionId)
       : app.chat.getOrCreateLatestChatSession(this.domain, options.cwd);
-    if (options.sessionId && this.chatSession.kind === 'orchestrator') {
-      this.conversationMode = 'orchestrator';
-      this.orchestratorSession = this.chatSession;
+    if (options.sessionId) {
+      if (this.chatSession.kind === 'orchestrator') {
+        this.conversationMode = 'orchestrator';
+        this.orchestratorSession = this.chatSession;
+      } else if (this.chatSession.kind === 'chat' && !this.activeTask) {
+        this.conversationMode = 'chat';
+      }
     }
     this.bindingOverride = options.binding;
     this.herdr =

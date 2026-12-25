@@ -54,7 +54,7 @@ export class LaunchDeckComponent implements Component {
     const safeWidth = Math.max(12, width);
     const {
       version,
-      conversationMode = 'chat',
+      conversationMode = 'orchestrator',
       activeDomain,
       domains,
       activeAgentLabel,

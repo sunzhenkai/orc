@@ -661,6 +661,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
         apiKey: 'unit-test-key',
       });
       app.agents.setDefaultHarnessKind('native');
+      app.updateUiPreferences({ workMode: 'chat' });
 
       const term = new MemoryTerminal(120, 36);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });

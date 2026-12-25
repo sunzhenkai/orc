@@ -472,7 +472,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
   }
 
   private buildProvider(sources: DynamicCompletionSources): CombinedAutocompleteProvider {
-    const mode = sources.activeMode ?? 'chat';
+    const mode = sources.activeMode ?? 'orchestrator';
     const isInbox = sources.scope === 'inbox';
     const slashItems: OrcAutocompleteItem[] = [];
     const seenNames = new Set<string>();

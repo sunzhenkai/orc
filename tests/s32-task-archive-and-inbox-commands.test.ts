@@ -528,6 +528,7 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
         });
       }
 
+      app.updateUiPreferences({ workMode: 'chat' });
       const term = new MemoryTerminal(132, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
       let capturedBoard: BoardOverlayComponent | undefined;
