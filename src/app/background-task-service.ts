@@ -24,7 +24,11 @@ import {
 } from '../domain/types.js';
 import type { OrcProcessControlPort } from '../plugins/types.js';
 import type { AgentService } from './agent-service.js';
-import type { ChatService, DeniedPermissionRecord } from './chat-service.js';
+import {
+  EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX,
+  type ChatService,
+  type DeniedPermissionRecord,
+} from './chat-service.js';
 import type { CheckpointService, TaskResumeSnapshot } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
@@ -40,6 +44,18 @@ import type {
 
 const DEFAULT_HEALTH_INSPECT_COOLDOWN_MS = 180_000;
 const MAX_PERMISSION_DENIAL_AUTO_RECOVERIES = 1;
+
+function isEmptyReplyAfterDenialWarning(warning: string): boolean {
+  return warning.startsWith(EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX);
+}
+
+function appendUniqueWarnings(target: string[], incoming: readonly string[]): void {
+  for (const warning of incoming) {
+    if (!target.includes(warning)) {
+      target.push(warning);
+    }
+  }
+}
 
 function formatDeniedPermissionsSummary(denied: readonly DeniedPermissionRecord[]): string {
   const seen = new Set<string>();
@@ -94,11 +110,18 @@ export interface BackgroundTaskLiveTool {
   durationMs?: number;
 }
 
+export interface BackgroundTaskStreamNote {
+  /** Number of tool calls present when the transition occurred so the note renders in-place. */
+  readonly afterToolCount: number;
+  readonly message: string;
+}
+
 export interface BackgroundTaskLiveStream {
   agentLabel: string;
   thinking: string;
   text: string;
   tools: BackgroundTaskLiveTool[];
+  transitionNotes?: BackgroundTaskStreamNote[];
   planEntries: readonly HarnessPlanEntry[];
   warnings: string[];
   livenessNote?: string | undefined;
@@ -296,6 +319,7 @@ function makeFreshStream(agentLabel: string): BackgroundTaskLiveStream {
     thinking: '',
     text: '',
     tools: [],
+    transitionNotes: [],
     planEntries: [],
     warnings: [],
     status: 'streaming',
@@ -1174,6 +1198,7 @@ export class BackgroundTaskService {
             res.usage.totalTokens ??
             ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
           let recoveryCount = 0;
+          const suppressedEmptyDenialWarnings: string[] = [];
 
           const didAdvanceTaskWithoutReply = (candidateTask: Task): boolean => {
             const planAfter = this.store.getTaskPlan(
@@ -1203,7 +1228,33 @@ export class BackgroundTaskService {
               break;
             }
             recoveryCount += 1;
-            job.stream.warnings.push(...res.warnings);
+            const nonEmptyDenialWarnings: string[] = [];
+            for (const warning of res.warnings) {
+              if (isEmptyReplyAfterDenialWarning(warning)) {
+                if (!suppressedEmptyDenialWarnings.includes(warning)) {
+                  suppressedEmptyDenialWarnings.push(warning);
+                }
+              } else {
+                nonEmptyDenialWarnings.push(warning);
+              }
+            }
+            appendUniqueWarnings(job.stream.warnings, nonEmptyDenialWarnings);
+
+            const deniedTools = [
+              ...new Set(res.deniedPermissions!.map((d) => d.toolName?.trim() || 'tool')),
+            ]
+              .slice(0, 3)
+              .join(', ');
+            if (!job.stream.transitionNotes) {
+              job.stream.transitionNotes = [];
+            }
+            job.stream.transitionNotes.push({
+              afterToolCount: job.stream.tools.length,
+              message: `工具被门禁拦截（${deniedTools}），已自动只读续跑`,
+            });
+            if (job.stream.thinking.trim().length > 0 && !job.stream.thinking.endsWith('\n')) {
+              job.stream.thinking += '\n\n';
+            }
             job.stream.livenessNote = '工具被门禁拦截，自动只读续跑中…';
             this.emit({
               kind: 'updated',
@@ -1232,12 +1283,27 @@ export class BackgroundTaskService {
             job.stream.livenessNote = undefined;
           }
 
+          const postTurnTaskAfterAttempts = this.store.getTaskById(finalTask.id) ?? finalTask;
+          const stillEmptyAfterRecovery =
+            recoveryCount > 0 &&
+            !controller.signal.aborted &&
+            !job.deleted &&
+            !job.archived &&
+            !res.reply.content.trim() &&
+            !didAdvanceTaskWithoutReply(postTurnTaskAfterAttempts);
+
           job.stream.agentLabel = `${res.agentRef}${res.model ? `@${res.model}` : ''}`;
           if (!job.stream.text && res.reply.content) job.stream.text = res.reply.content;
           if (!job.stream.thinking && res.reply.thinking) job.stream.thinking = res.reply.thinking;
           if (accumulatedTokens > 0) job.stream.tokens = accumulatedTokens;
           job.stream.durationMs = Date.now() - turnStartedAt;
-          job.stream.warnings.push(...res.warnings);
+          appendUniqueWarnings(job.stream.warnings, res.warnings);
+          if (
+            stillEmptyAfterRecovery &&
+            !job.stream.warnings.some(isEmptyReplyAfterDenialWarning)
+          ) {
+            appendUniqueWarnings(job.stream.warnings, suppressedEmptyDenialWarnings);
+          }
           job.stream.status = controller.signal.aborted ? 'cancelled' : 'done';
           job.activeToolName = undefined;
 

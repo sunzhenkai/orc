@@ -9,6 +9,7 @@ import type { HarnessPlanEntry } from 'harnix';
 import type {
   BackgroundTaskLiveStream,
   BackgroundTaskLiveView,
+  BackgroundTaskStreamNote,
 } from '../../../app/background-task-service.js';
 import { isAutoSummaryDisplayInput } from '../../../app/task-handoff-service.js';
 import type { StoredMessage } from '../../../domain/types.js';
@@ -46,6 +47,7 @@ export interface AssistantFeedItem {
   thinking: string;
   text: string;
   tools: ToolCallItem[];
+  transitionNotes?: readonly BackgroundTaskStreamNote[] | undefined;
   planEntries: readonly HarnessPlanEntry[];
   warnings: string[];
   livenessNote?: string | undefined;
@@ -265,6 +267,7 @@ export class MessageFeedComponent implements Component {
       thinking: liveView.stream.thinking,
       text: liveView.stream.text,
       tools: liveView.stream.tools,
+      transitionNotes: liveView.stream.transitionNotes,
       planEntries: liveView.stream.planEntries,
       warnings: liveView.stream.warnings,
       livenessNote: liveView.stream.livenessNote,
@@ -688,6 +691,7 @@ export class MessageFeedComponent implements Component {
           thinking: src.thinking,
           text: src.text,
           tools: src.tools,
+          transitionNotes: src.transitionNotes,
           planEntries: src.planEntries,
           warnings: src.warnings,
           livenessNote: src.livenessNote,
@@ -733,9 +737,24 @@ export class MessageFeedComponent implements Component {
       }
     }
 
-    // 2. Collapsible Tool execution cards
+    // 2. Collapsible Tool execution cards & in-place stream transition notes
+    const transitionNotes = item.transitionNotes ?? [];
+    const renderTransitionNotes = (predicate: (note: BackgroundTaskStreamNote) => boolean): void => {
+      const noteWidth = Math.max(20, width - 6);
+      for (const note of transitionNotes) {
+        if (!predicate(note)) continue;
+        const formatted = `${palette.info('↻')} ${palette.muted(sanitizeInlineText(note.message))}`;
+        const wrapped = wrapTextWithAnsi(formatted, noteWidth);
+        for (const nl of wrapped.slice(0, 2)) {
+          lines.push(fitWidth(`    ${nl}`, width));
+        }
+      }
+    };
+
+    renderTransitionNotes((n) => n.afterToolCount <= 0);
     if (item.tools.length > 0) {
-      for (const tool of item.tools) {
+      for (let toolIdx = 0; toolIdx < item.tools.length; toolIdx += 1) {
+        const tool = item.tools[toolIdx]!;
         const icon =
           tool.status === 'running'
             ? palette.warn('▶')
@@ -794,8 +813,11 @@ export class MessageFeedComponent implements Component {
             }
           }
         }
+
+        renderTransitionNotes((n) => n.afterToolCount === toolIdx + 1);
       }
     }
+    renderTransitionNotes((n) => n.afterToolCount > item.tools.length);
 
     // 3. ACP internal plan entries (from plan.updated)
     if (item.planEntries.length > 0) {

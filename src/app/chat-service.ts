@@ -38,6 +38,9 @@ import {
 } from '../plugins/registry.js';
 import type { AgentMode, OrcProcessControlPort } from '../plugins/types.js';
 
+export const EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX =
+  'Empty reply after permission denial:';
+
 const UI_PREFERENCES_KEY = 'ui_preferences';
 
 export interface SendMessageOptions {
@@ -633,7 +636,7 @@ export class ChatService {
           .map((d) => `${d.toolName ?? 'tool'}${d.reason ? ` (${d.reason})` : ''}`)
           .slice(0, 3)
           .join(', ');
-        postWarnings.push(`Empty reply after permission denial: ${deniedDesc}`);
+        postWarnings.push(`${EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX} ${deniedDesc}`);
       }
 
       const trackedOutcome = turnTracker?.finishTurn({
