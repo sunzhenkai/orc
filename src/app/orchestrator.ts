@@ -1,7 +1,13 @@
+import crypto from 'node:crypto';
 import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
-import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  LEASE_HEARTBEAT_INTERVAL_MS,
+  LEASE_STALE_TTL_MS,
+  TaskLeaseConflictError,
+  type SqliteStore,
+} from '../adapters/storage/sqlite-store.js';
 import {
   getRunnableSubtasks,
   isSubtaskBlockedByFailure,
@@ -80,6 +86,7 @@ export interface RunTaskOptions extends SubtaskRunCallbacks {
   readonly continueOnError?: boolean;
   readonly enterVerifying?: boolean;
   readonly signal?: AbortSignal;
+  readonly leaseToken?: string;
   readonly onDirectStart?: (task: Task) => void;
   readonly onDirectEvent?: (event: HarnessEvent) => void | Promise<void>;
 }
@@ -149,7 +156,15 @@ function extractSummaryFromOutput(text: string): string {
   return trimmed.length <= 600 ? trimmed : `${trimmed.slice(0, 597)}...`;
 }
 
+export interface OrchestratorOptions {
+  readonly instanceToken?: string;
+  readonly staleLeaseTtlMs?: number;
+}
+
 export class Orchestrator {
+  private readonly instanceToken: string;
+  private readonly staleLeaseTtlMs: number;
+
   constructor(
     private readonly store: SqliteStore,
     private readonly agents: AgentService,
@@ -158,7 +173,58 @@ export class Orchestrator {
     private readonly checkpoints?: CheckpointService,
     private readonly roles?: RoleService,
     private readonly delegations?: DelegationService,
-  ) {}
+    options: OrchestratorOptions = {},
+  ) {
+    this.instanceToken =
+      options.instanceToken ?? `orchinst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+  }
+
+  private acquireExclusiveTaskLease(
+    task: Task,
+    providedToken?: string,
+  ): { readonly leaseToken: string; readonly release: () => void } {
+    const ownsLease = !providedToken;
+    const leaseToken =
+      providedToken ?? `${this.instanceToken}:run:${crypto.randomUUID().slice(0, 8)}`;
+    const res = this.store.acquireTaskLease(
+      task.id,
+      process.pid,
+      leaseToken,
+      this.staleLeaseTtlMs,
+    );
+    if (!res.acquired) {
+      throw new TaskLeaseConflictError({
+        taskId: task.id,
+        taskCode: task.code,
+        ...(res.holderPid !== undefined ? { holderPid: res.holderPid } : {}),
+        ...(res.holderToken ? { holderToken: res.holderToken } : {}),
+        ...(res.heartbeatAt ? { heartbeatAt: res.heartbeatAt } : {}),
+      });
+    }
+    if (!ownsLease) {
+      return { leaseToken, release: () => {} };
+    }
+    const timer = setInterval(() => {
+      try {
+        this.store.heartbeatTaskLease(task.id, leaseToken);
+      } catch {
+        // Ignore if store closed during shutdown
+      }
+    }, LEASE_HEARTBEAT_INTERVAL_MS);
+    timer.unref?.();
+    return {
+      leaseToken,
+      release: () => {
+        clearInterval(timer);
+        try {
+          this.store.releaseTaskLease(task.id, leaseToken);
+        } catch {
+          // Ignore if store closed during shutdown
+        }
+      },
+    };
+  }
 
   getOverview(taskRef: string): TaskOverview {
     const task = this.planner.getTask(taskRef);
@@ -880,6 +946,18 @@ export class Orchestrator {
       );
     }
 
+    const lease = this.acquireExclusiveTaskLease(task, options.leaseToken);
+    try {
+      return await this.runTaskWithLease(task, options);
+    } finally {
+      lease.release();
+    }
+  }
+
+  private async runTaskWithLease(
+    task: Task,
+    options: RunTaskOptions,
+  ): Promise<RunTaskResult> {
     const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
       task.id,
       options.permissionMode,
@@ -1104,12 +1182,26 @@ export class Orchestrator {
    */
   resumeTask(
     taskRef: string,
-    options?: { readonly resetFailed?: boolean },
+    options?: { readonly resetFailed?: boolean; readonly leaseToken?: string },
   ): TaskResumeSnapshot & {
     readonly recoveredSubtaskKeys: readonly string[];
     readonly wasArchived: boolean;
   } {
     let task = this.planner.getTask(taskRef);
+    const activeLease = this.store.getTaskLease(task.id, this.staleLeaseTtlMs);
+    if (
+      activeLease.active &&
+      activeLease.ownerToken &&
+      activeLease.ownerToken !== options?.leaseToken
+    ) {
+      throw new TaskLeaseConflictError({
+        taskId: task.id,
+        taskCode: task.code,
+        ...(activeLease.ownerPid !== undefined ? { holderPid: activeLease.ownerPid } : {}),
+        holderToken: activeLease.ownerToken,
+        ...(activeLease.heartbeatAt ? { heartbeatAt: activeLease.heartbeatAt } : {}),
+      });
+    }
     const wasArchived = Boolean(task.archivedAt);
     if (wasArchived) {
       task = this.planner.unarchiveTask(task.id, {
@@ -1247,6 +1339,7 @@ export class Orchestrator {
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
       readonly signal?: AbortSignal;
+      readonly leaseToken?: string;
       readonly callbacks?: SubtaskRunCallbacks;
     },
   ): Promise<{ readonly subtask: Subtask; readonly warnings: readonly string[] }> {
@@ -1255,22 +1348,27 @@ export class Orchestrator {
     if (!subtask) {
       throw new Error(`Subtask '${subtaskKey}' not found in task '${task.code}'.`);
     }
-    if (options?.newBinding) {
-      this.assignSubtask(task.id, subtask.key, options.newBinding);
+    const lease = this.acquireExclusiveTaskLease(task, options?.leaseToken);
+    try {
+      if (options?.newBinding) {
+        this.assignSubtask(task.id, subtask.key, options.newBinding);
+      }
+      this.store.updateSubtask(subtask.id, { status: 'ready', error: null });
+      const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
+        task.id,
+        options?.permissionMode,
+      );
+      const res = await this.runSubtask(task.id, subtask.key, {
+        permissionMode: effectivePermissionMode,
+        ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(options?.callbacks ? { callbacks: options.callbacks } : {}),
+      });
+      this.reconcileParentStatusAfterSubtaskSuccess(task.id, res.subtask.summary);
+      return res;
+    } finally {
+      lease.release();
     }
-    this.store.updateSubtask(subtask.id, { status: 'ready', error: null });
-    const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
-      task.id,
-      options?.permissionMode,
-    );
-    const res = await this.runSubtask(task.id, subtask.key, {
-      permissionMode: effectivePermissionMode,
-      ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-      ...(options?.signal ? { signal: options.signal } : {}),
-      ...(options?.callbacks ? { callbacks: options.callbacks } : {}),
-    });
-    this.reconcileParentStatusAfterSubtaskSuccess(task.id, res.subtask.summary);
-    return res;
   }
 
   /**

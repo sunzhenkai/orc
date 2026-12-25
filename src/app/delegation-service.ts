@@ -4,7 +4,11 @@ import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
 } from '../adapters/harnix/bridge.js';
-import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  LEASE_HEARTBEAT_INTERVAL_MS,
+  LEASE_STALE_TTL_MS,
+  type SqliteStore,
+} from '../adapters/storage/sqlite-store.js';
 import {
   BUILT_IN_ROLE_SPECS,
   type CouncilRunPayload,
@@ -158,9 +162,17 @@ interface ActiveBackgroundJob {
   readonly promise: Promise<void>;
 }
 
+export interface DelegationServiceOptions {
+  readonly instanceToken?: string;
+  readonly staleLeaseTtlMs?: number;
+}
+
 export class DelegationService {
   private readonly activeJobs = new Map<string, ActiveBackgroundJob>();
+  private readonly activeHeartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
+  private readonly instanceToken: string;
+  private readonly staleLeaseTtlMs: number;
 
   constructor(
     private readonly store: SqliteStore,
@@ -168,9 +180,41 @@ export class DelegationService {
     private readonly roles: RoleService,
     private readonly bridge: AgentExecutionPort,
     private readonly workspace?: WorkspaceService,
+    options: DelegationServiceOptions = {},
   ) {
-    // Reclaim any stale running/queued delegation rows left over from a previous crashed process
-    this.store.recoverStaleRoleDelegations();
+    this.instanceToken =
+      options.instanceToken ?? `dlginst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+    // Safely reclaim only dead-PID / expired / unowned delegations without disturbing live sibling processes
+    this.store.recoverStaleRoleDelegations({
+      selfOwnerToken: this.instanceToken,
+      staleTtlMs: this.staleLeaseTtlMs,
+    });
+  }
+
+  getActiveDelegationIds(): ReadonlySet<string> {
+    return new Set([...this.activeJobs.keys(), ...this.activeHeartbeatTimers.keys()]);
+  }
+
+  private startDelegationHeartbeat(delegationId: string): void {
+    if (this.activeHeartbeatTimers.has(delegationId)) return;
+    const timer = setInterval(() => {
+      try {
+        this.store.heartbeatRoleDelegationLease(delegationId, this.instanceToken);
+      } catch {
+        // Ignore if store closed during shutdown
+      }
+    }, LEASE_HEARTBEAT_INTERVAL_MS);
+    timer.unref?.();
+    this.activeHeartbeatTimers.set(delegationId, timer);
+  }
+
+  private stopDelegationHeartbeat(delegationId: string): void {
+    const timer = this.activeHeartbeatTimers.get(delegationId);
+    if (timer) {
+      clearInterval(timer);
+      this.activeHeartbeatTimers.delete(delegationId);
+    }
   }
 
   private resolveDefaultOutputMode(): OutputMode {
@@ -306,9 +350,12 @@ export class DelegationService {
         prompt: cleanPrompt,
         bindingLabel,
         status: 'running',
+        ownerPid: process.pid,
+        ownerToken: this.instanceToken,
       });
       options.onStateChanged?.();
     }
+    this.startDelegationHeartbeat(delegationId);
 
     const runSessionId = options.persistToSessionId ?? options.parentSessionId;
     const trackedRun =
@@ -436,6 +483,7 @@ export class DelegationService {
       options.onStateChanged?.();
       throw err;
     } finally {
+      this.stopDelegationHeartbeat(delegationId);
       if (resolved.binding.harnessKind === 'acp') {
         try {
           await this.bridge.closeSession(ephemeralSessionId);
@@ -486,9 +534,12 @@ export class DelegationService {
         prompt: cleanPrompt,
         bindingLabel: bindingSummary,
         status: 'running',
+        ownerPid: process.pid,
+        ownerToken: this.instanceToken,
       });
       options.onStateChanged?.();
     }
+    this.startDelegationHeartbeat(delegationId);
 
     const runSessionId = options.persistToSessionId ?? options.parentSessionId;
     const trackedRun =
@@ -883,6 +934,8 @@ export class DelegationService {
         options.onStateChanged?.();
       }
       throw err;
+    } finally {
+      this.stopDelegationHeartbeat(delegationId);
     }
   }
 
@@ -939,7 +992,10 @@ export class DelegationService {
       prompt: cleanPrompt,
       bindingLabel: initialBindingLabel,
       status: 'running',
+      ownerPid: process.pid,
+      ownerToken: this.instanceToken,
     });
+    this.startDelegationHeartbeat(delegationId);
     options.onStateChanged?.();
 
     const controller = new AbortController();
@@ -1073,6 +1129,9 @@ export class DelegationService {
     }
     if (jobs.length > 0) {
       await Promise.allSettled(jobs.map((j) => j.promise));
+    }
+    for (const id of [...this.activeHeartbeatTimers.keys()]) {
+      this.stopDelegationHeartbeat(id);
     }
   }
 }
