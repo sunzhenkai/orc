@@ -6,6 +6,7 @@ import {
   type TaskHandoffView,
   type TaskTier,
 } from '../../../domain/types.js';
+import { MOUSE_DOUBLE_CLICK_MS } from '../mouse.js';
 import {
   formatTaskStatusIcon,
   resolveTaskVisualState,
@@ -101,6 +102,8 @@ export class TaskSidebarComponent implements Component, Focusable {
   private lastViewportCapacity = 0;
   private localSpinnerTick = 0;
   private deleteBlockedHint: string | undefined;
+  private renderedRowTaskIds = new Map<number, string>();
+  private lastClick: { readonly taskId: string; readonly at: number } | undefined;
 
   constructor(
     initial: TaskSidebarState,
@@ -152,7 +155,60 @@ export class TaskSidebarComponent implements Component, Focusable {
     return this.lastWindowStart;
   }
 
+  getTaskAtRow(panelRow: number): { readonly row: BoardTaskRow; readonly index: number } | undefined {
+    const taskId = this.renderedRowTaskIds.get(panelRow);
+    if (!taskId) return undefined;
+    const index = this.orderedTasks.findIndex((r) => r.task.id === taskId);
+    if (index < 0) return undefined;
+    return { row: this.orderedTasks[index]!, index };
+  }
+
+  clearClickState(): void {
+    this.lastClick = undefined;
+  }
+
+  handleRowClick(
+    panelRow: number,
+    now = Date.now(),
+    doubleClickMs = MOUSE_DOUBLE_CLICK_MS,
+  ): 'none' | 'selected' | 'activated' {
+    const hit = this.getTaskAtRow(panelRow);
+    if (!hit) {
+      this.lastClick = undefined;
+      return 'none';
+    }
+
+    const prev = this.lastClick;
+    const isDoubleClick =
+      prev !== undefined &&
+      prev.taskId === hit.row.task.id &&
+      now - prev.at >= 0 &&
+      now - prev.at <= doubleClickMs;
+
+    const prevSelected = this.selectedIndex;
+    this.selectedIndex = hit.index;
+    if (this.deleteBlockedHint) {
+      this.deleteBlockedHint = undefined;
+    }
+
+    if (isDoubleClick) {
+      this.lastClick = undefined;
+      this.manualWindowStart = undefined;
+      this.onAction({ type: 'select_task', taskCode: hit.row.task.code });
+      return 'activated';
+    }
+
+    // Anchor the current scroll window so the clicked row does not jump away before the second click.
+    this.manualWindowStart = this.lastWindowStart;
+    this.lastClick = { taskId: hit.row.task.id, at: now };
+    if (prevSelected !== this.selectedIndex) {
+      this.onChange();
+    }
+    return 'selected';
+  }
+
   scrollBy(delta: number): boolean {
+    this.lastClick = undefined;
     const count = this.orderedTasks.length;
     if (count === 0 || delta === 0) return false;
     if (this.focused) {
@@ -226,6 +282,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   handleInput(data: string): void {
+    this.lastClick = undefined;
     if (this.deleteBlockedHint) {
       this.deleteBlockedHint = undefined;
     }
@@ -324,6 +381,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   render(width: number, maxHeight = 18): string[] {
+    this.renderedRowTaskIds.clear();
     const safeWidth = Math.max(16, width);
     const padX = safeWidth >= 22 ? 1 : 0;
     const innerWidth = Math.max(8, safeWidth - 2 - padX * 2);
@@ -449,9 +507,15 @@ export class TaskSidebarComponent implements Component, Focusable {
       const sel = Math.min(this.selectedIndex, totalCount - 1);
       const maxStart = Math.max(0, totalCount - maxVisible);
       let start: number;
-      if (this.manualWindowStart !== undefined && !this.focused) {
-        start = Math.max(0, Math.min(this.manualWindowStart, maxStart));
-        this.manualWindowStart = start;
+      if (this.manualWindowStart !== undefined) {
+        const clamped = Math.max(0, Math.min(this.manualWindowStart, maxStart));
+        if (!this.focused || (sel >= clamped && sel < clamped + maxVisible)) {
+          start = clamped;
+          this.manualWindowStart = clamped;
+        } else {
+          start = Math.max(0, Math.min(sel - Math.floor(maxVisible / 2), maxStart));
+          this.manualWindowStart = undefined;
+        }
       } else {
         start = Math.max(0, Math.min(sel - Math.floor(maxVisible / 2), maxStart));
       }
@@ -501,6 +565,8 @@ export class TaskSidebarComponent implements Component, Focusable {
         const inboxMark = hasPendingHandoff ? `${palette.task('✦')} ` : '';
         const rawRow = `${prefix}${dot} ${inboxMark}${code} ${tier} ${titleStyled}`;
         const fittedRow = fitWidth(rawRow, innerWidth);
+        // renderPanel() adds 1 top border row, so lines[k] maps to 1-based panel row (k + 2).
+        this.renderedRowTaskIds.set(lines.length + 2, row.task.id);
         lines.push(isSelected && this.focused ? palette.selectedRow(fittedRow) : fittedRow);
       }
 

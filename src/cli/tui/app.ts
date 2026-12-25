@@ -175,6 +175,7 @@ import {
   ENABLE_MOUSE_TRACKING_SEQ,
   ENTER_ALT_SCREEN_SEQ,
   EXIT_ALT_SCREEN_SEQ,
+  isLeftMousePress,
   MOUSE_WHEEL_SCROLL_LINES,
   parseMouseInput,
 } from './mouse.js';
@@ -1939,20 +1940,23 @@ export class OrcTuiController {
         return undefined;
       }
 
-      // Route mouse wheel events by pane and swallow non-wheel mouse sequences so they never
-      // pollute composer/overlay inputs or drag the pinned right Task Sidebar.
+      // Route mouse wheel & Task Sidebar double-click events by pane and swallow other mouse
+      // sequences so they never pollute composer/overlay inputs or drag the pinned right Task Sidebar.
       const mouse = parseMouseInput(data);
       if (mouse) {
         if (this.tui.hasOverlay()) {
+          if (!mouse.release) {
+            this.taskSidebar.clearClickState();
+          }
           if (this.activeInboxOverlay) {
             return undefined;
           }
           return { consume: true };
         }
+        const termWidth = this.tui.terminal.columns || 80;
+        const geom = computeSplitWidths(termWidth, this.showTaskSidebar);
+        const overSidebar = geom.splitActive && mouse.col > geom.mainWidth + geom.gapWidth;
         if (mouse.kind === 'wheel_up' || mouse.kind === 'wheel_down') {
-          const termWidth = this.tui.terminal.columns || 80;
-          const geom = computeSplitWidths(termWidth, this.showTaskSidebar);
-          const overSidebar = geom.splitActive && mouse.col > geom.mainWidth + geom.gapWidth;
           if (overSidebar) {
             const moved = this.taskSidebar.scrollBy(mouse.kind === 'wheel_up' ? -1 : 1);
             if (moved) {
@@ -1967,9 +1971,19 @@ export class OrcTuiController {
               this.tui.requestRender();
             }
           }
+        } else if (isLeftMousePress(mouse)) {
+          if (overSidebar) {
+            this.taskSidebar.handleRowClick(mouse.row);
+          } else {
+            this.taskSidebar.clearClickState();
+          }
+        } else if (!mouse.release) {
+          this.taskSidebar.clearClickState();
         }
         return { consume: true };
       }
+
+      this.taskSidebar.clearClickState();
 
       // Let active modal overlays handle all input themselves
       if (this.tui.hasOverlay()) {
