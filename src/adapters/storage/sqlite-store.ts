@@ -81,10 +81,84 @@ function asNumber(v: unknown): number {
   return typeof v === 'number' ? v : Number(v ?? 0);
 }
 
+export const LEASE_HEARTBEAT_INTERVAL_MS = 10_000;
+export const LEASE_STALE_TTL_MS = 45_000;
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as { code?: unknown })?.code;
+    return code === 'EPERM';
+  }
+}
+
+export function isLeaseActive(
+  ownerPid: number | null | undefined,
+  ownerToken: string | null | undefined,
+  heartbeatAt: string | null | undefined,
+  options?: { readonly selfToken?: string; readonly staleTtlMs?: number; readonly nowMs?: number },
+): boolean {
+  if (!ownerPid && !ownerToken) return false;
+  if (options?.selfToken && ownerToken === options.selfToken) return true;
+  const ttlMs = options?.staleTtlMs ?? LEASE_STALE_TTL_MS;
+  const nowMs = options?.nowMs ?? Date.now();
+  if (heartbeatAt) {
+    const hbMs = Date.parse(heartbeatAt);
+    if (!Number.isFinite(hbMs) || nowMs - hbMs > ttlMs) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  if (ownerPid !== null && ownerPid !== undefined) {
+    return isPidAlive(ownerPid);
+  }
+  return false;
+}
+
+export class TaskLeaseConflictError extends Error {
+  readonly code = 'TASK_LEASE_CONFLICT';
+  readonly taskId: string;
+  readonly taskCode: string;
+  readonly holderPid?: number;
+  readonly holderToken?: string;
+  readonly heartbeatAt?: string;
+
+  constructor(info: {
+    readonly taskId: string;
+    readonly taskCode: string;
+    readonly holderPid?: number;
+    readonly holderToken?: string;
+    readonly heartbeatAt?: string;
+  }) {
+    const holder =
+      info.holderPid !== undefined
+        ? `PID ${info.holderPid}`
+        : info.holderToken ?? 'another active runner';
+    super(
+      `Task '${info.taskCode}' is already running (held by ${holder}${info.heartbeatAt ? `, heartbeat ${info.heartbeatAt}` : ''}).`,
+    );
+    this.name = 'TaskLeaseConflictError';
+    this.taskId = info.taskId;
+    this.taskCode = info.taskCode;
+    if (info.holderPid !== undefined) this.holderPid = info.holderPid;
+    if (info.holderToken !== undefined) this.holderToken = info.holderToken;
+    if (info.heartbeatAt !== undefined) this.heartbeatAt = info.heartbeatAt;
+  }
+}
+
 const MIGRATIONS: readonly {
   readonly version: number;
   readonly disableForeignKeys?: boolean;
   readonly skipIfColumnExists?: { readonly table: string; readonly column: string };
+  readonly ensureColumns?: readonly {
+    readonly table: string;
+    readonly column: string;
+    readonly definition: string;
+  }[];
   readonly sql: string;
 }[] = [
   {
@@ -290,9 +364,8 @@ const MIGRATIONS: readonly {
   },
   {
     version: 3,
+    ensureColumns: [{ table: 'subtasks', column: 'role_id', definition: 'TEXT' }],
     sql: `
-      ALTER TABLE subtasks ADD COLUMN role_id TEXT;
-
       CREATE TABLE IF NOT EXISTS role_delegations (
         id TEXT PRIMARY KEY,
         domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
@@ -397,6 +470,7 @@ const MIGRATIONS: readonly {
   },
   {
     version: 5,
+    skipIfColumnExists: { table: 'tasks', column: 'permission_mode' },
     sql: `
       ALTER TABLE tasks ADD COLUMN permission_mode TEXT CHECK (
         permission_mode IS NULL OR permission_mode IN ('readonly', 'ask', 'auto')
@@ -444,7 +518,24 @@ const MIGRATIONS: readonly {
       CREATE INDEX IF NOT EXISTS idx_tasks_domain_archived ON tasks(domain_id, archived_at DESC, updated_at DESC);
     `,
   },
+  {
+    version: 9,
+    ensureColumns: [
+      { table: 'tasks', column: 'owner_pid', definition: 'INTEGER' },
+      { table: 'tasks', column: 'owner_token', definition: 'TEXT' },
+      { table: 'tasks', column: 'heartbeat_at', definition: 'TEXT' },
+      { table: 'role_delegations', column: 'owner_pid', definition: 'INTEGER' },
+      { table: 'role_delegations', column: 'owner_token', definition: 'TEXT' },
+      { table: 'role_delegations', column: 'heartbeat_at', definition: 'TEXT' },
+    ],
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_tasks_owner_token ON tasks(owner_token);
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_owner_token ON role_delegations(owner_token);
+    `,
+  },
 ];
+
+export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
 
 export interface SqliteStoreOptions {
   readonly dbPath?: string;
@@ -479,6 +570,13 @@ export class SqliteStore {
     this.db.close();
   }
 
+  private hasColumn(table: string, column: string): boolean {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as Array<{ name: string }>;
+    return cols.some((c) => c.name === column);
+  }
+
   private migrate(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -487,43 +585,87 @@ export class SqliteStore {
       );
     `);
 
-    const appliedRows = this.db
+    const initialRows = this.db
       .prepare('SELECT version FROM schema_migrations')
       .all() as Array<{ version: number }>;
-    const applied = new Set(appliedRows.map((r) => asNumber(r.version)));
+    const initialApplied = new Set(initialRows.map((r) => asNumber(r.version)));
+    const maxApplied = initialRows.reduce((max, r) => Math.max(max, asNumber(r.version)), 0);
 
-    for (const migration of MIGRATIONS) {
-      if (applied.has(migration.version)) continue;
+    if (maxApplied > LATEST_MIGRATION_VERSION) {
+      throw new Error(
+        `Database schema version v${maxApplied} is newer than supported v${LATEST_MIGRATION_VERSION}. Upgrade orc before opening '${this.dbPath}'.`,
+      );
+    }
+
+    const pendingMigrations = MIGRATIONS.filter((m) => !initialApplied.has(m.version));
+    if (
+      pendingMigrations.length > 0 &&
+      initialApplied.size > 0 &&
+      this.dbPath !== ':memory:' &&
+      fs.existsSync(this.dbPath)
+    ) {
+      const backupPath = `${this.dbPath}.bak-v${maxApplied}-to-v${LATEST_MIGRATION_VERSION}`;
+      if (!fs.existsSync(backupPath)) {
+        try {
+          const escaped = backupPath.replace(/'/gu, "''");
+          this.db.exec(`VACUUM INTO '${escaped}';`);
+        } catch (err) {
+          if (!fs.existsSync(backupPath)) {
+            throw err;
+          }
+        }
+      }
+    }
+
+    for (const migration of pendingMigrations) {
       if (migration.disableForeignKeys) {
         this.db.exec('PRAGMA foreign_keys = OFF;');
       }
-      this.db.exec('BEGIN;');
+      this.db.exec('BEGIN IMMEDIATE;');
+      let appliedNow = false;
       try {
-        let shouldRunSql = true;
-        if (migration.skipIfColumnExists) {
-          const cols = this.db
-            .prepare(`PRAGMA table_info(${migration.skipIfColumnExists.table})`)
-            .all() as Array<{ name: string }>;
-          if (cols.some((c) => c.name === migration.skipIfColumnExists!.column)) {
+        const alreadyRow = this.db
+          .prepare('SELECT 1 AS found FROM schema_migrations WHERE version = ?')
+          .get(migration.version) as { found?: number } | undefined;
+        if (!alreadyRow) {
+          if (migration.ensureColumns) {
+            for (const col of migration.ensureColumns) {
+              if (!this.hasColumn(col.table, col.column)) {
+                this.db.exec(
+                  `ALTER TABLE ${col.table} ADD COLUMN ${col.column} ${col.definition};`,
+                );
+              }
+            }
+          }
+          let shouldRunSql = true;
+          if (
+            migration.skipIfColumnExists &&
+            this.hasColumn(migration.skipIfColumnExists.table, migration.skipIfColumnExists.column)
+          ) {
             shouldRunSql = false;
           }
+          if (shouldRunSql && migration.sql.trim()) {
+            this.db.exec(migration.sql);
+          }
+          this.db
+            .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+            .run(migration.version, nowIso());
+          appliedNow = true;
         }
-        if (shouldRunSql) {
-          this.db.exec(migration.sql);
-        }
-        this.db
-          .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
-          .run(migration.version, nowIso());
         this.db.exec('COMMIT;');
       } catch (err) {
-        this.db.exec('ROLLBACK;');
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // Ignore secondary rollback failure if SQLite already rolled back.
+        }
         throw err;
       } finally {
         if (migration.disableForeignKeys) {
           this.db.exec('PRAGMA foreign_keys = ON;');
         }
       }
-      if (migration.disableForeignKeys) {
+      if (appliedNow && migration.disableForeignKeys) {
         const violations = this.db.prepare('PRAGMA foreign_key_check').all();
         if (violations.length > 0) {
           throw new Error(`Foreign key check failed after migration v${migration.version}`);
@@ -1443,6 +1585,26 @@ export class SqliteStore {
     const now = nowIso();
     this.db.exec('BEGIN;');
     try {
+      const taskRow = this.db
+        .prepare('SELECT status FROM tasks WHERE id = ?')
+        .get(taskId) as { status?: string } | undefined;
+      if (!taskRow?.status) {
+        throw new Error(`Task '${taskId}' not found`);
+      }
+      const allowedForApproval = new Set([
+        'draft',
+        'exploring',
+        'planning',
+        'plan_ready',
+        'approved',
+        'paused',
+        'blocked',
+      ]);
+      if (!allowedForApproval.has(taskRow.status)) {
+        throw new Error(
+          `Cannot approve plan for task '${taskId}' while status is '${taskRow.status}'.`,
+        );
+      }
       this.db
         .prepare("UPDATE task_plans SET status = 'superseded' WHERE task_id = ? AND version != ?")
         .run(taskId, version);
@@ -2090,6 +2252,9 @@ export class SqliteStore {
     readonly prompt: string;
     readonly bindingLabel: string;
     readonly status?: RoleDelegationStatus;
+    readonly ownerPid?: number;
+    readonly ownerToken?: string;
+    readonly heartbeatAt?: string;
   }): RoleDelegationRecord {
     const id = input.id?.trim() || newId('dlg');
     const now = nowIso();
@@ -2097,8 +2262,8 @@ export class SqliteStore {
       .prepare(`
         INSERT INTO role_delegations (
           id, domain_id, parent_session_id, task_id, role_id, mode, prompt,
-          binding_label, status, started_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          binding_label, status, owner_pid, owner_token, heartbeat_at, started_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -2110,11 +2275,156 @@ export class SqliteStore {
         input.prompt,
         input.bindingLabel,
         input.status ?? 'running',
+        input.ownerPid ?? null,
+        input.ownerToken ?? null,
+        input.heartbeatAt ?? (input.ownerPid !== undefined || input.ownerToken ? now : null),
         now,
         now,
         now,
       );
     return this.getRoleDelegation(id)!;
+  }
+
+  heartbeatRoleDelegationLease(id: string, ownerToken: string): boolean {
+    const res = this.db
+      .prepare(
+        "UPDATE role_delegations SET heartbeat_at = ? WHERE id = ? AND owner_token = ? AND status IN ('queued', 'running')",
+      )
+      .run(nowIso(), id, ownerToken);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getTaskLease(
+    taskId: string,
+    staleTtlMs = LEASE_STALE_TTL_MS,
+  ): {
+    readonly ownerPid?: number;
+    readonly ownerToken?: string;
+    readonly heartbeatAt?: string;
+    readonly active: boolean;
+  } {
+    const row = this.db
+      .prepare('SELECT owner_pid, owner_token, heartbeat_at FROM tasks WHERE id = ?')
+      .get(taskId) as
+      | { owner_pid?: number | null; owner_token?: string | null; heartbeat_at?: string | null }
+      | undefined;
+    if (!row) return { active: false };
+    const ownerPid = typeof row.owner_pid === 'number' ? row.owner_pid : undefined;
+    const ownerToken = asOptString(row.owner_token);
+    const heartbeatAt = asOptString(row.heartbeat_at);
+    const active = isLeaseActive(ownerPid, ownerToken, heartbeatAt, { staleTtlMs });
+    return {
+      ...(ownerPid !== undefined ? { ownerPid } : {}),
+      ...(ownerToken ? { ownerToken } : {}),
+      ...(heartbeatAt ? { heartbeatAt } : {}),
+      active,
+    };
+  }
+
+  acquireTaskLease(
+    taskId: string,
+    ownerPid: number,
+    ownerToken: string,
+    staleTtlMs = LEASE_STALE_TTL_MS,
+  ):
+    | { readonly acquired: true }
+    | {
+        readonly acquired: false;
+        readonly holderPid?: number;
+        readonly holderToken?: string;
+        readonly heartbeatAt?: string;
+      } {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare('SELECT owner_pid, owner_token, heartbeat_at FROM tasks WHERE id = ?')
+        .get(taskId) as
+        | { owner_pid?: number | null; owner_token?: string | null; heartbeat_at?: string | null }
+        | undefined;
+      if (!row) {
+        this.db.exec('ROLLBACK;');
+        return { acquired: true };
+      }
+      const existingPid = typeof row.owner_pid === 'number' ? row.owner_pid : undefined;
+      const existingToken = asOptString(row.owner_token);
+      const existingHb = asOptString(row.heartbeat_at);
+      if (
+        existingToken &&
+        existingToken !== ownerToken &&
+        isLeaseActive(existingPid, existingToken, existingHb, { staleTtlMs })
+      ) {
+        this.db.exec('ROLLBACK;');
+        return {
+          acquired: false,
+          ...(existingPid !== undefined ? { holderPid: existingPid } : {}),
+          holderToken: existingToken,
+          ...(existingHb ? { heartbeatAt: existingHb } : {}),
+        };
+      }
+      this.db
+        .prepare('UPDATE tasks SET owner_pid = ?, owner_token = ?, heartbeat_at = ? WHERE id = ?')
+        .run(ownerPid, ownerToken, nowIso(), taskId);
+      this.db.exec('COMMIT;');
+      return { acquired: true };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore secondary rollback errors
+      }
+      throw err;
+    }
+  }
+
+  heartbeatTaskLease(taskId: string, ownerToken: string): boolean {
+    const res = this.db
+      .prepare('UPDATE tasks SET heartbeat_at = ? WHERE id = ? AND owner_token = ?')
+      .run(nowIso(), taskId, ownerToken);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  releaseTaskLease(taskId: string, ownerToken?: string): void {
+    if (ownerToken) {
+      this.db
+        .prepare(
+          'UPDATE tasks SET owner_pid = NULL, owner_token = NULL, heartbeat_at = NULL WHERE id = ? AND owner_token = ?',
+        )
+        .run(taskId, ownerToken);
+    } else {
+      this.db
+        .prepare(
+          'UPDATE tasks SET owner_pid = NULL, owner_token = NULL, heartbeat_at = NULL WHERE id = ?',
+        )
+        .run(taskId);
+    }
+  }
+
+  listStaleInFlightTasks(options?: {
+    readonly activeTaskIds?: ReadonlySet<string>;
+    readonly selfOwnerToken?: string;
+    readonly staleTtlMs?: number;
+  }): Task[] {
+    const rows = this.db
+      .prepare("SELECT * FROM tasks WHERE status IN ('running', 'exploring', 'planning')")
+      .all() as Array<Record<string, unknown>>;
+    const stale: Task[] = [];
+    for (const row of rows) {
+      const id = asString(row['id']);
+      if (options?.activeTaskIds?.has(id)) continue;
+      const ownerPid = typeof row['owner_pid'] === 'number' ? (row['owner_pid'] as number) : undefined;
+      const ownerToken = asOptString(row['owner_token']);
+      const heartbeatAt = asOptString(row['heartbeat_at']);
+      if (
+        isLeaseActive(ownerPid, ownerToken, heartbeatAt, {
+          ...(options?.selfOwnerToken ? { selfToken: options.selfOwnerToken } : {}),
+          ...(options?.staleTtlMs !== undefined ? { staleTtlMs: options.staleTtlMs } : {}),
+        })
+      ) {
+        continue;
+      }
+      stale.push(this.mapTask(row));
+    }
+    return stale;
   }
 
   getRoleDelegation(id: string): RoleDelegationRecord | undefined {
@@ -2140,16 +2450,20 @@ export class SqliteStore {
     const existing = this.getRoleDelegation(id);
     if (!existing) throw new Error(`Role delegation '${id}' not found`);
     const now = nowIso();
+    const nextStatus = patch.status ?? existing.status;
+    const isTerminal =
+      nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'cancelled';
     this.db
       .prepare(`
         UPDATE role_delegations
         SET binding_label = ?, status = ?, result_summary = ?, result_content = ?,
             council_payload_json = ?, error = ?, duration_ms = ?, finished_at = ?, updated_at = ?
+            ${isTerminal ? ', owner_pid = NULL, owner_token = NULL, heartbeat_at = NULL' : ''}
         WHERE id = ?
       `)
       .run(
         patch.bindingLabel ?? existing.bindingLabel,
-        patch.status ?? existing.status,
+        nextStatus,
         patch.resultSummary === null ? null : (patch.resultSummary ?? existing.resultSummary ?? null),
         patch.resultContent === null ? null : (patch.resultContent ?? existing.resultContent ?? null),
         patch.councilPayload === null
@@ -2196,19 +2510,67 @@ export class SqliteStore {
     return rows.map((r) => this.mapRoleDelegation(r));
   }
 
-  recoverStaleRoleDelegations(activeIds?: ReadonlySet<string>): number {
+  recoverStaleRoleDelegations(
+    options?:
+      | ReadonlySet<string>
+      | {
+          readonly activeIds?: ReadonlySet<string>;
+          readonly selfOwnerToken?: string;
+          readonly staleTtlMs?: number;
+        },
+  ): number {
+    const opts:
+      | {
+          readonly activeIds?: ReadonlySet<string>;
+          readonly selfOwnerToken?: string;
+          readonly staleTtlMs?: number;
+        }
+      | undefined =
+      options instanceof Set
+        ? { activeIds: options }
+        : (options as
+            | {
+                readonly activeIds?: ReadonlySet<string>;
+                readonly selfOwnerToken?: string;
+                readonly staleTtlMs?: number;
+              }
+            | undefined);
     const rows = this.db
-      .prepare("SELECT id FROM role_delegations WHERE status IN ('queued', 'running')")
-      .all() as Array<{ id: string }>;
+      .prepare(
+        "SELECT id, owner_pid, owner_token, heartbeat_at FROM role_delegations WHERE status IN ('queued', 'running')",
+      )
+      .all() as Array<{
+      id: string;
+      owner_pid?: number | null;
+      owner_token?: string | null;
+      heartbeat_at?: string | null;
+    }>;
     const now = nowIso();
     let count = 0;
     for (const row of rows) {
-      if (activeIds?.has(row.id)) continue;
+      if (opts?.activeIds?.has(row.id)) continue;
+      const ownerPid = typeof row.owner_pid === 'number' ? row.owner_pid : undefined;
+      const ownerToken = asOptString(row.owner_token);
+      const heartbeatAt = asOptString(row.heartbeat_at);
+      if (
+        isLeaseActive(ownerPid, ownerToken, heartbeatAt, {
+          ...(opts?.selfOwnerToken ? { selfToken: opts.selfOwnerToken } : {}),
+          ...(opts?.staleTtlMs !== undefined ? { staleTtlMs: opts.staleTtlMs } : {}),
+        })
+      ) {
+        continue;
+      }
       this.db
         .prepare(`
           UPDATE role_delegations
-          SET status = 'cancelled', error = COALESCE(error, 'Interrupted by process restart'), finished_at = ?, updated_at = ?
-          WHERE id = ?
+          SET status = 'cancelled',
+              error = COALESCE(error, 'Interrupted by process restart'),
+              owner_pid = NULL,
+              owner_token = NULL,
+              heartbeat_at = NULL,
+              finished_at = ?,
+              updated_at = ?
+          WHERE id = ? AND status IN ('queued', 'running')
         `)
         .run(now, now, row.id);
       count += 1;

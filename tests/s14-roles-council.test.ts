@@ -161,7 +161,7 @@ describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Cou
       app1.roles.setCouncilSeat('beta', parseBindingSpec('acp:opencode@claude-sonnet-4'), {
         focus: 'architecture',
       });
-      app1.roles.useCouncilPreset('fast');
+      app1.roles.useCouncilPreset('fast', undefined, { create: true });
       app1.roles.setCouncilSeat('quick', parseBindingSpec('native:openai@gpt-5-mini'));
       app1.roles.useCouncilPreset('default');
     } finally {

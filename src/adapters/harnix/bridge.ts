@@ -455,6 +455,11 @@ export class HarnixBridge implements AgentExecutionPort {
       ...(provider.apiKeyEnv ? { apiKeyEnv: provider.apiKeyEnv } : {}),
       ...(provider.secretRef ? { secretRef: provider.secretRef } : {}),
     });
+    if (!apiKey.trim() && provider.apiKeyEnv && !provider.secretRef) {
+      throw new Error(
+        `Provider '${provider.id}' requires environment variable '${provider.apiKeyEnv}', which is not set or empty.`,
+      );
+    }
     return {
       kind: provider.kind,
       baseUrl: provider.baseUrl,
