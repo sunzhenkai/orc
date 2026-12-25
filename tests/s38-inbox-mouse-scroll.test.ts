@@ -13,6 +13,8 @@ import {
 import {
   DISABLE_MOUSE_TRACKING_SEQ,
   ENABLE_MOUSE_TRACKING_SEQ,
+  ENTER_ALT_SCREEN_SEQ,
+  EXIT_ALT_SCREEN_SEQ,
   MOUSE_WHEEL_SCROLL_LINES,
   isMouseInputSequence,
   parseMouseInput,
@@ -255,7 +257,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     expect(emptyActions).toEqual([]);
   });
 
-  it('scopes terminal mouse tracking strictly to the Task Inbox overlay lifecycle and swallows stray sequences', async () => {
+  it('keeps terminal alt-screen & mouse tracking active across overlays, routes wheel to Task Inbox, and cleans up on stop', async () => {
     const tmp = await makeTempDir('orc-s38-');
     const dataDir = path.join(tmp, 'data');
     const workDir = path.join(tmp, 'work');
@@ -301,8 +303,9 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     try {
       ctrl.tui.start();
 
-      // Main view must never enable mouse tracking
-      expect(term.writes.join('')).not.toContain(ENABLE_MOUSE_TRACKING_SEQ);
+      // Main view enters alt-screen and enables mouse tracking so main-pane wheel scrolls independently
+      expect(term.writes).toContain(ENTER_ALT_SCREEN_SEQ);
+      expect(term.writes).toContain(ENABLE_MOUSE_TRACKING_SEQ);
 
       // Produce a pending handoff with long content
       const handle = app.backgroundTasks.dispatchTaskTurn({
@@ -316,11 +319,10 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
       await handle.promise;
       expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-      // Open Task Inbox via Ctrl+N -> enables mouse tracking
+      // Open Task Inbox via Ctrl+N
       term.writes.length = 0;
       term.sendInput('\x0e');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
-      expect(term.writes).toContain(ENABLE_MOUSE_TRACKING_SEQ);
 
       const overlay = ctrl.getInboxOverlay()!;
       // Switch to full reply view (35+ lines) so the detail viewport is guaranteed scrollable
@@ -336,40 +338,37 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
       expect(overlay.getDetailScrollOffset()).toBe(0);
       expect(overlay.getComposerEditor().getText()).toBe('继续排查');
 
-      // Close Task Inbox via Esc -> disables mouse tracking
+      // Close Task Inbox via Esc -> mouse tracking stays active for main-pane scrolling
       term.writes.length = 0;
       term.sendInput('\x1b');
       expect(ctrl.isInboxOverlayOpen()).toBe(false);
-      expect(term.writes).toContain(DISABLE_MOUSE_TRACKING_SEQ);
+      expect(term.writes).not.toContain(DISABLE_MOUSE_TRACKING_SEQ);
 
-      // Stray late mouse sequences after closing must be swallowed without polluting main composer
+      // Mouse events on main view are handled/swallowed without polluting main composer
       term.sendInput('\x1b[<65;40;12M');
       term.sendInput('\x1b[<0;40;12M');
       term.sendInput('\x1b[M !!');
       expect(ctrl.composer.editor.getText()).toBe('');
 
-      // Re-open Task Inbox and switch directly to Board overlay -> disables mouse tracking on overlay replacement
-      term.writes.length = 0;
+      // Re-open Task Inbox and switch directly to Board overlay -> swallows mouse events safely
       term.sendInput('\x0e');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
-      expect(term.writes).toContain(ENABLE_MOUSE_TRACKING_SEQ);
 
-      term.writes.length = 0;
       for (const ch of '$board') {
         term.sendInput(ch);
       }
       term.sendInput('\r');
       await new Promise((r) => setTimeout(r, 20));
       expect(ctrl.isInboxOverlayOpen()).toBe(false);
-      expect(term.writes).toContain(DISABLE_MOUSE_TRACKING_SEQ);
 
-      // Close board, re-open Task Inbox, then stop() -> disables mouse tracking before shutdown
+      // Close board, re-open Task Inbox, then stop() -> disables mouse tracking & exits alt-screen
       term.sendInput('\x1b');
       term.sendInput('\x0e');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       term.writes.length = 0;
       ctrl.stop();
       expect(term.writes).toContain(DISABLE_MOUSE_TRACKING_SEQ);
+      expect(term.writes).toContain(EXIT_ALT_SCREEN_SEQ);
     } finally {
       ctrl.stop();
       app.close();

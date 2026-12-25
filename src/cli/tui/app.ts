@@ -138,7 +138,11 @@ import {
 import { MissionStripComponent } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
 import { PlanViewerComponent } from './components/plan-viewer.js';
-import { MIN_SPLIT_WIDTH, SplitWorkspaceComponent } from './components/split-workspace.js';
+import {
+  MIN_SPLIT_WIDTH,
+  SplitWorkspaceComponent,
+  computeSplitWidths,
+} from './components/split-workspace.js';
 import { StatusLineComponent, type StatusLineState } from './components/status-line.js';
 import {
   TaskInboxOverlayComponent,
@@ -155,7 +159,10 @@ import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety
 import {
   DISABLE_MOUSE_TRACKING_SEQ,
   ENABLE_MOUSE_TRACKING_SEQ,
-  isMouseInputSequence,
+  ENTER_ALT_SCREEN_SEQ,
+  EXIT_ALT_SCREEN_SEQ,
+  MOUSE_WHEEL_SCROLL_LINES,
+  parseMouseInput,
 } from './mouse.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
 import { formatRelativeTime, formatTokenCount, palette, type TrackMode } from './theme.js';
@@ -673,6 +680,7 @@ export class OrcTuiController {
   private handoffUnsubscribe: (() => void) | undefined;
   private activeOverlay: OverlayHandle | undefined;
   private mouseTrackingEnabled = false;
+  private altScreenEnabled = false;
   private exitResolve: (() => void) | undefined;
   private closed = false;
   private readonly herdr: HerdrAgentReporter;
@@ -760,6 +768,12 @@ export class OrcTuiController {
     const terminal = options.terminal ?? new ProcessTerminal();
     this.tui = new TUI(terminal, true);
     installTuiLayoutGuards(this.tui);
+    const origTuiStart = this.tui.start.bind(this.tui);
+    this.tui.start = () => {
+      this.enterAltScreen();
+      this.setMouseTrackingEnabled(true);
+      origTuiStart();
+    };
 
     const initialTaskRows = this.buildTaskRows();
     const initialLiveByTaskId = this.buildLiveTaskMetaMap(initialTaskRows);
@@ -1733,15 +1747,71 @@ export class OrcTuiController {
         return undefined;
       }
 
-      // Only TaskInboxOverlayComponent opts into mouse tracking; swallow stray/late mouse
-      // sequences everywhere else (e.g., queued right as the inbox overlay closed or switched).
-      if (!this.activeInboxOverlay && isMouseInputSequence(data)) {
+      // Route mouse wheel events by pane and swallow non-wheel mouse sequences so they never
+      // pollute composer/overlay inputs or drag the pinned right Task Sidebar.
+      const mouse = parseMouseInput(data);
+      if (mouse) {
+        if (this.tui.hasOverlay()) {
+          if (this.activeInboxOverlay) {
+            return undefined;
+          }
+          return { consume: true };
+        }
+        if (mouse.kind === 'wheel_up' || mouse.kind === 'wheel_down') {
+          const termWidth = this.tui.terminal.columns || 80;
+          const geom = computeSplitWidths(termWidth, this.showTaskSidebar);
+          const overSidebar = geom.splitActive && mouse.col > geom.mainWidth + geom.gapWidth;
+          if (overSidebar) {
+            const moved = this.taskSidebar.scrollBy(mouse.kind === 'wheel_up' ? -1 : 1);
+            if (moved) {
+              this.tui.requestRender();
+            }
+          } else {
+            const moved =
+              mouse.kind === 'wheel_up'
+                ? this.workspaceLayout.scrollUp(MOUSE_WHEEL_SCROLL_LINES)
+                : this.workspaceLayout.scrollDown(MOUSE_WHEEL_SCROLL_LINES);
+            if (moved) {
+              this.tui.requestRender();
+            }
+          }
+        }
         return { consume: true };
       }
 
       // Let active modal overlays handle all input themselves
       if (this.tui.hasOverlay()) {
         return undefined;
+      }
+
+      // Keyboard scrolling for the main conversation pane (keeps right Task Sidebar pinned)
+      if (!this.sidebarFocused) {
+        const pageStep = Math.max(4, this.workspaceLayout.getFeedViewportRows() - 2);
+        const acOpen = this.composer.editor.isShowingAutocomplete();
+        if (matchesKey(data, 'shift+up')) {
+          if (this.workspaceLayout.scrollUp(2)) this.tui.requestRender();
+          return { consume: true };
+        }
+        if (matchesKey(data, 'shift+down')) {
+          if (this.workspaceLayout.scrollDown(2)) this.tui.requestRender();
+          return { consume: true };
+        }
+        if (matchesKey(data, 'shift+pageUp') || (!acOpen && matchesKey(data, 'pageUp'))) {
+          if (this.workspaceLayout.scrollUp(pageStep)) this.tui.requestRender();
+          return { consume: true };
+        }
+        if (matchesKey(data, 'shift+pageDown') || (!acOpen && matchesKey(data, 'pageDown'))) {
+          if (this.workspaceLayout.scrollDown(pageStep)) this.tui.requestRender();
+          return { consume: true };
+        }
+        if (
+          this.workspaceLayout.isScrolledUp() &&
+          (matchesKey(data, 'shift+end') ||
+            (matchesKey(data, 'end') && this.composer.editor.getText().length === 0))
+        ) {
+          if (this.workspaceLayout.scrollToBottom()) this.tui.requestRender();
+          return { consume: true };
+        }
       }
 
       const repeated = isKeyRepeat(data);
@@ -2458,6 +2528,18 @@ export class OrcTuiController {
     this.tui.requestRender();
   }
 
+  private enterAltScreen(): void {
+    if (this.altScreenEnabled) return;
+    this.altScreenEnabled = true;
+    this.tui.terminal.write(ENTER_ALT_SCREEN_SEQ);
+  }
+
+  private exitAltScreen(): void {
+    if (!this.altScreenEnabled) return;
+    this.altScreenEnabled = false;
+    this.tui.terminal.write(EXIT_ALT_SCREEN_SEQ);
+  }
+
   private setMouseTrackingEnabled(enabled: boolean): void {
     if (this.mouseTrackingEnabled === enabled) return;
     this.mouseTrackingEnabled = enabled;
@@ -2465,7 +2547,6 @@ export class OrcTuiController {
   }
 
   private closeOverlay(): void {
-    this.setMouseTrackingEnabled(false);
     this.activeBoardOverlay = undefined;
     this.activeInboxOverlay = undefined;
     if (this.activeOverlay) {
@@ -6756,6 +6837,7 @@ export class OrcTuiController {
   async handleSubmit(rawText: string, options?: { readonly fromQueue?: boolean }): Promise<void> {
     const trimmed = rawText.trim();
     if (!trimmed) return;
+    this.workspaceLayout.scrollToBottom();
 
     if (this.busy) {
       await this.handleBusySubmission(trimmed, options);
@@ -9538,10 +9620,9 @@ export class OrcTuiController {
         this.stop();
       };
       const onExit = () => {
-        if (!this.mouseTrackingEnabled) return;
-        this.mouseTrackingEnabled = false;
         try {
-          this.tui.terminal.write(DISABLE_MOUSE_TRACKING_SEQ);
+          this.setMouseTrackingEnabled(false);
+          this.exitAltScreen();
         } catch {
           // Ignore stdout write errors during exit
         }
@@ -9598,6 +9679,7 @@ export class OrcTuiController {
     this.setMouseTrackingEnabled(false);
     this.tui.terminal.setProgress(false);
     this.tui.stop();
+    this.exitAltScreen();
     this.exitResolve?.();
   }
 }

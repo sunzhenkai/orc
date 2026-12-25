@@ -283,10 +283,10 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
       flushRender(ctrl);
 
       const linesBeforeShrink = (ctrl.tui as unknown as { previousLines: string[] }).previousLines.length;
-      const viewportBeforeShrink = ctrl.workspaceLayout.getLastViewportStart();
-      expect(viewportBeforeShrink).toBeGreaterThan(0);
+      expect(linesBeforeShrink).toBe(30);
+      expect(ctrl.workspaceLayout.getLastViewportStart()).toBeGreaterThan(0);
 
-      // Shrinking by 1 line (livenessNote cleared) keeps viewportStart stable -> ZERO fullRender/3J
+      // Shrinking by 1 line (livenessNote cleared) keeps fixed viewport height -> ZERO fullRender/3J
       term.resetWrites();
       const redrawsBefore = ctrl.tui.fullRedraws;
       ast.livenessNote = undefined;
@@ -294,18 +294,13 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
 
       expect(ctrl.tui.fullRedraws - redrawsBefore).toBe(0);
       expect(term.countClearScrollback()).toBe(0);
-      expect((ctrl.tui as unknown as { previousLines: string[] }).previousLines.length).toBe(
-        linesBeforeShrink,
-      );
-      expect(ctrl.workspaceLayout.getLastViewportStart()).toBe(viewportBeforeShrink);
+      expect((ctrl.tui as unknown as { previousLines: string[] }).previousLines.length).toBe(30);
 
-      // Next appended line absorbs the 1-row padding without inflating total height unnecessarily
+      // Next appended line also keeps fixed viewport height -> ZERO fullRender/3J
       ast.text += '\nStreaming response line 2';
       flushRender(ctrl);
       expect(ctrl.tui.fullRedraws - redrawsBefore).toBe(0);
-      expect((ctrl.tui as unknown as { previousLines: string[] }).previousLines.length).toBe(
-        linesBeforeShrink,
-      );
+      expect((ctrl.tui as unknown as { previousLines: string[] }).previousLines.length).toBe(30);
 
       // Explicit $clear resets scroll floor so viewport returns to exact terminal height
       await ctrl.handleSubmit('$clear');

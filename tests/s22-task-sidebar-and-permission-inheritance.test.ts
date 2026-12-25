@@ -183,28 +183,39 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       expect(stripAnsi(hiddenFullLines[27]!)).toContain('Ctrl+T show tasks');
       ctrl.toggleTaskSidebar(true);
 
-      // 2. Long conversation (> term.rows): sidebar is pinned ONLY to visible viewport rows,
-      //    not repeated into scrollback history, and CURSOR_MARKER stays inside left column.
+      // 2. Long conversation (> term.rows): fixed-viewport rendering keeps total height at term.rows
+      //    with the right Task Sidebar permanently pinned while the left main feed scrolls independently,
+      //    and CURSOR_MARKER stays inside left column.
       for (let i = 0; i < 20; i += 1) {
         ctrl.feed.addNotice('info', `History entry #${i + 1}`, `Line body ${i + 1} 中文内容测试`);
       }
       ctrl.composer.editor.setText('hello');
       const longLines = ctrl.tui.render(130);
-      expect(longLines.length).toBeGreaterThan(term.rows + 10);
+      expect(longLines.length).toBe(term.rows);
+      expect(ctrl.workspaceLayout.hasScrolledAboveTop()).toBe(true);
+      expect(ctrl.workspaceLayout.getMaxScrollOffset()).toBeGreaterThan(10);
 
       for (const line of longLines) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(130);
       }
 
-      // Top scrollback lines must NOT contain the right sidebar panel border
-      const topScrollbackPlain = longLines.slice(0, 5).map(stripAnsi).join('\n');
-      expect(topScrollbackPlain).not.toContain('◆ Tasks');
-
       // Bottom viewport lines MUST contain the right sidebar header & footer
-      const viewportLines = longLines.slice(-term.rows);
+      const viewportLines = longLines;
       const viewportPlain = viewportLines.map(stripAnsi).join('\n');
       expect(viewportPlain).toContain('◆ Tasks 2/2');
       expect(viewportPlain).toContain('Ctrl+T hide');
+      expect(viewportPlain).toContain('History entry #20');
+
+      // Scrolling up reveals older main history while keeping the right Task Sidebar pinned at row 0..26
+      expect(ctrl.workspaceLayout.scrollToTop()).toBe(true);
+      const scrolledLines = ctrl.tui.render(130);
+      expect(scrolledLines.length).toBe(term.rows);
+      const scrolledPlainLines = scrolledLines.map(stripAnsi);
+      expect(scrolledPlainLines[0]).toContain('◆ orc');
+      expect(scrolledPlainLines[0]).toContain('◆ Tasks 2/2');
+      expect(scrolledPlainLines[26]).toContain('Ctrl+T hide');
+      expect(scrolledPlainLines.join('\n')).toContain('▼ 下方还有');
+      ctrl.workspaceLayout.scrollToBottom();
 
       // Hardware IME CURSOR_MARKER must remain in the left column (col < mainWidth)
       const cursorLine = viewportLines.find((l) => l.includes(CURSOR_MARKER));
