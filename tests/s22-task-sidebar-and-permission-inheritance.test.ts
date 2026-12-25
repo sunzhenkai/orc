@@ -419,12 +419,13 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
     expect(wide).toContain('Ctrl+K mode');
     expect(wide).toContain('Ctrl+B board');
     expect(wide).toContain('Ctrl+P plan');
+    expect(wide).toMatch(/Shift\+Tab preset|S-Tab preset/);
     expect(wide).toContain('tasks 2/5');
 
     // Constrained widths progressively drop low-priority items while keeping primary sidebar shortcut
     const mid = renderedByWidth.get(52)!;
     expect(mid).toMatch(/Ctrl\+T|\^T/);
-    expect(mid).not.toContain('Shift+Tab think');
+    expect(mid).not.toContain('Shift+Tab preset');
     expect(mid).not.toContain('Ctrl+P plan');
 
     // Ultra-narrow width still renders primary shortcut cleanly without throwing or overflowing
@@ -717,16 +718,26 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       term.sendInput('\x1b[111;5:2u');
       expect(app.getUiPreferences().expandDetails).toBe(!initialExpand);
 
-      // Shift+Tab cycles reasoning effort by exactly one step across press + release + repeat
-      const effortBefore = app.getUiPreferences().reasoningEffort;
-      const effortOrder = ['off', 'low', 'medium', 'high'] as const;
-      const expectedEffort = effortOrder[(effortOrder.indexOf(effortBefore) + 1) % effortOrder.length];
+      // Shift+Tab cycles saved presets by exactly one step across press + release + repeat
+      app.agents.saveAgentPreset({
+        id: 'p-high',
+        binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o' },
+        reasoningEffort: 'high',
+      });
+      app.agents.saveAgentPreset({
+        id: 'p-low',
+        binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o' },
+        reasoningEffort: 'low',
+      });
       term.sendInput('\x1b[9;2u');
-      expect(app.getUiPreferences().reasoningEffort).toBe(expectedEffort);
+      expect(app.agents.getActiveAgentPresetId()).toBe('p-high');
+      expect(app.getUiPreferences().reasoningEffort).toBe('high');
       term.sendInput('\x1b[9;2:3u');
-      expect(app.getUiPreferences().reasoningEffort).toBe(expectedEffort);
+      expect(app.agents.getActiveAgentPresetId()).toBe('p-high');
+      expect(app.getUiPreferences().reasoningEffort).toBe('high');
       term.sendInput('\x1b[9;2:2u');
-      expect(app.getUiPreferences().reasoningEffort).toBe(expectedEffort);
+      expect(app.agents.getActiveAgentPresetId()).toBe('p-high');
+      expect(app.getUiPreferences().reasoningEffort).toBe('high');
 
       // Ctrl+B opens Board; repeat/release keep it open; second Ctrl+B closes and release does NOT reopen
       term.sendInput('\x1b[98;5u');

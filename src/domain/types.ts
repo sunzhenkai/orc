@@ -103,6 +103,28 @@ export {
   type TaskSearchMatch,
 } from './task-search.js';
 
+export {
+  DEFAULT_AGENT_PRESETS_CONFIG,
+  doesBindingMatchPreset,
+  findMatchingAgentPreset,
+  formatAgentPresetSpec,
+  getNextAgentPreset,
+  isReasoningEffort,
+  normalizeAgentPresetId,
+  normalizeAgentPresetsConfig,
+  normalizeReasoningEffort,
+  parsePresetReference,
+  parseReasoningEffortStrict,
+  REASONING_EFFORT_OPTIONS,
+  REASONING_EFFORTS,
+  RESERVED_AGENT_PRESET_IDS,
+  stripBindingPermission,
+  toAgentPresetBinding,
+  type ActiveAgentStateForPresetMatch,
+  type AgentPreset,
+  type AgentPresetsConfig,
+} from './agent-presets.js';
+
 export type {
   CouncilConfig,
   CouncilRunPayload,
@@ -576,6 +598,7 @@ export function formatBinding(binding?: AgentBinding): string {
       ? binding.acpAgentId ?? 'default'
       : binding.providerId ?? 'default';
   const modelPart = binding.model ? `@${binding.model}` : '';
+  const effortPart = binding.reasoningEffort ? ` · think:${binding.reasoningEffort}` : '';
   const permPart = binding.permissionMode ? ` [${binding.permissionMode}]` : '';
-  return `${binding.harnessKind}:${target}${modelPart}${permPart}`;
+  return `${binding.harnessKind}:${target}${modelPart}${effortPart}${permPart}`;
 }

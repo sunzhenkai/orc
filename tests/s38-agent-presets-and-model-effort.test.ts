@@ -1,0 +1,713 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import type { Terminal } from '@mariozechner/pi-tui';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createOrcApp } from '../src/app/orc-app.js';
+import { buildCli } from '../src/cli/bin.js';
+import { startChatRepl } from '../src/cli/repl.js';
+import { classifyBusySubmission, OrcTuiController } from '../src/cli/tui/app.js';
+import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
+import { formatBinding, type AgentBinding } from '../src/domain/types.js';
+import { FakeBridge } from './helpers/fake-bridge.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+class MemoryTerminal implements Terminal {
+  columns: number;
+  rows: number;
+  readonly kittyProtocolActive = false;
+  readonly writes: string[] = [];
+  private onInput?: (data: string) => void;
+  private onResize?: () => void;
+
+  constructor(columns = 132, rows = 36) {
+    this.columns = columns;
+    this.rows = rows;
+  }
+
+  start(onInput: (data: string) => void, onResize: () => void): void {
+    this.onInput = onInput;
+    this.onResize = onResize;
+  }
+
+  stop(): void {
+    this.onInput = undefined;
+    this.onResize = undefined;
+  }
+
+  sendInput(data: string): void {
+    this.onInput?.(data);
+  }
+
+  resize(columns: number, rows: number): void {
+    this.columns = columns;
+    this.rows = rows;
+    this.onResize?.();
+  }
+
+  async drainInput(): Promise<void> {}
+  write(data: string): void {
+    this.writes.push(data);
+  }
+  moveBy(): void {}
+  hideCursor(): void {}
+  showCursor(): void {}
+  clearLine(): void {}
+  clearFromCursor(): void {}
+  clearScreen(): void {}
+  setTitle(): void {}
+  setProgress(): void {}
+}
+
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
+}
+
+async function renderFrameWithOverlays(ctrl: OrcTuiController): Promise<string> {
+  ctrl.tui.requestRender(true);
+  await new Promise((r) => setTimeout(r, 0));
+  const internal = ctrl.tui as unknown as { previousLines: string[] };
+  return stripAnsi(internal.previousLines.join('\n'));
+}
+
+function seedProvidersAndAcp(app: ReturnType<typeof createOrcApp>) {
+  app.agents.addProvider({
+    id: 'openai',
+    name: 'OpenAI',
+    kind: 'openai-compatible',
+    baseUrl: 'https://api.example.com/v1',
+    defaultModel: 'gpt-5',
+    models: ['gpt-5', 'gpt-5-mini'],
+    apiKey: 'unit-test-key',
+  });
+  app.agents.addProvider({
+    id: 'anthropic',
+    name: 'Anthropic',
+    kind: 'anthropic',
+    baseUrl: 'https://api.anthropic.example/v1',
+    defaultModel: 'claude-sonnet-4',
+    models: ['claude-sonnet-4', 'claude-opus-4'],
+    apiKey: 'unit-test-key',
+  });
+  app.agents.updateHarnixSettings({
+    defaultKind: 'native',
+    native: { providerInstanceId: 'openai', model: 'gpt-5' },
+    acp: {
+      defaultAgentId: 'codex',
+      defaults: { readonlyOnly: false },
+      agents: {
+        codex: {
+          id: 'codex',
+          name: 'Codex',
+          command: 'codex-acp',
+          args: [],
+          enabled: true,
+          envPassthrough: [],
+          initTimeoutMs: 5000,
+          idleTimeoutMs: 5000,
+          permission: { allowRead: true, allowWrite: true, allowExecute: true, readonlyOnly: false },
+        },
+        opencode: {
+          id: 'opencode',
+          name: 'OpenCode',
+          command: 'opencode',
+          args: ['acp'],
+          enabled: true,
+          envPassthrough: [],
+          initTimeoutMs: 5000,
+          idleTimeoutMs: 5000,
+          permission: { allowRead: true, allowWrite: true, allowExecute: true, readonlyOnly: false },
+        },
+      },
+    },
+  });
+  app.agents.useProvider('openai');
+}
+
+describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained Model->Effort & Agent/Role Preset Selection', () => {
+  it('persists presets across restarts, strips permissionMode, rejects invalid/reserved inputs, tolerates corrupt storage, and formats binding effort', async () => {
+    const dir = await makeTempDir('orc-presets-persist-');
+    const dbPath = path.join(dir, 'orc.db');
+
+    const app1 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
+    try {
+      seedProvidersAndAcp(app1);
+
+      const saved1 = app1.agents.saveAgentPreset({
+        id: 'Fast',
+        label: 'Quick Draft',
+        binding: {
+          harnessKind: 'native',
+          providerId: 'openai',
+          model: 'gpt-5-mini',
+          permissionMode: 'auto', // MUST be stripped
+        },
+        reasoningEffort: 'low',
+        description: 'Low-latency coding',
+      });
+      expect(saved1.id).toBe('fast');
+      expect(saved1.binding.permissionMode).toBeUndefined();
+
+      app1.agents.saveAgentPreset({
+        id: 'codex-deep',
+        binding: { harnessKind: 'acp', acpAgentId: 'codex', model: 'o3' },
+        reasoningEffort: 'high',
+      });
+      app1.agents.saveAgentPreset({
+        id: 'claude-med',
+        binding: { harnessKind: 'pi', providerId: 'anthropic', model: 'claude-sonnet-4' },
+        reasoningEffort: 'medium',
+      });
+
+      // Reorder: move claude-med to position 1
+      app1.agents.moveAgentPreset('claude-med', 1);
+      expect(app1.agents.listAgentPresets().map((p) => p.id)).toEqual([
+        'claude-med',
+        'fast',
+        'codex-deep',
+      ]);
+
+      // Activate & validate error paths
+      app1.agents.activateAgentPreset('codex-deep');
+      expect(app1.agents.getActiveAgentPresetId()).toBe('codex-deep');
+
+      expect(() =>
+        app1.agents.saveAgentPreset({
+          id: 'inherit',
+          binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-5' },
+          reasoningEffort: 'low',
+        }),
+      ).toThrow(/reserved/i);
+      expect(() =>
+        app1.agents.saveAgentPreset({
+          id: 'bad:colon',
+          binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-5' },
+          reasoningEffort: 'low',
+        }),
+      ).toThrow(/Invalid preset id/i);
+      expect(() =>
+        app1.agents.saveAgentPreset({
+          id: 'bad-effort',
+          binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-5' },
+          reasoningEffort: 'ultra' as never,
+        }),
+      ).toThrow(/Invalid reasoning effort/i);
+
+      // formatBinding shows effort only when explicitly present
+      const withoutEffort: AgentBinding = { harnessKind: 'acp', acpAgentId: 'codex', model: 'o3' };
+      const withEffort: AgentBinding = { ...withoutEffort, reasoningEffort: 'high' };
+      expect(formatBinding(withoutEffort)).toBe('acp:codex@o3');
+      expect(formatBinding(withEffort)).toBe('acp:codex@o3 · think:high');
+    } finally {
+      await app1.close();
+    }
+
+    // Reopen DB and confirm full persistence + corrupt-entry resilience
+    const app2 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
+    try {
+      expect(app2.agents.listAgentPresets().map((p) => p.id)).toEqual([
+        'claude-med',
+        'fast',
+        'codex-deep',
+      ]);
+      expect(app2.agents.getActiveAgentPresetId()).toBe('codex-deep');
+
+      // Remove active preset clears activePresetId
+      const removed = app2.agents.removeAgentPreset('codex-deep');
+      expect(removed.removed).toBe(true);
+      expect(app2.agents.getActiveAgentPresetId()).toBeUndefined();
+
+      // Malformed settings value is sanitized gracefully
+      app2.store.setSetting('agent_presets', {
+        activePresetId: 'dangling-id',
+        presets: [
+          null,
+          { id: 'native', binding: { harnessKind: 'native', providerId: 'openai' }, reasoningEffort: 'low' },
+          { id: 'ok-one', binding: { harnessKind: 'acp', acpAgentId: 'codex', model: 'o3', permissionMode: 'auto' }, reasoningEffort: 'high' },
+          { id: 'ok-one', binding: { harnessKind: 'acp', acpAgentId: 'opencode' }, reasoningEffort: 'low' }, // duplicate
+        ],
+      });
+      const cleaned = app2.agents.getAgentPresetsConfig();
+      expect(cleaned.activePresetId).toBeUndefined();
+      expect(cleaned.presets).toHaveLength(1);
+      expect(cleaned.presets[0]?.id).toBe('ok-one');
+      expect(cleaned.presets[0]?.binding.permissionMode).toBeUndefined();
+    } finally {
+      await app2.close();
+    }
+  });
+
+  it('replaces main dialog Shift+Tab with preset cycling (empty/single/multi/skip-invalid/preserve-perm/restart) while keeping $think and Task Inbox Shift+Tab intact', async () => {
+    const dir = await makeTempDir('orc-shift-tab-presets-');
+    const dbPath = path.join(dir, 'orc.db');
+    const bridge = new FakeBridge(async (req) => ({
+      text: `ACK ${req.binding.harnessKind}:${req.binding.providerId ?? req.binding.acpAgentId}@${req.binding.model ?? 'default'} effort=${req.reasoningEffort ?? 'none'} perm=${req.binding.permissionMode ?? 'none'}`,
+    }));
+
+    const app = createOrcApp({ dbPath, homeDir: dir, bridge });
+    try {
+      seedProvidersAndAcp(app);
+      app.updateUiPreferences({ workMode: 'chat', permissionMode: 'readonly', reasoningEffort: 'medium' });
+
+      const term = new MemoryTerminal(132, 36);
+      const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
+      const runPromise = ctrl.run();
+
+      // 1. Empty presets: Shift+Tab does not crash and shows helpful save/add hint
+      term.sendInput('\x1b[Z');
+      let rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
+      expect(rendered).toContain('No agent+model+effort presets configured yet');
+      expect(rendered).toContain('Shift+Tab preset');
+      expect(app.getUiPreferences().reasoningEffort).toBe('medium');
+
+      // 2. Save current config via $preset save -> single preset
+      await ctrl.handleSubmit('$preset save primary');
+      expect(app.agents.listAgentPresets().map((p) => p.id)).toEqual(['primary']);
+      expect(app.agents.getActiveAgentPresetId()).toBe('primary');
+
+      // Single preset already active -> pressing Shift+Tab gives clear single-preset guidance
+      term.sendInput('\x1b[Z');
+      rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
+      expect(rendered).toContain("Preset 'primary' is the only configured preset");
+
+      // 3. Add two more presets: anthropic (pi, low) and acp:codex@o3 (high)
+      await ctrl.handleSubmit('$preset add claude-fast pi:anthropic@claude-sonnet-4 --effort low');
+      await ctrl.handleSubmit('$preset add codex-deep acp:codex@o3 --effort high');
+
+      // Cycle: primary -> claude-fast -> codex-deep -> primary
+      term.sendInput('\x1b[Z');
+      expect(app.agents.getActiveAgentPresetId()).toBe('claude-fast');
+      expect(app.getUiPreferences().reasoningEffort).toBe('low');
+      expect(app.getUiPreferences().permissionMode).toBe('readonly'); // permission untouched!
+      rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
+      expect(rendered).toContain('★claude-fast');
+      expect(rendered).toContain('pi:anthropic@claude-sonnet-4');
+      expect(rendered).toContain('think:low');
+
+      term.sendInput('\x1b[Z');
+      expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
+      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
+      expect(rendered).toContain('★codex-deep');
+      expect(rendered).toContain('acp:codex@o3');
+      expect(rendered).toContain('think:high');
+
+      // Send a turn -> verify bridge gets exact ACP model, effort, and preserved readonly permission
+      await ctrl.handleSubmit('ping codex preset');
+      const lastCall = bridge.calls[bridge.calls.length - 1]!;
+      expect(lastCall.binding.harnessKind).toBe('acp');
+      expect(lastCall.binding.acpAgentId).toBe('codex');
+      expect(lastCall.binding.model).toBe('o3');
+      expect(lastCall.reasoningEffort).toBe('high');
+      expect(lastCall.binding.permissionMode).toBe('readonly');
+
+      // 4. Disable anthropic provider -> Shift+Tab from primary skips claude-fast cleanly with warn & lands on codex-deep
+      term.sendInput('\x1b[Z'); // codex-deep -> primary
+      expect(app.agents.getActiveAgentPresetId()).toBe('primary');
+      app.agents.setProviderEnabled('anthropic', false);
+      term.sendInput('\x1b[Z'); // skips claude-fast -> codex-deep
+      expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
+      rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
+      expect(rendered).toContain('skipped unavailable');
+      expect(rendered).toContain('claude-fast');
+      app.agents.setProviderEnabled('anthropic', true);
+
+      // 5. $think still adjusts effort standalone and clears preset badge when mismatched
+      await ctrl.handleSubmit('$think low');
+      expect(app.getUiPreferences().reasoningEffort).toBe('low');
+      expect(app.agents.getActiveAgentPresetId()).toBeUndefined();
+      rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
+      expect(rendered).toContain('think:low');
+      expect(rendered).not.toContain('★codex-deep');
+
+      // Switch back to codex-deep and verify Task Inbox Shift+Tab does NOT cycle presets
+      await ctrl.handleSubmit('$preset use codex-deep');
+      expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
+      const task = app.planner.createTask({
+        domainSlug: 'personal',
+        title: 'Inbox Isolation Check',
+        problem: 'Verify Shift+Tab inside Inbox stays focus toggle',
+        cwd: dir,
+      });
+      app.store.createTaskHandoff({
+        domainId: app.domains.getActive().id,
+        taskId: task.id,
+        taskStatus: 'completed',
+        outcome: 'completed',
+        headline: 'Done cleanly',
+        summaryMarkdown: 'Finished.',
+        artifacts: [],
+        summarySource: 'heuristic',
+        durationMs: 100,
+      });
+      term.sendInput('\x0e'); // Ctrl+N opens Task Inbox
+      expect(ctrl.isInboxOverlayOpen()).toBe(true);
+      term.sendInput('\x1b[Z'); // Shift+Tab inside Task Inbox toggles focus, NOT preset
+      expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
+      term.sendInput('\x1b'); // Esc closes Inbox
+
+      ctrl.stop();
+      await runPromise;
+    } finally {
+      await app.close();
+    }
+
+    // 6. Restarting TUI restores activePresetId, ACP model override, and reasoningEffort
+    const appRestart = createOrcApp({ dbPath, homeDir: dir, bridge });
+    try {
+      const term2 = new MemoryTerminal(132, 36);
+      const ctrl2 = new OrcTuiController(appRestart, { cwd: dir, terminal: term2 });
+      const rendered2 = stripAnsi(ctrl2.tui.render(132).join('\n'));
+      expect(rendered2).toContain('★codex-deep');
+      expect(rendered2).toContain('acp:codex@o3');
+      expect(rendered2).toContain('think:high');
+      ctrl2.stop();
+    } finally {
+      await appRestart.close();
+    }
+  });
+
+  it('chains Model Picker (Ctrl+L / $model) directly into Effort Picker for native/pi, ACP, and subtasks, keeping model on Esc', async () => {
+    const dir = await makeTempDir('orc-model-effort-chain-');
+    const bridge = new FakeBridge(async (req) => ({
+      text: `OK ${req.binding.model ?? 'default'} ${req.reasoningEffort ?? 'none'}`,
+    }));
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvidersAndAcp(app);
+      // Seed ACP cached models for codex so Ctrl+L opens immediately without subprocess
+      app.agents.recordLiveAcpModels('codex', {
+        currentModelId: 'gpt-5-codex',
+        availableModels: [
+          { id: 'gpt-5-codex', name: 'GPT-5 Codex' },
+          { id: 'o3', name: 'o3 Deep' },
+        ],
+        source: 'config_option',
+      });
+      app.updateUiPreferences({ workMode: 'chat', reasoningEffort: 'medium' });
+
+      const term = new MemoryTerminal(132, 36);
+      const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
+      const runPromise = ctrl.run();
+
+      // 1. Native/pi Ctrl+L: pick gpt-5-mini -> Effort Picker opens pre-highlighting 'medium' -> down to 'high' -> Enter
+      term.sendInput('\x0c'); // Ctrl+L
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      let rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Select Model');
+      expect(rendered).toContain('Step 1/2');
+
+      term.sendInput('\x1b[B'); // down to gpt-5-mini
+      term.sendInput('\r'); // select model -> MUST immediately open Effort Picker!
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Select Effort (openai@gpt-5-mini)');
+      expect(rendered).toContain('Step 2/2');
+      expect(rendered).toContain('medium');
+
+      // Current effort is 'medium' (pre-selected); pressing down once moves to 'high'
+      term.sendInput('\x1b[B');
+      term.sendInput('\r');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+
+      await ctrl.handleSubmit('check native model+effort');
+      expect(bridge.calls[0]?.binding.model).toBe('gpt-5-mini');
+      expect(bridge.calls[0]?.reasoningEffort).toBe('high');
+
+      // 2. Native/pi Esc on Effort Picker: select gpt-5 -> press Esc -> model updates to gpt-5, effort stays 'high'
+      term.sendInput('\x0c');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\r'); // first item: gpt-5
+      expect(ctrl.tui.hasOverlay()).toBe(true); // Effort Picker opened
+      term.sendInput('\x1b'); // Esc keeps existing effort ('high')
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+
+      await ctrl.handleSubmit('check kept effort');
+      expect(bridge.calls[1]?.binding.model).toBe('gpt-5');
+      expect(bridge.calls[1]?.reasoningEffort).toBe('high');
+
+      // 3. ACP Ctrl+L: switch to acp:codex, open Ctrl+L, pick o3 -> Effort Picker opens -> pick 'low'
+      await ctrl.handleSubmit('$agent acp:codex');
+      await ctrl.handleSubmit('$model');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Select Model (acp:codex)');
+      term.sendInput('o3'); // fuzzy filter to o3
+      term.sendInput('\r'); // select o3 -> Effort Picker opens
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Select Effort (acp:codex@o3)');
+      // Current effort is 'high' (index 3); press up twice -> medium -> low
+      term.sendInput('\x1b[A');
+      term.sendInput('\x1b[A');
+      term.sendInput('\r');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      expect(app.getUiPreferences().reasoningEffort).toBe('low');
+
+      await ctrl.handleSubmit('check acp model+effort');
+      const acpCall = bridge.calls[2]!;
+      expect(acpCall.binding.harnessKind).toBe('acp');
+      expect(acpCall.binding.acpAgentId).toBe('codex');
+      expect(acpCall.binding.model).toBe('o3');
+      expect(acpCall.reasoningEffort).toBe('low');
+
+      ctrl.stop();
+      await runPromise;
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('pins presets at top of Agent Picker (Ctrl+G) and Role/Council Picker ($role), propagates effort on execution, and supports autocomplete, busy mode, CLI & REPL', async () => {
+    const dir = await makeTempDir('orc-agent-role-presets-');
+    const dbPath = path.join(dir, 'orc.db');
+    const bridge = new FakeBridge(async (req) => ({
+      text: `EXEC[${req.binding.harnessKind}:${req.binding.providerId ?? req.binding.acpAgentId}@${req.binding.model ?? 'default'} effort=${req.reasoningEffort ?? 'none'}]`,
+    }));
+
+    const app = createOrcApp({ dbPath, homeDir: dir, bridge });
+    try {
+      seedProvidersAndAcp(app);
+      app.agents.saveAgentPreset({
+        id: 'codex-high',
+        label: 'Codex Deep',
+        binding: { harnessKind: 'acp', acpAgentId: 'codex', model: 'o3' },
+        reasoningEffort: 'high',
+      });
+      app.agents.saveAgentPreset({
+        id: 'claude-low',
+        label: 'Claude Fast',
+        binding: { harnessKind: 'native', providerId: 'anthropic', model: 'claude-sonnet-4' },
+        reasoningEffort: 'low',
+      });
+
+      const term = new MemoryTerminal(132, 36);
+      const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
+      const runPromise = ctrl.run();
+
+      // 1. Ctrl+G Agent Picker lists PRESET group at the top -> Enter applies codex-high in one step
+      await ctrl.handleSubmit('$agent');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      let rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('PRESET');
+      expect(rendered).toContain('codex-high');
+      expect(rendered).toContain('claude-low');
+      const presetPos = rendered.indexOf('PRESET');
+      const builtinPos = rendered.indexOf('BUILTIN');
+      expect(presetPos).toBeGreaterThan(-1);
+      expect(builtinPos).toBeGreaterThan(presetPos);
+
+      term.sendInput('\r'); // pick top item: codex-high
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      expect(app.agents.getActiveAgentPresetId()).toBe('codex-high');
+      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+
+      // 2. $agent <presetId> direct switch & busy classification
+      await ctrl.handleSubmit('$agent claude-low');
+      expect(app.agents.getActiveAgentPresetId()).toBe('claude-low');
+      expect(app.getUiPreferences().reasoningEffort).toBe('low');
+
+      const busyPresetUse = classifyBusySubmission('$preset use codex-high');
+      expect(busyPresetUse).toEqual({ kind: 'immediate', affectsNextTurn: true });
+      const busyAgentPreset = classifyBusySubmission('$agent codex-high', {
+        presetIds: new Set(['codex-high', 'claude-low']),
+      });
+      expect(busyAgentPreset).toEqual({ kind: 'immediate', affectsNextTurn: true });
+
+      // 3. $role interactive picker: pick @explorer -> Role Binding Picker pins PRESET at very top (index 0)
+      await ctrl.handleSubmit('$role');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('explorer');
+      term.sendInput('\r'); // opens Bind @explorer picker
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Bind @explorer');
+      expect(rendered).toContain('PRESET');
+      expect(rendered).toContain('codex-high');
+      expect(rendered.indexOf('PRESET')).toBeLessThan(rendered.indexOf('DEFAULT'));
+      // Index 0 = codex-high (first preset) -> Enter immediately binds preset!
+      term.sendInput('\r');
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+
+      const explorerView = app.roles.getRoleView('explorer', app.domains.getActive());
+      expect(explorerView.effectiveLabel).toBe('acp:codex@o3 · think:high');
+
+      // Delegating to @explorer enforces hard readonly cap AND passes preset's effort='high'
+      await app.delegations.runSpecialist('explorer', 'map presets', {
+        cwd: dir,
+        permissionMode: 'auto',
+      });
+      const explorerCall = bridge.calls[bridge.calls.length - 1]!;
+      expect(explorerCall.binding.acpAgentId).toBe('codex');
+      expect(explorerCall.binding.model).toBe('o3');
+      expect(explorerCall.binding.permissionMode).toBe('readonly');
+      expect(explorerCall.reasoningEffort).toBe('high');
+
+      // 4. $role set / council commands accept preset names directly
+      await ctrl.handleSubmit('$role set oracle claude-low');
+      expect(app.roles.getRoleView('oracle', app.domains.getActive()).effectiveLabel).toBe(
+        'native:anthropic@claude-sonnet-4 · think:low',
+      );
+      await ctrl.handleSubmit('$role council master codex-high');
+      await ctrl.handleSubmit('$role council add alpha claude-low');
+      const councilView = app.roles.getRoleView('council', app.domains.getActive());
+      expect(councilView.council?.effectiveMasterLabel).toBe('acp:codex@o3 · think:high');
+      expect(councilView.council?.seats[0]?.binding.reasoningEffort).toBe('low');
+
+      // 5. Subtask assignment via preset preserves and propagates reasoningEffort on runSubtask
+      const task = app.planner.createTask({
+        domainSlug: 'personal',
+        title: 'Preset Subtask Verification',
+        problem: 'Verify subtask assigned to preset propagates effort',
+        cwd: dir,
+      });
+      app.orchestrator.addSubtask(task.code, {
+        key: 'S1',
+        title: 'Inspect with preset',
+        objective: 'Check preset propagation',
+      });
+      await ctrl.handleSubmit(`$task use ${task.code}`);
+      await ctrl.handleSubmit('$assign S1 codex-high');
+      const sub = app.store.getSubtaskByKey(task.id, 'S1');
+      expect(sub?.binding?.acpAgentId).toBe('codex');
+      expect(sub?.binding?.model).toBe('o3');
+      expect(sub?.binding?.reasoningEffort).toBe('high');
+
+      await app.orchestrator.runSubtask(task.id, 'S1', { reasoningEffort: 'low' });
+      const subCall = bridge.calls[bridge.calls.length - 1]!;
+      expect(subCall.binding.acpAgentId).toBe('codex');
+      expect(subCall.binding.model).toBe('o3');
+      // Subtask's own preset effort ('high') wins over caller default ('low')
+      expect(subCall.reasoningEffort).toBe('high');
+
+      // 6. Autocomplete suggests presets for $preset, $agent, and $role set <role>
+      const provider = new OrcAutocompleteProvider({
+        cwd: dir,
+        promptTemplates: [],
+        acpCommands: [],
+        agentPresets: [
+          { id: 'codex-high', summary: 'acp:codex@o3 · think:high', active: true },
+          { id: 'claude-low', summary: 'native:anthropic@claude-sonnet-4 · think:low' },
+        ],
+        domainSlugs: ['personal'],
+        taskCodes: [],
+        subtaskKeys: [],
+        providerIds: ['openai', 'anthropic'],
+      });
+      const presetSug = await provider.getSuggestions(['$preset '], 0, 8, { signal: new AbortController().signal });
+      expect(presetSug?.items.some((i) => i.value === 'use codex-high')).toBe(true);
+      const agentSug = await provider.getSuggestions(['$agent '], 0, 7, { signal: new AbortController().signal });
+      expect(agentSug?.items[0]?.value).toBe('codex-high');
+      const roleSetSug = await provider.getSuggestions(['$role set explorer '], 0, 19, { signal: new AbortController().signal });
+      expect(roleSetSug?.items.some((i) => i.value === 'set explorer codex-high')).toBe(true);
+
+      ctrl.stop();
+      await runPromise;
+    } finally {
+      await app.close();
+    }
+
+    // 7. CLI `orc preset` + `orc role set <role> <preset>` + `orc subtask assign ... <preset>`
+    const runCliJson = async (args: string[]): Promise<unknown> => {
+      let stdout = '';
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        stdout += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const cli = buildCli(() => createOrcApp({ dbPath, homeDir: dir, bridge }));
+        await cli.parseAsync(['node', 'orc', ...args]);
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      return JSON.parse(stdout);
+    };
+
+    const addedCli = (await runCliJson([
+      'preset',
+      'add',
+      'cli-med',
+      'native:openai@gpt-5',
+      '--effort',
+      'medium',
+      '--label',
+      'CLI Medium',
+      '--json',
+    ])) as { id: string; reasoningEffort: string };
+    expect(addedCli.id).toBe('cli-med');
+    expect(addedCli.reasoningEffort).toBe('medium');
+
+    const usedCli = (await runCliJson(['preset', 'use', 'cli-med', '--json'])) as {
+      preset: { id: string };
+    };
+    expect(usedCli.preset.id).toBe('cli-med');
+
+    const roleCli = (await runCliJson(['role', 'set', 'fixer', 'cli-med', '--json'])) as {
+      id: string;
+      effectiveLabel: string;
+    };
+    expect(roleCli.id).toBe('fixer');
+    expect(roleCli.effectiveLabel).toBe('native:openai@gpt-5 · think:medium');
+
+    // 8. Plain REPL supports $preset, $agent <preset>, and $role set <role> <preset>
+    const replApp = createOrcApp({ dbPath, homeDir: dir, bridge });
+    try {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let replOut = '';
+      output.on('data', (chunk) => {
+        replOut += String(chunk);
+      });
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        replOut += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+        return true;
+      }) as typeof process.stdout.write;
+
+      const sendLine = async (line: string) => {
+        input.write(`${line}\n`);
+        await new Promise((r) => setTimeout(r, 25));
+      };
+
+      try {
+        const replPromise = startChatRepl(replApp, { cwd: dir, input, output });
+        await new Promise((r) => setTimeout(r, 25));
+        await sendLine('$preset list');
+        await sendLine('$preset use codex-high');
+        await sendLine('$role set designer claude-low');
+        await sendLine('$exit');
+        await replPromise;
+      } finally {
+        process.stdout.write = origWrite;
+      }
+
+      expect(replOut).toContain('codex-high');
+      expect(replOut).toContain('Active preset -> codex-high');
+      expect(replApp.roles.getRoleView('designer', replApp.domains.getActive()).effectiveLabel).toBe(
+        'native:anthropic@claude-sonnet-4 · think:low',
+      );
+    } finally {
+      await replApp.close();
+    }
+  });
+});

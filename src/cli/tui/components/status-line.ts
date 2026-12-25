@@ -234,10 +234,10 @@ export class StatusLineComponent implements Component {
         compact: keyHint('^O', 'exp'),
       },
       {
-        id: 'think',
+        id: 'preset',
         priority: 8,
-        full: keyHint('Shift+Tab', 'think'),
-        compact: keyHint('S-Tab', 'think'),
+        full: keyHint('Shift+Tab', 'preset'),
+        compact: keyHint('S-Tab', 'preset'),
       },
       ...(hasActiveTask
         ? [

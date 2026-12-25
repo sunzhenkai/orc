@@ -333,12 +333,13 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or return to Main Orchestrator session (Ctrl+X)' },
 
   // Agent & Runtime
-  { name: 'agent', group: 'Agent', argumentHint: '[native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent, list harnesses, discover ACP or probe health (Ctrl+G)' },
-  { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model for the active agent (Ctrl+L)' },
-  { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 6 specialist roles & Council seats (harness+model)' },
+  { name: 'agent', group: 'Agent', argumentHint: '[<preset>|native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)' },
+  { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent (Ctrl+L)' },
+  { name: 'preset', group: 'Agent', argumentHint: '[list|use <id>|save <id>|add <id> <spec> [--effort <level>]|remove <id>|move <id> <pos>|next]', description: 'Manage or cycle agent+model+effort presets (Shift+Tab)' },
+  { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 6 specialist roles & Council seats (presets or harness+model)' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
-  { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort (Shift+Tab)' },
+  { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort' },
   { name: 'permission', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
   { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
 
@@ -539,6 +540,11 @@ export interface DynamicCompletionSources {
     readonly id: RoleId;
     readonly bindingSummary: string;
   }[];
+  readonly agentPresets?: readonly {
+    readonly id: string;
+    readonly summary: string;
+    readonly active?: boolean;
+  }[];
   readonly domainSlugs: readonly string[];
   readonly taskCodes: readonly string[];
   readonly tasks?: readonly TaskCompletionMeta[];
@@ -560,6 +566,7 @@ const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
   'output',
   'model',
   'agent',
+  'preset',
   'context',
   'prompt',
   'help',
@@ -964,20 +971,67 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'refresh', label: 'refresh', description: 'Re-probe models advertised by active ACP agent' },
       ]);
     }
+    if (cmdName === 'preset') {
+      const presets = sources.agentPresets ?? [];
+      return filterItems([
+        ...presets.map((p) => ({
+          value: `use ${p.id}`,
+          label: `use ${p.id}`,
+          description: `${p.active ? '★ ' : ''}${p.summary}`,
+        })),
+        { value: 'list', label: 'list', description: 'List saved agent+model+effort presets' },
+        { value: 'save ', label: 'save <name>', description: 'Save current agent+model+effort as a preset' },
+        { value: 'add ', label: 'add <name> <spec> --effort <level>', description: 'Add or update a preset explicitly' },
+        { value: 'next', label: 'next', description: 'Cycle to next preset (same as Shift+Tab)' },
+        ...presets.map((p) => ({
+          value: `remove ${p.id}`,
+          label: `remove ${p.id}`,
+          description: `Delete preset '${p.id}'`,
+        })),
+        ...presets.map((p) => ({
+          value: `move ${p.id} `,
+          label: `move ${p.id} <pos>`,
+          description: `Reorder preset '${p.id}' in Shift+Tab cycle`,
+        })),
+      ]);
+    }
     if (cmdName === 'role') {
+      const presets = sources.agentPresets ?? [];
+      const setRoleMatch = /^set\s+([a-z]+)\s+(.*)$/iu.exec(argPrefix);
+      if (setRoleMatch?.[1]) {
+        const targetRole = setRoleMatch[1].toLowerCase();
+        return filterItems([
+          ...presets.map((p) => ({
+            value: `set ${targetRole} ${p.id}`,
+            label: `set ${targetRole} ${p.id}`,
+            description: `Preset: ${p.summary}`,
+          })),
+          {
+            value: `set ${targetRole} inherit`,
+            label: `set ${targetRole} inherit`,
+            description: `Reset @${targetRole} to inherited default`,
+          },
+        ]);
+      }
       return filterItems([
         { value: 'list', label: 'list', description: 'List all 6 specialist roles & harness+model bindings' },
         { value: 'council', label: 'council', description: 'Manage Council master, seats & presets' },
         ...ROLE_IDS.filter((r) => r !== 'council').map((r) => ({
           value: `set ${r}`,
           label: `set ${r}`,
-          description: `Bind ${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh}) to harness:id@model`,
+          description: `Bind ${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh}) to preset or harness:id@model`,
         })),
         { value: 'reset all', label: 'reset all', description: 'Reset all role bindings to inherited defaults' },
       ]);
     }
     if (cmdName === 'agent') {
+      const presets = sources.agentPresets ?? [];
       return filterItems([
+        ...presets.map((p) => ({
+          value: p.id,
+          label: p.id,
+          description: `${p.active ? '★ ' : ''}Preset: ${p.summary}`,
+        })),
         { value: 'native', label: 'native', description: 'Switch to built-in native harness' },
         { value: 'pi', label: 'pi', description: 'Switch to pi-agent-core harness' },
         { value: 'list', label: 'list', description: 'Show configured harnesses, providers & ACP agents' },

@@ -35,11 +35,18 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       items: readonly PickerItem<T>[],
       query: string,
     ) => PickerItem<T>[],
+    initialSelectedId?: string,
   ) {
     this.filtered = [...items];
     if (initialQuery && initialQuery.trim()) {
       this.query = initialQuery.trim();
       this.refilter();
+    }
+    if (initialSelectedId) {
+      const idx = this.filtered.findIndex((item) => item.id === initialSelectedId);
+      if (idx >= 0) {
+        this.selectedIndex = idx;
+      }
     }
   }
 

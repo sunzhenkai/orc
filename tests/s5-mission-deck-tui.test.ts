@@ -136,7 +136,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
     }
   });
 
-  it('supports Shift+Tab effort cycle, Ctrl+O expand toggle, local !/!! shell, @file attach, streaming tools, /promote, Ctrl+P PlanViewer approval & /attach', async () => {
+  it('supports Shift+Tab preset cycle, Ctrl+O expand toggle, local !/!! shell, @file attach, streaming tools, /promote, Ctrl+P PlanViewer approval & /attach', async () => {
     const projectDir = await makeTempDir('orc-tui-flow-');
     await fs.writeFile(path.join(projectDir, 'note.txt'), 'token-bucket-spec-42');
 
@@ -189,17 +189,29 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
         kind: 'openai-compatible',
         baseUrl: 'https://api.example.com/v1',
         defaultModel: 'gpt-4o',
+        models: ['gpt-4o', 'gpt-4o-mini'],
         apiKey: 'unit-test-key',
       });
       app.agents.setDefaultHarnessKind('native');
+      app.agents.saveAgentPreset({
+        id: 'deep',
+        binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o' },
+        reasoningEffort: 'high',
+      });
+      app.agents.saveAgentPreset({
+        id: 'fast',
+        binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o-mini' },
+        reasoningEffort: 'low',
+      });
       app.updateUiPreferences({ workMode: 'chat' });
 
       const term = new MemoryTerminal(120, 36);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       const runPromise = ctrl.run();
 
-      // 1. Shift+Tab cycles reasoning effort: medium -> high
+      // 1. Shift+Tab cycles saved agent+model+effort presets: none -> deep (high)
       term.sendInput('\x1b[Z');
+      expect(app.agents.getActiveAgentPresetId()).toBe('deep');
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
 
       // 2. Local shell !! injects output into next chat turn

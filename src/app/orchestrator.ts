@@ -523,9 +523,11 @@ export class Orchestrator {
               reasoningEffort: roleResolution.effectiveReasoningEffort,
               systemPromptOverride: roleResolution.roleSystemPrompt,
             }
-          : options.reasoningEffort
-            ? { reasoningEffort: options.reasoningEffort }
-            : {}),
+          : resolved.binding.reasoningEffort
+            ? { reasoningEffort: resolved.binding.reasoningEffort }
+            : options.reasoningEffort
+              ? { reasoningEffort: options.reasoningEffort }
+              : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.callbacks?.onSubtaskEvent
           ? {

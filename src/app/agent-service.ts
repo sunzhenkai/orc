@@ -35,19 +35,31 @@ import {
   type SenvProviderProfile,
 } from '../adapters/senv/senv-provider-loader.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
-import type {
-  AgentBinding,
-  CreateProviderInput,
-  Domain,
-  ModelMetadataSummary,
-  PermissionMode,
-  ProviderConfig,
-  ProviderKind,
+import {
+  DEFAULT_AGENT_PRESETS_CONFIG,
+  normalizeAgentPresetId,
+  normalizeAgentPresetsConfig,
+  parseBindingSpec,
+  parsePresetReference,
+  parseReasoningEffortStrict,
+  stripBindingPermission,
+  toAgentPresetBinding,
+  type AgentBinding,
+  type AgentPreset,
+  type AgentPresetsConfig,
+  type CreateProviderInput,
+  type Domain,
+  type ModelMetadataSummary,
+  type PermissionMode,
+  type ProviderConfig,
+  type ProviderKind,
+  type ReasoningEffort,
 } from '../domain/types.js';
 
 const HARNIX_SETTINGS_KEY = 'harnix_settings';
 const ACTIVE_PROVIDER_KEY = 'active_provider_id';
 const PROVIDER_MODEL_META_KEY = 'provider_model_meta';
+const AGENT_PRESETS_KEY = 'agent_presets';
 
 export interface ResolvedExecutionConfig {
   readonly binding: AgentBinding;
@@ -694,6 +706,263 @@ export class AgentService {
     return mergeLocalAndLiveAcpModels(local, live);
   }
 
+  // ---- Agent + Model + Effort Presets ----
+
+  getAgentPresetsConfig(): AgentPresetsConfig {
+    const raw = this.store.getSetting<unknown>(AGENT_PRESETS_KEY);
+    if (!raw) return DEFAULT_AGENT_PRESETS_CONFIG;
+    return normalizeAgentPresetsConfig(raw);
+  }
+
+  private saveAgentPresetsConfig(config: AgentPresetsConfig): AgentPresetsConfig {
+    const normalized = normalizeAgentPresetsConfig(config);
+    this.store.setSetting(AGENT_PRESETS_KEY, normalized);
+    return normalized;
+  }
+
+  listAgentPresets(): readonly AgentPreset[] {
+    return this.getAgentPresetsConfig().presets;
+  }
+
+  getAgentPreset(idRaw: string): AgentPreset | undefined {
+    const cleaned = idRaw.trim().toLowerCase();
+    if (!cleaned) return undefined;
+    return this.getAgentPresetsConfig().presets.find((p) => p.id === cleaned);
+  }
+
+  getActiveAgentPresetId(): string | undefined {
+    return this.getAgentPresetsConfig().activePresetId;
+  }
+
+  setActiveAgentPresetId(idRaw: string | null): AgentPresetsConfig {
+    const config = this.getAgentPresetsConfig();
+    if (idRaw === null) {
+      return this.saveAgentPresetsConfig({ presets: config.presets });
+    }
+    const id = idRaw.trim().toLowerCase();
+    if (!config.presets.some((p) => p.id === id)) {
+      throw new Error(`Agent preset '${idRaw}' not found.`);
+    }
+    return this.saveAgentPresetsConfig({ presets: config.presets, activePresetId: id });
+  }
+
+  validatePresetUsable(preset: AgentPreset, domain?: Domain): void {
+    const targetDomain = domain ?? this.store.getActiveDomain() ?? this.store.listDomains()[0];
+    if (preset.binding.harnessKind === 'acp' && preset.binding.acpAgentId) {
+      const settings = this.getHarnixSettings();
+      const entry = settings.acp.agents[preset.binding.acpAgentId];
+      if (entry && !entry.enabled) {
+        throw new Error(`ACP agent '${preset.binding.acpAgentId}' is disabled.`);
+      }
+    }
+    if (targetDomain) {
+      this.resolveBinding({ domain: targetDomain, overrideBinding: preset.binding });
+    }
+  }
+
+  saveAgentPreset(input: {
+    readonly id: string;
+    readonly label?: string;
+    readonly binding: AgentBinding;
+    readonly reasoningEffort: ReasoningEffort;
+    readonly description?: string;
+    readonly domain?: Domain;
+    readonly skipValidation?: boolean;
+    readonly activate?: boolean;
+  }): AgentPreset {
+    const id = normalizeAgentPresetId(input.id);
+    const reasoningEffort = parseReasoningEffortStrict(input.reasoningEffort);
+    const cleanBinding = stripBindingPermission(input.binding);
+    if (cleanBinding.harnessKind === 'acp' && !cleanBinding.acpAgentId) {
+      throw new Error(`ACP preset '${id}' requires an acpAgentId.`);
+    }
+    if (cleanBinding.harnessKind !== 'acp' && !cleanBinding.providerId) {
+      throw new Error(`Preset '${id}' requires a providerId for '${cleanBinding.harnessKind}' harness.`);
+    }
+
+    const nextPreset: AgentPreset = {
+      id,
+      ...(input.label?.trim() ? { label: input.label.trim() } : {}),
+      binding: cleanBinding,
+      reasoningEffort,
+      ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+    };
+
+    if (!input.skipValidation) {
+      this.validatePresetUsable(nextPreset, input.domain);
+    }
+
+    const config = this.getAgentPresetsConfig();
+    const list = [...config.presets];
+    const existingIdx = list.findIndex((p) => p.id === id);
+    if (existingIdx >= 0) {
+      list[existingIdx] = nextPreset;
+    } else {
+      list.push(nextPreset);
+    }
+
+    this.saveAgentPresetsConfig({
+      presets: list,
+      ...(input.activate ? { activePresetId: id } : config.activePresetId ? { activePresetId: config.activePresetId } : {}),
+    });
+    return nextPreset;
+  }
+
+  removeAgentPreset(idRaw: string): { readonly removed: boolean; readonly config: AgentPresetsConfig } {
+    const id = idRaw.trim().toLowerCase();
+    const config = this.getAgentPresetsConfig();
+    const filtered = config.presets.filter((p) => p.id !== id);
+    const removed = filtered.length !== config.presets.length;
+    if (!removed) {
+      return { removed: false, config };
+    }
+    const nextConfig = this.saveAgentPresetsConfig({
+      presets: filtered,
+      ...(config.activePresetId && config.activePresetId !== id
+        ? { activePresetId: config.activePresetId }
+        : {}),
+    });
+    return { removed: true, config: nextConfig };
+  }
+
+  moveAgentPreset(idRaw: string, positionOneBased: number): AgentPresetsConfig {
+    const id = idRaw.trim().toLowerCase();
+    const config = this.getAgentPresetsConfig();
+    const fromIdx = config.presets.findIndex((p) => p.id === id);
+    if (fromIdx < 0) {
+      throw new Error(`Agent preset '${idRaw}' not found.`);
+    }
+    if (!Number.isInteger(positionOneBased) || positionOneBased < 1 || positionOneBased > config.presets.length) {
+      throw new Error(
+        `Invalid position '${positionOneBased}'. Expected an integer between 1 and ${config.presets.length}.`,
+      );
+    }
+    const list = [...config.presets];
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(positionOneBased - 1, 0, moved!);
+    return this.saveAgentPresetsConfig({
+      presets: list,
+      ...(config.activePresetId ? { activePresetId: config.activePresetId } : {}),
+    });
+  }
+
+  /**
+   * Activates a saved preset in persisted agent/provider settings and records it as activePresetId.
+   * Callers in TUI/REPL/CLI should also sync UiPreferences.reasoningEffort (and llmHarnessKind).
+   */
+  activateAgentPreset(
+    idRaw: string,
+    options?: { readonly domain?: Domain; readonly permissionMode?: PermissionMode },
+  ): { readonly preset: AgentPreset; readonly binding: AgentBinding } {
+    const preset = this.getAgentPreset(idRaw);
+    if (!preset) {
+      const known = this.listAgentPresets().map((p) => p.id).join(', ');
+      throw new Error(
+        `Agent preset '${idRaw}' not found.${known ? ` Available presets: ${known}.` : ''}`,
+      );
+    }
+    this.validatePresetUsable(preset, options?.domain);
+
+    if (preset.binding.harnessKind === 'acp') {
+      this.updateHarnixSettings({
+        defaultKind: 'acp',
+        ...(preset.binding.acpAgentId ? { acp: { defaultAgentId: preset.binding.acpAgentId } } : {}),
+      });
+    } else {
+      const provId = preset.binding.providerId;
+      if (provId) {
+        const prov = this.store.getProvider(provId);
+        if (!prov) throw new Error(`Provider '${provId}' not found.`);
+        if (!prov.enabled) throw new Error(`Provider '${provId}' is disabled.`);
+        this.store.setSetting(ACTIVE_PROVIDER_KEY, prov.id);
+        const model = preset.binding.model ?? prov.defaultModel;
+        this.updateHarnixSettings({
+          defaultKind: preset.binding.harnessKind,
+          ...(preset.binding.harnessKind === 'native'
+            ? { native: { providerInstanceId: prov.id, model } }
+            : { pi: { providerInstanceId: prov.id, model } }),
+        });
+      }
+    }
+
+    this.setActiveAgentPresetId(preset.id);
+    const binding = toAgentPresetBinding(
+      preset,
+      options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
+    );
+    return { preset, binding };
+  }
+
+  /**
+   * Resolves either a preset reference (`preset:<id>` or bare `<presetId>`) or a raw
+   * binding spec (`<native|pi|acp>:<target>[@model]`).
+   */
+  resolveBindingOrPresetSpec(
+    specRaw: string,
+    options?: {
+      readonly model?: string;
+      readonly permissionMode?: PermissionMode;
+      readonly reasoningEffort?: ReasoningEffort;
+    },
+  ): { readonly binding: AgentBinding; readonly preset?: AgentPreset } {
+    const spec = specRaw.trim();
+    const explicitPresetId = parsePresetReference(spec);
+    if (explicitPresetId !== undefined) {
+      const preset = this.getAgentPreset(explicitPresetId);
+      if (!preset) {
+        const known = this.listAgentPresets().map((p) => p.id).join(', ');
+        throw new Error(
+          `Unknown agent preset '${explicitPresetId}'.${known ? ` Available presets: ${known}.` : ' Add one via $preset add or $preset save.'}`,
+        );
+      }
+      const baseBinding = toAgentPresetBinding(
+        preset,
+        options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
+      );
+      return {
+        preset,
+        binding: {
+          ...baseBinding,
+          ...(options?.model?.trim() ? { model: options.model.trim() } : {}),
+          ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        },
+      };
+    }
+
+    if (!spec.includes(':')) {
+      const preset = this.getAgentPreset(spec);
+      if (preset) {
+        const baseBinding = toAgentPresetBinding(
+          preset,
+          options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
+        );
+        return {
+          preset,
+          binding: {
+            ...baseBinding,
+            ...(options?.model?.trim() ? { model: options.model.trim() } : {}),
+            ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          },
+        };
+      }
+      const known = this.listAgentPresets().map((p) => p.id).join(', ');
+      throw new Error(
+        `Invalid agent spec or unknown preset '${spec}'. Expected '<native|pi|acp>:<id>[@model]' or a saved preset${known ? ` (${known})` : ''}.`,
+      );
+    }
+
+    const parsed = parseBindingSpec(spec, {
+      ...(options?.model ? { model: options.model } : {}),
+      ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+    });
+    return {
+      binding: {
+        ...parsed,
+        ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      },
+    };
+  }
+
   // ---- Binding Resolution ----
 
   resolveBinding(options: {
@@ -726,6 +995,7 @@ export class AgentService {
         acpAgentId,
         ...(base?.model ? { model: base.model } : {}),
         permissionMode,
+        ...(base?.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}),
       };
       return {
         binding,
@@ -769,6 +1039,7 @@ export class AgentService {
       providerId: provider.id,
       model,
       permissionMode,
+      ...(base?.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}),
     };
     return {
       binding,

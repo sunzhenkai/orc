@@ -94,11 +94,11 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `Ctrl+R` | Focus/unfocus the right Task Sidebar (`↑↓`/`Enter` or `1-9` switch, `p` pause, `a` archive, `v` plan, `u` clear focus; falls back to quick picker on narrow terminals) |
 | `Ctrl+K` | Switch work mode (`Chat` / `Orchestrator` / `Board`) |
 | `Ctrl+B` | Open or close interactive Mission Board (`1.Tasks` / `2.Todos` / `3.Workers` / `4.Archive` — time-sorted, foldable archive with resume & sole TUI delete gate) |
-| `Ctrl+G` | Open Agent picker (`native` / `pi` / one-click auto-sync & connect local ACP agents) |
-| `Ctrl+L` | Open pure Model picker for the active agent (active Provider models or local-first ACP models) |
+| `Ctrl+G` | Open Agent picker (pinned saved presets + `native` / `pi` / one-click auto-sync & connect local ACP agents) |
+| `Ctrl+L` | Open Model picker for the active agent, immediately followed by Reasoning Effort selection |
 | `Ctrl+P` | Open 4-section Structured Plan reviewer (`[A]` approve / `[R]` revise) |
 | `Ctrl+O` | Expand or collapse thinking blocks, tool cards, shell outputs & multi-level Todo tree |
-| `Shift+Tab` | Cycle reasoning effort (`off` → `low` → `medium` → `high`, persisted) |
+| `Shift+Tab` | Cycle saved `agent + model + effort` presets in order (persisted; use `$think` for standalone effort) |
 | `Esc` | Close overlay or gracefully cancel active run (`AbortController`) |
 | `$` | Mode-aware built-in command autocomplete (merges workspace prompts & ACP commands) |
 | `/` | Universal `/skill` autocomplete (works at line start or inline) |
@@ -117,9 +117,10 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$session [list\|use <id>\|new [title]]` / `$new [title]` | Browse, resume, or start conversation sessions (replaces `$sessions` + `$use`) |
 | `$ship` · `$shape` · `$fix` · `$epic` · `$research` | Quick complexity/intent-aware task launch presets (non-blocking background dispatch in all modes): fast clear delivery (`$ship`), read-only intent & option alignment first (`$shape`, write-gated), root-cause fix + strict regression (`$fix`), formal 4-section plan approval + DAG (`$epic`, write-gated until approved), and read-only research (`$research`) |
 | `$task [list [--archived\|--all]\|show\|use [query]\|exit\|new [--preset ...] [--tier ...]\|bg [--preset ...] <prompt>\|run [query] [--bg]\|pause\|resume [query] [:: <note>]\|archive [query]\|unarchive [query]\|archives\|complete\|cancel [query]\|rename\|policy\|status\|auto [on\|off]]` | Manage, inspect, switch, run, pause, resume (including archived), archive, cancel, or rename tasks (deletion is gated to `4.Archive`; also supported inside `Ctrl+N` Task Inbox targeting the selected task) |
-| `$agent [native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
-| `$model [all\|refresh\|<id>]` | Select model for the active agent (`Ctrl+L`) |
-| `$role [list\|set <role> <spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master |
+| `$agent [<preset>\|native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent or preset, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
+| `$model [all\|refresh\|<id>]` | Select model & reasoning effort for the active agent (`Ctrl+L`) |
+| `$preset [list\|use <id>\|save <id>\|add <id> <spec> [--effort <level>]\|remove <id>\|move <id> <pos>\|next]` | Manage and switch saved `agent + model + effort` presets (`Shift+Tab`) |
+| `$role [list\|set <role> <preset\|spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master (supports pinned presets) |
 | `$council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
 | `$provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
 | `$think [off\|low\|medium\|high]` / `$permission [readonly\|ask\|auto]` / `$output [standard\|minimal]` | Switch reasoning effort, tool permission mode, and reply output mode (`standard` default vs `minimal` key facts / decisions / questions & choices) live |
@@ -138,11 +139,16 @@ orc domain list
 orc domain create oss --name "Open Source" --cwd ~/projects --agent acp:opencode
 orc domain use work
 
-# Agents & providers
+# Agents, presets & providers
 orc agent list
 orc agent discover --sync
 orc agent probe acp --acp-agent opencode
 orc agent models opencode [--live]
+orc preset add codex-high acp:codex@gpt-5 --effort high --label "Codex Deep"
+orc preset add fast native:openai@gpt-4o-mini --effort low
+orc preset list
+orc preset use codex-high
+orc preset move fast 1
 
 # Specialist roles & multi-model Council (each role is harness + model)
 orc role list

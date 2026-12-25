@@ -14,9 +14,11 @@ import {
 import { parseRoleInvocation } from '../domain/role-mentions.js';
 import { parseRoleAssignReference } from '../domain/roles.js';
 import {
+  formatAgentPresetSpec,
   formatBinding,
   formatTaskPolicyCompact,
   formatTaskPresetBadge,
+  getNextAgentPreset,
   getTaskLaunchPreset,
   isTaskLaunchPresetCommand,
   parseBindingSpec,
@@ -24,6 +26,7 @@ import {
   parsePermissionModeStrict,
   parsePlanModeStrict,
   parsePresetLaunchArgs,
+  parseReasoningEffortStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
   parseVerificationModeStrict,
@@ -31,6 +34,7 @@ import {
   type AgentBinding,
   type OutputMode,
   type PermissionMode,
+  type ReasoningEffort,
   type Subtask,
   type Task,
   type TaskArchiveFilter,
@@ -128,6 +132,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   let bindingOverride = options.binding;
   let permissionMode: PermissionMode =
     options.permissionMode ?? app.getUiPreferences().permissionMode;
+  let reasoningEffort: ReasoningEffort =
+    options.binding?.reasoningEffort ?? app.getUiPreferences().reasoningEffort;
   let outputMode: OutputMode = options.outputMode ?? app.getUiPreferences().outputMode;
 
   const rl = readline.createInterface({
@@ -230,10 +236,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $logs [key]                                   Show recent runs & events',
         '',
         fmt.bold('Harness, Roles & Agents:'),
-        '  $role [list|set <role> <spec|inherit>|reset <role|all>|council ...]  Configure 6 specialist roles & Council seats',
+        '  $preset [list|use <id>|save <id>|add <id> <spec> [--effort <lvl>]|remove <id>|move <id> <pos>|next]  Manage agent+model+effort presets',
+        '  $role [list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]  Configure 6 specialist roles & Council seats',
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
-        '  $agent <kind:id[@model]>                      Override agent+model in this REPL',
+        '  $agent <preset|kind:id[@model]>               Override agent+model (or apply preset) in this REPL',
         '  $permission [readonly|ask|auto]               Switch tool permission mode (inherited by tasks)',
         '  $output [standard|minimal]                    Switch reply output mode (default: standard)',
         '  $agents                                       Show harnix engines, providers & ACP agents',
@@ -1368,12 +1375,15 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             );
             continue;
           }
-          const nextBinding = spec === 'inherit' ? null : parseBindingSpec(spec);
+          const nextBinding =
+            spec.toLowerCase() === 'inherit'
+              ? null
+              : app.agents.resolveBindingOrPresetSpec(spec).binding;
           const updated = app.orchestrator.assignSubtask(
             activeTask.id,
             key,
             nextBinding,
-            ...(spec === 'inherit' ? [{ roleId: null }] : []),
+            ...(spec.toLowerCase() === 'inherit' ? [{ roleId: null }] : []),
           );
           process.stdout.write(
             `${fmt.green(`Assigned ${updated.key}`)} -> ${formatBinding(updated.binding)}\n\n`,
@@ -1529,10 +1539,141 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           continue;
         }
 
+        if (trimmed === '$preset' || trimmed === '$presets' || trimmed.startsWith('$preset ')) {
+          const tokens = trimmed.split(/\s+/u).slice(1);
+          const sub = (tokens[0] ?? 'list').toLowerCase();
+          if (sub === 'list' || sub === 'ls') {
+            const presets = app.agents.listAgentPresets();
+            const activeId = app.agents.getActiveAgentPresetId();
+            if (presets.length === 0) {
+              process.stdout.write(`${fmt.dim('(No presets saved — use $preset save <name> or $preset add <name> <spec> --effort <level>)')}\n\n`);
+            } else {
+              process.stdout.write(
+                `${renderTable(
+                  ['#', 'Preset', 'Agent + Model + Effort', 'Label'],
+                  presets.map((p, idx) => [
+                    String(idx + 1),
+                    `${p.id === activeId ? '* ' : '  '}${p.id}`,
+                    formatAgentPresetSpec(p),
+                    p.label ?? '-',
+                  ]),
+                )}\n\n`,
+              );
+            }
+          } else if (sub === 'next' || sub === 'cycle') {
+            const presets = app.agents.listAgentPresets();
+            const next = getNextAgentPreset(presets, app.agents.getActiveAgentPresetId());
+            if (!next) {
+              process.stdout.write(`${fmt.yellow('No presets saved yet.')}\n\n`);
+            } else {
+              const activated = app.agents.activateAgentPreset(next.id, { domain, permissionMode });
+              bindingOverride = activated.binding;
+              reasoningEffort = next.reasoningEffort;
+              app.updateUiPreferences({
+                reasoningEffort,
+                ...(next.binding.harnessKind !== 'acp' ? { llmHarnessKind: next.binding.harnessKind } : {}),
+              });
+              process.stdout.write(
+                `${fmt.green(`Active preset -> ${next.id}`)} (${formatAgentPresetSpec(next)})\n\n`,
+              );
+            }
+          } else if (sub === 'use' && tokens[1]) {
+            const activated = app.agents.activateAgentPreset(tokens[1], { domain, permissionMode });
+            bindingOverride = activated.binding;
+            reasoningEffort = activated.preset.reasoningEffort;
+            app.updateUiPreferences({
+              reasoningEffort,
+              ...(activated.preset.binding.harnessKind !== 'acp'
+                ? { llmHarnessKind: activated.preset.binding.harnessKind }
+                : {}),
+            });
+            process.stdout.write(
+              `${fmt.green(`Active preset -> ${activated.preset.id}`)} (${formatAgentPresetSpec(activated.preset)})\n\n`,
+            );
+          } else if (sub === 'save' && tokens[1]) {
+            const resolved = app.agents.resolveBinding({
+              domain,
+              ...(chatSession.binding ? { sessionBinding: chatSession.binding } : {}),
+              ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+              permissionModeOverride: permissionMode,
+            });
+            const saved = app.agents.saveAgentPreset({
+              id: tokens[1],
+              binding: resolved.binding,
+              reasoningEffort,
+              domain,
+              activate: true,
+            });
+            process.stdout.write(
+              `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}\n\n`,
+            );
+          } else if ((sub === 'add' || sub === 'set') && tokens[1] && tokens[2]) {
+            const effortIdx = tokens.indexOf('--effort');
+            const effort =
+              effortIdx >= 0 && tokens[effortIdx + 1]
+                ? parseReasoningEffortStrict(tokens[effortIdx + 1]!)
+                : reasoningEffort;
+            const parsed = parseBindingSpec(tokens[2]);
+            const saved = app.agents.saveAgentPreset({
+              id: tokens[1],
+              binding: parsed,
+              reasoningEffort: effort,
+              domain,
+            });
+            process.stdout.write(
+              `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}\n\n`,
+            );
+          } else if ((sub === 'remove' || sub === 'rm' || sub === 'del') && tokens[1]) {
+            const res = app.agents.removeAgentPreset(tokens[1]);
+            process.stdout.write(
+              `${res.removed ? fmt.green(`Removed preset '${tokens[1]}'`) : fmt.yellow(`Preset '${tokens[1]}' not found`)}\n\n`,
+            );
+          } else if ((sub === 'move' || sub === 'mv') && tokens[1] && tokens[2]) {
+            const updated = app.agents.moveAgentPreset(tokens[1], Number.parseInt(tokens[2], 10));
+            process.stdout.write(
+              `${fmt.green(`Reordered presets -> ${updated.presets.map((p, idx) => `${idx + 1}.${p.id}`).join('  ')}`)}\n\n`,
+            );
+          } else {
+            const direct = app.agents.getAgentPreset(sub);
+            if (direct && tokens.length === 1) {
+              const activated = app.agents.activateAgentPreset(direct.id, { domain, permissionMode });
+              bindingOverride = activated.binding;
+              reasoningEffort = direct.reasoningEffort;
+              app.updateUiPreferences({
+                reasoningEffort,
+                ...(direct.binding.harnessKind !== 'acp' ? { llmHarnessKind: direct.binding.harnessKind } : {}),
+              });
+              process.stdout.write(
+                `${fmt.green(`Active preset -> ${direct.id}`)} (${formatAgentPresetSpec(direct)})\n\n`,
+              );
+            } else {
+              process.stdout.write(
+                `${fmt.yellow('Usage: $preset [list | use <id> | save <id> | add <id> <spec> [--effort <level>] | remove <id> | move <id> <pos> | next]')}\n\n`,
+              );
+            }
+          }
+          continue;
+        }
+
         if (trimmed.startsWith('$agent ')) {
           const spec = trimmed.slice(7).trim();
-          bindingOverride = parseBindingSpec(spec, { permissionMode });
-          process.stdout.write(`${fmt.green(`Agent override set to ${formatBinding(bindingOverride)}`)}\n\n`);
+          const resolved = app.agents.resolveBindingOrPresetSpec(spec, { permissionMode });
+          bindingOverride = resolved.binding;
+          if (resolved.preset) {
+            app.agents.activateAgentPreset(resolved.preset.id, { domain, permissionMode });
+            reasoningEffort = resolved.preset.reasoningEffort;
+            app.updateUiPreferences({
+              reasoningEffort,
+              ...(resolved.preset.binding.harnessKind !== 'acp'
+                ? { llmHarnessKind: resolved.preset.binding.harnessKind }
+                : {}),
+            });
+            process.stdout.write(
+              `${fmt.green(`Active preset -> ${resolved.preset.id}`)} (${formatAgentPresetSpec(resolved.preset)})\n\n`,
+            );
+          } else {
+            process.stdout.write(`${fmt.green(`Agent override set to ${formatBinding(bindingOverride)}`)}\n\n`);
+          }
           continue;
         }
 
@@ -1600,8 +1741,17 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               )}\n\n`,
             );
           } else if (sub === 'set' && tokens[1] && tokens[2]) {
+            const effortIdx = tokens.indexOf('--effort');
+            const effort =
+              effortIdx >= 0 && tokens[effortIdx + 1]
+                ? parseReasoningEffortStrict(tokens[effortIdx + 1]!)
+                : undefined;
             const binding =
-              tokens[2].toLowerCase() === 'inherit' ? null : parseBindingSpec(tokens[2]);
+              tokens[2].toLowerCase() === 'inherit'
+                ? null
+                : app.agents.resolveBindingOrPresetSpec(tokens[2], {
+                    ...(effort ? { reasoningEffort: effort } : {}),
+                  }).binding;
             const updated = app.roles.setRoleBinding(tokens[1], binding, { domain });
             process.stdout.write(`${fmt.green(`Role @${updated.id} -> ${updated.effectiveLabel}`)}\n\n`);
           } else if (sub === 'reset' && tokens[1]) {
@@ -1615,13 +1765,16 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           } else if (sub === 'council') {
             const action = (tokens[1] ?? 'list').toLowerCase();
             if (action === 'master' && tokens[2]) {
-              const binding = tokens[2].toLowerCase() === 'inherit' ? null : parseBindingSpec(tokens[2]);
+              const binding =
+                tokens[2].toLowerCase() === 'inherit'
+                  ? null
+                  : app.agents.resolveBindingOrPresetSpec(tokens[2]).binding;
               const updated = app.roles.setCouncilMaster(binding, { domain });
               process.stdout.write(
                 `${fmt.green(`Council master -> ${updated.council?.effectiveMasterLabel ?? 'default'}`)}\n\n`,
               );
             } else if ((action === 'add' || action === 'add-seat') && tokens[2] && tokens[3]) {
-              const binding = parseBindingSpec(tokens[3]);
+              const binding = app.agents.resolveBindingOrPresetSpec(tokens[3]).binding;
               app.roles.setCouncilSeat(tokens[2], binding, { domain });
               process.stdout.write(
                 `${fmt.green(`Added Council seat [${tokens[2]}] -> ${formatBinding(binding)}`)}\n\n`,
@@ -1749,6 +1902,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             ? app.orchestrator.chatWithSubtask(activeTask.id, attachedSubtask.key, trimmed, {
                 ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                 permissionMode,
+                reasoningEffort,
                 outputMode,
                 onEvent: renderer.onEvent,
                 onAskPermission,
@@ -1758,6 +1912,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 input: trimmed,
                 ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                 permissionMode,
+                reasoningEffort,
                 outputMode,
                 onEvent: renderer.onEvent,
                 onAskPermission,
