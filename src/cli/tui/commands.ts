@@ -369,6 +369,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['orchestrator', 'subtask'] },
 
   // Workspace & System
+  { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Init workspace (.tmp/.worktrees) or manage orc config & runtime via internal MCP' },
   { name: 'context', group: 'System', argumentHint: '[list|on|off]', description: 'Inspect or toggle auto-loaded workspace context files & skills' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', description: 'Run workspace, credentials, ACP binary & skill collision diagnostics' },
@@ -558,6 +559,7 @@ export interface DynamicCompletionSources {
 }
 
 const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
+  'orc',
   'task',
   'board',
   'sidebar',
@@ -944,6 +946,34 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return filterItems([
         { value: 'standard', label: 'standard', description: '标准模式：保持当前完整正常输出（默认）' },
         { value: 'minimal', label: 'minimal', description: '极简模式：只说关键事实、结论与决策、问题，并给出选择' },
+      ]);
+    }
+    if (cmdName === 'orc') {
+      return filterItems([
+        {
+          value: 'init',
+          label: 'init',
+          description: 'Initialize workspace (.tmp/ & .worktrees/, prompt for .gitignore in git repo)',
+          autoSubmitOnConfirm: true,
+        } as OrcAutocompleteItem,
+        {
+          value: 'init --gitignore',
+          label: 'init --gitignore',
+          description: 'Initialize workspace and add .tmp/ & .worktrees/ to .gitignore',
+          autoSubmitOnConfirm: true,
+        } as OrcAutocompleteItem,
+        {
+          value: 'init --no-gitignore',
+          label: 'init --no-gitignore',
+          description: 'Initialize workspace without modifying .gitignore',
+          autoSubmitOnConfirm: true,
+        } as OrcAutocompleteItem,
+        {
+          value: 'config',
+          label: 'config',
+          description: 'Show current orc configuration snapshot',
+          autoSubmitOnConfirm: true,
+        } as OrcAutocompleteItem,
       ]);
     }
     if (cmdName === 'context') {

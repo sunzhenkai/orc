@@ -39,6 +39,7 @@ const IGNORED_DIRS = new Set([
   '.next',
   '.turbo',
   '.cache',
+  '.worktrees',
   'worktrees',
 ]);
 
@@ -857,4 +858,296 @@ export async function resolveAtFileReferences(
 
   const augmentedInput = `${input}\n\n${attachmentBlocks.join('\n\n')}`;
   return { references, warnings, augmentedInput };
+}
+
+export const WORKSPACE_INIT_DIRS = [
+  { name: '.tmp', purpose: 'temporary files & scratch outputs' },
+  { name: '.worktrees', purpose: 'isolated git worktrees' },
+] as const;
+
+export interface WorkspaceInitDirInspection {
+  readonly name: '.tmp' | '.worktrees';
+  readonly purpose: string;
+  readonly fullPath: string;
+  readonly gitignoreEntry: string;
+  readonly exists: boolean;
+  readonly isFileConflict: boolean;
+}
+
+export interface WorkspaceInitInspection {
+  readonly cwd: string;
+  readonly isGitRepo: boolean;
+  readonly gitRoot?: string;
+  readonly gitignorePath?: string;
+  readonly directories: readonly WorkspaceInitDirInspection[];
+  readonly missingGitignoreEntries: readonly string[];
+}
+
+export interface WorkspaceInitDirOutcome {
+  readonly name: '.tmp' | '.worktrees';
+  readonly purpose: string;
+  readonly fullPath: string;
+  readonly status: 'created' | 'already_exists' | 'would_create';
+}
+
+export interface WorkspaceInitResult {
+  readonly cwd: string;
+  readonly dryRun: boolean;
+  readonly isGitRepo: boolean;
+  readonly gitRoot?: string;
+  readonly gitignorePath?: string;
+  readonly directories: readonly WorkspaceInitDirOutcome[];
+  readonly gitignoreStatus:
+    | 'not_git_repo'
+    | 'already_ignored'
+    | 'updated'
+    | 'skipped'
+    | 'would_update';
+  readonly addedGitignoreEntries: readonly string[];
+  readonly missingGitignoreEntries: readonly string[];
+}
+
+function toPosixRelative(fromDir: string, toDir: string): string {
+  const rel = path.relative(fromDir, toDir).split(path.sep).join('/');
+  return rel.replace(/^\.\/+/u, '').replace(/\/+$/u, '');
+}
+
+function normalizeGitignoreLine(rawLine: string): string | undefined {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) return undefined;
+  return trimmed;
+}
+
+function isDirIgnoredByGitignore(
+  gitignoreLines: ReadonlySet<string>,
+  dirName: string,
+  relEntryWithoutSlash: string,
+): boolean {
+  const candidates = new Set<string>([
+    dirName,
+    `${dirName}/`,
+    `/${dirName}`,
+    `/${dirName}/`,
+    `**/${dirName}`,
+    `**/${dirName}/`,
+    relEntryWithoutSlash,
+    `${relEntryWithoutSlash}/`,
+    `/${relEntryWithoutSlash}`,
+    `/${relEntryWithoutSlash}/`,
+  ]);
+  for (const cand of candidates) {
+    if (gitignoreLines.has(cand)) return true;
+  }
+  return false;
+}
+
+async function readGitignoreLineSet(gitignorePath: string): Promise<{
+  readonly exists: boolean;
+  readonly raw: string;
+  readonly lines: Set<string>;
+}> {
+  try {
+    const raw = await fs.readFile(gitignorePath, 'utf8');
+    const lines = new Set<string>();
+    for (const line of raw.split(/\r?\n/u)) {
+      const normalized = normalizeGitignoreLine(line);
+      if (normalized) lines.add(normalized);
+    }
+    return { exists: true, raw, lines };
+  } catch {
+    return { exists: false, raw: '', lines: new Set<string>() };
+  }
+}
+
+/**
+ * Inspects `.tmp` / `.worktrees` readiness and enclosing git `.gitignore` coverage without mutating disk.
+ */
+export async function inspectWorkspaceInit(cwd: string): Promise<WorkspaceInitInspection> {
+  const resolvedCwd = path.resolve(cwd);
+  const gitRoot = await findEnclosingGitRoot(resolvedCwd);
+  const isGitRepo = Boolean(gitRoot);
+  const gitignorePath = gitRoot ? path.join(gitRoot, '.gitignore') : undefined;
+  const gitignoreData = gitignorePath ? await readGitignoreLineSet(gitignorePath) : undefined;
+
+  const directories: WorkspaceInitDirInspection[] = [];
+  const missingGitignoreEntries: string[] = [];
+
+  for (const spec of WORKSPACE_INIT_DIRS) {
+    const fullPath = path.join(resolvedCwd, spec.name);
+    let exists = false;
+    let isFileConflict = false;
+    try {
+      const stat = await fs.stat(fullPath);
+      exists = stat.isDirectory();
+      isFileConflict = !stat.isDirectory();
+    } catch {
+      exists = false;
+    }
+
+    const relFromGitRoot = gitRoot ? toPosixRelative(gitRoot, fullPath) : spec.name;
+    const relNormalized = relFromGitRoot || spec.name;
+    const gitignoreEntry = `${relNormalized}/`;
+
+    if (
+      isGitRepo &&
+      gitignoreData &&
+      !isDirIgnoredByGitignore(gitignoreData.lines, spec.name, relNormalized)
+    ) {
+      missingGitignoreEntries.push(gitignoreEntry);
+    }
+
+    directories.push({
+      name: spec.name,
+      purpose: spec.purpose,
+      fullPath,
+      gitignoreEntry,
+      exists,
+      isFileConflict,
+    });
+  }
+
+  return {
+    cwd: resolvedCwd,
+    isGitRepo,
+    ...(gitRoot ? { gitRoot } : {}),
+    ...(gitignorePath ? { gitignorePath } : {}),
+    directories,
+    missingGitignoreEntries,
+  };
+}
+
+/**
+ * Initializes a workspace by creating `.tmp/` and `.worktrees/` directories, and (when inside
+ * a git repository and `addToGitignore !== false`) idempotently adding them to `.gitignore`.
+ */
+export async function initWorkspace(
+  cwd: string,
+  options?: {
+    /** Whether to append missing `.tmp/` / `.worktrees/` entries into `.gitignore` when inside a git repo (default: true). */
+    readonly addToGitignore?: boolean;
+    /** Inspect and report planned changes without creating directories or modifying `.gitignore`. */
+    readonly dryRun?: boolean;
+  },
+): Promise<WorkspaceInitResult> {
+  const dryRun = Boolean(options?.dryRun);
+  const addToGitignore = options?.addToGitignore !== false;
+  const inspection = await inspectWorkspaceInit(cwd);
+
+  for (const dir of inspection.directories) {
+    if (dir.isFileConflict) {
+      throw new Error(
+        `Cannot initialize workspace: '${dir.fullPath}' already exists and is not a directory.`,
+      );
+    }
+  }
+
+  const directories: WorkspaceInitDirOutcome[] = [];
+  for (const dir of inspection.directories) {
+    if (dir.exists) {
+      directories.push({
+        name: dir.name,
+        purpose: dir.purpose,
+        fullPath: dir.fullPath,
+        status: 'already_exists',
+      });
+    } else if (dryRun) {
+      directories.push({
+        name: dir.name,
+        purpose: dir.purpose,
+        fullPath: dir.fullPath,
+        status: 'would_create',
+      });
+    } else {
+      await fs.mkdir(dir.fullPath, { recursive: true });
+      directories.push({
+        name: dir.name,
+        purpose: dir.purpose,
+        fullPath: dir.fullPath,
+        status: 'created',
+      });
+    }
+  }
+
+  if (!inspection.isGitRepo || !inspection.gitignorePath) {
+    return {
+      cwd: inspection.cwd,
+      dryRun,
+      isGitRepo: false,
+      directories,
+      gitignoreStatus: 'not_git_repo',
+      addedGitignoreEntries: [],
+      missingGitignoreEntries: [],
+    };
+  }
+
+  if (inspection.missingGitignoreEntries.length === 0) {
+    return {
+      cwd: inspection.cwd,
+      dryRun,
+      isGitRepo: true,
+      ...(inspection.gitRoot ? { gitRoot: inspection.gitRoot } : {}),
+      gitignorePath: inspection.gitignorePath,
+      directories,
+      gitignoreStatus: 'already_ignored',
+      addedGitignoreEntries: [],
+      missingGitignoreEntries: [],
+    };
+  }
+
+  if (!addToGitignore) {
+    return {
+      cwd: inspection.cwd,
+      dryRun,
+      isGitRepo: true,
+      ...(inspection.gitRoot ? { gitRoot: inspection.gitRoot } : {}),
+      gitignorePath: inspection.gitignorePath,
+      directories,
+      gitignoreStatus: 'skipped',
+      addedGitignoreEntries: [],
+      missingGitignoreEntries: inspection.missingGitignoreEntries,
+    };
+  }
+
+  if (dryRun) {
+    return {
+      cwd: inspection.cwd,
+      dryRun: true,
+      isGitRepo: true,
+      ...(inspection.gitRoot ? { gitRoot: inspection.gitRoot } : {}),
+      gitignorePath: inspection.gitignorePath,
+      directories,
+      gitignoreStatus: 'would_update',
+      addedGitignoreEntries: [],
+      missingGitignoreEntries: inspection.missingGitignoreEntries,
+    };
+  }
+
+  const existing = await readGitignoreLineSet(inspection.gitignorePath);
+  const eol = existing.raw.includes('\r\n') ? '\r\n' : '\n';
+  const blockLines = [
+    '# orc workspace temporary directories',
+    ...inspection.missingGitignoreEntries,
+  ];
+  const block = blockLines.join(eol);
+  let nextContent: string;
+  if (!existing.exists || existing.raw.length === 0) {
+    nextContent = `${block}${eol}`;
+  } else {
+    const needsLeadingNewline = !existing.raw.endsWith('\n') && !existing.raw.endsWith('\r');
+    const separator = needsLeadingNewline ? `${eol}${eol}` : existing.raw.endsWith(`${eol}${eol}`) ? '' : eol;
+    nextContent = `${existing.raw}${separator}${block}${eol}`;
+  }
+  await fs.writeFile(inspection.gitignorePath, nextContent, 'utf8');
+
+  return {
+    cwd: inspection.cwd,
+    dryRun: false,
+    isGitRepo: true,
+    ...(inspection.gitRoot ? { gitRoot: inspection.gitRoot } : {}),
+    gitignorePath: inspection.gitignorePath,
+    directories,
+    gitignoreStatus: 'updated',
+    addedGitignoreEntries: inspection.missingGitignoreEntries,
+    missingGitignoreEntries: [],
+  };
 }
