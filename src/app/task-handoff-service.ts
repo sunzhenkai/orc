@@ -6,10 +6,12 @@ import {
   type Subtask,
   type Task,
   type TaskCheckpoint,
+  type TaskExecutionPolicy,
   type TaskHandoffDeliveryState,
   type TaskHandoffOutcome,
   type TaskHandoffSummarySource,
   type TaskHandoffView,
+  type TaskPhaseGate,
   type TaskQuickAction,
   type TaskStatus,
   type TaskTransitionActor,
@@ -378,6 +380,7 @@ function normalizeContextualReplyActions(
 export function buildQuickActionsForHandoff(args: {
   readonly taskStatus: TaskStatus;
   readonly outcome: TaskHandoffOutcome;
+  readonly phaseGate?: TaskPhaseGate;
   readonly contextualReplies?: readonly TaskQuickAction[];
 }): TaskQuickAction[] {
   const contextual = (args.contextualReplies ?? [])
@@ -485,6 +488,8 @@ export function buildQuickActionsForHandoff(args: {
   }
 
   const hasRecReply = contextual.some((r) => r.recommended);
+  const awaitingIntentConfirm =
+    args.taskStatus === 'exploring' && args.phaseGate === 'intent_confirm';
   return [
     ...contextual,
     {
@@ -492,13 +497,18 @@ export function buildQuickActionsForHandoff(args: {
       label: '验收完成',
       kind: 'complete',
       description: '确认验收并将任务标为 completed',
-      ...(!hasRecReply && contextual.length === 0 ? { recommended: true } : {}),
+      ...(!hasRecReply && contextual.length === 0 && !awaitingIntentConfirm
+        ? { recommended: true }
+        : {}),
     },
     {
       id: 'open',
       label: '进任务',
       kind: 'inspect',
       description: '切入任务完整会话查看全貌',
+      ...(!hasRecReply && contextual.length === 0 && awaitingIntentConfirm
+        ? { recommended: true }
+        : {}),
     },
     {
       id: 'ack',
@@ -683,10 +693,20 @@ function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
   if (task.status === 'plan_ready') {
     return '方案已就绪（任务未结束）：可在主会话用 $do 进任务审批，或按 Ctrl+N 直接对话。';
   }
+  if (task.status === 'exploring' && task.policy.phaseGate === 'intent_confirm') {
+    return '意图与方案待确认（工作区写门禁已锁定）：可在主会话用 $do 选方案拍板，或按 Ctrl+N 补充背景继续对齐。';
+  }
+  if (task.status === 'exploring' && task.policy.phaseGate === 'plan_approval') {
+    return '方案探查中（审批前工作区已锁定）：可在 Ctrl+N 补充约束，或等待 4 段方案就绪后审批。';
+  }
   return '本轮对话已结束（任务尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。';
 }
 
-export function formatOutcomeLabelZh(outcome: TaskHandoffOutcome, taskStatus: Task['status']): string {
+export function formatOutcomeLabelZh(
+  outcome: TaskHandoffOutcome,
+  taskStatus: Task['status'],
+  policy?: Partial<TaskExecutionPolicy>,
+): string {
   switch (outcome) {
     case 'completed':
       return '已完成';
@@ -696,6 +716,10 @@ export function formatOutcomeLabelZh(outcome: TaskHandoffOutcome, taskStatus: Ta
       return '已阻塞';
     default:
       if (taskStatus === 'plan_ready') return '方案待审';
+      if (taskStatus === 'exploring') {
+        if (policy?.phaseGate === 'intent_confirm') return '意图待对齐';
+        return '探查中·待确认';
+      }
       if (taskStatus === 'paused') return '本轮暂停·待续';
       if (taskStatus === 'cancelled') return '已取消';
       return '本轮结束·待处置';
@@ -963,6 +987,7 @@ export class TaskHandoffService {
     const quickActions = buildQuickActionsForHandoff({
       taskStatus: task.status,
       outcome,
+      ...(task.policy.phaseGate ? { phaseGate: task.policy.phaseGate } : {}),
       contextualReplies,
     });
 
@@ -1153,7 +1178,7 @@ export class TaskHandoffService {
     const sourceBlocks: string[] = [
       `任务：${task.code} — ${task.title}`,
       `原始目标：${clipText(task.problem, 400)}`,
-      `当前状态：${task.status}（结局分类：${formatOutcomeLabelZh(outcome, task.status)}）`,
+      `当前状态：${task.status}（结局分类：${formatOutcomeLabelZh(outcome, task.status, task.policy)}）`,
     ];
     if (input.error?.trim()) {
       sourceBlocks.push(`报错信息：${clipText(input.error.trim(), 500)}`);
@@ -1242,6 +1267,7 @@ export class TaskHandoffService {
       const quickActions = buildQuickActionsForHandoff({
         taskStatus: task.status,
         outcome,
+        ...(task.policy.phaseGate ? { phaseGate: task.policy.phaseGate } : {}),
         contextualReplies,
       });
 

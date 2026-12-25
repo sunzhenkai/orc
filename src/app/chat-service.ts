@@ -12,8 +12,11 @@ import {
   type OutputMode,
 } from '../domain/output-mode.js';
 import {
+  buildAcpTurnPhaseGateDirective,
   DEFAULT_UI_PREFERENCES,
+  isTaskWorkspaceWriteGated,
   normalizePermissionMode,
+  resolveEffectivePhaseGate,
   type AgentBinding,
   type Domain,
   type PermissionMode,
@@ -21,6 +24,7 @@ import {
   type Session,
   type StoredMessage,
   type Task,
+  type TaskPhaseGate,
   type UiPreferences,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
@@ -103,6 +107,7 @@ export function storedMessagesToHistory(messages: readonly StoredMessage[]): Har
 
 export class ChatService {
   private readonly lastAppliedOutputModeBySession = new Map<string, OutputMode>();
+  private readonly lastAppliedPhaseGateBySession = new Map<string, TaskPhaseGate>();
   private taskTracker: TaskTrackerService | undefined;
 
   constructor(
@@ -417,9 +422,45 @@ export class ChatService {
       resolved.binding.harnessKind === 'acp' &&
       (priorMessages.length > 0 || Boolean(session.acpSessionId));
     const previousAcpOutputMode = this.lastAppliedOutputModeBySession.get(session.id);
-    const effectiveModelInput = isContinuingAcpSession
+
+    const resolveLiveTaskPhaseGate = (): TaskPhaseGate => {
+      const liveId = turnTracker?.getActiveTaskId() ?? resolvedTaskId;
+      if (!liveId) return 'none';
+      const liveTask = this.store.getTaskById(liveId);
+      if (!liveTask) return 'none';
+      const plan = this.store.getTaskPlan(liveTask.id, liveTask.activePlanVersion ?? undefined);
+      return resolveEffectivePhaseGate(liveTask, { hasApprovedPlan: plan?.status === 'approved' });
+    };
+
+    const isWorkspaceReadOnly =
+      effectiveAgentMode === 'orchestrator'
+        ? () => {
+            const liveId = turnTracker?.getActiveTaskId() ?? resolvedTaskId;
+            if (!liveId) return false;
+            const liveTask = this.store.getTaskById(liveId);
+            if (!liveTask) return false;
+            const plan = this.store.getTaskPlan(
+              liveTask.id,
+              liveTask.activePlanVersion ?? undefined,
+            );
+            return isTaskWorkspaceWriteGated(liveTask, {
+              hasApprovedPlan: plan?.status === 'approved',
+            });
+          }
+        : undefined;
+
+    const currentPhaseGate = resolveLiveTaskPhaseGate();
+    const previousAcpPhaseGate = this.lastAppliedPhaseGateBySession.get(session.id);
+    const acpPhaseGateDirective = isContinuingAcpSession
+      ? buildAcpTurnPhaseGateDirective(currentPhaseGate, previousAcpPhaseGate)
+      : undefined;
+
+    let effectiveModelInput = isContinuingAcpSession
       ? applyAcpTurnOutputModeDirective(modelInput, effectiveOutputMode, previousAcpOutputMode)
       : modelInput;
+    if (acpPhaseGateDirective) {
+      effectiveModelInput = `${acpPhaseGateDirective}\n\n${effectiveModelInput}`;
+    }
 
     let liveAcpSessionId: string | undefined = session.acpSessionId;
     let streamedText = '';
@@ -453,6 +494,7 @@ export class ChatService {
                 resolveToolTierFromMap(toolName, pluginBundle.toolTierByName),
             }
           : {}),
+        ...(isWorkspaceReadOnly ? { isWorkspaceReadOnly } : {}),
         ...(options.mcpServers && options.mcpServers.length > 0
           ? { mcpServers: options.mcpServers }
           : {}),
@@ -506,6 +548,7 @@ export class ChatService {
 
       if (resolved.binding.harnessKind === 'acp') {
         this.lastAppliedOutputModeBySession.set(session.id, effectiveOutputMode);
+        this.lastAppliedPhaseGateBySession.set(session.id, resolveLiveTaskPhaseGate());
         if (resolved.binding.acpAgentId && response.acpModels) {
           this.agents.recordLiveAcpModels(resolved.binding.acpAgentId, response.acpModels);
         }

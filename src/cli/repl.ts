@@ -16,10 +16,14 @@ import { parseRoleAssignReference } from '../domain/roles.js';
 import {
   formatBinding,
   formatTaskPolicyCompact,
+  formatTaskPresetBadge,
+  getTaskLaunchPreset,
+  isTaskLaunchPresetCommand,
   parseBindingSpec,
   parseExecutionModeStrict,
   parsePermissionModeStrict,
   parsePlanModeStrict,
+  parsePresetLaunchArgs,
   parseTaskStatusStrict,
   parseTaskTierStrict,
   parseVerificationModeStrict,
@@ -31,6 +35,7 @@ import {
   type Task,
   type TaskArchiveFilter,
   type TaskExecutionPolicyPatch,
+  type TaskPreset,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, renderTable } from './render.js';
 import {
@@ -200,6 +205,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $promote [title]                              Promote current chat into a structured task',
         '',
         fmt.bold('Task & Structured Planning:'),
+        '  $ship <goal>                                  Quick launch: clear lightweight task (direct ship)',
+        '  $shape <idea>                                 Quick launch: clarify intent & options first (write-gated)',
+        '  $fix <symptom>                                Quick launch: root-cause diagnosis before fix + strict verify',
+        '  $epic <goal>                                  Quick launch: formal 4-section plan approval + DAG workers',
+        '  $research <topic>                             Quick launch: read-only investigation & findings report',
         '  $task [list|show|use|exit|new|run|pause|resume|reply|complete|ack|inbox|digest|cancel|rm|prune|rename|policy|status|auto]',
         '  $archive|$pause|$resume|$complete|$cancel|$rename|$show|$policy|$status|$ack  Current-task shorthands (active task context)',
         '  $inbox                                        List pending human-readable background task reports',
@@ -999,6 +1009,45 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           const shSpace = trimmed.indexOf(' ');
           const shCmd = (shSpace >= 0 ? trimmed.slice(1, shSpace) : trimmed.slice(1)).toLowerCase();
           const shRest = shSpace >= 0 ? trimmed.slice(shSpace + 1).trim() : '';
+          if (isTaskLaunchPresetCommand(shCmd)) {
+            const preset: TaskPreset = shCmd;
+            const spec = getTaskLaunchPreset(preset);
+            const parsed = parsePresetLaunchArgs(shRest);
+            if (!parsed) {
+              process.stdout.write(`${fmt.yellow(spec.usage)}\n${fmt.dim(spec.description)}\n\n`);
+              continue;
+            }
+            const renderer = createStreamRenderer({
+              ...(options.showThinking ? { showThinking: true } : {}),
+            });
+            const handle = app.backgroundTasks.dispatchTaskTurn({
+              domainSlug: domain.slug,
+              preset,
+              title: parsed.title,
+              problem: parsed.problem,
+              input: parsed.prompt,
+              displayInput: parsed.prompt,
+              ...(options.cwd ? { cwd: options.cwd } : {}),
+              permissionMode,
+              outputMode,
+              ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+              onEvent: (ev) => renderer.onEvent(ev),
+              onAskPermission,
+            });
+            activeTask = handle.task;
+            attachedSubtask = undefined;
+            const badge = formatTaskPresetBadge(handle.task.policy, handle.task.status) ?? preset;
+            process.stdout.write(
+              `${fmt.green(`Launched $${preset} task ${handle.task.code}`)} [${badge} · ${handle.task.tier} · ${formatTaskPolicyCompact(handle.task.policy)}]: ${handle.task.title}\n`,
+            );
+            const finalTask = await withWorking(() => handle.promise);
+            renderer.flush();
+            activeTask = finalTask;
+            process.stdout.write(
+              `\n${fmt.dim(`Task ${finalTask.code} -> ${finalTask.status}`)}\n\n`,
+            );
+            continue;
+          }
           if (isTaskContextShorthandCommand(shCmd)) {
             if (!activeTask) {
               process.stdout.write(

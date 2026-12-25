@@ -1,5 +1,11 @@
 import { matchesKey, type Component, type Focusable } from '@mariozechner/pi-tui';
-import type { PermissionMode, Task, TaskHandoffView, TaskTier } from '../../../domain/types.js';
+import {
+  formatTaskPresetBadge,
+  type PermissionMode,
+  type Task,
+  type TaskHandoffView,
+  type TaskTier,
+} from '../../../domain/types.js';
 import {
   formatTaskStatusIcon,
   resolveTaskVisualState,
@@ -482,6 +488,8 @@ export class TaskSidebarComponent implements Component, Focusable {
                 ? ` · sub ${focusedRow.completedSubtasks}/${focusedRow.totalSubtasks}`
                 : '';
             const permPart = t.permissionMode ? ` · ${t.permissionMode}` : '';
+            const presetLabel = formatTaskPresetBadge(t.policy, t.status);
+            const presetPart = presetLabel ? ` · ${presetLabel}` : '';
             const stageLabel = focusedRow.latestCheckpoint
               ? sanitizeInlineText(focusedRow.latestCheckpoint.stage)
               : '';
@@ -516,22 +524,24 @@ export class TaskSidebarComponent implements Component, Focusable {
               const qPart = live.queuedCount > 0 ? ` · +${live.queuedCount}q` : '';
               styledDetail = palette.running(`${livePrefix} ${liveDur}${activity}${qPart}`);
             } else if (pendingHandoff) {
-              styledDetail = palette.bold(
-                palette.task(`✦ 待处置(${t.status}) · c 消化 · y 完结`),
-              );
+              const pendingText =
+                t.status === 'exploring' && t.policy.phaseGate === 'intent_confirm'
+                  ? `✦ ${presetLabel ?? '待对齐'} · c 消化 · Ctrl+N`
+                  : `✦ 待处置(${presetLabel ?? t.status}) · c 消化 · y 完结`;
+              styledDetail = palette.bold(palette.task(pendingText));
             } else if (visualState === 'blocked') {
               const blocker = focusedRow.latestCheckpoint?.blockers[0]
                 ? ` · ${sanitizeInlineText(focusedRow.latestCheckpoint.blockers[0])}`
                 : '';
               styledDetail = palette.bold(palette.stuck(`! blocked${blocker}${subPart}`));
             } else if (visualState === 'failed') {
-              styledDetail = palette.err(`✗ failed${subPart}${permPart}`);
+              styledDetail = palette.err(`✗ failed${presetPart}${subPart}${permPart}`);
             } else if (visualState === 'plan_ready') {
-              styledDetail = palette.warn(`◆ plan_ready · Ctrl+P${permPart}`);
+              styledDetail = palette.warn(`◆ plan_ready${presetPart} · Ctrl+P${permPart}`);
             } else if (visualState === 'verifying') {
-              styledDetail = palette.chat(`◎ verifying${subPart}${permPart}`);
+              styledDetail = palette.chat(`◎ verifying${presetPart}${subPart}${permPart}`);
             } else {
-              styledDetail = palette.subtle(`${t.status}${subPart}${permPart}${chkPart}`);
+              styledDetail = palette.subtle(`${t.status}${presetPart}${subPart}${permPart}${chkPart}`);
             }
             lines.push(fitWidth(styledDetail, innerWidth));
           }

@@ -12,6 +12,8 @@ import {
   parseExecutionModeStrict,
   parsePermissionModeStrict,
   parsePlanModeStrict,
+  parseTaskPhaseGateStrict,
+  parseTaskPresetStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
   parseVerificationModeStrict,
@@ -20,6 +22,7 @@ import {
   type ProviderKind,
   type ReasoningEffort,
   type TaskArchiveFilter,
+  type TaskExecutionPolicy,
   type TaskExecutionPolicyPatch,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
@@ -898,11 +901,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Create a new structured task')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('-p, --problem <text>', 'Detailed problem statement (defaults to title)')
+    .option('--preset <preset>', 'Task launch preset: ship | shape | fix | epic | research')
     .option('--tier <tier>', 'Preset tier label & default policy: simple | medium | complex')
     .option('--plan-mode <mode>', 'Plan policy override: none | light | formal')
     .option('--exec-mode <mode>', 'Execution policy override: direct | dag')
     .option('--verify-mode <mode>', 'Verification policy override: quick | strict')
     .option('--require-explore', 'Require/enable reconnaissance phase')
+    .option('--phase-gate <gate>', 'Workspace write gate: none | intent_confirm | plan_approval | readonly_only')
     .option('--permission <mode>', 'Permission mode: readonly | ask | auto (defaults to current preference)')
     .option('--cwd <dir>', 'Working directory')
     .option('-a, --agent <spec>', 'Orchestrator agent binding (<native|pi|acp>:<id>[@model])')
@@ -916,20 +921,23 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
+        const preset = opts.preset ? parseTaskPresetStrict(String(opts.preset)) : undefined;
         const tier = opts.tier ? parseTaskTierStrict(String(opts.tier)) : undefined;
-        const policyPatch: Partial<TaskExecutionPolicyPatch> = {
+        const policyPatch: Partial<TaskExecutionPolicy> = {
           ...(opts.planMode ? { planMode: parsePlanModeStrict(String(opts.planMode)) } : {}),
           ...(opts.execMode ? { executionMode: parseExecutionModeStrict(String(opts.execMode)) } : {}),
           ...(opts.verifyMode
             ? { verificationMode: parseVerificationModeStrict(String(opts.verifyMode)) }
             : {}),
           ...(opts.requireExplore ? { requireExplore: true } : {}),
+          ...(opts.phaseGate ? { phaseGate: parseTaskPhaseGateStrict(String(opts.phaseGate)) } : {}),
         };
         const hasPolicy = Object.keys(policyPatch).length > 0;
         const task = app.planner.createTask({
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           title,
           problem: opts.problem ?? title,
+          ...(preset ? { preset } : {}),
           ...(tier ? { tier } : {}),
           ...(hasPolicy ? { policy: policyPatch } : {}),
           ...(permissionMode ? { permissionMode } : {}),
@@ -1033,17 +1041,20 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   taskCmd
     .command('policy <taskRef>')
     .description('Dynamically adjust a task tier preset or execution policy dimensions mid-flight')
+    .option('--preset <preset>', 'Task launch preset: ship | shape | fix | epic | research')
     .option('--tier <tier>', 'Preset tier: simple | medium | complex')
     .option('--plan-mode <mode>', 'Plan mode: none | light | formal')
     .option('--exec-mode <mode>', 'Execution mode: direct | dag')
     .option('--verify-mode <mode>', 'Verification mode: quick | strict')
     .option('--require-explore', 'Enable reconnaissance phase')
     .option('--no-require-explore', 'Disable reconnaissance phase')
+    .option('--phase-gate <gate>', 'Workspace write gate: none | intent_confirm | plan_approval | readonly_only')
     .option('-r, --reason <text>', 'Reason for adjusting policy')
     .option('--json', 'Output JSON')
     .action(async (taskRef: string, opts) => {
       await withApp(async (app) => {
         const patch: TaskExecutionPolicyPatch = {
+          ...(opts.preset ? { preset: parseTaskPresetStrict(String(opts.preset)) } : {}),
           ...(opts.tier ? { tier: parseTaskTierStrict(String(opts.tier)) } : {}),
           ...(opts.planMode ? { planMode: parsePlanModeStrict(String(opts.planMode)) } : {}),
           ...(opts.execMode ? { executionMode: parseExecutionModeStrict(String(opts.execMode)) } : {}),
@@ -1053,6 +1064,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.requireExplore !== undefined
             ? { requireExplore: Boolean(opts.requireExplore) }
             : {}),
+          ...(opts.phaseGate ? { phaseGate: parseTaskPhaseGateStrict(String(opts.phaseGate)) } : {}),
         };
         const updated = app.planner.updateTaskPolicy(taskRef, patch, {
           ...(opts.reason ? { reason: String(opts.reason) } : {}),
