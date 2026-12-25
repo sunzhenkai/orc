@@ -80,6 +80,7 @@ import {
   formatTaskPolicyCompact,
   formatTaskPresetBadge,
   getTaskLaunchPreset,
+  isTaskWorkspaceWriteGated,
   parseBindingSpec,
   parsePresetLaunchArgs,
   parsePresetReference,
@@ -689,6 +690,8 @@ export class OrcTuiController {
   private injectWorkspaceContext: boolean;
   private expandDetails: boolean;
   private ipcServer: OrcIpcServer | undefined;
+  private ipcServerStartPromise: Promise<OrcIpcServer> | undefined;
+  private ipcClosePromise: Promise<void> | undefined;
   private activeBoardOverlay: BoardOverlayComponent | undefined;
   private activeInboxOverlay: TaskInboxOverlayComponent | undefined;
 
@@ -2547,6 +2550,7 @@ export class OrcTuiController {
 
   private setPermissionMode(mode: PermissionMode): void {
     this.permissionMode = mode;
+    this.ipcServer?.clearSessionAllowedTiers();
     this.app.updateUiPreferences({ permissionMode: mode });
     if (this.bindingOverride) {
       this.bindingOverride = {
@@ -4551,83 +4555,122 @@ export class OrcTuiController {
 
   // ---- Mode Switcher, Board Overlay & Live Process Control ----
 
-  private async ensureIpcServer(): Promise<OrcIpcServer> {
-    if (!this.ipcServer) {
-      const resolveScopedPrompt = (scope?: IpcContextScope): InteractivePermissionPrompt => {
-        if (scope?.taskId || scope?.taskCode) {
-          const scopedTask = scope.taskId
-            ? this.app.store.getTaskById(scope.taskId)
-            : this.app.store.getTaskByRef(scope.taskCode!);
-          if (scopedTask) {
-            return this.createPermissionPrompt({
-              taskId: scopedTask.id,
-              taskCode: scopedTask.code,
-              taskTitle: scopedTask.title,
-            });
-          }
-        }
-        return this.createPermissionPrompt(
-          this.activeTask
-            ? {
-                taskId: this.activeTask.id,
-                taskCode: this.activeTask.code,
-                taskTitle: this.activeTask.title,
-              }
-            : undefined,
-        );
-      };
+  private isTaskWriteGatedById(taskId: string | undefined): boolean {
+    if (!taskId) return false;
+    const liveTask = this.app.store.getTaskById(taskId);
+    if (!liveTask) return false;
+    const plan = this.app.store.getTaskPlan(liveTask.id, liveTask.activePlanVersion ?? undefined);
+    return isTaskWorkspaceWriteGated(liveTask, {
+      hasApprovedPlan: plan?.status === 'approved',
+    });
+  }
 
-      this.ipcServer = new OrcIpcServer({
-        registry: this.app.plugins,
-        getContext: (scope?: IpcContextScope) => {
+  private async ensureIpcServer(): Promise<OrcIpcServer> {
+    if (this.ipcServer?.url) return this.ipcServer;
+    if (this.ipcServerStartPromise) return this.ipcServerStartPromise;
+
+    const startPromise = (async (): Promise<OrcIpcServer> => {
+      if (!this.ipcServer) {
+        const resolveScopedPrompt = (scope?: IpcContextScope): InteractivePermissionPrompt => {
           if (scope?.taskId || scope?.taskCode) {
             const scopedTask = scope.taskId
               ? this.app.store.getTaskById(scope.taskId)
               : this.app.store.getTaskByRef(scope.taskCode!);
             if (scopedTask) {
-              const scopedDomain = this.app.store.getDomainById(scopedTask.domainId) ?? this.domain;
-              const baseCtrl = this.buildProcessControlPort();
-              const bgProcessControl: OrcProcessControlPort = {
-                ...baseCtrl,
-                selectTask: () => this.refreshUi(),
-                switchMode: () => this.refreshUi(),
-              };
-              return {
-                mode: 'orchestrator',
-                domainId: scopedDomain.id,
-                domainSlug: scopedDomain.slug,
-                sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
+              return this.createPermissionPrompt({
                 taskId: scopedTask.id,
                 taskCode: scopedTask.code,
-                cwd: scopedTask.cwd,
-                permissionMode: scopedTask.permissionMode ?? this.permissionMode,
-                outputMode: this.outputMode,
-                processControl: bgProcessControl,
-                onAskPermission: resolveScopedPrompt(scope),
-              };
+                taskTitle: scopedTask.title,
+              });
             }
           }
-          return {
-            mode: this.currentAgentMode(),
-            domainId: this.domain.id,
-            domainSlug: this.domain.slug,
-            sessionId: scope?.sessionId ?? this.currentSessionId(),
-            ...(this.activeTask ? { taskId: this.activeTask.id, taskCode: this.activeTask.code } : {}),
-            ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
-            cwd: this.currentCwd(),
-            permissionMode: this.permissionMode,
-            outputMode: this.outputMode,
-            processControl: this.buildProcessControlPort(),
-            onAskPermission: resolveScopedPrompt(scope),
-          };
-        },
-        onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
-      });
+          return this.createPermissionPrompt(
+            this.activeTask
+              ? {
+                  taskId: this.activeTask.id,
+                  taskCode: this.activeTask.code,
+                  taskTitle: this.activeTask.title,
+                }
+              : undefined,
+          );
+        };
+
+        this.ipcServer = new OrcIpcServer({
+          registry: this.app.plugins,
+          getContext: (scope?: IpcContextScope) => {
+            if (scope?.taskId || scope?.taskCode) {
+              const scopedTask = scope.taskId
+                ? this.app.store.getTaskById(scope.taskId)
+                : this.app.store.getTaskByRef(scope.taskCode!);
+              if (scopedTask) {
+                const scopedDomain =
+                  this.app.store.getDomainById(scopedTask.domainId) ?? this.domain;
+                const baseCtrl = this.buildProcessControlPort();
+                const bgProcessControl: OrcProcessControlPort = {
+                  ...baseCtrl,
+                  selectTask: () => this.refreshUi(),
+                  switchMode: () => this.refreshUi(),
+                };
+                return {
+                  mode: 'orchestrator',
+                  domainId: scopedDomain.id,
+                  domainSlug: scopedDomain.slug,
+                  sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
+                  taskId: scopedTask.id,
+                  taskCode: scopedTask.code,
+                  cwd: scopedTask.cwd,
+                  permissionMode: scopedTask.permissionMode ?? this.permissionMode,
+                  outputMode: this.outputMode,
+                  processControl: bgProcessControl,
+                  onAskPermission: resolveScopedPrompt(scope),
+                };
+              }
+            }
+            return {
+              mode: this.currentAgentMode(),
+              domainId: this.domain.id,
+              domainSlug: this.domain.slug,
+              sessionId: scope?.sessionId ?? this.currentSessionId(),
+              ...(this.activeTask
+                ? { taskId: this.activeTask.id, taskCode: this.activeTask.code }
+                : {}),
+              ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
+              cwd: this.currentCwd(),
+              permissionMode: this.permissionMode,
+              outputMode: this.outputMode,
+              processControl: this.buildProcessControlPort(),
+              onAskPermission: resolveScopedPrompt(scope),
+            };
+          },
+          onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
+          isWorkspaceReadOnly: (scope?: IpcContextScope) => {
+            const targetId =
+              scope?.taskId ??
+              (scope?.taskCode ? this.app.store.getTaskByRef(scope.taskCode)?.id : undefined) ??
+              this.activeTask?.id;
+            return this.isTaskWriteGatedById(targetId);
+          },
+        });
+      }
+      const server = this.ipcServer;
+      if (!server.url) {
+        await server.start();
+      }
+      if (this.closed) {
+        this.ipcClosePromise = server.close().catch(() => {});
+        if (this.ipcServer === server) this.ipcServer = undefined;
+      }
+      return server;
+    })();
+
+    this.ipcServerStartPromise = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (this.ipcServerStartPromise === startPromise) {
+        this.ipcServerStartPromise = undefined;
+      }
     }
-    if (!this.ipcServer.url) {
-      await this.ipcServer.start();
-    }
-    return this.ipcServer;
   }
 
   private buildProcessControlPort(): OrcProcessControlPort {
@@ -7831,13 +7874,19 @@ export class OrcTuiController {
       const onEvent = this.attachStreamToFeedItem(feedItem);
       const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
+      const activeTaskIdForSpecialist = this.activeTask?.id;
       const res = await this.app.delegations.runSpecialist(roleId, prompt, {
         domainSlug: this.domain.slug,
         cwd: this.currentCwd(),
         parentSessionId: this.currentSessionId(),
         persistToSessionId: this.currentSessionId(),
         displayInput,
-        ...(this.activeTask ? { taskId: this.activeTask.id } : {}),
+        ...(activeTaskIdForSpecialist
+          ? {
+              taskId: activeTaskIdForSpecialist,
+              isWorkspaceReadOnly: () => this.isTaskWriteGatedById(activeTaskIdForSpecialist),
+            }
+          : {}),
         mode: 'direct',
         permissionMode: this.permissionMode,
         reasoningEffort: this.reasoningEffort,
@@ -10780,6 +10829,9 @@ export class OrcTuiController {
       void this.refreshWorkspaceAndDiagnostics();
     });
     await (this.herdrReleasePromise ?? this.herdr.release());
+    if (this.ipcClosePromise) {
+      await this.ipcClosePromise;
+    }
   }
 
   stop(): void {
@@ -10809,8 +10861,10 @@ export class OrcTuiController {
       this.spinnerTimer = undefined;
     }
     if (this.ipcServer) {
-      void this.ipcServer.close();
+      const srv = this.ipcServer;
       this.ipcServer = undefined;
+      this.ipcServerStartPromise = undefined;
+      this.ipcClosePromise = srv.close().catch(() => {});
     }
     this.setMouseTrackingEnabled(false);
     this.tui.terminal.setProgress(false);

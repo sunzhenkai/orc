@@ -102,6 +102,7 @@ export interface RunSpecialistOptions {
   readonly overrideBinding?: AgentBinding;
   readonly extraSystemPrompt?: string;
   readonly injectWorkspaceContext?: boolean;
+  readonly isWorkspaceReadOnly?: () => boolean;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
@@ -142,6 +143,7 @@ export interface RunCouncilOptions extends CouncilCallbacks {
   readonly reasoningEffort?: ReasoningEffort;
   readonly outputMode?: OutputMode;
   readonly injectWorkspaceContext?: boolean;
+  readonly isWorkspaceReadOnly?: () => boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -409,6 +411,9 @@ export class DelegationService {
             ? { readonlyAllowedRoots: prepared.readonlyAllowedRoots }
             : {}),
           reasoningEffort: resolved.effectiveReasoningEffort,
+          ...(options.isWorkspaceReadOnly
+            ? { isWorkspaceReadOnly: options.isWorkspaceReadOnly }
+            : {}),
           ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.onEvent ? { onEvent: options.onEvent } : {}),
@@ -688,21 +693,42 @@ export class DelegationService {
         }),
       );
 
-      const seatResults: CouncilSeatResult[] = seatSettled.map((settled, idx) => {
-        if (settled.status === 'fulfilled') return settled.value;
-        const entry = plan.seats[idx]!;
+      const preFailedSeatResults: CouncilSeatResult[] = (plan.failedSeats ?? []).map((f) => {
+        allWarnings.push(`Council seat [${f.seat.name}] skipped (${f.error})`);
         return {
-          name: entry.seat.name,
-          ...(entry.seat.focus ? { focus: entry.seat.focus } : {}),
-          bindingLabel: entry.bindingLabel,
-          agentRef: entry.resolved.agentRef,
-          ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
-          status: options.signal?.aborted ? 'cancelled' : 'failed',
-          error: settled.reason instanceof Error ? settled.reason.message : String(settled.reason),
+          name: f.seat.name,
+          ...(f.seat.focus ? { focus: f.seat.focus } : {}),
+          bindingLabel: f.bindingLabel,
+          agentRef:
+            f.seat.binding.harnessKind === 'acp'
+              ? `acp:${f.seat.binding.acpAgentId ?? 'unknown'}`
+              : `${f.seat.binding.harnessKind}:${f.seat.binding.providerId ?? 'unknown'}`,
+          ...(f.seat.binding.model ? { model: f.seat.binding.model } : {}),
+          status: 'failed',
+          error: f.error,
           durationMs: 0,
           warnings: [],
         };
       });
+
+      const seatResults: CouncilSeatResult[] = [
+        ...preFailedSeatResults,
+        ...seatSettled.map((settled, idx): CouncilSeatResult => {
+          if (settled.status === 'fulfilled') return settled.value;
+          const entry = plan.seats[idx]!;
+          return {
+            name: entry.seat.name,
+            ...(entry.seat.focus ? { focus: entry.seat.focus } : {}),
+            bindingLabel: entry.bindingLabel,
+            agentRef: entry.resolved.agentRef,
+            ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
+            status: options.signal?.aborted ? 'cancelled' : 'failed',
+            error: settled.reason instanceof Error ? settled.reason.message : String(settled.reason),
+            durationMs: 0,
+            warnings: [],
+          };
+        }),
+      ];
 
       for (const s of seatResults) {
         allWarnings.push(...s.warnings);
@@ -851,6 +877,29 @@ export class DelegationService {
         allWarnings.push(...masterRes.warnings);
       } catch (err) {
         if (options.signal?.aborted) {
+          const abortMsg = err instanceof Error ? err.message : 'Council synthesis cancelled.';
+          const payload: CouncilRunPayload = {
+            preset: plan.preset,
+            masterLabel: plan.master.bindingLabel,
+            masterAgentRef: plan.master.resolved.agentRef,
+            ...(plan.master.resolved.binding.model
+              ? { masterModel: plan.master.resolved.binding.model }
+              : {}),
+            masterStatus: 'failed',
+            masterError: abortMsg,
+            seats: seatResults,
+          };
+          this.store.updateRoleDelegation(delegationId, {
+            status: 'cancelled',
+            councilPayload: payload,
+            error: abortMsg,
+            durationMs: Date.now() - startedAt,
+            finishedAt: new Date().toISOString(),
+          });
+          if (trackedRun) {
+            this.store.finishRun(trackedRun.id, { status: 'cancelled', error: abortMsg });
+          }
+          options.onStateChanged?.();
           throw err;
         }
         masterStatus = 'fallback_raw';

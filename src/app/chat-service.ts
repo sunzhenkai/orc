@@ -425,10 +425,13 @@ export class ChatService {
 
     const outputModeSystemPrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
 
+    const pluginsReachable =
+      resolved.binding.harnessKind !== 'acp' ||
+      Boolean(options.mcpServers && options.mcpServers.length > 0);
     const systemPromptParts = [
       domain.systemPrompt,
       workspaceSystemPrompt,
-      pluginBundle?.systemPrompt,
+      pluginsReachable ? pluginBundle?.systemPrompt : undefined,
       options.systemPromptOverride,
       outputModeSystemPrompt,
     ].filter((s): s is string => Boolean(s && s.trim()));
