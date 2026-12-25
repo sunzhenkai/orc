@@ -726,11 +726,11 @@ function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
   if (task.status === 'plan_ready') {
     return '方案已就绪（任务未结束）：可在主会话用 $do 进任务审批，或按 Ctrl+N 直接对话。';
   }
-  if (task.status === 'exploring' && task.policy.phaseGate === 'intent_confirm') {
-    return '意图与方案待确认（工作区写门禁已锁定）：可在主会话用 $do 选方案拍板，或按 Ctrl+N 补充背景继续对齐。';
-  }
   if (task.status === 'exploring' && task.policy.phaseGate === 'plan_approval') {
     return '方案探查中（审批前工作区已锁定）：可在 Ctrl+N 补充约束，或等待 4 段方案就绪后审批。';
+  }
+  if (task.status === 'exploring' && task.policy.preset === 'shape') {
+    return '意图与方案待确认：可在主会话用 $do 选方案拍板，或按 Ctrl+N 补充背景继续对齐。';
   }
   return '本轮对话已结束（任务尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。';
 }
@@ -750,8 +750,8 @@ export function formatOutcomeLabelZh(
     default:
       if (taskStatus === 'plan_ready') return '方案待审';
       if (taskStatus === 'exploring') {
-        if (policy?.phaseGate === 'intent_confirm') return '意图待对齐';
         if (policy?.phaseGate === 'plan_approval') return '探查中·待出方案';
+        if (policy?.preset === 'shape') return '意图待对齐';
         return '探查中·待确认';
       }
       if (taskStatus === 'paused') return '本轮暂停·待续';

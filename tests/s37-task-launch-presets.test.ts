@@ -19,7 +19,9 @@ import {
   formatTaskPolicyCompact,
   formatTaskPresetBadge,
   isTaskWorkspaceWriteGated,
+  normalizeStoredTaskPolicy,
   parsePresetLaunchArgs,
+  parseTaskPhaseGateStrict,
   resolvePresetLaunchConfig,
   TASK_LAUNCH_PRESETS,
 } from '../src/domain/types.js';
@@ -140,18 +142,36 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
 
     const shape = resolvePresetLaunchConfig('shape');
     expect(shape.tier).toBe('medium');
-    expect(shape.policy.phaseGate).toBe('intent_confirm');
+    expect(shape.policy.phaseGate).toBeUndefined();
     expect(shape.policy.requireExplore).toBe(true);
-    expect(formatTaskPolicyCompact(shape.policy)).toBe('light/direct/strict+explore+intent-gate');
+    expect(formatTaskPolicyCompact(shape.policy)).toBe('light/direct/strict+explore');
     expect(formatTaskPresetBadge(shape.policy, 'exploring')).toBe('shape·待对齐');
+    expect(formatTaskPresetBadge(shape.policy, 'running')).toBe('shape');
 
-    // intent_confirm blocks draft/exploring -> running until unlocked
+    // $shape no longer enforces a mechanical intent_confirm lock — direct exploring -> running works once aligned
     const shapeRunEval = evaluateTaskTransition(
       { status: 'exploring', tier: shape.tier, policy: shape.policy },
       'running',
     );
-    expect(shapeRunEval.allowed).toBe(false);
-    expect(shapeRunEval.reason).toContain('intent_confirm');
+    expect(shapeRunEval.allowed).toBe(true);
+    expect(isTaskWorkspaceWriteGated({ status: 'exploring', policy: shape.policy })).toBe(false);
+
+    // Legacy stored SQLite policy_json containing retired 'intent_confirm' normalizes cleanly to unlocked
+    const legacyShapePolicy = normalizeStoredTaskPolicy(
+      {
+        planMode: 'light',
+        executionMode: 'direct',
+        verificationMode: 'strict',
+        requireExplore: true,
+        preset: 'shape',
+        phaseGate: 'intent_confirm',
+      },
+      'medium',
+    );
+    expect(legacyShapePolicy.phaseGate).toBeUndefined();
+    expect(isTaskWorkspaceWriteGated({ status: 'exploring', policy: legacyShapePolicy })).toBe(false);
+    expect(formatTaskPresetBadge(legacyShapePolicy, 'exploring')).toBe('shape·待对齐');
+    expect(() => parseTaskPhaseGateStrict('intent_confirm')).toThrow(/none, plan_approval, readonly_only/u);
 
     const shapeRail = buildDynamicStageRail(
       { status: 'exploring', policy: shape.policy },
@@ -358,10 +378,8 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
       if (req.input.includes('选 1：配置文件')) {
         const updateTool = req.extraTools?.find((t) => t.name === 'orch_update_task_policy');
         const transitionTool = req.extraTools?.find((t) => t.name === 'orch_transition_task');
-        expect(req.isWorkspaceReadOnly?.()).toBe(true);
-        await updateTool!.execute({ phaseGate: 'none', tier: 'simple', reason: 'User confirmed option 1' });
-        // Same-turn dynamic unlock!
         expect(req.isWorkspaceReadOnly?.()).toBe(false);
+        await updateTool!.execute({ tier: 'simple', reason: 'User confirmed option 1' });
         await transitionTool!.execute({ toStatus: 'running', reason: 'Start implementing option 1' });
         return { text: '已按方案 1 完成实施并通过测试。' };
       }
@@ -388,8 +406,8 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
       expect(captured[0]!.gatedBefore).toBe(false);
       expect(captured[0]!.req.systemPrompt).toContain('Task Launch Preset: $ship');
 
-      // 2. $shape starts in exploring with write gate locked, produces awaiting_action handoff with [1]/[2] choices,
-      // and unlocks mid-turn on Turn 2 when user confirms option 1
+      // 2. $shape starts in exploring without mechanical write gate, produces awaiting_action handoff with [1]/[2] choices,
+      // and flows directly into running on Turn 2 when user confirms option 1 without $policy gate=none ceremony
       const shapeHandle = app.backgroundTasks.dispatchTaskTurn({
         preset: 'shape',
         title: '实现灰度开关',
@@ -398,11 +416,11 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
         cwd: dir,
       });
       expect(shapeHandle.task.status).toBe('exploring');
-      expect(shapeHandle.task.policy.phaseGate).toBe('intent_confirm');
+      expect(shapeHandle.task.policy.phaseGate).toBeUndefined();
       const shapeAfterT1 = await shapeHandle.promise;
       expect(shapeAfterT1.status).toBe('exploring');
-      expect(captured[1]!.gatedBefore).toBe(true);
-      expect(captured[1]!.req.systemPrompt).toContain('phaseGate=intent_confirm');
+      expect(captured[1]!.gatedBefore).toBe(false);
+      expect(captured[1]!.req.systemPrompt).toContain('Task Launch Preset: $shape');
 
       const shapeHandoff = app.handoffs.getLatestForTask(shapeAfterT1.id);
       expect(shapeHandoff?.outcome).toBe('awaiting_action');
@@ -469,6 +487,36 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
       });
       expect(completedResearch.status).toBe('completed');
 
+      // Legacy SQLite row containing retired phaseGate='intent_confirm' reads cleanly as unlocked
+      const legacyRowTask = app.planner.createTask({
+        title: '存量 intent_confirm 兼容测试',
+        problem: '验证旧 DB 记录读取自动归一化',
+        preset: 'shape',
+        cwd: dir,
+      });
+      const rawDb = (
+        app.store as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): void } } }
+      ).db;
+      rawDb
+        .prepare('UPDATE tasks SET status = ?, policy_json = ? WHERE id = ?')
+        .run(
+          'exploring',
+          JSON.stringify({
+            planMode: 'light',
+            executionMode: 'direct',
+            verificationMode: 'strict',
+            requireExplore: true,
+            preset: 'shape',
+            phaseGate: 'intent_confirm',
+          }),
+          legacyRowTask.id,
+        );
+      const reloadedLegacy = app.planner.getTask(legacyRowTask.id);
+      expect(reloadedLegacy.policy.phaseGate).toBeUndefined();
+      expect(reloadedLegacy.policy.preset).toBe('shape');
+      expect(isTaskWorkspaceWriteGated(reloadedLegacy)).toBe(false);
+      expect(app.planner.getAllowedNextStatuses(reloadedLegacy.id)).toContain('running');
+
       // 6. Continuing ACP session receives phase-gate unlock turn directive
       const acpTask = app.planner.createTask({
         title: 'ACP 门禁切换测试',
@@ -502,9 +550,9 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
           },
         });
         const t = acpApp.planner.createTask({
-          title: 'ACP shape task',
-          problem: 'ACP shape task',
-          preset: 'shape',
+          title: 'ACP research task',
+          problem: 'ACP research task',
+          preset: 'research',
           cwd: dir,
           binding: acpBinding,
         });
@@ -526,7 +574,7 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
           overrideBinding: acpBinding,
         });
         expect(turn1Inputs[0]).toBe('先看下代码');
-        expect(turn1Inputs[1]).toContain('[Task Phase Gate Unlocked: intent_confirm -> none]');
+        expect(turn1Inputs[1]).toContain('[Task Phase Gate Unlocked: readonly_only -> none]');
         expect(turn1Inputs[1]).toContain('按方案 1 执行');
         // Persisted user message stays clean without non-persisted directive
         const msgs = acpApp.chat.listMessages(t.orchestratorSessionId);
@@ -568,8 +616,11 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
       }
 
       const policyGateSug = await ac.getSuggestions(['$policy gate='], 0, 13, { signal });
-      expect((policyGateSug?.items ?? []).map((i) => i.label)).toContain('gate=none');
-      expect((policyGateSug?.items ?? []).map((i) => i.label)).toContain('gate=intent_confirm');
+      const gateLabels = (policyGateSug?.items ?? []).map((i) => i.label);
+      expect(gateLabels).toContain('gate=none');
+      expect(gateLabels).toContain('gate=plan_approval');
+      expect(gateLabels).toContain('gate=readonly_only');
+      expect(gateLabels).not.toContain('gate=intent_confirm');
     }
 
     expect(parseTaskPolicyArguments('preset=shape gate=none explore=false confirmed')).toEqual({
@@ -610,20 +661,21 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
       expect(tasksAfterShip[0]!.tier).toBe('simple');
       expect(tasksAfterShip[0]!.title).toBe('修复按钮文案');
 
-      // $shape from Chat mode still dispatches non-blocking background task with intent_confirm gate
+      // $shape from Chat mode still dispatches non-blocking background task in exploring without write gate
       await handleSlash('$switch chat');
       await handleSlash('$shape 重做首页布局');
       await waitFor(() => app.backgroundTasks.getRunningCount() === 0);
       const shapeTask = app.planner.listTasks('personal').find((t) => t.policy.preset === 'shape');
       expect(shapeTask).toBeDefined();
       expect(shapeTask!.status).toBe('exploring');
-      expect(shapeTask!.policy.phaseGate).toBe('intent_confirm');
+      expect(shapeTask!.policy.phaseGate).toBeUndefined();
 
-      // Focus shapeTask and verify MissionStrip & TaskSidebar render compact preset badge
+      // Focus shapeTask and verify MissionStrip & TaskSidebar render compact preset badge without $policy gate=none ceremony
       await handleSlash(`$task use ${shapeTask!.code}`);
       const stripText = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
       expect(stripText).toContain('[shape·待对齐]');
       expect(stripText).toContain('意图与方案待对齐');
+      expect(stripText).not.toContain('$policy gate=none');
       const sidebarText = stripAnsi(ctrl.taskSidebar.render(34).join('\n'));
       expect(sidebarText).toContain('shape·待对齐');
 
@@ -653,10 +705,10 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
       const createTool = tools.find((t) => t.name === 'orch_create_task')!;
       const createRes = JSON.parse(
         (await createTool.execute({ title: '插件建单', problem: '验证 preset', preset: 'shape' })).content,
-      ) as { ok: boolean; task: { code: string; policy: { preset: string; phaseGate: string } } };
+      ) as { ok: boolean; task: { code: string; policy: { preset: string; phaseGate?: string } } };
       expect(createRes.ok).toBe(true);
       expect(createRes.task.policy.preset).toBe('shape');
-      expect(createRes.task.policy.phaseGate).toBe('intent_confirm');
+      expect(createRes.task.policy.phaseGate).toBeUndefined();
 
       const dispatchTool = tools.find((t) => t.name === 'orch_dispatch_task')!;
       const dispatchRes = JSON.parse(
@@ -720,10 +772,10 @@ describe('Slice 37: Task Launch Presets ($ship / $shape / $fix / $epic / $resear
     }) as typeof process.stdout.write;
     try {
       const cli = buildCli(() => createOrcApp({ orcHome: cliDir, bridge }));
-      await cli.parseAsync(['node', 'orc', 'task', 'new', 'CLI形状任务', '--preset', 'shape', '--json']);
-      const created = JSON.parse(cliOut) as { code: string; policy: { preset: string; phaseGate: string } };
-      expect(created.policy.preset).toBe('shape');
-      expect(created.policy.phaseGate).toBe('intent_confirm');
+      await cli.parseAsync(['node', 'orc', 'task', 'new', 'CLI调研任务', '--preset', 'research', '--json']);
+      const created = JSON.parse(cliOut) as { code: string; policy: { preset: string; phaseGate?: string } };
+      expect(created.policy.preset).toBe('research');
+      expect(created.policy.phaseGate).toBe('readonly_only');
 
       cliOut = '';
       const cli2 = buildCli(() => createOrcApp({ orcHome: cliDir, bridge }));
