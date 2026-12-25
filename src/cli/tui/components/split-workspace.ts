@@ -4,6 +4,9 @@ import type { StatusLineComponent } from './status-line.js';
 import type { TaskSidebarComponent } from './task-sidebar.js';
 
 export const MIN_SPLIT_WIDTH = 96;
+export const SIDEBAR_MIN_WIDTH = 28;
+export const SIDEBAR_MAX_WIDTH = 52;
+export const SIDEBAR_WIDTH_RATIO = 0.3;
 const SEGMENT_RESET = '\x1b[0m';
 
 export interface SplitLayoutGeometry {
@@ -16,7 +19,8 @@ export interface SplitLayoutGeometry {
 /**
  * Computes responsive split widths for main column + right Task Sidebar.
  * - Below `MIN_SPLIT_WIDTH` (96 cols), sidebar auto-folds so main conversation stays readable.
- * - At 130 cols: sidebarWidth=32, gap=1, mainWidth=97 (>= 96, keeping LaunchDeck 3-column layout).
+ * - Uses 30% of terminal width clamped to [28, 52] cols so task titles and detail hints stay legible.
+ * - At 140 cols: sidebarWidth=42, gap=1, mainWidth=97 (>= 96, keeping LaunchDeck 3-column layout).
  */
 export function computeSplitWidths(
   totalWidth: number,
@@ -32,7 +36,10 @@ export function computeSplitWidths(
     };
   }
   const gapWidth = 1;
-  const sidebarWidth = Math.min(36, Math.max(24, Math.floor(safeTotal * 0.25)));
+  const sidebarWidth = Math.min(
+    SIDEBAR_MAX_WIDTH,
+    Math.max(SIDEBAR_MIN_WIDTH, Math.floor(safeTotal * SIDEBAR_WIDTH_RATIO)),
+  );
   const mainWidth = Math.max(40, safeTotal - sidebarWidth - gapWidth);
   return {
     splitActive: true,
