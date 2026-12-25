@@ -233,9 +233,14 @@ export const TUI_EN = {
 
   // FuzzyPickerModal
   'tui.picker.placeholder': 'Type to filter…',
+  'tui.picker.placeholderMulti': 'Type to filter · Tab/Space multi-select…',
   'tui.picker.noMatches': '  No matching items',
   'tui.picker.move': 'move',
   'tui.picker.select': 'select',
+  'tui.picker.multi': 'multi',
+  'tui.picker.submitCount': 'submit({count})',
+  'tui.picker.run': 'run',
+  'tui.picker.selectedSummary': 'Selected {count} · Enter to submit',
   'tui.picker.close': 'close',
 
   // BoardOverlay
@@ -300,6 +305,7 @@ export const TUI_EN = {
   'tui.inboxFmt.secDispositions': 'Dispositions',
   'tui.inboxFmt.secQuickActions': 'Quick Actions',
   'tui.inboxFmt.secQuickActionsHint': '(type {hint} or Shift+Tab to choose)',
+  'tui.inboxFmt.secQuickActionsMultiHint': '(type {hint} · multi ${first},${second} or Shift+Tab Space)',
   'tui.inboxFmt.secNextStep': 'Next / Pending Confirmation',
   'tui.inboxFmt.secOutputs': 'Key Outputs',
   'tui.inboxFmt.secArtifacts': 'Artifacts',
@@ -312,7 +318,12 @@ export const TUI_EN = {
   'tui.inbox.viewUsage': 'Usage: $view [summary|full|context] (or press Ctrl+O / empty ←→)',
   'tui.inbox.quickBarActive': '▸ Quick ',
   'tui.inbox.quickBarIdle': 'Quick ',
+  'tui.inbox.quickBarSelectedActive': '▸ Selected {count} ',
+  'tui.inbox.quickBarSelectedIdle': 'Selected {count} ',
   'tui.inbox.quickBarHint': '  ←→/↵ · e view · {keys} · Shift+Tab composer',
+  'tui.inbox.quickBarHintMulti': '  ←→/↵ · Space multi · {keys} · Shift+Tab composer',
+  'tui.inbox.quickBarHintSelected': '  Space/num toggle · ↵ submit · Esc clear',
+  'tui.inbox.quickBarHintSelectedIdle': '  (Shift+Tab ↵submit)',
   'tui.inbox.chatTitle': '◆ Chat {code}',
   'tui.inbox.chatTitleIdle': '◇ Chat {code}',
   'tui.inbox.composerRightTop': '/ skill · $ action/cmd · @ role/file · ! shell',
@@ -346,8 +357,14 @@ export const TUI_EN = {
   'tui.inbox.rightSingle': 'PgUp/Dn scroll · Ctrl+O view · Esc close',
   'tui.inbox.footerActions':
     'Quick focus ({code}) · ←→/Enter or {keys} · e/Ctrl+O view · Shift+Tab composer',
+  'tui.inbox.footerActionsMulti':
+    'Quick focus ({code}) · ←→/Enter run · Space multi · {keys} · Shift+Tab composer',
+  'tui.inbox.footerActionsSelected':
+    'Selected {count} quick actions ({code}) · Space/num toggle · Enter submit · Esc clear',
   'tui.inbox.footerComposer':
     'Chat {code} · $ quick/cmd · Shift+Tab actions · Ctrl+O/←→ switch view',
+  'tui.inbox.footerComposerMulti':
+    'Chat {code} · $1/$1,2 quick · Shift+Tab multi-select · Ctrl+O/←→ view',
 
   // App interactive feedback / help / context overview
   'tui.app.helpTitle': 'orc Mission Deck Help',
@@ -650,9 +667,14 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
 
   // FuzzyPickerModal
   'tui.picker.placeholder': '输入关键字筛选…',
+  'tui.picker.placeholderMulti': '输入筛选 · Tab/Space 多选…',
   'tui.picker.noMatches': '  无匹配项',
   'tui.picker.move': '移动',
   'tui.picker.select': '选择',
+  'tui.picker.multi': '多选',
+  'tui.picker.submitCount': '提交({count})',
+  'tui.picker.run': '执行',
+  'tui.picker.selectedSummary': '已选 {count} 项 · Enter 合并提交',
   'tui.picker.close': '关闭',
 
   // BoardOverlay
@@ -716,6 +738,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inboxFmt.secDispositions': '处置方案',
   'tui.inboxFmt.secQuickActions': '快捷处置',
   'tui.inboxFmt.secQuickActionsHint': '(敲 {hint} 或 Shift+Tab 选择)',
+  'tui.inboxFmt.secQuickActionsMultiHint': '(敲 {hint} · 多选 ${first},${second} 或 Shift+Tab 空格勾选)',
   'tui.inboxFmt.secNextStep': '待确认 / 下一步',
   'tui.inboxFmt.secOutputs': '关键产出',
   'tui.inboxFmt.secArtifacts': '产物',
@@ -728,7 +751,12 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.viewUsage': '用法：$view [summary|full|context]（或按 Ctrl+O / 空框 ←→ 切换视图）',
   'tui.inbox.quickBarActive': '▸ 快捷处置 ',
   'tui.inbox.quickBarIdle': '快捷处置 ',
+  'tui.inbox.quickBarSelectedActive': '▸ 已选 {count} 项 ',
+  'tui.inbox.quickBarSelectedIdle': '已选 {count} 项 ',
   'tui.inbox.quickBarHint': '  ←→/↵ · e 切视图 · {keys} · Shift+Tab 回输入',
+  'tui.inbox.quickBarHintMulti': '  ←→/↵ · Space 多选 · {keys} · Shift+Tab 回输入',
+  'tui.inbox.quickBarHintSelected': '  Space/数字 勾选 · ↵ 合并提交 · Esc 清空',
+  'tui.inbox.quickBarHintSelectedIdle': '  (Shift+Tab ↵提交)',
   'tui.inbox.chatTitle': '◆ 对话 {code}',
   'tui.inbox.chatTitleIdle': '◇ 对话 {code}',
   'tui.inbox.composerRightTop': '/ skill · $ 处置/命令 · @ 角色/文件 · ! shell',
@@ -760,8 +788,14 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.rightSingle': 'PgUp/Dn 滚屏 · Ctrl+O 切视图 · Esc 关闭',
   'tui.inbox.footerActions':
     '快捷处置焦点 ({code}) · ←→/Enter 或 {keys} · e/Ctrl+O 切视图 · Shift+Tab 回输入框',
+  'tui.inbox.footerActionsMulti':
+    '快捷处置焦点 ({code}) · ←→/Enter 执行 · Space 多选 · {keys} · Shift+Tab 回输入',
+  'tui.inbox.footerActionsSelected':
+    '已选 {count} 项快捷处置 ({code}) · Space/数字 增减 · Enter 合并提交 · Esc 清空',
   'tui.inbox.footerComposer':
     '对话 {code} · 敲 $ 快捷处置/命令 · Shift+Tab 动作条 · Ctrl+O/←→ 切简报/完整回复',
+  'tui.inbox.footerComposerMulti':
+    '对话 {code} · 敲 $1/$1,2 快捷处置 · Shift+Tab 动作条多选 · Ctrl+O/←→ 切视图',
 
   // App interactive feedback / help / context overview
   'tui.app.helpTitle': 'Mission Deck 快捷键与命令参考',

@@ -186,7 +186,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       ) VALUES (
         'hof_legacy_v6', '${domain.id}', '${task.id}', 'verifying', 'awaiting_action',
         '是否推送到远端？',
-        '本地 main 含提交 4907745，是否连带推送？\n- [1] (Recommended) 连带推送 main\n- [2] 暂不推送',
+        '本地 main 含提交 4907745，是否连带推送？\n- [1] (Recommended) 连带推送 main\n- [2] 先展示 diff 摘要再决定',
         '[]', 'heuristic', 'pending', 1200, '2026-12-24T12:00:00Z', '2026-12-24T12:00:00Z'
       );
     `);
@@ -242,7 +242,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     const p2Reply = [
       '本地 main 含非本轮提交 4907745，是否连带推送到 origin/main？',
       '- [1] (Recommended) 经 grepom push 连带推送 main 到 origin/main（含 4907745 与 7f55eda）',
-      '- [2] 暂不推送，仅保留本地 main 与已构建生效状态',
+      '- [2] 先展示两笔提交的 diff 摘要供复核',
     ].join('\n');
     const extracted = extractReplyQuickActionsFromText(p2Reply);
     expect(extracted).toHaveLength(2);
@@ -319,11 +319,11 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           text: JSON.stringify({
             headline: '本地 main 含非本轮提交，待确认是否连带推送',
             conclusion: '本地 main 含 4907745 与 7f55eda，等待确认是否连带推送。',
-            outputs: ['[1] 连带推送 main（推荐）', '[2] 暂不推送'],
+            outputs: ['[1] 连带推送 main（推荐）', '[2] 先展示 diff 摘要'],
             nextStep: '请确认选 1 还是 2。',
             quickActions: [
               { label: '连带推送 main', prompt: '选 1：经 grepom push 连带推送 main', recommended: true },
-              { label: '暂不推送', prompt: '选 2：暂不推送，仅保留本地 main' },
+              { label: '先展示 diff 摘要', prompt: '选 2：先展示两笔提交的 diff 摘要供复核' },
             ],
           }),
         };
@@ -370,7 +370,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
             '本地 main 分支当前含非本轮提交 `4907745`（composer 模型展示）与本轮提交 `7f55eda`（@file 补全收敛），两者均已通过本地构建与测试验证。',
             '由于 `4907745` 属于前序未推送改动，请确认是否一并推送到 `origin/main`：',
             '- [1] (Recommended) 经 grepom push 连带推送 main 到 origin/main（含 4907745 与 7f55eda）',
-            '- [2] 暂不推送，仅保留本地 main 与已构建生效状态',
+            '- [2] 先展示两笔提交的 diff 摘要与变更文件清单供复核后再决定是否推送',
           ].join('\n'),
         );
         await app.backgroundTasks.waitForTasks(['P-1']);
@@ -379,7 +379,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         // Auto-summary digest packet carries LLM-distilled structured quickActions & `$do` guidance without calling tools
         expect(mainTurnCalls[0]!.input).toContain('可用快捷处置');
         expect(mainTurnCalls[0]!.input).toContain('[1] 连带推送 main');
-        expect(mainTurnCalls[0]!.input).toContain('[2] 暂不推送');
+        expect(mainTurnCalls[0]!.input).toContain('[2] 先展示 diff 摘要');
         expect(mainTurnCalls[0]!.input).toContain('禁止调用任何工具');
 
         // Verify token-boundary matching + anti-miscreation unit guarantees
@@ -488,7 +488,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           text: [
             '本地 main 含提交 4907745，是否连带推送？',
             '- [1] (Recommended) 连带推送 main',
-            '- [2] 暂不推送',
+            '- [2] 先展示 diff 摘要',
           ].join('\n'),
         };
       }
@@ -648,7 +648,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         }
         const p1Plain = stripAnsi(overlay.render(122).join('\n'));
         expect(p1Plain).toContain('1:连带推送 main');
-        expect(p1Plain).toContain('2:暂不推送');
+        expect(p1Plain).toContain('2:先展示 diff 摘要');
 
         // Send `$1` from composer -> dispatches contextual reply #1 WITH attached !!shell output!
         term.sendInput('$1');

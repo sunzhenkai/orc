@@ -462,13 +462,15 @@ function renderContextualQuickActionsSection(
   if (replyActions.length === 0) return [];
   const out: string[] = [];
   const hint = replyActions.map((a) => `$${a.id}`).join('/');
-  out.push(
-    renderSectionHeader(
-      t('tui.inboxFmt.secQuickActions'),
-      palette.task,
-      t('tui.inboxFmt.secQuickActionsHint', { hint }),
-    ),
-  );
+  const headerMeta =
+    replyActions.length >= 2
+      ? t('tui.inboxFmt.secQuickActionsMultiHint', {
+          hint,
+          first: replyActions[0]!.id,
+          second: replyActions[1]!.id,
+        })
+      : t('tui.inboxFmt.secQuickActionsHint', { hint });
+  out.push(renderSectionHeader(t('tui.inboxFmt.secQuickActions'), palette.task, headerMeta));
   for (const action of replyActions) {
     const token = palette.bold(palette.task(`$${action.id}`));
     const star = action.recommended ? `${palette.ok('★')} ` : '  ';

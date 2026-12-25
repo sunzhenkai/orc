@@ -14,15 +14,27 @@ export interface PickerItem<T = string> {
   readonly value: T;
 }
 
+export interface PickerMultiSelectConfig<T = string> {
+  readonly canToggle: (item: PickerItem<T>) => boolean;
+  /** Optional guard when toggling a new item against already-selected items. Return reason text to block toggle. */
+  readonly getIncompatibleReason?: (
+    candidate: PickerItem<T>,
+    selected: readonly PickerItem<T>[],
+  ) => string | undefined;
+  readonly onSubmitMultiple: (items: readonly PickerItem<T>[]) => void;
+}
+
 /**
  * Reusable interactive fuzzy-search overlay modal used by Ctrl+K Mode Switcher,
- * Ctrl+G Agent Picker, Ctrl+L Model Picker, and zero-argument $domain, $task, $session, $assign.
+ * Ctrl+G Agent Picker, Ctrl+L Model Picker, and zero-argument $domain, $task, $session, $assign, $do.
  */
 export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverlay {
   private query = '';
   private selectedIndex = 0;
   private filtered: PickerItem<T>[];
   private maxHeightProvider: (() => number) | undefined;
+  private readonly selectedIds = new Set<string>();
+  private multiSelectNotice: string | undefined;
 
   constructor(
     private readonly title: string,
@@ -37,6 +49,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       query: string,
     ) => PickerItem<T>[],
     initialSelectedId?: string,
+    private readonly multiSelect?: PickerMultiSelectConfig<T>,
   ) {
     this.filtered = [...items];
     if (initialQuery && initialQuery.trim()) {
@@ -53,6 +66,10 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
 
   setMaxHeightProvider(getMaxHeight: () => number): void {
     this.maxHeightProvider = getMaxHeight;
+  }
+
+  getSelectedIds(): readonly string[] {
+    return [...this.selectedIds];
   }
 
   invalidate(): void {
@@ -78,12 +95,54 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     }
   }
 
+  private toggleCurrentSelection(): void {
+    if (!this.multiSelect) return;
+    const current = this.filtered[this.selectedIndex];
+    if (!current) return;
+    if (this.selectedIds.has(current.id)) {
+      this.selectedIds.delete(current.id);
+      this.multiSelectNotice = undefined;
+      this.onChange();
+      return;
+    }
+    if (!this.multiSelect.canToggle(current)) {
+      this.multiSelectNotice = '系统动作不可混入多选，按 Enter 可直接执行当前项。';
+      this.onChange();
+      return;
+    }
+    const existingSelected = this.items.filter((it) => this.selectedIds.has(it.id));
+    const incompatible = this.multiSelect.getIncompatibleReason?.(current, existingSelected);
+    if (incompatible) {
+      this.multiSelectNotice = incompatible;
+      this.onChange();
+      return;
+    }
+    this.selectedIds.add(current.id);
+    this.multiSelectNotice = undefined;
+    this.onChange();
+  }
+
   handleInput(data: string): void {
     if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
       this.onCancel();
       return;
     }
+    if (this.multiSelect && matchesKey(data, 'tab')) {
+      this.toggleCurrentSelection();
+      return;
+    }
+    if (this.multiSelect && data === ' ' && this.query.length === 0) {
+      this.toggleCurrentSelection();
+      return;
+    }
     if (matchesKey(data, 'enter')) {
+      if (this.multiSelect && this.selectedIds.size > 0) {
+        const pickedItems = this.items.filter((it) => this.selectedIds.has(it.id));
+        if (pickedItems.length > 0) {
+          this.multiSelect.onSubmitMultiple(pickedItems);
+          return;
+        }
+      }
       const picked = this.filtered[this.selectedIndex];
       if (picked) {
         this.onSelect(picked);
@@ -110,7 +169,12 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       if (this.query.length > 0) {
         this.query = this.query.slice(0, -1);
         this.selectedIndex = 0;
+        this.multiSelectNotice = undefined;
         this.refilter();
+        this.onChange();
+      } else if (this.multiSelect && this.selectedIds.size > 0) {
+        this.selectedIds.clear();
+        this.multiSelectNotice = undefined;
         this.onChange();
       }
       return;
@@ -119,6 +183,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     if (data.length > 0 && !data.startsWith('\x1b') && data.charCodeAt(0) >= 0x20) {
       this.query += data;
       this.selectedIndex = 0;
+      this.multiSelectNotice = undefined;
       this.refilter();
       this.onChange();
     }
@@ -129,17 +194,26 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     const padX = safeWidth >= 20 ? 1 : 0;
     const innerWidth = Math.max(4, safeWidth - 2 - padX * 2);
     const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 17;
-    // Overhead: top/bottom border (2) + search prompt (1) + divider (1) = 4
-    const listBudget = Math.max(1, Math.min(13, maxTotalHeight - 4));
+    const noticeRows = this.multiSelectNotice ? 1 : 0;
+    // Overhead: top/bottom border (2) + search prompt (1) + divider (1) + optional notice (0|1)
+    const listBudget = Math.max(1, Math.min(13, maxTotalHeight - 4 - noticeRows));
     const lines: string[] = [];
 
     const searchPrompt = `${palette.chat('› ')}${
       this.query
         ? palette.ink(sanitizeInlineText(this.query))
-        : palette.faint(t('tui.picker.placeholder'))
+        : palette.faint(this.multiSelect ? t('tui.picker.placeholderMulti') : t('tui.picker.placeholder'))
     }${palette.chat('_')}`;
     lines.push(fitWidth(searchPrompt, innerWidth));
     lines.push(palette.border('─'.repeat(innerWidth)));
+    if (this.multiSelectNotice) {
+      lines.push(
+        fitWidth(
+          `${palette.warn('▲')} ${palette.warn(sanitizeInlineText(this.multiSelectNotice))}`,
+          innerWidth,
+        ),
+      );
+    }
 
     if (this.filtered.length === 0) {
       lines.push(fitWidth(palette.subtle(t('tui.picker.noMatches')), innerWidth));
@@ -157,12 +231,19 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
         const absIdx = start + i;
         const active = absIdx === this.selectedIndex;
         const prefix = active ? palette.chat('▸ ') : '  ';
+        const checkPrefix = this.multiSelect
+          ? this.selectedIds.has(item.id)
+            ? `${palette.bold(palette.ok('[✓]'))} `
+            : this.multiSelect.canToggle(item)
+              ? `${palette.subtle('[ ]')} `
+              : `${palette.faint(' · ')} `
+          : '';
         const groupBadge = palette.surfacePill(` ${sanitizeInlineText(item.group)} `);
         const cleanLabel = sanitizeInlineText(item.label);
         const label = active ? palette.bold(palette.ink(cleanLabel)) : palette.ink(cleanLabel);
         const badge = item.badge ? ` ${palette.task(sanitizeInlineText(item.badge))}` : '';
         const desc = item.description ? ` ${palette.subtle(sanitizeInlineText(item.description))}` : '';
-        const row = `${prefix}${groupBadge} ${label}${badge}${desc}`;
+        const row = `${prefix}${checkPrefix}${groupBadge} ${label}${badge}${desc}`;
         lines.push(active ? palette.selectedRow(fitWidth(row, innerWidth)) : fitWidth(row, innerWidth));
       }
 
@@ -176,12 +257,22 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       }
     }
 
+    const rightTitle =
+      this.multiSelect && this.selectedIds.size > 0
+        ? palette.ok(t('tui.picker.selectedSummary', { count: this.selectedIds.size }))
+        : this.subtitle
+          ? palette.subtle(sanitizeInlineText(this.subtitle))
+          : undefined;
+    const leftFooter = this.multiSelect
+      ? `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))}  ${palette.muted('Tab/Space')} ${palette.subtle(t('tui.picker.multi'))}  ${palette.muted('Enter')} ${palette.subtle(this.selectedIds.size > 0 ? t('tui.picker.submitCount', { count: this.selectedIds.size }) : t('tui.picker.run'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.picker.close'))}`
+      : `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))}  ${palette.muted('Enter')} ${palette.subtle(t('tui.picker.select'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.picker.close'))}`;
+
     return renderPanel({
       width: safeWidth,
       lines,
       leftTitle: palette.bold(palette.chat(`◆ ${sanitizeInlineText(this.title)}`)),
-      ...(this.subtitle ? { rightTitle: palette.subtle(sanitizeInlineText(this.subtitle)) } : {}),
-      leftFooter: `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))}  ${palette.muted('Enter')} ${palette.subtle(t('tui.picker.select'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.picker.close'))}`,
+      ...(rightTitle ? { rightTitle } : {}),
+      leftFooter,
       borderFn: palette.chat,
       paddingX: padX,
       opaqueBg: true,
