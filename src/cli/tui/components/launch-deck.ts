@@ -128,8 +128,12 @@ export class LaunchDeckComponent implements Component {
         // Never animate spinner frames in LaunchDeck: once scrolled above viewport, per-tick changes
         // trigger pi-tui fullRender(true) (\x1b[2J\x1b[H\x1b[3J) and wipe native scrollback.
         const visual = rawVisual === 'live_running' ? 'running_idle' : rawVisual;
+        const badge =
+          visual === 'suspected_stuck'
+            ? `${palette.bold(palette.stuck('▶'))} ${palette.bold(palette.stuck('stuck?'))}`
+            : formatTaskStatusBadge(visual, 0);
         colTasks.push(
-          `${palette.bold(palette.task(task.code))} ${tierTag}${formatTaskStatusBadge(visual, 0)}${ver} ${palette.ink(task.title)}`,
+          `${palette.bold(palette.task(task.code))} ${tierTag}${badge}${ver} ${palette.ink(task.title)}`,
         );
       }
     }

@@ -478,16 +478,23 @@ export class TaskSidebarComponent implements Component, Focusable {
           Boolean(row.hasWaitingApprovalSubtask),
         );
         const dot = formatTaskStatusIcon(visualState, spinnerTick);
-        const code = isActive
-          ? palette.bold(palette.task(row.task.code))
-          : palette.bold(palette.ink(row.task.code));
+        const code =
+          visualState === 'suspected_stuck'
+            ? palette.bold(palette.stuck(row.task.code))
+            : isActive
+              ? palette.bold(palette.task(row.task.code))
+              : palette.bold(palette.ink(row.task.code));
         const tier = compactTierTag(row.task.tier);
         const cleanTitle = sanitizeInlineText(row.task.title);
         const titleStyled = isClosedTask(row.task.status)
           ? palette.subtle(cleanTitle)
-          : isActive || (isSelected && this.focused)
-            ? palette.bold(palette.ink(cleanTitle))
-            : palette.ink(cleanTitle);
+          : visualState === 'suspected_stuck'
+            ? isActive || (isSelected && this.focused)
+              ? palette.bold(palette.stuck(cleanTitle))
+              : palette.stuck(cleanTitle)
+            : isActive || (isSelected && this.focused)
+              ? palette.bold(palette.ink(cleanTitle))
+              : palette.ink(cleanTitle);
 
         const prefix = numHint ? `${pointer}${numHint} ` : `${pointer} `;
         const hasPendingHandoff = Boolean(this.state.pendingHandoffByTaskId?.has(row.task.id));
@@ -550,7 +557,7 @@ export class TaskSidebarComponent implements Component, Focusable {
                   ? ` · ${sanitizeInlineText(live.livenessNote)}`
                   : '';
               styledDetail = palette.bold(
-                palette.stuck(`⚠ 疑似卡死${reasonText} · p暂停/x取消`),
+                palette.stuck(`⚠ 疑似卡死 · ${livePrefix} ${liveDur}${reasonText} · p暂停/x取消`),
               );
             } else if (visualState === 'waiting_slot' && live) {
               styledDetail = palette.info(`⋯ queued · waiting slot (${liveDur})`);

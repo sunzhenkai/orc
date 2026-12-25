@@ -18,7 +18,7 @@ import {
   formatTaskStatusIcon,
   resolveTaskVisualState,
 } from '../task-status-icons.js';
-import { fitWidth, formatDurationMs, getTrackStyle, palette } from '../theme.js';
+import { fitWidth, formatDurationMs, getTrackStyle, palette, sanitizeInlineText } from '../theme.js';
 import type { TaskSidebarLiveMeta } from './task-sidebar.js';
 
 export interface MissionStripState {
@@ -211,20 +211,24 @@ export class MissionStripComponent implements Component {
     const safeWidth = Math.max(12, width);
     const mode = attachedSubtaskKey ? 'subtask' : task ? 'task' : 'chat';
     const track = getTrackStyle(mode);
-    const bar = track.border('┃');
+    const hasWaitingSub = subtasks.some((s) => s.status === 'waiting_approval');
+    const visualState = task ? resolveTaskVisualState(task.status, liveMeta, hasWaitingSub) : undefined;
+    const isSuspectedStuck = visualState === 'suspected_stuck';
+    const bar = isSuspectedStuck ? palette.stuck('┃') : track.border('┃');
     const lines: string[] = [];
 
-    if (task) {
+    if (task && visualState) {
       const rail = renderStageRail(task, plan, subtasks);
-      const hasWaitingSub = subtasks.some((s) => s.status === 'waiting_approval');
-      const taskIcon = formatTaskStatusIcon(
-        resolveTaskVisualState(task.status, liveMeta, hasWaitingSub),
-        spinnerTick,
-      );
+      const taskIcon = formatTaskStatusIcon(visualState, spinnerTick);
       const autoTag = task.autoCreated ? ` ${palette.subtle('auto')}` : '';
       const presetLabel = formatTaskPresetBadge(task.policy, task.status);
       const presetTag = presetLabel ? ` ${palette.info(`[${presetLabel}]`)}` : '';
-      const header = `${bar} ${taskIcon} ${track.accent(task.code)} ${tierBadge(task.tier)}${presetTag}${autoTag} ${palette.bold(palette.ink(task.title))}  ${rail}`;
+      const stuckTag = isSuspectedStuck ? ` ${palette.bold(palette.stuck('⚠ 疑似卡死'))}` : '';
+      const codeStyled = isSuspectedStuck ? palette.bold(palette.stuck(task.code)) : track.accent(task.code);
+      const titleStyled = isSuspectedStuck
+        ? palette.bold(palette.stuck(task.title))
+        : palette.bold(palette.ink(task.title));
+      const header = `${bar} ${taskIcon} ${codeStyled} ${tierBadge(task.tier)}${presetTag}${stuckTag}${autoTag} ${titleStyled}  ${rail}`;
       lines.push(fitWidth(header, safeWidth));
 
       if (subtasks.length > 0) {
@@ -280,8 +284,20 @@ export class MissionStripComponent implements Component {
     }
 
     if (task) {
-      const hint = nextActionHint(task, plan, subtasks, attachedSubtaskKey, latestCheckpoint);
-      lines.push(fitWidth(`${bar} ${palette.subtle('→')} ${palette.muted(hint)}`, safeWidth));
+      if (isSuspectedStuck && liveMeta) {
+        const livePrefix = liveMeta.source === 'foreground' ? 'fg' : 'bg';
+        const liveDur = formatDurationMs(Date.now() - liveMeta.startedAt);
+        const reason = liveMeta.stuckReason
+          ? ` · ${sanitizeInlineText(liveMeta.stuckReason)}`
+          : liveMeta.livenessNote
+            ? ` · ${sanitizeInlineText(liveMeta.livenessNote)}`
+            : '';
+        const stuckHint = `⚠ 仍在运行 (${livePrefix} ${liveDur}) · 疑似卡死${reason} · Esc 暂停 · Ctrl+X 回主会话`;
+        lines.push(fitWidth(`${bar} ${palette.stuck('→')} ${palette.bold(palette.stuck(stuckHint))}`, safeWidth));
+      } else {
+        const hint = nextActionHint(task, plan, subtasks, attachedSubtaskKey, latestCheckpoint);
+        lines.push(fitWidth(`${bar} ${palette.subtle('→')} ${palette.muted(hint)}`, safeWidth));
+      }
     }
     lines.push('');
     return lines;

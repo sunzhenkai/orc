@@ -1107,14 +1107,30 @@ export class OrcTuiController {
       activeLive?.waitingApproval || activeLiveMeta?.waitingApproval,
     );
     const activeTaskWaitingSlot = Boolean(activeLive?.waitingSlot || activeLiveMeta?.waitingSlot);
+    const activeTaskSuspectedStuck = Boolean(
+      activeLive?.suspectedStuck || activeLiveMeta?.suspectedStuck,
+    );
     const busyWaitingApproval = Boolean(
       this.busy &&
         (this.activeApprovalEntry !== undefined &&
           (!this.activeApprovalEntry.taskId ||
             this.activeApprovalEntry.taskId === this.activeTask?.id)),
     );
+    const fgSuspectedStuck =
+      this.busy &&
+      this.feed
+        .getItems()
+        .some(
+          (item) =>
+            item.kind === 'assistant' &&
+            !item.liveSource &&
+            item.status === 'streaming' &&
+            Boolean(item.suspectedStuck),
+        );
     const bgCount = this.app.backgroundTasks.getRunningCount();
     const pendingApprovalCount = this.getPendingApprovalCount();
+    const suspectedStuckCount =
+      this.app.backgroundTasks.getSuspectedStuckCount() + (fgSuspectedStuck ? 1 : 0);
     const pendingHandoffs = this.app.handoffs.listPending(this.domain.slug);
     const hideSelfOnlyInbox =
       Boolean(this.activeTask) &&
@@ -1154,18 +1170,21 @@ export class OrcTuiController {
       ...(this.busyLabel ? { busyLabel: this.busyLabel } : {}),
       ...(this.busyStartedAt !== undefined ? { busyStartedAt: this.busyStartedAt } : {}),
       ...(busyWaitingApproval ? { busyWaitingApproval: true } : {}),
+      ...(fgSuspectedStuck ? { busySuspectedStuck: true } : {}),
       queuedMessages: visibleQueued,
       ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
       backgroundRunningCount: bgCount,
       pendingApprovalCount,
+      suspectedStuckCount,
       ...(activeLive
         ? {
             activeTaskBackgroundStartedAt: activeLive.startedAt,
             activeTaskWaitingApproval,
             activeTaskWaitingSlot,
+            activeTaskSuspectedStuck,
             activeTaskBackgroundLabel: activeTaskWaitingApproval
               ? `${activeLive.taskCode} waiting approval`
-              : activeLive.suspectedStuck
+              : activeTaskSuspectedStuck
                 ? `⚠ ${activeLive.taskCode} stuck?`
                 : activeTaskWaitingSlot
                   ? `${activeLive.taskCode} queued`
@@ -1685,7 +1704,7 @@ export class OrcTuiController {
 
   private saveCurrentFeedSnapshot(sessionId = this.activeFeedSessionId): void {
     if (!sessionId) return;
-    const items = this.feed.snapshot();
+    const items = this.feed.snapshot({ pruneTransient: true });
     const dbMessages = this.app.chat.listMessages(sessionId);
     const lastMsg = dbMessages[dbMessages.length - 1];
     this.feedCacheBySessionId.set(sessionId, {
@@ -1775,7 +1794,7 @@ export class OrcTuiController {
     append(scratch, trackMode);
     const lastMsg = messages[messages.length - 1];
     this.feedCacheBySessionId.set(sessionId, {
-      items: scratch.snapshot(),
+      items: scratch.snapshot({ pruneTransient: true }),
       syncedDbMessageCount: messages.length,
       ...(lastMsg ? { lastSyncedMessageId: lastMsg.id } : {}),
     });
@@ -1878,7 +1897,7 @@ export class OrcTuiController {
       }
       const lastMsg = messages[messages.length - 1];
       this.feedCacheBySessionId.set(targetSessionId, {
-        items: this.feed.snapshot(),
+        items: this.feed.snapshot({ pruneTransient: true }),
         syncedDbMessageCount: messages.length,
         ...(lastMsg ? { lastSyncedMessageId: lastMsg.id } : {}),
       });
@@ -2010,7 +2029,10 @@ export class OrcTuiController {
           return { consume: true };
         }
         this.lastCtrlCAt = now;
-        this.feed.addNotice('info', 'Press Ctrl+C again or run $exit to quit.');
+        this.feed.addNotice('info', 'Press Ctrl+C again or run $exit to quit.', undefined, {
+          dedupKey: 'hint:ctrl-c',
+          transient: true,
+        });
         this.tui.requestRender();
         return { consume: true };
       }
@@ -2063,6 +2085,7 @@ export class OrcTuiController {
                 'warn',
                 'Cannot return to main session while a turn is running',
                 'Wait for completion or press Esc to cancel.',
+                { dedupKey: 'hint:busy-blocked', transient: true },
               );
               this.refreshUi();
             } else {
@@ -2234,7 +2257,10 @@ export class OrcTuiController {
   private cancelActiveRun(): void {
     if (!this.activeAbort) return;
     this.activeAbort.abort();
-    this.feed.addNotice('warn', 'Cancellation requested (Esc)…');
+    this.feed.addNotice('warn', 'Cancellation requested (Esc)…', undefined, {
+      dedupKey: 'hint:cancel',
+      transient: true,
+    });
     this.tui.requestRender();
   }
 
@@ -2290,7 +2316,12 @@ export class OrcTuiController {
       this.app.updateUiPreferences({ reasoningEffort: preset.reasoningEffort });
     }
     if (!options?.silent) {
-      this.feed.addNotice('ok', `Active preset → ${preset.id} (${formatAgentPresetSpec(preset)})`);
+      this.feed.addNotice(
+        'ok',
+        `Active preset → ${preset.id} (${formatAgentPresetSpec(preset)})`,
+        undefined,
+        { dedupKey: 'pref:preset' },
+      );
     }
     void this.refreshWorkspaceAndDiagnostics();
     this.refreshUi();
@@ -2303,6 +2334,7 @@ export class OrcTuiController {
         'info',
         'No agent+model+effort presets configured yet.',
         'Save current config with $preset save <name>, or add one via $preset add <name> <harness:id[@model]> --effort <off|low|medium|high>.',
+        { dedupKey: 'hint:preset-cycle', transient: true },
       );
       this.refreshUi();
       return;
@@ -2319,11 +2351,14 @@ export class OrcTuiController {
           'info',
           `Preset '${only.id}' is the only configured preset (${formatAgentPresetSpec(only)}).`,
           'Add another preset via $preset save <name> or $preset add <name> ... to cycle with Shift+Tab.',
+          { dedupKey: 'hint:preset-cycle', transient: true },
         );
       } catch (err) {
         this.feed.addNotice(
           'warn',
           `Preset '${only.id}' is currently unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          undefined,
+          { dedupKey: 'hint:preset-cycle', transient: true },
         );
       }
       this.refreshUi();
@@ -2339,6 +2374,8 @@ export class OrcTuiController {
           this.feed.addNotice(
             'warn',
             `Switched to preset '${candidate.id}' (skipped unavailable: ${skipped.join('; ')})`,
+            undefined,
+            { dedupKey: 'hint:preset-cycle', transient: true },
           );
           this.refreshUi();
         }
@@ -2352,6 +2389,7 @@ export class OrcTuiController {
       'warn',
       'No configured presets are currently available.',
       skipped.join('\n'),
+      { dedupKey: 'hint:preset-cycle', transient: true },
     );
     this.refreshUi();
   }
@@ -2427,6 +2465,7 @@ export class OrcTuiController {
           'warn',
           'Cannot switch task while a turn is running',
           'Wait for completion or press Esc to cancel.',
+          { dedupKey: 'hint:busy-blocked', transient: true },
         );
         this.refreshUi();
         return;
@@ -2560,6 +2599,7 @@ export class OrcTuiController {
         'warn',
         'Cannot switch task while a turn is running',
         'Wait for completion or press Esc to cancel.',
+        { dedupKey: 'hint:busy-blocked', transient: true },
       );
       this.refreshUi();
       return;
@@ -2587,6 +2627,7 @@ export class OrcTuiController {
             'warn',
             'Cannot switch task while a turn is running',
             'Wait for completion or press Esc to cancel.',
+            { dedupKey: 'hint:busy-blocked', transient: true },
           );
           this.refreshUi();
           return;
@@ -2600,6 +2641,7 @@ export class OrcTuiController {
             'warn',
             'Cannot resume task while a turn is running',
             'Wait for completion or press Esc to cancel.',
+            { dedupKey: 'hint:busy-blocked', transient: true },
           );
           this.refreshUi();
           return;
@@ -2613,6 +2655,7 @@ export class OrcTuiController {
             'warn',
             'Cannot pause task while a turn is running',
             'Wait for completion or press Esc to cancel.',
+            { dedupKey: 'hint:busy-blocked', transient: true },
           );
           this.refreshUi();
           return;
@@ -2625,6 +2668,7 @@ export class OrcTuiController {
             'warn',
             'Cannot archive task while a turn is running',
             'Wait for completion or press Esc to cancel.',
+            { dedupKey: 'hint:busy-blocked', transient: true },
           );
           this.refreshUi();
           return;
@@ -2644,6 +2688,7 @@ export class OrcTuiController {
             'warn',
             'Cannot open plan viewer while a turn is running',
             'Wait for completion or press Esc to cancel.',
+            { dedupKey: 'hint:busy-blocked', transient: true },
           );
           this.refreshUi();
           return;
@@ -2658,6 +2703,7 @@ export class OrcTuiController {
             'warn',
             'Cannot clear task focus while a turn is running',
             'Wait for completion or press Esc to cancel.',
+            { dedupKey: 'hint:busy-blocked', transient: true },
           );
           this.refreshUi();
           return;
@@ -2965,6 +3011,8 @@ export class OrcTuiController {
   }): void {
     const targetMode: ConversationMode =
       options?.forceMode ?? this.taskReturnMode ?? 'orchestrator';
+    const alreadyOnTargetMain =
+      !this.activeTask && !this.attachedSubtask && this.conversationMode === targetMode;
     this.taskReturnMode = undefined;
     this.activeTask = undefined;
     this.attachedSubtask = undefined;
@@ -2972,9 +3020,12 @@ export class OrcTuiController {
     this.app.updateUiPreferences({ workMode: targetMode });
     this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, null);
     this.loadActiveSessionHistory();
-    if (!options?.silent) {
+    if (!options?.silent && !alreadyOnTargetMain) {
       if (targetMode === 'chat') {
-        this.feed.addNotice('ok', 'Returned to Chat main session (Ctrl+X).');
+        this.feed.addNotice('ok', 'Returned to Chat main session (Ctrl+X).', undefined, {
+          dedupKey: 'nav:return-main',
+          transient: true,
+        });
       } else {
         const pendingCount = this.app.handoffs.listPending(this.domain.slug).length;
         this.feed.addNotice(
@@ -2983,6 +3034,7 @@ export class OrcTuiController {
           pendingCount > 0
             ? `${pendingCount} pending task report(s) in Inbox — press Ctrl+N to review/dispose or run $digest.`
             : undefined,
+          { dedupKey: 'nav:return-main', transient: true },
         );
       }
     }
@@ -4514,6 +4566,7 @@ export class OrcTuiController {
         'ok',
         'Switched mode → Chat',
         'Agent can inspect & run live orc commands and track multi-level Todos.',
+        { dedupKey: 'nav:switch-mode', transient: true },
       );
       this.refreshUi();
       return;
@@ -4536,7 +4589,10 @@ export class OrcTuiController {
     const taskNote = this.activeTask
       ? `Active task: ${this.activeTask.code} (${this.activeTask.status}). Say "继续" or press Ctrl+B for Board.`
       : 'Describe your goal naturally — Orchestrator aligns intent, creates Tasks/Workers & saves breakpoints.';
-    this.feed.addNotice('ok', 'Switched mode → Orchestrator', taskNote);
+    this.feed.addNotice('ok', 'Switched mode → Orchestrator', taskNote, {
+      dedupKey: 'nav:switch-mode',
+      transient: true,
+    });
     this.refreshUi();
     if (!this.activeTask) {
       this.scheduleAutoSummary();
@@ -4804,15 +4860,26 @@ export class OrcTuiController {
         );
       }
 
+      const isAttachOnly = res.mode === 'already_running' && !res.handle.queuedFollowUp;
       const headline =
         res.mode === 'already_running'
           ? `Attached to running ${res.task.code}: ${res.task.title}`
           : snap?.wasArchived
             ? `Unarchived & resumed ${res.task.code}: ${res.task.title}`
             : `Resumed ${res.task.code}: ${res.task.title}`;
-      this.feed.addNotice('ok', headline, detailsLines.join('\n'));
+      if (isAttachOnly && liveView) {
+        this.feed.addNoticeBeforeLiveStream(
+          liveView.stream,
+          'ok',
+          headline,
+          detailsLines.join('\n'),
+          { dedupKey: 'nav:enter-task', transient: true },
+        );
+      } else {
+        this.feed.addNotice('ok', headline, detailsLines.join('\n'));
+      }
       const mainId = this.mainSessionId();
-      if (mainId !== this.activeFeedSessionId) {
+      if (!isAttachOnly && mainId !== this.activeFeedSessionId) {
         this.appendToSessionFeed(mainId, (feed) => {
           feed.addNotice('ok', headline, options?.prompt?.trim() ? `指示：${options.prompt.trim()}` : undefined);
         });
@@ -5189,6 +5256,8 @@ export class OrcTuiController {
   private selectEntity(target: { kind: 'domain' | 'task' | 'session' | 'subtask'; id: string }): void {
     try {
       if (target.kind === 'domain') {
+        const prevDomainSlug = this.domain.slug;
+        const hadTaskContext = Boolean(this.activeTask || this.attachedSubtask);
         this.taskReturnMode = undefined;
         this.domain = this.app.domains.use(target.id);
         this.activeTask = undefined;
@@ -5205,11 +5274,21 @@ export class OrcTuiController {
           }
         }
         this.loadActiveSessionHistory();
-        this.feed.addNotice('ok', `Switched to domain '${this.domain.slug}'`);
+        if (prevDomainSlug !== this.domain.slug || hadTaskContext) {
+          this.feed.addNotice('ok', `Switched to domain '${this.domain.slug}'`, undefined, {
+            dedupKey: 'nav:switch-domain',
+            transient: true,
+          });
+        }
         void this.refreshWorkspaceAndDiagnostics();
       } else if (target.kind === 'task') {
+        const nextTask = this.app.planner.getTask(target.id);
+        const alreadyFocusedTask =
+          this.activeTask?.id === nextTask.id &&
+          !this.attachedSubtask &&
+          this.conversationMode === 'orchestrator';
         this.rememberTaskReturnModeIfEntering();
-        this.activeTask = this.app.planner.getTask(target.id);
+        this.activeTask = nextTask;
         this.attachedSubtask = undefined;
         this.conversationMode = 'orchestrator';
         this.app.updateUiPreferences({ workMode: 'orchestrator' });
@@ -5219,27 +5298,31 @@ export class OrcTuiController {
         );
         const liveView = this.app.backgroundTasks.getLiveView(this.activeTask.id);
         this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
-        let detail: string | undefined;
-        if (liveView) {
-          detail = 'Live background stream attached below (Esc pauses · Ctrl+X returns to main session).';
-        } else if (
-          this.activeTask.status === 'paused' ||
-          this.activeTask.status === 'failed' ||
-          this.activeTask.status === 'blocked'
-        ) {
-          const latestChk = this.app.checkpoints.getLatest(this.activeTask.id);
-          const statusLead = latestChk
-            ? `${this.activeTask.status} · Checkpoint v${latestChk.version} (${latestChk.stage}) → ${latestChk.nextAction}`
-            : `Status: ${this.activeTask.status}`;
-          detail = `${statusLead}\nRun $task resume (or press R in Sidebar/Board) to continue · Ctrl+X returns to main.`;
-        } else {
-          detail = 'Press Ctrl+X anytime to return to Main Session.';
+        if (!alreadyFocusedTask) {
+          let detail: string | undefined;
+          if (liveView) {
+            detail = 'Live background stream attached below (Esc pauses · Ctrl+X returns to main session).';
+          } else if (
+            this.activeTask.status === 'paused' ||
+            this.activeTask.status === 'failed' ||
+            this.activeTask.status === 'blocked'
+          ) {
+            const latestChk = this.app.checkpoints.getLatest(this.activeTask.id);
+            const statusLead = latestChk
+              ? `${this.activeTask.status} · Checkpoint v${latestChk.version} (${latestChk.stage}) → ${latestChk.nextAction}`
+              : `Status: ${this.activeTask.status}`;
+            detail = `${statusLead}\nRun $task resume (or press R in Sidebar/Board) to continue · Ctrl+X returns to main.`;
+          } else {
+            detail = 'Press Ctrl+X anytime to return to Main Session.';
+          }
+          const title = `Entered task ${this.activeTask.code}: ${this.activeTask.title}`;
+          const noticeOpts = { dedupKey: 'nav:enter-task', transient: true } as const;
+          if (liveView) {
+            this.feed.addNoticeBeforeLiveStream(liveView.stream, 'ok', title, detail, noticeOpts);
+          } else {
+            this.feed.addNotice('ok', title, detail, noticeOpts);
+          }
         }
-        this.feed.addNotice(
-          'ok',
-          `Entered task ${this.activeTask.code}: ${this.activeTask.title}`,
-          detail,
-        );
         if (liveView) {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
         }
@@ -5247,15 +5330,20 @@ export class OrcTuiController {
       } else if (target.kind === 'subtask' && this.activeTask) {
         const sub = this.app.store.getSubtaskByKey(this.activeTask.id, target.id);
         if (sub) {
+          const alreadyAttached = this.attachedSubtask?.id === sub.id;
           this.attachedSubtask = sub;
           this.loadActiveSessionHistory();
-          this.feed.addNotice(
-            'ok',
-            `Attached to ${this.activeTask.code}/${sub.key} (${sub.title})`,
-            'Messages go directly to this subtask agent. Use $done [summary] or $back.',
-          );
+          if (!alreadyAttached) {
+            this.feed.addNotice(
+              'ok',
+              `Attached to ${this.activeTask.code}/${sub.key} (${sub.title})`,
+              'Messages go directly to this subtask agent. Use $done [summary] or $back.',
+              { dedupKey: 'nav:attach-subtask', transient: true },
+            );
+          }
         }
       } else if (target.kind === 'session') {
+        const prevSessionId = this.activeFeedSessionId;
         const ses = this.app.chat.getSession(target.id);
         this.taskReturnMode = undefined;
         this.attachedSubtask = undefined;
@@ -5270,7 +5358,12 @@ export class OrcTuiController {
         }
         this.app.updateUiPreferences({ workMode: this.conversationMode });
         this.loadActiveSessionHistory();
-        this.feed.addNotice('ok', `Resumed session ${ses.id} (${ses.title})`);
+        if (prevSessionId !== this.activeFeedSessionId) {
+          this.feed.addNotice('ok', `Resumed session ${ses.id} (${ses.title})`, undefined, {
+            dedupKey: 'nav:resume-session',
+            transient: true,
+          });
+        }
       }
       this.refreshUi();
     } catch (err) {
@@ -5462,7 +5555,9 @@ export class OrcTuiController {
     if (value === '__cycle_perm_mode__') {
       const nextIdx = (PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length;
       this.setPermissionMode(PERM_CYCLE[nextIdx]!);
-      this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`);
+      this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`, undefined, {
+        dedupKey: 'pref:permission',
+      });
       this.refreshUi();
       void this.openAgentPicker(targetSubtaskKey);
       return;
@@ -5551,6 +5646,7 @@ export class OrcTuiController {
             'ok',
             `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
             'Press Ctrl+L to choose another model from this provider.',
+            { dedupKey: 'pref:agent' },
           );
         } else {
           this.bindingOverride = undefined;
@@ -5558,6 +5654,7 @@ export class OrcTuiController {
             'warn',
             `Switched default engine → ${kind}, but no LLM provider is configured yet.`,
             'Run $provider to add from models.dev or import from senv.',
+            { dedupKey: 'pref:agent' },
           );
         }
       } else if (value.startsWith('connect:')) {
@@ -5575,6 +5672,7 @@ export class OrcTuiController {
           'ok',
           `Synced & connected ACP agent → acp:${id} (${disc.name})`,
           `Press Ctrl+L to pick models supported by ${id} (permission: ${this.permissionMode}).`,
+          { dedupKey: 'pref:agent' },
         );
       } else if (value.startsWith('acp:')) {
         const id = value.slice(4);
@@ -5588,6 +5686,7 @@ export class OrcTuiController {
           'ok',
           `Connected ACP agent → acp:${id}`,
           `Press Ctrl+L to pick models supported by ${id}.`,
+          { dedupKey: 'pref:agent' },
         );
       }
       this.syncActivePresetState();
@@ -5999,6 +6098,8 @@ export class OrcTuiController {
                 isDefault
                   ? `Model reset to acp:${acpId} default · think:${effort}`
                   : `Active model → acp:${acpId}@${selectedModel} · think:${effort}`,
+                undefined,
+                { dedupKey: 'pref:model' },
               );
               this.refreshUi();
             },
@@ -6013,6 +6114,8 @@ export class OrcTuiController {
                 isDefault
                   ? `Model reset to acp:${acpId} default (kept think:${keptEffort})`
                   : `Active model → acp:${acpId}@${selectedModel} (kept think:${keptEffort})`,
+                undefined,
+                { dedupKey: 'pref:model' },
               );
               this.refreshUi();
             },
@@ -6151,6 +6254,8 @@ export class OrcTuiController {
                   chosenEffort
                     ? `Active model → ${formatBinding(this.bindingOverride)}`
                     : `Active model → ${formatBinding(parsed)} (kept think:${keptEffort})`,
+                  undefined,
+                  { dedupKey: 'pref:model' },
                 );
               }
             } catch (err) {
@@ -8580,7 +8685,9 @@ export class OrcTuiController {
         case 'think': {
           if (!rest) {
             this.cycleReasoningEffort();
-            this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`);
+            this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`, undefined, {
+              dedupKey: 'pref:effort',
+            });
             this.refreshUi();
             return;
           }
@@ -8598,7 +8705,9 @@ export class OrcTuiController {
           }
           this.app.updateUiPreferences({ reasoningEffort: this.reasoningEffort });
           this.syncActivePresetState();
-          this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`);
+          this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`, undefined, {
+            dedupKey: 'pref:effort',
+          });
           this.refreshUi();
           return;
         }
@@ -8617,7 +8726,9 @@ export class OrcTuiController {
             return;
           }
           this.setPermissionMode(nextMode);
-          this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`);
+          this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`, undefined, {
+            dedupKey: 'pref:permission',
+          });
           this.refreshUi();
           return;
         }
@@ -8635,7 +8746,12 @@ export class OrcTuiController {
             this.outputMode = parsed;
           }
           this.app.updateUiPreferences({ outputMode: this.outputMode });
-          this.feed.addNotice('ok', `Output mode → ${formatOutputModeDescription(this.outputMode)}`);
+          this.feed.addNotice(
+            'ok',
+            `Output mode → ${formatOutputModeDescription(this.outputMode)}`,
+            undefined,
+            { dedupKey: 'pref:output' },
+          );
           this.refreshUi();
           return;
         }
@@ -8644,11 +8760,15 @@ export class OrcTuiController {
           if (rest === 'on') {
             this.injectWorkspaceContext = true;
             this.app.updateUiPreferences({ injectWorkspaceContext: true });
-            this.feed.addNotice('ok', 'Workspace context file auto-injection enabled.');
+            this.feed.addNotice('ok', 'Workspace context file auto-injection enabled.', undefined, {
+              dedupKey: 'pref:context',
+            });
           } else if (rest === 'off') {
             this.injectWorkspaceContext = false;
             this.app.updateUiPreferences({ injectWorkspaceContext: false });
-            this.feed.addNotice('ok', 'Workspace context file auto-injection disabled.');
+            this.feed.addNotice('ok', 'Workspace context file auto-injection disabled.', undefined, {
+              dedupKey: 'pref:context',
+            });
           } else {
             await this.refreshWorkspaceAndDiagnostics();
             const ws = this.workspaceSnapshot;
@@ -8924,7 +9044,9 @@ export class OrcTuiController {
               this.bindingOverride = { ...this.bindingOverride, harnessKind: next };
             }
             this.syncActivePresetState();
-            this.feed.addNotice('ok', `LLM engine switched → ${next}`);
+            this.feed.addNotice('ok', `LLM engine switched → ${next}`, undefined, {
+              dedupKey: 'pref:engine',
+            });
             this.refreshUi();
             return;
           }
@@ -8936,7 +9058,9 @@ export class OrcTuiController {
               this.bindingOverride = { ...this.bindingOverride, harnessKind: rest };
             }
             this.syncActivePresetState();
-            this.feed.addNotice('ok', `LLM engine → ${rest}`);
+            this.feed.addNotice('ok', `LLM engine → ${rest}`, undefined, {
+              dedupKey: 'pref:engine',
+            });
             this.refreshUi();
             return;
           }
@@ -8944,7 +9068,9 @@ export class OrcTuiController {
             this.app.agents.setDefaultHarnessKind('acp');
             this.bindingOverride = undefined;
             this.syncActivePresetState();
-            this.feed.addNotice('ok', 'Default harness → acp');
+            this.feed.addNotice('ok', 'Default harness → acp', undefined, {
+              dedupKey: 'pref:engine',
+            });
             this.refreshUi();
             return;
           }
@@ -8995,7 +9121,9 @@ export class OrcTuiController {
             }
           }
           this.syncActivePresetState();
-          this.feed.addNotice('ok', `Active model → ${formatBinding(this.bindingOverride)}`);
+          this.feed.addNotice('ok', `Active model → ${formatBinding(this.bindingOverride)}`, undefined, {
+            dedupKey: 'pref:model',
+          });
           this.refreshUi();
           return;
         }
@@ -9076,7 +9204,9 @@ export class OrcTuiController {
               this.app.agents.useProvider(this.bindingOverride.providerId);
             }
             this.syncActivePresetState();
-            this.feed.addNotice('ok', `Active agent → ${formatBinding(this.bindingOverride)}`);
+            this.feed.addNotice('ok', `Active agent → ${formatBinding(this.bindingOverride)}`, undefined, {
+              dedupKey: 'pref:agent',
+            });
             this.refreshUi();
             return;
           }
@@ -10116,7 +10246,10 @@ export class OrcTuiController {
           if (this.attachedSubtask) {
             this.attachedSubtask = undefined;
             this.loadActiveSessionHistory();
-            this.feed.addNotice('ok', `Returned to task ${this.activeTask?.code}`);
+            this.feed.addNotice('ok', `Returned to task ${this.activeTask?.code}`, undefined, {
+              dedupKey: 'nav:return-task',
+              transient: true,
+            });
             this.refreshUi();
           } else if (this.activeTask) {
             this.returnToMainSession();
