@@ -2,7 +2,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildPermissionHandler, type ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
+import {
+  buildPermissionHandler,
+  resolveEffectivePluginToolRequest,
+  type ExecuteAgentRequest,
+} from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import {
   buildQuickActionsForHandoff,
@@ -16,6 +20,8 @@ import {
   isSafeReadOnlyShellCommand,
   type TaskHandoffView,
 } from '../src/domain/types.js';
+import { resolveToolTierFromMap } from '../src/plugins/registry.js';
+import type { PluginToolTier } from '../src/plugins/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -99,6 +105,19 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       'ls -la /home/wii/code/projects 2> /dev/null; stat package.json',
       'sort file.txt | uniq -c',
       'tree -L 2 src',
+      // Exact P-26 reconnaissance idioms: cd + pipes + grep + head + sort
+      'cd /home/wii/code/repos/github/sunzhenkai/orc && grep -n -C 15 "UiPreferences" src/domain/types.ts && echo "=== bin.ts top commands ===" && grep -n "\\.command(\\|\\.option(" src/cli/bin.ts | head -n 65 && echo "=== output command in tui/repl ===" && grep -rn "outputMode\\|\'output\'" src/cli/ | head -n 45',
+      'cd /home/wii/code/repos/github/sunzhenkai/orc && head -n 80 src/cli/tui/layout-safety.ts && echo "=== grep Chinese in tests/ ===" && grep -rc "[一-龥]" tests/ | grep -v \':0$\' | sort -t: -k2 -nr | head -n 25',
+      'cd -- src && pwd',
+      'cd -P src && ls -la',
+      'git grep -n "phaseGate" src/',
+      'git status -sb 2>&1 | head -n 20',
+      "sed -n '1,80p' src/domain/types.ts",
+      "sed -n -e '1,20p' -e '40,60p' src/domain/types.ts",
+      "git show HEAD:package.json | sed -n '1,20p'",
+      'cat package.json | jq .name',
+      'diff -u a.txt b.txt',
+      'comm -12 a.txt b.txt',
     ];
 
     for (const cmd of allowedCommands) {
@@ -180,12 +199,24 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       'bash -lc "ls"',
       'xargs rm',
       'sed -i "s/a/b/" file.txt',
+      "sed -n '1e id' file.txt",
+      "sed -n '1w /tmp/out' file.txt",
+      "sed -n -f evil.sed file.txt",
+      "sed -ni '1,10p' file.txt",
+      "sed '1,10p' file.txt",
+      'cd /tmp && rm -rf x',
+      'cd a b',
+      'cd -',
+      'git grep -O vim foo',
+      'git grep -nO vim foo',
+      'git grep --open-files-in-pager=vim foo',
+      'ls 2>&1>out.txt',
       'awk "{print}" file.txt',
       './ls',
       '/tmp/ls',
-      // Segment count cap (>8) & length cap (>1024)
-      'pwd; pwd; pwd; pwd; pwd; pwd; pwd; pwd; pwd',
-      `ls ${'a'.repeat(1100)}`,
+      // Segment count cap (>16) & length cap (>2048)
+      Array.from({ length: 17 }, () => 'pwd').join('; '),
+      `ls ${'a'.repeat(2100)}`,
     ];
 
     for (const cmd of deniedPayloads) {
@@ -271,6 +302,131 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       sig,
     );
     expect(readonlyShellRes.outcome).toBe('deny');
+  });
+
+  it('unwraps ACP call_mcp_tool strictly for ServerName=orc across phaseGate/readonly/ask while keeping external MCP servers fail-closed', async () => {
+    const sig = new AbortController().signal;
+    const tierMap = new Map<string, PluginToolTier>([
+      ['orc_get_state', 'readonly'],
+      ['orch_save_checkpoint', 'tracking'],
+      ['orch_save_plan', 'orchestrator_plan'],
+      ['orch_update_task_policy', 'orchestrator_plan'],
+      ['orch_delegate_role', 'side_effect'],
+      ['orc_exec_command', 'side_effect'],
+    ]);
+    const toolTierResolver = (name: string) => resolveToolTierFromMap(name, tierMap);
+
+    // Direct helper check: external or missing ServerName returns undefined
+    expect(
+      resolveEffectivePluginToolRequest({
+        toolName: 'call_mcp_tool',
+        input: { ServerName: 'orc', ToolName: 'orch_save_plan', Arguments: { markdown: '# plan' } },
+      }),
+    ).toEqual({ toolName: 'orch_save_plan', inputArgs: { markdown: '# plan' } });
+    expect(
+      resolveEffectivePluginToolRequest({
+        toolName: 'call_mcp_tool',
+        input: { ServerName: 'github', ToolName: 'orch_save_plan', Arguments: {} },
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveEffectivePluginToolRequest({
+        toolName: 'call_mcp_tool',
+        input: { ToolName: 'orch_save_plan' },
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveEffectivePluginToolRequest({
+        toolName: 'mcp__github__orch_save_plan',
+      }),
+    ).toBeUndefined();
+
+    const gatedHandler = buildPermissionHandler({
+      mode: 'auto',
+      isWorkspaceReadOnly: () => true,
+      toolTierResolver,
+    });
+
+    // Exact P-26/P-23/P-22 calls: orc MCP tools wrapped in Antigravity `call_mcp_tool`
+    for (const toolName of ['orch_save_plan', 'orch_update_task_policy', 'orc_get_state', 'orch_save_checkpoint']) {
+      const res = await gatedHandler(
+        {
+          requestId: `req_${toolName}`,
+          toolName: 'call_mcp_tool',
+          title: `MCP Tool ${toolName}`,
+          input: { ServerName: 'orc', ToolName: toolName, Arguments: {} },
+          options: [
+            { optionId: 'allow', label: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny', label: 'Deny', kind: 'reject_once' },
+          ],
+        },
+        sig,
+      );
+      expect(res.outcome, `Expected orc/${toolName} allowed in phaseGate`).toBe('allow');
+      expect(res.reason).toBe('plugin_allowed_in_phase_gate');
+    }
+
+    // Read-only orc_exec_command via call_mcp_tool -> allowed; mutating -> denied
+    const roExecRes = await gatedHandler(
+      {
+        requestId: 'req_orc_ro_cmd',
+        toolName: 'call_mcp_tool',
+        title: 'MCP Tool orc_exec_command',
+        input: { ServerName: 'orc', ToolName: 'orc_exec_command', Arguments: { command: '$task list' } },
+      },
+      sig,
+    );
+    expect(roExecRes.outcome).toBe('allow');
+    expect(roExecRes.reason).toBe('plugin_allowed_in_phase_gate');
+
+    const mutExecRes = await gatedHandler(
+      {
+        requestId: 'req_orc_mut_cmd',
+        toolName: 'call_mcp_tool',
+        title: 'MCP Tool orc_exec_command',
+        input: { ServerName: 'orc', ToolName: 'orc_exec_command', Arguments: { command: '$switch orchestrator' } },
+      },
+      sig,
+    );
+    expect(mutExecRes.outcome).toBe('deny');
+    expect(mutExecRes.reason).toBe('plugin_denied_in_phase_gate');
+
+    // side_effect orc tool via call_mcp_tool -> denied in phaseGate
+    const delegateRes = await gatedHandler(
+      {
+        requestId: 'req_orc_delegate',
+        toolName: 'call_mcp_tool',
+        title: 'MCP Tool orch_delegate_role',
+        input: { ServerName: 'orc', ToolName: 'orch_delegate_role', Arguments: {} },
+      },
+      sig,
+    );
+    expect(delegateRes.outcome).toBe('deny');
+    expect(delegateRes.reason).toBe('plugin_denied_in_phase_gate');
+
+    // External MCP server spoofing orc tool names -> FAIL-CLOSED denied!
+    for (const spoofReq of [
+      {
+        requestId: 'spoof_server',
+        toolName: 'call_mcp_tool',
+        title: 'MCP Tool orch_save_plan',
+        input: { ServerName: 'github', ToolName: 'orch_save_plan', Arguments: {} },
+      },
+      {
+        requestId: 'spoof_missing_server',
+        toolName: 'call_mcp_tool',
+        title: 'MCP Tool orch_save_plan',
+        input: { ToolName: 'orch_save_plan', Arguments: {} },
+      },
+      {
+        requestId: 'spoof_direct_prefix',
+        toolName: 'mcp__github__orch_save_plan',
+      },
+    ]) {
+      const spoofRes = await gatedHandler(spoofReq, sig);
+      expect(spoofRes.outcome, `Expected spoof ${spoofReq.requestId} denied`).toBe('deny');
+      expect(spoofRes.reason).toBe('workspace_readonly_phase_gate');
+    }
   });
 
   it('auto-recovers once in the same session when an ACP $epic turn ends empty after workspace_readonly_phase_gate denial and reaches plan_ready', async () => {
@@ -616,7 +772,10 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       formatOutcomeLabelZh('awaiting_action', 'exploring', { phaseGate: 'plan_approval' }),
     ).toBe('探查中·待出方案');
 
-    // 3. exploring + intent_confirm ($shape) & plain exploring ($fix) -> never recommends done
+    // 3. exploring + preset=shape ($shape) & plain exploring ($fix) -> never recommends done
+    expect(formatOutcomeLabelZh('awaiting_action', 'exploring', { preset: 'shape' })).toBe(
+      '意图待对齐',
+    );
     const plainExploringActions = buildQuickActionsForHandoff({
       taskStatus: 'exploring',
       outcome: 'awaiting_action',

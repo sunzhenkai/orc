@@ -637,7 +637,7 @@ export class TaskSidebarComponent implements Component, Focusable {
               styledDetail = palette.running(`${livePrefix} ${liveDur}${activity}${qPart}`);
             } else if (pendingHandoff) {
               const pendingText =
-                t.status === 'exploring' && t.policy.phaseGate === 'intent_confirm'
+                t.status === 'exploring' && t.policy.preset === 'shape'
                   ? `✦ ${presetLabel ?? '待对齐'} · c 消化 · Ctrl+N`
                   : `✦ 待处置(${presetLabel ?? t.status}) · c 消化 · y 完结`;
               styledDetail = palette.bold(palette.task(pendingText));
