@@ -60,6 +60,12 @@ export interface ResolvedRoleExecution extends ResolvedExecutionConfig {
   readonly inherited: boolean;
 }
 
+export interface FailedCouncilSeatResolution {
+  readonly seat: CouncilSeat;
+  readonly bindingLabel: string;
+  readonly error: string;
+}
+
 export interface ResolvedCouncilPlan {
   readonly preset: string;
   readonly seats: readonly {
@@ -68,6 +74,7 @@ export interface ResolvedCouncilPlan {
     readonly bindingLabel: string;
     readonly effectiveReasoningEffort: ReasoningEffort;
   }[];
+  readonly failedSeats?: readonly FailedCouncilSeatResolution[];
   readonly master: {
     readonly resolved: ResolvedExecutionConfig;
     readonly bindingLabel: string;
@@ -409,12 +416,22 @@ export class RoleService {
     return this.getRoleView('council', options?.domain);
   }
 
-  useCouncilPreset(presetNameRaw: string, domain?: Domain): RoleStatusView {
+  useCouncilPreset(
+    presetNameRaw: string,
+    domain?: Domain,
+    options?: { readonly create?: boolean },
+  ): RoleStatusView {
     const preset = presetNameRaw.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(preset)) {
       throw new Error(`Invalid council preset name '${presetNameRaw}'.`);
     }
     const config = this.getConfig();
+    if (!config.council.presets[preset] && !options?.create) {
+      const known = Object.keys(config.council.presets).join(', ');
+      throw new Error(
+        `Council preset '${preset}' not found. Available presets: ${known || 'default'}. Pass --create to create a new preset.`,
+      );
+    }
     const presets: Record<string, readonly CouncilSeat[]> = {
       ...config.council.presets,
       ...(config.council.presets[preset] ? {} : { [preset]: [] }),
@@ -538,45 +555,80 @@ export class RoleService {
       );
     }
 
-    const seats = rawSeats.map((seat) => {
-      const resolved = this.agents.resolveBinding({
-        domain: options.domain,
-        overrideBinding: seat.binding,
-        permissionModeOverride: 'readonly',
-      });
-      const effectiveReasoningEffort: ReasoningEffort =
-        seat.binding.reasoningEffort ??
-        options.callerReasoningEffort ??
-        BUILT_IN_ROLE_SPECS.council.defaultReasoningEffort;
-      return {
-        seat,
-        resolved: {
-          ...resolved,
-          binding: {
-            ...resolved.binding,
-            permissionMode: 'readonly' as const,
-            reasoningEffort: effectiveReasoningEffort,
+    const seats: Array<{
+      readonly seat: CouncilSeat;
+      readonly resolved: ResolvedExecutionConfig;
+      readonly bindingLabel: string;
+      readonly effectiveReasoningEffort: ReasoningEffort;
+    }> = [];
+    const failedSeats: FailedCouncilSeatResolution[] = [];
+
+    for (const seat of rawSeats) {
+      try {
+        const resolved = this.agents.resolveBinding({
+          domain: options.domain,
+          overrideBinding: seat.binding,
+          permissionModeOverride: 'readonly',
+        });
+        const effectiveReasoningEffort: ReasoningEffort =
+          seat.binding.reasoningEffort ??
+          options.callerReasoningEffort ??
+          BUILT_IN_ROLE_SPECS.council.defaultReasoningEffort;
+        seats.push({
+          seat,
+          resolved: {
+            ...resolved,
+            binding: {
+              ...resolved.binding,
+              permissionMode: 'readonly' as const,
+              reasoningEffort: effectiveReasoningEffort,
+            },
           },
-        },
-        bindingLabel: formatBindingWithoutPerm(resolved.binding),
-        effectiveReasoningEffort,
-      };
-    });
+          bindingLabel: formatBindingWithoutPerm(resolved.binding),
+          effectiveReasoningEffort,
+        });
+      } catch (err) {
+        failedSeats.push({
+          seat,
+          bindingLabel: formatBindingWithoutPerm(seat.binding),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (seats.length === 0) {
+      const reasons = failedSeats.map((f) => `[${f.seat.name}] ${f.error}`).join('; ');
+      throw new Error(
+        `All ${rawSeats.length} council seat(s) in preset '${preset}' failed to resolve: ${reasons}`,
+      );
+    }
 
     const masterChoice = this.resolveMasterBindingWithSource(config, options.masterOverride);
-    const resolvedMaster = this.agents.resolveBinding({
-      domain: options.domain,
-      ...(masterChoice.binding ? { overrideBinding: masterChoice.binding } : {}),
-      permissionModeOverride: 'readonly',
-    });
-    const masterEffort: ReasoningEffort =
-      masterChoice.binding?.reasoningEffort ??
-      options.callerReasoningEffort ??
-      BUILT_IN_ROLE_SPECS.council.defaultReasoningEffort;
+    let resolvedMaster: ResolvedExecutionConfig;
+    let masterEffort: ReasoningEffort;
+    let masterInheritedFrom = masterChoice.source !== 'override' ? masterChoice.source : undefined;
+    try {
+      resolvedMaster = this.agents.resolveBinding({
+        domain: options.domain,
+        ...(masterChoice.binding ? { overrideBinding: masterChoice.binding } : {}),
+        permissionModeOverride: 'readonly',
+      });
+      masterEffort =
+        masterChoice.binding?.reasoningEffort ??
+        options.callerReasoningEffort ??
+        BUILT_IN_ROLE_SPECS.council.defaultReasoningEffort;
+    } catch {
+      // Fallback to first resolved seat so domain allowlists or removed master providers never block council
+      const fallbackSeat = seats[0]!;
+      resolvedMaster = fallbackSeat.resolved;
+      masterEffort = fallbackSeat.effectiveReasoningEffort;
+      masterInheritedFrom = undefined;
+    }
 
     return {
       preset,
       seats,
+      ...(failedSeats.length > 0 ? { failedSeats } : {}),
       master: {
         resolved: {
           ...resolvedMaster,
@@ -588,7 +640,7 @@ export class RoleService {
         },
         bindingLabel: formatBindingWithoutPerm(resolvedMaster.binding),
         effectiveReasoningEffort: masterEffort,
-        ...(masterChoice.source !== 'override' ? { inheritedFrom: masterChoice.source } : {}),
+        ...(masterInheritedFrom ? { inheritedFrom: masterInheritedFrom } : {}),
       },
       masterSystemPrompt: COUNCIL_MASTER_SYSTEM_PROMPT,
     };

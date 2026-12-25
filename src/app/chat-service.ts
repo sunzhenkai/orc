@@ -425,10 +425,13 @@ export class ChatService {
 
     const outputModeSystemPrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
 
+    const pluginsReachable =
+      resolved.binding.harnessKind !== 'acp' ||
+      Boolean(options.mcpServers && options.mcpServers.length > 0);
     const systemPromptParts = [
       domain.systemPrompt,
       workspaceSystemPrompt,
-      pluginBundle?.systemPrompt,
+      pluginsReachable ? pluginBundle?.systemPrompt : undefined,
       options.systemPromptOverride,
       outputModeSystemPrompt,
     ].filter((s): s is string => Boolean(s && s.trim()));
@@ -519,7 +522,9 @@ export class ChatService {
           : {}),
         ...(options.extraEnvOverrides ? { extraEnvOverrides: options.extraEnvOverrides } : {}),
         ...(readonlyAllowedRoots.length > 0 ? { readonlyAllowedRoots } : {}),
-        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options.reasoningEffort ?? resolved.binding.reasoningEffort
+          ? { reasoningEffort: options.reasoningEffort ?? resolved.binding.reasoningEffort }
+          : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onEvent: async (event) => {
