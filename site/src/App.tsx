@@ -1,202 +1,142 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import MissionDeckDemo from './components/MissionDeckDemo';
 import StateMachineSection from './components/StateMachineSection';
 import PantheonSection from './components/PantheonSection';
-import QuickstartSection from './components/QuickstartSection';
-import { CORE_FEATURES, SITE_META } from './data/orcData';
+import QuickstartSection, { Reference } from './components/QuickstartSection';
+import { SITE_META, siteData, type Translate } from './data/orcData';
+
+function initialEnglish() {
+  try {
+    const saved = localStorage.getItem('orc.language');
+    if (saved) return saved === 'en';
+  } catch {
+    /* Storage is optional in private browsing. */
+  }
+  return !navigator.language.startsWith('zh');
+}
 
 export default function App() {
-  const [heroCopied, setHeroCopied] = useState(false);
+  const [english, setEnglish] = useState(initialEnglish);
+  const t: Translate = (zh, en) => (english ? en : zh);
+  const data = siteData(t);
+  const start = t('快速上手', 'Quickstart');
+  const nav = [
+    ['quickstart', start],
+    ['features', t('功能', 'Features')],
+    ['engine', t('任务引擎', 'Engine')],
+    ['pantheon', t('专家角色', 'Roles')],
+    ['reference', t('速查', 'Reference')],
+  ];
+  const title = t(
+    '司枢 · orc — 终端多 Agent 编排工具',
+    'orc — Multi-agent orchestration in your terminal',
+  );
+  const intro = t(
+    '让多个编码 Agent 分工协作。在同一个终端里分派任务、查看进度，决定何时允许写入。',
+    'Delegate work to coding agents, follow their progress and approve changes from one terminal.',
+  );
 
-  const handleCopyInstall = async () => {
+  useEffect(() => {
+    document.documentElement.lang = english ? 'en' : 'zh-CN';
+    document.title = title;
+    document.querySelector('meta[name="description"]')?.setAttribute('content', intro);
+  }, [english, title, intro]);
+
+  function switchLanguage() {
+    setEnglish(!english);
     try {
-      await navigator.clipboard.writeText(SITE_META.installCmd);
-      setHeroCopied(true);
-      window.setTimeout(() => setHeroCopied(false), 1800);
+      localStorage.setItem('orc.language', english ? 'zh' : 'en');
     } catch {
-      setHeroCopied(false);
+      /* Keep the selection for this page. */
     }
-  };
+  }
 
   return (
     <>
-      <a href="#main-content" className="skip-link">
-        跳至正文内容
+      <a href="#main-content" className="skip">
+        {t('跳至正文', 'Skip to content')}
       </a>
-
-      <header className="site-header">
-        <div className="container header-inner">
-          <a href="#top" className="brand-link" aria-label="司枢 orc 首页">
-            <img
-              src="/favicon.svg"
-              alt=""
-              width={28}
-              height={28}
-              className="brand-mark"
-              aria-hidden="true"
-            />
-            <span className="brand-text">
-              <span className="brand-zh">{SITE_META.brandZh}</span>
-              <span className="brand-en">{SITE_META.brandEn}</span>
-              <span className="brand-ver">{SITE_META.version}</span>
-            </span>
+      <header>
+        <div className="wrap row">
+          <a className="brand" href="#top">
+            <img src="/favicon.svg" alt="" width="34" height="34" />
+            orc{!english && <small>司枢</small>}
           </a>
-
-          <nav className="header-nav" aria-label="主导航">
-            <a href="#features" className="header-nav-link">
-              核心能力
-            </a>
-            <a href="#engine" className="header-nav-link">
-              任务引擎
-            </a>
-            <a href="#pantheon" className="header-nav-link">
-              专家编队
-            </a>
-            <a href="#quickstart" className="header-nav-link">
-              快速上手
-            </a>
+          <nav>
+            {nav.map(([id, label]) => (
+              <a key={id} href={'#' + id}>
+                {label}
+              </a>
+            ))}
           </nav>
-
-          <div className="header-actions">
-            <a
-              href={SITE_META.repoUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn btn-sm"
-            >
-              GitHub ↗
-            </a>
-            <a href="#quickstart" className="btn btn-primary btn-sm">
-              立即安装
-            </a>
+          <div className="actions">
+            <button className="language" onClick={switchLanguage} lang={english ? 'zh-CN' : 'en'}>
+              <svg
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="10" />
+                <ellipse cx="12" cy="12" rx="4" ry="10" />
+                <path d="M2 12h20" />
+              </svg>
+              {english ? '中文' : 'English'}
+            </button>
+            <a href={SITE_META.repoUrl}>GitHub ↗</a>
           </div>
         </div>
       </header>
-
       <main id="main-content">
-        {/* 首屏 Hero + 交互式 Mission Deck TUI 控制台 */}
-        <section id="top" className="hero-section" aria-label="司枢产品总览">
-          <div className="container hero-grid">
-            <div className="hero-copy">
-              <div className="hero-badge">
-                <span className="hero-badge-dot" aria-hidden="true" />
-                <span>开源 · MIT · 基于 harnix 驱动</span>
+        <section id="top">
+          <div className="wrap hero">
+            <div>
+              <div className="kicker">
+                <i /> {t('终端工具', 'Terminal CLI')} · MITNC-1.1
               </div>
-
-              <h1 className="hero-title">
-                终端里的多域多 Agent{' '}
-                <span className="hero-title-accent">任务编排工作台</span>
+              <h1>
+                {t('一个终端，', 'One terminal.')}
+                <br />
+                <em>{t('调度多个 Agent', 'Many agents.')}</em>
               </h1>
-
-              <p className="hero-lead">
-                司枢（orc）把自由对话与结构化工程编排收进同一终端。用一套 12 态任务机、非阻塞后台并发、六角色专家编队与异构 ACP 编码 Agent，稳定驱动跨仓开发与复杂交付。
-              </p>
-
-              <div className="hero-install-bar" role="group" aria-label="一键安装命令">
-                <span className="hero-install-prefix" aria-hidden="true">
-                  $
-                </span>
-                <code className="hero-install-code">{SITE_META.installCmd}</code>
-                <button
-                  type="button"
-                  className={heroCopied ? 'hero-copy-btn is-copied' : 'hero-copy-btn'}
-                  onClick={handleCopyInstall}
-                >
-                  {heroCopied ? '已复制 ✓' : '复制'}
-                </button>
-              </div>
-
-              <div className="hero-actions">
-                <a href="#quickstart" className="btn btn-primary">
-                  快速上手 ↓
+              <p className="lead">{intro}</p>
+              <div className="actions">
+                <a className="cta" href="#quickstart">
+                  {start} <span>↓</span>
                 </a>
-                <a
-                  href={SITE_META.repoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn"
-                >
-                  查看源码仓库 ↗
-                </a>
+                <a href="#engine">{t('探索任务引擎', 'Explore the engine')} →</a>
               </div>
-
-              <ul className="hero-facts" aria-label="核心规格摘要">
-                <li>
-                  <strong>Node.js &gt;= 22.5</strong>（内置 node:sqlite）
-                </li>
-                <li>
-                  <strong>6 角色编队</strong> + @council 合议
-                </li>
-                <li>
-                  <strong>全量 --json</strong> 脚本化 CLI
-                </li>
-              </ul>
             </div>
-
-            <MissionDeckDemo />
+            <MissionDeckDemo t={t} />
           </div>
         </section>
-
-        {/* 核心能力 6 宫格 */}
-        <section id="features" className="section" aria-labelledby="features-title">
-          <div className="container">
-            <div className="section-head">
-              <p className="eyebrow">Architecture · 为什么是司枢</p>
-              <h2 id="features-title" className="section-title">
-                面向真实工程节奏设计的终端中枢
-              </h2>
-              <p className="section-desc">
-                既能在日常终端里随手发问，也能在面对多步骤、跨模块任务时拉起完整的状态机、权限闸门与多 Agent 协作流水线。
-              </p>
-            </div>
-
-            <div className="feature-grid">
-              {CORE_FEATURES.map((item) => (
-                <article key={item.code} className="feature-card">
-                  <div className="feature-head">
-                    <span className="feature-code">{item.code}</span>
-                    <span className="feature-tag">{item.tag}</span>
-                  </div>
-                  <h3 className="feature-title">{item.title}</h3>
-                  <p className="feature-summary">{item.summary}</p>
-                  <p className="feature-detail">{item.detail}</p>
+        <QuickstartSection t={t} />
+        <section id="features">
+          <div className="wrap">
+            <div className="kicker">02 / {t('核心功能', 'Features')}</div>
+            <h2>{t('从一次对话到并行执行', 'From chat to parallel tasks')}</h2>
+            <div className="grid">
+              {data.CORE_FEATURES.map((f) => (
+                <article key={f.code}>
+                  <small>{f.tag}</small>
+                  <h3>{f.title}</h3>
+                  <p>{f.summary}</p>
                 </article>
               ))}
             </div>
           </div>
         </section>
-
-        {/* 12 态任务机 & 5 大启动预设 */}
-        <StateMachineSection />
-
-        {/* 六角色专家编队 & @council 多模型合议 */}
-        <PantheonSection />
-
-        {/* 三步快速上手 & 命令速查 */}
-        <QuickstartSection />
+        <StateMachineSection t={t} data={data} />
+        <PantheonSection t={t} data={data} />
+        <Reference t={t} data={data} />
       </main>
-
-      <footer className="site-footer">
-        <div className="container footer-inner">
-          <div className="footer-left">
-            <span className="footer-brand">
-              {SITE_META.brandZh} · {SITE_META.brandEn}
-            </span>
-            <span className="footer-meta">
-              开源多域多 Agent 任务编排工作台 · MIT License · Solo Studio 见独出品
-            </span>
-          </div>
-
-          <nav className="footer-links" aria-label="页脚链接">
-            <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
-              GitHub 源码 ↗
-            </a>
-            <a href={SITE_META.harnixUrl} target="_blank" rel="noopener noreferrer">
-              harnix 引擎 ↗
-            </a>
-            <a href="#quickstart">安装与速查</a>
-          </nav>
-        </div>
+      <footer className="wrap row">
+        <a href="#top">↑ orc {SITE_META.version}</a>
+        <a href={SITE_META.harnixUrl}>harnix ↗</a>
+        <a href={SITE_META.repoUrl}>GitHub ↗</a>
       </footer>
     </>
   );
