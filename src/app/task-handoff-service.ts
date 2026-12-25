@@ -21,6 +21,22 @@ import type { PlannerService } from './planner-service.js';
 
 export const ORC_HANDOFF_SUMMARIZER_MARKER = '[orc:handoff-summarizer]';
 
+const AUTO_SUMMARY_SINGLE_DISPLAY_RE = /^自动总结后台任务汇报：[A-Za-z0-9]+-\d+\s+\([\s\S]*\)$/u;
+const AUTO_SUMMARY_BATCH_DISPLAY_RE =
+  /^自动合并总结\s+\d+\s+条后台任务汇报：[A-Za-z0-9]+-\d+(?:,\s*[A-Za-z0-9]+-\d+)+$/u;
+
+/**
+ * Returns true when `text` is a synthetic auto-summary display prompt whose task code(s) and
+ * title(s) are already displayed on the `You [code · title]` header line in the TUI feed.
+ */
+export function isAutoSummaryDisplayInput(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    AUTO_SUMMARY_SINGLE_DISPLAY_RE.test(trimmed) ||
+    AUTO_SUMMARY_BATCH_DISPLAY_RE.test(trimmed)
+  );
+}
+
 const DEFAULT_DISTILL_TIMEOUT_MS = 25_000;
 const SHORT_PLAIN_REPLY_LIMIT = 260;
 const HEURISTIC_MARKDOWN_MAX_CHARS = 2400;

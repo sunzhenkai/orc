@@ -10,6 +10,7 @@ import type {
   BackgroundTaskLiveStream,
   BackgroundTaskLiveView,
 } from '../../../app/background-task-service.js';
+import { isAutoSummaryDisplayInput } from '../../../app/task-handoff-service.js';
 import type { StoredMessage } from '../../../domain/types.js';
 import {
   buildMarkdownTheme,
@@ -512,6 +513,9 @@ export class MessageFeedComponent implements Component {
     const lines: string[] = [
       fitWidth(`${bar} ${track.accent(palette.bold('You'))}${taskTag}${skillTag}${attachTag}`, width),
     ];
+    if (item.tasks && item.tasks.length > 0 && isAutoSummaryDisplayInput(item.text)) {
+      return lines;
+    }
     const knownSkillSet = new Set(item.activatedSkills ?? []);
     const bodyWidth = Math.max(20, width - 4);
     for (const rawLine of item.text.split('\n')) {
