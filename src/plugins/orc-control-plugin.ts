@@ -11,6 +11,7 @@ const READONLY_COMMAND_PREFIXES: readonly string[] = [
   '$sessions',
   '$task list',
   '$task show',
+  '$show',
   '$task archives',
   '$task archived',
   '$subtasks',

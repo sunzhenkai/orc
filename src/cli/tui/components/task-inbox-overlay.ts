@@ -16,7 +16,11 @@ import {
   resolveEffectiveQuickActions,
 } from '../../../app/task-handoff-service.js';
 import type { TaskHandoffView, TaskQuickAction } from '../../../domain/types.js';
-import { COMMAND_INVOKE_PREFIX } from '../commands.js';
+import {
+  COMMAND_INVOKE_PREFIX,
+  parseTaskContextResumeArgs,
+  stripOptionalLeadingSeparator,
+} from '../commands.js';
 import {
   buildInboxMarkdownTheme,
   renderInboxSummaryLines,
@@ -90,10 +94,21 @@ export type TaskInboxAction =
       readonly taskCode: string;
       readonly prompt: string;
     }
-  | { readonly type: 'resume_task'; readonly handoffId: string; readonly taskCode: string }
+  | {
+      readonly type: 'resume_task';
+      readonly handoffId: string;
+      readonly taskCode: string;
+      readonly prompt?: string;
+      readonly resetFailed?: boolean;
+    }
   | { readonly type: 'inspect_task'; readonly handoffId: string; readonly taskCode: string }
   | { readonly type: 'dismiss_one'; readonly handoffId: string; readonly taskCode: string }
-  | { readonly type: 'cancel_task'; readonly handoffId: string; readonly taskCode: string }
+  | {
+      readonly type: 'cancel_task';
+      readonly handoffId: string;
+      readonly taskCode: string;
+      readonly reason?: string;
+    }
   | {
       readonly type: 'run_command';
       readonly handoffId: string;
@@ -676,11 +691,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const matchedQuick = actions.find((a) => a.id.toLowerCase() === cmd);
       if (matchedQuick) {
         if (matchedQuick.kind === 'complete' && rest) {
+          const summary = stripOptionalLeadingSeparator(rest);
           this.onAction({
             type: 'complete_task',
             handoffId: selected.id,
             taskCode: selected.taskCode,
-            summary: rest,
+            ...(summary ? { summary } : {}),
           });
           return;
         }
@@ -693,16 +709,37 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           });
           return;
         }
+        if (matchedQuick.kind === 'cancel' && rest) {
+          this.onAction({
+            type: 'cancel_task',
+            handoffId: selected.id,
+            taskCode: selected.taskCode,
+            reason: rest,
+          });
+          return;
+        }
+        if (matchedQuick.kind === 'resume' && rest) {
+          const parsed = parseTaskContextResumeArgs(rest);
+          this.onAction({
+            type: 'resume_task',
+            handoffId: selected.id,
+            taskCode: selected.taskCode,
+            ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+            ...(parsed.resetFailed ? { resetFailed: true } : {}),
+          });
+          return;
+        }
         this.executeQuickAction(selected, matchedQuick);
         return;
       }
 
       if (cmd === 'done' || cmd === 'complete') {
+        const summary = stripOptionalLeadingSeparator(rest);
         this.onAction({
           type: 'complete_task',
           handoffId: selected.id,
           taskCode: selected.taskCode,
-          ...(rest ? { summary: rest } : {}),
+          ...(summary ? { summary } : {}),
         });
         return;
       }
@@ -746,10 +783,13 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (cmd === 'retry' || cmd === 'resume') {
+        const parsed = parseTaskContextResumeArgs(rest);
         this.onAction({
           type: 'resume_task',
           handoffId: selected.id,
           taskCode: selected.taskCode,
+          ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+          ...(parsed.resetFailed ? { resetFailed: true } : {}),
         });
         return;
       }
@@ -766,15 +806,16 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           type: 'cancel_task',
           handoffId: selected.id,
           taskCode: selected.taskCode,
+          ...(rest ? { reason: rest } : {}),
         });
         return;
       }
       if (cmd === 'archive') {
         this.onAction({
-          type: 'run_command',
+          type: 'archive_task',
           handoffId: selected.id,
           taskCode: selected.taskCode,
-          rawInput: rest ? `$task archive ${rest}` : '$task archive',
+          ...(rest ? { reason: rest } : {}),
         });
         return;
       }

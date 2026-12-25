@@ -62,18 +62,14 @@ import {
   formatBinding,
   formatTaskPolicyCompact,
   parseBindingSpec,
-  parseExecutionModeStrict,
-  parsePlanModeStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
-  parseVerificationModeStrict,
   searchTaskCandidates,
   type AgentBinding,
   type BoardTab,
   type ConversationMode,
   type Domain,
   type LlmHarnessKind,
-  type TaskExecutionPolicyPatch,
   type TaskIntakeAssessment,
   type OutputMode,
   type PermissionMode,
@@ -99,7 +95,14 @@ import {
   COMMAND_INVOKE_PREFIX,
   OrcAutocompleteProvider,
   ORC_SLASH_COMMANDS,
+  TASK_CONTEXT_SHORTHAND_COMMANDS,
+  isTaskContextShorthandCommand,
+  parseTaskContextResumeArgs,
+  parseTaskPolicyArguments,
+  stripOptionalLeadingSeparator,
+  type ActiveTaskCompletionContext,
   type PendingQuickDispositionSource,
+  type TaskContextShorthandName,
 } from './commands.js';
 import { ApprovalCardComponent, type ApprovalOutcome } from './components/approval-card.js';
 import {
@@ -176,6 +179,7 @@ export interface BusySubmissionContext {
   readonly acpCommandNames?: ReadonlySet<string>;
   readonly skillNames?: ReadonlySet<string>;
   readonly configuredAcpIds?: ReadonlySet<string>;
+  readonly hasActiveTask?: boolean;
 }
 
 export type BusySubmissionDecision =
@@ -460,6 +464,26 @@ export function classifyBusySubmission(
       };
 
     default: {
+      if (isTaskContextShorthandCommand(cmdName)) {
+        if (ctx.hasActiveTask) {
+          if (cmdName === 'show' || cmdName === 'ack') {
+            return { kind: 'immediate', affectsNextTurn: false };
+          }
+          return {
+            kind: 'blocked',
+            command: `$${cmdName}`,
+            reason: 'Mutating the active task is unavailable while a turn is running; wait for completion or press Esc to cancel.',
+          };
+        }
+        if (ctx.acpCommandNames?.has(cmdName)) {
+          return { kind: 'queue' };
+        }
+        return {
+          kind: 'blocked',
+          command: `$${cmdName}`,
+          reason: `'$${cmdName}' requires an active task context. Enter a task first ($task use) or use '$task ${cmdName}'.`,
+        };
+      }
       if (ctx.acpCommandNames?.has(cmdName)) {
         return { kind: 'queue' };
       }
@@ -999,9 +1023,28 @@ export class OrcTuiController {
     }));
   }
 
+  private buildActiveTaskCompletionContext(
+    task: Task | undefined,
+  ): ActiveTaskCompletionContext | undefined {
+    if (!task) return undefined;
+    let allowedNextStatuses: readonly string[] | undefined;
+    try {
+      allowedNextStatuses = this.app.planner.getAllowedNextStatuses(task.id);
+    } catch {
+      allowedNextStatuses = undefined;
+    }
+    return {
+      code: task.code,
+      title: task.title,
+      status: task.status,
+      ...(allowedNextStatuses ? { allowedNextStatuses } : {}),
+    };
+  }
+
   private buildCompletionSources(options?: {
     readonly scope?: 'main' | 'inbox';
     readonly cwd?: string;
+    readonly activeTask?: Task;
     readonly inboxSelectedHandoff?: PendingQuickDispositionSource;
   }) {
     const tasks = this.app.planner.listTasks(this.domain.slug);
@@ -1015,10 +1058,13 @@ export class OrcTuiController {
         ? this.app.chat.listOrchestratorSessions(this.domain.slug)
         : this.app.chat.listChatSessions(this.domain.slug);
     const pendingQuickDispositions = this.buildPendingQuickDispositions();
+    const scopedTask = options?.scope === 'inbox' ? options.activeTask : this.activeTask;
+    const activeTaskContext = this.buildActiveTaskCompletionContext(scopedTask);
     return {
       cwd: options?.cwd ?? this.currentCwd(),
       ...(options?.scope ? { scope: options.scope } : {}),
       activeMode: this.currentAgentMode(),
+      ...(activeTaskContext ? { activeTask: activeTaskContext } : {}),
       promptTemplates: this.workspaceSnapshot?.promptTemplates ?? [],
       acpCommands: this.acpCommands,
       skills: this.workspaceSnapshot?.skills ?? [],
@@ -1072,6 +1118,7 @@ export class OrcTuiController {
     return this.buildCompletionSources({
       scope: 'inbox',
       cwd: targetTask?.cwd ?? this.currentCwd(),
+      ...(targetTask ? { activeTask: targetTask } : {}),
       ...(inboxSelectedHandoff ? { inboxSelectedHandoff } : {}),
     });
   }
@@ -2603,6 +2650,11 @@ export class OrcTuiController {
         return;
       }
 
+      if (isTaskContextShorthandCommand(cmdName)) {
+        this.handleInboxCurrentTaskShorthand(taskCode, cmdName, rest, overlay);
+        return;
+      }
+
       if (cmdName === 'board') {
         if (this.busy) {
           overlay?.setFeedback({
@@ -2667,6 +2719,180 @@ export class OrcTuiController {
       overlay?.setFeedback({
         level: 'warn',
         message: `弹窗内暂不支持命令 $${cmdName}，敲 $ 查看当前任务的快捷处置与可用命令。`,
+      });
+    }
+  }
+
+  private handleInboxCurrentTaskShorthand(
+    selectedTaskCode: string,
+    cmdName: TaskContextShorthandName,
+    rest: string,
+    overlay: TaskInboxOverlayComponent | undefined,
+  ): void {
+    const target = this.app.store.getTaskByRef(selectedTaskCode);
+    if (!target) {
+      overlay?.setFeedback({ level: 'warn', message: `未找到当前任务 ${selectedTaskCode}。` });
+      return;
+    }
+
+    try {
+      switch (cmdName) {
+        case 'archive': {
+          const archived = this.archiveTaskInUi(target.code, rest || undefined);
+          this.refreshOrCloseInboxOverlay();
+          if (archived && this.activeInboxOverlay === overlay) {
+            overlay?.setFeedback({
+              level: 'ok',
+              message: `已归档 ${archived.code}: ${archived.title}`,
+            });
+          }
+          return;
+        }
+
+        case 'pause': {
+          this.pauseTaskInUi(target.code, rest || undefined);
+          if (this.activeInboxOverlay === overlay) {
+            overlay?.updateData(this.buildInboxData());
+            overlay?.setFeedback({ level: 'ok', message: `已暂停任务 ${target.code}` });
+          }
+          return;
+        }
+
+        case 'resume': {
+          const parsed = parseTaskContextResumeArgs(rest);
+          this.resumeTaskInUi(target.code, {
+            ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+            ...(parsed.resetFailed ? { resetFailed: true } : {}),
+            keepFocus: true,
+          });
+          this.refreshOrCloseInboxOverlay();
+          if (this.activeInboxOverlay === overlay) {
+            overlay?.setFeedback({ level: 'ok', message: `已在后台恢复 ${target.code}` });
+          }
+          return;
+        }
+
+        case 'complete': {
+          const summary = stripOptionalLeadingSeparator(rest);
+          this.completeTaskInUi(target.code, summary, { keepFocus: true });
+          this.refreshOrCloseInboxOverlay();
+          if (this.activeInboxOverlay === overlay) {
+            overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${target.code}` });
+          }
+          return;
+        }
+
+        case 'cancel': {
+          this.cancelTaskInUi(target.code, rest || 'Cancelled from Task Inbox');
+          this.refreshOrCloseInboxOverlay();
+          if (this.activeInboxOverlay === overlay) {
+            overlay?.setFeedback({ level: 'ok', message: `已取消任务 ${target.code}` });
+          }
+          return;
+        }
+
+        case 'rename': {
+          if (!rest) {
+            overlay?.setFeedback({ level: 'warn', message: '用法：$rename <新标题>' });
+            return;
+          }
+          const renamed = this.app.planner.renameTask(target.id, rest);
+          if (this.activeTask?.id === renamed.id) {
+            this.activeTask = renamed;
+          }
+          this.refreshUi();
+          if (this.activeInboxOverlay === overlay) {
+            overlay?.setFeedback({
+              level: 'ok',
+              message: `已重命名 ${renamed.code} → ${renamed.title}`,
+            });
+          }
+          return;
+        }
+
+        case 'show': {
+          this.showTaskOverviewInUi(target.id);
+          this.refreshUi();
+          if (this.activeInboxOverlay === overlay) {
+            const archivedTag = target.archivedAt ? ' · 已归档' : '';
+            overlay?.setFeedback({
+              level: 'info',
+              message: `${target.code} [${target.status}${archivedTag}] ${target.title}（按 Ctrl+O 查看完整上下文）`,
+            });
+          }
+          return;
+        }
+
+        case 'policy': {
+          if (!rest) {
+            overlay?.setFeedback({
+              level: 'warn',
+              message: '用法：$policy <simple|medium|complex|plan=...|exec=...|verify=...>',
+            });
+            return;
+          }
+          const { patch, reason } = parseTaskPolicyArguments(rest);
+          const updated = this.app.planner.updateTaskPolicy(target.id, patch, {
+            ...(reason ? { reason } : {}),
+            actor: 'user',
+          });
+          if (this.activeTask?.id === updated.id) this.activeTask = updated;
+          this.refreshUi();
+          if (this.activeInboxOverlay === overlay) {
+            overlay?.setFeedback({
+              level: 'ok',
+              message: `已更新 ${updated.code} 策略 → ${updated.tier} (${formatTaskPolicyCompact(updated.policy)})`,
+            });
+          }
+          return;
+        }
+
+        case 'status': {
+          if (!rest) {
+            overlay?.setFeedback({ level: 'warn', message: '用法：$status <nextStatus> [reason]' });
+            return;
+          }
+          const argSp = rest.indexOf(' ');
+          const targetRaw = argSp >= 0 ? rest.slice(0, argSp) : rest;
+          const reason = argSp >= 0 ? rest.slice(argSp + 1).trim() : undefined;
+          const res = this.app.planner.transitionTask(
+            target.id,
+            parseTaskStatusStrict(targetRaw),
+            { ...(reason ? { reason } : {}), actor: 'user' },
+          );
+          if (this.activeTask?.id === res.task.id) this.activeTask = res.task;
+          this.refreshUi();
+          if (this.activeInboxOverlay === overlay) {
+            overlay?.setFeedback({
+              level: 'ok',
+              message: `${res.task.code} 状态 → ${res.task.status}`,
+            });
+          }
+          return;
+        }
+
+        case 'ack': {
+          const targets = this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [target.code]);
+          if (targets.length === 0) {
+            overlay?.setFeedback({ level: 'info', message: `任务 ${target.code} 没有待标记已读的汇报。` });
+          } else {
+            this.app.handoffs.markDismissed(
+              targets.map((h) => h.id),
+              this.domain.slug,
+            );
+            this.refreshOrCloseInboxOverlay();
+            this.refreshUi();
+            if (this.activeInboxOverlay === overlay) {
+              overlay?.setFeedback({ level: 'ok', message: `已标记已读：${target.code}` });
+            }
+          }
+          return;
+        }
+      }
+    } catch (err) {
+      overlay?.setFeedback({
+        level: 'err',
+        message: err instanceof Error ? err.message : String(err),
       });
     }
   }
@@ -2965,32 +3191,11 @@ export class OrcTuiController {
           });
           return;
         }
-        const tokens = arg.split(/\s+/u).filter(Boolean);
-        const patch: Record<string, unknown> = {};
-        const reasonParts: string[] = [];
-        for (const tok of tokens) {
-          if (tok === 'simple' || tok === 'medium' || tok === 'complex') {
-            patch['tier'] = parseTaskTierStrict(tok);
-          } else if (tok.startsWith('tier=')) {
-            patch['tier'] = parseTaskTierStrict(tok.slice(5));
-          } else if (tok.startsWith('plan=')) {
-            patch['planMode'] = parsePlanModeStrict(tok.slice(5));
-          } else if (tok.startsWith('exec=')) {
-            patch['executionMode'] = parseExecutionModeStrict(tok.slice(5));
-          } else if (tok.startsWith('verify=')) {
-            patch['verificationMode'] = parseVerificationModeStrict(tok.slice(7));
-          } else {
-            reasonParts.push(tok);
-          }
-        }
-        const updated = this.app.planner.updateTaskPolicy(
-          target.id,
-          patch as TaskExecutionPolicyPatch,
-          {
-            ...(reasonParts.length > 0 ? { reason: reasonParts.join(' ') } : {}),
-            actor: 'user',
-          },
-        );
+        const { patch, reason } = parseTaskPolicyArguments(arg);
+        const updated = this.app.planner.updateTaskPolicy(target.id, patch, {
+          ...(reason ? { reason } : {}),
+          actor: 'user',
+        });
         if (this.activeTask?.id === updated.id) this.activeTask = updated;
         this.refreshUi();
         if (this.activeInboxOverlay === overlay) {
@@ -3151,7 +3356,11 @@ export class OrcTuiController {
       }
 
       case 'resume_task': {
-        this.resumeTaskInUi(action.taskCode, { keepFocus: true });
+        this.resumeTaskInUi(action.taskCode, {
+          ...(action.prompt ? { prompt: action.prompt } : {}),
+          ...(action.resetFailed ? { resetFailed: true } : {}),
+          keepFocus: true,
+        });
         this.refreshOrCloseInboxOverlay();
         return;
       }
@@ -3176,7 +3385,7 @@ export class OrcTuiController {
       }
 
       case 'cancel_task': {
-        this.cancelTaskInUi(action.taskCode, 'Cancelled from Task Inbox');
+        this.cancelTaskInUi(action.taskCode, action.reason ?? 'Cancelled from Task Inbox');
         this.refreshOrCloseInboxOverlay();
         return;
       }
@@ -6028,6 +6237,7 @@ export class OrcTuiController {
     const decision = classifyBusySubmission(trimmed, {
       acpCommandNames,
       configuredAcpIds,
+      hasActiveTask: Boolean(this.activeTask),
     });
 
     if (!options?.fromQueue) {
@@ -6702,6 +6912,12 @@ export class OrcTuiController {
           for (const [group, entries] of grouped) {
             bodyLines.push(`[${group}]`);
             bodyLines.push(...entries.map((e) => `  ${e}`));
+          }
+          bodyLines.push('[Task Context (active task shorthands)]');
+          for (const c of TASK_CONTEXT_SHORTHAND_COMMANDS) {
+            bodyLines.push(
+              `  ${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${c.description}`,
+            );
           }
           this.feed.addNotice('info', 'orc Mission Deck Help', bodyLines.join('\n'));
           this.refreshUi();
@@ -7625,32 +7841,11 @@ export class OrcTuiController {
             if (!this.activeTask) {
               this.feed.addNotice('warn', 'No active task selected.');
             } else {
-              const tokens = rest.slice(7).trim().split(/\s+/u).filter(Boolean);
-              const patch: Record<string, unknown> = {};
-              const reasonParts: string[] = [];
-              for (const tok of tokens) {
-                if (tok === 'simple' || tok === 'medium' || tok === 'complex') {
-                  patch['tier'] = parseTaskTierStrict(tok);
-                } else if (tok.startsWith('tier=')) {
-                  patch['tier'] = parseTaskTierStrict(tok.slice(5));
-                } else if (tok.startsWith('plan=')) {
-                  patch['planMode'] = parsePlanModeStrict(tok.slice(5));
-                } else if (tok.startsWith('exec=')) {
-                  patch['executionMode'] = parseExecutionModeStrict(tok.slice(5));
-                } else if (tok.startsWith('verify=')) {
-                  patch['verificationMode'] = parseVerificationModeStrict(tok.slice(7));
-                } else {
-                  reasonParts.push(tok);
-                }
-              }
-              this.activeTask = this.app.planner.updateTaskPolicy(
-                this.activeTask.id,
-                patch as TaskExecutionPolicyPatch,
-                {
-                  ...(reasonParts.length > 0 ? { reason: reasonParts.join(' ') } : {}),
-                  actor: 'user',
-                },
-              );
+              const { patch, reason } = parseTaskPolicyArguments(rest.slice(7));
+              this.activeTask = this.app.planner.updateTaskPolicy(this.activeTask.id, patch, {
+                ...(reason ? { reason } : {}),
+                actor: 'user',
+              });
               this.feed.addNotice(
                 'ok',
                 `Updated ${this.activeTask.code} policy → ${this.activeTask.tier} (${formatTaskPolicyCompact(this.activeTask.policy)})`,
@@ -8329,6 +8524,28 @@ export class OrcTuiController {
         }
 
         default: {
+          if (isTaskContextShorthandCommand(cmdName)) {
+            if (this.activeTask) {
+              this.handleCurrentTaskShorthand(cmdName, rest);
+              return;
+            }
+            const matchedAcpOutsideTask = this.acpCommands.find(
+              (c) => c.name.replace(/^\/+/u, '').toLowerCase() === cmdName,
+            );
+            if (matchedAcpOutsideTask) {
+              const acpName = matchedAcpOutsideTask.name.replace(/^\/+/u, '');
+              const forwarded = rest ? `/${acpName} ${rest}` : `/${acpName}`;
+              await this.sendChatTurn(forwarded);
+              return;
+            }
+            this.feed.addNotice(
+              'warn',
+              `Command '${COMMAND_INVOKE_PREFIX}${cmdName}' requires an active task context`,
+              `Enter a task first ($task use / Ctrl+R) or use '$task ${cmdName}' with a task code.`,
+            );
+            this.refreshUi();
+            return;
+          }
           // If the command matches an ACP agent advertised slash command, forward with native `/` prefix
           const matchedAcpCmd = this.acpCommands.find(
             (c) => c.name.replace(/^\/+/u, '').toLowerCase() === cmdName,
@@ -8350,6 +8567,120 @@ export class OrcTuiController {
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
+    }
+  }
+
+  private handleCurrentTaskShorthand(cmdName: TaskContextShorthandName, rest: string): void {
+    const task = this.activeTask;
+    if (!task) return;
+
+    switch (cmdName) {
+      case 'archive': {
+        this.archiveTaskInUi(task.code, rest || undefined);
+        return;
+      }
+
+      case 'pause': {
+        this.pauseTaskInUi(task.code, rest || undefined);
+        return;
+      }
+
+      case 'resume': {
+        const parsed = parseTaskContextResumeArgs(rest);
+        this.resumeTaskInUi(task.code, {
+          ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+          ...(parsed.resetFailed ? { resetFailed: true } : {}),
+        });
+        return;
+      }
+
+      case 'complete': {
+        const summary = stripOptionalLeadingSeparator(rest);
+        this.completeTaskInUi(task.code, summary);
+        return;
+      }
+
+      case 'cancel': {
+        this.cancelTaskInUi(task.code, rest || undefined);
+        return;
+      }
+
+      case 'rename': {
+        if (!rest) {
+          this.feed.addNotice('warn', 'Usage: $rename <new title>');
+          this.refreshUi();
+          return;
+        }
+        const renamed = this.app.planner.renameTask(task.id, rest);
+        if (this.activeTask?.id === renamed.id) {
+          this.activeTask = renamed;
+        }
+        this.feed.addNotice('ok', `Renamed ${renamed.code} → ${renamed.title}`);
+        this.refreshUi();
+        return;
+      }
+
+      case 'show': {
+        this.showTaskOverviewInUi(task.id);
+        this.refreshUi();
+        return;
+      }
+
+      case 'policy': {
+        if (!rest) {
+          this.feed.addNotice(
+            'warn',
+            'Usage: $policy <simple|medium|complex|tier=...|plan=...|exec=...|verify=...> [reason]',
+          );
+          this.refreshUi();
+          return;
+        }
+        const { patch, reason } = parseTaskPolicyArguments(rest);
+        this.activeTask = this.app.planner.updateTaskPolicy(task.id, patch, {
+          ...(reason ? { reason } : {}),
+          actor: 'user',
+        });
+        this.feed.addNotice(
+          'ok',
+          `Updated ${this.activeTask.code} policy → ${this.activeTask.tier} (${formatTaskPolicyCompact(this.activeTask.policy)})`,
+        );
+        this.refreshUi();
+        return;
+      }
+
+      case 'status': {
+        if (!rest) {
+          this.feed.addNotice('warn', 'Usage: $status <nextStatus> [reason]');
+          this.refreshUi();
+          return;
+        }
+        const sp = rest.indexOf(' ');
+        const targetRaw = sp >= 0 ? rest.slice(0, sp) : rest;
+        const reason = sp >= 0 ? rest.slice(sp + 1).trim() : undefined;
+        const res = this.app.planner.transitionTask(task.id, parseTaskStatusStrict(targetRaw), {
+          ...(reason ? { reason } : {}),
+          actor: 'user',
+        });
+        this.activeTask = res.task;
+        this.feed.addNotice('ok', `Task ${this.activeTask.code} → ${this.activeTask.status}`);
+        this.refreshUi();
+        return;
+      }
+
+      case 'ack': {
+        const targets = this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [task.code]);
+        if (targets.length === 0) {
+          this.feed.addNotice('info', `No pending task handoff for ${task.code}.`);
+        } else {
+          this.app.handoffs.markDismissed(
+            targets.map((h) => h.id),
+            this.domain.slug,
+          );
+          this.feed.addNotice('ok', `Marked ${task.code} task report read.`);
+        }
+        this.refreshUi();
+        return;
+      }
     }
   }
 

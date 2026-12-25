@@ -33,6 +33,12 @@ import {
   type TaskExecutionPolicyPatch,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, renderTable } from './render.js';
+import {
+  isTaskContextShorthandCommand,
+  parseTaskContextResumeArgs,
+  parseTaskPolicyArguments,
+  stripOptionalLeadingSeparator,
+} from './tui/commands.js';
 
 export interface ReplOptions {
   readonly domainSlug?: string;
@@ -195,6 +201,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '',
         fmt.bold('Task & Structured Planning:'),
         '  $task [list|show|use|exit|new|run|pause|resume|reply|complete|ack|inbox|digest|cancel|rm|prune|rename|policy|status|auto]',
+        '  $archive|$pause|$resume|$complete|$cancel|$rename|$show|$policy|$status|$ack  Current-task shorthands (active task context)',
         '  $inbox                                        List pending human-readable background task reports',
         '  $digest [code|all] [:: <note>]                Digest pending task reports into Main Orchestrator session',
         '  $plan                                         Generate 4-section structured plan',
@@ -986,6 +993,169 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             }
           }
           continue;
+        }
+
+        if (trimmed.startsWith('$')) {
+          const shSpace = trimmed.indexOf(' ');
+          const shCmd = (shSpace >= 0 ? trimmed.slice(1, shSpace) : trimmed.slice(1)).toLowerCase();
+          const shRest = shSpace >= 0 ? trimmed.slice(shSpace + 1).trim() : '';
+          if (isTaskContextShorthandCommand(shCmd)) {
+            if (!activeTask) {
+              process.stdout.write(
+                `${fmt.yellow(`'$${shCmd}' requires an active task context. Use '$task use <code|query>' or '$task ${shCmd}'.`)}\n\n`,
+              );
+              continue;
+            }
+            if (shCmd === 'archive') {
+              const res = app.backgroundTasks.archiveTask(activeTask.id, shRest || undefined);
+              if (activeTask.id === res.task.id) {
+                activeTask = undefined;
+                attachedSubtask = undefined;
+              }
+              process.stdout.write(
+                `${fmt.green(`Archived task ${res.task.code}`)}: ${res.task.title}\n\n`,
+              );
+              continue;
+            }
+            if (shCmd === 'pause') {
+              const res = app.backgroundTasks.pauseOrCancelTask(activeTask.id, shRest || undefined);
+              activeTask = res.task;
+              const chk = app.checkpoints.getLatest(res.task.id);
+              process.stdout.write(
+                `${fmt.green(`Paused task ${res.task.code}`)}${chk ? ` (checkpoint v${chk.version} saved)` : ''}\n\n`,
+              );
+              continue;
+            }
+            if (shCmd === 'resume') {
+              const parsed = parseTaskContextResumeArgs(shRest);
+              attachedSubtask = undefined;
+              const renderer = createStreamRenderer({
+                ...(options.showThinking ? { showThinking: true } : {}),
+              });
+              const resumed = app.backgroundTasks.dispatchResumeTask({
+                taskRef: activeTask.id,
+                ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+                ...(parsed.resetFailed ? { resetFailed: true } : {}),
+                permissionMode,
+                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                onAskPermission,
+                onEvent: (ev) => renderer.onEvent(ev),
+                onDirectEvent: (ev) => renderer.onEvent(ev),
+                onSubtaskStart: (sub, agentRef, model) => {
+                  process.stdout.write(
+                    `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                  );
+                },
+                onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
+                onSubtaskFinish: (sub, warnings) => {
+                  renderer.flush();
+                  for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                  process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+                },
+                onSubtaskError: (sub, err) => {
+                  renderer.flush();
+                  process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+                },
+              });
+              const finalTask = await withWorking(() => resumed.handle.promise);
+              renderer.flush();
+              activeTask = finalTask;
+              process.stdout.write(
+                `\n${fmt.bold(`Resumed ${finalTask.code} (${resumed.mode}) -> ${finalTask.status}`)}\n\n`,
+              );
+              continue;
+            }
+            if (shCmd === 'complete') {
+              const summary = stripOptionalLeadingSeparator(shRest);
+              const completed = app.handoffs.completeTaskFromMain(activeTask.id, {
+                ...(summary ? { verificationSummary: summary } : {}),
+                actor: 'user',
+              });
+              activeTask = completed;
+              process.stdout.write(`${fmt.green(`Completed task ${completed.code}`)}\n\n`);
+              continue;
+            }
+            if (shCmd === 'cancel') {
+              const res = app.backgroundTasks.cancelTask(activeTask.id, shRest || undefined);
+              activeTask = res.task;
+              process.stdout.write(
+                `${fmt.green(`Cancelled task ${res.task.code}`)}: ${res.task.title}\n\n`,
+              );
+              continue;
+            }
+            if (shCmd === 'rename') {
+              if (!shRest) {
+                process.stdout.write(`${fmt.yellow('Usage: $rename <new title>')}\n\n`);
+                continue;
+              }
+              const renamed = app.planner.renameTask(activeTask.id, shRest);
+              activeTask = renamed;
+              process.stdout.write(`${fmt.green(`Renamed ${renamed.code}`)} -> ${renamed.title}\n\n`);
+              continue;
+            }
+            if (shCmd === 'show') {
+              const ov = app.orchestrator.getOverview(activeTask.id);
+              activeTask = ov.task;
+              process.stdout.write(
+                `${fmt.bold(`${ov.task.code}: ${ov.task.title}`)}  tier=${fmt.cyan(ov.task.tier)}  status=${fmt.yellow(ov.task.status)}  policy=${formatTaskPolicyCompact(ov.task.policy)}${ov.task.autoCreated ? ' [auto]' : ''}  cwd=${ov.task.cwd}\n` +
+                  `allowed-next: ${ov.allowedNextStatuses.join(', ') || '(none)'}\n` +
+                  `${fmt.dim(ov.task.problem)}\n\n`,
+              );
+              if (ov.plan) {
+                process.stdout.write(
+                  `${fmt.bold(`Plan v${ov.plan.version} (${ov.plan.status}):`)}\n${ov.plan.markdown}\n\n`,
+                );
+              }
+              process.stdout.write(`${renderSubtaskTable(ov.subtasks)}\n\n`);
+              continue;
+            }
+            if (shCmd === 'policy') {
+              if (!shRest) {
+                process.stdout.write(
+                  `${fmt.yellow('Usage: $policy <simple|medium|complex|tier=...|plan=...|exec=...|verify=...> [reason]')}\n\n`,
+                );
+                continue;
+              }
+              const { patch, reason } = parseTaskPolicyArguments(shRest);
+              activeTask = app.planner.updateTaskPolicy(activeTask.id, patch, {
+                ...(reason ? { reason } : {}),
+                actor: 'user',
+              });
+              process.stdout.write(
+                `${fmt.green(`Updated ${activeTask.code}`)}: tier=${activeTask.tier} policy=${formatTaskPolicyCompact(activeTask.policy)}\n\n`,
+              );
+              continue;
+            }
+            if (shCmd === 'status') {
+              if (!shRest) {
+                process.stdout.write(`${fmt.yellow('Usage: $status <nextStatus> [reason]')}\n\n`);
+                continue;
+              }
+              const sp = shRest.indexOf(' ');
+              const targetRaw = sp >= 0 ? shRest.slice(0, sp) : shRest;
+              const reason = sp >= 0 ? shRest.slice(sp + 1).trim() : undefined;
+              const res = app.planner.transitionTask(activeTask.id, parseTaskStatusStrict(targetRaw), {
+                ...(reason ? { reason } : {}),
+                actor: 'user',
+              });
+              activeTask = res.task;
+              process.stdout.write(`${fmt.green(`Task ${activeTask.code} -> ${activeTask.status}`)}\n\n`);
+              continue;
+            }
+            if (shCmd === 'ack') {
+              const targets = app.handoffs.resolveHandoffsForAction(domain.slug, [activeTask.code]);
+              if (targets.length === 0) {
+                process.stdout.write(`${fmt.dim(`(No pending handoff for ${activeTask.code})`)}\n\n`);
+              } else {
+                app.handoffs.markDismissed(
+                  targets.map((h) => h.id),
+                  domain.slug,
+                );
+                process.stdout.write(`${fmt.green(`Marked handoff read:`)} ${activeTask.code}\n\n`);
+              }
+              continue;
+            }
+          }
         }
 
         if (trimmed === '$digest' || trimmed.startsWith('$digest ')) {
