@@ -1,13 +1,14 @@
 /**
- * Terminal alternate-screen and mouse tracking protocol helpers (SGR 1006 + X10 1000 fallback).
+ * Terminal alternate-screen and mouse tracking protocol helpers (SGR 1006 + Button-Event 1002 + X10 1000).
  * Keeps the TUI inside a fixed-height viewport so main-session scrolling never drags the right
- * Task Sidebar or bottom dock, while routing wheel & sidebar click events by pane and swallowing stray events.
+ * Task Sidebar or bottom dock, while routing wheel, sidebar double-click, and split-pane drag
+ * text selection events and swallowing stray events.
  */
 
 export const ENTER_ALT_SCREEN_SEQ = '\x1b[?1049h\x1b[H';
 export const EXIT_ALT_SCREEN_SEQ = '\x1b[?1049l';
-export const ENABLE_MOUSE_TRACKING_SEQ = '\x1b[?1000h\x1b[?1006h';
-export const DISABLE_MOUSE_TRACKING_SEQ = '\x1b[?1006l\x1b[?1000l';
+export const ENABLE_MOUSE_TRACKING_SEQ = '\x1b[?1000h\x1b[?1002h\x1b[?1006h';
+export const DISABLE_MOUSE_TRACKING_SEQ = '\x1b[?1006l\x1b[?1002l\x1b[?1000l';
 export const MOUSE_WHEEL_SCROLL_LINES = 3;
 export const MOUSE_DOUBLE_CLICK_MS = 450;
 
@@ -97,6 +98,27 @@ export function parseMouseInput(data: string): ParsedMouseInput | null {
  */
 export function isLeftMousePress(mouse: ParsedMouseInput): boolean {
   return !mouse.release && mouse.buttonCode === 0;
+}
+
+/**
+ * Returns true for an unmodified primary (left) mouse drag motion event (`?1002h` button-event mode).
+ * SGR reports `Cb = 32` (`\x1b[<32;col;rowM`); legacy X10 reports `Cb = 32` (`\x1b[M@xy`).
+ */
+export function isLeftMouseDrag(mouse: ParsedMouseInput): boolean {
+  return !mouse.release && mouse.buttonCode === 32;
+}
+
+/**
+ * Returns true for a primary (left) mouse button release (SGR `Cb & 3 === 0` with `m`,
+ * or legacy X10 generic release `Cb & 3 === 3`), excluding wheel and extra buttons.
+ */
+export function isLeftMouseRelease(mouse: ParsedMouseInput): boolean {
+  return (
+    mouse.release &&
+    (mouse.buttonCode & 64) === 0 &&
+    (mouse.buttonCode & 128) === 0 &&
+    ((mouse.buttonCode & 3) === 0 || (mouse.buttonCode & 3) === 3)
+  );
 }
 
 export function isMouseInputSequence(data: string): boolean {
