@@ -6,6 +6,7 @@ import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { buildCli } from '../src/cli/bin.js';
 import { startChatRepl } from '../src/cli/repl.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
@@ -402,7 +403,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
       const firstSelected = ctrl.taskSidebar.getSelectedTask()!.task.code;
       term.sendInput('x');
       const blockedSidebar = stripAnsi(ctrl.taskSidebar.render(42, 20).join('\n'));
-      expect(blockedSidebar).toContain('防误删');
+      expect(blockedSidebar).toContain(t('tui.sidebar.deleteBlockedHint').slice(0, 10));
       expect(app.store.getTaskByRef(firstSelected)).toBeDefined();
       expect(app.store.getTaskByRef(firstSelected)?.archivedAt).toBeUndefined();
 

@@ -6,6 +6,13 @@ import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
 import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
 import { LEASE_STALE_TTL_MS, SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  normalizeLanguagePreference,
+  resolveEffectiveLocale,
+  setActiveLocale,
+  type LanguagePreference,
+  type ResolvedLocaleInfo,
+} from '../domain/i18n.js';
 import { normalizeOutputMode } from '../domain/output-mode.js';
 import { canTransitionTask } from '../domain/task-state-machine.js';
 import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
@@ -36,6 +43,7 @@ export interface CreateOrcAppOptions {
   readonly orcHome?: string;
   readonly dbPath?: string;
   readonly homeDir?: string;
+  readonly language?: LanguagePreference;
   readonly secrets?: SecretStore;
   readonly bridge?: AgentExecutionPort;
   readonly senvLoader?: SenvProviderLoader;
@@ -184,6 +192,7 @@ export class OrcApp {
     this.plugins.register(createOrcControlPlugin(this));
     this.plugins.register(createTodosPlugin(this.todos, this.planner));
     this.plugins.register(createOrchestratorPlugin(this));
+    this.syncActiveLocale(options.language);
 
     if (options.recoverOnStart) {
       this.recoverStaleRuns();
@@ -261,7 +270,22 @@ export class OrcApp {
       ...DEFAULT_UI_PREFERENCES,
       ...(raw ?? {}),
       outputMode: normalizeOutputMode(raw?.outputMode),
+      language: normalizeLanguagePreference(raw?.language),
     };
+  }
+
+  getLocaleInfo(cliLang?: string): ResolvedLocaleInfo {
+    const prefs = this.getUiPreferences();
+    return resolveEffectiveLocale({
+      ...(cliLang !== undefined ? { cliLang } : {}),
+      preference: prefs.language,
+    });
+  }
+
+  syncActiveLocale(cliLang?: string): ResolvedLocaleInfo {
+    const info = this.getLocaleInfo(cliLang);
+    setActiveLocale(info.locale);
+    return info;
   }
 
   updateUiPreferences(patch: Partial<UiPreferences>): UiPreferences {
@@ -271,8 +295,14 @@ export class OrcApp {
       ...(patch.outputMode !== undefined
         ? { outputMode: normalizeOutputMode(patch.outputMode) }
         : {}),
+      ...(patch.language !== undefined
+        ? { language: normalizeLanguagePreference(patch.language) }
+        : {}),
     };
     this.store.setSetting(UI_PREFERENCES_KEY, next);
+    if (patch.language !== undefined) {
+      this.syncActiveLocale();
+    }
     return next;
   }
 

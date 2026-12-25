@@ -4,6 +4,7 @@ import path from 'node:path';
 import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { computeSplitWidths } from '../src/cli/tui/components/split-workspace.js';
 import {
@@ -176,7 +177,7 @@ describe('Slice 39: Main Session Independent Scroll with Pinned Right Task Panel
         sidebarAtBottom,
       );
       expect(frameAfterWheelUp.map(stripAnsi).join('\n')).toContain(
-        `▼ 下方还有 ${MOUSE_WHEEL_SCROLL_LINES} 行`,
+        t('tui.split.moreBelowFull', { count: MOUSE_WHEEL_SCROLL_LINES }),
       );
 
       // Scroll further up via PgUp and Shift+Up -> right Task panel MUST remain completely identical

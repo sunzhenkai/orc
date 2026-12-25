@@ -9,6 +9,7 @@ import { HarnixBridge, type ExecuteAgentRequest } from '../src/adapters/harnix/b
 import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
 import { createLocalWorkspaceTools } from '../src/adapters/tools/local-tools.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import {
   assessTaskHealthHeuristic,
   ORC_HEALTH_OBSERVER_MARKER,
@@ -562,8 +563,13 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
           });
         }
 
+        const expectedStuckTitle = t('tui.app.stuckTitle', {
+          code: 'P-1',
+          kind: t('tui.app.stuckWaitingInput'),
+        });
+        const stuckEscaped = expectedStuckTitle.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
         const plain1 = ctrl.feed.render(130).map((l) => stripAnsi(l)).join('\n');
-        expect(plain1.match(/⚠ 后台任务 P-1 疑似卡在交互提示/gu) ?? []).toHaveLength(1);
+        expect(plain1.match(new RegExp(stuckEscaped, 'gu')) ?? []).toHaveLength(1);
         expect(plain1).toContain('cli pull demo-skill');
         expect(plain1).toContain('PID 61001');
 
@@ -597,7 +603,7 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
         });
 
         const plain2 = ctrl.feed.render(130).map((l) => stripAnsi(l)).join('\n');
-        expect(plain2.match(/⚠ 后台任务 P-1 疑似卡在交互提示/gu) ?? []).toHaveLength(1);
+        expect(plain2.match(new RegExp(stuckEscaped, 'gu')) ?? []).toHaveLength(1);
         expect(plain2).toContain('PID 61002');
 
         bgGate.resolve('完成');

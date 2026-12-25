@@ -1,0 +1,144 @@
+export const CLI_EN = {
+  // Root & top-level CLI commands
+  'cli.program.desc':
+    'Open-source, CLI-first, chat-native multi-domain task orchestration workbench powered by harnix',
+  'cli.opt.domain': 'Target domain slug',
+  'cli.opt.session': 'Resume a chat session',
+  'cli.opt.agent': 'Override agent binding (<native|pi|acp>:<id>[@model])',
+  'cli.opt.model': 'Override model id',
+  'cli.opt.permission': 'Permission mode override: readonly | ask | auto',
+  'cli.opt.outputMode': 'Reply output mode: standard | minimal',
+  'cli.opt.cwd': 'Working directory override',
+  'cli.opt.thinking': 'Expand thinking/tool details by default',
+  'cli.opt.plain': 'Use plain readline REPL instead of interactive TUI',
+  'cli.opt.json': 'Output JSON',
+
+  'cli.cmd.chat': 'Start interactive chat or send a one-shot message',
+  'cli.cmd.domain': 'Manage multi-domain workspaces (personal, work, custom)',
+  'cli.cmd.provider': 'Manage LLM providers for native/pi harnesses',
+  'cli.cmd.agent': 'Manage harnix engines (native/pi/acp) and local ACP agents',
+  'cli.cmd.preset': 'Manage saved agent + model + reasoning effort presets (Shift+Tab quick switch)',
+  'cli.cmd.task': 'Manage structured tasks, plans, and multi-agent DAG execution',
+  'cli.cmd.subtask': 'Inspect, bind heterogeneous agent+model, run, retry, or attach to subtasks',
+  'cli.cmd.role':
+    'Manage the 6 specialist roles (orchestrator/explorer/oracle/council/designer/fixer) & harness+model bindings',
+  'cli.cmd.review': 'Run read-only code review (builtin way2cr engine or ACP native review)',
+  'cli.cmd.ctl': 'Invoke a command on the currently running parent orc process via local IPC',
+
+  // Common table headers
+  'cli.col.active': 'Active',
+  'cli.col.slug': 'Slug',
+  'cli.col.name': 'Name',
+  'cli.col.defaultAgent': 'Default Agent',
+  'cli.col.allowedProviders': 'Allowed Providers',
+  'cli.col.defaultCwd': 'Default CWD',
+  'cli.col.role': 'Role',
+  'cli.col.policy': 'Policy',
+  'cli.col.bindingSeats': 'Binding / Seats',
+  'cli.col.summary': 'Summary',
+  'cli.col.key': 'Key',
+  'cli.col.status': 'Status',
+  'cli.col.depends': 'Depends',
+  'cli.col.agentModel': 'Agent + Model',
+  'cli.col.title': 'Title',
+
+  // Stream renderer
+  'cli.stream.thinking': '[thinking] ',
+  'cli.stream.toolStart': '  -> tool {name}{title}\n',
+  'cli.stream.toolDone': '  <- tool {name} {status}\n',
+  'cli.stream.ok': 'ok',
+  'cli.stream.error': 'error',
+  'cli.stream.permission': '  [permission] {requestId}: {outcome}{reason}\n',
+  'cli.stream.runFailed': 'Error: {message}',
+
+  // Plain REPL
+  'repl.unconfigured': '(unconfigured — run $agents or orc provider add)',
+  'repl.bannerHint':
+    'Chat naturally, or use $help for task, plan, subtask & agent commands. $exit to quit.',
+  'repl.approvalBanner': '[Approval Required]',
+  'repl.approvalQuestion':
+    '  Allow? [y] once / [a] allow kind in session / [n] deny (default n): ',
+  'repl.noSubtasks': '(No subtasks yet — run $split)',
+  'repl.help.secDomain': 'Domain & General Chat:',
+  'repl.help.secTask': 'Task & Structured Planning:',
+  'repl.help.secSubtask': 'Heterogeneous Subtasks & Takeover:',
+  'repl.help.secAgent': 'Harness, Roles & Agents:',
+  'repl.help.langLine':
+    '  $lang [auto|zh|en|toggle]                     Switch UI language (default: auto)',
+  'repl.help.outputLine':
+    '  $output [standard|minimal]                    Switch reply output mode (default: standard)',
+  'repl.help.helpExitLine':
+    '  $help | $exit                                 Help / Quit',
+  'repl.outputUsage': 'Usage: $output [standard | minimal]',
+  'repl.outputUpdated': 'Output mode -> {desc}',
+} as const;
+
+export type CliMessageKey = keyof typeof CLI_EN;
+
+export const CLI_ZH: Record<CliMessageKey, string> = {
+  // Root & top-level CLI commands
+  'cli.program.desc': '基于 harnix 的开源、CLI 优先、对话原生的多域任务编排工作台（司枢 orc）',
+  'cli.opt.domain': '目标工作域标识（slug）',
+  'cli.opt.session': '恢复指定对话会话',
+  'cli.opt.agent': '覆盖代理绑定（<native|pi|acp>:<id>[@model]）',
+  'cli.opt.model': '覆盖模型 ID',
+  'cli.opt.permission': '覆盖权限模式：readonly | ask | auto',
+  'cli.opt.outputMode': '回复输出模式：standard | minimal',
+  'cli.opt.cwd': '覆盖工作目录',
+  'cli.opt.thinking': '默认展开思考过程与工具详情',
+  'cli.opt.plain': '使用纯文本 readline REPL 替代交互式 TUI',
+  'cli.opt.json': '输出结构化 JSON',
+
+  'cli.cmd.chat': '启动交互式对话或发送单次消息',
+  'cli.cmd.domain': '管理多域工作区（personal、work、自定义域）',
+  'cli.cmd.provider': '管理 native/pi 引擎的模型供应商',
+  'cli.cmd.agent': '管理 harnix 引擎（native/pi/acp）与本地 ACP 代理',
+  'cli.cmd.preset': '管理已保存的 Agent + Model + Effort 预设（Shift+Tab 快切）',
+  'cli.cmd.task': '管理结构化任务、4 段方案与多代理 DAG 执行',
+  'cli.cmd.subtask': '查看、绑定异构 Agent+Model、运行、重试或接管子任务',
+  'cli.cmd.role': '管理 6 位专家角色（orchestrator/explorer/oracle/council/designer/fixer）与绑定',
+  'cli.cmd.review': '运行只读代码审查（内置 way2cr 或 ACP 原生审查）',
+  'cli.cmd.ctl': '通过本地 IPC 向当前运行的父 orc 进程发送内置命令',
+
+  // Common table headers
+  'cli.col.active': '当前',
+  'cli.col.slug': '标识',
+  'cli.col.name': '名称',
+  'cli.col.defaultAgent': '默认代理',
+  'cli.col.allowedProviders': '允许供应商',
+  'cli.col.defaultCwd': '默认目录',
+  'cli.col.role': '角色',
+  'cli.col.policy': '权限策略',
+  'cli.col.bindingSeats': '绑定 / 席位',
+  'cli.col.summary': '简介',
+  'cli.col.key': '编号',
+  'cli.col.status': '状态',
+  'cli.col.depends': '依赖',
+  'cli.col.agentModel': '代理 + 模型',
+  'cli.col.title': '标题',
+
+  // Stream renderer
+  'cli.stream.thinking': '[思考] ',
+  'cli.stream.toolStart': '  -> 工具 {name}{title}\n',
+  'cli.stream.toolDone': '  <- 工具 {name} {status}\n',
+  'cli.stream.ok': '成功',
+  'cli.stream.error': '错误',
+  'cli.stream.permission': '  [权限] {requestId}: {outcome}{reason}\n',
+  'cli.stream.runFailed': '错误：{message}',
+
+  // Plain REPL
+  'repl.unconfigured': '（未配置 — 请运行 $agents 或 orc provider add）',
+  'repl.bannerHint': '直接自然对话，或输入 $help 查看任务、方案、子任务与代理命令，$exit 退出。',
+  'repl.approvalBanner': '[需要权限审批]',
+  'repl.approvalQuestion': '  是否允许？[y] 本次允许 / [a] 本会话同类允许 / [n] 拒绝（默认 n）：',
+  'repl.noSubtasks': '（尚无子任务 — 运行 $split 拆分）',
+  'repl.help.secDomain': '工作域与常规对话：',
+  'repl.help.secTask': '任务与结构化规划：',
+  'repl.help.secSubtask': '异构子任务与人工接管：',
+  'repl.help.secAgent': '引擎、专家角色与代理：',
+  'repl.help.langLine': '  $lang [auto|zh|en|toggle]                     切换界面语言（默认：auto）',
+  'repl.help.outputLine': '  $output [standard|minimal]                    切换回复输出模式（默认：standard）',
+  'repl.help.helpExitLine': '  $help | $exit                                 帮助 / 退出',
+  'repl.outputUsage': '用法：$output [standard | minimal]',
+  'repl.outputUpdated': '输出模式 -> {desc}',
+};

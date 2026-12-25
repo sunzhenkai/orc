@@ -1,4 +1,5 @@
 import { truncateToWidth, visibleWidth, type Component } from '@mariozechner/pi-tui';
+import { t } from '../../../i18n/index.js';
 import { palette, sanitizeTerminalLine } from '../theme.js';
 
 export interface StatusSegment {
@@ -144,42 +145,42 @@ export class StatusLineComponent implements Component {
       ? {
           id: 'sidebar_toggle',
           priority: 0,
-          full: primaryKeyHint('Ctrl+T', 'tasks(narrow)'),
-          compact: primaryKeyHint('^T', 'narrow'),
+          full: primaryKeyHint('Ctrl+T', t('tui.status.tasksNarrow')),
+          compact: primaryKeyHint('^T', t('tui.status.narrowCompact')),
         }
       : sidebarEnabled
         ? {
             id: 'sidebar_toggle',
             priority: 0,
-            full: primaryKeyHint('Ctrl+T', 'hide tasks'),
-            compact: primaryKeyHint('^T', 'hide'),
+            full: primaryKeyHint('Ctrl+T', t('tui.status.hideTasks')),
+            compact: primaryKeyHint('^T', t('tui.status.hideCompact')),
           }
         : {
             id: 'sidebar_toggle',
             priority: 0,
-            full: primaryKeyHint('Ctrl+T', 'show tasks'),
-            compact: primaryKeyHint('^T', 'tasks'),
+            full: primaryKeyHint('Ctrl+T', t('tui.status.showTasks')),
+            compact: primaryKeyHint('^T', t('tui.status.tasksCompact')),
           };
 
     const focusSegment: StatusSegment = sidebarFocused
       ? {
           id: 'sidebar_focus',
           priority: 1,
-          full: `${palette.task('↑↓/Enter')} ${palette.ink('switch')} ${palette.subtle('·')} ${palette.muted('p')} ${palette.subtle('pause')} ${palette.subtle('·')} ${palette.muted('x')} ${palette.subtle('abort')} ${palette.subtle('·')} ${palette.muted('u')} ${palette.subtle('clear')} ${palette.subtle('·')} ${palette.muted('Esc')} ${palette.subtle('editor')}`,
-          compact: `${palette.task('↑↓/↵')} ${palette.ink('switch')} ${palette.subtle('· x abort · Esc')}`,
+          full: `${palette.task('↑↓/Enter')} ${palette.ink(t('tui.status.switchCompact'))} ${palette.subtle('·')} ${palette.muted('p')} ${palette.subtle(t('tui.status.pause'))} ${palette.subtle('·')} ${palette.muted('x')} ${palette.subtle(t('tui.status.abort'))} ${palette.subtle('·')} ${palette.muted('u')} ${palette.subtle(t('tui.status.clear'))} ${palette.subtle('·')} ${palette.muted('Esc')} ${palette.subtle(t('tui.status.editor'))}`,
+          compact: `${palette.task('↑↓/↵')} ${palette.ink(t('tui.status.switchCompact'))} ${palette.subtle(`· x ${t('tui.status.abort')} · Esc`)}`,
         }
       : splitActive
         ? {
             id: 'sidebar_focus',
             priority: 1,
-            full: primaryKeyHint('Ctrl+R', 'focus tasks'),
-            compact: primaryKeyHint('^R', 'focus'),
+            full: primaryKeyHint('Ctrl+R', t('tui.status.focusTasks')),
+            compact: primaryKeyHint('^R', t('tui.status.focusCompact')),
           }
         : {
             id: 'sidebar_focus',
             priority: 1,
-            full: primaryKeyHint('Ctrl+R', 'switch task'),
-            compact: primaryKeyHint('^R', 'switch'),
+            full: primaryKeyHint('Ctrl+R', t('tui.status.switchTask')),
+            compact: primaryKeyHint('^R', t('tui.status.switchCompact')),
           };
 
     const leftSegments: StatusSegment[] = [
@@ -190,8 +191,8 @@ export class StatusLineComponent implements Component {
             {
               id: 'inbox',
               priority: 1,
-              full: primaryKeyHint('Ctrl+N', `inbox(${pendingHandoffCount})`),
-              compact: primaryKeyHint('^N', `in:${pendingHandoffCount}`),
+              full: primaryKeyHint('Ctrl+N', t('tui.status.inboxCount', { count: pendingHandoffCount })),
+              compact: primaryKeyHint('^N', t('tui.status.inboxCompact', { count: pendingHandoffCount })),
             },
           ]
         : []),
@@ -200,79 +201,79 @@ export class StatusLineComponent implements Component {
             {
               id: 'return_main',
               priority: 1,
-              full: primaryKeyHint('Ctrl+X', 'main'),
-              compact: primaryKeyHint('^X', 'main'),
+              full: primaryKeyHint('Ctrl+X', t('tui.status.main')),
+              compact: primaryKeyHint('^X', t('tui.status.main')),
             },
           ]
         : []),
       {
         id: 'mode',
         priority: 2,
-        full: keyHint('Ctrl+K', 'mode'),
-        compact: keyHint('^K', 'mode'),
+        full: keyHint('Ctrl+K', t('tui.status.mode')),
+        compact: keyHint('^K', t('tui.status.mode')),
       },
       {
         id: 'board',
         priority: 3,
-        full: keyHint('Ctrl+B', 'board'),
-        compact: keyHint('^B', 'board'),
+        full: keyHint('Ctrl+B', t('tui.status.board')),
+        compact: keyHint('^B', t('tui.status.board')),
       },
       {
         id: 'agent',
         priority: 4,
-        full: keyHint('Ctrl+G', 'agent'),
-        compact: keyHint('^G', 'agent'),
+        full: keyHint('Ctrl+G', t('tui.status.agent')),
+        compact: keyHint('^G', t('tui.status.agent')),
       },
       {
         id: 'model',
         priority: 5,
-        full: keyHint('Ctrl+L', 'model'),
-        compact: keyHint('^L', 'model'),
+        full: keyHint('Ctrl+L', t('tui.status.model')),
+        compact: keyHint('^L', t('tui.status.model')),
       },
       {
         id: 'expand',
         priority: 6,
-        full: keyHint('Ctrl+O', 'expand'),
-        compact: keyHint('^O', 'exp'),
+        full: keyHint('Ctrl+O', t('tui.status.expand')),
+        compact: keyHint('^O', t('tui.status.expandCompact')),
       },
       {
         id: 'preset',
         priority: 8,
-        full: keyHint('Shift+Tab', 'preset'),
-        compact: keyHint('S-Tab', 'preset'),
+        full: keyHint('Shift+Tab', t('tui.status.preset')),
+        compact: keyHint('S-Tab', t('tui.status.preset')),
       },
       ...(hasActiveTask
         ? [
             {
               id: 'plan',
               priority: 7,
-              full: keyHint('Ctrl+P', 'plan'),
-              compact: keyHint('^P', 'plan'),
+              full: keyHint('Ctrl+P', t('tui.status.plan')),
+              compact: keyHint('^P', t('tui.status.plan')),
             },
           ]
         : []),
     ];
 
     const bgBadge =
-      backgroundRunningCount > 0 ? palette.running(`bg ${backgroundRunningCount}`) : '';
+      backgroundRunningCount > 0 ? palette.running(t('tui.status.bgCount', { count: backgroundRunningCount })) : '';
     const approvalBadge =
-      pendingApprovalCount > 0 ? palette.bold(palette.stuck(`▲ ${pendingApprovalCount} approval`)) : '';
+      pendingApprovalCount > 0 ? palette.bold(palette.stuck(t('tui.status.approvalCount', { count: pendingApprovalCount }))) : '';
     const stuckBadge =
       suspectedStuckCount > 0
-        ? palette.bold(palette.stuck(`⚠ ${suspectedStuckCount} stuck?`))
+        ? palette.bold(palette.stuck(t('tui.status.stuckCount', { count: suspectedStuckCount })))
         : '';
     const inboxBadge =
       pendingHandoffCount > 0
         ? pendingHandoffHasAlert
-          ? palette.bold(palette.stuck(`✦ ${pendingHandoffCount} ready!`))
-          : palette.bold(palette.task(`✦ ${pendingHandoffCount} ready`))
+          ? palette.bold(palette.stuck(t('tui.status.readyAlert', { count: pendingHandoffCount })))
+          : palette.bold(palette.task(t('tui.status.ready', { count: pendingHandoffCount })))
         : '';
     const taskCountBadge =
-      totalTaskCount > 0 ? palette.subtle(`tasks ${openTaskCount}/${totalTaskCount}`) : '';
+      totalTaskCount > 0 ? palette.subtle(t('tui.status.tasksRatio', { open: openTaskCount, total: totalTaskCount })) : '';
     const copyBadge = copyNotice ? palette.emeraldPill(` ${copyNotice} `) : '';
 
     const rightBadge = sidebarFocused
-      ? `${copyBadge ? `${copyBadge} ` : ''}${palette.amberPill(' TASKS FOCUS ')}${busy ? ` ${palette.running('busy')}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${stuckBadge ? ` ${stuckBadge}` : ''}${inboxBadge ? ` ${inboxBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
+      ? `${copyBadge ? `${copyBadge} ` : ''}${palette.amberPill(t('tui.status.tasksFocusPill'))}${busy ? ` ${palette.running(t('tui.status.busy'))}` : ''}${approvalBadge ? ` ${approvalBadge}` : ''}${stuckBadge ? ` ${stuckBadge}` : ''}${inboxBadge ? ` ${inboxBadge}` : ''}${bgBadge ? ` ${bgBadge}` : ''}`
       : [copyBadge, approvalBadge, stuckBadge, inboxBadge, bgBadge, taskCountBadge]
           .filter(Boolean)
           .join(palette.subtle(' · ')) || undefined;

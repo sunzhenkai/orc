@@ -10,6 +10,7 @@ import type {
   WorkerEntry,
 } from '../../../domain/types.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
+import { t, type MessageKey } from '../../../i18n/index.js';
 import {
   formatTaskStatusBadge,
   formatWorkerStatusBadge,
@@ -94,16 +95,16 @@ export type FlattenedArchiveRow =
       readonly isLastInGroup: boolean;
     };
 
-const BOARD_TABS: readonly { readonly id: BoardTab; readonly key: string; readonly label: string }[] = [
-  { id: 'tasks', key: '1', label: '1.Tasks' },
-  { id: 'todos', key: '2', label: '2.Todos' },
-  { id: 'workers', key: '3', label: '3.Workers' },
-  { id: 'archive', key: '4', label: '4.Archive' },
+const BOARD_TABS: readonly { readonly id: BoardTab; readonly key: string; readonly labelKey: MessageKey }[] = [
+  { id: 'tasks', key: '1', labelKey: 'tui.board.tabTasks' },
+  { id: 'todos', key: '2', labelKey: 'tui.board.tabTodos' },
+  { id: 'workers', key: '3', labelKey: 'tui.board.tabWorkers' },
+  { id: 'archive', key: '4', labelKey: 'tui.board.tabArchive' },
 ];
 
 function formatLocalDateKey(iso: string): string {
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '未知日期';
+  if (Number.isNaN(d.getTime())) return t('tui.board.unknownDate');
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -122,8 +123,8 @@ function formatArchiveDateLabel(dateKey: string, now: Date = new Date()): string
   if (!/^\d{4}-\d{2}-\d{2}$/u.test(dateKey)) return dateKey;
   const todayKey = formatLocalDateKey(now.toISOString());
   const yesterdayKey = formatLocalDateKey(new Date(now.getTime() - 86_400_000).toISOString());
-  if (dateKey === todayKey) return `${dateKey} · 今天`;
-  if (dateKey === yesterdayKey) return `${dateKey} · 昨天`;
+  if (dateKey === todayKey) return t('tui.board.today', { date: dateKey });
+  if (dateKey === yesterdayKey) return t('tui.board.yesterday', { date: dateKey });
   return dateKey;
 }
 
@@ -452,8 +453,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         data === '\x1b[3~' ||
         matchesKey(data, 'backspace')
       ) {
-        this.tasksDeleteBlockedHint =
-          '为防误删，仅支持在 4.Archive 归档页删除（按 A 归档，按 4 切至归档页）';
+        this.tasksDeleteBlockedHint = t('tui.board.deleteBlockedHint');
         this.onChange();
         return;
       }
@@ -630,10 +630,8 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
     if (this.activeTab === 'tasks') {
       if (this.data.tasks.length === 0) {
-        out.push(palette.subtle('  No tasks in this domain yet.'));
-        out.push(
-          palette.muted('  Switch to Orchestrator mode (Ctrl+K) and describe your goal naturally.'),
-        );
+        out.push(palette.subtle(t('tui.board.tasksEmpty1')));
+        out.push(palette.muted(t('tui.board.tasksEmpty2')));
       } else {
         const needsCounter = this.data.tasks.length > maxBodyLines;
         const maxVisible = Math.max(1, needsCounter ? maxBodyLines - 1 : maxBodyLines);
@@ -652,7 +650,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           const tierStr = taskTierBadge(row.task.tier);
           const tierTag = tierStr ? ` ${tierStr}` : '';
           const autoTag = row.task.autoCreated ? palette.subtle('*') : '';
-          const activeTag = row.isActive ? ` ${palette.amberPill(' ACTIVE ')}` : '';
+          const activeTag = row.isActive ? ` ${palette.amberPill(t('tui.board.activePill'))}` : '';
           const planTag = row.task.activePlanVersion ? palette.subtle(` v${row.task.activePlanVersion}`) : '';
           const subTag =
             row.totalSubtasks > 0
@@ -678,7 +676,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       }
       const tasksFooter = this.tasksDeleteBlockedHint
         ? palette.warn(this.tasksDeleteBlockedHint)
-        : `${palette.muted('Enter')} ${palette.ok('use')}  ${palette.muted('R')} ${palette.ok('resume')}  ${palette.muted('P')} ${palette.subtle('pause')}  ${palette.muted('A')} ${palette.warn('archive')}  ${palette.muted('V')} ${palette.subtle('plan')}  ${palette.muted('1-4/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`;
+        : `${palette.muted('Enter')} ${palette.ok(t('tui.board.actUse'))}  ${palette.muted('R')} ${palette.ok(t('tui.board.actResume'))}  ${palette.muted('P')} ${palette.subtle(t('tui.board.actPause'))}  ${palette.muted('A')} ${palette.warn(t('tui.board.actArchive'))}  ${palette.muted('V')} ${palette.subtle(t('tui.board.actPlan'))}  ${palette.muted('1-4/←→')} ${palette.subtle(t('tui.board.actTab'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.board.actClose'))}`;
       return {
         lines: out,
         footer: tasksFooter,
@@ -688,22 +686,20 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     if (this.activeTab === 'archive') {
       const archivedList = this.data.archivedTasks ?? [];
       const sortLabel =
-        this.archiveSortOrder === 'desc' ? palette.info('↓ 最新优先') : palette.info('↑ 最早优先');
+        this.archiveSortOrder === 'desc' ? palette.info(t('tui.board.sortDesc')) : palette.info(t('tui.board.sortAsc'));
       const rows = this.activeArchiveRows();
       const groupCount = rows.filter((r) => r.kind === 'group').length;
       out.push(
         fitWidth(
-          `${palette.bold(palette.info('Archive:'))} ${palette.ink(`${archivedList.length} 条归档`)}${groupCount > 0 ? palette.subtle(` · ${groupCount} 天`) : ''}  ${palette.subtle('排序:')} ${sortLabel} ${palette.subtle('(s 切换 · z 全部折展)')}`,
+          `${palette.bold(palette.info(t('tui.board.archiveHeader')))} ${palette.ink(t('tui.board.archiveCount', { count: archivedList.length }))}${groupCount > 0 ? palette.subtle(t('tui.board.archiveDays', { days: groupCount })) : ''}  ${palette.subtle(t('tui.board.sortLabel'))} ${sortLabel} ${palette.subtle(t('tui.board.archiveSortHint'))}`,
           innerWidth,
         ),
       );
       out.push(palette.border('─'.repeat(innerWidth)));
 
       if (archivedList.length === 0) {
-        out.push(palette.subtle('  暂无已归档任务。'));
-        out.push(
-          palette.muted('  在 1.Tasks / 侧栏按 a、或在处置页/主会话执行 $task archive 即可归档任务。'),
-        );
+        out.push(palette.subtle(t('tui.board.archiveEmpty1')));
+        out.push(palette.muted(t('tui.board.archiveEmpty2')));
       } else {
         const archiveBudget = Math.max(1, maxBodyLines - 2);
         const needsCounter = rows.length > archiveBudget;
@@ -728,18 +724,18 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
             out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
           } else {
             const connector = item.isLastInGroup ? '└─ ' : '├─ ';
-            const t = item.row.task;
-            const code = palette.bold(palette.task(t.code));
-            const tierStr = taskTierBadge(t.tier);
+            const task = item.row.task;
+            const code = palette.bold(palette.task(task.code));
+            const tierStr = taskTierBadge(task.tier);
             const tierTag = tierStr ? ` ${tierStr}` : '';
             const visual = resolveTaskVisualState(
-              t.status,
-              this.data.liveByTaskId?.get(t.id),
+              task.status,
+              this.data.liveByTaskId?.get(task.id),
               Boolean(item.row.hasWaitingApprovalSubtask),
             );
             const badge = formatTaskStatusBadge(visual, this.data.spinnerTick ?? 0);
             const timePart = item.timeLabel ? palette.subtle(` ${item.timeLabel}`) : '';
-            const cleanTitle = sanitizeInlineText(t.title);
+            const cleanTitle = sanitizeInlineText(task.title);
             const titleStyled = active ? palette.bold(palette.brightInk(cleanTitle)) : palette.ink(cleanTitle);
             const line = `${pointer}${palette.faint(connector)}${code}${tierTag} ${badge}${timePart}  ${titleStyled}`;
             out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
@@ -757,8 +753,8 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         ? ` (${sanitizeInlineText(pendingDelTask.title).slice(0, 22)})`
         : '';
       const archiveFooter = this.confirmDeleteArchivedCode
-        ? `${palette.err(`Delete ${this.confirmDeleteArchivedCode}${deleteTitlePreview}?`)}  ${palette.bold(palette.err('Y/X/Enter'))} ${palette.ink('confirm')}  ${palette.muted('Esc/N')} ${palette.subtle('cancel')}`
-        : `${palette.muted('R')} ${palette.ok('resume')}  ${palette.muted('U')} ${palette.info('unarchive')}  ${palette.muted('X')} ${palette.err('delete')}  ${palette.muted('S')} ${palette.subtle('sort')}  ${palette.muted('Space/↵')} ${palette.subtle('fold/view')}  ${palette.muted('Z')} ${palette.subtle('fold-all')}  ${palette.muted('1-4')} ${palette.subtle('tab')}`;
+        ? `${palette.err(t('tui.board.deleteConfirm', { code: this.confirmDeleteArchivedCode, title: deleteTitlePreview }))}  ${palette.bold(palette.err('Y/X/Enter'))} ${palette.ink(t('tui.board.confirm'))}  ${palette.muted('Esc/N')} ${palette.subtle(t('tui.board.cancel'))}`
+        : `${palette.muted('R')} ${palette.ok(t('tui.board.actResume'))}  ${palette.muted('U')} ${palette.info(t('tui.board.actUnarchive'))}  ${palette.muted('X')} ${palette.err(t('tui.board.actDelete'))}  ${palette.muted('S')} ${palette.subtle(t('tui.board.actSort'))}  ${palette.muted('Space/↵')} ${palette.subtle(t('tui.board.actFoldView'))}  ${palette.muted('Z')} ${palette.subtle(t('tui.board.actFoldAll'))}  ${palette.muted('1-4')} ${palette.subtle(t('tui.board.actTab'))}`;
       return {
         lines: out,
         footer: archiveFooter,
@@ -768,16 +764,16 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     if (this.activeTab === 'todos') {
       const scope = this.data.todoScopes[this.todoScopeIdx];
       if (!scope) {
-        out.push(palette.subtle('  No active todo scope.'));
+        out.push(palette.subtle(t('tui.board.todosEmptyScope')));
       } else {
         const { summary } = scope.snapshot;
         const scopeCounter =
           this.data.todoScopes.length > 1
-            ? palette.subtle(` (${this.todoScopeIdx + 1}/${this.data.todoScopes.length}, [ ] switch)`)
+            ? palette.subtle(t('tui.board.scopeSwitch', { idx: this.todoScopeIdx + 1, total: this.data.todoScopes.length }))
             : '';
         out.push(
           fitWidth(
-            `${palette.bold(palette.chat('Scope:'))} ${palette.ink(sanitizeInlineText(scope.label))}  ${palette.ok(`${summary.completed}/${summary.total} done`)}${summary.inProgress > 0 ? palette.warn(` · ${summary.inProgress} active`) : ''}${summary.blocked > 0 ? palette.err(` · ${summary.blocked} blocked`) : ''}${scopeCounter}`,
+            `${palette.bold(palette.chat(t('tui.board.scopeLabel')))} ${palette.ink(sanitizeInlineText(scope.label))}  ${palette.ok(t('tui.board.todosDone', { done: summary.completed, total: summary.total }))}${summary.inProgress > 0 ? palette.warn(t('tui.board.todosActive', { count: summary.inProgress })) : ''}${summary.blocked > 0 ? palette.err(t('tui.board.todosBlocked', { count: summary.blocked })) : ''}${scopeCounter}`,
             innerWidth,
           ),
         );
@@ -785,10 +781,8 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
         const rows = this.activeTodoRows();
         if (rows.length === 0) {
-          out.push(palette.subtle('  No multi-level todo steps recorded for this scope yet.'));
-          out.push(
-            palette.muted('  Agents populate hierarchical steps automatically via the `todos` plugin.'),
-          );
+          out.push(palette.subtle(t('tui.board.todosEmpty1')));
+          out.push(palette.muted(t('tui.board.todosEmpty2')));
         } else {
           const todoBudget = Math.max(1, maxBodyLines - 2);
           const needsCounter = rows.length > todoBudget;
@@ -831,16 +825,14 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       }
       return {
         lines: out,
-        footer: `${palette.muted('Enter/Space')} ${palette.subtle('fold/unfold')}  ${palette.muted('[ ]')} ${palette.subtle('scope')}  ${palette.muted('1-4/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
+        footer: `${palette.muted('Enter/Space')} ${palette.subtle(t('tui.board.actFoldUnfold'))}  ${palette.muted('[ ]')} ${palette.subtle(t('tui.board.actScope'))}  ${palette.muted('1-4/←→')} ${palette.subtle(t('tui.board.actTab'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.board.actClose'))}`,
       };
     }
 
     // Workers tab: Task/Subtask ↔ Agent+Model bindings & live state
     if (this.data.workers.length === 0) {
-      out.push(palette.subtle('  No Task/Subtask Workers bound in this domain yet.'));
-      out.push(
-        palette.muted('  Use Orchestrator mode to create a task and assign heterogeneous agents to subtasks.'),
-      );
+      out.push(palette.subtle(t('tui.board.workersEmpty1')));
+      out.push(palette.muted(t('tui.board.workersEmpty2')));
     } else {
       const needsCounter = this.data.workers.length > maxBodyLines;
       const maxVisible = Math.max(1, needsCounter ? maxBodyLines - 1 : maxBodyLines);
@@ -885,7 +877,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
     return {
       lines: out,
-      footer: `${palette.muted('Enter')} ${palette.info('reassign/inspect')}  ${palette.muted('A')} ${palette.subtask('attach')}  ${palette.muted('R')} ${palette.warn('retry')}  ${palette.muted('C')} ${palette.err('cancel bg')}  ${palette.muted('1-4/←→')} ${palette.subtle('tab')}  ${palette.muted('Esc')} ${palette.subtle('close')}`,
+      footer: `${palette.muted('Enter')} ${palette.info(t('tui.board.actReassign'))}  ${palette.muted('A')} ${palette.subtask(t('tui.board.actAttach'))}  ${palette.muted('R')} ${palette.warn(t('tui.board.actRetry'))}  ${palette.muted('C')} ${palette.err(t('tui.board.actCancelBg'))}  ${palette.muted('1-4/←→')} ${palette.subtle(t('tui.board.actTab'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.board.actClose'))}`,
     };
   }
 
@@ -897,22 +889,22 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     // Overhead: top/bottom border (2) + tabBar (1) + divider (1) = 4
     const maxBodyLines = Math.max(3, Math.min(15, maxTotalHeight - 4));
 
-    const tabBar = BOARD_TABS.map((t) => {
+    const tabBar = BOARD_TABS.map((tab) => {
       const count =
-        t.id === 'tasks'
+        tab.id === 'tasks'
           ? this.data.tasks.length
-          : t.id === 'todos'
+          : tab.id === 'todos'
             ? (this.data.todoScopes[this.todoScopeIdx]?.snapshot.summary.total ?? 0)
-            : t.id === 'archive'
+            : tab.id === 'archive'
               ? (this.data.archivedTasks?.length ?? 0)
               : this.data.workers.length;
-      const text = ` ${t.label} (${count}) `;
-      if (t.id === this.activeTab) {
-        return t.id === 'tasks'
+      const text = ` ${t(tab.labelKey)} (${count}) `;
+      if (tab.id === this.activeTab) {
+        return tab.id === 'tasks'
           ? palette.amberPill(text)
-          : t.id === 'todos'
+          : tab.id === 'todos'
             ? palette.activePill(text)
-            : t.id === 'archive'
+            : tab.id === 'archive'
               ? palette.rolePill(text)
               : palette.emeraldPill(text);
       }
@@ -940,7 +932,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     return renderPanel({
       width: safeWidth,
       lines: panelLines,
-      leftTitle: `${palette.bold(borderFn('◆ Mission Board'))} ${palette.subtle(`· ${this.data.domainSlug}`)}`,
+      leftTitle: `${palette.bold(borderFn(t('tui.board.title')))} ${palette.subtle(`· ${this.data.domainSlug}`)}`,
       rightTitle: palette.subtle('Ctrl+B'),
       leftFooter: body.footer,
       borderFn,

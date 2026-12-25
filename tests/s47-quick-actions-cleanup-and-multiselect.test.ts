@@ -9,6 +9,7 @@ import type {
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import {
   ORC_HANDOFF_SUMMARIZER_MARKER,
   buildQuickActionsForHandoff,
@@ -398,7 +399,9 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
         const initialPlain = stripAnsi(overlay.render(124).join('\n'));
-        expect(initialPlain).toContain('多选 $1,2 或 Shift+Tab 空格勾选');
+        expect(initialPlain).toContain(
+          t('tui.inboxFmt.secQuickActionsMultiHint', { hint: '$1/$2/$3', first: '1', second: '2' }),
+        );
         expect(initialPlain).not.toContain('保持现状');
         expect(initialPlain).not.toContain('我提供文案路径');
 
@@ -426,7 +429,7 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
             expect(visibleWidth(line)).toBeLessThanOrEqual(panelW);
           }
           const plain = stripAnsi(rendered.join('\n'));
-          expect(plain).toContain('已选 2 项');
+          expect(plain).toContain(t('tui.inbox.quickBarSelectedIdle', { count: 2 }).trim());
         }
 
         // Pressing Space on a system chip shows inline hint without corrupting selection

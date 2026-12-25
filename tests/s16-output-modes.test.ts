@@ -108,16 +108,20 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
     expect(buildOutputModeSystemPrompt('standard', { context: 'council_seat' })).toBeUndefined();
     expect(buildOutputModeSystemPrompt('standard', { context: 'council_master' })).toBeUndefined();
 
-    const minimalDefault = buildOutputModeSystemPrompt('minimal');
+    const minimalDefault = buildOutputModeSystemPrompt('minimal', { locale: 'zh-CN' });
     expect(minimalDefault).toBe(MINIMAL_OUTPUT_MODE_PROMPT);
     expect(minimalDefault).toContain('关键事实');
     expect(minimalDefault).toContain('结论与决策');
     expect(minimalDefault).toContain('问题');
     expect(minimalDefault).toContain('选择');
-    expect(buildOutputModeSystemPrompt('minimal', { context: 'council_seat' })).toBe(
+    const minimalEn = buildOutputModeSystemPrompt('minimal', { locale: 'en-US' });
+    expect(minimalEn).toContain('Key Facts');
+    expect(minimalEn).toContain('Conclusion & Decision');
+    expect(minimalEn).toContain('Choices');
+    expect(buildOutputModeSystemPrompt('minimal', { context: 'council_seat', locale: 'zh-CN' })).toBe(
       MINIMAL_COUNCIL_SEAT_PROMPT,
     );
-    expect(buildOutputModeSystemPrompt('minimal', { context: 'council_master' })).toBe(
+    expect(buildOutputModeSystemPrompt('minimal', { context: 'council_master', locale: 'zh-CN' })).toBe(
       MINIMAL_COUNCIL_MASTER_PROMPT,
     );
 
@@ -327,9 +331,9 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       });
       const councilCalls = bridge.calls.slice(beforeCouncil);
       expect(councilCalls.length).toBe(3);
-      expect(councilCalls[0]!.systemPrompt ?? '').toContain('席位输出');
-      expect(councilCalls[1]!.systemPrompt ?? '').toContain('席位输出');
-      expect(councilCalls[2]!.systemPrompt ?? '').toContain('主席综合');
+      expect(councilCalls[0]!.systemPrompt ?? '').toMatch(/席位输出|Council Seat/u);
+      expect(councilCalls[1]!.systemPrompt ?? '').toMatch(/席位输出|Council Seat/u);
+      expect(councilCalls[2]!.systemPrompt ?? '').toMatch(/主席综合|Council Synthesis/u);
 
       // Machine-parsed internal calls MUST stay exempt from minimal mode
       const task = app.planner.createTask({
@@ -544,8 +548,8 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       );
       const councilCalls = bridge.calls.slice(beforeCouncil);
       expect(councilCalls.length).toBe(2);
-      expect(councilCalls[0]!.systemPrompt ?? '').toContain('席位输出');
-      expect(councilCalls[1]!.systemPrompt ?? '').toContain('主席综合');
+      expect(councilCalls[0]!.systemPrompt ?? '').toMatch(/席位输出|Council Seat/u);
+      expect(councilCalls[1]!.systemPrompt ?? '').toMatch(/主席综合|Council Synthesis/u);
 
       await expect(
         cli.parseAsync(['chat', '--output-mode', 'bogus', '--json', 'bad'], { from: 'user' }),

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { BridgeRunRequest } from '../src/adapters/harnix/bridge.js';
 import { SqliteStore } from '../src/adapters/storage/sqlite-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { buildCli } from '../src/cli/bin.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import {
@@ -235,7 +236,9 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       expect(scrolledPlainLines[0]).toContain('◆ orc');
       expect(scrolledPlainLines[0]).toContain('◆ Tasks 2/2');
       expect(scrolledPlainLines[26]).toContain('Ctrl+T hide');
-      expect(scrolledPlainLines.join('\n')).toContain('▼ 下方还有');
+      expect(scrolledPlainLines.join('\n')).toContain(
+        t('tui.split.moreBelowFull', { count: ctrl.workspaceLayout.getScrollOffset() }),
+      );
       ctrl.workspaceLayout.scrollToBottom();
 
       // Hardware IME CURSOR_MARKER must remain in the left column (col < mainWidth)

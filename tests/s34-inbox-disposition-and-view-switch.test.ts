@@ -9,6 +9,7 @@ import type {
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { t } from '../src/i18n/index.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
@@ -316,8 +317,8 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       });
 
       const plain = rendered.map(stripAnsi).join('\n');
-      expect(plain).toContain('▌ 结论');
-      expect(plain).toContain('▌ 处置方案 (4 项)');
+      expect(plain).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
+      expect(plain).toContain(`▌ ${t('tui.inboxFmt.secDispositions')} ${t('tui.inboxFmt.countItems', { count: 4 })}`);
       expect(plain).toContain('▸ solo-skills (main behind 5, dirty 11)');
       expect(plain).toContain('建议保留提交');
       expect(plain).toContain('▸ vanta (main behind 7, dirty 2)');
@@ -325,12 +326,14 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       expect(plain).toContain('▸ hela (master behind 16, dirty 1)');
       expect(plain).toContain('待二选一');
       expect(plain).toContain('↳ 方案：① 丢弃并 pull --ff-only');
-      expect(plain).toContain('依据：desktop/src/main/sb-install.test.ts');
-      expect(plain).toContain('▌ 快捷处置 (敲 $1 或 Shift+Tab 选择)');
+      expect(plain).toContain(`${t('tui.inboxFmt.reasonPrefix')}desktop/src/main/sb-install.test.ts`);
+      expect(plain).toContain(
+        `▌ ${t('tui.inboxFmt.secQuickActions')} ${t('tui.inboxFmt.secQuickActionsHint', { hint: '$1' })}`,
+      );
       expect(plain).toContain('$1 ★ 清理 vanta 与 transit — 先执行 vanta 和 transit 的工具副作用丢弃与拉取');
-      expect(plain).toContain('▌ 待确认 / 下一步');
+      expect(plain).toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
       // All 4 legacy bullets promoted -> no empty redundant 关键产出 heading
-      expect(plain).not.toContain('▌ 关键产出');
+      expect(plain).not.toContain(`▌ ${t('tui.inboxFmt.secOutputs')}`);
       expect(plain).not.toContain('**结论**');
       for (const line of rendered) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(112);
@@ -351,7 +354,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       expect(noColorJoined).not.toContain('\x1b[');
       expect(noColorJoined).toContain('[建议保留提交]');
       expect(noColorJoined).toContain('[待二选一]');
-      expect(noColorJoined).not.toContain('▌ 快捷处置');
+      expect(noColorJoined).not.toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
       for (const line of noColorLines) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(96);
       }
@@ -409,11 +412,11 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
           expect(line).not.toContain(palette.modalBgCode);
         }
         const plain = lines.map(stripAnsi).join('\n');
-        expect(plain).toContain('[简报]');
-        expect(plain).toContain('完整回复');
-        expect(plain).toContain('任务上下文');
+        expect(plain).toContain(`[${t('tui.inbox.tabSummary')}]`);
+        expect(plain).toContain(t('tui.inbox.tabFull'));
+        expect(plain).toContain(t('tui.inbox.tabContext'));
         expect(plain).toContain('Ctrl+O');
-        expect(plain).toContain('▌ 处置方案');
+        expect(plain).toContain(`▌ ${t('tui.inboxFmt.secDispositions')}`);
         expect(plain).not.toContain('Ctrl+O 展开上下文');
       }
 
@@ -421,10 +424,10 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       expect(overlay.getViewMode()).toBe('summary');
       overlay.handleInput('\x1b[C'); // Right -> full
       expect(overlay.getViewMode()).toBe('full');
-      expect(overlay.render(118).map(stripAnsi).join('\n')).toContain('[完整回复]');
+      expect(overlay.render(118).map(stripAnsi).join('\n')).toContain(`[${t('tui.inbox.tabFull')}]`);
       overlay.handleInput('\x1b[C'); // Right -> context
       expect(overlay.getViewMode()).toBe('context');
-      expect(overlay.render(118).map(stripAnsi).join('\n')).toContain('[任务上下文]');
+      expect(overlay.render(118).map(stripAnsi).join('\n')).toContain(`[${t('tui.inbox.tabContext')}]`);
       overlay.handleInput('\x1b[D'); // Left -> full
       expect(overlay.getViewMode()).toBe('full');
       overlay.handleInput('\x1b[D'); // Left -> summary
@@ -493,7 +496,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       noFullOverlay.handleInput('\r');
       expect(noFullOverlay.getViewMode()).toBe('summary');
       expect(noFullOverlay.getFeedback()?.level).toBe('info');
-      expect(noFullOverlay.getFeedback()?.message).toContain('无独立完整回复');
+      expect(noFullOverlay.getFeedback()?.message).toContain(t('tui.inbox.noDistinctFullReply'));
 
       // 6. Inbox `$` autocomplete surfaces view-switch commands alongside quick actions and preserves global `$context`
       const ac = new OrcAutocompleteProvider({
@@ -589,18 +592,18 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
         const overlay = ctrl.getInboxOverlay()!;
 
         const summaryPlain = overlay.render(124).map(stripAnsi).join('\n');
-        expect(summaryPlain).toContain('▌ 处置方案 (2 项)');
+        expect(summaryPlain).toContain(`▌ ${t('tui.inboxFmt.secDispositions')} ${t('tui.inboxFmt.countItems', { count: 2 })}`);
         expect(summaryPlain).toContain('▸ transit (dirty 1)');
         expect(summaryPlain).toContain('建议丢弃');
         expect(summaryPlain).toContain('待二选一');
-        expect(summaryPlain).toContain('[简报]');
+        expect(summaryPlain).toContain(`[${t('tui.inbox.tabSummary')}]`);
         expect(summaryPlain).toContain('Ctrl+O/←→');
 
-        // Empty-composer Right switches directly to 完整回复
+        // Empty-composer Right switches directly to full reply
         term.sendInput('\x1b[C');
         expect(overlay.getViewMode()).toBe('full');
         const fullPlain = overlay.render(124).map(stripAnsi).join('\n');
-        expect(fullPlain).toContain('[完整回复]');
+        expect(fullPlain).toContain(`[${t('tui.inbox.tabFull')}]`);
         expect(fullPlain).toContain('完整扫描结果');
 
         // `$summary` switches back cleanly

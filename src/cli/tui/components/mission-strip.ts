@@ -18,6 +18,7 @@ import {
   formatTaskStatusIcon,
   resolveTaskVisualState,
 } from '../task-status-icons.js';
+import { t } from '../../../i18n/index.js';
 import { fitWidth, formatDurationMs, getTrackStyle, palette, sanitizeInlineText } from '../theme.js';
 import type { TaskSidebarLiveMeta } from './task-sidebar.js';
 
@@ -82,47 +83,51 @@ function nextActionHint(
   attachedKey?: string,
   checkpoint?: TaskCheckpoint,
 ): string {
-  if (attachedKey) return 'Attached takeover · $done [summary] · $back';
+  if (attachedKey) return t('tui.mission.attachedHint');
   if (task.status === 'blocked') {
     return checkpoint?.blockers[0]
-      ? `Blocked: ${checkpoint.blockers[0]}`
-      : 'Task blocked · resolve blocker then $task status running';
+      ? t('tui.mission.blockedWithReason', { reason: checkpoint.blockers[0] })
+      : t('tui.mission.blockedHint');
   }
   if (task.status === 'exploring' && task.policy.phaseGate === 'readonly_only') {
-    return '只读调研中（工作区只读）· 完成后可 $complete · $policy gate=none 可转实施';
+    return t('tui.mission.gateReadonly');
   }
   if (task.status === 'exploring' && task.policy.phaseGate === 'plan_approval') {
-    return '方案探查中（审批前工作区已锁定）· 等待 4 段方案就绪后 Ctrl+P 审批';
+    return t('tui.mission.gatePlanApproval');
   }
   if (task.status === 'exploring' && task.policy.preset === 'shape') {
-    return '意图与方案待对齐 · 直接回复拍板后继续实施 · Ctrl+X 回主会话';
+    return t('tui.mission.gateIntentConfirm');
   }
   if (task.status === 'verifying') {
-    return '本轮结束·待处置 · 直接追问 · $task complete 完结 · $digest 交主会话 · Ctrl+X 回主会话';
+    return t('tui.mission.verifyingHint');
   }
   if (task.status === 'completed') {
     return task.verificationSummary
-      ? `Completed · ${task.verificationSummary.slice(0, 60)} · Ctrl+X 回主会话`
-      : 'Task completed · Ctrl+X 回主会话';
+      ? t('tui.mission.completedWithSummary', { summary: task.verificationSummary.slice(0, 60) })
+      : t('tui.mission.completedHint');
   }
   if (checkpoint?.nextAction && (task.status === 'paused' || task.status === 'draft')) {
-    return `Checkpoint v${checkpoint.version} (${checkpoint.stage}): ${checkpoint.nextAction}`;
+    return t('tui.mission.checkpointHint', {
+      version: checkpoint.version,
+      stage: checkpoint.stage,
+      nextAction: checkpoint.nextAction,
+    });
   }
   if (task.policy.planMode === 'formal' && !plan) {
-    return 'Formal plan required · ask Orchestrator or run $plan · $task policy to adjust';
+    return t('tui.mission.formalPlanRequired');
   }
-  if (plan && plan.status !== 'approved') return 'Ctrl+P review plan · $revise · $approve';
+  if (plan && plan.status !== 'approved') return t('tui.mission.reviewPlanHint');
   if (task.policy.executionMode === 'dag' && subtasks.length === 0) {
-    return 'DAG mode · ask Orchestrator to split & assign, or run $split';
+    return t('tui.mission.dagSplitHint');
   }
   if (subtasks.length > 0) {
     const hasFailed = subtasks.some((s) => s.status === 'failed');
-    if (hasFailed) return 'Next: $retry <key> · $attach <key> · Ctrl+B workers';
+    if (hasFailed) return t('tui.mission.subtaskFailedHint');
     const allDone = subtasks.every((s) => s.status === 'completed' || s.status === 'skipped');
-    if (allDone) return 'All subtasks done · $task exit to clear focus';
-    return 'Ctrl+B board · $run · $attach <key>';
+    if (allDone) return t('tui.mission.subtaskAllDoneHint');
+    return t('tui.mission.subtaskDefaultHint');
   }
-  return `Policy ${formatTaskPolicyCompact(task.policy)} · converse with Orchestrator or $run · $task policy`;
+  return t('tui.mission.policyHint', { policy: formatTaskPolicyCompact(task.policy) });
 }
 
 function renderTodoTreeRows(
@@ -223,7 +228,7 @@ export class MissionStripComponent implements Component {
       const autoTag = task.autoCreated ? ` ${palette.subtle('auto')}` : '';
       const presetLabel = formatTaskPresetBadge(task.policy, task.status);
       const presetTag = presetLabel ? ` ${palette.info(`[${presetLabel}]`)}` : '';
-      const stuckTag = isSuspectedStuck ? ` ${palette.bold(palette.stuck('⚠ 疑似卡死'))}` : '';
+      const stuckTag = isSuspectedStuck ? ` ${palette.bold(palette.stuck(t('tui.mission.stuckTag')))}` : '';
       const codeStyled = isSuspectedStuck ? palette.bold(palette.stuck(task.code)) : track.accent(task.code);
       const titleStyled = isSuspectedStuck
         ? palette.bold(palette.stuck(task.title))
@@ -245,7 +250,7 @@ export class MissionStripComponent implements Component {
           const liveTool = activeToolBySubtaskKey.get(sub.key);
           const runtimeNote =
             sub.status === 'waiting_approval'
-              ? palette.bold(palette.stuck(' · waiting approval'))
+              ? palette.bold(palette.stuck(t('tui.mission.waitingApproval')))
               : sub.status === 'running' && startedMs
                 ? palette.running(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`)
                 : sub.status === 'failed' && sub.error
@@ -257,7 +262,7 @@ export class MissionStripComponent implements Component {
         }
         if (subtasks.length > 6) {
           lines.push(
-            fitWidth(`${bar}   ${palette.subtle(`… +${subtasks.length - 6} more (Ctrl+B workers)`)}`, safeWidth),
+            fitWidth(`${bar}   ${palette.subtle(t('tui.mission.moreSubtasks', { count: subtasks.length - 6 }))}`, safeWidth),
           );
         }
       }
@@ -267,7 +272,7 @@ export class MissionStripComponent implements Component {
     if (todoSnapshot && todoSnapshot.flat.length > 0) {
       const { summary } = todoSnapshot;
       const scopeNote = !task && todoScopeLabel ? ` · ${todoScopeLabel}` : '';
-      const todoHeader = `${bar} ${palette.bold(palette.chat('☑ Todos'))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.completed}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(` · ${summary.inProgress} active`) : ''}${summary.blocked > 0 ? palette.err(` · ${summary.blocked} blocked`) : ''} ${palette.subtle('· Ctrl+O expand · Ctrl+B board')}`;
+      const todoHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.completed}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''} ${palette.subtle(t('tui.mission.todosControls'))}`;
       lines.push(fitWidth(todoHeader, safeWidth));
 
       const maxTodoRows = expandDetails ? 16 : 6;
@@ -276,7 +281,7 @@ export class MissionStripComponent implements Component {
       if (tree.totalNodes > tree.shownNodes) {
         lines.push(
           fitWidth(
-            `${bar}   ${palette.subtle(`… +${tree.totalNodes - tree.shownNodes} more steps (Ctrl+O or Ctrl+B)`)}`,
+            `${bar}   ${palette.subtle(t('tui.mission.moreTodos', { count: tree.totalNodes - tree.shownNodes }))}`,
             safeWidth,
           ),
         );
@@ -292,7 +297,7 @@ export class MissionStripComponent implements Component {
           : liveMeta.livenessNote
             ? ` · ${sanitizeInlineText(liveMeta.livenessNote)}`
             : '';
-        const stuckHint = `⚠ 仍在运行 (${livePrefix} ${liveDur}) · 疑似卡死${reason} · Esc 暂停 · Ctrl+X 回主会话`;
+        const stuckHint = t('tui.mission.stuckHint', { prefix: livePrefix, dur: liveDur, reason });
         lines.push(fitWidth(`${bar} ${palette.stuck('→')} ${palette.bold(palette.stuck(stuckHint))}`, safeWidth));
       } else {
         const hint = nextActionHint(task, plan, subtasks, attachedSubtaskKey, latestCheckpoint);
