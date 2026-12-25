@@ -91,6 +91,15 @@ export interface NoticeFeedItem {
   readonly tone: 'info' | 'ok' | 'warn' | 'err' | 'divider';
   readonly title: string;
   readonly body?: string;
+  /** Semantic key to coalesce repeated trailing notices (e.g. 'nav:enter-task', 'pref:permission'). */
+  readonly dedupKey?: string;
+  /** Transient navigation/hint notices pruned when snapshotting a session on switch. */
+  readonly transient?: boolean;
+}
+
+export interface AddNoticeOptions {
+  readonly dedupKey?: string;
+  readonly transient?: boolean;
 }
 
 export type FeedItem = UserFeedItem | AssistantFeedItem | ShellFeedItem | NoticeFeedItem;
@@ -169,8 +178,11 @@ export class MessageFeedComponent implements Component {
     this.mdCache.clear();
   }
 
-  snapshot(): FeedItem[] {
-    return [...this.items];
+  snapshot(options?: { readonly pruneTransient?: boolean }): FeedItem[] {
+    if (!options?.pruneTransient) {
+      return [...this.items];
+    }
+    return this.items.filter((item) => !(item.kind === 'notice' && item.transient));
   }
 
   restore(items: readonly FeedItem[]): void {
@@ -281,16 +293,109 @@ export class MessageFeedComponent implements Component {
     return item;
   }
 
-  addNotice(tone: NoticeFeedItem['tone'], title: string, body?: string): NoticeFeedItem {
-    const item: NoticeFeedItem = {
+  private buildNoticeItem(
+    id: string,
+    tone: NoticeFeedItem['tone'],
+    title: string,
+    body?: string,
+    options?: AddNoticeOptions,
+  ): NoticeFeedItem {
+    return {
       kind: 'notice',
-      id: this.nextId('ntc'),
+      id,
       tone,
       title,
       ...(body ? { body } : {}),
+      ...(options?.dedupKey ? { dedupKey: options.dedupKey } : {}),
+      ...(options?.transient ? { transient: true } : {}),
     };
-    this.items.push(item);
+  }
+
+  private upsertNoticeInBlock(
+    blockEndExclusive: number,
+    tone: NoticeFeedItem['tone'],
+    title: string,
+    body?: string,
+    options?: AddNoticeOptions,
+  ): NoticeFeedItem {
+    const normalizedBody = body || undefined;
+    if (tone !== 'divider') {
+      let blockStart = blockEndExclusive;
+      while (blockStart > 0 && this.items[blockStart - 1]!.kind === 'notice') {
+        blockStart -= 1;
+      }
+
+      if (options?.dedupKey) {
+        for (let i = blockEndExclusive - 1; i >= blockStart; i -= 1) {
+          const existing = this.items[i]!;
+          if (existing.kind === 'notice' && existing.dedupKey === options.dedupKey) {
+            const updated = this.buildNoticeItem(existing.id, tone, title, normalizedBody, options);
+            if (i === blockEndExclusive - 1) {
+              this.items[i] = updated;
+            } else {
+              this.items.splice(i, 1);
+              this.items.splice(blockEndExclusive - 1, 0, updated);
+            }
+            return updated;
+          }
+        }
+      }
+
+      const prev = blockEndExclusive > 0 ? this.items[blockEndExclusive - 1] : undefined;
+      if (
+        prev?.kind === 'notice' &&
+        prev.tone === tone &&
+        prev.title === title &&
+        prev.body === normalizedBody
+      ) {
+        const mergedOptions: AddNoticeOptions = {
+          ...(options?.dedupKey ?? prev.dedupKey
+            ? { dedupKey: options?.dedupKey ?? prev.dedupKey }
+            : {}),
+          ...(options?.transient || prev.transient ? { transient: true } : {}),
+        };
+        const updated = this.buildNoticeItem(prev.id, tone, title, normalizedBody, mergedOptions);
+        this.items[blockEndExclusive - 1] = updated;
+        return updated;
+      }
+    }
+
+    const item = this.buildNoticeItem(this.nextId('ntc'), tone, title, normalizedBody, options);
+    if (blockEndExclusive === this.items.length) {
+      this.items.push(item);
+    } else {
+      this.items.splice(blockEndExclusive, 0, item);
+    }
     return item;
+  }
+
+  addNotice(
+    tone: NoticeFeedItem['tone'],
+    title: string,
+    body?: string,
+    options?: AddNoticeOptions,
+  ): NoticeFeedItem {
+    return this.upsertNoticeInBlock(this.items.length, tone, title, body, options);
+  }
+
+  /**
+   * Inserts or coalesces a notice directly above an already-attached live background stream
+   * so re-entering a running task never pushes duplicate "Entered task" banners below the stream.
+   */
+  addNoticeBeforeLiveStream(
+    stream: BackgroundTaskLiveStream,
+    tone: NoticeFeedItem['tone'],
+    title: string,
+    body?: string,
+    options?: AddNoticeOptions,
+  ): NoticeFeedItem {
+    const liveIdx = this.items.findIndex(
+      (i) => i.kind === 'assistant' && i.liveSource === stream,
+    );
+    if (liveIdx < 0) {
+      return this.addNotice(tone, title, body, options);
+    }
+    return this.upsertNoticeInBlock(liveIdx, tone, title, body, options);
   }
 
   annotateOkNoticesFrom(startIndex: number, suffix: string): void {

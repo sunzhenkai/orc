@@ -400,8 +400,9 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     expect(
       resolveTaskVisualState('running', { suspectedStuck: true, waitingSlot: true }),
     ).toBe('suspected_stuck');
-    expect(stripAnsi(formatTaskStatusIcon('suspected_stuck'))).toBe('⚠');
-    expect(stripAnsi(formatTaskStatusBadge('suspected_stuck'))).toBe('⚠ stuck?');
+    expect(stripAnsi(formatTaskStatusIcon('suspected_stuck', 0))).toBe('⠋');
+    expect(stripAnsi(formatTaskStatusIcon('suspected_stuck', 1))).toBe('⠙');
+    expect(stripAnsi(formatTaskStatusBadge('suspected_stuck', 0))).toBe('⠋ stuck?');
 
     // Verify TUI components render orange ⚠ alerts consistently
     const liveMap = new Map([

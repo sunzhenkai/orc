@@ -39,7 +39,7 @@ export interface TaskLiveStatusInput {
  *
  * Priority:
  * 1. Stuck waiting for permission approval (`waiting_approval`) -> bold orange `▲`
- * 2. Suspected stuck / silent without progress (`suspected_stuck`) -> bold orange `⚠`
+ * 2. Suspected stuck / silent without progress (`suspected_stuck`) -> bold orange animated spinner `⠋..⠏`
  * 3. Queued waiting for concurrency slot (`waiting_slot`) -> blue `⋯`
  * 4. Actively running right now (`live_running`) -> vivid green animated spinner `⠋..⠏`
  * 5. Persisted TaskStatus (`blocked`, `running_idle`, `paused`, `verifying`, etc.)
@@ -99,7 +99,7 @@ export function formatTaskStatusIcon(state: TaskVisualState, spinnerTick = 0): s
     case 'waiting_approval':
       return palette.bold(palette.stuck('▲'));
     case 'suspected_stuck':
-      return palette.bold(palette.stuck('⚠'));
+      return palette.bold(palette.stuck(getSpinnerFrame(spinnerTick)));
     case 'waiting_slot':
       return palette.info('⋯');
     case 'blocked':

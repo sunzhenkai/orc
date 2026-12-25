@@ -192,6 +192,7 @@ describe('Slice 24: Unified Task Status Icons (Green Animated Running, Stuck/App
     const allStates: readonly TaskVisualState[] = [
       'live_running',
       'waiting_approval',
+      'suspected_stuck',
       'waiting_slot',
       'blocked',
       'running_idle',
@@ -240,6 +241,14 @@ describe('Slice 24: Unified Task Status Icons (Green Animated Running, Stuck/App
       const approvalIcon = formatTaskStatusIcon('waiting_approval', 3);
       expect(approvalIcon).toContain(ANSI_STUCK_ORANGE);
       expect(stripAnsi(approvalIcon)).toBe('▲');
+
+      // Suspected stuck keeps the animated running spinner while switching color to warning orange
+      const stuckFrame0 = formatTaskStatusIcon('suspected_stuck', 0);
+      const stuckFrame1 = formatTaskStatusIcon('suspected_stuck', 1);
+      expect(stuckFrame0).toContain(ANSI_STUCK_ORANGE);
+      expect(stripAnsi(stuckFrame0)).toBe(getSpinnerFrame(0));
+      expect(stripAnsi(stuckFrame1)).toBe(getSpinnerFrame(1));
+      expect(stripAnsi(stuckFrame0)).not.toBe(stripAnsi(stuckFrame1));
 
       const blockedIcon = formatTaskStatusIcon('blocked', 3);
       expect(blockedIcon).toContain(ANSI_STUCK_ORANGE);

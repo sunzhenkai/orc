@@ -395,14 +395,17 @@ export interface ComposerStatus {
   readonly busyLabel?: string;
   readonly busyStartedAt?: number;
   readonly busyWaitingApproval?: boolean;
+  readonly busySuspectedStuck?: boolean;
   readonly queuedMessages?: readonly string[];
   readonly pendingInboxItems?: readonly ComposerInboxItem[];
   readonly backgroundRunningCount?: number;
   readonly pendingApprovalCount?: number;
+  readonly suspectedStuckCount?: number;
   readonly activeTaskBackgroundStartedAt?: number;
   readonly activeTaskBackgroundLabel?: string;
   readonly activeTaskWaitingApproval?: boolean;
   readonly activeTaskWaitingSlot?: boolean;
+  readonly activeTaskSuspectedStuck?: boolean;
 }
 
 function formatEffort(effort: ReasoningEffort): string {
@@ -519,28 +522,49 @@ export class ComposerDockComponent implements Component, Focusable {
               ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
               : ''
           }`
-        : `${palette.running(spinnerFrame)} ${palette.running(this.status.busyLabel ?? 'Running')}${
-            this.status.busyStartedAt
-              ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
-              : ''
-          } ${palette.subtle('· Esc cancel')}`
+        : this.status.busySuspectedStuck
+          ? `${palette.bold(palette.stuck(spinnerFrame))} ${palette.bold(palette.stuck(`⚠ ${this.status.busyLabel ?? 'Running'} stuck?`))}${
+              this.status.busyStartedAt
+                ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
+                : ''
+            } ${palette.subtle('· Esc cancel')}`
+          : `${palette.running(spinnerFrame)} ${palette.running(this.status.busyLabel ?? 'Running')}${
+              this.status.busyStartedAt
+                ? palette.subtle(` ${formatDurationMs(Date.now() - this.status.busyStartedAt)}`)
+                : ''
+            } ${palette.subtle('· Esc cancel')}`
       : this.status.activeTaskBackgroundStartedAt !== undefined
         ? this.status.activeTaskWaitingApproval
           ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? 'Waiting approval'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
-          : this.status.activeTaskWaitingSlot
-            ? `${palette.info('⋯')} ${palette.info(this.status.activeTaskBackgroundLabel ?? 'Queued')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
-            : `${palette.running(spinnerFrame)} ${palette.running(this.status.activeTaskBackgroundLabel ?? 'Background')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+          : this.status.activeTaskSuspectedStuck
+            ? `${palette.bold(palette.stuck(spinnerFrame))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? '⚠ stuck?'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+            : this.status.activeTaskWaitingSlot
+              ? `${palette.info('⋯')} ${palette.info(this.status.activeTaskBackgroundLabel ?? 'Queued')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
+              : `${palette.running(spinnerFrame)} ${palette.running(this.status.activeTaskBackgroundLabel ?? 'Background')}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle('· Esc pause')}`
         : (() => {
             const sep = ` ${palette.subtle('·')} `;
             const bgCount = this.status.backgroundRunningCount ?? 0;
             const approvalCount = this.status.pendingApprovalCount ?? 0;
+            const stuckCount = this.status.suspectedStuckCount ?? 0;
             const compactAgent = compactAgentLabel(this.status.agentLabel);
             const segs: StatusSegment[] = [
               ...(approvalCount > 0
                 ? [{ id: 'approval', priority: 0, full: palette.bold(palette.stuck(`▲${approvalCount}`)) }]
                 : []),
+              ...(stuckCount > 0
+                ? [{ id: 'suspected_stuck', priority: 0, full: palette.bold(palette.stuck(`⚠${stuckCount}`)) }]
+                : []),
               ...(bgCount > 0
-                ? [{ id: 'bg', priority: 0, full: palette.running(`bg:${bgCount}`) }]
+                ? [
+                    {
+                      id: 'bg',
+                      priority: 0,
+                      full:
+                        stuckCount >= bgCount
+                          ? palette.stuck(`bg:${bgCount}`)
+                          : palette.running(`bg:${bgCount}`),
+                    },
+                  ]
                 : []),
               ...(this.status.activePresetLabel
                 ? [{ id: 'preset', priority: 1, full: palette.task(`★${this.status.activePresetLabel}`) }]
