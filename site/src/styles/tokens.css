@@ -1,0 +1,53 @@
+:root {
+  color-scheme: dark;
+
+  /* 画布与表面层级（精密航控台深墨色阶） */
+  --bg-canvas: #0b0e11;
+  --bg-surface: #11161c;
+  --bg-elevated: #161c24;
+  --bg-code: #0d1116;
+  --bg-hover: #1b232d;
+
+  /* 文本层级（确保正文对比度 >= 4.5:1） */
+  --text-primary: #f1f5f9;
+  --text-secondary: #a1aebc;
+  --text-muted: #7b8898;
+
+  /* 主强调色：铜印琥珀（司枢主色调） */
+  --accent: #e8a849;
+  --accent-strong: #f3bc68;
+  --accent-soft: rgba(232, 168, 73, 0.14);
+  --accent-border: rgba(232, 168, 73, 0.34);
+  --accent-ink: #0b0e11;
+
+  /* 语义信号色 */
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --ok-border: rgba(52, 211, 153, 0.3);
+
+  --info: #5eead4;
+  --info-soft: rgba(94, 234, 212, 0.11);
+  --info-border: rgba(94, 234, 212, 0.28);
+
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.12);
+  --danger-border: rgba(248, 113, 113, 0.3);
+
+  /* 发丝线与阴影 */
+  --border: rgba(226, 232, 240, 0.1);
+  --border-strong: rgba(226, 232, 240, 0.18);
+  --shadow-deck: 0 24px 64px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(226, 232, 240, 0.08);
+
+  /* 字体体系 */
+  --font-sans: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC',
+    system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', ui-monospace, Menlo, Consolas,
+    monospace;
+
+  /* 版心与间距刻度 */
+  --container-max: 1180px;
+  --header-height: 64px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}
