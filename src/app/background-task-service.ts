@@ -35,11 +35,12 @@ import type { DomainService } from './domain-service.js';
 import type { Orchestrator, SubtaskRunCallbacks } from './orchestrator.js';
 import type { PlannerService } from './planner-service.js';
 import type { TaskHandoffService } from './task-handoff-service.js';
-import type {
-  TaskHealthObserver,
-  TaskHealthSnapshot,
-  TaskHealthToolSnapshot,
-  TaskStuckAssessment,
+import {
+  assessTaskHealthHeuristic,
+  type TaskHealthObserver,
+  type TaskHealthSnapshot,
+  type TaskHealthToolSnapshot,
+  type TaskStuckAssessment,
 } from './task-health-observer.js';
 
 const DEFAULT_HEALTH_INSPECT_COOLDOWN_MS = 180_000;
@@ -301,6 +302,8 @@ interface ActiveBackgroundTaskJob {
   idleThresholdMs: number;
   deleted?: boolean;
   archived?: boolean;
+  paused?: boolean;
+  cancelled?: boolean;
   readonly followUpQueue: QueuedFollowUpTurn[];
   stream: BackgroundTaskLiveStream;
   promise: Promise<Task>;
@@ -456,13 +459,26 @@ function applyHarnessEventToStream(
         clearJobStuckState(job);
       } else {
         job.lastLiveness = event.liveness;
-        if (event.liveness.status === 'suspected_stuck') {
+        const hasWaitingInputSignal = Boolean(
+          event.liveness.waitingForInput ||
+            event.liveness.blockedChildren?.some((c) => c.waitingForInput),
+        );
+        if (event.liveness.status === 'suspected_stuck' || hasWaitingInputSignal) {
+          if (hasWaitingInputSignal && job.healthAssessment?.verdict === 'working') {
+            job.healthAssessment = undefined;
+          }
           job.suspectedStuck = true;
           s.suspectedStuck = true;
           s.livenessNote =
             job.healthAssessment && job.healthAssessment.verdict !== 'working'
               ? `${job.healthAssessment.reason}（${job.healthAssessment.suggestion}）`
               : (event.liveness.message ?? '疑似卡死，等待人工确认');
+        } else if (job.healthAssessment && job.healthAssessment.verdict !== 'working') {
+          // Preserve prior waiting_input / stuck diagnosis across periodic waiting_tool heartbeats
+          // until real stream activity resumes or a fresh observation concludes 'working'.
+          job.suspectedStuck = true;
+          s.suspectedStuck = true;
+          s.livenessNote = `${job.healthAssessment.reason}（${job.healthAssessment.suggestion}）`;
         } else {
           s.livenessNote =
             job.healthAssessment && job.healthAssessment.verdict === 'working'
@@ -531,27 +547,15 @@ export class BackgroundTaskService {
     job: ActiveBackgroundTaskJob,
     liveness: HarnessLivenessInfo,
   ): void {
-    if (!this.healthObserver || job.deleted || job.controller.signal.aborted) return;
-    if (job.healthInspectInFlight) return;
-    const now = Date.now();
-    if (job.lastHealthInspectAt > 0 && now - job.lastHealthInspectAt < this.healthInspectCooldownMs) {
+    if (!this.healthObserver || job.deleted || job.paused || job.cancelled || job.controller.signal.aborted) {
       return;
     }
 
-    const shouldInspect =
-      liveness.status === 'suspected_stuck' ||
-      (liveness.status === 'waiting_tool' &&
-        !liveness.cpuActive &&
-        !liveness.stderrActive &&
-        liveness.silentMs >= Math.max(100, job.idleThresholdMs * 2));
-    if (!shouldInspect) return;
-
-    const task = this.store.getTaskById(job.taskId);
-    if (!task) return;
-
-    const inspectActivityAnchor = job.lastActivityAt;
-    job.healthInspectInFlight = true;
-    job.lastHealthInspectAt = now;
+    const hasWaitingInputSignal = Boolean(
+      liveness.waitingForInput || liveness.blockedChildren?.some((c) => c.waitingForInput),
+    );
+    const childIdle =
+      liveness.childCpuActive !== undefined ? !liveness.childCpuActive : !liveness.cpuActive;
 
     const toToolSnap = (t: BackgroundTaskLiveTool): TaskHealthToolSnapshot => {
       let inputPreview: string | undefined;
@@ -567,11 +571,15 @@ export class BackgroundTaskService {
         name: t.name,
         ...(t.title ? { title: t.title } : {}),
         ...(inputPreview ? { inputPreview } : {}),
+        ...(t.output ? { outputTail: t.output.slice(-400) } : {}),
         status: t.status,
         ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
       };
     };
 
+    const task = this.store.getTaskById(job.taskId);
+    if (!task) return;
+    const now = Date.now();
     const runningTool = [...job.stream.tools].reverse().find((t) => t.status === 'running');
     const snapshot: TaskHealthSnapshot = {
       taskId: task.id,
@@ -588,11 +596,59 @@ export class BackgroundTaskService {
       ...(job.stream.thinking.trim() ? { partialThinkingTail: job.stream.thinking.slice(-500) } : {}),
     };
 
+    // Immediately surface high-confidence deterministic waiting_input diagnosis without waiting for LLM latency
+    if (
+      hasWaitingInputSignal &&
+      childIdle &&
+      !liveness.stderrActive &&
+      job.healthAssessment?.verdict !== 'waiting_input'
+    ) {
+      const immediate = assessTaskHealthHeuristic(snapshot);
+      if (immediate.verdict === 'waiting_input') {
+        job.healthAssessment = immediate;
+        job.suspectedStuck = true;
+        job.stream.suspectedStuck = true;
+        job.stream.livenessNote = `${immediate.reason}（${immediate.suggestion}）`;
+      }
+    }
+
+    if (job.healthInspectInFlight) return;
+    const withinCooldown =
+      job.lastHealthInspectAt > 0 && now - job.lastHealthInspectAt < this.healthInspectCooldownMs;
+    const bypassCooldownForNewWaitingInput =
+      hasWaitingInputSignal &&
+      childIdle &&
+      !liveness.stderrActive &&
+      job.healthAssessment?.source !== 'llm';
+    if (withinCooldown && !bypassCooldownForNewWaitingInput) {
+      return;
+    }
+
+    const shouldInspect =
+      liveness.status === 'suspected_stuck' ||
+      (hasWaitingInputSignal && childIdle && !liveness.stderrActive) ||
+      (liveness.status === 'waiting_tool' &&
+        childIdle &&
+        !liveness.stderrActive &&
+        liveness.silentMs >= Math.max(100, job.idleThresholdMs * 2)) ||
+      (liveness.status === 'process_active' &&
+        childIdle &&
+        !liveness.cpuActive &&
+        !liveness.stderrActive &&
+        liveness.silentMs >= Math.max(100, job.idleThresholdMs * 2));
+    if (!shouldInspect) return;
+
+    const inspectActivityAnchor = job.lastActivityAt;
+    job.healthInspectInFlight = true;
+    job.lastHealthInspectAt = now;
+
     void this.healthObserver
       .inspect(snapshot, job.controller.signal)
       .then((assessment) => {
         if (
           job.deleted ||
+          job.paused ||
+          job.cancelled ||
           job.controller.signal.aborted ||
           this.activeJobs.get(job.taskId) !== job ||
           job.lastActivityAt !== inspectActivityAnchor
@@ -911,9 +967,15 @@ export class BackgroundTaskService {
       });
     }
 
-    // If this specific task already has an active background job, append to its dedicated follow-up queue
+    // If this specific task already has an active (non-stopping) background job, append to its dedicated follow-up queue
     const existingJob = this.activeJobs.get(task.id);
-    if (existingJob) {
+    if (
+      existingJob &&
+      !existingJob.paused &&
+      !existingJob.cancelled &&
+      !existingJob.deleted &&
+      !existingJob.archived
+    ) {
       existingJob.followUpQueue.push({
         input: cleanInput,
         displayInput,
@@ -1310,14 +1372,31 @@ export class BackgroundTaskService {
           finalReplyText = res.reply.content;
           finalSummary = compactSummary(res.reply.content, 200);
 
-          if (job.deleted || job.archived || !this.store.getTaskById(finalTask.id)) {
+          if (
+            job.deleted ||
+            job.archived ||
+            job.paused ||
+            job.cancelled ||
+            !this.store.getTaskById(finalTask.id)
+          ) {
             finalOutcome = 'cancelled';
+            finalTask = this.store.getTaskById(finalTask.id) ?? finalTask;
             break;
           }
 
           if (controller.signal.aborted) {
             finalOutcome = 'cancelled';
             finalTask = this.reconcileTurnCompletion(finalTask.id, 'cancelled');
+            break;
+          }
+
+          const latestStatusCheck = this.store.getTaskById(finalTask.id);
+          if (
+            latestStatusCheck &&
+            (latestStatusCheck.status === 'paused' || latestStatusCheck.status === 'cancelled')
+          ) {
+            finalOutcome = 'cancelled';
+            finalTask = latestStatusCheck;
             break;
           }
 
@@ -1328,7 +1407,7 @@ export class BackgroundTaskService {
             continue;
           }
 
-          const postTurnTask = this.store.getTaskById(finalTask.id) ?? finalTask;
+          const postTurnTask = latestStatusCheck ?? finalTask;
           const emptyWithoutProgress =
             !res.reply.content.trim() && !didAdvanceTaskWithoutReply(postTurnTask);
 
@@ -1375,7 +1454,12 @@ export class BackgroundTaskService {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const aborted = controller.signal.aborted || Boolean(job.deleted) || Boolean(job.archived);
+        const aborted =
+          controller.signal.aborted ||
+          Boolean(job.deleted) ||
+          Boolean(job.archived) ||
+          Boolean(job.paused) ||
+          Boolean(job.cancelled);
         finalOutcome = aborted ? 'cancelled' : 'failed';
         finalError = aborted ? undefined : message;
         job.stream.status = aborted ? 'cancelled' : 'error';
@@ -1383,22 +1467,36 @@ export class BackgroundTaskService {
         job.stream.durationMs = Date.now() - job.startedAt;
         job.activeToolName = undefined;
         job.followUpQueue.length = 0;
-        if (!job.deleted && !job.archived && this.store.getTaskById(task.id)) {
+        if (
+          !job.deleted &&
+          !job.archived &&
+          !job.paused &&
+          !job.cancelled &&
+          this.store.getTaskById(task.id)
+        ) {
           finalTask = this.reconcileTurnCompletion(
             task.id,
             finalOutcome,
             undefined,
             finalError,
           );
+        } else {
+          finalTask = this.store.getTaskById(task.id) ?? finalTask;
         }
       } finally {
         if (usedAcp) {
           await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
         }
         const latestForHandoff = this.store.getTaskById(finalTask.id);
+        const externallyStopped =
+          Boolean(job.paused) ||
+          Boolean(job.cancelled) ||
+          latestForHandoff?.status === 'paused' ||
+          latestForHandoff?.status === 'cancelled';
         if (
           !job.deleted &&
           !job.archived &&
+          !externallyStopped &&
           finalOutcome !== 'cancelled' &&
           this.handoffs &&
           latestForHandoff &&
@@ -1659,7 +1757,13 @@ export class BackgroundTaskService {
         if (res.directWarnings && res.directWarnings.length > 0) {
           job.stream.warnings.push(...res.directWarnings);
         }
-        if (controller.signal.aborted || job.deleted || job.archived) {
+        if (
+          controller.signal.aborted ||
+          job.deleted ||
+          job.archived ||
+          job.paused ||
+          job.cancelled
+        ) {
           finalOutcome = 'cancelled';
           job.stream.status = 'cancelled';
         } else if (res.failedKeys.length > 0) {
@@ -1673,7 +1777,12 @@ export class BackgroundTaskService {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const aborted = controller.signal.aborted || Boolean(job.deleted) || Boolean(job.archived);
+        const aborted =
+          controller.signal.aborted ||
+          Boolean(job.deleted) ||
+          Boolean(job.archived) ||
+          Boolean(job.paused) ||
+          Boolean(job.cancelled);
         finalOutcome = aborted ? 'cancelled' : 'failed';
         finalError = aborted ? undefined : message;
         job.stream.status = aborted ? 'cancelled' : 'error';
@@ -1684,9 +1793,15 @@ export class BackgroundTaskService {
         job.activeToolName = undefined;
         await this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
         const latestForRunHandoff = this.store.getTaskById(finalTask.id);
+        const externallyStopped =
+          Boolean(job.paused) ||
+          Boolean(job.cancelled) ||
+          latestForRunHandoff?.status === 'paused' ||
+          latestForRunHandoff?.status === 'cancelled';
         if (
           !job.deleted &&
           !job.archived &&
+          !externallyStopped &&
           finalOutcome !== 'cancelled' &&
           this.handoffs &&
           latestForRunHandoff &&
@@ -2005,6 +2120,9 @@ export class BackgroundTaskService {
     let droppedFollowUps: readonly string[] = [];
 
     if (job) {
+      job.cancelled = true;
+      job.suspectedStuck = false;
+      job.stream.suspectedStuck = false;
       droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
       job.controller.abort();
       this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
@@ -2012,6 +2130,7 @@ export class BackgroundTaskService {
 
     this.delegations?.cancelDelegationsForTask(task.id);
     this.handoffs?.dismissForTask(task.id);
+    void this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
     const cancelled = this.planner.cancelTask(task.id, {
       ...(reason ? { reason } : {}),
       actor: 'user',
@@ -2060,7 +2179,8 @@ export class BackgroundTaskService {
 
   /**
    * Cancels and pauses a single running background task without disturbing other tasks.
-   * Returns any dropped per-task follow-up inputs so callers can restore/notify.
+   * Aborts the live job, terminates any bound ACP session & descendant processes, cancels
+   * task delegations, and persists a paused breakpoint checkpoint.
    */
   pauseOrCancelTask(
     taskRef: string,
@@ -2069,26 +2189,34 @@ export class BackgroundTaskService {
     readonly wasRunning: boolean;
     readonly task: Task;
     readonly droppedFollowUps: readonly string[];
+    readonly cancelledDelegations: number;
   } {
     const task = this.planner.getTask(taskRef);
     const job = this.activeJobs.get(task.id);
+    const cancelledDelegations = this.delegations?.cancelDelegationsForTask(task.id) ?? 0;
     if (!job) {
       const paused = this.orchestrator.pauseTask(task.id, reason);
       return {
         wasRunning: false,
         task: paused.task,
         droppedFollowUps: [],
+        cancelledDelegations,
       };
     }
 
+    job.paused = true;
+    job.suspectedStuck = false;
+    job.stream.suspectedStuck = false;
     const droppedFollowUps = job.followUpQueue.splice(0).map((q) => q.displayInput);
     job.controller.abort();
+    void this.bridge.closeSession(task.orchestratorSessionId).catch(() => {});
     this.emit({ kind: 'cancelled', taskId: job.taskId, taskCode: job.taskCode });
     const paused = this.orchestrator.pauseTask(task.id, reason ?? 'Paused by user');
     return {
       wasRunning: true,
       task: paused.task,
       droppedFollowUps,
+      cancelledDelegations,
     };
   }
 

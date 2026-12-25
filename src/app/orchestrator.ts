@@ -448,6 +448,9 @@ export class Orchestrator {
 
     lines.push(
       '',
+      '## Non-Interactive Execution',
+      'This subtask runs headless without a human attached to stdin (even if the runner allocates a PTY). Always pass non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for CLI commands so they never block waiting for confirmation prompts, passwords, or pagers.',
+      '',
       '## Reporting Requirement',
       'When finished, include a concise `## Summary` section describing what you changed/verified, and list modified or created files on a line starting with `ARTIFACTS: path1, path2`.',
     );
@@ -598,6 +601,9 @@ export class Orchestrator {
       briefLines.push('', `## Plan v${plan.version}`, plan.markdown);
     }
     briefLines.push(
+      '',
+      '## Non-Interactive Execution',
+      'This task runs headless without a human attached to stdin (even if the runner allocates a PTY). Always pass non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for CLI commands so they never block waiting for confirmation prompts, passwords, or pagers.',
       '',
       '## Reporting Requirement',
       'Execute the task cleanly and verify your result. End with a concise `## Summary` describing changes and verification performed, and list touched files on a line starting with `ARTIFACTS: path1, path2`.',

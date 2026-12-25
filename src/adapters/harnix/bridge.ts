@@ -43,6 +43,7 @@ import {
 import { isReadOnlyOrcSlashCommand } from '../../plugins/orc-control-plugin.js';
 import type { PluginToolTier } from '../../plugins/types.js';
 import {
+  ORC_NON_INTERACTIVE_ENV_DEFAULTS,
   formatAgentErrorMessage,
   mergeLocalAgentPresets,
   mergeSearchPath,
@@ -632,10 +633,11 @@ export class HarnixBridge implements AgentExecutionPort {
     const mergedPassthrough = [
       ...new Set([...entry.envPassthrough, ...(extraEnvPassthrough ?? [])]),
     ];
-    const mergedEnvOverrides =
-      entry.envOverrides || extraEnvOverrides
-        ? { ...(entry.envOverrides ?? {}), ...(extraEnvOverrides ?? {}) }
-        : undefined;
+    const mergedEnvOverrides: Record<string, string> = {
+      ...ORC_NON_INTERACTIVE_ENV_DEFAULTS,
+      ...(entry.envOverrides ?? {}),
+      ...(extraEnvOverrides ?? {}),
+    };
     const effectiveSettings: HarnixSettings = {
       ...settings,
       acp: {
@@ -645,7 +647,7 @@ export class HarnixBridge implements AgentExecutionPort {
           [acpAgentId]: {
             ...entry,
             envPassthrough: mergedPassthrough,
-            ...(mergedEnvOverrides ? { envOverrides: mergedEnvOverrides } : {}),
+            envOverrides: mergedEnvOverrides,
           },
         },
       },

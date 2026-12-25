@@ -7,6 +7,8 @@ import type { DomainService } from './domain-service.js';
 export const ORC_HEALTH_OBSERVER_MARKER = '[orc:health-observer]';
 
 const DEFAULT_INSPECT_TIMEOUT_MS = 15_000;
+const INTERACTIVE_PROMPT_TEXT_RE =
+  /\[[yY]\/[nN]\]|\([yY]\/[nN]\)|password\s*:|passphrase|confirm|press any key|continue connecting|\benter\b/iu;
 
 export type TaskHealthVerdict = 'working' | 'waiting_input' | 'stuck';
 
@@ -24,6 +26,7 @@ export interface TaskHealthToolSnapshot {
   readonly name: string;
   readonly title?: string;
   readonly inputPreview?: string;
+  readonly outputTail?: string;
   readonly status: 'running' | 'ok' | 'error';
   readonly durationMs?: number;
 }
@@ -81,7 +84,72 @@ export function assessTaskHealthHeuristic(snapshot: TaskHealthSnapshot): TaskStu
     };
   }
 
+  const blockedChild =
+    liveness.blockedChildren?.find((c) => c.waitingForInput) ?? liveness.blockedChildren?.[0];
+  const hasWaitingInputSignal = Boolean(
+    liveness.waitingForInput || liveness.blockedChildren?.some((c) => c.waitingForInput),
+  );
+  const childIdle =
+    liveness.childCpuActive !== undefined ? !liveness.childCpuActive : !liveness.cpuActive;
+  const toolLabel = activeTool?.title
+    ? `${activeTool.name}(${clipInline(activeTool.title, 40)})`
+    : (activeTool?.name ?? liveness.activeTools?.[0] ?? '工具');
+
+  if (hasWaitingInputSignal && childIdle && !liveness.stderrActive) {
+    const childDesc = blockedChild
+      ? `\`${clipInline(blockedChild.command, 56)}\` (PID ${blockedChild.pid}${blockedChild.stdinTty ? ` · ${blockedChild.stdinTty}` : ''})`
+      : toolLabel;
+    return {
+      verdict: 'waiting_input',
+      confidence: 'high',
+      reason: `子进程疑似等待 PTY 交互输入：${childDesc}，已静默 ${silentStr}`,
+      suggestion: '按 p 暂停并自动清理卡住子进程，再按 r 改用 --yes/-y 续跑',
+      source: 'heuristic',
+      inspectedAt: now,
+      silentMs: liveness.silentMs,
+    };
+  }
+
+  const promptInOutput = Boolean(
+    (activeTool?.outputTail && INTERACTIVE_PROMPT_TEXT_RE.test(activeTool.outputTail)) ||
+      (liveness.stderrTail && INTERACTIVE_PROMPT_TEXT_RE.test(liveness.stderrTail)),
+  );
+  if (promptInOutput && childIdle && !liveness.stderrActive) {
+    const childNote = blockedChild
+      ? `（子进程 ${clipInline(blockedChild.command, 44)} PID ${blockedChild.pid}）`
+      : '';
+    return {
+      verdict: 'waiting_input',
+      confidence: 'high',
+      reason: `${toolLabel}${childNote} 命中交互确认提示且已静默 ${silentStr}`,
+      suggestion: '按 p 暂停并自动清理卡住子进程，再按 r 改用 --yes/-y 续跑',
+      source: 'heuristic',
+      inspectedAt: now,
+      silentMs: liveness.silentMs,
+    };
+  }
+
   if (liveness.status === 'process_active') {
+    if (
+      !liveness.cpuActive &&
+      liveness.childCpuActive === false &&
+      !liveness.stderrActive &&
+      liveness.silentMs >= 240_000
+    ) {
+      const childDesc = blockedChild
+        ? `子进程 \`${clipInline(blockedChild.command, 48)}\` (PID ${blockedChild.pid})`
+        : `${liveness.childProcessCount ?? 1} 个子进程`;
+      return {
+        verdict: blockedChild ? 'waiting_input' : 'stuck',
+        confidence: 'medium',
+        reason: `${childDesc} 已静默 ${silentStr} 且无 CPU/stderr 活动，疑似阻塞`,
+        suggestion: '可查看现场，确认卡住后按 p 暂停并自动清理子进程',
+        source: 'heuristic',
+        inspectedAt: now,
+        silentMs: liveness.silentMs,
+      };
+    }
+
     const childNote =
       liveness.childProcessCount && liveness.childProcessCount > 0
         ? `仍有 ${liveness.childProcessCount} 个活跃子进程`
@@ -100,10 +168,7 @@ export function assessTaskHealthHeuristic(snapshot: TaskHealthSnapshot): TaskStu
   }
 
   if (liveness.status === 'waiting_tool') {
-    const toolLabel = activeTool?.title
-      ? `${activeTool.name}(${clipInline(activeTool.title, 40)})`
-      : (activeTool?.name ?? liveness.activeTools?.[0] ?? '工具');
-    if (liveness.cpuActive || liveness.stderrActive) {
+    if (!childIdle || liveness.stderrActive) {
       return {
         verdict: 'working',
         confidence: 'medium',
@@ -114,24 +179,28 @@ export function assessTaskHealthHeuristic(snapshot: TaskHealthSnapshot): TaskStu
         silentMs: liveness.silentMs,
       };
     }
-    const waitingInput =
-      Boolean(liveness.stderrTail && /password|confirm|\[y\/n\]|press any key|enter/iu.test(liveness.stderrTail)) ||
-      (liveness.childProcessCount ?? 0) > 0;
+    const waitingInput = (liveness.childProcessCount ?? 0) > 0;
+    const childSuffix = blockedChild
+      ? `（当前子进程：${clipInline(blockedChild.command, 44)} PID ${blockedChild.pid}）`
+      : '';
     return {
       verdict: waitingInput ? 'waiting_input' : 'stuck',
       confidence: 'medium',
-      reason: `${toolLabel} 已静默 ${silentStr} 且无 CPU/stderr 活动${waitingInput ? '，疑似等待交互或子进程阻塞' : '，疑似挂起'}`,
-      suggestion: '可查看现场，确认卡住后手动按 p 暂停或 x 取消',
+      reason: `${toolLabel} 已静默 ${silentStr} 且无 CPU/stderr 活动${waitingInput ? `，疑似等待交互或子进程阻塞${childSuffix}` : '，疑似挂起'}`,
+      suggestion: '可查看现场，确认卡住后按 p 暂停（自动清理子进程）或 x 取消',
       source: 'heuristic',
       inspectedAt: now,
       silentMs: liveness.silentMs,
     };
   }
 
+  const childSuffix = blockedChild
+    ? `（子进程：${clipInline(blockedChild.command, 44)} PID ${blockedChild.pid}）`
+    : '';
   return {
     verdict: 'stuck',
     confidence: 'medium',
-    reason: `静默 ${silentStr} 且无活跃工具、子进程或 CPU 活动${liveness.stderrTail ? `（stderr：${clipInline(liveness.stderrTail, 60)}）` : ''}`,
+    reason: `静默 ${silentStr} 且无活跃工具、子进程或 CPU 活动${childSuffix}${liveness.stderrTail ? `（stderr：${clipInline(liveness.stderrTail, 60)}）` : ''}`,
     suggestion: '建议人工确认，必要时按 p 暂停或 x 取消后按 r 续跑',
     source: 'heuristic',
     inspectedAt: now,
@@ -167,7 +236,9 @@ function parseObserverLlmResponse(
         ? clipInline(parsed['suggestion'], 100)
         : rawVerdict === 'working'
           ? '建议继续等待'
-          : '建议人工查看，必要时按 p 暂停或 x 取消';
+          : rawVerdict === 'waiting_input'
+            ? '按 p 暂停清理子进程后改用 --yes/-y 续跑'
+            : '建议人工查看，必要时按 p 暂停或 x 取消';
     if (!reason) return null;
     return {
       verdict: rawVerdict,
@@ -230,12 +301,24 @@ export class TaskHealthObserver {
     const lines: string[] = [
       `任务：${snapshot.taskCode} — ${clipInline(snapshot.taskTitle, 140)}`,
       `总运行时间：${formatDurationZh(snapshot.elapsedMs)} | 静默时长：${formatDurationZh(snapshot.liveness.silentMs)}`,
-      `探活状态：${snapshot.liveness.status} | processAlive=${snapshot.liveness.processAlive} | childProcesses=${snapshot.liveness.childProcessCount ?? 'unknown'} | cpuActive=${Boolean(snapshot.liveness.cpuActive)} | stderrActive=${Boolean(snapshot.liveness.stderrActive)}`,
+      `探活状态：${snapshot.liveness.status} | processAlive=${snapshot.liveness.processAlive} | childProcesses=${snapshot.liveness.childProcessCount ?? 'unknown'} | cpuActive=${Boolean(snapshot.liveness.cpuActive)} | childCpuActive=${snapshot.liveness.childCpuActive ?? 'unknown'} | stderrActive=${Boolean(snapshot.liveness.stderrActive)} | waitingForInput=${Boolean(snapshot.liveness.waitingForInput)}`,
     ];
+    if (snapshot.liveness.blockedChildren && snapshot.liveness.blockedChildren.length > 0) {
+      lines.push(
+        '叶子/阻塞子进程：',
+        ...snapshot.liveness.blockedChildren.map(
+          (c) =>
+            `- PID ${c.pid} [${c.state ?? '?'}${c.wchan ? `/${c.wchan}` : ''}${c.stdinTty ? ` tty=${c.stdinTty}` : ''}${c.waitingForInput ? ' WAITING_INPUT' : ''}]: ${clipInline(c.command, 120)}`,
+        ),
+      );
+    }
     if (snapshot.activeTool) {
       lines.push(
-        `当前运行中工具：${snapshot.activeTool.name}${snapshot.activeTool.title ? ` (${clipInline(snapshot.activeTool.title, 100)})` : ''}${snapshot.activeTool.inputPreview ? ` | 参数：${clipInline(snapshot.activeTool.inputPreview, 180)}` : ''}`,
+        `当前运行中工具：${snapshot.activeTool.name}${snapshot.activeTool.title ? ` (${clipInline(snapshot.activeTool.title, 140)})` : ''}${snapshot.activeTool.inputPreview ? ` | 参数：${clipInline(snapshot.activeTool.inputPreview, 180)}` : ''}`,
       );
+      if (snapshot.activeTool.outputTail?.trim()) {
+        lines.push(`运行中工具输出尾部：\n${snapshot.activeTool.outputTail.trim().slice(-400)}`);
+      }
     }
     if (snapshot.recentTools.length > 0) {
       lines.push(
@@ -258,10 +341,11 @@ export class TaskHealthObserver {
     const systemPrompt = [
       ORC_HEALTH_OBSERVER_MARKER,
       '你是 orc 的只读任务健康观察员。根据后台任务的实时探活遥测与最近工具轨迹，判断它是否真的卡住，仅给出供人工参考的结论（系统不会自动强杀任务）。',
-      '只输出一个 JSON 对象：{"verdict":"working"|"waiting_input"|"stuck","confidence":"high"|"medium"|"low","reason":"不超过45字简体中文诊断原因","suggestion":"不超过35字建议操作"}',
+      '只输出一个 JSON 对象：{"verdict":"working"|"waiting_input"|"stuck","confidence":"high"|"medium"|"low","reason":"不超过60字简体中文诊断原因","suggestion":"不超过40字建议操作"}',
       '判断原则：',
-      '- 若正在跑大测试/构建/网络下载且子进程或 CPU 活跃，或刚启动耗时命令不久，判 "working"；',
-      '- 若命令疑似等待交互输入（如确认提示、密码、pager）或工具长时间静默无 CPU/stderr，判 "waiting_input" 或 "stuck"；',
+      '- 若 OS 探活已标出 waitingForInput=true 且 childCpuActive=false（叶子子进程在 PTY 读输入阻塞），应判 "waiting_input" 并在 reason 中明确指出具体阻塞子进程名与 PID；',
+      '- 若正在跑大测试/构建/网络下载且子进程或 CPU 活跃，或刚启动耗时命令不久且无 PTY 阻塞，判 "working"；',
+      '- 若命令疑似等待交互输入（如 [y/N]、确认提示、密码、pager）或工具长时间静默无子进程 CPU/stderr，判 "waiting_input" 或 "stuck"；',
       '- 若静默且无活跃工具、无子进程、无 CPU/stderr 活动，判 "stuck"。',
     ].join('\n');
 

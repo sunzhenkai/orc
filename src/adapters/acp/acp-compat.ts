@@ -5,6 +5,21 @@ import type { AcpAgentEntry, AcpIdleTimeoutAction, DiscoveredLocalAgent, LocalAg
 export const LEGACY_DEFAULT_ACP_PROMPT_TIMEOUT_MS = 600_000;
 export const ORC_DEFAULT_ACP_IDLE_TIMEOUT_ACTION: AcpIdleTimeoutAction = 'warn';
 
+/**
+ * Safe, non-invasive default environment variables injected into ACP child processes so
+ * common CLI tools fail fast or skip interactive prompts/pagers instead of hanging headless
+ * background turns. Intentionally omits `CI=true` (which can alter test/lint strictness)
+ * and always allows explicit agent or call-site `envOverrides` to take precedence.
+ */
+export const ORC_NON_INTERACTIVE_ENV_DEFAULTS: Readonly<Record<string, string>> = {
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_PAGER: 'cat',
+  PAGER: 'cat',
+  DEBIAN_FRONTEND: 'noninteractive',
+  PIP_NO_INPUT: '1',
+  GH_PROMPT_DISABLED: '1',
+};
+
 const COMMON_RUNTIME_ENV_PASSTHROUGH: readonly string[] = [
   'USER',
   'SHELL',

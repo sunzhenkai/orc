@@ -302,11 +302,11 @@ packages:
         optional: true
 
   '@harnix/acp@file:vendor/harnix/harnix-acp.tgz':
-    resolution: {integrity: sha512-dLFZou6LZ3dBh/qlzbehU22nKJv5Znn8Hcqydy8yq38IB5ynihrtpVM7HiYX9bE6cMQn48fphjbFxJGwNIPczw==, tarball: file:vendor/harnix/harnix-acp.tgz}
+    resolution: {integrity: sha512-DYAj/ReU2D1fKW6SdlxJ21GRzmZDqhxhBOccouauK4scYuFlZYYkAhnGXy3/njAkEgZrl9qE8eLST4Wibo8lyw==, tarball: file:vendor/harnix/harnix-acp.tgz}
     version: 0.1.0
 
   '@harnix/core@file:vendor/harnix/harnix-core.tgz':
-    resolution: {integrity: sha512-WOmo5SRfBty3Vh1eOwWN9TuGxVQpIY2BFTXiQKvqkSRKFcBQXab4X3Cj7TEQEavI0QVd1svkBoFvmIJUZoJT0Q==, tarball: file:vendor/harnix/harnix-core.tgz}
+    resolution: {integrity: sha512-4YsAVQHkgzb5tbdm+TDTctzOzQgU88gCkczxia7K3SwD/pSS24RgFwiQo5swEsO0r9EXAqDxWL0xykjELPShmw==, tarball: file:vendor/harnix/harnix-core.tgz}
     version: 0.1.0
 
   '@harnix/native@file:vendor/harnix/harnix-native.tgz':
@@ -764,7 +764,7 @@ packages:
     engines: {node: '>=14'}
 
   harnix@file:vendor/harnix/harnix.tgz:
-    resolution: {integrity: sha512-ff+NWz7HQfQfG8W/VN8dVxnq4YaBA6gLjZEZhVnnuAvwwOIt3KBxQmJMtPiNS0Ao3f5YOJRXWSP5TXsz/9EzrQ==, tarball: file:vendor/harnix/harnix.tgz}
+    resolution: {integrity: sha512-R5P7N0sZumzYyZA3Xeqi2GMP7yT8Qh6gzzwAVRJvMXz+QO1uvKw/5W8YgWTj+5rSy/IH9/EoD+MDficDrRIN9w==, tarball: file:vendor/harnix/harnix.tgz}
     version: 0.1.0
 
   http-proxy-agent@7.0.2:
