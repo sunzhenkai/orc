@@ -27,6 +27,7 @@ import {
 } from '../inbox-summary-formatter.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
+import { MOUSE_WHEEL_SCROLL_LINES, parseMouseInput } from '../mouse.js';
 import {
   buildEditorTheme,
   buildEmbeddedBorderLine,
@@ -286,6 +287,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private selectedIdx = 0;
   private detailScrollOffset = 0;
   private lastDetailViewportHeight = 12;
+  private lastMaxDetailScrollOffset: number | undefined;
   private viewMode: TaskInboxDetailView = 'summary';
   private focusArea: TaskInboxFocusArea = 'composer';
   private selectedActionIdx = 0;
@@ -435,6 +437,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   invalidate(): void {
     this.mdCache?.component.invalidate();
     this.summaryLinesCache = undefined;
+    this.lastMaxDetailScrollOffset = undefined;
     this.editor.invalidate();
   }
 
@@ -481,6 +484,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     this.data = next;
+    this.lastMaxDetailScrollOffset = undefined;
     let selectionChanged = false;
 
     if (next.handoffs.length === 0) {
@@ -550,6 +554,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
     this.selectedIdx = nextIdx;
     this.detailScrollOffset = 0;
+    this.lastMaxDetailScrollOffset = undefined;
     this.viewMode = 'summary';
     this.feedback = undefined;
     const next = this.getSelectedHandoff();
@@ -560,7 +565,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   }
 
   private scrollDetail(delta: number): void {
-    const next = Math.max(0, this.detailScrollOffset + delta);
+    let next = Math.max(0, this.detailScrollOffset + delta);
+    if (this.lastMaxDetailScrollOffset !== undefined) {
+      next = Math.min(this.lastMaxDetailScrollOffset, next);
+    }
     if (next !== this.detailScrollOffset) {
       this.detailScrollOffset = next;
       this.onChange();
@@ -579,6 +587,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const nextMode = available[(curIdx + step + available.length) % available.length]!;
     this.viewMode = nextMode;
     this.detailScrollOffset = 0;
+    this.lastMaxDetailScrollOffset = undefined;
     this.feedback = undefined;
     this.onChange();
   }
@@ -605,6 +614,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
     this.viewMode = target;
     this.detailScrollOffset = 0;
+    this.lastMaxDetailScrollOffset = undefined;
     this.feedback = undefined;
     this.onChange();
   }
@@ -894,6 +904,18 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   handleInput(data: string): void {
     if (isKeyRelease(data)) return;
+
+    const mouse = parseMouseInput(data);
+    if (mouse) {
+      if (this.data.handoffs.length > 0) {
+        if (mouse.kind === 'wheel_up') {
+          this.scrollDetail(-MOUSE_WHEEL_SCROLL_LINES);
+        } else if (mouse.kind === 'wheel_down') {
+          this.scrollDetail(MOUSE_WHEEL_SCROLL_LINES);
+        }
+      }
+      return;
+    }
 
     if (matchesKey(data, 'ctrl+n')) {
       if (isKeyRepeat(data)) return;
@@ -1278,7 +1300,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     const bottomLeft = palette.subtle('Enter 后台继续 · Shift+Enter 换行');
-    const bottomRight = palette.subtle('Ctrl+O 切简报/完整 · PgUp/Dn 滚屏');
+    const bottomRight = palette.subtle('Ctrl+O 切简报/完整 · 滚轮/PgUp/Dn 滚屏');
     out.push(
       buildEmbeddedBorderLine({
         width: safeInner,
@@ -1466,6 +1488,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         ? detailViewportRows - 1
         : detailViewportRows;
     const maxScroll = Math.max(0, totalDetailLines - rowsWhenAtBottom);
+    this.lastMaxDetailScrollOffset = maxScroll;
     if (this.detailScrollOffset > maxScroll) {
       this.detailScrollOffset = maxScroll;
     }
@@ -1558,7 +1581,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (finalHasAbove) {
       renderedBodyBlock.push(
         fitWidth(
-          palette.subtle(`▲ 上方还有 ${this.detailScrollOffset} 行（PgUp / Shift+↑ 上滚）`),
+          palette.subtle(`▲ 上方还有 ${this.detailScrollOffset} 行（滚轮 / PgUp / Shift+↑ 上滚）`),
           innerWidth,
         ),
       );
@@ -1570,7 +1593,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const remBelow = Math.max(0, totalDetailLines - (this.detailScrollOffset + slice.length));
       renderedBodyBlock.push(
         fitWidth(
-          palette.subtle(`▼ 下方还有 ${remBelow} 行（PgDn / Shift+↓ 下滚 · Ctrl+O 切完整回复/上下文）`),
+          palette.subtle(`▼ 下方还有 ${remBelow} 行（滚轮 / PgDn / Shift+↓ 下滚 · Ctrl+O 切完整回复/上下文）`),
           innerWidth,
         ),
       );
