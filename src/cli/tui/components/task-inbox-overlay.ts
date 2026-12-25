@@ -94,6 +94,8 @@ export type TaskInboxAction =
       readonly handoffId: string;
       readonly taskCode: string;
       readonly prompt: string;
+      readonly actionId?: string;
+      readonly actionLabel?: string;
     }
   | {
       readonly type: 'resume_task';
@@ -632,6 +634,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           handoffId: selected.id,
           taskCode: selected.taskCode,
           prompt,
+          actionId: action.id,
+          actionLabel: action.label,
         });
         return;
       }

@@ -147,6 +147,7 @@ import {
   type AssistantFeedItem,
   type FeedItem,
   type FeedTaskRef,
+  type NoticeFeedItem,
 } from './components/message-feed.js';
 import { MissionStripComponent } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
@@ -1698,6 +1699,142 @@ export class OrcTuiController {
     if (!this.activeTask) {
       this.taskReturnMode = this.conversationMode;
     }
+  }
+
+  private mainSessionId(): string {
+    if (this.activeTask) {
+      return this.taskReturnMode === 'chat' ? this.chatSession.id : this.orchestratorSession.id;
+    }
+    return this.conversationMode === 'chat' ? this.chatSession.id : this.orchestratorSession.id;
+  }
+
+  private buildResolveUserTasks(
+    excludeTaskCode?: string,
+  ): (msg: StoredMessage) => readonly FeedTaskRef[] | undefined {
+    let domainTasksCache: readonly Task[] | undefined;
+    return (msg: StoredMessage) => {
+      if (!domainTasksCache) {
+        domainTasksCache = this.app.planner.listTasks(this.domain.slug, false, { archived: 'all' });
+      }
+      return this.resolveReferencedTaskRefs(msg.content, {
+        preloadedTasks: domainTasksCache,
+        ...(excludeTaskCode ? { excludeCode: excludeTaskCode } : {}),
+      });
+    };
+  }
+
+  private appendToSessionFeed(
+    sessionId: string,
+    append: (feed: MessageFeedComponent, trackMode: TrackMode) => void,
+    options?: {
+      readonly trackMode?: TrackMode;
+      readonly historyLabel?: string;
+      readonly excludeTaskCode?: string;
+      readonly scrollActiveToBottom?: boolean;
+    },
+  ): void {
+    const trackMode =
+      options?.trackMode ?? (sessionId === this.chatSession.id ? 'chat' : 'task');
+
+    if (sessionId === this.activeFeedSessionId) {
+      append(this.feed, this.currentTrackMode());
+      if (options?.scrollActiveToBottom !== false) {
+        this.workspaceLayout.scrollToBottom();
+      }
+      return;
+    }
+
+    const scratch = new MessageFeedComponent();
+    const messages = this.app.chat.listMessages(sessionId);
+    const resolveUserTasks = this.buildResolveUserTasks(options?.excludeTaskCode);
+    const cached = this.feedCacheBySessionId.get(sessionId);
+
+    if (cached) {
+      scratch.restore(cached.items);
+      let delta: readonly StoredMessage[];
+      if (cached.lastSyncedMessageId) {
+        const idx = messages.findIndex((m) => m.id === cached.lastSyncedMessageId);
+        delta = idx >= 0 ? messages.slice(idx + 1) : messages.slice(cached.syncedDbMessageCount);
+      } else {
+        delta = messages.slice(cached.syncedDbMessageCount);
+      }
+      if (delta.length > 0) {
+        scratch.appendHistoryMessages(delta, trackMode, { resolveUserTasks });
+      }
+    } else if (messages.length > 0) {
+      const label =
+        options?.historyLabel ??
+        (sessionId === this.chatSession.id
+          ? this.chatSession.title
+          : sessionId === this.orchestratorSession.id
+            ? this.orchestratorSession.title
+            : sessionId);
+      scratch.loadHistory(messages, trackMode, label, { resolveUserTasks });
+    }
+
+    append(scratch, trackMode);
+    const lastMsg = messages[messages.length - 1];
+    this.feedCacheBySessionId.set(sessionId, {
+      items: scratch.snapshot(),
+      syncedDbMessageCount: messages.length,
+      ...(lastMsg ? { lastSyncedMessageId: lastMsg.id } : {}),
+    });
+  }
+
+  private recordTaskDispositionNotice(
+    task: Pick<Task, 'id' | 'code' | 'title' | 'orchestratorSessionId'>,
+    tone: NoticeFeedItem['tone'],
+    title: string,
+    body?: string,
+    options?: { readonly taskWindowBody?: string },
+  ): void {
+    const mainId = this.mainSessionId();
+    const targetIds = new Set<string>([
+      this.activeFeedSessionId,
+      mainId,
+      task.orchestratorSessionId,
+    ]);
+    for (const sid of targetIds) {
+      if (!sid) continue;
+      const isTaskWindow = sid === task.orchestratorSessionId;
+      const effectiveBody =
+        isTaskWindow && options?.taskWindowBody !== undefined ? options.taskWindowBody : body;
+      this.appendToSessionFeed(
+        sid,
+        (feed) => {
+          feed.addNotice(tone, title, effectiveBody);
+        },
+        isTaskWindow
+          ? { trackMode: 'task', historyLabel: task.code, excludeTaskCode: task.code }
+          : {
+              trackMode: sid === this.chatSession.id ? 'chat' : 'task',
+              historyLabel:
+                sid === this.chatSession.id
+                  ? this.chatSession.title
+                  : this.orchestratorSession.title,
+            },
+      );
+    }
+  }
+
+  private dismissHandoffsInUi(handoffs: readonly TaskHandoffView[]): void {
+    if (handoffs.length === 0) return;
+    this.app.handoffs.markDismissed(
+      handoffs.map((h) => h.id),
+      this.domain.slug,
+    );
+    for (const h of handoffs) {
+      const task = this.app.store.getTaskById(h.taskId);
+      const title = `Marked ${h.taskCode} handoff as read: ${h.taskTitle}`;
+      const body = '已选择处置：已读（已移出待处置列表）';
+      if (task) {
+        this.recordTaskDispositionNotice(task, 'ok', title, body);
+      } else {
+        this.feed.addNotice('ok', title, body);
+        this.workspaceLayout.scrollToBottom();
+      }
+    }
+    this.refreshUi();
   }
 
   private loadActiveSessionHistory(options?: {
@@ -3257,12 +3394,8 @@ export class OrcTuiController {
           if (targets.length === 0) {
             overlay?.setFeedback({ level: 'info', message: `任务 ${target.code} 没有待标记已读的汇报。` });
           } else {
-            this.app.handoffs.markDismissed(
-              targets.map((h) => h.id),
-              this.domain.slug,
-            );
+            this.dismissHandoffsInUi(targets);
             this.refreshOrCloseInboxOverlay();
-            this.refreshUi();
             if (this.activeInboxOverlay === overlay) {
               overlay?.setFeedback({ level: 'ok', message: `已标记已读：${target.code}` });
             }
@@ -3622,12 +3755,8 @@ export class OrcTuiController {
         if (targets.length === 0) {
           overlay?.setFeedback({ level: 'info', message: '没有可标记已读的待处置汇报。' });
         } else {
-          this.app.handoffs.markDismissed(
-            targets.map((h) => h.id),
-            this.domain.slug,
-          );
+          this.dismissHandoffsInUi(targets);
           this.refreshOrCloseInboxOverlay();
-          this.refreshUi();
           if (this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
               level: 'ok',
@@ -3711,8 +3840,12 @@ export class OrcTuiController {
         return;
 
       case 'complete_task': {
+        const overlay = this.activeInboxOverlay;
         this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
         this.refreshOrCloseInboxOverlay();
+        if (this.activeInboxOverlay === overlay) {
+          overlay?.setFeedback({ level: 'ok', message: `已完成任务 ${action.taskCode}` });
+        }
         return;
       }
 
@@ -3730,19 +3863,40 @@ export class OrcTuiController {
       }
 
       case 'reply_task': {
+        const overlay = this.activeInboxOverlay;
         this.recordInboxHistory(action.prompt);
-        void this.replyToTaskInBackground(action.taskCode, action.prompt);
+        void this.replyToTaskInBackground(action.taskCode, action.prompt, {
+          ...(action.actionId ? { actionId: action.actionId } : {}),
+          ...(action.actionLabel ? { actionLabel: action.actionLabel } : {}),
+          source: 'inbox',
+        });
         this.refreshOrCloseInboxOverlay();
+        if (this.activeInboxOverlay === overlay) {
+          const choiceLabel =
+            action.actionId && action.actionLabel
+              ? `[${action.actionId}] ${action.actionLabel}`
+              : action.actionLabel;
+          overlay?.setFeedback({
+            level: 'ok',
+            message: choiceLabel
+              ? `已选择处置 ${choiceLabel} → ${action.taskCode}`
+              : `已发送回复 → ${action.taskCode}`,
+          });
+        }
         return;
       }
 
       case 'resume_task': {
+        const overlay = this.activeInboxOverlay;
         this.resumeTaskInUi(action.taskCode, {
           ...(action.prompt ? { prompt: action.prompt } : {}),
           ...(action.resetFailed ? { resetFailed: true } : {}),
           keepFocus: true,
         });
         this.refreshOrCloseInboxOverlay();
+        if (this.activeInboxOverlay === overlay) {
+          overlay?.setFeedback({ level: 'ok', message: `已在后台继续 ${action.taskCode}` });
+        }
         return;
       }
 
@@ -3759,15 +3913,32 @@ export class OrcTuiController {
         return;
 
       case 'dismiss_one': {
-        this.app.handoffs.markDismissed([action.handoffId], this.domain.slug);
+        const overlay = this.activeInboxOverlay;
+        const matched =
+          this.app.handoffs
+            .listPending(this.domain.slug)
+            .find((h) => h.id === action.handoffId) ??
+          this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [action.taskCode])[0];
+        if (matched) {
+          this.dismissHandoffsInUi([matched]);
+        } else {
+          this.app.handoffs.markDismissed([action.handoffId], this.domain.slug);
+          this.refreshUi();
+        }
         this.refreshOrCloseInboxOverlay();
-        this.refreshUi();
+        if (this.activeInboxOverlay === overlay) {
+          overlay?.setFeedback({ level: 'ok', message: `已标记已读：${action.taskCode}` });
+        }
         return;
       }
 
       case 'cancel_task': {
+        const overlay = this.activeInboxOverlay;
         this.cancelTaskInUi(action.taskCode, action.reason ?? 'Cancelled from Task Inbox');
         this.refreshOrCloseInboxOverlay();
+        if (this.activeInboxOverlay === overlay) {
+          overlay?.setFeedback({ level: 'ok', message: `已取消任务 ${action.taskCode}` });
+        }
         return;
       }
 
@@ -3808,7 +3979,11 @@ export class OrcTuiController {
       case 'reply': {
         const prompt = (action.prompt ?? action.label).trim();
         if (!prompt) return;
-        void this.replyToTaskInBackground(handoff.taskCode, prompt);
+        void this.replyToTaskInBackground(handoff.taskCode, prompt, {
+          actionId: action.id,
+          actionLabel: action.label,
+          source: 'do',
+        });
         return;
       }
       case 'complete':
@@ -3833,9 +4008,7 @@ export class OrcTuiController {
         this.selectEntity({ kind: 'task', id: handoff.taskCode });
         return;
       case 'dismiss':
-        this.app.handoffs.markDismissed([handoff.id], this.domain.slug);
-        this.feed.addNotice('ok', `Marked ${handoff.taskCode} handoff as read.`);
-        this.refreshUi();
+        this.dismissHandoffsInUi([handoff]);
         return;
       case 'cancel':
         this.cancelTaskInUi(handoff.taskCode, 'Cancelled via $do');
@@ -3920,7 +4093,7 @@ export class OrcTuiController {
         return;
       }
       // Freeform text after task code (e.g. `$do P-2 先不推，改下文案`) -> direct background reply
-      await this.replyToTaskInBackground(matchedHandoff.taskCode, tail);
+      await this.replyToTaskInBackground(matchedHandoff.taskCode, tail, { source: 'do' });
       return;
     }
 
@@ -3968,13 +4141,16 @@ export class OrcTuiController {
         this.activeTask = completed;
       }
       const inCompletedTask = !options?.keepFocus && this.activeTask?.id === completed.id;
-      this.feed.addNotice(
+      const baseBody = completed.verificationSummary?.trim() || '已选择处置：验收完成';
+      const taskBody = inCompletedTask
+        ? [baseBody, 'Press Ctrl+X to return to Main Session.'].join('\n')
+        : baseBody;
+      this.recordTaskDispositionNotice(
+        completed,
         'ok',
         `Completed task ${completed.code}: ${completed.title}`,
-        [
-          ...(completed.verificationSummary ? [completed.verificationSummary] : []),
-          ...(inCompletedTask ? ['Press Ctrl+X to return to Main Session.'] : []),
-        ].join('\n') || undefined,
+        baseBody,
+        { taskWindowBody: taskBody },
       );
       this.refreshUi();
     } catch (err) {
@@ -3983,7 +4159,15 @@ export class OrcTuiController {
     }
   }
 
-  private async replyToTaskInBackground(taskRef: string, prompt: string): Promise<void> {
+  private async replyToTaskInBackground(
+    taskRef: string,
+    prompt: string,
+    disposition?: {
+      readonly actionId?: string;
+      readonly actionLabel?: string;
+      readonly source?: 'inbox' | 'do' | 'reply';
+    },
+  ): Promise<void> {
     const cleanPrompt = prompt.trim();
     if (!cleanPrompt) {
       this.feed.addNotice('warn', 'Usage: $task reply <code|query> <follow-up prompt>');
@@ -3997,6 +4181,7 @@ export class OrcTuiController {
         taskRef: target.id,
         cwd: target.cwd,
         autoCreated: false,
+        disposition: disposition ?? { source: 'reply' },
       });
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -4549,11 +4734,22 @@ export class OrcTuiController {
         }),
       });
       if (options?.keepFocus) {
-        this.feed.addNotice(
+        const bodyParts = [
+          ...(options.prompt?.trim() ? [`指示：${options.prompt.trim()}`] : []),
+          'Running in background — staying on Main Session (press Ctrl+R to inspect live stream).',
+        ];
+        this.recordTaskDispositionNotice(
+          res.task,
           'ok',
           `Resumed ${res.task.code} in background: ${res.task.title}`,
-          'Running in background — staying on Main Session (press Ctrl+R to inspect live stream).',
+          bodyParts.join('\n'),
         );
+        if (this.activeTask?.id === res.task.id && !this.attachedSubtask) {
+          const liveView = this.app.backgroundTasks.getLiveView(res.task.id);
+          if (liveView) {
+            this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+          }
+        }
         this.syncWorkingIndicators();
         this.refreshUi();
         return;
@@ -4615,6 +4811,12 @@ export class OrcTuiController {
             ? `Unarchived & resumed ${res.task.code}: ${res.task.title}`
             : `Resumed ${res.task.code}: ${res.task.title}`;
       this.feed.addNotice('ok', headline, detailsLines.join('\n'));
+      const mainId = this.mainSessionId();
+      if (mainId !== this.activeFeedSessionId) {
+        this.appendToSessionFeed(mainId, (feed) => {
+          feed.addNotice('ok', headline, options?.prompt?.trim() ? `指示：${options.prompt.trim()}` : undefined);
+        });
+      }
       if (liveView) {
         this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
       }
@@ -4835,7 +5037,8 @@ export class OrcTuiController {
         }
       }
       const chk = this.app.checkpoints.getLatest(res.task.id);
-      this.feed.addNotice(
+      this.recordTaskDispositionNotice(
+        res.task,
         'ok',
         `Paused ${res.task.code}${res.wasRunning ? ' (background run stopped)' : ''} (checkpoint v${chk?.version ?? 1} saved)`,
         reason ? `Reason: ${reason}` : 'Resume anytime via $task resume or Ctrl+B Board.',
@@ -4864,7 +5067,8 @@ export class OrcTuiController {
       if (wasActive && !this.busy) extras.push('focus cleared');
       if (reason?.trim()) extras.push(`Reason: ${reason.trim()}`);
       extras.push('View, resume, or delete in 4.Archive ($board archive)');
-      this.feed.addNotice(
+      this.recordTaskDispositionNotice(
+        res.task,
         'ok',
         res.alreadyArchived
           ? `Task ${res.task.code} is already archived: ${res.task.title}`
@@ -4884,7 +5088,8 @@ export class OrcTuiController {
   private unarchiveTaskInUi(taskRef: string): Task | undefined {
     try {
       const restored = this.app.backgroundTasks.unarchiveTask(taskRef);
-      this.feed.addNotice(
+      this.recordTaskDispositionNotice(
+        restored,
         'ok',
         `Unarchived ${restored.code}: ${restored.title}`,
         'Restored to active task list (press Ctrl+R or Ctrl+B → 1.Tasks).',
@@ -4945,7 +5150,8 @@ export class OrcTuiController {
       if (this.activeTask?.id === res.task.id) {
         this.activeTask = res.task;
       }
-      this.feed.addNotice(
+      this.recordTaskDispositionNotice(
+        res.task,
         'ok',
         `Cancelled ${res.task.code}${res.wasRunning ? ' (background run stopped)' : ''}: ${res.task.title}`,
         reason
@@ -6991,6 +7197,11 @@ export class OrcTuiController {
       readonly tier?: ReturnType<typeof parseTaskTierStrict>;
       readonly assessment?: TaskIntakeAssessment;
       readonly autoCreated?: boolean;
+      readonly disposition?: {
+        readonly actionId?: string;
+        readonly actionLabel?: string;
+        readonly source?: 'inbox' | 'do' | 'reply';
+      };
     } = {},
   ): Promise<void> {
     const effectiveCwd = opts.cwd ?? this.currentCwd();
@@ -7017,6 +7228,31 @@ export class OrcTuiController {
     const attachedFiles = atRes.references.map((r) => r.relPath);
     const agentLabel = this.resolveActiveAgentLabel();
     const processControl = this.buildProcessControlPort();
+
+    const dispChoiceLabel =
+      opts.disposition?.actionId && opts.disposition?.actionLabel
+        ? `[${opts.disposition.actionId}] ${opts.disposition.actionLabel}`
+        : opts.disposition?.actionLabel;
+
+    // Record disposition notice in the target task window BEFORE dispatchTaskTurn runs so it
+    // lands strictly ahead of the newly persisted follow-up user message in chronological order.
+    const existingTarget = opts.taskRef ? this.app.store.getTaskByRef(opts.taskRef) : undefined;
+    if (opts.disposition && existingTarget) {
+      const taskDispTitle = dispChoiceLabel
+        ? `已选择处置 ${dispChoiceLabel} → ${existingTarget.code}: ${existingTarget.title}`
+        : `已发送处置回复 → ${existingTarget.code}: ${existingTarget.title}`;
+      this.appendToSessionFeed(
+        existingTarget.orchestratorSessionId,
+        (feed) => {
+          feed.addNotice('ok', taskDispTitle);
+        },
+        {
+          trackMode: 'task',
+          historyLabel: existingTarget.code,
+          excludeTaskCode: existingTarget.code,
+        },
+      );
+    }
 
     // Capture task identity lazily via closure once created so approval prompts carry [P-x]
     let resolvedTaskMeta: ApprovalSourceMeta = {};
@@ -7059,6 +7295,7 @@ export class OrcTuiController {
       taskTitle: handle.task.title,
     };
 
+    const mainId = this.mainSessionId();
     const viewingTargetTask = Boolean(this.activeTask && this.activeTask.id === handle.task.id);
     if (viewingTargetTask) {
       this.activeTask = handle.task;
@@ -7074,6 +7311,26 @@ export class OrcTuiController {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
         }
       }
+      this.workspaceLayout.scrollToBottom();
+
+      // Mirror disposition choice to Main Session so returning via Ctrl+X shows what was selected
+      if (opts.disposition && mainId !== this.activeFeedSessionId) {
+        const mainDispTitle = dispChoiceLabel
+          ? `已选择处置 ${dispChoiceLabel} → ${handle.task.code}: ${handle.task.title}`
+          : `已发送处置回复 → ${handle.task.code}: ${handle.task.title}`;
+        this.appendToSessionFeed(mainId, (feed, trackMode) => {
+          feed.addUserMessage(userInput, trackMode, attachedFiles, mentionedSkills, [
+            { code: handle.task.code, title: handle.task.title },
+          ]);
+          feed.addNotice(
+            'ok',
+            mainDispTitle,
+            handle.queuedFollowUp
+              ? `Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`
+              : 'Running in background — press Ctrl+R to view live output.',
+          );
+        });
+      }
     } else {
       if (!this.busy) {
         this.feed.addUserMessage(userInput, this.currentTrackMode(), attachedFiles, mentionedSkills, [
@@ -7082,16 +7339,41 @@ export class OrcTuiController {
       }
       const presetBadge = formatTaskPresetBadge(handle.task.policy, handle.task.status);
       const badgeStr = presetBadge ? `${presetBadge} · ${handle.task.tier}` : handle.task.tier;
-      const label = handle.task.autoCreated
-        ? `Auto-tracked task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${handle.task.title}`
-        : opts.preset
-          ? `Dispatched $${opts.preset} task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`
-          : `Dispatched background task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`;
+      const noticeTone: NoticeFeedItem['tone'] = opts.disposition ? 'ok' : 'info';
+      const label = opts.disposition
+        ? dispChoiceLabel
+          ? `已选择处置 ${dispChoiceLabel} → ${handle.task.code}: ${handle.task.title}`
+          : `已发送处置回复 → ${handle.task.code}: ${handle.task.title}`
+        : handle.task.autoCreated
+          ? `Auto-tracked task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${handle.task.title}`
+          : opts.preset
+            ? `Dispatched $${opts.preset} task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`
+            : `Dispatched background task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`;
       const bodyParts = [
-        ...(handle.task.routeReason ? [handle.task.routeReason] : []),
-        'Running in background — main window stays ready; press Ctrl+R to view live output.',
+        ...(opts.disposition && this.busy ? [`回复内容：${userInput}`] : []),
+        ...(handle.task.routeReason && !opts.disposition ? [handle.task.routeReason] : []),
+        ...(handle.queuedFollowUp
+          ? [`Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`]
+          : ['Running in background — main window stays ready; press Ctrl+R to view live output.']),
       ];
-      this.feed.addNotice('info', label, bodyParts.join('\n'));
+      this.feed.addNotice(noticeTone, label, bodyParts.join('\n'));
+      this.workspaceLayout.scrollToBottom();
+
+      // If triggered from a different Task Window (e.g. viewing P-2 while disposing P-1), also mirror to Main Session
+      if (opts.disposition && mainId !== this.activeFeedSessionId) {
+        this.appendToSessionFeed(mainId, (feed, trackMode) => {
+          feed.addUserMessage(userInput, trackMode, attachedFiles, mentionedSkills, [
+            { code: handle.task.code, title: handle.task.title },
+          ]);
+          feed.addNotice(
+            'ok',
+            label,
+            handle.queuedFollowUp
+              ? `Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`
+              : 'Running in background — press Ctrl+R to view live output.',
+          );
+        });
+      }
     }
 
     this.syncWorkingIndicators();
@@ -9138,14 +9420,7 @@ export class OrcTuiController {
             if (targets.length === 0) {
               this.feed.addNotice('info', 'No pending task handoffs to acknowledge.');
             } else {
-              this.app.handoffs.markDismissed(
-                targets.map((h) => h.id),
-                this.domain.slug,
-              );
-              this.feed.addNotice(
-                'ok',
-                `Marked ${targets.length} task report(s) read: ${targets.map((h) => h.taskCode).join(', ')}`,
-              );
+              this.dismissHandoffsInUi(targets);
             }
           } else if (rest === 'reply' || rest.startsWith('reply ')) {
             const body = rest.slice(5).trim();
@@ -10085,14 +10360,10 @@ export class OrcTuiController {
         const targets = this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [task.code]);
         if (targets.length === 0) {
           this.feed.addNotice('info', `No pending task handoff for ${task.code}.`);
+          this.refreshUi();
         } else {
-          this.app.handoffs.markDismissed(
-            targets.map((h) => h.id),
-            this.domain.slug,
-          );
-          this.feed.addNotice('ok', `Marked ${task.code} task report read.`);
+          this.dismissHandoffsInUi(targets);
         }
-        this.refreshUi();
         return;
       }
     }
