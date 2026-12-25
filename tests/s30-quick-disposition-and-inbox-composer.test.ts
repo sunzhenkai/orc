@@ -156,6 +156,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       cwd: dir,
       tier: 'simple',
     });
+    store1.updateTask(task.id, { status: 'verifying' });
     store1.db.exec(`
       DROP TABLE task_handoffs;
       DELETE FROM schema_migrations WHERE version = 7;

@@ -1,5 +1,6 @@
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { canTransitionTask } from '../domain/task-state-machine.js';
 import {
   formatTaskPolicyCompact,
   taskStatusToCheckpointStage,
@@ -500,7 +501,8 @@ export function buildQuickActionsForHandoff(args: {
     args.taskStatus === 'planning' ||
     args.taskStatus === 'plan_ready' ||
     args.taskStatus === 'approved';
-  const omitCompleteAction = isPlanReviewStage || isExploringPlanApproval;
+  const omitCompleteAction =
+    !canTransitionTask(args.taskStatus, 'completed') || isExploringPlanApproval;
 
   return [
     ...contextual,
@@ -593,7 +595,7 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
       });
     }
     const disallowComplete =
-      handoff.currentTaskStatus === 'plan_ready' ||
+      !canTransitionTask(handoff.currentTaskStatus, 'completed') ||
       (handoff.currentTaskStatus === 'exploring' &&
         handoff.taskPolicy?.phaseGate === 'plan_approval');
     if (disallowComplete && handoff.quickActions.some((a) => a.kind === 'complete')) {
