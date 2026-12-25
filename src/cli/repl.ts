@@ -7,10 +7,20 @@ import {
 } from '../adapters/herdr/herdr-reporter.js';
 import type { OrcApp } from '../app/orc-app.js';
 import {
+  ReviewDisambiguationError,
+  ReviewEmptyScopeError,
+} from '../app/review-service.js';
+import {
   formatOutputModeDescription,
   parseOutputMode,
   toggleOutputMode,
 } from '../domain/output-mode.js';
+import {
+  parseReviewCommandArgs,
+  renderReviewFullMarkdown,
+  renderReviewSummaryMarkdown,
+  type ReviewScopeMode,
+} from '../domain/review.js';
 import { parseRoleInvocation } from '../domain/role-mentions.js';
 import { parseRoleAssignReference } from '../domain/roles.js';
 import {
@@ -239,6 +249,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $preset [list|use <id>|save <id>|add <id> <spec> [--effort <lvl>]|remove <id>|move <id> <pos>|next]  Manage agent+model+effort presets',
         '  $role [list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]  Configure 6 specialist roles & Council seats',
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
+        '  $review [uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]  Read-only code review',
         '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  $agent <preset|kind:id[@model]>               Override agent+model (or apply preset) in this REPL',
         '  $permission [readonly|ask|auto]               Switch tool permission mode (inherited by tasks)',
@@ -1799,6 +1810,156 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             process.stdout.write(
               `${fmt.yellow('Usage: $role [list | set <role> <spec|inherit> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
             );
+          }
+          continue;
+        }
+
+        if (trimmed === '$review' || trimmed.startsWith('$review ')) {
+          const rest = trimmed.slice(7).trim();
+          const parsed = parseReviewCommandArgs(rest);
+          const baseCwd = activeTask?.cwd ?? chatSession.cwd;
+
+          if (parsed.action === 'inspect') {
+            const inspection = await app.review.inspect({
+              domainSlug: domain.slug,
+              cwd: parsed.cwd ?? baseCwd,
+            });
+            process.stdout.write(
+              [
+                `${fmt.bold(`Review Inspect · ${inspection.repoName}`)} (${inspection.gitRoot})`,
+                `  branch: ${inspection.branch} (default: ${inspection.defaultBranch}, compare: ${inspection.comparisonRef})`,
+                `  dirty: ${inspection.dirty ? `yes (${inspection.dirtyPaths.length} item(s))` : 'no'}`,
+                `  ahead: ${inspection.aheadOfDefault} commit(s)`,
+                `  guidelines: ${inspection.guidelines.length > 0 ? inspection.guidelines.join(', ') : '(none)'}`,
+                `  recommendation: ${fmt.cyan(inspection.recommendation)} — ${inspection.reason}`,
+              ].join('\n') + '\n\n',
+            );
+            continue;
+          }
+
+          if (parsed.action === 'probe') {
+            const rawAgent = parsed.agentSpec?.trim();
+            const acpAgentId = rawAgent?.startsWith('acp:') ? rawAgent.slice(4) : rawAgent;
+            const caps = await app.review.probeAcpCapabilities({
+              domainSlug: domain.slug,
+              cwd: parsed.cwd ?? baseCwd,
+              ...(acpAgentId ? { acpAgentId } : {}),
+            });
+            if (caps.length === 0) {
+              process.stdout.write(`${fmt.dim('No ACP agents configured. Run "$agent discover" first.')}\n\n`);
+            } else {
+              process.stdout.write(
+                `${renderTable(
+                  ['ACP Agent', 'Native Review', 'Commands', 'Source', 'Detail'],
+                  caps.map((c) => [
+                    c.acpAgentId,
+                    c.supported ? 'yes' : 'no',
+                    c.supportedCommands.join(', ') || '-',
+                    c.discoverySource,
+                    c.error ?? c.note ?? (c.advertisedCommands.length > 0 ? `advertised: ${c.advertisedCommands.join(', ')}` : '-'),
+                  ]),
+                )}\n\n`,
+              );
+            }
+            continue;
+          }
+
+          if (parsed.action === 'prefs') {
+            if (parsed.subAction === 'reset') {
+              app.review.resetPreferences();
+              process.stdout.write(`${fmt.green('Reset review preferences to defaults.')}\n\n`);
+            } else if (parsed.subAction === 'set') {
+              const updated = app.review.updatePreferences({
+                ...(parsed.defaultEngine !== undefined ? { defaultEngine: parsed.defaultEngine } : {}),
+                ...(parsed.saveByDefault !== undefined ? { saveByDefault: parsed.saveByDefault } : {}),
+              });
+              process.stdout.write(
+                `${fmt.green(`Updated review prefs: defaultEngine=${updated.defaultEngine ?? 'builtin (default)'} saveByDefault=${updated.saveByDefault ? 'on' : 'off'}`)}\n\n`,
+              );
+            } else {
+              const prefs = app.review.getPreferences();
+              process.stdout.write(
+                `Review prefs: defaultEngine=${prefs.defaultEngine ?? 'builtin (default)'}  saveByDefault=${prefs.saveByDefault ? 'on' : 'off'}\n\n`,
+              );
+            }
+            continue;
+          }
+
+          let chosenMode: ReviewScopeMode | undefined = parsed.mode;
+          const activeBinding =
+            bindingOverride ?? attachedSubtask?.binding ?? chatSession.binding;
+          const runOnce = async (modeOverride?: ReviewScopeMode) => {
+            const renderer = createStreamRenderer({
+              ...(options.showThinking ? { showThinking: true } : {}),
+            });
+            const report = await withWorking(() =>
+              app.review.runReview({
+                domainSlug: domain.slug,
+                cwd: parsed.cwd ?? baseCwd,
+                ...(modeOverride ? { mode: modeOverride } : {}),
+                ...(parsed.commit ? { commit: parsed.commit } : {}),
+                ...(parsed.fromRef ? { fromRef: parsed.fromRef } : {}),
+                ...(parsed.toRef ? { toRef: parsed.toRef } : {}),
+                ...(parsed.exclude ? { exclude: parsed.exclude } : {}),
+                ...(parsed.engine ? { engine: parsed.engine } : {}),
+                ...(parsed.agentSpec ? { agentSpec: parsed.agentSpec } : {}),
+                ...(parsed.model ? { model: parsed.model } : {}),
+                reasoningEffort: parsed.effort ?? reasoningEffort,
+                ...(activeBinding ? { activeBinding } : {}),
+                ...(parsed.contextNote ? { contextNote: parsed.contextNote } : {}),
+                ...(parsed.save !== undefined ? { save: parsed.save } : {}),
+                ...(parsed.saveDir ? { saveDir: parsed.saveDir } : {}),
+                onEvent: renderer.onEvent,
+              }),
+            );
+            renderer.flush();
+            if (renderer.hasWrittenText()) {
+              process.stdout.write('\n');
+            }
+            process.stdout.write(
+              parsed.full
+                ? renderReviewFullMarkdown(report)
+                : renderReviewSummaryMarkdown(report),
+            );
+            if (report.savedFiles) {
+              process.stdout.write(
+                `${fmt.green(`Saved review artifacts -> ${report.savedFiles.outDir}`)}\n`,
+              );
+            }
+            if (report.findings.length > 0) {
+              process.stdout.write(
+                `${fmt.dim('Read-only review complete. Use "$fix ..." to hand findings to a fix task.')}\n`,
+              );
+            }
+            process.stdout.write('\n');
+          };
+
+          try {
+            await runOnce(chosenMode);
+          } catch (err) {
+            if (err instanceof ReviewDisambiguationError) {
+              process.stdout.write(`${fmt.yellow(err.message)}\n`);
+              const answer = (
+                await rl.question(
+                  fmt.yellow('  Choose scope: [1] uncommitted / [2] default-branch / [q] cancel: '),
+                )
+              )
+                .trim()
+                .toLowerCase();
+              if (answer === '1' || answer === 'u' || answer === 'uncommitted') {
+                chosenMode = 'uncommitted';
+                await runOnce(chosenMode);
+              } else if (answer === '2' || answer === 'b' || answer === 'branch' || answer === 'default-branch') {
+                chosenMode = 'default-branch';
+                await runOnce(chosenMode);
+              } else {
+                process.stdout.write(`${fmt.dim('Review cancelled.')}\n\n`);
+              }
+            } else if (err instanceof ReviewEmptyScopeError) {
+              process.stdout.write(`${fmt.yellow(err.message)}\n\n`);
+            } else {
+              throw err;
+            }
           }
           continue;
         }

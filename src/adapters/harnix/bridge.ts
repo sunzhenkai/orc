@@ -27,6 +27,7 @@ import {
   type HarnessMessage,
   type HarnessProviderCredentials,
   type HarnessRunResult,
+  type HarnessSlashCommand,
   type HarnessTool,
   type LocalAgentPreset,
   type PermissionDecision,
@@ -45,6 +46,7 @@ import {
   upgradeAcpAgentEntry,
   upgradeDiscoveredLocalAgent,
 } from '../acp/acp-compat.js';
+import { probeAcpAgentCommands, type ProbeAcpCommandsResult } from '../acp/acp-review.js';
 import type { SecretStore } from '../secrets/secret-store.js';
 import { createLocalWorkspaceTools } from '../tools/local-tools.js';
 
@@ -109,6 +111,14 @@ export interface AgentExecutionPort {
     readonly signal?: AbortSignal;
     readonly skipPoolCache?: boolean;
   }): Promise<AcpSessionModelsState>;
+  getCachedAcpCommands?(acpAgentId: string): readonly HarnessSlashCommand[] | undefined;
+  probeAcpCommands?(options: {
+    readonly settings: HarnixSettings;
+    readonly acpAgentId: string;
+    readonly cwd?: string;
+    readonly signal?: AbortSignal;
+    readonly skipCache?: boolean;
+  }): Promise<ProbeAcpCommandsResult>;
   execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse>;
   closeSession(sessionId: string): Promise<void>;
   closeAll(): Promise<void>;
@@ -377,10 +387,18 @@ interface PooledAcpEntry {
   inFlightCount: number;
 }
 
+const ACP_COMMANDS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedAcpCommandsEntry {
+  readonly commands: readonly HarnessSlashCommand[];
+  readonly updatedAt: number;
+}
+
 export class HarnixBridge implements AgentExecutionPort {
   private readonly acpPool = new Map<string, PooledAcpEntry>();
   private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
   private readonly activeAcpSessionIds = new Set<string>();
+  private readonly acpCommandsCache = new Map<string, CachedAcpCommandsEntry>();
 
   constructor(private readonly secrets: SecretStore) {}
 
@@ -512,6 +530,70 @@ export class HarnixBridge implements AgentExecutionPort {
       options.signal,
     );
     return probed.models;
+  }
+
+  getCachedAcpCommands(acpAgentId: string): readonly HarnessSlashCommand[] | undefined {
+    const cached = this.acpCommandsCache.get(acpAgentId);
+    if (!cached) return undefined;
+    if (Date.now() - cached.updatedAt > ACP_COMMANDS_CACHE_TTL_MS) {
+      this.acpCommandsCache.delete(acpAgentId);
+      return undefined;
+    }
+    return cached.commands;
+  }
+
+  async probeAcpCommands(options: {
+    readonly settings: HarnixSettings;
+    readonly acpAgentId: string;
+    readonly cwd?: string;
+    readonly signal?: AbortSignal;
+    readonly skipCache?: boolean;
+  }): Promise<ProbeAcpCommandsResult> {
+    if (!options.skipCache) {
+      const cached = this.getCachedAcpCommands(options.acpAgentId);
+      if (cached) {
+        return { ok: true, commands: cached };
+      }
+    }
+    const normalized = normalizeHarnixSettings(options.settings);
+    const rawEntry = normalized.acp.agents[options.acpAgentId];
+    if (!rawEntry) {
+      return {
+        ok: false,
+        commands: [],
+        message: `Unknown ACP agent '${options.acpAgentId}'`,
+      };
+    }
+    const entry = upgradeAcpAgentEntry(rawEntry).entry;
+    if (!entry.enabled) {
+      return {
+        ok: false,
+        commands: [],
+        message: `ACP agent '${options.acpAgentId}' is disabled`,
+      };
+    }
+    const probed = await probeAcpAgentCommands(
+      {
+        command: entry.command,
+        args: entry.args,
+        envPassthrough: entry.envPassthrough,
+        ...(entry.envOverrides ? { envOverrides: entry.envOverrides } : {}),
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        initTimeoutMs: entry.initTimeoutMs,
+        idleTimeoutMs: entry.idleTimeoutMs,
+        clientInfo: { name: 'orc', version: '0.1.0' },
+      },
+      {
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+    if (probed.ok) {
+      this.acpCommandsCache.set(options.acpAgentId, {
+        commands: probed.commands,
+        updatedAt: Date.now(),
+      });
+    }
+    return probed;
   }
 
   private getOrCreateAcpHarness(
@@ -733,6 +815,18 @@ export class HarnixBridge implements AgentExecutionPort {
         metadata['reasoningEffort'] = effectiveEffort;
       }
 
+      const wrappedOnEvent = async (event: HarnessEvent): Promise<void> => {
+        if (event.type === 'agent.commands_updated') {
+          this.acpCommandsCache.set(acpAgentId, {
+            commands: event.commands,
+            updatedAt: Date.now(),
+          });
+        }
+        if (request.onEvent) {
+          await request.onEvent(event);
+        }
+      };
+
       poolEntry.inFlightCount += 1;
       this.activeAcpSessionIds.add(request.sessionId);
       let result: HarnessRunResult;
@@ -749,7 +843,7 @@ export class HarnixBridge implements AgentExecutionPort {
             },
             {
               ...(request.signal ? { signal: request.signal } : {}),
-              ...(request.onEvent ? { onEvent: request.onEvent } : {}),
+              onEvent: wrappedOnEvent,
               onPermission,
             },
           );
@@ -774,7 +868,7 @@ export class HarnixBridge implements AgentExecutionPort {
                 },
                 {
                   ...(request.signal ? { signal: request.signal } : {}),
-                  ...(request.onEvent ? { onEvent: request.onEvent } : {}),
+                  onEvent: wrappedOnEvent,
                   onPermission,
                 },
               );

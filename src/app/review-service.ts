@@ -1,0 +1,701 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { HarnessEvent, HarnessSlashCommand } from 'harnix';
+import {
+  buildAcpNativeReviewSystemPrompt,
+  listSupportedNativeReviewCommands,
+  resolveAcpNativeReviewCommand,
+} from '../adapters/acp/acp-review.js';
+import {
+  createReadonlyReviewTools,
+  inspectGitRepo,
+  loadReviewDiffSnapshot,
+  previewGitReview,
+  REVIEW_READONLY_TOOL_NAMES,
+} from '../adapters/git/git-review-adapter.js';
+import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
+import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  buildBuiltinReviewPrompts,
+  buildReviewChangeName,
+  countReviewPriorities,
+  DEFAULT_REVIEW_PREFERENCES,
+  findMissingReviewEvidence,
+  normalizeReviewPreferences,
+  parseReviewEngineStrict,
+  parseReviewModelOutput,
+  renderReviewFullMarkdown,
+  renderReviewSummaryMarkdown,
+  updateReviewIndexMarkdown,
+  type AcpReviewDiscoverySource,
+  type GitReviewInspection,
+  type GitReviewPreview,
+  type ReviewEngine,
+  type ReviewPreferences,
+  type ReviewReport,
+  type ReviewReportMeta,
+  type ReviewSavedFiles,
+  type ReviewScopeMode,
+} from '../domain/review.js';
+import { parseRoleAssignReference } from '../domain/roles.js';
+import type { AgentBinding, Domain, ReasoningEffort } from '../domain/types.js';
+import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
+import type { DomainService } from './domain-service.js';
+import type { RoleService } from './role-service.js';
+
+const REVIEW_PREFERENCES_KEY = 'review_preferences';
+
+export class ReviewDisambiguationError extends Error {
+  readonly code = 'REVIEW_SCOPE_AMBIGUOUS' as const;
+
+  constructor(readonly inspection: GitReviewInspection) {
+    super(
+      `Both uncommitted working-tree changes (${inspection.dirtyPaths.length} item(s)) and ${inspection.aheadOfDefault} commit(s) ahead of '${inspection.comparisonRef}' exist. ` +
+        `Choose one explicitly: '--uncommitted' or '--branch' (refusing to silently merge both diffs).`,
+    );
+    this.name = 'ReviewDisambiguationError';
+  }
+}
+
+export class ReviewEmptyScopeError extends Error {
+  readonly code = 'REVIEW_NOTHING_TO_REVIEW' as const;
+
+  constructor(
+    message: string,
+    readonly inspection?: GitReviewInspection,
+    readonly preview?: GitReviewPreview,
+  ) {
+    super(message);
+    this.name = 'ReviewEmptyScopeError';
+  }
+}
+
+export interface AcpReviewCapabilityEntry {
+  readonly acpAgentId: string;
+  readonly enabled: boolean;
+  readonly probed: boolean;
+  readonly supported: boolean;
+  readonly supportedCommands: readonly string[];
+  readonly advertisedCommands: readonly string[];
+  readonly discoverySource: AcpReviewDiscoverySource;
+  readonly note?: string;
+  readonly error?: string;
+}
+
+export interface RunReviewOptions {
+  readonly domainSlug?: string;
+  readonly cwd?: string;
+  readonly mode?: ReviewScopeMode;
+  readonly commit?: string;
+  readonly fromRef?: string;
+  readonly toRef?: string;
+  readonly exclude?: readonly string[];
+  readonly engine?: ReviewEngine;
+  readonly agentSpec?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly activeBinding?: AgentBinding;
+  readonly liveAcpCommands?: readonly HarnessSlashCommand[];
+  readonly liveAcpAgentId?: string;
+  readonly contextNote?: string;
+  readonly save?: boolean;
+  readonly saveDir?: string;
+  readonly signal?: AbortSignal;
+  readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
+  readonly onProgress?: (stage: string) => void;
+}
+
+function isoDateLocal(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export class ReviewService {
+  constructor(
+    private readonly store: SqliteStore,
+    private readonly domains: DomainService,
+    private readonly agents: AgentService,
+    private readonly roles: RoleService,
+    private readonly bridge: AgentExecutionPort,
+  ) {}
+
+  getPreferences(): ReviewPreferences {
+    const raw = this.store.getSetting<unknown>(REVIEW_PREFERENCES_KEY);
+    return normalizeReviewPreferences(raw);
+  }
+
+  updatePreferences(patch: {
+    readonly defaultEngine?: ReviewEngine | null;
+    readonly saveByDefault?: boolean;
+  }): ReviewPreferences {
+    const current = this.getPreferences();
+    const nextEngine =
+      patch.defaultEngine === null
+        ? undefined
+        : patch.defaultEngine !== undefined
+          ? parseReviewEngineStrict(patch.defaultEngine)
+          : current.defaultEngine;
+    const nextSave =
+      patch.saveByDefault !== undefined ? patch.saveByDefault : current.saveByDefault ?? false;
+    const next: ReviewPreferences = {
+      ...(nextEngine ? { defaultEngine: nextEngine } : {}),
+      saveByDefault: nextSave,
+    };
+    this.store.setSetting(REVIEW_PREFERENCES_KEY, next);
+    return next;
+  }
+
+  resetPreferences(): ReviewPreferences {
+    const next: ReviewPreferences = { ...DEFAULT_REVIEW_PREFERENCES };
+    this.store.setSetting(REVIEW_PREFERENCES_KEY, next);
+    return next;
+  }
+
+  async inspect(options?: {
+    readonly domainSlug?: string;
+    readonly cwd?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<GitReviewInspection> {
+    const domain = this.domains.resolve(options?.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options?.cwd);
+    return inspectGitRepo(cwd, options?.signal);
+  }
+
+  async preview(options: {
+    readonly domainSlug?: string;
+    readonly cwd?: string;
+    readonly mode: ReviewScopeMode;
+    readonly commit?: string;
+    readonly fromRef?: string;
+    readonly toRef?: string;
+    readonly exclude?: readonly string[];
+    readonly signal?: AbortSignal;
+  }): Promise<GitReviewPreview> {
+    const domain = this.domains.resolve(options.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options.cwd);
+    return previewGitReview(
+      cwd,
+      {
+        mode: options.mode,
+        ...(options.commit ? { commit: options.commit } : {}),
+        ...(options.fromRef ? { fromRef: options.fromRef } : {}),
+        ...(options.toRef ? { toRef: options.toRef } : {}),
+        ...(options.exclude ? { exclude: options.exclude } : {}),
+      },
+      options.signal,
+    );
+  }
+
+  /**
+   * Lists native ACP review capabilities for one specified ACP agent or all configured ACP agents.
+   * Uses live/cached commands first and probes on-demand when `probe` is true (default).
+   */
+  async probeAcpCapabilities(options?: {
+    readonly domainSlug?: string;
+    readonly cwd?: string;
+    readonly acpAgentId?: string;
+    readonly liveAcpAgentId?: string;
+    readonly liveAcpCommands?: readonly HarnessSlashCommand[];
+    readonly probe?: boolean;
+    readonly skipCache?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<readonly AcpReviewCapabilityEntry[]> {
+    const domain = this.domains.resolve(options?.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options?.cwd);
+    const settings = this.agents.getHarnixSettings();
+    const targetIds = options?.acpAgentId
+      ? [options.acpAgentId]
+      : Object.keys(settings.acp.agents).sort();
+
+    const shouldProbe = options?.probe !== false;
+    const results: AcpReviewCapabilityEntry[] = [];
+
+    for (const id of targetIds) {
+      const entry = settings.acp.agents[id];
+      if (!entry) {
+        results.push({
+          acpAgentId: id,
+          enabled: false,
+          probed: false,
+          supported: false,
+          supportedCommands: [],
+          advertisedCommands: [],
+          discoverySource: 'none',
+          error: `ACP agent '${id}' is not configured. Run 'orc agent discover --sync'.`,
+        });
+        continue;
+      }
+      if (!entry.enabled) {
+        results.push({
+          acpAgentId: id,
+          enabled: false,
+          probed: false,
+          supported: false,
+          supportedCommands: [],
+          advertisedCommands: [],
+          discoverySource: 'none',
+          error: `ACP agent '${id}' is disabled.`,
+        });
+        continue;
+      }
+
+      let commands: readonly HarnessSlashCommand[] | undefined;
+      let discoveryHint: 'live_commands' | 'probed_commands' | 'none' = 'none';
+      let probed = false;
+      let probeError: string | undefined;
+
+      if (
+        !options?.skipCache &&
+        options?.liveAcpAgentId === id &&
+        options.liveAcpCommands &&
+        options.liveAcpCommands.length > 0
+      ) {
+        commands = options.liveAcpCommands;
+        discoveryHint = 'live_commands';
+      } else if (!options?.skipCache) {
+        const cached = this.bridge.getCachedAcpCommands?.(id);
+        if (cached && cached.length > 0) {
+          commands = cached;
+          discoveryHint = 'live_commands';
+        }
+      }
+
+      if (!commands && shouldProbe && this.bridge.probeAcpCommands) {
+        probed = true;
+        const probeRes = await this.bridge.probeAcpCommands({
+          settings,
+          acpAgentId: id,
+          cwd,
+          ...(options?.signal ? { signal: options.signal } : {}),
+          ...(options?.skipCache ? { skipCache: true } : {}),
+        });
+        if (probeRes.ok) {
+          commands = probeRes.commands;
+          discoveryHint = probeRes.commands.length > 0 ? 'probed_commands' : 'none';
+        } else {
+          probeError = probeRes.message;
+        }
+      }
+
+      const cap = listSupportedNativeReviewCommands(id, commands, discoveryHint);
+      results.push({
+        acpAgentId: id,
+        enabled: true,
+        probed,
+        supported: cap.supportedCommands.length > 0,
+        supportedCommands: cap.supportedCommands,
+        advertisedCommands: cap.advertisedNames,
+        discoverySource: cap.discoverySource,
+        ...(cap.note ? { note: cap.note } : {}),
+        ...(probeError ? { error: probeError } : {}),
+      });
+    }
+
+    return results;
+  }
+
+  private resolveTargetExecution(
+    domain: Domain,
+    options: Pick<
+      RunReviewOptions,
+      'agentSpec' | 'model' | 'reasoningEffort' | 'activeBinding'
+    >,
+  ): {
+    readonly resolved: ResolvedExecutionConfig;
+    readonly effectiveReasoningEffort?: ReasoningEffort;
+  } {
+    let overrideBinding: AgentBinding | undefined;
+    let roleReasoningEffort: ReasoningEffort | undefined;
+
+    if (options.agentSpec?.trim()) {
+      const spec = options.agentSpec.trim();
+      const roleRef = parseRoleAssignReference(spec);
+      if (roleRef) {
+        const roleExec = this.roles.resolveRoleExecution(roleRef, {
+          domain,
+          callerPermissionMode: 'readonly',
+        });
+        overrideBinding = {
+          ...roleExec.binding,
+          ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+          permissionMode: 'readonly',
+        };
+        roleReasoningEffort = roleExec.effectiveReasoningEffort;
+      } else {
+        const parsed = this.agents.resolveBindingOrPresetSpec(spec, {
+          ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+          permissionMode: 'readonly',
+          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        });
+        overrideBinding = parsed.binding;
+      }
+    } else if (options.activeBinding) {
+      overrideBinding = {
+        ...options.activeBinding,
+        ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+        permissionMode: 'readonly',
+      };
+    } else if (options.model?.trim()) {
+      const fallback = this.agents.resolveBinding({
+        domain,
+        permissionModeOverride: 'readonly',
+      });
+      overrideBinding = {
+        ...fallback.binding,
+        model: options.model.trim(),
+        permissionMode: 'readonly',
+      };
+    }
+
+    const resolved = this.agents.resolveBinding({
+      domain,
+      ...(overrideBinding ? { overrideBinding } : {}),
+      permissionModeOverride: 'readonly',
+    });
+
+    const effectiveReasoningEffort =
+      options.reasoningEffort ??
+      resolved.binding.reasoningEffort ??
+      roleReasoningEffort;
+
+    return {
+      resolved: {
+        ...resolved,
+        binding: {
+          ...resolved.binding,
+          permissionMode: 'readonly',
+          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+        },
+      },
+      ...(effectiveReasoningEffort ? { effectiveReasoningEffort } : {}),
+    };
+  }
+
+  private async persistReport(
+    report: ReviewReport,
+    saveRoot: string,
+  ): Promise<ReviewSavedFiles> {
+    const outDir = path.join(saveRoot, report.meta.date, report.meta.changeName);
+    await fs.mkdir(outDir, { recursive: true });
+
+    const rawPath = path.join(outDir, 'raw.json');
+    const reviewPath = path.join(outDir, 'review.md');
+    const summaryPath = path.join(outDir, 'summary.md');
+    const indexPath = path.join(saveRoot, 'INDEX.md');
+
+    const relToRepo = (abs: string): string => {
+      const rel = path.relative(report.meta.gitRoot, abs);
+      return rel && !rel.startsWith('..') ? rel.split(path.sep).join('/') : abs;
+    };
+
+    const reviewRelDisplay = relToRepo(reviewPath);
+    const fullMd = renderReviewFullMarkdown(report);
+    const summaryMd = renderReviewSummaryMarkdown(report, reviewRelDisplay);
+
+    await fs.writeFile(rawPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    await fs.writeFile(reviewPath, fullMd, 'utf8');
+    await fs.writeFile(summaryPath, summaryMd, 'utf8');
+
+    let existingIndex: string | undefined;
+    try {
+      existingIndex = await fs.readFile(indexPath, 'utf8');
+    } catch {
+      existingIndex = undefined;
+    }
+    const indexDocRel = `${report.meta.date}/${report.meta.changeName}/review.md`;
+    const nextIndex = updateReviewIndexMarkdown(existingIndex, report, indexDocRel);
+    await fs.writeFile(indexPath, nextIndex, 'utf8');
+
+    return {
+      outDir: relToRepo(outDir),
+      reviewPath: reviewRelDisplay,
+      summaryPath: relToRepo(summaryPath),
+      rawPath: relToRepo(rawPath),
+      indexPath: relToRepo(indexPath),
+    };
+  }
+
+  async runReview(options: RunReviewOptions = {}): Promise<ReviewReport> {
+    const startedAt = Date.now();
+    const domain = this.domains.resolve(options.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options.cwd);
+
+    options.onProgress?.('Inspecting git repository…');
+    const inspection = await inspectGitRepo(cwd, options.signal);
+
+    let mode: ReviewScopeMode;
+    if (options.mode) {
+      mode = options.mode;
+    } else if (options.commit) {
+      mode = 'commit';
+    } else if (options.fromRef || options.toRef) {
+      mode = 'range';
+    } else if (inspection.recommendation === 'ask') {
+      throw new ReviewDisambiguationError(inspection);
+    } else if (inspection.recommendation === 'nothing') {
+      throw new ReviewEmptyScopeError(
+        `Nothing to review in '${inspection.repoName}' (${inspection.reason}). Specify --commit <sha> or --from <ref> --to <ref>.`,
+        inspection,
+      );
+    } else {
+      mode = inspection.recommendation;
+    }
+
+    options.onProgress?.(`Previewing ${mode} changes…`);
+    const preview = await previewGitReview(
+      inspection.gitRoot,
+      {
+        mode,
+        ...(options.commit ? { commit: options.commit } : {}),
+        ...(options.fromRef ? { fromRef: options.fromRef } : {}),
+        ...(options.toRef ? { toRef: options.toRef } : {}),
+        ...(options.exclude ? { exclude: options.exclude } : {}),
+      },
+      options.signal,
+    );
+
+    if (preview.reviewableFiles.length === 0) {
+      const excludedNote =
+        preview.excludedFiles.length > 0
+          ? ` (${preview.excludedFiles.length} file(s) excluded as lockfile/binary/generated)`
+          : '';
+      throw new ReviewEmptyScopeError(
+        `No reviewable files in '${preview.repoName}' for scope '${preview.mode}'${excludedNote}.`,
+        inspection,
+        preview,
+      );
+    }
+
+    const prefs = this.getPreferences();
+    const engine: ReviewEngine = options.engine ?? prefs.defaultEngine ?? 'builtin';
+    const { resolved, effectiveReasoningEffort } = this.resolveTargetExecution(domain, options);
+    const date = isoDateLocal();
+    const changeName = buildReviewChangeName({
+      repoName: preview.repoName,
+      mode: preview.mode,
+      branch: preview.branch,
+      ...(preview.commit ? { commit: preview.commit } : {}),
+      ...(preview.fromRef ? { fromRef: preview.fromRef } : {}),
+      ...(preview.toRef ? { toRef: preview.toRef } : {}),
+    });
+
+    const meta: ReviewReportMeta = {
+      repo: preview.repoName,
+      gitRoot: preview.gitRoot,
+      mode: preview.mode,
+      date,
+      changeName,
+      branch: preview.branch,
+      defaultBranch: preview.defaultBranch,
+      comparisonRef: preview.comparisonRef,
+      ...(preview.fromRef ? { from: preview.fromRef } : {}),
+      ...(preview.toRef ? { to: preview.toRef } : {}),
+      ...(preview.mergeBase ? { mergeBase: preview.mergeBase } : {}),
+      ...(preview.commit ? { commit: preview.commit } : {}),
+      guidelines: preview.guidelines,
+      reviewableFiles: preview.summary.reviewable,
+      excludedFiles: preview.summary.excluded,
+      insertions: preview.summary.insertions,
+      deletions: preview.summary.deletions,
+      ...(options.contextNote?.trim() ? { contextNote: options.contextNote.trim() } : {}),
+    };
+
+    const sessionId = `review_${engine}_${crypto.randomUUID().slice(0, 12)}`;
+    let rawOutput = '';
+    let acpCommand: string | undefined;
+    let acpDiscoverySource: AcpReviewDiscoverySource | undefined;
+    const extraWarnings: string[] = [];
+
+    try {
+      if (engine === 'acp') {
+        if (resolved.binding.harnessKind !== 'acp' || !resolved.binding.acpAgentId) {
+          throw new Error(
+            `ACP native review requires an ACP agent, but resolved target is '${resolved.agentRef}'. ` +
+              `Pass '--agent acp:<id>' (or a preset pointing to an ACP agent), or use '--engine builtin'.`,
+          );
+        }
+        const acpAgentId = resolved.binding.acpAgentId;
+
+        options.onProgress?.(`Checking ACP native review commands for ${acpAgentId}…`);
+        let advertisedCommands: readonly HarnessSlashCommand[] | undefined;
+        let discoveryHint: 'live_commands' | 'probed_commands' | 'none' = 'none';
+
+        if (
+          options.liveAcpAgentId === acpAgentId &&
+          options.liveAcpCommands &&
+          options.liveAcpCommands.length > 0
+        ) {
+          advertisedCommands = options.liveAcpCommands;
+          discoveryHint = 'live_commands';
+        } else {
+          const cached = this.bridge.getCachedAcpCommands?.(acpAgentId);
+          if (cached && cached.length > 0) {
+            advertisedCommands = cached;
+            discoveryHint = 'live_commands';
+          } else if (this.bridge.probeAcpCommands) {
+            const probeRes = await this.bridge.probeAcpCommands({
+              settings: resolved.settings,
+              acpAgentId,
+              cwd: preview.gitRoot,
+              ...(options.signal ? { signal: options.signal } : {}),
+            });
+            if (probeRes.ok) {
+              advertisedCommands = probeRes.commands;
+              discoveryHint = probeRes.commands.length > 0 ? 'probed_commands' : 'none';
+            } else if (probeRes.message) {
+              extraWarnings.push(`ACP command probe warning (${acpAgentId}): ${probeRes.message}`);
+            }
+          }
+        }
+
+        const resolution = resolveAcpNativeReviewCommand({
+          acpAgentId,
+          ...(advertisedCommands ? { advertisedCommands } : {}),
+          discoverySourceHint: discoveryHint,
+          preview,
+          ...(options.contextNote ? { contextNote: options.contextNote } : {}),
+        });
+
+        if (!resolution.supported || !resolution.invocation) {
+          throw new Error(
+            resolution.reason ??
+              `ACP agent '${acpAgentId}' does not support native review. Use '--engine builtin' instead.`,
+          );
+        }
+
+        acpCommand = resolution.commandName;
+        acpDiscoverySource = resolution.discoverySource;
+        if (resolution.note) {
+          extraWarnings.push(resolution.note);
+        }
+
+        options.onProgress?.(`Running ACP native ${resolution.commandName} via ${acpAgentId}…`);
+        const response = await this.bridge.execute({
+          sessionId,
+          cwd: preview.gitRoot,
+          input: resolution.invocation,
+          systemPrompt: buildAcpNativeReviewSystemPrompt(preview, options.contextNote),
+          binding: resolved.binding,
+          settings: resolved.settings,
+          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+          ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+        });
+        rawOutput = response.result.text;
+        extraWarnings.push(...response.warnings);
+      } else {
+        // builtin engine (works on native / pi / acp in strict readonly isolation)
+        options.onProgress?.('Loading diff snapshot & repository guidelines…');
+        const snapshot = await loadReviewDiffSnapshot(preview, undefined, options.signal);
+        const useReadonlyGitTools =
+          resolved.binding.harnessKind === 'native' || resolved.binding.harnessKind === 'pi';
+        const extraTools = useReadonlyGitTools
+          ? createReadonlyReviewTools(preview.gitRoot, preview)
+          : undefined;
+        const { systemPrompt, userPrompt } = buildBuiltinReviewPrompts(snapshot, {
+          ...(options.contextNote ? { contextNote: options.contextNote } : {}),
+          hasReadonlyGitTools: useReadonlyGitTools,
+        });
+
+        if (snapshot.diffTruncated) {
+          extraWarnings.push(
+            `Inline diff truncated (${snapshot.diffTotalBytes} bytes total); remaining files require on-demand inspection.`,
+          );
+        }
+        if (preview.guidelines.length === 0) {
+          extraWarnings.push(
+            'Tip: add a concise AGENTS.md or CLAUDE.md in repo root so future reviews enforce project-specific guardrails.',
+          );
+        }
+
+        options.onProgress?.(`Running builtin review via ${resolved.agentRef}…`);
+        const response = await this.bridge.execute({
+          sessionId,
+          cwd: preview.gitRoot,
+          input: userPrompt,
+          systemPrompt,
+          binding: resolved.binding,
+          settings: resolved.settings,
+          ...(resolved.provider ? { provider: resolved.provider } : {}),
+          ...(extraTools ? { extraTools } : {}),
+          ...(useReadonlyGitTools
+            ? {
+                toolTierResolver: (name) =>
+                  REVIEW_READONLY_TOOL_NAMES.has(name) ? 'readonly' : undefined,
+              }
+            : {}),
+          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+          ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+        });
+        rawOutput = response.result.text;
+        extraWarnings.push(...response.warnings);
+      }
+    } finally {
+      await this.bridge.closeSession(sessionId).catch(() => {});
+    }
+
+    const parsed = parseReviewModelOutput(rawOutput, engine);
+    const allWarnings = [...new Set([...parsed.warnings, ...extraWarnings])];
+    const counts = countReviewPriorities(parsed.findings);
+    const missingEvidence = findMissingReviewEvidence(parsed.findings);
+
+    if (
+      engine === 'builtin' &&
+      parsed.structuredParsed &&
+      parsed.findings.length === 0 &&
+      !allWarnings.some((w) => w.includes('[verified]'))
+    ) {
+      allWarnings.push(
+        'Reviewer reported 0 findings without listing [verified] cross-file checks; double-check critical paths if high risk.',
+      );
+    }
+
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const message =
+      parsed.message ??
+      `${engine} review${acpCommand ? ` (${acpCommand})` : ''}: ${parsed.findings.length} finding(s) across ${preview.summary.reviewable} file(s)`;
+
+    let report: ReviewReport = {
+      engine,
+      ...(acpCommand ? { acpCommand } : {}),
+      ...(acpDiscoverySource ? { acpDiscoverySource } : {}),
+      status: 'complete',
+      sessionId,
+      agentRef: resolved.agentRef,
+      ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+      ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+      meta,
+      summary: {
+        filesReviewed: preview.summary.reviewable,
+        findings: parsed.findings.length,
+        counts,
+        missingEvidence,
+        durationMs,
+      },
+      findings: parsed.findings,
+      warnings: allWarnings,
+      message,
+      rawOutput,
+      structuredParsed: parsed.structuredParsed,
+      explicitNoFindings: parsed.explicitNoFindings,
+    };
+
+    const shouldSave = options.save ?? prefs.saveByDefault ?? false;
+    if (shouldSave) {
+      const saveRoot = options.saveDir?.trim()
+        ? path.resolve(preview.gitRoot, options.saveDir.trim())
+        : path.join(preview.gitRoot, 'docs', 'reviews');
+      const savedFiles = await this.persistReport(report, saveRoot);
+      report = { ...report, savedFiles };
+    }
+
+    return report;
+  }
+}

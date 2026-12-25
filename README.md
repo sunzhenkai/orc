@@ -122,6 +122,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$preset [list\|use <id>\|save <id>\|add <id> <spec> [--effort <level>]\|remove <id>\|move <id> <pos>\|next]` | Manage and switch saved `agent + model + effort` presets (`Shift+Tab`) |
 | `$role [list\|set <role> <preset\|spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 6 specialist roles and Council seats/master (supports pinned presets) |
 | `$council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
+| `$review [uncommitted\|branch\|commit <sha>\|range <a..b>\|inspect\|probe\|prefs] [--engine builtin\|acp] [--agent <spec>] [--save]` | Run read-only code review (builtin `way2cr`-style 7-dimension P0–P3 review or ACP native `/review`·`/review-branch`·`/review-commit`·`/code-review`) |
 | `$provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
 | `$think [off\|low\|medium\|high]` / `$permission [readonly\|ask\|auto]` / `$output [standard\|minimal]` | Switch reasoning effort, tool permission mode, and reply output mode (`standard` default vs `minimal` key facts / decisions / questions & choices) live |
 | `$promote` · `$plan [show]` · `$revise` · `$approve` · `$split` · `$subtasks` · `$assign` · `$run` · `$attach` · `$done` · `$back` · `$retry` · `$logs` | Contextual Task/DAG manual controls (auto-surfaced in Orchestrator/Task mode; normally driven automatically by Orchestrator) |
@@ -162,6 +163,14 @@ orc role council add-seat alpha native:openai@gpt-4o --focus "pragmatism"
 orc role council add-seat beta acp:opencode@claude-sonnet-4 --focus "architecture"
 orc council "Should we use SQLite or Postgres for local state?" --json
 orc role run explorer "Map all SQLite migrations in src/"
+
+# Read-only code review (builtin way2cr engine + ACP native review)
+orc review inspect
+orc review probe
+orc review uncommitted --engine builtin --save
+orc review branch --engine acp --agent acp:codex --json
+orc review --commit abc1234 --agent role:oracle -b "Focus on concurrency"
+orc review prefs set --engine builtin --save off
 
 # Full structured task workflow (supports --tier simple|medium|complex & dynamic policy adjustment)
 orc task new "Add rate limiter" --tier complex --problem "Protect /api/login with token bucket rate limiting"

@@ -4,8 +4,10 @@ import type {
   HarnessDescriptor,
   HarnessHealthCheckResult,
   HarnessKind,
+  HarnessSlashCommand,
 } from 'harnix';
 import { BUILT_IN_HARNESS_DESCRIPTORS } from 'harnix';
+import type { ProbeAcpCommandsResult } from '../../src/adapters/acp/acp-review.js';
 import type {
   AgentExecutionPort,
   ExecuteAgentRequest,
@@ -26,6 +28,8 @@ export class FakeBridge implements AgentExecutionPort {
   readonly calls: ExecuteAgentRequest[] = [];
   readonly closedSessions: string[] = [];
   private handler: FakeHandler;
+  private readonly acpCommandsByAgent = new Map<string, readonly HarnessSlashCommand[]>();
+  private readonly acpProbeResultsByAgent = new Map<string, ProbeAcpCommandsResult>();
 
   constructor(handler?: FakeHandler) {
     this.handler =
@@ -37,6 +41,28 @@ export class FakeBridge implements AgentExecutionPort {
 
   setHandler(handler: FakeHandler): void {
     this.handler = handler;
+  }
+
+  setCachedAcpCommands(acpAgentId: string, commands: readonly HarnessSlashCommand[]): void {
+    this.acpCommandsByAgent.set(acpAgentId, commands);
+  }
+
+  setProbeAcpCommandsResult(acpAgentId: string, result: ProbeAcpCommandsResult): void {
+    this.acpProbeResultsByAgent.set(acpAgentId, result);
+  }
+
+  getCachedAcpCommands(acpAgentId: string): readonly HarnessSlashCommand[] | undefined {
+    return this.acpCommandsByAgent.get(acpAgentId);
+  }
+
+  async probeAcpCommands(options: {
+    readonly acpAgentId: string;
+  }): Promise<ProbeAcpCommandsResult> {
+    const custom = this.acpProbeResultsByAgent.get(options.acpAgentId);
+    if (custom) return custom;
+    const cached = this.acpCommandsByAgent.get(options.acpAgentId);
+    if (cached) return { ok: true, commands: cached };
+    return { ok: true, commands: [] };
   }
 
   listDescriptors(): readonly HarnessDescriptor[] {

@@ -24,6 +24,9 @@ const READONLY_COMMAND_PREFIXES: readonly string[] = [
   '$role council show',
   '$roles',
   '$provider list',
+  '$review inspect',
+  '$review probe',
+  '$review prefs',
   '$board',
 ];
 

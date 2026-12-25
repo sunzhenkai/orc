@@ -3,7 +3,19 @@ import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
+import {
+  ReviewDisambiguationError,
+  ReviewEmptyScopeError,
+} from '../app/review-service.js';
 import { requireOutputMode } from '../domain/output-mode.js';
+import {
+  parseReviewEngineStrict,
+  parseReviewScopeModeStrict,
+  renderReviewFullMarkdown,
+  renderReviewSummaryMarkdown,
+  type ReviewEngine,
+  type ReviewScopeMode,
+} from '../domain/review.js';
 import { parseRoleAssignReference, type CouncilSeat } from '../domain/roles.js';
 import {
   formatAgentPresetSpec,
@@ -2476,6 +2488,304 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         for (const w of res.warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+      });
+    });
+
+  // ---- review (Read-only code review: builtin way2cr + ACP native review) ----
+  const reviewCmd = program
+    .command('review [scope]')
+    .description('Run read-only code review (builtin way2cr engine or ACP native review)')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Target git repository or directory override')
+    .option('-e, --engine <engine>', 'Review engine: builtin | acp')
+    .option('-a, --agent <spec>', 'Override reviewer binding (<preset|native:id|pi:id|acp:id[@model]|role:id>)')
+    .option('-m, --model <model>', 'Override model id')
+    .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
+    .option('-u, --uncommitted', 'Review uncommitted working tree changes (including untracked)')
+    .option('--branch', 'Review commits ahead of default branch')
+    .option('--default-branch', 'Alias for --branch')
+    .option('-c, --commit <sha>', 'Review a single commit')
+    .option('--from <ref>', 'Range start ref (requires --to or defaults to HEAD)')
+    .option('--to <ref>', 'Range end ref (default HEAD)')
+    .option('--exclude <patterns>', 'Comma-separated extra glob patterns to exclude')
+    .option('-b, --context <text>', 'Optional business background or focus instructions')
+    .option('--save [dir]', 'Persist review artifacts (raw.json, review.md, summary.md, INDEX.md)')
+    .option('--no-save', 'Do not persist review artifacts even if saveByDefault is enabled')
+    .option('--full', 'Output full markdown review instead of compact summary')
+    .option('--thinking', 'Stream reviewer thinking tokens')
+    .option('--json', 'Output structured JSON report')
+    .action(async (scopeArg: string | undefined, opts) => {
+      await withApp(async (app) => {
+        let mode: ReviewScopeMode | undefined;
+        let fromRef: string | undefined = opts.from ? String(opts.from) : undefined;
+        let toRef: string | undefined = opts.to ? String(opts.to) : undefined;
+        const commit: string | undefined = opts.commit ? String(opts.commit) : undefined;
+
+        if (opts.uncommitted) mode = 'uncommitted';
+        else if (opts.branch || opts.defaultBranch) mode = 'default-branch';
+        else if (commit) mode = 'commit';
+        else if (fromRef || toRef) mode = 'range';
+        else if (scopeArg) {
+          const trimmedScope = scopeArg.trim();
+          if (trimmedScope.includes('..') && !trimmedScope.startsWith('..') && !trimmedScope.endsWith('..')) {
+            const dotsIdx = trimmedScope.indexOf('..');
+            mode = 'range';
+            fromRef = trimmedScope.slice(0, dotsIdx).trim();
+            toRef = trimmedScope.slice(dotsIdx + 2).replace(/^\./u, '').trim() || 'HEAD';
+          } else {
+            mode = parseReviewScopeModeStrict(trimmedScope);
+          }
+        }
+
+        const engine: ReviewEngine | undefined = opts.engine
+          ? parseReviewEngineStrict(String(opts.engine))
+          : undefined;
+        const reasoningEffort = opts.effort
+          ? parseReasoningEffortStrict(String(opts.effort))
+          : undefined;
+        const exclude = opts.exclude
+          ? String(opts.exclude)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+
+        let save: boolean | undefined;
+        let saveDir: string | undefined;
+        if (typeof opts.save === 'string') {
+          save = true;
+          saveDir = opts.save;
+        } else if (typeof opts.save === 'boolean') {
+          save = opts.save;
+        }
+
+        const renderer = opts.json
+          ? undefined
+          : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
+
+        try {
+          const report = await app.review.runReview({
+            ...(opts.domain ? { domainSlug: String(opts.domain) } : {}),
+            ...(opts.cwd ? { cwd: String(opts.cwd) } : {}),
+            ...(mode ? { mode } : {}),
+            ...(commit ? { commit } : {}),
+            ...(fromRef ? { fromRef } : {}),
+            ...(toRef ? { toRef } : {}),
+            ...(exclude ? { exclude } : {}),
+            ...(engine ? { engine } : {}),
+            ...(opts.agent ? { agentSpec: String(opts.agent) } : {}),
+            ...(opts.model ? { model: String(opts.model) } : {}),
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+            ...(opts.context ? { contextNote: String(opts.context) } : {}),
+            ...(save !== undefined ? { save } : {}),
+            ...(saveDir ? { saveDir } : {}),
+            ...(renderer ? { onEvent: renderer.onEvent } : {}),
+          });
+          renderer?.flush();
+
+          const summaryMarkdown = renderReviewSummaryMarkdown(report);
+          const fullMarkdown = renderReviewFullMarkdown(report);
+
+          if (opts.json) {
+            printJson({
+              ok: true,
+              report,
+              summaryMarkdown,
+              fullMarkdown,
+            });
+            return;
+          }
+
+          if (renderer?.hasWrittenText()) {
+            process.stdout.write('\n');
+          }
+          process.stdout.write(opts.full ? fullMarkdown : summaryMarkdown);
+          if (report.savedFiles) {
+            process.stdout.write(
+              `${fmt.green(`Saved review artifacts -> ${report.savedFiles.outDir}`)}\n`,
+            );
+          }
+          if (report.findings.length > 0) {
+            process.stdout.write(
+              `${fmt.dim('Read-only review complete. Use "$fix ..." or "orc task new" to address findings.')}\n`,
+            );
+          }
+        } catch (err) {
+          if (err instanceof ReviewDisambiguationError) {
+            if (opts.json) {
+              printJson({
+                ok: false,
+                code: err.code,
+                needsDisambiguation: true,
+                message: err.message,
+                inspection: err.inspection,
+              });
+            } else {
+              process.stderr.write(`${fmt.yellow(err.message)}\n`);
+            }
+            process.exitCode = 2;
+            return;
+          }
+          if (err instanceof ReviewEmptyScopeError) {
+            if (opts.json) {
+              printJson({
+                ok: false,
+                code: err.code,
+                message: err.message,
+                ...(err.inspection ? { inspection: err.inspection } : {}),
+                ...(err.preview ? { preview: err.preview } : {}),
+              });
+            } else {
+              process.stderr.write(`${fmt.yellow(err.message)}\n`);
+            }
+            process.exitCode = 1;
+            return;
+          }
+          throw err;
+        }
+      });
+    });
+
+  reviewCmd
+    .command('inspect')
+    .description('Inspect git working tree, branch status, guidelines, and recommended review scope')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Target git repository or directory override')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const inspection = await app.review.inspect({
+          ...(opts.domain ? { domainSlug: String(opts.domain) } : {}),
+          ...(opts.cwd ? { cwd: String(opts.cwd) } : {}),
+        });
+        if (opts.json) {
+          printJson(inspection);
+          return;
+        }
+        process.stdout.write(
+          [
+            `${fmt.bold(`Review Inspect · ${inspection.repoName}`)} (${inspection.gitRoot})`,
+            `  branch: ${inspection.branch} (default: ${inspection.defaultBranch}, compare: ${inspection.comparisonRef})`,
+            `  dirty: ${inspection.dirty ? `yes (${inspection.dirtyPaths.length} item(s))` : 'no'}`,
+            `  ahead: ${inspection.aheadOfDefault} commit(s)`,
+            `  guidelines: ${inspection.guidelines.length > 0 ? inspection.guidelines.join(', ') : '(none)'}`,
+            `  recommendation: ${fmt.cyan(inspection.recommendation)} — ${inspection.reason}`,
+          ].join('\n') + '\n',
+        );
+      });
+    });
+
+  reviewCmd
+    .command('probe')
+    .description('Probe configured ACP agents for built-in native review slash commands')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Target working directory')
+    .option('-a, --agent <acpId>', 'Probe a specific ACP agent id')
+    .option('--no-cache', 'Bypass cached ACP command results')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const rawAgent = opts.agent ? String(opts.agent).trim() : undefined;
+        const acpAgentId = rawAgent?.startsWith('acp:') ? rawAgent.slice(4) : rawAgent;
+        const capabilities = await app.review.probeAcpCapabilities({
+          ...(opts.domain ? { domainSlug: String(opts.domain) } : {}),
+          ...(opts.cwd ? { cwd: String(opts.cwd) } : {}),
+          ...(acpAgentId ? { acpAgentId } : {}),
+          ...(opts.cache === false ? { skipCache: true } : {}),
+        });
+        if (opts.json) {
+          printJson({ capabilities });
+          return;
+        }
+        if (capabilities.length === 0) {
+          process.stdout.write(`${fmt.dim('No ACP agents configured. Run "orc agent discover --sync".')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['ACP Agent', 'Native Review', 'Commands', 'Source', 'Detail'],
+            capabilities.map((c) => [
+              c.acpAgentId,
+              c.supported ? 'yes' : 'no',
+              c.supportedCommands.join(', ') || '-',
+              c.discoverySource,
+              c.error ?? c.note ?? (c.advertisedCommands.length > 0 ? `advertised: ${c.advertisedCommands.join(', ')}` : '-'),
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  const reviewPrefsCmd = reviewCmd
+    .command('prefs')
+    .description('Inspect or update persisted review preferences (default engine & saveByDefault)');
+
+  reviewPrefsCmd
+    .command('show', { isDefault: true })
+    .description('Show current review preferences')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const prefs = app.review.getPreferences();
+        if (opts.json) {
+          printJson(prefs);
+          return;
+        }
+        process.stdout.write(
+          `defaultEngine=${prefs.defaultEngine ?? 'builtin (default)'}  saveByDefault=${prefs.saveByDefault ? 'on' : 'off'}\n`,
+        );
+      });
+    });
+
+  reviewPrefsCmd
+    .command('set')
+    .description('Update persisted review preferences')
+    .option('-e, --engine <engine>', 'Default engine: builtin | acp | clear')
+    .option('--save <bool>', 'Save reports by default: on | off | true | false')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        let defaultEngine: ReviewEngine | null | undefined;
+        if (opts.engine !== undefined) {
+          const val = String(opts.engine).trim().toLowerCase();
+          defaultEngine =
+            val === 'clear' || val === 'auto' || val === 'none'
+              ? null
+              : parseReviewEngineStrict(val);
+        }
+        let saveByDefault: boolean | undefined;
+        if (opts.save !== undefined) {
+          const val = String(opts.save).trim().toLowerCase();
+          if (val === 'on' || val === 'yes' || val === 'true') saveByDefault = true;
+          else if (val === 'off' || val === 'no' || val === 'false') saveByDefault = false;
+          else throw new Error(`Invalid --save value '${opts.save}'. Expected on|off or true|false.`);
+        }
+        const updated = app.review.updatePreferences({
+          ...(defaultEngine !== undefined ? { defaultEngine } : {}),
+          ...(saveByDefault !== undefined ? { saveByDefault } : {}),
+        });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Updated review prefs: defaultEngine=${updated.defaultEngine ?? 'builtin (default)'} saveByDefault=${updated.saveByDefault ? 'on' : 'off'}`)}\n`,
+        );
+      });
+    });
+
+  reviewPrefsCmd
+    .command('reset')
+    .description('Reset review preferences to defaults')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const updated = app.review.resetPreferences();
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green('Reset review preferences to defaults.')}\n`);
       });
     });
 
