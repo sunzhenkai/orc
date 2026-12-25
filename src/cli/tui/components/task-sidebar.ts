@@ -97,6 +97,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   private orderedTasks: readonly BoardTaskRow[] = [];
   private selectedIndex = 0;
   private lastWindowStart = 0;
+  private manualWindowStart: number | undefined;
   private lastViewportCapacity = 0;
   private localSpinnerTick = 0;
   private deleteBlockedHint: string | undefined;
@@ -147,6 +148,29 @@ export class TaskSidebarComponent implements Component, Focusable {
     return this.orderedTasks[this.selectedIndex];
   }
 
+  getWindowStart(): number {
+    return this.lastWindowStart;
+  }
+
+  scrollBy(delta: number): boolean {
+    const count = this.orderedTasks.length;
+    if (count === 0 || delta === 0) return false;
+    if (this.focused) {
+      const next = Math.max(0, Math.min(count - 1, this.selectedIndex + delta));
+      this.manualWindowStart = undefined;
+      if (next === this.selectedIndex) return false;
+      this.selectedIndex = next;
+      return true;
+    }
+    const capacity = Math.max(1, this.lastViewportCapacity || 1);
+    const maxStart = Math.max(0, count - capacity);
+    if (maxStart === 0) return false;
+    const base = this.manualWindowStart ?? this.lastWindowStart;
+    const next = Math.max(0, Math.min(maxStart, base + delta));
+    this.manualWindowStart = next;
+    return next !== base;
+  }
+
   update(next: TaskSidebarState): void {
     const prevSelectedId = this.orderedTasks[this.selectedIndex]?.task.id;
     const prevActiveId = this.state.activeTaskId;
@@ -155,8 +179,14 @@ export class TaskSidebarComponent implements Component, Focusable {
     if (!this.focused) {
       this.deleteBlockedHint = undefined;
     }
+    if (next.activeTaskId !== prevActiveId) {
+      this.manualWindowStart = undefined;
+    }
     if (this.lastWindowStart >= this.orderedTasks.length) {
       this.lastWindowStart = 0;
+    }
+    if (this.manualWindowStart !== undefined && this.manualWindowStart >= this.orderedTasks.length) {
+      this.manualWindowStart = Math.max(0, this.orderedTasks.length - 1);
     }
 
     if (this.orderedTasks.length === 0) {
@@ -212,6 +242,7 @@ export class TaskSidebarComponent implements Component, Focusable {
     const count = this.orderedTasks.length;
     if (matchesKey(data, 'up') || data === 'k') {
       if (count > 0) {
+        this.manualWindowStart = undefined;
         this.selectedIndex = (this.selectedIndex - 1 + count) % count;
         this.onChange();
       }
@@ -219,6 +250,7 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
     if (matchesKey(data, 'down') || data === 'j') {
       if (count > 0) {
+        this.manualWindowStart = undefined;
         this.selectedIndex = (this.selectedIndex + 1) % count;
         this.onChange();
       }
@@ -415,7 +447,14 @@ export class TaskSidebarComponent implements Component, Focusable {
       const maxVisible = Math.max(1, needsCounter ? baseListRows - 1 : baseListRows);
 
       const sel = Math.min(this.selectedIndex, totalCount - 1);
-      const start = Math.max(0, Math.min(sel - Math.floor(maxVisible / 2), totalCount - maxVisible));
+      const maxStart = Math.max(0, totalCount - maxVisible);
+      let start: number;
+      if (this.manualWindowStart !== undefined && !this.focused) {
+        start = Math.max(0, Math.min(this.manualWindowStart, maxStart));
+        this.manualWindowStart = start;
+      } else {
+        start = Math.max(0, Math.min(sel - Math.floor(maxVisible / 2), maxStart));
+      }
       const visible = this.orderedTasks.slice(start, start + maxVisible);
       this.lastWindowStart = start;
       this.lastViewportCapacity = maxVisible;

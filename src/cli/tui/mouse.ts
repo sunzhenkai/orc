@@ -1,9 +1,11 @@
 /**
- * Terminal mouse tracking protocol helpers (SGR 1006 + X10 1000 fallback).
- * Scoped strictly to overlays that opt into mouse wheel scrolling so main-screen
- * native scrollback and click-drag text selection stay untouched.
+ * Terminal alternate-screen and mouse tracking protocol helpers (SGR 1006 + X10 1000 fallback).
+ * Keeps the TUI inside a fixed-height viewport so main-session scrolling never drags the right
+ * Task Sidebar or bottom dock, while routing wheel events by pane and swallowing stray clicks.
  */
 
+export const ENTER_ALT_SCREEN_SEQ = '\x1b[?1049h\x1b[H';
+export const EXIT_ALT_SCREEN_SEQ = '\x1b[?1049l';
 export const ENABLE_MOUSE_TRACKING_SEQ = '\x1b[?1000h\x1b[?1006h';
 export const DISABLE_MOUSE_TRACKING_SEQ = '\x1b[?1006l\x1b[?1000l';
 export const MOUSE_WHEEL_SCROLL_LINES = 3;
