@@ -131,7 +131,7 @@ function feedText(ctrl: OrcTuiController, width = 128): string {
   return ctrl.feed.render(width).map(stripAnsi).join('\n');
 }
 
-describe('Slice 46: Quick Actions Placeholder Cleanup & Multi-Select Dispositions', () => {
+describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Dispositions', () => {
   it('filters useless no-op, deferral, user-self, duplicate-system, and fill-in-the-blank placeholder reply actions while preserving real actions with negation clauses', () => {
     const uselessSamples: ReadonlyArray<{ label: string; prompt: string }> = [
       { label: '暂不推送', prompt: '先不推送，保留本地提交，我稍后再决定' },
