@@ -110,8 +110,17 @@ export class OrcIpcServer {
     return this.configFilePath;
   }
 
-  clearSessionAllowedTiers(): void {
-    this.sessionAllowedTiers.clear();
+  clearSessionAllowedTiers(sessionId?: string): void {
+    if (!sessionId) {
+      this.sessionAllowedTiers.clear();
+      return;
+    }
+    const prefix = `${sessionId}:`;
+    for (const key of this.sessionAllowedTiers) {
+      if (key.startsWith(prefix)) {
+        this.sessionAllowedTiers.delete(key);
+      }
+    }
   }
 
   async start(): Promise<string> {
@@ -274,8 +283,9 @@ export class OrcIpcServer {
       return { allowed: true };
     }
 
-    // tier === 'side_effect' && (permissionMode === 'ask' || Sage exploring/draft write approval)
-    const tierScopeKey = `${scope?.taskId ?? ctx.taskId ?? 'global'}:${tool.tier}`;
+    // tier === 'side_effect' && permissionMode === 'ask' (scoped per task or session so
+    // approving a side-effect tier in Session A never leaks into concurrent Session B)
+    const tierScopeKey = `${scope?.taskId ?? ctx.taskId ?? scope?.sessionId ?? ctx.sessionId ?? 'global'}:${tool.tier}`;
     if (this.sessionAllowedTiers.has(tierScopeKey)) {
       return { allowed: true };
     }

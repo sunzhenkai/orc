@@ -50,6 +50,7 @@ import {
   parseTaskPresetStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
+  parseTaskWorkflowStrict,
   parseVerificationModeStrict,
   type AgentBinding,
   type PermissionMode,
@@ -1250,6 +1251,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('-p, --problem <text>', 'Detailed problem statement (defaults to title)')
     .option('--preset <preset>', 'Task launch preset: ship | shape | fix | epic | research')
+    .option('--workflow <workflow>', 'Task workflow override: orchestrator | sage')
     .option('--tier <tier>', 'Preset tier label & default policy: simple | medium | complex')
     .option('--plan-mode <mode>', 'Plan policy override: none | light | formal')
     .option('--exec-mode <mode>', 'Execution policy override: direct | dag')
@@ -1270,8 +1272,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
         const preset = opts.preset ? parseTaskPresetStrict(String(opts.preset)) : undefined;
+        const workflow = opts.workflow ? parseTaskWorkflowStrict(String(opts.workflow)) : undefined;
         const tier = opts.tier ? parseTaskTierStrict(String(opts.tier)) : undefined;
         const policyPatch: Partial<TaskExecutionPolicy> = {
+          ...(workflow ? { workflow } : {}),
+          ...(workflow === 'sage' && opts.requireExplore === undefined
+            ? { requireExplore: true }
+            : {}),
           ...(opts.planMode ? { planMode: parsePlanModeStrict(String(opts.planMode)) } : {}),
           ...(opts.execMode ? { executionMode: parseExecutionModeStrict(String(opts.execMode)) } : {}),
           ...(opts.verifyMode

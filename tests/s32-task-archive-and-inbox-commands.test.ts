@@ -602,21 +602,12 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       expect(inbox.getSelectedHandoff()?.taskCode).toBe(currentCode);
 
-      // 6. Review Focus #6: While Main Session is busy, `$board archive` inside Inbox warns inline without closing modal
+      // 6. While Main Session is running concurrently, `$board archive` inside Inbox switches straight to 4.Archive non-blockingly!
       term.sendInput('\x1b');
       const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
       await waitFor(() => ctrl.isBusy());
       term.sendInput('\x0e');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
-      const busyInbox = ctrl.getInboxOverlay()!;
-      for (const ch of '$board archive') term.sendInput(ch);
-      term.sendInput('\r');
-      await waitFor(() => busyInbox.getFeedback()?.level === 'warn');
-      expect(ctrl.isInboxOverlayOpen()).toBe(true);
-      busyGate.resolve('main done');
-      await busyPromise;
-
-      // 7. When Main Session is idle, `$board archive` inside Inbox switches straight to 4.Archive!
       for (const ch of '$board archive') term.sendInput(ch);
       term.sendInput('\r');
       await waitFor(() => capturedBoard?.getActiveTab() === 'archive');
@@ -625,6 +616,8 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       const archivePlain = stripAnsi(capturedBoard!.render(120).join('\n'));
       expect(archivePlain).toContain(firstCode);
       expect(archivePlain).toContain(otherCode);
+      busyGate.resolve('main done');
+      await busyPromise;
 
       // 8. Re-open Inbox (1 remaining task) and run `$archive` shorthand -> archives last task and closes Inbox cleanly
       capturedBoard!.handleInput('\x1b');

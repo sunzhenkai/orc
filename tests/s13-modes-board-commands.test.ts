@@ -426,11 +426,13 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(attachedRender).toContain(`${task.code}/S1 [attach]`);
 
       // Also test Board Tasks tab 'Enter' (use/inspect) and 'r' (resume & run) flow
+      // Entering/resuming a Task preserves the user's global workMode ('chat') so Ctrl+X returns cleanly.
       await ctrl.handleSubmit('$board tasks');
       expect(capturedBoard).toBeDefined();
       capturedBoard!.handleInput('\r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(ctrl.getConversationMode()).toBe('orchestrator');
+      expect(ctrl.getConversationMode()).toBe('chat');
+      expect(ctrl.getActiveTask()?.code).toBe(task.code);
       const enteredRender = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(enteredRender).toContain(`Entered task ${task.code}`);
 
@@ -438,7 +440,8 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(capturedBoard).toBeDefined();
       capturedBoard!.handleInput('r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(ctrl.getConversationMode()).toBe('orchestrator');
+      expect(ctrl.getConversationMode()).toBe('chat');
+      expect(ctrl.getActiveTask()?.code).toBe(task.code);
       const resumedRender = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(resumedRender).toContain(`Resumed ${task.code}`);
       await app.backgroundTasks.waitForTasks([task.id]);

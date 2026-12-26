@@ -876,13 +876,8 @@ describe('Slice 52: Dangerous-Action Guard & Sage Mode Hardening', () => {
           activeTaskCode: probeSage.code,
         });
         expect(lastExecReq?.dangerGuard).toBe(true);
-        expect(lastExecReq?.requireWriteApproval?.()).toBe(true);
-
-        // Transition draft -> exploring (still requires write approval) -> running (clears write approval)
-        probeApp.planner.transitionTask(probeSage.id, 'exploring', { actor: 'user' });
-        expect(lastExecReq?.requireWriteApproval?.()).toBe(true);
-        probeApp.planner.transitionTask(probeSage.id, 'running', { actor: 'user' });
-        expect(lastExecReq?.requireWriteApproval?.()).toBe(false);
+        // ADR-0019: mechanical requireWriteApproval is removed in Sage auto mode (DangerGuard remains enforced)
+        expect(lastExecReq?.requireWriteApproval).toBeUndefined();
 
         probeApp.updateUiPreferences({ dangerGuard: false });
         await probeApp.chat.sendMessage({

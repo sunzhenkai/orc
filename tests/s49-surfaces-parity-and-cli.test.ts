@@ -231,9 +231,11 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
           );
         };
 
-        // TUI-only commands produce clear hint without hitting LLM
+        // TUI-only commands produce clear hint without hitting LLM; $switch is now supported in Plain REPL!
         await sendAndWait('$board', "'$board' is TUI-only");
-        await sendAndWait('$switch orchestrator', "'$switch' is TUI-only");
+        await sendAndWait('$switch orchestrator', 'Switched mode → orchestrator');
+        await sendAndWait('$switch sage', 'Switched mode → sage');
+        await sendAndWait('$switch chat', 'Switched mode → chat');
         // Unknown / prefix-colliding commands rejected cleanly without hitting LLM
         await sendAndWait('$premission auto', "Unknown command '$premission'");
         await sendAndWait('$task-typo', "Unknown command '$task-typo'");
@@ -250,7 +252,7 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
 
         const plainCmds = stripAnsi(replOut);
         expect(plainCmds).toContain("'$board' is TUI-only");
-        expect(plainCmds).toContain("'$switch' is TUI-only");
+        expect(plainCmds).toContain('Switched mode → sage');
         expect(plainCmds).toContain("Unknown command '$premission'");
         expect(plainCmds).toContain("Unknown command '$task-typo'");
         expect(plainCmds).toContain('Reasoning effort set to high');
@@ -595,13 +597,14 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       });
       const runPromise = ctrl.run();
 
-      // B14: Pressing Ctrl+K while foreground chat turn is busy emits visible notice instead of silently dropping
+      // Non-blocking multi-session: pressing Ctrl+K while a session is running opens the mode switcher without blocking!
       await ctrl.handleSubmit('$switch chat');
       const fgTurn = ctrl.handleSubmit('HOLD_FG');
       await fgStarted.promise;
-      term.sendInput('\x0b'); // Ctrl+K
-      const busyFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(busyFeed).toContain('Ctrl+K (mode switcher) is unavailable while a turn is running');
+      term.sendInput('\x0b'); // Ctrl+K opens mode switcher overlay
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b'); // Esc closes mode switcher overlay cleanly
+      expect(ctrl.tui.hasOverlay()).toBe(false);
       fgHold.resolve('fg done');
       await fgTurn;
 
