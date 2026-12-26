@@ -253,6 +253,7 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const domain = app.domains.resolve('personal');
 
       // 1. Chat mode with long complex prompt MUST NOT create any task
@@ -355,6 +356,7 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
     const appA = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: bridgeA });
     try {
       seedProvider(appA);
+      appA.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const domain = appA.domains.resolve('personal');
       const orchSes = appA.chat.getOrCreateOrchestratorSession(domain, dir);
 
@@ -524,10 +526,11 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
     expect(overview.task.status).toBe('completed');
     expect(overview.transitions.length).toBeGreaterThanOrEqual(3);
 
-    // 2. TUI Orchestrator mode auto-creates & displays dynamic MissionStrip + Board safely at 84 & 124 cols
+    // 2. TUI Orchestrator mode (with opt-in `$task auto on`) auto-creates & displays dynamic MissionStrip + Board safely at 84 & 124 cols
     const app = createOrcApp({ dbPath, homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(124, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       let capturedBoard: BoardOverlayComponent | undefined;
@@ -615,6 +618,7 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const domain = app.domains.resolve('personal');
       const orchSes = app.chat.getOrCreateOrchestratorSession(domain, dir);
 

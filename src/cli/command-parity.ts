@@ -41,8 +41,6 @@ export interface CommandParityEntry {
 }
 
 export const TUI_ONLY_COMMAND_ALTERNATIVES: Readonly<Record<string, string>> = {
-  switch:
-    'Interactive work-mode switcher is TUI-only (launch `orc` in a TTY without `--plain`). In plain REPL, use `$task use` / `$task exit` to move between chat and task contexts.',
   board:
     'Interactive Mission Board overlay is TUI-only. In plain REPL, use `$task list`, `$task archives`, or `$logs`.',
   sidebar:

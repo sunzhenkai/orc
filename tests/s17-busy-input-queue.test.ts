@@ -594,14 +594,10 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       const turn1 = ctrl.handleSubmit('initial turn');
       await waitFor(() => calls.length === 1);
 
-      // Blocked & unknown commands do not cancel or corrupt busy state
-      await ctrl.handleSubmit('$new');
-      await ctrl.handleSubmit('$clear');
+      // Unknown commands are rejected clearly without disrupting active turn or queuing
       await ctrl.handleSubmit('$premission auto');
 
       const rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
-      expect(rendered).toContain("Cannot run '$new' while busy");
-      expect(rendered).toContain("Cannot run '$clear' while busy");
       expect(rendered).toContain("Unknown command '$premission'");
       expect(ctrl.getQueuedInputs()).toEqual([]);
 

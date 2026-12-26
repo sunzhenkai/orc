@@ -289,6 +289,7 @@ describe('Slice 24: Task Management (abort/delete, cancel, prune, rename) & $tas
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       let activeCard: ApprovalCardComponent | undefined;

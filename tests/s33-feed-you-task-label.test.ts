@@ -283,6 +283,7 @@ describe('S33: You header task id + title badge', () => {
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
         terminal: term,
+        autoSummaryOnFinish: true,
         autoSummaryDebounceMs: 20,
       });
       try {

@@ -406,6 +406,7 @@ describe('Slice 24: Unified Task Status Icons (Green Animated Running, Stuck/App
       let ctrl: OrcTuiController | undefined;
       try {
         seedProvider(app);
+        app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
         const term = new MemoryTerminal(130, 34);
         ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
         void ctrl.run();

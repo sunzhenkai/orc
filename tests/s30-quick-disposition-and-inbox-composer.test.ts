@@ -352,10 +352,12 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
         terminal: term,
+        autoSummaryOnFinish: true,
         autoSummaryDebounceMs: 25,
       });
       try {
@@ -505,6 +507,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(132, 36);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -691,18 +694,19 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         term.sendInput('d');
         expect(app.planner.getTask(targetCodeBeforeDone).status).toBe('completed');
 
-        // 10. Review Focus: when Main Session is busy, `$open` inside Inbox shows inline warning and does NOT close modal!
+        // 10. Non-blocking multi-session: while Main Session is running, `$open` inside Inbox switches straight into the task without interrupting the running session!
         term.sendInput('\x1b'); // Close overlay momentarily to start busy Main turn
         const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const busyOverlay = ctrl.getInboxOverlay()!;
+        const openTargetCode = busyOverlay.getSelectedHandoff()!.taskCode;
         term.sendInput('$open');
         term.sendInput('\r');
-        expect(ctrl.isInboxOverlayOpen()).toBe(true); // MUST stay open!
-        expect(busyOverlay.getFeedback()?.level).toBe('warn');
-        expect(busyOverlay.getFeedback()?.message).toContain('Ctrl+O');
+        expect(ctrl.isInboxOverlayOpen()).toBe(false);
+        expect(ctrl.getActiveTask()?.code).toBe(openTargetCode);
+        term.sendInput('\x18'); // Return cleanly to running Main Session
 
         busyGate.resolve('done');
         await busyPromise;
@@ -998,10 +1002,12 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     appRef = app;
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
         terminal: term,
+        autoSummaryOnFinish: true,
         autoSummaryDebounceMs: 25,
       });
       try {
