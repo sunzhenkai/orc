@@ -68,6 +68,7 @@ export interface CreateTaskOptions {
   readonly title: string;
   readonly problem: string;
   readonly cwd?: string;
+  readonly useWorktree?: boolean;
   readonly preset?: TaskPreset;
   readonly tier?: TaskTier;
   readonly policy?: Partial<TaskExecutionPolicy>;
@@ -146,7 +147,10 @@ export class PlannerService {
       (options.policy
         ? inferTierFromPolicy(resolveTaskPolicy('medium', options.policy))
         : 'medium');
-    const effectivePolicy = resolvedPreset?.policy ?? options.policy;
+    const effectivePolicy: Partial<TaskExecutionPolicy> | undefined =
+      options.useWorktree === false
+        ? { ...(resolvedPreset?.policy ?? options.policy ?? {}), noWorktree: true }
+        : (resolvedPreset?.policy ?? options.policy);
     const effectiveRouteReason = resolvedPreset?.routeReason ?? options.routeReason;
     const permissionMode =
       options.permissionMode ?? options.binding?.permissionMode ?? this.resolveDefaultPermissionMode();
@@ -337,7 +341,8 @@ export class PlannerService {
       patch.requireExplore !== undefined ||
       patch.preset !== undefined ||
       patch.workflow !== undefined ||
-      patch.phaseGate !== undefined;
+      patch.phaseGate !== undefined ||
+      patch.noWorktree !== undefined;
 
     const presetSpec = patch.preset ? getTaskLaunchPreset(patch.preset) : undefined;
     const basePolicy = patch.tier
@@ -364,6 +369,9 @@ export class PlannerService {
             ? 'none'
             : task.policy.phaseGate;
 
+    const nextNoWorktree =
+      patch.noWorktree !== undefined ? patch.noWorktree : task.policy.noWorktree;
+
     const nextPolicy: TaskExecutionPolicy = {
       planMode: nextPlanMode,
       executionMode: nextExecutionMode,
@@ -372,6 +380,7 @@ export class PlannerService {
       ...(nextPreset ? { preset: nextPreset } : {}),
       ...(nextWorkflow && nextWorkflow !== 'orchestrator' ? { workflow: nextWorkflow } : {}),
       ...(rawNextPhaseGate && rawNextPhaseGate !== 'none' ? { phaseGate: rawNextPhaseGate } : {}),
+      ...(nextNoWorktree ? { noWorktree: true } : {}),
     };
     const nextTier: TaskTier =
       patch.tier ??

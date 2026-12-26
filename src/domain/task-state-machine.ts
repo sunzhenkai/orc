@@ -65,6 +65,7 @@ export interface TaskExecutionPolicy {
   readonly preset?: TaskPreset;
   readonly workflow?: TaskWorkflow;
   readonly phaseGate?: TaskPhaseGate;
+  readonly noWorktree?: boolean;
 }
 
 export interface TaskExecutionPolicyPatch {
@@ -76,6 +77,7 @@ export interface TaskExecutionPolicyPatch {
   readonly verificationMode?: TaskVerificationMode;
   readonly requireExplore?: boolean;
   readonly phaseGate?: TaskPhaseGate;
+  readonly noWorktree?: boolean;
 }
 
 export interface TaskTransitionRecord {
@@ -244,6 +246,7 @@ export function resolveTaskPolicy(
   const preset = overrides?.preset ?? base.preset;
   const workflow = overrides?.workflow ?? base.workflow;
   const phaseGate = overrides?.phaseGate ?? base.phaseGate;
+  const noWorktree = overrides?.noWorktree ?? base.noWorktree;
   return {
     planMode,
     executionMode,
@@ -252,6 +255,7 @@ export function resolveTaskPolicy(
     ...(preset ? { preset } : {}),
     ...(workflow && workflow !== 'orchestrator' ? { workflow } : {}),
     ...(phaseGate && phaseGate !== 'none' ? { phaseGate } : {}),
+    ...(noWorktree ? { noWorktree: true } : {}),
   };
 }
 
@@ -275,6 +279,7 @@ export function normalizeStoredTaskPolicy(
     ...(isTaskPreset(obj['preset']) ? { preset: obj['preset'] } : {}),
     ...(rawWorkflow && rawWorkflow !== 'orchestrator' ? { workflow: rawWorkflow } : {}),
     ...(rawPhaseGate && rawPhaseGate !== 'none' ? { phaseGate: rawPhaseGate } : {}),
+    ...(typeof obj['noWorktree'] === 'boolean' ? { noWorktree: obj['noWorktree'] } : {}),
   });
 }
 

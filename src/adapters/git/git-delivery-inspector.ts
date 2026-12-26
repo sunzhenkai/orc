@@ -395,6 +395,8 @@ export function formatRepoDeliveryLine(repo: GitRepoDeliveryStatus): string {
 export async function inspectGitDeliveryState(options: {
   readonly touchedPaths: readonly string[];
   readonly cwd: string;
+  /** Optional explicit Git repo/worktree roots (e.g. a task's bound worktree) to always inspect. */
+  readonly extraRepoRoots?: readonly string[];
 }): Promise<GitDeliverySnapshot> {
   const uniquePaths: string[] = [];
   const seen = new Set<string>();
@@ -407,7 +409,11 @@ export async function inspectGitDeliveryState(options: {
   }
 
   const touchedDisplayPaths = uniquePaths.map((p) => formatDisplayPath(p));
-  if (uniquePaths.length === 0) {
+  const extraRoots = (options.extraRepoRoots ?? [])
+    .map((raw) => expandHomeAndResolve(raw, options.cwd))
+    .filter((p): p is string => Boolean(p));
+
+  if (uniquePaths.length === 0 && extraRoots.length === 0) {
     return {
       touchedPaths: [],
       touchedDisplayPaths: [],
@@ -434,6 +440,21 @@ export async function inspectGitDeliveryState(options: {
     const rel = path.relative(canonicalRoot, absPath);
     if (rel && !rel.startsWith('..')) {
       repoFilesMap.get(canonicalRoot)!.push(rel);
+    }
+  }
+
+  for (const rootCandidate of extraRoots) {
+    try {
+      const st = await fs.stat(rootCandidate);
+      if (!st.isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const enclosing = await findEnclosingGitRoot(rootCandidate);
+    if (!enclosing) continue;
+    const canonicalRoot = path.resolve(enclosing);
+    if (!repoFilesMap.has(canonicalRoot) && repoFilesMap.size < MAX_REPOS_TO_INSPECT) {
+      repoFilesMap.set(canonicalRoot, []);
     }
   }
 
