@@ -1,28 +1,38 @@
-import type { Task } from './types.js';
+import type { WorkSession } from './types.js';
 
-export interface TaskSearchCandidate {
+export interface WorkSessionSearchCandidate {
   readonly id?: string;
   readonly code: string;
   readonly title: string;
-  readonly problem?: string;
+  readonly goal?: string;
   readonly status?: string;
-  readonly tier?: string;
+  readonly style?: string;
 }
 
-export interface TaskSearchMatch<T extends TaskSearchCandidate = Task> {
+export interface WorkSessionSearchMatch<
+  T extends WorkSessionSearchCandidate = WorkSession,
+> {
   readonly item: T;
   readonly score: number;
   readonly exact: boolean;
 }
 
-export type TaskQueryResolution =
-  | { readonly kind: 'exact'; readonly task: Task }
-  | { readonly kind: 'unique'; readonly task: Task; readonly matches: readonly TaskSearchMatch<Task>[] }
-  | { readonly kind: 'ambiguous'; readonly query: string; readonly matches: readonly TaskSearchMatch<Task>[] }
+export type WorkSessionQueryResolution =
+  | { readonly kind: 'exact'; readonly session: WorkSession }
+  | {
+      readonly kind: 'unique';
+      readonly session: WorkSession;
+      readonly matches: readonly WorkSessionSearchMatch<WorkSession>[];
+    }
+  | {
+      readonly kind: 'ambiguous';
+      readonly query: string;
+      readonly matches: readonly WorkSessionSearchMatch<WorkSession>[];
+    }
   | { readonly kind: 'none'; readonly query: string };
 
 function isClosedStatus(status?: string): boolean {
-  return status === 'completed' || status === 'cancelled';
+  return status === 'done' || status === 'cancelled';
 }
 
 function compactNormalized(text: string): string {
@@ -51,13 +61,63 @@ function scoreSubsequence(haystack: string, needle: string): number {
 }
 
 /**
- * Scores a single task candidate against a user fuzzy search query.
- * Supports exact code/id, compact code (`p2` -> `P-2`), title/problem substring,
- * multi-token CJK/English queries (`lnv 磁盘`), and fuzzy subsequence matching.
- * Returns `null` when the candidate does not match.
+ * Extracts a concise single-line title from a user prompt (stripping clipboard image paths and
+ * leading boilerplate).
  */
-export function scoreTaskCandidate(
-  candidate: TaskSearchCandidate,
+export function extractSuggestedSessionTitle(rawInput: string, maxLen = 64): string {
+  const cleaned = rawInput
+    .replace(/\/tmp\/[^\s]+/gu, ' ')
+    .replace(/```[\s\S]*?```/gu, ' ')
+    .replace(/[ \t\f\v]+/gu, ' ')
+    .trim();
+  const firstClause =
+    cleaned
+      .split(/\r?\n|[。！？;；]/u)
+      .map((s) => s.trim())
+      .find((s) => s.length > 0) ??
+    cleaned ??
+    'New Session';
+  const stripped = firstClause
+    .replace(/^(?:请帮我|帮我|麻烦|请你|please\s+|can you\s+|help me\s+)/iu, '')
+    .trim();
+  const base = stripped || firstClause || 'New Session';
+  if (base.length <= maxLen) return base;
+  return `${base.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+/**
+ * Finds work session codes (e.g. `S-35`, `P-12`, `W-3`) referenced inside arbitrary text,
+ * using ASCII boundaries so codes embedded inside CJK sentences match accurately.
+ */
+export function findReferencedSessionCodes(
+  text: string,
+  candidateCodes: readonly string[],
+): string[] {
+  if (!text || candidateCodes.length === 0) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const code of candidateCodes) {
+    const clean = code.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    const re = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, 'iu');
+    if (re.test(text)) {
+      seen.add(key);
+      found.push(clean);
+    }
+  }
+  return found;
+}
+
+/**
+ * Scores a single work session candidate against a user fuzzy search query.
+ * Supports exact code/id (`S-35`, `P-12`), compact code (`s35` -> `S-35`, `p2` -> `P-2`),
+ * title/goal substring, multi-token CJK/English queries, and fuzzy subsequence matching.
+ */
+export function scoreWorkSessionCandidate(
+  candidate: WorkSessionSearchCandidate,
   rawQuery: string,
 ): { readonly score: number; readonly exact: boolean } | null {
   const query = rawQuery.trim();
@@ -71,9 +131,9 @@ export function scoreTaskCandidate(
   const codeCompact = compactNormalized(codeLower);
   const idLower = candidate.id?.toLowerCase() ?? '';
   const titleLower = candidate.title.toLowerCase();
-  const problemLower = candidate.problem?.toLowerCase() ?? '';
+  const goalLower = candidate.goal?.toLowerCase() ?? '';
   const statusLower = candidate.status?.toLowerCase() ?? '';
-  const tierLower = candidate.tier?.toLowerCase() ?? '';
+  const styleLower = candidate.style?.toLowerCase() ?? '';
 
   const openBonus = isClosedStatus(candidate.status) ? 0 : 40;
 
@@ -82,12 +142,12 @@ export function scoreTaskCandidate(
     return { score: 10000, exact: true };
   }
 
-  // 2. Compact code exact match (e.g. `p2` -> `P-2`)
+  // 2. Compact code exact match (`s35` -> `S-35`, `p2` -> `P-2`)
   if (qCompact && codeCompact === qCompact) {
     return { score: 9000 + openBonus, exact: false };
   }
 
-  // 3. Code prefix match (e.g. `p-1` or `p1` matching `P-10`)
+  // 3. Code prefix match
   if (codeLower.startsWith(q) || (qCompact && codeCompact.startsWith(qCompact))) {
     const lengthPenalty = Math.min(200, Math.abs(codeCompact.length - qCompact.length) * 15);
     return { score: 8000 - lengthPenalty + openBonus, exact: false };
@@ -105,11 +165,11 @@ export function scoreTaskCandidate(
     return { score: 6000 - Math.min(400, titleIdx * 3) + openBonus, exact: false };
   }
 
-  // 5. Multi-token match (space-separated tokens, all must match across metadata)
+  // 5. Multi-token match
   const tokens = q.split(/\s+/u).filter(Boolean);
   if (tokens.length > 1) {
     const primaryText = `${codeLower} ${codeCompact} ${titleLower}`;
-    const fullText = `${primaryText} ${problemLower} ${statusLower} ${tierLower}`;
+    const fullText = `${primaryText} ${goalLower} ${statusLower} ${styleLower}`;
     const allInPrimary = tokens.every((tok) => {
       const tokCompact = compactNormalized(tok);
       return (
@@ -136,13 +196,13 @@ export function scoreTaskCandidate(
     }
   }
 
-  // 6. Problem substring match
-  const probIdx = problemLower.indexOf(q);
-  if (probIdx >= 0) {
-    return { score: 3500 - Math.min(400, probIdx) + openBonus, exact: false };
+  // 6. Goal substring match
+  const goalIdx = goalLower.indexOf(q);
+  if (goalIdx >= 0) {
+    return { score: 3500 - Math.min(400, goalIdx) + openBonus, exact: false };
   }
 
-  // 7. Subsequence fuzzy match on code + title (e.g. `mbp清理` or `oa2`)
+  // 7. Subsequence fuzzy match on code + title
   if (qCompact) {
     const codeTitleCompact = compactNormalized(`${codeLower}${titleLower}`);
     const subseq = scoreSubsequence(codeTitleCompact, qCompact);
@@ -151,24 +211,21 @@ export function scoreTaskCandidate(
     }
   }
 
-  // 8. Status or tier match (e.g. `paused`, `running`, `complex`)
-  if ((statusLower && statusLower.includes(q)) || (tierLower && tierLower.includes(q))) {
+  // 8. Status or style match
+  if ((statusLower && statusLower.includes(q)) || (styleLower && styleLower.includes(q))) {
     return { score: 1000 + openBonus, exact: false };
   }
 
   return null;
 }
 
-/**
- * Filters and ranks task candidates by fuzzy relevance (open tasks prioritized on ties).
- */
-export function searchTaskCandidates<T extends TaskSearchCandidate>(
+export function searchWorkSessionCandidates<T extends WorkSessionSearchCandidate>(
   candidates: readonly T[],
   rawQuery: string,
-): TaskSearchMatch<T>[] {
-  const scored: Array<{ readonly match: TaskSearchMatch<T>; readonly order: number }> = [];
+): WorkSessionSearchMatch<T>[] {
+  const scored: Array<{ readonly match: WorkSessionSearchMatch<T>; readonly order: number }> = [];
   candidates.forEach((item, order) => {
-    const res = scoreTaskCandidate(item, rawQuery);
+    const res = scoreWorkSessionCandidate(item, rawQuery);
     if (res) {
       scored.push({
         match: { item, score: res.score, exact: res.exact },
@@ -180,34 +237,27 @@ export function searchTaskCandidates<T extends TaskSearchCandidate>(
   return scored.map((entry) => entry.match);
 }
 
-/**
- * Resolves a user query against a list of tasks into exact / unique / ambiguous / none.
- */
-export function resolveTaskQueryFromList(
-  tasks: readonly Task[],
+export function resolveWorkSessionQueryFromList(
+  sessions: readonly WorkSession[],
   rawQuery: string,
-): TaskQueryResolution {
+): WorkSessionQueryResolution {
   const query = rawQuery.trim();
   if (!query) {
     return { kind: 'none', query };
   }
-  const matches = searchTaskCandidates(tasks, query);
+  const matches = searchWorkSessionCandidates(sessions, query);
   if (matches.length === 0) {
     return { kind: 'none', query };
   }
   const top = matches[0]!;
   if (top.exact) {
-    return { kind: 'exact', task: top.item };
+    return { kind: 'exact', session: top.item };
   }
-  // Unique compact code match (e.g. `p2` matching `P-2` even if another task mentions `p2` in problem)
-  if (
-    top.score >= 9000 &&
-    (matches.length === 1 || matches[1]!.score < 9000)
-  ) {
-    return { kind: 'unique', task: top.item, matches: [top] };
+  if (top.score >= 9000 && (matches.length === 1 || matches[1]!.score < 9000)) {
+    return { kind: 'unique', session: top.item, matches: [top] };
   }
   if (matches.length === 1) {
-    return { kind: 'unique', task: top.item, matches };
+    return { kind: 'unique', session: top.item, matches };
   }
   return { kind: 'ambiguous', query, matches };
 }

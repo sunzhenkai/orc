@@ -1,4 +1,4 @@
-import type { Subtask } from './types.js';
+import type { SessionTask } from './types.js';
 
 export interface DagNodeInput {
   readonly key: string;
@@ -12,21 +12,21 @@ export interface DagValidationResult {
 }
 
 /**
- * Validates subtask DAG integrity: unique keys, existing dependency refs, and no cycles.
+ * Validates session task DAG integrity: unique keys, existing dependency refs, and no cycles.
  * Returns a deterministic topological execution order when valid.
  */
-export function validateSubtaskDag(nodes: readonly DagNodeInput[]): DagValidationResult {
+export function validateSessionTaskDag(nodes: readonly DagNodeInput[]): DagValidationResult {
   const errors: string[] = [];
   const keySet = new Set<string>();
 
   for (const node of nodes) {
     const key = node.key.trim();
     if (!key) {
-      errors.push('Subtask key cannot be empty');
+      errors.push('Task key cannot be empty');
       continue;
     }
     if (keySet.has(key)) {
-      errors.push(`Duplicate subtask key '${key}'`);
+      errors.push(`Duplicate task key '${key}'`);
     }
     keySet.add(key);
   }
@@ -46,11 +46,11 @@ export function validateSubtaskDag(nodes: readonly DagNodeInput[]): DagValidatio
       const dep = rawDep.trim();
       if (!dep) continue;
       if (dep === key) {
-        errors.push(`Subtask '${key}' cannot depend on itself`);
+        errors.push(`Task '${key}' cannot depend on itself`);
         continue;
       }
       if (!keySet.has(dep)) {
-        errors.push(`Subtask '${key}' depends on unknown subtask '${dep}'`);
+        errors.push(`Task '${key}' depends on unknown task '${dep}'`);
         continue;
       }
       if (seenDeps.has(dep)) continue;
@@ -88,7 +88,7 @@ export function validateSubtaskDag(nodes: readonly DagNodeInput[]): DagValidatio
     const stuck = [...keySet].filter((k) => !order.includes(k));
     return {
       valid: false,
-      errors: [`Cycle detected among subtasks: ${stuck.join(', ')}`],
+      errors: [`Cycle detected among tasks: ${stuck.join(', ')}`],
       order: [],
     };
   }
@@ -97,29 +97,35 @@ export function validateSubtaskDag(nodes: readonly DagNodeInput[]): DagValidatio
 }
 
 /**
- * Returns subtasks that are currently runnable (status is pending or ready,
- * and every upstream dependency is completed or skipped).
+ * Returns executable session tasks that are currently runnable (have a key, status is pending,
+ * and every upstream dependency is done or skipped).
  */
-export function getRunnableSubtasks(subtasks: readonly Subtask[]): Subtask[] {
-  const byKey = new Map(subtasks.map((s) => [s.key, s]));
-  return subtasks.filter((subtask) => {
-    if (subtask.status !== 'pending' && subtask.status !== 'ready') {
+export function getRunnableSessionTasks(tasks: readonly SessionTask[]): SessionTask[] {
+  const byKey = new Map<string, SessionTask>();
+  for (const task of tasks) {
+    if (task.key) byKey.set(task.key, task);
+  }
+  return tasks.filter((task) => {
+    if (!task.key || task.status !== 'pending') {
       return false;
     }
-    return subtask.dependsOn.every((depKey) => {
+    return task.dependsOn.every((depKey) => {
       const dep = byKey.get(depKey);
-      return dep !== undefined && (dep.status === 'completed' || dep.status === 'skipped');
+      return dep !== undefined && (dep.status === 'done' || dep.status === 'skipped');
     });
   });
 }
 
-export function isSubtaskBlockedByFailure(
-  subtask: Subtask,
-  allSubtasks: readonly Subtask[],
+export function isSessionTaskBlockedByFailure(
+  task: SessionTask,
+  allTasks: readonly SessionTask[],
 ): boolean {
-  const byKey = new Map(allSubtasks.map((s) => [s.key, s]));
+  const byKey = new Map<string, SessionTask>();
+  for (const item of allTasks) {
+    if (item.key) byKey.set(item.key, item);
+  }
   const visited = new Set<string>();
-  const stack = [...subtask.dependsOn];
+  const stack = [...task.dependsOn];
   while (stack.length > 0) {
     const depKey = stack.pop()!;
     if (visited.has(depKey)) continue;

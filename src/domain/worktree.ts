@@ -1,34 +1,34 @@
-import type { Task, TaskExecutionPolicy } from './types.js';
+import type { WorkSession, WorkSessionPolicy } from './types.js';
 
-export const TASK_WORKTREE_STATUSES = ['active', 'cleaned', 'missing'] as const;
-export type TaskWorktreeStatus = (typeof TASK_WORKTREE_STATUSES)[number];
+export const WORKTREE_STATUSES = ['active', 'cleaned', 'missing'] as const;
+export type WorktreeStatus = (typeof WORKTREE_STATUSES)[number];
 
-export interface TaskWorktreeInfo {
+export interface WorktreeInfo {
   /** Original working directory before worktree isolation (repo root or subdirectory inside it). */
   readonly sourceCwd: string;
   /** Primary Git repository root (main checkout, never a linked worktree). */
   readonly repoRoot: string;
-  /** Linked Git worktree root directory (e.g. `<repoRoot>/.worktrees/p-12-fix-markdown`). */
+  /** Linked Git worktree root directory (e.g. `<repoRoot>/.worktrees/s-35-fix-markdown`). */
   readonly worktreePath: string;
   /** Effective execution cwd inside the worktree (preserves relative subdirectory when applicable). */
   readonly worktreeCwd: string;
-  /** Dedicated task Git branch name (e.g. `task/p-12-fix-markdown`). */
+  /** Dedicated session Git branch name (e.g. `session/s-35-fix-markdown`). */
   readonly branch: string;
   /** Base branch name at creation time (or `HEAD` when detached). */
   readonly baseBranch: string;
   /** Base commit SHA at creation time. */
   readonly baseCommit: string;
   /** Lifecycle status of this worktree binding. */
-  readonly status: TaskWorktreeStatus;
+  readonly status: WorktreeStatus;
   readonly createdAt: string;
   readonly cleanedAt?: string;
 }
 
-export function isTaskWorktreeStatus(value: unknown): value is TaskWorktreeStatus {
-  return typeof value === 'string' && (TASK_WORKTREE_STATUSES as readonly string[]).includes(value);
+export function isWorktreeStatus(value: unknown): value is WorktreeStatus {
+  return typeof value === 'string' && (WORKTREE_STATUSES as readonly string[]).includes(value);
 }
 
-export function normalizeStoredTaskWorktree(raw: unknown): TaskWorktreeInfo | undefined {
+export function normalizeStoredWorktree(raw: unknown): WorktreeInfo | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
   const sourceCwd = typeof rec['sourceCwd'] === 'string' ? rec['sourceCwd'].trim() : '';
@@ -44,7 +44,7 @@ export function normalizeStoredTaskWorktree(raw: unknown): TaskWorktreeInfo | un
       ? rec['baseBranch'].trim()
       : 'HEAD';
   const baseCommit = typeof rec['baseCommit'] === 'string' ? rec['baseCommit'].trim() : '';
-  const status: TaskWorktreeStatus = isTaskWorktreeStatus(rec['status']) ? rec['status'] : 'active';
+  const status: WorktreeStatus = isWorktreeStatus(rec['status']) ? rec['status'] : 'active';
   const createdAt =
     typeof rec['createdAt'] === 'string' && rec['createdAt'].trim()
       ? rec['createdAt'].trim()
@@ -72,10 +72,6 @@ export function normalizeStoredTaskWorktree(raw: unknown): TaskWorktreeInfo | un
   };
 }
 
-/**
- * Parses `ORC_WORKTREE` environment override (`1|on|true|yes` vs `0|off|false|no`).
- * Returns `undefined` when unset or unrecognized so saved `UiPreferences.useWorktree` applies.
- */
 export function parseWorktreeEnvFlag(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean | undefined {
@@ -92,10 +88,6 @@ export function parseWorktreeEnvFlag(
   return undefined;
 }
 
-/**
- * Produces a safe ASCII kebab-case slug suitable for directory names and Git branch refs.
- * Returns empty string when the input contains no ASCII alphanumeric tokens.
- */
 export function slugifyWorktreeSegment(raw: string, maxLen = 32): string {
   const normalized = raw
     .normalize('NFKD')
@@ -109,22 +101,22 @@ export function slugifyWorktreeSegment(raw: string, maxLen = 32): string {
   return normalized.slice(0, maxLen).replace(/-+$/gu, '');
 }
 
-export interface TaskWorktreeNamePair {
+export interface WorktreeNamePair {
   readonly dirName: string;
   readonly branchName: string;
 }
 
 /**
- * Builds deterministic, Git-ref-safe directory and branch names for a task worktree:
- * - dirName: `<code-lower>-<slug>` (or `<code-lower>` if title has no ASCII tokens)
- * - branchName: `task/<dirName>`
+ * Builds deterministic, Git-ref-safe directory and branch names for a work session worktree:
+ * - dirName: `<code-lower>-<slug>`
+ * - branchName: `session/<dirName>`
  */
-export function buildTaskWorktreeNames(
-  taskCode: string,
+export function buildSessionWorktreeNames(
+  sessionCode: string,
   title: string,
   options?: { readonly suffix?: string; readonly repoLabel?: string },
-): TaskWorktreeNamePair {
-  const codeSlug = slugifyWorktreeSegment(taskCode, 16) || 'task';
+): WorktreeNamePair {
+  const codeSlug = slugifyWorktreeSegment(sessionCode, 16) || 'session';
   const titleSlug = slugifyWorktreeSegment(title, 28);
   const repoSlug = options?.repoLabel ? slugifyWorktreeSegment(options.repoLabel, 18) : '';
   const suffixSlug = options?.suffix ? slugifyWorktreeSegment(options.suffix, 12) : '';
@@ -137,7 +129,7 @@ export function buildTaskWorktreeNames(
   const dirName = parts.join('-').replace(/\.lock$/iu, '-wt').slice(0, 64).replace(/-+$/gu, '');
   return {
     dirName,
-    branchName: `task/${dirName}`,
+    branchName: `session/${dirName}`,
   };
 }
 
@@ -156,16 +148,23 @@ export function sanitizeCustomBranchName(rawBranch: string): string {
   return cleaned;
 }
 
+const CODING_PRESETS = new Set(['ship', 'fix', 'shape', 'epic']);
+
 /**
- * Decides whether a task should automatically provision an isolated git worktree.
- * Explicit per-call override wins; otherwise follows default enabled state and skips
- * purely read-only tasks (`phaseGate === 'readonly_only'`).
+ * Decides whether a work session should automatically provision an isolated git worktree on start.
+ * Follows the on-demand worktree policy (D-4):
+ * - Explicit per-call override (`--worktree` / `--no-worktree`) always wins.
+ * - `noWorktree`, `readonly_only`, or `$research` never auto-provision.
+ * - Coding presets (`$ship`, `$fix`, `$shape`, `$epic`) or `requireWorktree` (e.g. Main pre-write
+ *   auto-offload) auto-provision when `defaultEnabled` is true.
+ * - Generic/readonly-budget sessions stay worktree-free until coding starts (`session_prepare_worktree`).
  */
 export function shouldAutoProvisionWorktree(
-  policy: Pick<TaskExecutionPolicy, 'phaseGate' | 'preset' | 'noWorktree'> | undefined,
+  policy: Pick<WorkSessionPolicy, 'phaseGate' | 'preset' | 'noWorktree'> | undefined,
   options: {
     readonly defaultEnabled: boolean;
     readonly explicitOverride?: boolean;
+    readonly requireWorktree?: boolean;
   },
 ): boolean {
   if (options.explicitOverride !== undefined) {
@@ -180,57 +179,52 @@ export function shouldAutoProvisionWorktree(
   if (policy?.phaseGate === 'readonly_only' || policy?.preset === 'research') {
     return false;
   }
-  return true;
+  if (options.requireWorktree) {
+    return true;
+  }
+  if (policy?.preset && CODING_PRESETS.has(policy.preset)) {
+    return true;
+  }
+  return false;
 }
 
-export function formatWorktreeShortBadge(worktree?: TaskWorktreeInfo): string | undefined {
+export function formatWorktreeShortBadge(worktree?: WorktreeInfo): string | undefined {
   if (!worktree || worktree.status !== 'active') return undefined;
   return `⎇ ${worktree.branch}`;
 }
 
 export interface WorktreeDirectiveOptions {
-  readonly task?: Pick<Task, 'code' | 'cwd' | 'policy' | 'worktree'>;
+  readonly session?: Pick<WorkSession, 'code' | 'cwd' | 'policy' | 'worktree'>;
   readonly autoWorktreeEnabled: boolean;
 }
 
-/**
- * Shared prompt directive instructing Orchestrator / Sage / Preset agents to honor
- * orc's default Git worktree isolation and never propose editing directly on main/master.
- */
 export function buildWorktreePolicyLines(options: WorktreeDirectiveOptions): readonly string[] {
-  const { task, autoWorktreeEnabled } = options;
-  const activeWt = task?.worktree?.status === 'active' ? task.worktree : undefined;
+  const { session, autoWorktreeEnabled } = options;
+  const activeWt = session?.worktree?.status === 'active' ? session.worktree : undefined;
 
   if (activeWt) {
     return [
-      '- **Git Worktree Isolation (ACTIVE — default isolation bound to this task)**:',
-      `  - This task is ALREADY isolated in a dedicated Git worktree: \`${activeWt.worktreeCwd}\` (worktree root \`${activeWt.worktreePath}\`, branch \`${activeWt.branch}\`, base \`${activeWt.baseBranch}\`${activeWt.baseCommit ? `@${activeWt.baseCommit.slice(0, 7)}` : ''}, main repo \`${activeWt.repoRoot}\`).`,
-      '  - All reads, edits, builds, and tests for this task run inside this worktree — completely isolated from any uncommitted changes on the user’s main checkout. **NEVER** propose editing directly in the main `main`/`master` checkout or overlaying on top of the user’s uncommitted changes unless the user explicitly opts out.',
-      '  - During delivery wrap-up, commit inside this worktree on `' +
-        activeWt.branch +
-        '`, and after user confirmation merge into `' +
-        activeWt.baseBranch +
-        '` in `' +
-        activeWt.repoRoot +
-        '` and remove the clean worktree/branch via `orch_cleanup_worktree` (never force-remove a dirty or unmerged worktree without explicit confirmation).',
+      '- **Git Worktree Isolation (ACTIVE — bound to this work session)**:',
+      `  - This work session is ALREADY isolated in a dedicated Git worktree: \`${activeWt.worktreeCwd}\` (worktree root \`${activeWt.worktreePath}\`, branch \`${activeWt.branch}\`, base \`${activeWt.baseBranch}\`${activeWt.baseCommit ? `@${activeWt.baseCommit.slice(0, 7)}` : ''}, main repo \`${activeWt.repoRoot}\`).`,
+      '  - All reads, edits, builds, and tests run inside this worktree — completely isolated from the user’s main checkout. **NEVER** propose editing directly in the main `main`/`master` checkout unless the user explicitly opts out.',
+      `  - During delivery wrap-up, commit inside this worktree on \`${activeWt.branch}\`, and after user confirmation merge into \`${activeWt.baseBranch}\` in \`${activeWt.repoRoot}\` and remove the clean worktree/branch via \`session_cleanup_worktree\`.`,
     ];
   }
 
   if (!autoWorktreeEnabled) {
     return [
-      '- **Git Worktree Policy**: Automatic worktree creation is currently disabled (`useWorktree=off`). You can still isolate risky changes on demand via `orch_prepare_worktree` or ask the user before modifying a dirty main checkout.',
+      '- **Git Worktree Policy**: Automatic worktree creation is currently disabled (`useWorktree=off`). You can still isolate risky changes on demand via `session_prepare_worktree` or ask the user before modifying a dirty main checkout.',
     ];
   }
 
-  if (task?.policy.phaseGate === 'readonly_only' || task?.policy.preset === 'research') {
+  if (session?.policy.phaseGate === 'readonly_only' || session?.policy.preset === 'research') {
     return [
-      '- **Git Worktree Policy**: Read-only research tasks skip worktree creation. If unlocked for code edits later, call `orch_prepare_worktree` before writing repository files.',
+      '- **Git Worktree Policy**: Read-only research sessions skip worktree creation. If unlocked for code edits later, call `session_prepare_worktree` before writing repository files.',
     ];
   }
 
   return [
-    '- **Git Worktree Isolation (default-on policy)**:',
-    '  - `orc` isolates Git code tasks inside `.worktrees/` by default (`orc init` prepares `.worktrees/`). When working in a multi-repo workspace (where the workspace root is not itself a single Git repo) or before editing any target Git repository without an active worktree, call `orch_prepare_worktree` (passing `targetRepoCwd` when targeting a sub-repo) BEFORE editing files.',
-    '  - **NEVER** recommend editing directly on the main `main`/`master` checkout (especially when it has existing uncommitted changes) as the `[1] (推荐)` option — default to an isolated worktree unless the user explicitly asks to work in-place.',
+    '- **Git Worktree Isolation (on-demand policy)**:',
+    '  - This work session currently has no linked worktree yet. Before editing any target Git repository, call `session_prepare_worktree` (passing `targetRepoCwd` in multi-repo workspaces) to isolate changes cleanly rather than editing directly on `main`/`master`.',
   ];
 }
