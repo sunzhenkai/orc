@@ -738,6 +738,15 @@ function isEndedHandoffState(handoff: TaskHandoffView): boolean {
  * whose persisted actions omitted contextual replies, and ended handoffs lacking `archive`.
  */
 export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly TaskQuickAction[] {
+  if (handoff.taskId.startsWith('session:')) {
+    return handoff.quickActions && handoff.quickActions.length > 0
+      ? handoff.quickActions
+      : [
+          { id: 'open', kind: 'inspect', label: '切回会话', recommended: true },
+          { id: 'ack', kind: 'dismiss', label: '标已读' },
+        ];
+  }
+
   const recoverFromSummary = (preferFollowUpOnly: boolean): TaskQuickAction[] => {
     if (handoff.followUpHint?.trim()) {
       const fromHint = extractReplyQuickActionsFromText(handoff.followUpHint);

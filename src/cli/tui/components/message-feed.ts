@@ -107,6 +107,14 @@ export interface AddNoticeOptions {
   readonly transient?: boolean;
 }
 
+export interface LiveStreamAttachmentView {
+  readonly userInput: string;
+  readonly attachedFiles?: readonly string[];
+  readonly activatedSkills?: readonly string[];
+  readonly taskRefs?: readonly FeedTaskRef[];
+  readonly stream: BackgroundTaskLiveStream;
+}
+
 export type FeedItem = UserFeedItem | AssistantFeedItem | ShellFeedItem | NoticeFeedItem;
 
 const mdTheme = buildMarkdownTheme();
@@ -299,7 +307,7 @@ export class MessageFeedComponent implements Component {
    * post-turn handoff finalization) if ChatService has already stored it.
    */
   attachBackgroundLiveView(
-    liveView: BackgroundTaskLiveView,
+    liveView: BackgroundTaskLiveView | LiveStreamAttachmentView,
     mode: TrackMode,
     options?: { readonly forceUserMessage?: boolean },
   ): AssistantFeedItem {
@@ -381,11 +389,13 @@ export class MessageFeedComponent implements Component {
       }
     }
     if (!alreadyHasUser && liveView.userInput.trim()) {
+      const taskRefs = 'taskRefs' in liveView ? liveView.taskRefs : undefined;
       this.addUserMessage(
         liveView.userInput,
         mode,
         liveView.attachedFiles,
         liveView.activatedSkills,
+        taskRefs,
       );
     }
 
@@ -952,6 +962,26 @@ export class MessageFeedComponent implements Component {
       for (const tool of item.tools) {
         if (!tool.id.startsWith('seat:')) continue;
         renderToolCard(tool);
+      }
+      const hiddenTools = item.tools.filter((t) => !t.id.startsWith('seat:'));
+      if (hiddenTools.length > 0) {
+        const runningCount = hiddenTools.filter((t) => t.status === 'running').length;
+        const errCount = hiddenTools.filter((t) => t.status === 'error').length;
+        const doneCount = hiddenTools.length - runningCount;
+        const icon =
+          runningCount > 0 ? palette.warn('▸') : errCount > 0 ? palette.err('▲') : palette.ok('✓');
+        const summaryText =
+          runningCount > 0
+            ? `处理中 · 已完成 ${doneCount}/${hiddenTools.length} 步`
+            : errCount > 0
+              ? `已执行 ${hiddenTools.length} 步（${errCount} 项异常）`
+              : `已完成 ${hiddenTools.length} 步操作`;
+        lines.push(
+          fitWidth(
+            `    ${icon} ${palette.muted(summaryText)} ${palette.subtle('· Ctrl+O 展开明细')}`,
+            width,
+          ),
+        );
       }
     } else {
       renderTransitionNotes((n) => n.afterToolCount <= 0);

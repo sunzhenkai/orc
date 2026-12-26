@@ -362,6 +362,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       try {
@@ -507,6 +508,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       try {
@@ -535,7 +537,9 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         term.sendInput('\r');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
         expect(ctrl.isBusy()).toBe(true);
-        expect(ctrl.getQueuedInputs()).toEqual(['$digest all']);
+        expect(ctrl.getQueuedInputs()).toHaveLength(1);
+        expect(ctrl.getQueuedInputs()[0]).toContain('P-1');
+        expect(ctrl.getQueuedInputs()[0]).toContain('P-2');
 
         // Release foreground turn -> queued `$digest all` drains automatically!
         busyMainGate.resolve('主会话当前讨论已回复。');
@@ -764,6 +768,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,

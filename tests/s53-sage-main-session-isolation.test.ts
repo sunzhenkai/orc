@@ -87,6 +87,16 @@ class Deferred<T> {
   }
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 function stripAnsi(text: string): string {
   // eslint-disable-next-line no-control-regex
   return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
@@ -212,48 +222,20 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
     }
   });
 
-  it('keeps Sage Main Session non-blocking when dispatching P-33-like prompts and cleanly hands off mid-turn escalation to background without locking Ctrl+R/Ctrl+X', async () => {
-    const dir = await makeTempDir('orc-s53-handoff-');
-    const p1Gate = new Deferred<string>();
-    const p2Gate = new Deferred<string>();
-    const mainSessionIdBox = { id: '' };
+  it('runs Sage sessions directly and concurrently without regex hijacking or locking Ctrl+R/Ctrl+X/Ctrl+K', async () => {
+    const dir = await makeTempDir('orc-s53-concurrent-sage-');
+    const ses1Gate = new Deferred<string>();
+    const ses2Gate = new Deferred<string>();
     const seenSessionIdsByPrompt: Array<{ input: string; sessionId: string }> = [];
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       seenSessionIdsByPrompt.push({ input: req.input, sessionId: req.sessionId });
-
-      // Scenario A: exact screenshot prompt -> should go straight to background on task session
       if (req.input.includes('星门笔记的目录展开/折叠自动调整')) {
-        const text = await p1Gate.promise;
-        return { text };
+        return { text: await ses1Gate.promise };
       }
-
-      // Scenario B: ambiguous prompt that slips past intake into main session, then triggers in-turn escalation
-      if (req.input.includes('opaque-escalation-probe')) {
-        if (req.sessionId === mainSessionIdBox.id) {
-          const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
-          const ctx = {
-            runId: 'r_esc',
-            sessionId: req.sessionId,
-            signal: req.signal ?? new AbortController().signal,
-          };
-          await tools.get('todo_set_tree')!.execute(
-            {
-              nodes: [
-                { id: '1', title: '摸底布局文件', status: 'in_progress' },
-                { id: '2', title: '修复溢出样式', status: 'pending' },
-              ],
-            },
-            ctx,
-          );
-          // Escalation aborts the foreground signal immediately
-          expect(req.signal?.aborted).toBe(true);
-          throw new Error('Aborted by main-deck handoff');
-        }
-        const text = await p2Gate.promise;
-        return { text };
+      if (req.input.includes('并发第二个 Sage 会话')) {
+        return { text: await ses2Gate.promise };
       }
-
       return { text: '主会话正常应答。' };
     });
 
@@ -271,68 +253,44 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
 
       await ctrl.handleSubmit('$switch sage');
       const domain = app.domains.resolve('personal');
-      const sageMainSes = app.chat.getOrCreateSageSession(domain, dir);
-      mainSessionIdBox.id = sageMainSes.id;
+      const sageSes1 = app.chat.getOrCreateSageSession(domain, dir);
 
-      // 1. Submit exact screenshot prompt -> dispatches immediately to background, main stays free
-      await ctrl.handleSubmit(
+      // 1. Submit long prompt on Sage session 1 -> runs directly in Sage session (no forced regex Task creation)
+      const turn1 = ctrl.handleSubmit(
         'hela app : 星门笔记的目录展开/折叠自动调整显示内容区域宽度，现在展开目录有内容需要水平滚动',
       );
-      const p1 = app.planner.listTasks('personal')[0]!;
-      expect(p1.policy.workflow).toBe('sage');
-      expect(p1.policy.requireExplore).toBe(true);
-      expect(p1.status).toBe('exploring');
+      await waitFor(() => app.sessionRunner.isSessionRunning(sageSes1.id));
+      expect(app.planner.listTasks('personal')).toHaveLength(0);
       expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(app.store.getSession(sageMainSes.id)?.taskId).toBeUndefined();
 
-      // Main session is NOT blocked: Ctrl+R -> Enter switches into P-1 cleanly, Ctrl+X returns to Sage main
-      term.sendInput('\x12'); // Ctrl+R
-      expect(ctrl.isTaskSidebarFocused()).toBe(true);
-      term.sendInput('\r'); // Enter focused task
-      expect(ctrl.getActiveTask()?.id).toBe(p1.id);
-      const switchedScreen = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(switchedScreen).not.toContain('Cannot switch task while a turn is running');
-      term.sendInput('\x18'); // Ctrl+X -> back to Sage Main Session
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(ctrl.getConversationMode()).toBe('sage');
+      // 2. Non-blocking: open a second concurrent Sage session while Session 1 is still streaming!
+      await ctrl.handleSubmit('$new 第二个会话');
+      const sageSes2 = app.chat.listSageSessions('personal').find((s) => s.id !== sageSes1.id)!;
+      expect(sageSes2).toBeDefined();
 
-      // 2. Submit ambiguous prompt that enters main session and escalates mid-turn -> cleanly hands off to background
-      await ctrl.handleSubmit('opaque-escalation-probe');
-      const tasksAfterEsc = app.planner.listTasks('personal');
-      expect(tasksAfterEsc).toHaveLength(2);
-      const p2 = tasksAfterEsc.find((t) => t.id !== p1.id)!;
-      expect(p2.policy.workflow).toBe('sage');
-      expect(p2.status).toBe('exploring'); // NOT 'paused'
-      expect(app.backgroundTasks.isTaskRunning(p2.id)).toBe(true);
-      // Main session stayed completely free and un-hijacked
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(app.store.getSession(sageMainSes.id)?.taskId).toBeUndefined();
+      const turn2 = ctrl.handleSubmit('并发第二个 Sage 会话');
+      await waitFor(() => app.sessionRunner.isSessionRunning(sageSes2.id));
+      expect(app.sessionRunner.getRunningCount()).toBe(2);
 
-      // Main session DB must NOT contain ugly cancel progress banner
-      const mainMessages = app.chat.listMessages(sageMainSes.id);
-      expect(mainMessages.some((m) => m.content.includes('[中断前进度'))).toBe(false);
-      expect(mainMessages.some((m) => m.content.includes(`已将任务转入后台独立执行：${p2.code}`))).toBe(true);
+      // 3. Finish Session 1 while viewing Session 2 -> global session notice arrives without blocking!
+      ses1Gate.resolve('已完成星门笔记布局摸底并修复容器宽度。');
+      await turn1;
+      expect(app.notifications.getSessionNotice(sageSes1.id)).toBeDefined();
 
-      // Main feed must NOT duplicate the user prompt or show a cancelled assistant card
-      const mainFeedItems = ctrl.feed.getItems();
-      const userCount = mainFeedItems.filter(
-        (i) => i.kind === 'user' && i.text.includes('opaque-escalation-probe'),
-      ).length;
-      expect(userCount).toBe(1);
+      // 4. Finish Session 2 cleanly
+      ses2Gate.resolve('第二个 Sage 会话已完成。');
+      await turn2;
 
-      // Finish both background tasks cleanly
-      p1Gate.resolve('已完成星门笔记布局只读摸底。\n- [1] (推荐) 修复容器宽度');
-      p2Gate.resolve('已完成后台摸底。\n- [1] (推荐) 实施修复');
-      await app.backgroundTasks.waitForTasks([p1.id, p2.id]);
-      expect(app.store.getTaskById(p1.id)?.status).toBe('exploring');
-      expect(app.store.getTaskById(p2.id)?.status).toBe('exploring');
-
-      // Confirm P-2 actually executed on its isolated task session (not only main session)
       expect(
         seenSessionIdsByPrompt.some(
           (entry) =>
-            entry.input.includes('opaque-escalation-probe') &&
-            entry.sessionId === p2.orchestratorSessionId,
+            entry.input.includes('星门笔记') && entry.sessionId === sageSes1.id,
+        ),
+      ).toBe(true);
+      expect(
+        seenSessionIdsByPrompt.some(
+          (entry) =>
+            entry.input.includes('并发第二个') && entry.sessionId === sageSes2.id,
         ),
       ).toBe(true);
     } finally {
@@ -341,9 +299,8 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
     }
   });
 
-  it('prevents orch_create_task on Main Session (in-process & ACP IPC) from hijacking focus and auto-hands-off inline work without duplicating tasks', async () => {
+  it('supports explicit orch_create_task + orch_dispatch_task and prevents ACP IPC orch_create_task from hijacking focus', async () => {
     const dir = await makeTempDir('orc-s53-create-main-');
-    const bgGate = new Deferred<string>();
     const mainSessionIdBox = { id: '' };
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
@@ -354,51 +311,6 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
         signal: req.signal ?? new AbortController().signal,
       };
 
-      // Case A: agent creates task and replies briefly -> main session keeps focus
-      if (req.input.includes('probe_alpha_1') && req.sessionId === mainSessionIdBox.id) {
-        const res = await tools.get('orch_create_task')!.execute(
-          { title: 'Standalone Created Task', problem: 'Only created, not started inline' },
-          ctx,
-        );
-        const parsed = JSON.parse(res.content);
-        expect(parsed.ok).toBe(true);
-        expect(parsed.mainDeckHint).toContain('orch_dispatch_task');
-        return { text: `已创建任务 ${parsed.task.code}。` };
-      }
-
-      // Case B: agent creates task AND starts reading files inline -> auto-hands-off SAME task to background
-      if (req.input.includes('probe_beta_2')) {
-        if (req.sessionId === mainSessionIdBox.id) {
-          await tools.get('orch_create_task')!.execute(
-            { title: 'Created Then Worked Inline', problem: 'Agent forgot orch_dispatch_task' },
-            ctx,
-          );
-          await req.onEvent?.({
-            type: 'tool.started',
-            runId: 'r_create',
-            sequence: 1,
-            timestamp: new Date().toISOString(),
-            toolCallId: 'tc_r1',
-            toolName: 'read_file',
-            title: 'a.ts',
-          });
-          await req.onEvent?.({
-            type: 'tool.started',
-            runId: 'r_create',
-            sequence: 2,
-            timestamp: new Date().toISOString(),
-            toolCallId: 'tc_r2',
-            toolName: 'read_file',
-            title: 'b.ts',
-          });
-          expect(req.signal?.aborted).toBe(true);
-          throw new Error('Aborted by main-deck handoff');
-        }
-        const text = await bgGate.promise;
-        return { text };
-      }
-
-      // Case C: agent creates task AND properly calls orch_dispatch_task -> no double dispatch or handoff abort
       if (req.input.includes('probe_gamma_3') && req.sessionId === mainSessionIdBox.id) {
         const createRes = await tools.get('orch_create_task')!.execute(
           { title: 'Created And Dispatched', problem: 'Properly dispatched' },
@@ -433,31 +345,14 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
       const sageMainSes = app.chat.getOrCreateSageSession(domain, dir);
       mainSessionIdBox.id = sageMainSes.id;
 
-      // Case A
-      await ctrl.handleSubmit('probe_alpha_1');
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(app.store.getSession(sageMainSes.id)?.taskId).toBeUndefined();
-      expect(app.planner.listTasks('personal')).toHaveLength(1);
-
-      // Case B: inline work after orch_create_task hands off SAME task (no duplicate task)
-      await ctrl.handleSubmit('probe_beta_2');
-      const tasksAfterB = app.planner.listTasks('personal');
-      expect(tasksAfterB).toHaveLength(2);
-      const taskB = tasksAfterB.find((t) => t.title === 'Created Then Worked Inline')!;
-      expect(app.backgroundTasks.isTaskRunning(taskB.id)).toBe(true);
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(app.store.getSession(sageMainSes.id)?.taskId).toBeUndefined();
-      bgGate.resolve('任务 B 在后台会话完成只读摸底。');
-      await app.backgroundTasks.waitForTasks([taskB.id]);
-
-      // Case C: orch_create_task + orch_dispatch_task works cleanly without double dispatch
       await ctrl.handleSubmit('probe_gamma_3');
-      expect(ctrl.getActiveTask()).toBeUndefined();
       const taskC = app.planner.listTasks('personal').find((t) => t.title === 'Created And Dispatched')!;
       await app.backgroundTasks.waitForTasks([taskC.id]);
       expect(app.store.getTaskById(taskC.id)?.policy.workflow).toBe('sage');
 
-      // Case D: ACP MCP IPC call to orch_create_task from Main Session (no task headers) must NOT hijack focus
+      // Return to Sage main session, then call ACP MCP IPC orch_create_task (no task headers) -> must NOT hijack focus
+      term.sendInput('\x18');
+      expect(ctrl.getActiveTask()).toBeUndefined();
       const ensureIpc = (ctrl as unknown as { ensureIpcServer: () => Promise<OrcIpcServer> }).ensureIpcServer;
       const ipc = await ensureIpc.call(ctrl);
       const ipcResp = await fetch(`${ipc.url}/tools/call`, {
@@ -489,7 +384,7 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
     }
   });
 
-  it('separates Sage main-session dispatch prompt from task-session prompt', async () => {
+  it('builds distinct agent-driven Sage prompt with autonomous session guidance and wrap-up discipline', async () => {
     const dir = await makeTempDir('orc-s53-sage-prompt-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
@@ -502,9 +397,9 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
         cwd: dir,
         permissionMode: 'auto',
       });
-      expect(mainBundle.systemPrompt).toContain('Main Session Dispatch Discipline');
+      expect(mainBundle.systemPrompt).toContain('Agent-Driven Session Autonomy');
       expect(mainBundle.systemPrompt).toContain('orch_dispatch_task');
-      expect(mainBundle.systemPrompt).toContain('Never run multi-step codebase exploration');
+      expect(mainBundle.systemPrompt).toContain('orch_record_wrapup');
 
       const task = app.planner.createTask({
         domainSlug: domain.slug,
@@ -524,7 +419,7 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
         permissionMode: 'auto',
       });
       expect(taskBundle.systemPrompt).not.toContain('You are currently on the **Sage Main Session**');
-      expect(taskBundle.systemPrompt).toContain('Five-Stage Adaptive Execution Loop');
+      expect(taskBundle.systemPrompt).toContain('Adaptive End-to-End Execution Loop');
       expect(taskBundle.systemPrompt).toContain('orch_dispatch_task');
     } finally {
       await app.close();

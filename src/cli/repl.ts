@@ -244,6 +244,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
   let replIpcServer: OrcIpcServer | undefined;
   app.syncActiveLocale(options.language);
+  const currentReplMode = (): 'chat' | 'orchestrator' | 'sage' => {
+    if (activeTask) {
+      return activeTask.policy.workflow === 'sage' ? 'sage' : 'orchestrator';
+    }
+    if (chatSession.kind === 'sage') return 'sage';
+    if (chatSession.kind === 'orchestrator') return 'orchestrator';
+    return 'chat';
+  };
   const currentReplCwd = () => activeTask?.cwd ?? chatSession.cwd;
   const syncReplPrefsFromApp = () => {
     const prefs = app.getUiPreferences();
@@ -279,11 +287,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       } catch {
         // leave unconfigured label
       }
-      const activeMode = activeTask
-        ? activeTask.policy.workflow === 'sage'
-          ? 'sage'
-          : 'orchestrator'
-        : 'chat';
+      const activeMode = currentReplMode();
       return {
         workMode: activeMode,
         conversationMode: activeMode,
@@ -329,11 +333,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       replIpcServer = new OrcIpcServer({
         registry: app.plugins,
         getContext: () => ({
-          mode: activeTask
-            ? activeTask.policy.workflow === 'sage'
-              ? 'sage'
-              : 'orchestrator'
-            : 'chat',
+          mode: currentReplMode(),
           domainId: domain.id,
           domainSlug: domain.slug,
           sessionId: currentSessionId(),
@@ -347,12 +347,6 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         }),
         onAskPermission: () => onAskPermission,
         getDangerGuard: () => app.getUiPreferences().dangerGuard,
-        requireWriteApproval: () =>
-          Boolean(
-            activeTask &&
-              activeTask.policy.workflow === 'sage' &&
-              (activeTask.status === 'exploring' || activeTask.status === 'draft'),
-          ),
       });
     }
     if (!replIpcServer.url) {
@@ -465,9 +459,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     process.stdout.write(
       [
         fmt.bold(t('repl.help.secDomain')),
+        '  $switch [chat|orchestrator|sage]              Switch work mode (Chat / Orchestrator / Sage)',
         '  $domain [list|use <slug>|new <slug> <name>]   Manage & switch domains',
-        '  $session [list|use <id>|new [title]]          List, resume, or start chat sessions (aliases: $sessions, $use)',
-        '  $new [title]                                  New general chat session',
+        '  $session [list|all|use <id>|new [title]]      List, resume, or start sessions (aliases: $sessions, $use)',
+        '  $new [title]                                  New session in current mode',
         '  $promote [title]                              Promote current chat into a structured task',
         '',
         fmt.bold(t('repl.help.secTask')),
@@ -582,6 +577,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         : app.chat.sendMessage({
             sessionId: activeTask ? activeTask.orchestratorSessionId : chatSession.id,
             input: promptText,
+            agentMode: currentReplMode(),
             ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
             permissionMode,
             reasoningEffort,
@@ -921,17 +917,74 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               continue;
             }
 
-            case 'new': {
-              const title = rest || undefined;
+            case 'switch': {
+              const target = rest.toLowerCase();
+              const order = ['chat', 'orchestrator', 'sage'] as const;
+              let nextMode: 'chat' | 'orchestrator' | 'sage';
+              if (!target) {
+                const cur = currentReplMode();
+                nextMode = order[(order.indexOf(cur) + 1) % order.length]!;
+              } else if (target === 'chat') {
+                nextMode = 'chat';
+              } else if (target === 'orchestrator' || target === 'orch' || target === 'task') {
+                nextMode = 'orchestrator';
+              } else if (target === 'sage') {
+                nextMode = 'sage';
+              } else {
+                process.stdout.write(
+                  `${fmt.yellow('Usage: $switch [chat | orchestrator | sage]')}\n\n`,
+                );
+                continue;
+              }
               activeTask = undefined;
               attachedSubtask = undefined;
-              chatSession = app.chat.createChatSession({
-                domainSlug: domain.slug,
-                ...(title ? { title } : {}),
-                ...(bindingOverride ? { binding: bindingOverride } : {}),
-                ...(options.cwd ? { cwd: options.cwd } : {}),
-              });
-              process.stdout.write(`${fmt.green(`Started new chat session ${chatSession.id}`)}\n\n`);
+              chatSession =
+                nextMode === 'sage'
+                  ? app.chat.getOrCreateSageSession(domain, options.cwd)
+                  : nextMode === 'orchestrator'
+                    ? app.chat.getOrCreateOrchestratorSession(domain, options.cwd)
+                    : app.chat.getOrCreateLatestChatSession(domain, options.cwd);
+              app.updateUiPreferences({ workMode: nextMode });
+              process.stdout.write(
+                `${fmt.green(`Switched mode → ${nextMode}`)} (session ${chatSession.id}: ${chatSession.title})\n\n`,
+              );
+              continue;
+            }
+
+            case 'new': {
+              const title = rest || undefined;
+              const kind =
+                chatSession.kind === 'sage'
+                  ? 'sage'
+                  : chatSession.kind === 'orchestrator'
+                    ? 'orchestrator'
+                    : 'chat';
+              activeTask = undefined;
+              attachedSubtask = undefined;
+              chatSession =
+                kind === 'sage'
+                  ? app.chat.createSageSession({
+                      domainSlug: domain.slug,
+                      ...(title ? { title } : {}),
+                      ...(bindingOverride ? { binding: bindingOverride } : {}),
+                      ...(options.cwd ? { cwd: options.cwd } : {}),
+                    })
+                  : kind === 'orchestrator'
+                    ? app.chat.createOrchestratorSession({
+                        domainSlug: domain.slug,
+                        ...(title ? { title } : {}),
+                        ...(bindingOverride ? { binding: bindingOverride } : {}),
+                        ...(options.cwd ? { cwd: options.cwd } : {}),
+                      })
+                    : app.chat.createChatSession({
+                        domainSlug: domain.slug,
+                        ...(title ? { title } : {}),
+                        ...(bindingOverride ? { binding: bindingOverride } : {}),
+                        ...(options.cwd ? { cwd: options.cwd } : {}),
+                      });
+              process.stdout.write(
+                `${fmt.green(`Started new ${kind} session ${chatSession.id}`)}\n\n`,
+              );
               continue;
             }
 
@@ -951,15 +1004,27 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   : cmdName === 'sessions'
                     ? ''
                     : tokens.slice(1).join(' ').trim();
-              if (sub === 'list' || sub === 'ls') {
-                const sessions = app.chat.listChatSessions(domain.slug);
+              if (sub === 'list' || sub === 'ls' || sub === 'all') {
+                const showAll = sub === 'all' || arg === '--all';
+                const sessions = showAll
+                  ? [
+                      ...app.chat.listSageSessions(domain.slug),
+                      ...app.chat.listOrchestratorSessions(domain.slug),
+                      ...app.chat.listChatSessions(domain.slug),
+                    ].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+                  : chatSession.kind === 'sage'
+                    ? app.chat.listSageSessions(domain.slug)
+                    : chatSession.kind === 'orchestrator'
+                      ? app.chat.listOrchestratorSessions(domain.slug)
+                      : app.chat.listChatSessions(domain.slug);
                 process.stdout.write(
                   `${renderTable(
-                    ['Current', 'ID', 'Title', 'Agent', 'Updated'],
+                    ['Current', 'Mode', 'ID', 'Title', 'Agent', 'Updated'],
                     sessions.map((s) => [
                       !activeTask && s.id === chatSession.id ? '*' : '',
+                      s.kind,
                       s.id,
-                      s.title.slice(0, 42),
+                      s.title.slice(0, 40),
                       formatBinding(s.binding),
                       s.updatedAt.slice(0, 19),
                     ]),
@@ -969,24 +1034,52 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 chatSession = app.chat.getSession(arg);
                 activeTask = undefined;
                 attachedSubtask = undefined;
+                if (
+                  chatSession.kind === 'sage' ||
+                  chatSession.kind === 'orchestrator' ||
+                  chatSession.kind === 'chat'
+                ) {
+                  app.updateUiPreferences({ workMode: chatSession.kind });
+                }
                 process.stdout.write(
-                  `${fmt.green(`Resumed session ${chatSession.id}`)} (${chatSession.title})\n\n`,
+                  `${fmt.green(`Resumed ${chatSession.kind} session ${chatSession.id}`)} (${chatSession.title})\n\n`,
                 );
               } else if (sub === 'new') {
+                const kind =
+                  chatSession.kind === 'sage'
+                    ? 'sage'
+                    : chatSession.kind === 'orchestrator'
+                      ? 'orchestrator'
+                      : 'chat';
                 activeTask = undefined;
                 attachedSubtask = undefined;
-                chatSession = app.chat.createChatSession({
-                  domainSlug: domain.slug,
-                  ...(arg ? { title: arg } : {}),
-                  ...(bindingOverride ? { binding: bindingOverride } : {}),
-                  ...(options.cwd ? { cwd: options.cwd } : {}),
-                });
+                chatSession =
+                  kind === 'sage'
+                    ? app.chat.createSageSession({
+                        domainSlug: domain.slug,
+                        ...(arg ? { title: arg } : {}),
+                        ...(bindingOverride ? { binding: bindingOverride } : {}),
+                        ...(options.cwd ? { cwd: options.cwd } : {}),
+                      })
+                    : kind === 'orchestrator'
+                      ? app.chat.createOrchestratorSession({
+                          domainSlug: domain.slug,
+                          ...(arg ? { title: arg } : {}),
+                          ...(bindingOverride ? { binding: bindingOverride } : {}),
+                          ...(options.cwd ? { cwd: options.cwd } : {}),
+                        })
+                      : app.chat.createChatSession({
+                          domainSlug: domain.slug,
+                          ...(arg ? { title: arg } : {}),
+                          ...(bindingOverride ? { binding: bindingOverride } : {}),
+                          ...(options.cwd ? { cwd: options.cwd } : {}),
+                        });
                 process.stdout.write(
-                  `${fmt.green(`Started new chat session ${chatSession.id}`)}\n\n`,
+                  `${fmt.green(`Started new ${kind} session ${chatSession.id}`)}\n\n`,
                 );
               } else {
                 process.stdout.write(
-                  `${fmt.yellow('Usage: $session [list | use <session-id> | new [title]]')}\n\n`,
+                  `${fmt.yellow('Usage: $session [list | all | use <session-id> | new [title]]')}\n\n`,
                 );
               }
               continue;

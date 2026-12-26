@@ -406,16 +406,15 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       term2.sendInput('\x14');
       expect(ctrl2.isTaskSidebarVisible()).toBe(true);
 
-      // Ctrl+R focuses sidebar while busy, but Enter refuses to switch mid-turn
+      // Ctrl+R focuses sidebar while a session is running, and numeric jump '1' switches tasks non-blockingly!
       term2.sendInput('\x12');
       expect(ctrl2.isTaskSidebarFocused()).toBe(true);
-      term2.sendInput('\r');
-      expect(ctrl2.getActiveTask()).toBeUndefined();
-      expect(stripAnsi(ctrl2.feed.render(90).join('\n'))).toContain(
-        'Cannot switch task while a turn is running',
-      );
-      term2.sendInput('\x1b'); // Esc returns focus to composer
+      term2.sendInput('1');
+      expect(ctrl2.getActiveTask()).toBeDefined();
       expect(ctrl2.isTaskSidebarFocused()).toBe(false);
+      // Ctrl+X returns cleanly to the running session
+      term2.sendInput('\x18');
+      expect(ctrl2.getActiveTask()).toBeUndefined();
 
       gate.resolve('done');
       await busyTurn;
@@ -538,8 +537,9 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       const promotedTask = ctrl.getActiveTask()!;
       expect(promotedTask.permissionMode).toBe('auto');
 
-      // Auto-created long-horizon task in Orchestrator dispatches in background (does not hijack focus) and inherits 'auto'
+      // Auto-created long-horizon task in Orchestrator (opt-in via `$task auto on`) dispatches in background and inherits 'auto'
       await ctrl.handleSubmit('$task exit');
+      await ctrl.handleSubmit('$task auto on');
       await ctrl.handleSubmit(
         '请帮我分步骤重构整个订单结算模块：先调研现有表结构，再设计状态机与并发控制方案，最后补齐回归测试并验证。',
       );

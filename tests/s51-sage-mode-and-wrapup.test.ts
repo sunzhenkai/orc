@@ -494,8 +494,8 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       const wideDeckRender = stripAnsi(ctrl.tui.render(140).join('\n'));
       expect(wideDeckRender).toContain('SAGE');
 
-      // Submit a task request on Sage deck -> auto-dispatches background task with workflow='sage' & exploring first
-      await ctrl.handleSubmit('重构支付重试模块并补齐单测');
+      // Submit an explicit Sage background task -> workflow='sage' & exploring first (plain prompts run directly in Sage session without regex hijacking)
+      await ctrl.handleSubmit('$task bg --workflow sage 重构支付重试模块 :: 重构支付重试模块并补齐单测');
       const tasks = app1.planner.listTasks('personal');
       expect(tasks).toHaveLength(1);
       const sageTask = tasks[0]!;
@@ -668,8 +668,8 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       expect(collapsedMainFeed).not.toContain('run_command');
       expect(collapsedMainFeed).not.toContain('ls -la src/');
 
-      // Dispatch a Sage task, then enter it -> task session DOES show tool logs
-      await ctrl.handleSubmit('排查星门笔记宽度问题');
+      // Dispatch an explicit Sage task, then enter it -> task session DOES show tool logs
+      await ctrl.handleSubmit('$task bg --workflow sage 排查星门笔记宽度问题 :: 排查星门笔记宽度问题');
       const sageTask = app.planner.listTasks('personal')[0]!;
       await app.backgroundTasks.waitForTasks([sageTask.id]);
 
@@ -682,14 +682,14 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       expect(sageTaskFeed).toContain('run_command');
       expect(sageTaskFeed).toContain('ls -la src/');
 
-      // Returning to Sage main via Ctrl+X re-enables main-session tool hiding
+      // Returning to Sage main via Ctrl+X re-enables Sage main-session tool hiding
       term.sendInput('\x18');
       expect(ctrl.getActiveTask()).toBeUndefined();
       expect(ctrl.feed.getHideToolLogs()).toBe(true);
 
-      // Orchestrator main session also hides tool logs by default, while entering an Orchestrator task shows them
+      // Orchestrator is human-driven & transparent: shows full tool cards by default (both main session and tasks)
       await ctrl.handleSubmit('$switch orchestrator');
-      expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      expect(ctrl.feed.getHideToolLogs()).toBe(false);
       const orchMainAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
       orchMainAst.tools.push({
         id: 'tc_orch_main',
@@ -700,7 +700,7 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       });
       orchMainAst.text = '主会话回复。';
       orchMainAst.status = 'done';
-      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('run_command');
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('run_command');
 
       const orchTask = app.planner.createTask({
         domainSlug: 'personal',

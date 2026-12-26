@@ -575,6 +575,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(136, 36);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,

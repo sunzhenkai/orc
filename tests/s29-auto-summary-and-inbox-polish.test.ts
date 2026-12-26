@@ -167,10 +167,12 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
         terminal: term,
+        autoSummaryOnFinish: true,
         autoSummaryDebounceMs: 25,
       });
       try {
@@ -289,10 +291,12 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
         terminal: term,
+        autoSummaryOnFinish: true,
         autoSummaryDebounceMs: 40,
       });
       try {

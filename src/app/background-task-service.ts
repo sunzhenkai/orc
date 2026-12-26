@@ -337,7 +337,7 @@ function compactSummary(text: string | undefined, maxLen = 220): string {
   return `${clean.slice(0, maxLen - 3)}...`;
 }
 
-function makeFreshStream(agentLabel: string): BackgroundTaskLiveStream {
+export function makeFreshLiveStream(agentLabel: string): BackgroundTaskLiveStream {
   return {
     agentLabel,
     thinking: '',
@@ -348,6 +348,10 @@ function makeFreshStream(agentLabel: string): BackgroundTaskLiveStream {
     warnings: [],
     status: 'streaming',
   };
+}
+
+function makeFreshStream(agentLabel: string): BackgroundTaskLiveStream {
+  return makeFreshLiveStream(agentLabel);
 }
 
 function wrapBackgroundProcessControl(
