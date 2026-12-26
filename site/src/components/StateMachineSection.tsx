@@ -7,8 +7,8 @@ export default function StateMachineSection({ t, data }: SectionProps) {
   return (
     <section id="engine">
       <div className="wrap">
-        <div className="kicker">03 / {t('任务引擎', 'Task engine')}</div>
-        <h2>{t('选择任务的执行方式', 'Pick a workflow')}</h2>
+        <div className="kicker">03 / {t('工作会话引擎', 'WorkSession engine')}</div>
+        <h2>{t('7 态精简流转与启动预设', '7-state lifecycle & presets')}</h2>
         <div className="modes">
           {data.TASK_PRESETS.map((item, i) => (
             <button key={item.id} aria-pressed={index === i} onClick={() => setIndex(i)}>
