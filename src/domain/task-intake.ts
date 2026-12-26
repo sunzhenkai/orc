@@ -59,9 +59,9 @@ const PURE_CONVERSATION_EXACT = new Set([
 const READONLY_ROLE_PREFIX = /^@(?:explorer|oracle|council)\b/iu;
 
 const PURE_QA_PATTERNS: readonly RegExp[] = [
-  /^(?:解释|说明|介绍|讲讲|讲解|聊聊|总结|什么是|什么叫|为何|为什么|怎么看|如何理解|查看|列出|看看|检查一下|有没有|是不是|能否解释)/u,
+  /^(?:解释|说明|介绍|讲讲|讲解|聊聊|总结|什么是|什么叫|为何|为什么|怎么看|如何理解|查看|列出|看看|看下|看一下|检查一下|有没有|是不是|能否解释)/u,
   /^(?:explain|what\s+is|what\s+are|why\s+does|why\s+is|how\s+does|how\s+do|describe|summarize|list|show\s+me|tell\s+me|check\s+if)\b/iu,
-  /(?:干嘛的|干什么的|做什么的|是什么意思|怎么工作的|有什么区别|有哪些)[？?。!！\s]*$/u,
+  /(?:干嘛的|干什么的|做什么的|是什么意思|怎么工作的|有什么区别|有哪些(?:不合理(?:的地方)?|问题)?|不合理(?:的地方)?|有什么问题|哪里不对|怎么回事)[？?。!！\s]*$/u,
 ];
 
 const ZH_DELIVERY_ACTION_RE =
@@ -118,6 +118,30 @@ export function extractSuggestedTaskTitle(rawInput: string): string {
   const candidate = cleaned || firstLine || 'Orchestrated Task';
   if (candidate.length <= 60) return candidate;
   return `${candidate.slice(0, 57).trimEnd()}...`;
+}
+
+function stripLongQuotedSpans(text: string): string {
+  const stripIfLong = (match: string, inner: string): string =>
+    inner.length >= 20 || inner.includes('\n') ? ' ' : match;
+
+  return text
+    .replace(/```[\s\S]*?```/gu, ' ')
+    .replace(/‘([\s\S]*?)’/gu, stripIfLong)
+    .replace(/“([\s\S]*?)”/gu, stripIfLong)
+    .replace(/「([\s\S]*?)」/gu, stripIfLong)
+    .replace(/『([\s\S]*?)』/gu, stripIfLong)
+    .replace(/"([^"\n]{20,}|[\s\S]*?\n[\s\S]*?)"/gu, ' ')
+    .replace(/(?<![A-Za-z0-9_])'([^'\n]{20,}|[\s\S]*?\n[\s\S]*?)'(?![A-Za-z0-9_])/gu, ' ');
+}
+
+function resolveIntakeScoringText(text: string): string {
+  const withoutQuotes = stripLongQuotedSpans(text);
+  const meaningfulOuter = withoutQuotes.replace(/[：:，,；;。！？!?\s]+/gu, ' ').trim();
+  const normalizedFull = text.replace(/[：:，,；;。！？!?\s]+/gu, ' ').trim();
+  if (meaningfulOuter.length < 6 || meaningfulOuter === normalizedFull) {
+    return text;
+  }
+  return withoutQuotes.replace(/[ \t]+/gu, ' ').trim();
 }
 
 function countDeliveryMatches(text: string): number {
@@ -238,11 +262,12 @@ export function assessOrchestratorInput(
     };
   }
 
-  const actionVerbCount = countDeliveryMatches(text);
+  const scoringText = resolveIntakeScoringText(text);
+  const actionVerbCount = countDeliveryMatches(scoringText);
   const hasDeliveryAction = actionVerbCount > 0;
-  const hasDeliverableArtifact = DELIVERABLE_ARTIFACT_RE.test(text);
-  const isPureQa = PURE_QA_PATTERNS.some((re) => re.test(text));
-  const needsExplore = EXPLORE_SIGNALS.some((re) => re.test(text));
+  const hasDeliverableArtifact = DELIVERABLE_ARTIFACT_RE.test(scoringText);
+  const isPureQa = PURE_QA_PATTERNS.some((re) => re.test(scoringText));
+  const needsExplore = EXPLORE_SIGNALS.some((re) => re.test(scoringText));
 
   if (isPureQa && !hasDeliveryAction) {
     return {
@@ -272,7 +297,7 @@ export function assessOrchestratorInput(
     score += 1;
   }
 
-  const multiClause = hasMultiClauseStructure(text);
+  const multiClause = hasMultiClauseStructure(scoringText);
   if (multiClause) {
     signals.push('multi_step_structure');
     score += 3;
@@ -280,7 +305,7 @@ export function assessOrchestratorInput(
 
   const matchedComplex: string[] = [];
   for (const item of COMPLEX_SIGNALS) {
-    if (item.re.test(text)) {
+    if (item.re.test(scoringText)) {
       matchedComplex.push(item.id);
       signals.push(`complex:${item.id}`);
     }
@@ -289,7 +314,7 @@ export function assessOrchestratorInput(
 
   const matchedMedium: string[] = [];
   for (const item of MEDIUM_SIGNALS) {
-    if (item.re.test(text)) {
+    if (item.re.test(scoringText)) {
       matchedMedium.push(item.id);
       signals.push(`medium:${item.id}`);
     }
@@ -301,10 +326,10 @@ export function assessOrchestratorInput(
     score += 1;
   }
 
-  if (text.length >= 80) {
+  if (scoringText.length >= 80) {
     signals.push('detailed_spec');
     score += 2;
-  } else if (text.length >= 42) {
+  } else if (scoringText.length >= 42) {
     signals.push('moderate_detail');
     score += 1;
   }
@@ -375,7 +400,7 @@ export function assessOrchestratorInput(
     multiClause ||
     matchedMedium.length >= 1 ||
     matchedComplex.length >= 1 ||
-    (actionVerbCount >= 2 && text.length >= 24) ||
+    (actionVerbCount >= 2 && scoringText.length >= 24) ||
     score >= 5;
 
   if (wantsMedium) {

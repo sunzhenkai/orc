@@ -153,7 +153,7 @@ export class PlannerService {
     return this.store.createTask({
       domainId: domain.id,
       domainSlug: domain.slug,
-      title: options.title.trim(),
+      title: options.title.replace(/\s+/gu, ' ').trim(),
       problem: options.problem.trim(),
       cwd,
       tier,
