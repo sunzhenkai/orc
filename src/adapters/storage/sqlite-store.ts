@@ -4,14 +4,24 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { HarnessKind, HarnessUsage } from 'harnix';
 import {
-  DEFAULT_TASK_TIER,
+  DEFAULT_UI_PREFERENCES,
+  DEFAULT_WORK_SESSION_POLICY,
+  SESSION_QUICK_ACTION_KINDS,
+  WRAPUP_FOLLOWUP_CATEGORIES,
+  WRAPUP_FOLLOWUP_PRIORITIES,
+  WRAPUP_FOLLOWUP_STATUSES,
+  clampMainOffloadElapsedMs,
+  clampMainOffloadSteps,
+  isMainReasoningEffort,
+  mapLegacyTaskStatusToWorkSessionStatus,
   normalizePermissionMode,
-  normalizeStoredTaskPolicy,
-  normalizeStoredTaskWorktree,
-  normalizeTaskTier,
-  resolveTaskPolicy,
-  TASK_TIER_PRESETS,
+  normalizeSessionStyle,
+  normalizeSessionTaskStatus,
+  normalizeStoredWorkSessionPolicy,
+  normalizeStoredWorktree,
+  resolveWorkSessionPolicy,
   type AgentBinding,
+  type BoardTab,
   type CouncilRunPayload,
   type CreateDomainInput,
   type Domain,
@@ -27,40 +37,34 @@ import {
   type RunEventRecord,
   type RunRecord,
   type Session,
+  type SessionArchiveFilter,
+  type SessionCheckpoint,
+  type SessionHandoffDeliveryState,
+  type SessionHandoffOutcome,
+  type SessionHandoffSummarySource,
+  type SessionHandoffView,
   type SessionKind,
+  type SessionPlan,
+  type SessionPlanStatus,
+  type SessionQuickAction,
+  type SessionQuickActionKind,
+  type SessionTask,
+  type SessionTaskScopeType,
+  type SessionTaskStatus,
+  type SessionWrapupFollowUp,
+  type SessionWrapupRecord,
   type SpecialistRoleId,
   type StoredMessage,
-  type Subtask,
-  type SubtaskStatus,
-  type Task,
-  type TaskArchiveFilter,
-  type TaskCheckpoint,
-  type TaskExecutionPolicy,
-  TASK_QUICK_ACTION_KINDS,
-  type TaskHandoffDeliveryState,
-  type TaskHandoffOutcome,
-  type TaskHandoffSummarySource,
-  type TaskHandoffView,
-  type TaskQuickAction,
-  type TaskQuickActionKind,
-  type TaskLifecycleStage,
-  type TaskPlan,
-  type TaskPlanStatus,
-  type TaskStatus,
-  type TaskTier,
-  type TaskTransitionActor,
-  type TaskTransitionRecord,
-  type TaskWorktreeInfo,
-  type TaskWrapupFollowUp,
-  type TaskWrapupRecord,
-  type TodoItem,
-  type TodoScopeType,
-  type TodoStatus,
+  type UiPreferences,
   type UpdateDomainInput,
-  type UpsertTaskWrapupInput,
-  WRAPUP_FOLLOWUP_CATEGORIES,
-  WRAPUP_FOLLOWUP_PRIORITIES,
-  WRAPUP_FOLLOWUP_STATUSES,
+  type UpsertSessionWrapupInput,
+  type WorkSession,
+  type WorkSessionPolicy,
+  type WorkSessionPolicyPatch,
+  type WorkSessionStatus,
+  type WorkSessionTransitionActor,
+  type WorkSessionTransitionRecord,
+  type WorktreeInfo,
   type WrapupFollowUpCategory,
   type WrapupFollowUpPriority,
   type WrapupFollowUpStatus,
@@ -130,17 +134,17 @@ export function isLeaseActive(
   return false;
 }
 
-export class TaskLeaseConflictError extends Error {
-  readonly code = 'TASK_LEASE_CONFLICT';
-  readonly taskId: string;
-  readonly taskCode: string;
+export class WorkSessionLeaseConflictError extends Error {
+  readonly code = 'WORK_SESSION_LEASE_CONFLICT';
+  readonly workSessionId: string;
+  readonly sessionCode: string;
   readonly holderPid?: number;
   readonly holderToken?: string;
   readonly heartbeatAt?: string;
 
   constructor(info: {
-    readonly taskId: string;
-    readonly taskCode: string;
+    readonly workSessionId: string;
+    readonly sessionCode: string;
     readonly holderPid?: number;
     readonly holderToken?: string;
     readonly heartbeatAt?: string;
@@ -150,16 +154,46 @@ export class TaskLeaseConflictError extends Error {
         ? `PID ${info.holderPid}`
         : info.holderToken ?? 'another active runner';
     super(
-      `Task '${info.taskCode}' is already running (held by ${holder}${info.heartbeatAt ? `, heartbeat ${info.heartbeatAt}` : ''}).`,
+      `Work session '${info.sessionCode}' is already running (held by ${holder}${info.heartbeatAt ? `, heartbeat ${info.heartbeatAt}` : ''}).`,
     );
-    this.name = 'TaskLeaseConflictError';
-    this.taskId = info.taskId;
-    this.taskCode = info.taskCode;
+    this.name = 'WorkSessionLeaseConflictError';
+    this.workSessionId = info.workSessionId;
+    this.sessionCode = info.sessionCode;
     if (info.holderPid !== undefined) this.holderPid = info.holderPid;
     if (info.holderToken !== undefined) this.holderToken = info.holderToken;
     if (info.heartbeatAt !== undefined) this.heartbeatAt = info.heartbeatAt;
   }
 }
+
+const LEGACY_V4_MEDIUM_POLICY_JSON = JSON.stringify({
+  planMode: 'light',
+  executionMode: 'direct',
+  verificationMode: 'strict',
+});
+
+const LEGACY_V4_COMPLEX_POLICY_JSON = JSON.stringify({
+  planMode: 'formal',
+  executionMode: 'dag',
+  verificationMode: 'strict',
+  requireExplore: true,
+});
+
+const STATUS_TO_V12_SQL = (col: string): string => `
+  CASE ${col}
+    WHEN 'active' THEN 'active'
+    WHEN 'waiting' THEN 'waiting'
+    WHEN 'paused' THEN 'paused'
+    WHEN 'blocked' THEN 'blocked'
+    WHEN 'done' THEN 'done'
+    WHEN 'failed' THEN 'failed'
+    WHEN 'cancelled' THEN 'cancelled'
+    WHEN 'plan_ready' THEN 'waiting'
+    WHEN 'plan_review' THEN 'waiting'
+    WHEN 'verifying' THEN 'waiting'
+    WHEN 'completed' THEN 'done'
+    ELSE 'active'
+  END
+`;
 
 const MIGRATIONS: readonly {
   readonly version: number;
@@ -171,6 +205,7 @@ const MIGRATIONS: readonly {
     readonly definition: string;
   }[];
   readonly sql: string;
+  readonly afterSql?: (db: DatabaseSync) => void;
 }[] = [
   {
     version: 1,
@@ -413,7 +448,7 @@ const MIGRATIONS: readonly {
         problem TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('draft','exploring','planning','plan_ready','approved','running','verifying','paused','blocked','completed','failed','cancelled')),
         tier TEXT NOT NULL DEFAULT 'medium' CHECK (tier IN ('simple','medium','complex')),
-        policy_json TEXT NOT NULL DEFAULT '${JSON.stringify(TASK_TIER_PRESETS.medium)}',
+        policy_json TEXT NOT NULL DEFAULT '${LEGACY_V4_MEDIUM_POLICY_JSON}',
         auto_created INTEGER NOT NULL DEFAULT 0,
         route_reason TEXT,
         verification_summary TEXT,
@@ -447,8 +482,8 @@ const MIGRATIONS: readonly {
         CASE
           WHEN t.active_plan_version IS NOT NULL
             OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id)
-          THEN '${JSON.stringify(TASK_TIER_PRESETS.complex)}'
-          ELSE '${JSON.stringify(TASK_TIER_PRESETS.medium)}'
+          THEN '${LEGACY_V4_COMPLEX_POLICY_JSON}'
+          ELSE '${LEGACY_V4_MEDIUM_POLICY_JSON}'
         END,
         0,
         NULL,
@@ -591,6 +626,547 @@ const MIGRATIONS: readonly {
     ensureColumns: [{ table: 'tasks', column: 'worktree_json', definition: 'TEXT' }],
     sql: '',
   },
+  {
+    version: 12,
+    disableForeignKeys: true,
+    sql: `
+      -- 1. Rebuild sessions with 3-layer kinds ('main' | 'work' | 'task_worker')
+      CREATE TABLE sessions_v12 (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('main', 'work', 'task_worker')),
+        work_session_id TEXT,
+        session_task_id TEXT,
+        title TEXT NOT NULL,
+        binding_json TEXT,
+        acp_session_id TEXT,
+        cwd TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO sessions_v12 (
+        id, domain_id, kind, work_session_id, session_task_id, title, binding_json, acp_session_id, cwd, created_at, updated_at
+      )
+      SELECT
+        id,
+        domain_id,
+        CASE
+          WHEN kind IN ('chat', 'orchestrator', 'sage') THEN 'main'
+          WHEN kind = 'task_orchestrator' THEN 'work'
+          WHEN kind = 'subtask' THEN 'task_worker'
+          ELSE 'main'
+        END,
+        CASE WHEN kind IN ('task_orchestrator', 'subtask') THEN task_id ELSE NULL END,
+        subtask_id,
+        title,
+        binding_json,
+        acp_session_id,
+        cwd,
+        created_at,
+        updated_at
+      FROM sessions;
+      DROP TABLE sessions;
+      ALTER TABLE sessions_v12 RENAME TO sessions;
+      CREATE INDEX IF NOT EXISTS idx_sessions_domain ON sessions(domain_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sessions_work ON sessions(work_session_id);
+
+      -- 2. Create work_sessions (Layer 2, migrated losslessly from legacy tasks)
+      CREATE TABLE work_sessions (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        code TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'paused', 'blocked', 'done', 'failed', 'cancelled')),
+        policy_json TEXT NOT NULL,
+        permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('readonly', 'ask', 'auto')),
+        auto_created INTEGER NOT NULL DEFAULT 0,
+        route_reason TEXT,
+        verification_summary TEXT,
+        cwd TEXT NOT NULL,
+        worktree_json TEXT,
+        origin_session_id TEXT,
+        transcript_session_id TEXT NOT NULL,
+        active_plan_version INTEGER,
+        archived_at TEXT,
+        owner_pid INTEGER,
+        owner_token TEXT,
+        heartbeat_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO work_sessions (
+        id, domain_id, code, title, goal, status, policy_json, permission_mode,
+        auto_created, route_reason, verification_summary, cwd, worktree_json,
+        origin_session_id, transcript_session_id, active_plan_version, archived_at,
+        owner_pid, owner_token, heartbeat_at, created_at, updated_at
+      )
+      SELECT
+        id,
+        domain_id,
+        code,
+        title,
+        problem,
+        ${STATUS_TO_V12_SQL('status')},
+        policy_json,
+        permission_mode,
+        auto_created,
+        route_reason,
+        verification_summary,
+        cwd,
+        worktree_json,
+        origin_session_id,
+        orchestrator_session_id,
+        active_plan_version,
+        archived_at,
+        owner_pid,
+        owner_token,
+        heartbeat_at,
+        created_at,
+        updated_at
+      FROM tasks;
+      CREATE INDEX IF NOT EXISTS idx_work_sessions_domain ON work_sessions(domain_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_work_sessions_domain_archived ON work_sessions(domain_id, archived_at DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_work_sessions_owner_token ON work_sessions(owner_token);
+      CREATE INDEX IF NOT EXISTS idx_work_sessions_transcript ON work_sessions(transcript_session_id);
+
+      -- 3. Create session_tasks (Layer 3, unifying legacy subtasks + task_todos)
+      CREATE TABLE session_tasks (
+        id TEXT PRIMARY KEY,
+        scope_type TEXT NOT NULL CHECK (scope_type IN ('work_session', 'main')),
+        scope_id TEXT NOT NULL,
+        key TEXT,
+        parent_id TEXT REFERENCES session_tasks(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        objective TEXT NOT NULL DEFAULT '',
+        acceptance TEXT NOT NULL DEFAULT '',
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        role_id TEXT,
+        binding_json TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'in_progress', 'waiting_approval', 'done', 'failed', 'blocked', 'cancelled', 'skipped')),
+        worker_session_id TEXT,
+        note TEXT,
+        summary TEXT,
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
+        error TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO session_tasks (
+        id, scope_type, scope_id, key, parent_id, position, title, objective, acceptance,
+        depends_on_json, role_id, binding_json, status, worker_session_id, note,
+        summary, artifacts_json, error, attempts, started_at, finished_at, created_at, updated_at
+      )
+      SELECT
+        id,
+        'work_session',
+        task_id,
+        key,
+        NULL,
+        0,
+        title,
+        objective,
+        acceptance,
+        depends_on_json,
+        role_id,
+        binding_json,
+        CASE status
+          WHEN 'pending' THEN 'pending'
+          WHEN 'ready' THEN 'pending'
+          WHEN 'running' THEN 'in_progress'
+          WHEN 'waiting_approval' THEN 'waiting_approval'
+          WHEN 'completed' THEN 'done'
+          WHEN 'failed' THEN 'failed'
+          WHEN 'skipped' THEN 'skipped'
+          ELSE 'pending'
+        END,
+        session_id,
+        NULL,
+        summary,
+        artifacts_json,
+        error,
+        attempts,
+        started_at,
+        finished_at,
+        created_at,
+        updated_at
+      FROM subtasks;
+
+      INSERT INTO session_tasks (
+        id, scope_type, scope_id, key, parent_id, position, title, objective, acceptance,
+        depends_on_json, role_id, binding_json, status, worker_session_id, note,
+        summary, artifacts_json, error, attempts, started_at, finished_at, created_at, updated_at
+      )
+      SELECT
+        id,
+        CASE scope_type WHEN 'task' THEN 'work_session' ELSE 'main' END,
+        scope_id,
+        NULL,
+        parent_id,
+        position,
+        title,
+        '',
+        '',
+        '[]',
+        NULL,
+        NULL,
+        CASE status WHEN 'completed' THEN 'done' ELSE status END,
+        NULL,
+        note,
+        NULL,
+        '[]',
+        NULL,
+        0,
+        NULL,
+        NULL,
+        created_at,
+        updated_at
+      FROM task_todos;
+      CREATE INDEX IF NOT EXISTS idx_session_tasks_scope ON session_tasks(scope_type, scope_id, position ASC);
+      CREATE INDEX IF NOT EXISTS idx_session_tasks_parent ON session_tasks(parent_id, position ASC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_session_tasks_scope_key ON session_tasks(scope_type, scope_id, key) WHERE key IS NOT NULL;
+
+      -- 4. Child tables bound to work_sessions(id)
+      CREATE TABLE session_plans (
+        id TEXT PRIMARY KEY,
+        work_session_id TEXT NOT NULL REFERENCES work_sessions(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        markdown TEXT NOT NULL,
+        sections_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'superseded')),
+        created_at TEXT NOT NULL,
+        UNIQUE(work_session_id, version)
+      );
+      INSERT INTO session_plans (id, work_session_id, version, markdown, sections_json, status, created_at)
+      SELECT id, task_id, version, markdown, sections_json, status, created_at FROM task_plans;
+
+      CREATE TABLE session_checkpoints (
+        id TEXT PRIMARY KEY,
+        work_session_id TEXT NOT NULL REFERENCES work_sessions(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        stage TEXT NOT NULL CHECK (stage IN ('active', 'waiting', 'paused', 'blocked', 'done', 'failed', 'cancelled')),
+        confirmed_intent TEXT,
+        criterion TEXT,
+        decisions_json TEXT NOT NULL DEFAULT '[]',
+        blockers_json TEXT NOT NULL DEFAULT '[]',
+        next_action TEXT NOT NULL DEFAULT '',
+        context_summary TEXT NOT NULL DEFAULT '',
+        active_task_keys_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        UNIQUE(work_session_id, version)
+      );
+      INSERT INTO session_checkpoints (
+        id, work_session_id, version, stage, confirmed_intent, criterion,
+        decisions_json, blockers_json, next_action, context_summary, active_task_keys_json, created_at
+      )
+      SELECT
+        id, task_id, version, ${STATUS_TO_V12_SQL('stage')}, confirmed_intent, criterion,
+        decisions_json, blockers_json, next_action, context_summary, active_subtask_keys_json, created_at
+      FROM task_checkpoints;
+      CREATE INDEX IF NOT EXISTS idx_session_checkpoints_ws ON session_checkpoints(work_session_id, version DESC);
+
+      CREATE TABLE session_transitions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        work_session_id TEXT NOT NULL REFERENCES work_sessions(id) ON DELETE CASCADE,
+        from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL,
+        reason TEXT,
+        actor TEXT NOT NULL DEFAULT 'system',
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO session_transitions (id, work_session_id, from_status, to_status, reason, actor, created_at)
+      SELECT
+        id,
+        task_id,
+        ${STATUS_TO_V12_SQL('from_status')},
+        ${STATUS_TO_V12_SQL('to_status')},
+        reason,
+        CASE actor
+          WHEN 'orchestrator' THEN 'agent'
+          WHEN 'auto_tracker' THEN 'main_guard'
+          ELSE actor
+        END,
+        created_at
+      FROM task_transitions;
+      CREATE INDEX IF NOT EXISTS idx_session_transitions_ws ON session_transitions(work_session_id, id ASC);
+
+      CREATE TABLE session_handoffs (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        work_session_id TEXT NOT NULL REFERENCES work_sessions(id) ON DELETE CASCADE,
+        origin_session_id TEXT,
+        work_session_status TEXT NOT NULL CHECK (work_session_status IN ('active', 'waiting', 'paused', 'blocked', 'done', 'failed', 'cancelled')),
+        outcome TEXT NOT NULL CHECK (outcome IN ('awaiting_action', 'done', 'failed', 'blocked')),
+        headline TEXT NOT NULL,
+        summary_markdown TEXT NOT NULL,
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
+        follow_up_hint TEXT,
+        quick_actions_json TEXT NOT NULL DEFAULT '[]',
+        summary_source TEXT NOT NULL CHECK (summary_source IN ('llm', 'heuristic')),
+        delivery_state TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_state IN ('pending', 'digested', 'dismissed', 'superseded')),
+        digested_session_id TEXT,
+        digested_message_id TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO session_handoffs (
+        id, domain_id, work_session_id, origin_session_id, work_session_status, outcome,
+        headline, summary_markdown, artifacts_json, follow_up_hint, quick_actions_json,
+        summary_source, delivery_state, digested_session_id, digested_message_id,
+        duration_ms, created_at, updated_at
+      )
+      SELECT
+        id,
+        domain_id,
+        task_id,
+        origin_session_id,
+        ${STATUS_TO_V12_SQL('task_status')},
+        CASE outcome WHEN 'completed' THEN 'done' ELSE outcome END,
+        headline,
+        summary_markdown,
+        artifacts_json,
+        follow_up_hint,
+        quick_actions_json,
+        summary_source,
+        delivery_state,
+        digested_session_id,
+        digested_message_id,
+        duration_ms,
+        created_at,
+        updated_at
+      FROM task_handoffs;
+      CREATE INDEX IF NOT EXISTS idx_session_handoffs_domain_state ON session_handoffs(domain_id, delivery_state, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_session_handoffs_ws ON session_handoffs(work_session_id, created_at DESC);
+
+      CREATE TABLE session_wrapups (
+        id TEXT PRIMARY KEY,
+        work_session_id TEXT NOT NULL UNIQUE REFERENCES work_sessions(id) ON DELETE CASCADE,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        delivery_summary TEXT NOT NULL DEFAULT '',
+        knowledge_added_json TEXT NOT NULL DEFAULT '[]',
+        knowledge_corrected_json TEXT NOT NULL DEFAULT '[]',
+        lessons_learned_json TEXT NOT NULL DEFAULT '[]',
+        follow_ups_json TEXT NOT NULL DEFAULT '[]',
+        external_sync_notes_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO session_wrapups (
+        id, work_session_id, domain_id, delivery_summary,
+        knowledge_added_json, knowledge_corrected_json, lessons_learned_json,
+        follow_ups_json, external_sync_notes_json, created_at, updated_at
+      )
+      SELECT
+        id, task_id, domain_id, delivery_summary,
+        knowledge_added_json, knowledge_corrected_json, lessons_learned_json,
+        follow_ups_json, external_sync_notes_json, created_at, updated_at
+      FROM task_wrapups;
+      CREATE INDEX IF NOT EXISTS idx_session_wrapups_domain ON session_wrapups(domain_id, updated_at DESC);
+
+      -- 5. Rebuild runs and role_delegations with v12 column names (preserving all IDs for run_events FK)
+      CREATE TABLE runs_v12 (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        work_session_id TEXT,
+        session_task_id TEXT,
+        harness_kind TEXT NOT NULL CHECK (harness_kind IN ('native', 'pi', 'acp')),
+        agent_ref TEXT NOT NULL,
+        model TEXT,
+        status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+        usage_json TEXT,
+        error TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+      INSERT INTO runs_v12 (
+        id, session_id, work_session_id, session_task_id, harness_kind, agent_ref, model, status, usage_json, error, started_at, finished_at
+      )
+      SELECT id, session_id, task_id, subtask_id, harness_kind, agent_ref, model, status, usage_json, error, started_at, finished_at
+      FROM runs;
+      DROP TABLE runs;
+      ALTER TABLE runs_v12 RENAME TO runs;
+      CREATE INDEX IF NOT EXISTS idx_runs_ws ON runs(work_session_id, started_at DESC);
+
+      CREATE TABLE role_delegations_v12 (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        parent_session_id TEXT,
+        work_session_id TEXT,
+        role_id TEXT NOT NULL CHECK (role_id IN ('orchestrator','explorer','oracle','council','designer','fixer')),
+        mode TEXT NOT NULL CHECK (mode IN ('sync','background','direct','council')),
+        prompt TEXT NOT NULL,
+        binding_label TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+        result_summary TEXT,
+        result_content TEXT,
+        council_payload_json TEXT,
+        error TEXT,
+        duration_ms INTEGER,
+        owner_pid INTEGER,
+        owner_token TEXT,
+        heartbeat_at TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO role_delegations_v12 (
+        id, domain_id, parent_session_id, work_session_id, role_id, mode, prompt, binding_label,
+        status, result_summary, result_content, council_payload_json, error, duration_ms,
+        owner_pid, owner_token, heartbeat_at, started_at, finished_at, created_at, updated_at
+      )
+      SELECT
+        id, domain_id, parent_session_id, task_id, role_id, mode, prompt, binding_label,
+        status, result_summary, result_content, council_payload_json, error, duration_ms,
+        owner_pid, owner_token, heartbeat_at, started_at, finished_at, created_at, updated_at
+      FROM role_delegations;
+      DROP TABLE role_delegations;
+      ALTER TABLE role_delegations_v12 RENAME TO role_delegations;
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_domain ON role_delegations(domain_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_ws ON role_delegations(work_session_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_owner_token ON role_delegations(owner_token);
+
+      -- 6. Drop superseded legacy tables
+      DROP TABLE task_wrapups;
+      DROP TABLE task_handoffs;
+      DROP TABLE task_transitions;
+      DROP TABLE task_checkpoints;
+      DROP TABLE task_todos;
+      DROP TABLE subtasks;
+      DROP TABLE task_plans;
+      DROP TABLE tasks;
+    `,
+    afterSql(db) {
+      // Normalize policy_json on migrated work_sessions
+      const wsRows = db
+        .prepare('SELECT id, policy_json FROM work_sessions')
+        .all() as Array<{ id: string; policy_json: string }>;
+      const updWs = db.prepare('UPDATE work_sessions SET policy_json = ? WHERE id = ?');
+      for (const row of wsRows) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(row.policy_json);
+        } catch {
+          parsed = undefined;
+        }
+        const normalized = normalizeStoredWorkSessionPolicy(parsed);
+        updWs.run(JSON.stringify(normalized), row.id);
+      }
+
+      // Normalize follow_ups_json.linkedTaskCode -> linkedSessionCode on migrated session_wrapups
+      const wrpRows = db
+        .prepare('SELECT id, follow_ups_json FROM session_wrapups')
+        .all() as Array<{ id: string; follow_ups_json: string }>;
+      const updWrp = db.prepare('UPDATE session_wrapups SET follow_ups_json = ? WHERE id = ?');
+      for (const row of wrpRows) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(row.follow_ups_json);
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(parsed)) continue;
+        let changed = false;
+        const next = parsed.map((item) => {
+          if (!item || typeof item !== 'object') return item;
+          const rec = { ...(item as Record<string, unknown>) };
+          if (typeof rec['linkedTaskCode'] === 'string' && !rec['linkedSessionCode']) {
+            rec['linkedSessionCode'] = rec['linkedTaskCode'];
+            delete rec['linkedTaskCode'];
+            changed = true;
+          }
+          return rec;
+        });
+        if (changed) {
+          updWrp.run(JSON.stringify(next), row.id);
+        }
+      }
+
+      // Migrate settings.ui_preferences cleanly to v12 shape
+      const prefRow = db
+        .prepare("SELECT value_json FROM settings WHERE key = 'ui_preferences'")
+        .get() as { value_json?: string } | undefined;
+      if (prefRow?.value_json) {
+        try {
+          const raw = JSON.parse(prefRow.value_json) as Record<string, unknown>;
+          const style =
+            normalizeSessionStyle(raw['defaultSessionStyle']) ??
+            normalizeSessionStyle(raw['workMode']) ??
+            DEFAULT_UI_PREFERENCES.defaultSessionStyle;
+          const rawTab = typeof raw['lastBoardTab'] === 'string' ? raw['lastBoardTab'] : '';
+          const lastBoardTab: BoardTab =
+            rawTab === 'archive'
+              ? 'archive'
+              : rawTab === 'todos' || rawTab === 'workers' || rawTab === 'tasks'
+                ? 'tasks'
+                : 'sessions';
+          const showSessionSidebar =
+            typeof raw['showSessionSidebar'] === 'boolean'
+              ? raw['showSessionSidebar']
+              : typeof raw['showTaskSidebar'] === 'boolean'
+                ? raw['showTaskSidebar']
+                : DEFAULT_UI_PREFERENCES.showSessionSidebar;
+          const migrated: Partial<UiPreferences> = {
+            ...DEFAULT_UI_PREFERENCES,
+            ...(typeof raw['reasoningEffort'] === 'string'
+              ? { reasoningEffort: raw['reasoningEffort'] as UiPreferences['reasoningEffort'] }
+              : {}),
+            mainReasoningEffort: isMainReasoningEffort(raw['mainReasoningEffort'])
+              ? raw['mainReasoningEffort']
+              : DEFAULT_UI_PREFERENCES.mainReasoningEffort,
+            ...(raw['mainBinding'] && typeof raw['mainBinding'] === 'object'
+              ? { mainBinding: raw['mainBinding'] as AgentBinding }
+              : {}),
+            mainOffloadMaxReadonlySteps: clampMainOffloadSteps(
+              raw['mainOffloadMaxReadonlySteps'],
+              DEFAULT_UI_PREFERENCES.mainOffloadMaxReadonlySteps,
+            ),
+            mainOffloadMaxElapsedMs: clampMainOffloadElapsedMs(
+              raw['mainOffloadMaxElapsedMs'],
+              DEFAULT_UI_PREFERENCES.mainOffloadMaxElapsedMs,
+            ),
+            ...(normalizePermissionMode(raw['permissionMode'])
+              ? { permissionMode: normalizePermissionMode(raw['permissionMode'])! }
+              : {}),
+            ...(typeof raw['dangerGuard'] === 'boolean' ? { dangerGuard: raw['dangerGuard'] } : {}),
+            ...(typeof raw['useWorktree'] === 'boolean' ? { useWorktree: raw['useWorktree'] } : {}),
+            ...(typeof raw['outputMode'] === 'string'
+              ? { outputMode: raw['outputMode'] as UiPreferences['outputMode'] }
+              : {}),
+            ...(typeof raw['language'] === 'string'
+              ? { language: raw['language'] as UiPreferences['language'] }
+              : {}),
+            ...(typeof raw['injectWorkspaceContext'] === 'boolean'
+              ? { injectWorkspaceContext: raw['injectWorkspaceContext'] }
+              : {}),
+            ...(typeof raw['expandDetails'] === 'boolean'
+              ? { expandDetails: raw['expandDetails'] }
+              : {}),
+            ...(typeof raw['activeProviderId'] === 'string'
+              ? { activeProviderId: raw['activeProviderId'] }
+              : {}),
+            ...(raw['llmHarnessKind'] === 'native' || raw['llmHarnessKind'] === 'pi'
+              ? { llmHarnessKind: raw['llmHarnessKind'] }
+              : {}),
+            defaultSessionStyle: style,
+            lastBoardTab,
+            showSessionSidebar,
+          };
+          db.prepare("UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'ui_preferences'").run(
+            JSON.stringify(migrated),
+            nowIso(),
+          );
+        } catch {
+          // Leave malformed setting intact rather than aborting migration
+        }
+      }
+    },
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
@@ -620,6 +1196,7 @@ export class SqliteStore {
       this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec('PRAGMA busy_timeout = 5000;');
     }
+
     this.migrate();
     this.seedDefaults();
   }
@@ -629,9 +1206,7 @@ export class SqliteStore {
   }
 
   private hasColumn(table: string, column: string): boolean {
-    const cols = this.db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all() as Array<{ name: string }>;
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
     return cols.some((c) => c.name === column);
   }
 
@@ -705,6 +1280,9 @@ export class SqliteStore {
           if (shouldRunSql && migration.sql.trim()) {
             this.db.exec(migration.sql);
           }
+          if (shouldRunSql && migration.afterSql) {
+            migration.afterSql(this.db);
+          }
           this.db
             .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
             .run(migration.version, nowIso());
@@ -726,7 +1304,9 @@ export class SqliteStore {
       if (appliedNow && migration.disableForeignKeys) {
         const violations = this.db.prepare('PRAGMA foreign_key_check').all();
         if (violations.length > 0) {
-          throw new Error(`Foreign key check failed after migration v${migration.version}`);
+          throw new Error(
+            `Foreign key check failed after migration v${migration.version}: ${JSON.stringify(violations.slice(0, 5))}`,
+          );
         }
       }
     }
@@ -743,8 +1323,24 @@ export class SqliteStore {
       INSERT INTO domains (id, slug, name, description, is_active, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
-    stmt.run(newId('dom'), 'personal', 'Personal', 'Personal projects, learning, and side tasks', 1, now, now);
-    stmt.run(newId('dom'), 'work', 'Work', 'Engineering work tasks, planning, and delivery', 0, now, now);
+    stmt.run(
+      newId('dom'),
+      'personal',
+      'Personal',
+      'Personal projects, learning, and side work',
+      1,
+      now,
+      now,
+    );
+    stmt.run(
+      newId('dom'),
+      'work',
+      'Work',
+      'Engineering work sessions, planning, and delivery',
+      0,
+      now,
+      now,
+    );
   }
 
   // ---- Domains ----
@@ -815,7 +1411,9 @@ export class SqliteStore {
     this.db.exec('BEGIN;');
     try {
       this.db.prepare('UPDATE domains SET is_active = 0').run();
-      this.db.prepare('UPDATE domains SET is_active = 1, updated_at = ? WHERE id = ?').run(now, target.id);
+      this.db
+        .prepare('UPDATE domains SET is_active = 1, updated_at = ? WHERE id = ?')
+        .run(now, target.id);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
@@ -827,7 +1425,9 @@ export class SqliteStore {
   createDomain(input: CreateDomainInput): Domain {
     const slug = input.slug.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(slug)) {
-      throw new Error(`Invalid domain slug '${input.slug}'. Use 1-32 lowercase letters, digits, '-' or '_'.`);
+      throw new Error(
+        `Invalid domain slug '${input.slug}'. Use 1-32 lowercase letters, digits, '-' or '_'.`,
+      );
     }
     if (this.getDomainBySlug(slug)) {
       throw new Error(`Domain '${slug}' already exists`);
@@ -865,7 +1465,8 @@ export class SqliteStore {
     }
     const now = nowIso();
     const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
-    const nextDesc = patch.description !== undefined ? patch.description.trim() : existing.description;
+    const nextDesc =
+      patch.description !== undefined ? patch.description.trim() : existing.description;
     const nextCwd =
       patch.defaultCwd === null
         ? null
@@ -911,7 +1512,17 @@ export class SqliteStore {
             updated_at = ?
         WHERE id = ?
       `)
-      .run(nextName, nextDesc, nextCwd, nextPrompt, nextBinding, nextAllowed, nextEnv, now, existing.id);
+      .run(
+        nextName,
+        nextDesc,
+        nextCwd,
+        nextPrompt,
+        nextBinding,
+        nextAllowed,
+        nextEnv,
+        now,
+        existing.id,
+      );
 
     return this.getDomainById(existing.id)!;
   }
@@ -1033,19 +1644,19 @@ export class SqliteStore {
       .run(key, JSON.stringify(value), now);
   }
 
-  // ---- Sessions & Messages ----
+  // ---- Transcript Sessions & Messages ----
 
   private mapSession(row: Record<string, unknown>): Session {
-    const taskId = asOptString(row['task_id']);
-    const subtaskId = asOptString(row['subtask_id']);
+    const workSessionId = asOptString(row['work_session_id']);
+    const sessionTaskId = asOptString(row['session_task_id']);
     const binding = parseJson<AgentBinding>(row['binding_json']);
     const acpSessionId = asOptString(row['acp_session_id']);
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
       kind: asString(row['kind']) as SessionKind,
-      ...(taskId !== undefined ? { taskId } : {}),
-      ...(subtaskId !== undefined ? { subtaskId } : {}),
+      ...(workSessionId !== undefined ? { workSessionId } : {}),
+      ...(sessionTaskId !== undefined ? { sessionTaskId } : {}),
       title: asString(row['title']),
       ...(binding !== undefined ? { binding } : {}),
       ...(acpSessionId !== undefined ? { acpSessionId } : {}),
@@ -1058,8 +1669,8 @@ export class SqliteStore {
   createSession(input: {
     readonly domainId: string;
     readonly kind: SessionKind;
-    readonly taskId?: string;
-    readonly subtaskId?: string;
+    readonly workSessionId?: string;
+    readonly sessionTaskId?: string;
     readonly title: string;
     readonly binding?: AgentBinding;
     readonly cwd: string;
@@ -1069,15 +1680,15 @@ export class SqliteStore {
     this.db
       .prepare(`
         INSERT INTO sessions (
-          id, domain_id, kind, task_id, subtask_id, title, binding_json, cwd, created_at, updated_at
+          id, domain_id, kind, work_session_id, session_task_id, title, binding_json, cwd, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
         input.domainId,
         input.kind,
-        input.taskId ?? null,
-        input.subtaskId ?? null,
+        input.workSessionId ?? null,
+        input.sessionTaskId ?? null,
         input.title,
         input.binding ? JSON.stringify(input.binding) : null,
         input.cwd,
@@ -1097,10 +1708,10 @@ export class SqliteStore {
   listSessions(domainId: string, kind?: SessionKind): Session[] {
     const rows = kind
       ? (this.db
-          .prepare('SELECT * FROM sessions WHERE domain_id = ? AND kind = ? ORDER BY updated_at DESC')
+          .prepare('SELECT * FROM sessions WHERE domain_id = ? AND kind = ? ORDER BY updated_at DESC, rowid DESC')
           .all(domainId, kind) as Array<Record<string, unknown>>)
       : (this.db
-          .prepare('SELECT * FROM sessions WHERE domain_id = ? ORDER BY updated_at DESC')
+          .prepare('SELECT * FROM sessions WHERE domain_id = ? ORDER BY updated_at DESC, rowid DESC')
           .all(domainId) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapSession(r));
   }
@@ -1109,7 +1720,8 @@ export class SqliteStore {
     id: string,
     patch: {
       readonly title?: string;
-      readonly taskId?: string | null;
+      readonly workSessionId?: string | null;
+      readonly sessionTaskId?: string | null;
       readonly binding?: AgentBinding | null;
       readonly acpSessionId?: string | null;
       readonly cwd?: string;
@@ -1119,12 +1731,18 @@ export class SqliteStore {
     if (!existing) throw new Error(`Session '${id}' not found`);
     const now = nowIso();
     const nextTitle = patch.title ?? existing.title;
-    const nextTaskId =
-      patch.taskId === null
+    const nextWsId =
+      patch.workSessionId === null
         ? null
-        : patch.taskId !== undefined
-          ? patch.taskId
-          : (existing.taskId ?? null);
+        : patch.workSessionId !== undefined
+          ? patch.workSessionId
+          : (existing.workSessionId ?? null);
+    const nextTaskId =
+      patch.sessionTaskId === null
+        ? null
+        : patch.sessionTaskId !== undefined
+          ? patch.sessionTaskId
+          : (existing.sessionTaskId ?? null);
     const nextBinding =
       patch.binding === null
         ? null
@@ -1143,10 +1761,10 @@ export class SqliteStore {
     this.db
       .prepare(`
         UPDATE sessions
-        SET title = ?, task_id = ?, binding_json = ?, acp_session_id = ?, cwd = ?, updated_at = ?
+        SET title = ?, work_session_id = ?, session_task_id = ?, binding_json = ?, acp_session_id = ?, cwd = ?, updated_at = ?
         WHERE id = ?
       `)
-      .run(nextTitle, nextTaskId, nextBinding, nextAcp, nextCwd, now, id);
+      .run(nextTitle, nextWsId, nextTaskId, nextBinding, nextAcp, nextCwd, now, id);
     return this.getSession(id)!;
   }
 
@@ -1209,27 +1827,28 @@ export class SqliteStore {
     });
   }
 
-  // ---- Tasks & Plans ----
+  // ---- Work Sessions (Layer 2) & Plans ----
 
-  private mapTask(row: Record<string, unknown>): Task {
+  private mapWorkSession(row: Record<string, unknown>): WorkSession {
     const originSessionId = asOptString(row['origin_session_id']);
     const routeReason = asOptString(row['route_reason']);
     const verificationSummary = asOptString(row['verification_summary']);
-    const rawPlanVer = row['active_plan_version'];
-    const tier = normalizeTaskTier(row['tier'], DEFAULT_TASK_TIER);
-    const parsedPolicy = parseJson<Partial<TaskExecutionPolicy>>(row['policy_json']);
-    const policy = normalizeStoredTaskPolicy(parsedPolicy, tier);
     const permissionMode = normalizePermissionMode(row['permission_mode']);
     const archivedAt = asOptString(row['archived_at']);
-    const worktree = normalizeStoredTaskWorktree(parseJson<unknown>(row['worktree_json']));
+    const activePlanVersion =
+      row['active_plan_version'] === null || row['active_plan_version'] === undefined
+        ? null
+        : asNumber(row['active_plan_version']);
+    const policy = normalizeStoredWorkSessionPolicy(parseJson(row['policy_json']));
+    const worktree = normalizeStoredWorktree(parseJson(row['worktree_json']));
+
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
       code: asString(row['code']),
       title: asString(row['title']),
-      problem: asString(row['problem']),
-      status: asString(row['status']) as TaskStatus,
-      tier,
+      goal: asString(row['goal']),
+      status: mapLegacyTaskStatusToWorkSessionStatus(row['status']),
       policy,
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       autoCreated: asNumber(row['auto_created']) === 1,
@@ -1238,78 +1857,79 @@ export class SqliteStore {
       cwd: asString(row['cwd']),
       ...(worktree !== undefined ? { worktree } : {}),
       ...(originSessionId !== undefined ? { originSessionId } : {}),
-      orchestratorSessionId: asString(row['orchestrator_session_id']),
-      activePlanVersion: rawPlanVer === null || rawPlanVer === undefined ? null : asNumber(rawPlanVer),
+      transcriptSessionId: asString(row['transcript_session_id']),
+      activePlanVersion,
       ...(archivedAt !== undefined ? { archivedAt } : {}),
       createdAt: asString(row['created_at']),
       updatedAt: asString(row['updated_at']),
     };
   }
 
-  private nextTaskCode(domainSlug: string): string {
-    const prefix =
-      domainSlug === 'personal'
-        ? 'P'
-        : domainSlug === 'work'
-          ? 'W'
-          : domainSlug.slice(0, 3).toUpperCase().replace(/[^A-Z0-9]/g, 'T');
+  /**
+   * Allocates the next globally monotonic `S-n` code, scanning all existing codes
+   * (including migrated `P-1..P-34` / `W-*`) so numbering continues seamlessly (`S-35`, ...).
+   */
+  private nextWorkSessionCode(): string {
     const rows = this.db
-      .prepare('SELECT code FROM tasks WHERE code LIKE ?')
-      .all(`${prefix}-%`) as Array<{ code: string }>;
+      .prepare('SELECT code FROM work_sessions')
+      .all() as Array<{ code: string }>;
     let maxNum = 0;
     for (const row of rows) {
-      const num = Number.parseInt(row.code.slice(prefix.length + 1), 10);
-      if (!Number.isNaN(num) && num > maxNum) maxNum = num;
+      const m = /^[A-Z0-9]+-(\d+)$/iu.exec(row.code.trim());
+      if (m?.[1]) {
+        const num = Number.parseInt(m[1], 10);
+        if (!Number.isNaN(num) && num > maxNum) maxNum = num;
+      }
     }
-    return `${prefix}-${maxNum + 1}`;
+    return `S-${maxNum + 1}`;
   }
 
-  createTask(input: {
+  createWorkSession(input: {
     readonly domainId: string;
-    readonly domainSlug: string;
     readonly title: string;
-    readonly problem: string;
+    readonly goal: string;
     readonly cwd: string;
-    readonly worktree?: TaskWorktreeInfo;
-    readonly tier?: TaskTier;
-    readonly policy?: Partial<TaskExecutionPolicy>;
+    readonly status?: WorkSessionStatus;
+    readonly worktree?: WorktreeInfo;
+    readonly policy?: WorkSessionPolicyPatch;
     readonly permissionMode?: PermissionMode;
     readonly autoCreated?: boolean;
     readonly routeReason?: string;
     readonly originSessionId?: string;
-    readonly orchestratorBinding?: AgentBinding;
-  }): Task {
-    const id = newId('tsk');
-    const code = this.nextTaskCode(input.domainSlug);
+    readonly binding?: AgentBinding;
+  }): WorkSession {
+    const id = newId('wses');
+    const code = this.nextWorkSessionCode();
     const now = nowIso();
-    const tier = input.tier ?? DEFAULT_TASK_TIER;
-    const policy = resolveTaskPolicy(tier, input.policy);
+    const policy = resolveWorkSessionPolicy(DEFAULT_WORK_SESSION_POLICY, input.policy);
     const permissionMode = input.permissionMode ?? null;
-    const orchSession = this.createSession({
+    const status: WorkSessionStatus = input.status ?? 'active';
+
+    const transcript = this.createSession({
       domainId: input.domainId,
-      kind: 'task_orchestrator',
-      taskId: id,
+      kind: 'work',
+      workSessionId: id,
       title: `[${code}] ${input.title}`,
-      ...(input.orchestratorBinding ? { binding: input.orchestratorBinding } : {}),
+      ...(input.binding ? { binding: input.binding } : {}),
       cwd: input.cwd,
     });
 
     this.db
       .prepare(`
-        INSERT INTO tasks (
-          id, domain_id, code, title, problem, status, tier, policy_json, permission_mode,
+        INSERT INTO work_sessions (
+          id, domain_id, code, title, goal, status, policy_json, permission_mode,
           auto_created, route_reason, verification_summary,
-          cwd, worktree_json, origin_session_id, orchestrator_session_id, active_plan_version,
+          cwd, worktree_json, origin_session_id, transcript_session_id, active_plan_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
       `)
       .run(
         id,
         input.domainId,
         code,
         input.title,
-        input.problem,
-        tier,
+        input.goal,
+        status,
         JSON.stringify(policy),
         permissionMode,
         input.autoCreated ? 1 : 0,
@@ -1317,34 +1937,44 @@ export class SqliteStore {
         input.cwd,
         input.worktree ? JSON.stringify(input.worktree) : null,
         input.originSessionId ?? null,
-        orchSession.id,
+        transcript.id,
         now,
         now,
       );
 
-    return this.getTaskById(id)!;
+    return this.getWorkSessionById(id)!;
   }
 
-  getTaskById(id: string): Task | undefined {
-    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
+  getWorkSessionById(id: string): WorkSession | undefined {
+    const row = this.db.prepare('SELECT * FROM work_sessions WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
-    return row ? this.mapTask(row) : undefined;
+    return row ? this.mapWorkSession(row) : undefined;
   }
 
-  getTaskByRef(ref: string): Task | undefined {
+  getWorkSessionByTranscriptSessionId(transcriptSessionId: string): WorkSession | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM work_sessions WHERE transcript_session_id = ?')
+      .get(transcriptSessionId) as Record<string, unknown> | undefined;
+    return row ? this.mapWorkSession(row) : undefined;
+  }
+
+  getWorkSessionByRef(ref: string): WorkSession | undefined {
     const trimmed = ref.trim();
+    if (!trimmed) return undefined;
     const byCode = this.db
-      .prepare('SELECT * FROM tasks WHERE UPPER(code) = UPPER(?)')
+      .prepare('SELECT * FROM work_sessions WHERE UPPER(code) = UPPER(?)')
       .get(trimmed) as Record<string, unknown> | undefined;
-    if (byCode) return this.mapTask(byCode);
-    return this.getTaskById(trimmed);
+    if (byCode) return this.mapWorkSession(byCode);
+    const byId = this.getWorkSessionById(trimmed);
+    if (byId) return byId;
+    return this.getWorkSessionByTranscriptSessionId(trimmed);
   }
 
-  listTasks(
+  listWorkSessions(
     domainId?: string,
-    options?: { readonly archived?: TaskArchiveFilter },
-  ): Task[] {
+    options?: { readonly archived?: SessionArchiveFilter },
+  ): WorkSession[] {
     const archived = options?.archived ?? 'exclude';
     const clauses: string[] = [];
     const params: string[] = [];
@@ -1361,36 +1991,34 @@ export class SqliteStore {
     const orderSql =
       archived === 'only'
         ? 'ORDER BY archived_at DESC, updated_at DESC'
-        : 'ORDER BY updated_at DESC';
+        : 'ORDER BY updated_at DESC, rowid DESC';
     const rows = this.db
-      .prepare(`SELECT * FROM tasks ${whereSql} ${orderSql}`)
+      .prepare(`SELECT * FROM work_sessions ${whereSql} ${orderSql}`)
       .all(...params) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapTask(r));
+    return rows.map((r) => this.mapWorkSession(r));
   }
 
-  updateTask(
+  updateWorkSession(
     id: string,
     patch: {
       readonly title?: string;
-      readonly problem?: string;
-      readonly status?: TaskStatus;
-      readonly tier?: TaskTier;
-      readonly policy?: TaskExecutionPolicy;
+      readonly goal?: string;
+      readonly status?: WorkSessionStatus;
+      readonly policy?: WorkSessionPolicy;
       readonly permissionMode?: PermissionMode | null;
       readonly routeReason?: string | null;
       readonly verificationSummary?: string | null;
       readonly cwd?: string;
-      readonly worktree?: TaskWorktreeInfo | null;
+      readonly worktree?: WorktreeInfo | null;
       readonly activePlanVersion?: number | null;
       readonly archivedAt?: string | null;
     },
-  ): Task {
-    const existing = this.getTaskById(id);
-    if (!existing) throw new Error(`Task '${id}' not found`);
+  ): WorkSession {
+    const existing = this.getWorkSessionById(id);
+    if (!existing) throw new Error(`Work session '${id}' not found`);
     const now = nowIso();
     const nextPlanVer =
       patch.activePlanVersion === undefined ? existing.activePlanVersion : patch.activePlanVersion;
-    const nextTier = patch.tier ?? existing.tier;
     const nextPolicy = patch.policy ?? existing.policy;
     const nextPermissionMode =
       patch.permissionMode === null
@@ -1427,17 +2055,16 @@ export class SqliteStore {
 
     this.db
       .prepare(`
-        UPDATE tasks
-        SET title = ?, problem = ?, status = ?, tier = ?, policy_json = ?, permission_mode = ?,
-            route_reason = ?, verification_summary = ?, cwd = ?, worktree_json = ?, active_plan_version = ?,
-            archived_at = ?, updated_at = ?
+        UPDATE work_sessions
+        SET title = ?, goal = ?, status = ?, policy_json = ?, permission_mode = ?,
+            route_reason = ?, verification_summary = ?, cwd = ?, worktree_json = ?,
+            active_plan_version = ?, archived_at = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
         patch.title ?? existing.title,
-        patch.problem ?? existing.problem,
+        patch.goal ?? existing.goal,
         patch.status ?? existing.status,
-        nextTier,
         JSON.stringify(nextPolicy),
         nextPermissionMode,
         nextRouteReason,
@@ -1449,21 +2076,16 @@ export class SqliteStore {
         now,
         id,
       );
-    return this.getTaskById(id)!;
+    return this.getWorkSessionById(id)!;
   }
 
-  /**
-   * Atomically updates a task's cwd & worktree binding along with all task-owned sessions
-   * (`task_orchestrator` and `subtask`). Resets `acp_session_id` whenever `cwd` actually
-   * changes so external ACP agents open a fresh session bound to the new working directory.
-   */
-  updateTaskWorktreeBinding(
-    taskId: string,
+  updateWorkSessionWorktreeBinding(
+    workSessionId: string,
     nextCwd: string,
-    worktree: TaskWorktreeInfo | null,
-  ): Task {
-    const existing = this.getTaskById(taskId);
-    if (!existing) throw new Error(`Task '${taskId}' not found`);
+    worktree: WorktreeInfo | null,
+  ): WorkSession {
+    const existing = this.getWorkSessionById(workSessionId);
+    if (!existing) throw new Error(`Work session '${workSessionId}' not found`);
     const resolvedNextCwd = path.resolve(nextCwd);
     const cwdChanged = path.resolve(existing.cwd) !== resolvedNextCwd;
     const now = nowIso();
@@ -1472,48 +2094,53 @@ export class SqliteStore {
     this.db.exec('BEGIN;');
     try {
       this.db
-        .prepare('UPDATE tasks SET cwd = ?, worktree_json = ?, updated_at = ? WHERE id = ?')
-        .run(resolvedNextCwd, worktreeJson, now, taskId);
+        .prepare('UPDATE work_sessions SET cwd = ?, worktree_json = ?, updated_at = ? WHERE id = ?')
+        .run(resolvedNextCwd, worktreeJson, now, workSessionId);
 
       if (cwdChanged) {
         this.db
           .prepare(
-            "UPDATE sessions SET cwd = ?, acp_session_id = NULL, updated_at = ? WHERE id = ? OR (task_id = ? AND kind IN ('task_orchestrator', 'subtask'))",
+            "UPDATE sessions SET cwd = ?, acp_session_id = NULL, updated_at = ? WHERE id = ? OR (work_session_id = ? AND kind IN ('work', 'task_worker'))",
           )
-          .run(resolvedNextCwd, now, existing.orchestratorSessionId, taskId);
+          .run(resolvedNextCwd, now, existing.transcriptSessionId, workSessionId);
       } else {
         this.db
           .prepare(
-            "UPDATE sessions SET cwd = ?, updated_at = ? WHERE id = ? OR (task_id = ? AND kind IN ('task_orchestrator', 'subtask'))",
+            "UPDATE sessions SET cwd = ?, updated_at = ? WHERE id = ? OR (work_session_id = ? AND kind IN ('work', 'task_worker'))",
           )
-          .run(resolvedNextCwd, now, existing.orchestratorSessionId, taskId);
+          .run(resolvedNextCwd, now, existing.transcriptSessionId, workSessionId);
       }
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
       throw err;
     }
-    return this.getTaskById(taskId)!;
+    return this.getWorkSessionById(workSessionId)!;
   }
 
-  deleteTask(id: string): { readonly deleted: boolean; readonly ownedSessionIds: readonly string[] } {
-    const existing = this.getTaskById(id);
+  deleteWorkSession(id: string): {
+    readonly deleted: boolean;
+    readonly ownedSessionIds: readonly string[];
+  } {
+    const existing = this.getWorkSessionById(id);
     if (!existing) {
       return { deleted: false, ownedSessionIds: [] };
     }
 
     const ownedSessionIds = new Set<string>();
-    if (existing.orchestratorSessionId) {
-      ownedSessionIds.add(existing.orchestratorSessionId);
+    if (existing.transcriptSessionId) {
+      ownedSessionIds.add(existing.transcriptSessionId);
     }
-    const subtaskRows = this.db
-      .prepare('SELECT session_id FROM subtasks WHERE task_id = ?')
-      .all(id) as Array<{ session_id: string }>;
-    for (const row of subtaskRows) {
-      if (row.session_id) ownedSessionIds.add(row.session_id);
+    const taskWorkerRows = this.db
+      .prepare(
+        "SELECT worker_session_id FROM session_tasks WHERE scope_type = 'work_session' AND scope_id = ? AND worker_session_id IS NOT NULL",
+      )
+      .all(id) as Array<{ worker_session_id: string }>;
+    for (const row of taskWorkerRows) {
+      if (row.worker_session_id) ownedSessionIds.add(row.worker_session_id);
     }
     const ownedSessionRows = this.db
-      .prepare("SELECT id FROM sessions WHERE task_id = ? AND kind IN ('task_orchestrator', 'subtask')")
+      .prepare("SELECT id FROM sessions WHERE work_session_id = ? AND kind IN ('work', 'task_worker')")
       .all(id) as Array<{ id: string }>;
     for (const row of ownedSessionRows) {
       if (row.id) ownedSessionIds.add(row.id);
@@ -1522,37 +2149,23 @@ export class SqliteStore {
     const now = nowIso();
     this.db.exec('BEGIN;');
     try {
-      // Unlink main chat/orchestrator/sage sessions pointing to this task (never delete main sessions)
       this.db
-        .prepare("UPDATE sessions SET task_id = NULL, updated_at = ? WHERE task_id = ? AND kind IN ('chat', 'orchestrator', 'sage')")
+        .prepare("UPDATE sessions SET work_session_id = NULL, updated_at = ? WHERE work_session_id = ? AND kind = 'main'")
         .run(now, id);
 
-      // Remove task-scoped todos and any session-scoped todos on task-owned sessions
       this.db
-        .prepare("DELETE FROM task_todos WHERE scope_type = 'task' AND scope_id = ?")
+        .prepare("DELETE FROM session_tasks WHERE scope_type = 'work_session' AND scope_id = ?")
         .run(id);
-      for (const sid of ownedSessionIds) {
-        this.db
-          .prepare("DELETE FROM task_todos WHERE scope_type = 'session' AND scope_id = ?")
-          .run(sid);
-      }
-
-      // Remove delegations linked to this task
-      this.db.prepare('DELETE FROM role_delegations WHERE task_id = ?').run(id);
-
-      // Unlink runs on non-owned sessions (runs on owned sessions cascade-delete below)
+      this.db.prepare('DELETE FROM role_delegations WHERE work_session_id = ?').run(id);
       this.db
-        .prepare('UPDATE runs SET task_id = NULL, subtask_id = NULL WHERE task_id = ?')
+        .prepare('UPDATE runs SET work_session_id = NULL, session_task_id = NULL WHERE work_session_id = ?')
         .run(id);
 
-      // Delete the task (cascades task_plans, subtasks, task_checkpoints, task_transitions)
-      this.db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+      this.db.prepare('DELETE FROM work_sessions WHERE id = ?').run(id);
 
-      // Delete task-owned sessions (cascades their messages, runs, run_events)
       for (const sid of ownedSessionIds) {
         this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sid);
       }
-
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
@@ -1565,90 +2178,77 @@ export class SqliteStore {
     };
   }
 
-  recordTaskTransition(input: {
-    readonly taskId: string;
-    readonly fromStatus: TaskStatus;
-    readonly toStatus: TaskStatus;
-    readonly fromTier: TaskTier;
-    readonly toTier: TaskTier;
+  recordWorkSessionTransition(input: {
+    readonly workSessionId: string;
+    readonly fromStatus: WorkSessionStatus;
+    readonly toStatus: WorkSessionStatus;
     readonly reason?: string;
-    readonly actor?: TaskTransitionActor;
-  }): TaskTransitionRecord {
+    readonly actor?: WorkSessionTransitionActor;
+  }): WorkSessionTransitionRecord {
     const now = nowIso();
     const res = this.db
       .prepare(`
-        INSERT INTO task_transitions (
-          task_id, from_status, to_status, from_tier, to_tier, reason, actor, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO session_transitions (
+          work_session_id, from_status, to_status, reason, actor, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
       `)
       .run(
-        input.taskId,
+        input.workSessionId,
         input.fromStatus,
         input.toStatus,
-        input.fromTier,
-        input.toTier,
         input.reason?.trim() || null,
         input.actor ?? 'system',
         now,
       );
-    const id = asNumber(res.lastInsertRowid);
     return {
-      id,
-      taskId: input.taskId,
+      id: asNumber(res.lastInsertRowid),
+      workSessionId: input.workSessionId,
       fromStatus: input.fromStatus,
       toStatus: input.toStatus,
-      fromTier: input.fromTier,
-      toTier: input.toTier,
       ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
       actor: input.actor ?? 'system',
       createdAt: now,
     };
   }
 
-  listTaskTransitions(taskId: string, limit = 50): TaskTransitionRecord[] {
+  listWorkSessionTransitions(workSessionId: string, limit = 50): WorkSessionTransitionRecord[] {
     const rows = this.db
-      .prepare(
-        'SELECT * FROM task_transitions WHERE task_id = ? ORDER BY id DESC LIMIT ?',
-      )
-      .all(taskId, limit) as Array<Record<string, unknown>>;
-    return rows
-      .reverse()
-      .map((row) => {
-        const reason = asOptString(row['reason']);
-        return {
-          id: asNumber(row['id']),
-          taskId: asString(row['task_id']),
-          fromStatus: asString(row['from_status']) as TaskStatus,
-          toStatus: asString(row['to_status']) as TaskStatus,
-          fromTier: normalizeTaskTier(row['from_tier']),
-          toTier: normalizeTaskTier(row['to_tier']),
-          ...(reason !== undefined ? { reason } : {}),
-          actor: (asOptString(row['actor']) ?? 'system') as TaskTransitionActor,
-          createdAt: asString(row['created_at']),
-        };
-      });
+      .prepare('SELECT * FROM session_transitions WHERE work_session_id = ? ORDER BY id DESC LIMIT ?')
+      .all(workSessionId, limit) as Array<Record<string, unknown>>;
+    return rows.reverse().map((row) => {
+      const reason = asOptString(row['reason']);
+      return {
+        id: asNumber(row['id']),
+        workSessionId: asString(row['work_session_id']),
+        fromStatus: mapLegacyTaskStatusToWorkSessionStatus(row['from_status']),
+        toStatus: mapLegacyTaskStatusToWorkSessionStatus(row['to_status']),
+        ...(reason !== undefined ? { reason } : {}),
+        actor: (asOptString(row['actor']) ?? 'system') as WorkSessionTransitionActor,
+        createdAt: asString(row['created_at']),
+      };
+    });
   }
 
-  private mapTaskPlan(row: Record<string, unknown>): TaskPlan {
+  private mapSessionPlan(row: Record<string, unknown>): SessionPlan {
     return {
       id: asString(row['id']),
-      taskId: asString(row['task_id']),
+      workSessionId: asString(row['work_session_id']),
       version: asNumber(row['version']),
       markdown: asString(row['markdown']),
       sections: parseJson<PlanSections>(row['sections_json'])!,
-      status: asString(row['status']) as TaskPlanStatus,
+      status: asString(row['status']) as SessionPlanStatus,
       createdAt: asString(row['created_at']),
     };
   }
 
-  createTaskPlan(input: {
-    readonly taskId: string;
+  createSessionPlan(input: {
+    readonly workSessionId: string;
     readonly markdown: string;
     readonly sections: PlanSections;
-  }): TaskPlan {
+  }): SessionPlan {
     const latest = this.db
-      .prepare('SELECT MAX(version) AS mv FROM task_plans WHERE task_id = ?')
-      .get(input.taskId) as { mv: number | null };
+      .prepare('SELECT MAX(version) AS mv FROM session_plans WHERE work_session_id = ?')
+      .get(input.workSessionId) as { mv: number | null };
     const nextVersion = (latest.mv ?? 0) + 1;
     const id = newId('pln');
     const now = nowIso();
@@ -1656,109 +2256,115 @@ export class SqliteStore {
     this.db.exec('BEGIN;');
     try {
       this.db
-        .prepare("UPDATE task_plans SET status = 'superseded' WHERE task_id = ? AND status = 'draft'")
-        .run(input.taskId);
+        .prepare("UPDATE session_plans SET status = 'superseded' WHERE work_session_id = ? AND status = 'draft'")
+        .run(input.workSessionId);
       this.db
         .prepare(`
-          INSERT INTO task_plans (id, task_id, version, markdown, sections_json, status, created_at)
+          INSERT INTO session_plans (id, work_session_id, version, markdown, sections_json, status, created_at)
           VALUES (?, ?, ?, ?, ?, 'draft', ?)
         `)
-        .run(id, input.taskId, nextVersion, input.markdown, JSON.stringify(input.sections), now);
+        .run(
+          id,
+          input.workSessionId,
+          nextVersion,
+          input.markdown,
+          JSON.stringify(input.sections),
+          now,
+        );
       this.db
-        .prepare('UPDATE tasks SET active_plan_version = ?, updated_at = ? WHERE id = ?')
-        .run(nextVersion, now, input.taskId);
+        .prepare('UPDATE work_sessions SET active_plan_version = ?, updated_at = ? WHERE id = ?')
+        .run(nextVersion, now, input.workSessionId);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
       throw err;
     }
-
-    return this.getTaskPlan(input.taskId, nextVersion)!;
+    return this.getSessionPlan(input.workSessionId, nextVersion)!;
   }
 
-  getTaskPlan(taskId: string, version?: number): TaskPlan | undefined {
+  getSessionPlan(workSessionId: string, version?: number): SessionPlan | undefined {
     const row =
       version !== undefined
         ? (this.db
-            .prepare('SELECT * FROM task_plans WHERE task_id = ? AND version = ?')
-            .get(taskId, version) as Record<string, unknown> | undefined)
+            .prepare('SELECT * FROM session_plans WHERE work_session_id = ? AND version = ?')
+            .get(workSessionId, version) as Record<string, unknown> | undefined)
         : (this.db
-            .prepare('SELECT * FROM task_plans WHERE task_id = ? ORDER BY version DESC LIMIT 1')
-            .get(taskId) as Record<string, unknown> | undefined);
-    return row ? this.mapTaskPlan(row) : undefined;
+            .prepare('SELECT * FROM session_plans WHERE work_session_id = ? ORDER BY version DESC LIMIT 1')
+            .get(workSessionId) as Record<string, unknown> | undefined);
+    return row ? this.mapSessionPlan(row) : undefined;
   }
 
-  listTaskPlans(taskId: string): TaskPlan[] {
+  listSessionPlans(workSessionId: string): SessionPlan[] {
     const rows = this.db
-      .prepare('SELECT * FROM task_plans WHERE task_id = ? ORDER BY version DESC')
-      .all(taskId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapTaskPlan(r));
+      .prepare('SELECT * FROM session_plans WHERE work_session_id = ? ORDER BY version DESC')
+      .all(workSessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSessionPlan(r));
   }
 
-  approveTaskPlan(taskId: string, version: number): TaskPlan {
-    const plan = this.getTaskPlan(taskId, version);
-    if (!plan) throw new Error(`Plan v${version} for task '${taskId}' not found`);
+  approveSessionPlan(workSessionId: string, version: number): SessionPlan {
+    const plan = this.getSessionPlan(workSessionId, version);
+    if (!plan) throw new Error(`Plan v${version} for session '${workSessionId}' not found`);
     const now = nowIso();
     this.db.exec('BEGIN;');
     try {
-      const taskRow = this.db
-        .prepare('SELECT status FROM tasks WHERE id = ?')
-        .get(taskId) as { status?: string } | undefined;
-      if (!taskRow?.status) {
-        throw new Error(`Task '${taskId}' not found`);
+      const wsRow = this.db
+        .prepare('SELECT status FROM work_sessions WHERE id = ?')
+        .get(workSessionId) as { status?: string } | undefined;
+      if (!wsRow?.status) {
+        throw new Error(`Work session '${workSessionId}' not found`);
       }
-      const allowedForApproval = new Set([
-        'draft',
-        'exploring',
-        'planning',
-        'plan_ready',
-        'approved',
-        'paused',
-        'blocked',
-      ]);
-      if (!allowedForApproval.has(taskRow.status)) {
+      if (wsRow.status === 'done' || wsRow.status === 'cancelled') {
         throw new Error(
-          `Cannot approve plan for task '${taskId}' while status is '${taskRow.status}'.`,
+          `Cannot approve plan for session '${workSessionId}' while status is '${wsRow.status}'.`,
         );
       }
       this.db
-        .prepare("UPDATE task_plans SET status = 'superseded' WHERE task_id = ? AND version != ?")
-        .run(taskId, version);
+        .prepare("UPDATE session_plans SET status = 'superseded' WHERE work_session_id = ? AND version != ?")
+        .run(workSessionId, version);
       this.db
-        .prepare("UPDATE task_plans SET status = 'approved' WHERE task_id = ? AND version = ?")
-        .run(taskId, version);
+        .prepare("UPDATE session_plans SET status = 'approved' WHERE work_session_id = ? AND version = ?")
+        .run(workSessionId, version);
       this.db
-        .prepare("UPDATE tasks SET status = 'approved', active_plan_version = ?, updated_at = ? WHERE id = ?")
-        .run(version, now, taskId);
+        .prepare("UPDATE work_sessions SET status = 'active', active_plan_version = ?, updated_at = ? WHERE id = ?")
+        .run(version, now, workSessionId);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
       throw err;
     }
-    return this.getTaskPlan(taskId, version)!;
+    return this.getSessionPlan(workSessionId, version)!;
   }
 
-  // ---- Subtasks ----
+  // ---- Session Tasks (Layer 3: Unified Checklist + On-Demand Executable DAG Workers) ----
 
-  private mapSubtask(row: Record<string, unknown>): Subtask {
+  private mapSessionTask(row: Record<string, unknown>): SessionTask {
+    const key = asOptString(row['key']);
+    const parentId = asOptString(row['parent_id']);
     const roleId = asOptString(row['role_id']) as SpecialistRoleId | undefined;
     const binding = parseJson<AgentBinding>(row['binding_json']);
+    const workerSessionId = asOptString(row['worker_session_id']);
+    const note = asOptString(row['note']);
     const summary = asOptString(row['summary']);
     const error = asOptString(row['error']);
     const startedAt = asOptString(row['started_at']);
     const finishedAt = asOptString(row['finished_at']);
+
     return {
       id: asString(row['id']),
-      taskId: asString(row['task_id']),
-      key: asString(row['key']),
+      scopeType: asString(row['scope_type']) as SessionTaskScopeType,
+      scopeId: asString(row['scope_id']),
+      ...(key !== undefined ? { key } : {}),
+      ...(parentId !== undefined ? { parentId } : {}),
+      position: asNumber(row['position']),
       title: asString(row['title']),
       objective: asString(row['objective']),
       acceptance: asString(row['acceptance']),
       dependsOn: parseJson<string[]>(row['depends_on_json']) ?? [],
       ...(roleId !== undefined ? { roleId } : {}),
       ...(binding !== undefined ? { binding } : {}),
-      status: asString(row['status']) as SubtaskStatus,
-      sessionId: asString(row['session_id']),
+      status: normalizeSessionTaskStatus(row['status']),
+      ...(workerSessionId !== undefined ? { workerSessionId } : {}),
+      ...(note !== undefined ? { note } : {}),
       ...(summary !== undefined ? { summary } : {}),
       artifacts: parseJson<string[]>(row['artifacts_json']) ?? [],
       ...(error !== undefined ? { error } : {}),
@@ -1770,91 +2376,156 @@ export class SqliteStore {
     };
   }
 
-  createSubtask(input: {
-    readonly taskId: string;
-    readonly domainId: string;
-    readonly taskCode: string;
-    readonly key: string;
+  listSessionTasks(scopeType: SessionTaskScopeType, scopeId: string): SessionTask[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM session_tasks WHERE scope_type = ? AND scope_id = ? ORDER BY position ASC, created_at ASC, rowid ASC',
+      )
+      .all(scopeType, scopeId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSessionTask(r));
+  }
+
+  getSessionTaskById(id: string): SessionTask | undefined {
+    const row = this.db.prepare('SELECT * FROM session_tasks WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSessionTask(row) : undefined;
+  }
+
+  getSessionTaskByKey(
+    scopeType: SessionTaskScopeType,
+    scopeId: string,
+    key: string,
+  ): SessionTask | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM session_tasks WHERE scope_type = ? AND scope_id = ? AND LOWER(key) = LOWER(?)',
+      )
+      .get(scopeType, scopeId, key.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapSessionTask(row) : undefined;
+  }
+
+  createSessionTask(input: {
+    readonly id?: string;
+    readonly scopeType: SessionTaskScopeType;
+    readonly scopeId: string;
+    readonly key?: string;
+    readonly parentId?: string;
+    readonly position?: number;
     readonly title: string;
-    readonly objective: string;
-    readonly acceptance: string;
-    readonly dependsOn: readonly string[];
+    readonly objective?: string;
+    readonly acceptance?: string;
+    readonly dependsOn?: readonly string[];
     readonly roleId?: SpecialistRoleId;
     readonly binding?: AgentBinding;
-    readonly cwd: string;
-  }): Subtask {
-    const id = newId('sub');
+    readonly status?: SessionTaskStatus;
+    readonly note?: string;
+    readonly createWorkerSession?: {
+      readonly domainId: string;
+      readonly workSessionId?: string;
+      readonly cwd: string;
+    };
+  }): SessionTask {
+    const id = input.id?.trim() || newId('tsk');
     const now = nowIso();
-    const session = this.createSession({
-      domainId: input.domainId,
-      kind: 'subtask',
-      taskId: input.taskId,
-      subtaskId: id,
-      title: `[${input.taskCode}/${input.key}] ${input.title}`,
-      ...(input.binding ? { binding: input.binding } : {}),
-      cwd: input.cwd,
-    });
+    let position = input.position;
+    if (position === undefined) {
+      const row = input.parentId
+        ? (this.db
+            .prepare(
+              'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM session_tasks WHERE scope_type = ? AND scope_id = ? AND parent_id = ?',
+            )
+            .get(input.scopeType, input.scopeId, input.parentId) as { next_pos: number })
+        : (this.db
+            .prepare(
+              'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM session_tasks WHERE scope_type = ? AND scope_id = ? AND parent_id IS NULL',
+            )
+            .get(input.scopeType, input.scopeId) as { next_pos: number });
+      position = asNumber(row.next_pos);
+    }
+
+    let workerSessionId: string | null = null;
+    if (input.createWorkerSession) {
+      const worker = this.createSession({
+        domainId: input.createWorkerSession.domainId,
+        kind: 'task_worker',
+        ...(input.createWorkerSession.workSessionId
+          ? { workSessionId: input.createWorkerSession.workSessionId }
+          : {}),
+        sessionTaskId: id,
+        title: `[${input.key ?? id}] ${input.title}`,
+        ...(input.binding ? { binding: input.binding } : {}),
+        cwd: input.createWorkerSession.cwd,
+      });
+      workerSessionId = worker.id;
+    }
 
     this.db
       .prepare(`
-        INSERT INTO subtasks (
-          id, task_id, key, title, objective, acceptance, depends_on_json,
-          role_id, binding_json, status, session_id, artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '[]', 0, ?, ?)
+        INSERT INTO session_tasks (
+          id, scope_type, scope_id, key, parent_id, position, title, objective, acceptance,
+          depends_on_json, role_id, binding_json, status, worker_session_id, note,
+          artifacts_json, attempts, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
       `)
       .run(
         id,
-        input.taskId,
-        input.key,
+        input.scopeType,
+        input.scopeId,
+        input.key?.trim() || null,
+        input.parentId ?? null,
+        position,
         input.title,
-        input.objective,
-        input.acceptance,
-        JSON.stringify(input.dependsOn),
+        input.objective ?? '',
+        input.acceptance ?? '',
+        JSON.stringify(input.dependsOn ?? []),
         input.roleId ?? null,
         input.binding ? JSON.stringify(input.binding) : null,
-        session.id,
+        input.status ?? 'pending',
+        workerSessionId,
+        input.note ?? null,
         now,
         now,
       );
-
-    return this.getSubtaskById(id)!;
+    return this.getSessionTaskById(id)!;
   }
 
-  getSubtaskById(id: string): Subtask | undefined {
-    const row = this.db.prepare('SELECT * FROM subtasks WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapSubtask(row) : undefined;
+  ensureTaskWorkerSession(
+    taskId: string,
+    opts: { readonly domainId: string; readonly workSessionId?: string; readonly cwd: string },
+  ): SessionTask {
+    const existing = this.getSessionTaskById(taskId);
+    if (!existing) throw new Error(`Session task '${taskId}' not found`);
+    if (existing.workerSessionId && this.getSession(existing.workerSessionId)) {
+      return existing;
+    }
+    const worker = this.createSession({
+      domainId: opts.domainId,
+      kind: 'task_worker',
+      ...(opts.workSessionId ? { workSessionId: opts.workSessionId } : {}),
+      sessionTaskId: existing.id,
+      title: `[${existing.key ?? existing.id}] ${existing.title}`,
+      ...(existing.binding ? { binding: existing.binding } : {}),
+      cwd: opts.cwd,
+    });
+    return this.updateSessionTask(existing.id, { workerSessionId: worker.id });
   }
 
-  getSubtaskByKey(taskId: string, key: string): Subtask | undefined {
-    const row = this.db
-      .prepare('SELECT * FROM subtasks WHERE task_id = ? AND UPPER(key) = UPPER(?)')
-      .get(taskId, key.trim()) as Record<string, unknown> | undefined;
-    return row ? this.mapSubtask(row) : undefined;
-  }
-
-  listSubtasks(taskId: string): Subtask[] {
-    const rows = this.db
-      .prepare('SELECT * FROM subtasks WHERE task_id = ? ORDER BY created_at ASC, rowid ASC')
-      .all(taskId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapSubtask(r));
-  }
-
-  deleteSubtasksForTask(taskId: string): void {
-    this.db.prepare('DELETE FROM subtasks WHERE task_id = ?').run(taskId);
-  }
-
-  updateSubtask(
+  updateSessionTask(
     id: string,
     patch: {
+      readonly key?: string | null;
+      readonly parentId?: string | null;
+      readonly position?: number;
       readonly title?: string;
       readonly objective?: string;
       readonly acceptance?: string;
       readonly dependsOn?: readonly string[];
       readonly roleId?: SpecialistRoleId | null;
       readonly binding?: AgentBinding | null;
-      readonly status?: SubtaskStatus;
+      readonly status?: SessionTaskStatus;
+      readonly workerSessionId?: string | null;
+      readonly note?: string | null;
       readonly summary?: string | null;
       readonly artifacts?: readonly string[];
       readonly error?: string | null;
@@ -1862,16 +2533,20 @@ export class SqliteStore {
       readonly startedAt?: string | null;
       readonly finishedAt?: string | null;
     },
-  ): Subtask {
-    const existing = this.getSubtaskById(id);
-    if (!existing) throw new Error(`Subtask '${id}' not found`);
+  ): SessionTask {
+    const existing = this.getSessionTaskById(id);
+    if (!existing) throw new Error(`Session task '${id}' not found`);
     const now = nowIso();
-    const nextRoleId =
-      patch.roleId === null
+    const nextKey =
+      patch.key === null ? null : patch.key !== undefined ? patch.key.trim() || null : (existing.key ?? null);
+    const nextParentId =
+      patch.parentId === null
         ? null
-        : patch.roleId !== undefined
-          ? patch.roleId
-          : (existing.roleId ?? null);
+        : patch.parentId !== undefined
+          ? patch.parentId
+          : (existing.parentId ?? null);
+    const nextRoleId =
+      patch.roleId === null ? null : patch.roleId !== undefined ? patch.roleId : (existing.roleId ?? null);
     const nextBinding =
       patch.binding === null
         ? null
@@ -1880,16 +2555,48 @@ export class SqliteStore {
           : existing.binding
             ? JSON.stringify(existing.binding)
             : null;
+    const nextWorkerSessionId =
+      patch.workerSessionId === null
+        ? null
+        : patch.workerSessionId !== undefined
+          ? patch.workerSessionId
+          : (existing.workerSessionId ?? null);
+    const nextNote =
+      patch.note === null ? null : patch.note !== undefined ? patch.note : (existing.note ?? null);
+    const nextSummary =
+      patch.summary === null
+        ? null
+        : patch.summary !== undefined
+          ? patch.summary
+          : (existing.summary ?? null);
+    const nextError =
+      patch.error === null ? null : patch.error !== undefined ? patch.error : (existing.error ?? null);
+    const nextStartedAt =
+      patch.startedAt === null
+        ? null
+        : patch.startedAt !== undefined
+          ? patch.startedAt
+          : (existing.startedAt ?? null);
+    const nextFinishedAt =
+      patch.finishedAt === null
+        ? null
+        : patch.finishedAt !== undefined
+          ? patch.finishedAt
+          : (existing.finishedAt ?? null);
 
     this.db
       .prepare(`
-        UPDATE subtasks
-        SET title = ?, objective = ?, acceptance = ?, depends_on_json = ?,
-            role_id = ?, binding_json = ?, status = ?, summary = ?, artifacts_json = ?,
-            error = ?, attempts = ?, started_at = ?, finished_at = ?, updated_at = ?
+        UPDATE session_tasks
+        SET key = ?, parent_id = ?, position = ?, title = ?, objective = ?, acceptance = ?,
+            depends_on_json = ?, role_id = ?, binding_json = ?, status = ?, worker_session_id = ?,
+            note = ?, summary = ?, artifacts_json = ?, error = ?, attempts = ?,
+            started_at = ?, finished_at = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
+        nextKey,
+        nextParentId,
+        patch.position ?? existing.position,
         patch.title ?? existing.title,
         patch.objective ?? existing.objective,
         patch.acceptance ?? existing.acceptance,
@@ -1897,28 +2604,168 @@ export class SqliteStore {
         nextRoleId,
         nextBinding,
         patch.status ?? existing.status,
-        patch.summary === null ? null : (patch.summary ?? existing.summary ?? null),
+        nextWorkerSessionId,
+        nextNote,
+        nextSummary,
         JSON.stringify(patch.artifacts ?? existing.artifacts),
-        patch.error === null ? null : (patch.error ?? existing.error ?? null),
+        nextError,
         patch.attempts ?? existing.attempts,
-        patch.startedAt === null ? null : (patch.startedAt ?? existing.startedAt ?? null),
-        patch.finishedAt === null ? null : (patch.finishedAt ?? existing.finishedAt ?? null),
+        nextStartedAt,
+        nextFinishedAt,
         now,
         id,
       );
 
-    if (patch.binding !== undefined) {
-      this.updateSession(existing.sessionId, { binding: patch.binding });
+    if (patch.binding !== undefined && nextWorkerSessionId && this.getSession(nextWorkerSessionId)) {
+      this.updateSession(nextWorkerSessionId, { binding: patch.binding });
     }
-    return this.getSubtaskById(id)!;
+    return this.getSessionTaskById(id)!;
+  }
+
+  deleteSessionTask(id: string): boolean {
+    const existing = this.getSessionTaskById(id);
+    if (!existing) return false;
+    // Collect any descendant worker sessions before cascading delete
+    const allInScope = this.listSessionTasks(existing.scopeType, existing.scopeId);
+    const toDeleteIds = new Set<string>([id]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const t of allInScope) {
+        if (t.parentId && toDeleteIds.has(t.parentId) && !toDeleteIds.has(t.id)) {
+          toDeleteIds.add(t.id);
+          added = true;
+        }
+      }
+    }
+    const workerSessionIds = allInScope
+      .filter((t) => toDeleteIds.has(t.id) && t.workerSessionId)
+      .map((t) => t.workerSessionId!);
+
+    this.db.exec('BEGIN;');
+    try {
+      const res = this.db.prepare('DELETE FROM session_tasks WHERE id = ?').run(id);
+      for (const sid of workerSessionIds) {
+        this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sid);
+      }
+      this.db.exec('COMMIT;');
+      return Number(res.changes) > 0;
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  deleteSessionTasksForScope(scopeType: SessionTaskScopeType, scopeId: string): void {
+    const rows = this.db
+      .prepare(
+        'SELECT worker_session_id FROM session_tasks WHERE scope_type = ? AND scope_id = ? AND worker_session_id IS NOT NULL',
+      )
+      .all(scopeType, scopeId) as Array<{ worker_session_id: string }>;
+    this.db.exec('BEGIN;');
+    try {
+      this.db
+        .prepare('DELETE FROM session_tasks WHERE scope_type = ? AND scope_id = ?')
+        .run(scopeType, scopeId);
+      for (const row of rows) {
+        this.db.prepare('DELETE FROM sessions WHERE id = ?').run(row.worker_session_id);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  replaceSessionTasksForScope(
+    scopeType: SessionTaskScopeType,
+    scopeId: string,
+    items: readonly {
+      readonly id: string;
+      readonly key?: string;
+      readonly parentId?: string;
+      readonly position: number;
+      readonly title: string;
+      readonly objective?: string;
+      readonly acceptance?: string;
+      readonly dependsOn?: readonly string[];
+      readonly roleId?: SpecialistRoleId;
+      readonly binding?: AgentBinding;
+      readonly status: SessionTaskStatus;
+      readonly note?: string;
+    }[],
+  ): SessionTask[] {
+    const now = nowIso();
+    const oldWorkers = this.db
+      .prepare(
+        'SELECT worker_session_id FROM session_tasks WHERE scope_type = ? AND scope_id = ? AND worker_session_id IS NOT NULL',
+      )
+      .all(scopeType, scopeId) as Array<{ worker_session_id: string }>;
+
+    this.db.exec('BEGIN;');
+    try {
+      this.db
+        .prepare('DELETE FROM session_tasks WHERE scope_type = ? AND scope_id = ?')
+        .run(scopeType, scopeId);
+      for (const row of oldWorkers) {
+        this.db.prepare('DELETE FROM sessions WHERE id = ?').run(row.worker_session_id);
+      }
+      const insert = this.db.prepare(`
+        INSERT INTO session_tasks (
+          id, scope_type, scope_id, key, parent_id, position, title, objective, acceptance,
+          depends_on_json, role_id, binding_json, status, note, artifacts_json, attempts, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
+      `);
+      for (const item of items) {
+        insert.run(
+          item.id,
+          scopeType,
+          scopeId,
+          item.key?.trim() || null,
+          item.parentId ?? null,
+          item.position,
+          item.title,
+          item.objective ?? '',
+          item.acceptance ?? '',
+          JSON.stringify(item.dependsOn ?? []),
+          item.roleId ?? null,
+          item.binding ? JSON.stringify(item.binding) : null,
+          item.status,
+          item.note ?? null,
+          now,
+          now,
+        );
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+    return this.listSessionTasks(scopeType, scopeId);
+  }
+
+  rebindSessionTasksScope(
+    fromScopeType: SessionTaskScopeType,
+    fromScopeId: string,
+    toScopeType: SessionTaskScopeType,
+    toScopeId: string,
+  ): number {
+    if (fromScopeType === toScopeType && fromScopeId === toScopeId) return 0;
+    const now = nowIso();
+    const res = this.db
+      .prepare(
+        'UPDATE session_tasks SET scope_type = ?, scope_id = ?, updated_at = ? WHERE scope_type = ? AND scope_id = ?',
+      )
+      .run(toScopeType, toScopeId, now, fromScopeType, fromScopeId);
+    return Number(res.changes);
   }
 
   // ---- Runs & Run Events ----
 
   createRun(input: {
     readonly sessionId: string;
-    readonly taskId?: string;
-    readonly subtaskId?: string;
+    readonly workSessionId?: string;
+    readonly sessionTaskId?: string;
     readonly harnessKind: HarnessKind;
     readonly agentRef: string;
     readonly model?: string;
@@ -1927,14 +2774,14 @@ export class SqliteStore {
     const now = nowIso();
     this.db
       .prepare(`
-        INSERT INTO runs (id, session_id, task_id, subtask_id, harness_kind, agent_ref, model, status, started_at)
+        INSERT INTO runs (id, session_id, work_session_id, session_task_id, harness_kind, agent_ref, model, status, started_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)
       `)
       .run(
         id,
         input.sessionId,
-        input.taskId ?? null,
-        input.subtaskId ?? null,
+        input.workSessionId ?? null,
+        input.sessionTaskId ?? null,
         input.harnessKind,
         input.agentRef,
         input.model ?? null,
@@ -1943,8 +2790,8 @@ export class SqliteStore {
     return {
       id,
       sessionId: input.sessionId,
-      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
-      ...(input.subtaskId !== undefined ? { subtaskId: input.subtaskId } : {}),
+      ...(input.workSessionId !== undefined ? { workSessionId: input.workSessionId } : {}),
+      ...(input.sessionTaskId !== undefined ? { sessionTaskId: input.sessionTaskId } : {}),
       harnessKind: input.harnessKind,
       agentRef: input.agentRef,
       ...(input.model !== undefined ? { model: input.model } : {}),
@@ -1972,16 +2819,22 @@ export class SqliteStore {
       );
   }
 
-  linkRunToTask(runId: string, taskId: string): void {
-    this.db.prepare('UPDATE runs SET task_id = ? WHERE id = ? AND task_id IS NULL').run(taskId, runId);
+  linkRunToWorkSession(runId: string, workSessionId: string): void {
+    this.db
+      .prepare('UPDATE runs SET work_session_id = ? WHERE id = ? AND work_session_id IS NULL')
+      .run(workSessionId, runId);
   }
 
-  linkSessionDelegationsToTask(sessionId: string, taskId: string, sinceIso: string): number {
+  linkSessionDelegationsToWorkSession(
+    sessionId: string,
+    workSessionId: string,
+    sinceIso: string,
+  ): number {
     const res = this.db
       .prepare(
-        'UPDATE role_delegations SET task_id = ? WHERE parent_session_id = ? AND task_id IS NULL AND created_at >= ?',
+        'UPDATE role_delegations SET work_session_id = ? WHERE parent_session_id = ? AND work_session_id IS NULL AND created_at >= ?',
       )
-      .run(taskId, sessionId, sinceIso);
+      .run(workSessionId, sessionId, sinceIso);
     return Number(res.changes);
   }
 
@@ -1991,23 +2844,27 @@ export class SqliteStore {
       .run(runId, type, JSON.stringify(payload), nowIso());
   }
 
-  listRuns(filter: { readonly taskId?: string; readonly subtaskId?: string; readonly limit?: number }): RunRecord[] {
+  listRuns(filter: {
+    readonly workSessionId?: string;
+    readonly sessionTaskId?: string;
+    readonly limit?: number;
+  }): RunRecord[] {
     const limit = filter.limit ?? 50;
-    const rows = filter.subtaskId
+    const rows = filter.sessionTaskId
       ? (this.db
-          .prepare('SELECT * FROM runs WHERE subtask_id = ? ORDER BY started_at DESC LIMIT ?')
-          .all(filter.subtaskId, limit) as Array<Record<string, unknown>>)
-      : filter.taskId
+          .prepare('SELECT * FROM runs WHERE session_task_id = ? ORDER BY started_at DESC LIMIT ?')
+          .all(filter.sessionTaskId, limit) as Array<Record<string, unknown>>)
+      : filter.workSessionId
         ? (this.db
-            .prepare('SELECT * FROM runs WHERE task_id = ? ORDER BY started_at DESC LIMIT ?')
-            .all(filter.taskId, limit) as Array<Record<string, unknown>>)
+            .prepare('SELECT * FROM runs WHERE work_session_id = ? ORDER BY started_at DESC LIMIT ?')
+            .all(filter.workSessionId, limit) as Array<Record<string, unknown>>)
         : (this.db
             .prepare('SELECT * FROM runs ORDER BY started_at DESC LIMIT ?')
             .all(limit) as Array<Record<string, unknown>>);
 
     return rows.map((row) => {
-      const taskId = asOptString(row['task_id']);
-      const subtaskId = asOptString(row['subtask_id']);
+      const workSessionId = asOptString(row['work_session_id']);
+      const sessionTaskId = asOptString(row['session_task_id']);
       const model = asOptString(row['model']);
       const usage = parseJson<HarnessUsage>(row['usage_json']);
       const error = asOptString(row['error']);
@@ -2015,8 +2872,8 @@ export class SqliteStore {
       return {
         id: asString(row['id']),
         sessionId: asString(row['session_id']),
-        ...(taskId !== undefined ? { taskId } : {}),
-        ...(subtaskId !== undefined ? { subtaskId } : {}),
+        ...(workSessionId !== undefined ? { workSessionId } : {}),
+        ...(sessionTaskId !== undefined ? { sessionTaskId } : {}),
         harnessKind: asString(row['harness_kind']) as HarnessKind,
         agentRef: asString(row['agent_ref']),
         ...(model !== undefined ? { model } : {}),
@@ -2042,258 +2899,54 @@ export class SqliteStore {
     }));
   }
 
-  // ---- Multi-level Task/Session Todos (Agent Plugin Storage) ----
+  // ---- Session Checkpoints ----
 
-  private mapTodo(row: Record<string, unknown>): TodoItem {
-    const parentId = asOptString(row['parent_id']);
-    const note = asOptString(row['note']);
-    const ownerSubtaskKey = asOptString(row['owner_subtask_key']);
-    return {
-      id: asString(row['id']),
-      scopeType: asString(row['scope_type']) as TodoScopeType,
-      scopeId: asString(row['scope_id']),
-      ...(parentId !== undefined ? { parentId } : {}),
-      position: asNumber(row['position']),
-      title: asString(row['title']),
-      status: asString(row['status']) as TodoStatus,
-      ...(note !== undefined ? { note } : {}),
-      ...(ownerSubtaskKey !== undefined ? { ownerSubtaskKey } : {}),
-      createdAt: asString(row['created_at']),
-      updatedAt: asString(row['updated_at']),
-    };
-  }
-
-  listTodos(scopeType: TodoScopeType, scopeId: string): TodoItem[] {
-    const rows = this.db
-      .prepare(
-        'SELECT * FROM task_todos WHERE scope_type = ? AND scope_id = ? ORDER BY position ASC, created_at ASC, rowid ASC',
-      )
-      .all(scopeType, scopeId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapTodo(r));
-  }
-
-  getTodoById(id: string): TodoItem | undefined {
-    const row = this.db.prepare('SELECT * FROM task_todos WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapTodo(row) : undefined;
-  }
-
-  createTodo(input: {
-    readonly id?: string;
-    readonly scopeType: TodoScopeType;
-    readonly scopeId: string;
-    readonly parentId?: string;
-    readonly position?: number;
-    readonly title: string;
-    readonly status?: TodoStatus;
-    readonly note?: string;
-    readonly ownerSubtaskKey?: string;
-  }): TodoItem {
-    const id = input.id?.trim() || newId('todo');
-    const now = nowIso();
-    let position = input.position;
-    if (position === undefined) {
-      const row = input.parentId
-        ? (this.db
-            .prepare(
-              'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM task_todos WHERE scope_type = ? AND scope_id = ? AND parent_id = ?',
-            )
-            .get(input.scopeType, input.scopeId, input.parentId) as { next_pos: number })
-        : (this.db
-            .prepare(
-              'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM task_todos WHERE scope_type = ? AND scope_id = ? AND parent_id IS NULL',
-            )
-            .get(input.scopeType, input.scopeId) as { next_pos: number });
-      position = asNumber(row.next_pos);
-    }
-
-    this.db
-      .prepare(`
-        INSERT INTO task_todos (
-          id, scope_type, scope_id, parent_id, position, title, status, note, owner_subtask_key, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        id,
-        input.scopeType,
-        input.scopeId,
-        input.parentId ?? null,
-        position,
-        input.title,
-        input.status ?? 'pending',
-        input.note ?? null,
-        input.ownerSubtaskKey ?? null,
-        now,
-        now,
-      );
-    return this.getTodoById(id)!;
-  }
-
-  updateTodo(
-    id: string,
-    patch: {
-      readonly parentId?: string | null;
-      readonly position?: number;
-      readonly title?: string;
-      readonly status?: TodoStatus;
-      readonly note?: string | null;
-      readonly ownerSubtaskKey?: string | null;
-    },
-  ): TodoItem {
-    const existing = this.getTodoById(id);
-    if (!existing) throw new Error(`Todo '${id}' not found`);
-    const now = nowIso();
-    const nextParentId =
-      patch.parentId === null
-        ? null
-        : patch.parentId !== undefined
-          ? patch.parentId
-          : (existing.parentId ?? null);
-    const nextNote =
-      patch.note === null ? null : patch.note !== undefined ? patch.note : (existing.note ?? null);
-    const nextOwner =
-      patch.ownerSubtaskKey === null
-        ? null
-        : patch.ownerSubtaskKey !== undefined
-          ? patch.ownerSubtaskKey
-          : (existing.ownerSubtaskKey ?? null);
-
-    this.db
-      .prepare(`
-        UPDATE task_todos
-        SET parent_id = ?, position = ?, title = ?, status = ?, note = ?, owner_subtask_key = ?, updated_at = ?
-        WHERE id = ?
-      `)
-      .run(
-        nextParentId,
-        patch.position ?? existing.position,
-        patch.title ?? existing.title,
-        patch.status ?? existing.status,
-        nextNote,
-        nextOwner,
-        now,
-        id,
-      );
-    return this.getTodoById(id)!;
-  }
-
-  deleteTodo(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM task_todos WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
-  }
-
-  replaceTodosForScope(
-    scopeType: TodoScopeType,
-    scopeId: string,
-    items: readonly {
-      readonly id: string;
-      readonly parentId?: string;
-      readonly position: number;
-      readonly title: string;
-      readonly status: TodoStatus;
-      readonly note?: string;
-      readonly ownerSubtaskKey?: string;
-    }[],
-  ): TodoItem[] {
-    const now = nowIso();
-    this.db.exec('BEGIN;');
-    try {
-      this.db
-        .prepare('DELETE FROM task_todos WHERE scope_type = ? AND scope_id = ?')
-        .run(scopeType, scopeId);
-      const insert = this.db.prepare(`
-        INSERT INTO task_todos (
-          id, scope_type, scope_id, parent_id, position, title, status, note, owner_subtask_key, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const item of items) {
-        insert.run(
-          item.id,
-          scopeType,
-          scopeId,
-          item.parentId ?? null,
-          item.position,
-          item.title,
-          item.status,
-          item.note ?? null,
-          item.ownerSubtaskKey ?? null,
-          now,
-          now,
-        );
-      }
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      this.db.exec('ROLLBACK;');
-      throw err;
-    }
-    return this.listTodos(scopeType, scopeId);
-  }
-
-  rebindTodosScope(
-    fromScopeType: TodoScopeType,
-    fromScopeId: string,
-    toScopeType: TodoScopeType,
-    toScopeId: string,
-  ): number {
-    if (fromScopeType === toScopeType && fromScopeId === toScopeId) return 0;
-    const now = nowIso();
-    const res = this.db
-      .prepare(
-        'UPDATE task_todos SET scope_type = ?, scope_id = ?, updated_at = ? WHERE scope_type = ? AND scope_id = ?',
-      )
-      .run(toScopeType, toScopeId, now, fromScopeType, fromScopeId);
-    return Number(res.changes);
-  }
-
-  // ---- Task Checkpoints (Persistent Breakpoint Resume) ----
-
-  private mapCheckpoint(row: Record<string, unknown>): TaskCheckpoint {
+  private mapCheckpoint(row: Record<string, unknown>): SessionCheckpoint {
     const confirmedIntent = asOptString(row['confirmed_intent']);
     const criterion = asOptString(row['criterion']);
     return {
       id: asString(row['id']),
-      taskId: asString(row['task_id']),
+      workSessionId: asString(row['work_session_id']),
       version: asNumber(row['version']),
-      stage: asString(row['stage']) as TaskLifecycleStage,
+      stage: mapLegacyTaskStatusToWorkSessionStatus(row['stage']),
       ...(confirmedIntent !== undefined ? { confirmedIntent } : {}),
       ...(criterion !== undefined ? { criterion } : {}),
       decisions: parseJson<string[]>(row['decisions_json']) ?? [],
       blockers: parseJson<string[]>(row['blockers_json']) ?? [],
       nextAction: asString(row['next_action']),
       contextSummary: asString(row['context_summary']),
-      activeSubtaskKeys: parseJson<string[]>(row['active_subtask_keys_json']) ?? [],
+      activeTaskKeys: parseJson<string[]>(row['active_task_keys_json']) ?? [],
       createdAt: asString(row['created_at']),
     };
   }
 
-  createTaskCheckpoint(input: {
-    readonly taskId: string;
-    readonly stage: TaskLifecycleStage;
+  createSessionCheckpoint(input: {
+    readonly workSessionId: string;
+    readonly stage: WorkSessionStatus;
     readonly confirmedIntent?: string;
     readonly criterion?: string;
     readonly decisions?: readonly string[];
     readonly blockers?: readonly string[];
     readonly nextAction: string;
     readonly contextSummary: string;
-    readonly activeSubtaskKeys?: readonly string[];
-  }): TaskCheckpoint {
+    readonly activeTaskKeys?: readonly string[];
+  }): SessionCheckpoint {
     const latest = this.db
-      .prepare('SELECT MAX(version) AS mv FROM task_checkpoints WHERE task_id = ?')
-      .get(input.taskId) as { mv: number | null };
+      .prepare('SELECT MAX(version) AS mv FROM session_checkpoints WHERE work_session_id = ?')
+      .get(input.workSessionId) as { mv: number | null };
     const nextVersion = (latest.mv ?? 0) + 1;
     const id = newId('chk');
     const now = nowIso();
     this.db
       .prepare(`
-        INSERT INTO task_checkpoints (
-          id, task_id, version, stage, confirmed_intent, criterion,
-          decisions_json, blockers_json, next_action, context_summary, active_subtask_keys_json, created_at
+        INSERT INTO session_checkpoints (
+          id, work_session_id, version, stage, confirmed_intent, criterion,
+          decisions_json, blockers_json, next_action, context_summary, active_task_keys_json, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
-        input.taskId,
+        input.workSessionId,
         nextVersion,
         input.stage,
         input.confirmedIntent ?? null,
@@ -2302,31 +2955,31 @@ export class SqliteStore {
         JSON.stringify(input.blockers ?? []),
         input.nextAction,
         input.contextSummary,
-        JSON.stringify(input.activeSubtaskKeys ?? []),
+        JSON.stringify(input.activeTaskKeys ?? []),
         now,
       );
-    return this.getLatestTaskCheckpoint(input.taskId)!;
+    return this.getLatestSessionCheckpoint(input.workSessionId)!;
   }
 
-  getLatestTaskCheckpoint(taskId: string): TaskCheckpoint | undefined {
+  getLatestSessionCheckpoint(workSessionId: string): SessionCheckpoint | undefined {
     const row = this.db
-      .prepare('SELECT * FROM task_checkpoints WHERE task_id = ? ORDER BY version DESC LIMIT 1')
-      .get(taskId) as Record<string, unknown> | undefined;
+      .prepare('SELECT * FROM session_checkpoints WHERE work_session_id = ? ORDER BY version DESC LIMIT 1')
+      .get(workSessionId) as Record<string, unknown> | undefined;
     return row ? this.mapCheckpoint(row) : undefined;
   }
 
-  listTaskCheckpoints(taskId: string, limit = 20): TaskCheckpoint[] {
+  listSessionCheckpoints(workSessionId: string, limit = 20): SessionCheckpoint[] {
     const rows = this.db
-      .prepare('SELECT * FROM task_checkpoints WHERE task_id = ? ORDER BY version DESC LIMIT ?')
-      .all(taskId, limit) as Array<Record<string, unknown>>;
+      .prepare('SELECT * FROM session_checkpoints WHERE work_session_id = ? ORDER BY version DESC LIMIT ?')
+      .all(workSessionId, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapCheckpoint(r));
   }
 
-  // ---- Role Delegations (Specialist & Council Executions) ----
+  // ---- Role Delegations & WorkSession Leases ----
 
   private mapRoleDelegation(row: Record<string, unknown>): RoleDelegationRecord {
     const parentSessionId = asOptString(row['parent_session_id']);
-    const taskId = asOptString(row['task_id']);
+    const workSessionId = asOptString(row['work_session_id']);
     const resultSummary = asOptString(row['result_summary']);
     const resultContent = asOptString(row['result_content']);
     const councilPayload = parseJson<CouncilRunPayload>(row['council_payload_json']);
@@ -2340,7 +2993,7 @@ export class SqliteStore {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
       ...(parentSessionId !== undefined ? { parentSessionId } : {}),
-      ...(taskId !== undefined ? { taskId } : {}),
+      ...(workSessionId !== undefined ? { workSessionId } : {}),
       roleId: asString(row['role_id']) as RoleId,
       mode: asString(row['mode']) as RoleDelegationMode,
       prompt: asString(row['prompt']),
@@ -2362,7 +3015,7 @@ export class SqliteStore {
     readonly id?: string;
     readonly domainId: string;
     readonly parentSessionId?: string;
-    readonly taskId?: string;
+    readonly workSessionId?: string;
     readonly roleId: RoleId;
     readonly mode: RoleDelegationMode;
     readonly prompt: string;
@@ -2377,7 +3030,7 @@ export class SqliteStore {
     this.db
       .prepare(`
         INSERT INTO role_delegations (
-          id, domain_id, parent_session_id, task_id, role_id, mode, prompt,
+          id, domain_id, parent_session_id, work_session_id, role_id, mode, prompt,
           binding_label, status, owner_pid, owner_token, heartbeat_at, started_at, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
@@ -2385,7 +3038,7 @@ export class SqliteStore {
         id,
         input.domainId,
         input.parentSessionId ?? null,
-        input.taskId ?? null,
+        input.workSessionId ?? null,
         input.roleId,
         input.mode,
         input.prompt,
@@ -2410,8 +3063,8 @@ export class SqliteStore {
     return Number(res.changes ?? 0) > 0;
   }
 
-  getTaskLease(
-    taskId: string,
+  getWorkSessionLease(
+    workSessionId: string,
     staleTtlMs = LEASE_STALE_TTL_MS,
   ): {
     readonly ownerPid?: number;
@@ -2420,8 +3073,8 @@ export class SqliteStore {
     readonly active: boolean;
   } {
     const row = this.db
-      .prepare('SELECT owner_pid, owner_token, heartbeat_at FROM tasks WHERE id = ?')
-      .get(taskId) as
+      .prepare('SELECT owner_pid, owner_token, heartbeat_at FROM work_sessions WHERE id = ?')
+      .get(workSessionId) as
       | { owner_pid?: number | null; owner_token?: string | null; heartbeat_at?: string | null }
       | undefined;
     if (!row) return { active: false };
@@ -2437,8 +3090,8 @@ export class SqliteStore {
     };
   }
 
-  acquireTaskLease(
-    taskId: string,
+  acquireWorkSessionLease(
+    workSessionId: string,
     ownerPid: number,
     ownerToken: string,
     staleTtlMs = LEASE_STALE_TTL_MS,
@@ -2453,8 +3106,8 @@ export class SqliteStore {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const row = this.db
-        .prepare('SELECT owner_pid, owner_token, heartbeat_at FROM tasks WHERE id = ?')
-        .get(taskId) as
+        .prepare('SELECT owner_pid, owner_token, heartbeat_at FROM work_sessions WHERE id = ?')
+        .get(workSessionId) as
         | { owner_pid?: number | null; owner_token?: string | null; heartbeat_at?: string | null }
         | undefined;
       if (!row) {
@@ -2478,8 +3131,10 @@ export class SqliteStore {
         };
       }
       this.db
-        .prepare('UPDATE tasks SET owner_pid = ?, owner_token = ?, heartbeat_at = ? WHERE id = ?')
-        .run(ownerPid, ownerToken, nowIso(), taskId);
+        .prepare(
+          'UPDATE work_sessions SET owner_pid = ?, owner_token = ?, heartbeat_at = ? WHERE id = ?',
+        )
+        .run(ownerPid, ownerToken, nowIso(), workSessionId);
       this.db.exec('COMMIT;');
       return { acquired: true };
     } catch (err) {
@@ -2492,41 +3147,41 @@ export class SqliteStore {
     }
   }
 
-  heartbeatTaskLease(taskId: string, ownerToken: string): boolean {
+  heartbeatWorkSessionLease(workSessionId: string, ownerToken: string): boolean {
     const res = this.db
-      .prepare('UPDATE tasks SET heartbeat_at = ? WHERE id = ? AND owner_token = ?')
-      .run(nowIso(), taskId, ownerToken);
+      .prepare('UPDATE work_sessions SET heartbeat_at = ? WHERE id = ? AND owner_token = ?')
+      .run(nowIso(), workSessionId, ownerToken);
     return Number(res.changes ?? 0) > 0;
   }
 
-  releaseTaskLease(taskId: string, ownerToken?: string): void {
+  releaseWorkSessionLease(workSessionId: string, ownerToken?: string): void {
     if (ownerToken) {
       this.db
         .prepare(
-          'UPDATE tasks SET owner_pid = NULL, owner_token = NULL, heartbeat_at = NULL WHERE id = ? AND owner_token = ?',
+          'UPDATE work_sessions SET owner_pid = NULL, owner_token = NULL, heartbeat_at = NULL WHERE id = ? AND owner_token = ?',
         )
-        .run(taskId, ownerToken);
+        .run(workSessionId, ownerToken);
     } else {
       this.db
         .prepare(
-          'UPDATE tasks SET owner_pid = NULL, owner_token = NULL, heartbeat_at = NULL WHERE id = ?',
+          'UPDATE work_sessions SET owner_pid = NULL, owner_token = NULL, heartbeat_at = NULL WHERE id = ?',
         )
-        .run(taskId);
+        .run(workSessionId);
     }
   }
 
-  listStaleInFlightTasks(options?: {
-    readonly activeTaskIds?: ReadonlySet<string>;
+  listStaleInFlightWorkSessions(options?: {
+    readonly activeWorkSessionIds?: ReadonlySet<string>;
     readonly selfOwnerToken?: string;
     readonly staleTtlMs?: number;
-  }): Task[] {
+  }): WorkSession[] {
     const rows = this.db
-      .prepare("SELECT * FROM tasks WHERE status IN ('running', 'exploring', 'planning')")
+      .prepare("SELECT * FROM work_sessions WHERE status = 'active' AND (owner_token IS NOT NULL OR owner_pid IS NOT NULL)")
       .all() as Array<Record<string, unknown>>;
-    const stale: Task[] = [];
+    const stale: WorkSession[] = [];
     for (const row of rows) {
       const id = asString(row['id']);
-      if (options?.activeTaskIds?.has(id)) continue;
+      if (options?.activeWorkSessionIds?.has(id)) continue;
       const ownerPid = typeof row['owner_pid'] === 'number' ? (row['owner_pid'] as number) : undefined;
       const ownerToken = asOptString(row['owner_token']);
       const heartbeatAt = asOptString(row['heartbeat_at']);
@@ -2538,7 +3193,7 @@ export class SqliteStore {
       ) {
         continue;
       }
-      stale.push(this.mapTask(row));
+      stale.push(this.mapWorkSession(row));
     }
     return stale;
   }
@@ -2600,7 +3255,7 @@ export class SqliteStore {
 
   listRoleDelegations(filter?: {
     readonly domainId?: string;
-    readonly taskId?: string;
+    readonly workSessionId?: string;
     readonly roleId?: RoleId;
     readonly limit?: number;
   }): RoleDelegationRecord[] {
@@ -2610,9 +3265,9 @@ export class SqliteStore {
       clauses.push('domain_id = ?');
       params.push(filter.domainId);
     }
-    if (filter?.taskId) {
-      clauses.push('task_id = ?');
-      params.push(filter.taskId);
+    if (filter?.workSessionId) {
+      clauses.push('work_session_id = ?');
+      params.push(filter.workSessionId);
     }
     if (filter?.roleId) {
       clauses.push('role_id = ?');
@@ -2635,22 +3290,7 @@ export class SqliteStore {
           readonly staleTtlMs?: number;
         },
   ): number {
-    const opts:
-      | {
-          readonly activeIds?: ReadonlySet<string>;
-          readonly selfOwnerToken?: string;
-          readonly staleTtlMs?: number;
-        }
-      | undefined =
-      options instanceof Set
-        ? { activeIds: options }
-        : (options as
-            | {
-                readonly activeIds?: ReadonlySet<string>;
-                readonly selfOwnerToken?: string;
-                readonly staleTtlMs?: number;
-              }
-            | undefined);
+    const opts = options instanceof Set ? { activeIds: options } : options;
     const rows = this.db
       .prepare(
         "SELECT id, owner_pid, owner_token, heartbeat_at FROM role_delegations WHERE status IN ('queued', 'running')",
@@ -2694,9 +3334,9 @@ export class SqliteStore {
     return count;
   }
 
-  // ---- Task Handoffs (Post-Turn / Post-Run Human-Readable Inbox Reports) ----
+  // ---- Session Handoffs ----
 
-  private parseQuickActions(raw: unknown): TaskQuickAction[] {
+  private parseQuickActions(raw: unknown): SessionQuickAction[] {
     if (typeof raw !== 'string' || !raw.trim()) return [];
     let parsed: unknown;
     try {
@@ -2705,8 +3345,8 @@ export class SqliteStore {
       return [];
     }
     if (!Array.isArray(parsed)) return [];
-    const validKinds = new Set<string>(TASK_QUICK_ACTION_KINDS);
-    const out: TaskQuickAction[] = [];
+    const validKinds = new Set<string>(SESSION_QUICK_ACTION_KINDS);
+    const out: SessionQuickAction[] = [];
     for (const item of parsed) {
       if (!item || typeof item !== 'object') continue;
       const rec = item as Record<string, unknown>;
@@ -2714,7 +3354,8 @@ export class SqliteStore {
       const label = typeof rec['label'] === 'string' ? rec['label'].trim() : '';
       const kind = typeof rec['kind'] === 'string' ? rec['kind'].trim() : '';
       if (!id || !label || !validKinds.has(kind)) continue;
-      const prompt = typeof rec['prompt'] === 'string' && rec['prompt'].trim() ? rec['prompt'].trim() : undefined;
+      const prompt =
+        typeof rec['prompt'] === 'string' && rec['prompt'].trim() ? rec['prompt'].trim() : undefined;
       if (kind === 'reply' && !prompt) continue;
       const description =
         typeof rec['description'] === 'string' && rec['description'].trim()
@@ -2724,7 +3365,7 @@ export class SqliteStore {
       out.push({
         id,
         label,
-        kind: kind as TaskQuickActionKind,
+        kind: kind as SessionQuickActionKind,
         ...(prompt !== undefined ? { prompt } : {}),
         ...(description !== undefined ? { description } : {}),
         ...(recommended ? { recommended: true } : {}),
@@ -2733,7 +3374,7 @@ export class SqliteStore {
     return out;
   }
 
-  private mapTaskHandoffView(row: Record<string, unknown>): TaskHandoffView {
+  private mapSessionHandoffView(row: Record<string, unknown>): SessionHandoffView {
     const originSessionId = asOptString(row['origin_session_id']);
     const followUpHint = asOptString(row['follow_up_hint']);
     const digestedSessionId = asOptString(row['digested_session_id']);
@@ -2742,68 +3383,62 @@ export class SqliteStore {
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
-      taskId: asString(row['task_id']),
+      workSessionId: asString(row['work_session_id']),
       ...(originSessionId !== undefined ? { originSessionId } : {}),
-      taskStatus: asString(row['task_status']) as TaskStatus,
-      outcome: asString(row['outcome']) as TaskHandoffOutcome,
+      workSessionStatus: mapLegacyTaskStatusToWorkSessionStatus(row['work_session_status']),
+      outcome: asString(row['outcome']) as SessionHandoffOutcome,
       headline: asString(row['headline']),
       summaryMarkdown: asString(row['summary_markdown']),
       artifacts: parseJson<string[]>(row['artifacts_json']) ?? [],
       ...(followUpHint !== undefined ? { followUpHint } : {}),
       quickActions,
-      summarySource: asString(row['summary_source']) as TaskHandoffSummarySource,
-      deliveryState: asString(row['delivery_state']) as TaskHandoffDeliveryState,
+      summarySource: asString(row['summary_source']) as SessionHandoffSummarySource,
+      deliveryState: asString(row['delivery_state']) as SessionHandoffDeliveryState,
       ...(digestedSessionId !== undefined ? { digestedSessionId } : {}),
       ...(digestedMessageId !== undefined ? { digestedMessageId } : {}),
       durationMs: asNumber(row['duration_ms']),
       createdAt: asString(row['created_at']),
       updatedAt: asString(row['updated_at']),
-      taskCode: asString(row['task_code']),
-      taskTitle: asString(row['task_title']),
-      taskTier: normalizeTaskTier(row['task_tier'], DEFAULT_TASK_TIER),
-      currentTaskStatus: asString(row['current_task_status']) as TaskStatus,
-      ...(typeof row['task_policy_json'] === 'string' && row['task_policy_json'].trim()
-        ? {
-            taskPolicy: normalizeStoredTaskPolicy(
-              parseJson(row['task_policy_json']),
-              normalizeTaskTier(row['task_tier'], DEFAULT_TASK_TIER),
-            ),
-          }
+      sessionCode: asString(row['session_code']),
+      sessionTitle: asString(row['session_title']),
+      currentSessionStatus: mapLegacyTaskStatusToWorkSessionStatus(row['current_session_status']),
+      ...(typeof row['session_policy_json'] === 'string' && row['session_policy_json'].trim()
+        ? { sessionPolicy: normalizeStoredWorkSessionPolicy(parseJson(row['session_policy_json'])) }
         : {}),
     };
   }
 
-  createTaskHandoff(input: {
+  createSessionHandoff(input: {
     readonly domainId: string;
-    readonly taskId: string;
+    readonly workSessionId: string;
     readonly originSessionId?: string;
-    readonly taskStatus: TaskStatus;
-    readonly outcome: TaskHandoffOutcome;
+    readonly workSessionStatus: WorkSessionStatus;
+    readonly outcome: SessionHandoffOutcome;
     readonly headline: string;
     readonly summaryMarkdown: string;
     readonly artifacts?: readonly string[];
     readonly followUpHint?: string;
-    readonly quickActions?: readonly TaskQuickAction[];
-    readonly summarySource: TaskHandoffSummarySource;
-    readonly deliveryState?: TaskHandoffDeliveryState;
+    readonly quickActions?: readonly SessionQuickAction[];
+    readonly summarySource: SessionHandoffSummarySource;
+    readonly deliveryState?: SessionHandoffDeliveryState;
     readonly durationMs?: number;
-  }): TaskHandoffView {
+  }): SessionHandoffView {
     const id = newId('hof');
     const now = nowIso();
-    const deliveryState: TaskHandoffDeliveryState = input.deliveryState ?? 'pending';
+    const deliveryState: SessionHandoffDeliveryState = input.deliveryState ?? 'pending';
     this.db.exec('BEGIN;');
     try {
       if (deliveryState === 'pending') {
         this.db
           .prepare(
-            "UPDATE task_handoffs SET delivery_state = 'superseded', updated_at = ? WHERE task_id = ? AND delivery_state = 'pending'",
+            "UPDATE session_handoffs SET delivery_state = 'superseded', updated_at = ? WHERE work_session_id = ? AND delivery_state = 'pending'",
           )
-          .run(now, input.taskId);
+          .run(now, input.workSessionId);
       }
       this.db
         .prepare(`
-          INSERT INTO task_handoffs (
-            id, domain_id, task_id, origin_session_id, task_status, outcome,
+          INSERT INTO session_handoffs (
+            id, domain_id, work_session_id, origin_session_id, work_session_status, outcome,
             headline, summary_markdown, artifacts_json, follow_up_hint, quick_actions_json,
             summary_source, delivery_state, duration_ms, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2811,9 +3446,9 @@ export class SqliteStore {
         .run(
           id,
           input.domainId,
-          input.taskId,
+          input.workSessionId,
           input.originSessionId ?? null,
-          input.taskStatus,
+          input.workSessionStatus,
           input.outcome,
           input.headline,
           input.summaryMarkdown,
@@ -2831,50 +3466,50 @@ export class SqliteStore {
       this.db.exec('ROLLBACK;');
       throw err;
     }
-    return this.getTaskHandoffById(id)!;
+    return this.getSessionHandoffById(id)!;
   }
 
-  getTaskHandoffById(id: string): TaskHandoffView | undefined {
+  getSessionHandoffById(id: string): SessionHandoffView | undefined {
     const row = this.db
       .prepare(`
-        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status, t.policy_json AS task_policy_json
-        FROM task_handoffs h
-        INNER JOIN tasks t ON t.id = h.task_id
+        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status, w.policy_json AS session_policy_json
+        FROM session_handoffs h
+        INNER JOIN work_sessions w ON w.id = h.work_session_id
         WHERE h.id = ?
       `)
       .get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapTaskHandoffView(row) : undefined;
+    return row ? this.mapSessionHandoffView(row) : undefined;
   }
 
-  getLatestTaskHandoff(taskId: string): TaskHandoffView | undefined {
+  getLatestSessionHandoff(workSessionId: string): SessionHandoffView | undefined {
     const row = this.db
       .prepare(`
-        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status, t.policy_json AS task_policy_json
-        FROM task_handoffs h
-        INNER JOIN tasks t ON t.id = h.task_id
-        WHERE h.task_id = ?
+        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status, w.policy_json AS session_policy_json
+        FROM session_handoffs h
+        INNER JOIN work_sessions w ON w.id = h.work_session_id
+        WHERE h.work_session_id = ?
         ORDER BY h.created_at DESC, h.rowid DESC
         LIMIT 1
       `)
-      .get(taskId) as Record<string, unknown> | undefined;
-    return row ? this.mapTaskHandoffView(row) : undefined;
+      .get(workSessionId) as Record<string, unknown> | undefined;
+    return row ? this.mapSessionHandoffView(row) : undefined;
   }
 
-  listTaskHandoffs(filter?: {
+  listSessionHandoffs(filter?: {
     readonly domainId?: string;
-    readonly taskId?: string;
-    readonly deliveryState?: TaskHandoffDeliveryState;
+    readonly workSessionId?: string;
+    readonly deliveryState?: SessionHandoffDeliveryState;
     readonly limit?: number;
-  }): TaskHandoffView[] {
+  }): SessionHandoffView[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (filter?.domainId) {
       clauses.push('h.domain_id = ?');
       params.push(filter.domainId);
     }
-    if (filter?.taskId) {
-      clauses.push('h.task_id = ?');
-      params.push(filter.taskId);
+    if (filter?.workSessionId) {
+      clauses.push('h.work_session_id = ?');
+      params.push(filter.workSessionId);
     }
     if (filter?.deliveryState) {
       clauses.push('h.delivery_state = ?');
@@ -2884,20 +3519,20 @@ export class SqliteStore {
     const limit = filter?.limit ?? 50;
     const rows = this.db
       .prepare(`
-        SELECT h.*, t.code AS task_code, t.title AS task_title, t.tier AS task_tier, t.status AS current_task_status, t.policy_json AS task_policy_json
-        FROM task_handoffs h
-        INNER JOIN tasks t ON t.id = h.task_id
+        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status, w.policy_json AS session_policy_json
+        FROM session_handoffs h
+        INNER JOIN work_sessions w ON w.id = h.work_session_id
         ${where}
         ORDER BY h.created_at DESC, h.rowid DESC
         LIMIT ?
       `)
       .all(...params, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapTaskHandoffView(r));
+    return rows.map((r) => this.mapSessionHandoffView(r));
   }
 
-  updateTaskHandoffState(
+  updateSessionHandoffState(
     ids: readonly string[],
-    state: TaskHandoffDeliveryState,
+    state: SessionHandoffDeliveryState,
     meta?: {
       readonly digestedSessionId?: string;
       readonly digestedMessageId?: string;
@@ -2908,7 +3543,7 @@ export class SqliteStore {
     const now = nowIso();
     let updated = 0;
     const stmt = this.db.prepare(`
-      UPDATE task_handoffs
+      UPDATE session_handoffs
       SET delivery_state = ?,
           digested_session_id = COALESCE(?, digested_session_id),
           digested_message_id = COALESCE(?, digested_message_id),
@@ -2935,7 +3570,7 @@ export class SqliteStore {
     return updated;
   }
 
-  markTaskHandoffsSummarized(
+  markSessionHandoffsSummarized(
     ids: readonly string[],
     meta: {
       readonly digestedSessionId: string;
@@ -2947,7 +3582,7 @@ export class SqliteStore {
     const now = nowIso();
     let updated = 0;
     const stmt = this.db.prepare(`
-      UPDATE task_handoffs
+      UPDATE session_handoffs
       SET digested_session_id = COALESCE(?, digested_session_id),
           digested_message_id = COALESCE(?, digested_message_id),
           updated_at = ?
@@ -2967,17 +3602,17 @@ export class SqliteStore {
     return updated;
   }
 
-  dismissPendingHandoffsForTask(taskId: string): number {
+  dismissPendingHandoffsForWorkSession(workSessionId: string): number {
     const now = nowIso();
     const res = this.db
       .prepare(
-        "UPDATE task_handoffs SET delivery_state = 'dismissed', updated_at = ? WHERE task_id = ? AND delivery_state = 'pending'",
+        "UPDATE session_handoffs SET delivery_state = 'dismissed', updated_at = ? WHERE work_session_id = ? AND delivery_state = 'pending'",
       )
-      .run(now, taskId);
+      .run(now, workSessionId);
     return Number(res.changes);
   }
 
-  // ---- Task Wrapups (Structured Knowledge, Lessons & Follow-up Tracking) ----
+  // ---- Session Wrapups ----
 
   private normalizeWrapupStrings(
     items: readonly unknown[] | undefined,
@@ -3001,11 +3636,11 @@ export class SqliteStore {
   }
 
   private normalizeWrapupFollowUps(
-    items: readonly Partial<TaskWrapupFollowUp>[] | undefined,
+    items: readonly Partial<SessionWrapupFollowUp>[] | undefined,
     maxItems = 20,
-  ): TaskWrapupFollowUp[] {
+  ): SessionWrapupFollowUp[] {
     if (!Array.isArray(items)) return [];
-    const out: TaskWrapupFollowUp[] = [];
+    const out: SessionWrapupFollowUp[] = [];
     const usedIds = new Set<string>();
     let seq = 1;
     for (const raw of items) {
@@ -3013,13 +3648,15 @@ export class SqliteStore {
       const rawTitle = typeof raw.title === 'string' ? raw.title.replace(/\s+/gu, ' ').trim() : '';
       if (!rawTitle) continue;
       const title = rawTitle.length > 300 ? `${rawTitle.slice(0, 299)}…` : rawTitle;
-      const rawCat = typeof raw.category === 'string' ? raw.category.trim().toLowerCase() : 'followup';
+      const rawCat =
+        typeof raw.category === 'string' ? raw.category.trim().toLowerCase() : 'followup';
       const category: WrapupFollowUpCategory = (
         WRAPUP_FOLLOWUP_CATEGORIES as readonly string[]
       ).includes(rawCat)
         ? (rawCat as WrapupFollowUpCategory)
         : 'followup';
-      const rawStatus = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : 'open';
+      const rawStatus =
+        typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : 'open';
       const status: WrapupFollowUpStatus = (
         WRAPUP_FOLLOWUP_STATUSES as readonly string[]
       ).includes(rawStatus)
@@ -3032,19 +3669,22 @@ export class SqliteStore {
         ? (rawPrio as WrapupFollowUpPriority)
         : undefined;
       let id =
-        typeof raw.id === 'string' && raw.id.trim()
-          ? raw.id.trim().slice(0, 32)
-          : `F-${seq}`;
+        typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 32) : `F-${seq}`;
       while (usedIds.has(id)) {
         seq += 1;
         id = `F-${seq}`;
       }
       usedIds.add(id);
       seq += 1;
-      const linkedTaskCode =
-        typeof raw.linkedTaskCode === 'string' && raw.linkedTaskCode.trim()
-          ? raw.linkedTaskCode.trim().slice(0, 32)
-          : undefined;
+      const rec = raw as Record<string, unknown>;
+      const rawLinked =
+        typeof raw.linkedSessionCode === 'string'
+          ? raw.linkedSessionCode
+          : typeof rec['linkedTaskCode'] === 'string'
+            ? rec['linkedTaskCode']
+            : undefined;
+      const linkedSessionCode =
+        rawLinked && rawLinked.trim() ? rawLinked.trim().slice(0, 32) : undefined;
       const rawNote = typeof raw.note === 'string' ? raw.note.replace(/\s+/gu, ' ').trim() : '';
       const note = rawNote
         ? rawNote.length > 400
@@ -3057,7 +3697,7 @@ export class SqliteStore {
         category,
         ...(priority ? { priority } : {}),
         status,
-        ...(linkedTaskCode ? { linkedTaskCode } : {}),
+        ...(linkedSessionCode ? { linkedSessionCode } : {}),
         ...(note ? { note } : {}),
       });
       if (out.length >= maxItems) break;
@@ -3065,14 +3705,14 @@ export class SqliteStore {
     return out;
   }
 
-  private mapTaskWrapup(row: Record<string, unknown>): TaskWrapupRecord {
-    const taskCode = asOptString(row['task_code']);
-    const taskTitle = asOptString(row['task_title']);
+  private mapSessionWrapup(row: Record<string, unknown>): SessionWrapupRecord {
+    const sessionCode = asOptString(row['session_code']);
+    const sessionTitle = asOptString(row['session_title']);
     return {
       id: asString(row['id']),
-      taskId: asString(row['task_id']),
-      ...(taskCode ? { taskCode } : {}),
-      ...(taskTitle ? { taskTitle } : {}),
+      workSessionId: asString(row['work_session_id']),
+      ...(sessionCode ? { sessionCode } : {}),
+      ...(sessionTitle ? { sessionTitle } : {}),
       domainId: asString(row['domain_id']),
       deliverySummary: asString(row['delivery_summary']),
       knowledgeAdded: this.normalizeWrapupStrings(
@@ -3085,7 +3725,7 @@ export class SqliteStore {
         parseJson<unknown[]>(row['lessons_learned_json']),
       ),
       followUps: this.normalizeWrapupFollowUps(
-        parseJson<Partial<TaskWrapupFollowUp>[]>(row['follow_ups_json']),
+        parseJson<Partial<SessionWrapupFollowUp>[]>(row['follow_ups_json']),
       ),
       externalSyncNotes: this.normalizeWrapupStrings(
         parseJson<unknown[]>(row['external_sync_notes_json']),
@@ -3096,61 +3736,50 @@ export class SqliteStore {
   }
 
   private mergeWrapupFollowUps(
-    existing: readonly TaskWrapupFollowUp[],
-    incoming: readonly Partial<TaskWrapupFollowUp>[],
-    maxItems = 30,
-  ): TaskWrapupFollowUp[] {
-    const merged: TaskWrapupFollowUp[] = [...existing];
+    existing: readonly SessionWrapupFollowUp[],
+    incoming: readonly Partial<SessionWrapupFollowUp>[],
+    maxItems = 20,
+  ): SessionWrapupFollowUp[] {
+    const merged: SessionWrapupFollowUp[] = [...existing];
     const usedIds = new Set(merged.map((f) => f.id));
-    let seq = 1;
-    for (const id of usedIds) {
-      const m = /^F-(\d+)$/u.exec(id);
-      if (m?.[1]) {
-        const parsed = Number.parseInt(m[1], 10);
-        if (Number.isFinite(parsed) && parsed >= seq) {
-          seq = parsed + 1;
-        }
-      }
-    }
+    let seq = merged.length + 1;
 
     for (const raw of incoming) {
       if (!raw || typeof raw !== 'object') continue;
-      const rawTitle = typeof raw.title === 'string' ? raw.title.replace(/\s+/gu, ' ').trim() : '';
-      if (!rawTitle) continue;
-      const title = rawTitle.length > 300 ? `${rawTitle.slice(0, 299)}…` : rawTitle;
-      const explicitId =
-        typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 32) : undefined;
-      const existingIdx = explicitId ? merged.findIndex((f) => f.id === explicitId) : -1;
+      const explicitId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 32) : undefined;
+      const existingIdx = explicitId
+        ? merged.findIndex((f) => f.id.toLowerCase() === explicitId.toLowerCase())
+        : -1;
       const prev = existingIdx >= 0 ? merged[existingIdx] : undefined;
 
-      const rawCat =
-        typeof raw.category === 'string' ? raw.category.trim().toLowerCase() : undefined;
-      const category: WrapupFollowUpCategory =
-        rawCat && (WRAPUP_FOLLOWUP_CATEGORIES as readonly string[]).includes(rawCat)
-          ? (rawCat as WrapupFollowUpCategory)
-          : prev?.category ?? 'followup';
-
-      const rawStatus =
-        typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : undefined;
-      const status: WrapupFollowUpStatus =
-        rawStatus && (WRAPUP_FOLLOWUP_STATUSES as readonly string[]).includes(rawStatus)
-          ? (rawStatus as WrapupFollowUpStatus)
-          : prev?.status ?? 'open';
-
-      const rawPrio =
-        typeof raw.priority === 'string' ? raw.priority.trim().toLowerCase() : undefined;
-      const priority: WrapupFollowUpPriority | undefined =
-        rawPrio !== undefined
-          ? (WRAPUP_FOLLOWUP_PRIORITIES as readonly string[]).includes(rawPrio)
-            ? (rawPrio as WrapupFollowUpPriority)
-            : undefined
-          : prev?.priority;
-
-      const linkedTaskCode =
-        typeof raw.linkedTaskCode === 'string'
-          ? raw.linkedTaskCode.trim().slice(0, 32) || undefined
-          : prev?.linkedTaskCode;
-
+      const rawTitle =
+        typeof raw.title === 'string' && raw.title.trim()
+          ? raw.title.replace(/\s+/gu, ' ').trim()
+          : prev?.title ?? '';
+      if (!rawTitle) continue;
+      const title = rawTitle.length > 300 ? `${rawTitle.slice(0, 299)}…` : rawTitle;
+      const rawCat = typeof raw.category === 'string' ? raw.category.trim().toLowerCase() : '';
+      const category: WrapupFollowUpCategory = (
+        WRAPUP_FOLLOWUP_CATEGORIES as readonly string[]
+      ).includes(rawCat)
+        ? (rawCat as WrapupFollowUpCategory)
+        : prev?.category ?? 'followup';
+      const rawStatus = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : '';
+      const status: WrapupFollowUpStatus = (
+        WRAPUP_FOLLOWUP_STATUSES as readonly string[]
+      ).includes(rawStatus)
+        ? (rawStatus as WrapupFollowUpStatus)
+        : prev?.status ?? 'open';
+      const rawPrio = typeof raw.priority === 'string' ? raw.priority.trim().toLowerCase() : '';
+      const priority: WrapupFollowUpPriority | undefined = (
+        WRAPUP_FOLLOWUP_PRIORITIES as readonly string[]
+      ).includes(rawPrio)
+        ? (rawPrio as WrapupFollowUpPriority)
+        : prev?.priority;
+      const linkedSessionCode =
+        typeof raw.linkedSessionCode === 'string'
+          ? raw.linkedSessionCode.trim().slice(0, 32) || undefined
+          : prev?.linkedSessionCode;
       const note =
         typeof raw.note === 'string'
           ? (() => {
@@ -3167,7 +3796,7 @@ export class SqliteStore {
           category,
           ...(priority ? { priority } : {}),
           status,
-          ...(linkedTaskCode ? { linkedTaskCode } : {}),
+          ...(linkedSessionCode ? { linkedSessionCode } : {}),
           ...(note ? { note } : {}),
         };
         continue;
@@ -3189,20 +3818,20 @@ export class SqliteStore {
         category,
         ...(priority ? { priority } : {}),
         status,
-        ...(linkedTaskCode ? { linkedTaskCode } : {}),
+        ...(linkedSessionCode ? { linkedSessionCode } : {}),
         ...(note ? { note } : {}),
       });
     }
     return merged.slice(0, maxItems);
   }
 
-  upsertTaskWrapup(input: UpsertTaskWrapupInput): TaskWrapupRecord {
-    const existing = this.getTaskWrapup(input.taskId);
+  upsertSessionWrapup(input: UpsertSessionWrapupInput): SessionWrapupRecord {
+    const existing = this.getSessionWrapup(input.workSessionId);
     const now = nowIso();
     const deliverySummaryRaw =
       input.deliverySummary !== undefined
         ? input.deliverySummary.replace(/\s+/gu, ' ').trim()
-        : existing?.deliverySummary ?? '';
+        : (existing?.deliverySummary ?? '');
     const deliverySummary =
       deliverySummaryRaw.length > 1000
         ? `${deliverySummaryRaw.slice(0, 999)}…`
@@ -3210,30 +3839,30 @@ export class SqliteStore {
     const knowledgeAdded =
       input.knowledgeAdded !== undefined
         ? this.normalizeWrapupStrings(input.knowledgeAdded)
-        : existing?.knowledgeAdded ?? [];
+        : (existing?.knowledgeAdded ?? []);
     const knowledgeCorrected =
       input.knowledgeCorrected !== undefined
         ? this.normalizeWrapupStrings(input.knowledgeCorrected)
-        : existing?.knowledgeCorrected ?? [];
+        : (existing?.knowledgeCorrected ?? []);
     const lessonsLearned =
       input.lessonsLearned !== undefined
         ? this.normalizeWrapupStrings(input.lessonsLearned)
-        : existing?.lessonsLearned ?? [];
+        : (existing?.lessonsLearned ?? []);
     const followUps =
       input.followUps !== undefined
         ? input.replaceFollowUps
           ? this.normalizeWrapupFollowUps(input.followUps)
           : this.mergeWrapupFollowUps(existing?.followUps ?? [], input.followUps)
-        : existing?.followUps ?? [];
+        : (existing?.followUps ?? []);
     const externalSyncNotes =
       input.externalSyncNotes !== undefined
         ? this.normalizeWrapupStrings(input.externalSyncNotes)
-        : existing?.externalSyncNotes ?? [];
+        : (existing?.externalSyncNotes ?? []);
 
     if (existing) {
       this.db
         .prepare(`
-          UPDATE task_wrapups
+          UPDATE session_wrapups
           SET delivery_summary = ?,
               knowledge_added_json = ?,
               knowledge_corrected_json = ?,
@@ -3241,7 +3870,7 @@ export class SqliteStore {
               follow_ups_json = ?,
               external_sync_notes_json = ?,
               updated_at = ?
-          WHERE task_id = ?
+          WHERE work_session_id = ?
         `)
         .run(
           deliverySummary,
@@ -3251,21 +3880,21 @@ export class SqliteStore {
           JSON.stringify(followUps),
           JSON.stringify(externalSyncNotes),
           now,
-          input.taskId,
+          input.workSessionId,
         );
     } else {
       const id = newId('wrp');
       this.db
         .prepare(`
-          INSERT INTO task_wrapups (
-            id, task_id, domain_id, delivery_summary,
+          INSERT INTO session_wrapups (
+            id, work_session_id, domain_id, delivery_summary,
             knowledge_added_json, knowledge_corrected_json, lessons_learned_json,
             follow_ups_json, external_sync_notes_json, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           id,
-          input.taskId,
+          input.workSessionId,
           input.domainId,
           deliverySummary,
           JSON.stringify(knowledgeAdded),
@@ -3277,36 +3906,38 @@ export class SqliteStore {
           now,
         );
     }
-    return this.getTaskWrapup(input.taskId)!;
+    return this.getSessionWrapup(input.workSessionId)!;
   }
 
-  getTaskWrapup(taskId: string): TaskWrapupRecord | undefined {
+  getSessionWrapup(workSessionId: string): SessionWrapupRecord | undefined {
     const row = this.db
       .prepare(`
-        SELECT w.*, t.code AS task_code, t.title AS task_title
-        FROM task_wrapups w
-        INNER JOIN tasks t ON t.id = w.task_id
-        WHERE w.task_id = ?
+        SELECT w.*, ws.code AS session_code, ws.title AS session_title
+        FROM session_wrapups w
+        INNER JOIN work_sessions ws ON ws.id = w.work_session_id
+        WHERE w.work_session_id = ?
       `)
-      .get(taskId) as Record<string, unknown> | undefined;
-    return row ? this.mapTaskWrapup(row) : undefined;
+      .get(workSessionId) as Record<string, unknown> | undefined;
+    return row ? this.mapSessionWrapup(row) : undefined;
   }
 
-  deleteTaskWrapup(taskId: string): boolean {
-    const res = this.db.prepare('DELETE FROM task_wrapups WHERE task_id = ?').run(taskId);
-    return res.changes > 0;
+  deleteSessionWrapup(workSessionId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM session_wrapups WHERE work_session_id = ?')
+      .run(workSessionId);
+    return Number(res.changes) > 0;
   }
 
-  listDomainTaskWrapups(
+  listDomainSessionWrapups(
     domainId: string,
     options?: { readonly limit?: number; readonly onlyWithOpenFollowUps?: boolean },
-  ): TaskWrapupRecord[] {
+  ): SessionWrapupRecord[] {
     const limit = Math.min(Math.max(options?.limit ?? 10, 1), 50);
     const rows = this.db
       .prepare(`
-        SELECT w.*, t.code AS task_code, t.title AS task_title
-        FROM task_wrapups w
-        INNER JOIN tasks t ON t.id = w.task_id
+        SELECT w.*, ws.code AS session_code, ws.title AS session_title
+        FROM session_wrapups w
+        INNER JOIN work_sessions ws ON ws.id = w.work_session_id
         WHERE w.domain_id = ?
         ORDER BY w.updated_at DESC, w.rowid DESC
         LIMIT ?
@@ -3314,17 +3945,21 @@ export class SqliteStore {
       .all(domainId, options?.onlyWithOpenFollowUps ? Math.max(limit * 3, 30) : limit) as Array<
       Record<string, unknown>
     >;
-    const mapped = rows.map((r) => this.mapTaskWrapup(r));
+    const mapped = rows.map((r) => this.mapSessionWrapup(r));
     if (!options?.onlyWithOpenFollowUps) return mapped;
     return mapped.filter((w) => w.followUps.some((f) => f.status === 'open')).slice(0, limit);
   }
 
-  resolveTaskWrapupFollowUps(
-    taskId: string,
+  resolveSessionWrapupFollowUps(
+    workSessionId: string,
     followUpIds: readonly string[],
-    options?: { readonly status?: WrapupFollowUpStatus; readonly linkedTaskCode?: string; readonly note?: string },
-  ): TaskWrapupRecord | undefined {
-    const existing = this.getTaskWrapup(taskId);
+    options?: {
+      readonly status?: WrapupFollowUpStatus;
+      readonly linkedSessionCode?: string;
+      readonly note?: string;
+    },
+  ): SessionWrapupRecord | undefined {
+    const existing = this.getSessionWrapup(workSessionId);
     if (!existing) return undefined;
     const idSet = new Set(followUpIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
     if (idSet.size === 0) return existing;
@@ -3336,15 +3971,15 @@ export class SqliteStore {
       return {
         ...f,
         status: targetStatus,
-        ...(options?.linkedTaskCode ? { linkedTaskCode: options.linkedTaskCode } : {}),
+        ...(options?.linkedSessionCode ? { linkedSessionCode: options.linkedSessionCode } : {}),
         ...(options?.note
           ? { note: f.note ? `${f.note} · ${options.note}` : options.note }
           : {}),
       };
     });
     if (!changed) return existing;
-    return this.upsertTaskWrapup({
-      taskId: existing.taskId,
+    return this.upsertSessionWrapup({
+      workSessionId: existing.workSessionId,
       domainId: existing.domainId,
       followUps: updatedFollowUps,
     });
