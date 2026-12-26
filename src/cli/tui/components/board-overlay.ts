@@ -1,20 +1,20 @@
 import { isKeyRepeat, matchesKey, type Component } from '@mariozechner/pi-tui';
-import type { TodoTreeSnapshot } from '../../../app/todo-service.js';
+import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
 import type {
   BoardTab,
-  Task,
-  TaskCheckpoint,
-  TaskTier,
-  TodoStatus,
-  TodoTreeNode,
+  SessionCheckpoint,
+  SessionTaskStatus,
+  SessionTaskTreeNode,
   WorkerEntry,
+  WorkSession,
 } from '../../../domain/types.js';
-import type { HeightAwareOverlay } from '../layout-safety.js';
 import { t, type MessageKey } from '../../../i18n/index.js';
+import type { HeightAwareOverlay } from '../layout-safety.js';
 import {
-  formatTaskStatusBadge,
+  formatSessionTaskStatusIcon,
   formatWorkerStatusBadge,
-  resolveTaskVisualState,
+  formatWorkSessionStatusBadge,
+  resolveWorkSessionVisualState,
 } from '../task-status-icons.js';
 import {
   fitWidth,
@@ -24,32 +24,33 @@ import {
   renderPanel,
   sanitizeInlineText,
 } from '../theme.js';
-import type { TaskSidebarLiveMeta } from './task-sidebar.js';
+import type { SessionSidebarLiveMeta } from './task-sidebar.js';
 
-export interface BoardTaskRow {
-  readonly task: Task;
-  readonly completedSubtasks: number;
-  readonly totalSubtasks: number;
-  readonly latestCheckpoint?: TaskCheckpoint;
-  readonly hasWaitingApprovalSubtask?: boolean;
+export interface BoardSessionRow {
+  readonly session: WorkSession;
+  readonly completedTasks: number;
+  readonly totalTasks: number;
+  readonly latestCheckpoint?: SessionCheckpoint;
+  readonly hasWaitingApprovalTask?: boolean;
   readonly isActive: boolean;
 }
 
-export interface BoardTodoScopeItem {
+export interface BoardTaskScopeItem {
   readonly id: string;
+  readonly sessionCode?: string;
   readonly label: string;
-  readonly snapshot: TodoTreeSnapshot;
+  readonly snapshot: SessionTaskTreeSnapshot;
 }
 
 export interface BoardData {
   readonly domainSlug: string;
-  readonly tasks: readonly BoardTaskRow[];
-  readonly archivedTasks?: readonly BoardTaskRow[];
-  readonly todoScopes: readonly BoardTodoScopeItem[];
+  readonly sessions: readonly BoardSessionRow[];
+  readonly archivedSessions?: readonly BoardSessionRow[];
+  readonly taskScopes: readonly BoardTaskScopeItem[];
   readonly workers: readonly WorkerEntry[];
-  readonly runningSinceBySubtaskKey: ReadonlyMap<string, number>;
-  readonly activeToolBySubtaskKey: ReadonlyMap<string, string>;
-  readonly liveByTaskId?: ReadonlyMap<string, TaskSidebarLiveMeta>;
+  readonly runningSinceByTaskKey: ReadonlyMap<string, number>;
+  readonly activeToolByTaskKey: ReadonlyMap<string, string>;
+  readonly liveByWorkSessionId?: ReadonlyMap<string, SessionSidebarLiveMeta>;
   readonly spinnerTick?: number;
 }
 
@@ -58,26 +59,33 @@ export type ArchiveSortOrder = 'desc' | 'asc';
 export type BoardAction =
   | { readonly type: 'close' }
   | { readonly type: 'tab_changed'; readonly tab: BoardTab }
-  | { readonly type: 'select_task'; readonly taskCode: string }
-  | { readonly type: 'resume_task'; readonly taskCode: string }
-  | { readonly type: 'pause_task'; readonly taskCode: string }
-  | { readonly type: 'archive_task'; readonly taskCode: string }
-  | { readonly type: 'unarchive_task'; readonly taskCode: string }
-  | { readonly type: 'delete_archived_task'; readonly taskCode: string }
-  | { readonly type: 'inspect_archived_task'; readonly taskCode: string }
-  | { readonly type: 'view_plan'; readonly taskCode: string }
-  | { readonly type: 'reassign_worker'; readonly taskCode: string; readonly subtaskKey: string }
-  | { readonly type: 'attach_worker'; readonly taskCode: string; readonly subtaskKey: string }
-  | { readonly type: 'retry_worker'; readonly taskCode: string; readonly subtaskKey: string }
+  | { readonly type: 'select_session'; readonly sessionCode: string }
+  | { readonly type: 'resume_session'; readonly sessionCode: string }
+  | { readonly type: 'pause_session'; readonly sessionCode: string }
+  | { readonly type: 'archive_session'; readonly sessionCode: string }
+  | { readonly type: 'unarchive_session'; readonly sessionCode: string }
+  | { readonly type: 'delete_archived_session'; readonly sessionCode: string }
+  | { readonly type: 'inspect_archived_session'; readonly sessionCode: string }
+  | { readonly type: 'view_plan'; readonly sessionCode: string }
+  | { readonly type: 'reassign_worker'; readonly sessionCode: string; readonly taskKey: string }
+  | { readonly type: 'attach_worker'; readonly sessionCode: string; readonly taskKey: string }
+  | { readonly type: 'retry_worker'; readonly sessionCode: string; readonly taskKey: string }
   | { readonly type: 'inspect_delegation'; readonly delegationId: string }
   | { readonly type: 'cancel_delegation'; readonly delegationId: string };
 
-interface FlattenedTodoRow {
-  readonly node: TodoTreeNode;
-  readonly prefix: string;
-  readonly connector: string;
-  readonly isCollapsed: boolean;
-}
+type CombinedTaskRow =
+  | {
+      readonly kind: 'tree_task';
+      readonly scopeCode?: string;
+      readonly node: SessionTaskTreeNode;
+      readonly prefix: string;
+      readonly connector: string;
+      readonly isCollapsed: boolean;
+    }
+  | {
+      readonly kind: 'worker';
+      readonly worker: WorkerEntry;
+    };
 
 export type FlattenedArchiveRow =
   | {
@@ -88,18 +96,17 @@ export type FlattenedArchiveRow =
       readonly isCollapsed: boolean;
     }
   | {
-      readonly kind: 'task';
+      readonly kind: 'session';
       readonly dateKey: string;
-      readonly row: BoardTaskRow;
+      readonly row: BoardSessionRow;
       readonly timeLabel: string;
       readonly isLastInGroup: boolean;
     };
 
 const BOARD_TABS: readonly { readonly id: BoardTab; readonly key: string; readonly labelKey: MessageKey }[] = [
-  { id: 'tasks', key: '1', labelKey: 'tui.board.tabTasks' },
-  { id: 'todos', key: '2', labelKey: 'tui.board.tabTodos' },
-  { id: 'workers', key: '3', labelKey: 'tui.board.tabWorkers' },
-  { id: 'archive', key: '4', labelKey: 'tui.board.tabArchive' },
+  { id: 'sessions', key: '1', labelKey: 'tui.board.tabSessions' },
+  { id: 'tasks', key: '2', labelKey: 'tui.board.tabTasksWorkers' },
+  { id: 'archive', key: '3', labelKey: 'tui.board.tabArchive' },
 ];
 
 function formatLocalDateKey(iso: string): string {
@@ -114,9 +121,7 @@ function formatLocalDateKey(iso: string): string {
 function formatLocalTimeHm(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 function formatArchiveDateLabel(dateKey: string, now: Date = new Date()): string {
@@ -129,27 +134,25 @@ function formatArchiveDateLabel(dateKey: string, now: Date = new Date()): string
 }
 
 export function buildFlattenedArchiveRows(
-  archivedTasks: readonly BoardTaskRow[],
+  archivedSessions: readonly BoardSessionRow[],
   sortOrder: ArchiveSortOrder,
   collapsedDates: ReadonlySet<string>,
   now: Date = new Date(),
 ): FlattenedArchiveRow[] {
-  if (archivedTasks.length === 0) return [];
-  const sorted = [...archivedTasks].sort((a, b) => {
-    const aIso = a.task.archivedAt ?? a.task.updatedAt;
-    const bIso = b.task.archivedAt ?? b.task.updatedAt;
-    const aMs = Date.parse(aIso) || 0;
-    const bMs = Date.parse(bIso) || 0;
+  if (archivedSessions.length === 0) return [];
+  const sorted = [...archivedSessions].sort((a, b) => {
+    const aMs = Date.parse(a.session.archivedAt ?? a.session.updatedAt) || 0;
+    const bMs = Date.parse(b.session.archivedAt ?? b.session.updatedAt) || 0;
     const cmp = sortOrder === 'desc' ? bMs - aMs : aMs - bMs;
     if (cmp !== 0) return cmp;
     return sortOrder === 'desc'
-      ? b.task.code.localeCompare(a.task.code)
-      : a.task.code.localeCompare(b.task.code);
+      ? b.session.code.localeCompare(a.session.code)
+      : a.session.code.localeCompare(b.session.code);
   });
 
-  const groups = new Map<string, BoardTaskRow[]>();
+  const groups = new Map<string, BoardSessionRow[]>();
   for (const row of sorted) {
-    const key = formatLocalDateKey(row.task.archivedAt ?? row.task.updatedAt);
+    const key = formatLocalDateKey(row.session.archivedAt ?? row.session.updatedAt);
     const bucket = groups.get(key);
     if (bucket) bucket.push(row);
     else groups.set(key, [row]);
@@ -168,10 +171,10 @@ export function buildFlattenedArchiveRows(
     if (!isCollapsed) {
       items.forEach((row, idx) => {
         out.push({
-          kind: 'task',
+          kind: 'session',
           dateKey,
           row,
-          timeLabel: formatLocalTimeHm(row.task.archivedAt ?? row.task.updatedAt),
+          timeLabel: formatLocalTimeHm(row.session.archivedAt ?? row.session.updatedAt),
           isLastInGroup: idx === items.length - 1,
         });
       });
@@ -180,46 +183,26 @@ export function buildFlattenedArchiveRows(
   return out;
 }
 
-function taskTierBadge(tier?: TaskTier): string {
-  switch (tier) {
-    case 'simple':
-      return palette.ok('[S]');
-    case 'complex':
-      return palette.task('[C]');
-    case 'medium':
-      return palette.info('[M]');
-    default:
-      return '';
-  }
-}
-
-function todoIconStyled(status: TodoStatus): string {
-  switch (status) {
-    case 'completed':
-      return palette.ok('✓');
-    case 'in_progress':
-      return palette.warn('▶');
-    case 'blocked':
-      return palette.err('✗');
-    case 'cancelled':
-      return palette.subtle('⊘');
-    default:
-      return palette.muted('○');
-  }
-}
-
-function flattenTodoTree(
-  roots: readonly TodoTreeNode[],
+function flattenTaskTree(
+  roots: readonly SessionTaskTreeNode[],
+  scopeCode: string | undefined,
   collapsedIds: ReadonlySet<string>,
-): FlattenedTodoRow[] {
-  const rows: FlattenedTodoRow[] = [];
-  const visit = (nodes: readonly TodoTreeNode[], prefix: string): void => {
+): CombinedTaskRow[] {
+  const rows: CombinedTaskRow[] = [];
+  const visit = (nodes: readonly SessionTaskTreeNode[], prefix: string): void => {
     for (let i = 0; i < nodes.length; i += 1) {
       const node = nodes[i]!;
       const isLast = i === nodes.length - 1;
       const connector = node.depth === 0 ? '' : isLast ? '└─ ' : '├─ ';
       const isCollapsed = collapsedIds.has(node.id);
-      rows.push({ node, prefix, connector, isCollapsed });
+      rows.push({
+        kind: 'tree_task',
+        ...(scopeCode ? { scopeCode } : {}),
+        node,
+        prefix,
+        connector,
+        isCollapsed,
+      });
       if (node.children.length > 0 && !isCollapsed) {
         const nextPrefix = node.depth === 0 ? '  ' : `${prefix}${isLast ? '   ' : '│  '}`;
         visit(node.children, nextPrefix);
@@ -231,23 +214,21 @@ function flattenTodoTree(
 }
 
 /**
- * Interactive 4-tab Mission Board overlay (`Ctrl+B` or `$board`):
- * - Tab 1: Tasks (active tasks lifecycle, checkpoint next action, resume/pause/archive/plan)
- * - Tab 2: Todos (multi-level hierarchical step tree maintained by the `todos` Agent plugin)
- * - Tab 3: Workers (Task/Subtask ↔ Agent+Model binding & runtime status, reassign/attach/retry)
- * - Tab 4: Archive (archived tasks grouped & foldable by date, time-sorted, resume/unarchive & sole TUI delete gate)
+ * Interactive 3-tab Mission Board overlay (`Ctrl+B` / `$board`):
+ * - Tab 1: Sessions (active WorkSessions lifecycle, checkpoints, resume/pause/archive/plan)
+ * - Tab 2: Tasks & Workers (unified SessionTasks hierarchy + active Worker/Delegation bindings)
+ * - Tab 3: Archive (archived WorkSessions grouped by date with sole TUI delete confirmation gate)
  */
 export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   private activeTab: BoardTab;
-  private selectedByTab: Record<BoardTab, number> = { tasks: 0, todos: 0, workers: 0, archive: 0 };
-  private todoScopeIdx = 0;
-  private readonly collapsedTodoIds = new Set<string>();
+  private selectedByTab: Record<BoardTab, number> = { sessions: 0, tasks: 0, archive: 0 };
+  private taskScopeIdx = 0;
+  private readonly collapsedTaskIds = new Set<string>();
   private archiveSortOrder: ArchiveSortOrder = 'desc';
   private readonly collapsedArchiveDates = new Set<string>();
   private data: BoardData;
   private maxHeightProvider: (() => number) | undefined;
   private confirmDeleteArchivedCode: string | undefined;
-  private tasksDeleteBlockedHint: string | undefined;
 
   constructor(
     initialTab: BoardTab,
@@ -277,25 +258,15 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
   updateData(next: BoardData): void {
     this.data = next;
-    const archivedList = this.data.archivedTasks ?? [];
+    const archivedList = this.data.archivedSessions ?? [];
     if (
       this.confirmDeleteArchivedCode &&
-      !archivedList.some((r) => r.task.code === this.confirmDeleteArchivedCode)
+      !archivedList.some((r) => r.session.code === this.confirmDeleteArchivedCode)
     ) {
       this.confirmDeleteArchivedCode = undefined;
     }
-    if (this.collapsedArchiveDates.size > 0) {
-      const validDates = new Set(
-        archivedList.map((r) => formatLocalDateKey(r.task.archivedAt ?? r.task.updatedAt)),
-      );
-      for (const dateKey of [...this.collapsedArchiveDates]) {
-        if (!validDates.has(dateKey)) {
-          this.collapsedArchiveDates.delete(dateKey);
-        }
-      }
-    }
-    if (this.todoScopeIdx >= this.data.todoScopes.length) {
-      this.todoScopeIdx = Math.max(0, this.data.todoScopes.length - 1);
+    if (this.taskScopeIdx >= this.data.taskScopes.length) {
+      this.taskScopeIdx = Math.max(0, this.data.taskScopes.length - 1);
     }
     this.clampSelection();
   }
@@ -304,25 +275,30 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     // Re-rendered dynamically
   }
 
-  private activeTodoRows(): FlattenedTodoRow[] {
-    const scope = this.data.todoScopes[this.todoScopeIdx];
-    if (!scope) return [];
-    return flattenTodoTree(scope.snapshot.roots, this.collapsedTodoIds);
+  private activeTaskAndWorkerRows(): CombinedTaskRow[] {
+    const scope = this.data.taskScopes[this.taskScopeIdx];
+    const treeRows = scope
+      ? flattenTaskTree(scope.snapshot.roots, scope.sessionCode, this.collapsedTaskIds)
+      : [];
+    const workerRows: CombinedTaskRow[] = this.data.workers.map((worker) => ({
+      kind: 'worker',
+      worker,
+    }));
+    return [...treeRows, ...workerRows];
   }
 
   private activeArchiveRows(): FlattenedArchiveRow[] {
     return buildFlattenedArchiveRows(
-      this.data.archivedTasks ?? [],
+      this.data.archivedSessions ?? [],
       this.archiveSortOrder,
       this.collapsedArchiveDates,
     );
   }
 
   private currentRowCount(): number {
-    if (this.activeTab === 'tasks') return this.data.tasks.length;
-    if (this.activeTab === 'todos') return this.activeTodoRows().length;
-    if (this.activeTab === 'archive') return this.activeArchiveRows().length;
-    return this.data.workers.length;
+    if (this.activeTab === 'sessions') return this.data.sessions.length;
+    if (this.activeTab === 'tasks') return this.activeTaskAndWorkerRows().length;
+    return this.activeArchiveRows().length;
   }
 
   private clampSelection(): void {
@@ -339,7 +315,6 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   private switchTab(tab: BoardTab): void {
     if (this.activeTab === tab) return;
     this.confirmDeleteArchivedCode = undefined;
-    this.tasksDeleteBlockedHint = undefined;
     this.activeTab = tab;
     this.clampSelection();
     this.onAction({ type: 'tab_changed', tab });
@@ -348,30 +323,16 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
   handleInput(data: string): void {
     if (this.activeTab === 'archive' && this.confirmDeleteArchivedCode) {
-      const pendingCode = this.confirmDeleteArchivedCode;
-      if (
-        data === 'y' ||
-        data === 'Y' ||
-        data === 'x' ||
-        data === 'X' ||
-        data === 'd' ||
-        data === 'D' ||
-        matchesKey(data, 'enter')
-      ) {
+      if (data === 'y' || data === 'Y' || matchesKey(data, 'enter')) {
+        const code = this.confirmDeleteArchivedCode;
         this.confirmDeleteArchivedCode = undefined;
-        this.onAction({ type: 'delete_archived_task', taskCode: pendingCode });
-        return;
-      }
-      if (matchesKey(data, 'escape') || data === 'n' || data === 'N') {
-        this.confirmDeleteArchivedCode = undefined;
+        this.onAction({ type: 'delete_archived_session', sessionCode: code });
         this.onChange();
         return;
       }
       this.confirmDeleteArchivedCode = undefined;
-    }
-
-    if (this.tasksDeleteBlockedHint) {
-      this.tasksDeleteBlockedHint = undefined;
+      this.onChange();
+      return;
     }
 
     if (matchesKey(data, 'escape') || data === 'q' || matchesKey(data, 'ctrl+b')) {
@@ -379,563 +340,317 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       this.onAction({ type: 'close' });
       return;
     }
-
-    if (data === '1') {
-      this.switchTab('tasks');
-      return;
-    }
-    if (data === '2') {
-      this.switchTab('todos');
-      return;
-    }
-    if (data === '3') {
-      this.switchTab('workers');
-      return;
-    }
-    if (data === '4') {
-      this.switchTab('archive');
-      return;
+    if (data === '1') return this.switchTab('sessions');
+    if (data === '2') return this.switchTab('tasks');
+    if (data === '3') return this.switchTab('archive');
+    if (matchesKey(data, 'tab') || matchesKey(data, 'right') || data === 'l') {
+      const idx = BOARD_TABS.findIndex((tb) => tb.id === this.activeTab);
+      return this.switchTab(BOARD_TABS[(idx + 1) % BOARD_TABS.length]!.id);
     }
     if (matchesKey(data, 'left') || data === 'h') {
-      const idx = BOARD_TABS.findIndex((t) => t.id === this.activeTab);
-      const prev = BOARD_TABS[(idx - 1 + BOARD_TABS.length) % BOARD_TABS.length]!;
-      this.switchTab(prev.id);
-      return;
-    }
-    if (matchesKey(data, 'right') || data === 'l' || matchesKey(data, 'tab')) {
-      const idx = BOARD_TABS.findIndex((t) => t.id === this.activeTab);
-      const next = BOARD_TABS[(idx + 1) % BOARD_TABS.length]!;
-      this.switchTab(next.id);
-      return;
+      const idx = BOARD_TABS.findIndex((tb) => tb.id === this.activeTab);
+      return this.switchTab(BOARD_TABS[(idx - 1 + BOARD_TABS.length) % BOARD_TABS.length]!.id);
     }
 
-    const count = this.currentRowCount();
-    if (matchesKey(data, 'up') || data === 'k') {
-      if (count > 0) {
-        this.selectedByTab[this.activeTab] = (this.selectedByTab[this.activeTab] - 1 + count) % count;
-        this.onChange();
-      }
-      return;
-    }
     if (matchesKey(data, 'down') || data === 'j') {
+      const count = this.currentRowCount();
       if (count > 0) {
         this.selectedByTab[this.activeTab] = (this.selectedByTab[this.activeTab] + 1) % count;
         this.onChange();
       }
       return;
     }
+    if (matchesKey(data, 'up') || data === 'k') {
+      const count = this.currentRowCount();
+      if (count > 0) {
+        this.selectedByTab[this.activeTab] =
+          (this.selectedByTab[this.activeTab] - 1 + count) % count;
+        this.onChange();
+      }
+      return;
+    }
 
-    // Tab-specific actions
-    if (this.activeTab === 'tasks') {
-      const row = this.data.tasks[this.selectedByTab.tasks];
+    if (this.activeTab === 'sessions') {
+      const row = this.data.sessions[this.selectedByTab.sessions];
       if (!row) return;
+      const code = row.session.code;
       if (matchesKey(data, 'enter')) {
-        this.onAction({ type: 'select_task', taskCode: row.task.code });
-        return;
-      }
-      if (data === 'r' || data === 'R') {
-        this.onAction({ type: 'resume_task', taskCode: row.task.code });
-        return;
-      }
-      if (data === 'p' || data === 'P') {
-        this.onAction({ type: 'pause_task', taskCode: row.task.code });
-        return;
-      }
-      if (data === 'a' || data === 'A') {
-        this.onAction({ type: 'archive_task', taskCode: row.task.code });
-        return;
-      }
-      if (
-        data === 'x' ||
-        data === 'X' ||
-        data === 'd' ||
-        data === 'D' ||
-        data === '\x1b[3~' ||
-        matchesKey(data, 'backspace')
-      ) {
-        this.tasksDeleteBlockedHint = t('tui.board.deleteBlockedHint');
-        this.onChange();
-        return;
-      }
-      if (data === 'v' || data === 'V') {
-        this.onAction({ type: 'view_plan', taskCode: row.task.code });
-        return;
+        this.onAction({ type: 'select_session', sessionCode: code });
+      } else if (data === 'r' || data === 'R') {
+        this.onAction({ type: 'resume_session', sessionCode: code });
+      } else if (data === 'p' || data === 'P') {
+        this.onAction({ type: 'pause_session', sessionCode: code });
+      } else if (data === 'a' || data === 'A') {
+        this.onAction({ type: 'archive_session', sessionCode: code });
+      } else if (data === 'v' || data === 'V') {
+        this.onAction({ type: 'view_plan', sessionCode: code });
       }
       return;
     }
-
-    if (this.activeTab === 'archive') {
-      const rows = this.activeArchiveRows();
-      if (data === 's' || data === 'S') {
-        this.archiveSortOrder = this.archiveSortOrder === 'desc' ? 'asc' : 'desc';
-        this.clampSelection();
-        this.onChange();
-        return;
-      }
-      if (data === 'z' || data === 'Z') {
-        const allDates = Array.from(
-          new Set(
-            (this.data.archivedTasks ?? []).map((r) =>
-              formatLocalDateKey(r.task.archivedAt ?? r.task.updatedAt),
-            ),
-          ),
-        );
-        if (allDates.length > 0) {
-          const anyExpanded = allDates.some((d) => !this.collapsedArchiveDates.has(d));
-          if (anyExpanded) {
-            for (const d of allDates) this.collapsedArchiveDates.add(d);
-          } else {
-            this.collapsedArchiveDates.clear();
-          }
-          this.clampSelection();
-          this.onChange();
-        }
-        return;
-      }
-
-      const picked = rows[this.selectedByTab.archive];
-      if (!picked) return;
-
-      if (picked.kind === 'group') {
-        if (matchesKey(data, 'enter') || data === ' ') {
-          if (this.collapsedArchiveDates.has(picked.dateKey)) {
-            this.collapsedArchiveDates.delete(picked.dateKey);
-          } else {
-            this.collapsedArchiveDates.add(picked.dateKey);
-          }
-          this.clampSelection();
-          this.onChange();
-        }
-        return;
-      }
-
-      // Archive task row actions
-      if (data === ' ') {
-        const targetDate = picked.dateKey;
-        this.collapsedArchiveDates.add(targetDate);
-        const nextRows = this.activeArchiveRows();
-        const headerIdx = nextRows.findIndex((r) => r.kind === 'group' && r.dateKey === targetDate);
-        this.selectedByTab.archive = headerIdx >= 0 ? headerIdx : 0;
-        this.clampSelection();
-        this.onChange();
-        return;
-      }
-      if (matchesKey(data, 'enter')) {
-        this.onAction({ type: 'inspect_archived_task', taskCode: picked.row.task.code });
-        return;
-      }
-      if (data === 'r' || data === 'R') {
-        this.onAction({ type: 'resume_task', taskCode: picked.row.task.code });
-        return;
-      }
-      if (data === 'u' || data === 'U') {
-        this.onAction({ type: 'unarchive_task', taskCode: picked.row.task.code });
-        return;
-      }
-      if (data === 'v' || data === 'V') {
-        this.onAction({ type: 'view_plan', taskCode: picked.row.task.code });
-        return;
-      }
-      if (
-        data === 'x' ||
-        data === 'X' ||
-        data === 'd' ||
-        data === 'D' ||
-        data === '\x1b[3~' ||
-        matchesKey(data, 'backspace')
-      ) {
-        this.confirmDeleteArchivedCode = picked.row.task.code;
-        this.onChange();
-        return;
-      }
-      return;
-    }
-
-    if (this.activeTab === 'todos') {
-      if (data === '[' && this.data.todoScopes.length > 1) {
-        this.todoScopeIdx =
-          (this.todoScopeIdx - 1 + this.data.todoScopes.length) % this.data.todoScopes.length;
-        this.selectedByTab.todos = 0;
-        this.onChange();
-        return;
-      }
-      if (data === ']' && this.data.todoScopes.length > 1) {
-        this.todoScopeIdx = (this.todoScopeIdx + 1) % this.data.todoScopes.length;
-        this.selectedByTab.todos = 0;
-        this.onChange();
-        return;
-      }
-      if (matchesKey(data, 'enter') || data === ' ') {
-        const rows = this.activeTodoRows();
-        const picked = rows[this.selectedByTab.todos];
-        if (picked && picked.node.children.length > 0) {
-          if (this.collapsedTodoIds.has(picked.node.id)) {
-            this.collapsedTodoIds.delete(picked.node.id);
-          } else {
-            this.collapsedTodoIds.add(picked.node.id);
-          }
-          this.clampSelection();
-          this.onChange();
-        }
-        return;
-      }
-      return;
-    }
-
-    if (this.activeTab === 'workers') {
-      const worker = this.data.workers[this.selectedByTab.workers];
-      if (!worker) return;
-      if (worker.role === 'delegation' && worker.delegationId) {
-        if (matchesKey(data, 'enter')) {
-          this.onAction({ type: 'inspect_delegation', delegationId: worker.delegationId });
-          return;
-        }
-        if ((data === 'c' || data === 'C') && worker.status === 'running') {
-          this.onAction({ type: 'cancel_delegation', delegationId: worker.delegationId });
-        }
-        return;
-      }
-      if (worker.role !== 'subtask' || !worker.subtaskKey) return;
-      if (matchesKey(data, 'enter')) {
-        this.onAction({
-          type: 'reassign_worker',
-          taskCode: worker.taskCode,
-          subtaskKey: worker.subtaskKey,
-        });
-        return;
-      }
-      if (data === 'a' || data === 'A') {
-        this.onAction({
-          type: 'attach_worker',
-          taskCode: worker.taskCode,
-          subtaskKey: worker.subtaskKey,
-        });
-        return;
-      }
-      if (data === 'r' || data === 'R') {
-        this.onAction({
-          type: 'retry_worker',
-          taskCode: worker.taskCode,
-          subtaskKey: worker.subtaskKey,
-        });
-      }
-    }
-  }
-
-  private renderTabBody(
-    innerWidth: number,
-    maxBodyLines: number,
-  ): { readonly lines: string[]; readonly footer: string } {
-    const out: string[] = [];
 
     if (this.activeTab === 'tasks') {
-      if (this.data.tasks.length === 0) {
-        out.push(palette.subtle(t('tui.board.tasksEmpty1')));
-        out.push(palette.muted(t('tui.board.tasksEmpty2')));
-      } else {
-        const needsCounter = this.data.tasks.length > maxBodyLines;
-        const maxVisible = Math.max(1, needsCounter ? maxBodyLines - 1 : maxBodyLines);
-        const sel = this.selectedByTab.tasks;
-        const start = Math.max(
-          0,
-          Math.min(sel - Math.floor(maxVisible / 2), this.data.tasks.length - maxVisible),
-        );
-        const visible = this.data.tasks.slice(start, start + maxVisible);
-        for (let i = 0; i < visible.length; i += 1) {
-          const row = visible[i]!;
-          const absIdx = start + i;
-          const active = absIdx === sel;
-          const pointer = active ? palette.task('▸ ') : '  ';
-          const code = palette.bold(palette.task(row.task.code));
-          const tierStr = taskTierBadge(row.task.tier);
-          const tierTag = tierStr ? ` ${tierStr}` : '';
-          const autoTag = row.task.autoCreated ? palette.subtle('*') : '';
-          const activeTag = row.isActive ? ` ${palette.amberPill(t('tui.board.activePill'))}` : '';
-          const planTag = row.task.activePlanVersion ? palette.subtle(` v${row.task.activePlanVersion}`) : '';
-          const subTag =
-            row.totalSubtasks > 0
-              ? palette.info(` [${row.completedSubtasks}/${row.totalSubtasks}]`)
-              : '';
-          const chkTag = row.latestCheckpoint
-            ? palette.subtle(` · chk:${sanitizeInlineText(row.latestCheckpoint.stage)}`)
-            : '';
-          const nextTag = row.latestCheckpoint?.nextAction
-            ? palette.muted(` → ${sanitizeInlineText(row.latestCheckpoint.nextAction)}`)
-            : '';
-          const visual = resolveTaskVisualState(
-            row.task.status,
-            this.data.liveByTaskId?.get(row.task.id),
-            Boolean(row.hasWaitingApprovalSubtask),
-          );
-          const line = `${pointer}${code}${autoTag}${tierTag} ${formatTaskStatusBadge(visual, this.data.spinnerTick ?? 0)}${activeTag}${planTag}${subTag} ${palette.ink(sanitizeInlineText(row.task.title))}${chkTag}${nextTag}`;
-          out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
+      if (data === '[' || data === ']') {
+        if (this.data.taskScopes.length > 1) {
+          const dir = data === ']' ? 1 : -1;
+          this.taskScopeIdx =
+            (this.taskScopeIdx + dir + this.data.taskScopes.length) % this.data.taskScopes.length;
+          this.selectedByTab.tasks = 0;
+          this.onChange();
         }
-        if (this.data.tasks.length > maxVisible) {
-          out.push(fitWidth(palette.subtle(`  (${sel + 1}/${this.data.tasks.length})`), innerWidth));
-        }
+        return;
       }
-      const tasksFooter = this.tasksDeleteBlockedHint
-        ? palette.warn(this.tasksDeleteBlockedHint)
-        : `${palette.muted('Enter')} ${palette.ok(t('tui.board.actUse'))}  ${palette.muted('R')} ${palette.ok(t('tui.board.actResume'))}  ${palette.muted('P')} ${palette.subtle(t('tui.board.actPause'))}  ${palette.muted('A')} ${palette.warn(t('tui.board.actArchive'))}  ${palette.muted('V')} ${palette.subtle(t('tui.board.actPlan'))}  ${palette.muted('1-4/←→')} ${palette.subtle(t('tui.board.actTab'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.board.actClose'))}`;
-      return {
-        lines: out,
-        footer: tasksFooter,
-      };
-    }
-
-    if (this.activeTab === 'archive') {
-      const archivedList = this.data.archivedTasks ?? [];
-      const sortLabel =
-        this.archiveSortOrder === 'desc' ? palette.info(t('tui.board.sortDesc')) : palette.info(t('tui.board.sortAsc'));
-      const rows = this.activeArchiveRows();
-      const groupCount = rows.filter((r) => r.kind === 'group').length;
-      out.push(
-        fitWidth(
-          `${palette.bold(palette.info(t('tui.board.archiveHeader')))} ${palette.ink(t('tui.board.archiveCount', { count: archivedList.length }))}${groupCount > 0 ? palette.subtle(t('tui.board.archiveDays', { days: groupCount })) : ''}  ${palette.subtle(t('tui.board.sortLabel'))} ${sortLabel} ${palette.subtle(t('tui.board.archiveSortHint'))}`,
-          innerWidth,
-        ),
-      );
-      out.push(palette.border('─'.repeat(innerWidth)));
-
-      if (archivedList.length === 0) {
-        out.push(palette.subtle(t('tui.board.archiveEmpty1')));
-        out.push(palette.muted(t('tui.board.archiveEmpty2')));
-      } else {
-        const archiveBudget = Math.max(1, maxBodyLines - 2);
-        const needsCounter = rows.length > archiveBudget;
-        const maxVisible = Math.max(1, needsCounter ? archiveBudget - 1 : archiveBudget);
-        const sel = this.selectedByTab.archive;
-        const start = Math.max(
-          0,
-          Math.min(sel - Math.floor(maxVisible / 2), rows.length - maxVisible),
-        );
-        const visible = rows.slice(start, start + maxVisible);
-        for (let i = 0; i < visible.length; i += 1) {
-          const item = visible[i]!;
-          const absIdx = start + i;
-          const active = absIdx === sel;
-          const pointer = active ? palette.info('▸ ') : '  ';
-          if (item.kind === 'group') {
-            const foldMark = item.isCollapsed
-              ? palette.warn(`▸ [+${item.count}] `)
-              : palette.subtle('▾ ');
-            const countSuffix = item.isCollapsed ? '' : palette.subtle(` (${item.count})`);
-            const line = `${pointer}${foldMark}${palette.bold(palette.info(item.label))}${countSuffix}`;
-            out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
-          } else {
-            const connector = item.isLastInGroup ? '└─ ' : '├─ ';
-            const task = item.row.task;
-            const code = palette.bold(palette.task(task.code));
-            const tierStr = taskTierBadge(task.tier);
-            const tierTag = tierStr ? ` ${tierStr}` : '';
-            const visual = resolveTaskVisualState(
-              task.status,
-              this.data.liveByTaskId?.get(task.id),
-              Boolean(item.row.hasWaitingApprovalSubtask),
-            );
-            const badge = formatTaskStatusBadge(visual, this.data.spinnerTick ?? 0);
-            const timePart = item.timeLabel ? palette.subtle(` ${item.timeLabel}`) : '';
-            const cleanTitle = sanitizeInlineText(task.title);
-            const titleStyled = active ? palette.bold(palette.brightInk(cleanTitle)) : palette.ink(cleanTitle);
-            const line = `${pointer}${palette.faint(connector)}${code}${tierTag} ${badge}${timePart}  ${titleStyled}`;
-            out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
+      const rows = this.activeTaskAndWorkerRows();
+      const row = rows[this.selectedByTab.tasks];
+      if (!row) return;
+      if (row.kind === 'tree_task') {
+        if (matchesKey(data, 'enter') || data === ' ') {
+          if (row.node.children.length > 0) {
+            if (this.collapsedTaskIds.has(row.node.id)) this.collapsedTaskIds.delete(row.node.id);
+            else this.collapsedTaskIds.add(row.node.id);
+            this.clampSelection();
+            this.onChange();
+          } else if (row.scopeCode && row.node.key) {
+            this.onAction({ type: 'attach_worker', sessionCode: row.scopeCode, taskKey: row.node.key });
           }
+        } else if ((data === 'r' || data === 'R') && row.scopeCode && row.node.key) {
+          this.onAction({ type: 'retry_worker', sessionCode: row.scopeCode, taskKey: row.node.key });
+        } else if ((data === 'w' || data === 'W') && row.scopeCode && row.node.key) {
+          this.onAction({
+            type: 'reassign_worker',
+            sessionCode: row.scopeCode,
+            taskKey: row.node.key,
+          });
         }
-        if (rows.length > maxVisible) {
-          out.push(fitWidth(palette.subtle(`  (${sel + 1}/${rows.length})`), innerWidth));
-        }
+        return;
       }
 
-      const pendingDelTask = this.confirmDeleteArchivedCode
-        ? archivedList.find((r) => r.task.code === this.confirmDeleteArchivedCode)?.task
-        : undefined;
-      const deleteTitlePreview = pendingDelTask
-        ? ` (${sanitizeInlineText(pendingDelTask.title).slice(0, 22)})`
-        : '';
-      const archiveFooter = this.confirmDeleteArchivedCode
-        ? `${palette.err(t('tui.board.deleteConfirm', { code: this.confirmDeleteArchivedCode, title: deleteTitlePreview }))}  ${palette.bold(palette.err('Y/X/Enter'))} ${palette.ink(t('tui.board.confirm'))}  ${palette.muted('Esc/N')} ${palette.subtle(t('tui.board.cancel'))}`
-        : `${palette.muted('R')} ${palette.ok(t('tui.board.actResume'))}  ${palette.muted('U')} ${palette.info(t('tui.board.actUnarchive'))}  ${palette.muted('X')} ${palette.err(t('tui.board.actDelete'))}  ${palette.muted('S')} ${palette.subtle(t('tui.board.actSort'))}  ${palette.muted('Space/↵')} ${palette.subtle(t('tui.board.actFoldView'))}  ${palette.muted('Z')} ${palette.subtle(t('tui.board.actFoldAll'))}  ${palette.muted('1-4')} ${palette.subtle(t('tui.board.actTab'))}`;
-      return {
-        lines: out,
-        footer: archiveFooter,
-      };
+      const w = row.worker;
+      if (w.role === 'delegation' && w.delegationId) {
+        if (matchesKey(data, 'enter') || data === 'v') {
+          this.onAction({ type: 'inspect_delegation', delegationId: w.delegationId });
+        } else if (data === 'x') {
+          this.onAction({ type: 'cancel_delegation', delegationId: w.delegationId });
+        }
+      } else if (w.taskKey) {
+        if (matchesKey(data, 'enter')) {
+          this.onAction({ type: 'attach_worker', sessionCode: w.sessionCode, taskKey: w.taskKey });
+        } else if (data === 'r' || data === 'R') {
+          this.onAction({ type: 'retry_worker', sessionCode: w.sessionCode, taskKey: w.taskKey });
+        } else if (data === 'w' || data === 'W') {
+          this.onAction({
+            type: 'reassign_worker',
+            sessionCode: w.sessionCode,
+            taskKey: w.taskKey,
+          });
+        }
+      }
+      return;
     }
 
-    if (this.activeTab === 'todos') {
-      const scope = this.data.todoScopes[this.todoScopeIdx];
-      if (!scope) {
-        out.push(palette.subtle(t('tui.board.todosEmptyScope')));
-      } else {
-        const { summary } = scope.snapshot;
-        const scopeCounter =
-          this.data.todoScopes.length > 1
-            ? palette.subtle(t('tui.board.scopeSwitch', { idx: this.todoScopeIdx + 1, total: this.data.todoScopes.length }))
-            : '';
-        out.push(
-          fitWidth(
-            `${palette.bold(palette.chat(t('tui.board.scopeLabel')))} ${palette.ink(sanitizeInlineText(scope.label))}  ${palette.ok(t('tui.board.todosDone', { done: summary.completed, total: summary.total }))}${summary.inProgress > 0 ? palette.warn(t('tui.board.todosActive', { count: summary.inProgress })) : ''}${summary.blocked > 0 ? palette.err(t('tui.board.todosBlocked', { count: summary.blocked })) : ''}${scopeCounter}`,
-            innerWidth,
-          ),
-        );
-        out.push(palette.border('─'.repeat(innerWidth)));
-
-        const rows = this.activeTodoRows();
-        if (rows.length === 0) {
-          out.push(palette.subtle(t('tui.board.todosEmpty1')));
-          out.push(palette.muted(t('tui.board.todosEmpty2')));
+    // Archive tab
+    if (data === 's' || data === 'S') {
+      this.archiveSortOrder = this.archiveSortOrder === 'desc' ? 'asc' : 'desc';
+      this.clampSelection();
+      this.onChange();
+      return;
+    }
+    const archiveRows = this.activeArchiveRows();
+    const row = archiveRows[this.selectedByTab.archive];
+    if (!row) return;
+    if (row.kind === 'group') {
+      if (matchesKey(data, 'enter') || data === ' ') {
+        if (this.collapsedArchiveDates.has(row.dateKey)) {
+          this.collapsedArchiveDates.delete(row.dateKey);
         } else {
-          const todoBudget = Math.max(1, maxBodyLines - 2);
-          const needsCounter = rows.length > todoBudget;
-          const maxVisible = Math.max(1, needsCounter ? todoBudget - 1 : todoBudget);
-          const sel = this.selectedByTab.todos;
-          const start = Math.max(
-            0,
-            Math.min(sel - Math.floor(maxVisible / 2), rows.length - maxVisible),
-          );
-          const visible = rows.slice(start, start + maxVisible);
-          for (let i = 0; i < visible.length; i += 1) {
-            const row = visible[i]!;
-            const absIdx = start + i;
-            const active = absIdx === sel;
-            const pointer = active ? palette.chat('▸ ') : '  ';
-            const foldMark =
-              row.node.children.length > 0
-                ? row.isCollapsed
-                  ? palette.warn(`[+${row.node.children.length}] `)
-                  : palette.subtle('▾ ')
-                : '';
-            const owner = row.node.ownerSubtaskKey
-              ? ` ${palette.emeraldPill(` ${row.node.ownerSubtaskKey} `)}`
-              : '';
-            const note = row.node.note ? palette.subtle(` — ${sanitizeInlineText(row.node.note)}`) : '';
-            const cleanTitle = sanitizeInlineText(row.node.title);
-            const titleStyled =
-              row.node.status === 'completed'
-                ? palette.muted(cleanTitle)
-                : active
-                  ? palette.bold(palette.ink(cleanTitle))
-                  : palette.ink(cleanTitle);
-            const line = `${pointer}${palette.faint(`${row.prefix}${row.connector}`)}${todoIconStyled(row.node.status)} ${foldMark}${titleStyled}${owner}${note}`;
-            out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
-          }
-          if (rows.length > maxVisible) {
-            out.push(fitWidth(palette.subtle(`  (${sel + 1}/${rows.length})`), innerWidth));
-          }
+          this.collapsedArchiveDates.add(row.dateKey);
         }
+        this.clampSelection();
+        this.onChange();
       }
-      return {
-        lines: out,
-        footer: `${palette.muted('Enter/Space')} ${palette.subtle(t('tui.board.actFoldUnfold'))}  ${palette.muted('[ ]')} ${palette.subtle(t('tui.board.actScope'))}  ${palette.muted('1-4/←→')} ${palette.subtle(t('tui.board.actTab'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.board.actClose'))}`,
-      };
+      return;
     }
-
-    // Workers tab: Task/Subtask ↔ Agent+Model bindings & live state
-    if (this.data.workers.length === 0) {
-      out.push(palette.subtle(t('tui.board.workersEmpty1')));
-      out.push(palette.muted(t('tui.board.workersEmpty2')));
-    } else {
-      const needsCounter = this.data.workers.length > maxBodyLines;
-      const maxVisible = Math.max(1, needsCounter ? maxBodyLines - 1 : maxBodyLines);
-      const sel = this.selectedByTab.workers;
-      const start = Math.max(
-        0,
-        Math.min(sel - Math.floor(maxVisible / 2), this.data.workers.length - maxVisible),
-      );
-      const visible = this.data.workers.slice(start, start + maxVisible);
-      for (let i = 0; i < visible.length; i += 1) {
-        const w = visible[i]!;
-        const absIdx = start + i;
-        const active = absIdx === sel;
-        const pointer = active ? palette.subtask('▸ ') : '  ';
-        const idTag =
-          w.role === 'delegation'
-            ? palette.roleToken(`@${w.specialistRole ?? 'role'}`) +
-              (w.delegationMode ? palette.subtle(`[${w.delegationMode === 'background' ? 'bg' : w.delegationMode}]`) : '')
-            : w.role === 'subtask'
-              ? palette.bold(palette.subtask(w.id))
-              : palette.bold(palette.task(w.id));
-        const agentTag = palette.info(sanitizeInlineText(w.effectiveAgentLabel));
-        const depsTag = w.dependsOn.length > 0 ? palette.subtle(` ←${w.dependsOn.join(',')}`) : '';
-        const startedMs = w.subtaskKey ? this.data.runningSinceBySubtaskKey.get(w.subtaskKey) : undefined;
-        const liveTool = w.subtaskKey ? this.data.activeToolBySubtaskKey.get(w.subtaskKey) : undefined;
-        const runtime =
-          w.status === 'running' && startedMs
-            ? palette.running(` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${sanitizeInlineText(liveTool)}` : ''}`)
-            : w.error
-              ? palette.err(` · ${sanitizeInlineText(w.error).slice(0, 36)}`)
-              : w.lastRun?.startedAt
-                ? palette.subtle(` · ${formatRelativeTime(w.lastRun.startedAt)}`)
-                : '';
-        const label = sanitizeInlineText(w.subtaskTitle ?? w.taskTitle);
-        const line = `${pointer}${idTag} ${formatWorkerStatusBadge(w.status, this.data.spinnerTick ?? 0)}  ${agentTag}${depsTag}  ${palette.ink(label)}${runtime}`;
-        out.push(active ? palette.selectedRow(fitWidth(line, innerWidth)) : fitWidth(line, innerWidth));
-      }
-      if (this.data.workers.length > maxVisible) {
-        out.push(fitWidth(palette.subtle(`  (${sel + 1}/${this.data.workers.length})`), innerWidth));
-      }
+    const code = row.row.session.code;
+    if (matchesKey(data, 'enter')) {
+      this.onAction({ type: 'inspect_archived_session', sessionCode: code });
+    } else if (data === 'u' || data === 'U') {
+      this.onAction({ type: 'unarchive_session', sessionCode: code });
+    } else if (data === 'r' || data === 'R') {
+      this.onAction({ type: 'resume_session', sessionCode: code });
+    } else if (data === 'd' || data === 'D' || data === 'x' || data === 'X') {
+      this.confirmDeleteArchivedCode = code;
+      this.onChange();
     }
-
-    return {
-      lines: out,
-      footer: `${palette.muted('Enter')} ${palette.info(t('tui.board.actReassign'))}  ${palette.muted('A')} ${palette.subtask(t('tui.board.actAttach'))}  ${palette.muted('R')} ${palette.warn(t('tui.board.actRetry'))}  ${palette.muted('C')} ${palette.err(t('tui.board.actCancelBg'))}  ${palette.muted('1-4/←→')} ${palette.subtle(t('tui.board.actTab'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.board.actClose'))}`,
-    };
   }
 
   render(width: number): string[] {
-    const safeWidth = Math.max(12, width);
-    const padX = safeWidth >= 20 ? 1 : 0;
-    const innerWidth = Math.max(4, safeWidth - 2 - padX * 2);
-    const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 20;
-    // Overhead: top/bottom border (2) + tabBar (1) + divider (1) = 4
-    const maxBodyLines = Math.max(3, Math.min(15, maxTotalHeight - 4));
+    const safeWidth = Math.max(24, width);
+    const padX = safeWidth >= 28 ? 1 : 0;
+    const innerWidth = Math.max(12, safeWidth - 2 - padX * 2);
+    const maxTotalHeight = this.maxHeightProvider
+      ? Math.max(10, Math.floor(this.maxHeightProvider()))
+      : 26;
+    const spinnerTick = this.data.spinnerTick ?? 0;
 
-    const tabBar = BOARD_TABS.map((tab) => {
+    const tabBar = BOARD_TABS.map((tb) => {
       const count =
-        tab.id === 'tasks'
-          ? this.data.tasks.length
-          : tab.id === 'todos'
-            ? (this.data.todoScopes[this.todoScopeIdx]?.snapshot.summary.total ?? 0)
-            : tab.id === 'archive'
-              ? (this.data.archivedTasks?.length ?? 0)
-              : this.data.workers.length;
-      const text = ` ${t(tab.labelKey)} (${count}) `;
-      if (tab.id === this.activeTab) {
-        return tab.id === 'tasks'
-          ? palette.amberPill(text)
-          : tab.id === 'todos'
-            ? palette.activePill(text)
-            : tab.id === 'archive'
-              ? palette.rolePill(text)
-              : palette.emeraldPill(text);
-      }
-      return palette.subtle(text);
+        tb.id === 'sessions'
+          ? this.data.sessions.length
+          : tb.id === 'tasks'
+            ? this.activeTaskAndWorkerRows().length
+            : (this.data.archivedSessions?.length ?? 0);
+      const label = `${t(tb.labelKey)} (${count})`;
+      return tb.id === this.activeTab
+        ? palette.amberPill(` ${label} `)
+        : palette.subtle(` ${label} `);
     }).join(' ');
 
-    const body = this.renderTabBody(innerWidth, maxBodyLines);
+    const bodyBudget = Math.max(4, maxTotalHeight - 6);
+    const bodyLines: string[] = [];
+    const sel = this.selectedByTab[this.activeTab];
+
+    if (this.activeTab === 'sessions') {
+      if (this.data.sessions.length === 0) {
+        bodyLines.push(palette.subtle('  (No active work sessions in this domain)'));
+      } else {
+        const start = Math.max(0, Math.min(sel - Math.floor(bodyBudget / 2), Math.max(0, this.data.sessions.length - bodyBudget)));
+        const slice = this.data.sessions.slice(start, start + bodyBudget);
+        slice.forEach((row, i) => {
+          const idx = start + i;
+          const ws = row.session;
+          const live = this.data.liveByWorkSessionId?.get(ws.id);
+          const visual = resolveWorkSessionVisualState(ws.status, live, row.hasWaitingApprovalTask);
+          const badge = formatWorkSessionStatusBadge(visual, spinnerTick);
+          const styleTag = ws.policy.style === 'sage' ? palette.sage('[SG]') : palette.task('[OR]');
+          const taskProgress =
+            row.totalTasks > 0 ? palette.subtle(` tasks:${row.completedTasks}/${row.totalTasks}`) : '';
+          const wt = ws.worktree?.status === 'active' ? palette.subtle(` ⎇${ws.worktree.branch}`) : '';
+          const time = palette.subtle(` ${formatRelativeTime(ws.updatedAt)}`);
+          const marker = idx === sel ? palette.task('▸') : row.isActive ? palette.chat('●') : ' ';
+          const line = fitWidth(
+            `${marker} ${palette.bold(palette.task(ws.code))} ${styleTag} ${badge} ${palette.ink(sanitizeInlineText(ws.title))}${taskProgress}${wt}${time}`,
+            innerWidth,
+          );
+          bodyLines.push(idx === sel ? palette.selectedRow(line) : line);
+        });
+      }
+    } else if (this.activeTab === 'tasks') {
+      if (this.data.taskScopes.length > 0) {
+        const scope = this.data.taskScopes[this.taskScopeIdx]!;
+        const scopeHint =
+          this.data.taskScopes.length > 1
+            ? ` [${this.taskScopeIdx + 1}/${this.data.taskScopes.length} · [/] switch]`
+            : '';
+        bodyLines.push(
+          fitWidth(
+            `${palette.bold(palette.chat(scope.label))} ${palette.ok(`${scope.snapshot.summary.done}/${scope.snapshot.summary.total}`)}${palette.subtle(scopeHint)}`,
+            innerWidth,
+          ),
+        );
+      }
+      const rows = this.activeTaskAndWorkerRows();
+      if (rows.length === 0) {
+        bodyLines.push(palette.subtle('  (No session tasks or workers yet)'));
+      } else {
+        const avail = Math.max(3, bodyBudget - bodyLines.length);
+        const start = Math.max(0, Math.min(sel - Math.floor(avail / 2), Math.max(0, rows.length - avail)));
+        const slice = rows.slice(start, start + avail);
+        slice.forEach((row, i) => {
+          const idx = start + i;
+          const marker = idx === sel ? palette.task('▸') : ' ';
+          if (row.kind === 'tree_task') {
+            const icon = formatSessionTaskStatusIcon(row.node.status, spinnerTick);
+            const fold =
+              row.node.children.length > 0
+                ? row.isCollapsed
+                  ? `[+${row.node.children.length}] `
+                  : ''
+                : '';
+            const keyTag = row.node.key ? `${palette.subtask(`[${row.node.key}]`)} ` : '';
+            const roleTag = row.node.roleId ? palette.info(` @${row.node.roleId}`) : '';
+            const line = fitWidth(
+              `${marker} ${palette.faint(`${row.prefix}${row.connector}`)}${icon} ${fold}${keyTag}${palette.ink(row.node.title)}${roleTag}`,
+              innerWidth,
+            );
+            bodyLines.push(idx === sel ? palette.selectedRow(line) : line);
+          } else {
+            const w = row.worker;
+            const badge = formatWorkerStatusBadge(w.status, spinnerTick);
+            const started = w.taskKey ? this.data.runningSinceByTaskKey.get(w.taskKey) : undefined;
+            const dur = started ? palette.running(` ${formatDurationMs(Date.now() - started)}`) : '';
+            const key = w.taskKey ? `:${w.taskKey}` : w.specialistRole ? ` @${w.specialistRole}` : '';
+            const line = fitWidth(
+              `${marker} ${palette.bold(palette.info(`${w.sessionCode}${key}`))} ${badge} ${palette.muted(w.effectiveAgentLabel)} ${palette.ink(sanitizeInlineText(w.taskTitle ?? w.sessionTitle))}${dur}`,
+              innerWidth,
+            );
+            bodyLines.push(idx === sel ? palette.selectedRow(line) : line);
+          }
+        });
+      }
+    } else {
+      const archiveRows = this.activeArchiveRows();
+      if (this.confirmDeleteArchivedCode) {
+        bodyLines.push(
+          fitWidth(
+            palette.bold(
+              palette.err(
+                `Permanently delete archived session ${this.confirmDeleteArchivedCode}? Press y/Enter to confirm, any other key to cancel.`,
+              ),
+            ),
+            innerWidth,
+          ),
+        );
+      }
+      if (archiveRows.length === 0) {
+        bodyLines.push(palette.subtle('  (No archived sessions)'));
+      } else {
+        const avail = Math.max(3, bodyBudget - bodyLines.length);
+        const start = Math.max(0, Math.min(sel - Math.floor(avail / 2), Math.max(0, archiveRows.length - avail)));
+        const slice = archiveRows.slice(start, start + avail);
+        slice.forEach((row, i) => {
+          const idx = start + i;
+          const marker = idx === sel ? palette.task('▸') : ' ';
+          if (row.kind === 'group') {
+            const fold = row.isCollapsed ? '▸' : '▾';
+            const line = fitWidth(
+              `${marker} ${palette.bold(palette.muted(`${fold} ${row.label}`))} ${palette.subtle(`(${row.count})`)}`,
+              innerWidth,
+            );
+            bodyLines.push(idx === sel ? palette.selectedRow(line) : line);
+          } else {
+            const ws = row.row.session;
+            const visual = resolveWorkSessionVisualState(ws.status);
+            const badge = formatWorkSessionStatusBadge(visual, 0);
+            const conn = row.isLastInGroup ? '└─' : '├─';
+            const line = fitWidth(
+              `${marker} ${palette.faint(conn)} ${palette.bold(palette.muted(ws.code))} ${badge} ${palette.ink(sanitizeInlineText(ws.title))} ${palette.subtle(row.timeLabel)}`,
+              innerWidth,
+            );
+            bodyLines.push(idx === sel ? palette.selectedRow(line) : line);
+          }
+        });
+      }
+    }
+
     const panelLines: string[] = [
       fitWidth(tabBar, innerWidth),
       palette.border('─'.repeat(innerWidth)),
-      ...body.lines.slice(0, maxBodyLines),
+      ...bodyLines,
     ];
 
-    const borderFn =
-      this.activeTab === 'tasks'
-        ? palette.task
-        : this.activeTab === 'todos'
-          ? palette.chat
-          : this.activeTab === 'archive'
-            ? this.confirmDeleteArchivedCode
-              ? palette.err
-              : palette.info
-            : palette.subtask;
+    const footer =
+      this.activeTab === 'sessions'
+        ? '1-3/Tab tab · ↑↓ move · Enter open · r resume · p pause · a archive · v plan · Esc close'
+        : this.activeTab === 'tasks'
+          ? '1-3/Tab tab · [/] scope · ↑↓ move · Enter attach/fold · w assign · r retry · Esc close'
+          : `1-3/Tab tab · s sort(${this.archiveSortOrder}) · Enter inspect · u unarchive · r resume · d delete · Esc close`;
 
     return renderPanel({
       width: safeWidth,
       lines: panelLines,
-      leftTitle: `${palette.bold(borderFn(t('tui.board.title')))} ${palette.subtle(`· ${this.data.domainSlug}`)}`,
+      leftTitle: `${palette.bold(palette.task('◆ Mission Board'))} ${palette.subtle(`[${this.data.domainSlug}]`)}`,
       rightTitle: palette.subtle('Ctrl+B'),
-      leftFooter: body.footer,
-      borderFn,
+      leftFooter: palette.subtle(footer),
+      borderFn: palette.task,
       paddingX: padX,
       opaqueBg: true,
     });

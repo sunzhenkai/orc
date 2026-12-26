@@ -1,9 +1,17 @@
 import type { Component } from '@mariozechner/pi-tui';
 import type { WorkspaceSnapshot } from '../../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../../app/diagnostics-service.js';
-import type { ConversationMode, Domain, Session, Task } from '../../../domain/types.js';
-import { formatTaskStatusBadge, resolveTaskVisualState } from '../task-status-icons.js';
+import type {
+  Domain,
+  MainReasoningEffort,
+  SessionStyle,
+  WorkSession,
+} from '../../../domain/types.js';
 import { t } from '../../../i18n/index.js';
+import {
+  formatWorkSessionStatusBadge,
+  resolveWorkSessionVisualState,
+} from '../task-status-icons.js';
 import {
   buildEmbeddedBorderLine,
   fitWidth,
@@ -12,26 +20,25 @@ import {
   palette,
 } from '../theme.js';
 import { fitPrioritySegments } from './status-line.js';
-import type { TaskSidebarLiveMeta } from './task-sidebar.js';
+import type { SessionSidebarLiveMeta } from './task-sidebar.js';
 
 export interface LaunchDeckData {
   readonly version: string;
-  readonly conversationMode?: ConversationMode;
+  readonly defaultSessionStyle?: SessionStyle;
+  readonly mainReasoningEffort?: MainReasoningEffort;
   readonly activeDomain: Domain;
   readonly domains: readonly Domain[];
   readonly activeAgentLabel: string;
-  readonly tasks: readonly Task[];
-  readonly recentSessions: readonly Session[];
+  readonly sessions: readonly WorkSession[];
   readonly workspace?: WorkspaceSnapshot;
   readonly diagnostics?: DiagnosticsReport;
-  readonly liveByTaskId?: ReadonlyMap<string, TaskSidebarLiveMeta>;
+  readonly liveByWorkSessionId?: ReadonlyMap<string, SessionSidebarLiveMeta>;
   readonly spinnerTick?: number;
 }
 
 /**
- * Original 3-column Mission Deck header card tailored to orc's multi-domain,
- * dual-track (Chat + Structured Task DAG) workflow.
- * Automatically adapts to compact single-column layout below 96 columns.
+ * 3-column Mission Deck header card for orc's 3-layer architecture (`Main -> Session -> Task`).
+ * Shows single-active Main status, active background WorkSessions, recent sessions & engines.
  */
 export class LaunchDeckComponent implements Component {
   private data: LaunchDeckData;
@@ -55,17 +62,16 @@ export class LaunchDeckComponent implements Component {
     const safeWidth = Math.max(12, width);
     const {
       version,
-      conversationMode = 'orchestrator',
+      defaultSessionStyle = 'sage',
+      mainReasoningEffort = 'low',
       activeDomain,
       domains,
       activeAgentLabel,
-      tasks,
-      recentSessions,
+      sessions,
       workspace,
       diagnostics,
     } = this.data;
 
-    // Domain strip in top border: [● personal]  work  ...
     const domainBadges = domains
       .slice(0, 4)
       .map((d) =>
@@ -98,58 +104,65 @@ export class LaunchDeckComponent implements Component {
       }),
     );
 
-    // Prepare 3 logical sections
     const ctxCount = workspace?.contextFiles.length ?? 0;
     const skillCount = workspace?.skills.length ?? 0;
     const tplCount = workspace?.promptTemplates.length ?? 0;
     const ctxTok = workspace ? formatTokenCount(workspace.estimatedContextTokens) : '0';
 
-    const modeBadge =
-      conversationMode === 'sage'
+    const styleBadge =
+      defaultSessionStyle === 'sage'
         ? palette.sagePill(t('tui.deck.modeSage'))
-        : conversationMode === 'orchestrator'
-          ? palette.amberPill(t('tui.deck.modeOrchestrator'))
-          : palette.activePill(t('tui.deck.modeChat'));
+        : palette.amberPill(t('tui.deck.modeOrchestrator'));
+    const mainBadge = palette.activePill(' MAIN ');
     const colWorkspace: string[] = [
-      `${palette.bold(palette.chat(t('tui.deck.workspace')))}  ${modeBadge}`,
+      `${mainBadge} ${styleBadge} ${palette.subtle(`think:${mainReasoningEffort}`)}`,
       `${palette.subtle(t('tui.deck.agent'))}${palette.ink(activeAgentLabel)}`,
       `${palette.subtle(t('tui.deck.loaded'))}${palette.ok(t('tui.deck.loadedSummary', { ctx: ctxCount, skills: skillCount, prompts: tplCount }))}`,
       `${palette.subtle(t('tui.deck.context'))}${palette.muted(t('tui.deck.initTok', { tok: ctxTok }))}`,
     ];
 
-    const openTasks = tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').slice(0, 3);
-    const colTasks: string[] = [palette.bold(palette.task(t('tui.deck.activeTasks')))];
-    if (openTasks.length === 0) {
-      colTasks.push(palette.subtle(t('tui.deck.noActiveTasks')));
-      colTasks.push(`${palette.muted('$promote')} ${palette.subtle(t('tui.deck.or'))} ${palette.muted('$task new')}`);
-      colTasks.push(palette.subtle(t('tui.deck.enterPlanDag')));
+    const openSessions = sessions
+      .filter((s) => s.status !== 'done' && s.status !== 'cancelled')
+      .slice(0, 3);
+    const colSessions: string[] = [palette.bold(palette.task(t('tui.deck.activeTasks')))];
+    if (openSessions.length === 0) {
+      colSessions.push(palette.subtle(t('tui.deck.noActiveTasks')));
+      colSessions.push(
+        `${palette.muted('$ship / $fix / $bg')} ${palette.subtle(t('tui.deck.or'))} ${palette.muted('$session new')}`,
+      );
+      colSessions.push(palette.subtle(t('tui.deck.enterPlanDag')));
     } else {
-      for (const task of openTasks) {
-        const ver = task.activePlanVersion ? palette.subtle(` v${task.activePlanVersion}`) : '';
-        const tierTag = task.tier ? palette.subtle(`[${task.tier[0]!.toUpperCase()}] `) : '';
-        const rawVisual = resolveTaskVisualState(task.status, this.data.liveByTaskId?.get(task.id));
-        // Never animate spinner frames in LaunchDeck: once scrolled above viewport, per-tick changes
-        // trigger pi-tui fullRender(true) (\x1b[2J\x1b[H\x1b[3J) and wipe native scrollback.
-        const visual = rawVisual === 'live_running' ? 'running_idle' : rawVisual;
+      for (const ws of openSessions) {
+        const ver = ws.activePlanVersion ? palette.subtle(` v${ws.activePlanVersion}`) : '';
+        const styleTag = palette.subtle(`[${ws.policy.style === 'sage' ? 'SG' : 'OR'}] `);
+        const rawVisual = resolveWorkSessionVisualState(
+          ws.status,
+          this.data.liveByWorkSessionId?.get(ws.id),
+        );
+        // Never animate spinner frames inside LaunchDeck (scrollback preservation)
+        const visual = rawVisual === 'live_running' ? 'active_idle' : rawVisual;
         const badge =
           visual === 'suspected_stuck'
             ? `${palette.bold(palette.stuck('▶'))} ${palette.bold(palette.stuck(t('tui.badge.stuck')))}`
-            : formatTaskStatusBadge(visual, 0);
-        colTasks.push(
-          `${palette.bold(palette.task(task.code))} ${tierTag}${badge}${ver} ${palette.ink(task.title)}`,
+            : formatWorkSessionStatusBadge(visual, 0);
+        colSessions.push(
+          `${palette.bold(palette.task(ws.code))} ${styleTag}${badge}${ver} ${palette.ink(ws.title)}`,
         );
       }
     }
 
     const readyAcp = diagnostics?.readyAcpCount ?? 0;
     const readyProv = diagnostics?.readyProviderCount ?? 0;
+    const recentClosed = sessions
+      .filter((s) => s.status === 'done' || s.status === 'cancelled')
+      .slice(0, 2);
     const colRecent: string[] = [palette.bold(palette.info(t('tui.deck.recentAndEngines')))];
-    if (recentSessions.length === 0) {
+    if (recentClosed.length === 0) {
       colRecent.push(palette.subtle(t('tui.deck.freshChatReady')));
     } else {
-      for (const ses of recentSessions.slice(0, 2)) {
+      for (const ws of recentClosed) {
         colRecent.push(
-          `${palette.chat('·')} ${palette.ink(ses.title)} ${palette.subtle(`(${formatRelativeTime(ses.updatedAt, this.snapshotNowMs)})`)}`,
+          `${palette.chat('·')} ${palette.bold(palette.muted(ws.code))} ${palette.ink(ws.title)} ${palette.subtle(`(${formatRelativeTime(ws.updatedAt, this.snapshotNowMs)})`)}`,
         );
       }
     }
@@ -157,26 +170,28 @@ export class LaunchDeckComponent implements Component {
       `${palette.subtle(t('tui.deck.engines'))}${readyAcp > 0 ? palette.ok(`acp:${readyAcp}`) : palette.warn('acp:0')} ${palette.subtle('·')} ${readyProv > 0 ? palette.ok(`prov:${readyProv}`) : palette.subtle('prov:0')}`,
     );
 
-    const innerWidth = safeWidth - 4; // '│ ' + content + ' │'
+    const innerWidth = safeWidth - 4;
     if (safeWidth >= 96) {
-      // 3-column horizontal deck separated by crisp hairlines
-      const gap = 3; // ' │ '
+      const gap = 3;
       const col1W = Math.floor((innerWidth - gap * 2) * 0.34);
       const col2W = Math.floor((innerWidth - gap * 2) * 0.36);
       const col3W = Math.max(10, innerWidth - gap * 2 - col1W - col2W);
-      const rowCount = Math.max(colWorkspace.length, colTasks.length, colRecent.length);
+      const rowCount = Math.max(colWorkspace.length, colSessions.length, colRecent.length);
 
       for (let i = 0; i < rowCount; i += 1) {
         const c1 = fitWidth(colWorkspace[i] ?? '', col1W);
-        const c2 = fitWidth(colTasks[i] ?? '', col2W);
+        const c2 = fitWidth(colSessions[i] ?? '', col2W);
         const c3 = fitWidth(colRecent[i] ?? '', col3W);
         lines.push(
           `${palette.border('│')} ${c1} ${palette.border('│')} ${c2} ${palette.border('│')} ${c3} ${palette.border('│')}`,
         );
       }
     } else {
-      // Compact stacked layout for narrow terminals
-      for (const row of [...colWorkspace.slice(1, 3), ...colTasks.slice(0, 3), colRecent[colRecent.length - 1]!]) {
+      for (const row of [
+        ...colWorkspace.slice(0, 2),
+        ...colSessions.slice(0, 3),
+        colRecent[colRecent.length - 1]!,
+      ]) {
         lines.push(`${palette.border('│')} ${fitWidth(row, innerWidth)} ${palette.border('│')}`);
       }
     }
@@ -186,9 +201,9 @@ export class LaunchDeckComponent implements Component {
         { id: 'cmd', priority: 0, full: `${palette.muted('$')} ${palette.subtle(t('tui.deck.shortcutCmds'))}` },
         { id: 'skill', priority: 1, full: `${palette.muted('/')} ${palette.subtle(t('tui.deck.shortcutSkills'))}` },
         { id: 'at', priority: 2, full: `${palette.muted('@')} ${palette.subtle(t('tui.deck.shortcutFiles'))}` },
-        { id: 'bang', priority: 3, full: `${palette.muted('!')} ${palette.subtle(t('tui.deck.shortcutShell'))}` },
+        { id: 'offload', priority: 3, full: `${palette.muted('Ctrl+J')} ${palette.subtle('bg')}` },
         { id: 'sidebar', priority: 4, full: `${palette.muted('Ctrl+T')} ${palette.subtle(t('tui.deck.shortcutTasks'))}` },
-        { id: 'mode', priority: 5, full: `${palette.muted('Ctrl+K')} ${palette.subtle(t('tui.deck.shortcutMode'))}` },
+        { id: 'style', priority: 5, full: `${palette.muted('Ctrl+K')} ${palette.subtle(t('tui.deck.shortcutMode'))}` },
         { id: 'board', priority: 6, full: `${palette.muted('Ctrl+B')} ${palette.subtle(t('tui.deck.shortcutBoard'))}` },
         { id: 'agent', priority: 7, full: `${palette.muted('Ctrl+G')} ${palette.subtle(t('tui.deck.shortcutAgent'))}` },
         { id: 'model', priority: 8, full: `${palette.muted('Ctrl+L')} ${palette.subtle(t('tui.deck.shortcutModel'))}` },
@@ -207,7 +222,6 @@ export class LaunchDeckComponent implements Component {
       }),
     );
 
-    // Startup diagnostics strip right underneath the deck
     if (diagnostics && diagnostics.items.length > 0) {
       const visibleItems = diagnostics.items.slice(0, 4);
       for (const item of visibleItems) {

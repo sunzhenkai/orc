@@ -12,10 +12,11 @@ export interface StatusSegment {
 export interface StatusLineState {
   readonly sidebarEnabled: boolean;
   readonly sidebarFocused: boolean;
-  readonly hasActiveTask: boolean;
-  readonly openTaskCount: number;
-  readonly totalTaskCount: number;
+  readonly hasActiveWorkSession: boolean;
+  readonly openSessionCount: number;
+  readonly totalSessionCount: number;
   readonly busy: boolean;
+  readonly mainRunning?: boolean;
   readonly backgroundRunningCount?: number;
   readonly pendingApprovalCount?: number;
   readonly suspectedStuckCount?: number;
@@ -127,10 +128,11 @@ export class StatusLineComponent implements Component {
     const {
       sidebarEnabled,
       sidebarFocused,
-      hasActiveTask,
-      openTaskCount,
-      totalTaskCount,
+      hasActiveWorkSession,
+      openSessionCount,
+      totalSessionCount,
       busy,
+      mainRunning = false,
       backgroundRunningCount = 0,
       pendingApprovalCount = 0,
       suspectedStuckCount = 0,
@@ -186,6 +188,16 @@ export class StatusLineComponent implements Component {
     const leftSegments: StatusSegment[] = [
       toggleSegment,
       focusSegment,
+      ...(mainRunning && !hasActiveWorkSession
+        ? [
+            {
+              id: 'offload_main',
+              priority: 0,
+              full: primaryKeyHint('Ctrl+J', 'bg'),
+              compact: primaryKeyHint('^J', 'bg'),
+            },
+          ]
+        : []),
       ...(pendingHandoffCount > 0
         ? [
             {
@@ -196,7 +208,7 @@ export class StatusLineComponent implements Component {
             },
           ]
         : []),
-      ...(hasActiveTask
+      ...(hasActiveWorkSession
         ? [
             {
               id: 'return_main',
@@ -242,7 +254,7 @@ export class StatusLineComponent implements Component {
         full: keyHint('Shift+Tab', t('tui.status.preset')),
         compact: keyHint('S-Tab', t('tui.status.preset')),
       },
-      ...(hasActiveTask
+      ...(hasActiveWorkSession
         ? [
             {
               id: 'plan',
@@ -269,7 +281,9 @@ export class StatusLineComponent implements Component {
           : palette.bold(palette.task(t('tui.status.ready', { count: pendingHandoffCount })))
         : '';
     const taskCountBadge =
-      totalTaskCount > 0 ? palette.subtle(t('tui.status.tasksRatio', { open: openTaskCount, total: totalTaskCount })) : '';
+      totalSessionCount > 0
+        ? palette.subtle(t('tui.status.tasksRatio', { open: openSessionCount, total: totalSessionCount }))
+        : '';
     const copyBadge = copyNotice ? palette.emeraldPill(` ${copyNotice} `) : '';
 
     const rightBadge = sidebarFocused
