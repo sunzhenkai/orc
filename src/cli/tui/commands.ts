@@ -346,7 +346,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
-  { name: 'task', group: 'Workspace', argumentHint: '[list|show|use [query]|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status|auto]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, or cancel tasks' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|show|wrapup [query]|use [query]|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status|auto]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, inspect wrapups, or cancel tasks' },
   { name: 'do', group: 'Workspace', argumentHint: '[<taskCode>] [<actionId|1,2|prompt>]', description: 'Quickly dispose of a pending task report from Main Session (supports multi-select 1,2 & picker)' },
   { name: 'inbox', group: 'Workspace', description: 'Open Task Inbox to review human summaries & dispose of finished background tasks (Ctrl+N)' },
   { name: 'digest', group: 'Workspace', argumentHint: '[<taskCode|all>] [:: <note>]', description: 'Digest pending background task summary report(s) into Main Orchestrator session (queues if busy)' },
@@ -361,7 +361,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort' },
-  { name: 'permission', group: 'Agent', argumentHint: '[readonly|ask|auto]', description: 'Switch tool execution permission mode' },
+  { name: 'permission', group: 'Agent', argumentHint: '[readonly|ask|auto|guard [on|off]]', description: 'Switch tool execution permission mode or dangerous-action guard' },
   { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
   { name: 'lang', group: 'System', argumentHint: '[auto|zh|en|toggle]', description: 'Switch UI language: auto, zh-CN (zh), or en-US (en)' },
 
@@ -967,6 +967,9 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'readonly', label: 'readonly', description: t('cmd.arg.permReadonly') },
         { value: 'ask', label: 'ask', description: t('cmd.arg.permAsk') },
         { value: 'auto', label: 'auto', description: t('cmd.arg.permAuto') },
+        { value: 'guard', label: 'guard', description: t('cmd.arg.permGuard') },
+        { value: 'guard on', label: 'guard on', description: t('cmd.arg.permGuardOn') },
+        { value: 'guard off', label: 'guard off', description: t('cmd.arg.permGuardOff') },
       ]);
     }
     if (cmdName === 'output') {
@@ -1175,11 +1178,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
       const poolForSub = (sub: string): readonly TaskCompletionMeta[] => {
         if (sub === 'unarchive') return archivedTaskEntries;
-        if (sub === 'resume' || sub === 'show') return allTaskEntries;
+        if (sub === 'resume' || sub === 'show' || sub === 'wrapup') return allTaskEntries;
         return activeTaskEntries;
       };
 
-      const targetSubMatch = /^(use|run|archive|unarchive|cancel|pause|resume|show|rename|reply|complete|ack|digest)\s+(.*)$/iu.exec(
+      const targetSubMatch = /^(use|run|archive|unarchive|cancel|pause|resume|show|wrapup|rename|reply|complete|ack|digest)\s+(.*)$/iu.exec(
         argPrefix,
       );
       if (targetSubMatch?.[1]) {
@@ -1188,6 +1191,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         const autoSubmit =
           sub === 'use' ||
           sub === 'show' ||
+          sub === 'wrapup' ||
           sub === 'resume' ||
           sub === 'pause' ||
           sub === 'archive' ||
@@ -1230,6 +1234,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'rename ', label: 'rename', description: 'Rename active or specified task' },
         { value: 'list', label: 'list', description: 'List tasks with tier, status & policy (--archived / --all)', autoSubmitOnConfirm: true },
         { value: 'show', label: 'show', description: 'Show active or specified task overview & history', autoSubmitOnConfirm: true },
+        { value: 'wrapup', label: 'wrapup', description: 'Inspect or clear task wrap-up knowledge & follow-up notes (<query> [clear])', autoSubmitOnConfirm: true },
         { value: 'policy ', label: 'policy', description: 'Adjust tier preset or plan/exec/verify policy mid-flight' },
         { value: 'status ', label: 'status', description: 'Transition active task through state machine' },
         { value: 'auto ', label: 'auto', description: 'Toggle Orchestrator long-horizon auto task tracking (on|off)' },
@@ -1261,6 +1266,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         trimmedLower === 'pause' ||
         trimmedLower === 'resume' ||
         trimmedLower === 'show' ||
+        trimmedLower === 'wrapup' ||
         trimmedLower === 'complete' ||
         trimmedLower === 'reply' ||
         trimmedLower === 'ack' ||
@@ -1270,6 +1276,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           autoSubmit:
             trimmedLower === 'use' ||
             trimmedLower === 'show' ||
+            trimmedLower === 'wrapup' ||
             trimmedLower === 'resume' ||
             trimmedLower === 'pause' ||
             trimmedLower === 'archive' ||

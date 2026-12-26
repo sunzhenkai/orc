@@ -49,6 +49,10 @@ import {
   resolveEffectiveQuickActions,
 } from '../../app/task-handoff-service.js';
 import {
+  formatDomainWrapupsList,
+  formatTaskWrapupDetail,
+} from '../../app/sage-context.js';
+import {
   formatOutputModeDescription,
   parseOutputMode,
   toggleOutputMode,
@@ -82,6 +86,7 @@ import { extractSuggestedTaskTitle, findReferencedTaskCodes } from '../../domain
 import {
   DEFAULT_UI_PREFERENCES,
   REASONING_EFFORT_OPTIONS,
+  assessDangerousAction,
   assessOrchestratorInput,
   doesBindingMatchPreset,
   findMatchingAgentPreset,
@@ -93,6 +98,7 @@ import {
   isTaskWorkspaceWriteGated,
   normalizeConversationMode,
   parseBindingSpec,
+  parseDangerousCategoryFromKind,
   parsePresetLaunchArgs,
   parsePresetReference,
   parseReasoningEffortStrict,
@@ -605,6 +611,8 @@ export function classifyBusySubmission(
         rest.startsWith('list ') ||
         rest === 'show' ||
         rest.startsWith('show ') ||
+        rest === 'wrapup' ||
+        (rest.startsWith('wrapup ') && !/(?:^|\s)clear$/iu.test(rest.slice(6).trim())) ||
         rest === 'inbox' ||
         rest === 'ack' ||
         rest.startsWith('ack ') ||
@@ -1761,9 +1769,12 @@ export class OrcTuiController {
   }
 
   private formatApprovalBlockedMessage(request: PermissionRequest, inferredKind: string): string {
+    const danger = assessDangerousAction(request);
+    const dangerCat = danger?.category ?? parseDangerousCategoryFromKind(inferredKind);
+    const riskPrefix = dangerCat ? `[HIGH RISK: ${dangerCat}] ` : '';
     return request.title
-      ? `${request.toolName} (${inferredKind}): ${request.title}`
-      : `Approve ${request.toolName} (${inferredKind})`;
+      ? `${riskPrefix}${request.toolName} (${inferredKind}): ${request.title}`
+      : `${riskPrefix}Approve ${request.toolName} (${inferredKind})`;
   }
 
   async refreshWorkspaceAndDiagnostics(): Promise<void> {
@@ -4818,6 +4829,16 @@ export class OrcTuiController {
     });
   }
 
+  private isSageExploringById(taskId: string | undefined): boolean {
+    if (!taskId) return false;
+    const liveTask = this.app.store.getTaskById(taskId);
+    if (!liveTask) return false;
+    return (
+      liveTask.policy.workflow === 'sage' &&
+      (liveTask.status === 'exploring' || liveTask.status === 'draft')
+    );
+  }
+
   private async ensureIpcServer(): Promise<OrcIpcServer> {
     if (this.ipcServer?.url) return this.ipcServer;
     if (this.ipcServerStartPromise) return this.ipcServerStartPromise;
@@ -4865,7 +4886,7 @@ export class OrcTuiController {
                   switchMode: () => this.refreshUi(),
                 };
                 return {
-                  mode: 'orchestrator',
+                  mode: scopedTask.policy.workflow === 'sage' ? 'sage' : 'orchestrator',
                   domainId: scopedDomain.id,
                   domainSlug: scopedDomain.slug,
                   sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
@@ -4902,6 +4923,14 @@ export class OrcTuiController {
               (scope?.taskCode ? this.app.store.getTaskByRef(scope.taskCode)?.id : undefined) ??
               this.activeTask?.id;
             return this.isTaskWriteGatedById(targetId);
+          },
+          getDangerGuard: () => this.app.getUiPreferences().dangerGuard,
+          requireWriteApproval: (scope?: IpcContextScope) => {
+            const targetId =
+              scope?.taskId ??
+              (scope?.taskCode ? this.app.store.getTaskByRef(scope.taskCode)?.id : undefined) ??
+              this.activeTask?.id;
+            return this.isSageExploringById(targetId);
           },
         });
       }
@@ -5135,15 +5164,23 @@ export class OrcTuiController {
       return;
     }
 
+    const currentTaskMode = this.activeTask
+      ? this.activeTask.policy.workflow === 'sage'
+        ? 'sage'
+        : 'orchestrator'
+      : undefined;
+
     if (target === 'sage') {
       this.conversationMode = 'sage';
-      this.activeTask = undefined;
       this.app.updateUiPreferences({ workMode: 'sage' });
       this.sageSession = this.app.chat.getOrCreateSageSession(this.domain, this.options.cwd);
-      if (this.sageSession.taskId) {
-        const boundTask = this.app.store.getTaskById(this.sageSession.taskId);
-        if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
-          this.activeTask = boundTask;
+      if (currentTaskMode !== 'sage') {
+        this.activeTask = undefined;
+        if (this.sageSession.taskId) {
+          const boundTask = this.app.store.getTaskById(this.sageSession.taskId);
+          if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
+            this.activeTask = boundTask;
+          }
         }
       }
       this.loadActiveSessionHistory();
@@ -5163,16 +5200,18 @@ export class OrcTuiController {
 
     // Orchestrator mode
     this.conversationMode = 'orchestrator';
-    this.activeTask = undefined;
     this.app.updateUiPreferences({ workMode: 'orchestrator' });
     this.orchestratorSession = this.app.chat.getOrCreateOrchestratorSession(
       this.domain,
       this.options.cwd,
     );
-    if (this.orchestratorSession.taskId) {
-      const boundTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
-      if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
-        this.activeTask = boundTask;
+    if (currentTaskMode !== 'orchestrator') {
+      this.activeTask = undefined;
+      if (this.orchestratorSession.taskId) {
+        const boundTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
+        if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
+          this.activeTask = boundTask;
+        }
       }
     }
     this.loadActiveSessionHistory();
@@ -9602,14 +9641,54 @@ export class OrcTuiController {
 
         case 'permission':
         case 'perm': {
+          const permTokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
+          const permSub = (permTokens[0] ?? '').toLowerCase();
+          if (permSub === 'guard') {
+            const guardArg = (permTokens[1] ?? '').toLowerCase();
+            const currentGuard = this.app.getUiPreferences().dangerGuard;
+            if (guardArg === 'status' || guardArg === 'show') {
+              this.feed.addNotice(
+                'info',
+                `Dangerous-action guard: ${currentGuard ? 'on' : 'off'}`,
+                'Use $permission guard on|off to toggle per-call confirmation for high-risk commands.',
+                { dedupKey: 'pref:danger-guard' },
+              );
+              this.refreshUi();
+              return;
+            }
+            let nextGuard: boolean;
+            if (!guardArg) {
+              nextGuard = !currentGuard;
+            } else if (guardArg === 'on' || guardArg === 'true' || guardArg === 'enable') {
+              nextGuard = true;
+            } else if (guardArg === 'off' || guardArg === 'false' || guardArg === 'disable') {
+              nextGuard = false;
+            } else {
+              this.feed.addNotice('warn', 'Usage: $permission guard [on | off | status]');
+              this.refreshUi();
+              return;
+            }
+            this.app.updateUiPreferences({ dangerGuard: nextGuard });
+            this.feed.addNotice(
+              nextGuard ? 'ok' : 'warn',
+              `Dangerous-action guard → ${nextGuard ? 'on' : 'off'}`,
+              nextGuard
+                ? 'High-risk commands require explicit per-call confirmation in ask & auto modes.'
+                : 'High-risk confirmation guard disabled (normal permission mode rules still apply).',
+              { dedupKey: 'pref:danger-guard' },
+            );
+            this.refreshUi();
+            return;
+          }
+
           let nextMode: PermissionMode;
           if (!rest) {
             const nextIdx = (PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length;
             nextMode = PERM_CYCLE[nextIdx]!;
-          } else if (PERM_CYCLE.includes(rest as PermissionMode)) {
-            nextMode = rest as PermissionMode;
+          } else if (PERM_CYCLE.includes(permSub as PermissionMode) && permTokens.length === 1) {
+            nextMode = permSub as PermissionMode;
           } else {
-            this.feed.addNotice('warn', 'Usage: $permission [readonly | ask | auto]');
+            this.feed.addNotice('warn', 'Usage: $permission [readonly | ask | auto | guard [on | off]]');
             this.refreshUi();
             return;
           }
@@ -10543,6 +10622,71 @@ export class OrcTuiController {
               onResolved: (t) => {
                 void this.replyToTaskInBackground(t.code, followUpPrompt);
               },
+            });
+            return;
+          } else if (rest === 'wrapup' || rest.startsWith('wrapup ')) {
+            const wrapArg = rest.slice(6).trim();
+            const showForTask = (target: Task) => {
+              const record = this.app.store.getTaskWrapup(target.id);
+              if (!record) {
+                this.feed.addNotice('info', `No wrap-up recorded for ${target.code} (${target.title}).`);
+              } else {
+                this.feed.addNotice(
+                  'info',
+                  `Wrap-up · ${target.code}`,
+                  formatTaskWrapupDetail(target, record),
+                );
+              }
+              this.refreshUi();
+            };
+            const clearForTask = (target: Task) => {
+              const deleted = this.app.store.deleteTaskWrapup(target.id);
+              this.feed.addNotice(
+                deleted ? 'ok' : 'info',
+                deleted
+                  ? `Cleared wrap-up record for ${target.code} (${target.title}).`
+                  : `No wrap-up record to clear for ${target.code}.`,
+              );
+              this.refreshUi();
+            };
+
+            if (!wrapArg) {
+              if (this.activeTask) {
+                showForTask(this.activeTask);
+              } else {
+                const recent = this.app.store.listDomainTaskWrapups(this.domain.id, { limit: 15 });
+                this.feed.addNotice(
+                  'info',
+                  `Task Wrap-ups in '${this.domain.slug}'`,
+                  formatDomainWrapupsList(recent),
+                );
+                this.refreshUi();
+              }
+              return;
+            }
+            if (wrapArg.toLowerCase() === 'clear') {
+              if (!this.activeTask) {
+                this.feed.addNotice('warn', 'Usage: $task wrapup <code|query> clear (or select an active task first).');
+                this.refreshUi();
+                return;
+              }
+              clearForTask(this.activeTask);
+              return;
+            }
+            const clearSuffixMatch = /^(.+?)\s+clear$/iu.exec(wrapArg);
+            if (clearSuffixMatch?.[1]) {
+              const targetQuery = clearSuffixMatch[1].trim();
+              this.resolveTaskForTuiAction(targetQuery, {
+                pickerTitle: `Clear Task Wrap-up (${this.domain.slug})`,
+                archived: 'all',
+                onResolved: (t) => clearForTask(t),
+              });
+              return;
+            }
+            this.resolveTaskForTuiAction(wrapArg, {
+              pickerTitle: `Inspect Task Wrap-up (${this.domain.slug})`,
+              archived: 'all',
+              onResolved: (t) => showForTask(t),
             });
             return;
           } else if (rest === 'show' || rest.startsWith('show ')) {

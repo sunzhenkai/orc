@@ -12,6 +12,10 @@ import {
   ReviewEmptyScopeError,
 } from '../app/review-service.js';
 import {
+  formatDomainWrapupsList,
+  formatTaskWrapupDetail,
+} from '../app/sage-context.js';
+import {
   formatWorkspaceInitGitignorePrompt,
   formatWorkspaceInitReport,
   parseOrcCommandArgs,
@@ -29,7 +33,7 @@ import {
   parseOutputMode,
   toggleOutputMode,
 } from '../domain/output-mode.js';
-import { formatLanguageStatus, formatLocaleName, t } from '../i18n/index.js';
+import { formatLanguageStatus, formatLocaleName, hasMessageKey, t } from '../i18n/index.js';
 import {
   parseReviewCommandArgs,
   renderReviewFullMarkdown,
@@ -39,6 +43,7 @@ import {
 import { parseRoleInvocation } from '../domain/role-mentions.js';
 import { parseRoleAssignReference } from '../domain/roles.js';
 import {
+  assessDangerousAction,
   extractSuggestedTaskTitle,
   formatAgentPresetSpec,
   formatBinding,
@@ -49,6 +54,7 @@ import {
   isTaskLaunchPresetCommand,
   isTaskWorkspaceWriteGated,
   parseBindingSpec,
+  parseDangerousCategoryFromKind,
   parsePermissionModeStrict,
   parsePresetLaunchArgs,
   parseReasoningEffortStrict,
@@ -106,8 +112,52 @@ export function createTerminalPermissionPrompt(
   herdr?: HerdrAgentReporter,
 ): InteractivePermissionPrompt {
   return async (request: PermissionRequest, inferredKind: string) => {
+    const danger = assessDangerousAction(request);
+    const dangerCat = danger?.category ?? parseDangerousCategoryFromKind(inferredKind);
+    const isDangerous = dangerCat !== undefined;
     const preview =
       request.input !== undefined ? JSON.stringify(request.input).slice(0, 180) : '';
+
+    if (isDangerous) {
+      const catKey = `danger.cat.${dangerCat}`;
+      const catLabel = hasMessageKey(catKey) ? t(catKey) : dangerCat;
+      const reasonLabel = danger
+        ? hasMessageKey(danger.reasonKey)
+          ? t(danger.reasonKey)
+          : danger.reasonKey
+        : catLabel;
+      const detailLine = danger
+        ? t('repl.dangerDetail', {
+            category: catLabel,
+            reason: reasonLabel,
+            matched: danger.matched,
+          })
+        : `  Risk: ${catLabel}`;
+      process.stdout.write(
+        `\n${fmt.red(fmt.bold(t('repl.dangerBanner')))} tool=${fmt.bold(request.toolName)} kind=${fmt.red(inferredKind)}` +
+          `${request.title ? ` (${request.title})` : ''}\n` +
+          `${fmt.red(detailLine)}` +
+          `${preview ? `\n  input: ${fmt.dim(preview)}` : ''}\n`,
+      );
+      const blockedMessage = request.title
+        ? `[HIGH RISK: ${dangerCat}] ${request.toolName} (${inferredKind}): ${request.title}`
+        : `[HIGH RISK: ${dangerCat}] Approve ${request.toolName} (${inferredKind})`;
+      const releaseBlocked = herdr?.enterBlocked(blockedMessage);
+      try {
+        const answer = (await rl.question(fmt.red(t('repl.dangerQuestion'))))
+          .trim()
+          .toLowerCase();
+        if (answer === 'y' || answer === 'yes') return 'allow_once';
+        if (answer === 'a' || answer === 'always') {
+          process.stdout.write(`${fmt.yellow(t('repl.dangerAllowOnceNotice'))}\n`);
+          return 'allow_once';
+        }
+        return 'deny';
+      } finally {
+        releaseBlocked?.();
+      }
+    }
+
     process.stdout.write(
       `\n${fmt.yellow(t('repl.approvalBanner'))} tool=${fmt.bold(request.toolName)} kind=${inferredKind}` +
         `${request.title ? ` (${request.title})` : ''}` +
@@ -290,6 +340,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           onAskPermission,
         }),
         onAskPermission: () => onAskPermission,
+        getDangerGuard: () => app.getUiPreferences().dangerGuard,
+        requireWriteApproval: () =>
+          Boolean(
+            activeTask &&
+              activeTask.policy.workflow === 'sage' &&
+              (activeTask.status === 'exploring' || activeTask.status === 'draft'),
+          ),
       });
     }
     if (!replIpcServer.url) {
@@ -413,7 +470,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $fix <symptom>                                Quick launch: root-cause diagnosis before fix + strict verify',
         '  $epic <goal>                                  Quick launch: formal 4-section plan approval + DAG workers',
         '  $research <topic>                             Quick launch: read-only investigation & findings report',
-        '  $task [list|show|use|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rm|prune|rename|policy|status|auto]',
+        '  $task [list|show|wrapup [query] [clear]|use|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rm|prune|rename|policy|status|auto]',
         '  $archive|$pause|$resume|$complete|$cancel|$rename|$show|$policy|$status|$ack  Current-task shorthands (active task context)',
         '  $inbox                                        List pending human-readable background task reports',
         '  $do [<code> <action|prompt>]                  Quickly dispose of a pending task handoff report',
@@ -433,7 +490,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $review [uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]',
         '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  $think [off|low|medium|high]                  Set or cycle reasoning effort',
-        '  $permission [readonly|ask|auto]               Switch tool permission mode (inherited by tasks)',
+        '  $permission [readonly|ask|auto|guard [on|off]] Switch tool permission mode or danger guard (default: on)',
         t('repl.help.outputLine'),
         t('repl.help.langLine'),
         '',
@@ -929,6 +986,36 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
             case 'permission':
             case 'perm': {
+              const permTokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
+              const permSub = (permTokens[0] ?? '').toLowerCase();
+              if (permSub === 'guard') {
+                const guardArg = (permTokens[1] ?? '').toLowerCase();
+                const currentGuard = app.getUiPreferences().dangerGuard;
+                if (guardArg === 'status' || guardArg === 'show') {
+                  process.stdout.write(
+                    `Dangerous-action guard: ${currentGuard ? fmt.green('on') : fmt.yellow('off')}\n\n`,
+                  );
+                  continue;
+                }
+                let nextGuard: boolean;
+                if (!guardArg) {
+                  nextGuard = !currentGuard;
+                } else if (guardArg === 'on' || guardArg === 'true' || guardArg === 'enable') {
+                  nextGuard = true;
+                } else if (guardArg === 'off' || guardArg === 'false' || guardArg === 'disable') {
+                  nextGuard = false;
+                } else {
+                  process.stdout.write(
+                    `${fmt.yellow('Usage: $permission guard [on | off | status]')}\n\n`,
+                  );
+                  continue;
+                }
+                app.updateUiPreferences({ dangerGuard: nextGuard });
+                process.stdout.write(
+                  `${nextGuard ? fmt.green('Dangerous-action guard set to on') : fmt.yellow('Dangerous-action guard set to off')}\n\n`,
+                );
+                continue;
+              }
               if (!rest) {
                 const nextIdx = (PERMISSION_MODES.indexOf(permissionMode) + 1) % PERMISSION_MODES.length;
                 permissionMode = PERMISSION_MODES[nextIdx]!;
@@ -1289,6 +1376,56 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 process.stdout.write(
                   `${fmt.green(`Returned to general chat (${chatSession.id})`)}\n\n`,
                 );
+              } else if (sub === 'wrapup') {
+                const wrapArg = subRest.trim();
+                if (!wrapArg) {
+                  if (activeTask) {
+                    const record = app.store.getTaskWrapup(activeTask.id);
+                    process.stdout.write(
+                      record
+                        ? `${formatTaskWrapupDetail(activeTask, record)}\n\n`
+                        : `${fmt.dim(`(No wrap-up recorded for ${activeTask.code})`)}\n\n`,
+                    );
+                  } else {
+                    const recent = app.store.listDomainTaskWrapups(domain.id, { limit: 15 });
+                    process.stdout.write(`${formatDomainWrapupsList(recent)}\n\n`);
+                  }
+                } else if (wrapArg.toLowerCase() === 'clear') {
+                  if (!activeTask) {
+                    process.stdout.write(
+                      `${fmt.yellow('Usage: $task wrapup <code|query> clear (or select an active task first).')}\n\n`,
+                    );
+                  } else {
+                    const deleted = app.store.deleteTaskWrapup(activeTask.id);
+                    process.stdout.write(
+                      deleted
+                        ? `${fmt.green(`Cleared wrap-up record for ${activeTask.code}`)}\n\n`
+                        : `${fmt.dim(`(No wrap-up record to clear for ${activeTask.code})`)}\n\n`,
+                    );
+                  }
+                } else {
+                  const clearMatch = /^(.+?)\s+clear$/iu.exec(wrapArg);
+                  const query = clearMatch?.[1] ? clearMatch[1].trim() : wrapArg;
+                  const target = app.planner.resolveTaskOrThrow(query, {
+                    domainSlug: domain.slug,
+                    archived: 'all',
+                  });
+                  if (clearMatch) {
+                    const deleted = app.store.deleteTaskWrapup(target.id);
+                    process.stdout.write(
+                      deleted
+                        ? `${fmt.green(`Cleared wrap-up record for ${target.code}`)}\n\n`
+                        : `${fmt.dim(`(No wrap-up record to clear for ${target.code})`)}\n\n`,
+                    );
+                  } else {
+                    const record = app.store.getTaskWrapup(target.id);
+                    process.stdout.write(
+                      record
+                        ? `${formatTaskWrapupDetail(target, record)}\n\n`
+                        : `${fmt.dim(`(No wrap-up recorded for ${target.code})`)}\n\n`,
+                    );
+                  }
+                }
               } else if (sub === 'show') {
                 const target = subRest
                   ? app.planner.resolveTaskOrThrow(subRest, {

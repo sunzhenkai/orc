@@ -1,7 +1,13 @@
 import { matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { PermissionRequest } from 'harnix';
+import {
+  assessDangerousAction,
+  parseDangerousCategoryFromKind,
+  type DangerousActionAssessment,
+  type DangerousActionCategory,
+} from '../../../domain/types.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
-import { t, type MessageKey } from '../../../i18n/index.js';
+import { hasMessageKey, t, type MessageKey } from '../../../i18n/index.js';
 import {
   fitWidth,
   palette,
@@ -23,27 +29,39 @@ const DEFAULT_MAX_HEIGHT = 20;
 const MAX_RAW_INPUT_CHARS = 16_000;
 const MAX_WRAPPED_PREVIEW_LINES = 400;
 
-const OPTIONS: ReadonlyArray<{
+interface ApprovalOptionSpec {
   readonly key: string;
   readonly outcome: ApprovalOutcome;
   readonly labelKey: MessageKey;
   readonly descKey: MessageKey;
-}> = [
+}
+
+const NORMAL_OPTIONS: readonly ApprovalOptionSpec[] = [
   { key: 'Y', outcome: 'allow_once', labelKey: 'tui.approval.optAllowOnce', descKey: 'tui.approval.optAllowOnceDesc' },
   { key: 'A', outcome: 'allow_kind', labelKey: 'tui.approval.optAllowKind', descKey: 'tui.approval.optAllowKindDesc' },
+  { key: 'N', outcome: 'deny', labelKey: 'tui.approval.optDeny', descKey: 'tui.approval.optDenyDesc' },
+];
+
+const DANGER_OPTIONS: readonly ApprovalOptionSpec[] = [
+  { key: 'Y', outcome: 'allow_once', labelKey: 'tui.approval.optAllowOnce', descKey: 'tui.approval.optAllowOnceDesc' },
   { key: 'N', outcome: 'deny', labelKey: 'tui.approval.optDeny', descKey: 'tui.approval.optDenyDesc' },
 ];
 
 /**
  * Interactive inline-overlay security approval card replacing raw `[y/a/n]` prompts.
  * Strictly budgets input preview lines against the active overlay maxHeight so the
- * header, action options (Y/A/N), and frame borders are never pushed off-screen.
+ * header, risk banner (for dangerous actions), action options, and frame borders are
+ * never pushed off-screen.
  */
 export class ApprovalCardComponent implements Component, HeightAwareOverlay {
   private selectedIndex = 0;
   private scrollOffset = 0;
   private lastPreviewViewport = 8;
   private maxHeightProvider: (() => number) | undefined;
+  private readonly dangerAssessment: DangerousActionAssessment | undefined;
+  private readonly dangerCategory: DangerousActionCategory | undefined;
+  private readonly isDangerous: boolean;
+  private readonly activeOptions: readonly ApprovalOptionSpec[];
 
   constructor(
     private readonly request: PermissionRequest,
@@ -51,6 +69,12 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
     private readonly onDecision: (outcome: ApprovalOutcome) => void,
     private readonly options?: ApprovalCardOptions,
   ) {
+    this.dangerAssessment = assessDangerousAction(request);
+    this.dangerCategory =
+      this.dangerAssessment?.category ?? parseDangerousCategoryFromKind(inferredKind);
+    this.isDangerous = this.dangerCategory !== undefined;
+    this.activeOptions = this.isDangerous ? DANGER_OPTIONS : NORMAL_OPTIONS;
+
     if (typeof options?.maxHeight === 'function') {
       this.maxHeightProvider = options.maxHeight;
     } else if (typeof options?.maxHeight === 'number') {
@@ -65,7 +89,8 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
 
   private resolveMaxHeight(): number {
     const raw = this.maxHeightProvider ? this.maxHeightProvider() : DEFAULT_MAX_HEIGHT;
-    return Math.max(2 + 1 + OPTIONS.length, Math.floor(raw));
+    const minMandatory = 2 + 1 + (this.isDangerous ? 1 : 0) + this.activeOptions.length;
+    return Math.max(minMandatory, Math.floor(raw));
   }
 
   invalidate(): void {
@@ -73,13 +98,14 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
   }
 
   handleInput(data: string): void {
+    const optionCount = this.activeOptions.length;
     if (matchesKey(data, 'up') || matchesKey(data, 'left') || data === 'k') {
-      this.selectedIndex = (this.selectedIndex - 1 + OPTIONS.length) % OPTIONS.length;
+      this.selectedIndex = (this.selectedIndex - 1 + optionCount) % optionCount;
       this.options?.onChange?.();
       return;
     }
     if (matchesKey(data, 'down') || matchesKey(data, 'right') || data === 'j') {
-      this.selectedIndex = (this.selectedIndex + 1) % OPTIONS.length;
+      this.selectedIndex = (this.selectedIndex + 1) % optionCount;
       this.options?.onChange?.();
       return;
     }
@@ -94,7 +120,7 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       return;
     }
     if (matchesKey(data, 'enter')) {
-      this.onDecision(OPTIONS[this.selectedIndex]!.outcome);
+      this.onDecision(this.activeOptions[this.selectedIndex]!.outcome);
       return;
     }
     if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
@@ -104,11 +130,28 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
     const lower = data.toLowerCase();
     if (lower === 'y') {
       this.onDecision('allow_once');
-    } else if (lower === 'a') {
+    } else if (lower === 'a' && !this.isDangerous) {
       this.onDecision('allow_kind');
     } else if (lower === 'n') {
       this.onDecision('deny');
     }
+  }
+
+  private buildDangerBannerText(): string {
+    const cat = this.dangerCategory!;
+    const catKey = `danger.cat.${cat}`;
+    const catLabel = hasMessageKey(catKey) ? t(catKey) : cat;
+    if (this.dangerAssessment) {
+      const reasonLabel = hasMessageKey(this.dangerAssessment.reasonKey)
+        ? t(this.dangerAssessment.reasonKey)
+        : this.dangerAssessment.reasonKey;
+      return t('tui.approval.dangerBanner', {
+        category: catLabel,
+        reason: reasonLabel,
+        matched: sanitizeInlineText(this.dangerAssessment.matched),
+      });
+    }
+    return t('tui.approval.dangerBannerFallback', { category: catLabel });
   }
 
   render(width: number): string[] {
@@ -124,12 +167,16 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
 
     body.push(
       fitWidth(
-        `${palette.subtle(t('tui.approval.tool'))}${palette.bold(palette.ink(safeToolName))}  ${palette.subtle(t('tui.approval.kind'))}${palette.warn(safeKind)}${
-          safeTitle ? `  ${palette.muted(safeTitle)}` : ''
-        }`,
+        `${palette.subtle(t('tui.approval.tool'))}${palette.bold(palette.ink(safeToolName))}  ${palette.subtle(t('tui.approval.kind'))}${
+          this.isDangerous ? palette.err(safeKind) : palette.warn(safeKind)
+        }${safeTitle ? `  ${palette.muted(safeTitle)}` : ''}`,
         innerWidth,
       ),
     );
+
+    if (this.isDangerous) {
+      body.push(fitWidth(palette.bold(palette.err(this.buildDangerBannerText())), innerWidth));
+    }
 
     const wrappedPreview: string[] = [];
     let rawTruncated = false;
@@ -156,8 +203,9 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       }
     }
 
-    // Reserve mandatory rows: top border (1) + header (1) + options (3) + bottom border (1) = 6
-    const remaining = Math.max(0, maxHeight - (2 + 1 + OPTIONS.length));
+    // Reserve mandatory rows: top border (1) + header (1) + danger banner (0|1) + options (2|3) + bottom border (1)
+    const mandatoryRows = 2 + 1 + (this.isDangerous ? 1 : 0) + this.activeOptions.length;
+    const remaining = Math.max(0, maxHeight - mandatoryRows);
     let isScrollable = false;
 
     if (wrappedPreview.length > 0 && remaining >= 1) {
@@ -223,14 +271,18 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       body.push('');
     }
 
-    for (let i = 0; i < OPTIONS.length; i += 1) {
-      const opt = OPTIONS[i]!;
+    for (let i = 0; i < this.activeOptions.length; i += 1) {
+      const opt = this.activeOptions[i]!;
       const active = i === this.selectedIndex;
-      const badge = active ? palette.amberPill(` ${opt.key} `) : palette.surfacePill(` ${opt.key} `);
+      const badge = active
+        ? this.isDangerous
+          ? palette.dangerPill(` ${opt.key} `)
+          : palette.amberPill(` ${opt.key} `)
+        : palette.surfacePill(` ${opt.key} `);
       const labelText = t(opt.labelKey);
       const descText = t(opt.descKey);
       const label = active ? palette.bold(palette.ink(labelText)) : palette.muted(labelText);
-      const cursor = active ? palette.task('▸ ') : '  ';
+      const cursor = active ? (this.isDangerous ? palette.err('▸ ') : palette.task('▸ ')) : '  ';
       body.push(fitWidth(`${cursor}${badge} ${label}  ${palette.subtle(descText)}`, innerWidth));
     }
 
@@ -242,12 +294,18 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
         ? this.options.queueStatus()
         : this.options?.queueStatus;
     const safeQueue = rawQueue ? sanitizeInlineText(rawQueue) : '';
-    const leftTitle = safeSource
-      ? `${palette.bold(palette.warn(t('tui.approval.titleSource')))} ${palette.task(safeSource)}`
-      : palette.bold(palette.warn(t('tui.approval.titleDefault')));
+    const leftTitle = this.isDangerous
+      ? safeSource
+        ? `${palette.bold(palette.err(t('tui.approval.dangerTitleSource')))} ${palette.err(safeSource)}`
+        : palette.bold(palette.err(t('tui.approval.dangerTitleDefault')))
+      : safeSource
+        ? `${palette.bold(palette.warn(t('tui.approval.titleSource')))} ${palette.task(safeSource)}`
+        : palette.bold(palette.warn(t('tui.approval.titleDefault')));
+    const keyHint = this.isDangerous ? 'Y / N' : 'Y / A / N';
+    const compactKeyHint = this.isDangerous ? '· Y/N' : '· Y/A/N';
     const rightTitle = safeQueue
-      ? `${palette.warn(safeQueue)} ${palette.subtle('· Y/A/N')}`
-      : palette.subtle('Y / A / N · ↑↓ Enter');
+      ? `${this.isDangerous ? palette.err(safeQueue) : palette.warn(safeQueue)} ${palette.subtle(compactKeyHint)}`
+      : palette.subtle(`${keyHint} · ↑↓ Enter`);
 
     return renderPanel({
       width: safeWidth,
@@ -255,7 +313,7 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       leftTitle,
       rightTitle,
       ...(isScrollable ? { leftFooter: palette.subtle(t('tui.approval.footerScroll')) } : {}),
-      borderFn: palette.task,
+      borderFn: this.isDangerous ? palette.err : palette.task,
       paddingX: padX,
       opaqueBg: true,
     });

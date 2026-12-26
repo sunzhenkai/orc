@@ -111,6 +111,7 @@ export class CheckpointService {
           `## Sage Workflow Phase: Intent & Context Reconnaissance (${task.code})`,
           '- Conduct thorough read-only search & knowledge exploration first (codebase, workspace docs/ADRs, prior domain wrap-ups via `orch_list_wrapups`, available skills/tools, and `@explorer` if broad). Do **NOT** edit repository files before aligning intent.',
           '- Present verified firsthand facts, boundaries, and recommended path (`- [1] (推荐) ...` / `- [2] ...`). For a truly tiny, low-risk, unambiguous edit, combine intent confirmation with the minimal plan in one turn so the user can approve once; for complex/architectural/ambiguous tasks, align intent/tradeoffs first and escalate to `planMode=formal` + `phaseGate=plan_approval` if formal plan review is warranted.',
+          '- **When the user confirms direction in a follow-up**: transition the task via `orch_transition_task` → `running` (or `planning` if formal 4-section plan approval is needed) before making workspace edits; if the user is only adding context or still deciding, stay in `exploring` and refine options without writing.',
         );
       } else {
         lines.push(
