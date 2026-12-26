@@ -241,6 +241,21 @@ export function formatTaskPresetBadge(
  * (`commit/merge` -> `scan/push` -> concurrent-commit cleanup) into a single read-only
  * audit and one explicit end-to-end confirmation.
  */
+export function buildDangerousActionGuardLines(): readonly string[] {
+  return [
+    '- **Dangerous & Irreversible Action Guard (mandatory confirmation baseline)**:',
+    '  - Never execute risky or irreversible operations without explicit user confirmation in the current task: remote publishing/pushing (`git push`, `grepom push`, `npm/pnpm/yarn/cargo publish`, `twine upload`, `docker push`, `gh release`, `gh pr merge`, `glab mr merge`), destructive Git history/working-tree commands (`git reset --hard`, `git clean -f`, `git branch -D`, `git checkout -- <path>`, `git restore` without `--staged`, `git stash drop|clear`, `git tag -d`), recursive/disk deletions (`rm -rf`/`-r`, `find -delete`, `shred`, `mkfs`, `dd of=`), destructive database operations (`DROP`, `TRUNCATE`, unfiltered `DELETE FROM`, `ALTER TABLE ... DROP`, `FLUSHALL`/`FLUSHDB`), infrastructure/deploy mutations (`kubectl delete|apply|drain|rollout`, `helm install|upgrade|uninstall|rollback`, `docker rm|rmi|prune|compose down`, `terraform|pulumi apply|destroy`, `systemctl stop|disable`), or privilege/guard escalation (`sudo`, `curl|wget ... | sh`, switching `permissionMode` to `auto`, or turning off `dangerGuard`).',
+    '  - Stop BEFORE executing any such command: in interactive sessions wait for explicit confirmation; in background tasks end the turn cleanly and present concrete numbered options (`- [1] ...` / `- [2] ...`) for the user to approve.',
+    '  - `orc` also enforces a runtime permission guard on these actions (requiring per-call interactive approval and failing closed when no interactive channel exists). If a command is denied by the guard, do **NOT** attempt workarounds, shell wrappers, or guard downgrades — report the denial and hand control back to the user.',
+  ];
+}
+
+export function buildNonInteractiveCliDisciplineLines(): readonly string[] {
+  return [
+    '- **Non-interactive CLI discipline (background & subtask turns)**: Background tasks and subtasks have NO human attached to a terminal even if an ACP runner allocates a PTY. Pass non-interactive flags (`--no-pager`, `--batch`, `--non-interactive`) or redirect `< /dev/null` ONLY for **read-only or idempotent** commands that could hang on a pager or stdin prompt. **NEVER** pass `--yes`, `-y`, `--force`, `-f`, or `-auto-approve` to bypass confirmation prompts on destructive, remote-publishing, database, or infrastructure-mutating commands — pause and hand those actions back to the user instead.',
+  ];
+}
+
 export function buildDeliveryWrapupProtocolLines(): readonly string[] {
   return [
     '- **Delivery Wrap-up Protocol (single-round confirmation, no serial drip)**:',
