@@ -1,3 +1,8 @@
+import {
+  buildGitDeliveryQuickActions,
+  formatRepoDeliveryLine,
+  type GitDeliverySnapshot,
+} from '../adapters/git/git-delivery-inspector.js';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { canTransitionTask } from '../domain/task-state-machine.js';
@@ -64,6 +69,7 @@ export interface RecordBackgroundFinishInput {
   readonly progressSummary?: string;
   readonly directSummary?: string;
   readonly directArtifacts?: readonly string[];
+  readonly gitDelivery?: GitDeliverySnapshot;
   readonly error?: string;
   readonly interruptedReason?: string;
   readonly deniedPermissions?: readonly DeniedPermissionRecord[];
@@ -509,6 +515,42 @@ function normalizeContextualReplyActions(
     });
   }
   return sanitizeContextualReplyActions(candidates, MAX_CONTEXTUAL_REPLY_ACTIONS);
+}
+
+const GIT_DELIVERY_MENTION_RE =
+  /(?:未提交|尚未提交|未\s*commit|尚未\s*commit|未推送|尚未推送|未\s*push|尚未\s*push|未合入|尚未合入|未合并|uncommitted|unpushed|unmerged|dirty|worktree)/iu;
+const GIT_DELIVERY_ACTION_RE =
+  /(?:commit|push|merge|rebase|diff|提交|推送|合入|合并|发版|发布|部署|清理\s*worktree)/iu;
+
+function mentionsPendingGitDelivery(text?: string): boolean {
+  return Boolean(text && GIT_DELIVERY_MENTION_RE.test(text));
+}
+
+function mergeGitDeliveryQuickActions(
+  existing: readonly TaskQuickAction[],
+  gitDelivery?: GitDeliverySnapshot,
+): TaskQuickAction[] {
+  const sanitizedExisting = sanitizeContextualReplyActions(
+    existing,
+    MAX_CONTEXTUAL_REPLY_ACTIONS,
+  );
+  if (!gitDelivery?.hasPendingDelivery) {
+    return sanitizedExisting;
+  }
+  const hasDeliveryAction = sanitizedExisting.some((a) =>
+    GIT_DELIVERY_ACTION_RE.test(`${a.label} ${a.prompt ?? ''} ${a.description ?? ''}`),
+  );
+  if (hasDeliveryAction) {
+    return sanitizedExisting;
+  }
+  const deliveryActions = buildGitDeliveryQuickActions(gitDelivery);
+  if (deliveryActions.length === 0) {
+    return sanitizedExisting;
+  }
+  return sanitizeContextualReplyActions(
+    [...sanitizedExisting, ...deliveryActions],
+    MAX_CONTEXTUAL_REPLY_ACTIONS,
+  );
 }
 
 /**
@@ -1412,9 +1454,10 @@ export class TaskHandoffService {
     }
     const artifactList = [...artifacts].slice(0, 12);
     const followUpHint = defaultFollowUpHint(task, outcome);
-    const contextualReplies = extractReplyQuickActionsFromText(
+    const extractedReplies = extractReplyQuickActionsFromText(
       input.replyText ?? input.directSummary,
     );
+    const contextualReplies = mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery);
     const quickActions = buildQuickActionsForHandoff({
       taskStatus: task.status,
       outcome,
@@ -1500,6 +1543,9 @@ export class TaskHandoffService {
             : sub.status;
         outputs.push(`[${sub.key}] ${sub.title} (${sub.status})：${subDesc}`);
       }
+      if (input.gitDelivery?.hasPendingDelivery && input.gitDelivery.summaryLine) {
+        outputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
+      }
       if (artifactList.length > 0) {
         outputs.push(`涉及文件：${artifactList.slice(0, 10).join(', ')}`);
       }
@@ -1508,8 +1554,9 @@ export class TaskHandoffService {
         task.verificationSummary?.trim() ||
         `已完成 ${doneCount}/${subtasks.length} 个子任务（当前状态：${task.status}）。`;
       const cleanConclusion = prepareStructuredMarkdownBody(conclusion, 1200);
-      const nextStep =
-        checkpoint?.nextAction && outcome !== 'completed' && outcome !== 'awaiting_action'
+      const nextStep = input.gitDelivery?.hasPendingDelivery
+        ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
+        : checkpoint?.nextAction && outcome !== 'completed' && outcome !== 'awaiting_action'
           ? clipText(checkpoint.nextAction, 320)
           : undefined;
       return {
@@ -1520,7 +1567,7 @@ export class TaskHandoffService {
           ...(nextStep ? { nextStep } : {}),
         }),
         artifacts: artifactList,
-        followUpHint,
+        followUpHint: nextStep ?? followUpHint,
         quickActions,
         summarySource: 'heuristic',
       };
@@ -1543,18 +1590,25 @@ export class TaskHandoffService {
 
     const structuredConclusion = prepareStructuredMarkdownBody(rawSource, HEURISTIC_MARKDOWN_MAX_CHARS);
     const headlineBase = stripMarkdownNoise(rawSource) || `${task.code} 本轮执行已完成。`;
+    if (input.gitDelivery?.hasPendingDelivery && input.gitDelivery.summaryLine) {
+      outputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
+    }
     if (artifactList.length > 0) {
       outputs.push(`涉及文件/产物：${artifactList.slice(0, 10).join(', ')}`);
     }
+    const deliveryNextStep = input.gitDelivery?.hasPendingDelivery
+      ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
+      : undefined;
 
     return {
       headline: clipText(headlineBase, 110),
       summaryMarkdown: formatStructuredMarkdown({
         conclusion: structuredConclusion,
         ...(outputs.length > 0 ? { outputs } : {}),
+        ...(deliveryNextStep ? { nextStep: deliveryNextStep } : {}),
       }),
       artifacts: artifactList,
-      followUpHint,
+      followUpHint: deliveryNextStep ?? followUpHint,
       quickActions,
       summarySource: 'heuristic',
     };
@@ -1654,6 +1708,14 @@ export class TaskHandoffService {
     if (heuristic.artifacts.length > 0) {
       sourceBlocks.push(`已识别产物：${heuristic.artifacts.join(', ')}`);
     }
+    if (input.gitDelivery && input.gitDelivery.repos.length > 0) {
+      sourceBlocks.push(
+        [
+          '工作区 Git 交付现状（系统实测，优先级高于自由文本）：',
+          ...input.gitDelivery.repos.map((r) => `- ${formatRepoDeliveryLine(r)}`),
+        ].join('\n'),
+      );
+    }
 
     const systemPrompt = [
       ORC_HANDOFF_SUMMARIZER_MARKER,
@@ -1662,7 +1724,7 @@ export class TaskHandoffService {
       '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"outputs":["未被 dispositions 覆盖的补充事实、改动明细或文件路径，无则空数组"],"nextStep":"只写需要用户拍板/确认的点或建议下一步（1-2句），无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台任务的明确指令","recommended":true}]}。',
       '2. 只要原文包含针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户二选一的方案，务必放入 dispositions（按对象逐条拆清 target/tag/action/reason，不要把“诊断+方案+命令”揉进 outputs 长句里）；确无处置动作时 dispositions 为空数组 []。',
       '3. quickActions 最多 5 项：只输出点选后能直接驱动后台任务执行实质动作的业务回复项（即使任务状态为 completed，只要存在具体可执行的后续操作、清理/拉取/提交/修复/核查动作或需拍板的实质方案，也应提炼；支持多选组合时将独立可选方案拆清；确实无可执行动作时输出空数组 []）。严格禁止输出任何无用占位项：不要编造“验收完成/标已读/归档/取消”等通用系统按钮（系统会自动附加）；不要输出“暂不推送/先不提交/保持现状/先不动/保留本地/我先本地预览/我新开会话/确认并结束本轮”等无实质动作或用户自操作项；不要输出需要用户额外填空的残缺项（如“我提供路径：”“具体期望是：…”“按我的新要求调整”）。',
-      '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。',
+      '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交、未合入或未推送改动，必须在 conclusion 或 nextStep 中明确写清仓库/分支与未提交/未推送状态，严禁宣称“任务可视为完成/已彻底完结”，并给出可执行的提交/合入/推送/查看 diff 等 quickActions。',
     ].join('\n');
 
     const controller = new AbortController();
@@ -1689,21 +1751,38 @@ export class TaskHandoffService {
       const parsed = parseLlmDistillationResponse(response.result.text);
       if (!parsed) return null;
 
-      const outputs =
+      const baseOutputs =
         parsed.outputs && parsed.outputs.length > 0
-          ? parsed.outputs
+          ? [...parsed.outputs]
           : heuristic.artifacts.length > 0
             ? [`涉及文件/产物：${heuristic.artifacts.slice(0, 8).join(', ')}`]
-            : undefined;
+            : [];
+      const distilledBlob = [
+        parsed.headline,
+        parsed.conclusion,
+        ...baseOutputs,
+        parsed.nextStep ?? '',
+      ].join('\n');
+      if (
+        input.gitDelivery?.hasPendingDelivery &&
+        input.gitDelivery.summaryLine &&
+        !mentionsPendingGitDelivery(distilledBlob)
+      ) {
+        baseOutputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
+      }
+      const outputs = baseOutputs.length > 0 ? baseOutputs : undefined;
       const nextStep =
-        parsed.nextStep || (outcome === 'failed' || outcome === 'blocked'
-          ? heuristic.followUpHint
-          : undefined);
+        parsed.nextStep ||
+        (input.gitDelivery?.hasPendingDelivery
+          ? '目标仓库仍有未提交/未合入/未推送改动，请确认是否提交、合入或推送。'
+          : outcome === 'failed' || outcome === 'blocked'
+            ? heuristic.followUpHint
+            : undefined);
 
       const llmReplies = parsed.quickActions
         ? normalizeContextualReplyActions(parsed.quickActions)
         : [];
-      const contextualReplies =
+      const rawContextualReplies =
         llmReplies.length > 0
           ? llmReplies
           : (() => {
@@ -1712,6 +1791,10 @@ export class TaskHandoffService {
                 ? fromNextStep
                 : extractReplyQuickActionsFromText(rawReply);
             })();
+      const contextualReplies = mergeGitDeliveryQuickActions(
+        rawContextualReplies,
+        input.gitDelivery,
+      );
       const quickActions = buildQuickActionsForHandoff({
         taskStatus: task.status,
         outcome,

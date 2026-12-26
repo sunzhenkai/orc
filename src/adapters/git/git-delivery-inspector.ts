@@ -1,0 +1,534 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { RunEventRecord, TaskQuickAction } from '../../domain/types.js';
+import { findEnclosingGitRoot, formatDisplayPath } from '../workspace/workspace-inspector.js';
+
+const execFileAsync = promisify(execFile);
+
+const GIT_CMD_TIMEOUT_MS = 2000;
+const MAX_TOUCHED_PATHS = 60;
+const MAX_REPOS_TO_INSPECT = 12;
+
+export type GitDeliveryPendingItem =
+  | 'uncommitted_changes'
+  | 'unmerged_branch'
+  | 'unpushed_commits';
+
+export interface GitRepoDeliveryStatus {
+  readonly repoRoot: string;
+  readonly displayRoot: string;
+  readonly repoName: string;
+  readonly branch: string;
+  readonly defaultBranch?: string;
+  readonly isWorktree: boolean;
+  readonly dirtyCount: number;
+  readonly untrackedCount: number;
+  readonly aheadCount: number;
+  readonly unmergedCount: number;
+  readonly hasUpstream: boolean;
+  readonly hasRemote: boolean;
+  readonly touchedInRepo: readonly string[];
+  readonly pendingItems: readonly GitDeliveryPendingItem[];
+}
+
+export interface GitDeliverySnapshot {
+  readonly touchedPaths: readonly string[];
+  readonly touchedDisplayPaths: readonly string[];
+  readonly repos: readonly GitRepoDeliveryStatus[];
+  readonly hasPendingDelivery: boolean;
+  readonly summaryLine: string;
+}
+
+export interface ToolCallLike {
+  readonly name?: string;
+  readonly title?: string;
+  readonly input?: unknown;
+}
+
+const FILE_MUTATING_TOOL_BASES = new Set([
+  'edit_file',
+  'write_file',
+  'create_file',
+  'delete_file',
+  'remove_file',
+  'patch_file',
+  'apply_patch',
+  'multi_edit',
+  'multiedit',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+  'str_replace_editor',
+  'str_replace_based_edit_tool',
+  'notebook_edit',
+  'edit',
+  'write',
+]);
+
+const PATH_INPUT_KEYS = [
+  'Path',
+  'path',
+  'file_path',
+  'filePath',
+  'TargetFile',
+  'target_file',
+  'targetFile',
+  'AbsolutePath',
+  'absolutePath',
+  'filename',
+  'fileName',
+  'file',
+  'notebook_path',
+] as const;
+
+const PATH_ARRAY_INPUT_KEYS = ['paths', 'files', 'file_paths', 'filePaths'] as const;
+
+function normalizeToolBaseName(rawName?: string): string {
+  if (!rawName) return '';
+  const lower = rawName.trim().toLowerCase();
+  const tail = lower.split(/[.:/]/u).pop() ?? lower;
+  return tail;
+}
+
+export function isFileMutatingToolName(rawName?: string): boolean {
+  const base = normalizeToolBaseName(rawName);
+  return base.length > 0 && FILE_MUTATING_TOOL_BASES.has(base);
+}
+
+function expandHomeAndResolve(rawPath: string, cwd: string): string | undefined {
+  const cleaned = rawPath.trim().replace(/^['"`]|['"`]$/gu, '');
+  if (!cleaned || cleaned.includes('\n') || cleaned.includes('\0')) return undefined;
+  if (/^[a-z]+:\/\//iu.test(cleaned)) {
+    if (cleaned.toLowerCase().startsWith('file://')) {
+      const stripped = cleaned.slice(7).split('#')[0] ?? '';
+      return stripped ? path.resolve(stripped) : undefined;
+    }
+    return undefined;
+  }
+  if (cleaned === '~') return os.homedir();
+  if (cleaned.startsWith('~/') || cleaned.startsWith(`~${path.sep}`)) {
+    return path.resolve(path.join(os.homedir(), cleaned.slice(2)));
+  }
+  return path.resolve(cwd, cleaned);
+}
+
+function extractPathsFromPatchText(patchText: string, cwd: string): string[] {
+  const found: string[] = [];
+  for (const line of patchText.split(/\r?\n/u)) {
+    const updateMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$/u.exec(line);
+    if (updateMatch?.[1]) {
+      const resolved = expandHomeAndResolve(updateMatch[1], cwd);
+      if (resolved) found.push(resolved);
+      continue;
+    }
+    const diffMatch = /^diff --git a\/.+ b\/(.+?)\s*$/u.exec(line);
+    if (diffMatch?.[1]) {
+      const resolved = expandHomeAndResolve(diffMatch[1], cwd);
+      if (resolved) found.push(resolved);
+    }
+  }
+  return found;
+}
+
+function extractRawPathsFromTool(tool: ToolCallLike, cwd: string): string[] {
+  const out: string[] = [];
+  const input = tool.input;
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    for (const key of PATH_INPUT_KEYS) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim()) {
+        const resolved = expandHomeAndResolve(val, cwd);
+        if (resolved) out.push(resolved);
+      }
+    }
+    for (const key of PATH_ARRAY_INPUT_KEYS) {
+      const val = rec[key];
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          if (typeof item === 'string' && item.trim()) {
+            const resolved = expandHomeAndResolve(item, cwd);
+            if (resolved) out.push(resolved);
+          }
+        }
+      }
+    }
+    const patch = rec['patch'] ?? rec['input'] ?? rec['diff'];
+    if (typeof patch === 'string' && patch.trim()) {
+      out.push(...extractPathsFromPatchText(patch, cwd));
+    }
+  } else if (typeof input === 'string' && input.trim()) {
+    out.push(...extractPathsFromPatchText(input, cwd));
+  }
+
+  if (out.length === 0 && typeof tool.title === 'string') {
+    const title = tool.title.trim();
+    const filePrefix = /^(?:File|Edit|Write|Create|Delete)\s+(.+)$/iu.exec(title);
+    if (filePrefix?.[1]) {
+      const resolved = expandHomeAndResolve(filePrefix[1], cwd);
+      if (resolved) out.push(resolved);
+    }
+  }
+
+  return out;
+}
+
+export function extractTouchedPathsFromTools(
+  tools: readonly ToolCallLike[],
+  cwd: string,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tool of tools) {
+    if (!isFileMutatingToolName(tool.name)) continue;
+    for (const p of extractRawPathsFromTool(tool, cwd)) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      out.push(p);
+      if (out.length >= MAX_TOUCHED_PATHS) return out;
+    }
+  }
+  return out;
+}
+
+export function extractTouchedPathsFromRunEvents(
+  events: readonly RunEventRecord[],
+  cwd: string,
+): string[] {
+  const tools: ToolCallLike[] = [];
+  for (const ev of events) {
+    if (ev.type !== 'tool.started') continue;
+    const payload = ev.payload;
+    const name =
+      typeof payload['toolName'] === 'string'
+        ? payload['toolName']
+        : typeof payload['name'] === 'string'
+          ? payload['name']
+          : undefined;
+    const title = typeof payload['title'] === 'string' ? payload['title'] : undefined;
+    const input = payload['input'];
+    tools.push({
+      ...(name ? { name } : {}),
+      ...(title ? { title } : {}),
+      ...(input !== undefined ? { input } : {}),
+    });
+  }
+  return extractTouchedPathsFromTools(tools, cwd);
+}
+
+async function runGit(cwd: string, args: readonly string[]): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('git', [...args], {
+      cwd,
+      timeout: GIT_CMD_TIMEOUT_MS,
+      maxBuffer: 512 * 1024,
+    });
+    return stdout.trim();
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveExistingDirForPath(targetPath: string): Promise<string | undefined> {
+  let cursor = path.resolve(targetPath);
+  for (let i = 0; i < 6; i += 1) {
+    try {
+      const st = await fs.stat(cursor);
+      return st.isDirectory() ? cursor : path.dirname(cursor);
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return undefined;
+      cursor = parent;
+    }
+  }
+  return undefined;
+}
+
+async function resolveDefaultBranch(repoRoot: string): Promise<string | undefined> {
+  const sym = await runGit(repoRoot, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']);
+  if (sym) {
+    const stripped = sym.replace(/^origin\//u, '').trim();
+    if (stripped) return stripped;
+  }
+  for (const candidate of ['main', 'master']) {
+    const exists = await runGit(repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${candidate}`]);
+    if (exists) return candidate;
+  }
+  return undefined;
+}
+
+async function inspectSingleRepoDelivery(
+  repoRoot: string,
+  touchedInRepo: readonly string[],
+): Promise<GitRepoDeliveryStatus | undefined> {
+  const [topLevel, gitDirRaw, gitCommonDirRaw, branchRaw, statusRaw, remotesRaw] = await Promise.all([
+    runGit(repoRoot, ['rev-parse', '--show-toplevel']),
+    runGit(repoRoot, ['rev-parse', '--git-dir']),
+    runGit(repoRoot, ['rev-parse', '--git-common-dir']),
+    runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    runGit(repoRoot, ['status', '--porcelain=v1']),
+    runGit(repoRoot, ['remote']),
+  ]);
+
+  if (!topLevel) return undefined;
+  const canonicalRoot = path.resolve(topLevel);
+  const gitDir = gitDirRaw ? path.resolve(canonicalRoot, gitDirRaw) : undefined;
+  const gitCommonDir = gitCommonDirRaw ? path.resolve(canonicalRoot, gitCommonDirRaw) : undefined;
+  const isWorktree = Boolean(gitDir && gitCommonDir && gitDir !== gitCommonDir);
+  const branch = branchRaw || 'HEAD';
+
+  let dirtyCount = 0;
+  let untrackedCount = 0;
+  if (statusRaw) {
+    for (const rawLine of statusRaw.split(/\r?\n/u)) {
+      if (!rawLine || rawLine.length < 2) continue;
+      if (rawLine.startsWith('??')) untrackedCount += 1;
+      else dirtyCount += 1;
+    }
+  }
+
+  const remotes = (remotesRaw ?? '')
+    .split(/\r?\n/u)
+    .map((r) => r.trim())
+    .filter(Boolean);
+  const hasRemote = remotes.length > 0;
+  const defaultBranch = await resolveDefaultBranch(canonicalRoot);
+
+  const upstream = await runGit(canonicalRoot, [
+    'rev-parse',
+    '--abbrev-ref',
+    '--symbolic-full-name',
+    '@{u}',
+  ]);
+  const hasUpstream = Boolean(upstream);
+
+  let aheadCount = 0;
+  if (hasUpstream) {
+    const rawAhead = await runGit(canonicalRoot, ['rev-list', '--count', '@{u}..HEAD']);
+    aheadCount = rawAhead ? Number.parseInt(rawAhead, 10) || 0 : 0;
+  } else if (hasRemote && defaultBranch) {
+    const remoteDefaultRef = `refs/remotes/origin/${defaultBranch}`;
+    const hasRemoteDefault = Boolean(
+      await runGit(canonicalRoot, ['rev-parse', '--verify', '--quiet', remoteDefaultRef]),
+    );
+    if (hasRemoteDefault) {
+      const rawAhead = await runGit(canonicalRoot, ['rev-list', '--count', `${remoteDefaultRef}..HEAD`]);
+      aheadCount = rawAhead ? Number.parseInt(rawAhead, 10) || 0 : 0;
+    }
+  }
+
+  let unmergedCount = 0;
+  if (branch !== 'HEAD' && defaultBranch && branch !== defaultBranch) {
+    const rawUnmerged = await runGit(canonicalRoot, ['rev-list', '--count', `${defaultBranch}..HEAD`]);
+    unmergedCount = rawUnmerged ? Number.parseInt(rawUnmerged, 10) || 0 : 0;
+  }
+
+  const pendingItems: GitDeliveryPendingItem[] = [];
+  if (dirtyCount > 0 || untrackedCount > 0) {
+    pendingItems.push('uncommitted_changes');
+  }
+  if (unmergedCount > 0) {
+    pendingItems.push('unmerged_branch');
+  }
+  if (aheadCount > 0) {
+    pendingItems.push('unpushed_commits');
+  }
+
+  return {
+    repoRoot: canonicalRoot,
+    displayRoot: formatDisplayPath(canonicalRoot),
+    repoName: path.basename(canonicalRoot),
+    branch,
+    ...(defaultBranch ? { defaultBranch } : {}),
+    isWorktree,
+    dirtyCount,
+    untrackedCount,
+    aheadCount,
+    unmergedCount,
+    hasUpstream,
+    hasRemote,
+    touchedInRepo,
+    pendingItems,
+  };
+}
+
+export function formatRepoDeliveryLine(repo: GitRepoDeliveryStatus): string {
+  const wtTag = repo.isWorktree ? 'worktree · ' : '';
+  const parts: string[] = [];
+  if (repo.dirtyCount > 0 || repo.untrackedCount > 0) {
+    const fileBits: string[] = [];
+    if (repo.dirtyCount > 0) fileBits.push(`${repo.dirtyCount} 处修改`);
+    if (repo.untrackedCount > 0) fileBits.push(`${repo.untrackedCount} 个新增未跟踪`);
+    parts.push(`未提交（${fileBits.join(' + ')}）`);
+  }
+  if (repo.unmergedCount > 0) {
+    parts.push(
+      `未合入 ${repo.defaultBranch ?? '主分支'}（领先 ${repo.unmergedCount} 个提交）`,
+    );
+  }
+  if (repo.aheadCount > 0) {
+    parts.push(`未推送（领先远端 ${repo.aheadCount} 个提交）`);
+  }
+  const statusText = parts.length > 0 ? parts.join('；') : '工作区干净且已同步';
+  return `${repo.repoName}（${wtTag}${repo.displayRoot}，分支 ${repo.branch}）：${statusText}`;
+}
+
+export async function inspectGitDeliveryState(options: {
+  readonly touchedPaths: readonly string[];
+  readonly cwd: string;
+}): Promise<GitDeliverySnapshot> {
+  const uniquePaths: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of options.touchedPaths) {
+    const resolved = expandHomeAndResolve(raw, options.cwd);
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    uniquePaths.push(resolved);
+    if (uniquePaths.length >= MAX_TOUCHED_PATHS) break;
+  }
+
+  const touchedDisplayPaths = uniquePaths.map((p) => formatDisplayPath(p));
+  if (uniquePaths.length === 0) {
+    return {
+      touchedPaths: [],
+      touchedDisplayPaths: [],
+      repos: [],
+      hasPendingDelivery: false,
+      summaryLine: '',
+    };
+  }
+
+  const repoFilesMap = new Map<string, string[]>();
+  for (const absPath of uniquePaths) {
+    const existingDir = await resolveExistingDirForPath(absPath);
+    if (!existingDir) continue;
+    const enclosing = await findEnclosingGitRoot(existingDir);
+    if (!enclosing) continue;
+    const canonicalRoot = path.resolve(enclosing);
+    if (!repoFilesMap.has(canonicalRoot)) {
+      if (repoFilesMap.size >= MAX_REPOS_TO_INSPECT) continue;
+      repoFilesMap.set(canonicalRoot, []);
+    }
+    const rel = path.relative(canonicalRoot, absPath);
+    if (rel && !rel.startsWith('..')) {
+      repoFilesMap.get(canonicalRoot)!.push(rel);
+    }
+  }
+
+  const repos: GitRepoDeliveryStatus[] = [];
+  for (const [repoRoot, relFiles] of repoFilesMap.entries()) {
+    const inspected = await inspectSingleRepoDelivery(repoRoot, relFiles);
+    if (inspected) repos.push(inspected);
+  }
+
+  const pendingRepos = repos.filter((r) => r.pendingItems.length > 0);
+  const hasPendingDelivery = pendingRepos.length > 0;
+  const summaryLine = (hasPendingDelivery ? pendingRepos : repos)
+    .map((r) => formatRepoDeliveryLine(r))
+    .join(' | ');
+
+  return {
+    touchedPaths: uniquePaths,
+    touchedDisplayPaths,
+    repos,
+    hasPendingDelivery,
+    summaryLine,
+  };
+}
+
+/**
+ * Builds deterministic, actionable quick-reply dispositions for pending Git delivery states
+ * so a task never dead-ends on `[标已读]` while uncommitted/unmerged/unpushed changes exist.
+ */
+export function buildGitDeliveryQuickActions(
+  snapshot: GitDeliverySnapshot | undefined,
+): TaskQuickAction[] {
+  if (!snapshot?.hasPendingDelivery) return [];
+  const pending = snapshot.repos.filter((r) => r.pendingItems.length > 0);
+  if (pending.length === 0) return [];
+
+  const primary = pending[0]!;
+  const multi = pending.length > 1;
+  const targetDesc = multi
+    ? `${pending.map((r) => r.repoName).join('、')}（共 ${pending.length} 个仓库）`
+    : `${primary.repoName}（${primary.displayRoot}，分支 ${primary.branch}）`;
+
+  const hasUncommitted = pending.some((r) => r.pendingItems.includes('uncommitted_changes'));
+  const hasWorktreeOrUnmerged = pending.some(
+    (r) => r.isWorktree || r.pendingItems.includes('unmerged_branch'),
+  );
+  const hasUnpushed = pending.some((r) => r.pendingItems.includes('unpushed_commits'));
+
+  const actions: TaskQuickAction[] = [];
+
+  if (hasUncommitted) {
+    if (hasWorktreeOrUnmerged) {
+      actions.push({
+        id: String(actions.length + 1),
+        label: '提交并合入主分支',
+        kind: 'reply',
+        prompt: `将 ${targetDesc} 的未提交改动 commit 并合入主分支，同时确认是否需要构建/清理 worktree。`,
+        description: `提交 ${primary.repoName} 改动并合入 ${primary.defaultBranch ?? '主分支'}`,
+        recommended: true,
+      });
+      actions.push({
+        id: String(actions.length + 1),
+        label: '仅本地 commit',
+        kind: 'reply',
+        prompt: `仅将 ${targetDesc} 当前改动执行本地 commit，暂不合并或推送。`,
+        description: '仅提交到当前分支，不合并也不推送',
+      });
+    } else {
+      actions.push({
+        id: String(actions.length + 1),
+        label: '提交并推送改动',
+        kind: 'reply',
+        prompt: `将 ${targetDesc} 当前未提交的改动执行 commit 并推送到远端，再汇报最新状态。`,
+        description: `提交并推送 ${primary.repoName} 的本地改动`,
+        recommended: true,
+      });
+      actions.push({
+        id: String(actions.length + 1),
+        label: '仅本地 commit',
+        kind: 'reply',
+        prompt: `仅将 ${targetDesc} 当前未提交的改动执行本地 commit，暂不推送远端。`,
+        description: '仅提交到本地分支，暂不推送',
+      });
+    }
+    actions.push({
+      id: String(actions.length + 1),
+      label: '先看改动 diff',
+      kind: 'reply',
+      prompt: `展示 ${targetDesc} 的 git status 与关键 diff 摘要，再决定是否提交与发布。`,
+      description: '复核未提交文件与关键变更后再决定',
+    });
+    return actions;
+  }
+
+  if (hasWorktreeOrUnmerged) {
+    actions.push({
+      id: String(actions.length + 1),
+      label: '合入主分支',
+      kind: 'reply',
+      prompt: `将 ${targetDesc} 的已提交改动合入 ${primary.defaultBranch ?? '主分支'}${primary.isWorktree ? '，并清理对应 worktree' : ''}。`,
+      description: `合入 ${primary.defaultBranch ?? '主分支'}`,
+      recommended: true,
+    });
+  }
+
+  if (hasUnpushed) {
+    actions.push({
+      id: String(actions.length + 1),
+      label: '推送到远端',
+      kind: 'reply',
+      prompt: `将 ${targetDesc} 领先远端的提交推送到远端，并确认同步状态。`,
+      description: `推送 ${primary.repoName} 本地提交至远端`,
+      ...(actions.length === 0 ? { recommended: true } : {}),
+    });
+  }
+
+  return actions;
+}

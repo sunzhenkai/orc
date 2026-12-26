@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
 import type { HarnessEvent, HarnessLivenessInfo, HarnessPlanEntry } from 'harnix';
+import {
+  extractTouchedPathsFromRunEvents,
+  extractTouchedPathsFromTools,
+  inspectGitDeliveryState,
+  type GitDeliverySnapshot,
+} from '../adapters/git/git-delivery-inspector.js';
 import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
@@ -1581,12 +1587,22 @@ export class BackgroundTaskService {
             finalOutcome === 'failed' ? summarizeLiveToolsProgress(job.stream.tools) : undefined;
           const failurePartialText =
             finalOutcome === 'failed' && job.stream.text.trim() ? job.stream.text : undefined;
+          const gitDelivery = await this.collectTaskGitDelivery(
+            latestForHandoff,
+            job.stream.tools,
+          ).catch(() => undefined);
+          const mergedArtifacts =
+            gitDelivery && gitDelivery.touchedDisplayPaths.length > 0
+              ? gitDelivery.touchedDisplayPaths
+              : undefined;
           finalHandoff = await this.handoffs
             .recordFromBackgroundFinish({
               taskId: finalTask.id,
               turnOutcome: finalOutcome,
               ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
               ...(finalReplyText ? { replyText: finalReplyText } : {}),
+              ...(mergedArtifacts ? { directArtifacts: mergedArtifacts } : {}),
+              ...(gitDelivery ? { gitDelivery } : {}),
               ...(failurePartialText ? { partialReplyText: failurePartialText } : {}),
               ...(failureProgress ? { progressSummary: failureProgress } : {}),
               ...(finalError ? { error: finalError } : {}),
@@ -1956,13 +1972,25 @@ export class BackgroundTaskService {
           latestForRunHandoff &&
           !latestForRunHandoff.archivedAt
         ) {
+          const gitDelivery = await this.collectTaskGitDelivery(
+            latestForRunHandoff,
+            job.stream.tools,
+            finalArtifacts,
+          ).catch(() => undefined);
+          const mergedRunArtifacts = [
+            ...(finalArtifacts ?? []),
+            ...(gitDelivery?.touchedDisplayPaths ?? []),
+          ];
+          const uniqueRunArtifacts =
+            mergedRunArtifacts.length > 0 ? [...new Set(mergedRunArtifacts)] : undefined;
           finalHandoff = await this.handoffs
             .recordFromBackgroundFinish({
               taskId: finalTask.id,
               turnOutcome: finalOutcome,
               ...(finalReplyText ? { replyText: finalReplyText } : {}),
               ...(finalSummary ? { directSummary: finalSummary } : {}),
-              ...(finalArtifacts ? { directArtifacts: finalArtifacts } : {}),
+              ...(uniqueRunArtifacts ? { directArtifacts: uniqueRunArtifacts } : {}),
+              ...(gitDelivery ? { gitDelivery } : {}),
               ...(finalError ? { error: finalError } : {}),
               durationMs: Date.now() - job.startedAt,
               onDistillingStart: () => {
@@ -2429,6 +2457,37 @@ export class BackgroundTaskService {
     return targetIds
       .map((id) => this.store.getTaskById(id))
       .filter((t): t is Task => Boolean(t));
+  }
+
+  private async collectTaskGitDelivery(
+    task: Task,
+    liveTools?: readonly BackgroundTaskLiveTool[],
+    directArtifacts?: readonly string[],
+  ): Promise<GitDeliverySnapshot | undefined> {
+    const touchedSet = new Set<string>();
+    if (liveTools && liveTools.length > 0) {
+      for (const p of extractTouchedPathsFromTools(liveTools, task.cwd)) {
+        touchedSet.add(p);
+      }
+    }
+    const recentRuns = this.store.listRuns({ taskId: task.id, limit: 8 });
+    for (const run of recentRuns) {
+      const events = this.store.listRunEvents(run.id);
+      for (const p of extractTouchedPathsFromRunEvents(events, task.cwd)) {
+        touchedSet.add(p);
+      }
+    }
+    if (directArtifacts && directArtifacts.length > 0) {
+      for (const item of directArtifacts) {
+        if (item.trim()) touchedSet.add(item.trim());
+      }
+    }
+    if (touchedSet.size === 0) return undefined;
+    const snapshot = await inspectGitDeliveryState({
+      touchedPaths: [...touchedSet],
+      cwd: task.cwd,
+    });
+    return snapshot.touchedPaths.length > 0 || snapshot.repos.length > 0 ? snapshot : undefined;
   }
 
   async cancelAll(): Promise<void> {

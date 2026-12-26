@@ -232,7 +232,8 @@ export function buildTaskPresetSystemDirective(
         '- This task was explicitly launched as a **clear, scoped fast-ship task**.',
         '- Skip unnecessary discovery ceremonies, formal 4-section plans, and DAG splitting.',
         '- Do NOT ask redundant clarifying questions unless hit by a real blocker or destructive risk.',
-        '- Inspect only the minimal relevant files, implement the focused change directly, run the smallest meaningful verification check, and close via `orch_complete_task` with a concise summary (or escalate via `orch_update_task_policy` only if real cross-module risk surfaces).',
+        '- Inspect only the minimal relevant files, implement the focused change directly, and run the smallest meaningful verification check (or escalate via `orch_update_task_policy` only if real cross-module risk surfaces).',
+        '- **Delivery completion boundary**: passing local build/tests is NOT final completion if code changes remain uncommitted, unmerged, unpushed, or pending deployment/install awaiting user authorization. Only call `orch_complete_task` when the requested delivery is fully closed (or pure non-mutating work). Otherwise leave the task in `verifying` (do NOT call `orch_complete_task`), explicitly report the repo/branch/worktree & commit/deploy state, and list concrete next-step options (`- [1] (推荐) ...` / `- [2] ...`).',
       ].join('\n');
 
     case 'shape':
