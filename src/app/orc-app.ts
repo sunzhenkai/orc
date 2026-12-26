@@ -15,7 +15,11 @@ import {
 } from '../domain/i18n.js';
 import { normalizeOutputMode } from '../domain/output-mode.js';
 import { canTransitionTask } from '../domain/task-state-machine.js';
-import { DEFAULT_UI_PREFERENCES, type UiPreferences } from '../domain/types.js';
+import {
+  DEFAULT_UI_PREFERENCES,
+  normalizeConversationMode,
+  type UiPreferences,
+} from '../domain/types.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
 import { createOrchestratorPlugin } from '../plugins/orchestrator-plugin.js';
 import { AgentPluginRegistry } from '../plugins/registry.js';
@@ -269,6 +273,7 @@ export class OrcApp {
     return {
       ...DEFAULT_UI_PREFERENCES,
       ...(raw ?? {}),
+      workMode: normalizeConversationMode(raw?.workMode) ?? DEFAULT_UI_PREFERENCES.workMode,
       outputMode: normalizeOutputMode(raw?.outputMode),
       language: normalizeLanguagePreference(raw?.language),
     };
@@ -292,6 +297,9 @@ export class OrcApp {
     const next: UiPreferences = {
       ...this.getUiPreferences(),
       ...patch,
+      ...(patch.workMode !== undefined
+        ? { workMode: normalizeConversationMode(patch.workMode) ?? DEFAULT_UI_PREFERENCES.workMode }
+        : {}),
       ...(patch.outputMode !== undefined
         ? { outputMode: normalizeOutputMode(patch.outputMode) }
         : {}),

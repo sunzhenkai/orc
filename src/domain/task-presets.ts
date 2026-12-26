@@ -196,8 +196,25 @@ export function formatTaskPresetBadge(
   status?: Task['status'],
 ): string | undefined {
   const preset = policy?.preset;
-  if (!preset) return undefined;
   const gate = policy?.phaseGate;
+  if (!preset) {
+    if (policy?.workflow === 'sage') {
+      if (
+        gate === 'plan_approval' &&
+        status !== 'approved' &&
+        status !== 'running' &&
+        status !== 'verifying' &&
+        status !== 'completed'
+      ) {
+        return t('task.preset.badge.sageReview');
+      }
+      if (status === 'exploring') {
+        return t('task.preset.badge.sageAlign');
+      }
+      return 'sage';
+    }
+    return undefined;
+  }
   if (preset === 'shape' && status === 'exploring') {
     return t('task.preset.badge.shapeAlign');
   }

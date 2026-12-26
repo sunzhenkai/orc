@@ -209,6 +209,42 @@ export class ChatService {
     return this.store.listSessions(domain.id, 'orchestrator');
   }
 
+  createSageSession(options?: {
+    readonly domainSlug?: string;
+    readonly title?: string;
+    readonly taskId?: string;
+    readonly binding?: AgentBinding;
+    readonly cwd?: string;
+  }): Session {
+    const domain = this.domains.resolve(options?.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options?.cwd);
+    return this.store.createSession({
+      domainId: domain.id,
+      kind: 'sage',
+      ...(options?.taskId ? { taskId: options.taskId } : {}),
+      title: options?.title?.trim() || 'Sage',
+      ...(options?.binding ? { binding: options.binding } : {}),
+      cwd,
+    });
+  }
+
+  getOrCreateSageSession(domain: Domain, cwd?: string): Session {
+    const targetCwd = this.domains.resolveCwd(domain, cwd);
+    const existing = this.store
+      .listSessions(domain.id, 'sage')
+      .find((session) => path.resolve(session.cwd) === targetCwd);
+    if (existing) return existing;
+    return this.createSageSession({
+      domainSlug: domain.slug,
+      cwd: targetCwd,
+    });
+  }
+
+  listSageSessions(domainSlug?: string): Session[] {
+    const domain = this.domains.resolve(domainSlug);
+    return this.store.listSessions(domain.id, 'sage');
+  }
+
   bindSessionTask(sessionId: string, taskId: string | null): Session {
     return this.store.updateSession(sessionId, { taskId });
   }
@@ -278,20 +314,29 @@ export class ChatService {
     const domain = this.store.getDomainById(session.domainId);
     if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
 
+    const initialBoundTaskId = options.activeTaskId ?? session.taskId;
+    const initialBoundTask = initialBoundTaskId
+      ? this.store.getTaskById(initialBoundTaskId)
+      : undefined;
+
     const effectiveAgentMode: AgentMode =
       options.agentMode ??
       (session.kind === 'subtask'
         ? 'subtask'
-        : session.kind === 'orchestrator' || session.kind === 'task_orchestrator'
-          ? 'orchestrator'
-          : 'chat');
+        : session.kind === 'sage' ||
+            (session.kind === 'task_orchestrator' && initialBoundTask?.policy.workflow === 'sage')
+          ? 'sage'
+          : session.kind === 'orchestrator' || session.kind === 'task_orchestrator'
+            ? 'orchestrator'
+            : 'chat');
+
+    const isTaskDrivingMode = effectiveAgentMode === 'orchestrator' || effectiveAgentMode === 'sage';
 
     const orchestratorRoleBinding =
-      effectiveAgentMode === 'orchestrator' && !options.overrideBinding && !session.binding
+      isTaskDrivingMode && !options.overrideBinding && !session.binding
         ? this.roles?.getRoleBinding('orchestrator')
         : undefined;
 
-    const initialBoundTaskId = options.activeTaskId ?? session.taskId;
     const inheritedPermissionMode =
       options.permissionMode ??
       options.overrideBinding?.permissionMode ??
@@ -360,15 +405,16 @@ export class ChatService {
     const effectivePermissionMode: PermissionMode =
       resolved.binding.permissionMode ?? options.permissionMode ?? 'ask';
 
-    // Orchestrator automatic long-horizon task detection & continuous tracking (never in Chat or Subtask mode)
+    // Orchestrator / Sage automatic long-horizon task detection & continuous tracking (never in Chat or Subtask mode)
     const turnTracker: OrchestratorTurnTracker | undefined =
-      effectiveAgentMode === 'orchestrator' && !options.disablePlugins && this.taskTracker
+      isTaskDrivingMode && !options.disablePlugins && this.taskTracker
         ? this.taskTracker.beginTurn({
             domainSlug: domain.slug,
             sessionId: session.id,
             cwd: session.cwd,
             userInput: persistedUserText,
             ...(initialBoundTaskId ? { initialTaskId: initialBoundTaskId } : {}),
+            ...(effectiveAgentMode === 'sage' ? { workflow: 'sage' } : {}),
             permissionMode: effectivePermissionMode,
             autoTrackEnabled: options.disableAutoTaskCreate
               ? false
@@ -452,22 +498,21 @@ export class ChatService {
       return resolveEffectivePhaseGate(liveTask, { hasApprovedPlan: plan?.status === 'approved' });
     };
 
-    const isWorkspaceReadOnly =
-      effectiveAgentMode === 'orchestrator'
-        ? () => {
-            const liveId = turnTracker?.getActiveTaskId() ?? resolvedTaskId;
-            if (!liveId) return false;
-            const liveTask = this.store.getTaskById(liveId);
-            if (!liveTask) return false;
-            const plan = this.store.getTaskPlan(
-              liveTask.id,
-              liveTask.activePlanVersion ?? undefined,
-            );
-            return isTaskWorkspaceWriteGated(liveTask, {
-              hasApprovedPlan: plan?.status === 'approved',
-            });
-          }
-        : undefined;
+    const isWorkspaceReadOnly = isTaskDrivingMode
+      ? () => {
+          const liveId = turnTracker?.getActiveTaskId() ?? resolvedTaskId;
+          if (!liveId) return false;
+          const liveTask = this.store.getTaskById(liveId);
+          if (!liveTask) return false;
+          const plan = this.store.getTaskPlan(
+            liveTask.id,
+            liveTask.activePlanVersion ?? undefined,
+          );
+          return isTaskWorkspaceWriteGated(liveTask, {
+            hasApprovedPlan: plan?.status === 'approved',
+          });
+        }
+      : undefined;
 
     const currentPhaseGate = resolveLiveTaskPhaseGate();
     const previousAcpPhaseGate = this.lastAppliedPhaseGateBySession.get(session.id);

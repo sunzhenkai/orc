@@ -638,7 +638,8 @@ export class TaskSidebarComponent implements Component, Focusable {
               styledDetail = palette.running(`${livePrefix} ${liveDur}${activity}${qPart}`);
             } else if (pendingHandoff) {
               const pendingText =
-                task.status === 'exploring' && task.policy.preset === 'shape'
+                task.status === 'exploring' &&
+                (task.policy.preset === 'shape' || task.policy.workflow === 'sage')
                   ? t('tui.sidebar.pendingAlign', { label: presetLabel ?? t('tui.sidebar.pendingAlignDefault') })
                   : t('tui.sidebar.pendingDispose', { label: presetLabel ?? task.status });
               styledDetail = palette.bold(palette.task(pendingText));

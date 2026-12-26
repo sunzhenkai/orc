@@ -15,6 +15,9 @@ export type TaskVerificationMode = (typeof TASK_VERIFICATION_MODES)[number];
 export const TASK_PRESETS = ['ship', 'shape', 'fix', 'epic', 'research'] as const;
 export type TaskPreset = (typeof TASK_PRESETS)[number];
 
+export const TASK_WORKFLOWS = ['orchestrator', 'sage'] as const;
+export type TaskWorkflow = (typeof TASK_WORKFLOWS)[number];
+
 export const TASK_PHASE_GATES = [
   'none',
   'plan_approval',
@@ -60,12 +63,14 @@ export interface TaskExecutionPolicy {
   readonly verificationMode: TaskVerificationMode;
   readonly requireExplore?: boolean;
   readonly preset?: TaskPreset;
+  readonly workflow?: TaskWorkflow;
   readonly phaseGate?: TaskPhaseGate;
 }
 
 export interface TaskExecutionPolicyPatch {
   readonly tier?: TaskTier;
   readonly preset?: TaskPreset | null;
+  readonly workflow?: TaskWorkflow | null;
   readonly planMode?: TaskPlanMode;
   readonly executionMode?: TaskExecutionMode;
   readonly verificationMode?: TaskVerificationMode;
@@ -130,6 +135,10 @@ export function isTaskVerificationMode(value: unknown): value is TaskVerificatio
 
 export function isTaskPreset(value: unknown): value is TaskPreset {
   return typeof value === 'string' && (TASK_PRESETS as readonly string[]).includes(value);
+}
+
+export function isTaskWorkflow(value: unknown): value is TaskWorkflow {
+  return typeof value === 'string' && (TASK_WORKFLOWS as readonly string[]).includes(value);
 }
 
 export function isTaskPhaseGate(value: unknown): value is TaskPhaseGate {
@@ -200,6 +209,16 @@ export function parseTaskPresetStrict(raw: string): TaskPreset {
   return cleaned;
 }
 
+export function parseTaskWorkflowStrict(raw: string): TaskWorkflow {
+  const cleaned = raw.trim().toLowerCase();
+  if (!isTaskWorkflow(cleaned)) {
+    throw new Error(
+      `Invalid task workflow '${raw}'. Expected one of: ${TASK_WORKFLOWS.join(', ')}.`,
+    );
+  }
+  return cleaned;
+}
+
 export function parseTaskPhaseGateStrict(raw: string): TaskPhaseGate {
   const cleaned = raw.trim().toLowerCase();
   if (!isTaskPhaseGate(cleaned)) {
@@ -223,6 +242,7 @@ export function resolveTaskPolicy(
   const verificationMode = overrides?.verificationMode ?? base.verificationMode;
   const requireExplore = overrides?.requireExplore ?? base.requireExplore;
   const preset = overrides?.preset ?? base.preset;
+  const workflow = overrides?.workflow ?? base.workflow;
   const phaseGate = overrides?.phaseGate ?? base.phaseGate;
   return {
     planMode,
@@ -230,6 +250,7 @@ export function resolveTaskPolicy(
     verificationMode,
     ...(requireExplore ? { requireExplore: true } : {}),
     ...(preset ? { preset } : {}),
+    ...(workflow && workflow !== 'orchestrator' ? { workflow } : {}),
     ...(phaseGate && phaseGate !== 'none' ? { phaseGate } : {}),
   };
 }
@@ -243,6 +264,7 @@ export function normalizeStoredTaskPolicy(
   }
   const obj = raw as Record<string, unknown>;
   const rawPhaseGate = isTaskPhaseGate(obj['phaseGate']) ? obj['phaseGate'] : undefined;
+  const rawWorkflow = isTaskWorkflow(obj['workflow']) ? obj['workflow'] : undefined;
   return resolveTaskPolicy(tier, {
     ...(isTaskPlanMode(obj['planMode']) ? { planMode: obj['planMode'] } : {}),
     ...(isTaskExecutionMode(obj['executionMode']) ? { executionMode: obj['executionMode'] } : {}),
@@ -251,6 +273,7 @@ export function normalizeStoredTaskPolicy(
       : {}),
     ...(typeof obj['requireExplore'] === 'boolean' ? { requireExplore: obj['requireExplore'] } : {}),
     ...(isTaskPreset(obj['preset']) ? { preset: obj['preset'] } : {}),
+    ...(rawWorkflow && rawWorkflow !== 'orchestrator' ? { workflow: rawWorkflow } : {}),
     ...(rawPhaseGate && rawPhaseGate !== 'none' ? { phaseGate: rawPhaseGate } : {}),
   });
 }
@@ -612,7 +635,8 @@ export function buildDynamicStageRail(
     { id: 'draft', label: 'Draft' },
   ];
   if (includeExplore) {
-    const exploreLabel = task.policy.preset === 'shape' ? 'Align' : 'Explore';
+    const exploreLabel =
+      task.policy.preset === 'shape' || task.policy.workflow === 'sage' ? 'Align' : 'Explore';
     nodes.push({ id: 'explore', label: exploreLabel });
   }
   if (includePlan) {

@@ -223,9 +223,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       } catch {
         // leave unconfigured label
       }
+      const activeMode = activeTask
+        ? activeTask.policy.workflow === 'sage'
+          ? 'sage'
+          : 'orchestrator'
+        : 'chat';
       return {
-        workMode: activeTask ? 'orchestrator' : 'chat',
-        conversationMode: activeTask ? 'orchestrator' : 'chat',
+        workMode: activeMode,
+        conversationMode: activeMode,
         domain: {
           id: domain.id,
           slug: domain.slug,
@@ -268,7 +273,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       replIpcServer = new OrcIpcServer({
         registry: app.plugins,
         getContext: () => ({
-          mode: activeTask ? 'orchestrator' : 'chat',
+          mode: activeTask
+            ? activeTask.policy.workflow === 'sage'
+              ? 'sage'
+              : 'orchestrator'
+            : 'chat',
           domainId: domain.id,
           domainSlug: domain.slug,
           sessionId: currentSessionId(),

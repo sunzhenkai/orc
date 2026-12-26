@@ -35,8 +35,8 @@ const SAMPLE_PLAN = [
   '重启后 S1 不重跑，S2 收到 S1 产物交接并完成。',
 ].join('\n');
 
-describe('Slice 3: Orchestrator sage mode, full lifecycle & cross-restart breakpoint resume', () => {
-  it('exposes orchestrator tools only in orchestrator mode (isolated from chat and subtask)', async () => {
+describe('Slice 3: Orchestrator mode, full lifecycle & cross-restart breakpoint resume', () => {
+  it('exposes orchestrator tools in orchestrator/sage modes (isolated from chat and subtask) with pure orchestration copy', async () => {
     const app = createOrcApp({ dbPath: ':memory:', bridge: new FakeBridge() });
     try {
       const domain = app.domains.resolve('personal');
@@ -74,7 +74,9 @@ describe('Slice 3: Orchestrator sage mode, full lifecycle & cross-restart breakp
       expect(orchBundle.tools.some((t) => t.name === 'orch_resume_task')).toBe(true);
       expect(orchBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(true);
       expect(orchBundle.tools.some((t) => t.name === 'todo_set_tree')).toBe(true);
-      expect(orchBundle.systemPrompt).toContain('智者编排者');
+      expect(orchBundle.systemPrompt).toContain('编排模式');
+      expect(orchBundle.systemPrompt).not.toContain('智者');
+      expect(orchBundle.systemPrompt?.toLowerCase()).not.toContain('sharp sage');
 
       expect(subBundle.tools.some((t) => t.name === 'orch_create_task')).toBe(false);
       expect(subBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(false);

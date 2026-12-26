@@ -91,6 +91,7 @@ import {
   formatTaskPresetBadge,
   getTaskLaunchPreset,
   isTaskWorkspaceWriteGated,
+  normalizeConversationMode,
   parseBindingSpec,
   parsePresetLaunchArgs,
   parsePresetReference,
@@ -119,6 +120,7 @@ import {
   type TaskHandoffView,
   type TaskPreset,
   type TaskQuickAction,
+  type TaskWorkflow,
   type TodoScopeType,
   type WorkMode,
 } from '../../domain/types.js';
@@ -746,6 +748,7 @@ export class OrcTuiController {
   private attachedSubtask: Subtask | undefined;
   private chatSession: Session;
   private orchestratorSession: Session;
+  private sageSession: Session;
   private activeFeedSessionId: string;
   private readonly feedCacheBySessionId = new Map<
     string,
@@ -840,11 +843,17 @@ export class OrcTuiController {
     }
 
     this.conversationMode = this.activeTask
-      ? 'orchestrator'
+      ? this.modeForTask(this.activeTask)
       : (prefs.workMode ?? DEFAULT_UI_PREFERENCES.workMode);
     this.orchestratorSession = app.chat.getOrCreateOrchestratorSession(this.domain, options.cwd);
+    this.sageSession = app.chat.getOrCreateSageSession(this.domain, options.cwd);
     if (this.conversationMode === 'orchestrator' && !this.activeTask && this.orchestratorSession.taskId) {
       const boundTask = app.store.getTaskById(this.orchestratorSession.taskId);
+      if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
+        this.activeTask = boundTask;
+      }
+    } else if (this.conversationMode === 'sage' && !this.activeTask && this.sageSession.taskId) {
+      const boundTask = app.store.getTaskById(this.sageSession.taskId);
       if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
         this.activeTask = boundTask;
       }
@@ -862,6 +871,9 @@ export class OrcTuiController {
       if (this.chatSession.kind === 'orchestrator') {
         this.conversationMode = 'orchestrator';
         this.orchestratorSession = this.chatSession;
+      } else if (this.chatSession.kind === 'sage') {
+        this.conversationMode = 'sage';
+        this.sageSession = this.chatSession;
       } else if (this.chatSession.kind === 'chat' && !this.activeTask) {
         this.conversationMode = 'chat';
       }
@@ -1004,26 +1016,51 @@ export class OrcTuiController {
     return [...this.queuedInputs];
   }
 
+  private isTaskDeckMode(mode: ConversationMode = this.conversationMode): boolean {
+    return mode === 'orchestrator' || mode === 'sage';
+  }
+
+  private modeForTask(task: Pick<Task, 'policy'>): ConversationMode {
+    return task.policy.workflow === 'sage' ? 'sage' : 'orchestrator';
+  }
+
+  private bindDeckSessionTask(mode: ConversationMode, taskId: string | null): void {
+    if (mode === 'sage') {
+      this.sageSession = this.app.chat.bindSessionTask(this.sageSession.id, taskId);
+    } else if (mode === 'orchestrator') {
+      this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, taskId);
+    }
+  }
+
   private currentCwd(): string {
     return (
       this.activeTask?.cwd ??
-      (this.conversationMode === 'orchestrator' ? this.orchestratorSession.cwd : this.chatSession.cwd)
+      (this.conversationMode === 'sage'
+        ? this.sageSession.cwd
+        : this.conversationMode === 'orchestrator'
+          ? this.orchestratorSession.cwd
+          : this.chatSession.cwd)
     );
   }
 
   private currentAgentMode(): AgentMode {
     if (this.attachedSubtask && this.activeTask) return 'subtask';
-    if (this.conversationMode === 'orchestrator' || this.activeTask) return 'orchestrator';
+    if (this.activeTask) return this.modeForTask(this.activeTask);
+    if (this.conversationMode === 'sage') return 'sage';
+    if (this.conversationMode === 'orchestrator') return 'orchestrator';
     return 'chat';
   }
 
   private currentTrackMode(): TrackMode {
     if (this.attachedSubtask && this.activeTask) return 'subtask';
-    if (this.conversationMode === 'orchestrator' || this.activeTask) return 'task';
+    if (this.activeTask) return this.activeTask.policy.workflow === 'sage' ? 'sage' : 'task';
+    if (this.conversationMode === 'sage') return 'sage';
+    if (this.conversationMode === 'orchestrator') return 'task';
     return 'chat';
   }
 
   private currentSession(): Session {
+    if (this.conversationMode === 'sage') return this.sageSession;
     if (this.conversationMode === 'orchestrator') return this.orchestratorSession;
     return this.chatSession;
   }
@@ -1049,7 +1086,12 @@ export class OrcTuiController {
     return {
       scopeType: 'session',
       scopeId: this.currentSessionId(),
-      label: this.conversationMode === 'orchestrator' ? 'Orchestrator' : this.chatSession.title,
+      label:
+        this.conversationMode === 'sage'
+          ? 'Sage'
+          : this.conversationMode === 'orchestrator'
+            ? 'Orchestrator'
+            : this.chatSession.title,
     };
   }
 
@@ -1064,7 +1106,7 @@ export class OrcTuiController {
     try {
       const activeSession = this.currentSession();
       const orchestratorRoleBinding =
-        !this.attachedSubtask && this.conversationMode === 'orchestrator' && !activeSession.binding
+        !this.attachedSubtask && this.isTaskDeckMode() && !activeSession.binding
           ? this.app.roles.getRoleBinding('orchestrator')
           : undefined;
       const r = this.app.agents.resolveBinding({
@@ -1169,13 +1211,17 @@ export class OrcTuiController {
     const contextLabel =
       mode === 'subtask' && this.activeTask && this.attachedSubtask
         ? `${this.activeTask.code}/${this.attachedSubtask.key} [attach]`
-        : this.conversationMode === 'orchestrator'
+        : this.conversationMode === 'sage'
           ? this.activeTask
-            ? `Orchestrator · ${this.activeTask.code} · ${this.activeTask.status}`
-            : 'Orchestrator'
-          : this.activeTask
-            ? `${this.activeTask.code} · ${this.activeTask.status}`
-            : 'Chat';
+            ? `Sage · ${this.activeTask.code} · ${this.activeTask.status}`
+            : 'Sage'
+          : this.conversationMode === 'orchestrator'
+            ? this.activeTask
+              ? `Orchestrator · ${this.activeTask.code} · ${this.activeTask.status}`
+              : 'Orchestrator'
+            : this.activeTask
+              ? `${this.activeTask.code} · ${this.activeTask.status}`
+              : 'Chat';
 
     const usage = this.app.chat.getSessionUsageSummary(this.currentSessionId());
     const activeInfo = this.resolveActiveBindingInfo();
@@ -1331,9 +1377,11 @@ export class OrcTuiController {
     );
     const subtasks = this.activeTask ? this.app.orchestrator.listSubtasks(this.activeTask.id) : [];
     const sessions =
-      this.conversationMode === 'orchestrator'
-        ? this.app.chat.listOrchestratorSessions(this.domain.slug)
-        : this.app.chat.listChatSessions(this.domain.slug);
+      this.conversationMode === 'sage'
+        ? this.app.chat.listSageSessions(this.domain.slug)
+        : this.conversationMode === 'orchestrator'
+          ? this.app.chat.listOrchestratorSessions(this.domain.slug)
+          : this.app.chat.listChatSessions(this.domain.slug);
     const pendingQuickDispositions = this.buildPendingQuickDispositions();
     const scopedTask = options?.scope === 'inbox' ? options.activeTask : this.activeTask;
     const activeTaskContext = this.buildActiveTaskCompletionContext(scopedTask);
@@ -1844,10 +1892,10 @@ export class OrcTuiController {
   }
 
   private mainSessionId(): string {
-    if (this.activeTask) {
-      return this.taskReturnMode === 'chat' ? this.chatSession.id : this.orchestratorSession.id;
-    }
-    return this.conversationMode === 'chat' ? this.chatSession.id : this.orchestratorSession.id;
+    const mode = this.activeTask ? (this.taskReturnMode ?? this.conversationMode) : this.conversationMode;
+    if (mode === 'chat') return this.chatSession.id;
+    if (mode === 'sage') return this.sageSession.id;
+    return this.orchestratorSession.id;
   }
 
   private buildResolveUserTasks(
@@ -1876,7 +1924,12 @@ export class OrcTuiController {
     },
   ): void {
     const trackMode =
-      options?.trackMode ?? (sessionId === this.chatSession.id ? 'chat' : 'task');
+      options?.trackMode ??
+      (sessionId === this.chatSession.id
+        ? 'chat'
+        : sessionId === this.sageSession.id
+          ? 'sage'
+          : 'task');
 
     if (sessionId === this.activeFeedSessionId) {
       append(this.feed, this.currentTrackMode());
@@ -1908,9 +1961,11 @@ export class OrcTuiController {
         options?.historyLabel ??
         (sessionId === this.chatSession.id
           ? this.chatSession.title
-          : sessionId === this.orchestratorSession.id
-            ? this.orchestratorSession.title
-            : sessionId);
+          : sessionId === this.sageSession.id
+            ? this.sageSession.title
+            : sessionId === this.orchestratorSession.id
+              ? this.orchestratorSession.title
+              : sessionId);
       scratch.loadHistory(messages, trackMode, label, { resolveUserTasks });
     }
 
@@ -1949,11 +2004,18 @@ export class OrcTuiController {
         isTaskWindow
           ? { trackMode: 'task', historyLabel: task.code, excludeTaskCode: task.code }
           : {
-              trackMode: sid === this.chatSession.id ? 'chat' : 'task',
+              trackMode:
+                sid === this.chatSession.id
+                  ? 'chat'
+                  : sid === this.sageSession.id
+                    ? 'sage'
+                    : 'task',
               historyLabel:
                 sid === this.chatSession.id
                   ? this.chatSession.title
-                  : this.orchestratorSession.title,
+                  : sid === this.sageSession.id
+                    ? this.sageSession.title
+                    : this.orchestratorSession.title,
             },
       );
     }
@@ -2032,9 +2094,11 @@ export class OrcTuiController {
           ? `${this.activeTask.code}/${this.attachedSubtask.key}`
           : this.activeTask
             ? this.activeTask.code
-            : this.conversationMode === 'orchestrator'
-              ? this.orchestratorSession.title
-              : this.chatSession.title;
+            : this.conversationMode === 'sage'
+              ? this.sageSession.title
+              : this.conversationMode === 'orchestrator'
+                ? this.orchestratorSession.title
+                : this.chatSession.title;
       this.feed.loadHistory(messages, trackMode, label, { resolveUserTasks });
     } else {
       this.feed.clear();
@@ -3251,7 +3315,7 @@ export class OrcTuiController {
           // Emit a single deduped, non-intrusive warning in Main Session when the user is not
           // already watching this task so interactive-prompt hangs do not go unnoticed silently.
           if (
-            this.conversationMode === 'orchestrator' &&
+            this.isTaskDeckMode() &&
             !this.activeTask &&
             !this.attachedSubtask
           ) {
@@ -3336,7 +3400,7 @@ export class OrcTuiController {
     if (this.closed || this.busy || this.autoSummaryRunning) return false;
     if (this.tui.hasOverlay()) return false;
     if (this.queuedInputs.length > 0) return false;
-    return this.conversationMode === 'orchestrator' && !this.activeTask && !this.attachedSubtask;
+    return this.isTaskDeckMode() && !this.activeTask && !this.attachedSubtask;
   }
 
   private scheduleAutoSummary(): void {
@@ -3381,7 +3445,7 @@ export class OrcTuiController {
     readonly forceMode?: ConversationMode;
   }): void {
     const targetMode: ConversationMode =
-      options?.forceMode ?? this.taskReturnMode ?? 'orchestrator';
+      options?.forceMode ?? this.taskReturnMode ?? this.conversationMode ?? 'orchestrator';
     const alreadyOnTargetMain =
       !this.activeTask && !this.attachedSubtask && this.conversationMode === targetMode;
     this.taskReturnMode = undefined;
@@ -3390,6 +3454,7 @@ export class OrcTuiController {
     this.conversationMode = targetMode;
     this.app.updateUiPreferences({ workMode: targetMode });
     this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, null);
+    this.sageSession = this.app.chat.bindSessionTask(this.sageSession.id, null);
     this.loadActiveSessionHistory();
     if (!options?.silent && !alreadyOnTargetMain) {
       if (targetMode === 'chat') {
@@ -3399,9 +3464,10 @@ export class OrcTuiController {
         });
       } else {
         const pendingCount = this.app.handoffs.listPending(this.domain.slug).length;
+        const deckLabel = targetMode === 'sage' ? 'Sage' : 'Orchestrator';
         this.feed.addNotice(
           'ok',
-          'Returned to Orchestrator main session (Ctrl+X).',
+          `Returned to ${deckLabel} main session (Ctrl+X).`,
           pendingCount > 0
             ? `${pendingCount} pending task report(s) in Inbox — press Ctrl+N to review/dispose or run $digest.`
             : undefined,
@@ -3410,7 +3476,7 @@ export class OrcTuiController {
       }
     }
     this.refreshUi();
-    if (!options?.silent && targetMode === 'orchestrator') {
+    if (!options?.silent && this.isTaskDeckMode(targetMode)) {
       this.scheduleAutoSummary();
     }
   }
@@ -4720,9 +4786,11 @@ export class OrcTuiController {
       return;
     }
 
-    if (this.activeTask || this.attachedSubtask || this.conversationMode !== 'orchestrator') {
+    if (this.activeTask || this.attachedSubtask || !this.isTaskDeckMode()) {
       if (options?.autoSummary) return;
-      this.returnToMainSession({ silent: true, forceMode: 'orchestrator' });
+      const targetDeck: ConversationMode =
+        this.taskReturnMode === 'sage' || this.conversationMode === 'sage' ? 'sage' : 'orchestrator';
+      this.returnToMainSession({ silent: true, forceMode: targetDeck });
     }
 
     const packet = this.app.handoffs.buildMainSessionDigestPrompt(handoffs, options);
@@ -4952,13 +5020,15 @@ export class OrcTuiController {
           this.activeTask = undefined;
           this.attachedSubtask = undefined;
           this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, null);
+          this.sageSession = this.app.chat.bindSessionTask(this.sageSession.id, null);
         } else {
           const task = this.app.planner.getTask(taskRef);
+          const taskMode = this.modeForTask(task);
           this.activeTask = task;
           this.attachedSubtask = undefined;
-          this.conversationMode = 'orchestrator';
-          this.app.updateUiPreferences({ workMode: 'orchestrator' });
-          this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, task.id);
+          this.conversationMode = taskMode;
+          this.app.updateUiPreferences({ workMode: taskMode });
+          this.bindDeckSessionTask(taskMode, task.id);
         }
         this.refreshUi();
       },
@@ -4991,12 +5061,12 @@ export class OrcTuiController {
   }
 
   private openModeSwitcher(): void {
-    const items: PickerItem<WorkMode>[] = [
+    const items: PickerItem<ConversationMode>[] = [
       {
         id: 'mode:chat',
         group: 'MODE',
         label: 'Chat',
-        description: 'Lightweight chat · Agent can invoke live orc process commands & multi-level Todos',
+        description: t('tui.switch.chatDesc'),
         ...(this.conversationMode === 'chat' && !this.activeBoardOverlay ? { badge: 'active' } : {}),
         value: 'chat',
       },
@@ -5004,23 +5074,29 @@ export class OrcTuiController {
         id: 'mode:orchestrator',
         group: 'MODE',
         label: 'Orchestrator',
-        description: 'Sage Orchestrator · align intent, manage Tasks/Subtasks/Workers & breakpoint resume',
+        description: t('tui.switch.orchestratorDesc'),
         ...(this.conversationMode === 'orchestrator' && !this.activeBoardOverlay
           ? { badge: 'active' }
           : {}),
         value: 'orchestrator',
       },
       {
-        id: 'mode:board',
+        id: 'mode:sage',
         group: 'MODE',
-        label: 'Board',
-        description: 'Interactive Mission Board · Tasks / Todos / Workers (Ctrl+B)',
-        ...(this.activeBoardOverlay ? { badge: 'active' } : {}),
-        value: 'board',
+        label: t('tui.switch.sageLabel'),
+        description: t('tui.switch.sageDesc'),
+        ...(this.conversationMode === 'sage' && !this.activeBoardOverlay ? { badge: 'active' } : {}),
+        value: 'sage',
       },
     ];
 
-    const modal = new FuzzyPickerModal<WorkMode>(
+    const currentLabel =
+      this.conversationMode === 'sage'
+        ? t('tui.switch.sageLabel')
+        : this.conversationMode === 'orchestrator'
+          ? 'Orchestrator'
+          : 'Chat';
+    const modal = new FuzzyPickerModal<ConversationMode>(
       'Switch Mode',
       items,
       (picked) => {
@@ -5029,7 +5105,7 @@ export class OrcTuiController {
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      `Current: ${this.conversationMode === 'orchestrator' ? 'Orchestrator' : 'Chat'}`,
+      `Current: ${currentLabel}`,
     );
     this.openOverlay(modal, '78%');
   }
@@ -5052,21 +5128,48 @@ export class OrcTuiController {
       this.feed.addNotice(
         'ok',
         'Switched mode → Chat',
-        'Agent can inspect & run live orc commands and track multi-level Todos.',
+        t('tui.switch.chatNotice'),
         { dedupKey: 'nav:switch-mode', transient: true },
       );
       this.refreshUi();
       return;
     }
 
+    if (target === 'sage') {
+      this.conversationMode = 'sage';
+      this.activeTask = undefined;
+      this.app.updateUiPreferences({ workMode: 'sage' });
+      this.sageSession = this.app.chat.getOrCreateSageSession(this.domain, this.options.cwd);
+      if (this.sageSession.taskId) {
+        const boundTask = this.app.store.getTaskById(this.sageSession.taskId);
+        if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
+          this.activeTask = boundTask;
+        }
+      }
+      this.loadActiveSessionHistory();
+      const taskNote = this.activeTask
+        ? `Active task: ${this.activeTask.code} (${this.activeTask.status}). Say "继续" or press Ctrl+B for Board.`
+        : t('tui.switch.sageNotice');
+      this.feed.addNotice('ok', 'Switched mode → Sage', taskNote, {
+        dedupKey: 'nav:switch-mode',
+        transient: true,
+      });
+      this.refreshUi();
+      if (!this.activeTask) {
+        this.scheduleAutoSummary();
+      }
+      return;
+    }
+
     // Orchestrator mode
     this.conversationMode = 'orchestrator';
+    this.activeTask = undefined;
     this.app.updateUiPreferences({ workMode: 'orchestrator' });
     this.orchestratorSession = this.app.chat.getOrCreateOrchestratorSession(
       this.domain,
       this.options.cwd,
     );
-    if (!this.activeTask && this.orchestratorSession.taskId) {
+    if (this.orchestratorSession.taskId) {
       const boundTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
       if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
         this.activeTask = boundTask;
@@ -5075,7 +5178,7 @@ export class OrcTuiController {
     this.loadActiveSessionHistory();
     const taskNote = this.activeTask
       ? `Active task: ${this.activeTask.code} (${this.activeTask.status}). Say "继续" or press Ctrl+B for Board.`
-      : 'Describe your goal naturally — Orchestrator aligns intent, creates Tasks/Workers & saves breakpoints.';
+      : t('tui.switch.orchestratorNotice');
     this.feed.addNotice('ok', 'Switched mode → Orchestrator', taskNote, {
       dedupKey: 'nav:switch-mode',
       transient: true,
@@ -5298,14 +5401,12 @@ export class OrcTuiController {
         return;
       }
       this.rememberTaskReturnModeIfEntering();
+      const resumedMode = this.modeForTask(res.task);
       this.activeTask = res.task;
       this.attachedSubtask = undefined;
-      this.conversationMode = 'orchestrator';
-      this.app.updateUiPreferences({ workMode: 'orchestrator' });
-      this.orchestratorSession = this.app.chat.bindSessionTask(
-        this.orchestratorSession.id,
-        res.task.id,
-      );
+      this.conversationMode = resumedMode;
+      this.app.updateUiPreferences({ workMode: resumedMode });
+      this.bindDeckSessionTask(resumedMode, res.task.id);
       const liveView = this.app.backgroundTasks.getLiveView(res.task.id);
       this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
 
@@ -5402,14 +5503,12 @@ export class OrcTuiController {
   ): Promise<void> {
     if (this.activeTask?.id !== target.id) {
       this.rememberTaskReturnModeIfEntering();
+      const targetMode = this.modeForTask(target);
       this.activeTask = target;
       this.attachedSubtask = undefined;
-      this.conversationMode = 'orchestrator';
-      this.app.updateUiPreferences({ workMode: 'orchestrator' });
-      this.orchestratorSession = this.app.chat.bindSessionTask(
-        this.orchestratorSession.id,
-        target.id,
-      );
+      this.conversationMode = targetMode;
+      this.app.updateUiPreferences({ workMode: targetMode });
+      this.bindDeckSessionTask(targetMode, target.id);
       this.loadActiveSessionHistory({ deferLiveAttach: options.bg });
     }
 
@@ -5687,6 +5786,10 @@ export class OrcTuiController {
         if (freshOrch) {
           this.orchestratorSession = freshOrch;
         }
+        const freshSage = this.app.store.getSession(this.sageSession.id);
+        if (freshSage) {
+          this.sageSession = freshSage;
+        }
         this.loadActiveSessionHistory({ skipSavePrevious: true });
       }
       const extras: string[] = [];
@@ -5736,11 +5839,13 @@ export class OrcTuiController {
   private showTaskOverviewInUi(taskRef: string): void {
     const ov = this.app.orchestrator.getOverview(taskRef);
     const chk = this.app.checkpoints.getLatest(ov.task.id);
+    const wrapup = this.app.store.getTaskWrapup(ov.task.id);
     if (this.activeTask?.id === ov.task.id) {
       this.activeTask = ov.task;
     }
+    const openFollowUps = wrapup ? wrapup.followUps.filter((f) => f.status === 'open') : [];
     const lines = [
-      `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}  |  Permission: ${ov.task.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
+      `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}${ov.task.policy.workflow === 'sage' ? '  |  Workflow: sage' : ''}  |  Permission: ${ov.task.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
       `Status: ${ov.task.status}${ov.task.archivedAt ? ` (archived ${ov.task.archivedAt})` : ''}  |  Next: ${ov.allowedNextStatuses.join(', ') || '(none)'}`,
       `CWD: ${ov.task.cwd}`,
       `Problem: ${ov.task.problem}`,
@@ -5749,6 +5854,15 @@ export class OrcTuiController {
       ov.plan ? `Plan: v${ov.plan.version} (${ov.plan.status}) — press Ctrl+P to inspect` : 'Plan: none',
       `Subtasks: ${ov.subtasks.length}  |  Transitions: ${ov.transitions.length}`,
       ...(chk ? [`Checkpoint: v${chk.version} (${chk.stage}) → ${chk.nextAction}`] : []),
+      ...(wrapup
+        ? [
+            `Wrap-up: +${wrapup.knowledgeAdded.length} knowledge · ~${wrapup.knowledgeCorrected.length} corrections · ${wrapup.lessonsLearned.length} lessons · ${openFollowUps.length}/${wrapup.followUps.length} open follow-up(s)`,
+            ...(wrapup.deliverySummary ? [`Delivery: ${wrapup.deliverySummary}`] : []),
+            ...openFollowUps
+              .slice(0, 3)
+              .map((f) => `  • [${f.id} · ${f.category}] ${f.title}`),
+          ]
+        : []),
     ];
     this.feed.addNotice('info', `${ov.task.code}: ${ov.task.title}`, lines.join('\n'));
   }
@@ -5767,8 +5881,14 @@ export class OrcTuiController {
           this.domain,
           this.options.cwd,
         );
+        this.sageSession = this.app.chat.getOrCreateSageSession(this.domain, this.options.cwd);
         if (this.conversationMode === 'orchestrator' && this.orchestratorSession.taskId) {
           const boundTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
+          if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
+            this.activeTask = boundTask;
+          }
+        } else if (this.conversationMode === 'sage' && this.sageSession.taskId) {
+          const boundTask = this.app.store.getTaskById(this.sageSession.taskId);
           if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
             this.activeTask = boundTask;
           }
@@ -5783,19 +5903,17 @@ export class OrcTuiController {
         void this.refreshWorkspaceAndDiagnostics();
       } else if (target.kind === 'task') {
         const nextTask = this.app.planner.getTask(target.id);
+        const taskMode = this.modeForTask(nextTask);
         const alreadyFocusedTask =
           this.activeTask?.id === nextTask.id &&
           !this.attachedSubtask &&
-          this.conversationMode === 'orchestrator';
+          this.conversationMode === taskMode;
         this.rememberTaskReturnModeIfEntering();
         this.activeTask = nextTask;
         this.attachedSubtask = undefined;
-        this.conversationMode = 'orchestrator';
-        this.app.updateUiPreferences({ workMode: 'orchestrator' });
-        this.orchestratorSession = this.app.chat.bindSessionTask(
-          this.orchestratorSession.id,
-          this.activeTask.id,
-        );
+        this.conversationMode = taskMode;
+        this.app.updateUiPreferences({ workMode: taskMode });
+        this.bindDeckSessionTask(taskMode, this.activeTask.id);
         const liveView = this.app.backgroundTasks.getLiveView(this.activeTask.id);
         const isLiveStreaming = Boolean(liveView && liveView.stream.status === 'streaming');
         this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
@@ -5861,6 +5979,10 @@ export class OrcTuiController {
         if (ses.kind === 'orchestrator') {
           this.orchestratorSession = ses;
           this.conversationMode = 'orchestrator';
+          this.activeTask = ses.taskId ? this.app.store.getTaskById(ses.taskId) : undefined;
+        } else if (ses.kind === 'sage') {
+          this.sageSession = ses;
+          this.conversationMode = 'sage';
           this.activeTask = ses.taskId ? this.app.store.getTaskById(ses.taskId) : undefined;
         } else {
           this.chatSession = ses;
@@ -7766,7 +7888,7 @@ export class OrcTuiController {
       return;
     }
 
-    if (this.conversationMode === 'orchestrator' && !this.attachedSubtask) {
+    if (this.isTaskDeckMode() && !this.attachedSubtask) {
       await this.handleOrchestratorPrompt(trimmed);
       return;
     }
@@ -7785,9 +7907,9 @@ export class OrcTuiController {
       return;
     }
 
-    // On the Orchestrator main dispatch deck: task requests dispatch immediately as non-blocking
-    // background tasks without stealing focus; pure short Q&A or explicit dispositions referencing
-    // an existing pending task code (e.g. `让 P-2 选 1 推上去`) stay in Main Orchestrator.
+    // On the Orchestrator / Sage main dispatch deck: task requests dispatch immediately as
+    // non-blocking background tasks without stealing focus; pure short Q&A or explicit
+    // dispositions referencing an existing pending task code stay in the main session.
     const autoTrackEnabled = this.app.getUiPreferences().autoTrackOrchestratorTasks;
     if (autoTrackEnabled && this.permissionMode !== 'readonly') {
       const pendingTaskCodes = this.app.handoffs
@@ -7797,6 +7919,7 @@ export class OrcTuiController {
       if (assessment.shouldDispatchBackground) {
         await this.dispatchTaskInBackground(userInput, {
           assessment,
+          ...(this.conversationMode === 'sage' ? { workflow: 'sage' as const } : {}),
           autoCreated: true,
         });
         return;
@@ -7814,6 +7937,7 @@ export class OrcTuiController {
       readonly title?: string;
       readonly problem?: string;
       readonly preset?: TaskPreset;
+      readonly workflow?: TaskWorkflow;
       readonly tier?: ReturnType<typeof parseTaskTierStrict>;
       readonly assessment?: TaskIntakeAssessment;
       readonly autoCreated?: boolean;
@@ -7880,6 +8004,12 @@ export class OrcTuiController {
     const onAskPermission: InteractivePermissionPrompt = (req, kind) =>
       this.createPermissionPrompt(resolvedTaskMeta)(req, kind);
 
+    const effectiveWorkflow: TaskWorkflow | undefined =
+      opts.workflow ??
+      (!opts.taskRef && !opts.preset && this.conversationMode === 'sage' ? 'sage' : undefined);
+    const originSessionId =
+      this.conversationMode === 'sage' ? this.sageSession.id : this.orchestratorSession.id;
+
     const handle = this.app.backgroundTasks.dispatchTaskTurn({
       ...(opts.taskRef ? { taskRef: opts.taskRef } : {}),
       domainSlug: this.domain.slug,
@@ -7887,14 +8017,15 @@ export class OrcTuiController {
       ...(opts.problem ? { problem: opts.problem } : { problem: userInput }),
       cwd: effectiveCwd,
       ...(opts.preset ? { preset: opts.preset } : {}),
+      ...(effectiveWorkflow ? { workflow: effectiveWorkflow } : {}),
       ...(opts.tier
         ? { tier: opts.tier }
         : !opts.preset && opts.assessment
           ? { tier: opts.assessment.recommendedTier, policy: opts.assessment.recommendedPolicy }
           : {}),
       autoCreated: opts.autoCreated ?? false,
-      ...(opts.assessment ? { routeReason: opts.assessment.routeReason } : {}),
-      originSessionId: this.orchestratorSession.id,
+      ...(opts.assessment && !effectiveWorkflow ? { routeReason: opts.assessment.routeReason } : {}),
+      originSessionId,
       input: finalInput,
       displayInput: userInput,
       attachedFiles,
@@ -8997,7 +9128,7 @@ export class OrcTuiController {
       // 2) If the user explicitly references a pending task code (e.g. `让 P-2 选 1`), also inject that
       //    referenced handoff's summary & quickActions so Orchestrator can dispose of it directly without creating a new task.
       const isMainOrchestratorTurn =
-        this.conversationMode === 'orchestrator' && !this.activeTask && !this.attachedSubtask;
+        this.isTaskDeckMode() && !this.activeTask && !this.attachedSubtask;
       const explicitDigestIds = turnOptions?.digestHandoffIds ?? [];
       const ambientHandoffs =
         isMainOrchestratorTurn && explicitDigestIds.length === 0
@@ -9154,6 +9285,8 @@ export class OrcTuiController {
         this.activeTask = tracked;
         if (result.session.kind === 'orchestrator') {
           this.orchestratorSession = result.session;
+        } else if (result.session.kind === 'sage') {
+          this.sageSession = result.session;
         }
         this.feed.addNotice(
           'info',
@@ -9164,10 +9297,14 @@ export class OrcTuiController {
         this.activeTask = result.activeTask;
         if (this.conversationMode === 'orchestrator' && result.session.kind === 'orchestrator') {
           this.orchestratorSession = result.session;
+        } else if (this.conversationMode === 'sage' && result.session.kind === 'sage') {
+          this.sageSession = result.session;
         }
       } else if (!this.activeTask) {
         if (this.conversationMode === 'orchestrator' && result.session.kind === 'orchestrator') {
           this.orchestratorSession = result.session;
+        } else if (this.conversationMode === 'sage' && result.session.kind === 'sage') {
+          this.sageSession = result.session;
         } else if (result.session.kind === 'chat') {
           this.chatSession = result.session;
         }
@@ -9260,11 +9397,21 @@ export class OrcTuiController {
             return;
           }
           const lower = rest.toLowerCase();
-          if (lower === 'chat' || lower === 'orchestrator' || lower === 'board') {
-            this.switchWorkMode(lower);
+          if (lower === 'board') {
+            this.feed.addNotice(
+              'warn',
+              t('tui.switch.boardRemovedTitle'),
+              t('tui.switch.boardRemovedBody'),
+            );
+            this.refreshUi();
             return;
           }
-          this.feed.addNotice('warn', 'Usage: $switch [chat | orchestrator | board]');
+          const resolvedMode = normalizeConversationMode(rest);
+          if (resolvedMode) {
+            this.switchWorkMode(resolvedMode);
+            return;
+          }
+          this.feed.addNotice('warn', 'Usage: $switch [chat | orchestrator | sage]');
           this.refreshUi();
           return;
         }
@@ -10091,7 +10238,18 @@ export class OrcTuiController {
           this.saveCurrentFeedSnapshot();
           this.taskReturnMode = undefined;
           this.attachedSubtask = undefined;
-          if (this.conversationMode === 'orchestrator') {
+          if (this.conversationMode === 'sage') {
+            this.activeTask = undefined;
+            this.sageSession = this.app.chat.createSageSession({
+              domainSlug: this.domain.slug,
+              ...(rest ? { title: rest } : {}),
+              ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
+              ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+            });
+            this.activeFeedSessionId = this.currentSessionId();
+            this.feed.clear();
+            this.feed.addNotice('ok', `Started new Sage session ${this.sageSession.id}`);
+          } else if (this.conversationMode === 'orchestrator') {
             this.activeTask = undefined;
             this.orchestratorSession = this.app.chat.createOrchestratorSession({
               domainSlug: this.domain.slug,
@@ -10123,11 +10281,18 @@ export class OrcTuiController {
         case 'session': {
           const parts = rest ? rest.split(/\s+/u) : [];
           const sub = parts[0]?.toLowerCase();
-          const currentKind = this.conversationMode === 'orchestrator' ? 'orchestrator' : 'chat';
+          const currentKind =
+            this.conversationMode === 'sage'
+              ? 'sage'
+              : this.conversationMode === 'orchestrator'
+                ? 'orchestrator'
+                : 'chat';
           const sessions =
-            currentKind === 'orchestrator'
-              ? this.app.chat.listOrchestratorSessions(this.domain.slug)
-              : this.app.chat.listChatSessions(this.domain.slug);
+            currentKind === 'sage'
+              ? this.app.chat.listSageSessions(this.domain.slug)
+              : currentKind === 'orchestrator'
+                ? this.app.chat.listOrchestratorSessions(this.domain.slug)
+                : this.app.chat.listChatSessions(this.domain.slug);
 
           if (!sub) {
             if (sessions.length === 0) {
@@ -10136,8 +10301,14 @@ export class OrcTuiController {
               return;
             }
             const activeId = this.currentSession().id;
+            const kindTitle =
+              currentKind === 'sage'
+                ? 'Sage'
+                : currentKind === 'orchestrator'
+                  ? 'Orchestrator'
+                  : 'Chat';
             const modal = new FuzzyPickerModal(
-              `${currentKind === 'orchestrator' ? 'Orchestrator' : 'Chat'} Sessions (${this.domain.slug})`,
+              `${kindTitle} Sessions (${this.domain.slug})`,
               sessions.map((s) => ({
                 id: s.id,
                 group: !this.activeTask && s.id === activeId ? 'CURRENT' : currentKind.toUpperCase(),
@@ -10315,7 +10486,7 @@ export class OrcTuiController {
             });
             return;
           } else if (rest === 'exit') {
-            if (this.conversationMode === 'orchestrator' || this.activeTask) {
+            if (this.isTaskDeckMode() || this.activeTask) {
               this.returnToMainSession();
               return;
             }
@@ -10748,6 +10919,7 @@ export class OrcTuiController {
                 ? sanitizeInlineText(rawTitle).slice(0, 80).trim() || extractSuggestedTaskTitle(body)
                 : extractSuggestedTaskTitle(rawTitle);
             const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
+            const createInSage = this.conversationMode === 'sage' && !preset;
             this.rememberTaskReturnModeIfEntering();
             this.activeTask = this.app.planner.createTask({
               domainSlug: this.domain.slug,
@@ -10755,22 +10927,23 @@ export class OrcTuiController {
               problem,
               ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
+              ...(createInSage ? { policy: { workflow: 'sage', requireExplore: true } } : {}),
               permissionMode: this.permissionMode,
               ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
               ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
             });
             this.attachedSubtask = undefined;
-            this.conversationMode = 'orchestrator';
-            this.app.updateUiPreferences({ workMode: 'orchestrator' });
-            this.orchestratorSession = this.app.chat.bindSessionTask(
-              this.orchestratorSession.id,
-              this.activeTask.id,
-            );
+            const createdMode: ConversationMode = this.modeForTask(this.activeTask);
+            this.conversationMode = createdMode;
+            this.app.updateUiPreferences({ workMode: createdMode });
+            this.bindDeckSessionTask(createdMode, this.activeTask.id);
             this.loadActiveSessionHistory();
             this.feed.addNotice(
               'ok',
               `Created task ${this.activeTask.code} [${this.activeTask.tier} · ${formatTaskPolicyCompact(this.activeTask.policy)}]: ${this.activeTask.title}`,
-              'Switched to Orchestrator mode. Converse naturally, run $plan, or adjust via $task policy.',
+              createdMode === 'sage'
+                ? 'Active in Sage mode. Start conversing for thorough reconnaissance, intent alignment & full wrap-up.'
+                : 'Switched to Orchestrator mode. Converse naturally, run $plan, or adjust via $task policy.',
             );
           } else {
             this.feed.addNotice(

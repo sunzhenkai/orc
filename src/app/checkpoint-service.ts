@@ -94,15 +94,32 @@ export class CheckpointService {
     const hasApprovedPlan = plan?.status === 'approved';
     const effectiveGate = resolveEffectivePhaseGate(task, { hasApprovedPlan });
     const presetTag = task.policy.preset ? ` | Preset: $${task.policy.preset}` : '';
+    const workflowTag = task.policy.workflow === 'sage' ? ' | Workflow: Sage (智者)' : '';
     const gateTag = effectiveGate !== 'none' ? ` | Phase Gate: ${effectiveGate} (workspace read-only)` : '';
     const lines: string[] = [
       `# Breakpoint Resume Snapshot: ${task.code} — ${task.title}`,
-      `Status: ${task.status} | Tier: ${task.tier}${presetTag}${gateTag} | Policy: ${formatTaskPolicyCompact(task.policy)}${task.autoCreated ? ' | Auto-tracked' : ''} | CWD: ${task.cwd}`,
+      `Status: ${task.status} | Tier: ${task.tier}${workflowTag}${presetTag}${gateTag} | Policy: ${formatTaskPolicyCompact(task.policy)}${task.autoCreated ? ' | Auto-tracked' : ''} | CWD: ${task.cwd}`,
       `Allowed Next Statuses: ${allowedNext.join(', ') || '(terminal)'}`,
     ];
     const presetDirective = buildTaskPresetSystemDirective(task, { hasApprovedPlan });
     if (presetDirective) {
       lines.push('', presetDirective);
+    } else if (task.policy.workflow === 'sage') {
+      if (task.status === 'exploring' || task.status === 'draft') {
+        lines.push(
+          '',
+          `## Sage Workflow Phase: Intent & Context Reconnaissance (${task.code})`,
+          '- Conduct thorough read-only search & knowledge exploration first (codebase, workspace docs/ADRs, prior domain wrap-ups via `orch_list_wrapups`, available skills/tools, and `@explorer` if broad). Do **NOT** edit repository files before aligning intent.',
+          '- Present verified firsthand facts, boundaries, and recommended path (`- [1] (推荐) ...` / `- [2] ...`). For a truly tiny, low-risk, unambiguous edit, combine intent confirmation with the minimal plan in one turn so the user can approve once; for complex/architectural/ambiguous tasks, align intent/tradeoffs first and escalate to `planMode=formal` + `phaseGate=plan_approval` if formal plan review is warranted.',
+        );
+      } else {
+        lines.push(
+          '',
+          `## Sage Workflow Phase: Adaptive Delivery & Complete Wrap-up (${task.code})`,
+          '- Follow the confirmed intent & right-sized plan (cover all sibling call sites/docs/tests without over-engineering). Choose optimal roles (`explorer`/`oracle`/`designer`/`fixer`/`council`) and only split DAG subtasks when genuine parallelism or independent boundaries exist.',
+          '- Before wrap-up, inspect `orch_get_review_prefs`, run `orch_run_review` (or `@oracle`) when warranted by risk & user preferences, run real tests/checks, persist structured wrap-up via `orch_record_wrapup` (knowledge added, knowledge corrected, lessons learned, open gaps/follow-ups), and finish with the single-round delivery & knowledge wrap-up bundle before `orch_complete_task`.',
+        );
+      }
     }
     if (task.routeReason) {
       lines.push(`Route Rationale: ${task.routeReason}`);

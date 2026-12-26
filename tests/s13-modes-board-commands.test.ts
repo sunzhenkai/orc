@@ -75,7 +75,7 @@ function stripAnsi(text: string): string {
 }
 
 describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo strip & 3-tab Mission Board', () => {
-  it('/switch (Ctrl+K) only lists Chat / Orchestrator / Board modes (zero domain/session/task clutter) and remembers mode across restarts', async () => {
+  it('/switch (Ctrl+K) only lists Chat / Orchestrator / Sage modes (without Board), guides $switch board to Ctrl+B/$board, and remembers mode across restarts', async () => {
     const dir = await makeTempDir('orc-mode-switch-');
     const dbPath = path.join(dir, 'orc.db');
 
@@ -107,7 +107,8 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(switcherText).toContain('Switch Mode');
       expect(switcherText).toContain('Chat');
       expect(switcherText).toContain('Orchestrator');
-      expect(switcherText).toContain('Board');
+      expect(switcherText).toContain('Sage');
+      expect(switcherText).not.toContain('Board');
       // Must NOT mix in domains, chat sessions, tasks, or subtasks
       expect(switcherText).not.toContain('DOMAIN');
       expect(switcherText).not.toContain('commit & push');
@@ -115,7 +116,20 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(switcherText).not.toContain('Seeded Task');
 
       ctrl.tui.hideOverlay();
-      // Resuming an explicit chat session enters Chat mode even while default workMode is Orchestrator
+
+      // $switch board does not switch mode and clearly directs user to Ctrl+B / $board
+      await ctrl.handleSubmit('$switch board');
+      expect(ctrl.getConversationMode()).toBe('orchestrator');
+      const boardWarnFeed = stripAnsi(ctrl.tui.render(124).join('\n'));
+      expect(boardWarnFeed).toContain('Ctrl+B');
+      expect(boardWarnFeed).toContain('$board');
+
+      // $switch sage switches to Sage mode and persists
+      await ctrl.handleSubmit('$switch sage');
+      expect(ctrl.getConversationMode()).toBe('sage');
+      expect(app1.getUiPreferences().workMode).toBe('sage');
+
+      // Resuming an explicit chat session enters Chat mode even while default workMode is Sage
       const termChatResume = new MemoryTerminal(124, 36);
       const ctrlChatResume = new OrcTuiController(app1, {
         cwd: dir,
@@ -210,6 +224,33 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(orchNames).toContain('split');
       expect(orchNames).toContain('assign');
       expect(orchNames).toContain('run');
+
+      // $switch argument autocomplete offers chat / orchestrator / sage (no board)
+      const switchArgSugg = await acChat.getSuggestions(['$switch '], 0, 8, {
+        signal: new AbortController().signal,
+      });
+      const switchArgValues = (switchArgSugg?.items ?? []).map((i) => i.value);
+      expect(switchArgValues).toEqual(['chat', 'orchestrator', 'sage']);
+      expect(switchArgValues).not.toContain('board');
+
+      // Sage mode also surfaces task/DAG commands
+      acChat.update({
+        cwd: dir,
+        activeMode: 'sage',
+        promptTemplates: [],
+        acpCommands: [],
+        domainSlugs: ['personal'],
+        taskCodes: ['P-1'],
+        subtaskKeys: ['S1'],
+        providerIds: ['openai'],
+      });
+      const sageSuggestions = await acChat.getSuggestions(['$'], 0, 1, {
+        signal: new AbortController().signal,
+      });
+      const sageNames = (sageSuggestions?.items ?? []).map((i) => i.value);
+      expect(sageNames).toContain('plan');
+      expect(sageNames).toContain('split');
+      expect(sageNames).toContain('run');
 
       // Verify /model picker is pure (no cross-layer /provider or /agent jump items)
       const term = new MemoryTerminal(124, 36);

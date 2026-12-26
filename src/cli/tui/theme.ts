@@ -7,7 +7,7 @@ import {
   type SelectListTheme,
 } from '@mariozechner/pi-tui';
 
-export type TrackMode = 'chat' | 'task' | 'subtask';
+export type TrackMode = 'chat' | 'task' | 'sage' | 'subtask';
 
 function isNoColor(): boolean {
   return Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb';
@@ -42,6 +42,8 @@ export const palette = {
   chatBorder: (s: string) => fg(30, 75, 102, s), // #1e4b66
   task: (s: string) => fg(245, 158, 11, s), // #f59e0b signal amber
   taskBorder: (s: string) => fg(114, 74, 16, s), // #724a10
+  sage: (s: string) => fg(167, 139, 250, s), // #a78bfa calm violet
+  sageBorder: (s: string) => fg(76, 29, 149, s), // #4c1d95
   subtask: (s: string) => fg(52, 211, 153, s), // #34d399 focused emerald
   subtaskBorder: (s: string) => fg(23, 89, 67, s), // #175943
 
@@ -69,6 +71,7 @@ export const palette = {
   surfacePill: (s: string) => bg(30, 41, 59, fg(226, 232, 240, s)),
   activePill: (s: string) => bg(14, 116, 144, fg(240, 249, 255, s)),
   amberPill: (s: string) => bg(120, 53, 15, fg(254, 243, 199, s)),
+  sagePill: (s: string) => bg(76, 29, 149, fg(237, 233, 254, s)),
   emeraldPill: (s: string) => bg(6, 78, 59, fg(209, 250, 229, s)),
   dangerPill: (s: string) => bg(127, 29, 29, fg(254, 226, 226, s)),
   selectedRow: (s: string) => bg(43, 59, 87, fg(248, 250, 252, s)), // #2b3b57 crisp selection on modal surface
@@ -96,6 +99,13 @@ export function getTrackStyle(mode: TrackMode): TrackStyle {
         accent: palette.task,
         border: palette.taskBorder,
         pill: palette.amberPill,
+      };
+    case 'sage':
+      return {
+        label: 'SAGE',
+        accent: palette.sage,
+        border: palette.sageBorder,
+        pill: palette.sagePill,
       };
     case 'subtask':
       return {

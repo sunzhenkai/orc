@@ -1160,7 +1160,10 @@ function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
   if (task.status === 'exploring' && task.policy.phaseGate === 'plan_approval') {
     return '方案探查中（审批前工作区已锁定）：可在 Ctrl+N 补充约束，或等待 4 段方案就绪后审批。';
   }
-  if (task.status === 'exploring' && task.policy.preset === 'shape') {
+  if (
+    task.status === 'exploring' &&
+    (task.policy.preset === 'shape' || task.policy.workflow === 'sage')
+  ) {
     return '意图与方案待确认：可在主会话用 $do 选方案拍板，或按 Ctrl+N 补充背景继续对齐。';
   }
   return '本轮对话已结束（任务尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。';
@@ -1182,7 +1185,9 @@ export function formatOutcomeLabel(
       if (taskStatus === 'plan_ready') return t('task.outcome.planReady');
       if (taskStatus === 'exploring') {
         if (policy?.phaseGate === 'plan_approval') return t('task.outcome.planApproval');
-        if (policy?.preset === 'shape') return t('task.outcome.intentConfirm');
+        if (policy?.preset === 'shape' || policy?.workflow === 'sage') {
+          return t('task.outcome.intentConfirm');
+        }
         return t('task.outcome.exploringConfirm');
       }
       if (taskStatus === 'paused') return t('task.outcome.paused');

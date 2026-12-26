@@ -105,9 +105,11 @@ export class LaunchDeckComponent implements Component {
     const ctxTok = workspace ? formatTokenCount(workspace.estimatedContextTokens) : '0';
 
     const modeBadge =
-      conversationMode === 'orchestrator'
-        ? palette.amberPill(t('tui.deck.modeOrchestrator'))
-        : palette.activePill(t('tui.deck.modeChat'));
+      conversationMode === 'sage'
+        ? palette.sagePill(t('tui.deck.modeSage'))
+        : conversationMode === 'orchestrator'
+          ? palette.amberPill(t('tui.deck.modeOrchestrator'))
+          : palette.activePill(t('tui.deck.modeChat'));
     const colWorkspace: string[] = [
       `${palette.bold(palette.chat(t('tui.deck.workspace')))}  ${modeBadge}`,
       `${palette.subtle(t('tui.deck.agent'))}${palette.ink(activeAgentLabel)}`,
