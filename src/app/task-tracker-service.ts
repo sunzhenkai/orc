@@ -8,6 +8,7 @@ import {
   taskStatusToCheckpointStage,
   type PermissionMode,
   type Task,
+  type TaskWorkflow,
 } from '../domain/types.js';
 import { normalizePluginToolName } from '../plugins/registry.js';
 import type { OrcProcessControlPort, TrackerToolSignal } from '../plugins/types.js';
@@ -37,6 +38,7 @@ export interface BeginOrchestratorTurnInput {
   readonly cwd: string;
   readonly userInput: string;
   readonly initialTaskId?: string;
+  readonly workflow?: TaskWorkflow;
   readonly permissionMode: PermissionMode;
   readonly autoTrackEnabled: boolean;
   readonly processControl?: OrcProcessControlPort;
@@ -181,7 +183,10 @@ export class TaskTrackerService {
         problem: input.userInput.trim() || 'Orchestrated task',
         cwd: input.cwd,
         tier: esc.tier,
-        policy: esc.policy,
+        policy:
+          input.workflow === 'sage'
+            ? { ...esc.policy, workflow: 'sage', requireExplore: true }
+            : esc.policy,
         permissionMode: input.permissionMode,
         autoCreated: true,
         routeReason: esc.routeReason,
@@ -221,7 +226,10 @@ export class TaskTrackerService {
           problem: input.userInput.trim(),
           cwd: input.cwd,
           tier: assessment.recommendedTier,
-          policy: assessment.recommendedPolicy,
+          policy:
+            input.workflow === 'sage'
+              ? { ...assessment.recommendedPolicy, workflow: 'sage', requireExplore: true }
+              : assessment.recommendedPolicy,
           permissionMode: input.permissionMode,
           autoCreated: true,
           routeReason: assessment.routeReason,

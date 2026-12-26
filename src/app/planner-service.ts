@@ -336,6 +336,7 @@ export class PlannerService {
       patch.verificationMode !== undefined ||
       patch.requireExplore !== undefined ||
       patch.preset !== undefined ||
+      patch.workflow !== undefined ||
       patch.phaseGate !== undefined;
 
     const presetSpec = patch.preset ? getTaskLaunchPreset(patch.preset) : undefined;
@@ -351,6 +352,8 @@ export class PlannerService {
       patch.requireExplore !== undefined ? patch.requireExplore : basePolicy.requireExplore;
     const nextPreset =
       patch.preset === null ? undefined : (patch.preset ?? task.policy.preset);
+    const nextWorkflow =
+      patch.workflow === null ? undefined : (patch.workflow ?? task.policy.workflow);
 
     const rawNextPhaseGate =
       patch.phaseGate !== undefined
@@ -367,6 +370,7 @@ export class PlannerService {
       verificationMode: nextVerificationMode,
       ...(nextRequireExplore ? { requireExplore: true } : {}),
       ...(nextPreset ? { preset: nextPreset } : {}),
+      ...(nextWorkflow && nextWorkflow !== 'orchestrator' ? { workflow: nextWorkflow } : {}),
       ...(rawNextPhaseGate && rawNextPhaseGate !== 'none' ? { phaseGate: rawNextPhaseGate } : {}),
     };
     const nextTier: TaskTier =

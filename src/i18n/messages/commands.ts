@@ -7,7 +7,7 @@ export const COMMANDS_EN = {
   'cmd.group.System': 'System',
 
   // Built-in $ slash command descriptions
-  'cmd.desc.switch': 'Switch work mode: Chat, Orchestrator, or Board (Ctrl+K)',
+  'cmd.desc.switch': 'Switch work mode: Chat, Orchestrator, or Sage (Ctrl+K)',
   'cmd.desc.board': 'Open interactive Tasks / Todos / Workers / Archive board (Ctrl+B)',
   'cmd.desc.sidebar': 'Show, hide, or focus the right Task Sidebar (Ctrl+T / Ctrl+R)',
   'cmd.desc.domain': 'Switch or create isolated domains',
@@ -74,6 +74,10 @@ export const COMMANDS_EN = {
   'cmd.inbox.ctxDesc': '[View] Switch to task overview & recent turns (Ctrl+O or $view context)',
 
   // Argument completions
+  'cmd.arg.switchChat': 'Lightweight chat with live orc process control & Todos',
+  'cmd.arg.switchOrchestrator': 'Task orchestration: manage Tasks, DAG Workers & breakpoint resume',
+  'cmd.arg.switchSage':
+    'Sage mode: context-aware exploration, intent alignment, adaptive plan/roles, review & full wrap-up',
   'cmd.arg.outputStandard': 'Standard mode: normal full output (default)',
   'cmd.arg.outputMinimal': 'Minimal mode: key facts, conclusions/decisions, questions & choices only',
   'cmd.arg.thinkOff': 'Disable extended reasoning',
@@ -99,7 +103,7 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.group.System': '系统',
 
   // Built-in $ slash command descriptions
-  'cmd.desc.switch': '切换工作模式：对话（Chat）、编排（Orchestrator）或看板（Board）（Ctrl+K）',
+  'cmd.desc.switch': '切换工作模式：对话（Chat）、编排（Orchestrator）或智者（Sage）（Ctrl+K）',
   'cmd.desc.board': '打开交互式 Tasks / Todos / Workers / Archive 看板（Ctrl+B）',
   'cmd.desc.sidebar': '显示、隐藏或聚焦右侧任务栏（Ctrl+T / Ctrl+R）',
   'cmd.desc.domain': '切换或创建隔离工作域',
@@ -166,6 +170,10 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.inbox.ctxDesc': '[视图] 切换到任务概览与近期对话视图（快捷键 Ctrl+O，或 $view context）',
 
   // Argument completions
+  'cmd.arg.switchChat': '轻量对话：支持实时 orc 命令控制与多级待办树',
+  'cmd.arg.switchOrchestrator': '任务编排：管理后台任务、六角色调度、DAG 子任务与断点续跑',
+  'cmd.arg.switchSage':
+    '智者模式：综合上下文自动探索最佳路径，贯通确认意图→方案→实施→验证→完整收尾与知识/缺口沉淀',
   'cmd.arg.outputStandard': '标准模式：保持当前完整正常输出（默认）',
   'cmd.arg.outputMinimal': '极简模式：只说关键事实、结论与决策、问题，并给出选择',
   'cmd.arg.thinkOff': '关闭扩展思考',
