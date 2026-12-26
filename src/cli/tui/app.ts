@@ -5348,13 +5348,17 @@ export class OrcTuiController {
       }
 
       const isAttachOnly = res.mode === 'already_running' && !res.handle.queuedFollowUp;
+      const isLiveStreaming = Boolean(liveView && liveView.stream.status === 'streaming');
       const headline =
         res.mode === 'already_running'
           ? `Attached to running ${res.task.code}: ${res.task.title}`
           : snap?.wasArchived
             ? `Unarchived & resumed ${res.task.code}: ${res.task.title}`
             : `Resumed ${res.task.code}: ${res.task.title}`;
-      if (isAttachOnly && liveView) {
+      if (isAttachOnly && liveView && !isLiveStreaming) {
+        this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+      }
+      if (isAttachOnly && isLiveStreaming && liveView) {
         this.feed.addNoticeBeforeLiveStream(
           liveView.stream,
           'ok',
@@ -5363,7 +5367,16 @@ export class OrcTuiController {
           { dedupKey: 'nav:enter-task', transient: true },
         );
       } else {
-        this.feed.addNotice('ok', headline, detailsLines.join('\n'));
+        this.feed.addNotice(
+          'ok',
+          headline,
+          isAttachOnly && liveView && !isLiveStreaming
+            ? liveView.stream.livenessNote
+              ? `${liveView.stream.livenessNote} · Ctrl+X returns to main session.`
+              : 'Press Ctrl+X anytime to return to Main Session.'
+            : detailsLines.join('\n'),
+          isAttachOnly ? { dedupKey: 'nav:enter-task', transient: true } : undefined,
+        );
       }
       const mainId = this.mainSessionId();
       if (!isAttachOnly && mainId !== this.activeFeedSessionId) {
@@ -5371,7 +5384,7 @@ export class OrcTuiController {
           feed.addNotice('ok', headline, options?.prompt?.trim() ? `指示：${options.prompt.trim()}` : undefined);
         });
       }
-      if (liveView) {
+      if (liveView && (!isAttachOnly || isLiveStreaming)) {
         this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
       }
       this.syncWorkingIndicators();
@@ -5784,11 +5797,17 @@ export class OrcTuiController {
           this.activeTask.id,
         );
         const liveView = this.app.backgroundTasks.getLiveView(this.activeTask.id);
+        const isLiveStreaming = Boolean(liveView && liveView.stream.status === 'streaming');
         this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
+        if (liveView && !isLiveStreaming) {
+          this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+        }
         if (!alreadyFocusedTask) {
           let detail: string | undefined;
-          if (liveView) {
+          if (isLiveStreaming) {
             detail = 'Live background stream attached below (Esc pauses · Ctrl+X returns to main session).';
+          } else if (liveView?.stream.livenessNote) {
+            detail = `${liveView.stream.livenessNote} · Ctrl+X returns to main session.`;
           } else if (
             this.activeTask.status === 'paused' ||
             this.activeTask.status === 'failed' ||
@@ -5809,13 +5828,13 @@ export class OrcTuiController {
               : cleanTaskTitle;
           const title = `Entered task ${this.activeTask.code}: ${displayTaskTitle}`;
           const noticeOpts = { dedupKey: 'nav:enter-task', transient: true } as const;
-          if (liveView) {
+          if (isLiveStreaming && liveView) {
             this.feed.addNoticeBeforeLiveStream(liveView.stream, 'ok', title, detail, noticeOpts);
           } else {
             this.feed.addNotice('ok', title, detail, noticeOpts);
           }
         }
-        if (liveView) {
+        if (isLiveStreaming && liveView) {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
         }
         void this.refreshWorkspaceAndDiagnostics();
