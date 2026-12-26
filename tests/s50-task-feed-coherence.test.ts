@@ -10,6 +10,7 @@ import type {
 } from '../src/adapters/harnix/bridge.js';
 import type { BackgroundTaskLiveView } from '../src/app/background-task-service.js';
 import { createOrcApp } from '../src/app/orc-app.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { MissionStripComponent } from '../src/cli/tui/components/mission-strip.js';
@@ -447,5 +448,217 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
     const shortQuotedFix = assessOrchestratorInput('修复按钮文案为“保存”');
     expect(shortQuotedFix.shouldDispatchBackground).toBe(true);
     expect(shortQuotedFix.recommendedTier).toBe('simple');
+  });
+
+  it('upgrades a persisted finished (user, assistant) pair in-place when attaching a non-streaming liveView without duplicating turns, while never overwriting prior turns during streaming', () => {
+    const feed = new MessageFeedComponent();
+    feed.addNotice('ok', '已选择处置 [1] 把 259c5ac 也推到 main → P-32');
+    feed.appendHistoryMessages(
+      [
+        {
+          id: 'm_u1',
+          sessionId: 'ses_p32',
+          role: 'user',
+          content: '把 259c5ac 也推送到 origin/main',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'm_a1',
+          sessionId: 'ses_p32',
+          role: 'assistant',
+          content: '已核对并同步：259c5ac 已在 origin/main 上，任务 P-32 已完结。',
+          thinking: 'Target commit is already present upstream',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      'task',
+    );
+    feed.addNotice('ok', 'Entered task P-32: demo', undefined, {
+      dedupKey: 'nav:enter-task',
+      transient: true,
+    });
+
+    const finishedLive: BackgroundTaskLiveView = {
+      ...makeLiveView('把 259c5ac 也推送到 origin/main', 'P-32'),
+      stream: {
+        agentLabel: 'acp:antigravity@gemini-4-neon',
+        thinking: 'Target commit is already present upstream',
+        text: '已核对并同步：259c5ac 已在 origin/main 上，任务 P-32 已完结。',
+        tools: [
+          {
+            id: 'tc_1',
+            name: 'run_command',
+            title: 'git push origin 259c5ac:refs/heads/main',
+            status: 'ok',
+            startedAt: Date.now() - 1000,
+            durationMs: 120,
+          },
+        ],
+        transitionNotes: [],
+        planEntries: [],
+        warnings: [],
+        livenessNote: '整理人话汇报中…',
+        durationMs: 28_800,
+        status: 'done',
+      },
+    };
+
+    const attached = feed.attachBackgroundLiveView(finishedLive, 'task');
+    expect(attached.liveSource).toBe(finishedLive.stream);
+    expect(attached.agentLabel).toBe('acp:antigravity@gemini-4-neon');
+    expect(attached.tools).toHaveLength(1);
+    expect(attached.durationMs).toBe(28_800);
+    expect(feed.getItems().filter((i) => i.kind === 'user')).toHaveLength(1);
+    expect(feed.getItems().filter((i) => i.kind === 'assistant')).toHaveLength(1);
+
+    // Contrast: when the user sends identical prompt text on Turn 2 while still streaming,
+    // attachBackgroundLiveView MUST append a new Turn 2 instead of clobbering Turn 1.
+    const feed2 = new MessageFeedComponent();
+    feed2.appendHistoryMessages(
+      [
+        {
+          id: 'm_u_old',
+          sessionId: 'ses_same',
+          role: 'user',
+          content: '继续',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'm_a_old',
+          sessionId: 'ses_same',
+          role: 'assistant',
+          content: '好的，第一步已完成。',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      'task',
+    );
+    const streamingTurn2 = makeLiveView('继续', 'P-33');
+    streamingTurn2.stream.text = '好的，第一步已完成。';
+    feed2.attachBackgroundLiveView(streamingTurn2, 'task');
+    expect(feed2.getItems().filter((i) => i.kind === 'user')).toHaveLength(2);
+    expect(feed2.getItems().filter((i) => i.kind === 'assistant')).toHaveLength(2);
+  });
+
+  it('never duplicates a finished turn or shows misleading Esc-pause banner when entering a task during post-turn handoff distillation (P-32 regression)', async () => {
+    const dir = await makeTempDir('orc-s50-p32-post-turn-');
+    const distillGate = new Deferred<string>();
+    let distillStarted = false;
+
+    // Make reply > 260 chars so TaskHandoffService triggers LLM distillation in finally
+    const turn2Reply = [
+      '已核对并同步：259c5ac（Merge branch task/orc-task-feed-coherence）已在 origin/main 上（git push origin 259c5ac:refs/heads/main 返回 Everything up-to-date）。',
+      '当前 orc 主仓的 main 与 origin/main 完全同步且工作区干净，所有验证（typecheck、全量单测与构建）与清理步骤均已闭环完成，无剩余未提交或未推送改动，任务 P-1 已完结。',
+      '补充核对：本地临时分支 fix/delivery-gate-git-handoff 与对应 worktree 目录均已安全清理完毕，无残留未跟踪文件，可直接放手结束本任务。',
+    ].join('\n');
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        distillStarted = true;
+        return { text: await distillGate.promise };
+      }
+      if (req.input.includes('259c5ac')) {
+        req.onEvent?.({
+          type: 'tool.started',
+          runId: 'run_p32',
+          sessionId: req.sessionId,
+          sequence: 1,
+          timestamp: new Date().toISOString(),
+          toolCallId: 'tc_push',
+          toolName: 'run_command',
+          title: 'git push origin 259c5ac:refs/heads/main',
+        });
+        req.onEvent?.({
+          type: 'tool.completed',
+          runId: 'run_p32',
+          sessionId: req.sessionId,
+          sequence: 2,
+          timestamp: new Date().toISOString(),
+          toolCallId: 'tc_push',
+          toolName: 'run_command',
+          content: 'Everything up-to-date',
+          isError: false,
+        });
+        return {
+          text: turn2Reply,
+          thinking: 'Target commit is already present upstream via concurrent updates',
+        };
+      }
+      return { text: '首轮提交与合入已完成，如需推送请确认。' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const term = new MemoryTerminal(130, 36);
+      const ctrl = new OrcTuiController(app, {
+        cwd: dir,
+        terminal: term,
+        autoSummaryOnFinish: false,
+      });
+      try {
+        void ctrl.run();
+        await ctrl.handleSubmit('$switch orchestrator');
+
+        // 1. Launch P-1 in background from Main Session and let Turn 1 complete
+        await ctrl.handleSubmit('$ship 修复交付门禁');
+        await app.backgroundTasks.waitForTasks(['P-1']);
+
+        // 2. Visit P-1 once so feedCacheBySessionId holds Turn 1, then return to Main Session
+        await ctrl.handleSubmit('$task use P-1');
+        term.sendInput('\x18');
+
+        // 3. Dispatch follow-up from Main Session; Turn 2 persists to SQLite, then pauses inside LLM distillation
+        await ctrl.handleSubmit('$task reply P-1 把 259c5ac 也推送到 origin/main');
+        await waitFor(() => distillStarted);
+
+        const p1 = app.planner.getTask('P-1');
+        // Verify SQLite already has the Turn 2 assistant reply while activeJobs STILL holds the finished job
+        const storedMsgs = app.chat.listMessages(p1.orchestratorSessionId);
+        expect(storedMsgs.some((m) => m.role === 'assistant' && m.content.includes('已核对并同步'))).toBe(
+          true,
+        );
+        const liveView = app.backgroundTasks.getLiveView(p1.id);
+        expect(liveView).toBeDefined();
+        expect(liveView!.stream.status).toBe('done');
+
+        // 4. Enter P-1 right inside the post-turn distillation window (the exact P-32 case!)
+        await ctrl.handleSubmit('$task use P-1');
+        const enteredPlain = feedText(ctrl);
+
+        // User prompt and assistant reply must each appear ONCE — never duplicated!
+        const userMatches = enteredPlain.match(/把 259c5ac 也推送到 origin\/main/gu) ?? [];
+        const replyMatches = enteredPlain.match(/已核对并同步：259c5ac/gu) ?? [];
+        expect(userMatches).toHaveLength(1);
+        expect(replyMatches).toHaveLength(1);
+        // Upgraded in-place with richer live stream metadata (tool + real agent label, not plain assistant)
+        expect(enteredPlain).toContain('run_command');
+        expect(enteredPlain).toContain('native:openai@gpt-4o');
+        // Notice must NOT claim an active streaming Esc-pausable stream below
+        expect(enteredPlain).not.toContain('Live background stream attached below (Esc pauses');
+        expect(enteredPlain).toContain('整理人话汇报中…');
+
+        // 5. Complete distillation, round-trip to Main Session and back -> still single copy
+        distillGate.resolve(
+          JSON.stringify({
+            headline: '259c5ac 已在远端同步，P-1 已完结',
+            conclusion: '远端已同步，任务完结。',
+            outputs: [],
+            nextStep: '',
+            quickActions: [],
+          }),
+        );
+        await app.backgroundTasks.waitForTasks(['P-1']);
+        term.sendInput('\x18');
+        await ctrl.handleSubmit('$task use P-1');
+        const reenteredPlain = feedText(ctrl);
+        expect(reenteredPlain.match(/把 259c5ac 也推送到 origin\/main/gu) ?? []).toHaveLength(1);
+        expect(reenteredPlain.match(/已核对并同步：259c5ac/gu) ?? []).toHaveLength(1);
+      } finally {
+        ctrl.stop();
+      }
+    } finally {
+      await app.close();
+    }
   });
 });

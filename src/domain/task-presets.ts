@@ -217,6 +217,24 @@ export function formatTaskPresetBadge(
   return preset;
 }
 
+/**
+ * Compact, self-contained delivery wrap-up protocol shared by Orchestrator sessions
+ * and mutating task launch presets (`$ship`, `$fix`, `$shape`, `$epic`; omitted for
+ * read-only `$research` and plain chat). Converges routine multi-round wrap-up drips
+ * (`commit/merge` -> `scan/push` -> concurrent-commit cleanup) into a single read-only
+ * audit and one explicit end-to-end confirmation.
+ */
+export function buildDeliveryWrapupProtocolLines(): readonly string[] {
+  return [
+    '- **Delivery Wrap-up Protocol (single-round confirmation, no serial drip)**:',
+    '  - Distinguish local build/test pass from actual delivery. If workspace code changes remain uncommitted, unmerged, unpushed, or awaiting local rebuild/reload/deploy, do **NOT** call `orch_complete_task` — finish the turn in `verifying` (`orch_complete_task` enforces a Git delivery gate and demotes premature completions back to `verifying` unless `force: true` is passed after explicit confirmation).',
+    '  - **Audit once read-only before asking**: Inspect every touched repo/worktree in one read-only pass — dirty/untracked files (explicitly flag junk/symlinks to exclude), target default branch state, remote sync status, available read-only secret-scan pre-check (e.g. `grepom scan` when pushing is planned), local rebuild/install/reload activation steps, worktree/temp-branch cleanup, and release/deploy/migration signals.',
+    '  - **Bundle the full routine chain into ONE explicit choice**: Never split `commit + merge + build/cleanup` and `scan + push` across separate turns. Put the complete end-to-end delivery chain inside `- [1] (推荐)` and enumerate every gated step explicitly so one selection grants clear authorization without hidden scope creep (e.g. commit excluding junk → merge into default branch → rebuild/reload & remove clean worktree/temp branch → secret-scan & push to `origin/<default>`), paired with narrower fallbacks (`- [2]` local commit/merge/build without push, `- [3]` commit to task branch only). Keep optional high-risk external actions (tag/release, deploy, prod DB migration) as separate numbered options for multi-select (e.g. `$do 1,3`).',
+    '  - **Execute end-to-end and close once confirmed**: Run all approved steps (with secret scan before push), verify clean state, then call `orch_complete_task` with concrete `verificationSummary`.',
+    '  - **Concurrent-task isolation**: If an unrelated commit from another parallel task appears on the default branch, push ONLY this task’s authorized commit(s) via exact refspec (e.g. `git push origin <sha>:refs/heads/<default>`), note the foreign commit in one informational line, and do **NOT** propose pushing another task’s commit as a follow-up option. Once this task’s own delivery is closed, call `orch_complete_task` (pass `force: true` with an explicit reason if only an unrelated foreign commit remains unpushed).',
+  ];
+}
+
 export function buildTaskPresetSystemDirective(
   task: Pick<Task, 'code' | 'status' | 'policy'>,
   ctx?: { readonly hasApprovedPlan?: boolean },
@@ -233,7 +251,7 @@ export function buildTaskPresetSystemDirective(
         '- Skip unnecessary discovery ceremonies, formal 4-section plans, and DAG splitting.',
         '- Do NOT ask redundant clarifying questions unless hit by a real blocker or destructive risk.',
         '- Inspect only the minimal relevant files, implement the focused change directly, and run the smallest meaningful verification check (or escalate via `orch_update_task_policy` only if real cross-module risk surfaces).',
-        '- **Delivery completion boundary**: passing local build/tests is NOT final completion if code changes remain uncommitted, unmerged, unpushed, or pending deployment/install awaiting user authorization. Only call `orch_complete_task` when the requested delivery is fully closed (or pure non-mutating work). Otherwise leave the task in `verifying` (do NOT call `orch_complete_task`), explicitly report the repo/branch/worktree & commit/deploy state, and list concrete next-step options (`- [1] (推荐) ...` / `- [2] ...`).',
+        '- **Delivery completion boundary**: passing local build/tests is NOT final completion if code changes remain uncommitted, unmerged, unpushed, or pending deployment/install awaiting user authorization. Only call `orch_complete_task` when the requested delivery is fully closed (or pure non-mutating work). Otherwise follow the **Delivery Wrap-up Protocol**: audit all touched repos/worktrees once read-only, leave the task in `verifying` (do NOT call `orch_complete_task`), and present the complete end-to-end delivery bundle in `- [1] (推荐)` (commit → merge → rebuild/clean worktree → secret-scan & push) with narrower fallbacks in `- [2]` / `- [3]` so wrap-up finishes in one confirmation.',
       ].join('\n');
 
     case 'shape':
@@ -251,7 +269,7 @@ export function buildTaskPresetSystemDirective(
       }
       return [
         `## Task Launch Preset: $shape (${task.code} · 意图已对齐)`,
-        '- Intent is aligned. Proceed with execution and verification according to the current task policy.',
+        '- Intent is aligned. Proceed with execution and verification according to the current task policy, then close via the single-round **Delivery Wrap-up Protocol** (never split routine commit/merge/cleanup and push across turns).',
       ].join('\n');
 
     case 'fix':
@@ -260,7 +278,7 @@ export function buildTaskPresetSystemDirective(
         '- This task was launched for **bug diagnosis and root-cause fixing**.',
         '- Phase 1 (`exploring`): Reproduce the failure or collect firsthand causal evidence from logs/tests/code BEFORE editing any files. Do not guess or patch symptoms blindly.',
         '- Phase 2 (`running`): Once root cause is proven, transition to `running`, apply the minimal root-cause fix, and check sibling call sites for the same defect class. Never weaken, skip, or delete failing assertions.',
-        '- Phase 3 (`verifying → completed`): Re-run the original reproduction and affected regression checks, then call `orch_complete_task` with concrete `verificationSummary` evidence (commands + results).',
+        '- Phase 3 (`verifying → completed`): Re-run the original reproduction and affected regression checks. If code changes still require commit, merge, rebuild, worktree cleanup, or push, follow the single-round **Delivery Wrap-up Protocol** in `verifying` (audit once read-only and bundle the full chain into `- [1] (推荐)` with narrower fallbacks); call `orch_complete_task` with concrete `verificationSummary` evidence once delivery is closed.',
       ].join('\n');
 
     case 'epic':
@@ -274,7 +292,7 @@ export function buildTaskPresetSystemDirective(
       }
       return [
         `## Task Launch Preset: $epic (${task.code} · 方案已批准)`,
-        '- Plan approval gate is cleared. Split into validated DAG subtasks (`orch_set_subtasks`), assign specialist roles/workers (`orch_assign_worker`), execute (`orch_run_task`), verify end-to-end, and close via `orch_complete_task` with concrete `verificationSummary`.',
+        '- Plan approval gate is cleared. Split into validated DAG subtasks (`orch_set_subtasks`), assign specialist roles/workers (`orch_assign_worker`), execute (`orch_run_task`), verify end-to-end, and close via the single-round **Delivery Wrap-up Protocol** before calling `orch_complete_task` with concrete `verificationSummary`.',
       ].join('\n');
 
     case 'research':

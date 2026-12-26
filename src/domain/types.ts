@@ -98,6 +98,7 @@ export {
 } from './task-state-machine.js';
 export {
   buildAcpTurnPhaseGateDirective,
+  buildDeliveryWrapupProtocolLines,
   buildTaskPresetSystemDirective,
   formatTaskPresetBadge,
   getLocalizedTaskPresetDescription,
