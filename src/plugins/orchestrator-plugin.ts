@@ -13,6 +13,7 @@ import {
   type SpecialistRoleId,
 } from '../domain/roles.js';
 import {
+  buildDeliveryWrapupProtocolLines,
   formatBinding,
   formatTaskPolicyCompact,
   parseBindingSpec,
@@ -72,6 +73,12 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     return `  - **${r.spec.name}** (\`${r.id}\`, ${tag}): ${r.spec.summary} → \`${r.effectiveLabel}\``;
   });
 
+  const liveTaskId = resolveLiveTaskId(ctx);
+  const liveTask = liveTaskId ? app.store.getTaskById(liveTaskId) : undefined;
+  const isReadonlyResearchTask = Boolean(
+    liveTask?.policy.preset === 'research' && liveTask.policy.phaseGate === 'readonly_only',
+  );
+
   const lines: string[] = [
     '## Orchestrator Mode (智者编排者 · 六角色专家调度)',
     'You are the Lead Orchestrator of `orc`. Speak like a calm, sharp sage:',
@@ -92,13 +99,12 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     '  2. Follow the task policy: for `planMode=none`, jump straight to execution; for `planMode=light`, outline concise steps/todos and run directly; for `planMode=formal`, write a 4-section plan (`orch_save_plan`), align tradeoffs with the user, and approve (`orch_approve_plan`) before entering `running`.',
     '  3. For `executionMode=dag`, split into subtasks (`orch_set_subtasks`), assign roles (`role:explorer`, `role:oracle`, `role:designer`, `role:fixer`) or explicit `harness:id@model` (`orch_assign_worker`), and run (`orch_run_task` / `orch_run_subtask`). For `executionMode=direct`, execute or delegate directly without unnecessary DAG splitting.',
     '  4. Advance lifecycle explicitly (`orch_transition_task`) and close verified work via `orch_complete_task` (strict verification requires concrete `verificationSummary`). **Always persist breakpoints** (`orch_save_checkpoint`) at major milestones.',
-    '- **Delivery completion discipline**: Distinguish local verification from actual delivery. If workspace code changes remain uncommitted, unmerged, unpushed, or awaiting user-authorized deployment/install, do **NOT** call `orch_complete_task` — finish the turn in `verifying`, state the exact repo/branch/worktree & commit/deploy status, and present concrete next-step options (`- [1] (推荐) ...` / `- [2] ...`). `orch_complete_task` enforces a Git delivery gate and will demote premature completions back to `verifying` unless `force: true` is explicitly passed after user confirmation.',
+    ...(!isReadonlyResearchTask ? buildDeliveryWrapupProtocolLines() : []),
     '- Ask the user only for real decisions, tradeoffs, formal plan approval, or risky/irreversible actions.',
     '- **Non-interactive CLI discipline (background & subtask turns)**: Background tasks and subtasks have NO human attached to a terminal even if an ACP runner allocates a PTY. Always pass explicit non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for every CLI command that could prompt for `[y/N]` confirmation, password, or pager — never launch a command that blocks waiting on stdin.',
   ];
 
   // Auto-inject active task breakpoint snapshot when resuming or working inside a task
-  const liveTaskId = resolveLiveTaskId(ctx);
   if (liveTaskId) {
     try {
       const snap = app.checkpoints.buildResumeSnapshot(liveTaskId);
@@ -748,7 +754,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                           pendingItems: r.pendingItems,
                         })),
                       guidance:
-                        'Local edits are still uncommitted, unmerged, or unpushed. Keep the task in verifying, report the exact Git/deployment state to the user, and offer concrete next-step options (- [1] ... / - [2] ...). Only pass force=true if the user explicitly asked to close without committing/pushing.',
+                        'Local edits are still uncommitted, unmerged, or unpushed. Keep the task in verifying, audit all remaining wrap-up steps once read-only, and present ONE complete end-to-end delivery option (- [1] (推荐) covering commit → merge → rebuild/worktree cleanup → secret-scan & push) plus narrower fallbacks (- [2] ...). Only pass force=true if the user explicitly asked to close without committing/pushing, OR if this task’s own commits are already delivered and the only remaining ahead commit belongs to an unrelated concurrent task (state that reason explicitly).',
                     },
                     null,
                     2,

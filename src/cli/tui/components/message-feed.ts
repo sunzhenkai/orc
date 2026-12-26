@@ -164,6 +164,22 @@ function isTransientNavNotice(item: FeedItem): boolean {
   return item.kind === 'notice' && Boolean(item.transient && item.dedupKey?.startsWith('nav:'));
 }
 
+function doesPersistedAssistantMatchLiveStream(
+  persistedText: string,
+  stream: BackgroundTaskLiveStream,
+): boolean {
+  if (stream.status === 'streaming') return false;
+  const trimmedPersisted = persistedText.trim();
+  const trimmedLive = stream.text.trim();
+  if (trimmedLive.length > 0 && trimmedPersisted === trimmedLive) {
+    return true;
+  }
+  return (
+    (stream.status === 'cancelled' || stream.status === 'error') &&
+    trimmedPersisted.startsWith('[中断前进度')
+  );
+}
+
 function formatCompactJson(value: unknown, maxLen = 120): string {
   if (value === undefined || value === null) return '';
   try {
@@ -262,7 +278,8 @@ export class MessageFeedComponent implements Component {
 
   /**
    * Attaches a live background task view to the feed without duplicating the
-   * user message if ChatService has already persisted it as the latest row.
+   * user message (or an already-persisted finished user+assistant pair during
+   * post-turn handoff finalization) if ChatService has already stored it.
    */
   attachBackgroundLiveView(
     liveView: BackgroundTaskLiveView,
@@ -274,8 +291,29 @@ export class MessageFeedComponent implements Component {
     );
     if (existing) return existing;
 
+    const buildLiveAssistantItem = (id: string): AssistantFeedItem => ({
+      kind: 'assistant',
+      id,
+      agentLabel: liveView.stream.agentLabel,
+      thinking: liveView.stream.thinking,
+      text: liveView.stream.text,
+      tools: liveView.stream.tools,
+      transitionNotes: liveView.stream.transitionNotes,
+      planEntries: liveView.stream.planEntries,
+      warnings: liveView.stream.warnings,
+      livenessNote: liveView.stream.livenessNote,
+      suspectedStuck: liveView.stream.suspectedStuck,
+      ...(liveView.stream.tokens !== undefined ? { tokens: liveView.stream.tokens } : {}),
+      ...(liveView.stream.durationMs !== undefined ? { durationMs: liveView.stream.durationMs } : {}),
+      ...(liveView.stream.errorMessage ? { errorMessage: liveView.stream.errorMessage } : {}),
+      status: liveView.stream.status,
+      liveSource: liveView.stream,
+    });
+
     let alreadyHasUser = false;
     if (!options?.forceUserMessage) {
+      const liveUserText = liveView.userInput.trim();
+      let lastIdx = -1;
       for (let i = this.items.length - 1; i >= 0; i -= 1) {
         const item = this.items[i]!;
         if (item.kind === 'notice') {
@@ -284,14 +322,45 @@ export class MessageFeedComponent implements Component {
           }
           break;
         }
-        if (
-          item.kind === 'user' &&
-          !isForeignTaskUserItem(item) &&
-          item.text.trim() === liveView.userInput.trim()
-        ) {
-          alreadyHasUser = true;
-        }
+        lastIdx = i;
         break;
+      }
+
+      const lastItem = lastIdx >= 0 ? this.items[lastIdx] : undefined;
+      if (
+        lastItem?.kind === 'user' &&
+        !isForeignTaskUserItem(lastItem) &&
+        lastItem.text.trim() === liveUserText
+      ) {
+        alreadyHasUser = true;
+      } else if (
+        lastItem?.kind === 'assistant' &&
+        !lastItem.liveSource &&
+        doesPersistedAssistantMatchLiveStream(lastItem.text, liveView.stream)
+      ) {
+        let prevIdx = -1;
+        for (let j = lastIdx - 1; j >= 0; j -= 1) {
+          const prev = this.items[j]!;
+          if (prev.kind === 'notice') {
+            if (isTransientNavNotice(prev)) {
+              continue;
+            }
+            break;
+          }
+          prevIdx = j;
+          break;
+        }
+        const prevItem = prevIdx >= 0 ? this.items[prevIdx] : undefined;
+        const userMatches =
+          !liveUserText ||
+          (prevItem?.kind === 'user' &&
+            !isForeignTaskUserItem(prevItem) &&
+            prevItem.text.trim() === liveUserText);
+        if (userMatches) {
+          const upgraded = buildLiveAssistantItem(lastItem.id);
+          this.items[lastIdx] = upgraded;
+          return upgraded;
+        }
       }
     }
     if (!alreadyHasUser && liveView.userInput.trim()) {
@@ -303,21 +372,7 @@ export class MessageFeedComponent implements Component {
       );
     }
 
-    const item: AssistantFeedItem = {
-      kind: 'assistant',
-      id: this.nextId('bgast'),
-      agentLabel: liveView.stream.agentLabel,
-      thinking: liveView.stream.thinking,
-      text: liveView.stream.text,
-      tools: liveView.stream.tools,
-      transitionNotes: liveView.stream.transitionNotes,
-      planEntries: liveView.stream.planEntries,
-      warnings: liveView.stream.warnings,
-      livenessNote: liveView.stream.livenessNote,
-      suspectedStuck: liveView.stream.suspectedStuck,
-      status: liveView.stream.status,
-      liveSource: liveView.stream,
-    };
+    const item = buildLiveAssistantItem(this.nextId('bgast'));
     this.items.push(item);
     return item;
   }
@@ -512,10 +567,7 @@ export class MessageFeedComponent implements Component {
       const nextMsg = messages[startIdx];
       if (
         nextMsg?.role === 'assistant' &&
-        lastItem.liveSource.status !== 'streaming' &&
-        (lastItem.liveSource.text.trim() === nextMsg.content.trim() ||
-          ((lastItem.liveSource.status === 'cancelled' || lastItem.liveSource.status === 'error') &&
-            nextMsg.content.startsWith('[中断前进度')))
+        doesPersistedAssistantMatchLiveStream(nextMsg.content, lastItem.liveSource)
       ) {
         startIdx += 1;
       }

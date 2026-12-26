@@ -232,6 +232,8 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string | un
   }
 }
 
+const WORKTREE_CONTAINER_SEGMENTS = new Set(['worktrees', '.worktrees']);
+
 async function resolveExistingDirForPath(targetPath: string): Promise<string | undefined> {
   let cursor = path.resolve(targetPath);
   for (let i = 0; i < 6; i += 1) {
@@ -245,6 +247,20 @@ async function resolveExistingDirForPath(targetPath: string): Promise<string | u
     }
   }
   return undefined;
+}
+
+function crossesDeletedWorktreeContainer(
+  canonicalRoot: string,
+  existingDir: string,
+  absPath: string,
+): boolean {
+  // Only guard when at least one parent directory of `absPath` no longer exists (e.g. a cleaned
+  // linked worktree), never when merely a leaf file was deleted inside an existing directory.
+  if (path.resolve(existingDir) === path.resolve(path.dirname(absPath))) return false;
+  const rel = path.relative(canonicalRoot, absPath);
+  if (!rel || rel.startsWith('..')) return false;
+  const segments = rel.split(/[\\/]/u);
+  return segments.some((seg) => WORKTREE_CONTAINER_SEGMENTS.has(seg));
 }
 
 async function resolveDefaultBranch(repoRoot: string): Promise<string | undefined> {
@@ -408,6 +424,9 @@ export async function inspectGitDeliveryState(options: {
     const enclosing = await findEnclosingGitRoot(existingDir);
     if (!enclosing) continue;
     const canonicalRoot = path.resolve(enclosing);
+    if (crossesDeletedWorktreeContainer(canonicalRoot, existingDir, absPath)) {
+      continue;
+    }
     if (!repoFilesMap.has(canonicalRoot)) {
       if (repoFilesMap.size >= MAX_REPOS_TO_INSPECT) continue;
       repoFilesMap.set(canonicalRoot, []);
@@ -461,19 +480,39 @@ export function buildGitDeliveryQuickActions(
     (r) => r.isWorktree || r.pendingItems.includes('unmerged_branch'),
   );
   const hasUnpushed = pending.some((r) => r.pendingItems.includes('unpushed_commits'));
+  const hasRemote = pending.some((r) => r.hasRemote);
+  const defaultBranchLabel = primary.defaultBranch ?? '主分支';
 
   const actions: TaskQuickAction[] = [];
 
   if (hasUncommitted) {
     if (hasWorktreeOrUnmerged) {
-      actions.push({
-        id: String(actions.length + 1),
-        label: '提交并合入主分支',
-        kind: 'reply',
-        prompt: `将 ${targetDesc} 的未提交改动 commit 并合入主分支，同时确认是否需要构建/清理 worktree。`,
-        description: `提交 ${primary.repoName} 改动并合入 ${primary.defaultBranch ?? '主分支'}`,
-        recommended: true,
-      });
+      if (hasRemote) {
+        actions.push({
+          id: String(actions.length + 1),
+          label: '提交、合入并推送',
+          kind: 'reply',
+          prompt: `将 ${targetDesc} 的未提交改动按范围 commit（排除无关文件），合入 ${defaultBranchLabel}${primary.isWorktree ? '，按需构建并清理对应 worktree 与临时分支' : ''}，经密钥扫描后推送到远端。`,
+          description: `一次完成提交、合入 ${defaultBranchLabel}${primary.isWorktree ? '/清 worktree' : ''} 与推送`,
+          recommended: true,
+        });
+        actions.push({
+          id: String(actions.length + 1),
+          label: '仅本地提交合入',
+          kind: 'reply',
+          prompt: `将 ${targetDesc} 的未提交改动 commit 并合入 ${defaultBranchLabel}${primary.isWorktree ? '，按需构建并清理对应 worktree' : ''}，暂不推送远端。`,
+          description: `本地提交并合入 ${defaultBranchLabel}，暂不推送`,
+        });
+      } else {
+        actions.push({
+          id: String(actions.length + 1),
+          label: '提交并合入主分支',
+          kind: 'reply',
+          prompt: `将 ${targetDesc} 的未提交改动 commit 并合入 ${defaultBranchLabel}${primary.isWorktree ? '，按需构建并清理对应 worktree 与临时分支' : ''}。`,
+          description: `提交 ${primary.repoName} 改动并合入 ${defaultBranchLabel}`,
+          recommended: true,
+        });
+      }
       actions.push({
         id: String(actions.length + 1),
         label: '仅本地 commit',
@@ -481,12 +520,12 @@ export function buildGitDeliveryQuickActions(
         prompt: `仅将 ${targetDesc} 当前改动执行本地 commit，暂不合并或推送。`,
         description: '仅提交到当前分支，不合并也不推送',
       });
-    } else {
+    } else if (hasRemote) {
       actions.push({
         id: String(actions.length + 1),
         label: '提交并推送改动',
         kind: 'reply',
-        prompt: `将 ${targetDesc} 当前未提交的改动执行 commit 并推送到远端，再汇报最新状态。`,
+        prompt: `将 ${targetDesc} 当前未提交的改动执行 commit，经密钥扫描后推送到远端，再汇报最新状态。`,
         description: `提交并推送 ${primary.repoName} 的本地改动`,
         recommended: true,
       });
@@ -496,6 +535,15 @@ export function buildGitDeliveryQuickActions(
         kind: 'reply',
         prompt: `仅将 ${targetDesc} 当前未提交的改动执行本地 commit，暂不推送远端。`,
         description: '仅提交到本地分支，暂不推送',
+      });
+    } else {
+      actions.push({
+        id: String(actions.length + 1),
+        label: '仅本地 commit',
+        kind: 'reply',
+        prompt: `将 ${targetDesc} 当前未提交的改动执行本地 commit。`,
+        description: '提交到本地分支',
+        recommended: true,
       });
     }
     actions.push({
@@ -509,14 +557,33 @@ export function buildGitDeliveryQuickActions(
   }
 
   if (hasWorktreeOrUnmerged) {
-    actions.push({
-      id: String(actions.length + 1),
-      label: '合入主分支',
-      kind: 'reply',
-      prompt: `将 ${targetDesc} 的已提交改动合入 ${primary.defaultBranch ?? '主分支'}${primary.isWorktree ? '，并清理对应 worktree' : ''}。`,
-      description: `合入 ${primary.defaultBranch ?? '主分支'}`,
-      recommended: true,
-    });
+    if (hasRemote) {
+      actions.push({
+        id: String(actions.length + 1),
+        label: '合入主分支并推送',
+        kind: 'reply',
+        prompt: `将 ${targetDesc} 的已提交改动合入 ${defaultBranchLabel}${primary.isWorktree ? '，按需构建并清理对应 worktree 与临时分支' : ''}，经密钥扫描后推送到远端。`,
+        description: `合入 ${defaultBranchLabel} 并推送远端`,
+        recommended: true,
+      });
+      actions.push({
+        id: String(actions.length + 1),
+        label: '仅本地合入主分支',
+        kind: 'reply',
+        prompt: `将 ${targetDesc} 的已提交改动合入 ${defaultBranchLabel}${primary.isWorktree ? '，并清理对应 worktree' : ''}，暂不推送远端。`,
+        description: `仅合入本地 ${defaultBranchLabel}，暂不推送`,
+      });
+    } else {
+      actions.push({
+        id: String(actions.length + 1),
+        label: '合入主分支',
+        kind: 'reply',
+        prompt: `将 ${targetDesc} 的已提交改动合入 ${defaultBranchLabel}${primary.isWorktree ? '，并清理对应 worktree' : ''}。`,
+        description: `合入 ${defaultBranchLabel}`,
+        recommended: true,
+      });
+    }
+    return actions;
   }
 
   if (hasUnpushed) {
@@ -524,9 +591,9 @@ export function buildGitDeliveryQuickActions(
       id: String(actions.length + 1),
       label: '推送到远端',
       kind: 'reply',
-      prompt: `将 ${targetDesc} 领先远端的提交推送到远端，并确认同步状态。`,
+      prompt: `经密钥扫描后将 ${targetDesc} 领先远端的本任务提交推送到远端，并确认同步状态。`,
       description: `推送 ${primary.repoName} 本地提交至远端`,
-      ...(actions.length === 0 ? { recommended: true } : {}),
+      recommended: true,
     });
   }
 
