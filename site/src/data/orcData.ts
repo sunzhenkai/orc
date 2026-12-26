@@ -16,11 +16,9 @@ export interface TaskPresetInfo {
   readonly id: 'ship' | 'shape' | 'fix' | 'epic' | 'research';
   readonly cmd: string;
   readonly title: string;
-  readonly tier: 'simple' | 'medium' | 'complex';
-  readonly planMode: 'none' | 'light' | 'formal';
-  readonly executionMode: 'direct' | 'dag';
-  readonly verificationMode: 'quick' | 'strict';
+  readonly style: 'sage' | 'orchestrator';
   readonly phaseGate: 'none' | 'intent_confirm' | 'plan_approval' | 'readonly_only';
+  readonly verificationMode: 'quick' | 'strict';
   readonly gateLabel: string;
   readonly summary: string;
   readonly example: string;
@@ -52,7 +50,7 @@ export interface ReferenceTab {
 export const SITE_META = {
   brandZh: '司枢',
   brandEn: 'orc',
-  version: 'v0.1.0',
+  version: 'v0.2.0',
   domain: 'https://orc.wii.pub',
   repoUrl: 'https://github.com/sunzhenkai/orc',
   harnixUrl: 'https://github.com/sunzhenkai/harnix',
@@ -67,80 +65,90 @@ export function siteData(t: Translate) {
   const CORE_FEATURES: readonly CoreFeature[] = [
     {
       code: '01',
-      tag: 'MULTI-DOMAIN',
-      title: t('多域隔离工作区', 'Separate workspaces'),
-      summary: t('按项目分开目录、会话与任务。', 'Separate directories, sessions and tasks by project.'),
+      tag: 'THREE-LAYER MODEL',
+      title: t('Main → Session → Task 三层解耦', 'Main → Session → Task'),
+      summary: t(
+        '单一只读主会话做前台指挥，并发后台工作会话独立实施，清单按需升级 DAG。',
+        'Single read-only Main deck, concurrent WorkSessions, and checklist-to-DAG Tasks.',
+      ),
     },
     {
       code: '02',
-      tag: 'DUAL-TRACK',
-      title: t('对话与任务双轨流转', 'Chat to task'),
-      summary: t('把讨论转为任务，沿用已有上下文。', 'Turn a chat into a task with its context intact.'),
+      tag: 'ANTI-BLOCKING GUARD',
+      title: t('主会话四层防阻塞与写前拦截', 'Four-layer Main guard'),
+      summary: t(
+        '写操作零污染自动转入隔离 worktree 后台会话，超时/超步熔断或 Ctrl+J 一键转后台。',
+        'Pre-write offload to isolated worktrees, step/time budget fuse, and instant Ctrl+J offload.',
+      ),
     },
     {
       code: '03',
-      tag: 'NON-BLOCKING',
-      title: t('非阻塞并发后台任务', 'Background tasks'),
+      tag: '7-STATE WORKSESSION',
+      title: t('7 态精简状态机与按需 Worktree', '7-state sessions & worktrees'),
       summary: t(
-        '让多个任务同时运行，随时查看各自进度。',
-        'Run tasks in parallel and inspect each one.',
+        'active / waiting / paused / blocked / done / failed / cancelled 加正交软归档，编码预设自动隔离分支。',
+        'Clean 7-state machine with soft archive and on-demand Git worktrees for coding presets.',
       ),
     },
     {
       code: '04',
       tag: 'HETEROGENEOUS DAG',
-      title: t('异构多 Agent 子任务编排', 'Mixed agents'),
-      summary: t('为每个子任务选择合适的 Agent 和模型。', 'Choose an agent and model per subtask.'),
+      title: t('异构多 Agent 与合议庭编排', 'Mixed agents & Council'),
+      summary: t(
+        '为每个子任务和专家角色绑定不同 Agent 与模型，支持多席位并行 @council 共识。',
+        'Bind distinct harnesses and models per Task or specialist role, plus parallel @council verdicts.',
+      ),
     },
     {
       code: '05',
-      tag: 'HUMAN-IN-LOOP',
-      title: t('人机协同审批与随时接管', 'Approval and takeover'),
-      summary: t('审阅执行请求，或直接接管子任务。', 'Review requests or take over a subtask.'),
+      tag: 'SAFETY & HANDOFF',
+      title: t('高危拦截与结构化简报收件箱', 'DangerGuard & Session Inbox'),
+      summary: t(
+        '6 类高危命令强制逐次确认；后台会话结束生成人话简报，通过 Ctrl+N / $do 随时处置。',
+        'Per-call DangerGuard confirmation and persistent human-readable handoffs via Ctrl+N and $do.',
+      ),
     },
     {
       code: '06',
       tag: 'HARNIX ENGINE',
       title: t('基于 harnix，不重造运行时', 'Built on harnix'),
-      summary: t('复用已有的本地 Agent 和模型服务。', 'Use local agents and model providers.'),
+      summary: t(
+        '复用本机 ACP 编码 Agent 与模型目录，单点信号量限流，无阻塞渲染缓存。',
+        'Reuse local ACP coding agents and provider catalogs with centralized concurrency control.',
+      ),
     },
   ];
 
   const TASK_STATE_MAIN: readonly TaskStateNode[] = [
-    { id: 'draft', label: 'draft', display: t('草稿', 'Draft'), branch: 'main' },
-    { id: 'exploring', label: 'exploring', display: t('探查对齐', 'Explore'), branch: 'main' },
-    { id: 'planning', label: 'planning', display: t('起草方案', 'Plan'), branch: 'main' },
-    { id: 'plan_ready', label: 'plan_ready', display: t('待审方案', 'Review'), branch: 'main' },
-    { id: 'approved', label: 'approved', display: t('已批准', 'Approved'), branch: 'main' },
-    { id: 'running', label: 'running', display: t('执行中', 'Running'), branch: 'main' },
-    { id: 'verifying', label: 'verifying', display: t('验收中', 'Verify'), branch: 'main' },
-    { id: 'completed', label: 'completed', display: t('已完成', 'Completed'), branch: 'main' },
+    { id: 'active', label: 'active', display: t('执行中', 'Active'), branch: 'main' },
+    { id: 'waiting', label: 'waiting', display: t('待确认 / 验收', 'Waiting'), branch: 'main' },
+    { id: 'done', label: 'done', display: t('已完成', 'Done'), branch: 'main' },
   ];
 
   const TASK_STATE_SIDE: readonly TaskStateNode[] = [
     { id: 'paused', label: 'paused', display: t('已暂停', 'Paused'), branch: 'side' },
-    { id: 'blocked', label: 'blocked', display: t('阻塞', 'Blocked'), branch: 'side' },
+    { id: 'blocked', label: 'blocked', display: t('受阻', 'Blocked'), branch: 'side' },
     { id: 'failed', label: 'failed', display: t('失败', 'Failed'), branch: 'side' },
     { id: 'cancelled', label: 'cancelled', display: t('已取消', 'Cancelled'), branch: 'side' },
   ];
 
   const POLICY_AXES = [
     {
-      name: 'planMode',
-      display: t('规划深度', 'Planning'),
-      values: ['none', 'light', 'formal'],
+      name: 'style',
+      display: t('执行风格', 'Style'),
+      values: ['sage', 'orchestrator'],
       desc: t(
-        '按任务确定性选择直出执行、轻量步骤树，或 4 段式结构化方案审批。',
-        'Start directly, outline steps or review a four-part plan.',
+        'Sage 自适应端到端交付，或 Orchestrator 透明分步规划与多专家 DAG 调度。',
+        'Adaptive end-to-end Sage delivery or transparent step-by-step Orchestrator DAG.',
       ),
     },
     {
-      name: 'executionMode',
-      display: t('执行拓扑', 'Execution'),
-      values: ['direct', 'dag'],
+      name: 'phaseGate',
+      display: t('写门禁阶段', 'Phase gate'),
+      values: ['none', 'intent_confirm', 'plan_approval', 'readonly_only'],
       desc: t(
-        '单线直接实施与委派，或拆分为多子任务有向无环图（DAG）并行调度。',
-        'Run directly or schedule subtasks by dependency.',
+        '按确定性选择直接实施、先只读对齐意图、先批 4 段正式方案，或全程只读零副作用。',
+        'Direct writes, read-only intent alignment, four-part plan approval, or strict read-only.',
       ),
     },
     {
@@ -148,8 +156,8 @@ export function siteData(t: Translate) {
       display: t('验收强度', 'Verification'),
       values: ['quick', 'strict'],
       desc: t(
-        '轻量定向复核或要求 concrete 验证摘要与完整回归通过才可关闭。',
-        'Choose a focused check or full regression testing.',
+        '轻量定向复核，或要求实跑回归与完整验证摘要（含 Git 交付门禁）后方可完结。',
+        'Focused check or strict verification summary with Git delivery gate before closing.',
       ),
     },
   ] as const;
@@ -159,107 +167,88 @@ export function siteData(t: Translate) {
       id: 'ship',
       cmd: '$ship',
       title: t('快交付', 'Ship'),
-      tier: 'simple',
-      planMode: 'none',
-      executionMode: 'direct',
-      verificationMode: 'quick',
+      style: 'sage',
       phaseGate: 'none',
-      gateLabel: t('无写门禁 · 直接实施', 'Direct execution'),
+      verificationMode: 'quick',
+      gateLabel: t('自动 Worktree · 直接实施', 'Auto worktree · direct execution'),
       summary: t(
-        '需求清晰、边界明确的轻量任务：跳过多余仪式，直接读最小代码、实施改动、做定向检查并快速收口。',
-        'Implement a small, well-defined change.',
+        '需求清晰、边界明确的交付会话：自动分配隔离分支 worktree，跳过多余仪式，直接实施、定向验证并收口。',
+        'Implement a clear change inside an isolated worktree with quick verification.',
       ),
       example: t('$ship 为 CLI 增加 --version 参数并补单测', '$ship Add a --version flag and a test'),
-      activeStates: ['draft', 'running', 'verifying', 'completed'],
+      activeStates: ['active', 'waiting', 'done'],
     },
     {
       id: 'shape',
       cmd: '$shape',
       title: t('先对齐', 'Shape'),
-      tier: 'medium',
-      planMode: 'light',
-      executionMode: 'direct',
-      verificationMode: 'strict',
+      style: 'sage',
       phaseGate: 'intent_confirm',
-      gateLabel: t('写门禁锁定 · 待意图拍板', 'Confirm intent first'),
+      verificationMode: 'strict',
+      gateLabel: t('写门禁锁定 · 待意图拍板', 'Confirm intent before writes'),
       summary: t(
-        '方案与边界尚未敲定：首轮仅允许只读摸底，先呈现一手现状与 2–3 个清晰选项，等你拍板后再解锁实施。',
-        'Agree on intent before making changes.',
+        '方案与边界尚未敲定：首轮机械禁写，先呈现一手代码现状与 2–3 个清晰选项，等你拍板后再解锁实施。',
+        'Inspect read-only and align on options before unlocking workspace writes.',
       ),
-      example: t('$shape 为 orc 创建官网并在见独新增产品页', '$shape Design a homepage for orc'),
-      activeStates: ['draft', 'exploring', 'running', 'verifying', 'completed'],
-      gatedStates: ['exploring'],
+      example: t('$shape 设计多租户配额告警方案', '$shape Design multi-tenant quota alerts'),
+      activeStates: ['active', 'waiting', 'done'],
+      gatedStates: ['active'],
     },
     {
       id: 'fix',
       cmd: '$fix',
       title: t('查因修复', 'Fix'),
-      tier: 'medium',
-      planMode: 'light',
-      executionMode: 'direct',
-      verificationMode: 'strict',
+      style: 'sage',
       phaseGate: 'none',
-      gateLabel: t('先复现证据 · 严格回归', 'Reproduce first and verify strictly'),
+      verificationMode: 'strict',
+      gateLabel: t('隔离 Worktree · 根因证据与严格回归', 'Isolated worktree · strict regression'),
       summary: t(
-        'Bug、报错或行为异常：强制先复现拿一手根因证据，再做最小根因修复，并通过严格回归测试闭环。',
-        'Reproduce the issue and check for regressions.',
+        'Bug、报错或性能退化：强制先复现拿一手根因证据，在隔离 worktree 内做最小修复并通过严格回归测试闭环。',
+        'Reproduce the issue first, apply a minimal fix in a worktree, and verify strictly.',
       ),
       example: t(
-        '$fix 修复后台任务并发审批时权限弹窗丢失',
-        '$fix Restore missing approval prompts for concurrent tasks',
+        '$fix 修复并发审批弹窗竞态丢失',
+        '$fix Resolve concurrent approval overlay race',
       ),
-      activeStates: ['draft', 'exploring', 'running', 'verifying', 'completed'],
+      activeStates: ['active', 'waiting', 'done'],
     },
     {
       id: 'epic',
       cmd: '$epic',
       title: t('重编排', 'Epic'),
-      tier: 'complex',
-      planMode: 'formal',
-      executionMode: 'dag',
-      verificationMode: 'strict',
+      style: 'orchestrator',
       phaseGate: 'plan_approval',
-      gateLabel: t('写门禁锁定 · 待 4 段方案批准', 'Approve the four-part plan first'),
+      verificationMode: 'strict',
+      gateLabel: t('写门禁锁定 · 待 4 段方案批准', 'Approve 4-section plan first'),
       summary: t(
         '跨模块重构或大型特性：先只读探查产出 4 段正式方案（Ctrl+P 审阅），批准后拆 DAG 派发多专家并行执行。',
-        'Review a plan and parallelize dependent work.',
+        'Draft and approve a four-part plan, then run dependent DAG tasks across specialist agents.',
       ),
       example: t(
-        '$epic 落地多租户权限体系并迁移既有数据表',
-        '$epic Implement tenant permissions and migrate existing tables',
+        '$epic 落地三层会话架构并无损迁移 SQLite v12',
+        '$epic Refactor to three-layer sessions and migrate SQLite v12',
       ),
-      activeStates: [
-        'draft',
-        'exploring',
-        'planning',
-        'plan_ready',
-        'approved',
-        'running',
-        'verifying',
-        'completed',
-      ],
-      gatedStates: ['exploring', 'planning', 'plan_ready'],
+      activeStates: ['active', 'waiting', 'done'],
+      gatedStates: ['active', 'waiting'],
     },
     {
       id: 'research',
       cmd: '$research',
       title: t('只读调研', 'Research'),
-      tier: 'simple',
-      planMode: 'none',
-      executionMode: 'direct',
-      verificationMode: 'quick',
+      style: 'sage',
       phaseGate: 'readonly_only',
-      gateLabel: t('全程只读锁定 · 零写副作用', 'Read only'),
+      verificationMode: 'quick',
+      gateLabel: t('全程只读 · 跳过 Worktree', 'Read-only · no worktree overhead'),
       summary: t(
-        '源码摸底、架构比选或技术调研：全程机械禁写工作区，在后台收集一手证据并输出结构化结论简报。',
-        'Compare options without writing files.',
+        '源码摸底、架构比选或技术调研：全程机械禁写工作区且不创建多余 worktree，在后台产出结构化结论简报。',
+        'Investigate code and compare options read-only without mutating files or creating a worktree.',
       ),
       example: t(
         '$research 对比 WAL SQLite 与嵌入式 KV 在本地状态存储的取舍',
         '$research Compare SQLite WAL with an embedded KV store',
       ),
-      activeStates: ['draft', 'exploring', 'verifying', 'completed'],
-      gatedStates: ['exploring'],
+      activeStates: ['active', 'waiting', 'done'],
+      gatedStates: ['active'],
     },
   ];
 
@@ -269,7 +258,7 @@ export function siteData(t: Translate) {
       handle: '@orchestrator',
       name: t('编排者', 'Orchestrator'),
       access: t('工作区读写', 'Read and write'),
-      summary: t('分配子任务，跟踪执行并验收结果。', 'Plan, delegate and verify work.'),
+      summary: t('拆解任务、协调专家并验收结果。', 'Plan, delegate and verify work.'),
       sampleBinding: 'native:anthropic@claude-opus-4',
     },
     {
@@ -322,29 +311,43 @@ export function siteData(t: Translate) {
       id: 'shortcuts',
       label: t('键盘快捷键', 'Shortcuts'),
       subtitle: t(
-        'Mission Deck TUI 高频按键（@mariozechner/pi-tui 差分渲染，保留原生滚屏历史）',
-        'Mission Deck',
+        'Mission Deck TUI 高频按键（零 SQLite 帧缓存渲染，保留原生滚屏历史）',
+        'Mission Deck shortcuts',
       ),
       items: [
         {
+          key: 'Ctrl+J',
+          desc: t(
+            '将当前正在运行的主会话轮次立刻转入后台 WorkSession，释放主会话继续对话',
+            'Offload the active Main turn into a background WorkSession immediately',
+          ),
+        },
+        {
           key: 'Ctrl+K',
           desc: t(
-            '切换工作模式：Chat（对话）/ Orchestrator（编排）/ Sage（智者）',
-            'Switch between Chat, Orchestrator and Sage',
+            '切换新建 WorkSession 的默认执行风格：Sage（自适应） / Orchestrator（显式编排）',
+            'Switch default WorkSession style (Sage vs Orchestrator)',
           ),
         },
         {
           key: 'Ctrl+T / Ctrl+R',
           desc: t(
-            '显隐或聚焦右侧任务边栏（↑↓/数字键切任务、p 暂停、a 归档、v 看方案）',
-            'Toggle or focus the task sidebar',
+            '显隐或聚焦右侧 Sessions 边栏（置顶 MAIN 行 + 全部 S-n 会话：↵ 打开、r 续跑、p 暂停、a 归档、u 回主会话）',
+            'Toggle or focus the unified Sessions sidebar',
+          ),
+        },
+        {
+          key: 'Ctrl+N / Ctrl+X',
+          desc: t(
+            'Ctrl+N 打开结构化简报收件箱快捷处置；Ctrl+X 从任意工作会话一键返回主会话',
+            'Open Session Inbox (Ctrl+N) or return to Main (Ctrl+X)',
           ),
         },
         {
           key: 'Ctrl+B',
           desc: t(
-            '打开交互式 Mission Board（1.Tasks / 2.Todos / 3.Workers / 4.Archive）',
-            'Open Mission Board',
+            '打开交互式 3 标签 Mission Board（1.Sessions / 2.Tasks / 3.Archive）',
+            'Open the 3-tab Mission Board (Sessions / Tasks / Archive)',
           ),
         },
         {
@@ -352,28 +355,14 @@ export function siteData(t: Translate) {
           desc: t('切换活动 Agent（含预设与 ACP 一键同步）或模型与推理强度', 'Choose an agent or model'),
         },
         {
-          key: 'Ctrl+P',
-          desc: t('打开 4 段式结构化方案审阅面板（[A] 批准 / [R] 修订）', 'Review a four-part plan'),
+          key: 'Ctrl+P / Ctrl+O',
+          desc: t('Ctrl+P 审阅 4 段方案（[A] 批准 / [R] 修订）；Ctrl+O 展开或折叠思考/工具/任务树', 'Review plans (Ctrl+P) or toggle details (Ctrl+O)'),
         },
         {
-          key: 'Ctrl+O',
+          key: 'Shift+Tab · $ / @ !',
           desc: t(
-            '展开或折叠思考块、工具卡片、命令输出与多级 Todo 步骤树',
-            'Expand or collapse reasoning, tools and output',
-          ),
-        },
-        {
-          key: 'Shift+Tab',
-          desc: t(
-            '按序轮换已保存的「Agent + Model + Effort」快捷预设组合',
-            'Cycle through saved agent presets',
-          ),
-        },
-        {
-          key: '$ / @ !',
-          desc: t(
-            '$ 命令补全 · / 通用 Skill 补全 · @角色/@文件路径 · !/!! 本地 Shell 执行',
-            'Complete commands, skills and mentions or run shell commands',
+            'Shift+Tab 轮换预设 · $ 命令补全 · / Skill 补全 · @角色/@文件 · !/!! 本地 Shell',
+            'Cycle presets, complete commands/skills/mentions, or run local shell',
           ),
         },
       ],
@@ -381,56 +370,62 @@ export function siteData(t: Translate) {
     {
       id: 'commands',
       label: t('内置 $ 命令', 'Commands'),
-      subtitle: t('模式感知命令系统，支持在主控台与任务收件箱中直接调度', 'Interactive commands'),
+      subtitle: t('三层架构统一命令，在主会话与简报收件箱中直接调度', 'Interactive commands'),
       items: [
+        {
+          key: '$main [show|think|style|agent]',
+          desc: t(
+            '查看或调整主会话推理强度（默认 low）、默认工作会话风格与专属主会话 Agent',
+            'Configure single-active Main effort, default session style, and Main agent',
+          ),
+        },
+        {
+          key: '$bg [--preset ...] [--style ...] <prompt>',
+          desc: t(
+            '直接派发非阻塞后台 WorkSession，或无参数执行将当前主会话轮次转入后台',
+            'Dispatch a background WorkSession or offload the running Main turn',
+          ),
+        },
         {
           key: '$ship · $shape · $fix · $epic · $research',
           desc: t(
-            '五大意图/复杂度预设，任意模式下均以非阻塞后台任务派发',
-            'Start a background task with a preset',
+            '五大启动预设：按需分配 Git worktree 与只读/方案门禁，全部非阻塞后台运行',
+            'Launch preset background WorkSessions with right-sized gates and worktrees',
           ),
         },
         {
-          key: '$domain [list|use|new]',
-          desc: t('管理并切换隔离的业务领域空间（如 personal / work）', 'Manage isolated workspaces'),
-        },
-        {
-          key: '$promote',
+          key: '$session [list|use|new|run|pause|resume|archive]',
           desc: t(
-            '将当前自由对话无损升格为受状态机管控的结构化任务',
-            'Turn the current chat into a task',
+            '全生命周期管理工作会话：切换视图、断点续跑、归档与查看结构化收尾记录',
+            'Manage WorkSessions across all 7 states, checkpoints, wrap-ups, and archive',
           ),
         },
         {
-          key: '$task [list|bg|run|pause|resume|archive]',
+          key: '$task [list|add|done|assign|run|retry|attach]',
           desc: t(
-            '全生命周期管理任务：后台启动、断点恢复、归档与筛选',
-            'Start, pause, resume or archive tasks',
+            '管理 Layer 3 层级清单与可执行 DAG 任务，支持单步分配异构模型与 $attach 接管',
+            'Manage checklist and executable DAG tasks inside a WorkSession',
           ),
         },
         {
-          key: '$role / $council',
+          key: '$worktree [status|list|create|clean|on|off]',
           desc: t(
-            '进入交互式 Role Studio 绑定角色模型，或直接发起多模型合议',
-            'Configure roles or ask the council',
+            '查看、按需创建、安全清理工作会话的隔离 Git worktree 或开关自动隔离',
+            'Inspect, provision, safely clean, or toggle Git worktree isolation',
           ),
         },
         {
-          key: '$review [uncommitted|branch|commit]',
+          key: '$inbox · $do · $digest',
           desc: t(
-            '运行只读代码审查（内置 7 维度 P0–P3 引擎或 ACP 原生 review）',
-            'Run a read-only code review',
+            '查看后台简报、主会话一键快捷处置或按需将简报消化并入主会话上下文',
+            'Review handoffs, execute quick dispositions, or digest summaries into Main',
           ),
         },
         {
-          key: '$preset / $provider',
-          desc: t('管理模型预设轮换队列、models.dev 目录与 senv 同步源', 'Manage presets and providers'),
-        },
-        {
-          key: '$think · $permission · $output',
+          key: '$role · $council · $review · $permission',
           desc: t(
-            '实时切换推理深度、工具权限（readonly/ask/auto）与精简输出模式',
-            'Adjust reasoning, permissions and output',
+            '配置 6 专家角色与多模型合议庭、运行 7 维度只读代码审查、切换权限与高危守护',
+            'Configure roles/council, run read-only code review, and manage DangerGuard',
           ),
         },
       ],
@@ -441,24 +436,31 @@ export function siteData(t: Translate) {
       subtitle: t('全量支持 --json 输出，便于自动化流水线与外部 Agent 编排', 'Shell commands'),
       items: [
         {
-          key: 'orc domain create oss --cwd ~/projects',
-          desc: t('创建绑定专属目录与默认 Agent 的隔离领域', 'Create a domain for a directory'),
+          key: 'orc main show / orc main think low',
+          desc: t('查看或调整主会话的推理强度、默认风格与专属绑定', 'Inspect or configure Main settings'),
         },
         {
           key: 'orc agent discover --sync',
           desc: t('自动发现并接入本机已安装的 ACP 编码 Agent', 'Discover and sync local ACP agents'),
         },
-        { key: 'orc task new "..." --tier complex', desc: t('创建复杂任务', 'Create a complex task') },
         {
-          key: 'orc subtask assign W-1 S2 role:fixer',
+          key: 'orc session new "..." --preset epic',
+          desc: t('按预设创建 WorkSession（支持 --style 与 --worktree）', 'Create a WorkSession with preset/style'),
+        },
+        {
+          key: 'orc task assign S-1 T2 role:fixer',
           desc: t(
-            '将 DAG 子任务精准分配给专家角色或特定 harness:id@model',
-            'Assign a subtask to a role',
+            '将可执行 DAG 任务精准分配给专家角色或特定 harness:id@model',
+            'Assign an executable Task to a specialist role or binding',
           ),
         },
         {
-          key: 'orc task resume W-1',
-          desc: t('从持久化断点快照恢复上下文并自动续跑', 'Resume a saved task'),
+          key: 'orc session resume S-1',
+          desc: t('从持久化断点快照恢复上下文并自动续跑', 'Resume a saved WorkSession from checkpoint'),
+        },
+        {
+          key: 'orc worktree status S-1 / clean S-1',
+          desc: t('检查并安全清理隔离 Git worktree（受 DangerGuard 保护）', 'Inspect or safely clean a session worktree'),
         },
         {
           key: 'orc review uncommitted --engine builtin',
@@ -468,10 +470,6 @@ export function siteData(t: Translate) {
           key: 'orc council "<question>" --json',
           desc: t('以脚本模式并发征询多模型席位并输出 JSON 共识结论', 'Ask the council and return JSON'),
         },
-        {
-          key: 'orc --plain',
-          desc: t('非 TTY 或极简场景下启用轻量 Readline REPL 模式', 'Start the plain text interface'),
-        },
       ],
     },
   ];
@@ -480,22 +478,25 @@ export function siteData(t: Translate) {
     {
       label: t('本地状态落盘', 'Local state'),
       value: '~/.orc/orc.db',
-      desc: t('任务状态保存在本机 SQLite 数据库。', 'Task state lives in a local SQLite database.'),
+      desc: t(
+        '三层状态与简报落盘本机 SQLite（v11→v12 自动备份无损升级）。',
+        'Three-layer state lives in local SQLite with automatic backup on migration.',
+      ),
     },
     {
       label: t('最小凭据暴露', 'Credentials'),
       value: t('0600 隔离 · 零明文入参', '0600 file permissions'),
       desc: t(
-        '可用环境变量提供密钥，避免写进命令。',
-        'Use environment variables to keep keys out of commands.',
+        '可用环境变量或 senv 注入密钥，避免明文写入命令参数。',
+        'Inject secrets via env vars or senv without passing plaintext keys on CLI.',
       ),
     },
     {
-      label: t('工作区沙箱审批', 'Tool approvals'),
-      value: t('cwd 边界 + ask 审批', 'Working directory + ask'),
+      label: t('主会话只读 + 高危守护', 'Readonly Main + DangerGuard'),
+      value: t('写前拦截 + 6 类高危逐次确认', 'Pre-write offload + 6 danger guards'),
       desc: t(
-        '内置工具检查工作目录，ask 模式下需批准写入。',
-        'Built-in tools check paths and ask before writing in ask mode.',
+        '主会话零污染自动转入隔离 worktree，高危 Git/删库/发布命令强制逐次审批。',
+        'Main offloads writes to isolated worktrees; destructive ops require per-call approval.',
       ),
     },
   ] as const;
