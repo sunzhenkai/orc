@@ -59,6 +59,7 @@ export interface SendMessageOptions {
   readonly workSessionId?: string;
   readonly sessionCode?: string;
   readonly taskKey?: string;
+  readonly leaseToken?: string;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly turnHooks?: ActiveTurnHooks;
   readonly processControl?: OrcProcessControlPort;
@@ -157,7 +158,9 @@ export class ChatService {
    * Returns the single-active Main session for a domain (matching cwd when present),
    * or creates a fresh Main session if none exists.
    */
-  getOrCreateMainSession(domain: Domain, cwd?: string): Session {
+  getOrCreateMainSession(domainOrSlug: Domain | string, cwd?: string): Session {
+    const domain =
+      typeof domainOrSlug === 'string' ? this.domains.resolve(domainOrSlug) : domainOrSlug;
     const targetCwd = this.domains.resolveCwd(domain, cwd);
     const mainSessions = this.store.listSessions(domain.id, 'main');
     const exact = mainSessions.find((session) => path.resolve(session.cwd) === targetCwd);
@@ -363,6 +366,7 @@ export class ChatService {
             ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
             ...(resolvedSessionCode ? { sessionCode: resolvedSessionCode } : {}),
             ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+            ...(options.leaseToken ? { leaseToken: options.leaseToken } : {}),
             cwd: effectiveCwd,
             permissionMode: effectivePermissionMode,
             outputMode: effectiveOutputMode,

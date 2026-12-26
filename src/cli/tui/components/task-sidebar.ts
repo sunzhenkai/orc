@@ -113,6 +113,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   private localSpinnerTick = 0;
   private renderedRowTargets = new Map<number, { readonly kind: 'main' } | { readonly kind: 'session'; readonly index: number; readonly id: string }>();
   private lastClick: { readonly key: string; readonly at: number } | undefined;
+  private transientHint: string | undefined;
 
   constructor(
     initial: TaskSidebarState,
@@ -291,11 +292,17 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
 
     const code = row.session.code;
+    if (data === 'x' || data === 'X') {
+      this.transientHint = t('tui.sidebar.deleteBlockedHint');
+      this.onChange();
+      return;
+    }
+    this.transientHint = undefined;
     if (data === 'r' || data === 'R') {
       this.onAction({ type: 'resume_session', sessionCode: code });
     } else if (data === 'p' || data === 'P') {
       this.onAction({ type: 'pause_session', sessionCode: code });
-    } else if (data === 'a' || data === 'A' || data === 'x' || data === 'X') {
+    } else if (data === 'a' || data === 'A') {
       this.onAction({ type: 'archive_session', sessionCode: code });
     } else if (data === 'c' || data === 'C') {
       this.onAction({ type: 'digest_session', sessionCode: code });
@@ -318,6 +325,10 @@ export class TaskSidebarComponent implements Component, Focusable {
     const openCount = this.orderedSessions.filter((r) => !isClosedSession(r.session.status)).length;
     const totalCount = this.orderedSessions.length;
     const bgRunning = this.state.liveByWorkSessionId?.size ?? 0;
+    const stuckEntries = [...(this.state.liveByWorkSessionId?.values() ?? [])].filter(
+      (l) => l.suspectedStuck,
+    );
+    const stuckCount = stuckEntries.length;
     const pendingNotices =
       this.state.totalPendingNoticeCount ?? this.state.pendingHandoffByWorkSessionId?.size ?? 0;
 
@@ -330,8 +341,17 @@ export class TaskSidebarComponent implements Component, Focusable {
         full: compactPermissionLabel(this.state.currentPermissionMode),
         compact: compactPermissionLabel(this.state.currentPermissionMode, true),
       },
+      ...(stuckCount > 0
+        ? [{ id: 'stuck', priority: 0, full: palette.bold(palette.stuck(`⚠${stuckCount}`)) }]
+        : []),
       ...(bgRunning > 0
-        ? [{ id: 'bg', priority: 0, full: palette.running(`bg:${bgRunning}`) }]
+        ? [
+            {
+              id: 'bg',
+              priority: 0,
+              full: (stuckCount === bgRunning ? palette.stuck : palette.running)(`bg:${bgRunning}`),
+            },
+          ]
         : []),
       ...(pendingNotices > 0
         ? [{ id: 'inbox', priority: 0, full: palette.task(`✦${pendingNotices}`) }]
@@ -363,13 +383,15 @@ export class TaskSidebarComponent implements Component, Focusable {
         : palette.subtle('ready');
     const mainPrefix = mainFocusedRow ? palette.task('▸') : main?.isActive ? palette.chat('┃') : ' ';
     const mainLine = fitWidth(`${mainPrefix} ${mainIcon} ${mainTag} ${mainRight}`, innerWidth);
-    const panelRowForMain = 1 + lines.length; // +1 for top border
+    const panelRowForMain = 2 + lines.length; // 1-indexed screen row (+1 top border +1 1-indexed)
     this.renderedRowTargets.set(panelRowForMain, { kind: 'main' });
     lines.push(mainFocusedRow ? palette.selectedRow(mainLine) : mainLine);
     lines.push(palette.border('─'.repeat(innerWidth)));
 
     // Layer 2 Unified WorkSessions list
-    const chromeHeight = 2 + lines.length + 1; // top+bottom border + above rows + detail/footer
+    const extraNoticeRows = this.transientHint ? 1 : 0;
+    const stuckDetailRows = stuckCount > 0 ? 1 : 0;
+    const chromeHeight = 2 + lines.length + 1 + extraNoticeRows + stuckDetailRows;
     const listCapacity =
       maxHeight !== undefined
         ? Math.max(3, maxHeight - chromeHeight)
@@ -405,12 +427,15 @@ export class TaskSidebarComponent implements Component, Focusable {
         );
         const isSelected = this.focused && this.selectedIndex === idx;
         const isActive = row.isActive;
+        const isStuck = visual === 'suspected_stuck';
 
         const cursor = isSelected ? palette.task('▸') : isActive ? palette.task('┃') : ' ';
         const icon = formatWorkSessionStatusIcon(visual, spinnerTick);
-        const codeText = isActive
-          ? palette.bold(palette.task(ws.code))
-          : palette.bold(palette.ink(ws.code));
+        const codeText = isStuck
+          ? palette.bold(palette.stuck(ws.code))
+          : isActive
+            ? palette.bold(palette.task(ws.code))
+            : palette.bold(palette.ink(ws.code));
         const styleTag = compactStyleTag(ws.policy.style);
         const unreadMark = handoff
           ? handoff.outcome === 'failed' || handoff.outcome === 'blocked'
@@ -419,7 +444,7 @@ export class TaskSidebarComponent implements Component, Focusable {
           : '';
         const presetLabel = formatWorkSessionPresetBadge(ws.policy, ws.status);
         const metaTail = live
-          ? ` ${palette.running(formatDurationMs(Date.now() - live.startedAt))}`
+          ? ` ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}`
           : row.totalTasks > 0
             ? ` ${palette.subtle(`${row.completedTasks}/${row.totalTasks}`)}`
             : presetLabel
@@ -432,27 +457,57 @@ export class TaskSidebarComponent implements Component, Focusable {
           visibleWidth(cleanTitle) > titleBudget
             ? truncateToWidth(cleanTitle, titleBudget, '…', false)
             : cleanTitle;
-        const titleStyled = isClosedSession(ws.status)
-          ? palette.muted(clippedTitle)
-          : palette.ink(clippedTitle);
+        const titleStyled = isStuck
+          ? palette.stuck(clippedTitle)
+          : isClosedSession(ws.status)
+            ? palette.muted(clippedTitle)
+            : palette.ink(clippedTitle);
         const rowText = fitWidth(`${leftCore}${titleStyled}${metaTail}`, innerWidth);
-        const panelRow = 1 + lines.length;
+        const panelRow = 2 + lines.length;
         this.renderedRowTargets.set(panelRow, { kind: 'session', index: idx, id: ws.id });
         lines.push(isSelected ? palette.selectedRow(rowText) : rowText);
       }
     }
 
-    const leftTitle = `${palette.bold(palette.task('◆ Sessions'))} ${palette.subtle(`${openCount}/${totalCount}`)}`;
-    const rightTitle = this.focused ? palette.amberPill(' FOCUS ') : palette.subtle('Ctrl+R');
+    if (stuckCount > 0) {
+      const stuckSample = stuckEntries[0]!;
+      const reasonText = sanitizeInlineText(
+        stuckSample.stuckReason ?? stuckSample.livenessNote ?? '',
+      );
+      const durText = stuckSample.startedAt ? formatDurationMs(Date.now() - stuckSample.startedAt) : '';
+      const stuckLine = t('tui.sidebar.stuckDetail', {
+        prefix: 'bg',
+        dur: durText,
+        reason: reasonText,
+      });
+      lines.push(fitWidth(palette.stuck(stuckLine), innerWidth));
+    }
+    if (this.transientHint) {
+      lines.push(fitWidth(palette.warn(this.transientHint), innerWidth));
+    }
+
+    if (maxHeight !== undefined) {
+      const targetBodyRows = Math.max(0, maxHeight - 2);
+      while (lines.length < targetBodyRows) {
+        lines.push('');
+      }
+    }
+
+    const leftTitle = `${palette.bold(palette.task(t('tui.sidebar.title')))} ${palette.subtle(`${openCount}/${totalCount}`)}`;
+    const rightTitle = this.focused
+      ? palette.amberPill(' FOCUS ')
+      : safeWidth >= 28
+        ? palette.subtle('Ctrl+R')
+        : undefined;
     const leftFooter = this.focused
       ? `${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')} ${palette.subtle('act')} ${palette.muted('u')} ${palette.subtle('Main')}`
-      : `${palette.muted('Ctrl+T')} ${palette.subtle('hide')} · ${palette.muted('Ctrl+N')} ${palette.subtle('inbox')}`;
+      : `${palette.muted('Ctrl+T')} ${palette.subtle(t('tui.status.hideCompact'))} · ${palette.muted('Ctrl+N')} ${palette.subtle('inbox')}`;
 
     const rendered = renderPanel({
       width: safeWidth,
       lines,
       leftTitle,
-      rightTitle,
+      ...(rightTitle ? { rightTitle } : {}),
       leftFooter,
       borderFn: this.focused ? palette.task : palette.border,
       paddingX: padX,

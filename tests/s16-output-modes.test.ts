@@ -182,7 +182,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       });
 
       // 1. Native chat: standard -> minimal -> standard
-      const nativeSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: dir });
+      const nativeSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
       await app.chat.sendMessage({ sessionId: nativeSession.id, input: 'turn 1 native' });
       expect(bridge.calls[0]!.systemPrompt ?? '').not.toContain('Output Mode: Minimal');
 
@@ -196,7 +196,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       expect(bridge.calls[2]!.systemPrompt ?? '').not.toContain('Output Mode: Minimal');
 
       // 2. ACP continuing session: Turn 1 standard -> Turn 2 minimal -> Turn 3 back to standard -> Turn 4 standard
-      const acpSession = app.chat.createChatSession({
+      const acpSession = app.chat.createMainSession({
         domainSlug: 'personal',
         cwd: dir,
         binding: { harnessKind: 'acp', acpAgentId: 'opencode' },
@@ -251,7 +251,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
     }
   });
 
-  it('applies outputMode to specialist roles and Council while exempting machine-parsed /plan, /split, and runSubtask', async () => {
+  it('applies outputMode to specialist roles and Council while exempting machine-parsed $plan, $split, and runTask', async () => {
     const dir = await makeTempDir('orc-output-roles-plan-');
     const dbPath = path.join(dir, 'orc.db');
     const validPlanMd = [
@@ -271,8 +271,8 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       '```json',
       JSON.stringify([
         {
-          key: 'S1',
-          title: 'First subtask',
+          key: 'T1',
+          title: 'First task',
           objective: 'Do the work',
           acceptance: 'Tests pass',
           dependsOn: [],
@@ -285,10 +285,10 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       if ((req.systemPrompt ?? '').includes('STRICT OUTPUT REQUIREMENT')) {
         return { text: validPlanMd };
       }
-      if (req.input.includes('Decompose Plan v')) {
+      if (req.input.includes('Decompose session ')) {
         return { text: validSplitJson };
       }
-      return { text: '## Summary\nDone\nARTIFACTS: src/example.ts' };
+      return { text: '## Summary\nDone\n## Artifacts\n- src/example.ts' };
     });
 
     const app = createOrcApp({ dbPath, homeDir: dir, bridge });
@@ -336,52 +336,52 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       expect(councilCalls[2]!.systemPrompt ?? '').toMatch(/主席综合|Council Synthesis/u);
 
       // Machine-parsed internal calls MUST stay exempt from minimal mode
-      const task = app.planner.createTask({
+      const ws = app.workSessions.createWorkSession({
         domainSlug: 'personal',
         title: 'Test Plan & Split',
-        problem: 'Verify internal prompts stay intact in minimal mode',
+        goal: 'Verify internal prompts stay intact in minimal mode',
         cwd: dir,
       });
 
       const beforePlan = bridge.calls.length;
-      await app.planner.generatePlan(task.code);
+      await app.workSessions.generatePlan(ws.code);
       expect(bridge.calls[beforePlan]!.systemPrompt ?? '').not.toContain('Output Mode: Minimal');
 
       const beforeRevise = bridge.calls.length;
-      await app.planner.revisePlan(task.code, 'Tighten acceptance criteria');
+      await app.workSessions.revisePlan(ws.code, 'Tighten acceptance criteria');
       expect(bridge.calls[beforeRevise]!.systemPrompt ?? '').not.toContain('Output Mode: Minimal');
 
-      app.planner.approvePlan(task.code);
+      app.workSessions.approvePlan(ws.code);
       const beforeSplit = bridge.calls.length;
-      await app.orchestrator.splitTaskWithAgent(task.code);
+      await app.sessionTasks.splitSessionWithAgent(ws.code);
       expect(bridge.calls[beforeSplit]!.systemPrompt ?? '').not.toContain('Output Mode: Minimal');
 
-      const beforeRunSub = bridge.calls.length;
-      await app.orchestrator.runSubtask(task.code, 'S1');
-      expect(bridge.calls[beforeRunSub]!.systemPrompt ?? '').not.toContain('Output Mode: Minimal');
+      const beforeRunTask = bridge.calls.length;
+      await app.sessionTasks.runTask(ws.code, 'T1');
+      expect(bridge.calls[beforeRunTask]!.systemPrompt ?? '').not.toContain('Output Mode: Minimal');
 
-      // Interactive /attach takeover DOES honor minimal mode
+      // Interactive $attach takeover DOES honor minimal mode
       const beforeAttach = bridge.calls.length;
-      await app.orchestrator.chatWithSubtask(task.code, 'S1', 'Give status');
+      await app.sessionTasks.chatWithTaskWorker(ws.code, 'T1', 'Give status');
       expect(bridge.calls[beforeAttach]!.systemPrompt ?? '').toContain('Output Mode: Minimal');
 
-      // Orchestrator plugin propagates non-persisted explicit outputMode override to delegated roles
+      // WorkSessions plugin propagates non-persisted explicit outputMode override to delegated roles
       app.updateUiPreferences({ outputMode: 'standard' });
-      const orchSession = app.chat.createOrchestratorSession({ domainSlug: 'personal', cwd: dir });
+      const mainSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
       await app.chat.sendMessage({
-        sessionId: orchSession.id,
+        sessionId: mainSession.id,
         input: 'Inspect via explorer',
-        agentMode: 'orchestrator',
+        agentMode: 'main',
         outputMode: 'minimal',
       });
-      const orchCall = bridge.calls.at(-1)!;
-      expect(orchCall.systemPrompt ?? '').toContain('Output Mode: Minimal');
-      const consultTool = orchCall.extraTools?.find((t) => t.name === 'orch_consult_role');
+      const mainCall = bridge.calls.at(-1)!;
+      expect(mainCall.systemPrompt ?? '').toContain('Output Mode: Minimal');
+      const consultTool = mainCall.extraTools?.find((t) => t.name === 'orch_consult_role');
       expect(consultTool).toBeDefined();
       const beforeConsult = bridge.calls.length;
       const consultRes = await consultTool!.execute(
-        { role: 'explorer', prompt: 'Check module boundaries' },
-        { signal: new AbortController().signal },
+        { roleId: 'explorer', prompt: 'Check module boundaries' },
+        { runId: 'r_consult', sessionId: mainSession.id, signal: new AbortController().signal },
       );
       expect(consultRes.isError).toBe(false);
       expect(bridge.calls[beforeConsult]!.systemPrompt ?? '').toContain('Output Mode: Minimal');
@@ -390,20 +390,20 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
     }
   });
 
-  it('supports /output autocomplete, TUI switching, composer badge, persistence & orc-control live updates', async () => {
+  it('supports $output autocomplete, TUI switching, composer badge, persistence & orc-control live updates', async () => {
     const dir = await makeTempDir('orc-output-tui-');
     const dbPath = path.join(dir, 'orc.db');
     const bridge = new FakeBridge();
 
     const provider = new OrcAutocompleteProvider({
       cwd: dir,
-      activeMode: 'chat',
+      activeMode: 'main',
       promptTemplates: [],
       acpCommands: [],
       skills: [],
       domainSlugs: ['personal'],
-      taskCodes: [],
-      subtaskKeys: [],
+      sessionCodes: [],
+      taskKeys: [],
       providerIds: [],
     });
     const cmdSug = await provider.getSuggestions(['$out'], 0, 4, {

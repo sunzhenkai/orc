@@ -708,7 +708,11 @@ const MIGRATIONS: readonly {
         title,
         problem,
         ${STATUS_TO_V12_SQL('status')},
-        policy_json,
+        CASE
+          WHEN json_valid(policy_json) AND json_extract(policy_json, '$.style') IS NULL
+            THEN json_set(policy_json, '$.style', 'orchestrator')
+          ELSE policy_json
+        END,
         permission_mode,
         auto_created,
         route_reason,

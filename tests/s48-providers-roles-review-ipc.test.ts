@@ -348,7 +348,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
       const created = app.roles.useCouncilPreset('fast', undefined, { create: true });
       expect(created.council?.activePreset).toBe('fast');
 
-      const session = app.chat.createChatSession({ domainSlug: 'personal', title: 'Council test' });
+      const session = app.chat.createMainSession({ domainSlug: 'personal', title: 'Council test' });
 
       // Partial degradation: valid seat runs, broken seat recorded as failed (not whole-run crash)
       const okBridge = new FakeBridge(async (req) => ({
@@ -376,7 +376,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
           { harnessKind: 'native', providerId: 'nonexistent-provider', model: 'x' },
           { preset: 'mixed', skipValidation: true },
         );
-        const sesOk = appOk.chat.createChatSession({ domainSlug: 'personal' });
+        const sesOk = appOk.chat.createMainSession({ domainSlug: 'personal' });
         const councilRes = await appOk.delegations.runCouncil('Compare designs', {
           domainSlug: 'personal',
           parentSessionId: sesOk.id,
@@ -417,7 +417,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
           { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o' },
           { preset: 'solo' },
         );
-        const sesAbort = appAbort.chat.createChatSession({ domainSlug: 'personal' });
+        const sesAbort = appAbort.chat.createMainSession({ domainSlug: 'personal' });
         const runPromise = appAbort.delegations.runCouncil('Analyze', {
           domainSlug: 'personal',
           parentSessionId: sesAbort.id,
@@ -588,12 +588,12 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
         },
       });
       const domain = app.domains.resolve('personal');
-      const session = app.chat.createChatSession({ domainSlug: 'personal' });
+      const session = app.chat.createMainSession({ domainSlug: 'personal' });
 
       // B11: ACP without mcpServers gets NO phantom plugin prompt
       await app.chat.sendMessage({ sessionId: session.id, input: 'hi without mcp' });
       expect(capturedPrompts[0] ?? '').not.toContain('orc_get_state');
-      expect(capturedPrompts[0] ?? '').not.toContain('todo_set_tree');
+      expect(capturedPrompts[0] ?? '').not.toContain('task_set_tree');
 
       // ACP WITH mcpServers DOES receive plugin prompt
       await app.chat.sendMessage({
@@ -601,7 +601,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
         input: 'hi with mcp',
         mcpServers: [{ name: 'orc', command: process.execPath, args: ['mcp-bridge'], env: [] }],
       });
-      expect(capturedPrompts[1] ?? '').toContain('todo_set_tree');
+      expect(capturedPrompts[1] ?? '').toContain('task_set_tree');
 
       // B11 + B13: OrcIpcServer enforces isWorkspaceReadOnly + concurrent MCP calls & cancellation
       const slowStarted = createDeferred<void>();
@@ -611,7 +611,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
         id: 'test-slow',
         name: 'Test Slow',
         description: 'Test slow & fast cancellable tools',
-        modes: ['chat', 'orchestrator'],
+        modes: ['main', 'work_session'],
         createTools: () => [
           {
             pluginId: 'test-slow',
@@ -648,8 +648,9 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
       let writeGated = true;
       const processControl: OrcProcessControlPort = {
         getState: () => ({
-          workMode: 'orchestrator',
-          conversationMode: 'orchestrator',
+          activeView: 'main',
+          defaultSessionStyle: 'orchestrator',
+          mainReasoningEffort: 'low',
           domain: { id: domain.id, slug: domain.slug, name: domain.name, cwd: session.cwd },
           domains: [{ slug: domain.slug, name: domain.name, isActive: true }],
           sessionId: session.id,
@@ -657,7 +658,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
           activeAgentLabel: 'acp:codex',
           permissionMode: 'auto',
           reasoningEffort: 'medium',
-          todosSummary: { scopeType: 'session', scopeId: session.id, total: 0, completed: 0, inProgress: 0 },
+          tasksSummary: { scopeType: 'main', scopeId: session.id, total: 0, completed: 0, inProgress: 0 },
         }),
         executeCommand: async (cmd) => ({ ok: true, output: `ran:${cmd}`, stateChanged: true }),
       };
@@ -665,7 +666,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
       const ipc = new OrcIpcServer({
         registry: app.plugins,
         getContext: (): AgentPluginContext => ({
-          mode: 'orchestrator',
+          mode: 'main',
           domainId: domain.id,
           domainSlug: domain.slug,
           sessionId: session.id,
@@ -687,7 +688,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
           },
           body: JSON.stringify({
             name: 'orc_exec_command',
-            arguments: { command: '$switch chat' },
+            arguments: { command: '$main style orchestrator' },
           }),
         });
         const blockedBody = (await blockedRes.json()) as { result: { content: string; isError: boolean } };

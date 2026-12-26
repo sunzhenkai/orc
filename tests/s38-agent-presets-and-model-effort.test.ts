@@ -263,7 +263,12 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
     const app = createOrcApp({ dbPath, homeDir: dir, bridge });
     try {
       seedProvidersAndAcp(app);
-      app.updateUiPreferences({ workMode: 'chat', permissionMode: 'readonly', reasoningEffort: 'medium' });
+      app.updateUiPreferences({
+        defaultSessionStyle: 'sage',
+        mainReasoningEffort: 'inherit',
+        permissionMode: 'readonly',
+        reasoningEffort: 'medium',
+      });
 
       const term = new MemoryTerminal(132, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
@@ -336,20 +341,20 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(rendered).toContain('think:low');
       expect(rendered).not.toContain('★codex-deep');
 
-      // Switch back to codex-deep and verify Task Inbox Shift+Tab does NOT cycle presets
+      // Switch back to codex-deep and verify Session Inbox Shift+Tab does NOT cycle presets
       await ctrl.handleSubmit('$preset use codex-deep');
       expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
-      const task = app.planner.createTask({
+      const ws = app.workSessions.createWorkSession({
         domainSlug: 'personal',
         title: 'Inbox Isolation Check',
-        problem: 'Verify Shift+Tab inside Inbox stays focus toggle',
+        goal: 'Verify Shift+Tab inside Inbox stays focus toggle',
         cwd: dir,
       });
-      app.store.createTaskHandoff({
+      app.store.createSessionHandoff({
         domainId: app.domains.getActive().id,
-        taskId: task.id,
-        taskStatus: 'completed',
-        outcome: 'completed',
+        workSessionId: ws.id,
+        workSessionStatus: 'done',
+        outcome: 'done',
         headline: 'Done cleanly',
         summaryMarkdown: 'Finished.',
         artifacts: [],
@@ -401,7 +406,11 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
         ],
         source: 'config_option',
       });
-      app.updateUiPreferences({ workMode: 'chat', reasoningEffort: 'medium' });
+      app.updateUiPreferences({
+        defaultSessionStyle: 'sage',
+        mainReasoningEffort: 'inherit',
+        reasoningEffort: 'medium',
+      });
 
       const term = new MemoryTerminal(132, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
@@ -573,30 +582,30 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(councilView.council?.effectiveMasterLabel).toBe('acp:codex@o3 · think:high');
       expect(councilView.council?.seats[0]?.binding.reasoningEffort).toBe('low');
 
-      // 5. Subtask assignment via preset preserves and propagates reasoningEffort on runSubtask
-      const task = app.planner.createTask({
+      // 5. Session task assignment via preset preserves and propagates reasoningEffort on runTask
+      const ws = app.workSessions.createWorkSession({
         domainSlug: 'personal',
-        title: 'Preset Subtask Verification',
-        problem: 'Verify subtask assigned to preset propagates effort',
+        title: 'Preset Task Verification',
+        goal: 'Verify session task assigned to preset propagates effort',
         cwd: dir,
       });
-      app.orchestrator.addSubtask(task.code, {
+      app.sessionTasks.addExecutableTask(ws.code, {
         key: 'S1',
         title: 'Inspect with preset',
         objective: 'Check preset propagation',
       });
-      await ctrl.handleSubmit(`$task use ${task.code}`);
+      await ctrl.handleSubmit(`$session use ${ws.code}`);
       await ctrl.handleSubmit('$assign S1 codex-high');
-      const sub = app.store.getSubtaskByKey(task.id, 'S1');
+      const sub = app.store.getSessionTaskByKey('work_session', ws.id, 'S1');
       expect(sub?.binding?.acpAgentId).toBe('codex');
       expect(sub?.binding?.model).toBe('o3');
       expect(sub?.binding?.reasoningEffort).toBe('high');
 
-      await app.orchestrator.runSubtask(task.id, 'S1', { reasoningEffort: 'low' });
+      await app.sessionTasks.runTask(ws.id, 'S1', { reasoningEffort: 'low' });
       const subCall = bridge.calls[bridge.calls.length - 1]!;
       expect(subCall.binding.acpAgentId).toBe('codex');
       expect(subCall.binding.model).toBe('o3');
-      // Subtask's own preset effort ('high') wins over caller default ('low')
+      // Session task's own preset effort ('high') wins over caller default ('low')
       expect(subCall.reasoningEffort).toBe('high');
 
       // 6. Autocomplete suggests presets for $preset, $agent, and $role set <role>
@@ -609,8 +618,8 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
           { id: 'claude-low', summary: 'native:anthropic@claude-sonnet-4 · think:low' },
         ],
         domainSlugs: ['personal'],
-        taskCodes: [],
-        subtaskKeys: [],
+        sessionCodes: [],
+        taskKeys: [],
         providerIds: ['openai', 'anthropic'],
       });
       const presetSug = await provider.getSuggestions(['$preset '], 0, 8, { signal: new AbortController().signal });

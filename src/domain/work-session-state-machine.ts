@@ -441,7 +441,7 @@ export function detectEmptyOrInterruptedTurn(
       };
     }
     return {
-      reason: 'Execution turn returned empty output with no recorded progress.',
+      reason: '本轮执行未产生正文输出（empty output with no recorded progress）。',
     };
   }
   return null;

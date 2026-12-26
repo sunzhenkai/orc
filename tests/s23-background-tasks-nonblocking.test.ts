@@ -3,7 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
+import {
+  buildPermissionHandler,
+  type ExecuteAgentRequest,
+} from '../src/adapters/harnix/bridge.js';
 import { handleMcpJsonRpcMessage } from '../src/adapters/ipc/mcp-bridge.js';
 import { OrcIpcServer } from '../src/adapters/ipc/orc-ipc-server.js';
 import { createOrcApp } from '../src/app/orc-app.js';
@@ -11,9 +14,11 @@ import { t } from '../src/i18n/index.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { ApprovalCardComponent } from '../src/cli/tui/components/approval-card.js';
 import {
-  assessOrchestratorInput,
   ConcurrencySemaphore,
   parseBindingSpec,
+  parsePresetLaunchArgs,
+  resolvePresetLaunchConfig,
+  type PluginToolTier,
 } from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
@@ -120,43 +125,58 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   app.agents.setDefaultHarnessKind('native');
 }
 
-describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection & Concurrent Isolation', () => {
-  it('classifies Chinese & English task prompts for background dispatch while keeping greetings and pure Q&A inline', () => {
-    // Screenshot prompts -> immediate simple background dispatch
-    for (const prompt of [
-      '梳理 lnv 磁盘清理方案',
-      '梳理 mbp 机器磁盘清理方案',
-      '盘点所有 Docker 镜像并清理无用卷',
-      '修一下登录超时',
-      '调研 Redis 集群迁移方案',
-      'Audit disk usage on lnv and draft cleanup plan',
-    ]) {
-      const res = assessOrchestratorInput(prompt);
-      expect(res.shouldDispatchBackground, prompt).toBe(true);
-      expect(res.classification, prompt).not.toBe('conversation');
-    }
+describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Concurrent Isolation', () => {
+  it('enforces Main pre-execution write interception while allowing readonly inspections inline and parses all 5 launch presets cleanly', async () => {
+    const offloaded: string[] = [];
+    const tiers: Record<string, PluginToolTier> = {
+      session_list: 'readonly',
+      session_dispatch: 'orchestrator_plan',
+      task_run: 'side_effect',
+    };
+    const handler = buildPermissionHandler({
+      mode: 'auto',
+      toolTierResolver: (name) => tiers[name.replace(/^.*__/u, '')],
+      mainReadonlyGuard: {
+        onWriteAttempt: (req) => offloaded.push(req.toolName),
+      },
+    });
+    const ac = new AbortController();
 
-    expect(assessOrchestratorInput('梳理 lnv 磁盘清理方案').recommendedTier).toBe('simple');
-    expect(assessOrchestratorInput('梳理 mbp 机器磁盘清理方案').recommendedTier).toBe('simple');
-
-    // Pure Q&A, greetings, commands, readonly roles, and opaque conversational probes stay inline
-    for (const prompt of [
-      '你好',
-      '继续',
-      'HOLD_BUSY',
-      '解释一下 SQLite WAL 模式在这个项目里起什么作用？',
-      '列出当前项目所有的插件',
-      'What is WAL mode in SQLite?',
-      '$task list',
-      '@explorer 查找迁移文件',
+    // Readonly tools & cooperative dispatch stay inline on Main
+    for (const req of [
+      { toolName: 'read_file', toolKind: 'read', input: { path: 'README.md' } },
+      { toolName: 'bash', toolKind: 'execute', input: { command: 'git status' } },
+      { toolName: 'mcp__orc__session_list', input: {} },
+      { toolName: 'mcp__orc__session_dispatch', input: { prompt: '梳理 lnv 磁盘清理方案' } },
     ]) {
-      const res = assessOrchestratorInput(prompt);
-      expect(res.shouldDispatchBackground, prompt).toBe(false);
-      expect(res.classification, prompt).toBe('conversation');
+      const dec = await handler(req, ac.signal);
+      expect(dec.outcome, req.toolName).toBe('allow');
     }
+    expect(offloaded).toEqual([]);
+
+    // Workspace edits & mutating commands trigger immediate pre-execution offload
+    for (const req of [
+      { toolName: 'edit_file', toolKind: 'edit', input: { path: 'src/index.ts' } },
+      { toolName: 'bash', toolKind: 'execute', input: { command: 'pnpm test' } },
+      { toolName: 'mcp__orc__task_run', input: {} },
+    ]) {
+      const dec = await handler(req, ac.signal);
+      expect(dec.outcome, req.toolName).toBe('deny');
+      expect(dec.reason, req.toolName).toBe('main_session_offload_triggered');
+    }
+    expect(offloaded).toEqual(['edit_file', 'bash', 'mcp__orc__task_run']);
+
+    // Explicit launch presets parse args & resolve their exact policies
+    expect(parsePresetLaunchArgs('梳理 lnv 磁盘清理方案')?.title).toBe('梳理 lnv 磁盘清理方案');
+    expect(parsePresetLaunchArgs('梳理 mbp 机器磁盘清理方案')?.title).toBe('梳理 mbp 机器磁盘清理方案');
+    expect(resolvePresetLaunchConfig('ship').policy.verificationMode).toBe('quick');
+    expect(resolvePresetLaunchConfig('fix').policy.verificationMode).toBe('strict');
+    expect(resolvePresetLaunchConfig('epic').policy.phaseGate).toBe('plan_approval');
+    expect(resolvePresetLaunchConfig('research').policy.phaseGate).toBe('readonly_only');
+    expect(resolvePresetLaunchConfig('research').policy.noWorktree).toBe(true);
   });
 
-  it('dispatches two concurrent background tasks from Orchestrator main deck without blocking, queuing, hijacking focus, or mixing sessions', async () => {
+  it('dispatches two concurrent background WorkSessions from Main deck without blocking, queuing, hijacking focus, or mixing sessions', async () => {
     const dir = await makeTempDir('orc-s23-two-bg-');
     const lnvGate = new Deferred<string>();
     const mbpGate = new Deferred<string>();
@@ -179,56 +199,52 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
 
-      // Seed an already completed P-1 (matching the real screenshot state)
-      const p1 = app.planner.createTask({
+      // Seed an already completed S-1
+      const s1 = app.workSessions.createWorkSession({
         title: '$commit-push',
-        problem: 'commit and push',
-        tier: 'simple',
+        goal: 'commit and push',
+        preset: 'ship',
       });
-      app.planner.transitionTask(p1.id, 'running');
-      app.planner.completeTask(p1.id, { verificationSummary: 'pushed' });
+      app.workSessions.completeWorkSession(s1.id, { verificationSummary: 'pushed' });
 
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       ctrl.tui.start();
 
-      // Switch to Orchestrator mode: must NOT trap focus on completed P-1
-      await ctrl.handleSubmit('$switch orchestrator');
-      expect(ctrl.getConversationMode()).toBe('orchestrator');
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      // Main deck starts free without trapping focus on completed S-1
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
-      // Submit task 1 -> immediately creates P-2 in background without blocking main window
-      await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
+      // Dispatch session 1 via $bg -> immediately creates S-2 in background without blocking Main
+      await ctrl.handleSubmit('$bg --preset ship 梳理 lnv 磁盘清理方案');
       expect(ctrl.isBusy()).toBe(false);
       expect(ctrl.getQueuedInputs()).toEqual([]);
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(ctrl.getRunningBackgroundTaskCount()).toBe(1);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
+      expect(ctrl.getRunningWorkSessionCount()).toBe(1);
 
-      // Submit task 2 immediately while P-2 is STILL running -> creates P-3 concurrently!
-      await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
+      // Dispatch session 2 immediately while S-2 is STILL running -> creates S-3 concurrently!
+      await ctrl.handleSubmit('$bg --preset ship 梳理 mbp 机器磁盘清理方案');
       expect(ctrl.isBusy()).toBe(false);
       expect(ctrl.getQueuedInputs()).toEqual([]);
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(ctrl.getRunningBackgroundTaskCount()).toBe(2);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
+      expect(ctrl.getRunningWorkSessionCount()).toBe(2);
 
       await waitFor(() => startedByPrompt.has('lnv') && startedByPrompt.has('mbp'));
 
-      const p2 = app.planner.getTask('P-2');
-      const p3 = app.planner.getTask('P-3');
-      expect(p2.status).toBe('running');
-      expect(p3.status).toBe('running');
-      expect(p2.tier).toBe('simple');
-      expect(p3.tier).toBe('simple');
-      expect(p2.permissionMode).toBe('ask');
-      expect(p3.permissionMode).toBe('ask');
-      // Each background task runs on its own isolated orchestratorSessionId!
-      expect(startedByPrompt.get('lnv')).toBe(p2.orchestratorSessionId);
-      expect(startedByPrompt.get('mbp')).toBe(p3.orchestratorSessionId);
-      expect(p2.orchestratorSessionId).not.toBe(p3.orchestratorSessionId);
+      const s2 = app.workSessions.getWorkSession('S-2');
+      const s3 = app.workSessions.getWorkSession('S-3');
+      expect(s2.status).toBe('active');
+      expect(s3.status).toBe('active');
+      expect(s2.policy.preset).toBe('ship');
+      expect(s3.policy.preset).toBe('ship');
+      expect(s2.permissionMode).toBe('ask');
+      expect(s3.permissionMode).toBe('ask');
+      // Each background WorkSession runs on its own isolated transcriptSessionId!
+      expect(startedByPrompt.get('lnv')).toBe(s2.transcriptSessionId);
+      expect(startedByPrompt.get('mbp')).toBe(s3.transcriptSessionId);
+      expect(s2.transcriptSessionId).not.toBe(s3.transcriptSessionId);
 
-      // Both running background tasks appear in right sidebar & width stays safe at 130 and 84 cols
+      // Both running background sessions appear in right sidebar & width stays safe at 130 and 84 cols
       for (const width of [130, 84]) {
         const lines = ctrl.tui.render(width);
         for (const l of lines) {
@@ -236,37 +252,42 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
         }
       }
       const widePlain = stripAnsi(ctrl.tui.render(130).join('\n'));
-      expect(widePlain).toContain('P-2');
-      expect(widePlain).toContain('P-3');
+      expect(widePlain).toContain('S-2');
+      expect(widePlain).toContain('S-3');
       expect(widePlain).toContain('bg:2');
       expect(widePlain).not.toContain('Queued (1)');
 
-      // Main window stays usable for pure short Q&A without creating a P-4 task
+      // Main window stays usable for pure short Q&A without creating an S-4 session
       await ctrl.handleSubmit('你好');
-      expect(app.planner.listTasks('personal').map((t) => t.code)).toEqual(['P-3', 'P-2', 'P-1']);
+      expect(
+        app.workSessions
+          .listWorkSessions('personal')
+          .map((s) => s.code)
+          .sort(),
+      ).toEqual(['S-1', 'S-2', 'S-3']);
 
-      // Finish both background task turns -> land cleanly in 'verifying' (single turn != task complete)
-      // with isolated histories and persistent Inbox handoffs (no noisy raw feed notice)
+      // Finish both background session turns -> land cleanly in 'waiting' (single turn != session done)
+      // with isolated histories and persistent Inbox handoffs
       lnvGate.resolve('LNV 清理方案：清理 /data/docker build cache 可释放 32GB。');
       mbpGate.resolve('MBP 清理方案：清理 ~/Library/Caches 与 Xcode DerivedData 可释放 48GB。');
-      await app.backgroundTasks.waitForTasks(['P-2', 'P-3']);
+      await app.workSessionRunner.waitForSessions(['S-2', 'S-3']);
 
-      expect(ctrl.getRunningBackgroundTaskCount()).toBe(0);
-      expect(app.planner.getTask('P-2').status).toBe('verifying');
-      expect(app.planner.getTask('P-3').status).toBe('verifying');
+      expect(ctrl.getRunningWorkSessionCount()).toBe(0);
+      expect(app.workSessions.getWorkSession('S-2').status).toBe('waiting');
+      expect(app.workSessions.getWorkSession('S-3').status).toBe('waiting');
 
-      const p2Msgs = app.chat.listMessages(p2.orchestratorSessionId);
-      const p3Msgs = app.chat.listMessages(p3.orchestratorSessionId);
-      expect(p2Msgs.map((m) => m.content).join('\n')).toContain('LNV 清理方案');
-      expect(p2Msgs.map((m) => m.content).join('\n')).not.toContain('MBP 清理方案');
-      expect(p3Msgs.map((m) => m.content).join('\n')).toContain('MBP 清理方案');
-      expect(p3Msgs.map((m) => m.content).join('\n')).not.toContain('LNV 清理方案');
+      const s2Msgs = app.chat.listMessages(s2.transcriptSessionId);
+      const s3Msgs = app.chat.listMessages(s3.transcriptSessionId);
+      expect(s2Msgs.map((m) => m.content).join('\n')).toContain('LNV 清理方案');
+      expect(s2Msgs.map((m) => m.content).join('\n')).not.toContain('MBP 清理方案');
+      expect(s3Msgs.map((m) => m.content).join('\n')).toContain('MBP 清理方案');
+      expect(s3Msgs.map((m) => m.content).join('\n')).not.toContain('LNV 清理方案');
 
       expect(ctrl.getPendingHandoffCount()).toBe(2);
       const afterScreen = stripAnsi(ctrl.tui.render(130).join('\n'));
       expect(afterScreen).toContain(t('tui.composer.pendingBadge', { count: 2 }));
-      expect(afterScreen).toContain('P-2');
-      expect(afterScreen).toContain('P-3');
+      expect(afterScreen).toContain('S-2');
+      expect(afterScreen).toContain('S-3');
 
       ctrl.stop();
     } finally {
@@ -274,17 +295,17 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     }
   });
 
-  it('supports switching into a running background task to inspect live stream, queuing a per-task follow-up, and pausing one task without stopping siblings', async () => {
+  it('supports switching into a running background WorkSession to inspect live stream, queuing a per-session follow-up, and pausing one session without stopping siblings', async () => {
     const dir = await makeTempDir('orc-s23-live-switch-');
-    const p1Turn1Gate = new Deferred<string>();
-    const p2Gate = new Deferred<string>();
-    let p1LiveEmitted = false;
+    const s1Turn1Gate = new Deferred<string>();
+    const s2Gate = new Deferred<string>();
+    let s1LiveEmitted = false;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('梳理 lnv')) {
         await req.onEvent?.({
           type: 'tool.started',
-          runId: 'r_p1',
+          runId: 'r_s1',
           timestamp: new Date().toISOString(),
           toolCallId: 'tc_ssh_lnv',
           toolName: 'run_command',
@@ -292,18 +313,18 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
         });
         await req.onEvent?.({
           type: 'text.delta',
-          runId: 'r_p1',
+          runId: 'r_s1',
           timestamp: new Date().toISOString(),
           text: '正在分析 lnv 磁盘占用…',
         });
-        p1LiveEmitted = true;
+        s1LiveEmitted = true;
         return new Promise((resolve, reject) => {
           req.signal?.addEventListener(
             'abort',
             () => reject(new Error('Aborted by user')),
             { once: true },
           );
-          void p1Turn1Gate.promise.then((text) => resolve({ text }));
+          void s1Turn1Gate.promise.then((text) => resolve({ text }));
         });
       }
       if (req.input.includes('梳理 mbp')) {
@@ -313,7 +334,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
             () => reject(new Error('Aborted')),
             { once: true },
           );
-          void p2Gate.promise.then((text) => resolve({ text }));
+          void s2Gate.promise.then((text) => resolve({ text }));
         });
       }
       return { text: `follow-up done: ${req.input}` };
@@ -322,70 +343,71 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       void ctrl.run();
 
-      await ctrl.handleSubmit('$switch orchestrator');
-      await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
-      await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
-      await waitFor(() => p1LiveEmitted);
+      await ctrl.handleSubmit('$bg --preset ship 梳理 lnv 磁盘清理方案');
+      await ctrl.handleSubmit('$bg --preset ship 梳理 mbp 机器磁盘清理方案');
+      await waitFor(() => s1LiveEmitted);
 
-      // Switch into running P-1 via Ctrl+R sidebar while BOTH tasks are still running!
-      term.sendInput('\x12'); // Ctrl+R focus sidebar
-      const ordered = ctrl.taskSidebar.getOrderedTasks();
-      const p1Idx = ordered.findIndex((r) => r.task.code === 'P-1');
-      expect(p1Idx).toBeGreaterThanOrEqual(0);
-      term.sendInput(String(p1Idx + 1));
+      const selectSidebarCode = (code: string) => {
+        term.sendInput('\x12'); // Ctrl+R focus sidebar
+        const ordered = ctrl.taskSidebar.getOrderedSessions();
+        const targetIdx = ordered.findIndex((r) => r.session.code === code);
+        expect(targetIdx).toBeGreaterThanOrEqual(0);
+        for (
+          let step = 0;
+          step < ordered.length + 2 && ctrl.taskSidebar.getSelectedSession()?.session.code !== code;
+          step += 1
+        ) {
+          const curIdx = ctrl.taskSidebar
+            .getOrderedSessions()
+            .findIndex((r) => r.session.id === ctrl.taskSidebar.getSelectedSession()?.session.id);
+          term.sendInput(curIdx < targetIdx ? '\x1b[B' : '\x1b[A');
+        }
+        expect(ctrl.taskSidebar.getSelectedSession()?.session.code).toBe(code);
+      };
 
-      expect(ctrl.getActiveTask()?.code).toBe('P-1');
-      const p1FeedPlain = stripAnsi(ctrl.feed.render(92).join('\n'));
-      expect(p1FeedPlain).toContain('run_command');
-      expect(p1FeedPlain).toContain('ssh lnv df -hT');
-      expect(p1FeedPlain).toContain('正在分析 lnv 磁盘占用…');
+      // Switch into running S-1 via Ctrl+R sidebar while BOTH sessions are still running!
+      selectSidebarCode('S-1');
+      term.sendInput('\r');
+
+      expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
+      const s1FeedPlain = stripAnsi(ctrl.feed.render(92).join('\n'));
+      expect(s1FeedPlain).toContain('run_command');
+      expect(s1FeedPlain).toContain('ssh lnv df -hT');
+      expect(s1FeedPlain).toContain('正在分析 lnv 磁盘占用…');
       // User bubble for the active turn must NOT be duplicated!
-      const userOccurrences = p1FeedPlain.split('梳理 lnv 磁盘清理方案').length - 1;
+      const userOccurrences = s1FeedPlain.split('梳理 lnv 磁盘清理方案').length - 1;
       expect(userOccurrences).toBeLessThanOrEqual(2); // 1 in Entered notice title + 1 user bubble
 
-      // Send a follow-up while focused inside running P-1 -> queues ONLY onto P-1 (does not create P-3!)
+      // Send a follow-up while focused inside running S-1 -> queues ONLY onto S-1 (does not create S-3!)
       await ctrl.handleSubmit('顺便统计一下 docker 镜像体积');
-      expect(app.planner.listTasks('personal')).toHaveLength(2);
-      const p1Screen = stripAnsi(ctrl.tui.render(130).join('\n'));
-      expect(p1Screen).toContain('Queued (1)');
-      expect(p1Screen).toContain('顺便统计一下 docker 镜像体积');
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(2);
+      const s1Screen = stripAnsi(ctrl.tui.render(130).join('\n'));
+      expect(s1Screen).toContain('Queued (1)');
+      expect(s1Screen).toContain('顺便统计一下 docker 镜像体积');
 
-      // Switch to P-2 -> P-1's follow-up queue is NOT shown on P-2
-      term.sendInput('\x12');
-      const p2Idx = ctrl.taskSidebar.getOrderedTasks().findIndex((r) => r.task.code === 'P-2');
-      term.sendInput(String(p2Idx + 1));
-      expect(ctrl.getActiveTask()?.code).toBe('P-2');
+      // Switch to S-2 -> S-1's follow-up queue is NOT shown on S-2
+      selectSidebarCode('S-2');
+      term.sendInput('\r');
+      expect(ctrl.getActiveWorkSession()?.code).toBe('S-2');
       expect(stripAnsi(ctrl.tui.render(130).join('\n'))).not.toContain('顺便统计一下 docker 镜像体积');
 
-      // Pause ONLY P-1 via sidebar 'p' -> P-1 stops & transitions to paused, P-2 keeps running!
-      term.sendInput('\x12');
-      const p1RowIdx = ctrl.taskSidebar.getOrderedTasks().findIndex((r) => r.task.code === 'P-1');
-      // Navigate to P-1 row then press 'p'
-      for (
-        let step = 0;
-        step < 5 && ctrl.taskSidebar.getSelectedTask()?.task.code !== 'P-1';
-        step += 1
-      ) {
-        term.sendInput('\x1b[B');
-      }
-      expect(ctrl.taskSidebar.getSelectedTask()?.task.code).toBe('P-1');
-      expect(p1RowIdx).toBeGreaterThanOrEqual(0);
+      // Pause ONLY S-1 via sidebar 'p' -> S-1 stops & transitions to paused, S-2 keeps running!
+      selectSidebarCode('S-1');
       term.sendInput('p');
       term.sendInput('\x1b'); // unfocus sidebar
 
-      await waitFor(() => !app.backgroundTasks.isTaskRunning(app.planner.getTask('P-1').id));
-      expect(app.planner.getTask('P-1').status).toBe('paused');
-      expect(app.backgroundTasks.isTaskRunning(app.planner.getTask('P-2').id)).toBe(true);
+      await waitFor(() => !app.workSessionRunner.isRunning(app.workSessions.getWorkSession('S-1').id));
+      expect(app.workSessions.getWorkSession('S-1').status).toBe('paused');
+      expect(app.workSessionRunner.isRunning(app.workSessions.getWorkSession('S-2').id)).toBe(true);
 
-      // P-2 finishes turn cleanly unaffected by P-1's cancellation (lands in verifying awaiting disposition)
-      p2Gate.resolve('MBP 方案已完成');
-      await app.backgroundTasks.waitForTasks(['P-2']);
-      expect(app.planner.getTask('P-2').status).toBe('verifying');
+      // S-2 finishes turn cleanly unaffected by S-1's cancellation (lands in waiting awaiting disposition)
+      s2Gate.resolve('MBP 方案已完成');
+      await app.workSessionRunner.waitForSessions(['S-2']);
+      expect(app.workSessions.getWorkSession('S-2').status).toBe('waiting');
 
       ctrl.stop();
     } finally {
@@ -393,7 +415,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     }
   });
 
-  it('serializes concurrent perm:ask approvals in FIFO ApprovalQueue with [P-x] badges and evicts cancelled task approvals cleanly', async () => {
+  it('serializes concurrent perm:ask approvals in FIFO ApprovalQueue with [S-x] badges and evicts cancelled session approvals cleanly', async () => {
     const dir = await makeTempDir('orc-s23-approvals-');
     const outcomes = new Map<string, string>();
     let askedCount = 0;
@@ -427,7 +449,6 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       let activeCard: ApprovalCardComponent | undefined;
@@ -438,67 +459,66 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       }) as typeof ctrl.tui.showOverlay;
       void ctrl.run();
 
-      await ctrl.handleSubmit('$switch orchestrator');
-      await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
+      await ctrl.handleSubmit('$bg --preset ship 梳理 lnv 磁盘清理方案');
       await waitFor(() => askedCount === 1 && ctrl.getPendingApprovalCount() === 1);
-      await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
+      await ctrl.handleSubmit('$bg --preset ship 梳理 mbp 机器磁盘清理方案');
 
       await waitFor(() => askedCount === 2 && ctrl.getPendingApprovalCount() === 2);
       expect(ctrl.tui.hasOverlay()).toBe(true);
       expect(activeCard).toBeDefined();
 
-      // First approval card shows [P-1] and live-updated queue count 1/2 pending
+      // First approval card shows [S-1] and live-updated queue count 1/2 pending
       const card1Lines = activeCard!.render(96);
       for (const l of card1Lines) {
         expect(visibleWidth(l)).toBeLessThanOrEqual(96);
       }
       const card1Plain = stripAnsi(card1Lines.join('\n'));
-      expect(card1Plain).toContain('[P-1]');
+      expect(card1Plain).toContain('[S-1]');
       expect(card1Plain).toContain('1/2 pending');
 
       // StatusLine also indicates 2 pending approvals
       expect(stripAnsi(ctrl.tui.render(130).join('\n'))).toContain('▲ 2 approval');
 
-      // Press 'y' -> approves P-1 and IMMEDIATELY surfaces P-2's ApprovalCard!
+      // Press 'y' -> approves S-1 and IMMEDIATELY surfaces S-2's ApprovalCard!
       term.sendInput('y');
       await waitFor(() => outcomes.get('lnv') === 'allow_once');
       await waitFor(() => ctrl.getPendingApprovalCount() === 1 && ctrl.tui.hasOverlay());
 
       const card2Plain = stripAnsi(activeCard!.render(96).join('\n'));
-      expect(card2Plain).toContain('[P-2]');
+      expect(card2Plain).toContain('[S-2]');
       expect(card2Plain).not.toContain('1/2 pending');
 
-      // Press 'y' -> approves P-2, both tasks finish cleanly
+      // Press 'y' -> approves S-2, both sessions finish cleanly
       term.sendInput('y');
-      await app.backgroundTasks.waitForTasks(['P-1', 'P-2']);
+      await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
       expect(outcomes.get('mbp')).toBe('allow_once');
       expect(ctrl.getPendingApprovalCount()).toBe(0);
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
-      // Sub-scenario B: cancel task P-3 while its approval card is active -> P-4 immediately pops up!
+      // Sub-scenario B: pause session S-3 while its approval card is active -> S-4 immediately pops up!
       askedCount = 0;
-      await ctrl.handleSubmit('梳理 cancel-me 磁盘清理方案');
+      await ctrl.handleSubmit('$bg --preset ship 梳理 cancel-me 磁盘清理方案');
       await waitFor(() => askedCount === 1 && ctrl.getPendingApprovalCount() === 1);
-      await ctrl.handleSubmit('梳理 keep-me 磁盘清理方案');
+      await ctrl.handleSubmit('$bg --preset ship 梳理 keep-me 磁盘清理方案');
       await waitFor(() => askedCount === 2 && ctrl.getPendingApprovalCount() === 2);
 
-      const p3BeforeCancel = stripAnsi(activeCard!.render(96).join('\n'));
-      expect(p3BeforeCancel).toContain('[P-3]');
+      const s3BeforeCancel = stripAnsi(activeCard!.render(96).join('\n'));
+      expect(s3BeforeCancel).toContain('[S-3]');
 
-      app.backgroundTasks.pauseOrCancelTask('P-3', 'Cancel P-3 approval');
-      // Wait for P-3 cancellation to evict its active approval card, settle 'deny', and pop P-4
+      app.workSessionRunner.pauseOrCancelSession('S-3', 'pause', 'Cancel S-3 approval');
+      // Wait for S-3 cancellation to evict its active approval card, settle 'deny', and pop S-4
       await waitFor(
         () =>
           outcomes.get('cancel') === 'deny' &&
-          stripAnsi(activeCard!.render(96).join('\n')).includes('[P-4]'),
+          stripAnsi(activeCard!.render(96).join('\n')).includes('[S-4]'),
       );
       expect(outcomes.get('cancel')).toBe('deny');
 
       term.sendInput('y');
-      await app.backgroundTasks.waitForTasks(['P-3', 'P-4']);
+      await app.workSessionRunner.waitForSessions(['S-3', 'S-4']);
       expect(outcomes.get('keep')).toBe('allow_once');
-      expect(app.planner.getTask('P-3').status).toBe('paused');
-      expect(app.planner.getTask('P-4').status).toBe('verifying');
+      expect(app.workSessions.getWorkSession('S-3').status).toBe('paused');
+      expect(app.workSessions.getWorkSession('S-4').status).toBe('waiting');
 
       ctrl.stop();
     } finally {
@@ -506,7 +526,7 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     }
   });
 
-  it('enforces ConcurrencySemaphore abort safety, ACP maxConcurrentSessions queueing + session cleanup, and task-scoped IPC header isolation', async () => {
+  it('enforces ConcurrencySemaphore abort safety, ACP maxConcurrentSessions queueing + prune cleanup, and work-session-scoped IPC header isolation', async () => {
     // 1. Unit test ConcurrencySemaphore with abort while queued
     const sem = new ConcurrencySemaphore(2);
     const g1 = new Deferred<void>();
@@ -543,17 +563,20 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     expect(peak).toBe(2);
     expect(sem.activeCount).toBe(0);
 
-    // 2. 3 concurrent ACP background tasks with maxConcurrentSessions = 2 -> peak <= 2 + all closed on finish
+    // 2. 3 concurrent ACP background WorkSessions with bridge-enforced maxConcurrentSessions = 2 -> peak <= 2 + closed on prune
     const dir = await makeTempDir('orc-s23-acp-ipc-');
+    const acpSem = new ConcurrencySemaphore(2);
     let acpActive = 0;
     let acpPeak = 0;
-    const bridge = new FakeBridge(async () => {
-      acpActive += 1;
-      acpPeak = Math.max(acpPeak, acpActive);
-      await new Promise((r) => setTimeout(r, 40));
-      acpActive -= 1;
-      return { text: 'acp bg completed' };
-    });
+    const bridge = new FakeBridge(async (req) =>
+      acpSem.run(async () => {
+        acpActive += 1;
+        acpPeak = Math.max(acpPeak, acpActive);
+        await new Promise((r) => setTimeout(r, 40));
+        acpActive -= 1;
+        return { text: 'acp bg completed' };
+      }, req.signal),
+    );
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
@@ -581,50 +604,49 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
         },
       });
 
-      const h1 = app.backgroundTasks.dispatchTaskTurn({
+      const h1 = app.workSessionRunner.dispatchTurn({
         domainSlug: 'personal',
-        title: 'ACP Task 1',
+        title: 'ACP Session 1',
         input: '梳理机器 A 清理方案',
         cwd: dir,
         overrideBinding: parseBindingSpec('acp:antigravity'),
       });
-      const h2 = app.backgroundTasks.dispatchTaskTurn({
+      const h2 = app.workSessionRunner.dispatchTurn({
         domainSlug: 'personal',
-        title: 'ACP Task 2',
+        title: 'ACP Session 2',
         input: '梳理机器 B 清理方案',
         cwd: dir,
         overrideBinding: parseBindingSpec('acp:antigravity'),
       });
-      const h3 = app.backgroundTasks.dispatchTaskTurn({
+      const h3 = app.workSessionRunner.dispatchTurn({
         domainSlug: 'personal',
-        title: 'ACP Task 3',
+        title: 'ACP Session 3',
         input: '梳理机器 C 清理方案',
         cwd: dir,
         overrideBinding: parseBindingSpec('acp:antigravity'),
       });
 
-      await app.backgroundTasks.waitForTasks([h1.task.code, h2.task.code, h3.task.code]);
+      await app.workSessionRunner.waitForSessions([h1.session.code, h2.session.code, h3.session.code]);
       expect(acpPeak).toBeLessThanOrEqual(2);
-      expect(bridge.closedSessions).toContain(h1.task.orchestratorSessionId);
-      expect(bridge.closedSessions).toContain(h2.task.orchestratorSessionId);
-      expect(bridge.closedSessions).toContain(h3.task.orchestratorSessionId);
 
-      // 3. Task-scoped IPC header routing: MCP call scoped to t1 mutates t1 even when UI focus is t2!
-      const t1 = app.planner.getTask(h1.task.id);
-      const t2 = app.planner.getTask(h2.task.id);
+      // 3. WorkSession-scoped IPC header routing: MCP call scoped to s1 mutates s1 even when UI focus is s2!
+      const s1 = app.workSessions.getWorkSession(h1.session.id);
+      const s2 = app.workSessions.getWorkSession(h2.session.id);
       const domain = app.domains.resolve('personal');
 
       const ipc = new OrcIpcServer({
         registry: app.plugins,
         getContext: (scope) => {
-          const target = scope?.taskId ? app.store.getTaskById(scope.taskId) : t2;
+          const target = scope?.workSessionId
+            ? app.store.getWorkSessionById(scope.workSessionId)
+            : s2;
           return {
-            mode: 'orchestrator',
+            mode: 'work_session',
             domainId: domain.id,
             domainSlug: domain.slug,
-            sessionId: scope?.sessionId ?? target!.orchestratorSessionId,
-            taskId: target!.id,
-            taskCode: target!.code,
+            sessionId: scope?.sessionId ?? target!.transcriptSessionId,
+            workSessionId: target!.id,
+            sessionCode: target!.code,
             cwd: dir,
             permissionMode: 'auto',
           };
@@ -638,48 +660,58 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
             id: 1,
             method: 'tools/call',
             params: {
-              name: 'todo_set_tree',
+              name: 'task_set_tree',
               arguments: {
-                nodes: [
-                  { id: '1', title: 'Scoped to T1 only', status: 'in_progress' },
-                ],
+                tasks: [{ id: '1', title: 'Scoped to S1 only', status: 'in_progress' }],
               },
             },
           },
           url,
           ipc.token,
-          { sessionId: t1.orchestratorSessionId, taskId: t1.id, taskCode: t1.code },
+          { sessionId: s1.transcriptSessionId, workSessionId: s1.id, sessionCode: s1.code },
         );
         expect(res).toBeTruthy();
-        expect(app.todos.getTree('task', t1.id).summary.total).toBe(1);
-        expect(app.todos.getTree('task', t2.id).summary.total).toBe(0);
+        expect(app.sessionTasks.getTree('work_session', s1.id).summary.total).toBe(1);
+        expect(app.sessionTasks.getTree('work_session', s2.id).summary.total).toBe(0);
       } finally {
         await ipc.close();
       }
+
+      // Completing, archiving & pruning closed WorkSessions closes their underlying ACP bridge sessions
+      for (const h of [h1, h2, h3]) {
+        app.workSessions.completeWorkSession(h.session.id);
+        app.workSessionRunner.archiveSession(h.session.id);
+      }
+      app.workSessionRunner.pruneClosedSessions({ domainSlug: 'personal' });
+      expect(bridge.closedSessions).toContain(h1.session.transcriptSessionId);
+      expect(bridge.closedSessions).toContain(h2.session.transcriptSessionId);
+      expect(bridge.closedSessions).toContain(h3.session.transcriptSessionId);
     } finally {
       await app.close();
     }
   });
 
-  it('supports orch_dispatch_task / orch_check_tasks / $task bg / strict verification convergence and respects Chat, readonly & $task auto off boundaries', async () => {
+  it('supports session_dispatch / $bg / waiting convergence and respects Main readonly boundaries', async () => {
     const dir = await makeTempDir('orc-s23-tools-boundaries-');
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('FANOUT_TWO')) {
         const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
-        const ctx = { runId: 'r_fanout', sessionId: req.sessionId, signal: new AbortController().signal };
-        const d1 = await tools.get('orch_dispatch_task')!.execute(
-          { title: 'BG Alpha', prompt: '执行任务 Alpha', tier: 'simple' },
+        const ctx = {
+          runId: 'r_fanout',
+          sessionId: req.sessionId,
+          signal: new AbortController().signal,
+        };
+        const d1 = await tools.get('session_dispatch')!.execute(
+          { title: 'BG Alpha', prompt: '执行任务 Alpha', preset: 'ship' },
           ctx,
         );
-        const d2 = await tools.get('orch_dispatch_task')!.execute(
-          { title: 'BG Beta', prompt: '执行任务 Beta', tier: 'medium' },
+        const d2 = await tools.get('session_dispatch')!.execute(
+          { title: 'BG Beta', prompt: '执行任务 Beta', preset: 'fix' },
           ctx,
         );
         expect(d1.isError).toBe(false);
         expect(d2.isError).toBe(false);
-        const waited = await tools.get('orch_check_tasks')!.execute({ wait: true }, ctx);
-        expect(waited.isError).toBe(false);
-        return { text: `Dispatched and checked: ${waited.content}` };
+        return { text: 'Dispatched BG Alpha and BG Beta.' };
       }
       return { text: `Done: ${req.input}` };
     });
@@ -691,43 +723,36 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       ctrl.tui.start();
 
-      // 1. Chat mode MUST NOT auto-create background tasks even for task-like prompts
-      await ctrl.handleSubmit('$switch chat');
-      await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
+      // 1. Plain Main Q&A stays inline without spawning background WorkSessions
+      await ctrl.handleSubmit('解释一下当前模块结构');
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
 
-      // 2. Orchestrator mode with $task auto off MUST NOT auto-create on plain prompt,
-      //    but explicit `$task bg` still dispatches a background task!
-      await ctrl.handleSubmit('$switch orchestrator');
-      await ctrl.handleSubmit('$task auto off');
-      await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
-
-      await ctrl.handleSubmit('$task bg --tier simple 显式后台任务 :: 梳理显式清理方案');
+      // 2. Explicit $bg dispatches a background WorkSession non-blockingly and converges to 'waiting'
+      await ctrl.handleSubmit('$bg --preset ship 显式后台任务 :: 梳理显式清理方案');
       expect(ctrl.isBusy()).toBe(false);
-      await app.backgroundTasks.waitForTasks(['P-1']);
-      expect(app.planner.getTask('P-1').status).toBe('verifying');
+      await app.workSessionRunner.waitForSessions(['S-1']);
+      expect(app.workSessions.getWorkSession('S-1').status).toBe('waiting');
 
-      // 3. readonly mode MUST NOT auto-create background tasks
-      await ctrl.handleSubmit('$task auto on');
+      // 3. Readonly mode keeps plain prompts inline without creating unwanted WorkSessions
       await ctrl.handleSubmit('$permission readonly');
       await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
-      expect(app.planner.listTasks('personal')).toHaveLength(1);
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
       await ctrl.handleSubmit('$permission ask');
 
-      // 4. Orchestrator LLM fan-out via orch_dispatch_task + orch_check_tasks(wait: true):
-      //    single conversational turns converge to 'verifying' (never dangling 'running', never premature 'completed')
-      const orchSes = app.chat.getOrCreateOrchestratorSession(app.domains.resolve('personal'), dir);
+      // 4. Main LLM cooperative fan-out via session_dispatch:
+      //    single conversational turns converge to 'waiting' (never dangling 'active', never premature 'done')
+      const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
       await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
+        sessionId: mainSes.id,
+        agentMode: 'main',
         input: 'FANOUT_TWO',
       });
+      await app.workSessionRunner.waitForSessions();
 
-      const alpha = app.planner.listTasks('personal').find((t) => t.title === 'BG Alpha');
-      const beta = app.planner.listTasks('personal').find((t) => t.title === 'BG Beta');
-      expect(alpha?.status).toBe('verifying');
-      expect(beta?.status).toBe('verifying');
+      const alpha = app.workSessions.listWorkSessions('personal').find((s) => s.title === 'BG Alpha');
+      const beta = app.workSessions.listWorkSessions('personal').find((s) => s.title === 'BG Beta');
+      expect(alpha?.status).toBe('waiting');
+      expect(beta?.status).toBe('waiting');
 
       ctrl.stop();
     } finally {
@@ -735,52 +760,52 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     }
   });
 
-  it('clears composer background status when a focused background task completes, pauses, or loses focus, and clears foreground busyWaitingApproval on resolution', async () => {
+  it('clears composer background status when a focused background WorkSession completes, pauses, or loses focus, and clears Main waiting-approval badge on resolution', async () => {
     const dir = await makeTempDir('orc-s23-composer-clear-');
-    const p1Gate = new Deferred<string>();
-    const p2Gate = new Deferred<string>();
+    const s1Gate = new Deferred<string>();
+    const s2Gate = new Deferred<string>();
     const fgAfterApprovalGate = new Deferred<string>();
-    let p1ToolStarted = false;
-    let p2ToolStarted = false;
+    let s1ToolStarted = false;
+    let s2ToolStarted = false;
     let fgApprovalAsked = false;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('梳理 lnv')) {
         await req.onEvent?.({
           type: 'tool.started',
-          runId: 'r_p1',
+          runId: 'r_s1',
           timestamp: new Date().toISOString(),
-          toolCallId: 'tc_p1_cmd',
+          toolCallId: 'tc_s1_cmd',
           toolName: 'run_command',
           title: 'ssh lnv df -h',
         });
-        p1ToolStarted = true;
+        s1ToolStarted = true;
         return new Promise((resolve, reject) => {
           req.signal?.addEventListener(
             'abort',
             () => reject(new Error('Aborted by user')),
             { once: true },
           );
-          void p1Gate.promise.then((text) => resolve({ text }));
+          void s1Gate.promise.then((text) => resolve({ text }));
         });
       }
       if (req.input.includes('梳理 mbp')) {
         await req.onEvent?.({
           type: 'tool.started',
-          runId: 'r_p2',
+          runId: 'r_s2',
           timestamp: new Date().toISOString(),
-          toolCallId: 'tc_p2_cmd',
+          toolCallId: 'tc_s2_cmd',
           toolName: 'run_command',
           title: 'ssh mbp df -h',
         });
-        p2ToolStarted = true;
+        s2ToolStarted = true;
         return new Promise((resolve, reject) => {
           req.signal?.addEventListener(
             'abort',
             () => reject(new Error('Aborted by user')),
             { once: true },
           );
-          void p2Gate.promise.then((text) => resolve({ text }));
+          void s2Gate.promise.then((text) => resolve({ text }));
         });
       }
       if (req.input.includes('ASK_FG_PERM') && req.onAskPermission) {
@@ -804,64 +829,62 @@ describe('Slice 23: Non-Blocking Orchestrator Background Tasks, Live Inspection 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       void ctrl.run();
 
-      await ctrl.handleSubmit('$switch orchestrator');
-      await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
-      await waitFor(() => p1ToolStarted);
+      await ctrl.handleSubmit('$bg --preset ship 梳理 lnv 磁盘清理方案');
+      await waitFor(() => s1ToolStarted);
 
-      // Focus running P-1 -> composer top-right shows spinner + P-1 · run_command + Esc pause
-      await ctrl.handleSubmit('$task use P-1');
+      // Focus running S-1 -> composer top-right shows spinner + S-1 · run_command + Esc pause
+      await ctrl.handleSubmit('$session use S-1');
       const runningComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
-      expect(runningComposer).toContain('Orchestrator · P-1 · running');
-      expect(runningComposer).toContain('P-1 · run_command');
+      expect(runningComposer).toContain('S-1 · active');
+      expect(runningComposer).toContain('S-1 · run_command');
       expect(runningComposer).toContain('Esc pause');
-      expect(runningComposer).toContain('Follow up on this task');
+      expect(runningComposer).toContain('Follow up on this session');
 
-      // Scenario 1: Focused background task P-1 finishes turn -> composer clears stuck P-1 · run_command!
-      p1Gate.resolve('LNV 清理完成');
-      await app.backgroundTasks.waitForTasks(['P-1']);
-      expect(app.planner.getTask('P-1').status).toBe('verifying');
+      // Scenario 1: Focused background session S-1 finishes turn -> composer clears stuck S-1 · run_command!
+      s1Gate.resolve('LNV 清理完成');
+      await app.workSessionRunner.waitForSessions(['S-1']);
+      expect(app.workSessions.getWorkSession('S-1').status).toBe('waiting');
 
       const completedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
-      expect(completedComposer).toContain('Orchestrator · P-1 · verifying');
-      expect(completedComposer).not.toContain('P-1 · run_command');
+      expect(completedComposer).toContain('S-1 · waiting');
+      expect(completedComposer).not.toContain('S-1 · run_command');
       expect(completedComposer).not.toContain('Esc pause');
       expect(completedComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
       expect(completedComposer).toContain('permission:ask');
       expect(completedComposer).toContain('Ctrl+X main');
 
-      // Scenario 2: Start P-2, focus it while running, then clear task focus -> composer clears P-2 · run_command
-      await ctrl.handleSubmit('$task exit');
-      await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
-      await waitFor(() => p2ToolStarted);
-      await ctrl.handleSubmit('$task use P-2');
-      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('P-2 · run_command');
+      // Scenario 2: Start S-2, focus it while running, then clear session focus -> composer clears S-2 · run_command
+      await ctrl.handleSubmit('$session exit');
+      await ctrl.handleSubmit('$bg --preset ship 梳理 mbp 机器磁盘清理方案');
+      await waitFor(() => s2ToolStarted);
+      await ctrl.handleSubmit('$session use S-2');
+      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-2 · run_command');
 
-      await ctrl.handleSubmit('$task exit');
+      await ctrl.handleSubmit('$session exit');
       const unfocusedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
-      expect(unfocusedComposer).not.toContain('P-2 · run_command');
+      expect(unfocusedComposer).not.toContain('S-2 · run_command');
       expect(unfocusedComposer).not.toContain('Esc pause');
       expect(unfocusedComposer).toContain('bg:1');
 
-      // Scenario 3: Refocus P-2 and pause via Esc -> composer clears P-2 · run_command and shows paused
-      await ctrl.handleSubmit('$task use P-2');
-      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('P-2 · run_command');
-      term.sendInput('\x1b'); // Esc pauses active background task
-      await app.backgroundTasks.waitForTasks(['P-2']);
-      expect(app.planner.getTask('P-2').status).toBe('paused');
+      // Scenario 3: Refocus S-2 and pause via Esc -> composer clears S-2 · run_command and shows paused
+      await ctrl.handleSubmit('$session use S-2');
+      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-2 · run_command');
+      term.sendInput('\x1b'); // Esc pauses active background WorkSession
+      await app.workSessionRunner.waitForSessions(['S-2']);
+      expect(app.workSessions.getWorkSession('S-2').status).toBe('paused');
 
       const pausedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
-      expect(pausedComposer).toContain('Orchestrator · P-2 · paused');
-      expect(pausedComposer).not.toContain('P-2 · run_command');
+      expect(pausedComposer).toContain('S-2 · paused');
+      expect(pausedComposer).not.toContain('S-2 · run_command');
       expect(pausedComposer).not.toContain('Esc pause');
       expect(pausedComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
 
-      // Scenario 4: Foreground busyWaitingApproval clears after approval resolves while turn is still busy
-      await ctrl.handleSubmit('$switch chat');
+      // Scenario 4: Main waiting-approval badge clears after approval resolves while turn is still running
+      await ctrl.handleSubmit('$session exit');
       const fgTurn = ctrl.handleSubmit('ASK_FG_PERM');
       await waitFor(() => fgApprovalAsked && ctrl.tui.hasOverlay());
       const waitingComposer = stripAnsi(ctrl.composer.render(110).join('\n'));

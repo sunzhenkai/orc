@@ -190,12 +190,18 @@ describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Cou
       expect(byId.get('council')?.council?.effectiveMasterLabel).toBe('native:anthropic@claude-opus-4');
       expect(byId.get('council')?.council?.presetNames).toEqual(['default', 'fast']);
 
-      // Orchestrator mode sessions inherit orchestrator role binding automatically
-      const orchSession = app2.chat.createOrchestratorSession({ domainSlug: 'personal' });
+      // WorkSession turns inherit orchestrator role binding automatically
+      const ws = app2.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: 'Role Check',
+        goal: 'Verify orchestrator role binding inheritance',
+        style: 'orchestrator',
+      });
       const res = await app2.chat.sendMessage({
-        sessionId: orchSession.id,
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
         input: 'status check',
-        agentMode: 'orchestrator',
+        agentMode: 'work_session',
       });
       expect(res.agentRef).toBe('native:anthropic');
       expect(res.model).toBe('claude-opus-4');
@@ -282,7 +288,7 @@ describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Cou
       app.roles.setCouncilSeat('gamma', parseBindingSpec('acp:opencode@m3'));
       app.roles.setCouncilMaster(parseBindingSpec('native:anthropic@claude-opus-4'));
 
-      const session = app.chat.createChatSession({ domainSlug: 'personal', cwd: dir });
+      const session = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
       const res = await app.delegations.runCouncil('SQLite vs Postgres?', {
         cwd: dir,
         parentSessionId: session.id,

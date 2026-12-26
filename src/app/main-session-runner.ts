@@ -1,4 +1,4 @@
-import type { HarnessEvent, HarnessPlanEntry } from 'harnix';
+import type { HarnessEvent, HarnessPlanEntry, HarnessSlashCommand } from 'harnix';
 import type {
   InteractivePermissionPrompt,
   MainReadonlyGuard,
@@ -47,6 +47,9 @@ export interface MainLiveView {
   readonly domainId: string;
   readonly sessionId: string;
   readonly userInput: string;
+  readonly activatedSkills?: readonly string[];
+  readonly attachedFiles?: readonly string[];
+  readonly taskRefs?: readonly { readonly code: string; readonly title?: string }[];
   readonly startedAt: number;
   readonly lastActivityAt: number;
   readonly readonlyToolCount: number;
@@ -66,6 +69,7 @@ export interface MainTurnFinishedEvent {
   readonly offloadedWorkSession?: WorkSession;
   readonly offloadReason?: MainOffloadReason;
   readonly error?: string;
+  readonly droppedInputs?: readonly string[];
   readonly durationMs: number;
 }
 
@@ -81,6 +85,11 @@ export type MainRunnerEvent =
       readonly reason: MainOffloadReason;
       readonly receiptMessage: StoredMessage;
     }
+  | {
+      readonly kind: 'commands_updated';
+      readonly domainId: string;
+      readonly commands: readonly HarnessSlashCommand[];
+    }
   | { readonly kind: 'finished'; readonly event: MainTurnFinishedEvent };
 
 export interface DispatchMainTurnOptions {
@@ -89,7 +98,17 @@ export interface DispatchMainTurnOptions {
   readonly cwd?: string;
   readonly input: string;
   readonly displayInput?: string;
+  readonly activatedSkills?: readonly string[];
+  readonly attachedFiles?: readonly string[];
+  readonly taskRefs?: readonly { readonly code: string; readonly title?: string }[];
   readonly overrideBinding?: AgentBinding;
+  /** Optional lazy resolver invoked right when a queued turn starts, so mid-turn config updates apply. */
+  readonly resolveLiveTurnOptions?: () => Partial<
+    Pick<
+      DispatchMainTurnOptions,
+      'overrideBinding' | 'permissionMode' | 'reasoningEffort' | 'outputMode' | 'injectWorkspaceContext'
+    >
+  >;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
   readonly outputMode?: OutputMode;
@@ -271,12 +290,9 @@ export class MainSessionRunner {
       ...run.view,
       readonlyToolCount: run.readonlyToolCount,
       queuedInputs: queued.map((q) => q.options.displayInput ?? q.options.input),
-      stream: {
-        ...run.view.stream,
-        tools: run.view.stream.tools.map((t) => ({ ...t })),
-        warnings: [...run.view.stream.warnings],
-        planEntries: [...run.view.stream.planEntries],
-      },
+      // Keep live object identity so MessageFeedComponent.hasAttachedLiveStream and
+      // incremental stream rendering observe text/thought/tool/status updates in place.
+      stream: run.view.stream,
     };
   }
 
@@ -367,6 +383,13 @@ export class MainSessionRunner {
       domainId,
       sessionId: session.id,
       userInput: options.displayInput ?? options.input,
+      ...(options.activatedSkills && options.activatedSkills.length > 0
+        ? { activatedSkills: options.activatedSkills }
+        : {}),
+      ...(options.attachedFiles && options.attachedFiles.length > 0
+        ? { attachedFiles: options.attachedFiles }
+        : {}),
+      ...(options.taskRefs && options.taskRefs.length > 0 ? { taskRefs: options.taskRefs } : {}),
       startedAt: now,
       lastActivityAt: now,
       readonlyToolCount: 0,
@@ -474,6 +497,7 @@ export class MainSessionRunner {
 
     if (!options.disableAutoOffload) {
       const timer = setTimeout(() => {
+        delete (run as { timeBudgetTimer?: ReturnType<typeof setTimeout> }).timeBudgetTimer;
         if (this.activeByDomain.get(domainId) !== run) return;
         if (run.offloadTriggered || run.cooperativeDispatchedWorkSessionId) return;
         if (
@@ -523,13 +547,13 @@ export class MainSessionRunner {
     };
 
     const onAskPermission: InteractivePermissionPrompt | undefined = options.onAskPermission
-      ? async (req, kind) => {
+      ? (req, kind) => {
           this.setWaitingApproval(domainId, true);
-          try {
-            return await options.onAskPermission!(req, kind);
-          } finally {
+          const pending = options.onAskPermission!(req, kind);
+          void pending.finally(() => {
             this.setWaitingApproval(domainId, false);
-          }
+          });
+          return pending;
         }
       : undefined;
 
@@ -601,6 +625,23 @@ export class MainSessionRunner {
           : 'error';
     if (error) run.view.stream.errorMessage = error;
 
+    let droppedInputs: string[] | undefined;
+    if (outcome === 'failed' || outcome === 'cancelled') {
+      const queued = this.queueByDomain.get(domainId);
+      if (queued && queued.length > 0) {
+        this.queueByDomain.delete(domainId);
+        droppedInputs = queued.map((q) => q.options.displayInput ?? q.options.input);
+        for (const item of queued) {
+          item.resolve({
+            domainId,
+            sessionId: item.options.sessionId ?? session.id,
+            outcome: 'cancelled',
+            durationMs: 0,
+          });
+        }
+      }
+    }
+
     const finished: MainTurnFinishedEvent = {
       domainId,
       sessionId: session.id,
@@ -609,11 +650,14 @@ export class MainSessionRunner {
       ...(run.offloadedWorkSession ? { offloadedWorkSession: run.offloadedWorkSession } : {}),
       ...(run.offloadReason ? { offloadReason: run.offloadReason } : {}),
       ...(error ? { error } : {}),
+      ...(droppedInputs && droppedInputs.length > 0 ? { droppedInputs } : {}),
       durationMs,
     };
 
     this.emit({ kind: 'finished', event: finished });
-    this.drainQueue(domainId, domainSlug);
+    if (outcome === 'completed' || outcome === 'offloaded') {
+      this.drainQueue(domainId, domainSlug);
+    }
     return finished;
   }
 
@@ -678,6 +722,22 @@ export class MainSessionRunner {
             run.streamedTextChars < STREAMING_TEXT_SAFE_THRESHOLD_CHARS
           ) {
             void run.triggerOffload('readonly_time_budget', { requireWorktree: false });
+          } else if (!run.timeBudgetTimer) {
+            const remainingMs = Math.max(10, run.maxElapsedMs - (Date.now() - run.startedAt));
+            const followTimer = setTimeout(() => {
+              delete (run as { timeBudgetTimer?: ReturnType<typeof setTimeout> }).timeBudgetTimer;
+              if (this.activeByDomain.get(run.domainId) !== run) return;
+              if (run.offloadTriggered || run.cooperativeDispatchedWorkSessionId) return;
+              if (
+                run.totalToolCallsStarted > 0 &&
+                run.streamedTextChars < STREAMING_TEXT_SAFE_THRESHOLD_CHARS
+              ) {
+                void run.triggerOffload('readonly_time_budget', { requireWorktree: false });
+              }
+            }, remainingMs);
+            followTimer.unref?.();
+            (run as { timeBudgetTimer?: ReturnType<typeof setTimeout> }).timeBudgetTimer =
+              followTimer;
           }
         }
       }
@@ -697,6 +757,13 @@ export class MainSessionRunner {
       }
     } else if (event.type === 'plan.updated') {
       stream.planEntries = event.entries;
+    } else if (event.type === 'agent.commands_updated') {
+      this.emit({
+        kind: 'commands_updated',
+        domainId: run.domainId,
+        commands: event.commands,
+      });
+      return;
     }
 
     this.emit({
@@ -714,18 +781,24 @@ export class MainSessionRunner {
     if (queue.length === 0) this.queueByDomain.delete(domainId);
     const domain = this.store.getDomainById(domainId);
     if (!domain) return;
-    const session = next.options.sessionId
-      ? this.chat.getSession(next.options.sessionId)
-      : this.chat.getOrCreateMainSession(domain, next.options.cwd);
-    void this.startRun(domainId, domainSlug, session, next.options).then(next.resolve);
+    const liveOverrides = next.options.resolveLiveTurnOptions?.();
+    const mergedOptions: DispatchMainTurnOptions = liveOverrides
+      ? { ...next.options, ...liveOverrides }
+      : next.options;
+    const session = mergedOptions.sessionId
+      ? this.chat.getSession(mergedOptions.sessionId)
+      : this.chat.getOrCreateMainSession(domain, mergedOptions.cwd);
+    void this.startRun(domainId, domainSlug, session, mergedOptions).then(next.resolve);
   }
 
-  cancelDomain(domainId: string): boolean {
+  cancelDomain(domainId: string): { readonly cancelled: boolean; readonly droppedInputs: readonly string[] } {
     const run = this.activeByDomain.get(domainId);
     const queue = this.queueByDomain.get(domainId);
+    const droppedInputs: string[] = [];
     if (queue) {
       this.queueByDomain.delete(domainId);
       for (const item of queue) {
+        droppedInputs.push(item.options.displayInput ?? item.options.input);
         item.resolve({
           domainId,
           sessionId: item.options.sessionId ?? '',
@@ -734,9 +807,9 @@ export class MainSessionRunner {
         });
       }
     }
-    if (!run) return false;
+    if (!run) return { cancelled: false, droppedInputs };
     run.controller.abort(new Error('Main turn cancelled by user'));
-    return true;
+    return { cancelled: true, droppedInputs };
   }
 
   async cancelAll(): Promise<void> {

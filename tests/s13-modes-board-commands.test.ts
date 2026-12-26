@@ -74,22 +74,27 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
 }
 
-describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo strip & 3-tab Mission Board', () => {
-  it('/switch (Ctrl+K) only lists Chat / Orchestrator / Sage modes (without Board), guides $switch board to Ctrl+B/$board, and remembers mode across restarts', async () => {
+describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, live SessionTasks strip & 3-tab Mission Board', () => {
+  it('Ctrl+K style switcher only lists Sage / Orchestrator (without Board or seeded entities), validates $main style, and remembers defaultSessionStyle across restarts', async () => {
     const dir = await makeTempDir('orc-mode-switch-');
     const dbPath = path.join(dir, 'orc.db');
 
     const app1 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
-      // Seed multiple domains, chat sessions & tasks that USED to flood Quick Switcher
-      const chatSession = app1.chat.createChatSession({ domainSlug: 'personal', title: 'commit & push' });
-      app1.planner.createTask({ domainSlug: 'personal', title: 'Seeded Task', problem: 'Testing' });
+      // Seed main session & work session that must NOT flood Ctrl+K style switcher
+      app1.chat.createMainSession({ domainSlug: 'personal', title: 'commit & push' });
+      const seededWs = app1.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: 'Seeded Session',
+        goal: 'Testing',
+      });
 
       const term = new MemoryTerminal(124, 36);
       const ctrl = new OrcTuiController(app1, { cwd: dir, terminal: term });
-      // First launch defaults to Orchestrator mode
-      expect(ctrl.getConversationMode()).toBe('orchestrator');
-      expect(app1.getUiPreferences().workMode).toBe('orchestrator');
+      // First launch defaults to Sage session style on single-active Main
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
+      expect(ctrl.getDefaultSessionStyle()).toBe('sage');
+      expect(app1.getUiPreferences().defaultSessionStyle).toBe('sage');
 
       let capturedModal: FuzzyPickerModal<unknown> | undefined;
       const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
@@ -101,65 +106,61 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       }) as typeof ctrl.tui.showOverlay;
 
       ctrl.tui.start();
-      await ctrl.handleSubmit('$switch');
+      term.sendInput('\x0b'); // Ctrl+K
       expect(capturedModal).toBeDefined();
       const switcherText = stripAnsi(capturedModal!.render(96).join('\n'));
-      expect(switcherText).toContain('Switch Mode');
-      expect(switcherText).toContain('Chat');
-      expect(switcherText).toContain('Orchestrator');
+      expect(switcherText).toContain('Switch Default Session Style');
       expect(switcherText).toContain('Sage');
+      expect(switcherText).toContain('Orchestrator');
       expect(switcherText).not.toContain('Board');
-      // Must NOT mix in domains, chat sessions, tasks, or subtasks
+      // Must NOT mix in domains, chat sessions, work sessions, or tasks
       expect(switcherText).not.toContain('DOMAIN');
       expect(switcherText).not.toContain('commit & push');
       expect(switcherText).not.toContain('ses_');
-      expect(switcherText).not.toContain('Seeded Task');
+      expect(switcherText).not.toContain('Seeded Session');
 
       ctrl.tui.hideOverlay();
 
-      // $switch board does not switch mode and clearly directs user to Ctrl+B / $board
-      await ctrl.handleSubmit('$switch board');
-      expect(ctrl.getConversationMode()).toBe('orchestrator');
-      const boardWarnFeed = stripAnsi(ctrl.tui.render(124).join('\n'));
-      expect(boardWarnFeed).toContain('Ctrl+B');
-      expect(boardWarnFeed).toContain('$board');
+      // Invalid $main style board does not change style and prints usage guidance
+      await ctrl.handleSubmit('$main style board');
+      expect(ctrl.getDefaultSessionStyle()).toBe('sage');
+      const warnFeed = stripAnsi(ctrl.tui.render(124).join('\n'));
+      expect(warnFeed).toContain('$main style <sage|orchestrator>');
 
-      // $switch sage switches to Sage mode and persists
-      await ctrl.handleSubmit('$switch sage');
-      expect(ctrl.getConversationMode()).toBe('sage');
-      expect(app1.getUiPreferences().workMode).toBe('sage');
+      // $main style orchestrator switches defaultSessionStyle and persists
+      await ctrl.handleSubmit('$main style orchestrator');
+      expect(ctrl.getDefaultSessionStyle()).toBe('orchestrator');
+      expect(app1.getUiPreferences().defaultSessionStyle).toBe('orchestrator');
 
-      // Resuming an explicit chat session enters Chat mode even while default workMode is Sage
-      const termChatResume = new MemoryTerminal(124, 36);
-      const ctrlChatResume = new OrcTuiController(app1, {
+      // Opening an explicit WorkSession focuses it while preserving global defaultSessionStyle
+      const termWsResume = new MemoryTerminal(124, 36);
+      const ctrlWsResume = new OrcTuiController(app1, {
         cwd: dir,
-        sessionId: chatSession.id,
-        terminal: termChatResume,
+        workSessionRef: seededWs.code,
+        terminal: termWsResume,
       });
-      expect(ctrlChatResume.getConversationMode()).toBe('chat');
-      ctrlChatResume.stop();
+      expect(ctrlWsResume.getActiveWorkSession()?.code).toBe(seededWs.code);
+      expect(ctrlWsResume.getDefaultSessionStyle()).toBe('orchestrator');
+      ctrlWsResume.stop();
 
-      await ctrl.handleSubmit('$switch chat');
-      expect(ctrl.getConversationMode()).toBe('chat');
-      expect(app1.getUiPreferences().workMode).toBe('chat');
       ctrl.stop();
     } finally {
       await app1.close();
     }
 
-    // Restarting orc remembers last mode ('chat')
+    // Restarting orc remembers last defaultSessionStyle ('orchestrator')
     const app2 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
       const term2 = new MemoryTerminal(124, 36);
       const ctrl2 = new OrcTuiController(app2, { cwd: dir, terminal: term2 });
-      expect(ctrl2.getConversationMode()).toBe('chat');
+      expect(ctrl2.getDefaultSessionStyle()).toBe('orchestrator');
       ctrl2.stop();
     } finally {
       await app2.close();
     }
   });
 
-  it('converges slash commands & keeps /model pure without cross-layer /provider or /agent entries', async () => {
+  it('converges slash commands & keeps $model pure without cross-layer $provider or $agent entries', async () => {
     const dir = await makeTempDir('orc-cmd-conv-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
@@ -174,85 +175,79 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       });
       app.agents.setDefaultHarnessKind('native');
 
-      // Verify mode-aware autocomplete: Chat mode omits redundant & DAG-only commands
-      const acChat = new OrcAutocompleteProvider({
+      // Verify mode-aware autocomplete: Main mode omits redundant & WorkSession-only commands
+      const acMain = new OrcAutocompleteProvider({
         cwd: dir,
-        activeMode: 'chat',
+        activeMode: 'main',
         promptTemplates: [],
         acpCommands: [],
         domainSlugs: ['personal'],
-        taskCodes: [],
-        subtaskKeys: [],
+        sessionCodes: [],
+        taskKeys: [],
         providerIds: ['openai'],
       });
-      const chatSuggestions = await acChat.getSuggestions(['$'], 0, 1, {
+      const mainSuggestions = await acMain.getSuggestions(['$'], 0, 1, {
         signal: new AbortController().signal,
       });
-      const chatNames = (chatSuggestions?.items ?? []).map((i) => i.value);
-      expect(chatNames).toContain('switch');
-      expect(chatNames).toContain('board');
-      expect(chatNames).toContain('session');
-      expect(chatNames).toContain('agent');
-      expect(chatNames).toContain('model');
+      const mainNames = (mainSuggestions?.items ?? []).map((i) => i.value);
+      expect(mainNames).toContain('main');
+      expect(mainNames).toContain('bg');
+      expect(mainNames).toContain('board');
+      expect(mainNames).toContain('session');
+      expect(mainNames).toContain('task');
+      expect(mainNames).toContain('agent');
+      expect(mainNames).toContain('model');
       // Converged / removed clutter
-      expect(chatNames).not.toContain('use');
-      expect(chatNames).not.toContain('sessions');
-      expect(chatNames).not.toContain('engine');
-      expect(chatNames).not.toContain('agents');
-      expect(chatNames).not.toContain('discover');
-      expect(chatNames).not.toContain('probe');
-      // DAG-only commands hidden in Chat mode
-      expect(chatNames).not.toContain('split');
-      expect(chatNames).not.toContain('subtasks');
-      expect(chatNames).not.toContain('assign');
+      expect(mainNames).not.toContain('switch');
+      expect(mainNames).not.toContain('use');
+      expect(mainNames).not.toContain('sessions');
+      expect(mainNames).not.toContain('engine');
+      expect(mainNames).not.toContain('agents');
+      expect(mainNames).not.toContain('discover');
+      expect(mainNames).not.toContain('probe');
+      // WorkSession-only commands hidden in Main mode
+      expect(mainNames).not.toContain('plan');
+      expect(mainNames).not.toContain('split');
+      expect(mainNames).not.toContain('assign');
+      expect(mainNames).not.toContain('run');
 
-      // Orchestrator mode surfaces task/DAG commands
-      acChat.update({
+      // WorkSession mode surfaces plan/DAG commands
+      acMain.update({
         cwd: dir,
-        activeMode: 'orchestrator',
+        activeMode: 'work_session',
         promptTemplates: [],
         acpCommands: [],
         domainSlugs: ['personal'],
-        taskCodes: ['P-1'],
-        subtaskKeys: ['S1'],
+        sessionCodes: ['S-1'],
+        taskKeys: ['T1'],
         providerIds: ['openai'],
       });
-      const orchSuggestions = await acChat.getSuggestions(['$'], 0, 1, {
+      const wsSuggestions = await acMain.getSuggestions(['$'], 0, 1, {
         signal: new AbortController().signal,
       });
-      const orchNames = (orchSuggestions?.items ?? []).map((i) => i.value);
-      expect(orchNames).toContain('split');
-      expect(orchNames).toContain('assign');
-      expect(orchNames).toContain('run');
+      const wsNames = (wsSuggestions?.items ?? []).map((i) => i.value);
+      expect(wsNames).toContain('plan');
+      expect(wsNames).toContain('split');
+      expect(wsNames).toContain('assign');
+      expect(wsNames).toContain('run');
 
-      // $switch argument autocomplete offers chat / orchestrator / sage (no board)
-      const switchArgSugg = await acChat.getSuggestions(['$switch '], 0, 8, {
+      // $board argument autocomplete offers sessions / tasks / archive
+      const boardArgSugg = await acMain.getSuggestions(['$board '], 0, 7, {
         signal: new AbortController().signal,
       });
-      const switchArgValues = (switchArgSugg?.items ?? []).map((i) => i.value);
-      expect(switchArgValues).toEqual(['chat', 'orchestrator', 'sage']);
-      expect(switchArgValues).not.toContain('board');
+      const boardArgValues = (boardArgSugg?.items ?? []).map((i) => i.value);
+      expect(boardArgValues).toEqual(['sessions', 'tasks', 'archive']);
 
-      // Sage mode also surfaces task/DAG commands
-      acChat.update({
-        cwd: dir,
-        activeMode: 'sage',
-        promptTemplates: [],
-        acpCommands: [],
-        domainSlugs: ['personal'],
-        taskCodes: ['P-1'],
-        subtaskKeys: ['S1'],
-        providerIds: ['openai'],
-      });
-      const sageSuggestions = await acChat.getSuggestions(['$'], 0, 1, {
+      // $main argument autocomplete offers style sage / orchestrator and think options
+      const mainArgSugg = await acMain.getSuggestions(['$main '], 0, 6, {
         signal: new AbortController().signal,
       });
-      const sageNames = (sageSuggestions?.items ?? []).map((i) => i.value);
-      expect(sageNames).toContain('plan');
-      expect(sageNames).toContain('split');
-      expect(sageNames).toContain('run');
+      const mainArgValues = (mainArgSugg?.items ?? []).map((i) => i.value);
+      expect(mainArgValues).toContain('style sage');
+      expect(mainArgValues).toContain('style orchestrator');
+      expect(mainArgValues).toContain('think low');
 
-      // Verify /model picker is pure (no cross-layer /provider or /agent jump items)
+      // Verify $model picker is pure (no cross-layer $provider or $agent jump items)
       const term = new MemoryTerminal(124, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       let capturedModal: FuzzyPickerModal<string> | undefined;
@@ -274,12 +269,12 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       expect(modelText).not.toContain('Switch agent');
       ctrl.tui.hideOverlay();
 
-      // Legacy compatibility aliases still execute cleanly
+      // Legacy compatibility aliases & session listing still execute cleanly
       await ctrl.handleSubmit('$agents');
       await ctrl.handleSubmit('$session list');
       const feedText = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(feedText).toContain('Configured Harnesses & Agents');
-      expect(feedText).toContain('Sessions (personal');
+      expect(feedText).toContain("WorkSessions in 'personal'");
 
       ctrl.stop();
     } finally {
@@ -287,23 +282,23 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
     }
   });
 
-  it('renders live multi-level Todos in MissionStrip when Chat agent calls todos & orc-control plugins, and drives interactive 3-tab Board (Tasks/Todos/Workers)', async () => {
+  it('renders live multi-level SessionTasks in MissionStrip when Main agent calls session-tasks & orc-control plugins, and drives interactive 3-tab Board (Sessions/Tasks & Workers/Archive)', async () => {
     const dir = await makeTempDir('orc-board-live-');
     const bridge = new FakeBridge(async (req) => {
       const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
       const ac = new AbortController();
       const ctx = { runId: 'r_live', sessionId: req.sessionId, signal: ac.signal };
 
-      await tools.get('todo_set_tree')!.execute(
+      await tools.get('task_set_tree')!.execute(
         {
-          nodes: [
+          tasks: [
             {
               id: 'p1',
               title: 'Audit commands',
-              status: 'completed',
+              status: 'done',
               children: [
-                { id: 'p1.1', title: 'Inspect /switch', status: 'completed' },
-                { id: 'p1.2', title: 'Inspect /model', status: 'in_progress' },
+                { id: 'p1.1', title: 'Inspect $main', status: 'done' },
+                { id: 'p1.2', title: 'Inspect $model', status: 'in_progress' },
               ],
             },
             { id: 'p2', title: 'Verify Board UI', status: 'pending' },
@@ -327,35 +322,43 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
       });
       app.agents.setDefaultHarnessKind('native');
 
-      const task = app.planner.createTask({
+      const ws = app.workSessions.createWorkSession({
         domainSlug: 'personal',
         title: 'Build Mission Board',
-        problem: 'Provide Tasks, Todos & Workers tabs',
+        goal: 'Provide Sessions, Tasks & Archive tabs',
       });
-      app.orchestrator.addSubtask(task.code, {
-        key: 'S1',
-        title: 'Implement Board component',
-        objective: 'Render 3 tabs cleanly',
-        binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o' },
-      });
-      app.checkpoints.saveCheckpoint(task.code, {
-        stage: 'executing',
-        nextAction: 'Verify keyboard navigation on Workers tab',
-        contextSummary: 'Board component ready for verification.',
-      });
-      app.todos.setTree('task', task.id, [
+      app.sessionTasks.setTree('work_session', ws.id, [
         {
           id: 't1',
           title: 'Board tabs',
           status: 'in_progress',
           children: [
-            { id: 't1.1', title: 'Tasks tab', status: 'completed' },
-            { id: 't1.2', title: 'Workers tab', status: 'in_progress', ownerSubtaskKey: 'S1' },
+            { id: 't1.1', title: 'Sessions tab', status: 'done' },
+            {
+              id: 't1.2',
+              key: 'T1',
+              title: 'Implement Board component',
+              objective: 'Render 3 tabs cleanly',
+              status: 'in_progress',
+              binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o' },
+            },
           ],
         },
       ]);
+      app.checkpoints.saveCheckpoint(ws.code, {
+        stage: 'active',
+        nextAction: 'Verify keyboard navigation on Tasks tab',
+        contextSummary: 'Board component ready for verification.',
+      });
 
-      app.updateUiPreferences({ workMode: 'chat' });
+      const archivedWs = app.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: 'Archived Legacy Work',
+        goal: 'Verify Archive tab',
+      });
+      app.workSessions.completeWorkSession(archivedWs.id);
+      app.workSessions.archiveWorkSession(archivedWs.id);
+
       const term = new MemoryTerminal(124, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       let capturedBoard: BoardOverlayComponent | undefined;
@@ -369,18 +372,18 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
 
       ctrl.tui.start();
 
-      // 1. Chat agent executes todo_set_tree + orc_exec_command('/think high') -> live UI updates immediately
+      // 1. Main agent executes task_set_tree + orc_exec_command('$think high') -> live UI updates immediately
       await ctrl.handleSubmit('Audit commands and set thinking high');
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
       const liveRender = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(liveRender).toContain('Todos');
       expect(liveRender).toContain('Audit commands');
-      expect(liveRender).toContain('Inspect /model');
+      expect(liveRender).toContain('Inspect $model');
 
       // 2. Open Board via Ctrl+B (\x02) -> inspect all 3 tabs across narrow (84) & wide (124) widths
       term.sendInput('\x02');
       expect(capturedBoard).toBeDefined();
-      expect(capturedBoard!.getActiveTab()).toBe('tasks');
+      expect(capturedBoard!.getActiveTab()).toBe('sessions');
 
       for (const width of [84, 124]) {
         const lines = capturedBoard!.render(width);
@@ -388,63 +391,67 @@ describe('Slice 4: /switch mode switcher, command/picker convergence, live Todo 
           expect(visibleWidth(l)).toBeLessThanOrEqual(width);
         }
       }
-      const tasksTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
-      expect(tasksTabText).toContain('Mission Board');
-      expect(tasksTabText).toContain(task.code);
-      expect(tasksTabText).toContain('Build Mission Board');
-      expect(tasksTabText).toContain('Verify keyboard navigation');
+      const sessionsTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
+      expect(sessionsTabText).toContain('Mission Board');
+      expect(sessionsTabText).toContain(ws.code);
+      expect(sessionsTabText).toContain('Build Mission Board');
 
-      // Switch to Tab 2 (Todos) -> verify multi-level tree & folding with Enter
+      // Switch to Tab 2 (Tasks & Workers) -> verify multi-level tree, folding with Enter, scope switching, and worker attach
       capturedBoard!.handleInput('2');
-      expect(capturedBoard!.getActiveTab()).toBe('todos');
-      let todosTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
-      expect(todosTabText).toContain('Audit commands');
-      expect(todosTabText).toContain('Inspect /switch');
+      expect(capturedBoard!.getActiveTab()).toBe('tasks');
+      let tasksTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
+      expect(tasksTabText).toContain('Audit commands');
+      expect(tasksTabText).toContain('Inspect $main');
+      expect(tasksTabText).toContain(`${ws.code}:T1`);
+      expect(tasksTabText).toContain('native:openai@gpt-4o');
+
       // Fold root 'Audit commands'
       capturedBoard!.handleInput('\r');
-      todosTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
-      expect(todosTabText).toContain('[+2]');
-      expect(todosTabText).not.toContain('Inspect /switch');
-      // Switch Todo scope with ']' to inspect Task P-1's todo tree
+      tasksTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
+      expect(tasksTabText).toContain('[+2]');
+      expect(tasksTabText).not.toContain('Inspect $main');
+
+      // Switch scope with ']' to inspect WorkSession S-1's task tree
       capturedBoard!.handleInput(']');
-      todosTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
-      expect(todosTabText).toContain('Board tabs');
-      expect(todosTabText).toContain('Workers tab');
+      tasksTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
+      expect(tasksTabText).toContain('Board tabs');
+      expect(tasksTabText).toContain('Implement Board component');
 
-      // Switch to Tab 3 (Workers) -> verify Task/Subtask ↔ Agent+Model binding & press 'a' to attach
-      capturedBoard!.handleInput('3');
-      expect(capturedBoard!.getActiveTab()).toBe('workers');
-      const workersTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
-      expect(workersTabText).toContain(`${task.code}/S1`);
-      expect(workersTabText).toContain('native:openai@gpt-4o');
-      expect(workersTabText).toContain('Implement Board component');
-
-      // Press 'a' on Worker S1 -> closes Board & attaches to S1!
-      capturedBoard!.handleInput('a');
+      // Navigate to T1 leaf row and press Enter -> closes Board & attaches to T1 worker!
+      capturedBoard!.handleInput('\x1b[B'); // Sessions tab
+      capturedBoard!.handleInput('\x1b[B'); // [T1] Implement Board component
+      capturedBoard!.handleInput('\r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
       const attachedRender = stripAnsi(ctrl.tui.render(124).join('\n'));
-      expect(attachedRender).toContain(`${task.code}/S1 [attach]`);
+      expect(attachedRender).toContain(`${ws.code}/T1 [attach]`);
 
-      // Also test Board Tasks tab 'Enter' (use/inspect) and 'r' (resume & run) flow
-      // Entering/resuming a Task preserves the user's global workMode ('chat') so Ctrl+X returns cleanly.
-      await ctrl.handleSubmit('$board tasks');
+      // Switch to Tab 3 (Archive) -> verify archived WorkSession is visible
+      await ctrl.handleSubmit('$board archive');
+      expect(capturedBoard).toBeDefined();
+      expect(capturedBoard!.getActiveTab()).toBe('archive');
+      const archiveTabText = stripAnsi(capturedBoard!.render(110).join('\n'));
+      expect(archiveTabText).toContain(archivedWs.code);
+      expect(archiveTabText).toContain('Archived Legacy Work');
+      ctrl.tui.hideOverlay();
+
+      // Also test Board Sessions tab 'Enter' (select/inspect) and 'r' (resume & run) flow
+      await ctrl.handleSubmit('$board sessions');
       expect(capturedBoard).toBeDefined();
       capturedBoard!.handleInput('\r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(ctrl.getConversationMode()).toBe('chat');
-      expect(ctrl.getActiveTask()?.code).toBe(task.code);
+      expect(ctrl.getDefaultSessionStyle()).toBe('sage');
+      expect(ctrl.getActiveWorkSession()?.code).toBe(ws.code);
       const enteredRender = stripAnsi(ctrl.tui.render(124).join('\n'));
-      expect(enteredRender).toContain(`Entered task ${task.code}`);
+      expect(enteredRender).toContain(`Entered session ${ws.code}`);
 
-      await ctrl.handleSubmit('$board tasks');
+      await ctrl.handleSubmit('$board sessions');
       expect(capturedBoard).toBeDefined();
       capturedBoard!.handleInput('r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(ctrl.getConversationMode()).toBe('chat');
-      expect(ctrl.getActiveTask()?.code).toBe(task.code);
+      expect(ctrl.getActiveWorkSession()?.code).toBe(ws.code);
       const resumedRender = stripAnsi(ctrl.tui.render(124).join('\n'));
-      expect(resumedRender).toContain(`Resumed ${task.code}`);
-      await app.backgroundTasks.waitForTasks([task.id]);
+      expect(resumedRender).toContain(`Resumed ${ws.code}`);
+      await app.workSessionRunner.waitForSessions([ws.id]);
 
       ctrl.stop();
     } finally {

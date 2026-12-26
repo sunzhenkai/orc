@@ -1410,9 +1410,10 @@ export class OrcTuiController {
 
     const activePreset = this.resolveActivePreset();
     const effectiveEffort: ReasoningEffort =
-      !this.activeWorkSession && !this.attachedTask && this.mainReasoningEffort !== 'inherit'
+      this.bindingOverride?.reasoningEffort ??
+      (!this.activeWorkSession && !this.attachedTask && this.mainReasoningEffort !== 'inherit'
         ? this.mainReasoningEffort
-        : this.reasoningEffort;
+        : this.reasoningEffort);
 
     return {
       mode,
@@ -1881,6 +1882,7 @@ export class OrcTuiController {
     const pendingHandoffs = this.cachedPendingHandoffs;
     const liveBySessionId = this.buildLiveSessionMetaMap(sessionRows);
     this.feed.invalidate();
+    this.missionStrip.update(this.buildMissionStripState(liveBySessionId));
     this.composer.setStatus(this.buildComposerStatus(liveBySessionId, { cachedOnly: true }));
     this.taskSidebar.update(
       this.buildTaskSidebarState(sessionRows, liveBySessionId, pendingHandoffs),
@@ -3133,13 +3135,21 @@ export class OrcTuiController {
   }
 
   private cancelMainTurnInUi(): void {
-    const cancelled = this.app.mainRunner.cancelDomain(this.domain.id);
+    const { cancelled, droppedInputs } = this.app.mainRunner.cancelDomain(this.domain.id);
     this.cancelPendingApprovalsForSession(this.mainSession.id);
-    if (cancelled) {
-      this.feed.addNotice('warn', '已取消主会话当前轮次。', undefined, {
-        dedupKey: 'cancel-main',
-        transient: true,
-      });
+    if (droppedInputs.length > 0) {
+      this.queuedInputs.push(...droppedInputs);
+    }
+    if (cancelled || this.queuedInputs.length > 0) {
+      if (this.queuedInputs.length > 0) {
+        this.handleInterruptedQueue('cancelled');
+      }
+      if (cancelled) {
+        this.feed.addNotice('warn', '已取消主会话当前轮次。', undefined, {
+          dedupKey: 'cancel-main',
+          transient: true,
+        });
+      }
       this.syncWorkingIndicators();
       this.refreshUi();
     }
@@ -3438,8 +3448,8 @@ export class OrcTuiController {
         ) {
           this.app.mainRunner.setWaitingApproval(this.domain.id, false);
         }
-        this.closeOverlay();
         entry.resolve(outcome);
+        this.closeOverlay();
         this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
         this.pumpApprovalQueue();
       },
@@ -3569,6 +3579,14 @@ export class OrcTuiController {
 
   private handleMainRunnerEvent(ev: MainRunnerEvent): void {
     if (this.closed) return;
+    if (ev.kind === 'commands_updated') {
+      if (ev.domainId === this.domain.id) {
+        this.acpCommands = ev.commands;
+        this.completionsDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: true });
+      }
+      return;
+    }
     if (ev.kind === 'stream_delta') {
       this.scheduleStreamRedraw();
       return;
@@ -3581,7 +3599,13 @@ export class OrcTuiController {
         !this.feed.hasAttachedLiveStream(ev.view.stream)
       ) {
         this.feed.attachBackgroundLiveView(
-          { userInput: ev.view.userInput, stream: ev.view.stream },
+          {
+            userInput: ev.view.userInput,
+            ...(ev.view.activatedSkills ? { activatedSkills: ev.view.activatedSkills } : {}),
+            ...(ev.view.attachedFiles ? { attachedFiles: ev.view.attachedFiles } : {}),
+            ...(ev.view.taskRefs ? { taskRefs: ev.view.taskRefs } : {}),
+            stream: ev.view.stream,
+          },
           this.currentTrackMode(),
           { forceUserMessage: true },
         );
@@ -3598,7 +3622,13 @@ export class OrcTuiController {
         !this.feed.hasAttachedLiveStream(ev.view.stream)
       ) {
         this.feed.attachBackgroundLiveView(
-          { userInput: ev.view.userInput, stream: ev.view.stream },
+          {
+            userInput: ev.view.userInput,
+            ...(ev.view.activatedSkills ? { activatedSkills: ev.view.activatedSkills } : {}),
+            ...(ev.view.attachedFiles ? { attachedFiles: ev.view.attachedFiles } : {}),
+            ...(ev.view.taskRefs ? { taskRefs: ev.view.taskRefs } : {}),
+            stream: ev.view.stream,
+          },
           this.currentTrackMode(),
           { forceUserMessage: true },
         );
@@ -3647,12 +3677,47 @@ export class OrcTuiController {
     this.inboxDirty = true;
     this.completionsDirty = true;
     this.syncWorkingIndicators();
+
+    if (finished.droppedInputs && finished.droppedInputs.length > 0) {
+      this.queuedInputs.push(...finished.droppedInputs);
+    }
+    if (
+      (finished.outcome === 'cancelled' || finished.outcome === 'failed') &&
+      !this.closed &&
+      this.queuedInputs.length > 0
+    ) {
+      this.handleInterruptedQueue(finished.outcome === 'cancelled' ? 'cancelled' : 'error');
+    }
+
     this.refreshUi();
+
+    if (
+      (finished.outcome === 'completed' || finished.outcome === 'offloaded') &&
+      !this.closed &&
+      !this.tui.hasOverlay()
+    ) {
+      if (this.queuedInputs.length > 0) {
+        this.scheduleQueueDrain();
+      } else {
+        this.scheduleAutoSummary();
+      }
+    }
   }
 
   private handleWorkSessionRunnerEvent(ev: WorkSessionRunnerEvent): void {
     if (this.closed) return;
+    if (ev.kind === 'commands_updated') {
+      if (this.activeWorkSession?.id === ev.workSessionId) {
+        this.acpCommands = ev.commands;
+        this.completionsDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: true });
+      }
+      return;
+    }
     if (ev.kind === 'stream_delta') {
+      if (!ev.view.suspectedStuck) {
+        this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
+      }
       this.scheduleStreamRedraw();
       return;
     }
@@ -5114,11 +5179,19 @@ export class OrcTuiController {
     target: 'all' | readonly string[],
     options?: { readonly userNote?: string; readonly autoSummary?: boolean },
   ): Promise<void> {
-    if (this.busy) {
+    if (this.busy || this.app.mainRunner.isRunning(this.domain.id)) {
       if (options?.autoSummary) {
         return;
       }
-      const targetSpec = target === 'all' ? 'all' : target.join(' ');
+      let targetSpec: string;
+      if (target === 'all') {
+        const pendingCodes = this.app.handoffs
+          .listPending(this.domain.slug)
+          .map((h) => h.sessionCode);
+        targetSpec = pendingCodes.length > 0 ? pendingCodes.join(' ') : 'all';
+      } else {
+        targetSpec = target.join(' ');
+      }
       const cmd = options?.userNote?.trim()
         ? `$digest ${targetSpec} :: ${options.userNote.trim()}`
         : `$digest ${targetSpec}`;
@@ -5734,6 +5807,7 @@ export class OrcTuiController {
   ): void {
     try {
       const target = this.app.workSessions.getWorkSession(sessionRef);
+      const wasAlreadyRunning = this.app.workSessionRunner.isRunning(target.id);
       if (target.archivedAt) {
         this.app.workSessions.unarchiveWorkSession(target.id, {
           reason: 'Unarchived on resume',
@@ -5748,9 +5822,40 @@ export class OrcTuiController {
         }
       }
       this.app.handoffs.dismissForSession(target.id);
+      if (wasAlreadyRunning && !options?.prompt?.trim()) {
+        if (!options?.keepFocus) {
+          this.activeWorkSession = target;
+          this.attachedTask = undefined;
+          const liveView = this.app.workSessionRunner.getLiveView(target.id);
+          this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
+          this.feed.pruneNoticesByDedupKey('nav:enter-session');
+          const cleanTitle = sanitizeInlineText(target.title);
+          const displayTitle =
+            cleanTitle.length > 72 ? `${cleanTitle.slice(0, 71).trimEnd()}…` : cleanTitle;
+          const attachTitle = `Attached to running ${target.code}: ${displayTitle}`;
+          const attachDetail = 'Viewing live stream (Esc pauses, Ctrl+X returns to Main).';
+          const attachOpts = { dedupKey: `nav:resume-running:${target.id}`, transient: true } as const;
+          if (liveView) {
+            this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+            this.feed.addNoticeBeforeLiveStream(
+              liveView.stream,
+              'info',
+              attachTitle,
+              attachDetail,
+              attachOpts,
+            );
+          } else {
+            this.feed.addNotice('info', attachTitle, attachDetail, attachOpts);
+          }
+        }
+        this.syncWorkingIndicators();
+        this.refreshUi();
+        return;
+      }
       const res = this.app.workSessionRunner.dispatchResume({
         sessionRef: target.id,
         ...(options?.prompt ? { userNote: options.prompt } : {}),
+        ...(options?.resetFailed ? { resetFailed: true } : {}),
         originSessionId: this.mainSession.id,
         ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
         agentLabel: this.resolveActiveAgentLabel(),
@@ -5817,7 +5922,21 @@ export class OrcTuiController {
       }
 
       const headline = `Resumed ${ws.code}: ${ws.title}`;
-      this.feed.addNotice('ok', headline, detailsLines.join('\n'));
+      if (liveView) {
+        this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+        this.feed.addNoticeBeforeLiveStream(
+          liveView.stream,
+          'ok',
+          headline,
+          detailsLines.join('\n'),
+          { dedupKey: `nav:resume:${ws.id}`, transient: true },
+        );
+      } else {
+        this.feed.addNotice('ok', headline, detailsLines.join('\n'), {
+          dedupKey: `nav:resume:${ws.id}`,
+          transient: true,
+        });
+      }
       const mainId = this.mainSessionId();
       if (mainId !== this.activeFeedSessionId) {
         this.appendToSessionFeed(mainId, (feed) => {
@@ -5890,6 +6009,9 @@ export class OrcTuiController {
     let busyOutcome: BusyOutcome = 'completed';
     this.setBusy(true, `Running ${target.code} (c=${options.concurrency})`);
     const feedByTask = new Map<string, AssistantFeedItem>();
+    let directFeedItem: AssistantFeedItem | undefined;
+    let directStartedAt = Date.now();
+    let directStreamHandler: ((ev: HarnessEvent) => void) | undefined;
 
     try {
       const res = await this.app.sessionTasks.runSessionTasks(target.id, {
@@ -5898,6 +6020,17 @@ export class OrcTuiController {
         reasoningEffort: this.reasoningEffort,
         signal: ac.signal,
         onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
+        onDirectStart: (ws) => {
+          directStartedAt = Date.now();
+          directFeedItem = this.feed.startAssistantMessage(
+            `${ws.code} · ${this.resolveActiveAgentLabel()}`,
+          );
+          directStreamHandler = this.attachStreamToFeedItem(directFeedItem);
+          this.tui.requestRender();
+        },
+        onDirectEvent: (_ws, ev) => {
+          directStreamHandler?.(ev);
+        },
         onTaskStart: (task, agentRef, model) => {
           const key = task.key ?? task.id;
           this.runningSinceByTaskKey.set(key, Date.now());
@@ -5945,17 +6078,55 @@ export class OrcTuiController {
         },
       });
       this.activeWorkSession = res.session;
+      if (directFeedItem) {
+        if (!directFeedItem.text && res.directReply) {
+          directFeedItem.text = res.directReply;
+        }
+        if (!directFeedItem.thinking && res.directThinking) {
+          directFeedItem.thinking = res.directThinking;
+        }
+        if (res.directAgentRef) {
+          directFeedItem.agentLabel = `${res.directAgentRef}${res.directModel ? `@${res.directModel}` : ''}`;
+        }
+        if (res.directUsage?.totalTokens) {
+          directFeedItem.tokens = res.directUsage.totalTokens;
+        }
+        if (res.directWarnings && res.directWarnings.length > 0) {
+          directFeedItem.warnings.push(...res.directWarnings);
+        }
+        directFeedItem.durationMs = Date.now() - directStartedAt;
+        if (ac.signal.aborted) {
+          directFeedItem.status = 'cancelled';
+        } else if (res.directError) {
+          directFeedItem.status = 'error';
+          directFeedItem.errorMessage = res.directError;
+        } else {
+          directFeedItem.status = 'done';
+        }
+      }
       if (ac.signal.aborted) {
         busyOutcome = 'cancelled';
-      } else if (res.failedKeys.length > 0) {
+      } else if (res.failedKeys.length > 0 || res.directError) {
         busyOutcome = 'error';
       }
+      const directArtifactsBody =
+        res.directArtifacts && res.directArtifacts.length > 0
+          ? `Artifacts: ${res.directArtifacts.join(', ')}`
+          : undefined;
       this.feed.addNotice(
-        res.failedKeys.length === 0 ? 'ok' : 'warn',
+        res.failedKeys.length === 0 && !res.directError ? 'ok' : 'warn',
         `WorkSession ${this.activeWorkSession.code} tasks finished → ${this.activeWorkSession.status}`,
+        directArtifactsBody,
       );
     } catch (err) {
       busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (directFeedItem) {
+        directFeedItem.durationMs = Date.now() - directStartedAt;
+        directFeedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
+        if (!ac.signal.aborted) {
+          directFeedItem.errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
     } finally {
       this.runningSinceByTaskKey.clear();
@@ -8068,7 +8239,10 @@ export class OrcTuiController {
     if (!trimmed) return;
     this.workspaceLayout.scrollToBottom();
 
-    if (this.busy) {
+    if (
+      this.busy ||
+      (!this.activeWorkSession && !this.attachedTask && this.app.mainRunner.isRunning(this.domain.id))
+    ) {
       await this.handleBusySubmission(trimmed, options);
       return;
     }
@@ -8451,17 +8625,23 @@ export class OrcTuiController {
     }
 
     if (trimmed.startsWith('!')) {
-      this.feed.addNotice(
-        'warn',
-        'Usage: !<command> (run locally) or !!<command> (run & attach output to next turn)',
-      );
-      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      const inject = trimmed.startsWith('!!');
+      const command = (inject ? trimmed.slice(2) : trimmed.slice(1)).trim();
+      if (!command) {
+        this.feed.addNotice(
+          'warn',
+          'Usage: !<command> (run locally) or !!<command> (run & attach output to next turn)',
+        );
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        return;
+      }
+      await this.runLocalShellCommand(command, inject);
       return;
     }
 
     const beforeNoticeCount = this.feed.getItems().length;
     await this.handleSlashCommand(trimmed);
-    if (decision.affectsNextTurn && this.busy && !this.closed) {
+    if (decision.affectsNextTurn && (this.busy || this.isMainRunning()) && !this.closed) {
       this.feed.annotateOkNoticesFrom(beforeNoticeCount, ' (takes effect next turn)');
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
     }
@@ -9431,6 +9611,7 @@ export class OrcTuiController {
 
     const explicitDigestIds = turnOptions?.digestHandoffIds ?? [];
     const contextHandoffs: SessionHandoffView[] = [];
+    let ambientDigestIds: string[] = [];
     if (explicitDigestIds.length === 0) {
       const allPending = this.getPendingHandoffs();
       const referencedCodes = new Set(
@@ -9445,6 +9626,10 @@ export class OrcTuiController {
             contextHandoffs.push(h);
           }
         }
+      } else {
+        const unsummarized = this.app.handoffs.listUnsummarizedPending(this.domain.slug, 6);
+        contextHandoffs.push(...unsummarized);
+        ambientDigestIds = unsummarized.map((h) => h.id);
       }
     }
     const ambientContext = this.app.handoffs.buildAmbientPendingContext(contextHandoffs);
@@ -9467,17 +9652,58 @@ export class OrcTuiController {
         : this.ipcServer;
     if (this.closed || this.app.isClosed()) return;
 
+    const skillScanSource = turnOptions?.skipSkillDetection
+      ? ''
+      : (turnOptions?.skillScanText ?? userInput);
+    const knownSkills =
+      !skillScanSource
+        ? []
+        : (this.workspaceSnapshot?.skills ??
+          (skillScanSource.includes(SKILL_INVOKE_PREFIX)
+            ? await this.app.workspace.listSkills(targetCwd)
+            : []));
+    const mentionedSkills = skillScanSource
+      ? extractSkillMentionNames(
+          skillScanSource,
+          new Set(knownSkills.map((s) => s.name)),
+        )
+      : [];
+    const attachedFiles = atRes.references.map((r) => r.relPath);
+    const taskRefs: FeedTaskRef[] =
+      turnOptions?.taskRefs && turnOptions.taskRefs.length > 0
+        ? [...turnOptions.taskRefs]
+        : contextHandoffs.length > 0 && ambientDigestIds.length === 0
+          ? contextHandoffs.map((h) => ({ code: h.sessionCode, title: h.sessionTitle }))
+          : [];
+    const effectiveMainEffort: ReasoningEffort =
+      this.bindingOverride?.reasoningEffort ??
+      (this.mainReasoningEffort === 'inherit' ? this.reasoningEffort : this.mainReasoningEffort);
+
     const handle = this.app.mainRunner.dispatchTurn({
       domainSlug: this.domain.slug,
       sessionId: this.mainSession.id,
       cwd: targetCwd,
       input: effectiveInput,
       displayInput: shownInput,
+      ...(mentionedSkills.length > 0 ? { activatedSkills: mentionedSkills } : {}),
+      ...(attachedFiles.length > 0 ? { attachedFiles } : {}),
+      ...(taskRefs.length > 0 ? { taskRefs } : {}),
       ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
       permissionMode: this.permissionMode,
-      reasoningEffort: this.reasoningEffort,
+      reasoningEffort: effectiveMainEffort,
       outputMode: this.outputMode,
       injectWorkspaceContext: this.injectWorkspaceContext,
+      resolveLiveTurnOptions: () => ({
+        ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+        permissionMode: this.permissionMode,
+        reasoningEffort:
+          this.bindingOverride?.reasoningEffort ??
+          (this.mainReasoningEffort === 'inherit'
+            ? this.reasoningEffort
+            : this.mainReasoningEffort),
+        outputMode: this.outputMode,
+        injectWorkspaceContext: this.injectWorkspaceContext,
+      }),
       ...(mergedSystemPromptOverride ? { systemPromptOverride: mergedSystemPromptOverride } : {}),
       ...(turnOptions?.disableAutoOffload ? { disableAutoOffload: true } : {}),
       processControl: this.buildProcessControlPort(),
@@ -9498,9 +9724,15 @@ export class OrcTuiController {
 
     if (!handle.queued && !this.activeWorkSession && !this.attachedTask) {
       const liveView = this.app.mainRunner.getLiveView(this.domain.id);
-      if (liveView) {
+      if (liveView && !this.feed.hasAttachedLiveStream(liveView.stream)) {
         this.feed.attachBackgroundLiveView(
-          { userInput: liveView.userInput, stream: liveView.stream },
+          {
+            userInput: liveView.userInput,
+            ...(liveView.activatedSkills ? { activatedSkills: liveView.activatedSkills } : {}),
+            ...(liveView.attachedFiles ? { attachedFiles: liveView.attachedFiles } : {}),
+            ...(liveView.taskRefs ? { taskRefs: liveView.taskRefs } : {}),
+            stream: liveView.stream,
+          },
           this.currentTrackMode(),
           { forceUserMessage: true },
         );
@@ -9510,34 +9742,51 @@ export class OrcTuiController {
     this.syncWorkingIndicators();
     this.renderLiveTick();
 
+    const finalizeDigest = (finished: Awaited<typeof handle.promise>) => {
+      if (finished.outcome !== 'completed') return;
+      if (explicitDigestIds.length > 0) {
+        if (turnOptions?.autoSummary) {
+          this.app.handoffs.markAutoSummarized(
+            explicitDigestIds,
+            {
+              sessionId: this.mainSession.id,
+              ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
+            },
+            this.domain.slug,
+          );
+        } else {
+          this.app.handoffs.markDigested(
+            explicitDigestIds,
+            {
+              sessionId: this.mainSession.id,
+              ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
+            },
+            this.domain.slug,
+          );
+        }
+        this.inboxDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
+      } else if (ambientDigestIds.length > 0) {
+        this.app.handoffs.markDigested(
+          ambientDigestIds,
+          {
+            sessionId: this.mainSession.id,
+            ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
+          },
+          this.domain.slug,
+        );
+        this.inboxDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
+      }
+    };
+
     if (handle.queued) {
+      void handle.promise.then(finalizeDigest);
       return;
     }
 
     const finished = await handle.promise;
-    if (finished.outcome === 'completed' && explicitDigestIds.length > 0) {
-      if (turnOptions?.autoSummary) {
-        this.app.handoffs.markAutoSummarized(
-          explicitDigestIds,
-          {
-            sessionId: this.mainSession.id,
-            ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
-          },
-          this.domain.slug,
-        );
-      } else {
-        this.app.handoffs.markDigested(
-          explicitDigestIds,
-          {
-            sessionId: this.mainSession.id,
-            ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
-          },
-          this.domain.slug,
-        );
-      }
-      this.inboxDirty = true;
-      this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
-    }
+    finalizeDigest(finished);
   }
 
   private async handleSlashCommand(trimmed: string): Promise<void> {
@@ -9555,7 +9804,14 @@ export class OrcTuiController {
           rest,
         );
         this.feed.addNotice('info', `Expanded prompt template '${expanded.template.name}'`);
-        await this.sendMainTurn(expanded.prompt);
+        if (this.activeWorkSession && !this.attachedTask) {
+          await this.dispatchWorkSessionInBackground(expanded.prompt, {
+            sessionRef: this.activeWorkSession.id,
+            autoCreated: false,
+          });
+        } else {
+          await this.sendMainTurn(expanded.prompt);
+        }
       } catch (err) {
         this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
         this.refreshUi();
@@ -10019,13 +10275,21 @@ export class OrcTuiController {
             return;
           }
           this.reasoningEffort = rest as ReasoningEffort;
+          if (!this.activeWorkSession && !this.attachedTask) {
+            this.mainReasoningEffort = this.reasoningEffort;
+          }
           if (this.bindingOverride) {
             this.bindingOverride = {
               ...this.bindingOverride,
               reasoningEffort: this.reasoningEffort,
             };
           }
-          this.app.updateUiPreferences({ reasoningEffort: this.reasoningEffort });
+          this.app.updateUiPreferences({
+            reasoningEffort: this.reasoningEffort,
+            ...(!this.activeWorkSession && !this.attachedTask
+              ? { mainReasoningEffort: this.mainReasoningEffort }
+              : {}),
+          });
           this.syncActivePresetState();
           this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`, undefined, {
             dedupKey: 'pref:effort',

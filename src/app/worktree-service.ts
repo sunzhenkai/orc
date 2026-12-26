@@ -202,13 +202,15 @@ export class WorktreeService {
     });
     if (!shouldCreate) {
       const reason =
-        options.useWorktree === false || ws.policy.noWorktree
+        options.useWorktree === false
           ? 'opted_out'
           : ws.policy.phaseGate === 'readonly_only' || ws.policy.preset === 'research'
             ? 'readonly_session'
-            : this.isAutoWorktreeEnabled()
-              ? 'on_demand_deferred'
-              : 'disabled_by_config';
+            : ws.policy.noWorktree
+              ? 'opted_out'
+              : this.isAutoWorktreeEnabled()
+                ? 'on_demand_deferred'
+                : 'disabled_by_config';
       return { session: ws, status: 'skipped', reason };
     }
 

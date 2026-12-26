@@ -196,12 +196,12 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
 
     const provider = new OrcAutocompleteProvider({
       cwd: process.cwd(),
-      activeMode: 'orchestrator',
+      activeMode: 'main',
       promptTemplates: [],
       acpCommands: [],
       domainSlugs: ['personal'],
-      taskCodes: [],
-      subtaskKeys: [],
+      sessionCodes: [],
+      taskKeys: [],
       providerIds: [],
     });
     const ac = new AbortController();
@@ -239,8 +239,9 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
       getState(): LiveOrcStateSnapshot {
         const domain = app.domains.getActive();
         return {
-          workMode: 'orchestrator',
-          conversationMode: 'orchestrator',
+          activeView: 'main',
+          defaultSessionStyle: app.getUiPreferences().defaultSessionStyle,
+          mainReasoningEffort: app.getUiPreferences().mainReasoningEffort,
           domain: { id: domain.id, slug: domain.slug, name: domain.name, cwd: projectDir },
           domains: app.domains.list().map((d) => ({
             slug: d.slug,
@@ -253,8 +254,8 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
           permissionMode: app.getUiPreferences().permissionMode,
           reasoningEffort: app.getUiPreferences().reasoningEffort,
           outputMode: app.getUiPreferences().outputMode,
-          todosSummary: {
-            scopeType: 'session',
+          tasksSummary: {
+            scopeType: 'main',
             scopeId: 'ses_mcp_test',
             total: 0,
             completed: 0,
@@ -275,7 +276,7 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
       getContext: () => {
         const domain = app.domains.getActive();
         return {
-          mode: 'orchestrator',
+          mode: 'main',
           domainId: domain.id,
           domainSlug: domain.slug,
           sessionId: 'ses_mcp_test',
@@ -485,7 +486,7 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
       expect(capturedPrompt).toContain('orc_update_config');
       expect(app.getUiPreferences().outputMode).toBe('minimal');
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
 
       ctrl.stop();
     } finally {

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
-import { formatTodoTreeLines } from '../src/app/todo-service.js';
+import { formatSessionTaskTreeLines } from '../src/app/session-task-service.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -22,8 +22,8 @@ afterEach(async () => {
   }
 });
 
-describe('Slice 1: SQLite v2 migration, multi-level Todos, Checkpoints & Workers view', () => {
-  it('migrates an existing v1 SQLite database to v2 without losing sessions/messages/tasks/runs', async () => {
+describe('Slice 1: SQLite v1→v12 migration, multi-level SessionTasks, Checkpoints & Workers view', () => {
+  it('migrates an existing v1 SQLite database to v12 without losing sessions/messages/tasks/runs', async () => {
     const dir = await makeTempDir('orc-v1-mig-');
     const dbPath = path.join(dir, 'orc.db');
 
@@ -92,48 +92,49 @@ describe('Slice 1: SQLite v2 migration, multi-level Todos, Checkpoints & Workers
     `);
     v1.close();
 
-    // Open with OrcApp -> triggers v2 migration
+    // Open with OrcApp -> triggers v2..v12 migrations
     const app = createOrcApp({ dbPath, bridge: new FakeBridge() });
     try {
       const oldSes = app.chat.getSession('ses_old');
       expect(oldSes.title).toBe('Old Chat');
+      expect(oldSes.kind).toBe('main');
       expect(app.chat.listMessages('ses_old')[0]?.content).toBe('hello v1');
       expect(app.store.listRuns({})[0]?.id).toBe('run_old');
 
-      // Now creating an 'orchestrator' kind session succeeds
-      const orchSes = app.store.createSession({
+      // Now creating a 'work' kind transcript session succeeds under v12 schema
+      const workSes = app.store.createSession({
         domainId: 'dom_1',
-        kind: 'orchestrator',
-        title: 'Orchestrator',
+        kind: 'work',
+        title: 'Work Session Transcript',
         cwd: '/tmp',
       });
-      expect(orchSes.kind).toBe('orchestrator');
+      expect(workSes.kind).toBe('work');
     } finally {
       await app.close();
     }
   });
 
-  it('supports multi-level Todo trees, cross-scope id isolation, cycle rejection, cascading delete & formatted rendering', async () => {
+  it('supports multi-level SessionTask trees, cross-scope id isolation, cycle rejection, cascading delete & formatted rendering', async () => {
     const app = createOrcApp({ dbPath: ':memory:', bridge: new FakeBridge() });
     try {
-      const t1 = app.planner.createTask({ title: 'Task A', problem: 'Build A' });
-      const t2 = app.planner.createTask({ title: 'Task B', problem: 'Build B' });
+      const ws1 = app.workSessions.createWorkSession({ title: 'Session A', goal: 'Build A' });
+      const ws2 = app.workSessions.createWorkSession({ title: 'Session B', goal: 'Build B' });
 
-      const snap1 = app.todos.setTree('task', t1.id, [
+      const snap1 = app.sessionTasks.setTree('work_session', ws1.id, [
         {
           id: '1',
           title: 'Design API',
-          status: 'completed',
+          status: 'done',
           children: [
             {
               id: '1.1',
               title: 'Define schema',
-              status: 'completed',
+              status: 'done',
               children: [
-                { id: '1.1.1', title: 'Write Zod validators', status: 'completed' },
+                { id: '1.1.1', title: 'Write Zod validators', status: 'done' },
               ],
             },
-            { id: '1.2', title: 'Review endpoints', status: 'in_progress', ownerSubtaskKey: 'S1' },
+            { id: '1.2', key: 'T1', title: 'Review endpoints', status: 'in_progress' },
           ],
         },
         {
@@ -148,25 +149,28 @@ describe('Slice 1: SQLite v2 migration, multi-level Todos, Checkpoints & Workers
         total: 5,
         pending: 1,
         inProgress: 1,
-        completed: 3,
+        waitingApproval: 0,
+        done: 3,
         blocked: 0,
+        failed: 0,
         cancelled: 0,
+        skipped: 0,
       });
       expect(snap1.roots).toHaveLength(2);
       expect(snap1.roots[0]!.children[0]!.children[0]!.depth).toBe(2);
 
-      // Same short IDs ('1', '1.1') in another task scope must NOT collide
-      const snap2 = app.todos.setTree('task', t2.id, [
+      // Same short IDs ('1', '1.1') in another work_session scope must NOT collide
+      const snap2 = app.sessionTasks.setTree('work_session', ws2.id, [
         {
           id: '1',
-          title: 'Other task step',
+          title: 'Other session step',
           children: [{ id: '1.1', title: 'Sub-step' }],
         },
       ]);
       expect(snap2.summary.total).toBe(2);
 
-      // Upsert child under t2's '1' using short id
-      const added = app.todos.upsertNode('task', t2.id, {
+      // Upsert child under ws2's '1' using short id
+      const added = app.sessionTasks.upsertTask('work_session', ws2.id, {
         parentId: '1',
         title: 'Second child',
         status: 'in_progress',
@@ -175,24 +179,24 @@ describe('Slice 1: SQLite v2 migration, multi-level Todos, Checkpoints & Workers
 
       // Cycle detection: cannot reparent '1' under its own descendant '1.1.1'
       expect(() =>
-        app.todos.upsertNode('task', t1.id, { id: '1', parentId: '1.1.1' }),
+        app.sessionTasks.upsertTask('work_session', ws1.id, { id: '1', parentId: '1.1.1' }),
       ).toThrow(/cycle/i);
 
       // Render expanded vs collapsed ASCII tree
-      const expandedLines = formatTodoTreeLines(snap1.roots);
+      const expandedLines = formatSessionTaskTreeLines(snap1.roots);
       expect(expandedLines).toHaveLength(5);
       expect(expandedLines.join('\n')).toContain('└─ ✓ Write Zod validators');
-      expect(expandedLines.join('\n')).toContain('▶ Review endpoints [S1]');
+      expect(expandedLines.join('\n')).toContain('▶ [T1] Review endpoints');
 
-      const collapsedLines = formatTodoTreeLines(snap1.roots, {
+      const collapsedLines = formatSessionTaskTreeLines(snap1.roots, {
         collapsedIds: new Set([snap1.roots[0]!.id]),
       });
       expect(collapsedLines).toHaveLength(2);
       expect(collapsedLines[0]).toContain('[+2]');
 
       // Cascading delete removes subtree
-      expect(app.todos.removeNode('task', t1.id, '1')).toBe(true);
-      expect(app.todos.getTree('task', t1.id).summary.total).toBe(1);
+      expect(app.sessionTasks.removeTask('work_session', ws1.id, '1')).toBe(true);
+      expect(app.sessionTasks.getTree('work_session', ws1.id).summary.total).toBe(1);
     } finally {
       await app.close();
     }
@@ -211,60 +215,62 @@ describe('Slice 1: SQLite v2 migration, multi-level Todos, Checkpoints & Workers
       });
       app.agents.setDefaultHarnessKind('native');
 
-      const task = app.planner.createTask({ title: 'Refactor Auth', problem: 'Add JWT refresh' });
+      const ws = app.workSessions.createWorkSession({
+        title: 'Refactor Auth',
+        goal: 'Add JWT refresh',
+      });
 
-      // Before split, Workers board shows task-level orchestrator worker
-      const preWorkers = app.orchestrator.listWorkers({ domainSlug: 'personal' });
-      expect(preWorkers).toHaveLength(1);
-      expect(preWorkers[0]!.role).toBe('orchestrator');
-      expect(preWorkers[0]!.taskCode).toBe(task.code);
+      // Before adding executable tasks, Workers list has no task worker entries
+      const preWorkers = app.sessionTasks.listWorkers({ domainSlug: 'personal' });
+      expect(preWorkers).toEqual([]);
 
-      // Add subtasks & assign distinct binding to S1
-      app.orchestrator.addSubtask(task.code, {
-        key: 'S1',
+      // Add executable session tasks & assign distinct binding to T1
+      const t1 = app.sessionTasks.addExecutableTask(ws.code, {
+        key: 'T1',
         title: 'Build token issuer',
         objective: 'Implement RS256 signing',
         binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o' },
       });
-      app.orchestrator.addSubtask(task.code, {
-        key: 'S2',
+      app.sessionTasks.addExecutableTask(ws.code, {
+        key: 'T2',
         title: 'Add middleware tests',
         objective: 'Cover expiry and revocation',
-        dependsOn: ['S1'],
+        dependsOn: ['T1'],
       });
-      app.orchestrator.markSubtaskCompleted(task.code, 'S1', 'Token issuer implemented', ['src/auth.ts']);
+      app.sessionTasks.completeTask(ws.code, 'T1', 'Token issuer implemented');
+      app.store.updateSessionTask(t1.id, { artifacts: ['src/auth.ts'] });
+      app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T2',
+        status: 'in_progress',
+      });
 
-      app.todos.setTree('task', task.id, [
-        { title: 'Issue tokens', status: 'completed', ownerSubtaskKey: 'S1' },
-        { title: 'Middleware tests', status: 'in_progress', ownerSubtaskKey: 'S2' },
-      ]);
-
-      const chk1 = app.checkpoints.saveCheckpoint(task.code, {
-        stage: 'executing',
+      const chk1 = app.checkpoints.saveCheckpoint(ws.code, {
+        stage: 'active',
         confirmedIntent: 'Support JWT refresh rotation',
         criterion: 'All auth unit tests green',
         decisions: ['Use RS256 keys', 'Rotate refresh tokens on every use'],
         blockers: [],
-        nextAction: 'Run S2 middleware tests',
-        contextSummary: 'S1 completed cleanly with src/auth.ts.',
+        nextAction: 'Run T2 middleware tests',
+        contextSummary: 'T1 completed cleanly with src/auth.ts.',
       });
       expect(chk1.version).toBe(1);
 
-      const resume = app.checkpoints.buildResumeSnapshot(task.code);
-      expect(resume.completedSubtasks.map((s) => s.key)).toEqual(['S1']);
-      expect(resume.remainingSubtasks.map((s) => s.key)).toEqual(['S2']);
-      expect(resume.resumePrompt).toContain('DO NOT re-run completed subtasks');
+      const resume = app.checkpoints.buildResumeSnapshot(ws.code);
+      expect(resume.completedTasks.map((t) => t.key)).toEqual(['T1']);
+      expect(resume.remainingTasks.map((t) => t.key)).toEqual(['T2']);
+      expect(resume.resumePrompt).toContain('DO NOT re-run completed tasks');
       expect(resume.resumePrompt).toContain('Token issuer implemented');
       expect(resume.resumePrompt).toContain('src/auth.ts');
-      expect(resume.resumePrompt).toContain('Middleware tests [S2]');
-      expect(resume.resumePrompt).toContain('Run S2 middleware tests');
+      expect(resume.resumePrompt).toContain('[T2] Add middleware tests');
+      expect(resume.resumePrompt).toContain('Run T2 middleware tests');
 
-      // Workers view lists S1 (explicit binding) and S2 (inherited)
-      const workers = app.orchestrator.listWorkers({ taskRef: task.code });
+      // Workers view lists T1 (explicit binding) and T2 (inherited)
+      const workers = app.sessionTasks.listWorkers({ sessionRef: ws.code });
       expect(workers).toHaveLength(2);
-      expect(workers[0]!.id).toBe(`${task.code}/S1`);
+      expect(workers[0]!.sessionCode).toBe(ws.code);
+      expect(workers[0]!.taskKey).toBe('T1');
       expect(workers[0]!.effectiveAgentLabel).toContain('native:openai@gpt-4o');
-      expect(workers[1]!.id).toBe(`${task.code}/S2`);
+      expect(workers[1]!.taskKey).toBe('T2');
       expect(workers[1]!.effectiveAgentLabel).toContain('(inherited)');
     } finally {
       await app.close();

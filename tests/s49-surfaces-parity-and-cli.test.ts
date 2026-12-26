@@ -186,10 +186,10 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      // Create a write-gated $epic task (plan_approval) to verify @fixer receives isWorkspaceReadOnly=true
-      const gatedTask = app.planner.createTask({
-        title: 'Epic write-gated task',
-        problem: 'Design formal plan before edits',
+      // Create a write-gated $epic WorkSession (plan_approval) to verify @fixer receives isWorkspaceReadOnly=true
+      const gatedSession = app.workSessions.createWorkSession({
+        title: 'Epic write-gated session',
+        goal: 'Design formal plan before edits',
         preset: 'epic',
         cwd: dir,
       });
@@ -231,36 +231,38 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
           );
         };
 
-        // TUI-only commands produce clear hint without hitting LLM; $switch is now supported in Plain REPL!
+        // TUI-only commands produce clear hint without hitting LLM; $switch sets default WorkSession style in Plain REPL!
         await sendAndWait('$board', "'$board' is TUI-only");
-        await sendAndWait('$switch orchestrator', 'Switched mode → orchestrator');
-        await sendAndWait('$switch sage', 'Switched mode → sage');
-        await sendAndWait('$switch chat', 'Switched mode → chat');
+        await sendAndWait('$switch orchestrator', 'Default WorkSession style -> orchestrator');
+        await sendAndWait('$switch sage', 'Default WorkSession style -> sage');
         // Unknown / prefix-colliding commands rejected cleanly without hitting LLM
         await sendAndWait('$premission auto', "Unknown command '$premission'");
         await sendAndWait('$task-typo', "Unknown command '$task-typo'");
         // Newly added REPL parity commands
-        await sendAndWait('$session list', 'Current');
+        await sendAndWait('$session list', gatedSession.code);
         await sendAndWait('$model', 'gpt-4o');
         await sendAndWait('$think high', 'Reasoning effort set to high');
         await sendAndWait('$provider list', 'openai');
         await sendAndWait('$context list', 'Workspace Context');
         await sendAndWait('$prompt', 'No prompt templates');
         await sendAndWait('$doctor', 'All checks passed');
-        await sendAndWait('$task digest', 'No pending task handoffs to digest');
+        await sendAndWait('$session digest', 'No pending session handoffs to digest');
         expect(bridge.calls.length).toBe(callsBeforeCmds);
 
         const plainCmds = stripAnsi(replOut);
         expect(plainCmds).toContain("'$board' is TUI-only");
-        expect(plainCmds).toContain('Switched mode → sage');
+        expect(plainCmds).toContain('Default WorkSession style -> sage');
         expect(plainCmds).toContain("Unknown command '$premission'");
         expect(plainCmds).toContain("Unknown command '$task-typo'");
         expect(plainCmds).toContain('Reasoning effort set to high');
         expect(plainCmds).toContain('Workspace Context');
         expect(plainCmds).toContain('All checks passed');
 
-        // Enter write-gated $epic task and run @fixer -> forwards taskId, effort='high', and write gate
-        await sendAndWait(`$task use ${gatedTask.code}`, `Switched to task ${gatedTask.code}`);
+        // Enter write-gated $epic session and run @fixer -> forwards sessionId, effort='high', and write gate
+        await sendAndWait(
+          `$session use ${gatedSession.code}`,
+          `Switched to session ${gatedSession.code}`,
+        );
         await sendAndWait('@fixer FIXER_GATE_CHECK', 'Fixer checked gate.');
         expect(observedSpecialistWriteGated).toBe(true);
         expect(observedSpecialistEffort).toBe('high');
@@ -348,7 +350,7 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       expect(resolved.binding.reasoningEffort).toBe('high');
 
       // ChatService.sendMessage forwards both model and reasoningEffort without TUI
-      const ses = app.chat.createChatSession({ domainSlug: 'personal', cwd: dir });
+      const ses = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
       await app.chat.sendMessage({ sessionId: ses.id, input: 'check preset' });
       expect(observed[0]).toEqual({
         model: 'gpt-5-codex',
@@ -481,33 +483,35 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
     expect(docFail.exitCode).toBe(1);
     expect(JSON.parse(docFail.stdout)).toMatchObject({ ok: false });
 
-    // 7. B15: `orc task rm` removes `abort` alias, rejects fuzzy title, requires `--yes` in non-TTY
+    // 7. B15: `orc session rm` removes `abort` alias, rejects fuzzy title, requires `--yes` in non-TTY
     const setupApp = makeApp();
-    const task = setupApp.planner.createTask({
-      title: 'Unique Delete Guard Task',
-      problem: 'Guard deletion',
-      tier: 'simple',
+    const ws = setupApp.workSessions.createWorkSession({
+      title: 'Unique Delete Guard Session',
+      goal: 'Guard deletion',
       cwd,
     });
-    setupApp.backgroundTasks.archiveTask(task.id);
+    setupApp.workSessionRunner.archiveSession(ws.id);
     await setupApp.close();
 
-    // `orc task abort` is no longer a registered subcommand alias
+    // `orc session abort` is not a registered subcommand alias
     const cliForCheck = buildCli(makeApp);
-    const taskSub = cliForCheck.commands.find((c) => c.name() === 'task');
-    const rmCmd = taskSub?.commands.find((c) => c.name() === 'rm');
+    const sessionSub = cliForCheck.commands.find((c) => c.name() === 'session');
+    const rmCmd = sessionSub?.commands.find((c) => c.name() === 'rm');
     expect(rmCmd?.aliases()).not.toContain('abort');
 
     // Fuzzy title match rejected even with --yes
     const fuzzyRm = await captureOutput(async () => {
-      await runCliEntrypoint(['node', 'orc', 'task', 'rm', 'Unique Delete', '--yes', '--json'], makeApp);
+      await runCliEntrypoint(
+        ['node', 'orc', 'session', 'rm', 'Unique Delete', '--yes', '--json'],
+        makeApp,
+      );
     });
     expect(fuzzyRm.exitCode).toBe(1);
-    expect(JSON.parse(fuzzyRm.stdout).error.message).toContain('exact task code');
+    expect(JSON.parse(fuzzyRm.stdout).error.message).toContain('exact code');
 
     // Exact code WITHOUT --yes rejected in non-TTY / JSON mode
     const noYesRm = await captureOutput(async () => {
-      await runCliEntrypoint(['node', 'orc', 'task', 'rm', task.code, '--json'], makeApp);
+      await runCliEntrypoint(['node', 'orc', 'session', 'rm', ws.code, '--json'], makeApp);
     });
     expect(noYesRm.exitCode).toBe(1);
     expect(JSON.parse(noYesRm.stdout).error.message).toContain('--yes');
@@ -515,26 +519,34 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
     // Exact code WITH --yes succeeds
     const okRm = await captureOutput(async () => {
       const cli = buildCli(makeApp);
-      await cli.parseAsync(['node', 'orc', 'task', 'rm', task.code, '--yes', '--json']);
+      await cli.parseAsync(['node', 'orc', 'session', 'rm', ws.code, '--yes', '--json']);
     });
     expect(okRm.error).toBeUndefined();
-    expect(JSON.parse(okRm.stdout).task.code).toBe(task.code);
+    expect(JSON.parse(okRm.stdout).session.code).toBe(ws.code);
 
-    // 8. A10: `orc task run --json` failure sets exitCode=1
+    // 8. A10: `orc session run --json` failure sets exitCode=1
     const failSetup = makeApp();
-    const failTask = failSetup.planner.createTask({
-      title: 'Failing task',
-      problem: 'FAIL_TASK_RUN',
-      tier: 'simple',
+    const failSession = failSetup.workSessions.createWorkSession({
+      title: 'Failing session',
+      goal: 'FAIL_TASK_RUN',
       cwd,
     });
     await failSetup.close();
     const failRunRes = await captureOutput(async () => {
       const cli = buildCli(makeApp);
-      await cli.parseAsync(['node', 'orc', 'task', 'run', failTask.code, '--permission', 'auto', '--json']);
+      await cli.parseAsync([
+        'node',
+        'orc',
+        'session',
+        'run',
+        failSession.code,
+        '--permission',
+        'auto',
+        '--json',
+      ]);
     });
     expect(failRunRes.exitCode).toBe(1);
-    expect(JSON.parse(failRunRes.stdout).task.status).toBe('failed');
+    expect(JSON.parse(failRunRes.stdout).session.status).toBe('failed');
 
     // 9. Symlink entrypoint resolution
     const linkPath = path.join(cwd, 'orc-symlink');
@@ -543,26 +555,47 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
     expect(isDirectCliEntrypoint(linkPath)).toBe(true);
   });
 
-  it('hardens TUI busy cross-task controls + shortcut hints, active-bg $exit confirmation + follow-up checkpointing, and $doctor error surfacing (B10/B14/$doctor)', async () => {
-    // 1. B14: classifyBusySubmission allows cross-task $task bg/pause/cancel/archive/resume while blocking active task pause
-    expect(classifyBusySubmission('$task bg run tests', { hasActiveTask: true, activeTaskCode: 'P-1' })).toEqual({
+  it('hardens TUI busy cross-session controls + shortcut hints, active-bg $exit confirmation + follow-up checkpointing, and $doctor error surfacing (B10/B14/$doctor)', async () => {
+    // 1. B14: classifyBusySubmission allows cross-session $bg / $session pause/cancel while blocking active session pause
+    expect(
+      classifyBusySubmission('$bg run tests', {
+        hasActiveWorkSession: true,
+        activeSessionCode: 'S-1',
+      }),
+    ).toEqual({
       kind: 'immediate',
       affectsNextTurn: false,
     });
-    expect(classifyBusySubmission('$task pause P-2', { hasActiveTask: true, activeTaskCode: 'P-1' })).toEqual({
+    expect(
+      classifyBusySubmission('$session pause S-2', {
+        hasActiveWorkSession: true,
+        activeSessionCode: 'S-1',
+      }),
+    ).toEqual({
       kind: 'immediate',
       affectsNextTurn: false,
     });
-    expect(classifyBusySubmission('$task cancel P-2', { hasActiveTask: true, activeTaskCode: 'P-1' })).toEqual({
+    expect(
+      classifyBusySubmission('$session cancel S-2', {
+        hasActiveWorkSession: true,
+        activeSessionCode: 'S-1',
+      }),
+    ).toEqual({
       kind: 'immediate',
       affectsNextTurn: false,
     });
-    expect(classifyBusySubmission('$task pause P-1', { hasActiveTask: true, activeTaskCode: 'P-1' }).kind).toBe(
-      'blocked',
-    );
-    expect(classifyBusySubmission('$task pause', { hasActiveTask: true, activeTaskCode: 'P-1' }).kind).toBe(
-      'blocked',
-    );
+    expect(
+      classifyBusySubmission('$session pause S-1', {
+        hasActiveWorkSession: true,
+        activeSessionCode: 'S-1',
+      }).kind,
+    ).toBe('blocked');
+    expect(
+      classifyBusySubmission('$session pause', {
+        hasActiveWorkSession: true,
+        activeSessionCode: 'S-1',
+      }).kind,
+    ).toBe('blocked');
 
     // 2. B10 + B14 + $doctor live in OrcTuiController
     const dir = await makeTempDir('orc-s49-tui-');
@@ -597,16 +630,16 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       });
       const runPromise = ctrl.run();
 
-      // Non-blocking multi-session: pressing Ctrl+K while a session is running opens the mode switcher without blocking!
-      await ctrl.handleSubmit('$switch chat');
+      // Non-blocking multi-session: pressing Ctrl+K while Main is running opens the style switcher without blocking!
       const fgTurn = ctrl.handleSubmit('HOLD_FG');
       await fgStarted.promise;
-      term.sendInput('\x0b'); // Ctrl+K opens mode switcher overlay
+      term.sendInput('\x0b'); // Ctrl+K opens style switcher overlay
       expect(ctrl.tui.hasOverlay()).toBe(true);
-      term.sendInput('\x1b'); // Esc closes mode switcher overlay cleanly
+      term.sendInput('\x1b'); // Esc closes style switcher overlay cleanly
       expect(ctrl.tui.hasOverlay()).toBe(false);
       fgHold.resolve('fg done');
       await fgTurn;
+      await waitFor(() => !ctrl.isMainRunning());
 
       // $doctor: if workspace.inspect throws, NEVER report "All checks passed"
       const origInspect = app.workspace.inspect.bind(app.workspace);
@@ -620,18 +653,18 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       expect(docFeed).not.toContain('All checks passed');
       app.workspace.inspect = origInspect;
 
-      // B10: Running background task + queued follow-up requires confirmation on $exit and preserves follow-up in checkpoint
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      // B10: Running background WorkSession + queued follow-up requires confirmation on $exit and preserves follow-up in checkpoint
+      const handle = app.workSessionRunner.dispatchTurn({
         domainSlug: 'personal',
-        title: 'Long bg task',
-        problem: 'HOLD_BG',
+        title: 'Long bg session',
+        goal: 'HOLD_BG',
         input: 'HOLD_BG',
         cwd: dir,
       });
       await bgStarted.promise;
-      // Enqueue a follow-up prompt on the running background task
-      app.backgroundTasks.dispatchTaskTurn({
-        taskRef: handle.task.id,
+      // Enqueue a follow-up prompt on the running background WorkSession
+      app.workSessionRunner.dispatchTurn({
+        sessionRef: handle.session.id,
         input: 'FOLLOW_UP_TO_PRESERVE',
         displayInput: 'FOLLOW_UP_TO_PRESERVE',
       });
@@ -639,18 +672,18 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       // First $exit warns and stays open!
       await ctrl.handleSubmit('$exit');
       const exitWarnFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(exitWarnFeed).toContain(handle.task.code);
+      expect(exitWarnFeed).toContain(handle.session.code);
       expect(exitWarnFeed).toContain('1 queued follow-up');
-      expect(app.backgroundTasks.isTaskRunning(handle.task.id)).toBe(true);
+      expect(app.workSessionRunner.isRunning(handle.session.id)).toBe(true);
 
-      // Second $exit within 10s pauses bg task, persists queued follow-up in checkpoint, and quits cleanly
+      // Second $exit within 10s pauses bg session, persists queued follow-up in checkpoint, and quits cleanly
       await ctrl.handleSubmit('$exit');
       await runPromise;
       await handle.promise.catch(() => {});
 
-      const pausedTask = app.planner.getTask(handle.task.id);
-      expect(pausedTask.status).toBe('paused');
-      const chk = app.checkpoints.getLatest(handle.task.id);
+      const pausedSession = app.workSessions.getWorkSession(handle.session.id);
+      expect(pausedSession.status).toBe('paused');
+      const chk = app.checkpoints.getLatest(handle.session.id);
       expect(chk?.blockers.some((b) => b.includes('FOLLOW_UP_TO_PRESERVE'))).toBe(true);
     } finally {
       await app.close();

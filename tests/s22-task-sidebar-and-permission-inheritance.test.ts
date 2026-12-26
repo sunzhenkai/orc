@@ -4,8 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { CURSOR_MARKER, visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { BridgeRunRequest } from '../src/adapters/harnix/bridge.js';
-import { SqliteStore } from '../src/adapters/storage/sqlite-store.js';
+import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
 import { buildCli } from '../src/cli/bin.js';
@@ -124,21 +123,131 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   app.agents.setDefaultHarnessKind('native');
 }
 
-describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission Inheritance', () => {
-  it('renders right Task Sidebar side-by-side on wide screens, auto-folds on narrow screens, keeps CJK alignment & IME cursor offset intact during scrollback', async () => {
+function seedLegacyV4Database(dbPath: string, projectDir: string): void {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+    INSERT INTO schema_migrations VALUES (1,'2026-12-01'),(2,'2026-12-01'),(3,'2026-12-01'),(4,'2026-12-01');
+
+    CREATE TABLE domains (
+      id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '', default_cwd TEXT, system_prompt TEXT,
+      default_binding_json TEXT, allowed_providers_json TEXT, env_passthrough_json TEXT,
+      is_active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE providers (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, base_url TEXT NOT NULL,
+      api_key_env TEXT, secret_ref TEXT, default_model TEXT NOT NULL, models_json TEXT NOT NULL DEFAULT '[]',
+      enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('chat', 'orchestrator', 'task_orchestrator', 'subtask')),
+      task_id TEXT, subtask_id TEXT, title TEXT NOT NULL, binding_json TEXT, acp_session_id TEXT,
+      cwd TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE messages (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      role TEXT NOT NULL, content TEXT NOT NULL, thinking TEXT, tool_calls_json TEXT, usage_json TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      code TEXT NOT NULL UNIQUE, title TEXT NOT NULL, problem TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('draft','exploring','planning','plan_ready','approved','running','verifying','paused','blocked','completed','failed','cancelled')),
+      tier TEXT NOT NULL DEFAULT 'medium' CHECK (tier IN ('simple','medium','complex')),
+      policy_json TEXT NOT NULL DEFAULT '{"planMode":"light","executionMode":"direct","verificationMode":"strict"}',
+      auto_created INTEGER NOT NULL DEFAULT 0, route_reason TEXT, verification_summary TEXT,
+      cwd TEXT NOT NULL, origin_session_id TEXT, orchestrator_session_id TEXT NOT NULL,
+      active_plan_version INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE task_plans (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL, markdown TEXT NOT NULL, sections_json TEXT NOT NULL,
+      status TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, version)
+    );
+    CREATE TABLE subtasks (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      key TEXT NOT NULL, title TEXT NOT NULL, objective TEXT NOT NULL, acceptance TEXT NOT NULL DEFAULT '',
+      depends_on_json TEXT NOT NULL DEFAULT '[]', role_id TEXT, binding_json TEXT, status TEXT NOT NULL,
+      session_id TEXT NOT NULL, summary TEXT, artifacts_json TEXT NOT NULL DEFAULT '[]',
+      error TEXT, attempts INTEGER NOT NULL DEFAULT 0, started_at TEXT, finished_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(task_id, key)
+    );
+    CREATE TABLE runs (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      task_id TEXT, subtask_id TEXT, harness_kind TEXT NOT NULL, agent_ref TEXT NOT NULL,
+      model TEXT, status TEXT NOT NULL, usage_json TEXT, error TEXT, started_at TEXT NOT NULL, finished_at TEXT
+    );
+    CREATE TABLE run_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+      type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE TABLE task_todos (
+      id TEXT PRIMARY KEY, scope_type TEXT NOT NULL CHECK (scope_type IN ('task', 'session')),
+      scope_id TEXT NOT NULL, parent_id TEXT REFERENCES task_todos(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'in_progress', 'completed', 'blocked', 'cancelled')),
+      note TEXT, owner_subtask_key TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE task_checkpoints (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL, stage TEXT NOT NULL, confirmed_intent TEXT, criterion TEXT,
+      decisions_json TEXT NOT NULL DEFAULT '[]', blockers_json TEXT NOT NULL DEFAULT '[]',
+      next_action TEXT NOT NULL DEFAULT '', context_summary TEXT NOT NULL DEFAULT '',
+      active_subtask_keys_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL,
+      UNIQUE(task_id, version)
+    );
+    CREATE TABLE role_delegations (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      parent_session_id TEXT, task_id TEXT,
+      role_id TEXT NOT NULL CHECK (role_id IN ('orchestrator','explorer','oracle','council','designer','fixer')),
+      mode TEXT NOT NULL CHECK (mode IN ('sync','background','direct','council')),
+      prompt TEXT NOT NULL, binding_label TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+      result_summary TEXT, result_content TEXT, council_payload_json TEXT, error TEXT,
+      duration_ms INTEGER, started_at TEXT NOT NULL, finished_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE task_transitions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      from_status TEXT NOT NULL, to_status TEXT NOT NULL, from_tier TEXT NOT NULL, to_tier TEXT NOT NULL,
+      reason TEXT, actor TEXT NOT NULL DEFAULT 'system', created_at TEXT NOT NULL
+    );
+  `);
+  db.prepare(
+    "INSERT INTO domains VALUES ('dom_1', 'personal', 'Personal', '', ?, NULL, NULL, NULL, NULL, 1, '2026-12-01', '2026-12-01')",
+  ).run(projectDir);
+  db.prepare(
+    "INSERT INTO sessions VALUES ('ses_legacy1', 'dom_1', 'task_orchestrator', 'tsk_legacy1', NULL, 'Legacy v4 task', NULL, NULL, ?, '2026-12-01', '2026-12-01')",
+  ).run(projectDir);
+  db.prepare(
+    `INSERT INTO tasks VALUES (
+      'tsk_legacy1', 'dom_1', 'P-1', 'Legacy v4 task', 'Migrated from v4', 'draft', 'medium',
+      '{"planMode":"light","executionMode":"direct","verificationMode":"strict"}',
+      0, NULL, NULL, ?, NULL, 'ses_legacy1', NULL, '2026-12-01', '2026-12-01'
+    )`,
+  ).run(projectDir);
+  db.close();
+}
+
+describe('Slice 22: Right Sessions Sidebar, Adaptive Statusline & WorkSession Permission Inheritance', () => {
+  it('renders right Sessions Sidebar side-by-side on wide screens, auto-folds on narrow screens, keeps CJK alignment & IME cursor offset intact during scrollback', async () => {
     const projectDir = await makeTempDir('orc-s22-layout-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge: new FakeBridge() });
     try {
       seedProvider(app);
-      app.planner.createTask({
+      app.workSessions.createWorkSession({
         title: '重构支付网关🚀\n多行控制\x1b[2J',
-        problem: '清理历史逻辑',
-        tier: 'complex',
+        goal: '清理历史逻辑',
+        preset: 'epic',
       });
-      app.planner.createTask({
+      app.workSessions.createWorkSession({
         title: '修复中文搜索排序边界',
-        problem: '边界 case',
-        tier: 'simple',
+        goal: '边界 case',
+        preset: 'ship',
       });
 
       const term = new MemoryTerminal(130, 28);
@@ -146,7 +255,7 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       ctrl.tui.setFocus(ctrl.composer);
 
       // 1. Wide layout (130 cols): fills full terminal height (28 rows), composer pinned to bottom
-      //    right above statusline, and right Task Sidebar spans full body height (rows 0..26).
+      //    right above statusline, and right Sessions Sidebar pinned in right column.
       const wideLines = ctrl.tui.render(130);
       const geom130 = computeSplitWidths(130, true);
       expect(geom130.splitActive).toBe(true);
@@ -180,33 +289,34 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       }
       const widePlainLines = wideLines.map(stripAnsi);
       const widePlain = widePlainLines.join('\n');
-      expect(widePlain).toContain('◆ Tasks 2/2');
-      expect(widePlain).toContain('P-1');
-      expect(widePlain).toContain('P-2');
-      expect(widePlain).toContain('Ctrl+T hide tasks');
-      expect(widePlain).toContain('Ctrl+R focus tasks');
+      expect(widePlain).toContain('◆ Sessions 2/2');
+      expect(widePlain).toContain('MAIN');
+      expect(widePlain).toContain('S-1');
+      expect(widePlain).toContain('S-2');
+      expect(widePlain).toContain('Ctrl+T hide sessions');
+      expect(widePlain).toContain('Ctrl+R focus sessions');
+      expect(widePlain).toContain('Ctrl+T hide');
 
-      // Row 0 has both LaunchDeck top border and right Tasks sidebar top border
+      // Row 0 has both LaunchDeck top border and right Sessions sidebar top border
       expect(widePlainLines[0]).toContain('◆ orc');
-      expect(widePlainLines[0]).toContain('◆ Tasks 2/2');
-      // Row 26 (bottom of body) has both ComposerDock bottom border and right sidebar bottom border
+      expect(widePlainLines[0]).toContain('◆ Sessions 2/2');
+      // Row 26 (bottom of body) has ComposerDock bottom border
       expect(widePlainLines[26]).toContain('ctx');
-      expect(widePlainLines[26]).toContain('Ctrl+T hide');
       // Row 25 has ComposerDock prompt anchored at the bottom (not floating near the top)
       expect(widePlainLines[25]).toContain('›');
       // Row 27 (last row) is full-width StatusLine
-      expect(widePlainLines[27]).toContain('Ctrl+T hide tasks');
+      expect(widePlainLines[27]).toContain('Ctrl+T hide sessions');
 
       // Sidebar hidden still fills full terminal height with composer anchored at bottom
       ctrl.toggleTaskSidebar(false);
       const hiddenFullLines = ctrl.tui.render(130);
       expect(hiddenFullLines.length).toBe(28);
       expect(stripAnsi(hiddenFullLines[25]!)).toContain('›');
-      expect(stripAnsi(hiddenFullLines[27]!)).toContain('Ctrl+T show tasks');
+      expect(stripAnsi(hiddenFullLines[27]!)).toContain('Ctrl+T show sessions');
       ctrl.toggleTaskSidebar(true);
 
       // 2. Long conversation (> term.rows): fixed-viewport rendering keeps total height at term.rows
-      //    with the right Task Sidebar permanently pinned while the left main feed scrolls independently,
+      //    with the right Sessions Sidebar permanently pinned while the left main feed scrolls independently,
       //    and CURSOR_MARKER stays inside left column.
       for (let i = 0; i < 20; i += 1) {
         ctrl.feed.addNotice('info', `History entry #${i + 1}`, `Line body ${i + 1} 中文内容测试`);
@@ -221,28 +331,27 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
         expect(visibleWidth(line)).toBeLessThanOrEqual(130);
       }
 
-      // Bottom viewport lines MUST contain the right sidebar header & footer
-      const viewportLines = longLines;
-      const viewportPlain = viewportLines.map(stripAnsi).join('\n');
-      expect(viewportPlain).toContain('◆ Tasks 2/2');
+      // Viewport lines MUST contain the right sidebar header & footer
+      const viewportPlain = longLines.map(stripAnsi).join('\n');
+      expect(viewportPlain).toContain('◆ Sessions 2/2');
       expect(viewportPlain).toContain('Ctrl+T hide');
       expect(viewportPlain).toContain('History entry #20');
 
-      // Scrolling up reveals older main history while keeping the right Task Sidebar pinned at row 0..26
+      // Scrolling up reveals older main history while keeping the right Sessions Sidebar pinned
       expect(ctrl.workspaceLayout.scrollToTop()).toBe(true);
       const scrolledLines = ctrl.tui.render(130);
       expect(scrolledLines.length).toBe(term.rows);
       const scrolledPlainLines = scrolledLines.map(stripAnsi);
       expect(scrolledPlainLines[0]).toContain('◆ orc');
-      expect(scrolledPlainLines[0]).toContain('◆ Tasks 2/2');
-      expect(scrolledPlainLines[26]).toContain('Ctrl+T hide');
+      expect(scrolledPlainLines[0]).toContain('◆ Sessions 2/2');
+      expect(scrolledPlainLines.join('\n')).toContain('Ctrl+T hide');
       expect(scrolledPlainLines.join('\n')).toContain(
         t('tui.split.moreBelowFull', { count: ctrl.workspaceLayout.getScrollOffset() }),
       );
       ctrl.workspaceLayout.scrollToBottom();
 
       // Hardware IME CURSOR_MARKER must remain in the left column (col < mainWidth)
-      const cursorLine = viewportLines.find((l) => l.includes(CURSOR_MARKER));
+      const cursorLine = longLines.find((l) => l.includes(CURSOR_MARKER));
       expect(cursorLine).toBeDefined();
       const colBeforeCursor = visibleWidth(
         cursorLine!.slice(0, cursorLine!.indexOf(CURSOR_MARKER)),
@@ -257,33 +366,27 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
         expect(visibleWidth(line)).toBeLessThanOrEqual(84);
       }
       const narrowPlain = narrowLines.map(stripAnsi).join('\n');
-      expect(narrowPlain).not.toContain('◆ Tasks 2/2');
-      expect(narrowPlain).toContain('tasks(narrow)');
+      expect(narrowPlain).not.toContain('◆ Sessions 2/2');
+      expect(narrowPlain).toContain('sessions(narrow)');
 
-      // 4. Detail strip deduplicates identical status & checkpoint stage (no "completed · completed")
-      const doneTask = app.planner.createTask({
-        title: 'Done task dedupe',
-        problem: 'verify dedupe',
-        tier: 'simple',
+      // 4. Closed (done) WorkSession sorts after open sessions and renders ✓ icon cleanly
+      const doneWs = app.workSessions.createWorkSession({
+        title: 'Done session order check',
+        goal: 'verify ordering',
+        preset: 'ship',
       });
-      app.planner.transitionTask(doneTask.id, 'running');
-      app.planner.completeTask(doneTask.id, { verificationSummary: 'ok' });
-      app.checkpoints.saveCheckpoint(doneTask.id, {
-        stage: 'completed',
+      app.workSessions.completeWorkSession(doneWs.id, { verificationSummary: 'ok' });
+      app.checkpoints.saveCheckpoint(doneWs.id, {
+        stage: 'done',
         nextAction: 'done',
         contextSummary: 'done',
       });
-      ctrl.refreshUi();
-      ctrl.setSidebarFocused(true);
-      const doneIdx = ctrl.taskSidebar
-        .getOrderedTasks()
-        .findIndex((r) => r.task.code === doneTask.code);
-      for (let i = 0; i < doneIdx; i += 1) {
-        ctrl.taskSidebar.handleInput('\x1b[B');
-      }
+      ctrl.refreshUi({ dirtySessions: true });
+      const orderedAfterDone = ctrl.taskSidebar.getOrderedSessions();
+      expect(orderedAfterDone[orderedAfterDone.length - 1]?.session.code).toBe(doneWs.code);
       const sidebarPlain = ctrl.taskSidebar.render(32, 20).map(stripAnsi).join('\n');
-      expect(sidebarPlain).toContain('completed');
-      expect(sidebarPlain).not.toContain('completed · completed');
+      expect(sidebarPlain).toContain(`✓ ${doneWs.code}`);
+      expect(sidebarPlain).not.toContain('done · done');
 
       ctrl.stop();
     } finally {
@@ -291,11 +394,11 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
     }
   });
 
-  it('toggles sidebar via Ctrl+T (persisted) & /sidebar, switches tasks via Ctrl+R + arrows/Enter/1-9, and blocks switching while busy', async () => {
+  it('toggles sidebar via Ctrl+T (persisted), switches sessions via Ctrl+R + arrows/Enter/u, and switches non-blockingly while Main is running', async () => {
     const projectDir = await makeTempDir('orc-s22-interact-');
     const gate = new Deferred<string>();
     let turnStarted = false;
-    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('HOLD_BUSY')) {
         turnStarted = true;
         const text = await gate.promise;
@@ -307,21 +410,21 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
     const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
     try {
       seedProvider(app);
-      const t1 = app.planner.createTask({
-        title: 'First Task',
-        problem: 'Solve alpha',
-        tier: 'simple',
+      const s1 = app.workSessions.createWorkSession({
+        title: 'First Session',
+        goal: 'Solve alpha',
+        preset: 'ship',
       });
-      const t2 = app.planner.createTask({
-        title: 'Second Task',
-        problem: 'Solve beta',
-        tier: 'medium',
+      const s2 = app.workSessions.createWorkSession({
+        title: 'Second Session',
+        goal: 'Solve beta',
+        preset: 'fix',
       });
-      // Seed distinct message history on t1 so we verify history loads on switch
+      // Seed distinct message history on s1 so we verify history loads on switch
       app.store.appendMessage({
-        sessionId: t1.orchestratorSessionId,
+        sessionId: s1.transcriptSessionId,
         role: 'assistant',
-        content: 'Historical note inside First Task',
+        content: 'Historical note inside First Session',
       });
 
       const term = new MemoryTerminal(130, 32);
@@ -329,15 +432,15 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       void ctrl.run();
 
       expect(ctrl.isTaskSidebarVisible()).toBe(true);
-      expect(app.getUiPreferences().showTaskSidebar).toBe(true);
+      expect(app.getUiPreferences().showSessionSidebar).toBe(true);
 
       // Ctrl+T (\x14) hides sidebar and persists preference
       term.sendInput('\x14');
       expect(ctrl.isTaskSidebarVisible()).toBe(false);
-      expect(app.getUiPreferences().showTaskSidebar).toBe(false);
+      expect(app.getUiPreferences().showSessionSidebar).toBe(false);
       const hiddenPlain = ctrl.tui.render(130).map(stripAnsi).join('\n');
-      expect(hiddenPlain).not.toContain('◆ Tasks 2/2');
-      expect(hiddenPlain).toContain('Ctrl+T show tasks');
+      expect(hiddenPlain).not.toContain('◆ Sessions 2/2');
+      expect(hiddenPlain).toContain('Ctrl+T show sessions');
 
       // Restarting controller respects persisted hidden state
       ctrl.stop();
@@ -346,46 +449,55 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       void ctrl2.run();
       expect(ctrl2.isTaskSidebarVisible()).toBe(false);
 
-      // Ctrl+R (\x12) auto-expands sidebar on wide terminal and focuses it
+      // Ctrl+R (\x12) auto-expands sidebar on wide terminal and focuses it (starts on pinned MAIN row)
       term2.sendInput('\x12');
       expect(ctrl2.isTaskSidebarVisible()).toBe(true);
       expect(ctrl2.isTaskSidebarFocused()).toBe(true);
 
-      // Move down & press Enter to switch to the second item in ordered list
-      const ordered = ctrl2.taskSidebar.getOrderedTasks();
+      // Move down twice (MAIN -> ordered[0] -> ordered[1]) & press Enter to switch to second session
+      const ordered = ctrl2.taskSidebar.getOrderedSessions();
       expect(ordered.length).toBe(2);
-      const secondTarget = ordered[1]!.task;
-      term2.sendInput('\x1b[B'); // Down arrow
+      const secondTarget = ordered[1]!.session;
+      term2.sendInput('\x1b[B'); // Down arrow -> index 0
+      term2.sendInput('\x1b[B'); // Down arrow -> index 1
       term2.sendInput('\r'); // Enter
       expect(ctrl2.isTaskSidebarFocused()).toBe(false);
-      expect(ctrl2.getActiveTask()?.code).toBe(secondTarget.code);
-      expect(ctrl2.getConversationMode()).toBe('orchestrator');
+      expect(ctrl2.getActiveWorkSession()?.code).toBe(secondTarget.code);
 
-      // Focus again and use quick numeric shortcut '1' to jump directly to first task
+      // Focus again (starts at index 1) and move up to ordered[0] + Enter
       term2.sendInput('\x12');
       expect(ctrl2.isTaskSidebarFocused()).toBe(true);
-      term2.sendInput('1');
+      term2.sendInput('\x1b[A'); // Up arrow -> index 0
+      term2.sendInput('\r');
       expect(ctrl2.isTaskSidebarFocused()).toBe(false);
-      const firstTarget = ordered[0]!.task;
-      expect(ctrl2.getActiveTask()?.code).toBe(firstTarget.code);
+      const firstTarget = ordered[0]!.session;
+      expect(ctrl2.getActiveWorkSession()?.code).toBe(firstTarget.code);
 
-      // Switch specifically to t1 via sidebar to confirm its history loads
-      if (ctrl2.getActiveTask()?.code !== t1.code) {
+      // Switch specifically to s1 via sidebar to confirm its history loads
+      if (ctrl2.getActiveWorkSession()?.code !== s1.code) {
         term2.sendInput('\x12');
-        const t1Index = ctrl2.taskSidebar.getOrderedTasks().findIndex((r) => r.task.code === t1.code);
-        term2.sendInput(String(t1Index + 1));
+        for (
+          let step = 0;
+          step < 4 && ctrl2.taskSidebar.getSelectedSession()?.session.code !== s1.code;
+          step += 1
+        ) {
+          term2.sendInput('\x1b[B');
+        }
+        term2.sendInput('\r');
       }
-      expect(ctrl2.getActiveTask()?.code).toBe(t1.code);
-      expect(stripAnsi(ctrl2.feed.render(90).join('\n'))).toContain('Historical note inside First Task');
+      expect(ctrl2.getActiveWorkSession()?.code).toBe(s1.code);
+      expect(stripAnsi(ctrl2.feed.render(90).join('\n'))).toContain(
+        'Historical note inside First Session',
+      );
 
-      // Pause active task via 'p' in focused sidebar
+      // Pause active session via 'p' in focused sidebar
       term2.sendInput('\x12');
       term2.sendInput('p');
-      expect(app.planner.getTask(t1.code).status).toBe('paused');
+      expect(app.workSessions.getWorkSession(s1.code).status).toBe('paused');
 
-      // Clear focus via 'u' in focused sidebar
+      // Return to pinned Main via 'u' in focused sidebar
       term2.sendInput('u');
-      expect(ctrl2.getActiveTask()).toBeUndefined();
+      expect(ctrl2.getActiveWorkSession()).toBeUndefined();
       expect(ctrl2.isTaskSidebarFocused()).toBe(false);
 
       // Narrow screen fallback: Ctrl+R opens FuzzyPickerModal instead of dead-ending
@@ -395,30 +507,31 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       term2.sendInput('\x1b'); // Esc closes modal
       expect(ctrl2.tui.hasOverlay()).toBe(false);
 
-      // Restore wide screen and test busy-state guard
+      // Restore wide screen and test non-blocking switching while Main is running
       term2.resize(130, 32);
       const busyTurn = ctrl2.handleSubmit('HOLD_BUSY');
       await waitFor(() => turnStarted);
 
-      // Ctrl+T still toggles sidebar smoothly while busy
+      // Ctrl+T still toggles sidebar smoothly while Main is running
       term2.sendInput('\x14');
       expect(ctrl2.isTaskSidebarVisible()).toBe(false);
       term2.sendInput('\x14');
       expect(ctrl2.isTaskSidebarVisible()).toBe(true);
 
-      // Ctrl+R focuses sidebar while a session is running, and numeric jump '1' switches tasks non-blockingly!
+      // Ctrl+R focuses sidebar while Main is running, and Down + Enter switches sessions non-blockingly!
       term2.sendInput('\x12');
       expect(ctrl2.isTaskSidebarFocused()).toBe(true);
-      term2.sendInput('1');
-      expect(ctrl2.getActiveTask()).toBeDefined();
+      term2.sendInput('\x1b[B');
+      term2.sendInput('\r');
+      expect(ctrl2.getActiveWorkSession()).toBeDefined();
       expect(ctrl2.isTaskSidebarFocused()).toBe(false);
-      // Ctrl+X returns cleanly to the running session
+      // Ctrl+X returns cleanly to Main
       term2.sendInput('\x18');
-      expect(ctrl2.getActiveTask()).toBeUndefined();
+      expect(ctrl2.getActiveWorkSession()).toBeUndefined();
 
       gate.resolve('done');
       await busyTurn;
-      expect(app.planner.getTask(t2.code).code).toBe(t2.code);
+      expect(app.workSessions.getWorkSession(s2.code).code).toBe(s2.code);
       ctrl2.stop();
     } finally {
       await app.close();
@@ -429,9 +542,9 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
     const status = new StatusLineComponent({
       sidebarEnabled: true,
       sidebarFocused: false,
-      hasActiveTask: true,
-      openTaskCount: 2,
-      totalTaskCount: 5,
+      hasActiveWorkSession: true,
+      openSessionCount: 2,
+      totalSessionCount: 5,
       busy: false,
     });
 
@@ -439,22 +552,25 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
     const renderedByWidth = new Map<number, string>();
 
     for (const w of widths) {
-      const lines = status.render(w, { splitActive: w >= MIN_SPLIT_WIDTH, narrowFolded: w < MIN_SPLIT_WIDTH });
+      const lines = status.render(w, {
+        splitActive: w >= MIN_SPLIT_WIDTH,
+        narrowFolded: w < MIN_SPLIT_WIDTH,
+      });
       expect(lines.length).toBe(1);
       expect(visibleWidth(lines[0]!)).toBeLessThanOrEqual(w);
       expect(lines[0]!).not.toMatch(/[\r\n\t]/u);
       renderedByWidth.set(w, stripAnsi(lines[0]!));
     }
 
-    // Wide terminal displays full shortcut roster + task counter
+    // Wide terminal displays full shortcut roster + session counter
     const wide = renderedByWidth.get(160)!;
-    expect(wide).toContain('Ctrl+T hide tasks');
-    expect(wide).toContain('Ctrl+R focus tasks');
-    expect(wide).toContain('Ctrl+K mode');
+    expect(wide).toContain('Ctrl+T hide sessions');
+    expect(wide).toContain('Ctrl+R focus sessions');
+    expect(wide).toContain('Ctrl+K style');
     expect(wide).toContain('Ctrl+B board');
     expect(wide).toContain('Ctrl+P plan');
     expect(wide).toMatch(/Shift\+Tab preset|S-Tab preset/);
-    expect(wide).toContain('tasks 2/5');
+    expect(wide).toContain('sessions 2/5');
 
     // Constrained widths progressively drop low-priority items while keeping primary sidebar shortcut
     const mid = renderedByWidth.get(52)!;
@@ -481,26 +597,12 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
     expect(visibleWidth(fitted.text)).toBeLessThanOrEqual(16);
   });
 
-  it('migrates legacy SQLite v4 DB to v5 and propagates active permissionMode across task creation, auto-tracking, switching, roles, subtasks & CLI', async () => {
+  it('migrates legacy SQLite v4 DB to v12 and propagates active permissionMode across session creation, background dispatch, switching, roles, tasks & CLI', async () => {
     const projectDir = await makeTempDir('orc-s22-perm-');
     const dbPath = path.join(projectDir, 'orc.db');
 
-    // 1. Seed a genuine SQLite v4 database (without permission_mode column on tasks)
-    const initialStore = new SqliteStore({ dbPath });
-    const legacyDomain = initialStore.getActiveDomain()!;
-    const legacyTask = initialStore.createTask({
-      domainId: legacyDomain.id,
-      domainSlug: legacyDomain.slug,
-      title: 'Legacy v4 task',
-      problem: 'Migrated from v4',
-      cwd: projectDir,
-    });
-    // Roll back v5 column to simulate a genuine pre-v5 (v4) database on disk
-    initialStore.db.exec(`
-      ALTER TABLE tasks DROP COLUMN permission_mode;
-      DELETE FROM schema_migrations WHERE version >= 5;
-    `);
-    initialStore.close();
+    // 1. Seed a genuine pre-v5 (v4) SQLite database without permission_mode column on tasks
+    seedLegacyV4Database(dbPath, projectDir);
 
     // Verify column is absent before re-opening
     const rawDb = new DatabaseSync(dbPath);
@@ -508,74 +610,78 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
     expect(colsBefore.some((c) => c.name === 'permission_mode')).toBe(false);
     rawDb.close();
 
-    // Re-open via OrcApp -> triggers v5 migration cleanly and preserves legacy task
+    // Re-open via OrcApp -> triggers v5..v12 migration cleanly and preserves legacy task P-1 as WorkSession
     const bridge = new FakeBridge(async (req) => ({
-      text: `## Summary\nRan with perm=${req.binding.permissionMode}\nARTIFACTS: src/a.ts`,
+      text: `## Summary\nRan with perm=${req.binding.permissionMode}\n## Artifacts\n- src/a.ts`,
     }));
     const app = createOrcApp({ dbPath, homeDir: projectDir, bridge });
     try {
       seedProvider(app);
-      const migratedLegacy = app.planner.getTask(legacyTask.code);
+      const migratedLegacy = app.workSessions.getWorkSession('P-1');
       expect(migratedLegacy.title).toBe('Legacy v4 task');
       expect(migratedLegacy.permissionMode).toBeUndefined();
 
-      // 2. In TUI, switch to /perm auto -> create tasks via /task new, /promote & auto-tracking
+      // 2. In TUI, switch to $permission auto -> create sessions via $session new, promote & $bg
       const term = new MemoryTerminal(130, 32);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       await ctrl.handleSubmit('$permission auto');
       expect(ctrl.getPermissionMode()).toBe('auto');
       expect(app.getUiPreferences().permissionMode).toBe('auto');
 
-      // Manual /task new inherits 'auto'
-      await ctrl.handleSubmit('$task new --tier simple Auto Task :: Execute with auto');
-      const autoTask = ctrl.getActiveTask()!;
-      expect(autoTask.permissionMode).toBe('auto');
+      // Manual $session new inherits 'auto'
+      await ctrl.handleSubmit('$session new --preset ship Auto Session :: Execute with auto');
+      const autoSession = ctrl.getActiveWorkSession()!;
+      expect(autoSession.permissionMode).toBe('auto');
 
-      // /promote inherits 'auto'
-      await ctrl.handleSubmit('$switch chat');
-      await ctrl.handleSubmit('$promote Promoted Auto Task');
-      const promotedTask = ctrl.getActiveTask()!;
-      expect(promotedTask.permissionMode).toBe('auto');
+      // Promoting Main inherits persisted 'auto'
+      const mainSes = app.chat.listMainSessions('personal')[0]!;
+      const promotedSession = app.workSessions.promoteMainToWorkSession(mainSes.id, {
+        title: 'Promoted Auto Session',
+      });
+      expect(promotedSession.permissionMode).toBe('auto');
 
-      // Auto-created long-horizon task in Orchestrator (opt-in via `$task auto on`) dispatches in background and inherits 'auto'
-      await ctrl.handleSubmit('$task exit');
-      await ctrl.handleSubmit('$task auto on');
+      // Explicit $bg dispatches in background without hijacking focus and inherits 'auto'
+      await ctrl.handleSubmit('$session exit');
       await ctrl.handleSubmit(
-        '请帮我分步骤重构整个订单结算模块：先调研现有表结构，再设计状态机与并发控制方案，最后补齐回归测试并验证。',
+        '$bg --preset ship 订单结算重构 :: 请帮我分步骤重构整个订单结算模块并补齐回归测试',
       );
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      const autoTracked = app.planner
-        .listTasks('personal')
-        .find((t) => t.autoCreated && t.title.includes('订单结算'));
-      expect(autoTracked).toBeDefined();
-      expect(autoTracked!.autoCreated).toBe(true);
-      expect(autoTracked!.permissionMode).toBe('auto');
-      await app.backgroundTasks.waitForTasks([autoTracked!.code]);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
+      const bgSession = app.workSessions
+        .listWorkSessions('personal')
+        .find((s) => s.title.includes('订单结算'));
+      expect(bgSession).toBeDefined();
+      expect(bgSession!.permissionMode).toBe('auto');
+      await app.workSessionRunner.waitForSessions([bgSession!.code]);
 
-      // 3. Switch to /perm ask, create Ask Task, then switch back to Auto Task via sidebar:
+      // 3. Switch to $permission ask, create Ask Session, then switch back to Auto Session via sidebar:
       //    per D-1, TUI keeps current 'ask' permission mode (does not silently escalate to 'auto').
       await ctrl.handleSubmit('$permission ask');
       expect(ctrl.getPermissionMode()).toBe('ask');
-      await ctrl.handleSubmit('$task new --tier simple Ask Task :: Execute with ask');
-      const askTask = ctrl.getActiveTask()!;
-      expect(askTask.permissionMode).toBe('ask');
+      await ctrl.handleSubmit('$session new --preset ship Ask Session :: Execute with ask');
+      const askSession = ctrl.getActiveWorkSession()!;
+      expect(askSession.permissionMode).toBe('ask');
 
-      // Switch to autoTask via sidebar focus + numeric jump
+      // Switch to autoSession via sidebar focus + arrow navigation + Enter
       ctrl.setSidebarFocused(true);
-      const autoIdx = ctrl.taskSidebar
-        .getOrderedTasks()
-        .findIndex((r) => r.task.code === autoTask.code);
+      const ordered = ctrl.taskSidebar.getOrderedSessions();
+      const autoIdx = ordered.findIndex((r) => r.session.code === autoSession.code);
       expect(autoIdx).toBeGreaterThanOrEqual(0);
-      ctrl.taskSidebar.handleInput(String(autoIdx + 1));
-      expect(ctrl.getActiveTask()?.code).toBe(autoTask.code);
+      while (ctrl.taskSidebar.getSelectedSession()?.session.code !== autoSession.code) {
+        const curIdx = ctrl.taskSidebar
+          .getOrderedSessions()
+          .findIndex((r) => r.session.id === ctrl.taskSidebar.getSelectedSession()?.session.id);
+        ctrl.taskSidebar.handleInput(curIdx < autoIdx ? '\x1b[B' : '\x1b[A');
+      }
+      ctrl.taskSidebar.handleInput('\r');
+      expect(ctrl.getActiveWorkSession()?.code).toBe(autoSession.code);
       expect(ctrl.getPermissionMode()).toBe('ask');
 
       bridge.calls.length = 0;
       await ctrl.handleSubmit('check current mode');
-      await app.backgroundTasks.waitForTasks([autoTask.code]);
+      await app.workSessionRunner.waitForSessions([autoSession.code]);
       expect(bridge.calls[0]?.binding.permissionMode).toBe('ask');
 
-      // 4. Stale binding.permissionMode on @fixer or subtask MUST NOT block /perm auto
+      // 4. Stale binding.permissionMode on @fixer or task MUST NOT block $permission auto
       app.roles.setRoleBinding(
         'fixer',
         parseBindingSpec('native:openai@gpt-5', { permissionMode: 'ask' }),
@@ -585,35 +691,37 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
         parseBindingSpec('native:openai@gpt-5-mini', { permissionMode: 'auto' }),
       );
 
-      // Assign subtasks while currently in 'ask' mode
-      app.orchestrator.addSubtask(autoTask.code, {
-        key: 'S1',
+      // Assign tasks while currently in 'ask' mode
+      app.sessionTasks.addExecutableTask(autoSession.code, {
+        key: 'T1',
         title: 'Direct worker',
         objective: 'Implement change',
       });
-      app.orchestrator.addSubtask(autoTask.code, {
-        key: 'S2',
+      app.sessionTasks.addExecutableTask(autoSession.code, {
+        key: 'T2',
         title: 'Fixer role worker',
         objective: 'Fix edge case',
-        dependsOn: ['S1'],
+        dependsOn: ['T1'],
       });
-      app.orchestrator.addSubtask(autoTask.code, {
-        key: 'S3',
+      app.sessionTasks.addExecutableTask(autoSession.code, {
+        key: 'T3',
         title: 'Explorer readonly worker',
         objective: 'Inspect code',
-        dependsOn: ['S2'],
+        dependsOn: ['T2'],
       });
-      await ctrl.handleSubmit('$assign S1 native:openai@gpt-4o');
-      await ctrl.handleSubmit('$assign S2 role:fixer');
-      await ctrl.handleSubmit('$assign S3 role:explorer');
+      await ctrl.handleSubmit('$assign T1 native:openai@gpt-4o');
+      await ctrl.handleSubmit('$assign T2 role:fixer');
+      await ctrl.handleSubmit('$assign T3 role:explorer');
 
-      // S1 binding must NOT freeze permissionMode='ask'
-      const s1AfterAssign = app.orchestrator.listSubtasks(autoTask.code).find((s) => s.key === 'S1')!;
-      expect(s1AfterAssign.binding?.permissionMode).toBeUndefined();
+      // T1 binding must NOT freeze permissionMode='ask'
+      const t1AfterAssign = app.sessionTasks
+        .listTasks(autoSession.code)
+        .find((s) => s.key === 'T1')!;
+      expect(t1AfterAssign.binding?.permissionMode).toBeUndefined();
 
-      // Now switch to $permission auto and run DAG -> S1 and S2 inherit 'auto', S3 stays hard 'readonly'
+      // Now switch to $permission auto and run DAG -> T1 and T2 inherit 'auto', T3 stays hard 'readonly'
       await ctrl.handleSubmit('$permission auto');
-      expect(app.planner.getTask(autoTask.code).permissionMode).toBe('auto');
+      expect(app.workSessions.getWorkSession(autoSession.code).permissionMode).toBe('auto');
 
       bridge.calls.length = 0;
       await ctrl.handleSubmit('$run');
@@ -625,7 +733,7 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       await app.close();
     }
 
-    // 5. CLI without -p must preserve persisted 'auto' preference & task's inherited permissionMode
+    // 5. CLI without -p must preserve persisted 'auto' preference & session's inherited permissionMode
     const cliBridge = new FakeBridge(async (req) => ({
       text: `## Summary\ncli-perm=${req.binding.permissionMode}`,
     }));
@@ -640,24 +748,27 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       const cli = buildCli(() => createOrcApp({ dbPath, homeDir: projectDir, bridge: cliBridge }));
       cli.exitOverride();
 
-      // Create a fresh direct task via CLI without --permission -> inherits persisted 'auto'
+      // Create a fresh direct session via CLI without --permission -> inherits persisted 'auto'
       await cli.parseAsync([
         'node',
         'orc',
-        'task',
+        'session',
         'new',
-        'CLI Auto Task',
-        '--tier',
-        'simple',
+        'CLI Auto Session',
+        '--preset',
+        'ship',
         '--json',
       ]);
-      const createdJson = JSON.parse(stdoutChunks.join('')) as { code: string; permissionMode: string };
+      const createdJson = JSON.parse(stdoutChunks.join('')) as {
+        code: string;
+        permissionMode: string;
+      };
       expect(createdJson.permissionMode).toBe('auto');
 
-      // Run that task via CLI without -p -> inherits task's 'auto' instead of defaulting to 'ask'
+      // Run that session via CLI without -p -> inherits session's 'auto' instead of defaulting to 'ask'
       stdoutChunks.length = 0;
       cliBridge.calls.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'run', createdJson.code, '--json']);
+      await cli.parseAsync(['node', 'orc', 'session', 'run', createdJson.code, '--json']);
       expect(cliBridge.calls[0]?.binding.permissionMode).toBe('auto');
 
       // Explicit -p readonly overrides cleanly
@@ -681,22 +792,23 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
     const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge: new FakeBridge() });
     try {
       seedProvider(app);
-      const t1 = app.planner.createTask({
-        title: 'Task Alpha',
-        problem: 'Verify Kitty press/repeat/release handling',
-        tier: 'simple',
+      const s1 = app.workSessions.createWorkSession({
+        title: 'Session Alpha',
+        goal: 'Verify Kitty press/repeat/release handling',
+        preset: 'ship',
       });
-      app.planner.createTask({
-        title: 'Task Beta',
-        problem: 'Second task for arrow navigation repeat',
-        tier: 'simple',
+      app.workSessions.createWorkSession({
+        title: 'Session Beta',
+        goal: 'Second session for arrow navigation repeat',
+        preset: 'ship',
       });
-      const plan = app.store.createTaskPlan({
-        taskId: t1.id,
-        markdown: '# Plan\n\n## Analysis\nok\n\n## Steps\n1. step\n\n## Risks\nnone\n\n## Acceptance\npass',
+      const plan = app.store.createSessionPlan({
+        workSessionId: s1.id,
+        markdown:
+          '# Plan\n\n## 问题分析\nok\n\n## 实施步骤\n1. step\n\n## 风险与应对\nnone\n\n## 验收标准\npass',
         sections: { analysis: 'ok', steps: '1. step', risks: 'none', acceptance: 'pass' },
       });
-      app.store.updateTask(t1.id, { status: 'plan_ready', activePlanVersion: plan.version });
+      app.store.updateWorkSession(s1.id, { status: 'waiting', activePlanVersion: plan.version });
 
       const term = new MemoryTerminal(130, 32);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
@@ -731,10 +843,10 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       term.sendInput('\x1b[114;5:2u');
       expect(ctrl.isTaskSidebarFocused()).toBe(true);
 
-      // Arrow key repeat inside focused sidebar MUST still work
-      const beforeSelected = ctrl.taskSidebar.getSelectedTask()?.task.code;
+      // Arrow key repeat inside focused sidebar MUST still work (moves off pinned MAIN onto sessions)
+      const beforeSelected = ctrl.taskSidebar.getSelectedSession()?.session.code;
       term.sendInput('\x1b[1;1:2B');
-      expect(ctrl.taskSidebar.getSelectedTask()?.task.code).not.toBe(beforeSelected);
+      expect(ctrl.taskSidebar.getSelectedSession()?.session.code).not.toBe(beforeSelected);
 
       // Second Ctrl+R press -> release -> repeat unfocuses cleanly and stays unfocused
       term.sendInput('\x1b[114;5u');
@@ -798,8 +910,8 @@ describe('Slice 22: Right Task Sidebar, Adaptive Statusline & Task Permission In
       term.sendInput('\x1b[110;5:3u');
       expect(ctrl.isInboxOverlayOpen()).toBe(false);
 
-      // Ctrl+P opens Plan Viewer when task has a plan; repeat/release keep it open; close + release stays closed
-      await ctrl.handleSubmit(`$task use ${t1.code}`);
+      // Ctrl+P opens Plan Viewer when session has a plan; repeat/release keep it open; close + release stays closed
+      await ctrl.handleSubmit(`$session use ${s1.code}`);
       term.sendInput('\x1b[112;5u');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       term.sendInput('\x1b[112;5:2u');

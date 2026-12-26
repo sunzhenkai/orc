@@ -11,7 +11,7 @@ import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import type { DiagnosticsReport } from '../app/diagnostics-service.js';
 import {
-  formatTaskWorktreeLine,
+  formatSessionWorktreeLine,
 } from '../app/worktree-service.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
 import {
@@ -43,25 +43,23 @@ import { parseRoleAssignReference, type CouncilSeat } from '../domain/roles.js';
 import {
   formatAgentPresetSpec,
   formatBinding,
-  formatTaskPolicyCompact,
+  formatWorkSessionPolicyCompact,
   parseBindingSpec,
-  parseExecutionModeStrict,
+  parseMainReasoningEffortStrict,
   parsePermissionModeStrict,
-  parsePlanModeStrict,
   parseReasoningEffortStrict,
-  parseTaskPhaseGateStrict,
-  parseTaskPresetStrict,
-  parseTaskStatusStrict,
-  parseTaskTierStrict,
-  parseTaskWorkflowStrict,
-  parseVerificationModeStrict,
+  parseSessionStyleStrict,
+  parseWorkSessionPhaseGateStrict,
+  parseWorkSessionPresetStrict,
+  parseWorkSessionStatusStrict,
+  parseWorkSessionVerificationModeStrict,
+  stripBindingPermission,
   type AgentBinding,
   type PermissionMode,
   type ProviderKind,
   type ReasoningEffort,
-  type TaskArchiveFilter,
-  type TaskExecutionPolicy,
-  type TaskExecutionPolicyPatch,
+  type SessionArchiveFilter,
+  type WorkSessionPolicyPatch,
 } from '../domain/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
 import { createTerminalPermissionPrompt, startChatRepl, type ReplOptions } from './repl.js';
@@ -311,11 +309,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const domain = app.domains.resolve(opts.domain);
         const session = opts.session
           ? app.chat.getSession(opts.session)
-          : app.chat.createChatSession({
-              domainSlug: domain.slug,
-              ...(binding ? { binding } : {}),
-              ...(opts.cwd ? { cwd: opts.cwd } : {}),
-            });
+          : app.chat.getOrCreateMainSession(domain, opts.cwd);
 
         const renderer = opts.json
           ? undefined
@@ -350,7 +344,6 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             ...(result.deniedPermissions && result.deniedPermissions.length > 0
               ? { deniedPermissions: result.deniedPermissions }
               : {}),
-            ...(result.autoCreatedTask ? { autoCreatedTask: result.autoCreatedTask } : {}),
           });
         } else if (result.deniedPermissions && result.deniedPermissions.length > 0) {
           process.stderr.write(
@@ -1195,78 +1188,177 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       });
     });
 
-  // ---- task ----
-  const taskCmd = program.command('task').description(t('cli.cmd.task'));
+  // ---- main ----
+  const mainCmd = program.command('main').description(t('cli.cmd.main'));
 
-  taskCmd
-    .command('list')
-    .description('List tasks in current (or specified / all) domain')
+  mainCmd
+    .command('show')
+    .description('Show active Main session configuration & budgets')
     .option('-d, --domain <slug>', 'Target domain slug')
-    .option('-q, --query <query>', 'Fuzzy filter by code, title, problem, status, or tier')
-    .option('--all', 'List tasks across all domains')
-    .option('--archived', 'List archived tasks only')
-    .option('--include-archived', 'Include both active and archived tasks')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
-        const archived: TaskArchiveFilter = opts.archived
+        const domain = app.domains.resolve(opts.domain);
+        const mainSession = app.chat.getOrCreateMainSession(domain);
+        const prefs = app.getUiPreferences();
+        if (opts.json) {
+          printJson({
+            domain: domain.slug,
+            mainSession,
+            mainReasoningEffort: prefs.mainReasoningEffort,
+            defaultSessionStyle: prefs.defaultSessionStyle,
+            mainBinding: prefs.mainBinding ?? null,
+            mainOffloadMaxReadonlySteps: prefs.mainOffloadMaxReadonlySteps,
+            mainOffloadMaxElapsedMs: prefs.mainOffloadMaxElapsedMs,
+          });
+          return;
+        }
+        process.stdout.write(
+          `${fmt.bold('Main Session')} id=${mainSession.id} domain=${domain.slug} cwd=${mainSession.cwd}\n` +
+            `  workspace: readonly (auto-offloads writes & long work to WorkSession)\n` +
+            `  think: ${prefs.mainReasoningEffort}\n` +
+            `  default session style: ${prefs.defaultSessionStyle}\n` +
+            `  agent: ${prefs.mainBinding ? formatBinding(prefs.mainBinding) : '(inherit domain default)'}\n` +
+            `  budgets: maxReadonlySteps=${prefs.mainOffloadMaxReadonlySteps}, maxElapsedMs=${prefs.mainOffloadMaxElapsedMs}\n`,
+        );
+      });
+    });
+
+  mainCmd
+    .command('think <level>')
+    .description('Set Main session reasoning effort (off | low | medium | high | inherit)')
+    .option('--json', 'Output JSON')
+    .action(async (level: string, opts) => {
+      await withApp(async (app) => {
+        const mainReasoningEffort = parseMainReasoningEffortStrict(level);
+        const updated = app.updateUiPreferences({ mainReasoningEffort });
+        if (opts.json) {
+          printJson({ mainReasoningEffort: updated.mainReasoningEffort });
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Main reasoning effort set to ${updated.mainReasoningEffort}`)}\n`,
+        );
+      });
+    });
+
+  mainCmd
+    .command('style <style>')
+    .description('Set default WorkSession style created from Main (sage | orchestrator)')
+    .option('--json', 'Output JSON')
+    .action(async (styleRaw: string, opts) => {
+      await withApp(async (app) => {
+        const defaultSessionStyle = parseSessionStyleStrict(styleRaw);
+        const updated = app.updateUiPreferences({ defaultSessionStyle });
+        if (opts.json) {
+          printJson({ defaultSessionStyle: updated.defaultSessionStyle });
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Default WorkSession style set to ${updated.defaultSessionStyle}`)}\n`,
+        );
+      });
+    });
+
+  mainCmd
+    .command('agent <spec>')
+    .description('Set dedicated Main session agent binding (<preset|kind:id[@model]> or "inherit")')
+    .option('--json', 'Output JSON')
+    .action(async (spec: string, opts) => {
+      await withApp(async (app) => {
+        const lower = spec.trim().toLowerCase();
+        if (lower === 'inherit' || lower === 'clear') {
+          const updated = app.updateUiPreferences({ mainBinding: undefined });
+          if (opts.json) {
+            printJson({ mainBinding: updated.mainBinding ?? null });
+            return;
+          }
+          process.stdout.write(`${fmt.green('Main agent reset to inherited domain default')}\n`);
+          return;
+        }
+        const resolved = app.agents.resolveBindingOrPresetSpec(spec);
+        const updated = app.updateUiPreferences({
+          mainBinding: stripBindingPermission(resolved.binding),
+        });
+        if (opts.json) {
+          printJson({ mainBinding: updated.mainBinding ?? null });
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Main agent set to ${formatBinding(updated.mainBinding)}`)}\n`,
+        );
+      });
+    });
+
+  // ---- session (Layer 2: WorkSession) ----
+  const sessionCmd = program.command('session').description(t('cli.cmd.session'));
+
+  sessionCmd
+    .command('list')
+    .description('List work sessions in current (or specified / all) domain')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-q, --query <query>', 'Fuzzy filter by code, title, goal, status, or style')
+    .option('--all', 'List sessions across all domains')
+    .option('--archived', 'List archived sessions only')
+    .option('--include-archived', 'Include both active and archived sessions')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const archived: SessionArchiveFilter = opts.archived
           ? 'only'
           : opts.includeArchived
             ? 'all'
             : 'exclude';
-        const tasks = opts.query
-          ? app.planner
-              .searchTasks(String(opts.query), {
+        const sessions = opts.query
+          ? app.workSessions
+              .searchWorkSessions(String(opts.query), {
                 ...(opts.domain ? { domainSlug: opts.domain } : {}),
                 allDomains: Boolean(opts.all),
                 archived,
               })
               .map((m) => m.item)
-          : app.planner.listTasks(opts.domain, Boolean(opts.all), { archived });
+          : app.workSessions.listWorkSessions(opts.domain, Boolean(opts.all), { archived });
         if (opts.json) {
-          printJson({ tasks });
+          printJson({ sessions });
           return;
         }
         process.stdout.write(
-          tasks.length > 0
+          sessions.length > 0
             ? `${renderTable(
-                ['Code', 'Tier', 'Status', 'Archived', 'Permission', 'Policy', 'Plan', 'Title', 'CWD'],
-                tasks.map((t) => [
-                  t.autoCreated ? `${t.code}*` : t.code,
-                  t.tier,
-                  t.status,
-                  t.archivedAt ? t.archivedAt.slice(0, 16).replace('T', ' ') : '-',
-                  t.permissionMode ?? '-',
-                  formatTaskPolicyCompact(t.policy),
-                  t.activePlanVersion ? `v${t.activePlanVersion}` : '-',
-                  t.title.slice(0, 40),
-                  t.cwd,
+                ['Code', 'Style', 'Status', 'Archived', 'Permission', 'Policy', 'Plan', 'Title', 'CWD'],
+                sessions.map((s) => [
+                  s.autoCreated ? `${s.code}*` : s.code,
+                  s.policy.style,
+                  s.status,
+                  s.archivedAt ? s.archivedAt.slice(0, 16).replace('T', ' ') : '-',
+                  s.permissionMode ?? '-',
+                  formatWorkSessionPolicyCompact(s.policy),
+                  s.activePlanVersion ? `v${s.activePlanVersion}` : '-',
+                  s.title.slice(0, 40),
+                  s.cwd,
                 ]),
               )}\n`
-            : `${fmt.dim('(No tasks found)')}\n`,
+            : `${fmt.dim('(No work sessions found)')}\n`,
         );
       });
     });
 
-  taskCmd
+  sessionCmd
     .command('new <title>')
-    .description('Create a new structured task')
+    .description('Create a new work session')
     .option('-d, --domain <slug>', 'Target domain slug')
-    .option('-p, --problem <text>', 'Detailed problem statement (defaults to title)')
-    .option('--preset <preset>', 'Task launch preset: ship | shape | fix | epic | research')
-    .option('--workflow <workflow>', 'Task workflow override: orchestrator | sage')
-    .option('--tier <tier>', 'Preset tier label & default policy: simple | medium | complex')
-    .option('--plan-mode <mode>', 'Plan policy override: none | light | formal')
-    .option('--exec-mode <mode>', 'Execution policy override: direct | dag')
-    .option('--verify-mode <mode>', 'Verification policy override: quick | strict')
-    .option('--require-explore', 'Require/enable reconnaissance phase')
+    .option('-g, --goal <text>', 'Detailed goal statement (defaults to title)')
+    .option('--preset <preset>', 'Launch preset: ship | shape | fix | epic | research')
+    .option('--style <style>', 'WorkSession style: sage | orchestrator')
+    .option('--verify-mode <mode>', 'Verification mode: quick | strict')
+    .option('--require-plan', 'Require formal 4-section plan approval')
     .option('--phase-gate <gate>', 'Workspace write gate: none | plan_approval | readonly_only')
-    .option('--permission <mode>', 'Permission mode: readonly | ask | auto (defaults to current preference)')
+    .option('--permission <mode>', 'Permission mode: readonly | ask | auto')
     .option('--cwd <dir>', 'Working directory')
-    .option('--worktree', 'Force creating an isolated Git worktree for this task')
-    .option('--no-worktree', 'Disable Git worktree isolation for this task')
-    .option('--base <ref>', 'Base Git ref when creating the task worktree (defaults to HEAD)')
-    .option('-a, --agent <spec>', 'Orchestrator agent binding (<native|pi|acp>:<id>[@model])')
+    .option('--worktree', 'Force creating an isolated Git worktree for this session')
+    .option('--no-worktree', 'Disable Git worktree isolation for this session')
+    .option('--base <ref>', 'Base Git ref when creating the worktree (defaults to HEAD)')
+    .option('-a, --agent <spec>', 'Session agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Model override')
     .option('--json', 'Output JSON')
     .action(async (title: string, opts, cmd) => {
@@ -1277,154 +1369,153 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
-        const preset = opts.preset ? parseTaskPresetStrict(String(opts.preset)) : undefined;
-        const workflow = opts.workflow ? parseTaskWorkflowStrict(String(opts.workflow)) : undefined;
-        const tier = opts.tier ? parseTaskTierStrict(String(opts.tier)) : undefined;
+        const preset = opts.preset ? parseWorkSessionPresetStrict(String(opts.preset)) : undefined;
+        const style = opts.style ? parseSessionStyleStrict(String(opts.style)) : undefined;
         const wtSource = cmd.getOptionValueSource?.('worktree');
         const useWorktree: boolean | undefined =
           wtSource === 'cli' ? Boolean(opts.worktree) : undefined;
         const baseRef = typeof opts.base === 'string' && opts.base.trim() ? opts.base.trim() : undefined;
-        const policyPatch: Partial<TaskExecutionPolicy> = {
-          ...(workflow ? { workflow } : {}),
-          ...(workflow === 'sage' && opts.requireExplore === undefined
-            ? { requireExplore: true }
-            : {}),
-          ...(opts.planMode ? { planMode: parsePlanModeStrict(String(opts.planMode)) } : {}),
-          ...(opts.execMode ? { executionMode: parseExecutionModeStrict(String(opts.execMode)) } : {}),
+        const policyPatch: WorkSessionPolicyPatch = {
+          ...(style ? { style } : {}),
           ...(opts.verifyMode
-            ? { verificationMode: parseVerificationModeStrict(String(opts.verifyMode)) }
+            ? { verificationMode: parseWorkSessionVerificationModeStrict(String(opts.verifyMode)) }
             : {}),
-          ...(opts.requireExplore ? { requireExplore: true } : {}),
-          ...(opts.phaseGate ? { phaseGate: parseTaskPhaseGateStrict(String(opts.phaseGate)) } : {}),
+          ...(opts.requirePlan ? { phaseGate: 'plan_approval' } : {}),
+          ...(opts.phaseGate
+            ? { phaseGate: parseWorkSessionPhaseGateStrict(String(opts.phaseGate)) }
+            : {}),
         };
         const hasPolicy = Object.keys(policyPatch).length > 0;
-        let task = app.planner.createTask({
+        let session = app.workSessions.createWorkSession({
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           title,
-          problem: opts.problem ?? title,
+          goal: opts.goal ?? title,
           ...(preset ? { preset } : {}),
-          ...(tier ? { tier } : {}),
+          ...(style ? { style } : {}),
           ...(hasPolicy ? { policy: policyPatch } : {}),
           ...(useWorktree !== undefined ? { useWorktree } : {}),
           ...(permissionMode ? { permissionMode } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(binding ? { binding } : {}),
         });
-        const wtRes = await app.worktrees
-          .ensureTaskWorktree(task.id, {
-            ...(useWorktree !== undefined ? { useWorktree } : {}),
-            ...(baseRef ? { baseRef } : {}),
-          })
-          .catch(() => undefined);
-        if (wtRes?.task) {
-          task = wtRes.task;
+        if (useWorktree || (preset && preset !== 'research')) {
+          const wtRes = await app.worktrees
+            .ensureSessionWorktree(session.id, {
+              ...(useWorktree !== undefined ? { useWorktree } : {}),
+              ...(baseRef ? { baseRef } : {}),
+            })
+            .catch(() => undefined);
+          if (wtRes?.session) {
+            session = wtRes.session;
+          }
         }
         if (opts.json) {
-          printJson(task);
+          printJson(session);
           return;
         }
-        const wtLine = formatTaskWorktreeLine(task.worktree);
+        const wtLine = formatSessionWorktreeLine(session.worktree);
         process.stdout.write(
-          `${fmt.green(`Created task ${task.code}`)} [${task.tier} · ${formatTaskPolicyCompact(task.policy)}]: ${task.title}\n` +
+          `${fmt.green(`Created session ${session.code}`)} [${session.policy.style} · ${formatWorkSessionPolicyCompact(session.policy)}]: ${session.title}\n` +
             (wtLine ? `  worktree: ${fmt.cyan(wtLine)}\n` : ''),
         );
       });
     });
 
-  taskCmd
-    .command('promote <sessionId>')
-    .description('Promote an existing general chat session into a structured task')
-    .option('-t, --title <title>', 'Task title override')
-    .option('-p, --problem <text>', 'Problem statement override')
-    .option('--no-worktree', 'Disable Git worktree isolation for the promoted task')
+  sessionCmd
+    .command('promote <mainSessionId>')
+    .description('Promote an existing Main session thread into a WorkSession')
+    .option('-t, --title <title>', 'Session title override')
+    .option('-g, --goal <text>', 'Goal statement override')
+    .option('--no-worktree', 'Disable Git worktree isolation for the promoted session')
     .option('--json', 'Output JSON')
-    .action(async (sessionId: string, opts, cmd) => {
+    .action(async (mainSessionId: string, opts, cmd) => {
       await withApp(async (app) => {
         const wtSource = cmd.getOptionValueSource?.('worktree');
         const useWorktree: boolean | undefined =
           wtSource === 'cli' ? Boolean(opts.worktree) : undefined;
-        let task = app.planner.promoteSessionToTask(sessionId, {
+        let session = app.workSessions.promoteMainToWorkSession(mainSessionId, {
           ...(opts.title ? { title: opts.title } : {}),
-          ...(opts.problem ? { problem: opts.problem } : {}),
+          ...(opts.goal ? { goal: opts.goal } : {}),
           ...(useWorktree === false ? { policy: { noWorktree: true } } : {}),
         });
-        const wtRes = await app.worktrees
-          .ensureTaskWorktree(task.id, {
-            ...(useWorktree !== undefined ? { useWorktree } : {}),
-          })
-          .catch(() => undefined);
-        if (wtRes?.task) {
-          task = wtRes.task;
+        if (useWorktree) {
+          const wtRes = await app.worktrees
+            .ensureSessionWorktree(session.id, { useWorktree: true })
+            .catch(() => undefined);
+          if (wtRes?.session) {
+            session = wtRes.session;
+          }
         }
         if (opts.json) {
-          printJson(task);
+          printJson(session);
           return;
         }
-        const wtLine = formatTaskWorktreeLine(task.worktree);
+        const wtLine = formatSessionWorktreeLine(session.worktree);
         process.stdout.write(
-          `${fmt.green(`Promoted session ${sessionId} -> task ${task.code}`)}\n` +
+          `${fmt.green(`Promoted Main ${mainSessionId} -> session ${session.code}`)}\n` +
             (wtLine ? `  worktree: ${fmt.cyan(wtLine)}\n` : ''),
         );
       });
     });
 
-  taskCmd
-    .command('show <taskRef>')
-    .description('Show task overview, active plan, and subtasks (supports exact code or unique fuzzy query, including archived)')
+  sessionCmd
+    .command('show <sessionRef>')
+    .description('Show session overview, active plan, tasks, and transition history')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           archived: 'all',
         });
-        const overview = app.orchestrator.getOverview(resolved.id);
+        const overview = app.sessionTasks.getOverview(resolved.id);
+        const allowedNextStatuses = app.workSessions.getAllowedNextStatuses(resolved.id);
+        const transitions = app.workSessions.listTransitions(resolved.id, 10);
         if (opts.json) {
-          printJson(overview);
+          printJson({ ...overview, allowedNextStatuses, transitions });
           return;
         }
-        const wtShowLine = formatTaskWorktreeLine(overview.task.worktree);
+        const wtShowLine = formatSessionWorktreeLine(overview.session.worktree);
         process.stdout.write(
-          `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}${overview.task.archivedAt ? `  archived=${overview.task.archivedAt}` : ''}  permission=${overview.task.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
-            `allowed-next: ${overview.allowedNextStatuses.join(', ') || '(none)'}\n` +
-            `cwd: ${overview.task.cwd}\n` +
+          `${fmt.bold(`${overview.session.code}: ${overview.session.title}`)}  style=${fmt.cyan(overview.session.policy.style)}  status=${fmt.yellow(overview.session.status)}${overview.session.archivedAt ? `  archived=${overview.session.archivedAt}` : ''}  permission=${overview.session.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatWorkSessionPolicyCompact(overview.session.policy)}${overview.session.autoCreated ? '  [auto]' : ''}\n` +
+            `allowed-next: ${allowedNextStatuses.join(', ') || '(none)'}\n` +
+            `cwd: ${overview.session.cwd}\n` +
             (wtShowLine ? `worktree: ${fmt.cyan(wtShowLine)}\n` : '') +
-            `problem: ${overview.task.problem}\n` +
-            (overview.task.routeReason ? `route-reason: ${overview.task.routeReason}\n` : '') +
-            (overview.task.verificationSummary
-              ? `verification: ${overview.task.verificationSummary}\n`
+            `goal: ${overview.session.goal}\n` +
+            (overview.session.routeReason ? `route-reason: ${overview.session.routeReason}\n` : '') +
+            (overview.session.verificationSummary
+              ? `verification: ${overview.session.verificationSummary}\n`
               : '') +
             '\n',
         );
-        if (overview.plan) {
+        if (overview.activePlan) {
           process.stdout.write(
-            `${fmt.bold(`Plan v${overview.plan.version} (${overview.plan.status}):`)}\n${overview.plan.markdown}\n\n`,
+            `${fmt.bold(`Plan v${overview.activePlan.version} (${overview.activePlan.status}):`)}\n${overview.activePlan.markdown}\n\n`,
           );
         }
-        if (overview.subtasks.length > 0) {
+        if (overview.tasks.length > 0) {
           process.stdout.write(
             `${renderTable(
               ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', 'Title'],
-              overview.subtasks.map((s) => [
-                s.key,
-                s.status,
-                s.dependsOn.join(',') || '-',
-                formatBinding(s.binding),
-                String(s.attempts),
-                s.title.slice(0, 40),
+              overview.tasks.map((task) => [
+                task.key ?? task.id.slice(0, 8),
+                task.status,
+                task.dependsOn.join(',') || '-',
+                task.binding ? formatBinding(task.binding) : task.roleId ? `role:${task.roleId}` : '-',
+                String(task.attempts),
+                task.title.slice(0, 40),
               ]),
             )}\n\n`,
           );
         }
-        if (overview.transitions.length > 0) {
+        if (transitions.length > 0) {
           process.stdout.write(
             `${fmt.bold('State & Policy History:')}\n${renderTable(
-              ['Time', 'From -> To', 'Tier', 'Actor', 'Reason'],
-              overview.transitions.slice(-10).map((tr) => [
+              ['Time', 'From -> To', 'Actor', 'Reason'],
+              transitions.slice(-10).map((tr) => [
                 tr.createdAt.slice(0, 19),
                 `${tr.fromStatus} -> ${tr.toStatus}`,
-                tr.fromTier === tr.toTier ? tr.toTier : `${tr.fromTier} -> ${tr.toTier}`,
                 tr.actor,
                 (tr.reason ?? '-').slice(0, 56),
               ]),
@@ -1434,60 +1525,58 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       });
     });
 
-  taskCmd
-    .command('policy <taskRef>')
-    .description('Dynamically adjust a task tier preset or execution policy dimensions mid-flight')
-    .option('--preset <preset>', 'Task launch preset: ship | shape | fix | epic | research')
-    .option('--tier <tier>', 'Preset tier: simple | medium | complex')
-    .option('--plan-mode <mode>', 'Plan mode: none | light | formal')
-    .option('--exec-mode <mode>', 'Execution mode: direct | dag')
+  sessionCmd
+    .command('policy <sessionRef>')
+    .description('Dynamically adjust a WorkSession style or policy dimensions mid-flight')
+    .option('--preset <preset>', 'Launch preset: ship | shape | fix | epic | research')
+    .option('--style <style>', 'Style: sage | orchestrator')
     .option('--verify-mode <mode>', 'Verification mode: quick | strict')
-    .option('--require-explore', 'Enable reconnaissance phase')
-    .option('--no-require-explore', 'Disable reconnaissance phase')
+    .option('--require-plan', 'Require formal plan approval')
+    .option('--no-require-plan', 'Do not require formal plan approval')
     .option('--phase-gate <gate>', 'Workspace write gate: none | plan_approval | readonly_only')
     .option('-r, --reason <text>', 'Reason for adjusting policy')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const patch: TaskExecutionPolicyPatch = {
-          ...(opts.preset ? { preset: parseTaskPresetStrict(String(opts.preset)) } : {}),
-          ...(opts.tier ? { tier: parseTaskTierStrict(String(opts.tier)) } : {}),
-          ...(opts.planMode ? { planMode: parsePlanModeStrict(String(opts.planMode)) } : {}),
-          ...(opts.execMode ? { executionMode: parseExecutionModeStrict(String(opts.execMode)) } : {}),
+        const patch: WorkSessionPolicyPatch = {
+          ...(opts.preset ? { preset: parseWorkSessionPresetStrict(String(opts.preset)) } : {}),
+          ...(opts.style ? { style: parseSessionStyleStrict(String(opts.style)) } : {}),
           ...(opts.verifyMode
-            ? { verificationMode: parseVerificationModeStrict(String(opts.verifyMode)) }
+            ? { verificationMode: parseWorkSessionVerificationModeStrict(String(opts.verifyMode)) }
             : {}),
-          ...(opts.requireExplore !== undefined
-            ? { requireExplore: Boolean(opts.requireExplore) }
+          ...(opts.requirePlan !== undefined
+            ? { phaseGate: opts.requirePlan ? 'plan_approval' : 'none' }
             : {}),
-          ...(opts.phaseGate ? { phaseGate: parseTaskPhaseGateStrict(String(opts.phaseGate)) } : {}),
+          ...(opts.phaseGate
+            ? { phaseGate: parseWorkSessionPhaseGateStrict(String(opts.phaseGate)) }
+            : {}),
         };
-        const updated = app.planner.updateTaskPolicy(taskRef, patch, {
+        const updated = app.workSessions.updateWorkSessionPolicy(sessionRef, patch, {
           ...(opts.reason ? { reason: String(opts.reason) } : {}),
           actor: 'user',
         });
-        const allowedNextStatuses = app.planner.getAllowedNextStatuses(updated.id);
+        const allowedNextStatuses = app.workSessions.getAllowedNextStatuses(updated.id);
         if (opts.json) {
-          printJson({ task: updated, allowedNextStatuses });
+          printJson({ session: updated, allowedNextStatuses });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Updated policy for ${updated.code}`)}: tier=${updated.tier} policy=${formatTaskPolicyCompact(updated.policy)} (next: ${allowedNextStatuses.join(', ')})\n`,
+          `${fmt.green(`Updated policy for ${updated.code}`)}: style=${updated.policy.style} policy=${formatWorkSessionPolicyCompact(updated.policy)} (next: ${allowedNextStatuses.join(', ')})\n`,
         );
       });
     });
 
-  taskCmd
-    .command('transition <taskRef> <toStatus>')
+  sessionCmd
+    .command('transition <sessionRef> <toStatus>')
     .alias('status')
-    .description('Transition a task through the unified state machine (enforcing policy gates)')
+    .description('Transition a work session through the 7-state machine')
     .option('-r, --reason <text>', 'Reason for transition')
-    .option('--verification <summary>', 'Verification summary when moving to verifying/completed')
+    .option('--verification <summary>', 'Verification summary when completing')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, toStatusRaw: string, opts) => {
+    .action(async (sessionRef: string, toStatusRaw: string, opts) => {
       await withApp(async (app) => {
-        const toStatus = parseTaskStatusStrict(toStatusRaw);
-        const res = app.planner.transitionTask(taskRef, toStatus, {
+        const toStatus = parseWorkSessionStatusStrict(toStatusRaw);
+        const res = app.workSessions.transitionWorkSession(sessionRef, toStatus, {
           ...(opts.reason ? { reason: String(opts.reason) } : {}),
           ...(opts.verification ? { verificationSummary: String(opts.verification) } : {}),
           actor: 'user',
@@ -1496,47 +1585,40 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           printJson(res);
           return;
         }
-        process.stdout.write(
-          `${fmt.green(`Task ${res.task.code} -> ${res.task.status}`)}\n`,
-        );
+        process.stdout.write(`${fmt.green(`Session ${res.session.code} -> ${res.session.status}`)}\n`);
       });
     });
 
-  taskCmd
-    .command('complete <taskRef>')
-    .description('Complete a task (auto-fills verification summary from latest handoff if omitted)')
+  sessionCmd
+    .command('complete <sessionRef>')
+    .description('Complete a work session (auto-fills verification summary from latest handoff if omitted)')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--verification <summary>', 'Verification evidence / test summary')
     .option('-r, --reason <text>', 'Completion reason')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
-        const completed = opts.verification
-          ? app.handoffs.completeTaskFromMain(resolved.id, {
-              verificationSummary: String(opts.verification),
-              ...(opts.reason ? { reason: String(opts.reason) } : {}),
-              actor: 'user',
-            })
-          : app.handoffs.completeTaskFromMain(resolved.id, {
-              ...(opts.reason ? { reason: String(opts.reason) } : {}),
-              actor: 'user',
-            });
+        const completed = app.handoffs.completeSessionFromMain(resolved.id, {
+          ...(opts.verification ? { verificationSummary: String(opts.verification) } : {}),
+          ...(opts.reason ? { reason: String(opts.reason) } : {}),
+          actor: 'user',
+        });
         if (opts.json) {
           printJson(completed);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Completed task ${completed.code}`)}${completed.verificationSummary ? `: ${completed.verificationSummary}` : ''}\n`,
+          `${fmt.green(`Completed session ${completed.code}`)}${completed.verificationSummary ? `: ${completed.verificationSummary}` : ''}\n`,
         );
       });
     });
 
-  taskCmd
+  sessionCmd
     .command('inbox')
-    .description('List pending (or recent) human-readable background task handoff reports')
+    .description('List pending (or recent) human-readable WorkSession handoff reports')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--all', 'Include already digested/dismissed handoffs')
     .option('--json', 'Output JSON')
@@ -1550,147 +1632,147 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         if (handoffs.length === 0) {
-          process.stdout.write(`${fmt.dim('(No task handoffs in inbox)')}\n`);
+          process.stdout.write(`${fmt.dim('(No session handoffs in inbox)')}\n`);
           return;
         }
         for (const h of handoffs) {
           process.stdout.write(
-            `${fmt.bold(`${h.taskCode}`)} [${h.currentTaskStatus} · ${h.deliveryState} · ${h.summarySource}] ${h.taskTitle}\n${h.summaryMarkdown}\n\n`,
+            `${fmt.bold(`${h.sessionCode}`)} [${h.currentSessionStatus} · ${h.deliveryState} · ${h.summarySource}] ${h.sessionTitle}\n${h.summaryMarkdown}\n\n`,
           );
         }
       });
     });
 
-  taskCmd
-    .command('ack [taskRef]')
-    .description('Acknowledge pending task handoff report(s) as read/dismissed (code, query, or all)')
+  sessionCmd
+    .command('ack [sessionRef]')
+    .description('Acknowledge pending session handoff report(s) as read/dismissed (code, query, or all)')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string | undefined, opts) => {
+    .action(async (sessionRef: string | undefined, opts) => {
       await withApp(async (app) => {
-        const refs = taskRef && taskRef.toLowerCase() !== 'all' ? [taskRef] : undefined;
+        const refs = sessionRef && sessionRef.toLowerCase() !== 'all' ? [sessionRef] : undefined;
         const targets = app.handoffs.resolveHandoffsForAction(opts.domain, refs);
         const count = app.handoffs.markDismissed(
           targets.map((h) => h.id),
           opts.domain,
         );
         if (opts.json) {
-          printJson({ updatedCount: count, taskCodes: targets.map((h) => h.taskCode) });
+          printJson({ updatedCount: count, sessionCodes: targets.map((h) => h.sessionCode) });
           return;
         }
         if (count === 0) {
-          process.stdout.write(`${fmt.dim('(No pending task handoffs to acknowledge)')}\n`);
+          process.stdout.write(`${fmt.dim('(No pending session handoffs to acknowledge)')}\n`);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Acknowledged ${count} task handoff(s):`)} ${targets.map((h) => h.taskCode).join(', ')}\n`,
+          `${fmt.green(`Acknowledged ${count} session handoff(s):`)} ${targets.map((h) => h.sessionCode).join(', ')}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('reply <taskRef> <prompt>')
-    .description('Send a follow-up turn to an existing task in background and await its updated result')
+  sessionCmd
+    .command('reply <sessionRef> <prompt>')
+    .description('Send a follow-up turn to an existing work session and await its updated result')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--permission <mode>', 'Permission mode: readonly | ask | auto')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, prompt: string, opts) => {
+    .action(async (sessionRef: string, prompt: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
           : undefined;
-        const handle = app.backgroundTasks.dispatchTaskTurn({
-          taskRef: resolved.id,
+        const handle = app.workSessionRunner.dispatchTurn({
+          sessionRef: resolved.id,
           input: prompt,
           displayInput: prompt,
           ...(permissionMode ? { permissionMode } : {}),
         });
         const finished = await handle.promise;
-        const latestHandoff = app.handoffs.getLatestForTask(finished.id);
+        const latestHandoff = app.handoffs.getLatestForSession(finished.session.id);
         if (opts.json) {
-          printJson({ task: finished, handoff: latestHandoff ?? null });
+          printJson({ session: finished.session, handoff: latestHandoff ?? null });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Replied to ${finished.code}`)} -> ${finished.status}\n${latestHandoff ? `${latestHandoff.summaryMarkdown}\n` : ''}`,
+          `${fmt.green(`Replied to ${finished.session.code}`)} -> ${finished.session.status}\n${latestHandoff ? `${latestHandoff.summaryMarkdown}\n` : ''}`,
         );
       });
     });
 
-  taskCmd
-    .command('archive <taskRef>')
-    .description('Archive a task (stops running background work, preserves history, moves out of active list)')
+  sessionCmd
+    .command('archive <sessionRef>')
+    .description('Archive a work session (stops running work, preserves history, moves out of active list)')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('-r, --reason <text>', 'Archive reason')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
-        const res = app.backgroundTasks.archiveTask(
+        const archived = app.workSessionRunner.archiveSession(
           resolved.id,
-          opts.reason ? String(opts.reason) : undefined,
+          opts.reason ? { reason: String(opts.reason) } : undefined,
         );
         if (opts.json) {
-          printJson(res);
+          printJson(archived);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Archived task ${res.task.code}`)}: ${res.task.title}\n`,
+          `${fmt.green(`Archived session ${archived.code}`)}: ${archived.title}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('unarchive <taskRef>')
-    .description('Restore an archived task back to active task list')
+  sessionCmd
+    .command('unarchive <sessionRef>')
+    .description('Restore an archived work session back to active list')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           archived: 'only',
         });
-        const task = app.backgroundTasks.unarchiveTask(resolved.id);
+        const session = app.workSessionRunner.unarchiveSession(resolved.id);
         if (opts.json) {
-          printJson(task);
+          printJson(session);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Unarchived task ${task.code}`)}: ${task.title}\n`,
+          `${fmt.green(`Unarchived session ${session.code}`)}: ${session.title}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('rm <taskRef>')
+  sessionCmd
+    .command('rm <sessionRef>')
     .aliases(['delete', 'del'])
-    .description('Permanently delete an archived task by exact task code (requires archiving first and --yes in non-TTY)')
+    .description('Permanently delete an archived work session by exact code (requires archiving first and --yes in non-TTY)')
     .option('-y, --yes', 'Confirm permanent deletion without interactive prompt')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const cleaned = taskRef.trim();
-        const exact = app.store.getTaskByRef(cleaned);
+        const cleaned = sessionRef.trim();
+        const exact = app.store.getWorkSessionByRef(cleaned);
         if (!exact) {
           throw new Error(
-            `Exact task code '${taskRef}' not found. Permanent deletion requires an exact task code (e.g. P-1), not a fuzzy title query.`,
+            `Exact session code '${sessionRef}' not found. Permanent deletion requires an exact code (e.g. S-1 or P-1), not a fuzzy title query.`,
           );
         }
         if (!exact.archivedAt) {
           throw new Error(
-            `Cannot permanently delete active task '${exact.code}'. Archive it first via 'orc task archive ${exact.code}'.`,
+            `Cannot permanently delete active session '${exact.code}'. Archive it first via 'orc session archive ${exact.code}'.`,
           );
         }
         if (!opts.yes) {
           if (!process.stdin.isTTY || !process.stdout.isTTY || opts.json) {
             throw new Error(
-              `Permanent deletion of archived task '${exact.code}' requires '--yes' in non-interactive or JSON mode.`,
+              `Permanent deletion of archived session '${exact.code}' requires '--yes' in non-interactive or JSON mode.`,
             );
           }
           const rl = readline.createInterface({
@@ -1701,7 +1783,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           try {
             const answer = (
               await rl.question(
-                fmt.yellow(`Permanently delete archived task ${exact.code} (${exact.title})? [y/N]: `),
+                fmt.yellow(`Permanently delete archived session ${exact.code} (${exact.title})? [y/N]: `),
               )
             )
               .trim()
@@ -1714,74 +1796,74 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             rl.close();
           }
         }
-        const res = app.backgroundTasks.abortTask(exact.id);
+        const res = app.workSessionRunner.abortSession(exact.id);
         if (opts.json) {
           printJson(res);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Deleted task ${res.task.code}`)}: ${res.task.title}\n`,
+          `${fmt.green(`Deleted session ${res.session.code}`)}: ${res.session.title}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('cancel <taskRef>')
-    .description('Mark a task cancelled while keeping its history')
+  sessionCmd
+    .command('cancel <sessionRef>')
+    .description('Mark a work session cancelled while keeping its history')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('-r, --reason <text>', 'Cancellation reason')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
-        const res = app.backgroundTasks.cancelTask(
+        const cancelled = app.workSessionRunner.cancelSession(
           resolved.id,
           opts.reason ? String(opts.reason) : undefined,
         );
         if (opts.json) {
-          printJson(res);
+          printJson(cancelled);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Cancelled task ${res.task.code}`)}: ${res.task.title}\n`,
+          `${fmt.green(`Cancelled session ${cancelled.code}`)}: ${cancelled.title}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('rename <taskRef> <title>')
-    .description('Rename a task title')
+  sessionCmd
+    .command('rename <sessionRef> <title>')
+    .description('Rename a work session title')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, title: string, opts) => {
+    .action(async (sessionRef: string, title: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
-        const updated = app.planner.renameTask(resolved.id, title);
+        const updated = app.workSessions.renameWorkSession(resolved.id, title);
         if (opts.json) {
           printJson(updated);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Renamed task ${updated.code}`)} -> ${updated.title}\n`,
+          `${fmt.green(`Renamed session ${updated.code}`)} -> ${updated.title}\n`,
         );
       });
     });
 
-  taskCmd
+  sessionCmd
     .command('prune')
     .alias('clean')
-    .description('Delete archived completed and cancelled tasks in the current (or specified) domain')
+    .description('Delete archived done and cancelled work sessions in the current (or specified) domain')
     .option('-d, --domain <slug>', 'Target domain slug')
-    .option('--all', 'Also delete archived failed tasks')
-    .option('--failed', 'Alias of --all: also delete archived failed tasks')
+    .option('--all', 'Also delete archived failed sessions')
+    .option('--failed', 'Alias of --all: also delete archived failed sessions')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
-        const deleted = app.backgroundTasks.pruneClosedTasks({
+        const deleted = app.workSessionRunner.pruneClosedSessions({
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           includeFailed: Boolean(opts.all || opts.failed),
         });
@@ -1790,24 +1872,24 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         if (deleted.length === 0) {
-          process.stdout.write(`${fmt.dim('(No closed tasks to prune)')}\n`);
+          process.stdout.write(`${fmt.dim('(No closed work sessions to prune)')}\n`);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Pruned ${deleted.length} task(s):`)} ${deleted.map((t) => t.code).join(', ')}\n`,
+          `${fmt.green(`Pruned ${deleted.length} session(s):`)} ${deleted.map((s) => s.code).join(', ')}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('plan <taskRef>')
-    .description('Generate a structured 4-section implementation plan via mature agent')
+  sessionCmd
+    .command('plan <sessionRef>')
+    .description('Generate a structured 4-section implementation plan for a work session')
     .option('-a, --agent <spec>', 'Agent binding override')
     .option('-m, --model <model>', 'Model override')
     .option('--permission <mode>', 'Permission mode: readonly | ask | auto', 'readonly')
     .option('--thinking', 'Show thinking stream')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission as PermissionMode;
         const overrideBinding = opts.agent
@@ -1819,7 +1901,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const renderer = opts.json
           ? undefined
           : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
-        const res = await app.planner.generatePlan(taskRef, {
+        const res = await app.workSessions.generatePlan(sessionRef, {
           ...(overrideBinding ? { overrideBinding } : {}),
           permissionMode,
           ...(renderer ? { onEvent: renderer.onEvent } : {}),
@@ -1830,24 +1912,24 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(
-          `\n${fmt.green(`Plan v${res.plan.version} generated for ${res.task.code}`)} (status: ${res.task.status})\n`,
+          `\n${fmt.green(`Plan v${res.plan.version} generated for ${res.session.code}`)} (status: ${res.session.status})\n`,
         );
       });
     });
 
-  taskCmd
-    .command('revise <taskRef> <feedback>')
+  sessionCmd
+    .command('revise <sessionRef> <feedback>')
     .description('Revise the active plan into a new version')
     .option('-a, --agent <spec>', 'Agent binding override')
     .option('-m, --model <model>', 'Model override')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, feedback: string, opts) => {
+    .action(async (sessionRef: string, feedback: string, opts) => {
       await withApp(async (app) => {
         const overrideBinding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
         const renderer = opts.json ? undefined : createStreamRenderer();
-        const res = await app.planner.revisePlan(taskRef, feedback, {
+        const res = await app.workSessions.revisePlan(sessionRef, feedback, {
           ...(overrideBinding ? { overrideBinding } : {}),
           ...(renderer ? { onEvent: renderer.onEvent } : {}),
         });
@@ -1856,39 +1938,43 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           printJson(res);
           return;
         }
-        process.stdout.write(`\n${fmt.green(`Plan v${res.plan.version} revised for ${res.task.code}`)}\n`);
+        process.stdout.write(
+          `\n${fmt.green(`Plan v${res.plan.version} revised for ${res.session.code}`)}\n`,
+        );
       });
     });
 
-  taskCmd
-    .command('approve <taskRef>')
+  sessionCmd
+    .command('approve <sessionRef>')
     .description('Approve the active (or specific) plan version')
     .option('--version <n>', 'Specific plan version number')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
         const ver = opts.version ? Number.parseInt(String(opts.version), 10) : undefined;
-        const res = app.planner.approvePlan(taskRef, ver);
+        const res = app.workSessions.approvePlan(sessionRef, ver);
         if (opts.json) {
           printJson(res);
           return;
         }
-        process.stdout.write(`${fmt.green(`Approved Plan v${res.plan.version} for ${res.task.code}`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`Approved Plan v${res.plan.version} for ${res.session.code}`)}\n`,
+        );
       });
     });
 
-  taskCmd
-    .command('split <taskRef>')
-    .description('Decompose the task plan into a validated DAG of subtasks using the orchestrator agent')
+  sessionCmd
+    .command('split <sessionRef>')
+    .description('Decompose the session plan into a validated DAG of executable tasks')
     .option('-a, --agent <spec>', 'Agent binding override')
     .option('-m, --model <model>', 'Model override')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
         const overrideBinding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
-        const res = await app.orchestrator.splitTaskWithAgent(taskRef, {
+        const res = await app.sessionTasks.splitSessionWithAgent(sessionRef, {
           ...(overrideBinding ? { overrideBinding } : {}),
         });
         if (opts.json) {
@@ -1898,27 +1984,27 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           `${renderTable(
             ['Key', 'Depends', 'Agent + Model', 'Title'],
-            res.subtasks.map((s) => [
-              s.key,
-              s.dependsOn.join(',') || '-',
-              formatBinding(s.binding),
-              s.title,
+            res.tasks.map((task) => [
+              task.key ?? task.id.slice(0, 8),
+              task.dependsOn.join(',') || '-',
+              task.binding ? formatBinding(task.binding) : task.roleId ? `role:${task.roleId}` : '-',
+              task.title,
             ]),
           )}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('run <taskRef>')
-    .description('Execute task (direct execution for direct policy with no subtasks, or subtask DAG)')
-    .option('-c, --concurrency <n>', 'Max parallel subtasks', '1')
+  sessionCmd
+    .command('run <sessionRef>')
+    .description('Execute executable task DAG inside a work session')
+    .option('-c, --concurrency <n>', 'Max parallel tasks', '1')
     .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
-    .option('--continue-on-error', 'Continue independent branches if a subtask fails')
-    .option('--verify-gate', 'Stop in verifying status instead of auto-completing')
+    .option('--continue-on-error', 'Continue independent branches if a task fails')
+    .option('--wait-gate', 'Stop in waiting status instead of auto-completing')
     .option('--thinking', 'Render thinking stream')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
         const concurrency = Math.max(1, Number.parseInt(String(opts.concurrency), 10) || 1);
         const permissionMode = opts.permission
@@ -1928,46 +2014,51 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ? undefined
           : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
 
-        const taskForPerm = app.store.getTaskByRef(taskRef);
+        const wsForPerm = app.store.getWorkSessionByRef(sessionRef);
         const effectivePermissionMode: PermissionMode =
-          permissionMode ?? taskForPerm?.permissionMode ?? app.getUiPreferences().permissionMode;
+          permissionMode ?? wsForPerm?.permissionMode ?? app.getUiPreferences().permissionMode;
         const res = await withCliPermissionPrompt(
           effectivePermissionMode,
           Boolean(opts.json),
           (onAskPermission) =>
-            app.orchestrator.runTask(taskRef, {
+            app.sessionTasks.runSessionTasks(sessionRef, {
               concurrency,
               ...(permissionMode ? { permissionMode } : {}),
               ...(onAskPermission ? { onAskPermission } : {}),
               continueOnError: Boolean(opts.continueOnError),
-              enterVerifying: Boolean(opts.verifyGate),
-              ...(renderer ? { onDirectEvent: (ev) => renderer.onEvent(ev) } : {}),
-              onSubtaskStart: (sub, agentRef, model) => {
+              enterWaiting: Boolean(opts.waitGate),
+              ...(renderer ? { onDirectEvent: (_ws, ev) => renderer.onEvent(ev) } : {}),
+              onTaskStart: (task, agentRef, model) => {
                 if (!opts.json) {
                   process.stdout.write(
-                    `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                    `\n${fmt.bold(`==> [${task.key ?? task.id.slice(0, 8)}] ${task.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
                   );
                 }
               },
-              ...(renderer ? { onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev) } : {}),
-              onSubtaskFinish: (sub, warnings) => {
+              ...(renderer ? { onTaskEvent: (_task, ev) => renderer.onEvent(ev) } : {}),
+              onTaskFinish: (task, warnings) => {
                 if (!opts.json) {
                   renderer?.flush();
-                  for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
-                  process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
+                  for (const w of warnings)
+                    process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                  process.stdout.write(
+                    `${fmt.green(`✓ [${task.key ?? task.id.slice(0, 8)}] completed`)}\n`,
+                  );
                 }
               },
-              onSubtaskError: (sub, err) => {
+              onTaskError: (task, err) => {
                 if (!opts.json) {
                   renderer?.flush();
-                  process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
+                  process.stdout.write(
+                    `${fmt.red(`✗ [${task.key ?? task.id.slice(0, 8)}] failed: ${err}`)}\n`,
+                  );
                 }
               },
             }),
         );
         renderer?.flush();
 
-        if (res.failedKeys.length > 0 || res.task.status === 'failed') {
+        if (res.failedKeys.length > 0 || res.session.status === 'failed') {
           process.exitCode = 1;
         }
         if (opts.json) {
@@ -1976,176 +2067,111 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         if (!renderer?.hasWrittenText() && res.directReply) {
           process.stdout.write(`${res.directReply.trimEnd()}\n`);
-        } else if (!res.directReply && res.directSummary) {
-          process.stdout.write(`\n${res.directSummary}\n`);
         }
-        process.stdout.write(
-          `\n${fmt.bold(`Task ${res.task.code} -> ${res.task.status}`)}\n`,
-        );
+        process.stdout.write(`\n${fmt.bold(`Session ${res.session.code} -> ${res.session.status}`)}\n`);
       });
     });
 
-  taskCmd
-    .command('pause <taskRef>')
-    .description('Pause a task and persist a breakpoint checkpoint')
+  sessionCmd
+    .command('pause <sessionRef>')
+    .description('Pause a work session and persist a breakpoint checkpoint')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('-r, --reason <text>', 'Reason for pausing')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
-        const res = app.orchestrator.pauseTask(
+        const res = app.workSessionRunner.pauseOrCancelSession(
           resolved.id,
+          'pause',
           opts.reason ? String(opts.reason) : undefined,
         );
+        const checkpoint = app.checkpoints.getLatest(res.session.id);
         if (opts.json) {
-          printJson(res);
+          printJson({ ...res, checkpoint: checkpoint ?? null });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Paused task ${res.task.code}`)}${res.checkpoint ? ` (checkpoint v${res.checkpoint.version} saved)` : ''}\n`,
+          `${fmt.green(`Paused session ${res.session.code}`)}${checkpoint ? ` (checkpoint v${checkpoint.version} saved)` : ''}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('resume <taskRef>')
-    .description('Recover an active or archived task from its breakpoint and automatically continue execution (pass --no-run for snapshot only)')
+  sessionCmd
+    .command('resume <sessionRef>')
+    .description('Resume an active, paused, or archived work session')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
-    .option('--no-run', 'Only recover interrupted subtasks and print breakpoint snapshot without executing')
-    .option('--retry-failed', 'Reset failed subtasks back to ready before resuming')
     .option('--prompt <text>', 'Optional follow-up instruction when resuming')
-    .option('-c, --concurrency <n>', 'Max parallel subtasks (for DAG tasks)', '1')
     .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
-    .option('--continue-on-error', 'Continue independent branches if a subtask fails')
-    .option('--verify-gate', 'Stop in verifying status instead of auto-completing')
-    .option('--thinking', 'Render thinking stream')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           archived: 'all',
         });
-        const resetFailed = opts.retryFailed
-          ? true
-          : resolved.status === 'failed';
-
-        if (opts.run === false) {
-          const snap = app.orchestrator.resumeTask(resolved.id, { resetFailed });
-          if (opts.json) {
-            printJson({ mode: 'snapshot_only', ...snap });
-            return;
-          }
-          process.stdout.write(
-            `${fmt.green(`Recovered breakpoint for ${snap.task.code}`)} (${snap.task.status})\n` +
-              (snap.checkpoint
-                ? `Checkpoint v${snap.checkpoint.version} (${snap.checkpoint.stage}) -> ${snap.checkpoint.nextAction}\n`
-                : '') +
-              (snap.recoveredSubtaskKeys.length > 0
-                ? `Recovered subtasks: ${snap.recoveredSubtaskKeys.join(', ')}\n`
-                : '') +
-              (snap.subtasks.length > 0
-                ? `Subtasks: ${snap.completedSubtasks.length}/${snap.subtasks.length} completed (${snap.remainingSubtasks.length} remaining)\n`
-                : ''),
-          );
-          return;
-        }
-
-        const concurrency = Math.max(1, Number.parseInt(String(opts.concurrency), 10) || 1);
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
           : undefined;
-        const renderer = opts.json
-          ? undefined
-          : createStreamRenderer({ ...(opts.thinking ? { showThinking: true } : {}) });
-
         const effectivePermissionMode: PermissionMode =
           permissionMode ?? resolved.permissionMode ?? app.getUiPreferences().permissionMode;
-        const { resumed, finalTask } = await withCliPermissionPrompt(
+        const { resumed, finished } = await withCliPermissionPrompt(
           effectivePermissionMode,
           Boolean(opts.json),
           async (onAskPermission) => {
-            const dispatched = app.backgroundTasks.dispatchResumeTask({
-              taskRef: resolved.id,
-              resetFailed,
-              ...(opts.prompt ? { prompt: String(opts.prompt) } : {}),
-              concurrency,
+            const dispatched = app.workSessionRunner.dispatchResume({
+              sessionRef: resolved.id,
+              ...(opts.prompt ? { userNote: String(opts.prompt) } : {}),
               ...(permissionMode ? { permissionMode } : {}),
-              ...(onAskPermission ? { onAskPermission } : {}),
-              continueOnError: Boolean(opts.continueOnError),
-              enterVerifying: Boolean(opts.verifyGate),
-              ...(renderer
-                ? {
-                    onEvent: (ev) => renderer.onEvent(ev),
-                    onDirectEvent: (ev) => renderer.onEvent(ev),
-                    onSubtaskStart: (sub, agentRef, model) => {
-                      process.stdout.write(
-                        `\n${fmt.bold(`==> [${sub.key}] ${sub.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
-                      );
-                    },
-                    onSubtaskEvent: (_sub, ev) => renderer.onEvent(ev),
-                    onSubtaskFinish: (sub, warnings) => {
-                      renderer.flush();
-                      for (const w of warnings) process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
-                      process.stdout.write(`${fmt.green(`✓ [${sub.key}] completed`)}\n`);
-                    },
-                    onSubtaskError: (sub, err) => {
-                      renderer.flush();
-                      process.stdout.write(`${fmt.red(`✗ [${sub.key}] failed: ${err}`)}\n`);
-                    },
-                  }
-                : {}),
+              ...(onAskPermission ? { onAskPermission: () => onAskPermission } : {}),
             });
-            const doneTask = await dispatched.handle.promise;
-            return { resumed: dispatched, finalTask: doneTask };
+            const done = await dispatched.handle.promise;
+            return { resumed: dispatched, finished: done };
           },
         );
-
-        renderer?.flush();
-        const finalSubtasks = app.store.listSubtasks(finalTask.id);
-
-        if (finalTask.status === 'failed') process.exitCode = 1;
+        const finalTasks = app.sessionTasks.listTasks(finished.session.id);
+        if (finished.session.status === 'failed') process.exitCode = 1;
         if (opts.json) {
           printJson({
-            mode: resumed.mode,
-            task: finalTask,
-            recoveredSubtaskKeys: resumed.snapshot?.recoveredSubtaskKeys ?? [],
-            subtasks: finalSubtasks,
+            snapshot: resumed.snapshot,
+            session: finished.session,
+            tasks: finalTasks,
           });
           return;
         }
+        if (finished.summary) {
+          process.stdout.write(`${finished.summary.trimEnd()}\n`);
+        }
         process.stdout.write(
-          `\n${fmt.bold(`Resumed ${finalTask.code} (${resumed.mode}) -> ${finalTask.status}`)}\n`,
+          `\n${fmt.bold(`Resumed ${finished.session.code} -> ${finished.session.status}`)}\n`,
         );
       });
     });
 
-  taskCmd
-    .command('logs <taskRef> [subtaskKey]')
-    .description('Inspect run history and events for a task or specific subtask')
+  sessionCmd
+    .command('logs <sessionRef> [taskKey]')
+    .description('Inspect run history for a work session or specific task')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, subtaskKey: string | undefined, opts) => {
+    .action(async (sessionRef: string, taskKey: string | undefined, opts) => {
       await withApp(async (app) => {
-        const logs = app.orchestrator.getLogs(taskRef, subtaskKey);
+        const logs = app.sessionTasks.getLogs(sessionRef, taskKey);
         if (opts.json) {
-          printJson({ logs });
+          printJson(logs);
           return;
         }
         process.stdout.write(
-          logs.length > 0
+          logs.runs.length > 0
             ? `${renderTable(
-                ['Run', 'Status', 'Agent', 'Model', 'Events', 'Started', 'Error'],
-                logs.map((l) => [
-                  l.run.id,
-                  l.run.status,
-                  l.run.agentRef,
-                  l.run.model ?? '-',
-                  String(l.events.length),
-                  l.run.startedAt.slice(0, 19),
-                  l.run.error?.slice(0, 36) ?? '',
+                ['Run', 'Status', 'Agent', 'Model', 'Started', 'Error'],
+                logs.runs.map((r) => [
+                  r.id,
+                  r.status,
+                  r.agentRef,
+                  r.model ?? '-',
+                  r.startedAt.slice(0, 19),
+                  r.error?.slice(0, 36) ?? '',
                 ]),
               )}\n`
             : `${fmt.dim('(No runs recorded)')}\n`,
@@ -2153,91 +2179,105 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       });
     });
 
-  // ---- subtask ----
-  const subtaskCmd = program.command('subtask').description(t('cli.cmd.subtask'));
+  // ---- task (Layer 3: Unified SessionTask checklist + DAG workers) ----
+  const taskCmd = program.command('task').description(t('cli.cmd.task'));
 
-  subtaskCmd
-    .command('list <taskRef>')
-    .description('List subtasks for a task')
+  taskCmd
+    .command('list <sessionRef>')
+    .description('List tasks inside a work session')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const subtasks = app.orchestrator.listSubtasks(taskRef);
+        const tasks = app.sessionTasks.listTasks(sessionRef);
         if (opts.json) {
-          printJson({ subtasks });
+          printJson({ tasks });
           return;
         }
         process.stdout.write(
-          `${renderTable(
-            ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', 'Title'],
-            subtasks.map((s) => [
-              s.key,
-              s.status,
-              s.dependsOn.join(',') || '-',
-              formatBinding(s.binding),
-              String(s.attempts),
-              s.title,
-            ]),
-          )}\n`,
+          tasks.length > 0
+            ? `${renderTable(
+                ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', 'Title'],
+                tasks.map((task) => [
+                  task.key ?? task.id.slice(0, 8),
+                  task.status,
+                  task.dependsOn.join(',') || '-',
+                  task.binding
+                    ? formatBinding(task.binding)
+                    : task.roleId
+                      ? `role:${task.roleId}`
+                      : '-',
+                  String(task.attempts),
+                  task.title,
+                ]),
+              )}\n`
+            : `${fmt.dim('(No tasks in this work session)')}\n`,
         );
       });
     });
 
-  subtaskCmd
-    .command('add <taskRef> <key> <title>')
-    .description('Manually add a subtask to a task')
-    .requiredOption('-o, --objective <text>', 'Executable objective')
+  taskCmd
+    .command('add <sessionRef> <title>')
+    .description('Add a checklist or executable worker task to a work session')
+    .option('-k, --key <key>', 'Optional stable task key (e.g. T1)')
+    .option('-o, --objective <text>', 'Executable objective (upgrades task for DAG worker execution)')
     .option('--acceptance <text>', 'Acceptance criteria', '')
-    .option('--depends <keys>', 'Comma-separated upstream subtask keys')
-    .option('-a, --agent <spec>', 'Agent binding (<native|pi|acp>:<id>[@model])')
+    .option('--depends <keys>', 'Comma-separated upstream task keys')
+    .option('-a, --agent <spec>', 'Worker agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Model override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, key: string, title: string, opts) => {
+    .action(async (sessionRef: string, title: string, opts) => {
       await withApp(async (app) => {
+        const ws = app.workSessions.getWorkSession(sessionRef);
         const binding = opts.agent
           ? parseBindingSpec(opts.agent, {
               ...(opts.model ? { model: opts.model } : {}),
               ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
             })
           : undefined;
-        const sub = app.orchestrator.addSubtask(taskRef, {
-          key,
-          title,
-          objective: opts.objective,
-          acceptance: opts.acceptance,
-          dependsOn: opts.depends
-            ? String(opts.depends)
-                .split(',')
-                .map((s) => s.trim())
-                .filter(Boolean)
-            : [],
-          ...(binding ? { binding } : {}),
-        });
+        const dependsOn = opts.depends
+          ? String(opts.depends)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        const created =
+          opts.objective || opts.key || binding || dependsOn.length > 0
+            ? app.sessionTasks.addExecutableTask(ws.id, {
+                key: opts.key ? String(opts.key) : `T${app.sessionTasks.listTasks(ws.id).length + 1}`,
+                title,
+                objective: opts.objective ? String(opts.objective) : title,
+                acceptance: opts.acceptance ? String(opts.acceptance) : '',
+                dependsOn,
+                ...(binding ? { binding } : {}),
+              })
+            : app.sessionTasks.upsertTask('work_session', ws.id, { title });
         if (opts.json) {
-          printJson(sub);
+          printJson(created);
           return;
         }
-        process.stdout.write(`${fmt.green(`Added subtask ${sub.key}`)} (${formatBinding(sub.binding)})\n`);
+        process.stdout.write(
+          `${fmt.green(`Added task ${created.key ?? created.id.slice(0, 8)}`)}: ${created.title}\n`,
+        );
       });
     });
 
-  subtaskCmd
-    .command('assign <taskRef> <subtaskKey> <agentSpec>')
-    .description('Bind a preset, agent + model, or specialist role (`role:<id>`) to a subtask (or "inherit" to reset)')
+  taskCmd
+    .command('assign <sessionRef> <taskKey> <agentSpec>')
+    .description('Bind a preset, agent + model, or specialist role (`role:<id>`) to a task (or "inherit" to reset)')
     .option('-m, --model <model>', 'Model id override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
     .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, subtaskKey: string, agentSpec: string, opts) => {
+    .action(async (sessionRef: string, taskKey: string, agentSpec: string, opts) => {
       await withApp(async (app) => {
         const parsedRole = parseRoleAssignReference(agentSpec);
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const updated = parsedRole
-          ? app.orchestrator.assignSubtaskRole(taskRef, subtaskKey, parsedRole)
-          : app.orchestrator.assignSubtask(
-              taskRef,
-              subtaskKey,
+          ? app.sessionTasks.assignTaskRole(sessionRef, taskKey, parsedRole)
+          : app.sessionTasks.assignTaskWorker(
+              sessionRef,
+              taskKey,
               agentSpec.toLowerCase() === 'inherit'
                 ? null
                 : app.agents.resolveBindingOrPresetSpec(agentSpec, {
@@ -2252,27 +2292,29 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         const label = updated.roleId ? `role:${updated.roleId}` : formatBinding(updated.binding);
-        process.stdout.write(`${fmt.green(`Assigned ${updated.key}`)} -> ${label}\n`);
+        process.stdout.write(
+          `${fmt.green(`Assigned ${updated.key ?? updated.id.slice(0, 8)}`)} -> ${label}\n`,
+        );
       });
     });
 
-  subtaskCmd
-    .command('run <taskRef> <subtaskKey>')
-    .description('Run a single subtask directly')
+  taskCmd
+    .command('run <sessionRef> <taskKey>')
+    .description('Run a single task worker directly')
     .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, subtaskKey: string, opts) => {
+    .action(async (sessionRef: string, taskKey: string, opts) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
           : undefined;
         const renderer = opts.json ? undefined : createStreamRenderer();
-        const res = await app.orchestrator.runSubtask(taskRef, subtaskKey, {
+        const res = await app.sessionTasks.runTask(sessionRef, taskKey, {
           ...(permissionMode ? { permissionMode } : {}),
           ...(renderer
             ? {
                 callbacks: {
-                  onSubtaskEvent: (_s, ev) => renderer.onEvent(ev),
+                  onTaskEvent: (_t, ev) => renderer.onEvent(ev),
                 },
               }
             : {}),
@@ -2282,18 +2324,20 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           printJson(res);
           return;
         }
-        process.stdout.write(`${fmt.green(`✓ [${res.subtask.key}] completed`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`✓ [${res.task.key ?? res.task.id.slice(0, 8)}] completed`)}\n`,
+        );
       });
     });
 
-  subtaskCmd
-    .command('retry <taskRef> <subtaskKey>')
-    .description('Retry a subtask, optionally switching to another agent + model')
+  taskCmd
+    .command('retry <sessionRef> <taskKey>')
+    .description('Retry a task worker, optionally switching to another agent + model')
     .option('-a, --agent <spec>', 'New agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'New model override')
     .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, subtaskKey: string, opts) => {
+    .action(async (sessionRef: string, taskKey: string, opts) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -2305,13 +2349,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             })
           : undefined;
         const renderer = opts.json ? undefined : createStreamRenderer();
-        const res = await app.orchestrator.retrySubtask(taskRef, subtaskKey, {
+        const res = await app.sessionTasks.retryTask(sessionRef, taskKey, {
           ...(newBinding ? { newBinding } : {}),
           ...(permissionMode ? { permissionMode } : {}),
           ...(renderer
             ? {
                 callbacks: {
-                  onSubtaskEvent: (_s, ev) => renderer.onEvent(ev),
+                  onTaskEvent: (_t, ev) => renderer.onEvent(ev),
                 },
               }
             : {}),
@@ -2321,18 +2365,20 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           printJson(res);
           return;
         }
-        process.stdout.write(`${fmt.green(`✓ [${res.subtask.key}] retry completed`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`✓ [${res.task.key ?? res.task.id.slice(0, 8)}] retry completed`)}\n`,
+        );
       });
     });
 
-  subtaskCmd
-    .command('attach <taskRef> <subtaskKey> [message]')
-    .description('Attach interactively to a subtask agent session, or send a one-shot follow-up')
+  taskCmd
+    .command('attach <sessionRef> <taskKey> [message]')
+    .description('Attach interactively to a task worker session, or send a one-shot follow-up')
     .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .option('--json', 'Output JSON (one-shot mode)')
-    .action(async (taskRef: string, subtaskKey: string, message: string | undefined, opts) => {
+    .action(async (sessionRef: string, taskKey: string, message: string | undefined, opts) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -2340,18 +2386,17 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const outputMode = opts.outputMode ? requireOutputMode(String(opts.outputMode)) : undefined;
         if (!message) {
           await startInteractiveConsole(app, {
-            taskRef,
-            subtaskKey,
-            permissionMode: permissionMode ?? app.planner.resolveTaskPermissionMode(taskRef),
+            workSessionRef: sessionRef,
+            taskKey,
+            permissionMode: permissionMode ?? app.workSessions.resolvePermissionMode(sessionRef),
             ...(outputMode ? { outputMode } : {}),
             ...(opts.plain ? { plain: true } : {}),
           });
           return;
         }
         const renderer = opts.json ? undefined : createStreamRenderer();
-        const res = await app.orchestrator.chatWithSubtask(taskRef, subtaskKey, message, {
+        const res = await app.sessionTasks.chatWithTaskWorker(sessionRef, taskKey, message, {
           ...(permissionMode ? { permissionMode } : {}),
-          ...(outputMode ? { outputMode } : {}),
           ...(renderer ? { onEvent: renderer.onEvent } : {}),
         });
         renderer?.flush();
@@ -2362,26 +2407,44 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       });
     });
 
-  subtaskCmd
-    .command('complete <taskRef> <subtaskKey>')
-    .description('Manually mark a subtask completed after interactive takeover')
-    .requiredOption('-s, --summary <text>', 'Completion summary for downstream handoff')
-    .option('--artifacts <files>', 'Comma-separated artifact paths')
+  taskCmd
+    .command('done <sessionRef> <taskKey>')
+    .alias('complete')
+    .description('Manually mark a task completed')
+    .option('-s, --summary <text>', 'Completion summary for downstream handoff')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, subtaskKey: string, opts) => {
+    .action(async (sessionRef: string, taskKey: string, opts) => {
       await withApp(async (app) => {
-        const artifacts = opts.artifacts
-          ? String(opts.artifacts)
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [];
-        const sub = app.orchestrator.markSubtaskCompleted(taskRef, subtaskKey, opts.summary, artifacts);
+        const completed = app.sessionTasks.completeTask(
+          sessionRef,
+          taskKey,
+          opts.summary ? String(opts.summary) : undefined,
+        );
         if (opts.json) {
-          printJson(sub);
+          printJson(completed);
           return;
         }
-        process.stdout.write(`${fmt.green(`Marked ${sub.key} completed`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`Marked ${completed.key ?? completed.id.slice(0, 8)} completed`)}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('rm <sessionRef> <taskKey>')
+    .description('Remove a task from a work session')
+    .option('--json', 'Output JSON')
+    .action(async (sessionRef: string, taskKey: string, opts) => {
+      await withApp(async (app) => {
+        const ws = app.workSessions.getWorkSession(sessionRef);
+        const removed = app.sessionTasks.removeTask('work_session', ws.id, taskKey);
+        if (opts.json) {
+          printJson({ removed, sessionCode: ws.code, taskKey });
+          return;
+        }
+        process.stdout.write(
+          `${removed ? fmt.green(`Removed task '${taskKey}' from ${ws.code}`) : fmt.yellow(`Task '${taskKey}' not found in ${ws.code}`)}\n`,
+        );
       });
     });
 
@@ -3210,11 +3273,11 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   const wtCmd = program
     .command('worktree')
     .alias('wt')
-    .description('Inspect, create, clean, prune, or toggle default Git worktree isolation for tasks');
+    .description('Inspect, create, clean, prune, or toggle default Git worktree isolation for work sessions');
 
   wtCmd
     .command('list')
-    .description('List Git worktrees in the workspace and all task worktree bindings')
+    .description('List Git worktrees in the workspace and all WorkSession worktree bindings')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--cwd <dir>', 'Repository directory (default: domain/current cwd)')
     .option('--json', 'Output JSON')
@@ -3232,13 +3295,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           `Default auto-worktree: ${overview.autoWorktreeEnabled ? fmt.green('on') : fmt.yellow('off')}${envNote}\n`,
         );
-        if (overview.taskWorktrees.length > 0) {
+        if (overview.sessionWorktrees.length > 0) {
           process.stdout.write(
-            `\n${fmt.bold('Task Worktrees:')}\n${renderTable(
-              ['Task', 'Status', 'Branch', 'WT State', 'Dirty', 'Unmerged', 'Path'],
-              overview.taskWorktrees.map((item) => [
-                item.taskCode,
-                item.taskStatus,
+            `\n${fmt.bold('Session Worktrees:')}\n${renderTable(
+              ['Session', 'Status', 'Branch', 'WT State', 'Dirty', 'Unmerged', 'Path'],
+              overview.sessionWorktrees.map((item) => [
+                item.sessionCode,
+                item.sessionStatus,
                 item.worktree.branch,
                 item.worktree.status,
                 item.live ? String(item.live.dirtyCount + item.live.untrackedCount) : '-',
@@ -3248,7 +3311,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             )}\n`,
           );
         } else {
-          process.stdout.write(`${fmt.dim('(No task worktrees recorded in this domain)')}\n`);
+          process.stdout.write(`${fmt.dim('(No session worktrees recorded in this domain)')}\n`);
         }
         if (overview.repoWorktrees.length > 0) {
           process.stdout.write(
@@ -3264,30 +3327,30 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   wtCmd
-    .command('status <taskRef>')
-    .description('Inspect live Git worktree status for a specific task')
+    .command('status <sessionRef>')
+    .description('Inspect live Git worktree status for a specific work session')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           archived: 'all',
         });
-        const inspected = await app.worktrees.inspectTaskWorktree(resolved.id);
+        const inspected = await app.worktrees.inspectSessionWorktree(resolved.id);
         if (opts.json) {
           printJson(inspected);
           return;
         }
         if (!inspected.worktree) {
           process.stdout.write(
-            `${fmt.dim(`Task ${inspected.task.code} has no bound worktree (cwd: ${inspected.task.cwd})`)}\n`,
+            `${fmt.dim(`Session ${inspected.session.code} has no bound worktree (cwd: ${inspected.session.cwd})`)}\n`,
           );
           return;
         }
         const live = inspected.live;
         process.stdout.write(
-          `${fmt.bold(`${inspected.task.code} worktree`)}: ${inspected.worktree.branch} (${inspected.worktree.status})\n` +
+          `${fmt.bold(`${inspected.session.code} worktree`)}: ${inspected.worktree.branch} (${inspected.worktree.status})\n` +
             `  path: ${inspected.worktree.worktreePath}\n` +
             `  main: ${inspected.worktree.repoRoot}\n` +
             `  base: ${inspected.worktree.baseBranch}${inspected.worktree.baseCommit ? `@${inspected.worktree.baseCommit.slice(0, 7)}` : ''}\n` +
@@ -3299,19 +3362,19 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   wtCmd
-    .command('create <taskRef>')
-    .description('Create or reuse an isolated Git worktree for an existing task')
+    .command('create <sessionRef>')
+    .description('Create or reuse an isolated Git worktree for an existing work session')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--repo <dir>', 'Target Git repository path (for multi-repo workspaces)')
     .option('--base <ref>', 'Base Git ref (defaults to HEAD)')
     .option('--branch <name>', 'Custom branch name')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
-        const res = await app.worktrees.ensureTaskWorktree(resolved.id, {
+        const res = await app.worktrees.ensureSessionWorktree(resolved.id, {
           useWorktree: true,
           recreateIfCleaned: true,
           ...(opts.repo ? { targetRepoCwd: String(opts.repo) } : {}),
@@ -3325,30 +3388,30 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         if (res.worktree && (res.status === 'created' || res.status === 'reused')) {
           process.stdout.write(
-            `${fmt.green(`${res.status === 'created' ? 'Created' : 'Reused'} worktree for ${res.task.code}`)}: ${res.worktree.branch} (${res.worktree.worktreePath})\n`,
+            `${fmt.green(`${res.status === 'created' ? 'Created' : 'Reused'} worktree for ${res.session.code}`)}: ${res.worktree.branch} (${res.worktree.worktreePath})\n`,
           );
         } else {
           process.stdout.write(
-            `${fmt.yellow(`Worktree ${res.status} for ${res.task.code}`)}${res.reason ? `: ${res.reason}` : ''}\n`,
+            `${fmt.yellow(`Worktree ${res.status} for ${res.session.code}`)}${res.reason ? `: ${res.reason}` : ''}\n`,
           );
         }
       });
     });
 
   wtCmd
-    .command('clean <taskRef>')
-    .description('Safely remove a task Git worktree and merged/untouched branch (refuses dirty/unmerged unless --force)')
+    .command('clean <sessionRef>')
+    .description('Safely remove a session Git worktree and merged/untouched branch (refuses dirty/unmerged unless --force)')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--keep-branch', 'Keep the Git branch after removing the worktree')
     .option('-f, --force', 'Force remove even if dirty or unmerged')
     .option('--json', 'Output JSON')
-    .action(async (taskRef: string, opts) => {
+    .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+        const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           archived: 'all',
         });
-        const res = await app.worktrees.cleanupTaskWorktree(resolved.id, {
+        const res = await app.worktrees.cleanupSessionWorktree(resolved.id, {
           deleteBranch: !opts.keepBranch,
           force: Boolean(opts.force),
         });
@@ -3365,7 +3428,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   wtCmd
     .command('prune')
-    .description('Prune stale Git worktree registrations and reconcile task worktree records')
+    .description('Prune stale Git worktree registrations and reconcile session worktree records')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--cwd <dir>', 'Repository directory')
     .option('--json', 'Output JSON')
@@ -3378,7 +3441,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(
-          `${res.ok ? fmt.green(res.message) : fmt.yellow(res.message)}${res.reconciledTaskCodes.length > 0 ? ` (reconciled: ${res.reconciledTaskCodes.join(', ')})` : ''}\n`,
+          `${res.ok ? fmt.green(res.message) : fmt.yellow(res.message)}${res.reconciledSessionCodes.length > 0 ? ` (reconciled: ${res.reconciledSessionCodes.join(', ')})` : ''}\n`,
         );
       });
     });

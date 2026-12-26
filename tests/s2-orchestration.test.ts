@@ -40,7 +40,7 @@ const VALID_PLAN_V2 = `
 - 普通与 --json 输出均准确，单测全绿。
 `;
 
-describe('S2: task planning, heterogeneous multi-subtask DAG, handoff, retry & takeover', () => {
+describe('S2: work session planning, heterogeneous multi-task DAG, handoff, retry & takeover', () => {
   let app: OrcApp | undefined;
 
   afterEach(async () => {
@@ -96,7 +96,7 @@ describe('S2: task planning, heterogeneous multi-subtask DAG, handoff, retry & t
     return instance;
   }
 
-  it('promotes general chat to task, auto-repairs incomplete plan, revises, and approves', async () => {
+  it('promotes main session to work session, auto-repairs incomplete plan, revises, and approves', async () => {
     const bridge = new FakeBridge(async (_req, idx) => {
       if (idx === 0) return { text: 'Let us analyze this CSV tool requirement.' };
       if (idx === 1) return { text: '## 问题分析\n缺少其余三节内容。' }; // Incomplete -> triggers repair
@@ -106,209 +106,217 @@ describe('S2: task planning, heterogeneous multi-subtask DAG, handoff, retry & t
     app = setupConfiguredApp(bridge);
     app.domains.use('work');
 
-    const chatSession = app.chat.createChatSession({ domainSlug: 'work' });
-    await app.chat.sendMessage({ sessionId: chatSession.id, input: '我想做一个 CSV 统计工具' });
+    const mainSession = app.chat.createMainSession({ domainSlug: 'work' });
+    await app.chat.sendMessage({ sessionId: mainSession.id, input: '我想做一个 CSV 统计工具' });
 
-    const task = app.planner.promoteSessionToTask(chatSession.id, { title: 'CSV Stats CLI' });
-    expect(task.code).toBe('W-1');
-    expect(task.originSessionId).toBe(chatSession.id);
-    expect(task.problem).toContain('CSV 统计工具');
+    const ws = app.workSessions.promoteMainToWorkSession(mainSession.id, { title: 'CSV Stats CLI' });
+    expect(ws.code).toBe('S-1');
+    expect(ws.originSessionId).toBe(mainSession.id);
+    expect(ws.goal).toContain('CSV 统计工具');
 
-    const planned = await app.planner.generatePlan(task.code);
-    expect(planned.task.status).toBe('plan_ready');
+    const planned = await app.workSessions.generatePlan(ws.code);
+    expect(planned.session.status).toBe('waiting');
     expect(planned.plan.version).toBe(1);
     expect(planned.plan.sections.acceptance).toContain('单元测试全部通过');
     // Confirmed 1 repair turn happened
     expect(bridge.calls.length).toBe(3);
 
-    const revised = await app.planner.revisePlan(task.code, '增加 --json 输出支持');
+    const revised = await app.workSessions.revisePlan(ws.code, '增加 --json 输出支持');
     expect(revised.plan.version).toBe(2);
     expect(revised.plan.sections.steps).toContain('--json');
 
-    const approved = app.planner.approvePlan(task.code);
-    expect(approved.task.status).toBe('approved');
+    const approved = app.workSessions.approvePlan(ws.code);
+    expect(approved.session.status).toBe('active');
     expect(approved.plan.status).toBe('approved');
   });
 
-  it('splits plan into DAG, runs heterogeneous agent+model per subtask with upstream handoff', async () => {
+  it('splits plan into DAG, runs heterogeneous agent+model per session task with upstream handoff', async () => {
     const bridge = new FakeBridge(async (req) => {
-      if (req.input.includes('Decompose Plan')) {
+      if (req.input.includes('Decompose session')) {
         return {
           text: [
             'Here is the decomposition:',
             '```json',
             JSON.stringify([
               {
-                key: 'S1',
+                key: 'T1',
                 title: 'Build CSV parser',
                 objective: 'Create src/parser.ts',
                 acceptance: 'Parser handles quoted fields',
                 dependsOn: [],
               },
               {
-                key: 'S2',
+                key: 'T2',
                 title: 'Build CLI entrypoint',
                 objective: 'Wire CLI to parser',
                 acceptance: 'CLI prints stats',
-                dependsOn: ['S1'],
+                dependsOn: ['T1'],
               },
               {
-                key: 'S3',
+                key: 'T3',
                 title: 'Write tests & docs',
                 objective: 'Add unit tests and README',
                 acceptance: 'All tests pass',
-                dependsOn: ['S1', 'S2'],
+                dependsOn: ['T1', 'T2'],
               },
             ]),
             '```',
           ].join('\n'),
         };
       }
-      if (req.input.includes('Your Subtask (S1:')) {
+      if (req.input.includes('· T1 —')) {
         return {
-          text: '## Summary\nImplemented RFC4180 CSV parser.\nARTIFACTS: src/parser.ts',
+          text: '## Summary\nImplemented RFC4180 CSV parser.\n\n## Artifacts\n- src/parser.ts',
         };
       }
-      if (req.input.includes('Your Subtask (S2:')) {
+      if (req.input.includes('· T2 —')) {
         return {
-          text: '## Summary\nWired CLI flags and JSON output.\nARTIFACTS: src/cli.ts',
+          text: '## Summary\nWired CLI flags and JSON output.\n\n## Artifacts\n- src/cli.ts',
         };
       }
       return {
-        text: '## Summary\nVerified parser & CLI tests green.\nARTIFACTS: tests/csv.test.ts, README.md',
+        text: '## Summary\nVerified parser & CLI tests green.\n\n## Artifacts\n- tests/csv.test.ts\n- README.md',
       };
     });
 
     app = setupConfiguredApp(bridge);
-    const task = app.planner.createTask({
+    const ws = app.workSessions.createWorkSession({
       domainSlug: 'work',
       title: 'CSV Tool',
-      problem: 'Build CSV stats tool',
+      goal: 'Build CSV stats tool',
+      useWorktree: false,
     });
-    app.store.createTaskPlan({
-      taskId: task.id,
+    app.store.createSessionPlan({
+      workSessionId: ws.id,
       markdown: VALID_PLAN_V1,
       sections: {
         analysis: 'Need CSV parser',
-        steps: 'S1 parser, S2 CLI, S3 tests',
+        steps: 'T1 parser, T2 CLI, T3 tests',
         risks: 'Quoted commas',
         acceptance: 'All green',
       },
     });
-    app.planner.approvePlan(task.code);
+    app.workSessions.approvePlan(ws.code);
 
-    const split = await app.orchestrator.splitTaskWithAgent(task.code);
-    expect(split.subtasks.map((s) => s.key)).toEqual(['S1', 'S2', 'S3']);
+    const split = await app.sessionTasks.splitSessionWithAgent(ws.code);
+    expect(split.tasks.map((t) => t.key)).toEqual(['T1', 'T2', 'T3']);
 
     // Bind 3 DISTINCT harness/agent + model combinations!
-    app.orchestrator.assignSubtask(task.code, 'S1', {
+    app.sessionTasks.assignTaskWorker(ws.code, 'T1', {
       harnessKind: 'native',
       providerId: 'openai',
       model: 'gpt-4o-mini',
       permissionMode: 'auto',
     });
-    app.orchestrator.assignSubtask(task.code, 'S2', {
+    app.sessionTasks.assignTaskWorker(ws.code, 'T2', {
       harnessKind: 'acp',
       acpAgentId: 'opencode',
       model: 'claude-sonnet-4',
       permissionMode: 'auto',
     });
-    app.orchestrator.assignSubtask(task.code, 'S3', {
+    app.sessionTasks.assignTaskWorker(ws.code, 'T3', {
       harnessKind: 'pi',
       providerId: 'anthropic',
       model: 'claude-3-7-sonnet',
       permissionMode: 'auto',
     });
 
-    const run = await app.orchestrator.runTask(task.code, { concurrency: 2 });
-    expect(run.task.status).toBe('completed');
+    const run = await app.sessionTasks.runSessionTasks(ws.code, { concurrency: 2 });
+    expect(run.session.status).toBe('done');
     expect(run.failedKeys).toEqual([]);
-    expect(run.subtasks.every((s) => s.status === 'completed')).toBe(true);
+    expect(run.tasks.every((t) => t.status === 'done')).toBe(true);
 
-    // Inspect actual executed bindings for S1, S2, S3 (calls[0] was split)
-    const s1Call = bridge.calls[1]!;
-    const s2Call = bridge.calls[2]!;
-    const s3Call = bridge.calls[3]!;
+    // Inspect actual executed bindings for T1, T2, T3 (calls[0] was split)
+    const t1Call = bridge.calls[1]!;
+    const t2Call = bridge.calls[2]!;
+    const t3Call = bridge.calls[3]!;
 
-    expect(s1Call.binding.harnessKind).toBe('native');
-    expect(s1Call.binding.providerId).toBe('openai');
-    expect(s1Call.binding.model).toBe('gpt-4o-mini');
+    expect(t1Call.binding.harnessKind).toBe('native');
+    expect(t1Call.binding.providerId).toBe('openai');
+    expect(t1Call.binding.model).toBe('gpt-4o-mini');
 
-    expect(s2Call.binding.harnessKind).toBe('acp');
-    expect(s2Call.binding.acpAgentId).toBe('opencode');
-    expect(s2Call.binding.model).toBe('claude-sonnet-4');
-    // S2 must receive S1's handoff summary & artifact!
-    expect(s2Call.input).toContain('Implemented RFC4180 CSV parser.');
-    expect(s2Call.input).toContain('src/parser.ts');
+    expect(t2Call.binding.harnessKind).toBe('acp');
+    expect(t2Call.binding.acpAgentId).toBe('opencode');
+    expect(t2Call.binding.model).toBe('claude-sonnet-4');
+    // T2 must receive T1's handoff summary & artifact!
+    expect(t2Call.input).toContain('Implemented RFC4180 CSV parser.');
+    expect(t2Call.input).toContain('src/parser.ts');
 
-    expect(s3Call.binding.harnessKind).toBe('pi');
-    expect(s3Call.binding.providerId).toBe('anthropic');
-    expect(s3Call.binding.model).toBe('claude-3-7-sonnet');
-    // S3 must receive both S1 and S2 handoffs!
-    expect(s3Call.input).toContain('src/parser.ts');
-    expect(s3Call.input).toContain('src/cli.ts');
+    expect(t3Call.binding.harnessKind).toBe('pi');
+    expect(t3Call.binding.providerId).toBe('anthropic');
+    expect(t3Call.binding.model).toBe('claude-3-7-sonnet');
+    // T3 must receive both T1 and T2 handoffs!
+    expect(t3Call.input).toContain('src/parser.ts');
+    expect(t3Call.input).toContain('src/cli.ts');
   });
 
-  it('supports failure handling, switching agent+model on retry, and /attach interactive takeover', async () => {
-    let s1Attempts = 0;
+  it('supports failure handling, switching agent+model on retry, and $attach interactive takeover', async () => {
+    let t1Attempts = 0;
     const bridge = new FakeBridge(async (req) => {
-      if (req.input.includes('Your Subtask (S1:')) {
-        s1Attempts += 1;
-        if (s1Attempts === 1) throw new Error('Simulated timeout on weak model');
-        return { text: '## Summary\nFixed S1 on stronger model.\nARTIFACTS: fix.ts' };
+      if (req.input.includes('· T1 —')) {
+        t1Attempts += 1;
+        if (t1Attempts === 1) throw new Error('Simulated timeout on weak model');
+        return { text: '## Summary\nFixed T1 on stronger model.\n\n## Artifacts\n- fix.ts' };
       }
       if (req.input.includes('Please add edge-case guard')) {
-        return { text: 'Added null guard in S1 session.' };
+        return { text: 'Added null guard in T1 session.' };
       }
-      return { text: '## Summary\nS2 completed after S1 recovery.' };
+      return { text: '## Summary\nT2 completed after T1 recovery.' };
     });
 
     app = setupConfiguredApp(bridge);
-    const task = app.planner.createTask({
+    const ws = app.workSessions.createWorkSession({
       domainSlug: 'personal',
       title: 'Recovery Demo',
-      problem: 'Test retry and attach',
+      goal: 'Test retry and attach',
+      useWorktree: false,
     });
-    app.orchestrator.addSubtask(task.code, {
-      key: 'S1',
+    app.sessionTasks.addExecutableTask(ws.code, {
+      key: 'T1',
       title: 'First step',
-      objective: 'Do S1',
+      objective: 'Do T1',
       binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o-mini' },
     });
-    app.orchestrator.addSubtask(task.code, {
-      key: 'S2',
+    app.sessionTasks.addExecutableTask(ws.code, {
+      key: 'T2',
       title: 'Dependent step',
-      objective: 'Do S2',
-      dependsOn: ['S1'],
+      objective: 'Do T2',
+      dependsOn: ['T1'],
       binding: { harnessKind: 'acp', acpAgentId: 'opencode', model: 'claude-sonnet-4' },
     });
 
-    // First run fails at S1 and does NOT execute S2
-    const firstRun = await app.orchestrator.runTask(task.code);
-    expect(firstRun.task.status).toBe('failed');
-    expect(firstRun.failedKeys).toEqual(['S1']);
-    expect(firstRun.subtasks.find((s) => s.key === 'S2')?.status).toBe('pending');
+    // First run fails at T1 and does NOT execute T2
+    const firstRun = await app.sessionTasks.runSessionTasks(ws.code);
+    expect(firstRun.session.status).toBe('failed');
+    expect(firstRun.failedKeys).toEqual(['T1']);
+    expect(firstRun.tasks.find((t) => t.key === 'T2')?.status).toBe('pending');
 
-    // Retry S1 switching to anthropic/claude-sonnet-4
-    const retried = await app.orchestrator.retrySubtask(task.code, 'S1', {
-      newBinding: { harnessKind: 'pi', providerId: 'anthropic', model: 'claude-sonnet-4' },
+    // Retry T1 switching to pi:anthropic@claude-sonnet-4
+    app.sessionTasks.assignTaskWorker(ws.code, 'T1', {
+      harnessKind: 'pi',
+      providerId: 'anthropic',
+      model: 'claude-sonnet-4',
     });
-    expect(retried.subtask.status).toBe('completed');
-    expect(retried.subtask.attempts).toBe(2);
+    const retried = await app.sessionTasks.retryTask(ws.code, 'T1');
+    expect(retried.task.status).toBe('done');
+    expect(retried.task.attempts).toBe(2);
+    expect(bridge.calls[1]?.binding.harnessKind).toBe('pi');
+    expect(bridge.calls[1]?.binding.providerId).toBe('anthropic');
+    expect(bridge.calls[1]?.binding.model).toBe('claude-sonnet-4');
 
-    // Interactive /attach conversation on S1 retains history
-    const attachReply = await app.orchestrator.chatWithSubtask(
-      task.code,
-      'S1',
+    // Interactive $attach conversation on T1 retains history
+    const attachReply = await app.sessionTasks.chatWithTaskWorker(
+      ws.code,
+      'T1',
       'Please add edge-case guard',
     );
     expect(attachReply.reply.content).toContain('Added null guard');
-    expect(app.chat.listMessages(retried.subtask.sessionId).length).toBeGreaterThanOrEqual(4);
+    expect(app.chat.listMessages(retried.task.workerSessionId!).length).toBeGreaterThanOrEqual(4);
 
-    // Resuming runTask now executes S2 and completes the task
-    const resumed = await app.orchestrator.runTask(task.code);
-    expect(resumed.task.status).toBe('completed');
-    expect(resumed.subtasks.every((s) => s.status === 'completed')).toBe(true);
+    // Resuming runSessionTasks now executes T2 and completes the work session
+    const resumed = await app.sessionTasks.runSessionTasks(ws.code);
+    expect(resumed.session.status).toBe('done');
+    expect(resumed.tasks.every((t) => t.status === 'done')).toBe(true);
   });
 
   it('guards local workspace tools against path traversal outside cwd', async () => {
@@ -373,21 +381,25 @@ describe('S2: task planning, heterogeneous multi-subtask DAG, handoff, retry & t
       await cliFactory().parseAsync([
         'node',
         'orc',
-        'task',
+        'session',
         'new',
-        'CLI Smoke Task',
-        '--problem',
+        'CLI Smoke Session',
+        '--goal',
         'Verify CLI JSON pipeline',
+        '--no-worktree',
         '--json',
       ]);
-      const createdTask = JSON.parse(chunks.join('')) as { code: string };
-      expect(createdTask.code).toBe('P-1');
+      const createdSession = JSON.parse(chunks.join('')) as { code: string };
+      expect(createdSession.code).toBe('S-1');
       chunks.length = 0;
 
-      await cliFactory().parseAsync(['node', 'orc', 'task', 'plan', 'P-1', '--json']);
-      const planned = JSON.parse(chunks.join('')) as { plan: { version: number }; task: { status: string } };
+      await cliFactory().parseAsync(['node', 'orc', 'session', 'plan', 'S-1', '--json']);
+      const planned = JSON.parse(chunks.join('')) as {
+        plan: { version: number };
+        session: { status: string };
+      };
       expect(planned.plan.version).toBe(1);
-      expect(planned.task.status).toBe('plan_ready');
+      expect(planned.session.status).toBe('waiting');
     } finally {
       process.stdout.write = origWrite;
       await fs.rm(tmpHome, { recursive: true, force: true });

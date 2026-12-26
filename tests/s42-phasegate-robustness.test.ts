@@ -13,13 +13,13 @@ import {
   buildQuickActionsForHandoff,
   formatOutcomeLabelZh,
   resolveEffectiveQuickActions,
-} from '../src/app/task-handoff-service.js';
+} from '../src/app/session-handoff-service.js';
 import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { TaskInboxOverlayComponent } from '../src/cli/tui/components/task-inbox-overlay.js';
 import {
   extractShellCommandFromRequest,
   isSafeReadOnlyShellCommand,
-  type TaskHandoffView,
+  type SessionHandoffView,
 } from '../src/domain/types.js';
 import { resolveToolTierFromMap } from '../src/plugins/registry.js';
 import type { PluginToolTier } from '../src/plugins/types.js';
@@ -309,9 +309,9 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     const sig = new AbortController().signal;
     const tierMap = new Map<string, PluginToolTier>([
       ['orc_get_state', 'readonly'],
-      ['orch_save_checkpoint', 'tracking'],
-      ['orch_save_plan', 'orchestrator_plan'],
-      ['orch_update_task_policy', 'orchestrator_plan'],
+      ['session_save_checkpoint', 'tracking'],
+      ['session_save_plan', 'orchestrator_plan'],
+      ['session_update_policy', 'orchestrator_plan'],
       ['orch_delegate_role', 'side_effect'],
       ['orc_exec_command', 'side_effect'],
     ]);
@@ -321,24 +321,24 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     expect(
       resolveEffectivePluginToolRequest({
         toolName: 'call_mcp_tool',
-        input: { ServerName: 'orc', ToolName: 'orch_save_plan', Arguments: { markdown: '# plan' } },
+        input: { ServerName: 'orc', ToolName: 'session_save_plan', Arguments: { markdown: '# plan' } },
       }),
-    ).toEqual({ toolName: 'orch_save_plan', inputArgs: { markdown: '# plan' } });
+    ).toEqual({ toolName: 'session_save_plan', inputArgs: { markdown: '# plan' } });
     expect(
       resolveEffectivePluginToolRequest({
         toolName: 'call_mcp_tool',
-        input: { ServerName: 'github', ToolName: 'orch_save_plan', Arguments: {} },
+        input: { ServerName: 'github', ToolName: 'session_save_plan', Arguments: {} },
       }),
     ).toBeUndefined();
     expect(
       resolveEffectivePluginToolRequest({
         toolName: 'call_mcp_tool',
-        input: { ToolName: 'orch_save_plan' },
+        input: { ToolName: 'session_save_plan' },
       }),
     ).toBeUndefined();
     expect(
       resolveEffectivePluginToolRequest({
-        toolName: 'mcp__github__orch_save_plan',
+        toolName: 'mcp__github__session_save_plan',
       }),
     ).toBeUndefined();
 
@@ -348,8 +348,8 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       toolTierResolver,
     });
 
-    // Exact P-26/P-23/P-22 calls: orc MCP tools wrapped in Antigravity `call_mcp_tool`
-    for (const toolName of ['orch_save_plan', 'orch_update_task_policy', 'orc_get_state', 'orch_save_checkpoint']) {
+    // Exact orc MCP tools wrapped in Antigravity `call_mcp_tool`
+    for (const toolName of ['session_save_plan', 'session_update_policy', 'orc_get_state', 'session_save_checkpoint']) {
       const res = await gatedHandler(
         {
           requestId: `req_${toolName}`,
@@ -373,7 +373,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
         requestId: 'req_orc_ro_cmd',
         toolName: 'call_mcp_tool',
         title: 'MCP Tool orc_exec_command',
-        input: { ServerName: 'orc', ToolName: 'orc_exec_command', Arguments: { command: '$task list' } },
+        input: { ServerName: 'orc', ToolName: 'orc_exec_command', Arguments: { command: '$session list' } },
       },
       sig,
     );
@@ -385,7 +385,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
         requestId: 'req_orc_mut_cmd',
         toolName: 'call_mcp_tool',
         title: 'MCP Tool orc_exec_command',
-        input: { ServerName: 'orc', ToolName: 'orc_exec_command', Arguments: { command: '$switch orchestrator' } },
+        input: { ServerName: 'orc', ToolName: 'orc_exec_command', Arguments: { command: '$main style orchestrator' } },
       },
       sig,
     );
@@ -410,18 +410,18 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       {
         requestId: 'spoof_server',
         toolName: 'call_mcp_tool',
-        title: 'MCP Tool orch_save_plan',
-        input: { ServerName: 'github', ToolName: 'orch_save_plan', Arguments: {} },
+        title: 'MCP Tool session_save_plan',
+        input: { ServerName: 'github', ToolName: 'session_save_plan', Arguments: {} },
       },
       {
         requestId: 'spoof_missing_server',
         toolName: 'call_mcp_tool',
-        title: 'MCP Tool orch_save_plan',
-        input: { ToolName: 'orch_save_plan', Arguments: {} },
+        title: 'MCP Tool session_save_plan',
+        input: { ToolName: 'session_save_plan', Arguments: {} },
       },
       {
         requestId: 'spoof_direct_prefix',
-        toolName: 'mcp__github__orch_save_plan',
+        toolName: 'mcp__github__session_save_plan',
       },
     ]) {
       const spoofRes = await gatedHandler(spoofReq, sig);
@@ -430,7 +430,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     }
   });
 
-  it('auto-recovers once in the same session when an ACP $epic turn ends empty after workspace_readonly_phase_gate denial and reaches plan_ready', async () => {
+  it('auto-recovers once in the same session when an ACP $epic turn ends empty after workspace_readonly_phase_gate denial and reaches waiting with draft plan', async () => {
     const dir = await makeTempDir('orc-s41-autorecover-');
     const seenInputs: string[] = [];
 
@@ -438,7 +438,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       seenInputs.push(req.input);
 
       if (callIndex === 0) {
-        // Reproduce exact P-15 Turn 1: read_file succeeds + run_command denied -> ACP returns empty text
+        // Reproduce exact Turn 1: read_file succeeds + run_command denied -> ACP returns empty text
         await req.onEvent?.({
           type: 'tool.started',
           runId: 'run_t1',
@@ -488,7 +488,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       }
 
       // Attempt 2: recovery prompt arrives on the SAME session -> saves 4-section plan and replies cleanly
-      const savePlanTool = req.extraTools?.find((t) => t.name === 'orch_save_plan');
+      const savePlanTool = req.extraTools?.find((t) => t.name === 'session_save_plan');
       expect(savePlanTool).toBeDefined();
       await savePlanTool!.execute({
         markdown: [
@@ -516,25 +516,26 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       seedAcpAndProvider(app);
       app.updateUiPreferences({ permissionMode: 'auto' });
 
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      const handle = app.workSessionRunner.dispatchTurn({
         preset: 'epic',
         title: '为 orc 构建独立渲染网站',
-        problem: '为 orc 构建独立渲染网站',
+        goal: '为 orc 构建独立渲染网站',
         input: '为 orc 构建独立渲染网站',
         cwd: dir,
       });
 
       const finished = await handle.promise;
-      expect(finished.status).toBe('plan_ready');
+      expect(finished.session.status).toBe('waiting');
+      expect(app.workSessions.getActivePlan(finished.session.id)?.status).toBe('draft');
       expect(bridge.calls).toHaveLength(2);
-      // Same orchestrator session reused before closing ACP connection
+      // Same transcript session reused before closing ACP connection
       expect(bridge.calls[0]!.sessionId).toBe(bridge.calls[1]!.sessionId);
       expect(seenInputs[1]).toContain('[自动续跑提示 · 阶段权限门禁拦截恢复]');
       expect(seenInputs[1]).toContain('run_command');
       expect(seenInputs[1]).toContain('workspace_readonly_phase_gate');
 
       // Transcript has NO fake user recovery message and NO ghost empty assistant message
-      const messages = app.chat.listMessages(finished.orchestratorSessionId);
+      const messages = app.chat.listMessages(finished.session.transcriptSessionId);
       expect(messages.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
         '为 orc 构建独立渲染网站',
       ]);
@@ -542,12 +543,12 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
         '已完成只读探查并保存 4 段正式方案，请按 Ctrl+P 审批。',
       ]);
 
-      // Handoff reflects plan_ready cleanly and NEVER offers or recommends d:验收完成
-      const handoff = app.handoffs.getLatestForTask(finished.id);
+      // Handoff reflects waiting/plan_approval cleanly and NEVER offers or recommends d:验收完成
+      const handoff = app.handoffs.getLatestForSession(finished.session.id);
       expect(handoff).toBeDefined();
-      expect(handoff!.currentTaskStatus).toBe('plan_ready');
+      expect(handoff!.currentSessionStatus).toBe('waiting');
       expect(handoff!.headline).not.toContain('Orchestrator turn synced');
-      expect(handoff!.taskPolicy?.phaseGate).toBe('plan_approval');
+      expect(handoff!.sessionPolicy?.phaseGate).toBe('plan_approval');
       const actions = resolveEffectiveQuickActions(handoff!);
       expect(actions.some((a) => a.kind === 'complete')).toBe(false);
       expect(actions.find((a) => a.id === 'open')?.recommended).toBe(true);
@@ -587,10 +588,10 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       seedAcpAndProvider(app);
       app.updateUiPreferences({ permissionMode: 'auto' });
 
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      const handle = app.workSessionRunner.dispatchTurn({
         preset: 'epic',
         title: '高风险架构改造',
-        problem: '高风险架构改造',
+        goal: '高风险架构改造',
         input: '高风险架构改造',
         cwd: dir,
       });
@@ -598,17 +599,17 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       const finished = await handle.promise;
       // Hard cap: initial attempt + at most 1 auto-recovery = 2 calls total
       expect(bridge.calls).toHaveLength(2);
-      expect(finished.status).toBe('blocked');
+      expect(finished.session.status).toBe('blocked');
 
       // Checkpoint explains exact denial and NEVER writes "Orchestrator turn synced"
-      const checkpoints = app.checkpoints.list(finished.id);
+      const checkpoints = app.checkpoints.list(finished.session.id);
       expect(checkpoints.every((cp) => !cp.contextSummary.includes('Orchestrator turn synced'))).toBe(true);
       expect(checkpoints[0]!.stage).toBe('blocked');
       expect(checkpoints[0]!.blockers[0]).toContain('workspace_readonly_phase_gate');
       expect(checkpoints[0]!.blockers[0]).toContain('自动只读续跑 1 次后仍未产生回复');
 
       // Handoff is honestly 'blocked', recommends retry (r), and does NOT recommend d:验收完成
-      const handoff = app.handoffs.getLatestForTask(finished.id);
+      const handoff = app.handoffs.getLatestForSession(finished.session.id);
       expect(handoff).toBeDefined();
       expect(handoff!.outcome).toBe('blocked');
       expect(handoff!.headline).toContain('受阻待确认');
@@ -620,11 +621,11 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       expect(actions.find((a) => a.id === 'retry')?.recommended).toBe(true);
       expect(actions.some((a) => a.kind === 'complete')).toBe(false);
 
-      // Resuming the blocked $epic task via dispatchResumeTask transitions cleanly back to exploring
+      // Resuming the blocked $epic session via dispatchResume transitions cleanly back to waiting after turn
       bridge.setHandler(async () => ({ text: '续跑后已完成只读摸底，准备撰写方案。' }));
-      const resumed = app.backgroundTasks.dispatchResumeTask({ taskRef: finished.id });
+      const resumed = app.workSessionRunner.dispatchResume({ sessionRef: finished.session.id });
       const resumedDone = await resumed.handle.promise;
-      expect(resumedDone.status).toBe('exploring');
+      expect(resumedDone.session.status).toBe('waiting');
     } finally {
       await app.close();
     }
@@ -666,19 +667,19 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     const app = createOrcApp({ orcHome: dir, bridge });
     try {
       seedAcpAndProvider(app);
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      const handle = app.workSessionRunner.dispatchTurn({
         preset: 'epic',
         title: '取消自动续跑验证',
-        problem: '取消自动续跑验证',
+        goal: '取消自动续跑验证',
         input: '取消自动续跑验证',
         cwd: dir,
       });
 
       await attempt2Started;
-      const cancelled = app.backgroundTasks.cancelTask(handle.task.id);
-      expect(cancelled.wasRunning).toBe(true);
+      const cancelled = app.workSessionRunner.pauseOrCancelSession(handle.session.id, 'cancel');
+      expect(cancelled.hadRunningJob).toBe(true);
       const finished = await handle.promise;
-      expect(finished.status).toBe('cancelled');
+      expect(finished.session.status).toBe('cancelled');
       expect(app.handoffs.listPending('personal')).toHaveLength(0);
     } finally {
       await app.close();
@@ -716,33 +717,33 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       seedAcpAndProvider(app);
 
       // 1. Empty reply with 0 permission denials -> NO auto-recovery retry, transitions to blocked honestly
-      const h1 = app.backgroundTasks.dispatchTaskTurn({
+      const h1 = app.workSessionRunner.dispatchTurn({
         preset: 'epic',
         title: '空回复无拒绝场景',
-        problem: '空回复无拒绝场景',
+        goal: '空回复无拒绝场景',
         input: '空回复无拒绝场景',
         cwd: dir,
       });
-      const t1 = await h1.promise;
+      const s1 = (await h1.promise).session;
       expect(bridge.calls).toHaveLength(1);
-      expect(t1.status).toBe('blocked');
-      const hof1 = app.handoffs.getLatestForTask(t1.id);
+      expect(s1.status).toBe('blocked');
+      const hof1 = app.handoffs.getLatestForSession(s1.id);
       expect(hof1?.outcome).toBe('blocked');
       expect(hof1?.summaryMarkdown).toContain('未产生正文输出');
 
       // 2. Non-empty reply despite a permission denial -> NO redundant auto-recovery
       scenario = 'nonempty_with_deny';
-      const h2 = app.backgroundTasks.dispatchTaskTurn({
+      const h2 = app.workSessionRunner.dispatchTurn({
         preset: 'epic',
         title: '有回复且有单次拒绝',
-        problem: '有回复且有单次拒绝',
+        goal: '有回复且有单次拒绝',
         input: '有回复且有单次拒绝',
         cwd: dir,
       });
-      const t2 = await h2.promise;
+      const s2 = (await h2.promise).session;
       expect(bridge.calls).toHaveLength(2);
-      expect(t2.status).toBe('exploring');
-      const hof2 = app.handoffs.getLatestForTask(t2.id);
+      expect(s2.status).toBe('waiting');
+      const hof2 = app.handoffs.getLatestForSession(s2.id);
       expect(hof2?.outcome).toBe('awaiting_action');
       expect(hof2?.summaryMarkdown).toContain('已避开被拒命令并完成初步只读分析');
       expect(resolveEffectiveQuickActions(hof2!).some((a) => a.kind === 'complete')).toBe(false);
@@ -751,56 +752,45 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     }
   });
 
-  it('aligns quick actions, outcome labels, legacy handoff healing, and Task Inbox detail header badges across pre-execution stages', () => {
-    // 1. plan_ready -> omits done, recommends open
-    const planReadyActions = buildQuickActionsForHandoff({
-      taskStatus: 'plan_ready',
+  it('aligns quick actions, outcome labels, legacy handoff healing, and Session Inbox detail header badges across pre-execution stages', () => {
+    // 1. waiting + plan_approval ($epic awaiting plan/approval) -> omits done, recommends open
+    const epicWaitingActions = buildQuickActionsForHandoff({
+      workSessionStatus: 'waiting',
       outcome: 'awaiting_action',
       phaseGate: 'plan_approval',
     });
-    expect(planReadyActions.map((a) => a.id)).toEqual(['open', 'ack', 'cancel']);
-    expect(planReadyActions[0]!.recommended).toBe(true);
-
-    // 2. exploring + plan_approval ($epic before plan) -> omits done, recommends open
-    const epicExploringActions = buildQuickActionsForHandoff({
-      taskStatus: 'exploring',
-      outcome: 'awaiting_action',
-      phaseGate: 'plan_approval',
-    });
-    expect(epicExploringActions.map((a) => a.id)).toEqual(['open', 'ack', 'cancel']);
-    expect(epicExploringActions[0]!.recommended).toBe(true);
+    expect(epicWaitingActions.map((a) => a.id)).toEqual(['open', 'ack', 'cancel']);
+    expect(epicWaitingActions[0]!.recommended).toBe(true);
     expect(
-      formatOutcomeLabelZh('awaiting_action', 'exploring', { phaseGate: 'plan_approval' }),
+      formatOutcomeLabelZh('awaiting_action', 'waiting', { phaseGate: 'plan_approval' }),
     ).toBe(t('task.outcome.planApproval'));
 
-    // 3. exploring + preset=shape ($shape) & plain exploring ($fix) -> never recommends done
-    expect(formatOutcomeLabelZh('awaiting_action', 'exploring', { preset: 'shape' })).toBe(
-      t('task.outcome.intentConfirm'),
+    // 2. waiting + preset=shape & paused session -> clean outcome labels & actions
+    expect(formatOutcomeLabelZh('awaiting_action', 'waiting', { preset: 'shape' })).toBe(
+      t('task.outcome.awaiting'),
     );
-    const plainExploringActions = buildQuickActionsForHandoff({
-      taskStatus: 'exploring',
+    const pausedActions = buildQuickActionsForHandoff({
+      workSessionStatus: 'paused',
       outcome: 'awaiting_action',
     });
-    expect(plainExploringActions.find((a) => a.id === 'done')?.recommended).toBeFalsy();
-    expect(plainExploringActions.find((a) => a.id === 'open')?.recommended).toBe(true);
+    expect(pausedActions.some((a) => a.kind === 'complete')).toBe(false);
+    expect(pausedActions.find((a) => a.id === 'retry')?.recommended).toBe(true);
 
-    // 4. Legacy persisted P-15-style handoff row with bogus recommended 'done' is healed on read
-    const legacyEpicHandoff: TaskHandoffView = {
-      id: 'hof_legacy_p15',
+    // 3. Legacy persisted epic handoff row with bogus recommended 'done' is healed on read
+    const legacyEpicHandoff: SessionHandoffView = {
+      id: 'hof_legacy_s15',
       domainId: 'dom_1',
-      taskId: 'tsk_1',
-      taskCode: 'P-15',
-      taskTitle: '为 orc 构建独立渲染网站',
-      taskTier: 'complex',
-      taskStatus: 'exploring',
-      currentTaskStatus: 'exploring',
-      taskPolicy: {
-        planMode: 'formal',
-        executionMode: 'dag',
-        verificationMode: 'strict',
-        requireExplore: true,
+      workSessionId: 'ws_1',
+      sessionCode: 'S-15',
+      sessionTitle: '为 orc 构建独立渲染网站',
+      sessionStyle: 'sage',
+      workSessionStatus: 'waiting',
+      currentSessionStatus: 'waiting',
+      sessionPolicy: {
+        style: 'sage',
         preset: 'epic',
         phaseGate: 'plan_approval',
+        verificationMode: 'strict',
       },
       outcome: 'awaiting_action',
       headline: '方案探查中',
@@ -808,7 +798,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       artifacts: [],
       quickActions: [
         { id: 'done', label: '验收完成', kind: 'complete', recommended: true },
-        { id: 'open', label: '进任务', kind: 'inspect' },
+        { id: 'open', label: '进会话', kind: 'inspect' },
         { id: 'ack', label: '标已读', kind: 'dismiss' },
         { id: 'cancel', label: '取消', kind: 'cancel' },
       ],
@@ -823,7 +813,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     expect(healed.some((a) => a.kind === 'complete')).toBe(false);
     expect(healed.find((a) => a.id === 'open')?.recommended).toBe(true);
 
-    // 5. Task Inbox single-item header displays BOTH semantic status badge AND 已总结 badge
+    // 4. Session Inbox single-item header displays BOTH semantic status badge AND Briefed badge
     const overlay = new TaskInboxOverlayComponent(
       {
         domainSlug: 'personal',
@@ -837,7 +827,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     expect(rendered).toContain(`[${t('task.outcome.planApproval')}]`);
     expect(rendered).toContain(t('tui.inbox.summarizedPill').trim());
     expect(rendered).not.toContain('d:验收完成');
-    expect(rendered).toContain('v:进任务');
+    expect(rendered).toContain('v:进会话');
   });
 
   it('renders an in-place recovery marker between attempt tools and suppresses stale Empty reply warnings during and after successful auto-recovery', async () => {
@@ -935,16 +925,16 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       seedAcpAndProvider(app);
       app.updateUiPreferences({ permissionMode: 'auto' });
 
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      const handle = app.workSessionRunner.dispatchTurn({
         preset: 'epic',
         title: '排查 orc 侧边栏展示',
-        problem: '排查 orc 侧边栏展示',
+        goal: '排查 orc 侧边栏展示',
         input: '排查 orc 侧边栏展示',
         cwd: dir,
       });
 
       await attempt2ToolDone;
-      const liveMid = app.backgroundTasks.getLiveView(handle.task.id)!;
+      const liveMid = app.workSessionRunner.getLiveView(handle.session.id)!;
       expect(liveMid).toBeDefined();
       expect(liveMid.stream.status).toBe('streaming');
       expect(liveMid.stream.warnings).toEqual(['Custom bridge warning']);
@@ -954,10 +944,10 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       const midRendered = stripAnsi(feed.render(120).join('\n'));
       expect(midRendered).not.toContain('Empty reply after permission denial');
       expect(midRendered).toContain('streaming…');
-      expect(midRendered).toContain('↻ 工具被门禁拦截（run_command），已自动只读续跑');
+      expect(midRendered).toContain('↻ 检测到只读门禁拦截导致空回复，正在自动续跑…');
 
       const deniedIdx = midRendered.indexOf('denied: workspace_readonly_phase_gate');
-      const recoveryIdx = midRendered.indexOf('↻ 工具被门禁拦截（run_command），已自动只读续跑');
+      const recoveryIdx = midRendered.indexOf('↻ 检测到只读门禁拦截导致空回复，正在自动续跑…');
       const findIdx = midRendered.indexOf('find /home/wii/code/repos');
       expect(deniedIdx).toBeGreaterThan(-1);
       expect(recoveryIdx).toBeGreaterThan(deniedIdx);
@@ -970,7 +960,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       expect(liveMid.stream.warnings).toEqual(['Custom bridge warning']);
       const doneRendered = stripAnsi(feed.render(120).join('\n'));
       expect(doneRendered).not.toContain('Empty reply after permission denial');
-      expect(doneRendered).toContain('↻ 工具被门禁拦截（run_command），已自动只读续跑');
+      expect(doneRendered).toContain('↻ 检测到只读门禁拦截导致空回复，正在自动续跑…');
       expect(doneRendered).toContain('已完成只读分析。');
       expect(doneRendered.split('Custom bridge warning').length - 1).toBe(1);
     } finally {
@@ -1025,23 +1015,23 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       try {
         seedAcpAndProvider(app);
         app.updateUiPreferences({ permissionMode: 'auto' });
-        const handle = app.backgroundTasks.dispatchTaskTurn({
+        const handle = app.workSessionRunner.dispatchTurn({
           preset: 'epic',
           title: `空续跑告警验证-${secondAttemptDenied ? 'double-deny' : 'silent-empty'}`,
-          problem: '空续跑告警验证',
+          goal: '空续跑告警验证',
           input: '空续跑告警验证',
           cwd: dir,
         });
 
         await attempt2Started;
-        const liveMid = app.backgroundTasks.getLiveView(handle.task.id)!;
+        const liveMid = app.workSessionRunner.getLiveView(handle.session.id)!;
         expect(liveMid.stream.warnings.some((w) => w.includes('Empty reply after permission denial'))).toBe(
           false,
         );
 
         finishAttempt2?.();
         const finished = await handle.promise;
-        expect(finished.status).toBe('blocked');
+        expect(finished.session.status).toBe('blocked');
         const emptyDenialWarnings = liveMid.stream.warnings.filter((w) =>
           w.startsWith('Empty reply after permission denial:'),
         );

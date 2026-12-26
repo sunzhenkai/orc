@@ -363,8 +363,8 @@ describe('Slice 44: TUI split-pane & overlay drag text selection and clipboard c
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      app.planner.createTask({ title: 'SidebarAlpha', problem: 'p1', tier: 'simple' });
-      app.planner.createTask({ title: 'SidebarBeta', problem: 'p2', tier: 'medium' });
+      app.workSessions.createWorkSession({ title: 'SidebarAlpha', goal: 'p1', preset: 'ship' });
+      app.workSessions.createWorkSession({ title: 'SidebarBeta', goal: 'p2', preset: 'shape' });
 
       const term = new SpyTerminal(130, 26);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
@@ -417,36 +417,43 @@ describe('Slice 44: TUI split-pane & overlay drag text selection and clipboard c
       expect(ctrl.composer.editor.getText()).toBe('keep draft');
       ctrl.composer.editor.setText('');
 
-      // Drag inside right Task Sidebar across both task rows, overshooting left into main pane!
-      const sidebarRow4Task = ctrl.taskSidebar.getTaskAtRow(4)?.row.task;
-      const sidebarRow5Task = ctrl.taskSidebar.getTaskAtRow(5)?.row.task;
-      expect(sidebarRow4Task).toBeDefined();
-      expect(sidebarRow5Task).toBeDefined();
+      // Drag inside right Sessions Sidebar across both session rows, overshooting left into main pane!
+      const ordered = ctrl.taskSidebar.getOrderedSessions();
+      expect(ordered).toHaveLength(2);
+      const firstSession = ordered[0]!.session;
+      const secondSession = ordered[1]!.session;
+      const framePlain = ctrl.tui.render(130).map((l) => stripAnsi(l));
+      const firstRow1 =
+        framePlain.findIndex((l) => l.slice(geom.mainWidth).includes(firstSession.code)) + 1;
+      const secondRow1 =
+        framePlain.findIndex((l) => l.slice(geom.mainWidth).includes(secondSession.code)) + 1;
+      expect(firstRow1).toBeGreaterThan(0);
+      expect(secondRow1).toBe(firstRow1 + 1);
 
       term.writes.length = 0;
       const sidebarStartCol = geom.mainWidth + geom.gapWidth + 3;
-      // Reverse/overshoot drag from row 5 col sidebarEnd -> row 4 col 10 (inside main pane)
-      sendSgrDrag(term, 127, 5, 10, 4);
+      // Reverse/overshoot drag from secondRow1 col sidebarEnd -> firstRow1 col 10 (inside main pane)
+      sendSgrDrag(term, 127, secondRow1, 10, firstRow1);
       flushRender(ctrl);
 
       const sidebarCopies = decodeOsc52Writes(term.writes);
       expect(sidebarCopies).toHaveLength(1);
-      expect(sidebarCopies[0]).toContain(sidebarRow4Task!.code);
-      expect(sidebarCopies[0]).toContain(sidebarRow5Task!.code);
+      expect(sidebarCopies[0]).toContain(firstSession.code);
+      expect(sidebarCopies[0]).toContain(secondSession.code);
       expect(sidebarCopies[0]).not.toContain('│');
       expect(sidebarCopies[0]).not.toContain('LEFT_ALPHA_TOKEN');
-      // Dragging in sidebar MUST NOT enter task context
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      // Dragging in sidebar MUST NOT enter session context
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
-      // Double-clicking a Task Sidebar row STILL enters task context cleanly
-      sendSgrClick(term, sidebarStartCol, 5);
-      sendSgrClick(term, sidebarStartCol, 5);
+      // Double-clicking a Sessions Sidebar row STILL enters work session context cleanly
+      sendSgrClick(term, sidebarStartCol, secondRow1);
+      sendSgrClick(term, sidebarStartCol, secondRow1);
       flushRender(ctrl);
-      expect(ctrl.getActiveTask()?.code).toBe(sidebarRow5Task!.code);
+      expect(ctrl.getActiveWorkSession()?.code).toBe(secondSession.code);
 
       // Typing a regular character clears any committed selection and inserts the character
-      const taskFrame = ctrl.tui.render(130).map((l) => stripAnsi(l));
-      const anyTextRow = taskFrame.findIndex((l) => l.includes(sidebarRow5Task!.code));
+      const sessionFrame = ctrl.tui.render(130).map((l) => stripAnsi(l));
+      const anyTextRow = sessionFrame.findIndex((l) => l.includes(secondSession.code));
       expect(anyTextRow).toBeGreaterThan(-1);
       sendSgrDrag(term, 2, anyTextRow + 1, 20, anyTextRow + 1);
       expect(ctrl.selection.hasCommittedSelection()).toBe(true);
@@ -466,7 +473,7 @@ describe('Slice 44: TUI split-pane & overlay drag text selection and clipboard c
     }
   });
 
-  it('supports drag-select copy inside modal overlays (Task Inbox) without leaking borders or backdrop', async () => {
+  it('supports drag-select copy inside modal overlays (Session Inbox) without leaking borders or backdrop', async () => {
     const dir = await makeTempDir('orc-s44-overlay-');
     const bridge = new FakeBridge(async () => ({
       text: 'INBOX_SECRET_LINE_ONE\nINBOX_SECOND_中文行\n第三行收尾内容',
@@ -480,13 +487,13 @@ describe('Slice 44: TUI split-pane & overlay drag text selection and clipboard c
       ctrl.tui.start();
       ctrl.feed.addNotice('info', 'BACKDROP_SHOULD_NOT_LEAK');
 
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      const handle = app.workSessionRunner.dispatchTurn({
         domainSlug: 'personal',
-        title: 'OverlayCopyTask',
-        problem: 'check copy',
+        title: 'OverlayCopySession',
+        goal: 'check copy',
         input: 'check copy',
         cwd: dir,
-        tier: 'simple',
+        preset: 'ship',
       });
       await handle.promise;
 

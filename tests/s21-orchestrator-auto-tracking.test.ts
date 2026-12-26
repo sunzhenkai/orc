@@ -4,11 +4,13 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
+import { buildPermissionHandler } from '../src/adapters/harnix/bridge.js';
 import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { buildCli } from '../src/cli/bin.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { BoardOverlayComponent } from '../src/cli/tui/components/board-overlay.js';
+import { isWorkSessionWorkspaceWriteGated } from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -70,9 +72,9 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   app.agents.setDefaultHarnessKind('native');
 }
 
-describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto-creation / tracking', () => {
-  it('migrates a v1 database with existing tasks/plans/subtasks to v4 with accurate tier/policy backfill', async () => {
-    const dir = await makeTempDir('orc-v4-mig-');
+describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & Main readonly auto-offload / cooperative dispatch', () => {
+  it('migrates a v1 database with existing tasks/plans/subtasks all the way to v12 work_sessions & session_tasks with lossless data preservation', async () => {
+    const dir = await makeTempDir('orc-v12-mig-');
     const dbPath = path.join(dir, 'orc.db');
 
     const v1 = new DatabaseSync(dbPath);
@@ -146,301 +148,276 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
 
     const app = createOrcApp({ dbPath, bridge: new FakeBridge() });
     try {
-      const p1 = app.planner.getTask('P-1');
-      const p2 = app.planner.getTask('P-2');
+      const p1 = app.workSessions.getWorkSession('P-1');
+      const p2 = app.workSessions.getWorkSession('P-2');
 
-      expect(p1.tier).toBe('medium');
-      expect(p1.policy.planMode).toBe('light');
+      expect(p1.status).toBe('active');
+      expect(p1.policy.verificationMode).toBe('strict');
       expect(p1.autoCreated).toBe(false);
 
-      expect(p2.tier).toBe('complex');
-      expect(p2.policy.planMode).toBe('formal');
-      expect(p2.policy.executionMode).toBe('dag');
-      expect(app.orchestrator.listSubtasks('P-2')).toHaveLength(1);
+      expect(p2.status).toBe('active');
+      expect(p2.activePlanVersion).toBe(1);
+      expect(app.workSessions.getActivePlan('P-2')?.status).toBe('approved');
+      expect(app.sessionTasks.listTasks('P-2')).toHaveLength(1);
+      expect(app.sessionTasks.listTasks('P-2')[0]?.key).toBe('S1');
 
-      // New v4 statuses ('exploring', 'verifying', 'blocked') are accepted in SQLite CHECK constraint
-      const moved = app.planner.transitionTask('P-1', 'exploring', { reason: 'Initial check' });
-      expect(moved.task.status).toBe('exploring');
-      expect(app.planner.listTaskTransitions('P-1')).toHaveLength(1);
+      // New WorkSessions continue numbering seamlessly at S-3
+      const nextWs = app.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: 'Post-migration session',
+        goal: 'Verify numbering continuity',
+      });
+      expect(nextWs.code).toBe('S-3');
+
+      // 7-state transitions persist in work_session_transitions
+      const moved = app.workSessions.transitionWorkSession('P-1', 'waiting', {
+        reason: 'Initial review',
+      });
+      expect(moved.session.status).toBe('waiting');
+      expect(app.workSessions.listTransitions('P-1')).toHaveLength(1);
     } finally {
       await app.close();
     }
   });
 
-  it('enforces formal approval & strict verification gates, supports dynamic policy downgrade & direct execution without subtasks', async () => {
+  it('enforces plan-approval & strict verification gates, supports dynamic policy adjustment & direct execution without tasks', async () => {
     const bridge = new FakeBridge(async () => ({
-      text: '## Summary\nPatched config validation and ran focused tests.\n\nARTIFACTS: src/config.ts',
+      text: '## Summary\nPatched config validation and ran focused tests.\n\n## Artifacts\n- src/config.ts',
     }));
     const app = createOrcApp({ dbPath: ':memory:', bridge });
     try {
       seedProvider(app);
 
-      // Complex task blocks running until formal plan is approved
-      const complexTask = app.planner.createTask({
+      // Epic WorkSession locks workspace writes until plan approval and requires strict verification
+      const epicWs = app.workSessions.createWorkSession({
         title: 'Refactor Storage Engine',
-        problem: 'Design schema migration and refactor storage layer',
-        tier: 'complex',
+        goal: 'Design schema migration and refactor storage layer',
+        preset: 'epic',
       });
-      await expect(app.orchestrator.runTask(complexTask.code)).rejects.toThrow(/planMode=formal/i);
-      expect(() => app.planner.transitionTask(complexTask.code, 'running')).toThrow(
-        /planMode=formal/i,
+      expect(epicWs.policy.phaseGate).toBe('plan_approval');
+      expect(epicWs.policy.verificationMode).toBe('strict');
+      expect(isWorkSessionWorkspaceWriteGated(epicWs, { hasApprovedPlan: false })).toBe(true);
+      expect(() =>
+        app.workSessions.transitionWorkSession(epicWs.code, 'done', { actor: 'agent' }),
+      ).toThrow(/verificationSummary/i);
+
+      // Dynamically downgrade to $ship after realizing it is a clean single-file fix
+      const downgraded = app.workSessions.updateWorkSessionPolicy(
+        epicWs.code,
+        { preset: 'ship', phaseGate: 'none', verificationMode: 'quick' },
+        { reason: 'Explorer verified this is a 1-file config fix', actor: 'agent' },
       );
+      expect(downgraded.policy.preset).toBe('ship');
+      expect(downgraded.policy.phaseGate).toBe('none');
+      expect(downgraded.policy.verificationMode).toBe('quick');
+      expect(isWorkSessionWorkspaceWriteGated(downgraded)).toBe(false);
 
-      // Dynamically downgrade to simple after realizing it is a clean single-file fix
-      const downgraded = app.planner.updateTaskPolicy(
-        complexTask.code,
-        { tier: 'simple' },
-        { reason: 'Explorer verified this is a 1-file config fix', actor: 'orchestrator' },
-      );
-      expect(downgraded.tier).toBe('simple');
-      expect(downgraded.policy.executionMode).toBe('direct');
-      expect(downgraded.policy.planMode).toBe('none');
+      // Direct execution runs cleanly with 0 tasks and finishes!
+      const directRes = await app.sessionTasks.runSessionTasks(epicWs.code);
+      expect(directRes.session.status).toBe('done');
+      expect(directRes.tasks).toEqual([]);
+      expect(directRes.directReply).toContain('Patched config validation');
 
-      // Direct execution runs cleanly with 0 subtasks and finishes!
-      const directRes = await app.orchestrator.runTask(complexTask.code);
-      expect(directRes.task.status).toBe('completed');
-      expect(directRes.subtasks).toEqual([]);
-      expect(directRes.directSummary).toContain('Patched config validation');
-      expect(directRes.directArtifacts).toEqual(['src/config.ts']);
-
-      // Medium task enforces strict verification gate on direct transition to completed
-      const mediumTask = app.planner.createTask({
+      // Strict WorkSession enforces verificationSummary gate on agent completion
+      const strictWs = app.workSessions.createWorkSession({
         title: 'Add health endpoint',
-        problem: 'Add /health route and unit test',
-        tier: 'medium',
+        goal: 'Add /health route and unit test',
+        preset: 'fix',
       });
-      app.planner.transitionTask(mediumTask.code, 'running', { reason: 'Start implementation' });
-      expect(() => app.planner.transitionTask(mediumTask.code, 'completed')).toThrow(
-        /verificationMode=strict/i,
-      );
+      app.workSessions.transitionWorkSession(strictWs.code, 'waiting', {
+        reason: 'Ready for verification',
+      });
+      expect(() =>
+        app.workSessions.transitionWorkSession(strictWs.code, 'done', { actor: 'agent' }),
+      ).toThrow(/verificationSummary/i);
 
-      const completed = app.planner.completeTask(mediumTask.code, {
+      const completed = app.workSessions.completeWorkSession(strictWs.code, {
         verificationSummary: 'pnpm vitest run tests/health.test.ts passed (4/4)',
+        actor: 'agent',
       });
-      expect(completed.status).toBe('completed');
+      expect(completed.status).toBe('done');
       expect(completed.verificationSummary).toContain('4/4');
-      const history = app.planner.listTaskTransitions(mediumTask.code);
+      const history = app.workSessions.listTransitions(strictWs.code);
       expect(history.map((h) => `${h.fromStatus}->${h.toStatus}`)).toEqual([
-        'draft->running',
-        'running->verifying',
-        'verifying->completed',
+        'active->waiting',
+        'waiting->done',
       ]);
     } finally {
       await app.close();
     }
   });
 
-  it('auto-creates and tracks long-horizon tasks in Orchestrator mode while strictly skipping Chat mode, pure Q&A, readonly mode, and disabled preference', async () => {
-    const dir = await makeTempDir('orc-auto-track-');
-    let seenSystemPrompt = '';
+  it('keeps fast Q&A inline on Main while auto-offloading workspace writes and over-budget readonly loops into isolated WorkSessions', async () => {
+    const dir = await makeTempDir('orc-main-offload-');
     const bridge = new FakeBridge(async (req) => {
-      if (req.systemPrompt?.includes('## Role: Explorer')) {
-        return { text: 'Located src/domain/types.ts and sqlite-store.ts.' };
-      }
-      seenSystemPrompt = req.systemPrompt ?? '';
-      const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
-      const ctx = { runId: 'r_auto', sessionId: req.sessionId, signal: new AbortController().signal };
-
-      if (req.input.includes('状态机') && tools.has('orch_consult_role')) {
-        await tools.get('orch_consult_role')!.execute(
-          { role: 'explorer', prompt: 'Inspect current task status transitions' },
-          ctx,
+      if (req.mainReadonlyGuard && req.input.includes('WRITE_ATTEMPT')) {
+        const permHandler = buildPermissionHandler({
+          mode: 'auto',
+          mainReadonlyGuard: req.mainReadonlyGuard,
+          ...(req.toolTierResolver ? { toolTierResolver: req.toolTierResolver } : {}),
+        });
+        const dec = await permHandler(
+          { toolName: 'edit_file', toolKind: 'edit', input: { path: 'src/auth.ts' } },
+          req.signal ?? new AbortController().signal,
         );
+        expect(dec.outcome).toBe('deny');
+        expect(dec.reason).toBe('main_session_offload_triggered');
+        throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
       }
-      return { text: '已完成初步侦察，准备给出方案。' };
+      if (req.mainReadonlyGuard && req.input.includes('STEP_OVERFLOW')) {
+        for (let i = 1; i <= 6; i += 1) {
+          await req.onEvent?.({
+            type: 'tool.started',
+            runId: 'r_steps',
+            timestamp: new Date().toISOString(),
+            toolCallId: `tc_ro_${i}`,
+            toolName: 'read_file',
+            title: `file_${i}.ts`,
+          });
+          if (req.signal?.aborted) {
+            throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+          }
+        }
+        return { text: 'unreachable' };
+      }
+      return { text: `ok: ${req.input.slice(0, 48)}` };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
-      const domain = app.domains.resolve('personal');
+      app.updateUiPreferences({ mainOffloadMaxReadonlySteps: 5 });
 
-      // 1. Chat mode with long complex prompt MUST NOT create any task
-      const chatSes = app.chat.createChatSession({ domainSlug: 'personal', cwd: dir });
-      const chatRes = await app.chat.sendMessage({
-        sessionId: chatSes.id,
-        agentMode: 'chat',
-        input: '1. 为 task 分级并制定状态机；2. 自动创建任务并补齐全部迁移和单测',
-      });
-      expect(chatRes.autoCreatedTask).toBeUndefined();
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
-
-      // 2. Orchestrator mode with pure Q&A MUST NOT create any task
-      const orchSes = app.chat.getOrCreateOrchestratorSession(domain, dir);
-      const qaRes = await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
+      // 1. Pure Q&A on Main stays inline and spawns ZERO WorkSessions
+      const qaRes = await app.mainRunner.dispatchTurn({
+        domainSlug: 'personal',
+        cwd: dir,
         input: '解释一下 SQLite WAL 模式在这个项目里起什么作用？',
-      });
-      expect(qaRes.autoCreatedTask).toBeUndefined();
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
+      }).promise;
+      expect(qaRes.outcome).toBe('completed');
+      expect(qaRes.offloadedWorkSession).toBeUndefined();
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
 
-      // 3. Orchestrator mode under readonly permission MUST NOT auto-create
-      const roRes = await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
-        permissionMode: 'readonly',
-        input: '1. 重构认证模块；2. 补齐数据库迁移和集成测试',
-      });
-      expect(roRes.autoCreatedTask).toBeUndefined();
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
+      // 2. Pre-execution workspace write intercept -> auto-offloads to S-1 even in auto mode
+      const writeRes = await app.mainRunner.dispatchTurn({
+        domainSlug: 'personal',
+        cwd: dir,
+        permissionMode: 'auto',
+        input: 'WRITE_ATTEMPT 重构认证模块并补充测试',
+      }).promise;
+      expect(writeRes.outcome).toBe('offloaded');
+      expect(writeRes.offloadReason).toBe('workspace_write_attempt');
+      expect(writeRes.offloadedWorkSession?.code).toBe('S-1');
+      expect(writeRes.offloadedWorkSession?.autoCreated).toBe(true);
+      await app.workSessionRunner.waitForSessions([writeRes.offloadedWorkSession!.id]);
+      expect(app.workSessions.getWorkSession('S-1').status).toBe('waiting');
 
-      // 4. Orchestrator mode with autoTrackOrchestratorTasks=false MUST NOT auto-create
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: false });
-      const disabledRes = await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
-        input: '1. 重构认证模块；2. 补齐数据库迁移和集成测试',
-      });
-      expect(disabledRes.autoCreatedTask).toBeUndefined();
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
-
-      // 5. Orchestrator mode with long-horizon prompt -> auto-creates, binds session, advances exploring, auto-checkpoints!
-      const trackedRes = await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
-        input: '1. 为 task 分级并制定统一状态机与 SQLite 迁移；2. 在 Orchestrator 下自动创建任务并持续跟踪，补齐 TUI 和单测',
-      });
-
-      expect(trackedRes.autoCreatedTask).toBeDefined();
-      const task = trackedRes.autoCreatedTask!;
-      expect(task.autoCreated).toBe(true);
-      expect(task.tier).toBe('complex');
-      expect(trackedRes.session.taskId).toBe(task.id);
-      expect(seenSystemPrompt).toContain(`Breakpoint Resume Snapshot: ${task.code}`);
-      expect(seenSystemPrompt).toContain('Allowed Next Statuses:');
-
-      // Because orch_consult_role('explorer') ran during the turn, tracker auto-advanced draft -> exploring!
-      const latestTask = app.planner.getTask(task.id);
-      expect(latestTask.status).toBe('exploring');
-
-      // Auto post-turn checkpoint was persisted (v1 intent + v2 exploring progress)
-      const checkpoints = app.checkpoints.list(task.id);
-      expect(checkpoints.length).toBeGreaterThanOrEqual(2);
-      expect(checkpoints[0]!.stage).toBe('exploring');
+      // 3. Readonly step budget overflow (> 5 readonly steps) -> auto-offloads to S-2
+      const stepRes = await app.mainRunner.dispatchTurn({
+        domainSlug: 'personal',
+        cwd: dir,
+        input: 'STEP_OVERFLOW 盘点仓库所有文件依赖关系',
+      }).promise;
+      expect(stepRes.outcome).toBe('offloaded');
+      expect(stepRes.offloadReason).toBe('readonly_step_budget');
+      expect(stepRes.offloadedWorkSession?.code).toBe('S-2');
+      await app.workSessionRunner.waitForSessions([stepRes.offloadedWorkSession!.id]);
+      expect(app.workSessions.getWorkSession('S-2').status).toBe('waiting');
     } finally {
       await app.close();
     }
   });
 
-  it('escalates ambiguous short prompts in-turn when todos/delegations trigger, migrates session todos, and prevents duplicate creation when agent calls orch_create_task first', async () => {
-    const dir = await makeTempDir('orc-in-turn-esc-');
+  it('rebinds Main lightweight tasks to a WorkSession cleanly and prevents duplicate offload when Main calls session_dispatch cooperatively', async () => {
+    const dir = await makeTempDir('orc-coop-dispatch-');
 
-    // Scenario A: Short prompt -> agent creates 3 todos + delegates fixer -> fallback auto-creates task & migrates todos
-    const bridgeA = new FakeBridge(async (req) => {
-      if (req.systemPrompt?.includes('## Role: Fixer')) {
-        return { text: 'Fixed login timeout retry loop.\nARTIFACTS: src/login.ts' };
-      }
-      const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
-      const ctx = { runId: 'r_esc', sessionId: req.sessionId, signal: new AbortController().signal };
-
-      await tools.get('todo_set_tree')!.execute(
-        {
-          nodes: [
-            { id: '1', title: '复现超时问题', status: 'completed' },
-            { id: '2', title: '修复重试逻辑', status: 'in_progress' },
-            { id: '3', title: '补充单测', status: 'pending' },
-          ],
-        },
-        ctx,
-      );
-      await tools.get('orch_delegate_role')!.execute(
-        { role: 'fixer', prompt: 'Fix login timeout in src/login.ts' },
-        ctx,
-      );
-      return { text: '已委派修复并更新进度。' };
-    });
-
-    const appA = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: bridgeA });
+    // Scenario A: Rebinding Main tasks to a WorkSession migrates the entire tree cleanly
+    const appA = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
       seedProvider(appA);
-      appA.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const domain = appA.domains.resolve('personal');
-      const orchSes = appA.chat.getOrCreateOrchestratorSession(domain, dir);
-
-      const res = await appA.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
-        input: '修一下登录超时',
+      const mainSes = appA.chat.getOrCreateMainSession(domain, dir);
+      appA.sessionTasks.setTree('main', mainSes.id, [
+        { id: '1', title: '复现超时问题', status: 'done' },
+        { id: '2', title: '修复重试逻辑', status: 'in_progress' },
+        { id: '3', title: '补充单测', status: 'pending' },
+      ]);
+      const ws = appA.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: '修一下登录超时',
+        goal: 'Fix login timeout retry loop',
+        cwd: dir,
       });
 
-      expect(res.autoCreatedTask).toBeDefined();
-      const autoTask = res.autoCreatedTask!;
-      expect(autoTask.autoCreated).toBe(true);
-      expect(res.activeTask?.status).toBe('running');
-      expect(res.session.taskId).toBe(autoTask.id);
-
-      // Todos originally written to session scope were seamlessly migrated to the auto-created task!
-      expect(appA.todos.getTree('task', autoTask.id).summary.total).toBe(3);
-      expect(appA.todos.getTree('session', orchSes.id).summary.total).toBe(0);
-
-      // Delegation is linked to the auto-created task!
-      const dlgs = appA.delegations.listDelegations({ taskId: autoTask.id });
-      expect(dlgs).toHaveLength(1);
-      expect(dlgs[0]!.roleId).toBe('fixer');
+      const migratedCount = appA.sessionTasks.rebindScope('main', mainSes.id, 'work_session', ws.id);
+      expect(migratedCount).toBe(3);
+      expect(appA.sessionTasks.getTree('work_session', ws.id).summary.total).toBe(3);
+      expect(appA.sessionTasks.getTree('main', mainSes.id).summary.total).toBe(0);
     } finally {
       await appA.close();
     }
 
-    // Scenario B: Duplicate prevention — agent manually calls orch_create_task first, then todo_set_tree + orch_delegate_role
+    // Scenario B: Duplicate prevention — Main calls session_dispatch cooperatively, then emits >5 readonly tools -> strictly 1 WorkSession created
     const bridgeB = new FakeBridge(async (req) => {
-      if (req.systemPrompt?.includes('## Role: Fixer')) {
-        return { text: 'Updated config.' };
-      }
-      const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
-      const ctx = { runId: 'r_dedup', sessionId: req.sessionId, signal: new AbortController().signal };
+      if (req.mainReadonlyGuard) {
+        const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
+        const ctx = {
+          runId: 'r_dedup',
+          sessionId: req.sessionId,
+          signal: new AbortController().signal,
+        };
+        const dispRes = await tools.get('session_dispatch')!.execute(
+          { title: 'Update Timeout Config', prompt: 'Raise default timeout to 30s', preset: 'ship' },
+          ctx,
+        );
+        expect(dispRes.isError).toBe(false);
 
-      await tools.get('orch_create_task')!.execute(
-        { title: 'Update Timeout Config', problem: 'Raise default timeout to 30s', tier: 'simple' },
-        ctx,
-      );
-      await tools.get('todo_set_tree')!.execute(
-        {
-          nodes: [
-            { id: '1', title: 'Edit config', status: 'in_progress' },
-            { id: '2', title: 'Verify timeout', status: 'pending' },
-          ],
-        },
-        ctx,
-      );
-      await tools.get('orch_delegate_role')!.execute(
-        { role: 'fixer', prompt: 'Update timeout value' },
-        ctx,
-      );
-      return { text: 'Done.' };
+        // Even if additional readonly tools run afterwards, cooperative latch prevents spawning a second WorkSession
+        for (let i = 1; i <= 6; i += 1) {
+          await req.onEvent?.({
+            type: 'tool.started',
+            runId: 'r_dedup',
+            timestamp: new Date().toISOString(),
+            toolCallId: `tc_post_${i}`,
+            toolName: 'read_file',
+            title: `cfg_${i}.ts`,
+          });
+        }
+        return { text: 'Dispatched S-1 to update timeout config.' };
+      }
+      return { text: 'Updated timeout config in S-1.' };
     });
 
     const appB = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: bridgeB });
     try {
       seedProvider(appB);
-      const domain = appB.domains.resolve('personal');
-      const orchSes = appB.chat.getOrCreateOrchestratorSession(domain, dir);
+      appB.updateUiPreferences({ mainOffloadMaxReadonlySteps: 5 });
 
-      const res = await appB.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
+      const res = await appB.mainRunner.dispatchTurn({
+        domainSlug: 'personal',
+        cwd: dir,
         input: '改下超时配置',
-      });
+      }).promise;
 
-      expect(res.autoCreatedTask).toBeUndefined();
-      const tasks = appB.planner.listTasks('personal');
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0]!.title).toBe('Update Timeout Config');
-      expect(tasks[0]!.autoCreated).toBe(false);
-      // Same-turn dynamic binding fix: todo_set_tree landed directly under the newly created task!
-      expect(appB.todos.getTree('task', tasks[0]!.id).summary.total).toBe(2);
+      expect(res.outcome).toBe('completed');
+      expect(res.offloadedWorkSession).toBeUndefined();
+      await appB.workSessionRunner.waitForSessions();
+
+      const sessions = appB.workSessions.listWorkSessions('personal');
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]!.code).toBe('S-1');
+      expect(sessions[0]!.title).toBe('Update Timeout Config');
+      expect(sessions[0]!.autoCreated).toBe(false);
     } finally {
       await appB.close();
     }
   });
 
-  it('supports CLI --json task tier/policy/transition/complete commands and TUI dynamic MissionStrip & Board width safety', async () => {
+  it('supports CLI --json session preset/policy/transition/complete/show commands and TUI MissionStrip & Board width safety', async () => {
     const dir = await makeTempDir('orc-cli-tui-s21-');
     const dbPath = path.join(dir, 'orc.db');
     const bridge = new FakeBridge(async () => ({
-      text: '已收到长程需求，开始规划与推进。',
+      text: '已收到工作会话指令，开始规划与推进。',
     }));
 
     const runCliJson = async (args: string[]): Promise<unknown> => {
@@ -466,71 +443,80 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
       return JSON.parse(stdout);
     };
 
-    // 1. CLI task new --tier complex + policy downgrade + transition + complete + show --json
+    // 1. CLI session new --preset epic + policy adjust + transition + complete + show --json
     const created = (await runCliJson([
-      'task',
+      'session',
       'new',
-      'CLI Tiered Task',
-      '--problem',
-      'Test CLI tiered workflow',
-      '--tier',
-      'complex',
+      'CLI Epic Session',
+      '--goal',
+      'Test CLI WorkSession workflow',
+      '--preset',
+      'epic',
       '--json',
-    ])) as { code: string; tier: string; policy: { planMode: string } };
-    expect(created.code).toBe('P-1');
-    expect(created.tier).toBe('complex');
-    expect(created.policy.planMode).toBe('formal');
+    ])) as {
+      code: string;
+      policy: { preset: string; phaseGate: string; verificationMode: string };
+    };
+    expect(created.code).toBe('S-1');
+    expect(created.policy.preset).toBe('epic');
+    expect(created.policy.phaseGate).toBe('plan_approval');
+    expect(created.policy.verificationMode).toBe('strict');
 
     const policyRes = (await runCliJson([
-      'task',
+      'session',
       'policy',
-      'P-1',
-      '--plan-mode',
-      'light',
-      '--exec-mode',
-      'direct',
+      'S-1',
+      '--style',
+      'orchestrator',
+      '--phase-gate',
+      'none',
+      '--verify-mode',
+      'quick',
       '--reason',
       'Smaller than expected',
       '--json',
-    ])) as { task: { tier: string; policy: { planMode: string; executionMode: string } } };
-    expect(policyRes.task.tier).toBe('medium');
-    expect(policyRes.task.policy.planMode).toBe('light');
-    expect(policyRes.task.policy.executionMode).toBe('direct');
+    ])) as {
+      session: {
+        policy: { style: string; phaseGate: string; verificationMode: string };
+      };
+    };
+    expect(policyRes.session.policy.style).toBe('orchestrator');
+    expect(policyRes.session.policy.phaseGate).toBe('none');
+    expect(policyRes.session.policy.verificationMode).toBe('quick');
 
     const transRes = (await runCliJson([
-      'task',
+      'session',
       'transition',
-      'P-1',
-      'running',
+      'S-1',
+      'waiting',
       '--reason',
-      'Starting implementation',
+      'Ready for review',
       '--json',
-    ])) as { task: { status: string } };
-    expect(transRes.task.status).toBe('running');
+    ])) as { session: { status: string } };
+    expect(transRes.session.status).toBe('waiting');
 
     const compRes = (await runCliJson([
-      'task',
+      'session',
       'complete',
-      'P-1',
+      'S-1',
       '--verification',
       'All unit checks passed',
       '--json',
     ])) as { status: string; verificationSummary: string };
-    expect(compRes.status).toBe('completed');
+    expect(compRes.status).toBe('done');
     expect(compRes.verificationSummary).toBe('All unit checks passed');
 
-    const overview = (await runCliJson(['task', 'show', 'P-1', '--json'])) as {
-      task: { status: string; tier: string };
+    const overview = (await runCliJson(['session', 'show', 'S-1', '--json'])) as {
+      session: { status: string };
       transitions: Array<{ toStatus: string }>;
     };
-    expect(overview.task.status).toBe('completed');
+    expect(overview.session.status).toBe('done');
     expect(overview.transitions.length).toBeGreaterThanOrEqual(3);
 
-    // 2. TUI Orchestrator mode (with opt-in `$task auto on`) auto-creates & displays dynamic MissionStrip + Board safely at 84 & 124 cols
+    // 2. TUI $epic launch + MissionStrip & Board width safety at 84 & 124 cols
     const app = createOrcApp({ dbPath, homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(124, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       let capturedBoard: BoardOverlayComponent | undefined;
@@ -541,16 +527,13 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
       }) as typeof ctrl.tui.showOverlay;
 
       ctrl.tui.start();
-      await ctrl.handleSubmit('$switch orchestrator');
-      await ctrl.handleSubmit(
-        '1. 实现新的任务状态机和 SQLite 迁移；2. 接入 TUI 看板和 CLI 验收测试',
-      );
+      await ctrl.handleSubmit('$epic 实现新的工作会话状态机和 SQLite 迁移');
+      await app.workSessionRunner.waitForSessions(['S-2']);
+      await ctrl.handleSubmit('$session use S-2');
 
       const screen124 = ctrl.tui.render(124);
       const plain124 = stripAnsi(screen124.join('\n'));
-      expect(plain124).toContain('P-2');
-      expect(plain124).toContain('[complex]');
-      expect(plain124).toContain('Auto-tracked task P-2');
+      expect(plain124).toContain('S-2');
 
       for (const width of [84, 124]) {
         const lines = ctrl.tui.render(width);
@@ -559,8 +542,8 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
         }
       }
 
-      // Open Board -> verify tier badge & auto indicator fit within 84 & 124 cols
-      await ctrl.handleSubmit('$board tasks');
+      // Open Board -> verify Sessions tab fits within 84 & 124 cols
+      await ctrl.handleSubmit('$board sessions');
       expect(capturedBoard).toBeDefined();
       for (const width of [84, 124]) {
         const bLines = capturedBoard!.render(width);
@@ -569,13 +552,8 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
         }
       }
       const boardText = stripAnsi(capturedBoard!.render(110).join('\n'));
-      expect(boardText).toContain('P-2*');
-      expect(boardText).toContain('[C]');
+      expect(boardText).toContain('S-2');
       ctrl.tui.hideOverlay();
-
-      // Toggle $task auto off
-      await ctrl.handleSubmit('$task auto off');
-      expect(app.getUiPreferences().autoTrackOrchestratorTasks).toBe(false);
 
       ctrl.stop();
     } finally {
@@ -583,77 +561,63 @@ describe('S21: SQLite v4 migration, gated task state machine & Orchestrator auto
     }
   });
 
-  it('auto-pauses running tasks on abort/cancel with checkpoint and starts a fresh auto-task after a completed task', async () => {
+  it('auto-pauses running WorkSessions on cancel/pause with checkpoint and allows dispatching fresh WorkSessions after completion', async () => {
     const dir = await makeTempDir('orc-cancel-reopen-');
-    let shouldCancel = true;
+    let holdFirst = true;
     const bridge = new FakeBridge(async (req) => {
-      const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
-      const ctx = { runId: 'r_cancel', sessionId: req.sessionId, signal: new AbortController().signal };
-
-      if (shouldCancel) {
-        // Downgrade to simple so we can jump into running, then simulate user cancellation
-        await tools.get('orch_update_task_policy')!.execute(
-          { tier: 'simple', reason: 'Direct change' },
-          ctx,
-        );
-        await tools.get('orch_transition_task')!.execute(
-          { toStatus: 'running', reason: 'Executing patch' },
-          ctx,
-        );
-        return { text: 'Interrupted mid-way', stopReason: 'cancelled' };
+      if (holdFirst && req.input.includes('重构配置加载器')) {
+        return new Promise((resolve, reject) => {
+          req.signal?.addEventListener('abort', () => reject(new Error('Aborted by user')), {
+            once: true,
+          });
+          setTimeout(() => resolve({ text: 'late' }), 5000);
+        });
       }
-
-      if (req.input.includes('完成并收口')) {
-        await tools.get('orch_transition_task')!.execute({ toStatus: 'running' }, ctx);
-        await tools.get('orch_complete_task')!.execute(
-          { verificationSummary: 'Verified cleanly' },
-          ctx,
-        );
-        return { text: 'Completed task 1.' };
-      }
-
-      return { text: 'Started tracking fresh task 2.' };
+      return { text: `Completed: ${req.input.slice(0, 40)}` };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
-      const domain = app.domains.resolve('personal');
-      const orchSes = app.chat.getOrCreateOrchestratorSession(domain, dir);
 
-      // 1. Long-horizon task gets auto-created, enters running, then cancels -> auto-paused + checkpoint saved!
-      const res1 = await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
+      // 1. Dispatch WorkSession S-1, then pause while active -> paused + checkpoint saved!
+      const h1 = app.workSessionRunner.dispatchTurn({
+        domainSlug: 'personal',
+        cwd: dir,
+        preset: 'ship',
         input: '1. 重构配置加载器；2. 补充环境变量兼容与单元测试',
       });
-      expect(res1.autoCreatedTask).toBeDefined();
-      const t1 = app.planner.getTask(res1.autoCreatedTask!.id);
-      expect(t1.status).toBe('paused');
-      const latestChk = app.checkpoints.getLatest(t1.id);
+      await new Promise((r) => setTimeout(r, 20));
+      app.workSessionRunner.pauseOrCancelSession(h1.session.code, 'pause', 'Turn cancelled by user');
+      await h1.promise;
+
+      const s1 = app.workSessions.getWorkSession(h1.session.id);
+      expect(s1.status).toBe('paused');
+      const latestChk = app.checkpoints.getLatest(s1.id);
       expect(latestChk?.stage).toBe('paused');
       expect(latestChk?.blockers).toContain('Turn cancelled by user');
 
-      // 2. Complete task 1
-      shouldCancel = false;
-      await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
-        input: '继续完成并收口',
+      // 2. Resume & complete S-1
+      holdFirst = false;
+      const resumed = app.workSessionRunner.dispatchResume({
+        sessionRef: s1.id,
+        userNote: '继续完成并收口',
       });
-      expect(app.planner.getTask(t1.id).status).toBe('completed');
+      await resumed.handle.promise;
+      app.workSessions.completeWorkSession(s1.id, { verificationSummary: 'Verified cleanly' });
+      expect(app.workSessions.getWorkSession(s1.id).status).toBe('done');
 
-      // 3. Next distinct long-horizon prompt in same Orchestrator session auto-creates a NEW task P-2!
-      const res3 = await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
-        input: '1. 新增任务状态导出接口；2. 补齐 CLI 表格输出与单测验证',
+      // 3. Dispatching a fresh distinct WorkSession creates S-2 with isolated transcript!
+      const h2 = app.workSessionRunner.dispatchTurn({
+        domainSlug: 'personal',
+        cwd: dir,
+        preset: 'ship',
+        input: '1. 新增会话状态导出接口；2. 补齐 CLI 表格输出与单测验证',
       });
-      expect(res3.autoCreatedTask).toBeDefined();
-      expect(res3.autoCreatedTask!.id).not.toBe(t1.id);
-      expect(res3.autoCreatedTask!.code).toBe('P-2');
-      expect(res3.session.taskId).toBe(res3.autoCreatedTask!.id);
+      await h2.promise;
+      expect(h2.session.id).not.toBe(s1.id);
+      expect(h2.session.code).toBe('S-2');
+      expect(h2.session.transcriptSessionId).not.toBe(s1.transcriptSessionId);
     } finally {
       await app.close();
     }

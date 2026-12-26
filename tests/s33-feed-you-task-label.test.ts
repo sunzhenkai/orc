@@ -9,9 +9,10 @@ import type {
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
+import { t } from '../src/i18n/index.js';
 
 const tempDirs: string[] = [];
 
@@ -38,15 +39,30 @@ class FakeBridge implements AgentExecutionPort {
     const out = await this.handler(request);
     return {
       result: {
+        runId: `run_${Date.now()}`,
+        sessionId: request.sessionId,
         text: out.text,
         thinking: out.thinking ?? '',
-        toolCalls: [],
-        usage: { inputTokens: 16, outputTokens: 16, totalTokens: 32 },
+        stopReason: 'completed',
+        messages: [],
+        usage: { turns: 1, toolCalls: 0, inputTokens: 16, outputTokens: 16, totalTokens: 32 },
       },
       warnings: [],
     };
   }
 
+  listDescriptors() {
+    return [];
+  }
+  async discoverLocalAcpAgents() {
+    return [];
+  }
+  async probe() {
+    return { ok: true, kind: 'native' as const, message: 'ok' };
+  }
+  async probeAcpModels() {
+    return { availableModels: [], source: 'none' as const };
+  }
   async closeSession(): Promise<void> {}
   async closeAll(): Promise<void> {}
 }
@@ -123,8 +139,9 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   });
 }
 
-describe('S33: You header task id + title badge', () => {
-  it('renders task id + title on You header, handles multi-task/long titles safely, and preserves live/history attribution', () => {
+describe('S33: You header work session id + title badge', () => {
+  it('renders work session id + title on You header, handles multi-session/long titles safely, and preserves live/history attribution', () => {
+    const you = t('tui.feed.you');
     const feed = new MessageFeedComponent();
     feed.addUserMessage('今天天气如何？', 'chat');
     feed.addUserMessage(
@@ -132,7 +149,7 @@ describe('S33: You header task id + title badge', () => {
       'chat',
       undefined,
       undefined,
-      [{ code: 'P-4', title: '/commit-push' }],
+      [{ code: 'S-4', title: '/commit-push' }],
     );
     feed.addUserMessage(
       '/way2fix 修一下登录超时',
@@ -140,20 +157,20 @@ describe('S33: You header task id + title badge', () => {
       ['src/auth.ts'],
       ['way2fix'],
       [
-        { code: 'P-5', title: '修一下登录超时' },
-        { code: 'p-5', title: 'duplicate ignored' },
+        { code: 'S-5', title: '修一下登录超时' },
+        { code: 's-5', title: 'duplicate ignored' },
       ],
     );
     feed.addUserMessage(
-      '自动合并总结 4 条后台任务汇报：P-1, P-2, P-3, P-4',
+      '自动合并总结 4 条后台会话汇报：S-1, S-2, S-3, S-4',
       'chat',
       undefined,
       undefined,
       [
-        { code: 'P-1', title: '一个非常非常非常非常非常非常长的中文任务标题需要被优雅截断' },
-        { code: 'P-2', title: '清理缓存' },
-        { code: 'P-3', title: '修单测' },
-        { code: 'P-4', title: '/commit-push' },
+        { code: 'S-1', title: '一个非常非常非常非常非常非常长的中文任务标题需要被优雅截断' },
+        { code: 'S-2', title: '清理缓存' },
+        { code: 'S-3', title: '修单测' },
+        { code: 'S-4', title: '/commit-push' },
       ],
     );
 
@@ -163,17 +180,17 @@ describe('S33: You header task id + title badge', () => {
     }
     const plainLines = lines.map((l) => stripAnsi(l).trimEnd());
 
-    expect(plainLines).toContain('┃ You');
-    expect(plainLines).toContain('┃ You [P-4 · /commit-push]');
-    expect(plainLines).toContain('┃ You [P-5 · 修一下登录超时] [/way2fix] [@src/auth.ts]');
-    const multiHeader = plainLines.find((l) => l.startsWith('┃ You [P-1 · '));
+    expect(plainLines).toContain(`┃ ${you}`);
+    expect(plainLines).toContain(`┃ ${you} [S-4 · /commit-push]`);
+    expect(plainLines).toContain(`┃ ${you} [S-5 · 修一下登录超时] [/way2fix] [@src/auth.ts]`);
+    const multiHeader = plainLines.find((l) => l.startsWith(`┃ ${you} [S-1 · `));
     expect(multiHeader).toBeDefined();
-    expect(multiHeader).toContain('P-2 · 清理缓存');
-    expect(multiHeader).toContain('P-3 · 修单测');
+    expect(multiHeader).toContain('S-2 · 清理缓存');
+    expect(multiHeader).toContain('S-3 · 修单测');
     expect(multiHeader).toContain('+1');
-    expect(plainLines.some((l) => l.includes('自动合并总结 4 条后台任务汇报'))).toBe(false);
+    expect(plainLines.some((l) => l.includes('自动合并总结 4 条后台会话汇报'))).toBe(false);
 
-    // loadHistory resolves per-message task refs via callback and omits redundant auto-summary body when badge is shown
+    // loadHistory resolves per-message session refs via callback and omits redundant auto-summary body when badge is shown
     const liveFeed = new MessageFeedComponent();
     liveFeed.loadHistory(
       [
@@ -181,14 +198,14 @@ describe('S33: You header task id + title badge', () => {
           id: 'm1',
           sessionId: 'ses_main',
           role: 'user',
-          content: '自动总结后台任务汇报：P-4 (/commit-push)',
+          content: '自动总结后台会话汇报：S-4 (/commit-push)',
           createdAt: new Date().toISOString(),
         },
         {
           id: 'm2',
           sessionId: 'ses_main',
           role: 'user',
-          content: '自动总结后台任务汇报：P-99 (已删除任务)',
+          content: '自动总结后台会话汇报：S-99 (已删除会话)',
           createdAt: new Date().toISOString(),
         },
         {
@@ -203,18 +220,18 @@ describe('S33: You header task id + title badge', () => {
       'Main',
       {
         resolveUserTasks: (msg) =>
-          msg.content.includes('P-4') ? [{ code: 'P-4', title: '/commit-push' }] : undefined,
+          msg.content.includes('S-4') ? [{ code: 'S-4', title: '/commit-push' }] : undefined,
       },
     );
     const histPlain = liveFeed.render(100).map((l) => stripAnsi(l).trimEnd());
-    expect(histPlain).toContain('┃ You [P-4 · /commit-push]');
-    expect(histPlain.some((l) => l.includes('自动总结后台任务汇报：P-4 (/commit-push)'))).toBe(false);
-    // Fallback: when task ref cannot be resolved, keep body text so the You header is not left bare
-    expect(histPlain).toContain('┃ 自动总结后台任务汇报：P-99 (已删除任务)');
-    expect(histPlain).toContain('┃ You');
+    expect(histPlain).toContain(`┃ ${you} [S-4 · /commit-push]`);
+    expect(histPlain.some((l) => l.includes('自动总结后台会话汇报：S-4 (/commit-push)'))).toBe(false);
+    // Fallback: when session ref cannot be resolved, keep body text so the You header is not left bare
+    expect(histPlain).toContain('┃ 自动总结后台会话汇报：S-99 (已删除会话)');
+    expect(histPlain).toContain(`┃ ${you}`);
   });
 
-  it('shows concrete task id + title on You headers across auto-summary, $do reply, referenced chat, task switch, and Ctrl+X return', async () => {
+  it('shows concrete work session id + title on You headers across auto-summary, $do reply, referenced chat, session switch, and Ctrl+X return', async () => {
     const dir = await makeTempDir('orc-s33-you-task-');
     // Seed a real /commit-push skill in workspace so we also verify auto-summary does not falsely tag [/commit-push]
     const skillDir = path.join(dir, '.agents', 'skills', 'commit-push');
@@ -227,12 +244,12 @@ describe('S33: You header task id + title badge', () => {
 
     const turn1Gate = new Deferred<string>();
     const turn2Gate = new Deferred<string>();
-    let taskTurnCount = 0;
+    let sessionTurnCount = 0;
     let digestCount = 0;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
-        if (taskTurnCount === 1) {
+        if (sessionTurnCount === 1) {
           return {
             text: JSON.stringify({
               headline: '已在本地提交并通过密钥扫描，等待确认推送',
@@ -260,18 +277,18 @@ describe('S33: You header task id + title badge', () => {
           }),
         };
       }
-      if (req.input.includes('以下是后台任务传回主会话的结构化人话简报')) {
+      if (req.input.includes('以下是后台工作会话传回主会话的结构化人话简报')) {
         digestCount += 1;
         return {
           text:
             digestCount === 1
-              ? 'P-1（/commit-push）：本地已提交，停在推送前待确认。请确认 [1] 推送到 origin/main。'
-              : 'P-1（/commit-push）：已推送到 origin/main。',
+              ? 'S-1（/commit-push）：本地已提交，停在推送前待确认。请确认 [1] 推送到 origin/main。'
+              : 'S-1（/commit-push）：已推送到 origin/main。',
         };
       }
       if (req.input.includes('归档变更并提交') || req.input.includes('确认执行：grepom push')) {
-        taskTurnCount += 1;
-        return { text: await (taskTurnCount === 1 ? turn1Gate.promise : turn2Gate.promise) };
+        sessionTurnCount += 1;
+        return { text: await (sessionTurnCount === 1 ? turn1Gate.promise : turn2Gate.promise) };
       }
       return { text: '好的，收到。' };
     });
@@ -279,6 +296,7 @@ describe('S33: You header task id + title badge', () => {
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
+      const you = t('tui.feed.you');
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -288,12 +306,11 @@ describe('S33: You header task id + title badge', () => {
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
 
-        // 1. Dispatch background task P-1 with title `/commit-push`
-        await ctrl.handleSubmit('$task bg /commit-push :: 归档变更并提交');
-        expect(app.planner.listTasks('personal').map((t) => `${t.code}:${t.title}`)).toEqual([
-          'P-1:/commit-push',
+        // 1. Dispatch background work session S-1 with title `/commit-push`
+        await ctrl.handleSubmit('$bg /commit-push :: 归档变更并提交');
+        expect(app.workSessions.listWorkSessions('personal').map((s) => `${s.code}:${s.title}`)).toEqual([
+          'S-1:/commit-push',
         ]);
 
         // Finish turn 1 -> triggers auto-summary in Main Session
@@ -307,20 +324,20 @@ describe('S33: You header task id + title badge', () => {
             '- [2] 暂不推送，仅保留本地 main',
           ].join('\n'),
         );
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => digestCount === 1 && !ctrl.isBusy());
 
-        // 2. Execute `$do 1` -> dispatches confirmation reply back to P-1 in background
+        // 2. Execute `$do 1` -> dispatches confirmation reply back to S-1 in background
         await ctrl.handleSubmit('$do 1');
-        await waitFor(() => taskTurnCount === 2);
+        await waitFor(() => sessionTurnCount === 2);
 
         // Finish turn 2 -> triggers second auto-summary in Main Session
         turn2Gate.resolve('推送成功：origin/main 已更新到 bbfa8aa。');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => digestCount === 2 && !ctrl.isBusy());
 
-        // 3. Explicit task reference chat + unrelated chat in Main Session
-        await ctrl.handleSubmit('帮我确认下 P-1 是否已推送');
+        // 3. Explicit session reference chat + unrelated chat in Main Session
+        await ctrl.handleSubmit('帮我确认下 S-1 是否已推送');
         await ctrl.handleSubmit('今天天气如何？');
 
         const feedLines = ctrl.feed.render(130).map((l) => stripAnsi(l).trimEnd());
@@ -328,74 +345,74 @@ describe('S33: You header task id + title badge', () => {
         // Inspect exact You headers paired with their following body lines
         const headerBodyPairs: Array<{ header: string; body: string }> = [];
         for (let i = 0; i < feedLines.length - 1; i += 1) {
-          if (feedLines[i]!.startsWith('┃ You')) {
+          if (feedLines[i]!.startsWith(`┃ ${you}`)) {
             headerBodyPairs.push({ header: feedLines[i]!, body: feedLines[i + 1]! });
           }
         }
 
         // Initial background dispatch
         expect(headerBodyPairs[0]).toEqual({
-          header: '┃ You [P-1 · /commit-push]',
+          header: `┃ ${you} [S-1 · /commit-push]`,
           body: '┃ 归档变更并提交',
         });
-        // First auto-summary (concrete task badge, no spurious [/commit-push] skill tag, no duplicate body line)
+        // First auto-summary (concrete session badge, no spurious [/commit-push] skill tag, no duplicate body line)
         expect(headerBodyPairs[1]).toEqual({
-          header: '┃ You [P-1 · /commit-push]',
+          header: `┃ ${you} [S-1 · /commit-push]`,
           body: '',
         });
         // $do 1 background reply
         expect(headerBodyPairs[2]).toEqual({
-          header: '┃ You [P-1 · /commit-push]',
+          header: `┃ ${you} [S-1 · /commit-push]`,
           body: '┃ 选 1：确认执行：grepom push -- -u origin HEAD，将当前 main 分支（bbfa8aa）推送到 origin/main',
         });
         // Second auto-summary (omits duplicate body line)
         expect(headerBodyPairs[3]).toEqual({
-          header: '┃ You [P-1 · /commit-push]',
+          header: `┃ ${you} [S-1 · /commit-push]`,
           body: '',
         });
-        expect(feedLines.some((l) => l.includes('自动总结后台任务汇报：P-1'))).toBe(false);
-        // Explicit reference to P-1 in Main Session
+        expect(feedLines.some((l) => l.includes('自动总结后台会话汇报：S-1'))).toBe(false);
+        // Explicit reference to S-1 in Main Session
         expect(headerBodyPairs[4]).toEqual({
-          header: '┃ You [P-1 · /commit-push]',
-          body: '┃ 帮我确认下 P-1 是否已推送',
+          header: `┃ ${you} [S-1 · /commit-push]`,
+          body: '┃ 帮我确认下 S-1 是否已推送',
         });
-        // Unrelated Main Session chat stays clean without any task badge
+        // Unrelated Main Session chat stays clean without any session badge
         expect(headerBodyPairs[5]).toEqual({
-          header: '┃ You',
+          header: `┃ ${you}`,
           body: '┃ 今天天气如何？',
         });
 
-        // 4. Inside P-1's own dedicated view -> does not redundantly stamp [P-1 · ...] on every self turn
-        await ctrl.handleSubmit('$task use P-1');
-        const taskFeedLines = ctrl.feed.render(130).map((l) => stripAnsi(l).trimEnd());
-        const taskYouHeaders = taskFeedLines.filter((l) => l.startsWith('┃ You'));
-        expect(taskYouHeaders.length).toBeGreaterThanOrEqual(2);
-        expect(taskYouHeaders.every((h) => h === '┃ You')).toBe(true);
+        // 4. Inside S-1's own dedicated view -> does not redundantly stamp [S-1 · ...] on every self turn
+        await ctrl.handleSubmit('$session use S-1');
+        const sessionFeedLines = ctrl.feed.render(130).map((l) => stripAnsi(l).trimEnd());
+        const sessionYouHeaders = sessionFeedLines.filter((l) => l.startsWith(`┃ ${you}`));
+        expect(sessionYouHeaders.length).toBeGreaterThanOrEqual(2);
+        expect(sessionYouHeaders.every((h) => h === `┃ ${you}`)).toBe(true);
 
-        // 5. Return to Main Session via Ctrl+X -> reloaded history still preserves [P-1 · /commit-push]
+        // 5. Return to Main Session via Ctrl+X -> reloaded history still preserves [S-1 · /commit-push]
         term.sendInput('\x18');
         const reloadedMainLines = ctrl.feed.render(130).map((l) => stripAnsi(l).trimEnd());
         const reloadedPairs: Array<{ header: string; body: string }> = [];
         for (let i = 0; i < reloadedMainLines.length - 1; i += 1) {
-          if (reloadedMainLines[i]!.startsWith('┃ You')) {
+          if (reloadedMainLines[i]!.startsWith(`┃ ${you}`)) {
             reloadedPairs.push({ header: reloadedMainLines[i]!, body: reloadedMainLines[i + 1]! });
           }
         }
         expect(
           reloadedPairs.some(
-            (p) => p.header === '┃ You [P-1 · /commit-push]' && p.body === '',
+            (p) => p.header === `┃ ${you} [S-1 · /commit-push]` && p.body === '',
           ),
         ).toBe(true);
-        expect(reloadedMainLines.some((l) => l.includes('自动总结后台任务汇报：P-1'))).toBe(false);
+        expect(reloadedMainLines.some((l) => l.includes('自动总结后台会话汇报：S-1'))).toBe(false);
         expect(
           reloadedPairs.some(
             (p) =>
-              p.header === '┃ You [P-1 · /commit-push]' &&
-              p.body === '┃ 帮我确认下 P-1 是否已推送',
+              p.header === `┃ ${you} [S-1 · /commit-push]` &&
+              p.body === '┃ 帮我确认下 S-1 是否已推送',
           ),
         ).toBe(true);
         expect(
-          reloadedPairs.some((p) => p.header === '┃ You' && p.body === '┃ 今天天气如何？'),
+          reloadedPairs.some((p) => p.header === `┃ ${you}` && p.body === '┃ 今天天气如何？'),
         ).toBe(true);
       } finally {
         ctrl.stop();

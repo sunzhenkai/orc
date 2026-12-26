@@ -94,6 +94,7 @@ export interface AgentPluginContext {
   readonly workSessionId?: string;
   readonly sessionCode?: string;
   readonly taskKey?: string;
+  readonly leaseToken?: string;
   readonly cwd: string;
   readonly permissionMode: PermissionMode;
   readonly outputMode?: OutputMode;

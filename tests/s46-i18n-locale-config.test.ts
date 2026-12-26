@@ -3,12 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AgentExecutionPort, ExecuteAgentRequest, ExecuteAgentResponse } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import {
   formatOutcomeLabel,
   isAutoSummaryDisplayInput,
-} from '../src/app/task-handoff-service.js';
+} from '../src/app/session-handoff-service.js';
 import { buildCli, initCliLocale } from '../src/cli/bin.js';
 import { renderTable } from '../src/cli/render.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
@@ -43,12 +42,13 @@ import { parseAndValidatePlan } from '../src/domain/plan-parser.js';
 import { buildCouncilMasterSystemPrompt } from '../src/domain/roles.js';
 import {
   buildAcpTurnPhaseGateDirective,
-  formatTaskPresetBadge,
-  getLocalizedTaskPresetDescription,
-} from '../src/domain/task-presets.js';
-import type { Task, TaskHandoffView, TaskPlan } from '../src/domain/types.js';
+  formatWorkSessionPresetBadge,
+  getLocalizedWorkSessionPresetDescription,
+} from '../src/domain/work-session-presets.js';
+import type { SessionHandoffView, SessionPlan, WorkSession } from '../src/domain/types.js';
 import { EN_MESSAGES, MESSAGE_CATALOGS, ZH_MESSAGES, type MessageKey } from '../src/i18n/index.js';
 import { isReadOnlyOrcSlashCommand } from '../src/plugins/orc-control-plugin.js';
+import { FakeBridge } from './helpers/fake-bridge.js';
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)/gu;
@@ -88,24 +88,6 @@ class MemoryTerminal implements Terminal {
   clearScreen(): void {}
   setTitle(): void {}
   setProgress(): void {}
-}
-
-class FakeBridge implements AgentExecutionPort {
-  async execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
-    return {
-      text: `echo: ${request.input}`,
-      agentRef: 'native:openai',
-      model: 'gpt-4o',
-      warnings: [],
-    };
-  }
-  async probe() {
-    return { ok: true, kind: 'native' as const, message: 'ok' };
-  }
-  async discoverLocalAcpAgents() {
-    return [];
-  }
-  async closeAll(): Promise<void> {}
 }
 
 function extractPlaceholders(template: string): string[] {
@@ -289,36 +271,39 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, language: 'en-US' });
       try {
         const enScreen = stripAnsi(ctrl.tui.render(120).join('\n'));
-        expect(enScreen).toContain('◆ Tasks');
-        expect(enScreen).toContain('hide tasks');
+        expect(enScreen).toContain('◆ Sessions');
+        expect(enScreen).toContain('hide sessions');
 
         // Hot-switch to Simplified Chinese
         await ctrl.handleSubmit('$lang zh');
         expect(app.getUiPreferences().language).toBe('zh-CN');
         expect(getActiveLocale()).toBe('zh-CN');
         const zhScreen = stripAnsi(ctrl.tui.render(120).join('\n'));
-        expect(zhScreen).toContain('◆ 任务');
-        expect(zhScreen).toContain('隐藏任务栏');
+        expect(zhScreen).toContain('◆ 工作会话');
+        expect(zhScreen).toContain('隐藏会话栏');
         expect(zhScreen).toContain('语言已切换');
 
         // Command completions also switch dynamically to zh-CN
         const ac = new OrcAutocompleteProvider({
           cwd: dir,
-          activeMode: 'orchestrator',
+          activeMode: 'main',
           promptTemplates: [],
           acpCommands: [],
           domainSlugs: ['personal'],
-          taskCodes: [],
+          sessionCodes: [],
+          taskKeys: [],
           providerIds: ['openai'],
         });
-        const langSuggestions = await ac.getSuggestions(['$lang'], 0, 5);
+        const langSuggestions = await ac.getSuggestions(['$lang'], 0, 5, {
+          signal: new AbortController().signal,
+        });
         expect(langSuggestions?.items[0]?.description).toContain('切换界面语言');
 
         // Toggle back to English
         await ctrl.handleSubmit('$lang toggle');
         expect(getActiveLocale()).toBe('en-US');
         const backEnScreen = stripAnsi(ctrl.tui.render(120).join('\n'));
-        expect(backEnScreen).toContain('◆ Tasks');
+        expect(backEnScreen).toContain('◆ Sessions');
         expect(backEnScreen).toContain('Language →');
       } finally {
         ctrl.stop();
@@ -339,46 +324,45 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
       createdAt: now,
       updatedAt: now,
     };
-    const fakeTask: Task = {
-      id: 'tsk_1',
+    const fakeSession: WorkSession = {
+      id: 'ws_1',
       domainId: 'dom_1',
-      code: 'P-1',
+      code: 'S-1',
       title: '支持中英文双语界面切换',
-      problem: 'Add zh-CN and en-US localization across CLI and TUI',
-      status: 'exploring',
-      tier: 'medium',
+      goal: 'Add zh-CN and en-US localization across CLI and TUI',
+      status: 'active',
       policy: {
-        planMode: 'light',
-        executionMode: 'direct',
-        verificationMode: 'strict',
-        requireExplore: true,
+        style: 'sage',
         preset: 'shape',
+        phaseGate: 'none',
+        verificationMode: 'strict',
       },
       autoCreated: false,
       cwd: '/tmp/orc',
-      orchestratorSessionId: 'ses_1',
+      transcriptSessionId: 'ses_1',
       activePlanVersion: 1,
       createdAt: now,
       updatedAt: now,
     };
-    const fakePlan: TaskPlan = {
+    const fakePlan: SessionPlan = {
       id: 'pln_1',
-      taskId: 'tsk_1',
+      workSessionId: 'ws_1',
       version: 1,
       markdown: '## 问题分析\nA\n## 实施步骤\nB\n## 风险与应对\nC\n## 验收标准\nD',
       sections: { analysis: 'A', steps: 'B', risks: 'C', acceptance: 'D' },
       status: 'draft',
       createdAt: now,
     };
-    const fakeHandoff: TaskHandoffView = {
+    const fakeHandoff: SessionHandoffView = {
       id: 'hof_1',
       domainId: 'dom_1',
-      taskId: 'tsk_1',
-      taskCode: 'P-1',
-      taskTitle: fakeTask.title,
-      taskTier: 'medium',
-      taskStatus: 'verifying',
-      currentTaskStatus: 'verifying',
+      workSessionId: 'ws_1',
+      sessionCode: 'S-1',
+      sessionTitle: fakeSession.title,
+      sessionStyle: 'sage',
+      sessionPolicy: fakeSession.policy,
+      workSessionStatus: 'waiting',
+      currentSessionStatus: 'waiting',
       outcome: 'awaiting_action',
       headline: 'Bilingual summary ready',
       summaryMarkdown: '**Conclusion**: Ready\n\n**Dispositions**:\n- **i18n** [Recommended]: Ship both locales — Reason: Verified',
@@ -393,36 +377,35 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
     for (const locale of ['en-US', 'zh-CN'] as const satisfies readonly Locale[]) {
       withLocale(locale, () => {
         const deck = new LaunchDeckComponent({
-          version: '0.1.0',
-          conversationMode: 'orchestrator',
+          version: '0.2.0',
+          defaultSessionStyle: 'sage',
           activeDomain: fakeDomain,
           domains: [fakeDomain],
           activeAgentLabel: 'native:openai@gpt-4o',
-          tasks: [fakeTask],
-          recentSessions: [],
+          sessions: [fakeSession],
         });
         const statusLine = new StatusLineComponent({
           sidebarEnabled: true,
           sidebarFocused: false,
-          hasActiveTask: true,
-          openTaskCount: 1,
-          totalTaskCount: 2,
+          hasActiveWorkSession: true,
+          openSessionCount: 1,
+          totalSessionCount: 2,
           busy: false,
           backgroundRunningCount: 1,
           pendingHandoffCount: 1,
         });
         const strip = new MissionStripComponent({
-          task: fakeTask,
+          session: fakeSession,
           plan: fakePlan,
-          subtasks: [],
-          runningSinceBySubtaskKey: new Map(),
-          activeToolBySubtaskKey: new Map(),
+          tasks: [],
+          runningSinceByTaskKey: new Map(),
+          activeToolByTaskKey: new Map(),
         });
         const sidebar = new TaskSidebarComponent(
           {
             domainSlug: 'personal',
-            tasks: [{ task: fakeTask, completedSubtasks: 0, totalSubtasks: 0, isActive: true }],
-            activeTaskId: fakeTask.id,
+            sessions: [{ session: fakeSession, completedTasks: 0, totalTasks: 0, isActive: true }],
+            activeWorkSessionId: fakeSession.id,
             currentPermissionMode: 'ask',
             busy: false,
           },
@@ -430,15 +413,15 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
           () => {},
         );
         const board = new BoardOverlayComponent(
-          'tasks',
+          'sessions',
           {
             domainSlug: 'personal',
-            tasks: [{ task: fakeTask, completedSubtasks: 0, totalSubtasks: 0, isActive: true }],
-            archivedTasks: [],
-            todoScopes: [],
+            sessions: [{ session: fakeSession, completedTasks: 0, totalTasks: 0, isActive: true }],
+            archivedSessions: [],
+            taskScopes: [],
             workers: [],
-            runningSinceBySubtaskKey: new Map(),
-            activeToolBySubtaskKey: new Map(),
+            runningSinceByTaskKey: new Map(),
+            activeToolByTaskKey: new Map(),
           },
           () => {},
           () => {},
@@ -463,7 +446,7 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
           'execute',
           () => {},
         );
-        const planViewer = new PlanViewerComponent(fakeTask, fakePlan, () => {}, () => {});
+        const planViewer = new PlanViewerComponent(fakeSession, fakePlan, () => {}, () => {});
 
         for (const width of [80, 120]) {
           for (const lines of [
@@ -489,10 +472,14 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
   });
 
   it('aligns domain/app prompts and preserves bidirectional zh/en compatibility for persisted summaries and 4-section plans', () => {
-    // Bidirectional auto-summary display detection
+    // Bidirectional auto-summary display detection (both v0.2 session and legacy task phrasings)
+    expect(isAutoSummaryDisplayInput('自动总结后台会话汇报：S-1 (清理磁盘)')).toBe(true);
     expect(isAutoSummaryDisplayInput('自动总结后台任务汇报：P-1 (清理磁盘)')).toBe(true);
+    expect(isAutoSummaryDisplayInput('Auto-summarize background session report: S-1 (Cleanup)')).toBe(true);
     expect(isAutoSummaryDisplayInput('Auto-summarize background task report: P-1 (Cleanup)')).toBe(true);
+    expect(isAutoSummaryDisplayInput('自动合并总结 2 条后台会话汇报：S-1, S-2')).toBe(true);
     expect(isAutoSummaryDisplayInput('自动合并总结 2 条后台任务汇报：P-1, P-2')).toBe(true);
+    expect(isAutoSummaryDisplayInput('Auto-summarize 2 background session reports: S-1, S-2')).toBe(true);
     expect(isAutoSummaryDisplayInput('Auto-summarize 2 background task reports: P-1, P-2')).toBe(true);
 
     // Bidirectional 4-section plan parsing
@@ -534,12 +521,15 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
       expect(buildOutputModeSystemPrompt('minimal')).toContain('Key Facts');
       expect(buildAcpTurnOutputModeDirective('minimal')).toContain('Key Facts');
       expect(buildCouncilMasterSystemPrompt()).toContain('Verdict');
-      expect(formatTaskPresetBadge({ preset: 'shape' }, 'exploring')).toBe(
-        'shape·align',
+      expect(formatWorkSessionPresetBadge({ preset: 'epic', phaseGate: 'plan_approval' }, 'active')).toBe(
+        'epic·review',
       );
-      expect(getLocalizedTaskPresetDescription('ship')).toContain('Fast-ship');
+      expect(formatWorkSessionPresetBadge({ preset: 'research', phaseGate: 'readonly_only' }, 'active')).toBe(
+        'research·ro',
+      );
+      expect(getLocalizedWorkSessionPresetDescription('ship')).toContain('Fast-ship');
       expect(buildAcpTurnPhaseGateDirective('none', 'plan_approval')).toContain('Phase write gate unlocked');
-      expect(formatOutcomeLabel('completed', 'completed')).toBe('Completed');
+      expect(formatOutcomeLabel('done', 'done')).toBe('Completed');
     });
 
     withLocale('zh-CN', () => {
@@ -547,12 +537,15 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
       expect(buildOutputModeSystemPrompt('minimal')).toContain('关键事实');
       expect(buildAcpTurnOutputModeDirective('minimal')).toContain('极简模式');
       expect(buildCouncilMasterSystemPrompt()).toContain('综合结论');
-      expect(formatTaskPresetBadge({ preset: 'shape' }, 'exploring')).toBe(
-        'shape·待对齐',
+      expect(formatWorkSessionPresetBadge({ preset: 'epic', phaseGate: 'plan_approval' }, 'active')).toBe(
+        'epic·待审',
       );
-      expect(getLocalizedTaskPresetDescription('ship')).toContain('快交付');
+      expect(formatWorkSessionPresetBadge({ preset: 'research', phaseGate: 'readonly_only' }, 'active')).toBe(
+        'research·只读',
+      );
+      expect(getLocalizedWorkSessionPresetDescription('ship')).toContain('快交付');
       expect(buildAcpTurnPhaseGateDirective('none', 'plan_approval')).toContain('阶段写门禁已解除');
-      expect(formatOutcomeLabel('completed', 'completed')).toBe('已完成');
+      expect(formatOutcomeLabel('done', 'done')).toBe('已完成');
     });
   });
 });

@@ -229,6 +229,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   private data: BoardData;
   private maxHeightProvider: (() => number) | undefined;
   private confirmDeleteArchivedCode: string | undefined;
+  private deleteBlockedHintText: string | undefined;
 
   constructor(
     initialTab: BoardTab,
@@ -315,6 +316,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   private switchTab(tab: BoardTab): void {
     if (this.activeTab === tab) return;
     this.confirmDeleteArchivedCode = undefined;
+    this.deleteBlockedHintText = undefined;
     this.activeTab = tab;
     this.clampSelection();
     this.onAction({ type: 'tab_changed', tab });
@@ -374,6 +376,12 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       const row = this.data.sessions[this.selectedByTab.sessions];
       if (!row) return;
       const code = row.session.code;
+      if (data === 'x' || data === 'X' || data === 'd' || data === 'D') {
+        this.deleteBlockedHintText = t('tui.board.deleteBlockedHint');
+        this.onChange();
+        return;
+      }
+      this.deleteBlockedHintText = undefined;
       if (matchesKey(data, 'enter')) {
         this.onAction({ type: 'select_session', sessionCode: code });
       } else if (data === 'r' || data === 'R') {
@@ -454,6 +462,24 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       this.onChange();
       return;
     }
+    if (data === 'z' || data === 'Z') {
+      const allDateKeys = [
+        ...new Set(
+          this.activeArchiveRows()
+            .filter((r): r is Extract<FlattenedArchiveRow, { kind: 'group' }> => r.kind === 'group')
+            .map((r) => r.dateKey),
+        ),
+      ];
+      const allCollapsed =
+        allDateKeys.length > 0 && allDateKeys.every((k) => this.collapsedArchiveDates.has(k));
+      this.collapsedArchiveDates.clear();
+      if (!allCollapsed) {
+        for (const k of allDateKeys) this.collapsedArchiveDates.add(k);
+      }
+      this.clampSelection();
+      this.onChange();
+      return;
+    }
     const archiveRows = this.activeArchiveRows();
     const row = archiveRows[this.selectedByTab.archive];
     if (!row) return;
@@ -509,6 +535,9 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     const sel = this.selectedByTab[this.activeTab];
 
     if (this.activeTab === 'sessions') {
+      if (this.deleteBlockedHintText) {
+        bodyLines.push(fitWidth(palette.warn(this.deleteBlockedHintText), innerWidth));
+      }
       if (this.data.sessions.length === 0) {
         bodyLines.push(palette.subtle('  (No active work sessions in this domain)'));
       } else {
