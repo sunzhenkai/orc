@@ -13,7 +13,11 @@ import {
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
-import { buildTaskPresetSystemDirective, resolvePresetLaunchConfig } from '../src/domain/task-presets.js';
+import {
+  buildDeliveryWrapupProtocolLines,
+  buildTaskPresetSystemDirective,
+  resolvePresetLaunchConfig,
+} from '../src/domain/task-presets.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const execFileAsync = promisify(execFile);
@@ -214,7 +218,8 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
     expect(wtSnap.repos[0]!.branch).toBe('feat/search-wt');
     expect(wtSnap.repos[0]!.unmergedCount).toBe(1);
     expect(wtSnap.repos[0]!.pendingItems).toContain('unmerged_branch');
-    expect(buildGitDeliveryQuickActions(wtSnap).map((a) => a.label)).toContain('合入主分支');
+    const wtLabels = buildGitDeliveryQuickActions(wtSnap).map((a) => a.label);
+    expect(wtLabels).toEqual(['合入主分支并推送', '仅本地合入主分支']);
   });
 
   it('gates premature orch_complete_task in $ship when touched Git repo is dirty and injects real Git status + quick actions into handoff', async () => {
@@ -462,7 +467,206 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
       expect(handoff!.summarySource).toBe('heuristic');
       expect(handoff!.summaryMarkdown).toContain('Git 交付状态（实测）');
       expect(handoff!.summaryMarkdown).toContain('worktree');
-      expect(handoff!.quickActions.map((a) => a.label)).toContain('提交并合入主分支');
+      const heurLabels = handoff!.quickActions
+        .filter((a) => a.kind === 'reply')
+        .map((a) => a.label);
+      expect(heurLabels).toContain('提交、合入并推送');
+      expect(heurLabels).toContain('仅本地提交合入');
+    } finally {
+      app.close();
+    }
+  });
+
+  it('keeps local-only delivery quick actions without push when repository has no remote', async () => {
+    const root = await makeTempDir('orc-s50-noremote-');
+    const repoDir = path.join(root, 'local-only');
+    await fs.mkdir(repoDir, { recursive: true });
+    await git(repoDir, ['init', '-b', 'main']);
+    await fs.writeFile(path.join(repoDir, 'README.md'), '# local\n', 'utf8');
+    await git(repoDir, ['add', 'README.md']);
+    await git(repoDir, ['commit', '-m', 'chore: init']);
+
+    // 1. Uncommitted edit on default branch with no remote -> no push action
+    const readme = path.join(repoDir, 'README.md');
+    await fs.writeFile(readme, '# local dirty\n', 'utf8');
+    const dirtyNoRemote = await inspectGitDeliveryState({ touchedPaths: [readme], cwd: root });
+    expect(dirtyNoRemote.repos[0]!.hasRemote).toBe(false);
+    const dirtyLabels = buildGitDeliveryQuickActions(dirtyNoRemote).map((a) => a.label);
+    expect(dirtyLabels).toEqual(['仅本地 commit', '先看改动 diff']);
+    expect(dirtyLabels.some((l) => l.includes('推'))).toBe(false);
+
+    await git(repoDir, ['checkout', '--', 'README.md']);
+
+    // 2. Uncommitted worktree with no remote -> merge without push
+    const wtDir = path.join(root, 'worktrees', 'P-77', 'local-only');
+    await fs.mkdir(path.dirname(wtDir), { recursive: true });
+    await git(repoDir, ['worktree', 'add', '-b', 'feat/local-wt', wtDir, 'main']);
+    const wtFile = path.join(wtDir, 'README.md');
+    await fs.writeFile(wtFile, '# wt dirty\n', 'utf8');
+    const wtDirty = await inspectGitDeliveryState({ touchedPaths: [wtFile], cwd: root });
+    expect(buildGitDeliveryQuickActions(wtDirty).map((a) => a.label)).toEqual([
+      '提交并合入主分支',
+      '仅本地 commit',
+      '先看改动 diff',
+    ]);
+
+    // 3. Committed unmerged worktree with no remote -> merge without push
+    await git(wtDir, ['add', 'README.md']);
+    await git(wtDir, ['commit', '-m', 'feat: local wt commit']);
+    const wtCommitted = await inspectGitDeliveryState({ touchedPaths: [wtFile], cwd: root });
+    expect(buildGitDeliveryQuickActions(wtCommitted).map((a) => a.label)).toEqual(['合入主分支']);
+  });
+
+  it('does not penetrate up into an enclosing dirty parent meta-repo after a linked worktree is cleaned up, while still detecting deleted leaf files inside an active repo', async () => {
+    const root = await makeTempDir('orc-s50-wt-clean-');
+    // Parent workspace is itself a git repo with an unrelated dirty file (like ~/code)
+    await git(root, ['init', '-b', 'main']);
+    await fs.writeFile(path.join(root, 'WORKSPACE.md'), '# meta workspace\n', 'utf8');
+    await git(root, ['add', 'WORKSPACE.md']);
+    await git(root, ['commit', '-m', 'chore: workspace init']);
+    await fs.writeFile(path.join(root, 'WORKSPACE.md'), '# dirty parent workspace\n', 'utf8');
+
+    // Nested repo + linked worktree under <root>/worktrees/P-32/orc
+    const reposDir = path.join(root, 'repos');
+    await fs.mkdir(reposDir, { recursive: true });
+    const { repoDir } = await initRepoWithBareRemote(reposDir, 'orc');
+    const wtDir = path.join(root, 'worktrees', 'P-32', 'orc');
+    await fs.mkdir(path.dirname(wtDir), { recursive: true });
+    await git(repoDir, ['worktree', 'add', '-b', 'fix/cleaned', wtDir, 'main']);
+
+    const wtNestedFile = path.join(wtDir, 'src', 'feature.ts');
+    await fs.mkdir(path.dirname(wtNestedFile), { recursive: true });
+    await fs.writeFile(wtNestedFile, 'export const ok = true;\n', 'utf8');
+    await git(wtDir, ['add', 'src/feature.ts']);
+    await git(wtDir, ['commit', '-m', 'feat: cleaned worktree edit']);
+    await git(repoDir, ['merge', '--ff-only', 'fix/cleaned']);
+    await git(repoDir, ['push', 'origin', 'main']);
+
+    // Remove the linked worktree and empty parent dir (leaving <root>/worktrees/ alive)
+    await git(repoDir, ['worktree', 'remove', wtDir]);
+    await fs.rmdir(path.dirname(wtDir));
+
+    // Inspecting the historical touched worktree path must NOT fall back to dirty parent `root`
+    const afterCleanup = await inspectGitDeliveryState({
+      touchedPaths: [wtNestedFile],
+      cwd: root,
+    });
+    expect(afterCleanup.repos).toEqual([]);
+    expect(afterCleanup.hasPendingDelivery).toBe(false);
+
+    // Contrast: deleting a leaf file inside an existing repo's `src/worktrees/` folder IS detected
+    const trackedLeaf = path.join(repoDir, 'src', 'worktrees', 'helper.ts');
+    await fs.mkdir(path.dirname(trackedLeaf), { recursive: true });
+    await fs.writeFile(trackedLeaf, 'export const h = 1;\n', 'utf8');
+    await git(repoDir, ['add', 'src/worktrees/helper.ts']);
+    await git(repoDir, ['commit', '-m', 'feat: add helper']);
+    await git(repoDir, ['push', 'origin', 'main']);
+    await fs.unlink(trackedLeaf);
+
+    const leafDeleted = await inspectGitDeliveryState({
+      touchedPaths: [trackedLeaf],
+      cwd: root,
+    });
+    expect(leafDeleted.hasPendingDelivery).toBe(true);
+    expect(leafDeleted.repos[0]!.repoName).toBe('orc');
+    expect(leafDeleted.repos[0]!.dirtyCount).toBe(1);
+  });
+
+  it('injects the slim single-round Delivery Wrap-up Protocol into Orchestrator and mutating presets, exempts $research, and adds concurrent-task guardrails to summarizer & gate guidance', async () => {
+    const protocolText = buildDeliveryWrapupProtocolLines().join('\n');
+    expect(protocolText).toContain('Delivery Wrap-up Protocol');
+    expect(protocolText).toContain('Audit once read-only before asking');
+    expect(protocolText).toContain('Bundle the full routine chain into ONE explicit choice');
+    expect(protocolText).toContain('Concurrent-task isolation');
+    // Must stay self-contained and never leak personal external skill coupling
+    expect(protocolText).not.toMatch(/session-wrap|taskrail|way2better/iu);
+
+    // Mutating presets reference the single-round protocol
+    for (const preset of ['ship', 'fix', 'shape', 'epic'] as const) {
+      const cfg = resolvePresetLaunchConfig(preset);
+      const directive = buildTaskPresetSystemDirective(
+        { code: 'P-40', status: 'running', policy: cfg.policy },
+        { hasApprovedPlan: true },
+      );
+      expect(directive).toContain('Delivery Wrap-up Protocol');
+    }
+
+    // Read-only $research preset does NOT inject code delivery wrap-up protocol
+    const orcHome = await makeTempDir('orc-s50-proto-home-');
+    const workspaceDir = await makeTempDir('orc-s50-proto-ws-');
+    const { repoDir } = await initRepoWithBareRemote(workspaceDir, 'orc');
+    const editedFile = path.join(repoDir, 'README.md');
+
+    const capturedPrompts = new Map<string, string>();
+    let summarizerSystemPrompt = '';
+    let gateGuidance = '';
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        summarizerSystemPrompt = req.systemPrompt;
+        return {
+          text: JSON.stringify({
+            headline: '待确认一次收尾',
+            conclusion: '改动已验证，待确认一次性提交合入推送。',
+            outputs: [],
+            nextStep: '确认收尾方式',
+            quickActions: [],
+          }),
+        };
+      }
+      if (req.input.includes('只读调研')) {
+        capturedPrompts.set('research', req.systemPrompt ?? '');
+        return { text: '调研完成。' };
+      }
+      capturedPrompts.set('fix', req.systemPrompt ?? '');
+      await fs.writeFile(editedFile, '# fix change\n', 'utf8');
+      await req.onEvent?.({
+        type: 'tool.started',
+        runId: 'run_fix',
+        sessionId: req.sessionId,
+        sequence: 1,
+        timestamp: new Date().toISOString(),
+        toolCallId: 'tc_fix',
+        toolName: 'edit_file',
+        input: { Path: editedFile },
+      });
+      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'orch_complete_task');
+      const res = await completeTool!.execute({ verificationSummary: 'tests pass' }, { signal: req.signal });
+      gateGuidance = String((JSON.parse(res.content) as Record<string, unknown>)['guidance'] ?? '');
+      // Long reply to trigger LLM summarizer
+      return {
+        text: `${'修复完成并验证通过。'.repeat(40)}\n- [1] (推荐) 提交、合入 main、重建并推送 origin/main\n- [2] 仅本地提交合入`,
+      };
+    });
+
+    const app = createOrcApp({ orcHome, bridge });
+    try {
+      seedProvider(app);
+      app.updateUiPreferences({ permissionMode: 'auto' });
+
+      await app.backgroundTasks.dispatchTaskTurn({
+        preset: 'research',
+        title: '只读调研',
+        problem: '只读调研',
+        input: '只读调研一下架构',
+        cwd: workspaceDir,
+      }).promise;
+
+      await app.backgroundTasks.dispatchTaskTurn({
+        preset: 'fix',
+        title: '修复交付流程',
+        problem: '修复交付流程',
+        input: '修复交付流程',
+        cwd: workspaceDir,
+      }).promise;
+
+      expect(capturedPrompts.get('research')).not.toContain('Delivery Wrap-up Protocol');
+      expect(capturedPrompts.get('fix')).toContain('Delivery Wrap-up Protocol');
+      expect(capturedPrompts.get('fix')).toContain('Concurrent-task isolation');
+      expect(gateGuidance).toContain('ONE complete end-to-end delivery option');
+      expect(gateGuidance).toContain('unrelated concurrent task');
+      expect(summarizerSystemPrompt).toContain('其他并发任务合入的无关提交');
+      expect(summarizerSystemPrompt).toContain('保留完整收尾项为 recommended: true');
     } finally {
       app.close();
     }
