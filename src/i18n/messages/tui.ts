@@ -187,6 +187,10 @@ export const TUI_EN = {
   'tui.approval.linePos': '  … line {pos}/{total}{scrollHint}',
   'tui.approval.titleSource': '▲ Approval',
   'tui.approval.titleDefault': '▲ Approval Required',
+  'tui.approval.dangerTitleSource': '⚠ HIGH RISK',
+  'tui.approval.dangerTitleDefault': '⚠ High-Risk Action Approval',
+  'tui.approval.dangerBanner': '⚠ High risk: {category} · {reason} · match: `{matched}`',
+  'tui.approval.dangerBannerFallback': '⚠ High risk: {category} (per-call confirmation required)',
   'tui.approval.footerScroll': 'PgUp/PgDn scroll preview',
 
   // MessageFeed
@@ -641,6 +645,10 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.approval.linePos': '  … 第 {pos}/{total} 行{scrollHint}',
   'tui.approval.titleSource': '▲ 权限审批',
   'tui.approval.titleDefault': '▲ 需要权限审批',
+  'tui.approval.dangerTitleSource': '⚠ 高危操作',
+  'tui.approval.dangerTitleDefault': '⚠ 高危操作确认',
+  'tui.approval.dangerBanner': '⚠ 高危操作：{category} · {reason} · 匹配：`{matched}`',
+  'tui.approval.dangerBannerFallback': '⚠ 高危操作：{category}（须逐次确认）',
   'tui.approval.footerScroll': 'PgUp/PgDn 滚动预览',
 
   // MessageFeed

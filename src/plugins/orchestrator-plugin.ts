@@ -1,3 +1,7 @@
+import { execFile as execFileCb } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import {
   extractTouchedPathsFromRunEvents,
   inspectGitDeliveryState,
@@ -24,7 +28,9 @@ import {
   type SpecialistRoleId,
 } from '../domain/roles.js';
 import {
+  buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
+  buildNonInteractiveCliDisciplineLines,
   formatBinding,
   formatTaskPolicyCompact,
   parseBindingSpec,
@@ -69,6 +75,75 @@ const VALID_STAGES = new Set<TaskLifecycleStage>([
   'failed',
   'cancelled',
 ]);
+
+const execFileAsync = promisify(execFileCb);
+
+function realpathOrResolve(dir: string): string {
+  const resolved = path.resolve(dir);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+async function resolveGitCommonDir(dir: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', '--git-common-dir'], {
+      timeout: 5000,
+    });
+    const raw = stdout.trim();
+    if (!raw) return undefined;
+    return realpathOrResolve(path.resolve(dir, raw));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Validates an optional review `cwd` override so agents cannot inspect or review
+ * unrelated repositories outside the active task/session workspace boundary.
+ * - When `baseCwd` is inside a Git repository, allows any path (including linked worktrees)
+ *   sharing the exact same `git rev-parse --git-common-dir`.
+ * - When `baseCwd` is not inside a Git repository, allows only paths inside `baseCwd`.
+ */
+async function resolveAuthorizedReviewCwd(
+  baseCwd: string,
+  rawOverride: unknown,
+): Promise<string> {
+  if (typeof rawOverride !== 'string' || !rawOverride.trim()) {
+    return baseCwd;
+  }
+  const resolvedBase = path.resolve(baseCwd);
+  const resolvedTarget = path.resolve(resolvedBase, rawOverride.trim());
+  const realBase = realpathOrResolve(resolvedBase);
+  const realTarget = realpathOrResolve(resolvedTarget);
+  if (realTarget === realBase) {
+    return resolvedTarget;
+  }
+  if (!fs.existsSync(realTarget)) {
+    throw new Error(`Review cwd '${resolvedTarget}' does not exist.`);
+  }
+
+  const baseCommonDir = await resolveGitCommonDir(realBase);
+  if (baseCommonDir) {
+    const targetCommonDir = await resolveGitCommonDir(realTarget);
+    if (targetCommonDir && targetCommonDir === baseCommonDir) {
+      return resolvedTarget;
+    }
+    throw new Error(
+      `Review cwd '${resolvedTarget}' is outside the authorized Git repository for '${resolvedBase}'. Only subdirectories or worktrees of the same repository are allowed.`,
+    );
+  }
+
+  const rel = path.relative(realBase, realTarget);
+  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    return resolvedTarget;
+  }
+  throw new Error(
+    `Review cwd '${resolvedTarget}' is outside the authorized workspace '${resolvedBase}'.`,
+  );
+}
 
 function resolveLiveTaskId(ctx: AgentPluginContext): string | undefined {
   return ctx.getActiveTaskId?.() ?? ctx.taskId;
@@ -118,8 +193,9 @@ function buildOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): string {
     '  3. For `executionMode=dag`, split into subtasks (`orch_set_subtasks`), assign roles (`role:explorer`, `role:oracle`, `role:designer`, `role:fixer`) or explicit `harness:id@model` (`orch_assign_worker`), and run (`orch_run_task` / `orch_run_subtask`). For `executionMode=direct`, execute or delegate directly without unnecessary DAG splitting.',
     '  4. Advance lifecycle explicitly (`orch_transition_task`) and close verified work via `orch_complete_task` (strict verification requires concrete `verificationSummary`). **Always persist breakpoints** (`orch_save_checkpoint`) at major milestones.',
     ...(!isReadonlyResearchTask ? buildDeliveryWrapupProtocolLines() : []),
+    ...buildDangerousActionGuardLines(),
     '- Ask the user only for real decisions, tradeoffs, formal plan approval, or risky/irreversible actions.',
-    '- **Non-interactive CLI discipline (background & subtask turns)**: Background tasks and subtasks have NO human attached to a terminal even if an ACP runner allocates a PTY. Always pass explicit non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for every CLI command that could prompt for `[y/N]` confirmation, password, or pager — never launch a command that blocks waiting on stdin.',
+    ...buildNonInteractiveCliDisciplineLines(),
   ];
 
   // Auto-inject active task breakpoint snapshot when resuming or working inside a task
@@ -193,9 +269,10 @@ function buildSagePrompt(app: OrcApp, ctx: AgentPluginContext): string {
     '     - **Knowledge Corrected**: outdated docs, myths, or refuted assumptions fixed;',
     '     - **Lessons Learned**: reusable pitfalls, patterns, or verification insights;',
     '     - **Open Gaps / Follow-ups**: remaining edge cases, deferred work, or side issues spotted mid-task that need future tracking.',
-    '   - Always call `orch_record_wrapup` to persist the structured wrap-up in `orc` (and close any older domain follow-ups addressed in this task via `resolveFollowUpIds`), so future Sage tasks inherit the knowledge automatically. If workspace docs (`AGENTS.md`, ADRs, project docs) or discovered environment skills/tools should also be updated, include those writebacks explicitly inside the single-round confirmation bundle—never hardcode or assume absent external services.',
+    '   - Always call `orch_record_wrapup` to persist the structured wrap-up in `orc` (and close any older domain follow-ups addressed in this task via `resolveFollowUpIds`), so future Sage tasks inherit the knowledge automatically. **Always show the proposed wrap-up entries (`knowledgeAdded`, `knowledgeCorrected`, `lessonsLearned`, `followUps`) explicitly inside your wrap-up confirmation** so the user can review or clear them (`$task wrapup`). If workspace docs (`AGENTS.md`, ADRs, project docs) or discovered environment skills/tools should also be updated, include those writebacks explicitly inside the single-round confirmation bundle—never hardcode or assume absent external services.',
     ...(!isReadonlyResearchTask ? buildDeliveryWrapupProtocolLines() : []),
-    '- **Non-interactive CLI discipline (background & subtask turns)**: Background tasks and subtasks have NO human attached to a terminal even if an ACP runner allocates a PTY. Always pass explicit non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for every CLI command that could prompt for `[y/N]` confirmation, password, or pager.',
+    ...buildDangerousActionGuardLines(),
+    ...buildNonInteractiveCliDisciplineLines(),
   ];
 
   if (liveTaskId) {
@@ -2494,8 +2571,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         async execute(args) {
           try {
             const prefs = app.review.getPreferences();
-            const targetCwd =
-              typeof args['cwd'] === 'string' && args['cwd'].trim() ? args['cwd'].trim() : ctx.cwd;
+            const targetCwd = await resolveAuthorizedReviewCwd(ctx.cwd, args['cwd']);
             let gitInspection: Record<string, unknown> | null = null;
             let gitError: string | undefined;
             try {
@@ -2588,8 +2664,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               typeof args['engine'] === 'string' && args['engine'].trim()
                 ? parseReviewEngineStrict(args['engine'])
                 : undefined;
-            const targetCwd =
-              typeof args['cwd'] === 'string' && args['cwd'].trim() ? args['cwd'].trim() : ctx.cwd;
+            const targetCwd = await resolveAuthorizedReviewCwd(ctx.cwd, args['cwd']);
             const report = await app.review.runReview({
               domainSlug: ctx.domainSlug,
               cwd: targetCwd,
@@ -2717,7 +2792,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'tracking',
         name: 'orch_record_wrapup',
         description:
-          'Persist structured task wrap-up records (delivery summary, knowledge added, knowledge corrected, lessons learned, open gaps/follow-ups, and external sync notes) so knowledge and unresolved gaps compound across future tasks. Optionally resolve prior domain follow-ups handled during this task.',
+          'Persist structured task wrap-up records (delivery summary, knowledge added, knowledge corrected, lessons learned, open gaps/follow-ups, and external sync notes) so knowledge and unresolved gaps compound across future tasks. Always show the proposed wrap-up entries to the user during wrap-up confirmation. By default, followUps merge by id (preserving untouched existing entries); pass replaceFollowUps: true to replace the entire followUps list. Optionally resolve prior domain follow-ups handled during this task.',
         parameters: {
           type: 'object',
           properties: {
@@ -2757,6 +2832,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 },
                 required: ['title'],
               },
+            },
+            replaceFollowUps: {
+              type: 'boolean',
+              description:
+                'When true, replace the entire followUps array instead of merging by id (default false: merge by id and preserve untouched existing entries)',
             },
             externalSyncNotes: {
               type: 'array',
@@ -2801,6 +2881,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               ...(Array.isArray(args['followUps'])
                 ? { followUps: args['followUps'] as Partial<TaskWrapupFollowUp>[] }
                 : {}),
+              ...(args['replaceFollowUps'] === true ? { replaceFollowUps: true } : {}),
               ...(Array.isArray(args['externalSyncNotes'])
                 ? { externalSyncNotes: args['externalSyncNotes'].map(String) }
                 : {}),

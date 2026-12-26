@@ -58,6 +58,12 @@ export const CLI_EN = {
   'repl.approvalBanner': '[Approval Required]',
   'repl.approvalQuestion':
     '  Allow? [y] once / [a] allow kind in session / [n] deny (default n): ',
+  'repl.dangerBanner': '[⚠ HIGH-RISK ACTION]',
+  'repl.dangerDetail': '  Risk: {category} · {reason} · match: `{matched}`',
+  'repl.dangerQuestion':
+    '  Allow this high-risk action ONCE? [y] once / [n] deny (default n): ',
+  'repl.dangerAllowOnceNotice':
+    '  (High-risk action is approved once only — session allow-kind is disabled.)',
   'repl.noSubtasks': '(No subtasks yet — run $split)',
   'repl.help.secDomain': 'Domain & General Chat:',
   'repl.help.secTask': 'Task & Structured Planning:',
@@ -131,6 +137,10 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'repl.bannerHint': '直接自然对话，或输入 $help 查看任务、方案、子任务与代理命令，$exit 退出。',
   'repl.approvalBanner': '[需要权限审批]',
   'repl.approvalQuestion': '  是否允许？[y] 本次允许 / [a] 本会话同类允许 / [n] 拒绝（默认 n）：',
+  'repl.dangerBanner': '[⚠ 高危操作确认]',
+  'repl.dangerDetail': '  风险：{category} · {reason} · 匹配：`{matched}`',
+  'repl.dangerQuestion': '  仅本次放行该高危操作？[y] 本次允许 / [n] 拒绝（默认 n）：',
+  'repl.dangerAllowOnceNotice': '  （高危操作仅放行本次，不写入本会话同类白名单。）',
   'repl.noSubtasks': '（尚无子任务 — 运行 $split 拆分）',
   'repl.help.secDomain': '工作域与常规对话：',
   'repl.help.secTask': '任务与结构化规划：',

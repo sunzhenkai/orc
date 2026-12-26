@@ -3030,6 +3030,107 @@ export class SqliteStore {
     };
   }
 
+  private mergeWrapupFollowUps(
+    existing: readonly TaskWrapupFollowUp[],
+    incoming: readonly Partial<TaskWrapupFollowUp>[],
+    maxItems = 30,
+  ): TaskWrapupFollowUp[] {
+    const merged: TaskWrapupFollowUp[] = [...existing];
+    const usedIds = new Set(merged.map((f) => f.id));
+    let seq = 1;
+    for (const id of usedIds) {
+      const m = /^F-(\d+)$/u.exec(id);
+      if (m?.[1]) {
+        const parsed = Number.parseInt(m[1], 10);
+        if (Number.isFinite(parsed) && parsed >= seq) {
+          seq = parsed + 1;
+        }
+      }
+    }
+
+    for (const raw of incoming) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rawTitle = typeof raw.title === 'string' ? raw.title.replace(/\s+/gu, ' ').trim() : '';
+      if (!rawTitle) continue;
+      const title = rawTitle.length > 300 ? `${rawTitle.slice(0, 299)}…` : rawTitle;
+      const explicitId =
+        typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 32) : undefined;
+      const existingIdx = explicitId ? merged.findIndex((f) => f.id === explicitId) : -1;
+      const prev = existingIdx >= 0 ? merged[existingIdx] : undefined;
+
+      const rawCat =
+        typeof raw.category === 'string' ? raw.category.trim().toLowerCase() : undefined;
+      const category: WrapupFollowUpCategory =
+        rawCat && (WRAPUP_FOLLOWUP_CATEGORIES as readonly string[]).includes(rawCat)
+          ? (rawCat as WrapupFollowUpCategory)
+          : prev?.category ?? 'followup';
+
+      const rawStatus =
+        typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : undefined;
+      const status: WrapupFollowUpStatus =
+        rawStatus && (WRAPUP_FOLLOWUP_STATUSES as readonly string[]).includes(rawStatus)
+          ? (rawStatus as WrapupFollowUpStatus)
+          : prev?.status ?? 'open';
+
+      const rawPrio =
+        typeof raw.priority === 'string' ? raw.priority.trim().toLowerCase() : undefined;
+      const priority: WrapupFollowUpPriority | undefined =
+        rawPrio !== undefined
+          ? (WRAPUP_FOLLOWUP_PRIORITIES as readonly string[]).includes(rawPrio)
+            ? (rawPrio as WrapupFollowUpPriority)
+            : undefined
+          : prev?.priority;
+
+      const linkedTaskCode =
+        typeof raw.linkedTaskCode === 'string'
+          ? raw.linkedTaskCode.trim().slice(0, 32) || undefined
+          : prev?.linkedTaskCode;
+
+      const note =
+        typeof raw.note === 'string'
+          ? (() => {
+              const cleaned = raw.note.replace(/\s+/gu, ' ').trim();
+              if (!cleaned) return undefined;
+              return cleaned.length > 400 ? `${cleaned.slice(0, 399)}…` : cleaned;
+            })()
+          : prev?.note;
+
+      if (existingIdx >= 0 && explicitId) {
+        merged[existingIdx] = {
+          id: explicitId,
+          title,
+          category,
+          ...(priority ? { priority } : {}),
+          status,
+          ...(linkedTaskCode ? { linkedTaskCode } : {}),
+          ...(note ? { note } : {}),
+        };
+        continue;
+      }
+
+      if (merged.length >= maxItems) break;
+
+      let id = explicitId ?? `F-${seq}`;
+      while (usedIds.has(id)) {
+        seq += 1;
+        id = `F-${seq}`;
+      }
+      usedIds.add(id);
+      if (id === `F-${seq}`) seq += 1;
+
+      merged.push({
+        id,
+        title,
+        category,
+        ...(priority ? { priority } : {}),
+        status,
+        ...(linkedTaskCode ? { linkedTaskCode } : {}),
+        ...(note ? { note } : {}),
+      });
+    }
+    return merged.slice(0, maxItems);
+  }
+
   upsertTaskWrapup(input: UpsertTaskWrapupInput): TaskWrapupRecord {
     const existing = this.getTaskWrapup(input.taskId);
     const now = nowIso();
@@ -3055,7 +3156,9 @@ export class SqliteStore {
         : existing?.lessonsLearned ?? [];
     const followUps =
       input.followUps !== undefined
-        ? this.normalizeWrapupFollowUps(input.followUps)
+        ? input.replaceFollowUps
+          ? this.normalizeWrapupFollowUps(input.followUps)
+          : this.mergeWrapupFollowUps(existing?.followUps ?? [], input.followUps)
         : existing?.followUps ?? [];
     const externalSyncNotes =
       input.externalSyncNotes !== undefined
@@ -3122,6 +3225,11 @@ export class SqliteStore {
       `)
       .get(taskId) as Record<string, unknown> | undefined;
     return row ? this.mapTaskWrapup(row) : undefined;
+  }
+
+  deleteTaskWrapup(taskId: string): boolean {
+    const res = this.db.prepare('DELETE FROM task_wrapups WHERE task_id = ?').run(taskId);
+    return res.changes > 0;
   }
 
   listDomainTaskWrapups(

@@ -235,7 +235,7 @@ export async function formatOrcConfigSummary(
     : 'not a git repo';
 
   const lines: string[] = [
-    `Preferences: mode=${prefs.workMode}  permission=${prefs.permissionMode}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  autoTrack=${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}  sidebar=${prefs.showTaskSidebar ? 'on' : 'off'}`,
+    `Preferences: mode=${prefs.workMode}  permission=${prefs.permissionMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  autoTrack=${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}  sidebar=${prefs.showTaskSidebar ? 'on' : 'off'}`,
     `Harness: default=${settings.defaultKind}  activeProvider=${app.agents.getActiveProviderId() ?? '-'}  acpDefault=${settings.acp.defaultAgentId ?? '-'}  acpReadonlyOnly=${settings.acp.defaults.readonlyOnly ? 'yes' : 'no'}`,
     `Providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
     `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
@@ -381,7 +381,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               preferences: {
                 type: 'object',
                 description:
-                  'UI & runtime preferences patch: { workMode, permissionMode, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, autoTrackOrchestratorTasks, showTaskSidebar, llmHarnessKind }',
+                  'UI & runtime preferences patch: { workMode, permissionMode, dangerGuard, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, autoTrackOrchestratorTasks, showTaskSidebar, llmHarnessKind }',
               },
               defaultHarness: {
                 type: 'string',
@@ -456,6 +456,9 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 if (prefsArg['permissionMode'] !== undefined) {
                   (patch as Record<string, unknown>)['permissionMode'] =
                     parsePermissionModeStrict(String(prefsArg['permissionMode']));
+                }
+                if (typeof prefsArg['dangerGuard'] === 'boolean') {
+                  (patch as Record<string, unknown>)['dangerGuard'] = prefsArg['dangerGuard'];
                 }
                 if (prefsArg['reasoningEffort'] !== undefined) {
                   (patch as Record<string, unknown>)['reasoningEffort'] =

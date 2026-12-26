@@ -49,6 +49,7 @@ export interface SendMessageOptions {
   readonly displayInput?: string;
   readonly overrideBinding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
+  readonly dangerGuard?: boolean;
   readonly reasoningEffort?: ReasoningEffort;
   readonly outputMode?: OutputMode;
   readonly disableOutputMode?: boolean;
@@ -309,6 +310,13 @@ export class ChatService {
     return normalizePermissionMode(raw?.permissionMode) ?? DEFAULT_UI_PREFERENCES.permissionMode;
   }
 
+  private resolveDangerGuard(): boolean {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return typeof raw?.dangerGuard === 'boolean'
+      ? raw.dangerGuard
+      : DEFAULT_UI_PREFERENCES.dangerGuard;
+  }
+
   async sendMessage(options: SendMessageOptions): Promise<SendMessageResult> {
     const session = this.getSession(options.sessionId);
     const domain = this.store.getDomainById(session.domainId);
@@ -514,6 +522,21 @@ export class ChatService {
         }
       : undefined;
 
+    const requireWriteApproval = isTaskDrivingMode
+      ? () => {
+          const liveId = turnTracker?.getActiveTaskId() ?? resolvedTaskId;
+          if (!liveId) return false;
+          const liveTask = this.store.getTaskById(liveId);
+          if (!liveTask) return false;
+          return (
+            liveTask.policy.workflow === 'sage' &&
+            (liveTask.status === 'exploring' || liveTask.status === 'draft')
+          );
+        }
+      : undefined;
+
+    const effectiveDangerGuard = options.dangerGuard ?? this.resolveDangerGuard();
+
     const currentPhaseGate = resolveLiveTaskPhaseGate();
     const previousAcpPhaseGate = this.lastAppliedPhaseGateBySession.get(session.id);
     const acpPhaseGateDirective = isContinuingAcpSession
@@ -562,6 +585,8 @@ export class ChatService {
             }
           : {}),
         ...(isWorkspaceReadOnly ? { isWorkspaceReadOnly } : {}),
+        dangerGuard: effectiveDangerGuard,
+        ...(requireWriteApproval ? { requireWriteApproval } : {}),
         ...(options.mcpServers && options.mcpServers.length > 0
           ? { mcpServers: options.mcpServers }
           : {}),
