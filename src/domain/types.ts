@@ -16,6 +16,7 @@ import type {
   TaskVerificationMode,
   TaskWorkflow,
 } from './task-state-machine.js';
+import type { TaskWorktreeInfo } from './worktree.js';
 
 export type { OutputMode } from './output-mode.js';
 export {
@@ -134,6 +135,22 @@ export {
   type DangerousActionAssessment,
   type DangerousActionCategory,
 } from './dangerous-actions.js';
+export {
+  buildTaskWorktreeNames,
+  buildWorktreePolicyLines,
+  formatWorktreeShortBadge,
+  isTaskWorktreeStatus,
+  normalizeStoredTaskWorktree,
+  parseWorktreeEnvFlag,
+  sanitizeCustomBranchName,
+  shouldAutoProvisionWorktree,
+  slugifyWorktreeSegment,
+  TASK_WORKTREE_STATUSES,
+  type TaskWorktreeInfo,
+  type TaskWorktreeNamePair,
+  type TaskWorktreeStatus,
+  type WorktreeDirectiveOptions,
+} from './worktree.js';
 export {
   assessInTurnEscalation,
   assessOrchestratorInput,
@@ -263,6 +280,7 @@ export interface UiPreferences {
   readonly reasoningEffort: ReasoningEffort;
   readonly permissionMode: PermissionMode;
   readonly dangerGuard: boolean;
+  readonly useWorktree: boolean;
   readonly outputMode: OutputMode;
   readonly language: LanguagePreference;
   readonly injectWorkspaceContext: boolean;
@@ -279,6 +297,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   reasoningEffort: 'medium',
   permissionMode: 'ask',
   dangerGuard: true,
+  useWorktree: true,
   outputMode: 'standard',
   language: 'auto',
   injectWorkspaceContext: true,
@@ -414,6 +433,7 @@ export interface Task {
   readonly routeReason?: string;
   readonly verificationSummary?: string;
   readonly cwd: string;
+  readonly worktree?: TaskWorktreeInfo;
   readonly originSessionId?: string;
   readonly orchestratorSessionId: string;
   readonly activePlanVersion: number | null;

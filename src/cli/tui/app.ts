@@ -43,6 +43,12 @@ import {
   ReviewEmptyScopeError,
 } from '../../app/review-service.js';
 import {
+  formatDomainWorktreesReport,
+  formatTaskWorktreeLine,
+  formatWorktreeInspectionReport,
+  parseWorktreeSlashArgs,
+} from '../../app/worktree-service.js';
+import {
   composeQuickReplySubmission,
   formatQuickActionsCompact,
   parseQuickActionSelectionSpec,
@@ -523,6 +529,10 @@ export function classifyBusySubmission(
         command: '$assign',
         reason: 'Interactive subtask/agent picker is unavailable while busy; pass $assign <key> <spec>.',
       };
+    }
+
+    case 'worktree': {
+      return { kind: 'immediate', affectsNextTurn: true };
     }
 
     case 'orc': {
@@ -3366,8 +3376,9 @@ export class OrcTuiController {
       } else {
         this.notifiedStuckAlertKeyByTaskId.delete(ev.taskId);
       }
-      if (this.activeTask?.id === ev.taskId && !this.attachedSubtask) {
-        if (!this.feed.hasAttachedLiveStream(ev.view.stream)) {
+      if (this.activeTask?.id === ev.taskId) {
+        this.activeTask = this.app.store.getTaskById(ev.taskId) ?? this.activeTask;
+        if (!this.attachedSubtask && !this.feed.hasAttachedLiveStream(ev.view.stream)) {
           this.loadActiveSessionHistory();
         }
       }
@@ -5891,10 +5902,12 @@ export class OrcTuiController {
       this.activeTask = ov.task;
     }
     const openFollowUps = wrapup ? wrapup.followUps.filter((f) => f.status === 'open') : [];
+    const wtLine = formatTaskWorktreeLine(ov.task.worktree);
     const lines = [
       `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}${ov.task.policy.workflow === 'sage' ? '  |  Workflow: sage' : ''}  |  Permission: ${ov.task.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
       `Status: ${ov.task.status}${ov.task.archivedAt ? ` (archived ${ov.task.archivedAt})` : ''}  |  Next: ${ov.allowedNextStatuses.join(', ') || '(none)'}`,
       `CWD: ${ov.task.cwd}`,
+      ...(wtLine ? [`Worktree: ${wtLine}`] : []),
       `Problem: ${ov.task.problem}`,
       ...(ov.task.routeReason ? [`Route: ${ov.task.routeReason}`] : []),
       ...(ov.task.verificationSummary ? [`Verification: ${ov.task.verificationSummary}`] : []),
@@ -7981,6 +7994,8 @@ export class OrcTuiController {
     opts: {
       readonly taskRef?: string;
       readonly cwd?: string;
+      readonly useWorktree?: boolean;
+      readonly baseRef?: string;
       readonly title?: string;
       readonly problem?: string;
       readonly preset?: TaskPreset;
@@ -7996,7 +8011,13 @@ export class OrcTuiController {
       };
     } = {},
   ): Promise<void> {
-    const effectiveCwd = opts.cwd ?? this.currentCwd();
+    const deckWorkspaceCwd =
+      this.conversationMode === 'sage'
+        ? this.sageSession.cwd
+        : this.conversationMode === 'orchestrator'
+          ? this.orchestratorSession.cwd
+          : this.chatSession.cwd;
+    const effectiveCwd = opts.cwd ?? (opts.taskRef ? this.currentCwd() : deckWorkspaceCwd);
     const atRes = await this.app.workspace.resolveAtReferences(effectiveCwd, userInput);
     for (const w of atRes.warnings) {
       this.feed.addNotice('warn', w);
@@ -8063,6 +8084,8 @@ export class OrcTuiController {
       ...(opts.title ? { title: opts.title } : opts.assessment ? { title: opts.assessment.suggestedTitle } : {}),
       ...(opts.problem ? { problem: opts.problem } : { problem: userInput }),
       cwd: effectiveCwd,
+      ...(opts.useWorktree !== undefined ? { useWorktree: opts.useWorktree } : {}),
+      ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
       ...(opts.preset ? { preset: opts.preset } : {}),
       ...(effectiveWorkflow ? { workflow: effectiveWorkflow } : {}),
       ...(opts.tier
@@ -9523,6 +9546,7 @@ export class OrcTuiController {
             preset,
             title: parsed.title,
             problem: parsed.problem,
+            ...(parsed.useWorktree !== undefined ? { useWorktree: parsed.useWorktree } : {}),
             commandText: trimmed,
             autoCreated: false,
           });
@@ -9578,6 +9602,140 @@ export class OrcTuiController {
           }
           this.feed.addNotice('info', t('tui.app.helpTitle'), bodyLines.join('\n'));
           this.refreshUi();
+          return;
+        }
+
+        case 'worktree': {
+          const parsedWt = parseWorktreeSlashArgs(rest);
+          if (parsedWt.action === 'usage') {
+            this.feed.addNotice(
+              'warn',
+              parsedWt.error ??
+                'Usage: $worktree [status [task] | list | create [task] [--base <ref>] | clean [task] [--keep-branch] [--force] | prune | on | off]',
+            );
+            this.refreshUi();
+            return;
+          }
+          if (parsedWt.action === 'mode') {
+            this.app.worktrees.setPreferenceEnabled(parsedWt.enabled);
+            const effective = this.app.worktrees.isAutoWorktreeEnabled();
+            const envOv = this.app.worktrees.getEnvOverride();
+            this.feed.addNotice(
+              'ok',
+              `Default auto-worktree: ${parsedWt.enabled ? 'on' : 'off'}${envOv !== undefined ? ` (effective: ${effective ? 'on' : 'off'} via ORC_WORKTREE)` : ''}`,
+            );
+            this.refreshUi();
+            return;
+          }
+          if (parsedWt.action === 'list') {
+            const overview = await this.app.worktrees.listDomainWorktrees({
+              domainSlug: this.domain.slug,
+              cwd: this.currentCwd(),
+            });
+            this.feed.addNotice('info', 'Worktrees', formatDomainWorktreesReport(overview));
+            this.refreshUi();
+            return;
+          }
+          if (parsedWt.action === 'prune') {
+            const res = await this.app.worktrees.prune(this.currentCwd(), this.domain.slug);
+            this.feed.addNotice(
+              res.ok ? 'ok' : 'warn',
+              `${res.message}${res.reconciledTaskCodes.length > 0 ? ` (reconciled: ${res.reconciledTaskCodes.join(', ')})` : ''}`,
+            );
+            this.refreshUi();
+            return;
+          }
+          if (parsedWt.action === 'status') {
+            const targetRef = parsedWt.taskRef ?? this.activeTask?.id;
+            if (!targetRef) {
+              const overview = await this.app.worktrees.listDomainWorktrees({
+                domainSlug: this.domain.slug,
+                cwd: this.currentCwd(),
+              });
+              this.feed.addNotice('info', 'Worktrees', formatDomainWorktreesReport(overview));
+              this.refreshUi();
+              return;
+            }
+            const target = this.app.planner.resolveTaskOrThrow(targetRef, {
+              domainSlug: this.domain.slug,
+              archived: 'all',
+            });
+            const inspected = await this.app.worktrees.inspectTaskWorktree(target.id);
+            if (this.activeTask?.id === inspected.task.id) {
+              this.activeTask = inspected.task;
+            }
+            this.feed.addNotice(
+              'info',
+              `Worktree · ${inspected.task.code}`,
+              formatWorktreeInspectionReport(inspected),
+            );
+            this.refreshUi();
+            return;
+          }
+          if (parsedWt.action === 'create') {
+            const targetRef = parsedWt.taskRef ?? this.activeTask?.id;
+            if (!targetRef) {
+              this.feed.addNotice(
+                'warn',
+                'Select an active task or pass a task code: $worktree create <taskCode> [--base <ref>]',
+              );
+              this.refreshUi();
+              return;
+            }
+            const target = this.app.planner.resolveTaskOrThrow(targetRef, {
+              domainSlug: this.domain.slug,
+            });
+            const res = await this.app.worktrees.ensureTaskWorktree(target.id, {
+              useWorktree: true,
+              recreateIfCleaned: true,
+              ...(parsedWt.baseRef ? { baseRef: parsedWt.baseRef } : {}),
+              ...(parsedWt.targetRepoCwd ? { targetRepoCwd: parsedWt.targetRepoCwd } : {}),
+              ...(parsedWt.branchName ? { branchName: parsedWt.branchName } : {}),
+            });
+            if (this.activeTask?.id === res.task.id) {
+              this.activeTask = res.task;
+            }
+            if (res.worktree && (res.status === 'created' || res.status === 'reused')) {
+              this.feed.addNotice(
+                'ok',
+                `${res.status === 'created' ? 'Created' : 'Reused'} worktree for ${res.task.code}`,
+                formatTaskWorktreeLine(res.worktree),
+              );
+            } else {
+              this.feed.addNotice(
+                'warn',
+                `Worktree ${res.status} for ${res.task.code}`,
+                res.reason,
+              );
+            }
+            this.refreshUi();
+            return;
+          }
+          if (parsedWt.action === 'clean') {
+            const targetRef = parsedWt.taskRef ?? this.activeTask?.id;
+            if (!targetRef) {
+              this.feed.addNotice(
+                'warn',
+                'Select an active task or pass a task code: $worktree clean <taskCode> [--keep-branch] [--force]',
+              );
+              this.refreshUi();
+              return;
+            }
+            const target = this.app.planner.resolveTaskOrThrow(targetRef, {
+              domainSlug: this.domain.slug,
+              archived: 'all',
+            });
+            const res = await this.app.worktrees.cleanupTaskWorktree(target.id, {
+              deleteBranch: parsedWt.deleteBranch,
+              force: parsedWt.force,
+            });
+            if (this.activeTask?.id === res.task.id) {
+              this.activeTask = res.task;
+            }
+            this.feed.addNotice(res.result.ok ? 'ok' : 'err', res.result.message);
+            this.refreshUi();
+            return;
+          }
           return;
         }
 
@@ -10466,6 +10624,12 @@ export class OrcTuiController {
             permissionMode: this.permissionMode,
             ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
           });
+          const wtRes = await this.app.worktrees
+            .ensureTaskWorktree(this.activeTask.id)
+            .catch(() => undefined);
+          if (wtRes?.task) {
+            this.activeTask = wtRes.task;
+          }
           this.attachedSubtask = undefined;
           this.conversationMode = 'orchestrator';
           this.taskReturnMode = 'orchestrator';
@@ -10475,10 +10639,11 @@ export class OrcTuiController {
             this.activeTask.id,
           );
           this.activeFeedSessionId = this.currentSessionId();
+          const wtLine = formatTaskWorktreeLine(this.activeTask.worktree);
           this.feed.addNotice(
             'ok',
             `Promoted chat → Task ${this.activeTask.code}: ${this.activeTask.title}`,
-            'Switched to Orchestrator mode. Converse naturally or run $plan.',
+            `${wtLine ? `Worktree: ${wtLine}\n` : ''}Switched to Orchestrator mode. Converse naturally or run $plan.`,
           );
           this.refreshUi();
           return;
@@ -11006,6 +11171,8 @@ export class OrcTuiController {
             let body = rest.slice(3).trim();
             let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
             let preset: TaskPreset | undefined;
+            let useWorktree: boolean | undefined;
+            let baseRef: string | undefined;
             while (true) {
               const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
               if (tierFlagMatch?.[1]) {
@@ -11019,12 +11186,24 @@ export class OrcTuiController {
                 body = body.slice(presetFlagMatch[0].length).trim();
                 continue;
               }
+              const wtFlagMatch = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(body);
+              if (wtFlagMatch?.[1]) {
+                useWorktree = wtFlagMatch[1] === '--worktree';
+                body = body.slice(wtFlagMatch[0].length).trim();
+                continue;
+              }
+              const baseFlagMatch = /^--base\s+(\S+)\s+/u.exec(body);
+              if (baseFlagMatch?.[1]) {
+                baseRef = baseFlagMatch[1];
+                body = body.slice(baseFlagMatch[0].length).trim();
+                continue;
+              }
               break;
             }
             if (!body) {
               this.feed.addNotice(
                 'warn',
-                'Usage: $task bg [--preset ship|shape|fix|epic|research] [--tier simple|medium|complex] <title> [:: <problem>]',
+                'Usage: $task bg [--preset ship|shape|fix|epic|research] [--tier simple|medium|complex] [--no-worktree|--worktree] [--base <ref>] <title> [:: <problem>]',
               );
               this.refreshUi();
               return;
@@ -11042,6 +11221,8 @@ export class OrcTuiController {
               commandText: trimmed,
               ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
+              ...(useWorktree !== undefined ? { useWorktree } : {}),
+              ...(baseRef ? { baseRef } : {}),
               autoCreated: false,
             });
             return;
@@ -11049,6 +11230,8 @@ export class OrcTuiController {
             let body = rest.slice(4).trim();
             let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
             let preset: TaskPreset | undefined;
+            let useWorktree: boolean | undefined;
+            let baseRef: string | undefined;
             while (true) {
               const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
               if (tierFlagMatch?.[1]) {
@@ -11060,6 +11243,18 @@ export class OrcTuiController {
               if (presetFlagMatch?.[1]) {
                 preset = parseTaskPresetStrict(presetFlagMatch[1]);
                 body = body.slice(presetFlagMatch[0].length).trim();
+                continue;
+              }
+              const wtFlagMatch = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(body);
+              if (wtFlagMatch?.[1]) {
+                useWorktree = wtFlagMatch[1] === '--worktree';
+                body = body.slice(wtFlagMatch[0].length).trim();
+                continue;
+              }
+              const baseFlagMatch = /^--base\s+(\S+)\s+/u.exec(body);
+              if (baseFlagMatch?.[1]) {
+                baseRef = baseFlagMatch[1];
+                body = body.slice(baseFlagMatch[0].length).trim();
                 continue;
               }
               break;
@@ -11079,23 +11274,36 @@ export class OrcTuiController {
               problem,
               ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
+              ...(useWorktree !== undefined ? { useWorktree } : {}),
               ...(createInSage ? { policy: { workflow: 'sage', requireExplore: true } } : {}),
               permissionMode: this.permissionMode,
               ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
               ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
             });
+            const wtRes = await this.app.worktrees
+              .ensureTaskWorktree(this.activeTask.id, {
+                ...(useWorktree !== undefined ? { useWorktree } : {}),
+                ...(baseRef ? { baseRef } : {}),
+              })
+              .catch(() => undefined);
+            if (wtRes?.task) {
+              this.activeTask = wtRes.task;
+            }
             this.attachedSubtask = undefined;
             const createdMode: ConversationMode = this.modeForTask(this.activeTask);
             this.conversationMode = createdMode;
             this.app.updateUiPreferences({ workMode: createdMode });
             this.bindDeckSessionTask(createdMode, this.activeTask.id);
             this.loadActiveSessionHistory();
+            const wtLine = formatTaskWorktreeLine(this.activeTask.worktree);
             this.feed.addNotice(
               'ok',
               `Created task ${this.activeTask.code} [${this.activeTask.tier} · ${formatTaskPolicyCompact(this.activeTask.policy)}]: ${this.activeTask.title}`,
-              createdMode === 'sage'
-                ? 'Active in Sage mode. Start conversing for thorough reconnaissance, intent alignment & full wrap-up.'
-                : 'Switched to Orchestrator mode. Converse naturally, run $plan, or adjust via $task policy.',
+              `${wtLine ? `Worktree: ${wtLine}\n` : ''}${
+                createdMode === 'sage'
+                  ? 'Active in Sage mode. Start conversing for thorough reconnaissance, intent alignment & full wrap-up.'
+                  : 'Switched to Orchestrator mode. Converse naturally, run $plan, or adjust via $task policy.'
+              }`,
             );
           } else {
             this.feed.addNotice(

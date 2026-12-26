@@ -31,6 +31,7 @@ import {
   buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
   buildNonInteractiveCliDisciplineLines,
+  buildWorktreePolicyLines,
   formatBinding,
   formatTaskPolicyCompact,
   parseBindingSpec,
@@ -193,6 +194,10 @@ function buildOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): string {
     '  3. For `executionMode=dag`, split into subtasks (`orch_set_subtasks`), assign roles (`role:explorer`, `role:oracle`, `role:designer`, `role:fixer`) or explicit `harness:id@model` (`orch_assign_worker`), and run (`orch_run_task` / `orch_run_subtask`). For `executionMode=direct`, execute or delegate directly without unnecessary DAG splitting.',
     '  4. Advance lifecycle explicitly (`orch_transition_task`) and close verified work via `orch_complete_task` (strict verification requires concrete `verificationSummary`). **Always persist breakpoints** (`orch_save_checkpoint`) at major milestones.',
     ...(!isReadonlyResearchTask ? buildDeliveryWrapupProtocolLines() : []),
+    ...buildWorktreePolicyLines({
+      ...(liveTask ? { task: liveTask } : {}),
+      autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
+    }),
     ...buildDangerousActionGuardLines(),
     '- Ask the user only for real decisions, tradeoffs, formal plan approval, or risky/irreversible actions.',
     ...buildNonInteractiveCliDisciplineLines(),
@@ -271,6 +276,10 @@ function buildSagePrompt(app: OrcApp, ctx: AgentPluginContext): string {
     '     - **Open Gaps / Follow-ups**: remaining edge cases, deferred work, or side issues spotted mid-task that need future tracking.',
     '   - Always call `orch_record_wrapup` to persist the structured wrap-up in `orc` (and close any older domain follow-ups addressed in this task via `resolveFollowUpIds`), so future Sage tasks inherit the knowledge automatically. **Always show the proposed wrap-up entries (`knowledgeAdded`, `knowledgeCorrected`, `lessonsLearned`, `followUps`) explicitly inside your wrap-up confirmation** so the user can review or clear them (`$task wrapup`). If workspace docs (`AGENTS.md`, ADRs, project docs) or discovered environment skills/tools should also be updated, include those writebacks explicitly inside the single-round confirmation bundle—never hardcode or assume absent external services.',
     ...(!isReadonlyResearchTask ? buildDeliveryWrapupProtocolLines() : []),
+    ...buildWorktreePolicyLines({
+      ...(liveTask ? { task: liveTask } : {}),
+      autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
+    }),
     ...buildDangerousActionGuardLines(),
     ...buildNonInteractiveCliDisciplineLines(),
   ];
@@ -355,6 +364,16 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               policy: t.policy,
               ...(t.permissionMode ? { permissionMode: t.permissionMode } : {}),
               ...(t.archivedAt ? { archivedAt: t.archivedAt } : {}),
+              ...(t.worktree
+                ? {
+                    worktree: {
+                      branch: t.worktree.branch,
+                      path: t.worktree.worktreePath,
+                      baseBranch: t.worktree.baseBranch,
+                      status: t.worktree.status,
+                    },
+                  }
+                : {}),
               autoCreated: t.autoCreated,
               activePlanVersion: t.activePlanVersion,
               subtasks: { completed: done, total: subs.length },
@@ -510,10 +529,19 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             criterion: { type: 'string', description: 'Concrete checkable acceptance criterion' },
             confirmedIntent: { type: 'string', description: 'Aligned user intent summary' },
             cwd: { type: 'string', description: 'Optional working directory override' },
+            useWorktree: {
+              type: 'boolean',
+              description:
+                'Whether to isolate this task in a dedicated Git worktree (defaults to orc worktree setting, true for non-readonly Git tasks)',
+            },
+            baseRef: {
+              type: 'string',
+              description: 'Optional Git base ref for the new worktree (defaults to HEAD)',
+            },
           },
           required: ['title', 'problem'],
         },
-        execute(args) {
+        async execute(args) {
           try {
             const title = typeof args['title'] === 'string' ? args['title'].trim() : '';
             const problem = typeof args['problem'] === 'string' ? args['problem'].trim() : '';
@@ -533,6 +561,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             const tier =
               typeof args['tier'] === 'string' && args['tier'].trim()
                 ? parseTaskTierStrict(args['tier'])
+                : undefined;
+            const useWorktree =
+              typeof args['useWorktree'] === 'boolean' ? args['useWorktree'] : undefined;
+            const baseRef =
+              typeof args['baseRef'] === 'string' && args['baseRef'].trim()
+                ? args['baseRef'].trim()
                 : undefined;
             const policyPatch = {
               ...(typeof args['planMode'] === 'string' && args['planMode'].trim()
@@ -555,19 +589,29 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 : {}),
             };
             const hasPolicyPatch = Object.keys(policyPatch).length > 0;
-            const task = app.planner.createTask({
+            let task = app.planner.createTask({
               domainSlug: ctx.domainSlug,
               title,
               problem,
               ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
               ...(hasPolicyPatch ? { policy: policyPatch } : {}),
+              ...(useWorktree !== undefined ? { useWorktree } : {}),
               permissionMode: ctx.permissionMode,
               ...(typeof args['routeReason'] === 'string' && args['routeReason'].trim()
                 ? { routeReason: args['routeReason'].trim() }
                 : {}),
               cwd: typeof args['cwd'] === 'string' && args['cwd'].trim() ? args['cwd'].trim() : ctx.cwd,
             });
+            const wtOutcome = await app.worktrees
+              .ensureTaskWorktree(task.id, {
+                ...(useWorktree !== undefined ? { useWorktree } : {}),
+                ...(baseRef ? { baseRef } : {}),
+              })
+              .catch(() => undefined);
+            if (wtOutcome?.task) {
+              task = wtOutcome.task;
+            }
             const chk = app.checkpoints.saveCheckpoint(task.id, {
               stage: 'intent',
               ...(typeof args['confirmedIntent'] === 'string'
@@ -591,6 +635,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 {
                   ok: true,
                   task,
+                  ...(wtOutcome
+                    ? {
+                        worktreeStatus: wtOutcome.status,
+                        ...(wtOutcome.reason ? { worktreeReason: wtOutcome.reason } : {}),
+                      }
+                    : {}),
                   allowedNextStatuses: app.planner.getAllowedNextStatuses(task.id),
                   checkpoint: chk,
                 },
@@ -888,9 +938,14 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                   touchedSet.add(p);
                 }
               }
+              const extraRepoRoots =
+                targetTask.worktree?.status === 'active'
+                  ? [targetTask.worktree.worktreePath]
+                  : undefined;
               const delivery = await inspectGitDeliveryState({
                 touchedPaths: [...touchedSet],
                 cwd: targetTask.cwd,
+                ...(extraRepoRoots ? { extraRepoRoots } : {}),
               });
               if (delivery.hasPendingDelivery) {
                 let gatedTask = targetTask;
@@ -1749,6 +1804,15 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               description: 'Optional initial preset tier: simple | medium | complex',
             },
             cwd: { type: 'string', description: 'Optional working directory override' },
+            useWorktree: {
+              type: 'boolean',
+              description:
+                'Whether to isolate the task in a Git worktree (defaults to orc worktree setting, true for non-readonly Git tasks)',
+            },
+            baseRef: {
+              type: 'string',
+              description: 'Optional Git base ref for the worktree (defaults to HEAD)',
+            },
           },
           required: ['prompt'],
         },
@@ -1782,6 +1846,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 : undefined;
             const cwd =
               typeof args['cwd'] === 'string' && args['cwd'].trim() ? args['cwd'].trim() : ctx.cwd;
+            const useWorktree =
+              typeof args['useWorktree'] === 'boolean' ? args['useWorktree'] : undefined;
+            const baseRef =
+              typeof args['baseRef'] === 'string' && args['baseRef'].trim()
+                ? args['baseRef'].trim()
+                : undefined;
             const handle = app.backgroundTasks.dispatchTaskTurn({
               ...(taskRef ? { taskRef } : {}),
               domainSlug: ctx.domainSlug,
@@ -1790,6 +1860,8 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               input: prompt,
               displayInput: prompt,
               cwd,
+              ...(useWorktree !== undefined ? { useWorktree } : {}),
+              ...(baseRef ? { baseRef } : {}),
               ...(preset ? { preset } : {}),
               ...(workflow ? { workflow } : {}),
               ...(tier ? { tier } : {}),
@@ -2991,6 +3063,191 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         },
       };
 
+      const worktreeStatusTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_worktree_status',
+        description:
+          'Inspect Git worktree status for a specific task (path, branch, base, dirty/untracked/unmerged counts) or list all worktrees in the current domain and repository.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: {
+              type: 'string',
+              description: 'Optional task code/id to inspect; omit to inspect active task or list domain/repo worktrees',
+            },
+            listAll: {
+              type: 'boolean',
+              description: 'Set true to list all repository and domain task worktrees',
+            },
+          },
+        },
+        async execute(args) {
+          try {
+            if (args['listAll'] === true) {
+              const overview = await app.worktrees.listDomainWorktrees({
+                domainSlug: ctx.domainSlug,
+                cwd: ctx.cwd,
+              });
+              return { content: JSON.stringify({ ok: true, ...overview }, null, 2), isError: false };
+            }
+            const explicitRef =
+              typeof args['taskRef'] === 'string' && args['taskRef'].trim()
+                ? args['taskRef'].trim()
+                : undefined;
+            const activeRef = explicitRef ?? ctx.getActiveTaskCode?.() ?? ctx.taskCode ?? resolveLiveTaskId(ctx);
+            if (!activeRef) {
+              const overview = await app.worktrees.listDomainWorktrees({
+                domainSlug: ctx.domainSlug,
+                cwd: ctx.cwd,
+              });
+              return { content: JSON.stringify({ ok: true, ...overview }, null, 2), isError: false };
+            }
+            const inspected = await app.worktrees.inspectTaskWorktree(activeRef);
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
+                  taskCode: inspected.task.code,
+                  cwd: inspected.task.cwd,
+                  worktree: inspected.worktree ?? null,
+                  live: inspected.live ?? null,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const prepareWorktreeTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'orchestrator_plan',
+        name: 'orch_prepare_worktree',
+        description:
+          'Create or reuse an isolated Git worktree (under `.worktrees/`) for a task and bind task/session cwd to it. Pass `targetRepoCwd` when working inside a multi-repo workspace targeting a sub-repository.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: { type: 'string', description: 'Optional task code/id (defaults to active task)' },
+            targetRepoCwd: {
+              type: 'string',
+              description: 'Optional path to the target Git repository (useful in multi-repo workspaces)',
+            },
+            baseRef: { type: 'string', description: 'Optional base Git ref (defaults to HEAD)' },
+            branchName: { type: 'string', description: 'Optional custom task branch name' },
+          },
+        },
+        async execute(args) {
+          if (ctx.permissionMode === 'readonly') {
+            return {
+              content: 'Blocked orch_prepare_worktree in readonly permission mode.',
+              isError: true,
+            };
+          }
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const task = app.planner.getTask(ref);
+            if (task.policy.phaseGate === 'readonly_only') {
+              return {
+                content: `Task '${task.code}' is locked read-only (phaseGate=readonly_only). Unlock via orch_update_task_policy before preparing a worktree.`,
+                isError: true,
+              };
+            }
+            const res = await app.worktrees.ensureTaskWorktree(task.id, {
+              useWorktree: true,
+              recreateIfCleaned: true,
+              ...(typeof args['targetRepoCwd'] === 'string' && args['targetRepoCwd'].trim()
+                ? { targetRepoCwd: args['targetRepoCwd'].trim() }
+                : {}),
+              ...(typeof args['baseRef'] === 'string' && args['baseRef'].trim()
+                ? { baseRef: args['baseRef'].trim() }
+                : {}),
+              ...(typeof args['branchName'] === 'string' && args['branchName'].trim()
+                ? { branchName: args['branchName'].trim() }
+                : {}),
+            });
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: res.status === 'created' || res.status === 'reused',
+                  status: res.status,
+                  ...(res.reason ? { reason: res.reason } : {}),
+                  taskCode: res.task.code,
+                  cwd: res.task.cwd,
+                  worktree: res.worktree ?? null,
+                },
+                null,
+                2,
+              ),
+              isError: res.status === 'failed',
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const cleanupWorktreeTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'side_effect',
+        name: 'orch_cleanup_worktree',
+        description:
+          'Safely remove a task Git worktree and delete its merged/untouched task branch, restoring task cwd to source repo. Refuses dirty or unmerged worktrees unless `force: true` is explicitly passed after user confirmation.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: { type: 'string', description: 'Optional task code/id (defaults to active task)' },
+            deleteBranch: {
+              type: 'boolean',
+              description: 'Delete the task branch after removing worktree (default true)',
+            },
+            force: {
+              type: 'boolean',
+              description:
+                'Force removal even if dirty or unmerged (DANGEROUS: requires explicit user confirmation)',
+            },
+          },
+        },
+        async execute(args) {
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const res = await app.worktrees.cleanupTaskWorktree(ref, {
+              ...(typeof args['deleteBranch'] === 'boolean'
+                ? { deleteBranch: args['deleteBranch'] }
+                : {}),
+              ...(args['force'] === true ? { force: true } : {}),
+            });
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: res.result.ok,
+                  taskCode: res.task.code,
+                  cwd: res.task.cwd,
+                  removedWorktree: res.result.removedWorktree,
+                  deletedBranch: res.result.deletedBranch,
+                  ...(res.result.reason ? { reason: res.result.reason } : {}),
+                  message: res.result.message,
+                  status: res.result.status,
+                },
+                null,
+                2,
+              ),
+              isError: !res.result.ok,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
       return [
         listTasksTool,
         getOverviewTool,
@@ -3001,6 +3258,9 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         runReviewTool,
         recordWrapupTool,
         listWrapupsTool,
+        worktreeStatusTool,
+        prepareWorktreeTool,
+        cleanupWorktreeTool,
         listAgentsTool,
         listRolesTool,
         consultRoleTool,

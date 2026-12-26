@@ -16,6 +16,12 @@ import {
   formatTaskWrapupDetail,
 } from '../app/sage-context.js';
 import {
+  formatDomainWorktreesReport,
+  formatTaskWorktreeLine,
+  formatWorktreeInspectionReport,
+  parseWorktreeSlashArgs,
+} from '../app/worktree-service.js';
+import {
   formatWorkspaceInitGitignorePrompt,
   formatWorkspaceInitReport,
   parseOrcCommandArgs,
@@ -496,6 +502,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '',
         fmt.bold('Workspace & System:'),
         '  $orc <prompt> | init [--no-gitignore] | config  Init workspace (.tmp/.worktrees) or manage orc via internal MCP',
+        '  $worktree [status|list|create|clean|prune|on|off]  Manage task Git worktrees & default isolation',
         '  $context [list|on|off]                        Inspect workspace context/skills or toggle auto-injection',
         '  $prompt [template] [args] | $tpl:<name>       List or expand custom prompt templates (.orc/prompts/)',
         '  $doctor                                       Run workspace, credentials, ACP binary & skill diagnostics',
@@ -675,6 +682,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               input: parsed.prompt,
               displayInput: parsed.prompt,
               ...(options.cwd ? { cwd: options.cwd } : {}),
+              ...(parsed.useWorktree !== undefined ? { useWorktree: parsed.useWorktree } : {}),
               permissionMode,
               reasoningEffort,
               outputMode,
@@ -1273,9 +1281,15 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 permissionMode,
                 ...(bindingOverride ? { binding: bindingOverride } : {}),
               });
+              const wtRes = await app.worktrees.ensureTaskWorktree(activeTask.id).catch(() => undefined);
+              if (wtRes?.task) {
+                activeTask = wtRes.task;
+              }
               attachedSubtask = undefined;
+              const wtLine = formatTaskWorktreeLine(activeTask.worktree);
               process.stdout.write(
                 `${fmt.green(`Promoted chat to task ${activeTask.code}`)}: ${activeTask.title}\n` +
+                  (wtLine ? `  worktree: ${fmt.cyan(wtLine)}\n` : '') +
                   `${fmt.dim('Next: run $plan to generate a structured 4-section plan.')}\n\n`,
               );
               continue;
@@ -1442,8 +1456,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   if (activeTask?.id === ov.task.id) {
                     activeTask = ov.task;
                   }
+                  const wtLine = formatTaskWorktreeLine(ov.task.worktree);
                   process.stdout.write(
                     `${fmt.bold(`${ov.task.code}: ${ov.task.title}`)}  tier=${fmt.cyan(ov.task.tier)}  status=${fmt.yellow(ov.task.status)}  policy=${formatTaskPolicyCompact(ov.task.policy)}${ov.task.autoCreated ? ' [auto]' : ''}  cwd=${ov.task.cwd}\n` +
+                      (wtLine ? `worktree: ${fmt.cyan(wtLine)}\n` : '') +
                       `allowed-next: ${ov.allowedNextStatuses.join(', ') || '(none)'}\n` +
                       `${fmt.dim(ov.task.problem)}\n\n`,
                   );
@@ -1584,19 +1600,41 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   );
                 }
               } else if (sub === 'bg') {
-                if (!subRest) {
-                  process.stdout.write(`${fmt.yellow('Usage: $task bg <prompt>')}\n\n`);
+                let bgBody = subRest;
+                let bgUseWorktree: boolean | undefined;
+                let bgBaseRef: string | undefined;
+                while (bgBody.startsWith('--')) {
+                  const wtFlag = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(bgBody);
+                  if (wtFlag?.[1]) {
+                    bgUseWorktree = wtFlag[1] === '--worktree';
+                    bgBody = bgBody.slice(wtFlag[0].length).trim();
+                    continue;
+                  }
+                  const baseFlag = /^--base\s+(\S+)(?:\s+|$)/u.exec(bgBody);
+                  if (baseFlag?.[1]) {
+                    bgBaseRef = baseFlag[1];
+                    bgBody = bgBody.slice(baseFlag[0].length).trim();
+                    continue;
+                  }
+                  break;
+                }
+                if (!bgBody) {
+                  process.stdout.write(
+                    `${fmt.yellow('Usage: $task bg [--no-worktree|--worktree] [--base <ref>] <prompt>')}\n\n`,
+                  );
                 } else {
                   const renderer = createStreamRenderer({
                     ...(options.showThinking ? { showThinking: true } : {}),
                   });
                   const handle = app.backgroundTasks.dispatchTaskTurn({
                     domainSlug: domain.slug,
-                    title: extractSuggestedTaskTitle(subRest),
-                    problem: subRest,
-                    input: subRest,
-                    displayInput: subRest,
+                    title: extractSuggestedTaskTitle(bgBody),
+                    problem: bgBody,
+                    input: bgBody,
+                    displayInput: bgBody,
                     ...(options.cwd ? { cwd: options.cwd } : {}),
+                    ...(bgUseWorktree !== undefined ? { useWorktree: bgUseWorktree } : {}),
+                    ...(bgBaseRef ? { baseRef: bgBaseRef } : {}),
                     permissionMode,
                     reasoningEffort,
                     outputMode,
@@ -1974,10 +2012,28 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               } else if (sub === 'new' && subRest) {
                 let body = subRest;
                 let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
-                const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
-                if (tierFlagMatch?.[1]) {
-                  tier = parseTaskTierStrict(tierFlagMatch[1]);
-                  body = body.slice(tierFlagMatch[0].length).trim();
+                let useWorktree: boolean | undefined;
+                let baseRef: string | undefined;
+                while (body.startsWith('--')) {
+                  const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
+                  if (tierFlagMatch?.[1]) {
+                    tier = parseTaskTierStrict(tierFlagMatch[1]);
+                    body = body.slice(tierFlagMatch[0].length).trim();
+                    continue;
+                  }
+                  const wtFlagMatch = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(body);
+                  if (wtFlagMatch?.[1]) {
+                    useWorktree = wtFlagMatch[1] === '--worktree';
+                    body = body.slice(wtFlagMatch[0].length).trim();
+                    continue;
+                  }
+                  const baseFlagMatch = /^--base\s+(\S+)\s+/u.exec(body);
+                  if (baseFlagMatch?.[1]) {
+                    baseRef = baseFlagMatch[1];
+                    body = body.slice(baseFlagMatch[0].length).trim();
+                    continue;
+                  }
+                  break;
                 }
                 const sepIdx = body.indexOf('::');
                 const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
@@ -1992,13 +2048,26 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   title,
                   problem,
                   ...(tier ? { tier } : {}),
+                  ...(useWorktree !== undefined ? { useWorktree } : {}),
                   permissionMode,
                   ...(options.cwd ? { cwd: options.cwd } : {}),
                   ...(bindingOverride ? { binding: bindingOverride } : {}),
                 });
+                const wtRes = await app.worktrees
+                  .ensureTaskWorktree(activeTask.id, {
+                    ...(useWorktree !== undefined ? { useWorktree } : {}),
+                    ...(baseRef ? { baseRef } : {}),
+                  })
+                  .catch(() => undefined);
+                if (wtRes?.task) {
+                  activeTask = wtRes.task;
+                }
                 attachedSubtask = undefined;
+                const wtLine = formatTaskWorktreeLine(activeTask.worktree);
                 process.stdout.write(
-                  `${fmt.green(`Created task ${activeTask.code}`)} [${activeTask.tier} · ${formatTaskPolicyCompact(activeTask.policy)}]: ${activeTask.title}\n\n`,
+                  `${fmt.green(`Created task ${activeTask.code}`)} [${activeTask.tier} · ${formatTaskPolicyCompact(activeTask.policy)}]: ${activeTask.title}\n` +
+                    (wtLine ? `  worktree: ${fmt.cyan(wtLine)}\n` : '') +
+                    '\n',
                 );
               } else {
                 process.stdout.write(
@@ -2928,6 +2997,110 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               process.stdout.write(
                 `${fmt.dim(`[council:${res.payload.preset} | master ${res.payload.masterLabel}]`)}\n\n`,
               );
+              continue;
+            }
+
+            case 'worktree': {
+              const parsedWt = parseWorktreeSlashArgs(rest);
+              if (parsedWt.action === 'usage') {
+                out.write(
+                  `${fmt.yellow(parsedWt.error ?? 'Usage: $worktree [status [task] | list | create [task] [--base <ref>] | clean [task] [--keep-branch] [--force] | prune | on | off]')}\n\n`,
+                );
+                continue;
+              }
+              if (parsedWt.action === 'mode') {
+                app.worktrees.setPreferenceEnabled(parsedWt.enabled);
+                const effective = app.worktrees.isAutoWorktreeEnabled();
+                const envOv = app.worktrees.getEnvOverride();
+                out.write(
+                  `${fmt.green(`Default auto-worktree set to ${parsedWt.enabled ? 'on' : 'off'}`)}${envOv !== undefined ? ` (effective: ${effective ? 'on' : 'off'} via ORC_WORKTREE)` : ''}\n\n`,
+                );
+                continue;
+              }
+              if (parsedWt.action === 'list') {
+                const overview = await app.worktrees.listDomainWorktrees({
+                  domainSlug: domain.slug,
+                  cwd: currentReplCwd(),
+                });
+                out.write(`${formatDomainWorktreesReport(overview)}\n\n`);
+                continue;
+              }
+              if (parsedWt.action === 'prune') {
+                const res = await app.worktrees.prune(currentReplCwd(), domain.slug);
+                out.write(
+                  `${res.ok ? fmt.green(res.message) : fmt.yellow(res.message)}${res.reconciledTaskCodes.length > 0 ? ` (reconciled: ${res.reconciledTaskCodes.join(', ')})` : ''}\n\n`,
+                );
+                continue;
+              }
+              if (parsedWt.action === 'status') {
+                const targetRef = parsedWt.taskRef ?? activeTask?.id;
+                if (!targetRef) {
+                  const overview = await app.worktrees.listDomainWorktrees({
+                    domainSlug: domain.slug,
+                    cwd: currentReplCwd(),
+                  });
+                  out.write(`${formatDomainWorktreesReport(overview)}\n\n`);
+                  continue;
+                }
+                const target = app.planner.resolveTaskOrThrow(targetRef, {
+                  domainSlug: domain.slug,
+                  archived: 'all',
+                });
+                const inspected = await app.worktrees.inspectTaskWorktree(target.id);
+                if (activeTask?.id === inspected.task.id) activeTask = inspected.task;
+                out.write(`${formatWorktreeInspectionReport(inspected)}\n\n`);
+                continue;
+              }
+              if (parsedWt.action === 'create') {
+                const targetRef = parsedWt.taskRef ?? activeTask?.id;
+                if (!targetRef) {
+                  out.write(
+                    `${fmt.yellow('Select an active task or pass a task code: $worktree create <taskCode> [--base <ref>]')}\n\n`,
+                  );
+                  continue;
+                }
+                const target = app.planner.resolveTaskOrThrow(targetRef, { domainSlug: domain.slug });
+                const res = await app.worktrees.ensureTaskWorktree(target.id, {
+                  useWorktree: true,
+                  recreateIfCleaned: true,
+                  ...(parsedWt.baseRef ? { baseRef: parsedWt.baseRef } : {}),
+                  ...(parsedWt.targetRepoCwd ? { targetRepoCwd: parsedWt.targetRepoCwd } : {}),
+                  ...(parsedWt.branchName ? { branchName: parsedWt.branchName } : {}),
+                });
+                if (activeTask?.id === res.task.id) activeTask = res.task;
+                if (res.worktree && (res.status === 'created' || res.status === 'reused')) {
+                  out.write(
+                    `${fmt.green(`${res.status === 'created' ? 'Created' : 'Reused'} worktree for ${res.task.code}`)}: ${formatTaskWorktreeLine(res.worktree)}\n\n`,
+                  );
+                } else {
+                  out.write(
+                    `${fmt.yellow(`Worktree ${res.status} for ${res.task.code}`)}${res.reason ? `: ${res.reason}` : ''}\n\n`,
+                  );
+                }
+                continue;
+              }
+              if (parsedWt.action === 'clean') {
+                const targetRef = parsedWt.taskRef ?? activeTask?.id;
+                if (!targetRef) {
+                  out.write(
+                    `${fmt.yellow('Select an active task or pass a task code: $worktree clean <taskCode> [--keep-branch] [--force]')}\n\n`,
+                  );
+                  continue;
+                }
+                const target = app.planner.resolveTaskOrThrow(targetRef, {
+                  domainSlug: domain.slug,
+                  archived: 'all',
+                });
+                const res = await app.worktrees.cleanupTaskWorktree(target.id, {
+                  deleteBranch: parsedWt.deleteBranch,
+                  force: parsedWt.force,
+                });
+                if (activeTask?.id === res.task.id) activeTask = res.task;
+                out.write(
+                  `${res.result.ok ? fmt.green(res.result.message) : fmt.red(res.result.message)}\n\n`,
+                );
+                continue;
+              }
               continue;
             }
 

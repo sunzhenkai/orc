@@ -32,6 +32,7 @@ import type { DomainService } from './domain-service.js';
 import type { RoleService } from './role-service.js';
 import type { OrchestratorTurnTracker, TaskTrackerService } from './task-tracker-service.js';
 import type { WorkspaceService } from './workspace-service.js';
+import type { WorktreeService } from './worktree-service.js';
 import {
   resolveToolTierFromMap,
   type AgentPluginRegistry,
@@ -125,6 +126,7 @@ export class ChatService {
   private readonly lastAppliedOutputModeBySession = new Map<string, OutputMode>();
   private readonly lastAppliedPhaseGateBySession = new Map<string, TaskPhaseGate>();
   private taskTracker: TaskTrackerService | undefined;
+  private worktrees: WorktreeService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -138,6 +140,10 @@ export class ChatService {
 
   setTaskTracker(tracker: TaskTrackerService): void {
     this.taskTracker = tracker;
+  }
+
+  setWorktrees(worktrees: WorktreeService): void {
+    this.worktrees = worktrees;
   }
 
   createChatSession(options?: {
@@ -433,6 +439,30 @@ export class ChatService {
 
     const trackedTaskId = turnTracker?.getActiveTaskId() ?? initialBoundTaskId;
 
+    // If foreground Orchestrator/Sage just auto-created a task, provision its isolated worktree
+    // BEFORE building plugin context or launching the agent turn.
+    const autoCreatedTask = turnTracker?.getAutoCreatedTask();
+    if (autoCreatedTask && this.worktrees) {
+      await this.worktrees.ensureTaskWorktree(autoCreatedTask.id).catch(() => undefined);
+    }
+
+    const refreshedSession = this.store.getSession(session.id) ?? session;
+    const latestTrackedTask = trackedTaskId ? this.store.getTaskById(trackedTaskId) : undefined;
+    const effectiveCwd =
+      latestTrackedTask?.worktree?.status === 'active'
+        ? latestTrackedTask.cwd
+        : refreshedSession.cwd;
+    const cwdDiffersFromSession = path.resolve(effectiveCwd) !== path.resolve(session.cwd);
+
+    if (cwdDiffersFromSession && this.workspace) {
+      const wtRuntimeCtx = await this.workspace.buildRuntimeContext(effectiveCwd, {
+        harnessKind: resolved.binding.harnessKind,
+        injectWorkspaceContext,
+      });
+      workspaceSystemPrompt = wtRuntimeCtx.systemPrompt;
+      readonlyAllowedRoots = wtRuntimeCtx.readonlyAllowedRoots;
+    }
+
     const run = this.store.createRun({
       sessionId: session.id,
       ...(trackedTaskId ? { taskId: trackedTaskId } : {}),
@@ -461,7 +491,7 @@ export class ChatService {
             ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
             ...(resolvedTaskCode ? { taskCode: resolvedTaskCode } : {}),
             ...(options.subtaskKey ? { subtaskKey: options.subtaskKey } : {}),
-            cwd: session.cwd,
+            cwd: effectiveCwd,
             permissionMode: effectivePermissionMode,
             outputMode: effectiveOutputMode,
             ...(options.processControl ? { processControl: options.processControl } : {}),
@@ -567,10 +597,13 @@ export class ChatService {
     };
 
     try {
+      const effectiveAcpSessionId = cwdDiffersFromSession
+        ? undefined
+        : refreshedSession.acpSessionId;
       const response = await this.bridge.execute({
         sessionId: session.id,
-        ...(session.acpSessionId ? { acpSessionId: session.acpSessionId } : {}),
-        cwd: session.cwd,
+        ...(effectiveAcpSessionId ? { acpSessionId: effectiveAcpSessionId } : {}),
+        cwd: effectiveCwd,
         input: effectiveModelInput,
         ...(systemPrompt ? { systemPrompt } : {}),
         history,
