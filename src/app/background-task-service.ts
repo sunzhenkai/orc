@@ -33,6 +33,7 @@ import {
   type TaskHandoffView,
   type TaskPreset,
   type TaskTier,
+  type TaskWorkflow,
 } from '../domain/types.js';
 import type { OrcProcessControlPort } from '../plugins/types.js';
 import type { AgentService } from './agent-service.js';
@@ -195,6 +196,7 @@ export interface DispatchBackgroundTaskTurnOptions {
   readonly problem?: string;
   readonly cwd?: string;
   readonly preset?: TaskPreset;
+  readonly workflow?: TaskWorkflow;
   readonly tier?: TaskTier;
   readonly policy?: Partial<TaskExecutionPolicy>;
   readonly autoCreated?: boolean;
@@ -1003,10 +1005,24 @@ export class BackgroundTaskService {
       const title = options.title?.trim() || assessed.suggestedTitle || extractSuggestedTaskTitle(displayInput);
       const problem = options.problem?.trim() || displayInput;
       const explicitTier = presetConfig?.tier ?? options.tier;
-      const effectivePolicy =
+      const basePolicy =
         presetConfig?.policy ??
         options.policy ??
         (explicitTier ? undefined : assessed.recommendedPolicy);
+      const effectivePolicy: Partial<TaskExecutionPolicy> | undefined =
+        options.workflow === 'sage'
+          ? {
+              ...(basePolicy ?? {}),
+              workflow: 'sage',
+              requireExplore: true,
+            }
+          : basePolicy;
+      const effectiveRouteReason =
+        presetConfig?.routeReason ??
+        (options.workflow === 'sage'
+          ? options.routeReason ??
+            '智者模式（Sage）：先只读详尽搜索与知识探索并确认意图，再自适应选路完成方案、实施、验证与完整收尾。'
+          : options.routeReason ?? assessed.routeReason);
       task = this.planner.createTask({
         ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
         title,
@@ -1017,7 +1033,7 @@ export class BackgroundTaskService {
         ...(effectivePolicy ? { policy: effectivePolicy } : {}),
         ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
         autoCreated: options.autoCreated ?? false,
-        routeReason: presetConfig?.routeReason ?? options.routeReason ?? assessed.routeReason,
+        routeReason: effectiveRouteReason,
         ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
         ...(options.overrideBinding ? { binding: options.overrideBinding } : {}),
       });
@@ -1025,11 +1041,13 @@ export class BackgroundTaskService {
         stage: 'intent',
         nextAction:
           presetConfig?.spec.initialNextAction ??
-          (task.policy.planMode === 'formal'
-            ? 'Explore context, draft 4-section plan, align tradeoffs, and approve before executing.'
-            : task.policy.planMode === 'light'
-              ? 'Outline steps, execute cleanly, and verify before completing.'
-              : 'Execute directly in background and summarize result.'),
+          (task.policy.workflow === 'sage'
+            ? 'Thorough read-only search & knowledge exploration: confirm real intent, boundaries, and best execution path before editing.'
+            : task.policy.planMode === 'formal'
+              ? 'Explore context, draft 4-section plan, align tradeoffs, and approve before executing.'
+              : task.policy.planMode === 'light'
+                ? 'Outline steps, execute cleanly, and verify before completing.'
+                : 'Execute directly in background and summarize result.'),
         contextSummary: task.routeReason ?? problem,
       });
     }
@@ -1238,7 +1256,7 @@ export class BackgroundTaskService {
               sessionId: finalTask.orchestratorSessionId,
               input: opts.input,
               displayInput: opts.displayInput,
-              agentMode: 'orchestrator',
+              agentMode: finalTask.policy.workflow === 'sage' ? 'sage' : 'orchestrator',
               activeTaskId: finalTask.id,
               activeTaskCode: finalTask.code,
               ...(bgProcessControl ? { processControl: bgProcessControl } : {}),

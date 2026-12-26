@@ -68,7 +68,8 @@ describe('Slice 47 (#295-s3): SQLite v9 leases, migration hardening, crash recov
       ALTER TABLE role_delegations DROP COLUMN owner_pid;
       ALTER TABLE role_delegations DROP COLUMN owner_token;
       ALTER TABLE role_delegations DROP COLUMN heartbeat_at;
-      DELETE FROM schema_migrations WHERE version = 9;
+      DROP TABLE IF EXISTS task_wrapups;
+      DELETE FROM schema_migrations WHERE version >= 9;
     `);
     storeV8.close();
 

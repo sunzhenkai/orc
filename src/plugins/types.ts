@@ -16,7 +16,7 @@ import type {
   WorkMode,
 } from '../domain/types.js';
 
-export type AgentMode = 'chat' | 'orchestrator' | 'subtask';
+export type AgentMode = 'chat' | 'orchestrator' | 'sage' | 'subtask';
 
 export type TrackerToolSignal =
   | { readonly kind: 'todo_updated'; readonly scopeType: TodoScopeType; readonly scopeId: string; readonly totalCount: number }

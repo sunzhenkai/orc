@@ -254,7 +254,7 @@ function asPlainObject(value: unknown): Record<string, unknown> | undefined {
 
 /**
  * Built-in Live Process Control & Configuration Agent Plugin (`orc-control`):
- * empowers agents in both Chat and Orchestrator modes to inspect and manage
+ * empowers agents in Chat, Orchestrator, and Sage modes to inspect and manage
  * orc configuration, workspace initialization, and live process commands via internal MCP.
  */
 export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
@@ -263,7 +263,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
     name: 'Live orc Process & Config Control',
     description:
       'Inspect live orc state, read/update orc configuration, initialize workspaces, and invoke live orc commands',
-    modes: ['chat', 'orchestrator'],
+    modes: ['chat', 'orchestrator', 'sage'],
 
     buildSystemPrompt(ctx) {
       if (!ctx.processControl && !app) return undefined;
@@ -285,7 +285,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
       }
       if (ctx.processControl) {
         lines.push(
-          '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$switch orchestrator`, `$board workers`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$lang zh`, `$task list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
+          '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$switch sage`, `$switch orchestrator`, `$board workers`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$lang zh`, `$task list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
         );
       }
       return lines.join('\n');
@@ -446,8 +446,10 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 const patch: Partial<UiPreferences> = {};
                 if (prefsArg['workMode'] !== undefined) {
                   const wm = String(prefsArg['workMode']).trim().toLowerCase();
-                  if (wm !== 'chat' && wm !== 'orchestrator') {
-                    throw new Error(`Invalid workMode '${wm}'. Expected 'chat' or 'orchestrator'.`);
+                  if (wm !== 'chat' && wm !== 'orchestrator' && wm !== 'sage') {
+                    throw new Error(
+                      `Invalid workMode '${wm}'. Expected 'chat', 'orchestrator', or 'sage'.`,
+                    );
                   }
                   (patch as Record<string, unknown>)['workMode'] = wm as ConversationMode;
                 }
@@ -849,7 +851,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
         tier: 'side_effect',
         name: 'orc_exec_command',
         description:
-          'Execute an orc built-in command directly in the current running orc process (updates live TUI state immediately). Examples: "$switch orchestrator", "$board workers", "$domain use work", "$model gpt-4o", "$think high", "$output minimal", "$task list", "$doctor", "$orc config", "$orc init --gitignore".',
+          'Execute an orc built-in command directly in the current running orc process (updates live TUI state immediately). Examples: "$switch sage", "$switch orchestrator", "$board workers", "$domain use work", "$model gpt-4o", "$think high", "$output minimal", "$task list", "$doctor", "$orc config", "$orc init --gitignore".',
         parameters: {
           type: 'object',
           properties: {

@@ -14,6 +14,7 @@ import type {
   TaskTransitionActor,
   TaskTransitionRecord,
   TaskVerificationMode,
+  TaskWorkflow,
 } from './task-state-machine.js';
 
 export type { OutputMode } from './output-mode.js';
@@ -58,6 +59,7 @@ export {
   isTaskStatus,
   isTaskTier,
   isTaskVerificationMode,
+  isTaskWorkflow,
   isTaskWorkspaceWriteGated,
   normalizeStoredTaskPolicy,
   normalizeTaskTier,
@@ -67,6 +69,7 @@ export {
   parseTaskPresetStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
+  parseTaskWorkflowStrict,
   parseVerificationModeStrict,
   resolveEffectivePhaseGate,
   resolveTaskPolicy,
@@ -78,6 +81,7 @@ export {
   TASK_TIER_PRESETS,
   TASK_TIERS,
   TASK_VERIFICATION_MODES,
+  TASK_WORKFLOWS,
   taskStatusToCheckpointStage,
   VALID_TASK_TRANSITIONS,
   type DynamicStageNode,
@@ -95,6 +99,7 @@ export {
   type TaskTransitionEvaluation,
   type TaskTransitionRecord,
   type TaskVerificationMode,
+  type TaskWorkflow,
 } from './task-state-machine.js';
 export {
   buildAcpTurnPhaseGateDirective,
@@ -198,8 +203,30 @@ export function parsePermissionModeStrict(raw: string): PermissionMode {
   return normalized;
 }
 export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
-export type ConversationMode = 'chat' | 'orchestrator';
+export const CONVERSATION_MODES = ['chat', 'orchestrator', 'sage'] as const;
+export type ConversationMode = (typeof CONVERSATION_MODES)[number];
 export type WorkMode = ConversationMode | 'board';
+
+export function isConversationMode(value: unknown): value is ConversationMode {
+  return typeof value === 'string' && (CONVERSATION_MODES as readonly string[]).includes(value);
+}
+
+export function normalizeConversationMode(raw: unknown): ConversationMode | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === '智者') return 'sage';
+  return isConversationMode(cleaned) ? cleaned : undefined;
+}
+
+export function parseConversationModeStrict(raw: string): ConversationMode {
+  const normalized = normalizeConversationMode(raw);
+  if (!normalized) {
+    throw new Error(
+      `Invalid workMode '${raw}'. Expected one of: ${CONVERSATION_MODES.join(', ')}.`,
+    );
+  }
+  return normalized;
+}
 export type BoardTab = 'tasks' | 'todos' | 'workers' | 'archive';
 export type TaskArchiveFilter = 'exclude' | 'only' | 'all';
 
@@ -311,7 +338,7 @@ export interface CreateProviderInput {
   readonly enabled?: boolean;
 }
 
-export type SessionKind = 'chat' | 'orchestrator' | 'task_orchestrator' | 'subtask';
+export type SessionKind = 'chat' | 'orchestrator' | 'sage' | 'task_orchestrator' | 'subtask';
 
 export interface Session {
   readonly id: string;
@@ -551,6 +578,52 @@ export interface TaskHandoffView extends TaskHandoff {
   readonly taskTier: TaskTier;
   readonly currentTaskStatus: TaskStatus;
   readonly taskPolicy?: TaskExecutionPolicy;
+}
+
+export const WRAPUP_FOLLOWUP_CATEGORIES = ['gap', 'followup', 'debt', 'risk'] as const;
+export type WrapupFollowUpCategory = (typeof WRAPUP_FOLLOWUP_CATEGORIES)[number];
+
+export const WRAPUP_FOLLOWUP_STATUSES = ['open', 'tracked', 'resolved'] as const;
+export type WrapupFollowUpStatus = (typeof WRAPUP_FOLLOWUP_STATUSES)[number];
+
+export const WRAPUP_FOLLOWUP_PRIORITIES = ['low', 'medium', 'high'] as const;
+export type WrapupFollowUpPriority = (typeof WRAPUP_FOLLOWUP_PRIORITIES)[number];
+
+export interface TaskWrapupFollowUp {
+  readonly id: string;
+  readonly title: string;
+  readonly category: WrapupFollowUpCategory;
+  readonly priority?: WrapupFollowUpPriority;
+  readonly status: WrapupFollowUpStatus;
+  readonly linkedTaskCode?: string;
+  readonly note?: string;
+}
+
+export interface TaskWrapupRecord {
+  readonly id: string;
+  readonly taskId: string;
+  readonly taskCode?: string;
+  readonly taskTitle?: string;
+  readonly domainId: string;
+  readonly deliverySummary: string;
+  readonly knowledgeAdded: readonly string[];
+  readonly knowledgeCorrected: readonly string[];
+  readonly lessonsLearned: readonly string[];
+  readonly followUps: readonly TaskWrapupFollowUp[];
+  readonly externalSyncNotes: readonly string[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface UpsertTaskWrapupInput {
+  readonly taskId: string;
+  readonly domainId: string;
+  readonly deliverySummary?: string;
+  readonly knowledgeAdded?: readonly string[];
+  readonly knowledgeCorrected?: readonly string[];
+  readonly lessonsLearned?: readonly string[];
+  readonly followUps?: readonly Partial<TaskWrapupFollowUp>[];
+  readonly externalSyncNotes?: readonly string[];
 }
 
 export interface WorkerEntry {

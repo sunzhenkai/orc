@@ -329,8 +329,8 @@ export function siteData(t: Translate) {
         {
           key: 'Ctrl+K',
           desc: t(
-            '切换工作模式：Chat（对话）/ Orchestrator（编排）/ Board（看板）',
-            'Switch between Chat, Orchestrator and Board',
+            '切换工作模式：Chat（对话）/ Orchestrator（编排）/ Sage（智者）',
+            'Switch between Chat, Orchestrator and Sage',
           ),
         },
         {

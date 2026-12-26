@@ -338,7 +338,7 @@ export function extractCommandArgumentContext(
  */
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Mode & Boards
-  { name: 'switch', group: 'Mode', argumentHint: '[chat|orchestrator|board]', description: 'Switch work mode: Chat, Orchestrator, or Board (Ctrl+K)' },
+  { name: 'switch', group: 'Mode', argumentHint: '[chat|orchestrator|sage]', description: 'Switch work mode: Chat, Orchestrator, or Sage (Ctrl+K)' },
   { name: 'board', group: 'Mode', argumentHint: '[tasks|todos|workers|archive]', description: 'Open interactive Tasks / Todos / Workers / Archive board (Ctrl+B)' },
   { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus]', description: 'Show, hide, or focus the right Task Sidebar (Ctrl+T / Ctrl+R)' },
 
@@ -375,19 +375,19 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
     }),
   ),
 
-  // Contextual Task / DAG manual overrides (surfaced in Orchestrator / Subtask mode)
-  { name: 'promote', group: 'Task', argumentHint: '[title]', description: 'Promote current chat into a structured task & enter Orchestrator', contextualModes: ['chat', 'orchestrator'] },
-  { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate or review 4-section plan (Ctrl+P)', contextualModes: ['orchestrator'] },
-  { name: 'revise', group: 'Task', argumentHint: '<feedback>', description: 'Revise current plan into next version', contextualModes: ['orchestrator'] },
-  { name: 'approve', group: 'Task', description: 'Approve active plan version', contextualModes: ['orchestrator'] },
-  { name: 'split', group: 'Task', description: 'Split approved plan into a validated subtask DAG', contextualModes: ['orchestrator'] },
-  { name: 'subtasks', group: 'Task', description: 'Inspect subtask DAG status, dependencies & Worker bindings', contextualModes: ['orchestrator', 'subtask'] },
-  { name: 'assign', group: 'Task', argumentHint: '[<key> <kind:id[@model]|inherit>]', description: 'Bind distinct Agent + Model Worker to a subtask', contextualModes: ['orchestrator'] },
-  { name: 'run', group: 'Task', argumentHint: '[--bg] [concurrency]', description: 'Execute remaining runnable subtask DAG or direct task (--bg for background)', contextualModes: ['orchestrator'] },
-  { name: 'attach', group: 'Task', argumentHint: '[<key>]', description: 'Take over a subtask agent session directly', contextualModes: ['orchestrator', 'subtask'] },
+  // Contextual Task / DAG manual overrides (surfaced in Orchestrator / Sage / Subtask mode)
+  { name: 'promote', group: 'Task', argumentHint: '[title]', description: 'Promote current chat into a structured task & enter Orchestrator', contextualModes: ['chat', 'orchestrator', 'sage'] },
+  { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate or review 4-section plan (Ctrl+P)', contextualModes: ['orchestrator', 'sage'] },
+  { name: 'revise', group: 'Task', argumentHint: '<feedback>', description: 'Revise current plan into next version', contextualModes: ['orchestrator', 'sage'] },
+  { name: 'approve', group: 'Task', description: 'Approve active plan version', contextualModes: ['orchestrator', 'sage'] },
+  { name: 'split', group: 'Task', description: 'Split approved plan into a validated subtask DAG', contextualModes: ['orchestrator', 'sage'] },
+  { name: 'subtasks', group: 'Task', description: 'Inspect subtask DAG status, dependencies & Worker bindings', contextualModes: ['orchestrator', 'sage', 'subtask'] },
+  { name: 'assign', group: 'Task', argumentHint: '[<key> <kind:id[@model]|inherit>]', description: 'Bind distinct Agent + Model Worker to a subtask', contextualModes: ['orchestrator', 'sage'] },
+  { name: 'run', group: 'Task', argumentHint: '[--bg] [concurrency]', description: 'Execute remaining runnable subtask DAG or direct task (--bg for background)', contextualModes: ['orchestrator', 'sage'] },
+  { name: 'attach', group: 'Task', argumentHint: '[<key>]', description: 'Take over a subtask agent session directly', contextualModes: ['orchestrator', 'sage', 'subtask'] },
   { name: 'done', group: 'Task', argumentHint: '[summary]', description: 'Mark attached subtask completed and return', contextualModes: ['subtask'] },
-  { name: 'retry', group: 'Task', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed subtask (optionally switching Worker)', contextualModes: ['orchestrator'] },
-  { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['orchestrator', 'subtask'] },
+  { name: 'retry', group: 'Task', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed subtask (optionally switching Worker)', contextualModes: ['orchestrator', 'sage'] },
+  { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['orchestrator', 'sage', 'subtask'] },
 
   // Workspace & System
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Init workspace (.tmp/.worktrees) or manage orc config & runtime via internal MCP' },
@@ -922,9 +922,9 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
     if (cmdName === 'switch') {
       return filterItems([
-        { value: 'chat', label: 'chat', description: 'Lightweight chat with live orc process control' },
-        { value: 'orchestrator', label: 'orchestrator', description: 'Sage Orchestrator for intent, tasks, workers & breakpoint resume' },
-        { value: 'board', label: 'board', description: 'Interactive Tasks / Todos / Workers board' },
+        { value: 'chat', label: 'chat', description: t('cmd.arg.switchChat') },
+        { value: 'orchestrator', label: 'orchestrator', description: t('cmd.arg.switchOrchestrator') },
+        { value: 'sage', label: 'sage', description: t('cmd.arg.switchSage') },
       ]);
     }
     if (cmdName === 'board') {

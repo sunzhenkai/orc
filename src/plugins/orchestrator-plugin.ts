@@ -2,11 +2,22 @@ import {
   extractTouchedPathsFromRunEvents,
   inspectGitDeliveryState,
 } from '../adapters/git/git-delivery-inspector.js';
+import { inspectGitRepo } from '../adapters/git/git-review-adapter.js';
 import type { OrcApp } from '../app/orc-app.js';
+import {
+  ReviewDisambiguationError,
+  ReviewEmptyScopeError,
+} from '../app/review-service.js';
+import { buildSageContextBrief } from '../app/sage-context.js';
 import { t } from '../i18n/index.js';
 import type { ManualSubtaskInput } from '../app/orchestrator.js';
 import { resolveEffectiveQuickActions } from '../app/task-handoff-service.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
+import {
+  parseReviewEngineStrict,
+  REVIEW_ENGINES,
+  type ReviewScopeMode,
+} from '../domain/review.js';
 import {
   isSpecialistRoleId,
   parseRoleAssignReference,
@@ -23,6 +34,7 @@ import {
   parseTaskPresetStrict,
   parseTaskStatusStrict,
   parseTaskTierStrict,
+  parseTaskWorkflowStrict,
   parseVerificationModeStrict,
   TASK_EXECUTION_MODES,
   TASK_PHASE_GATES,
@@ -31,9 +43,15 @@ import {
   TASK_STATUSES,
   TASK_TIERS,
   TASK_VERIFICATION_MODES,
+  TASK_WORKFLOWS,
   taskStatusToCheckpointStage,
+  WRAPUP_FOLLOWUP_CATEGORIES,
+  WRAPUP_FOLLOWUP_PRIORITIES,
+  WRAPUP_FOLLOWUP_STATUSES,
   type TaskArchiveFilter,
   type TaskLifecycleStage,
+  type TaskWrapupFollowUp,
+  type WrapupFollowUpStatus,
 } from '../domain/types.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
 
@@ -65,7 +83,7 @@ function resolveTargetTaskRef(ctx: AgentPluginContext, rawArg?: unknown): string
   throw new Error('No active task selected. Pass taskRef or create/select a task first.');
 }
 
-function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): string {
+function buildOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   const domain = app.store.getDomainById(ctx.domainId);
   const roleViews = app.roles.listRoles(domain);
   const roleLines = roleViews.map((r) => {
@@ -80,8 +98,8 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
   );
 
   const lines: string[] = [
-    '## Orchestrator Mode (智者编排者 · 六角色专家调度)',
-    'You are the Lead Orchestrator of `orc`. Speak like a calm, sharp sage:',
+    '## Orchestrator Mode (编排模式 · 六角色专家调度)',
+    'You are the Lead Orchestrator of `orc`. Coordinate tasks, specialist roles, DAG subtasks, and checkpoints cleanly:',
     t('prompt.langRule'),
     '- **Nail intent first**: Clarify the real goal, scope boundary, and concrete acceptance criteria concisely. Inspect existing code/tasks first—never ask what you can verify yourself.',
     '- **Delegate to the 6-role Specialist Pantheon** (each bound to its own `harness+model`):',
@@ -130,20 +148,98 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
   return lines.join('\n');
 }
 
+function buildSagePrompt(app: OrcApp, ctx: AgentPluginContext): string {
+  const domain = app.store.getDomainById(ctx.domainId);
+  const roleViews = app.roles.listRoles(domain);
+  const roleLines = roleViews.map((r) => {
+    const tag = r.permissionPolicy === 'readonly' ? 'readonly' : 'workspace';
+    return `  - **${r.spec.name}** (\`${r.id}\`, ${tag}): ${r.spec.summary} → \`${r.effectiveLabel}\``;
+  });
+
+  const liveTaskId = resolveLiveTaskId(ctx);
+  const liveTask = liveTaskId ? app.store.getTaskById(liveTaskId) : undefined;
+  const isReadonlyResearchTask = Boolean(
+    liveTask?.policy.preset === 'research' && liveTask.policy.phaseGate === 'readonly_only',
+  );
+  const sageContextBrief = buildSageContextBrief(app, ctx);
+
+  const lines: string[] = [
+    '## Sage Mode (智者模式 · 全链路自适应交付)',
+    'You are operating in **Sage Mode** of `orc` — an experienced, calm, thorough engineering partner who automatically discovers the best path to complete each goal end-to-end by synthesizing all available context:',
+    t('prompt.langRule'),
+    '',
+    sageContextBrief,
+    '',
+    '### Five-Stage Adaptive Execution Loop (Never Rigid, Never Sloppy)',
+    '1. **Confirm Intent First (Thorough Search & Knowledge Exploration)**:',
+    '   - Before editing files or proposing changes, run a thorough read-only reconnaissance across ALL relevant context: codebase & sibling call sites, workspace docs (`AGENTS.md`, `README.md`, `GLOSSARY.md`, `docs/`, `docs/adr/`), prior domain wrap-ups (`orch_list_wrapups` for knowledge corrections, lessons, and open gaps), and any available workspace/global `/skills` or external tools/MCP servers.',
+    '   - Use `orch_consult_role` (`explorer`) for broad/multi-module mapping. Never ask the user what you can verify yourself from firsthand sources.',
+    '   - Align real goal, scope boundaries, non-goals, and concrete acceptance criteria. Leave the first turn cleanly in `exploring` with verified facts and clear options (`- [1] (推荐) ...` / `- [2] ...`). For a genuinely tiny, unambiguous, low-risk edit, present intent alignment together with the minimal plan so the user can approve once.',
+    '2. **Formulate the Right-Sized Plan (Complete Impact, Zero Over-Engineering)**:',
+    '   - Adapt task policy dynamically via `orch_update_task_policy` based on real evidence (do NOT trust initial regex heuristics blindly): `planMode=none|light|formal`, `executionMode=direct|dag`, `verificationMode=quick|strict`.',
+    '   - Cover the full impact surface so nothing is missed (all callers, cross-layer schemas/types, migrations, i18n, docs, tests), while cutting speculative abstractions and unnecessary churn.',
+    '   - For real architectural tradeoffs or high-risk choices, consult `oracle` (`orch_consult_role`) or convene `council` (`orch_convene_council` when seats are configured). For major/cross-module/contract/migration changes, save a 4-section plan (`orch_save_plan`) with `phaseGate: "plan_approval"` and wait for explicit approval.',
+    '3. **Execute Adaptively (Right Roles & Right Subtasks)**:',
+    '   - Pick the best specialist role(s) for each piece of work from the 6-role Pantheon:',
+    ...roleLines,
+    '   - Use `orch_delegate_role` (`designer` for UI/UX, `fixer` for scoped coding) or direct implementation when a coherent change fits one stream; split into a validated DAG (`orch_set_subtasks` + `orch_assign_worker` + `orch_run_task`) ONLY when genuine independent boundaries or parallelism provide clear leverage.',
+    '   - Track multi-step progress cleanly via `todo_set_tree` / `todo_upsert` and persist breakpoints via `orch_save_checkpoint`.',
+    '4. **Verify Thoroughly (Situation & User-Preference Aware)**:',
+    '   - Run real tests, builds, typechecks, and original-scenario checks—never fake, skip, or weaken failing assertions.',
+    '   - Inspect `orch_get_review_prefs` to honor the user’s persisted Code Review preferences (`builtin` way2cr or `acp` native review, `saveByDefault`) and current Git diff scope. When changes are non-trivial or review is warranted by risk/preference, run `orch_run_review` (or consult `oracle`), fix real P0/P1 findings, and re-verify.',
+    '5. **Complete Wrap-Up (True End-to-End Closure + Knowledge & Gap Tracking)**:',
+    '   - Passing local tests is NOT the finish line. Audit once read-only across BOTH **Delivery** (clean worktrees/temp artifacts, commit excluding junk, merge, local rebuild/reload/deploy, secret-scan & push) AND **Knowledge & Tracking**:',
+    '     - **Knowledge Added**: new architectural/domain facts discovered;',
+    '     - **Knowledge Corrected**: outdated docs, myths, or refuted assumptions fixed;',
+    '     - **Lessons Learned**: reusable pitfalls, patterns, or verification insights;',
+    '     - **Open Gaps / Follow-ups**: remaining edge cases, deferred work, or side issues spotted mid-task that need future tracking.',
+    '   - Always call `orch_record_wrapup` to persist the structured wrap-up in `orc` (and close any older domain follow-ups addressed in this task via `resolveFollowUpIds`), so future Sage tasks inherit the knowledge automatically. If workspace docs (`AGENTS.md`, ADRs, project docs) or discovered environment skills/tools should also be updated, include those writebacks explicitly inside the single-round confirmation bundle—never hardcode or assume absent external services.',
+    ...(!isReadonlyResearchTask ? buildDeliveryWrapupProtocolLines() : []),
+    '- **Non-interactive CLI discipline (background & subtask turns)**: Background tasks and subtasks have NO human attached to a terminal even if an ACP runner allocates a PTY. Always pass explicit non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for every CLI command that could prompt for `[y/N]` confirmation, password, or pager.',
+  ];
+
+  if (liveTaskId) {
+    try {
+      const snap = app.checkpoints.buildResumeSnapshot(liveTaskId);
+      lines.push('', snap.resumePrompt);
+    } catch {
+      // Non-fatal if task was removed
+    }
+  } else {
+    const tasks = app.planner.listTasks(ctx.domainSlug);
+    const open = tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').slice(0, 5);
+    if (open.length > 0) {
+      lines.push(
+        '',
+        `Active/resumable tasks in domain '${ctx.domainSlug}':`,
+        ...open.map((t) => {
+          const chk = app.store.getLatestTaskCheckpoint(t.id);
+          return `- ${t.code} [${t.tier} · ${formatTaskPolicyCompact(t.policy)}] (${t.status}) ${t.title}${chk ? ` · checkpoint v${chk.version} (${chk.stage}): ${chk.nextAction}` : ''}`;
+        }),
+      );
+    }
+  }
+
+  return lines.join('\n');
+}
+
 /**
- * Built-in Orchestrator Agent Plugin (active ONLY in `orchestrator` mode):
- * gives the sage Orchestrator full task/plan/DAG/Worker/checkpoint lifecycle tools.
+ * Built-in Orchestrator & Sage Agent Plugin (active in `orchestrator` and `sage` modes):
+ * shares full task/plan/DAG/Worker/checkpoint/review/wrapup tools with distinct mode prompts.
  */
 export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
   return {
     id: 'orchestrator',
-    name: 'Task Lifecycle & Worker Orchestrator',
+    name: 'Task Lifecycle, Review & Worker Orchestrator',
     description:
-      'Manage tasks, 4-section plans, DAG subtasks, heterogeneous Worker bindings, execution & persistent breakpoint resume',
-    modes: ['orchestrator'],
+      'Manage tasks, 4-section plans, DAG subtasks, heterogeneous Worker bindings, preference-aware code review, wrap-up knowledge tracking & persistent breakpoint resume',
+    modes: ['orchestrator', 'sage'],
 
     buildSystemPrompt(ctx) {
-      return buildSageOrchestratorPrompt(app, ctx);
+      if (ctx.mode === 'sage') {
+        return buildSagePrompt(app, ctx);
+      }
+      return buildOrchestratorPrompt(app, ctx);
     },
 
     createTools(ctx): readonly RegisteredPluginTool[] {
@@ -219,6 +315,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
             const chk = app.checkpoints.getLatest(ov.task.id);
             const todos = app.todos.getTree('task', ov.task.id);
             const workers = app.orchestrator.listWorkers({ taskRef: ov.task.id });
+            const wrapup = app.store.getTaskWrapup(ov.task.id);
             return {
               content: JSON.stringify(
                 {
@@ -229,6 +326,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                     ? { version: ov.plan.version, status: ov.plan.status, markdown: ov.plan.markdown }
                     : null,
                   checkpoint: chk ?? null,
+                  wrapup: wrapup ?? null,
                   workers,
                   todos: { summary: todos.summary, roots: todos.roots },
                 },
@@ -297,6 +395,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               enum: [...TASK_PRESETS],
               description: 'Optional task launch preset: ship | shape | fix | epic | research',
             },
+            workflow: {
+              type: 'string',
+              enum: [...TASK_WORKFLOWS],
+              description: 'Optional workflow mode: orchestrator | sage (inherits sage when called in Sage mode)',
+            },
             tier: {
               type: 'string',
               enum: [...TASK_TIERS],
@@ -344,6 +447,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               typeof args['preset'] === 'string' && args['preset'].trim()
                 ? parseTaskPresetStrict(args['preset'])
                 : undefined;
+            const workflow =
+              typeof args['workflow'] === 'string' && args['workflow'].trim()
+                ? parseTaskWorkflowStrict(args['workflow'])
+                : ctx.mode === 'sage'
+                  ? 'sage'
+                  : undefined;
             const tier =
               typeof args['tier'] === 'string' && args['tier'].trim()
                 ? parseTaskTierStrict(args['tier'])
@@ -360,7 +469,10 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                 : {}),
               ...(typeof args['requireExplore'] === 'boolean'
                 ? { requireExplore: args['requireExplore'] }
-                : {}),
+                : workflow === 'sage'
+                  ? { requireExplore: true }
+                  : {}),
+              ...(workflow && workflow !== 'orchestrator' ? { workflow } : {}),
               ...(typeof args['phaseGate'] === 'string' && args['phaseGate'].trim()
                 ? { phaseGate: parseTaskPhaseGateStrict(args['phaseGate']) }
                 : {}),
@@ -1549,6 +1661,11 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               enum: [...TASK_PRESETS],
               description: 'Optional task launch preset: ship | shape | fix | epic | research',
             },
+            workflow: {
+              type: 'string',
+              enum: [...TASK_WORKFLOWS],
+              description: 'Optional workflow mode: orchestrator | sage (inherits sage when called in Sage mode)',
+            },
             tier: {
               type: 'string',
               enum: [...TASK_TIERS],
@@ -1576,6 +1693,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               typeof args['preset'] === 'string' && args['preset'].trim()
                 ? parseTaskPresetStrict(args['preset'])
                 : undefined;
+            const workflow =
+              typeof args['workflow'] === 'string' && args['workflow'].trim()
+                ? parseTaskWorkflowStrict(args['workflow'])
+                : ctx.mode === 'sage'
+                  ? 'sage'
+                  : undefined;
             const tier =
               typeof args['tier'] === 'string' && args['tier'].trim()
                 ? parseTaskTierStrict(args['tier'])
@@ -1591,6 +1714,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               displayInput: prompt,
               cwd,
               ...(preset ? { preset } : {}),
+              ...(workflow ? { workflow } : {}),
               ...(tier ? { tier } : {}),
               permissionMode: ctx.permissionMode,
               ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
@@ -2355,12 +2479,447 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         },
       };
 
+      const getReviewPrefsTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_get_review_prefs',
+        description:
+          'Read user persisted Code Review preferences (defaultEngine: builtin|acp, saveByDefault) and inspect the current Git repository diff scope (dirty paths, commits ahead of default branch, recommended review mode).',
+        parameters: {
+          type: 'object',
+          properties: {
+            cwd: { type: 'string', description: 'Optional repository directory override (defaults to active cwd)' },
+          },
+        },
+        async execute(args) {
+          try {
+            const prefs = app.review.getPreferences();
+            const targetCwd =
+              typeof args['cwd'] === 'string' && args['cwd'].trim() ? args['cwd'].trim() : ctx.cwd;
+            let gitInspection: Record<string, unknown> | null = null;
+            let gitError: string | undefined;
+            try {
+              const insp = await inspectGitRepo(targetCwd);
+              gitInspection = {
+                repoName: insp.repoName,
+                gitRoot: insp.gitRoot,
+                branch: insp.branch,
+                defaultBranch: insp.defaultBranch,
+                comparisonRef: insp.comparisonRef,
+                dirtyCount: insp.dirtyPaths.length,
+                aheadOfDefault: insp.aheadOfDefault,
+                recommendation: insp.recommendation,
+                reason: insp.reason,
+              };
+            } catch (err) {
+              gitError = err instanceof Error ? err.message : String(err);
+            }
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  preferences: {
+                    defaultEngine: prefs.defaultEngine ?? 'builtin',
+                    explicitDefaultEngine: prefs.defaultEngine ?? null,
+                    saveByDefault: prefs.saveByDefault ?? false,
+                  },
+                  git: gitInspection,
+                  ...(gitError ? { gitNote: gitError } : {}),
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const runReviewTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_run_review',
+        description:
+          'Run read-only Code Review using orc ReviewService (builtin 7-dimension P0-P3 review or ACP native review), honoring user review preferences by default. Returns structured priority counts and bounded findings.',
+        parameters: {
+          type: 'object',
+          properties: {
+            mode: {
+              type: 'string',
+              enum: ['uncommitted', 'default-branch', 'commit', 'range'],
+              description: 'Optional Git scope mode (auto-detected if omitted)',
+            },
+            commit: { type: 'string', description: 'Commit SHA when mode=commit' },
+            fromRef: { type: 'string', description: 'Start ref when mode=range' },
+            toRef: { type: 'string', description: 'End ref when mode=range' },
+            engine: {
+              type: 'string',
+              enum: [...REVIEW_ENGINES],
+              description: 'Optional override: builtin | acp (defaults to user review_preferences)',
+            },
+            agentSpec: {
+              type: 'string',
+              description: 'Optional reviewer binding or role (e.g. "role:oracle", "acp:codex")',
+            },
+            contextNote: {
+              type: 'string',
+              description: 'Optional review focus or business context note',
+            },
+            save: {
+              type: 'boolean',
+              description: 'Optional override to persist review report under ~/.orc/reviews/',
+            },
+            cwd: { type: 'string', description: 'Optional repository directory override' },
+          },
+        },
+        async execute(args) {
+          try {
+            const rawMode = typeof args['mode'] === 'string' ? args['mode'].trim() : '';
+            const mode: ReviewScopeMode | undefined =
+              rawMode === 'uncommitted' ||
+              rawMode === 'default-branch' ||
+              rawMode === 'commit' ||
+              rawMode === 'range'
+                ? rawMode
+                : undefined;
+            const engine =
+              typeof args['engine'] === 'string' && args['engine'].trim()
+                ? parseReviewEngineStrict(args['engine'])
+                : undefined;
+            const targetCwd =
+              typeof args['cwd'] === 'string' && args['cwd'].trim() ? args['cwd'].trim() : ctx.cwd;
+            const report = await app.review.runReview({
+              domainSlug: ctx.domainSlug,
+              cwd: targetCwd,
+              ...(mode ? { mode } : {}),
+              ...(typeof args['commit'] === 'string' && args['commit'].trim()
+                ? { commit: args['commit'].trim() }
+                : {}),
+              ...(typeof args['fromRef'] === 'string' && args['fromRef'].trim()
+                ? { fromRef: args['fromRef'].trim() }
+                : {}),
+              ...(typeof args['toRef'] === 'string' && args['toRef'].trim()
+                ? { toRef: args['toRef'].trim() }
+                : {}),
+              ...(engine ? { engine } : {}),
+              ...(typeof args['agentSpec'] === 'string' && args['agentSpec'].trim()
+                ? { agentSpec: args['agentSpec'].trim() }
+                : {}),
+              ...(typeof args['contextNote'] === 'string' && args['contextNote'].trim()
+                ? { contextNote: args['contextNote'].trim() }
+                : {}),
+              ...(typeof args['save'] === 'boolean' ? { save: args['save'] } : {}),
+            });
+            const boundedMessage =
+              report.message.length > 1200
+                ? `${report.message.slice(0, 1199)}…`
+                : report.message;
+            const boundedFindings = report.findings.slice(0, 20).map((f) => ({
+              priority: f.priority,
+              ...(f.category ? { category: f.category } : {}),
+              ...(f.title ? { title: f.title } : {}),
+              path: f.path,
+              ...(f.start_line !== undefined ? { startLine: f.start_line } : {}),
+              ...(f.end_line !== undefined ? { endLine: f.end_line } : {}),
+              content: f.content.length > 360 ? `${f.content.slice(0, 359)}…` : f.content,
+              ...(f.evidence ? { evidence: f.evidence } : {}),
+              ...(f.suggestion_code
+                ? {
+                    suggestionCode:
+                      f.suggestion_code.length > 260
+                        ? `${f.suggestion_code.slice(0, 259)}…`
+                        : f.suggestion_code,
+                  }
+                : {}),
+            }));
+            const boundedRawOutput =
+              boundedFindings.length === 0 && report.rawOutput
+                ? report.rawOutput.length > 4000
+                  ? `${report.rawOutput.slice(0, 3999)}…`
+                  : report.rawOutput
+                : undefined;
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  status: report.status,
+                  engine: report.engine,
+                  agentRef: report.agentRef,
+                  ...(report.model ? { model: report.model } : {}),
+                  scope: {
+                    repo: report.meta.repo,
+                    mode: report.meta.mode,
+                    branch: report.meta.branch,
+                    reviewableFiles: report.meta.reviewableFiles,
+                    insertions: report.meta.insertions,
+                    deletions: report.meta.deletions,
+                  },
+                  counts: report.summary.counts,
+                  totalFindings: report.summary.findings,
+                  filesReviewed: report.summary.filesReviewed,
+                  explicitNoFindings: report.explicitNoFindings,
+                  message: boundedMessage,
+                  findings: boundedFindings,
+                  ...(report.findings.length > boundedFindings.length
+                    ? { omittedFindingsCount: report.findings.length - boundedFindings.length }
+                    : {}),
+                  ...(boundedRawOutput ? { rawOutput: boundedRawOutput } : {}),
+                  ...(report.savedFiles ? { savedFiles: report.savedFiles } : {}),
+                  warnings: report.warnings,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            if (err instanceof ReviewDisambiguationError) {
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: false,
+                    reason: 'scope_ambiguous',
+                    message: err.message,
+                    dirtyCount: err.inspection.dirtyPaths.length,
+                    aheadOfDefault: err.inspection.aheadOfDefault,
+                    comparisonRef: err.inspection.comparisonRef,
+                    hint: "Re-call orch_run_review with explicit mode='uncommitted' or mode='default-branch'.",
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            }
+            if (err instanceof ReviewEmptyScopeError) {
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: false,
+                    reason: 'nothing_to_review',
+                    message: err.message,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            }
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const recordWrapupTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'tracking',
+        name: 'orch_record_wrapup',
+        description:
+          'Persist structured task wrap-up records (delivery summary, knowledge added, knowledge corrected, lessons learned, open gaps/follow-ups, and external sync notes) so knowledge and unresolved gaps compound across future tasks. Optionally resolve prior domain follow-ups handled during this task.',
+        parameters: {
+          type: 'object',
+          properties: {
+            taskRef: { type: 'string', description: 'Optional task code/id (defaults to active task)' },
+            deliverySummary: {
+              type: 'string',
+              description: 'Concise summary of final delivery closure (cleanup, merge, push, deploy/build)',
+            },
+            knowledgeAdded: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'New domain/codebase/operational facts discovered',
+            },
+            knowledgeCorrected: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Outdated docs, myths, or refuted assumptions corrected',
+            },
+            lessonsLearned: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Reusable pitfalls, debugging patterns, or workflow insights',
+            },
+            followUps: {
+              type: 'array',
+              description: 'Remaining gaps, debt, risks, or side items requiring future tracking',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  title: { type: 'string' },
+                  category: { type: 'string', enum: [...WRAPUP_FOLLOWUP_CATEGORIES] },
+                  priority: { type: 'string', enum: [...WRAPUP_FOLLOWUP_PRIORITIES] },
+                  status: { type: 'string', enum: [...WRAPUP_FOLLOWUP_STATUSES] },
+                  linkedTaskCode: { type: 'string' },
+                  note: { type: 'string' },
+                },
+                required: ['title'],
+              },
+            },
+            externalSyncNotes: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Notes of any authorized updates to project docs, ADRs, or external skills/tools',
+            },
+            resolveFromTaskRef: {
+              type: 'string',
+              description: 'Optional earlier task code/id whose open follow-ups were addressed by this task',
+            },
+            resolveFollowUpIds: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Follow-up IDs (e.g. ["F-1"]) to mark resolved/tracked on resolveFromTaskRef',
+            },
+            resolveStatus: {
+              type: 'string',
+              enum: [...WRAPUP_FOLLOWUP_STATUSES],
+              description: 'Target status for resolveFollowUpIds (default resolved)',
+            },
+          },
+        },
+        execute(args) {
+          try {
+            const ref = resolveTargetTaskRef(ctx, args['taskRef']);
+            const task = app.planner.getTask(ref);
+            const record = app.store.upsertTaskWrapup({
+              taskId: task.id,
+              domainId: task.domainId,
+              ...(typeof args['deliverySummary'] === 'string'
+                ? { deliverySummary: args['deliverySummary'] }
+                : {}),
+              ...(Array.isArray(args['knowledgeAdded'])
+                ? { knowledgeAdded: args['knowledgeAdded'].map(String) }
+                : {}),
+              ...(Array.isArray(args['knowledgeCorrected'])
+                ? { knowledgeCorrected: args['knowledgeCorrected'].map(String) }
+                : {}),
+              ...(Array.isArray(args['lessonsLearned'])
+                ? { lessonsLearned: args['lessonsLearned'].map(String) }
+                : {}),
+              ...(Array.isArray(args['followUps'])
+                ? { followUps: args['followUps'] as Partial<TaskWrapupFollowUp>[] }
+                : {}),
+              ...(Array.isArray(args['externalSyncNotes'])
+                ? { externalSyncNotes: args['externalSyncNotes'].map(String) }
+                : {}),
+            });
+
+            let resolvedPrior:
+              | { readonly taskCode: string; readonly followUps: readonly TaskWrapupFollowUp[] }
+              | undefined;
+            if (
+              typeof args['resolveFromTaskRef'] === 'string' &&
+              args['resolveFromTaskRef'].trim() &&
+              Array.isArray(args['resolveFollowUpIds']) &&
+              args['resolveFollowUpIds'].length > 0
+            ) {
+              const priorTask = app.planner.getTask(args['resolveFromTaskRef'].trim());
+              const rawStatus =
+                typeof args['resolveStatus'] === 'string'
+                  ? args['resolveStatus'].trim().toLowerCase()
+                  : 'resolved';
+              const targetStatus: WrapupFollowUpStatus = (
+                WRAPUP_FOLLOWUP_STATUSES as readonly string[]
+              ).includes(rawStatus)
+                ? (rawStatus as WrapupFollowUpStatus)
+                : 'resolved';
+              const updatedPrior = app.store.resolveTaskWrapupFollowUps(
+                priorTask.id,
+                args['resolveFollowUpIds'].map(String),
+                {
+                  status: targetStatus,
+                  linkedTaskCode: task.code,
+                },
+              );
+              if (updatedPrior) {
+                resolvedPrior = {
+                  taskCode: priorTask.code,
+                  followUps: updatedPrior.followUps,
+                };
+              }
+            }
+
+            ctx.processControl?.onStateChanged?.();
+            return {
+              content: JSON.stringify(
+                {
+                  ok: true,
+                  wrapup: record,
+                  ...(resolvedPrior ? { resolvedPrior } : {}),
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
+      const listWrapupsTool: RegisteredPluginTool = {
+        pluginId: 'orchestrator',
+        tier: 'readonly',
+        name: 'orch_list_wrapups',
+        description:
+          'List recent task wrap-up records in the current domain (knowledge added, knowledge corrected, lessons learned, and open gaps/follow-ups).',
+        parameters: {
+          type: 'object',
+          properties: {
+            onlyOpenFollowUps: {
+              type: 'boolean',
+              description: 'Set true to return only wrap-ups with unresolved (status=open) follow-ups/gaps',
+            },
+            limit: {
+              type: 'number',
+              description: 'Max records to return (default 10, max 50)',
+            },
+          },
+        },
+        execute(args) {
+          try {
+            const onlyWithOpenFollowUps = args['onlyOpenFollowUps'] === true;
+            const limit = typeof args['limit'] === 'number' ? args['limit'] : 10;
+            const wrapups = app.store.listDomainTaskWrapups(ctx.domainId, {
+              limit,
+              onlyWithOpenFollowUps,
+            });
+            const openFollowUpCount = wrapups.reduce(
+              (acc, w) => acc + w.followUps.filter((f) => f.status === 'open').length,
+              0,
+            );
+            return {
+              content: JSON.stringify(
+                {
+                  domain: ctx.domainSlug,
+                  count: wrapups.length,
+                  openFollowUpCount,
+                  wrapups,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          } catch (err) {
+            return { content: err instanceof Error ? err.message : String(err), isError: true };
+          }
+        },
+      };
+
       return [
         listTasksTool,
         getOverviewTool,
         listHandoffsTool,
         getTaskResultTool,
         ackHandoffTool,
+        getReviewPrefsTool,
+        runReviewTool,
+        recordWrapupTool,
+        listWrapupsTool,
         listAgentsTool,
         listRolesTool,
         consultRoleTool,
