@@ -8,6 +8,7 @@ import { LATEST_MIGRATION_VERSION, SqliteStore } from '../src/adapters/storage/s
 import { createOrcApp } from '../src/app/orc-app.js';
 import { formatOutcomeLabel } from '../src/app/task-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
+import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { formatTaskPresetBadge } from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
@@ -544,9 +545,156 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       const term2 = new MemoryTerminal(124, 36);
       const ctrl2 = new OrcTuiController(app2, { cwd: dir, terminal: term2 });
       expect(ctrl2.getConversationMode()).toBe('sage');
+      expect(ctrl2.feed.getHideToolLogs()).toBe(true);
       ctrl2.stop();
     } finally {
       await app2.close();
+    }
+  });
+
+  it('hides command/tool logs in Sage conversation feed by default while keeping thinking, transition notes, council seats, and Ctrl+O expand toggle', async () => {
+    // 1. Direct MessageFeedComponent behavior
+    const feed = new MessageFeedComponent();
+    const ast = feed.startAssistantMessage('acp:antigravity@gemini-4-neon');
+    ast.thinking = 'Layout constraints force horizontal scrolling when expanding the sidebar';
+    ast.tools.push(
+      {
+        id: 'tc_1',
+        name: 'run_command',
+        title: 'ls -la ~/code/repos/codeup/',
+        status: 'ok',
+        durationMs: 12,
+        startedAt: Date.now() - 20,
+      },
+      {
+        id: 'tc_2',
+        name: 'read_file',
+        title: 'File repos/codeup/hela/AGENTS.md',
+        status: 'error',
+        output: 'ENOENT: file not found',
+        durationMs: 5,
+        startedAt: Date.now() - 10,
+      },
+      {
+        id: 'seat:architect',
+        name: 'seat[architect]',
+        title: 'native:openai@gpt-4o (architecture)',
+        status: 'ok',
+        durationMs: 420,
+        startedAt: Date.now() - 420,
+      },
+    );
+    ast.transitionNotes = [
+      { afterToolCount: 1, message: '工具被门禁拦截（write_file），已自动只读续跑' },
+    ];
+    ast.text = '已完成分析，请确认方案。';
+    ast.status = 'done';
+
+    // Default (non-Sage): shows tool logs
+    const defaultOut = stripAnsi(feed.render(120).join('\n'));
+    expect(defaultOut).toContain('run_command');
+    expect(defaultOut).toContain('read_file');
+    expect(defaultOut).toContain('ENOENT: file not found');
+
+    // Sage compact mode (hideToolLogs=true, expandDetails=false): hides normal tool logs, keeps thinking/notes/seats/text
+    feed.setHideToolLogs(true);
+    const sageCompactOut = stripAnsi(feed.render(120).join('\n'));
+    expect(sageCompactOut).not.toContain('run_command');
+    expect(sageCompactOut).not.toContain('read_file');
+    expect(sageCompactOut).not.toContain('ENOENT: file not found');
+    expect(sageCompactOut).toContain('Thinking');
+    expect(sageCompactOut).toContain('↻ 工具被门禁拦截（write_file），已自动只读续跑');
+    expect(sageCompactOut).toContain('seat[architect]');
+    expect(sageCompactOut).toContain('已完成分析，请确认方案。');
+
+    // Ctrl+O expanded mode (expandDetails=true): reveals hidden tool logs & outputs
+    feed.setExpandDetails(true);
+    const sageExpandedOut = stripAnsi(feed.render(120).join('\n'));
+    expect(sageExpandedOut).toContain('run_command');
+    expect(sageExpandedOut).toContain('read_file');
+    expect(sageExpandedOut).toContain('ENOENT: file not found');
+
+    // 2. OrcTuiController integration across Sage, Ctrl+O ($expand), Orchestrator, and Chat modes
+    const dir = await makeTempDir('orc-s51-hide-tools-');
+    const bridge = new FakeBridge(async (req) => {
+      req.onEvent?.({ type: 'thought.delta', text: 'Inspecting layout constraints' });
+      req.onEvent?.({
+        type: 'tool.started',
+        toolCallId: 'call_ls',
+        toolName: 'run_command',
+        title: 'ls -la src/',
+        input: { command: 'ls -la src/' },
+      });
+      req.onEvent?.({
+        type: 'tool.completed',
+        toolCallId: 'call_ls',
+        toolName: 'run_command',
+        content: 'index.ts',
+        isError: false,
+      });
+      return { text: '已定位布局问题。' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    let ctrl: OrcTuiController | undefined;
+    try {
+      addTestProvider(app);
+      const term = new MemoryTerminal(124, 36);
+      ctrl = new OrcTuiController(app, {
+        cwd: dir,
+        terminal: term,
+        autoSummaryOnFinish: false,
+      });
+      ctrl.tui.start();
+
+      // Switch to Sage mode and dispatch a task
+      await ctrl.handleSubmit('$switch sage');
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      await ctrl.handleSubmit('排查星门笔记宽度问题');
+      const sageTask = app.planner.listTasks('personal')[0]!;
+      await app.backgroundTasks.waitForTasks([sageTask.id]);
+
+      // Enter the Sage task and run a follow-up turn emitting tool events on the attached live view
+      await ctrl.handleSubmit(`$task use ${sageTask.code}`);
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      await ctrl.handleSubmit('继续分析宽度溢出原因');
+      await app.backgroundTasks.waitForTasks([sageTask.id]);
+      const sageTaskFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(sageTaskFeed).toContain('已定位布局问题。');
+      expect(sageTaskFeed).toContain('Thinking');
+      expect(sageTaskFeed).not.toContain('run_command');
+      expect(sageTaskFeed).not.toContain('ls -la src/');
+
+      // $expand (Ctrl+O) reveals the tool log in Sage mode, and toggling again hides it
+      await ctrl.handleSubmit('$expand');
+      const expandedFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(expandedFeed).toContain('run_command');
+      expect(expandedFeed).toContain('ls -la src/');
+
+      await ctrl.handleSubmit('$expand');
+      const collapsedAgainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(collapsedAgainFeed).not.toContain('run_command');
+      expect(collapsedAgainFeed).not.toContain('ls -la src/');
+
+      // Switching to Orchestrator or Chat re-enables tool logs
+      await ctrl.handleSubmit('$switch orchestrator');
+      expect(ctrl.feed.getHideToolLogs()).toBe(false);
+      const orchAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
+      orchAst.tools.push({
+        id: 'tc_orch',
+        name: 'run_command',
+        title: 'git status',
+        status: 'ok',
+        startedAt: Date.now(),
+      });
+      orchAst.status = 'done';
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('run_command');
+
+      await ctrl.handleSubmit('$switch chat');
+      expect(ctrl.feed.getHideToolLogs()).toBe(false);
+    } finally {
+      ctrl?.stop();
+      await app.close();
     }
   });
 });

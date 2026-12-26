@@ -194,6 +194,7 @@ function formatCompactJson(value: unknown, maxLen = 120): string {
 export class MessageFeedComponent implements Component {
   private items: FeedItem[] = [];
   private expandDetails = false;
+  private hideToolLogs = false;
   private mdCache = new Map<string, { text: string; component: Markdown }>();
   private seq = 0;
 
@@ -203,6 +204,14 @@ export class MessageFeedComponent implements Component {
 
   getExpandDetails(): boolean {
     return this.expandDetails;
+  }
+
+  setHideToolLogs(hide: boolean): void {
+    this.hideToolLogs = hide;
+  }
+
+  getHideToolLogs(): boolean {
+    return this.hideToolLogs;
   }
 
   clear(): void {
@@ -869,73 +878,83 @@ export class MessageFeedComponent implements Component {
       }
     };
 
-    renderTransitionNotes((n) => n.afterToolCount <= 0);
-    if (item.tools.length > 0) {
-      for (let toolIdx = 0; toolIdx < item.tools.length; toolIdx += 1) {
-        const tool = item.tools[toolIdx]!;
-        const icon =
-          tool.status === 'running'
-            ? palette.warn('▶')
-            : tool.status === 'ok'
-              ? palette.ok('✓')
-              : palette.err('✗');
-        const arrow = this.expandDetails ? palette.subtle('▾') : palette.subtle('▸');
-        const safeToolName = sanitizeInlineText(tool.name);
-        const argPreview = tool.title ? sanitizeInlineText(tool.title) : formatCompactJson(tool.input, 56);
-        const dur =
-          tool.durationMs !== undefined
-            ? palette.subtle(` · ${formatDurationMs(tool.durationMs)}`)
-            : tool.status === 'running'
-              ? palette.subtle(t('tui.feed.toolRunning'))
-              : '';
+    const renderToolCard = (tool: ToolCallItem): void => {
+      const icon =
+        tool.status === 'running'
+          ? palette.warn('▶')
+          : tool.status === 'ok'
+            ? palette.ok('✓')
+            : palette.err('✗');
+      const arrow = this.expandDetails ? palette.subtle('▾') : palette.subtle('▸');
+      const safeToolName = sanitizeInlineText(tool.name);
+      const argPreview = tool.title ? sanitizeInlineText(tool.title) : formatCompactJson(tool.input, 56);
+      const dur =
+        tool.durationMs !== undefined
+          ? palette.subtle(` · ${formatDurationMs(tool.durationMs)}`)
+          : tool.status === 'running'
+            ? palette.subtle(t('tui.feed.toolRunning'))
+            : '';
 
-        lines.push(
-          fitWidth(
-            `    ${arrow} ${icon} ${palette.bold(palette.info(safeToolName))}${argPreview ? ` ${palette.muted(argPreview)}` : ''}${dur}`,
-            width,
-          ),
-        );
+      lines.push(
+        fitWidth(
+          `    ${arrow} ${icon} ${palette.bold(palette.info(safeToolName))}${argPreview ? ` ${palette.muted(argPreview)}` : ''}${dur}`,
+          width,
+        ),
+      );
 
-        if (!this.expandDetails && tool.status === 'error') {
-          const firstErrLine = sanitizeInlineText(
-            tool.deniedReason
-              ? t('tui.feed.toolDenied', { reason: tool.deniedReason })
-              : tool.output?.split('\n').map((l) => l.trim()).find(Boolean) ?? '',
-          ).slice(0, 120);
-          if (firstErrLine) {
-            lines.push(
-              fitWidth(`        ${palette.err('↳')} ${palette.err(firstErrLine)}`, width),
-            );
-          }
+      if (!this.expandDetails && tool.status === 'error') {
+        const firstErrLine = sanitizeInlineText(
+          tool.deniedReason
+            ? t('tui.feed.toolDenied', { reason: tool.deniedReason })
+            : tool.output?.split('\n').map((l) => l.trim()).find(Boolean) ?? '',
+        ).slice(0, 120);
+        if (firstErrLine) {
+          lines.push(
+            fitWidth(`        ${palette.err('↳')} ${palette.err(firstErrLine)}`, width),
+          );
         }
-
-        if (this.expandDetails) {
-          if (tool.deniedReason) {
-            lines.push(
-              fitWidth(`        ${palette.err(t('tui.feed.toolPermission'))} ${palette.err(sanitizeInlineText(tool.deniedReason))}`, width),
-            );
-          }
-          if (tool.input !== undefined) {
-            lines.push(
-              fitWidth(`        ${palette.subtle(t('tui.feed.toolIn'))} ${palette.faint(formatCompactJson(tool.input, 100))}`, width),
-            );
-          }
-          if (tool.output) {
-            const outLines = tool.output.split('\n').slice(0, 8);
-            for (const ol of outLines) {
-              lines.push(fitWidth(`        ${palette.border('│')} ${palette.muted(ol)}`, width));
-            }
-            const totalOutLines = tool.output.split('\n').length;
-            if (totalOutLines > 8) {
-              lines.push(fitWidth(`        ${palette.subtle(t('tui.feed.toolMoreLines', { count: totalOutLines - 8 }))}`, width));
-            }
-          }
-        }
-
-        renderTransitionNotes((n) => n.afterToolCount === toolIdx + 1);
       }
+
+      if (this.expandDetails) {
+        if (tool.deniedReason) {
+          lines.push(
+            fitWidth(`        ${palette.err(t('tui.feed.toolPermission'))} ${palette.err(sanitizeInlineText(tool.deniedReason))}`, width),
+          );
+        }
+        if (tool.input !== undefined) {
+          lines.push(
+            fitWidth(`        ${palette.subtle(t('tui.feed.toolIn'))} ${palette.faint(formatCompactJson(tool.input, 100))}`, width),
+          );
+        }
+        if (tool.output) {
+          const outLines = tool.output.split('\n').slice(0, 8);
+          for (const ol of outLines) {
+            lines.push(fitWidth(`        ${palette.border('│')} ${palette.muted(ol)}`, width));
+          }
+          const totalOutLines = tool.output.split('\n').length;
+          if (totalOutLines > 8) {
+            lines.push(fitWidth(`        ${palette.subtle(t('tui.feed.toolMoreLines', { count: totalOutLines - 8 }))}`, width));
+          }
+        }
+      }
+    };
+
+    if (this.hideToolLogs && !this.expandDetails) {
+      renderTransitionNotes(() => true);
+      for (const tool of item.tools) {
+        if (!tool.id.startsWith('seat:')) continue;
+        renderToolCard(tool);
+      }
+    } else {
+      renderTransitionNotes((n) => n.afterToolCount <= 0);
+      if (item.tools.length > 0) {
+        for (let toolIdx = 0; toolIdx < item.tools.length; toolIdx += 1) {
+          renderToolCard(item.tools[toolIdx]!);
+          renderTransitionNotes((n) => n.afterToolCount === toolIdx + 1);
+        }
+      }
+      renderTransitionNotes((n) => n.afterToolCount > item.tools.length);
     }
-    renderTransitionNotes((n) => n.afterToolCount > item.tools.length);
 
     // 3. ACP internal plan entries (from plan.updated)
     if (item.planEntries.length > 0) {
