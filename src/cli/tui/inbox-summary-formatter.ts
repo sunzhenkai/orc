@@ -1,6 +1,6 @@
 import { Markdown, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@mariozechner/pi-tui';
-import { isGenericFollowUpBoilerplate } from '../../app/task-handoff-service.js';
-import type { TaskQuickAction } from '../../domain/types.js';
+import { isGenericFollowUpBoilerplate } from '../../app/session-handoff-service.js';
+import type { SessionQuickAction } from '../../domain/types.js';
 import { normalizeMarkdownForTerminal } from './markdown-utils.js';
 import { t } from '../../i18n/index.js';
 import { buildMarkdownTheme, palette } from './theme.js';
@@ -457,7 +457,7 @@ function collectBulletItems(lines: readonly string[]): {
 }
 
 function renderContextualQuickActionsSection(
-  replyActions: readonly TaskQuickAction[],
+  replyActions: readonly SessionQuickAction[],
   width: number,
 ): string[] {
   if (replyActions.length === 0) return [];
@@ -497,7 +497,7 @@ function renderContextualQuickActionsSection(
 export function renderInboxSummaryLines(options: {
   readonly summaryMarkdown: string;
   readonly artifacts?: readonly string[];
-  readonly quickActions?: readonly TaskQuickAction[];
+  readonly quickActions?: readonly SessionQuickAction[];
   readonly width: number;
   readonly markdownTheme?: MarkdownTheme;
 }): string[] {

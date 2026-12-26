@@ -21,6 +21,7 @@ import {
   DEFAULT_UI_PREFERENCES,
   isMainReasoningEffort,
   normalizeSessionStyle,
+  type AgentBinding,
   type UiPreferences,
 } from '../domain/types.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
@@ -347,7 +348,11 @@ export class OrcApp {
     return info;
   }
 
-  updateUiPreferences(patch: Partial<UiPreferences>): UiPreferences {
+  updateUiPreferences(
+    patch: Partial<Omit<UiPreferences, 'mainBinding'>> & {
+      readonly mainBinding?: AgentBinding | undefined;
+    },
+  ): UiPreferences {
     const current = this.getUiPreferences();
     const merged: Record<string, unknown> = {
       ...current,

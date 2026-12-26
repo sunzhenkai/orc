@@ -7,11 +7,11 @@ import {
 } from '@mariozechner/pi-tui';
 import type { HarnessPlanEntry } from 'harnix';
 import type {
-  BackgroundTaskLiveStream,
-  BackgroundTaskLiveView,
-  BackgroundTaskStreamNote,
-} from '../../../app/background-task-service.js';
-import { isAutoSummaryDisplayInput } from '../../../app/task-handoff-service.js';
+  WorkSessionLiveStream,
+  WorkSessionLiveView,
+  WorkSessionStreamNote,
+} from '../../../app/work-session-runner.js';
+import { isAutoSummaryDisplayInput } from '../../../app/session-handoff-service.js';
 import type { StoredMessage } from '../../../domain/types.js';
 import {
   buildMarkdownTheme,
@@ -48,7 +48,7 @@ export interface AssistantFeedItem {
   thinking: string;
   text: string;
   tools: ToolCallItem[];
-  transitionNotes?: readonly BackgroundTaskStreamNote[] | undefined;
+  transitionNotes?: readonly WorkSessionStreamNote[] | undefined;
   planEntries: readonly HarnessPlanEntry[];
   warnings: string[];
   livenessNote?: string | undefined;
@@ -57,8 +57,8 @@ export interface AssistantFeedItem {
   durationMs?: number;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
   errorMessage?: string;
-  /** Optional live stream reference updated in-place by BackgroundTaskService. */
-  readonly liveSource?: BackgroundTaskLiveStream;
+  /** Optional live stream reference updated in-place by WorkSessionRunner / MainSessionRunner. */
+  readonly liveSource?: WorkSessionLiveStream;
 }
 
 export interface FeedTaskRef {
@@ -112,7 +112,7 @@ export interface LiveStreamAttachmentView {
   readonly attachedFiles?: readonly string[];
   readonly activatedSkills?: readonly string[];
   readonly taskRefs?: readonly FeedTaskRef[];
-  readonly stream: BackgroundTaskLiveStream;
+  readonly stream: WorkSessionLiveStream;
 }
 
 export type FeedItem = UserFeedItem | AssistantFeedItem | ShellFeedItem | NoticeFeedItem;
@@ -174,7 +174,7 @@ function isTransientNavNotice(item: FeedItem): boolean {
 
 function doesPersistedAssistantMatchLiveStream(
   persistedText: string,
-  stream: BackgroundTaskLiveStream,
+  stream: WorkSessionLiveStream,
 ): boolean {
   if (stream.status === 'streaming') return false;
   const trimmedPersisted = persistedText.trim();
@@ -307,7 +307,7 @@ export class MessageFeedComponent implements Component {
    * post-turn handoff finalization) if ChatService has already stored it.
    */
   attachBackgroundLiveView(
-    liveView: BackgroundTaskLiveView | LiveStreamAttachmentView,
+    liveView: WorkSessionLiveView | LiveStreamAttachmentView,
     mode: TrackMode,
     options?: { readonly forceUserMessage?: boolean },
   ): AssistantFeedItem {
@@ -404,7 +404,7 @@ export class MessageFeedComponent implements Component {
     return item;
   }
 
-  hasAttachedLiveStream(stream: BackgroundTaskLiveStream): boolean {
+  hasAttachedLiveStream(stream: WorkSessionLiveStream): boolean {
     return this.items.some((i) => i.kind === 'assistant' && i.liveSource === stream);
   }
 
@@ -511,7 +511,7 @@ export class MessageFeedComponent implements Component {
    * so re-entering a running task never pushes duplicate "Entered task" banners below the stream.
    */
   addNoticeBeforeLiveStream(
-    stream: BackgroundTaskLiveStream,
+    stream: WorkSessionLiveStream,
     tone: NoticeFeedItem['tone'],
     title: string,
     body?: string,
@@ -884,7 +884,7 @@ export class MessageFeedComponent implements Component {
 
     // 2. Collapsible Tool execution cards & in-place stream transition notes
     const transitionNotes = item.transitionNotes ?? [];
-    const renderTransitionNotes = (predicate: (note: BackgroundTaskStreamNote) => boolean): void => {
+    const renderTransitionNotes = (predicate: (note: WorkSessionStreamNote) => boolean): void => {
       const noteWidth = Math.max(20, width - 6);
       for (const note of transitionNotes) {
         if (!predicate(note)) continue;

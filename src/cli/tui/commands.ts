@@ -19,22 +19,25 @@ import {
   SPECIALIST_ROLE_IDS,
   type RoleId,
 } from '../../domain/roles.js';
-import { searchTaskCandidates, type TaskSearchCandidate } from '../../domain/task-search.js';
 import {
-  parseExecutionModeStrict,
-  parsePlanModeStrict,
-  parseTaskPhaseGateStrict,
-  parseTaskPresetStrict,
-  parseTaskTierStrict,
-  parseTaskWorkflowStrict,
-  parseVerificationModeStrict,
-  TASK_LAUNCH_PRESETS,
-  TASK_STATUSES,
-  type TaskExecutionPolicyPatch,
-  type TaskQuickAction,
+  searchWorkSessionCandidates,
+  type WorkSessionSearchCandidate,
+} from '../../domain/work-session-search.js';
+import {
+  parseSessionStyleStrict,
+  parseWorkSessionPhaseGateStrict,
+  parseWorkSessionPresetStrict,
+  parseWorkSessionVerificationModeStrict,
+  WORK_SESSION_LAUNCH_PRESETS,
+  WORK_SESSION_STATUSES,
+  type SessionQuickAction,
+  type WorkSessionPolicyPatch,
 } from '../../domain/types.js';
 import type { AgentMode } from '../../plugins/types.js';
-import { getLocalizedTaskPresetDescription, isTaskLaunchPresetCommand } from '../../domain/task-presets.js';
+import {
+  getLocalizedWorkSessionPresetDescription,
+  isWorkSessionLaunchPresetCommand,
+} from '../../domain/work-session-presets.js';
 import { hasMessageKey, t } from '../../i18n/index.js';
 
 export function localizeCommandGroup(group: OrcCommandMeta['group']): string {
@@ -43,14 +46,14 @@ export function localizeCommandGroup(group: OrcCommandMeta['group']): string {
 }
 
 export function localizeOrcCommandDescription(cmd: OrcCommandMeta): string {
-  if (isTaskLaunchPresetCommand(cmd.name)) {
-    return getLocalizedTaskPresetDescription(cmd.name);
+  if (isWorkSessionLaunchPresetCommand(cmd.name)) {
+    return getLocalizedWorkSessionPresetDescription(cmd.name);
   }
   const key = `cmd.desc.${cmd.name}`;
   return hasMessageKey(key) ? t(key) : cmd.description;
 }
 
-export function localizeTaskShorthandDescription(cmd: TaskContextShorthandMeta): string {
+export function localizeSessionShorthandDescription(cmd: SessionContextShorthandMeta): string {
   const key = `cmd.short.${cmd.name}`;
   return hasMessageKey(key) ? t(key) : cmd.description;
 }
@@ -330,29 +333,29 @@ export function extractCommandArgumentContext(
 }
 
 /**
- * Single-responsibility built-in command catalog (triggered via `$` at line start):
- * - Mode: $switch (modes only), $board (Tasks / Todos / Workers)
- * - Workspace: $domain, $session (merges $sessions + $use), $new, $task, $back
- * - Agent: $agent (converges $engine + $agents + $discover + $probe), $model (pure), $provider, $think, $permission
- * - System: $context, $prompt, $doctor, $expand, $clear, $help, $exit
- * - Contextual Task/DAG power overrides: only shown in `$` autocomplete while in orchestrator/subtask mode
+ * Single-responsibility v0.2 built-in command catalog (triggered via `$` at line start):
+ * - Layer 1 (Main): $main, $bg, $new, $back
+ * - Layer 2 (Session): $session, $ship/$fix/$shape/$epic/$research, $inbox, $do, $digest, $worktree, $board, $sidebar
+ * - Layer 3 (Task): $task (checklist & DAG workers), plus contextual $plan/$revise/$approve/$split/$assign/$run/$attach/$done/$retry/$logs
+ * - Agent & System: $agent, $model, $preset, $role, $council, $review, $provider, $think, $permission, $output, $lang, $orc, $context, $prompt, $doctor, $expand, $clear, $help, $exit
  */
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
-  // Mode & Boards
-  { name: 'switch', group: 'Mode', argumentHint: '[chat|orchestrator|sage]', description: 'Switch work mode: Chat, Orchestrator, or Sage (Ctrl+K)' },
-  { name: 'board', group: 'Mode', argumentHint: '[tasks|todos|workers|archive]', description: 'Open interactive Tasks / Todos / Workers / Archive board (Ctrl+B)' },
-  { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus]', description: 'Show, hide, or focus the right Task Sidebar (Ctrl+T / Ctrl+R)' },
+  // Layer 1 Main & Boards
+  { name: 'main', group: 'Mode', argumentHint: '[show|think <off|low|medium|high|inherit>|style <sage|orchestrator>|agent <spec|inherit>]', description: 'Inspect or configure single-active Main session (think / default session style / dedicated agent)' },
+  { name: 'bg', group: 'Mode', argumentHint: '[[title ::] <prompt>]', description: 'Offload active Main turn or launch a new background WorkSession immediately (Ctrl+J)' },
+  { name: 'board', group: 'Mode', argumentHint: '[sessions|tasks|archive]', description: 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)' },
+  { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus]', description: 'Show, hide, or focus the right Sessions Sidebar (Ctrl+T / Ctrl+R)' },
 
-  // Workspace & Navigation
+  // Workspace, Layer 2 Sessions & Layer 3 Tasks
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
-  { name: 'session', group: 'Workspace', argumentHint: '[list|all|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
-  { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
-  { name: 'task', group: 'Workspace', argumentHint: '[list|show|wrapup [query]|use [query]|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status|auto]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, inspect wrapups, or cancel tasks' },
-  { name: 'worktree', group: 'Workspace', argumentHint: '[status [task]|list|create [task] [--base <ref>]|clean [task] [--force]|prune|on|off]', description: 'Inspect, create, clean, prune, or toggle default Git worktree isolation for tasks' },
-  { name: 'do', group: 'Workspace', argumentHint: '[<taskCode>] [<actionId|1,2|prompt>]', description: 'Quickly dispose of a pending task report from Main Session (supports multi-select 1,2 & picker)' },
-  { name: 'inbox', group: 'Workspace', description: 'Open Task Inbox to review human summaries & dispose of finished background tasks (Ctrl+N)' },
-  { name: 'digest', group: 'Workspace', argumentHint: '[<taskCode|all>] [:: <note>]', description: 'Digest pending background task summary report(s) into Main Orchestrator session (queues if busy)' },
-  { name: 'back', group: 'Workspace', description: 'Exit subtask takeover or return to Main Orchestrator session (Ctrl+X)' },
+  { name: 'session', group: 'Workspace', argumentHint: '[list|show|wrapup [query]|use [query]|exit|new|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, inspect wrapups, or cancel work sessions' },
+  { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh single-active Main conversation history' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|add <title>|done <key>|assign <key> <spec>|run [concurrency]|retry <key>|attach <key>|rm <key>]', description: 'Manage hierarchical tasks & DAG workers inside the active work session' },
+  { name: 'worktree', group: 'Workspace', argumentHint: '[status [session]|list|create [session] [--base <ref>]|clean [session] [--force]|prune|on|off]', description: 'Inspect, create, clean, prune, or toggle default Git worktree isolation for work sessions' },
+  { name: 'do', group: 'Workspace', argumentHint: '[<sessionCode>] [<actionId|1,2|prompt>]', description: 'Quickly dispose of a pending work session report from Main (supports multi-select 1,2 & picker)' },
+  { name: 'inbox', group: 'Workspace', description: 'Open Session Inbox to review structured summaries & dispose of finished background sessions (Ctrl+N)' },
+  { name: 'digest', group: 'Workspace', argumentHint: '[<sessionCode|all>] [:: <note>]', description: 'Digest pending background work session report(s) into Main (queues if busy)' },
+  { name: 'back', group: 'Workspace', description: 'Exit task-worker takeover or return to single-active Main session (Ctrl+X)' },
 
   // Agent & Runtime
   { name: 'agent', group: 'Agent', argumentHint: '[<preset>|native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)' },
@@ -367,8 +370,8 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
   { name: 'lang', group: 'System', argumentHint: '[auto|zh|en|toggle]', description: 'Switch UI language: auto, zh-CN (zh), or en-US (en)' },
 
-  // Quick Task Launch Presets (all modes — non-blocking background dispatch)
-  ...TASK_LAUNCH_PRESETS.map(
+  // Quick WorkSession Launch Presets (all modes — non-blocking background dispatch)
+  ...WORK_SESSION_LAUNCH_PRESETS.map(
     (preset): OrcCommandMeta => ({
       name: preset.command,
       group: 'Task',
@@ -377,32 +380,30 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
     }),
   ),
 
-  // Contextual Task / DAG manual overrides (surfaced in Orchestrator / Sage / Subtask mode)
-  { name: 'promote', group: 'Task', argumentHint: '[title]', description: 'Promote current chat into a structured task & enter Orchestrator', contextualModes: ['chat', 'orchestrator', 'sage'] },
-  { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate or review 4-section plan (Ctrl+P)', contextualModes: ['orchestrator', 'sage'] },
-  { name: 'revise', group: 'Task', argumentHint: '<feedback>', description: 'Revise current plan into next version', contextualModes: ['orchestrator', 'sage'] },
-  { name: 'approve', group: 'Task', description: 'Approve active plan version', contextualModes: ['orchestrator', 'sage'] },
-  { name: 'split', group: 'Task', description: 'Split approved plan into a validated subtask DAG', contextualModes: ['orchestrator', 'sage'] },
-  { name: 'subtasks', group: 'Task', description: 'Inspect subtask DAG status, dependencies & Worker bindings', contextualModes: ['orchestrator', 'sage', 'subtask'] },
-  { name: 'assign', group: 'Task', argumentHint: '[<key> <kind:id[@model]|inherit>]', description: 'Bind distinct Agent + Model Worker to a subtask', contextualModes: ['orchestrator', 'sage'] },
-  { name: 'run', group: 'Task', argumentHint: '[--bg] [concurrency]', description: 'Execute remaining runnable subtask DAG or direct task (--bg for background)', contextualModes: ['orchestrator', 'sage'] },
-  { name: 'attach', group: 'Task', argumentHint: '[<key>]', description: 'Take over a subtask agent session directly', contextualModes: ['orchestrator', 'sage', 'subtask'] },
-  { name: 'done', group: 'Task', argumentHint: '[summary]', description: 'Mark attached subtask completed and return', contextualModes: ['subtask'] },
-  { name: 'retry', group: 'Task', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed subtask (optionally switching Worker)', contextualModes: ['orchestrator', 'sage'] },
-  { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['orchestrator', 'sage', 'subtask'] },
+  // Contextual WorkSession / TaskWorker overrides
+  { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate or review 4-section plan (Ctrl+P)', contextualModes: ['work_session'] },
+  { name: 'revise', group: 'Task', argumentHint: '<feedback>', description: 'Revise current plan into next version', contextualModes: ['work_session'] },
+  { name: 'approve', group: 'Task', description: 'Approve active plan version', contextualModes: ['work_session'] },
+  { name: 'split', group: 'Task', description: 'Split approved plan into a validated session task DAG', contextualModes: ['work_session'] },
+  { name: 'assign', group: 'Task', argumentHint: '[<key> <kind:id[@model]|role:<r>|inherit>]', description: 'Bind distinct Agent + Model Worker to a session task', contextualModes: ['work_session'] },
+  { name: 'run', group: 'Task', argumentHint: '[--bg] [concurrency]', description: 'Execute remaining runnable session task DAG or work session', contextualModes: ['work_session'] },
+  { name: 'attach', group: 'Task', argumentHint: '[<key>]', description: 'Take over a session task worker directly', contextualModes: ['work_session', 'task_worker'] },
+  { name: 'done', group: 'Task', argumentHint: '[summary]', description: 'Mark attached session task completed and return', contextualModes: ['task_worker'] },
+  { name: 'retry', group: 'Task', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed session task (optionally switching Worker)', contextualModes: ['work_session'] },
+  { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['work_session', 'task_worker'] },
 
   // Workspace & System
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Init workspace (.tmp/.worktrees) or manage orc config & runtime via internal MCP' },
   { name: 'context', group: 'System', argumentHint: '[list|on|off]', description: 'Inspect or toggle auto-loaded workspace context files & skills' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', description: 'Run workspace, credentials, ACP binary & skill collision diagnostics' },
-  { name: 'expand', group: 'System', description: 'Toggle collapsed thinking, tool cards & multi-level Todo tree (Ctrl+O)' },
+  { name: 'expand', group: 'System', description: 'Toggle collapsed thinking, tool cards & session task tree (Ctrl+O)' },
   { name: 'clear', group: 'System', description: 'Clear visible message feed (keeps persisted history)' },
   { name: 'help', group: 'System', description: 'Show keyboard shortcuts & command reference' },
   { name: 'exit', group: 'System', description: 'Quit orc' },
 ];
 
-export type TaskContextShorthandName =
+export type SessionContextShorthandName =
   | 'archive'
   | 'pause'
   | 'resume'
@@ -414,50 +415,43 @@ export type TaskContextShorthandName =
   | 'status'
   | 'ack';
 
-export interface TaskContextShorthandMeta extends OrcCommandMeta {
-  readonly name: TaskContextShorthandName;
+export interface SessionContextShorthandMeta extends OrcCommandMeta {
+  readonly name: SessionContextShorthandName;
   readonly group: 'Task';
 }
 
 /**
- * Current-task shorthand commands surfaced directly as `$<command>` (omitting `$task`)
- * ONLY inside a task context (focused `activeTask` in TUI/REPL or selected task in Task Inbox).
- *
- * Intentionally excludes domain-wide, task-creation, cross-task, unsafe, or conflicting
- * `$task` subcommands (`list`, `new`, `bg`, `use`, `exit`, `unarchive`, `archives`, `auto`,
- * `reply`, `rm`/`delete`/`del`/`abort`/`prune`/`clean`).
+ * Current-session shorthand commands surfaced directly as `$<command>` (omitting `$session`)
+ * ONLY inside a WorkSession context (focused `activeWorkSession` in TUI/REPL or selected
+ * handoff in Session Inbox).
  */
-export const TASK_CONTEXT_SHORTHAND_COMMANDS: readonly TaskContextShorthandMeta[] = [
-  { name: 'archive', group: 'Task', argumentHint: '[reason]', description: 'Archive current task (move to 4.Archive)' },
-  { name: 'pause', group: 'Task', argumentHint: '[reason]', description: 'Pause current task and save checkpoint' },
-  { name: 'resume', group: 'Task', argumentHint: '[--retry-failed] [:: <note>]', description: 'Resume current task from breakpoint' },
-  { name: 'complete', group: 'Task', argumentHint: '[summary]', description: 'Complete current task directly' },
-  { name: 'cancel', group: 'Task', argumentHint: '[reason]', description: 'Cancel current task (keep history)' },
-  { name: 'rename', group: 'Task', argumentHint: '<new title>', description: 'Rename current task' },
-  { name: 'show', group: 'Task', description: 'Show current task overview & history' },
-  { name: 'policy', group: 'Task', argumentHint: '<tier|workflow=...|plan=...|exec=...|verify=...> [reason]', description: 'Adjust current task tier/policy mid-flight' },
-  { name: 'status', group: 'Task', argumentHint: '<nextStatus> [reason]', description: 'Transition current task through state machine' },
-  { name: 'ack', group: 'Task', description: 'Mark current task pending handoff read/dismissed' },
+export const SESSION_CONTEXT_SHORTHAND_COMMANDS: readonly SessionContextShorthandMeta[] = [
+  { name: 'archive', group: 'Task', argumentHint: '[reason]', description: 'Archive current work session (move to 3.Archive)' },
+  { name: 'pause', group: 'Task', argumentHint: '[reason]', description: 'Pause current work session and save checkpoint' },
+  { name: 'resume', group: 'Task', argumentHint: '[--retry-failed] [:: <note>]', description: 'Resume current work session from breakpoint' },
+  { name: 'complete', group: 'Task', argumentHint: '[summary]', description: 'Complete current work session directly' },
+  { name: 'cancel', group: 'Task', argumentHint: '[reason]', description: 'Cancel current work session (keep history)' },
+  { name: 'rename', group: 'Task', argumentHint: '<new title>', description: 'Rename current work session' },
+  { name: 'show', group: 'Task', description: 'Show current work session overview & history' },
+  { name: 'policy', group: 'Task', argumentHint: '<style=...|preset=...|gate=...|verify=...|worktree=...> [reason]', description: 'Adjust current work session policy mid-flight' },
+  { name: 'status', group: 'Task', argumentHint: '<nextStatus> [reason]', description: 'Transition current work session through 7-state machine' },
+  { name: 'ack', group: 'Task', description: 'Mark current work session pending handoff read/dismissed' },
 ];
 
-export const TASK_CONTEXT_SHORTHAND_NAME_SET: ReadonlySet<string> = new Set(
-  TASK_CONTEXT_SHORTHAND_COMMANDS.map((c) => c.name),
+export const SESSION_CONTEXT_SHORTHAND_NAME_SET: ReadonlySet<string> = new Set(
+  SESSION_CONTEXT_SHORTHAND_COMMANDS.map((c) => c.name),
 );
 
-export function isTaskContextShorthandCommand(name: string): name is TaskContextShorthandName {
-  return TASK_CONTEXT_SHORTHAND_NAME_SET.has(name);
+export function isSessionContextShorthandCommand(name: string): name is SessionContextShorthandName {
+  return SESSION_CONTEXT_SHORTHAND_NAME_SET.has(name);
 }
 
-export interface ParsedTaskContextResumeArgs {
+export interface ParsedSessionContextResumeArgs {
   readonly resetFailed: boolean;
   readonly prompt?: string;
 }
 
-/**
- * Parses current-task `$resume [--retry-failed] [::] [note]` arguments without treating
- * the first token as a cross-task target query.
- */
-export function parseTaskContextResumeArgs(rawArg: string): ParsedTaskContextResumeArgs {
+export function parseSessionContextResumeArgs(rawArg: string): ParsedSessionContextResumeArgs {
   const trimmed = rawArg.trim();
   if (!trimmed) return { resetFailed: false };
 
@@ -488,53 +482,47 @@ export function stripOptionalLeadingSeparator(rawArg: string): string | undefine
   return stripped || undefined;
 }
 
-export function parseTaskPolicyArguments(rawArg: string): {
-  readonly patch: TaskExecutionPolicyPatch;
+export function parseWorkSessionPolicyArguments(rawArg: string): {
+  readonly patch: WorkSessionPolicyPatch;
   readonly reason?: string;
 } {
   const tokens = rawArg.trim().split(/\s+/u).filter(Boolean);
   const patch: Record<string, unknown> = {};
   const reasonParts: string[] = [];
   for (const tok of tokens) {
-    if (tok === 'simple' || tok === 'medium' || tok === 'complex') {
-      patch['tier'] = parseTaskTierStrict(tok);
-    } else if (tok.startsWith('tier=')) {
-      patch['tier'] = parseTaskTierStrict(tok.slice(5));
+    if (tok === 'sage' || tok === 'orchestrator') {
+      patch['style'] = parseSessionStyleStrict(tok);
+    } else if (tok.startsWith('style=')) {
+      patch['style'] = parseSessionStyleStrict(tok.slice(6));
     } else if (tok.startsWith('preset=')) {
       const val = tok.slice(7).trim().toLowerCase();
-      patch['preset'] = val === 'none' || val === 'clear' ? null : parseTaskPresetStrict(val);
-    } else if (tok.startsWith('plan=')) {
-      patch['planMode'] = parsePlanModeStrict(tok.slice(5));
-    } else if (tok.startsWith('exec=')) {
-      patch['executionMode'] = parseExecutionModeStrict(tok.slice(5));
-    } else if (tok.startsWith('verify=')) {
-      patch['verificationMode'] = parseVerificationModeStrict(tok.slice(7));
+      patch['preset'] = val === 'none' || val === 'clear' ? null : parseWorkSessionPresetStrict(val);
     } else if (tok.startsWith('gate=')) {
-      patch['phaseGate'] = parseTaskPhaseGateStrict(tok.slice(5));
-    } else if (tok.startsWith('workflow=')) {
-      patch['workflow'] = parseTaskWorkflowStrict(tok.slice(9));
-    } else if (tok.startsWith('explore=')) {
-      const val = tok.slice(8).trim().toLowerCase();
-      if (val === 'true' || val === 'on' || val === '1') patch['requireExplore'] = true;
-      else if (val === 'false' || val === 'off' || val === '0') patch['requireExplore'] = false;
-      else throw new Error(`Invalid explore value '${val}'. Expected true or false.`);
+      patch['phaseGate'] = parseWorkSessionPhaseGateStrict(tok.slice(5));
+    } else if (tok.startsWith('verify=')) {
+      patch['verificationMode'] = parseWorkSessionVerificationModeStrict(tok.slice(7));
+    } else if (tok.startsWith('worktree=')) {
+      const val = tok.slice(9).trim().toLowerCase();
+      if (val === 'off' || val === 'false' || val === '0') patch['noWorktree'] = true;
+      else if (val === 'on' || val === 'true' || val === '1') patch['noWorktree'] = false;
+      else throw new Error(`Invalid worktree value '${val}'. Expected on or off.`);
     } else {
       reasonParts.push(tok);
     }
   }
   const reason = reasonParts.join(' ').trim() || undefined;
   return {
-    patch: patch as TaskExecutionPolicyPatch,
+    patch: patch as WorkSessionPolicyPatch,
     ...(reason ? { reason } : {}),
   };
 }
 
-export interface TaskCompletionMeta extends TaskSearchCandidate {
+export interface WorkSessionCompletionMeta extends WorkSessionSearchCandidate {
   readonly code: string;
   readonly title: string;
   readonly status: string;
-  readonly tier?: string;
-  readonly problem?: string;
+  readonly style?: string;
+  readonly goal?: string;
   readonly isActive?: boolean;
   readonly isRunningBg?: boolean;
   readonly isArchived?: boolean;
@@ -542,12 +530,12 @@ export interface TaskCompletionMeta extends TaskSearchCandidate {
 
 export interface PendingQuickDispositionSource {
   readonly handoffId: string;
-  readonly taskCode: string;
-  readonly taskTitle: string;
-  readonly actions: readonly TaskQuickAction[];
+  readonly sessionCode: string;
+  readonly sessionTitle: string;
+  readonly actions: readonly SessionQuickAction[];
 }
 
-export interface ActiveTaskCompletionContext {
+export interface ActiveWorkSessionCompletionContext {
   readonly code: string;
   readonly title: string;
   readonly status?: string;
@@ -559,7 +547,7 @@ export interface DynamicCompletionSources {
   readonly fdPath?: string | null;
   readonly scope?: 'main' | 'inbox';
   readonly activeMode?: AgentMode;
-  readonly activeTask?: ActiveTaskCompletionContext;
+  readonly activeWorkSession?: ActiveWorkSessionCompletionContext;
   readonly promptTemplates: readonly PromptTemplate[];
   readonly acpCommands: readonly HarnessSlashCommand[];
   readonly skills?: readonly DiscoveredSkill[];
@@ -573,19 +561,18 @@ export interface DynamicCompletionSources {
     readonly active?: boolean;
   }[];
   readonly domainSlugs: readonly string[];
-  readonly taskCodes: readonly string[];
-  readonly tasks?: readonly TaskCompletionMeta[];
-  readonly archivedTasks?: readonly TaskCompletionMeta[];
+  readonly sessionCodes: readonly string[];
+  readonly workSessions?: readonly WorkSessionCompletionMeta[];
+  readonly archivedWorkSessions?: readonly WorkSessionCompletionMeta[];
   readonly pendingQuickDispositions?: readonly PendingQuickDispositionSource[];
   readonly inboxSelectedHandoff?: PendingQuickDispositionSource;
-  readonly subtaskKeys: readonly string[];
+  readonly taskKeys: readonly string[];
   readonly providerIds: readonly string[];
-  readonly sessionIds?: readonly string[];
 }
 
 const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
   'orc',
-  'task',
+  'session',
   'board',
   'sidebar',
   'digest',
@@ -682,7 +669,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
   }
 
   private buildProvider(sources: DynamicCompletionSources): CombinedAutocompleteProvider {
-    const mode = sources.activeMode ?? 'orchestrator';
+    const mode: AgentMode = sources.activeMode ?? 'main';
     const isInbox = sources.scope === 'inbox';
     const slashItems: OrcAutocompleteItem[] = [];
     const seenNames = new Set<string>();
@@ -699,7 +686,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           slashItems.push({
             value: cmdValue,
             label: `${cmdValue}  ${star}${action.label}`,
-            description: t('cmd.inbox.quickPrefix', { code: selected.taskCode, desc: descText }),
+            description: t('cmd.inbox.quickPrefix', { code: selected.sessionCode, desc: descText }),
             kind: 'command',
             autoSubmitOnConfirm: true,
           });
@@ -745,12 +732,12 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       }
 
       if (selected) {
-        for (const cmd of TASK_CONTEXT_SHORTHAND_COMMANDS) {
+        for (const cmd of SESSION_CONTEXT_SHORTHAND_COMMANDS) {
           if (seenNames.has(cmd.name)) continue;
           seenNames.add(cmd.name);
           const desc = t('cmd.inbox.currentTaskPrefix', {
-            code: selected.taskCode,
-            desc: localizeTaskShorthandDescription(cmd),
+            code: selected.sessionCode,
+            desc: localizeSessionShorthandDescription(cmd),
           });
           const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
           slashItems.push({
@@ -780,14 +767,14 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         });
       }
     } else {
-      if (sources.activeTask) {
-        const activeCode = sources.activeTask.code;
-        for (const cmd of TASK_CONTEXT_SHORTHAND_COMMANDS) {
+      if (sources.activeWorkSession) {
+        const activeCode = sources.activeWorkSession.code;
+        for (const cmd of SESSION_CONTEXT_SHORTHAND_COMMANDS) {
           if (seenNames.has(cmd.name)) continue;
           seenNames.add(cmd.name);
           const desc = t('cmd.inbox.currentTaskPrefix', {
             code: activeCode,
-            desc: localizeTaskShorthandDescription(cmd),
+            desc: localizeSessionShorthandDescription(cmd),
           });
           const fullDesc = cmd.argumentHint ? `${cmd.argumentHint} — ${desc}` : desc;
           slashItems.push({
@@ -924,39 +911,37 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return matched.length > 0 ? matched : null;
     };
 
-    if (cmdName === 'switch') {
+    if (cmdName === 'main') {
       return filterItems([
-        { value: 'chat', label: 'chat', description: t('cmd.arg.switchChat') },
-        { value: 'orchestrator', label: 'orchestrator', description: t('cmd.arg.switchOrchestrator') },
-        { value: 'sage', label: 'sage', description: t('cmd.arg.switchSage') },
+        { value: 'show', label: 'show', description: 'Show single-active Main configuration', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
+        { value: 'think low', label: 'think low', description: 'Fast minimal reasoning for Main (default)' },
+        { value: 'think off', label: 'think off', description: 'Disable extended reasoning in Main' },
+        { value: 'think medium', label: 'think medium', description: 'Balanced reasoning in Main' },
+        { value: 'think high', label: 'think high', description: 'Deep reasoning in Main' },
+        { value: 'think inherit', label: 'think inherit', description: 'Inherit domain reasoning effort in Main' },
+        { value: 'style sage', label: 'style sage', description: t('cmd.arg.switchSage') },
+        { value: 'style orchestrator', label: 'style orchestrator', description: t('cmd.arg.switchOrchestrator') },
+        { value: 'agent inherit', label: 'agent inherit', description: 'Use domain default agent for Main' },
+        ...(sources.agentPresets ?? []).map((p) => ({
+          value: `agent ${p.id}`,
+          label: `agent ${p.id}`,
+          description: `Dedicated Main preset: ${p.summary}`,
+        })),
       ]);
     }
     if (cmdName === 'board') {
       return filterItems([
-        { value: 'tasks', label: 'tasks', description: 'Tasks lifecycle & breakpoint resume board', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
-        { value: 'todos', label: 'todos', description: 'Multi-level task steps (Todos plugin) board', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
-        { value: 'workers', label: 'workers', description: 'Task/Subtask ↔ Agent+Model Workers board', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
-        { value: 'archive', label: 'archive', description: 'Archived tasks (time-sorted, foldable, resume & safe delete)', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
+        { value: 'sessions', label: 'sessions', description: 'WorkSessions lifecycle & breakpoint resume board', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
+        { value: 'tasks', label: 'tasks', description: 'Session Tasks checklist & DAG Workers board', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
+        { value: 'archive', label: 'archive', description: 'Archived work sessions (time-sorted, foldable, resume & safe delete)', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
       ]);
     }
     if (cmdName === 'sidebar') {
       return filterItems([
-        { value: 'toggle', label: 'toggle', description: 'Toggle the right Task Sidebar (Ctrl+T)' },
-        { value: 'show', label: 'show', description: 'Show the right Task Sidebar' },
-        { value: 'hide', label: 'hide', description: 'Hide the right Task Sidebar' },
-        { value: 'focus', label: 'focus', description: 'Focus the right Task Sidebar to switch tasks (Ctrl+R)' },
-      ]);
-    }
-    if (cmdName === 'session') {
-      return filterItems([
-        { value: 'all', label: 'all', description: 'Browse running & recent sessions across all modes' },
-        { value: 'list', label: 'list', description: 'List sessions in current domain' },
-        { value: 'new', label: 'new', description: 'Start a fresh session' },
-        ...(sources.sessionIds ?? []).slice(0, 8).map((id) => ({
-          value: `use ${id}`,
-          label: `use ${id}`,
-          description: `Resume session ${id}`,
-        })),
+        { value: 'toggle', label: 'toggle', description: 'Toggle the right Sessions Sidebar (Ctrl+T)' },
+        { value: 'show', label: 'show', description: 'Show the right Sessions Sidebar' },
+        { value: 'hide', label: 'hide', description: 'Hide the right Sessions Sidebar' },
+        { value: 'focus', label: 'focus', description: 'Focus the right Sessions Sidebar to switch sessions (Ctrl+R)' },
       ]);
     }
     if (cmdName === 'think') {
@@ -1143,46 +1128,43 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         })),
       ]);
     }
-    if (cmdName === 'task') {
-      const activeTaskEntries: readonly TaskCompletionMeta[] =
-        sources.tasks && sources.tasks.length > 0
-          ? sources.tasks
-          : sources.taskCodes.map((code) => ({ code, title: '', status: '' }));
-      const archivedTaskEntries: readonly TaskCompletionMeta[] = sources.archivedTasks ?? [];
-      const allTaskEntries: readonly TaskCompletionMeta[] = [
-        ...activeTaskEntries,
-        ...archivedTaskEntries,
-      ];
+    if (cmdName === 'session') {
+      const activeEntries: readonly WorkSessionCompletionMeta[] =
+        sources.workSessions && sources.workSessions.length > 0
+          ? sources.workSessions
+          : sources.sessionCodes.map((code) => ({ code, title: '', status: '' }));
+      const archivedEntries: readonly WorkSessionCompletionMeta[] = sources.archivedWorkSessions ?? [];
+      const allEntries: readonly WorkSessionCompletionMeta[] = [...activeEntries, ...archivedEntries];
 
-      const formatTaskTargetItems = (
+      const formatTargetItems = (
         sub: string,
         query: string,
         options?: {
           readonly autoSubmit?: boolean;
           readonly trailingSpace?: boolean;
-          readonly pool?: readonly TaskCompletionMeta[];
+          readonly pool?: readonly WorkSessionCompletionMeta[];
         },
       ): OrcAutocompleteItem[] => {
-        const pool = options?.pool ?? activeTaskEntries;
+        const pool = options?.pool ?? activeEntries;
         if (pool.length === 0) return [];
-        const matches = searchTaskCandidates(pool, query);
-        return matches.map(({ item: t }) => {
-          const cleanTitle = t.title.replace(/\s+/gu, ' ').trim();
-          const tierTag = t.tier ? ` · ${t.tier.slice(0, 1).toUpperCase()}` : '';
-          const liveTag = t.isArchived
+        const matches = searchWorkSessionCandidates(pool, query);
+        return matches.map(({ item: s }) => {
+          const cleanTitle = s.title.replace(/\s+/gu, ' ').trim();
+          const styleTag = s.style ? ` · ${s.style === 'sage' ? 'SG' : 'OR'}` : '';
+          const liveTag = s.isArchived
             ? '📦 archived · '
-            : t.isRunningBg
+            : s.isRunningBg
               ? '▶ bg · '
-              : t.isActive
+              : s.isActive
                 ? '● '
                 : '';
-          const metaBadge = t.status ? `${liveTag}[${t.status}${tierTag}]` : liveTag.trim();
-          const label = cleanTitle ? `${sub} ${t.code}  ${cleanTitle}` : `${sub} ${t.code}`;
+          const metaBadge = s.status ? `${liveTag}[${s.status}${styleTag}]` : liveTag.trim();
+          const label = cleanTitle ? `${sub} ${s.code}  ${cleanTitle}` : `${sub} ${s.code}`;
           const needsFullTitleInDesc = cleanTitle.length > 0 && visibleWidth(label) > 28;
           const description = needsFullTitleInDesc
             ? [metaBadge, cleanTitle].filter(Boolean).join(' ')
-            : metaBadge || `Task ${t.code}`;
-          const value = options?.trailingSpace ? `${sub} ${t.code} ` : `${sub} ${t.code}`;
+            : metaBadge || `WorkSession ${s.code}`;
+          const value = options?.trailingSpace ? `${sub} ${s.code} ` : `${sub} ${s.code}`;
           return {
             value,
             label,
@@ -1192,10 +1174,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         });
       };
 
-      const poolForSub = (sub: string): readonly TaskCompletionMeta[] => {
-        if (sub === 'unarchive') return archivedTaskEntries;
-        if (sub === 'resume' || sub === 'show' || sub === 'wrapup') return allTaskEntries;
-        return activeTaskEntries;
+      const poolForSub = (sub: string): readonly WorkSessionCompletionMeta[] => {
+        if (sub === 'unarchive') return archivedEntries;
+        if (sub === 'resume' || sub === 'show' || sub === 'wrapup') return allEntries;
+        return activeEntries;
       };
 
       const targetSubMatch = /^(use|run|archive|unarchive|cancel|pause|resume|show|wrapup|rename|reply|complete|ack|digest)\s+(.*)$/iu.exec(
@@ -1214,7 +1196,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           sub === 'unarchive' ||
           sub === 'ack' ||
           sub === 'digest';
-        const items = formatTaskTargetItems(sub, query, {
+        const items = formatTargetItems(sub, query, {
           autoSubmit,
           trailingSpace: sub === 'rename' || sub === 'reply' || sub === 'complete',
           pool: poolForSub(sub),
@@ -1222,39 +1204,37 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         return items.length > 0 ? items : null;
       }
 
-      const inboxCode = sources.scope === 'inbox' ? sources.inboxSelectedHandoff?.taskCode : undefined;
+      const inboxCode = sources.scope === 'inbox' ? sources.inboxSelectedHandoff?.sessionCode : undefined;
       const archiveDesc = inboxCode
-        ? `归档当前任务 ${inboxCode}（或指定任务编号，移至 4.Archive 归档页）`
-        : 'Archive active or specified task (move to 4.Archive)';
+        ? `归档当前工作会话 ${inboxCode}（移至 3.Archive 归档页）`
+        : 'Archive active or specified work session (move to 3.Archive)';
       const subCommands: OrcAutocompleteItem[] = [
         ...(inboxCode
           ? [{ value: 'archive', label: 'archive', description: archiveDesc, autoSubmitOnConfirm: true }]
           : []),
-        { value: 'use ', label: 'use', description: 'Switch focus to a task to inspect (does not run)' },
+        { value: 'use ', label: 'use', description: 'Switch focus to a work session to inspect' },
         ...(!inboxCode
           ? [{ value: 'archive', label: 'archive', description: archiveDesc, autoSubmitOnConfirm: true }]
           : []),
-        { value: 'archives', label: 'archives', description: 'Open Task Archive page (Ctrl+B → 4.Archive)', autoSubmitOnConfirm: true },
-        { value: 'unarchive ', label: 'unarchive', description: 'Restore an archived task back to active list' },
-        { value: 'resume', label: 'resume', description: 'Resume active or archived task from breakpoint', autoSubmitOnConfirm: true },
-        { value: 'pause', label: 'pause', description: 'Pause active or specified task and save checkpoint', autoSubmitOnConfirm: true },
-        { value: 'run ', label: 'run', description: 'Run active or specified task (supports --bg)' },
-        { value: 'reply ', label: 'reply', description: 'Send a background follow-up to a task without leaving Main Session' },
-        { value: 'complete ', label: 'complete', description: 'Complete active or specified task directly' },
-        { value: 'new ', label: 'new', description: 'Create a new task (<title> [:: <problem>])' },
-        { value: 'bg ', label: 'bg', description: 'Create and run a non-blocking background task' },
-        { value: 'inbox', label: 'inbox', description: 'Open Task Inbox to review & dispose of finished tasks (Ctrl+N)', autoSubmitOnConfirm: true },
-        { value: 'digest', label: 'digest', description: 'Digest pending background task summaries into Main Orchestrator session', autoSubmitOnConfirm: true },
-        { value: 'ack ', label: 'ack', description: 'Mark pending task handoff(s) read/dismissed (code or all)' },
-        { value: 'cancel ', label: 'cancel', description: 'Mark a task cancelled (keep history)' },
-        { value: 'rename ', label: 'rename', description: 'Rename active or specified task' },
-        { value: 'list', label: 'list', description: 'List tasks with tier, status & policy (--archived / --all)', autoSubmitOnConfirm: true },
-        { value: 'show', label: 'show', description: 'Show active or specified task overview & history', autoSubmitOnConfirm: true },
-        { value: 'wrapup', label: 'wrapup', description: 'Inspect or clear task wrap-up knowledge & follow-up notes (<query> [clear])', autoSubmitOnConfirm: true },
-        { value: 'policy ', label: 'policy', description: 'Adjust tier preset or plan/exec/verify policy mid-flight' },
-        { value: 'status ', label: 'status', description: 'Transition active task through state machine' },
-        { value: 'auto ', label: 'auto', description: 'Toggle Orchestrator long-horizon auto task tracking (on|off)' },
-        { value: 'exit', label: 'exit', description: 'Return to Main Orchestrator session (Ctrl+X)', autoSubmitOnConfirm: true },
+        { value: 'archives', label: 'archives', description: 'Open Session Archive page (Ctrl+B → 3.Archive)', autoSubmitOnConfirm: true },
+        { value: 'unarchive ', label: 'unarchive', description: 'Restore an archived work session back to active list' },
+        { value: 'resume', label: 'resume', description: 'Resume active or archived work session from breakpoint', autoSubmitOnConfirm: true },
+        { value: 'pause', label: 'pause', description: 'Pause active or specified work session and save checkpoint', autoSubmitOnConfirm: true },
+        { value: 'run ', label: 'run', description: 'Run active or specified work session' },
+        { value: 'reply ', label: 'reply', description: 'Send a background follow-up to a work session without leaving Main' },
+        { value: 'complete ', label: 'complete', description: 'Complete active or specified work session directly' },
+        { value: 'new ', label: 'new', description: 'Create a new work session (<title> [:: <goal>])' },
+        { value: 'inbox', label: 'inbox', description: 'Open Session Inbox to review & dispose of finished sessions (Ctrl+N)', autoSubmitOnConfirm: true },
+        { value: 'digest', label: 'digest', description: 'Digest pending background work session summaries into Main', autoSubmitOnConfirm: true },
+        { value: 'ack ', label: 'ack', description: 'Mark pending handoff(s) read/dismissed (code or all)' },
+        { value: 'cancel ', label: 'cancel', description: 'Mark a work session cancelled (keep history)' },
+        { value: 'rename ', label: 'rename', description: 'Rename active or specified work session' },
+        { value: 'list', label: 'list', description: 'List work sessions (--archived / --all)', autoSubmitOnConfirm: true },
+        { value: 'show', label: 'show', description: 'Show active or specified work session overview & history', autoSubmitOnConfirm: true },
+        { value: 'wrapup', label: 'wrapup', description: 'Inspect or clear wrap-up knowledge & follow-up notes (<query> [clear])', autoSubmitOnConfirm: true },
+        { value: 'policy ', label: 'policy', description: 'Adjust style/preset/gate/verify policy mid-flight' },
+        { value: 'status ', label: 'status', description: 'Transition active work session through 7-state machine' },
+        { value: 'exit', label: 'exit', description: 'Return to single-active Main session (Ctrl+X)', autoSubmitOnConfirm: true },
       ];
 
       const trimmedLower = lower.trim();
@@ -1262,8 +1242,6 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         return subCommands;
       }
 
-      // Once a non-task-target subcommand (e.g. `$task bg `, `$task new `, `$task list `) is
-      // already completed with trailing whitespace, stop re-suggesting that subcommand name.
       if (/\s$/u.test(lower) && subCommands.some((i) => i.label.toLowerCase() === trimmedLower)) {
         return null;
       }
@@ -1288,7 +1266,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         trimmedLower === 'ack' ||
         trimmedLower === 'digest'
       ) {
-        const directTasks = formatTaskTargetItems(trimmedLower, '', {
+        const directSessions = formatTargetItems(trimmedLower, '', {
           autoSubmit:
             trimmedLower === 'use' ||
             trimmedLower === 'show' ||
@@ -1302,31 +1280,52 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           trailingSpace: trimmedLower === 'reply' || trimmedLower === 'complete',
           pool: poolForSub(trimmedLower),
         });
-        return [...matchedSubs, ...directTasks];
+        return [...matchedSubs, ...directSessions];
       }
 
       if (matchedSubs.length > 0) {
         return matchedSubs;
       }
 
-      // If user typed a task code or fuzzy title directly after `$task `, suggest `use <code>`
-      const fuzzyUse = formatTaskTargetItems('use', argPrefix, { autoSubmit: true });
+      const fuzzyUse = formatTargetItems('use', argPrefix, { autoSubmit: true });
       return fuzzyUse.length > 0 ? fuzzyUse : null;
+    }
+    if (cmdName === 'task') {
+      const subItems: OrcAutocompleteItem[] = [
+        { value: 'list', label: 'list', description: 'List hierarchical tasks & DAG workers in current session', autoSubmitOnConfirm: true },
+        { value: 'add ', label: 'add', description: 'Add a checklist task (<title>)' },
+        { value: 'done ', label: 'done', description: 'Mark a task done (<key> [summary])' },
+        { value: 'assign ', label: 'assign', description: 'Upgrade/assign a task to a worker (<key> <spec|role:r|inherit>)' },
+        { value: 'run', label: 'run', description: 'Run runnable worker tasks in DAG order ([concurrency])' },
+        { value: 'retry ', label: 'retry', description: 'Retry a failed worker task (<key> [spec])' },
+        { value: 'attach ', label: 'attach', description: 'Take over a task worker session (<key>)' },
+        { value: 'rm ', label: 'rm', description: 'Remove a task (<key>)' },
+      ];
+      const keySub = /^(done|assign|retry|attach|rm)\s+(.*)$/iu.exec(argPrefix);
+      if (keySub?.[1]) {
+        const sub = keySub[1].toLowerCase();
+        const q = (keySub[2] ?? '').toLowerCase();
+        const matchedKeys = sources.taskKeys
+          .filter((k) => !q || k.toLowerCase().includes(q))
+          .map((k) => ({ value: `${sub} ${k}`, label: `${sub} ${k}`, description: `Session task ${k}` }));
+        return matchedKeys.length > 0 ? matchedKeys : null;
+      }
+      return filterItems(subItems);
     }
     if (cmdName === 'do') {
       const pending = sources.pendingQuickDispositions ?? [];
       if (pending.length === 0) return null;
       const items: OrcAutocompleteItem[] = [];
       for (const entry of pending) {
-        const shortTitle = entry.taskTitle.replace(/\s+/gu, ' ').trim();
+        const shortTitle = entry.sessionTitle.replace(/\s+/gu, ' ').trim();
         for (const action of entry.actions) {
           const star = action.recommended ? '★ ' : '';
           const desc = action.description
             ? `${action.description}${shortTitle ? ` · ${shortTitle}` : ''}`
             : shortTitle || action.label;
           items.push({
-            value: `${entry.taskCode} ${action.id}`,
-            label: `${entry.taskCode} ${action.id}  ${star}${action.label}`,
+            value: `${entry.sessionCode} ${action.id}`,
+            label: `${entry.sessionCode} ${action.id}  ${star}${action.label}`,
             description: desc,
             autoSubmitOnConfirm: true,
           });
@@ -1341,16 +1340,16 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return matched.length > 0 ? matched : null;
     }
     if (cmdName === 'digest') {
-      const taskEntries: readonly TaskCompletionMeta[] =
-        sources.tasks && sources.tasks.length > 0
-          ? sources.tasks
-          : sources.taskCodes.map((code) => ({ code, title: '', status: '' }));
+      const entries: readonly WorkSessionCompletionMeta[] =
+        sources.workSessions && sources.workSessions.length > 0
+          ? sources.workSessions
+          : sources.sessionCodes.map((code) => ({ code, title: '', status: '' }));
       const items: AutocompleteItem[] = [
-        { value: 'all', label: 'all', description: 'Digest all pending background task summaries into Main Session' },
-        ...taskEntries.map((t) => ({
-          value: t.code,
-          label: t.title ? `${t.code}  ${t.title}` : t.code,
-          description: `[${t.status}] Digest ${t.code} report into Main Session`,
+        { value: 'all', label: 'all', description: 'Digest all pending background work session summaries into Main' },
+        ...entries.map((s) => ({
+          value: s.code,
+          label: s.title ? `${s.code}  ${s.title}` : s.code,
+          description: `[${s.status}] Digest ${s.code} report into Main`,
         })),
       ];
       return filterItems(items);
@@ -1431,52 +1430,46 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
     if (cmdName === 'assign') {
       return filterItems([
-        ...sources.subtaskKeys.map((k) => ({
+        ...sources.taskKeys.map((k) => ({
           value: k,
           label: k,
-          description: `Subtask ${k}`,
+          description: `Session task ${k}`,
         })),
         ...SPECIALIST_ROLE_IDS.map((r) => ({
           value: `role:${r}`,
           label: `role:${r}`,
-          description: `Bind subtask to ${BUILT_IN_ROLE_SPECS[r].name} role`,
+          description: `Bind task to ${BUILT_IN_ROLE_SPECS[r].name} role`,
         })),
       ]);
     }
     if (cmdName === 'attach' || cmdName === 'retry' || cmdName === 'logs') {
       return filterItems(
-        sources.subtaskKeys.map((k) => ({
+        sources.taskKeys.map((k) => ({
           value: k,
           label: k,
-          description: `Subtask ${k}`,
+          description: `Session task ${k}`,
         })),
       );
     }
-    const hasTaskContext = Boolean(
-      sources.activeTask || (sources.scope === 'inbox' && sources.inboxSelectedHandoff),
+    const hasSessionContext = Boolean(
+      sources.activeWorkSession || (sources.scope === 'inbox' && sources.inboxSelectedHandoff),
     );
-    if (hasTaskContext && cmdName === 'policy') {
+    if (hasSessionContext && cmdName === 'policy') {
       const policyOptions: readonly { readonly token: string; readonly desc: string; readonly axis: string }[] = [
-        { token: 'simple', desc: 'Preset: plan=none, exec=direct, verify=quick', axis: 'tier' },
-        { token: 'medium', desc: 'Preset: plan=light, exec=direct, verify=strict', axis: 'tier' },
-        { token: 'complex', desc: 'Preset: plan=formal, exec=dag, verify=strict', axis: 'tier' },
+        { token: 'style=sage', desc: 'Agent-driven Sage workflow (reconnaissance + wrap-up)', axis: 'style' },
+        { token: 'style=orchestrator', desc: 'Human-driven Orchestrator workflow', axis: 'style' },
         { token: 'gate=none', desc: 'Unlock workspace write phase gate', axis: 'gate' },
         { token: 'gate=plan_approval', desc: 'Lock workspace writes until plan approved', axis: 'gate' },
         { token: 'gate=readonly_only', desc: 'Keep workspace permanently read-only', axis: 'gate' },
-        { token: 'workflow=orchestrator', desc: 'Human-driven Orchestrator workflow', axis: 'workflow' },
-        { token: 'workflow=sage', desc: 'Agent-driven Sage workflow (reconnaissance + wrap-up)', axis: 'workflow' },
         { token: 'preset=ship', desc: 'Switch to $ship fast-delivery preset', axis: 'preset' },
         { token: 'preset=shape', desc: 'Switch to $shape intent-alignment preset', axis: 'preset' },
         { token: 'preset=fix', desc: 'Switch to $fix root-cause fix preset', axis: 'preset' },
         { token: 'preset=epic', desc: 'Switch to $epic formal-plan + DAG preset', axis: 'preset' },
         { token: 'preset=research', desc: 'Switch to $research read-only preset', axis: 'preset' },
-        { token: 'plan=none', desc: 'Skip planning phase', axis: 'plan' },
-        { token: 'plan=light', desc: 'Lightweight plan before execution', axis: 'plan' },
-        { token: 'plan=formal', desc: 'Formal 4-section plan & approval', axis: 'plan' },
-        { token: 'exec=direct', desc: 'Direct execution without subtask DAG', axis: 'exec' },
-        { token: 'exec=dag', desc: 'Multi-subtask DAG execution', axis: 'exec' },
         { token: 'verify=quick', desc: 'Lightweight completion verification', axis: 'verify' },
         { token: 'verify=strict', desc: 'Strict verification before completion', axis: 'verify' },
+        { token: 'worktree=on', desc: 'Enable isolated Git worktree for this session', axis: 'worktree' },
+        { token: 'worktree=off', desc: 'Disable Git worktree isolation for this session', axis: 'worktree' },
       ];
       const lastSpace = argPrefix.lastIndexOf(' ');
       const leading = lastSpace >= 0 ? argPrefix.slice(0, lastSpace + 1) : '';
@@ -1488,20 +1481,16 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         .map((t) => t.toLowerCase());
       const usedAxes = new Set<string>();
       for (const tok of usedTokens) {
-        if (tok === 'simple' || tok === 'medium' || tok === 'complex' || tok.startsWith('tier=')) {
-          usedAxes.add('tier');
+        if (tok === 'sage' || tok === 'orchestrator' || tok.startsWith('style=')) {
+          usedAxes.add('style');
         } else if (tok.startsWith('gate=')) {
           usedAxes.add('gate');
-        } else if (tok.startsWith('workflow=')) {
-          usedAxes.add('workflow');
         } else if (tok.startsWith('preset=')) {
           usedAxes.add('preset');
-        } else if (tok.startsWith('plan=')) {
-          usedAxes.add('plan');
-        } else if (tok.startsWith('exec=')) {
-          usedAxes.add('exec');
         } else if (tok.startsWith('verify=')) {
           usedAxes.add('verify');
+        } else if (tok.startsWith('worktree=')) {
+          usedAxes.add('worktree');
         }
       }
       const candidates = policyOptions
@@ -1514,28 +1503,31 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         }));
       return candidates.length > 0 ? candidates : null;
     }
-    if (hasTaskContext && cmdName === 'status') {
+    if (hasSessionContext && cmdName === 'status') {
       if (argPrefix.includes(' ')) return null;
       const statuses =
-        sources.activeTask?.allowedNextStatuses && sources.activeTask.allowedNextStatuses.length > 0
-          ? sources.activeTask.allowedNextStatuses
-          : TASK_STATUSES;
-      const targetCode = sources.activeTask?.code ?? sources.inboxSelectedHandoff?.taskCode;
+        sources.activeWorkSession?.allowedNextStatuses &&
+        sources.activeWorkSession.allowedNextStatuses.length > 0
+          ? sources.activeWorkSession.allowedNextStatuses
+          : WORK_SESSION_STATUSES;
+      const targetCode = sources.activeWorkSession?.code ?? sources.inboxSelectedHandoff?.sessionCode;
       return filterItems(
         statuses.map((st) => ({
           value: st,
           label: st,
-          description: targetCode ? `Transition ${targetCode} → ${st}` : `Transition current task → ${st}`,
+          description: targetCode
+            ? `Transition ${targetCode} → ${st}`
+            : `Transition current work session → ${st}`,
         })),
       );
     }
-    if (hasTaskContext && cmdName === 'resume') {
+    if (hasSessionContext && cmdName === 'resume') {
       if (argPrefix.includes(' ')) return null;
       return filterItems([
         {
           value: '--retry-failed',
           label: '--retry-failed',
-          description: 'Reset failed subtasks and continue from breakpoint',
+          description: 'Reset failed worker tasks and continue from breakpoint',
         },
       ]);
     }
