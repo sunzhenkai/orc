@@ -4,9 +4,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
-  buildTaskWorktreeNames,
+  buildSessionWorktreeNames,
   sanitizeCustomBranchName,
-  type TaskWorktreeInfo,
+  type WorktreeInfo,
 } from '../../domain/worktree.js';
 
 const execFileAsync = promisify(execFile);
@@ -322,9 +322,9 @@ async function branchExists(repoRoot: string, branchName: string): Promise<boole
 }
 
 export interface CreateGitWorktreeOptions {
-  /** Source directory for the task (repo root or subdirectory, or target repo in meta-workspace). */
+  /** Source directory for the session (repo root or subdirectory, or target repo in meta-workspace). */
   readonly sourceCwd: string;
-  readonly taskCode: string;
+  readonly sessionCode: string;
   readonly title: string;
   /** Optional explicit base ref (defaults to current `HEAD`). */
   readonly baseRef?: string;
@@ -336,7 +336,7 @@ export interface CreateGitWorktreeOptions {
 
 export async function createGitWorktree(
   options: CreateGitWorktreeOptions,
-): Promise<TaskWorktreeInfo> {
+): Promise<WorktreeInfo> {
   const context = await inspectGitWorktreeContext(options.sourceCwd);
   if (!context.isGitRepo) {
     throw new Error(
@@ -380,7 +380,7 @@ export async function createGitWorktree(
         : attempt < 5
           ? String(attempt + 1)
           : crypto.randomBytes(2).toString('hex');
-    const names = buildTaskWorktreeNames(options.taskCode, options.title, {
+    const names = buildSessionWorktreeNames(options.sessionCode, options.title, {
       ...(repoLabel ? { repoLabel } : {}),
       ...(suffix ? { suffix } : {}),
     });
@@ -402,7 +402,7 @@ export async function createGitWorktree(
 
   if (!chosenDirPath || !chosenBranch) {
     throw new Error(
-      `Could not allocate a unique worktree path/branch under '${containerDir}' for task ${options.taskCode}.`,
+      `Could not allocate a unique worktree path/branch under '${containerDir}' for session ${options.sessionCode}.`,
     );
   }
 
@@ -450,7 +450,7 @@ export interface GitWorktreeLiveStatus {
 }
 
 export async function inspectGitWorktreeStatus(
-  worktree: TaskWorktreeInfo,
+  worktree: WorktreeInfo,
 ): Promise<GitWorktreeLiveStatus> {
   const existsOnDisk = await dirExists(worktree.worktreePath);
   const repoAvailable = await dirExists(worktree.repoRoot);
@@ -551,7 +551,7 @@ export async function inspectGitWorktreeStatus(
 }
 
 export interface RemoveGitWorktreeOptions {
-  readonly worktree: TaskWorktreeInfo;
+  readonly worktree: WorktreeInfo;
   /** Delete the task branch after removing the worktree (default: true). */
   readonly deleteBranch?: boolean;
   /** Force-remove even if dirty or unmerged (must only be set after explicit confirmation). */

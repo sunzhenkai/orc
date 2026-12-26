@@ -24,7 +24,6 @@ import {
   type OutputMode,
 } from '../domain/output-mode.js';
 import {
-  ConcurrencySemaphore,
   formatBinding,
   type AgentBinding,
   type PermissionMode,
@@ -94,7 +93,7 @@ export interface RunSpecialistOptions {
   readonly parentSessionId?: string;
   readonly persistToSessionId?: string;
   readonly displayInput?: string;
-  readonly taskId?: string;
+  readonly workSessionId?: string;
   readonly mode?: RoleDelegationMode;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
@@ -136,7 +135,7 @@ export interface RunCouncilOptions extends CouncilCallbacks {
   readonly parentSessionId?: string;
   readonly persistToSessionId?: string;
   readonly displayInput?: string;
-  readonly taskId?: string;
+  readonly workSessionId?: string;
   readonly preset?: string;
   readonly seatOverrides?: readonly CouncilSeat[];
   readonly masterOverride?: AgentBinding;
@@ -172,7 +171,6 @@ export interface DelegationServiceOptions {
 export class DelegationService {
   private readonly activeJobs = new Map<string, ActiveBackgroundJob>();
   private readonly activeHeartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
-  private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
 
@@ -227,17 +225,6 @@ export class DelegationService {
   private resolveDangerGuard(): boolean {
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return typeof raw?.dangerGuard === 'boolean' ? raw.dangerGuard : true;
-  }
-
-  private getAcpSemaphore(acpAgentId: string, maxConcurrentSessions: number): ConcurrencySemaphore {
-    const limit = Math.max(1, maxConcurrentSessions);
-    const existing = this.acpSemaphores.get(acpAgentId);
-    if (existing && existing.limit === limit) {
-      return existing.sem;
-    }
-    const sem = new ConcurrencySemaphore(limit);
-    this.acpSemaphores.set(acpAgentId, { limit, sem });
-    return sem;
   }
 
   private async preparePromptAndContext(
@@ -301,7 +288,7 @@ export class DelegationService {
           ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
           ...(options.persistToSessionId ? { persistToSessionId: options.persistToSessionId } : {}),
           ...(options.displayInput ? { displayInput: options.displayInput } : {}),
-          ...(options.taskId ? { taskId: options.taskId } : {}),
+          ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
           ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
           ...(options.outputMode ? { outputMode: options.outputMode } : {}),
           ...(options.injectWorkspaceContext !== undefined
@@ -351,7 +338,7 @@ export class DelegationService {
         id: delegationId,
         domainId: domain.id,
         ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
-        ...(options.taskId ? { taskId: options.taskId } : {}),
+        ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
         roleId,
         mode: options.mode ?? 'sync',
         prompt: cleanPrompt,
@@ -369,7 +356,7 @@ export class DelegationService {
       runSessionId && this.store.getSession(runSessionId)
         ? this.store.createRun({
             sessionId: runSessionId,
-            ...(options.taskId ? { taskId: options.taskId } : {}),
+            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
             harnessKind: resolved.binding.harnessKind,
             agentRef: resolved.agentRef,
             ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
@@ -426,13 +413,7 @@ export class DelegationService {
           ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
         });
 
-      const response =
-        resolved.binding.harnessKind === 'acp' && resolved.binding.acpAgentId
-          ? await this.getAcpSemaphore(
-              resolved.binding.acpAgentId,
-              resolved.settings.acp.maxConcurrentSessions,
-            ).run(execFn, options.signal)
-          : await execFn();
+      const response = await execFn();
 
       const durationMs = Date.now() - startedAt;
       const content = response.result.text;
@@ -539,7 +520,7 @@ export class DelegationService {
         id: delegationId,
         domainId: domain.id,
         ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
-        ...(options.taskId ? { taskId: options.taskId } : {}),
+        ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
         roleId: 'council',
         mode: 'council',
         prompt: cleanPrompt,
@@ -557,7 +538,7 @@ export class DelegationService {
       runSessionId && this.store.getSession(runSessionId)
         ? this.store.createRun({
             sessionId: runSessionId,
-            ...(options.taskId ? { taskId: options.taskId } : {}),
+            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
             harnessKind: plan.master.resolved.binding.harnessKind,
             agentRef: `council:${plan.preset}`,
             ...(plan.master.resolved.binding.model
@@ -650,13 +631,7 @@ export class DelegationService {
                   : {}),
               });
 
-            const response =
-              entry.resolved.binding.harnessKind === 'acp' && entry.resolved.binding.acpAgentId
-                ? await this.getAcpSemaphore(
-                    entry.resolved.binding.acpAgentId,
-                    entry.resolved.settings.acp.maxConcurrentSessions,
-                  ).run(execSeat, options.signal)
-                : await execSeat();
+            const response = await execSeat();
 
             allUsages.push(response.result.usage);
             seatWarnings.push(...response.warnings);
@@ -871,13 +846,7 @@ export class DelegationService {
             ...(options.onMasterEvent ? { onEvent: options.onMasterEvent } : {}),
           });
 
-        const masterRes =
-          plan.master.resolved.binding.harnessKind === 'acp' && plan.master.resolved.binding.acpAgentId
-            ? await this.getAcpSemaphore(
-                plan.master.resolved.binding.acpAgentId,
-                plan.master.resolved.settings.acp.maxConcurrentSessions,
-              ).run(execMaster, options.signal)
-            : await execMaster();
+        const masterRes = await execMaster();
 
         finalContent = masterRes.result.text;
         masterThinking = masterRes.result.thinking;
@@ -1043,7 +1012,7 @@ export class DelegationService {
       id: delegationId,
       domainId: domain.id,
       ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
-      ...(options.taskId ? { taskId: options.taskId } : {}),
+      ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
       roleId,
       mode: 'background',
       prompt: cleanPrompt,
@@ -1065,7 +1034,7 @@ export class DelegationService {
               domainSlug: domain.slug,
               cwd,
               ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
-              ...(options.taskId ? { taskId: options.taskId } : {}),
+              ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
               ...(options.preset ? { preset: options.preset } : {}),
               ...(options.seatOverrides ? { seatOverrides: options.seatOverrides } : {}),
               ...(options.masterOverride ? { masterOverride: options.masterOverride } : {}),
@@ -1111,14 +1080,14 @@ export class DelegationService {
 
   listDelegations(filter?: {
     readonly domainSlug?: string;
-    readonly taskId?: string;
+    readonly workSessionId?: string;
     readonly roleId?: RoleId;
     readonly limit?: number;
   }): RoleDelegationRecord[] {
     const domainId = filter?.domainSlug ? this.domains.resolve(filter.domainSlug).id : undefined;
     return this.store.listRoleDelegations({
       ...(domainId ? { domainId } : {}),
-      ...(filter?.taskId ? { taskId: filter.taskId } : {}),
+      ...(filter?.workSessionId ? { workSessionId: filter.workSessionId } : {}),
       ...(filter?.roleId ? { roleId: filter.roleId } : {}),
       ...(filter?.limit !== undefined ? { limit: filter.limit } : {}),
     });
@@ -1167,11 +1136,11 @@ export class DelegationService {
     return true;
   }
 
-  cancelDelegationsForTask(taskId: string): number {
+  cancelDelegationsForWorkSession(workSessionId: string): number {
     let count = 0;
     for (const [id, job] of this.activeJobs) {
       const record = this.store.getRoleDelegation(id);
-      if (record?.taskId === taskId) {
+      if (record?.workSessionId === workSessionId) {
         job.controller.abort();
         count += 1;
       }

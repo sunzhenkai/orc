@@ -54,13 +54,15 @@ import type { IpcContextScope } from './orc-ipc-server.js';
 
 function resolveIpcScopeFromEnv(override?: IpcContextScope): IpcContextScope | undefined {
   const sessionId = override?.sessionId ?? process.env['ORC_IPC_SESSION_ID']?.trim();
-  const taskId = override?.taskId ?? process.env['ORC_IPC_TASK_ID']?.trim();
-  const taskCode = override?.taskCode ?? process.env['ORC_IPC_TASK_CODE']?.trim();
-  if (!sessionId && !taskId && !taskCode) return undefined;
+  const workSessionId = override?.workSessionId ?? process.env['ORC_IPC_WORK_SESSION_ID']?.trim();
+  const sessionCode = override?.sessionCode ?? process.env['ORC_IPC_SESSION_CODE']?.trim();
+  const taskKey = override?.taskKey ?? process.env['ORC_IPC_TASK_KEY']?.trim();
+  if (!sessionId && !workSessionId && !sessionCode && !taskKey) return undefined;
   return {
     ...(sessionId ? { sessionId } : {}),
-    ...(taskId ? { taskId } : {}),
-    ...(taskCode ? { taskCode } : {}),
+    ...(workSessionId ? { workSessionId } : {}),
+    ...(sessionCode ? { sessionCode } : {}),
+    ...(taskKey ? { taskKey } : {}),
   };
 }
 
@@ -91,8 +93,9 @@ async function fetchIpcJson<T>(
       Authorization: `Bearer ${token}`,
       ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(init?.scope?.sessionId ? { 'X-Orc-Session-Id': init.scope.sessionId } : {}),
-      ...(init?.scope?.taskId ? { 'X-Orc-Task-Id': init.scope.taskId } : {}),
-      ...(init?.scope?.taskCode ? { 'X-Orc-Task-Code': init.scope.taskCode } : {}),
+      ...(init?.scope?.workSessionId ? { 'X-Orc-Work-Session-Id': init.scope.workSessionId } : {}),
+      ...(init?.scope?.sessionCode ? { 'X-Orc-Session-Code': init.scope.sessionCode } : {}),
+      ...(init?.scope?.taskKey ? { 'X-Orc-Task-Key': init.scope.taskKey } : {}),
     },
     ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     ...(init?.signal ? { signal: init.signal } : {}),
@@ -125,7 +128,7 @@ export async function handleMcpJsonRpcMessage(
       result: {
         protocolVersion: clientVer,
         capabilities: { tools: {} },
-        serverInfo: { name: 'orc', version: '0.1.0' },
+        serverInfo: { name: 'orc', version: '0.2.0' },
       },
     };
   }

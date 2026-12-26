@@ -32,9 +32,9 @@ export interface TaskHealthToolSnapshot {
 }
 
 export interface TaskHealthSnapshot {
-  readonly taskId: string;
-  readonly taskCode: string;
-  readonly taskTitle: string;
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly sessionTitle: string;
   readonly cwd: string;
   readonly domainId: string;
   readonly startedAt: number;
@@ -299,7 +299,7 @@ export class TaskHealthObserver {
     }
 
     const lines: string[] = [
-      `任务：${snapshot.taskCode} — ${clipInline(snapshot.taskTitle, 140)}`,
+      `工作会话：${snapshot.sessionCode} — ${clipInline(snapshot.sessionTitle, 140)}`,
       `总运行时间：${formatDurationZh(snapshot.elapsedMs)} | 静默时长：${formatDurationZh(snapshot.liveness.silentMs)}`,
       `探活状态：${snapshot.liveness.status} | processAlive=${snapshot.liveness.processAlive} | childProcesses=${snapshot.liveness.childProcessCount ?? 'unknown'} | cpuActive=${Boolean(snapshot.liveness.cpuActive)} | childCpuActive=${snapshot.liveness.childCpuActive ?? 'unknown'} | stderrActive=${Boolean(snapshot.liveness.stderrActive)} | waitingForInput=${Boolean(snapshot.liveness.waitingForInput)}`,
     ];
@@ -357,7 +357,7 @@ export class TaskHealthObserver {
 
     try {
       const response = await this.bridge.execute({
-        sessionId: `health_obs_${snapshot.taskId}_${Date.now()}`,
+        sessionId: `health_obs_${snapshot.workSessionId}_${Date.now()}`,
         cwd: snapshot.cwd,
         input: lines.join('\n'),
         systemPrompt,

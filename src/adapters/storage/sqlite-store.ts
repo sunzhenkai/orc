@@ -3290,7 +3290,14 @@ export class SqliteStore {
           readonly staleTtlMs?: number;
         },
   ): number {
-    const opts = options instanceof Set ? { activeIds: options } : options;
+    const opts: {
+      readonly activeIds?: ReadonlySet<string>;
+      readonly selfOwnerToken?: string;
+      readonly staleTtlMs?: number;
+    } =
+      options && 'has' in options
+        ? { activeIds: options }
+        : (options ?? {});
     const rows = this.db
       .prepare(
         "SELECT id, owner_pid, owner_token, heartbeat_at FROM role_delegations WHERE status IN ('queued', 'running')",

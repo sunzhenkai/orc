@@ -1,0 +1,1308 @@
+import { parseAndValidatePlan } from '../domain/plan-parser.js';
+import {
+  buildWorkSessionPresetSystemDirective,
+  buildWorktreePolicyLines,
+  extractSuggestedSessionTitle,
+  formatWorkSessionPolicyCompact,
+  isSpecialistRoleId,
+  isWorkSessionPreset,
+  parseSessionStyleStrict,
+  parseWorkSessionPhaseGateStrict,
+  parseWorkSessionStatusStrict,
+  parseWorkSessionVerificationModeStrict,
+  resolveEffectivePhaseGate,
+  type SessionArchiveFilter,
+  type SessionStyle,
+  type WorkSession,
+  type WorkSessionPolicyPatch,
+  type WorkSessionPreset,
+} from '../domain/types.js';
+import type { OrcApp } from '../app/orc-app.js';
+import { buildSageContextBrief } from '../app/sage-context.js';
+import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
+
+function resolveWorkSessionRef(
+  app: OrcApp,
+  ctx: AgentPluginContext,
+  args?: Record<string, unknown>,
+): WorkSession {
+  const explicit =
+    typeof args?.['sessionRef'] === 'string' && args['sessionRef'].trim()
+      ? args['sessionRef'].trim()
+      : undefined;
+  if (explicit) {
+    return app.workSessions.resolveWorkSessionOrThrow(explicit, {
+      domainSlug: ctx.domainSlug,
+      archived: 'all',
+    });
+  }
+  const activeId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+  if (!activeId) {
+    throw new Error('No active WorkSession in context. Specify "sessionRef" (e.g. "S-35").');
+  }
+  return app.workSessions.getWorkSession(activeId);
+}
+
+function buildMainCommandDeckPrompt(app: OrcApp, ctx: AgentPluginContext): string {
+  const prefs = app.getUiPreferences();
+  const activeSessions = app.workSessions
+    .listWorkSessions(ctx.domainSlug, false, { archived: 'exclude' })
+    .slice(0, 8);
+  const pendingHandoffs = app.handoffs.listPending(ctx.domainSlug, 6);
+
+  const lines: string[] = [
+    '## Main Command Deck — Single-Active Read-Only Front Desk',
+    'You are the single-active **Main** command-deck assistant in `orc`.',
+    '',
+    '### Strict Responsibilities & Anti-Blocking Rules',
+    '1. **Stay fast and strictly read-only**: Main NEVER edits repository files, runs tests/builds, or performs long deep dives.',
+    '2. **Fast direct answers**: Answer direct questions, explain concepts, check git/session status, or run ≤ 3 quick readonly inspections directly and concisely.',
+    '3. **Immediate cooperative dispatch (`session_dispatch`)**: Whenever a request involves writing/editing code, running tests/builds, refactoring, deep multi-file debugging, or extended research, **immediately call `session_dispatch`** with a clear title, goal, and appropriate preset (`ship` | `fix` | `shape` | `epic` | `research`) and reply with a concise 1-2 line confirmation naming the spawned WorkSession code (`S-n`).',
+    '4. **Safety net**: Any workspace write attempt or excessive readonly loop in Main is automatically intercepted and offloaded into an isolated background WorkSession so Main stays responsive.',
+    `5. **Default WorkSession Style**: \`${prefs.defaultSessionStyle}\` (auto-worktree: \`${app.worktrees.isAutoWorktreeEnabled() ? 'on' : 'off'}\` on-demand for coding presets & write offloads).`,
+  ];
+
+  if (activeSessions.length > 0) {
+    lines.push(
+      '',
+      '### Active WorkSessions in Domain',
+      ...activeSessions.map(
+        (s) =>
+          `- **${s.code}** [${s.status}] ${s.title} (${formatWorkSessionPolicyCompact(s.policy)})`,
+      ),
+    );
+  }
+
+  const ambient = app.handoffs.buildAmbientPendingContext(pendingHandoffs);
+  if (ambient) {
+    lines.push('', ambient);
+  }
+
+  return lines.join('\n');
+}
+
+function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
+  const activeId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+  const ws = activeId ? app.store.getWorkSessionById(activeId) : undefined;
+  const plan = ws ? app.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined) : undefined;
+  const hasApprovedPlan = plan?.status === 'approved';
+  const effectiveGate = ws ? resolveEffectivePhaseGate(ws, { hasApprovedPlan }) : 'none';
+
+  const lines: string[] = [
+    ws
+      ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${ws.status})`
+      : '## WorkSession Execution Mode',
+    'You are executing inside an isolated background **WorkSession** (Layer 2) in `orc`.',
+    '- Maintain clean progress with `task_set_tree` / `task_upsert` / `task_complete`, and upgrade to parallel workers (`task_assign_worker` + `task_run`) only when genuine parallelism helps.',
+    '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
+    ...buildWorktreePolicyLines({
+      ...(ws ? { session: ws } : {}),
+      autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
+    }),
+  ];
+
+  if (ws) {
+    const presetDirective = buildWorkSessionPresetSystemDirective(ws, { hasApprovedPlan });
+    if (presetDirective) {
+      lines.push('', presetDirective);
+    } else if (ws.policy.style === 'sage') {
+      lines.push(
+        '',
+        '### Sage Style Guidelines',
+        '- Read firsthand evidence first; propose clear options (`[1] (Recommended) ...`) when tradeoffs matter.',
+        '- Before marking done, verify with real checks, consider `orch_run_review`, and persist wrap-up via `session_record_wrapup`.',
+      );
+      lines.push('', buildSageContextBrief(app, ctx));
+    }
+
+    if (effectiveGate === 'plan_approval') {
+      lines.push(
+        '',
+        '### Phase Gate ACTIVE: `plan_approval` (Workspace Read-Only)',
+        '- Workspace edits are locked until a 4-section plan is saved via `session_save_plan` and approved by the user.',
+      );
+    } else if (effectiveGate === 'readonly_only') {
+      lines.push(
+        '',
+        '### Phase Gate ACTIVE: `readonly_only`',
+        '- This is a research/read-only WorkSession. Do not edit repository files.',
+      );
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Built-in Layer 2 (`WorkSession`) + Specialist Roles / Review MCP Plugin (`work-sessions`):
+ * exposes 24 `session_*` tools + 8 `orch_*` tools, cleanly differentiating Main Command Deck
+ * from WorkSession execution.
+ */
+export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
+  return {
+    id: 'work-sessions',
+    name: 'WorkSessions & Specialist Orchestration',
+    description:
+      'Create, dispatch, manage, and inspect WorkSessions, plans, checkpoints, worktrees, wrap-ups, specialist roles, and code review',
+    modes: ['main', 'work_session'],
+
+    buildSystemPrompt(ctx) {
+      return ctx.mode === 'main'
+        ? buildMainCommandDeckPrompt(app, ctx)
+        : buildWorkSessionPrompt(app, ctx);
+    },
+
+    createTools(ctx): readonly RegisteredPluginTool[] {
+      const notifyState = (): void => {
+        ctx.onStateChanged?.();
+        ctx.processControl?.onStateChanged?.();
+      };
+
+      const tools: RegisteredPluginTool[] = [
+        // ---- 24 session_* tools ----
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'session_list',
+          description: 'List WorkSessions in the current domain (optionally including archived).',
+          parameters: {
+            type: 'object',
+            properties: {
+              archived: { type: 'string', enum: ['exclude', 'only', 'all'] },
+              query: { type: 'string', description: 'Optional fuzzy filter (S-n, P-n, title)' },
+            },
+          },
+          execute(args) {
+            try {
+              const archived = (args['archived'] as SessionArchiveFilter | undefined) ?? 'exclude';
+              const query = typeof args['query'] === 'string' ? args['query'].trim() : '';
+              const items = query
+                ? app.workSessions
+                    .searchWorkSessions(query, { domainSlug: ctx.domainSlug, archived })
+                    .map((m) => m.item)
+                : app.workSessions.listWorkSessions(ctx.domainSlug, false, { archived });
+              return {
+                content: JSON.stringify(
+                  items.map((s) => ({
+                    id: s.id,
+                    code: s.code,
+                    title: s.title,
+                    status: s.status,
+                    policy: formatWorkSessionPolicyCompact(s.policy),
+                    running: app.workSessionRunner.isRunning(s.id),
+                    archivedAt: s.archivedAt ?? null,
+                    worktree: s.worktree?.branch ?? null,
+                    updatedAt: s.updatedAt,
+                  })),
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'session_get',
+          description: 'Get full overview of a WorkSession (status, policy, plan, tasks, runs, worktree).',
+          parameters: {
+            type: 'object',
+            properties: { sessionRef: { type: 'string' } },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const overview = app.sessionTasks.getOverview(ws.id);
+              return { content: JSON.stringify(overview, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_create',
+          description: 'Create a new WorkSession without immediately running a turn.',
+          parameters: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              goal: { type: 'string' },
+              preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research'] },
+              style: { type: 'string', enum: ['sage', 'orchestrator'] },
+              useWorktree: { type: 'boolean' },
+            },
+            required: ['goal'],
+          },
+          execute(args) {
+            try {
+              const goal = String(args['goal'] ?? '').trim();
+              if (!goal) return { content: 'Missing required argument: goal', isError: true };
+              const presetRaw = typeof args['preset'] === 'string' ? args['preset'] : undefined;
+              const preset: WorkSessionPreset | undefined = isWorkSessionPreset(presetRaw)
+                ? presetRaw
+                : undefined;
+              const style: SessionStyle | undefined =
+                typeof args['style'] === 'string'
+                  ? parseSessionStyleStrict(args['style'])
+                  : undefined;
+              const created = app.workSessions.createWorkSession({
+                domainSlug: ctx.domainSlug,
+                title:
+                  typeof args['title'] === 'string' && args['title'].trim()
+                    ? args['title'].trim()
+                    : extractSuggestedSessionTitle(goal),
+                goal,
+                cwd: ctx.cwd,
+                originSessionId: ctx.sessionId,
+                ...(preset ? { preset } : {}),
+                ...(style ? { style } : {}),
+                ...(typeof args['useWorktree'] === 'boolean'
+                  ? { useWorktree: args['useWorktree'] }
+                  : {}),
+              });
+              ctx.onWorkSessionCreated?.(created);
+              notifyState();
+              return { content: JSON.stringify(created, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_dispatch',
+          description:
+            'Non-blockingly dispatch work to a new or existing background WorkSession (returns immediately so Main stays free).',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: {
+                type: 'string',
+                description: 'Optional existing WorkSession code/id to send a follow-up to',
+              },
+              title: { type: 'string' },
+              prompt: { type: 'string', description: 'Concrete prompt/goal for the WorkSession' },
+              preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research'] },
+              style: { type: 'string', enum: ['sage', 'orchestrator'] },
+              useWorktree: { type: 'boolean' },
+              requireWorktree: { type: 'boolean' },
+            },
+            required: ['prompt'],
+          },
+          execute(args) {
+            try {
+              const prompt = String(args['prompt'] ?? '').trim();
+              if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
+              const sessionRef =
+                typeof args['sessionRef'] === 'string' && args['sessionRef'].trim()
+                  ? args['sessionRef'].trim()
+                  : undefined;
+              const presetRaw = typeof args['preset'] === 'string' ? args['preset'] : undefined;
+              const preset: WorkSessionPreset | undefined = isWorkSessionPreset(presetRaw)
+                ? presetRaw
+                : undefined;
+              const style: SessionStyle | undefined =
+                typeof args['style'] === 'string'
+                  ? parseSessionStyleStrict(args['style'])
+                  : undefined;
+              const prefs = app.getUiPreferences();
+              const handle = app.workSessionRunner.dispatchTurn({
+                ...(sessionRef ? { sessionRef } : { domainSlug: ctx.domainSlug, cwd: ctx.cwd }),
+                ...(typeof args['title'] === 'string' && args['title'].trim()
+                  ? { title: args['title'].trim() }
+                  : {}),
+                goal: prompt,
+                input: prompt,
+                originSessionId: ctx.sessionId,
+                ...(preset ? { preset } : {}),
+                ...(style ? { style } : {}),
+                ...(typeof args['useWorktree'] === 'boolean'
+                  ? { useWorktree: args['useWorktree'] }
+                  : {}),
+                ...(typeof args['requireWorktree'] === 'boolean'
+                  ? { requireWorktree: args['requireWorktree'] }
+                  : {}),
+                reasoningEffort: prefs.reasoningEffort,
+                ...(ctx.processControl ? { processControl: ctx.processControl } : {}),
+              });
+              ctx.onWorkSessionCreated?.(handle.session);
+              ctx.onWorkSessionDispatched?.(handle.session.id);
+              notifyState();
+              return {
+                content: JSON.stringify(
+                  {
+                    dispatched: true,
+                    queued: handle.queued,
+                    id: handle.session.id,
+                    code: handle.session.code,
+                    title: handle.session.title,
+                    status: handle.session.status,
+                    policy: formatWorkSessionPolicyCompact(handle.session.policy),
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_transition',
+          description:
+            'Transition a WorkSession status across the 7 states (active|waiting|paused|blocked|done|failed|cancelled).',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              toStatus: {
+                type: 'string',
+                enum: ['active', 'waiting', 'paused', 'blocked', 'done', 'failed', 'cancelled'],
+              },
+              reason: { type: 'string' },
+              verificationSummary: { type: 'string' },
+            },
+            required: ['toStatus'],
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const toStatus = parseWorkSessionStatusStrict(String(args['toStatus'] ?? ''));
+              const res = app.workSessions.transitionWorkSession(ws.id, toStatus, {
+                ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+                ...(typeof args['verificationSummary'] === 'string'
+                  ? { verificationSummary: args['verificationSummary'] }
+                  : {}),
+                actor: 'agent',
+              });
+              notifyState();
+              return { content: JSON.stringify(res.session, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_update_policy',
+          description:
+            'Update WorkSession policy (style, preset, phaseGate, verificationMode, noWorktree).',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              style: { type: 'string', enum: ['sage', 'orchestrator'] },
+              preset: { type: ['string', 'null'] },
+              phaseGate: { type: 'string', enum: ['none', 'plan_approval', 'readonly_only'] },
+              verificationMode: { type: 'string', enum: ['quick', 'strict'] },
+              noWorktree: { type: 'boolean' },
+              reason: { type: 'string' },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const patch: WorkSessionPolicyPatch = {
+                ...(typeof args['style'] === 'string'
+                  ? { style: parseSessionStyleStrict(args['style']) }
+                  : {}),
+                ...(args['preset'] === null
+                  ? { preset: null }
+                  : isWorkSessionPreset(args['preset'])
+                    ? { preset: args['preset'] }
+                    : {}),
+                ...(typeof args['phaseGate'] === 'string'
+                  ? { phaseGate: parseWorkSessionPhaseGateStrict(args['phaseGate']) }
+                  : {}),
+                ...(typeof args['verificationMode'] === 'string'
+                  ? {
+                      verificationMode: parseWorkSessionVerificationModeStrict(
+                        args['verificationMode'],
+                      ),
+                    }
+                  : {}),
+                ...(typeof args['noWorktree'] === 'boolean'
+                  ? { noWorktree: args['noWorktree'] }
+                  : {}),
+              };
+              const updated = app.workSessions.updateWorkSessionPolicy(ws.id, patch, {
+                ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+                actor: 'agent',
+              });
+              notifyState();
+              return { content: JSON.stringify(updated, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_complete',
+          description: 'Mark a WorkSession as done (requires verificationSummary under strict policy).',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              verificationSummary: { type: 'string' },
+              reason: { type: 'string' },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const completed = app.workSessions.completeWorkSession(ws.id, {
+                ...(typeof args['verificationSummary'] === 'string'
+                  ? { verificationSummary: args['verificationSummary'] }
+                  : {}),
+                ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+                actor: ctx.mode === 'main' ? 'user' : 'agent',
+              });
+              app.handoffs.dismissForSession(completed.id);
+              notifyState();
+              return { content: JSON.stringify(completed, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_rename',
+          description: 'Rename a WorkSession title.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              title: { type: 'string' },
+            },
+            required: ['title'],
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const updated = app.workSessions.renameWorkSession(ws.id, String(args['title'] ?? ''));
+              notifyState();
+              return { content: JSON.stringify(updated, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_pause',
+          description: 'Pause a running or active WorkSession and record a breakpoint checkpoint.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              reason: { type: 'string' },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const res = app.workSessionRunner.pauseOrCancelSession(
+                ws.id,
+                'pause',
+                typeof args['reason'] === 'string' ? args['reason'] : undefined,
+              );
+              notifyState();
+              return { content: JSON.stringify(res, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_resume',
+          description: 'Resume a paused, failed, blocked, or waiting WorkSession from its latest checkpoint.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              userNote: { type: 'string' },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const res = app.workSessionRunner.dispatchResume({
+                sessionRef: ws.id,
+                ...(typeof args['userNote'] === 'string' ? { userNote: args['userNote'] } : {}),
+                originSessionId: ctx.sessionId,
+                ...(ctx.processControl ? { processControl: ctx.processControl } : {}),
+              });
+              ctx.onWorkSessionDispatched?.(ws.id);
+              notifyState();
+              return {
+                content: JSON.stringify(
+                  { resumed: true, code: ws.code, queued: res.handle.queued },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_cancel',
+          description: 'Cancel a WorkSession and abort any active background execution.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              reason: { type: 'string' },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const cancelled = app.workSessionRunner.cancelSession(
+                ws.id,
+                typeof args['reason'] === 'string' ? args['reason'] : undefined,
+              );
+              notifyState();
+              return { content: JSON.stringify(cancelled, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_archive',
+          description: 'Archive a WorkSession (pausing if running and clearing pending handoffs).',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              reason: { type: 'string' },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const archived = app.workSessionRunner.archiveSession(ws.id, {
+                ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+              });
+              notifyState();
+              return { content: JSON.stringify(archived, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_unarchive',
+          description: 'Restore an archived WorkSession back to the active sidebar.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['sessionRef'],
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const restored = app.workSessionRunner.unarchiveSession(
+                ws.id,
+                typeof args['reason'] === 'string' ? args['reason'] : undefined,
+              );
+              notifyState();
+              return { content: JSON.stringify(restored, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'session_get_result',
+          description:
+            'Retrieve a bounded structured result packet (handoff, checkpoint, tasks, optional transcript tail) for a WorkSession.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              includeTranscript: { type: 'boolean' },
+              maxMessages: { type: 'number' },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const packet = app.handoffs.buildSessionResultPacket(ws.id, {
+                ...(typeof args['includeTranscript'] === 'boolean'
+                  ? { includeTranscript: args['includeTranscript'] }
+                  : {}),
+                ...(typeof args['maxMessages'] === 'number'
+                  ? { maxMessages: args['maxMessages'] }
+                  : {}),
+              });
+              return { content: JSON.stringify(packet, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'session_list_inbox',
+          description: 'List pending WorkSession handoff reports awaiting disposition.',
+          parameters: {
+            type: 'object',
+            properties: { limit: { type: 'number' } },
+          },
+          execute(args) {
+            try {
+              const limit = typeof args['limit'] === 'number' ? args['limit'] : 20;
+              const items = app.handoffs.listPending(ctx.domainSlug, limit);
+              return { content: JSON.stringify(items, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'tracking',
+          name: 'session_ack_handoff',
+          description: 'Dismiss / acknowledge pending handoff reports by sessionRef or "all".',
+          parameters: {
+            type: 'object',
+            properties: {
+              refs: { type: 'array', items: { type: 'string' } },
+            },
+          },
+          execute(args) {
+            try {
+              const refs = Array.isArray(args['refs'])
+                ? args['refs'].filter((r): r is string => typeof r === 'string')
+                : undefined;
+              const targets = app.handoffs.resolveHandoffsForAction(ctx.domainSlug, refs);
+              const dismissed = app.handoffs.markDismissed(
+                targets.map((h) => h.id),
+                ctx.domainSlug,
+              );
+              notifyState();
+              return { content: JSON.stringify({ dismissed }), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'tracking',
+          name: 'session_save_checkpoint',
+          description: 'Persist a durable breakpoint checkpoint for a WorkSession.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              stage: {
+                type: 'string',
+                enum: ['active', 'waiting', 'paused', 'blocked', 'done', 'failed', 'cancelled'],
+              },
+              confirmedIntent: { type: 'string' },
+              criterion: { type: 'string' },
+              decisions: { type: 'array', items: { type: 'string' } },
+              blockers: { type: 'array', items: { type: 'string' } },
+              nextAction: { type: 'string' },
+              contextSummary: { type: 'string' },
+            },
+            required: ['nextAction', 'contextSummary'],
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const stage =
+                typeof args['stage'] === 'string'
+                  ? parseWorkSessionStatusStrict(args['stage'])
+                  : ws.status;
+              const cp = app.checkpoints.saveCheckpoint(ws.id, {
+                stage,
+                ...(typeof args['confirmedIntent'] === 'string'
+                  ? { confirmedIntent: args['confirmedIntent'] }
+                  : {}),
+                ...(typeof args['criterion'] === 'string' ? { criterion: args['criterion'] } : {}),
+                ...(Array.isArray(args['decisions'])
+                  ? { decisions: args['decisions'].map(String) }
+                  : {}),
+                ...(Array.isArray(args['blockers'])
+                  ? { blockers: args['blockers'].map(String) }
+                  : {}),
+                nextAction: String(args['nextAction'] ?? ''),
+                contextSummary: String(args['contextSummary'] ?? ''),
+              });
+              notifyState();
+              return { content: JSON.stringify(cp, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_save_plan',
+          description:
+            'Save a structured 4-section Markdown implementation plan (## 问题分析 / ## 实施步骤 / ## 风险与应对 / ## 验收标准) and transition session to waiting for approval.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              markdown: { type: 'string' },
+            },
+            required: ['markdown'],
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const markdown = String(args['markdown'] ?? '');
+              const parsed = parseAndValidatePlan(markdown);
+              if (!parsed.valid || !parsed.sections) {
+                return {
+                  content: `Plan validation failed. Missing sections: ${parsed.missingSections.join(', ')}`,
+                  isError: true,
+                };
+              }
+              const plan = app.store.createSessionPlan({
+                workSessionId: ws.id,
+                markdown,
+                sections: parsed.sections,
+              });
+              app.store.updateWorkSession(ws.id, { activePlanVersion: plan.version });
+              app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+                reason: `Plan v${plan.version} saved and ready for approval`,
+                actor: 'agent',
+              });
+              notifyState();
+              return { content: JSON.stringify(plan, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_approve_plan',
+          description: 'Approve the active 4-section plan on a WorkSession (unlocks plan_approval gate).',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              version: { type: 'number' },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const res = app.workSessions.approvePlan(
+                ws.id,
+                typeof args['version'] === 'number' ? args['version'] : undefined,
+              );
+              notifyState();
+              return { content: JSON.stringify(res, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'orchestrator_plan',
+          name: 'session_split_tasks',
+          description:
+            'Replace a WorkSession’s executable DAG tasks with a structured list of keyed tasks.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              tasks: {
+                type: 'array',
+                description:
+                  'Array of { key?, title, objective?, acceptance?, dependsOn?, roleId? }',
+              },
+            },
+            required: ['tasks'],
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              if (!Array.isArray(args['tasks'])) {
+                return { content: 'Argument "tasks" must be an array.', isError: true };
+              }
+              const inputs = args['tasks'].map((item) => {
+                const rec = item as Record<string, unknown>;
+                const roleRaw =
+                  typeof rec['roleId'] === 'string' ? rec['roleId'].trim().toLowerCase() : '';
+                return {
+                  ...(typeof rec['key'] === 'string' ? { key: rec['key'] } : {}),
+                  title: String(rec['title'] ?? ''),
+                  ...(typeof rec['objective'] === 'string' ? { objective: rec['objective'] } : {}),
+                  ...(typeof rec['acceptance'] === 'string'
+                    ? { acceptance: rec['acceptance'] }
+                    : {}),
+                  ...(Array.isArray(rec['dependsOn'])
+                    ? { dependsOn: rec['dependsOn'].map(String) }
+                    : {}),
+                  ...(isSpecialistRoleId(roleRaw) ? { roleId: roleRaw } : {}),
+                };
+              });
+              const tasks = app.sessionTasks.replaceExecutableTasks(ws.id, inputs);
+              ctx.onTasksChanged?.('work_session', ws.id);
+              notifyState();
+              return { content: JSON.stringify(tasks, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'tracking',
+          name: 'session_record_wrapup',
+          description:
+            'Persist structured delivery summary, knowledge added/corrected, lessons learned, and open follow-ups for a WorkSession.',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              deliverySummary: { type: 'string' },
+              knowledgeAdded: { type: 'array', items: { type: 'string' } },
+              knowledgeCorrected: { type: 'array', items: { type: 'string' } },
+              lessonsLearned: { type: 'array', items: { type: 'string' } },
+              followUps: { type: 'array' },
+              externalSyncNotes: { type: 'array', items: { type: 'string' } },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const rec = app.store.upsertSessionWrapup({
+                workSessionId: ws.id,
+                domainId: ws.domainId,
+                ...(typeof args['deliverySummary'] === 'string'
+                  ? { deliverySummary: args['deliverySummary'] }
+                  : {}),
+                ...(Array.isArray(args['knowledgeAdded'])
+                  ? { knowledgeAdded: args['knowledgeAdded'].map(String) }
+                  : {}),
+                ...(Array.isArray(args['knowledgeCorrected'])
+                  ? { knowledgeCorrected: args['knowledgeCorrected'].map(String) }
+                  : {}),
+                ...(Array.isArray(args['lessonsLearned'])
+                  ? { lessonsLearned: args['lessonsLearned'].map(String) }
+                  : {}),
+                ...(Array.isArray(args['followUps'])
+                  ? {
+                      followUps: args['followUps'] as NonNullable<
+                        Parameters<typeof app.store.upsertSessionWrapup>[0]['followUps']
+                      >,
+                    }
+                  : {}),
+                ...(Array.isArray(args['externalSyncNotes'])
+                  ? { externalSyncNotes: args['externalSyncNotes'].map(String) }
+                  : {}),
+              });
+              notifyState();
+              return { content: JSON.stringify(rec, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'session_list_wrapups',
+          description: 'List recent WorkSession wrap-up records in the current domain.',
+          parameters: {
+            type: 'object',
+            properties: {
+              limit: { type: 'number' },
+              onlyOpenFollowUps: { type: 'boolean' },
+            },
+          },
+          execute(args) {
+            try {
+              const items = app.store.listDomainSessionWrapups(ctx.domainId, {
+                limit: typeof args['limit'] === 'number' ? args['limit'] : 10,
+                onlyWithOpenFollowUps: args['onlyOpenFollowUps'] === true,
+              });
+              return { content: JSON.stringify(items, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+      ];
+
+      // Worktree mutations are only available inside WorkSessions (never inside Main)
+      if (ctx.mode === 'work_session') {
+        tools.push(
+          {
+            pluginId: 'work-sessions',
+            tier: 'orchestrator_plan',
+            name: 'session_prepare_worktree',
+            description:
+              'Provision an isolated Git worktree on demand for the current WorkSession before making code edits.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                baseRef: { type: 'string' },
+                targetRepoCwd: { type: 'string' },
+                branchName: { type: 'string' },
+              },
+            },
+            async execute(args) {
+              try {
+                const ws = resolveWorkSessionRef(app, ctx, args);
+                const res = await app.worktrees.ensureSessionWorktree(ws.id, {
+                  useWorktree: true,
+                  recreateIfCleaned: true,
+                  ...(typeof args['baseRef'] === 'string' ? { baseRef: args['baseRef'] } : {}),
+                  ...(typeof args['targetRepoCwd'] === 'string'
+                    ? { targetRepoCwd: args['targetRepoCwd'] }
+                    : {}),
+                  ...(typeof args['branchName'] === 'string'
+                    ? { branchName: args['branchName'] }
+                    : {}),
+                });
+                notifyState();
+                return { content: JSON.stringify(res, null, 2), isError: res.status === 'failed' };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+          {
+            pluginId: 'work-sessions',
+            tier: 'side_effect',
+            name: 'session_cleanup_worktree',
+            description:
+              'Safely remove a WorkSession’s linked Git worktree (and optionally its branch) once clean/merged.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                deleteBranch: { type: 'boolean' },
+                force: { type: 'boolean' },
+              },
+            },
+            async execute(args) {
+              try {
+                const ws = resolveWorkSessionRef(app, ctx, args);
+                const res = await app.worktrees.cleanupSessionWorktree(ws.id, {
+                  deleteBranch: args['deleteBranch'] !== false,
+                  force: args['force'] === true,
+                });
+                notifyState();
+                return { content: JSON.stringify(res, null, 2), isError: !res.result.ok };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+        );
+      }
+
+      // ---- 8 orch_* tools (specialist roles, council, review, discovery) ----
+      tools.push(
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'orch_list_roles',
+          description: 'List configured specialist roles and council seats.',
+          parameters: { type: 'object', properties: {} },
+          execute() {
+            const domain = app.domains.resolve(ctx.domainSlug);
+            return {
+              content: JSON.stringify(
+                {
+                  roles: app.roles.listRoles(domain),
+                  council: app.roles.getCouncilConfig(),
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'orch_consult_role',
+          description:
+            'Synchronously consult a read-only specialist role (explorer, oracle, designer) for analysis or review.',
+          parameters: {
+            type: 'object',
+            properties: {
+              roleId: { type: 'string', enum: ['explorer', 'oracle', 'designer'] },
+              prompt: { type: 'string' },
+            },
+            required: ['roleId', 'prompt'],
+          },
+          async execute(args, execCtx) {
+            try {
+              const roleRaw = String(args['roleId'] ?? '').trim().toLowerCase();
+              if (roleRaw !== 'explorer' && roleRaw !== 'oracle' && roleRaw !== 'designer') {
+                return {
+                  content: `orch_consult_role supports read-only roles: explorer, oracle, designer (got '${roleRaw}').`,
+                  isError: true,
+                };
+              }
+              const prompt = String(args['prompt'] ?? '').trim();
+              if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
+              const res = await app.delegations.runSpecialist(roleRaw, prompt, {
+                domainSlug: ctx.domainSlug,
+                cwd: ctx.cwd,
+                parentSessionId: ctx.sessionId,
+                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                permissionMode: 'readonly',
+                signal: execCtx.signal,
+              });
+              return { content: res.content, isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'orch_run_council',
+          description:
+            'Convene the configured multi-seat specialist Council for read-only architectural or risk review.',
+          parameters: {
+            type: 'object',
+            properties: {
+              prompt: { type: 'string' },
+              preset: { type: 'string' },
+            },
+            required: ['prompt'],
+          },
+          async execute(args, execCtx) {
+            try {
+              const prompt = String(args['prompt'] ?? '').trim();
+              if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
+              const res = await app.delegations.runCouncil(prompt, {
+                domainSlug: ctx.domainSlug,
+                cwd: ctx.cwd,
+                parentSessionId: ctx.sessionId,
+                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                ...(typeof args['preset'] === 'string' ? { preset: args['preset'] } : {}),
+                signal: execCtx.signal,
+              });
+              return { content: res.content, isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'orch_list_delegations',
+          description: 'List recent specialist role delegation records in the current domain or WorkSession.',
+          parameters: {
+            type: 'object',
+            properties: { limit: { type: 'number' } },
+          },
+          execute(args) {
+            const items = app.delegations.listDelegations({
+              domainSlug: ctx.domainSlug,
+              ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+              limit: typeof args['limit'] === 'number' ? args['limit'] : 20,
+            });
+            return { content: JSON.stringify(items, null, 2), isError: false };
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'orch_get_review_prefs',
+          description: 'Read user Code Review preferences and inspect the current git diff scope.',
+          parameters: {
+            type: 'object',
+            properties: { cwd: { type: 'string' } },
+          },
+          async execute(args) {
+            try {
+              const targetCwd =
+                typeof args['cwd'] === 'string' && args['cwd'].trim()
+                  ? args['cwd'].trim()
+                  : ctx.cwd;
+              const prefs = app.review.getPreferences();
+              const inspection = await app.review.inspect({ cwd: targetCwd });
+              return {
+                content: JSON.stringify({ preferences: prefs, inspection }, null, 2),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'orch_run_review',
+          description: 'Execute a structured read-only Code Review over the current git changes.',
+          parameters: {
+            type: 'object',
+            properties: {
+              cwd: { type: 'string' },
+              focus: { type: 'string' },
+              engine: { type: 'string', enum: ['builtin', 'acp'] },
+            },
+          },
+          async execute(args, execCtx) {
+            try {
+              const res = await app.review.runReview({
+                domainSlug: ctx.domainSlug,
+                cwd:
+                  typeof args['cwd'] === 'string' && args['cwd'].trim()
+                    ? args['cwd'].trim()
+                    : ctx.cwd,
+                ...(typeof args['focus'] === 'string' ? { focus: args['focus'] } : {}),
+                ...(args['engine'] === 'builtin' || args['engine'] === 'acp'
+                  ? { engine: args['engine'] }
+                  : {}),
+                signal: execCtx.signal,
+              });
+              return { content: res.rawOutput || res.message, isError: res.status === 'error' };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'readonly',
+          name: 'orch_discover_agents',
+          description: 'List configured and locally discoverable ACP agents and LLM providers.',
+          parameters: { type: 'object', properties: {} },
+          async execute() {
+            const settings = app.agents.getHarnixSettings();
+            const providers = app.agents.listProviders().map((p) => ({
+              id: p.id,
+              name: p.name,
+              kind: p.kind,
+              defaultModel: p.defaultModel,
+              enabled: p.enabled,
+            }));
+            return {
+              content: JSON.stringify(
+                {
+                  defaultKind: settings.defaultKind,
+                  acpDefaultAgentId: settings.acp.defaultAgentId,
+                  acpAgents: Object.values(settings.acp.agents).map((a) => ({
+                    id: a.id,
+                    name: a.name,
+                    enabled: a.enabled,
+                  })),
+                  providers,
+                },
+                null,
+                2,
+              ),
+              isError: false,
+            };
+          },
+        },
+      );
+
+      // Write-capable role delegation is gated off Main
+      if (ctx.mode === 'work_session') {
+        tools.push({
+          pluginId: 'work-sessions',
+          tier: 'side_effect',
+          name: 'orch_delegate_role',
+          description:
+            'Delegate an implementation or analysis sub-request to a specialist role (e.g. fixer, explorer, oracle, designer) inside this WorkSession.',
+          parameters: {
+            type: 'object',
+            properties: {
+              roleId: { type: 'string', enum: ['explorer', 'oracle', 'designer', 'fixer'] },
+              prompt: { type: 'string' },
+              background: { type: 'boolean' },
+            },
+            required: ['roleId', 'prompt'],
+          },
+          async execute(args, execCtx) {
+            try {
+              const roleRaw = String(args['roleId'] ?? '').trim().toLowerCase();
+              if (!isSpecialistRoleId(roleRaw)) {
+                return { content: `Invalid roleId '${roleRaw}'.`, isError: true };
+              }
+              const prompt = String(args['prompt'] ?? '').trim();
+              if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
+              if (args['background'] === true) {
+                const bg = app.delegations.dispatchBackground(roleRaw, prompt, {
+                  domainSlug: ctx.domainSlug,
+                  cwd: ctx.cwd,
+                  parentSessionId: ctx.sessionId,
+                  ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                  permissionMode: ctx.permissionMode,
+                });
+                notifyState();
+                return { content: JSON.stringify(bg, null, 2), isError: false };
+              }
+              const res = await app.delegations.runSpecialist(roleRaw, prompt, {
+                domainSlug: ctx.domainSlug,
+                cwd: ctx.cwd,
+                parentSessionId: ctx.sessionId,
+                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                permissionMode: ctx.permissionMode,
+                signal: execCtx.signal,
+                ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+              });
+              notifyState();
+              return { content: res.content, isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        });
+      }
+
+      return tools;
+    },
+  };
+}

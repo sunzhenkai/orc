@@ -1,0 +1,1297 @@
+import crypto from 'node:crypto';
+import type { HarnessEvent, HarnessLivenessInfo, HarnessPlanEntry } from 'harnix';
+import {
+  extractTouchedPathsFromRunEvents,
+  extractTouchedPathsFromTools,
+  inspectGitDeliveryState,
+  type GitDeliverySnapshot,
+} from '../adapters/git/git-delivery-inspector.js';
+import type {
+  AgentExecutionPort,
+  InteractivePermissionPrompt,
+} from '../adapters/harnix/bridge.js';
+import {
+  LEASE_HEARTBEAT_INTERVAL_MS,
+  LEASE_STALE_TTL_MS,
+  WorkSessionLeaseConflictError,
+  type SqliteStore,
+} from '../adapters/storage/sqlite-store.js';
+import {
+  canTransitionWorkSession,
+  detectEmptyOrInterruptedTurn,
+  extractSuggestedSessionTitle,
+  isAbortError,
+  type AgentBinding,
+  type OutputMode,
+  type PermissionMode,
+  type ReasoningEffort,
+  type SessionHandoffView,
+  type SessionStyle,
+  type WorkSession,
+  type WorkSessionPolicyPatch,
+  type WorkSessionPreset,
+} from '../domain/types.js';
+import type { OrcProcessControlPort } from '../plugins/types.js';
+import type { AgentService } from './agent-service.js';
+import {
+  EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX,
+  type ChatService,
+  type DeniedPermissionRecord,
+} from './chat-service.js';
+import type { CheckpointService, SessionResumeSnapshot } from './checkpoint-service.js';
+import type { DelegationService } from './delegation-service.js';
+import type { DomainService } from './domain-service.js';
+import type { SessionHandoffService } from './session-handoff-service.js';
+import type { SessionTaskService, TaskRunCallbacks } from './session-task-service.js';
+import {
+  assessTaskHealthHeuristic,
+  type TaskHealthObserver,
+  type TaskHealthSnapshot,
+  type TaskHealthToolSnapshot,
+  type TaskStuckAssessment,
+} from './task-health-observer.js';
+import type { WorkSessionService } from './work-session-service.js';
+import type { WorktreeService } from './worktree-service.js';
+
+const DEFAULT_HEALTH_INSPECT_COOLDOWN_MS = 180_000;
+const MAX_PERMISSION_DENIAL_AUTO_RECOVERIES = 1;
+
+function isEmptyReplyAfterDenialWarning(warning: string): boolean {
+  return warning.startsWith(EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX);
+}
+
+function appendUniqueWarnings(target: string[], incoming: readonly string[]): void {
+  for (const w of incoming) {
+    if (!target.includes(w)) target.push(w);
+  }
+}
+
+function formatDeniedSummary(denied: readonly DeniedPermissionRecord[]): string {
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const d of denied) {
+    const tool = d.toolName?.trim() || 'tool';
+    const title = d.toolTitle?.replace(/\s+/gu, ' ').trim();
+    const clipped = title && title.length > 56 ? `${title.slice(0, 55)}…` : title;
+    const reason = d.reason?.trim();
+    const entry = `${tool}${clipped ? `(${clipped})` : ''}${reason ? ` [${reason}]` : ''}`;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    items.push(entry);
+    if (items.length >= 4) break;
+  }
+  return items.join('；');
+}
+
+function buildPermissionDenialRecoveryPrompt(
+  session: WorkSession,
+  denied: readonly DeniedPermissionRecord[],
+): string {
+  const deniedList = formatDeniedSummary(denied);
+  const planHint =
+    session.policy.phaseGate === 'plan_approval'
+      ? '当前处于方案审批前只读阶段，探查完成后请直接调用 `session_save_plan` 保存完整 4 段方案（## 问题分析 / ## 实施步骤 / ## 风险与应对 / ## 验收标准），并向用户汇总取舍。'
+      : '请直接复用已查证信息完成当前只读阶段目标并给出完整回复。';
+  return [
+    '[自动续跑提示 · 阶段权限门禁拦截恢复]',
+    `上一轮因工作区只读阶段门禁拦截了以下工具调用，导致回合提前空回复结束：${deniedList}`,
+    '请勿再调用被拦截的写操作或非只读 shell 命令。请直接复用已读上下文与只读/编排工具继续。',
+    planHint,
+  ].join('\n');
+}
+
+export interface WorkSessionRunnerOptions {
+  readonly healthInspectCooldownMs?: number;
+  readonly instanceToken?: string;
+  readonly staleLeaseTtlMs?: number;
+  readonly worktrees?: WorktreeService;
+}
+
+export interface WorkSessionLiveTool {
+  readonly id: string;
+  readonly name: string;
+  title?: string;
+  input?: unknown;
+  status: 'running' | 'ok' | 'error';
+  output?: string;
+  deniedReason?: string;
+  startedAt: number;
+  durationMs?: number;
+}
+
+export interface WorkSessionStreamNote {
+  readonly afterToolCount: number;
+  readonly message: string;
+}
+
+export interface WorkSessionLiveStream {
+  agentLabel: string;
+  thinking: string;
+  text: string;
+  tools: WorkSessionLiveTool[];
+  transitionNotes?: WorkSessionStreamNote[];
+  planEntries: readonly HarnessPlanEntry[];
+  warnings: string[];
+  livenessNote?: string | undefined;
+  suspectedStuck?: boolean | undefined;
+  tokens?: number;
+  durationMs?: number;
+  status: 'streaming' | 'done' | 'cancelled' | 'error';
+  errorMessage?: string;
+}
+
+export interface WorkSessionLiveView {
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly sessionTitle: string;
+  readonly transcriptSessionId: string;
+  readonly mode: 'turn' | 'run_tasks';
+  readonly userInput: string;
+  readonly activatedSkills?: readonly string[];
+  readonly attachedFiles?: readonly string[];
+  readonly startedAt: number;
+  readonly lastActivityAt: number;
+  readonly activeToolName?: string;
+  readonly waitingApproval: boolean;
+  readonly distilling: boolean;
+  readonly suspectedStuck: boolean;
+  readonly lastLiveness?: HarnessLivenessInfo;
+  readonly healthAssessment?: TaskStuckAssessment;
+  readonly queuedFollowUps: readonly string[];
+  readonly stream: WorkSessionLiveStream;
+}
+
+export interface WorkSessionFinishedEvent {
+  readonly session: WorkSession;
+  readonly outcome: 'completed' | 'cancelled' | 'failed';
+  readonly summary?: string;
+  readonly handoff?: SessionHandoffView;
+  readonly error?: string;
+  readonly droppedFollowUps?: readonly string[];
+  readonly durationMs: number;
+}
+
+export type WorkSessionRunnerEvent =
+  | { readonly kind: 'started'; readonly session: WorkSession; readonly view: WorkSessionLiveView }
+  | {
+      readonly kind: 'stream_delta';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly view: WorkSessionLiveView;
+    }
+  | {
+      readonly kind: 'updated';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly view: WorkSessionLiveView;
+    }
+  | { readonly kind: 'cancelled'; readonly workSessionId: string; readonly sessionCode: string }
+  | { readonly kind: 'finished'; readonly event: WorkSessionFinishedEvent };
+
+export interface SessionMcpBridgePayload {
+  readonly mcpServers?: readonly unknown[];
+  readonly extraEnvOverrides?: Readonly<Record<string, string>>;
+}
+
+export interface DispatchWorkSessionTurnOptions {
+  readonly sessionRef?: string;
+  readonly domainSlug?: string;
+  readonly title?: string;
+  readonly goal?: string;
+  readonly cwd?: string;
+  readonly useWorktree?: boolean;
+  /** Forces on-demand worktree creation (e.g. Main pre-write auto-offload). */
+  readonly requireWorktree?: boolean;
+  readonly baseRef?: string;
+  readonly preset?: WorkSessionPreset;
+  readonly style?: SessionStyle;
+  readonly policy?: WorkSessionPolicyPatch;
+  readonly autoCreated?: boolean;
+  readonly routeReason?: string;
+  readonly originSessionId?: string;
+  readonly input: string;
+  readonly displayInput?: string;
+  readonly attachedFiles?: readonly string[];
+  readonly activatedSkills?: readonly string[];
+  readonly overrideBinding?: AgentBinding;
+  readonly agentLabel?: string;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
+  readonly injectWorkspaceContext?: boolean;
+  readonly processControl?: OrcProcessControlPort;
+  readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
+  readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
+  readonly emitHandoff?: boolean;
+  readonly skipUserMessagePersist?: boolean;
+}
+
+export interface DispatchWorkSessionRunTasksOptions {
+  readonly sessionRef: string;
+  readonly concurrency?: number;
+  readonly continueOnError?: boolean;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly enterWaiting?: boolean;
+  readonly agentLabel?: string;
+  readonly originSessionId?: string;
+  readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
+  readonly emitHandoff?: boolean;
+}
+
+export interface DispatchWorkSessionResumeOptions {
+  readonly sessionRef: string;
+  readonly userNote?: string;
+  readonly originSessionId?: string;
+  readonly overrideBinding?: AgentBinding;
+  readonly agentLabel?: string;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
+  readonly processControl?: OrcProcessControlPort;
+  readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
+  readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
+  readonly emitHandoff?: boolean;
+}
+
+export interface WorkSessionHandle {
+  readonly session: WorkSession;
+  readonly queued: boolean;
+  readonly promise: Promise<WorkSessionFinishedEvent>;
+}
+
+interface QueuedFollowUp {
+  readonly input: string;
+  readonly displayInput?: string;
+  readonly options: DispatchWorkSessionTurnOptions;
+}
+
+interface ActiveRun {
+  readonly workSessionId: string;
+  readonly leaseToken: string;
+  readonly heartbeatTimer: ReturnType<typeof setInterval>;
+  readonly controller: AbortController;
+  readonly followUpQueue: QueuedFollowUp[];
+  readonly view: WorkSessionLiveView;
+  readonly toolById: Map<string, WorkSessionLiveTool>;
+  readonly promise: Promise<WorkSessionFinishedEvent>;
+  lastHealthInspectAt: number;
+  healthInspecting: boolean;
+  suppressedByAbort: boolean;
+  suppressedByCancel: boolean;
+}
+
+/**
+ * Unified concurrent background execution pool for Layer 2 (`WorkSession`).
+ * Replaces both legacy `BackgroundTaskService` and `SessionRunnerService`.
+ * Concurrency limiting for ACP agents is delegated exclusively to `HarnixBridge`.
+ */
+export class WorkSessionRunner {
+  private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly listeners = new Set<(event: WorkSessionRunnerEvent) => void>();
+  private readonly healthInspectCooldownMs: number;
+  private readonly instanceToken: string;
+  private readonly staleLeaseTtlMs: number;
+  private readonly worktrees: WorktreeService | undefined;
+
+  constructor(
+    private readonly store: SqliteStore,
+    _domains: DomainService,
+    private readonly agents: AgentService,
+    private readonly bridge: AgentExecutionPort,
+    private readonly chat: ChatService,
+    private readonly workSessions: WorkSessionService,
+    private readonly checkpoints: CheckpointService,
+    private readonly sessionTasks: SessionTaskService,
+    private readonly delegations: DelegationService,
+    private readonly handoffs: SessionHandoffService,
+    private readonly healthObserver?: TaskHealthObserver,
+    options: WorkSessionRunnerOptions = {},
+  ) {
+    this.healthInspectCooldownMs =
+      options.healthInspectCooldownMs ?? DEFAULT_HEALTH_INSPECT_COOLDOWN_MS;
+    this.instanceToken =
+      options.instanceToken ?? `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+    this.worktrees = options.worktrees;
+  }
+
+  subscribe(listener: (event: WorkSessionRunnerEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: WorkSessionRunnerEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Listener failures must never disrupt background execution
+      }
+    }
+  }
+
+  private snapshotView(run: ActiveRun): WorkSessionLiveView {
+    return {
+      ...run.view,
+      queuedFollowUps: run.followUpQueue.map((q) => q.displayInput ?? q.input),
+      stream: {
+        ...run.view.stream,
+        tools: run.view.stream.tools.map((t) => ({ ...t })),
+        warnings: [...run.view.stream.warnings],
+        planEntries: [...run.view.stream.planEntries],
+        ...(run.view.stream.transitionNotes
+          ? { transitionNotes: [...run.view.stream.transitionNotes] }
+          : {}),
+      },
+    };
+  }
+
+  getActiveSessionIds(): string[] {
+    return [...this.activeRuns.keys()];
+  }
+
+  isRunning(workSessionId: string): boolean {
+    return this.activeRuns.has(workSessionId);
+  }
+
+  getRunningCount(): number {
+    return this.activeRuns.size;
+  }
+
+  getLiveView(workSessionId: string): WorkSessionLiveView | undefined {
+    const run = this.activeRuns.get(workSessionId);
+    return run ? this.snapshotView(run) : undefined;
+  }
+
+  listRunningViews(): WorkSessionLiveView[] {
+    return [...this.activeRuns.values()].map((r) => this.snapshotView(r));
+  }
+
+  setWaitingApproval(workSessionId: string, waiting: boolean): void {
+    const run = this.activeRuns.get(workSessionId);
+    if (!run || run.view.waitingApproval === waiting) return;
+    (run.view as { waitingApproval: boolean }).waitingApproval = waiting;
+    this.emit({
+      kind: 'updated',
+      workSessionId: run.workSessionId,
+      sessionCode: run.view.sessionCode,
+      view: this.snapshotView(run),
+    });
+  }
+
+  private acquireLease(session: WorkSession): {
+    readonly token: string;
+    readonly timer: ReturnType<typeof setInterval>;
+  } {
+    const token = `${this.instanceToken}:${crypto.randomUUID().slice(0, 8)}`;
+    const res = this.store.acquireWorkSessionLease(
+      session.id,
+      process.pid,
+      token,
+      this.staleLeaseTtlMs,
+    );
+    if (!res.acquired) {
+      throw new WorkSessionLeaseConflictError({
+        workSessionId: session.id,
+        sessionCode: session.code,
+        ...(res.holderPid !== undefined ? { holderPid: res.holderPid } : {}),
+        ...(res.holderToken ? { holderToken: res.holderToken } : {}),
+        ...(res.heartbeatAt ? { heartbeatAt: res.heartbeatAt } : {}),
+      });
+    }
+    const timer = setInterval(() => {
+      try {
+        this.store.heartbeatWorkSessionLease(session.id, token);
+      } catch {
+        // Ignore shutdown errors
+      }
+    }, LEASE_HEARTBEAT_INTERVAL_MS);
+    timer.unref?.();
+    return { token, timer };
+  }
+
+  private releaseLease(run: ActiveRun): void {
+    clearInterval(run.heartbeatTimer);
+    try {
+      this.store.releaseWorkSessionLease(run.workSessionId, run.leaseToken);
+    } catch {
+      // Ignore shutdown release errors
+    }
+  }
+
+  private applyHarnessEvent(run: ActiveRun, event: HarnessEvent): void {
+    const view = run.view as {
+      lastActivityAt: number;
+      activeToolName?: string;
+      suspectedStuck: boolean;
+      lastLiveness?: HarnessLivenessInfo;
+      healthAssessment?: TaskStuckAssessment;
+    };
+    const stream = run.view.stream;
+    view.lastActivityAt = Date.now();
+
+    if (event.type === 'text.delta') {
+      stream.text += event.text;
+      view.suspectedStuck = false;
+      stream.suspectedStuck = false;
+      this.emit({
+        kind: 'stream_delta',
+        workSessionId: run.workSessionId,
+        sessionCode: run.view.sessionCode,
+        view: this.snapshotView(run),
+      });
+      return;
+    }
+
+    if (event.type === 'thought.delta') {
+      stream.thinking += event.text;
+      view.suspectedStuck = false;
+      stream.suspectedStuck = false;
+      this.emit({
+        kind: 'stream_delta',
+        workSessionId: run.workSessionId,
+        sessionCode: run.view.sessionCode,
+        view: this.snapshotView(run),
+      });
+      return;
+    }
+
+    if (event.type === 'tool.started') {
+      const tool: WorkSessionLiveTool = {
+        id: event.toolCallId,
+        name: event.toolName,
+        ...(event.title ? { title: event.title } : {}),
+        ...(event.input !== undefined ? { input: event.input } : {}),
+        status: 'running',
+        startedAt: Date.now(),
+      };
+      run.toolById.set(event.toolCallId, tool);
+      stream.tools.push(tool);
+      view.activeToolName = event.title ? `${event.toolName}(${event.title})` : event.toolName;
+      view.suspectedStuck = false;
+      stream.suspectedStuck = false;
+    } else if (event.type === 'tool.completed') {
+      const tool = run.toolById.get(event.toolCallId);
+      if (tool) {
+        tool.status = event.isError ? 'error' : 'ok';
+        tool.durationMs = Date.now() - tool.startedAt;
+        if (event.content) tool.output = event.content.slice(-600);
+      }
+      const stillRunning = [...run.toolById.values()].filter((t) => t.status === 'running');
+      const tail = stillRunning[stillRunning.length - 1];
+      if (tail) {
+        view.activeToolName = tail.title ? `${tail.name}(${tail.title})` : tail.name;
+      } else {
+        delete view.activeToolName;
+      }
+    } else if (event.type === 'plan.updated') {
+      stream.planEntries = event.entries;
+    } else if (event.type === 'agent.liveness') {
+      view.lastLiveness = event.liveness;
+      const suspicious =
+        event.liveness.status === 'suspected_stuck' ||
+        Boolean(event.liveness.waitingForInput) ||
+        (!event.liveness.processAlive && event.liveness.silentMs > 15_000);
+      if (suspicious) {
+        void this.maybeInspectHealth(run, event.liveness);
+      } else {
+        view.suspectedStuck = false;
+        stream.suspectedStuck = false;
+        stream.livenessNote = undefined;
+      }
+    }
+
+    this.emit({
+      kind: 'updated',
+      workSessionId: run.workSessionId,
+      sessionCode: run.view.sessionCode,
+      view: this.snapshotView(run),
+    });
+  }
+
+  private async maybeInspectHealth(
+    run: ActiveRun,
+    liveness: HarnessLivenessInfo,
+  ): Promise<void> {
+    const now = Date.now();
+    if (run.healthInspecting || now - run.lastHealthInspectAt < this.healthInspectCooldownMs) {
+      return;
+    }
+    const ws = this.store.getWorkSessionById(run.workSessionId);
+    if (!ws) return;
+
+    run.healthInspecting = true;
+    run.lastHealthInspectAt = now;
+    try {
+      const runningTool = [...run.toolById.values()].find((t) => t.status === 'running');
+      const toToolSnap = (t: WorkSessionLiveTool): TaskHealthToolSnapshot => ({
+        name: t.name,
+        ...(t.title ? { title: t.title } : {}),
+        ...(t.output ? { outputTail: t.output.slice(-300) } : {}),
+        status: t.status,
+        ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
+      });
+      const snapshot: TaskHealthSnapshot = {
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        sessionTitle: ws.title,
+        cwd: ws.cwd,
+        domainId: ws.domainId,
+        startedAt: run.view.startedAt,
+        elapsedMs: now - run.view.startedAt,
+        liveness,
+        ...(runningTool ? { activeTool: toToolSnap(runningTool) } : {}),
+        recentTools: run.view.stream.tools.slice(-8).map(toToolSnap),
+        ...(run.view.stream.text ? { partialTextTail: run.view.stream.text.slice(-400) } : {}),
+        ...(run.view.stream.thinking
+          ? { partialThinkingTail: run.view.stream.thinking.slice(-400) }
+          : {}),
+      };
+      const verdict = this.healthObserver
+        ? await this.healthObserver.inspect(snapshot, run.controller.signal)
+        : assessTaskHealthHeuristic(snapshot);
+      if (this.activeRuns.get(run.workSessionId) !== run) return;
+      (run.view as { healthAssessment?: TaskStuckAssessment }).healthAssessment = verdict;
+      const stuck = verdict.verdict !== 'working';
+      (run.view as { suspectedStuck: boolean }).suspectedStuck = stuck;
+      run.view.stream.suspectedStuck = stuck;
+      run.view.stream.livenessNote = stuck ? `${verdict.reason}（${verdict.suggestion}）` : undefined;
+      this.emit({
+        kind: 'updated',
+        workSessionId: run.workSessionId,
+        sessionCode: run.view.sessionCode,
+        view: this.snapshotView(run),
+      });
+    } catch {
+      // Health inspection is purely advisory
+    } finally {
+      run.healthInspecting = false;
+    }
+  }
+
+  private async collectGitDelivery(
+    session: WorkSession,
+    runId: string | undefined,
+    tools: readonly WorkSessionLiveTool[],
+  ): Promise<GitDeliverySnapshot | undefined> {
+    try {
+      const toolPaths = extractTouchedPathsFromTools(tools, session.cwd);
+      const eventPaths = runId
+        ? extractTouchedPathsFromRunEvents(this.store.listRunEvents(runId), session.cwd)
+        : [];
+      const merged = [...new Set([...toolPaths, ...eventPaths])];
+      if (merged.length === 0 && session.worktree?.status !== 'active') {
+        return undefined;
+      }
+      return await inspectGitDeliveryState({
+        cwd: session.cwd,
+        touchedPaths: merged,
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  dispatchTurn(options: DispatchWorkSessionTurnOptions): WorkSessionHandle {
+    let session: WorkSession;
+    if (options.sessionRef) {
+      session = this.workSessions.getWorkSession(options.sessionRef);
+      if (session.archivedAt) {
+        session = this.workSessions.unarchiveWorkSession(session.id, {
+          reason: 'Auto-unarchived on follow-up turn',
+          actor: 'system',
+        });
+      }
+    } else {
+      session = this.workSessions.createWorkSession({
+        ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+        title: options.title?.trim() || extractSuggestedSessionTitle(options.goal ?? options.input),
+        goal: options.goal?.trim() || options.input.trim(),
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.useWorktree !== undefined ? { useWorktree: options.useWorktree } : {}),
+        ...(options.preset ? { preset: options.preset } : {}),
+        ...(options.style ? { style: options.style } : {}),
+        ...(options.policy ? { policy: options.policy } : {}),
+        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        ...(options.autoCreated !== undefined ? { autoCreated: options.autoCreated } : {}),
+        ...(options.routeReason ? { routeReason: options.routeReason } : {}),
+        ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
+        ...(options.overrideBinding ? { binding: options.overrideBinding } : {}),
+      });
+    }
+
+    const existing = this.activeRuns.get(session.id);
+    if (existing) {
+      existing.followUpQueue.push({
+        input: options.input,
+        ...(options.displayInput ? { displayInput: options.displayInput } : {}),
+        options,
+      });
+      this.emit({
+        kind: 'updated',
+        workSessionId: session.id,
+        sessionCode: session.code,
+        view: this.snapshotView(existing),
+      });
+      return { session, queued: true, promise: existing.promise };
+    }
+
+    const lease = this.acquireLease(session);
+    const controller = new AbortController();
+    const now = Date.now();
+    const agentLabel =
+      options.agentLabel ??
+      this.agents.resolveBinding({
+        domain: this.store.getDomainById(session.domainId)!,
+        ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+      }).agentRef;
+
+    const liveView: WorkSessionLiveView = {
+      workSessionId: session.id,
+      sessionCode: session.code,
+      sessionTitle: session.title,
+      transcriptSessionId: session.transcriptSessionId,
+      mode: 'turn',
+      userInput: options.displayInput ?? options.input,
+      ...(options.activatedSkills ? { activatedSkills: options.activatedSkills } : {}),
+      ...(options.attachedFiles ? { attachedFiles: options.attachedFiles } : {}),
+      startedAt: now,
+      lastActivityAt: now,
+      waitingApproval: false,
+      distilling: false,
+      suspectedStuck: false,
+      queuedFollowUps: [],
+      stream: {
+        agentLabel,
+        thinking: '',
+        text: '',
+        tools: [],
+        planEntries: [],
+        warnings: [],
+        status: 'streaming',
+      },
+    };
+
+    let resolvePromise!: (ev: WorkSessionFinishedEvent) => void;
+    const promise = new Promise<WorkSessionFinishedEvent>((resolve) => {
+      resolvePromise = resolve;
+    });
+
+    const run: ActiveRun = {
+      workSessionId: session.id,
+      leaseToken: lease.token,
+      heartbeatTimer: lease.timer,
+      controller,
+      followUpQueue: [],
+      view: liveView,
+      toolById: new Map(),
+      promise,
+      lastHealthInspectAt: 0,
+      healthInspecting: false,
+      suppressedByAbort: false,
+      suppressedByCancel: false,
+    };
+
+    this.activeRuns.set(session.id, run);
+    this.emit({ kind: 'started', session, view: this.snapshotView(run) });
+
+    void this.executeTurnLoop(run, session, options).then((finished) => {
+      resolvePromise(finished);
+    });
+
+    return { session, queued: false, promise };
+  }
+
+  private async executeTurnLoop(
+    run: ActiveRun,
+    initialSession: WorkSession,
+    initialOptions: DispatchWorkSessionTurnOptions,
+  ): Promise<WorkSessionFinishedEvent> {
+    let currentSession = initialSession;
+    let currentOptions = initialOptions;
+    let lastOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
+    let lastReplyText = '';
+    let lastError: string | undefined;
+    let lastRunId: string | undefined;
+    let lastDenied: readonly DeniedPermissionRecord[] | undefined;
+
+    try {
+      // On-demand worktree provisioning before the first turn if eligible
+      if (this.worktrees && !currentSession.worktree) {
+        const wtRes = await this.worktrees
+          .ensureSessionWorktree(currentSession.id, {
+            ...(currentOptions.useWorktree !== undefined
+              ? { useWorktree: currentOptions.useWorktree }
+              : {}),
+            ...(currentOptions.requireWorktree !== undefined
+              ? { requireWorktree: currentOptions.requireWorktree }
+              : {}),
+            ...(currentOptions.baseRef ? { baseRef: currentOptions.baseRef } : {}),
+          })
+          .catch(() => undefined);
+        if (wtRes?.session) currentSession = wtRes.session;
+      }
+
+      while (true) {
+        if (run.controller.signal.aborted) {
+          lastOutcome = 'cancelled';
+          break;
+        }
+
+        const fresh = this.store.getWorkSessionById(currentSession.id);
+        if (!fresh) {
+          lastOutcome = 'cancelled';
+          break;
+        }
+        currentSession = fresh;
+
+        if (currentSession.status !== 'active' && canTransitionWorkSession(currentSession.status, 'active')) {
+          currentSession = this.workSessions.transitionWorkSession(currentSession.id, 'active', {
+            reason: 'Work session turn started',
+            actor: 'agent',
+          }).session;
+        }
+
+        const mcp = currentOptions.buildMcpBridge?.(currentSession);
+        const onAskBase = currentOptions.onAskPermission?.(currentSession);
+        const onAskPermission: InteractivePermissionPrompt | undefined = onAskBase
+          ? async (req, kind) => {
+              this.setWaitingApproval(currentSession.id, true);
+              try {
+                return await onAskBase(req, kind);
+              } finally {
+                this.setWaitingApproval(currentSession.id, false);
+              }
+            }
+          : undefined;
+
+        let turnInput = currentOptions.input;
+        let skipUserPersist = Boolean(currentOptions.skipUserMessagePersist);
+        let recoveries = 0;
+
+        while (true) {
+          const res = await this.chat.sendMessage({
+            sessionId: currentSession.transcriptSessionId,
+            workSessionId: currentSession.id,
+            sessionCode: currentSession.code,
+            agentMode: 'work_session',
+            input: turnInput,
+            ...(currentOptions.displayInput && recoveries === 0
+              ? { displayInput: currentOptions.displayInput }
+              : {}),
+            ...(currentOptions.overrideBinding
+              ? { overrideBinding: currentOptions.overrideBinding }
+              : {}),
+            permissionMode: this.workSessions.resolvePermissionMode(
+              currentSession.id,
+              currentOptions.permissionMode,
+            ),
+            ...(currentOptions.reasoningEffort
+              ? { reasoningEffort: currentOptions.reasoningEffort }
+              : {}),
+            ...(currentOptions.outputMode ? { outputMode: currentOptions.outputMode } : {}),
+            ...(currentOptions.injectWorkspaceContext !== undefined
+              ? { injectWorkspaceContext: currentOptions.injectWorkspaceContext }
+              : {}),
+            ...(currentOptions.processControl
+              ? { processControl: currentOptions.processControl }
+              : {}),
+            ...(mcp?.mcpServers ? { mcpServers: mcp.mcpServers } : {}),
+            ...(mcp?.extraEnvOverrides ? { extraEnvOverrides: mcp.extraEnvOverrides } : {}),
+            skipUserMessagePersist: skipUserPersist,
+            skipEmptyAssistantMessagePersist: true,
+            signal: run.controller.signal,
+            onEvent: (ev) => this.applyHarnessEvent(run, ev),
+            ...(onAskPermission ? { onAskPermission } : {}),
+          });
+
+          lastRunId = res.runId;
+          lastReplyText = res.reply.content;
+          lastDenied = res.deniedPermissions;
+          appendUniqueWarnings(
+            run.view.stream.warnings,
+            res.warnings.filter((w) => !isEmptyReplyAfterDenialWarning(w)),
+          );
+          if (res.usage.totalTokens) {
+            run.view.stream.tokens = (run.view.stream.tokens ?? 0) + res.usage.totalTokens;
+          }
+
+          const emptyAfterDenial =
+            res.reply.content.trim().length === 0 &&
+            (res.deniedPermissions?.length ?? 0) > 0 &&
+            recoveries < MAX_PERMISSION_DENIAL_AUTO_RECOVERIES &&
+            !run.controller.signal.aborted;
+
+          if (emptyAfterDenial) {
+            recoveries += 1;
+            turnInput = buildPermissionDenialRecoveryPrompt(currentSession, res.deniedPermissions!);
+            skipUserPersist = true;
+            const notes = run.view.stream.transitionNotes ?? [];
+            notes.push({
+              afterToolCount: run.view.stream.tools.length,
+              message: '检测到只读门禁拦截导致空回复，正在自动续跑…',
+            });
+            run.view.stream.transitionNotes = notes;
+            continue;
+          }
+
+          const emptyCheck = detectEmptyOrInterruptedTurn({
+            ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+            replyContent: res.reply.content,
+            ...(res.deniedPermissions ? { deniedPermissions: res.deniedPermissions } : {}),
+          });
+          if (emptyCheck) {
+            lastOutcome = 'failed';
+            lastError = emptyCheck.reason;
+          } else {
+            lastOutcome = 'completed';
+          }
+          break;
+        }
+
+        if (lastOutcome !== 'completed' || run.followUpQueue.length === 0) {
+          break;
+        }
+
+        const nextItem = run.followUpQueue.shift()!;
+        currentOptions = nextItem.options;
+        (run.view as { userInput: string }).userInput = nextItem.displayInput ?? nextItem.input;
+        run.view.stream.text = '';
+        run.view.stream.thinking = '';
+        this.emit({
+          kind: 'updated',
+          workSessionId: run.workSessionId,
+          sessionCode: run.view.sessionCode,
+          view: this.snapshotView(run),
+        });
+      }
+    } catch (err) {
+      if (isAbortError(err, run.controller.signal) || run.suppressedByAbort || run.suppressedByCancel) {
+        lastOutcome = 'cancelled';
+      } else {
+        lastOutcome = 'failed';
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const durationMs = Date.now() - run.view.startedAt;
+    const droppedFollowUps = run.followUpQueue.map((q) => q.displayInput ?? q.input);
+    run.followUpQueue.length = 0;
+
+    run.view.stream.durationMs = durationMs;
+    run.view.stream.status =
+      lastOutcome === 'completed'
+        ? 'done'
+        : lastOutcome === 'cancelled'
+          ? 'cancelled'
+          : 'error';
+    if (lastError) run.view.stream.errorMessage = lastError;
+
+    // Transition session state cleanly if still present
+    let finalSession = this.store.getWorkSessionById(run.workSessionId) ?? currentSession;
+    if (this.store.getWorkSessionById(run.workSessionId)) {
+      if (lastOutcome === 'failed' && finalSession.status === 'active') {
+        finalSession = this.workSessions.transitionWorkSession(finalSession.id, 'failed', {
+          reason: lastError || 'Work session turn failed',
+          actor: 'system',
+        }).session;
+      } else if (
+        lastOutcome === 'completed' &&
+        finalSession.status === 'active'
+      ) {
+        finalSession = this.workSessions.transitionWorkSession(finalSession.id, 'waiting', {
+          reason: 'Turn completed; awaiting user review or follow-up',
+          actor: 'agent',
+        }).session;
+      } else if (
+        lastOutcome === 'cancelled' &&
+        !run.suppressedByAbort &&
+        !run.suppressedByCancel &&
+        finalSession.status === 'active'
+      ) {
+        finalSession = this.workSessions.transitionWorkSession(finalSession.id, 'paused', {
+          reason: 'Turn cancelled',
+          actor: 'user',
+        }).session;
+      }
+    }
+
+    // Emit persistent SessionHandoff (unless aborted/deleted/explicitly disabled)
+    let handoff: SessionHandoffView | undefined;
+    if (
+      initialOptions.emitHandoff !== false &&
+      !run.suppressedByAbort &&
+      !run.suppressedByCancel &&
+      lastOutcome !== 'cancelled' &&
+      this.store.getWorkSessionById(run.workSessionId)
+    ) {
+      const gitDelivery = await this.collectGitDelivery(
+        finalSession,
+        lastRunId,
+        run.view.stream.tools,
+      );
+      handoff = await this.handoffs
+        .recordFromBackgroundFinish({
+          workSessionId: finalSession.id,
+          turnOutcome: lastOutcome === 'failed' ? 'failed' : 'completed',
+          ...(initialOptions.originSessionId
+            ? { originSessionId: initialOptions.originSessionId }
+            : {}),
+          ...(lastReplyText ? { replyText: lastReplyText } : {}),
+          ...(run.view.stream.text ? { partialReplyText: run.view.stream.text } : {}),
+          ...(gitDelivery ? { gitDelivery } : {}),
+          ...(lastError ? { error: lastError } : {}),
+          ...(lastDenied && lastDenied.length > 0 ? { deniedPermissions: lastDenied } : {}),
+          durationMs,
+          onDistillingStart: () => {
+            (run.view as { distilling: boolean }).distilling = true;
+            this.emit({
+              kind: 'updated',
+              workSessionId: run.workSessionId,
+              sessionCode: run.view.sessionCode,
+              view: this.snapshotView(run),
+            });
+          },
+        })
+        .catch(() => undefined);
+    }
+
+    this.releaseLease(run);
+    if (this.activeRuns.get(run.workSessionId) === run) {
+      this.activeRuns.delete(run.workSessionId);
+    }
+
+    const finished: WorkSessionFinishedEvent = {
+      session: this.store.getWorkSessionById(run.workSessionId) ?? finalSession,
+      outcome: lastOutcome,
+      ...(lastReplyText ? { summary: lastReplyText.slice(0, 300) } : {}),
+      ...(handoff ? { handoff } : {}),
+      ...(lastError ? { error: lastError } : {}),
+      ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {}),
+      durationMs,
+    };
+    this.emit({ kind: 'finished', event: finished });
+    return finished;
+  }
+
+  dispatchRunTasks(options: DispatchWorkSessionRunTasksOptions): WorkSessionHandle {
+    const session = this.workSessions.getWorkSession(options.sessionRef);
+    const existing = this.activeRuns.get(session.id);
+    if (existing) {
+      return { session, queued: false, promise: existing.promise };
+    }
+
+    const lease = this.acquireLease(session);
+    const controller = new AbortController();
+    const now = Date.now();
+    const liveView: WorkSessionLiveView = {
+      workSessionId: session.id,
+      sessionCode: session.code,
+      sessionTitle: session.title,
+      transcriptSessionId: session.transcriptSessionId,
+      mode: 'run_tasks',
+      userInput: `Run tasks for ${session.code}`,
+      startedAt: now,
+      lastActivityAt: now,
+      waitingApproval: false,
+      distilling: false,
+      suspectedStuck: false,
+      queuedFollowUps: [],
+      stream: {
+        agentLabel: options.agentLabel ?? 'workers',
+        thinking: '',
+        text: '',
+        tools: [],
+        planEntries: [],
+        warnings: [],
+        status: 'streaming',
+      },
+    };
+
+    let resolvePromise!: (ev: WorkSessionFinishedEvent) => void;
+    const promise = new Promise<WorkSessionFinishedEvent>((resolve) => {
+      resolvePromise = resolve;
+    });
+
+    const run: ActiveRun = {
+      workSessionId: session.id,
+      leaseToken: lease.token,
+      heartbeatTimer: lease.timer,
+      controller,
+      followUpQueue: [],
+      view: liveView,
+      toolById: new Map(),
+      promise,
+      lastHealthInspectAt: 0,
+      healthInspecting: false,
+      suppressedByAbort: false,
+      suppressedByCancel: false,
+    };
+
+    this.activeRuns.set(session.id, run);
+    this.emit({ kind: 'started', session, view: this.snapshotView(run) });
+
+    void (async () => {
+      let outcome: 'completed' | 'cancelled' | 'failed' = 'completed';
+      let error: string | undefined;
+      let directReply: string | undefined;
+      try {
+        const onAskBase = options.onAskPermission?.(session);
+        const callbacks: TaskRunCallbacks = {
+          onDirectEvent: (_s, ev) => this.applyHarnessEvent(run, ev),
+          onTaskEvent: (_t, ev) => this.applyHarnessEvent(run, ev),
+          ...(onAskBase
+            ? {
+                onAskPermission: async (req, kind) => {
+                  this.setWaitingApproval(session.id, true);
+                  try {
+                    return await onAskBase(req, kind);
+                  } finally {
+                    this.setWaitingApproval(session.id, false);
+                  }
+                },
+              }
+            : {}),
+        };
+        const res = await this.sessionTasks.runSessionTasks(session.id, {
+          ...callbacks,
+          ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+          ...(options.continueOnError !== undefined
+            ? { continueOnError: options.continueOnError }
+            : {}),
+          ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          ...(options.enterWaiting !== undefined ? { enterWaiting: options.enterWaiting } : {}),
+          leaseToken: lease.token,
+          signal: controller.signal,
+        });
+        directReply = res.directReply;
+        if (res.directError || res.failedKeys.length > 0) {
+          outcome = 'failed';
+          error = res.directError ?? `Failed task(s): ${res.failedKeys.join(', ')}`;
+        }
+      } catch (err) {
+        if (isAbortError(err, controller.signal) || run.suppressedByAbort || run.suppressedByCancel) {
+          outcome = 'cancelled';
+        } else {
+          outcome = 'failed';
+          error = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const durationMs = Date.now() - run.view.startedAt;
+      run.view.stream.durationMs = durationMs;
+      run.view.stream.status =
+        outcome === 'completed' ? 'done' : outcome === 'cancelled' ? 'cancelled' : 'error';
+
+      const fresh = this.store.getWorkSessionById(session.id) ?? session;
+      let handoff: SessionHandoffView | undefined;
+      if (
+        options.emitHandoff !== false &&
+        !run.suppressedByAbort &&
+        !run.suppressedByCancel &&
+        outcome !== 'cancelled' &&
+        this.store.getWorkSessionById(session.id)
+      ) {
+        const gitDelivery = await this.collectGitDelivery(fresh, undefined, run.view.stream.tools);
+        handoff = await this.handoffs
+          .recordFromBackgroundFinish({
+            workSessionId: fresh.id,
+            turnOutcome: outcome === 'failed' ? 'failed' : 'completed',
+            ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
+            ...(directReply ? { directSummary: directReply } : {}),
+            ...(gitDelivery ? { gitDelivery } : {}),
+            ...(error ? { error } : {}),
+            durationMs,
+          })
+          .catch(() => undefined);
+      }
+
+      this.releaseLease(run);
+      if (this.activeRuns.get(session.id) === run) {
+        this.activeRuns.delete(session.id);
+      }
+
+      const finished: WorkSessionFinishedEvent = {
+        session: this.store.getWorkSessionById(session.id) ?? fresh,
+        outcome,
+        ...(directReply ? { summary: directReply.slice(0, 300) } : {}),
+        ...(handoff ? { handoff } : {}),
+        ...(error ? { error } : {}),
+        durationMs,
+      };
+      this.emit({ kind: 'finished', event: finished });
+      resolvePromise(finished);
+    })();
+
+    return { session, queued: false, promise };
+  }
+
+  dispatchResume(options: DispatchWorkSessionResumeOptions): {
+    readonly snapshot: SessionResumeSnapshot;
+    readonly handle: WorkSessionHandle;
+  } {
+    const snapshot = this.checkpoints.buildResumeSnapshot(options.sessionRef);
+    const input = options.userNote?.trim()
+      ? `${snapshot.resumePrompt}\n\n## User Resume Instruction\n${options.userNote.trim()}`
+      : `${snapshot.resumePrompt}\n\nPlease resume from this breakpoint and continue execution.`;
+    const handle = this.dispatchTurn({
+      sessionRef: snapshot.session.id,
+      input,
+      displayInput: options.userNote?.trim()
+        ? `Resume ${snapshot.session.code}: ${options.userNote.trim()}`
+        : `Resume ${snapshot.session.code}`,
+      ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
+      ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+      ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
+      ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+      ...(options.processControl ? { processControl: options.processControl } : {}),
+      ...(options.buildMcpBridge ? { buildMcpBridge: options.buildMcpBridge } : {}),
+      ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+      ...(options.emitHandoff !== undefined ? { emitHandoff: options.emitHandoff } : {}),
+    });
+    return { snapshot, handle };
+  }
+
+  pauseOrCancelSession(
+    sessionRef: string,
+    mode: 'pause' | 'cancel' = 'pause',
+    reason?: string,
+  ): { readonly session: WorkSession; readonly hadRunningJob: boolean } {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    const run = this.activeRuns.get(ws.id);
+    const hadRunningJob = Boolean(run);
+    if (run) {
+      if (mode === 'cancel') run.suppressedByCancel = true;
+      run.controller.abort(new Error(`Work session ${mode}d by user`));
+      this.emit({ kind: 'cancelled', workSessionId: ws.id, sessionCode: ws.code });
+    }
+    this.delegations.cancelDelegationsForWorkSession(ws.id);
+
+    const updated =
+      mode === 'cancel'
+        ? this.workSessions.cancelWorkSession(ws.id, {
+            reason: reason ?? 'Cancelled by user',
+            actor: 'user',
+          })
+        : this.sessionTasks.pauseSession(ws.id, reason ?? 'Paused by user');
+    if (mode === 'cancel') {
+      this.handoffs.dismissForSession(ws.id);
+    }
+    return { session: updated, hadRunningJob };
+  }
+
+  abortSession(sessionRef: string): {
+    readonly session: WorkSession;
+    readonly hadRunningJob: boolean;
+  } {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    const run = this.activeRuns.get(ws.id);
+    const hadRunningJob = Boolean(run);
+    if (run) {
+      run.suppressedByAbort = true;
+      run.controller.abort(new Error('Aborted by user'));
+    }
+    this.delegations.cancelDelegationsForWorkSession(ws.id);
+    const wt = ws.worktree;
+    this.store.deleteWorkSession(ws.id);
+    if (wt && this.worktrees) {
+      void this.worktrees.autoCleanUntouchedWorktreeInfo(wt).catch(() => {});
+    }
+    return { session: ws, hadRunningJob };
+  }
+
+  cancelSession(sessionRef: string, reason?: string): WorkSession {
+    return this.pauseOrCancelSession(sessionRef, 'cancel', reason).session;
+  }
+
+  archiveSession(
+    sessionRef: string,
+    options?: { readonly reason?: string },
+  ): WorkSession {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    if (this.activeRuns.has(ws.id)) {
+      this.pauseOrCancelSession(ws.id, 'pause', 'Paused before archiving');
+    }
+    this.handoffs.dismissForSession(ws.id);
+    const archived = this.workSessions.archiveWorkSession(ws.id, {
+      ...(options?.reason ? { reason: options.reason } : {}),
+      actor: 'user',
+    });
+    if (this.worktrees && archived.worktree?.status === 'active') {
+      void this.worktrees.autoCleanUntouchedWorktree(archived.id).catch(() => {});
+    }
+    return archived;
+  }
+
+  unarchiveSession(sessionRef: string, reason?: string): WorkSession {
+    return this.workSessions.unarchiveWorkSession(sessionRef, {
+      ...(reason ? { reason } : {}),
+      actor: 'user',
+    });
+  }
+
+  pruneClosedSessions(options?: {
+    readonly domainSlug?: string;
+    readonly includeFailed?: boolean;
+  }): readonly WorkSession[] {
+    const activeIds = new Set(this.activeRuns.keys());
+    const removed = this.workSessions.pruneClosedWorkSessions({
+      ...(options?.domainSlug ? { domainSlug: options.domainSlug } : {}),
+      ...(options?.includeFailed !== undefined ? { includeFailed: options.includeFailed } : {}),
+      skipSessionIds: activeIds,
+    });
+    for (const item of removed) {
+      for (const sid of item.ownedSessionIds) {
+        void this.bridge.closeSession(sid).catch(() => {});
+      }
+      if (item.session.worktree && this.worktrees) {
+        void this.worktrees.autoCleanUntouchedWorktreeInfo(item.session.worktree).catch(() => {});
+      }
+    }
+    return removed.map((r) => r.session);
+  }
+
+  async waitForSessions(
+    sessionRefs?: readonly string[],
+    options?: { readonly timeoutMs?: number },
+  ): Promise<readonly WorkSessionFinishedEvent[]> {
+    const targets: ActiveRun[] = [];
+    if (!sessionRefs || sessionRefs.length === 0) {
+      targets.push(...this.activeRuns.values());
+    } else {
+      for (const ref of sessionRefs) {
+        const ws = this.store.getWorkSessionByRef(ref);
+        if (!ws) continue;
+        const run = this.activeRuns.get(ws.id);
+        if (run) targets.push(run);
+      }
+    }
+    if (targets.length === 0) return [];
+    const promises = targets.map((r) => r.promise);
+    if (!options?.timeoutMs) {
+      return Promise.all(promises);
+    }
+    return Promise.race([
+      Promise.all(promises),
+      new Promise<WorkSessionFinishedEvent[]>((resolve) => {
+        const t = setTimeout(() => resolve([]), options.timeoutMs);
+        t.unref?.();
+      }),
+    ]);
+  }
+
+  async cancelAll(): Promise<void> {
+    const runs = [...this.activeRuns.values()];
+    for (const run of runs) {
+      run.suppressedByCancel = true;
+      run.controller.abort(new Error('Process shutting down'));
+    }
+    await Promise.allSettled(runs.map((r) => r.promise));
+  }
+}
