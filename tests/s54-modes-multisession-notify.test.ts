@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { Terminal } from '@mariozechner/pi-tui';
+import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { OrcIpcServer } from '../src/adapters/ipc/orc-ipc-server.js';
@@ -9,8 +9,13 @@ import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import { buildCli } from '../src/cli/bin.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { ApprovalCardComponent } from '../src/cli/tui/components/approval-card.js';
+import {
+  TaskSidebarComponent,
+  type SidebarSessionRow,
+} from '../src/cli/tui/components/task-sidebar.js';
 import { parseTaskPolicyArguments } from '../src/cli/tui/commands.js';
-import { DEFAULT_UI_PREFERENCES } from '../src/domain/types.js';
+import { setActiveLocale } from '../src/domain/i18n.js';
+import { DEFAULT_UI_PREFERENCES, type Task } from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -544,8 +549,9 @@ describe('Slice 54: Mode Decoupling (Orchestrator vs Sage), Multi-Session Concur
       await waitFor(() => app.sessionRunner.isSessionRunning(ses2.id));
       expect(app.sessionRunner.getRunningCount()).toBe(2);
 
-      // Sidebar renders the top Sessions section showing running sessions
+      // Sidebar renders the top Sessions section with clear section divider and running sessions
       const sidebarPlain = stripAnsi(ctrl.taskSidebar.render(34, 24).join('\n'));
+      expect(sidebarPlain).toContain('Sessions');
       expect(sidebarPlain).toContain('SG');
 
       // `$session list --all` lists sessions with running markers
@@ -583,6 +589,122 @@ describe('Slice 54: Mode Decoupling (Orchestrator vs Sage), Multi-Session Concur
     } finally {
       ctrl?.stop();
       await app.close();
+    }
+  });
+
+  it('labels Sessions and Tasks sections clearly in TaskSidebar, disambiguates duplicate session titles, and shows session detail/footer when selected', () => {
+    const fakeTask: Task = {
+      id: 'tsk_sidebar_1',
+      domainId: 'dom_personal',
+      code: 'P-33',
+      title: 'hela app: stargate note',
+      problem: 'Check notes',
+      status: 'completed',
+      tier: 'simple',
+      policy: {
+        tier: 'simple',
+        workflow: 'orchestrator',
+        planMode: 'skip',
+        reviewMode: 'off',
+        phaseGate: 'none',
+        autoApproveTools: false,
+      },
+      autoCreated: false,
+      cwd: '/tmp',
+      orchestratorSessionId: 'ses_task_orch',
+      createdAt: '2026-12-26T00:00:00.000Z',
+      updatedAt: '2026-12-26T00:00:00.000Z',
+    };
+
+    const sessions: SidebarSessionRow[] = [
+      {
+        sessionId: 'ses_aaaa1111',
+        kind: 'sage',
+        title: 'Sage',
+        isActive: true,
+        isRunning: false,
+      },
+      {
+        sessionId: 'ses_bbbb2222',
+        kind: 'orchestrator',
+        title: 'Orchestrator',
+        isActive: false,
+        isRunning: true,
+        startedAt: Date.now() - 4000,
+        activeToolName: 'read_file',
+      },
+      {
+        sessionId: 'ses_cccc3333',
+        kind: 'orchestrator',
+        title: 'Orchestrator',
+        isActive: false,
+        isRunning: false,
+        hasUnreadNotice: true,
+      },
+    ];
+
+    const sidebar = new TaskSidebarComponent(
+      {
+        domainSlug: 'personal',
+        tasks: [{ task: fakeTask, completedSubtasks: 0, totalSubtasks: 0, isActive: false }],
+        sessions,
+        activeSessionId: 'ses_aaaa1111',
+        currentPermissionMode: 'auto',
+        busy: false,
+      },
+      () => {},
+      () => {},
+    );
+
+    try {
+      setActiveLocale('en-US');
+      for (const width of [34, 24]) {
+        const rendered = sidebar.render(width, 20);
+        for (const line of rendered) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+        }
+        const plain = rendered.map(stripAnsi).join('\n');
+        expect(plain).toContain('Sessions 3');
+        expect(plain).toContain('Tasks 0/1');
+        // Duplicate "Orchestrator" titles get short ID suffixes; unique "Sage" row stays clean
+        expect(plain).toContain('#2222');
+        expect(plain).toContain('#3333');
+        const sageRowLine = rendered.map(stripAnsi).find((l) => l.includes('SG Sage')) ?? '';
+        expect(sageRowLine).toContain('SG Sage');
+        expect(sageRowLine).not.toContain('#1111');
+      }
+
+      // Focusing a session shows session detail & session footer instead of task detail/footer
+      sidebar.focused = true;
+      const renderedIdle = sidebar.render(42, 20).map(stripAnsi).join('\n');
+      expect(renderedIdle).toContain('session · Sage #1111 · idle');
+      expect(renderedIdle).toContain('↵ use · ↑↓ move');
+      expect(renderedIdle).not.toContain('a archive');
+
+      // Move down to the running Orchestrator session (#2222)
+      sidebar.handleInput('j');
+      const renderedRunning = sidebar.render(48, 20).map(stripAnsi).join('\n');
+      expect(renderedRunning).toContain('session · Orch #2222');
+      expect(renderedRunning).toContain('read_file');
+      expect(renderedRunning).toContain('p cancel');
+
+      // Row hit-testing maps accurately across the labeled dividers
+      const lines = sidebar.render(34, 20).map(stripAnsi);
+      const sageRowIdx = lines.findIndex((l) => l.includes('SG Sage'));
+      const taskRowIdx = lines.findIndex((l) => l.includes('P-33'));
+      expect(sageRowIdx).toBeGreaterThan(0);
+      expect(taskRowIdx).toBeGreaterThan(sageRowIdx);
+      expect(sidebar.getSessionAtRow(sageRowIdx + 1)?.row.sessionId).toBe('ses_aaaa1111');
+      expect(sidebar.getTaskAtRow(taskRowIdx + 1)?.row.task.code).toBe('P-33');
+
+      // Chinese locale renders localized section dividers & session detail
+      setActiveLocale('zh-CN');
+      const zhPlain = sidebar.render(42, 20).map(stripAnsi).join('\n');
+      expect(zhPlain).toContain('会话 3');
+      expect(zhPlain).toContain('任务 0/1');
+      expect(zhPlain).toContain('会话 · Orch #2222');
+    } finally {
+      setActiveLocale('en-US');
     }
   });
 });

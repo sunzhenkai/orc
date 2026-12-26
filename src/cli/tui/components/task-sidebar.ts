@@ -1,4 +1,10 @@
-import { matchesKey, type Component, type Focusable } from '@mariozechner/pi-tui';
+import {
+  matchesKey,
+  truncateToWidth,
+  visibleWidth,
+  type Component,
+  type Focusable,
+} from '@mariozechner/pi-tui';
 import {
   formatTaskPresetBadge,
   type PermissionMode,
@@ -120,6 +126,45 @@ function compactSessionKindBadge(kind: SessionKind): string {
     default:
       return palette.subtle('SE');
   }
+}
+
+function sessionKindDisplayLabel(kind: SessionKind): string {
+  switch (kind) {
+    case 'sage':
+      return 'Sage';
+    case 'orchestrator':
+      return 'Orch';
+    case 'chat':
+      return 'Chat';
+    case 'task_orchestrator':
+      return 'Task';
+    case 'subtask':
+      return 'Subtask';
+  }
+}
+
+function shortSessionId(sessionId: string): string {
+  return sessionId.replace(/^ses_/u, '').slice(-4) || sessionId.slice(-4);
+}
+
+function renderSectionDivider(
+  label: string,
+  width: number,
+  accentFn: (s: string) => string = palette.muted,
+): string {
+  const cleanLabel = sanitizeInlineText(label);
+  if (!cleanLabel) return palette.border('─'.repeat(width));
+  const labelWidth = visibleWidth(cleanLabel);
+  const styledLabel = accentFn(cleanLabel);
+  // Format: ─ Label ──────────
+  if (labelWidth + 4 > width) {
+    return fitWidth(styledLabel, width);
+  }
+  const trailing = Math.max(1, width - 3 - labelWidth);
+  return fitWidth(
+    `${palette.border('─')} ${styledLabel} ${palette.border('─'.repeat(trailing))}`,
+    width,
+  );
 }
 
 /**
@@ -674,13 +719,13 @@ export class TaskSidebarComponent implements Component, Focusable {
     ];
     const headerLine = fitPrioritySegments(headerSegments, innerWidth, ` ${palette.subtle('·')} `).text;
     lines.push(fitWidth(headerLine, innerWidth));
-    lines.push(palette.border('─'.repeat(innerWidth)));
 
     // Compact active/running Sessions section at the top when multi-session data is provided
-    if (this.sessions.length > 0 && innerHeight - lines.length >= 4) {
+    const showSessionsSection = this.sessions.length > 0 && innerHeight - (lines.length + 1) >= 4;
+    if (showSessionsSection) {
       const maxSessionRows = Math.min(
         this.sessions.length,
-        Math.max(1, Math.min(4, Math.floor((innerHeight - lines.length - 2) / 2))),
+        Math.max(1, Math.min(4, Math.floor((innerHeight - (lines.length + 1) - 2) / 2))),
       );
       const sessStart =
         this.selectedSection === 'sessions'
@@ -693,6 +738,24 @@ export class TaskSidebarComponent implements Component, Focusable {
             )
           : 0;
       const visibleSessions = this.sessions.slice(sessStart, sessStart + maxSessionRows);
+
+      const sessionsCountText =
+        visibleSessions.length < this.sessions.length
+          ? `${visibleSessions.length}/${this.sessions.length}`
+          : `${this.sessions.length}`;
+      const sessionsSectionLabel = `${t('tui.sidebar.sessionsSection')} ${sessionsCountText}`;
+      const sessionsAccent =
+        this.focused && this.selectedSection === 'sessions'
+          ? (s: string) => palette.bold(palette.chat(s))
+          : palette.muted;
+      lines.push(renderSectionDivider(sessionsSectionLabel, innerWidth, sessionsAccent));
+
+      const sessionTitleCounts = new Map<string, number>();
+      for (const s of this.sessions) {
+        const key = `${s.kind}::${sanitizeInlineText(s.title)}`;
+        sessionTitleCounts.set(key, (sessionTitleCounts.get(key) ?? 0) + 1);
+      }
+
       const spin = getSpinnerFrame(spinnerTick);
       for (let i = 0; i < visibleSessions.length; i += 1) {
         const sess = visibleSessions[i]!;
@@ -715,17 +778,37 @@ export class TaskSidebarComponent implements Component, Focusable {
             ? ` ${palette.subtle(formatDurationMs(Date.now() - sess.startedAt))}`
             : '';
         const cleanTitle = sanitizeInlineText(sess.title);
+        const isDuplicateTitle =
+          (sessionTitleCounts.get(`${sess.kind}::${cleanTitle}`) ?? 0) >= 2;
+        const idPart = isDuplicateTitle
+          ? ` ${palette.subtle(`#${shortSessionId(sess.sessionId)}`)}`
+          : '';
+        const prefixPart = `${ptr} ${stateIcon} ${kindTag} `;
+        const suffixPart = `${idPart}${durPart}`;
+        const titleBudget = Math.max(
+          1,
+          innerWidth - visibleWidth(prefixPart) - visibleWidth(suffixPart),
+        );
+        const clippedTitle = truncateToWidth(cleanTitle, titleBudget, '…');
         const titleStyled =
           sess.isActive || (isSel && this.focused)
-            ? palette.bold(palette.ink(cleanTitle))
+            ? palette.bold(palette.ink(clippedTitle))
             : sess.isRunning
-              ? palette.ink(cleanTitle)
-              : palette.muted(cleanTitle);
-        const rawRow = `${ptr} ${stateIcon} ${kindTag} ${titleStyled}${durPart}`;
+              ? palette.ink(clippedTitle)
+              : palette.muted(clippedTitle);
+        const rawRow = `${prefixPart}${titleStyled}${suffixPart}`;
         const fittedRow = fitWidth(rawRow, innerWidth);
         this.renderedRowSessionIds.set(lines.length + 2, sess.sessionId);
         lines.push(isSel && this.focused ? palette.selectedRow(fittedRow) : fittedRow);
       }
+
+      const tasksSectionLabel = `${t('tui.sidebar.tasksSection')} ${openCount}/${totalCount}`;
+      const tasksAccent =
+        this.focused && this.selectedSection === 'tasks'
+          ? (s: string) => palette.bold(palette.task(s))
+          : palette.muted;
+      lines.push(renderSectionDivider(tasksSectionLabel, innerWidth, tasksAccent));
+    } else {
       lines.push(palette.border('─'.repeat(innerWidth)));
     }
 
@@ -826,8 +909,55 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
 
       if (hasDetailRow) {
+        const focusedSession =
+          showSessionsSection && this.selectedSection === 'sessions'
+            ? this.sessions[this.selectedSessionIndex]
+            : undefined;
         if (this.deleteBlockedHint) {
           lines.push(fitWidth(palette.warn(this.deleteBlockedHint), innerWidth));
+        } else if (focusedSession) {
+          const kindLabel = sessionKindDisplayLabel(focusedSession.kind);
+          const sid = shortSessionId(focusedSession.sessionId);
+          let styledDetail: string;
+          if (focusedSession.waitingApproval) {
+            styledDetail = palette.bold(
+              palette.stuck(
+                t('tui.sidebar.sessionDetailWaitingApproval', { kind: kindLabel, id: sid }),
+              ),
+            );
+          } else if (focusedSession.suspectedStuck) {
+            styledDetail = palette.bold(
+              palette.stuck(t('tui.sidebar.sessionDetailStuck', { kind: kindLabel, id: sid })),
+            );
+          } else if (focusedSession.isRunning) {
+            const dur = focusedSession.startedAt
+              ? formatDurationMs(Date.now() - focusedSession.startedAt)
+              : '0s';
+            const toolPart = focusedSession.activeToolName
+              ? ` · ${sanitizeInlineText(focusedSession.activeToolName)}`
+              : '';
+            const qPart =
+              focusedSession.queuedCount && focusedSession.queuedCount > 0
+                ? ` · +${focusedSession.queuedCount}q`
+                : '';
+            styledDetail = palette.running(
+              t('tui.sidebar.sessionDetailRunning', {
+                kind: kindLabel,
+                id: sid,
+                dur,
+                detail: `${toolPart}${qPart}`,
+              }),
+            );
+          } else if (focusedSession.hasUnreadNotice) {
+            styledDetail = palette.bold(
+              palette.task(t('tui.sidebar.sessionDetailUnread', { kind: kindLabel, id: sid })),
+            );
+          } else {
+            styledDetail = palette.subtle(
+              t('tui.sidebar.sessionDetailIdle', { kind: kindLabel, id: sid }),
+            );
+          }
+          lines.push(fitWidth(styledDetail, innerWidth));
         } else {
           const focusedRow = this.orderedTasks[sel];
           if (focusedRow) {
@@ -913,10 +1043,20 @@ export class TaskSidebarComponent implements Component, Focusable {
     const borderFn = this.focused ? palette.task : palette.border;
     const leftTitle = `${palette.bold(this.focused ? palette.task(t('tui.sidebar.title')) : palette.ink(t('tui.sidebar.title')))} ${palette.subtle(`${openCount}/${totalCount}`)}`;
     const rightTitle = this.focused ? palette.amberPill(t('tui.sidebar.focusPill')) : palette.subtle('Ctrl+R');
+    const focusedSessionForFooter =
+      showSessionsSection && this.selectedSection === 'sessions'
+        ? this.sessions[this.selectedSessionIndex]
+        : undefined;
     const leftFooter = this.deleteBlockedHint
       ? palette.warn(t('tui.sidebar.deleteBlockedFooter'))
       : this.focused
-        ? palette.subtle(t('tui.sidebar.footerFocused'))
+        ? focusedSessionForFooter
+          ? palette.subtle(
+              focusedSessionForFooter.isRunning
+                ? t('tui.sidebar.footerFocusedSessionRunning')
+                : t('tui.sidebar.footerFocusedSession'),
+            )
+          : palette.subtle(t('tui.sidebar.footerFocused'))
         : palette.subtle(t('tui.sidebar.footerIdle'));
 
     return renderPanel({
