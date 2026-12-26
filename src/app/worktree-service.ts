@@ -17,53 +17,50 @@ import {
   DEFAULT_UI_PREFERENCES,
   parseWorktreeEnvFlag,
   shouldAutoProvisionWorktree,
-  type Task,
-  type TaskWorktreeInfo,
   type UiPreferences,
+  type WorkSession,
+  type WorktreeInfo,
 } from '../domain/types.js';
 import type { DomainService } from './domain-service.js';
-import type { PlannerService } from './planner-service.js';
+import type { WorkSessionService } from './work-session-service.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 
 export interface WorktreeServiceOptions {
-  /** Optional environment map (defaults to `process.env`) for `ORC_WORKTREE` override. */
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
-export interface EnsureTaskWorktreeOptions {
+export interface EnsureSessionWorktreeOptions {
   /** Explicit per-call override (`true` forces creation even if global default is off; `false` skips). */
   readonly useWorktree?: boolean;
-  /** Optional base Git ref (defaults to current `HEAD`). */
+  /** Signals coding/write intent (e.g. Main pre-write auto-offload) so on-demand policy provisions a worktree. */
+  readonly requireWorktree?: boolean;
   readonly baseRef?: string;
-  /** Optional target Git repo directory (useful in non-git multi-repo meta-workspaces). */
   readonly targetRepoCwd?: string;
-  /** Optional custom branch name. */
   readonly branchName?: string;
-  /** Re-create even if a prior worktree on this task was cleaned or missing. */
   readonly recreateIfCleaned?: boolean;
 }
 
-export interface EnsureTaskWorktreeResult {
-  readonly task: Task;
-  readonly worktree?: TaskWorktreeInfo;
+export interface EnsureSessionWorktreeResult {
+  readonly session: WorkSession;
+  readonly worktree?: WorktreeInfo;
   readonly status: 'created' | 'reused' | 'skipped' | 'failed';
   readonly reason?: string;
 }
 
-export interface TaskWorktreeInspection {
-  readonly task: Task;
-  readonly worktree?: TaskWorktreeInfo;
+export interface SessionWorktreeInspection {
+  readonly session: WorkSession;
+  readonly worktree?: WorktreeInfo;
   readonly live?: GitWorktreeLiveStatus;
 }
 
-export interface CleanupTaskWorktreeOptions {
+export interface CleanupSessionWorktreeOptions {
   readonly deleteBranch?: boolean;
   readonly force?: boolean;
 }
 
-export interface CleanupTaskWorktreeResult {
-  readonly task: Task;
+export interface CleanupSessionWorktreeResult {
+  readonly session: WorkSession;
   readonly result: RemoveGitWorktreeResult;
 }
 
@@ -71,12 +68,12 @@ export interface DomainWorktreesOverview {
   readonly autoWorktreeEnabled: boolean;
   readonly envOverride?: boolean;
   readonly repoWorktrees: readonly GitWorktreeListEntry[];
-  readonly taskWorktrees: readonly {
-    readonly taskCode: string;
-    readonly taskTitle: string;
-    readonly taskStatus: Task['status'];
+  readonly sessionWorktrees: readonly {
+    readonly sessionCode: string;
+    readonly sessionTitle: string;
+    readonly sessionStatus: WorkSession['status'];
     readonly archived: boolean;
-    readonly worktree: TaskWorktreeInfo;
+    readonly worktree: WorktreeInfo;
     readonly live?: GitWorktreeLiveStatus;
   }[];
 }
@@ -90,20 +87,16 @@ async function dirExists(dir: string): Promise<boolean> {
 }
 
 /**
- * First-class task worktree lifecycle service:
- * - Default-on Git worktree isolation (`UiPreferences.useWorktree`, overridable via `ORC_WORKTREE`)
- * - Idempotent, race-free per-task worktree provisioning bound to `.worktrees/`
- * - Atomic task + session `cwd` binding & ACP session invalidation
- * - Strict safety checks before removing worktrees or task branches
+ * First-class WorkSession Git worktree lifecycle service (on-demand isolation).
  */
 export class WorktreeService {
-  private readonly inFlightByTaskId = new Map<string, Promise<EnsureTaskWorktreeResult>>();
+  private readonly inFlightBySessionId = new Map<string, Promise<EnsureSessionWorktreeResult>>();
   private readonly env: Readonly<Record<string, string | undefined>>;
 
   constructor(
     private readonly store: SqliteStore,
     private readonly domains: DomainService,
-    private readonly planner: PlannerService,
+    private readonly workSessions: WorkSessionService,
     options: WorktreeServiceOptions = {},
   ) {
     this.env = options.env ?? process.env;
@@ -137,65 +130,51 @@ export class WorktreeService {
     return next;
   }
 
-  /**
-   * Idempotently ensures a task has an active linked Git worktree when eligible.
-   * Serializes concurrent calls on the same task ID to prevent duplicate `git worktree add` races.
-   */
-  async ensureTaskWorktree(
-    taskRef: string,
-    options: EnsureTaskWorktreeOptions = {},
-  ): Promise<EnsureTaskWorktreeResult> {
-    const task = this.planner.getTask(taskRef);
-    const existingInFlight = this.inFlightByTaskId.get(task.id);
-    if (existingInFlight) {
-      return existingInFlight;
-    }
+  async ensureSessionWorktree(
+    sessionRef: string,
+    options: EnsureSessionWorktreeOptions = {},
+  ): Promise<EnsureSessionWorktreeResult> {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    const existingInFlight = this.inFlightBySessionId.get(ws.id);
+    if (existingInFlight) return existingInFlight;
 
-    const work = this.ensureTaskWorktreeInternal(task.id, options).finally(() => {
-      if (this.inFlightByTaskId.get(task.id) === work) {
-        this.inFlightByTaskId.delete(task.id);
+    const work = this.ensureSessionWorktreeInternal(ws.id, options).finally(() => {
+      if (this.inFlightBySessionId.get(ws.id) === work) {
+        this.inFlightBySessionId.delete(ws.id);
       }
     });
-    this.inFlightByTaskId.set(task.id, work);
+    this.inFlightBySessionId.set(ws.id, work);
     return work;
   }
 
-  private async ensureTaskWorktreeInternal(
-    taskId: string,
-    options: EnsureTaskWorktreeOptions,
-  ): Promise<EnsureTaskWorktreeResult> {
-    let task = this.store.getTaskById(taskId);
-    if (!task) {
-      throw new Error(`Task '${taskId}' not found`);
-    }
+  private async ensureSessionWorktreeInternal(
+    workSessionId: string,
+    options: EnsureSessionWorktreeOptions,
+  ): Promise<EnsureSessionWorktreeResult> {
+    let ws = this.store.getWorkSessionById(workSessionId);
+    if (!ws) throw new Error(`Work session '${workSessionId}' not found`);
 
-    // 1. Existing active worktree binding: verify still present on disk
-    if (task.worktree?.status === 'active') {
-      const existingWt = task.worktree;
+    if (ws.worktree?.status === 'active') {
+      const existingWt = ws.worktree;
       const exists = await dirExists(existingWt.worktreePath);
       if (exists) {
-        // Ensure task.cwd is synced to worktreeCwd if it drifted
         const desiredCwd = (await dirExists(existingWt.worktreeCwd))
           ? existingWt.worktreeCwd
           : existingWt.worktreePath;
-        if (path.resolve(task.cwd) !== path.resolve(desiredCwd)) {
-          task = this.store.updateTaskWorktreeBinding(task.id, desiredCwd, existingWt);
+        if (path.resolve(ws.cwd) !== path.resolve(desiredCwd)) {
+          ws = this.store.updateWorkSessionWorktreeBinding(ws.id, desiredCwd, existingWt);
         }
-        return { task, worktree: task.worktree ?? existingWt, status: 'reused' };
+        return { session: ws, worktree: ws.worktree ?? existingWt, status: 'reused' };
       }
 
-      // Worktree directory disappeared externally -> mark missing and restore sourceCwd
-      const missingWt: TaskWorktreeInfo = {
-        ...existingWt,
-        status: 'missing',
-      };
+      const missingWt: WorktreeInfo = { ...existingWt, status: 'missing' };
       const fallbackCwd = (await dirExists(existingWt.sourceCwd))
         ? existingWt.sourceCwd
         : existingWt.repoRoot;
-      task = this.store.updateTaskWorktreeBinding(task.id, fallbackCwd, missingWt);
+      ws = this.store.updateWorkSessionWorktreeBinding(ws.id, fallbackCwd, missingWt);
       if (!options.recreateIfCleaned && options.useWorktree !== true) {
         return {
-          task,
+          session: ws,
           worktree: missingWt,
           status: 'skipped',
           reason: 'worktree_missing_on_disk',
@@ -203,157 +182,144 @@ export class WorktreeService {
       }
     }
 
-    // 2. Prior worktree explicitly cleaned: do not silently recreate unless explicitly requested
     if (
-      task.worktree?.status === 'cleaned' &&
+      ws.worktree?.status === 'cleaned' &&
       !options.recreateIfCleaned &&
       options.useWorktree !== true
     ) {
       return {
-        task,
-        worktree: task.worktree,
+        session: ws,
+        worktree: ws.worktree,
         status: 'skipped',
         reason: 'worktree_already_cleaned',
       };
     }
 
-    // 3. Policy & preference check
-    const shouldCreate = shouldAutoProvisionWorktree(task.policy, {
+    const shouldCreate = shouldAutoProvisionWorktree(ws.policy, {
       defaultEnabled: this.isAutoWorktreeEnabled(),
       ...(options.useWorktree !== undefined ? { explicitOverride: options.useWorktree } : {}),
+      ...(options.requireWorktree !== undefined ? { requireWorktree: options.requireWorktree } : {}),
     });
     if (!shouldCreate) {
       const reason =
-        options.useWorktree === false || task.policy.noWorktree
+        options.useWorktree === false || ws.policy.noWorktree
           ? 'opted_out'
-          : task.policy.phaseGate === 'readonly_only' || task.policy.preset === 'research'
-            ? 'readonly_task'
-            : 'disabled_by_config';
-      return { task, status: 'skipped', reason };
+          : ws.policy.phaseGate === 'readonly_only' || ws.policy.preset === 'research'
+            ? 'readonly_session'
+            : this.isAutoWorktreeEnabled()
+              ? 'on_demand_deferred'
+              : 'disabled_by_config';
+      return { session: ws, status: 'skipped', reason };
     }
 
-    // 4. Inspect target Git repository context
     const targetCwd = options.targetRepoCwd?.trim()
-      ? path.resolve(task.cwd, options.targetRepoCwd.trim())
-      : task.cwd;
+      ? path.resolve(ws.cwd, options.targetRepoCwd.trim())
+      : ws.cwd;
     const gitCtx = await inspectGitWorktreeContext(targetCwd);
     if (!gitCtx.isGitRepo) {
-      return { task, status: 'skipped', reason: gitCtx.reason };
+      return { session: ws, status: 'skipped', reason: gitCtx.reason };
     }
 
-    // Determine if task.cwd itself is an enclosing non-git meta-workspace (e.g. ~/projects)
-    const workspaceContainerRoot = options.targetRepoCwd?.trim() ? task.cwd : undefined;
+    const workspaceContainerRoot = options.targetRepoCwd?.trim() ? ws.cwd : undefined;
 
     try {
       const wt = await createGitWorktree({
         sourceCwd: targetCwd,
-        taskCode: task.code,
-        title: task.title,
+        sessionCode: ws.code,
+        title: ws.title,
         ...(options.baseRef ? { baseRef: options.baseRef } : {}),
         ...(options.branchName ? { branchName: options.branchName } : {}),
         ...(workspaceContainerRoot ? { workspaceContainerRoot } : {}),
       });
-      const updated = this.store.updateTaskWorktreeBinding(task.id, wt.worktreeCwd, wt);
+      const updated = this.store.updateWorkSessionWorktreeBinding(ws.id, wt.worktreeCwd, wt);
       return {
-        task: updated,
+        session: updated,
         worktree: wt,
         status: 'created',
       };
     } catch (err) {
       return {
-        task,
+        session: ws,
         status: 'failed',
         reason: err instanceof Error ? err.message : String(err),
       };
     }
   }
 
-  async inspectTaskWorktree(taskRef: string): Promise<TaskWorktreeInspection> {
-    let task = this.planner.getTask(taskRef);
-    if (!task.worktree) {
-      return { task };
-    }
-    const live = await inspectGitWorktreeStatus(task.worktree);
-    if (task.worktree.status === 'active' && !live.existsOnDisk && !live.registeredInGit) {
-      const nextStatus: TaskWorktreeInfo['status'] = live.branchExists ? 'missing' : 'cleaned';
-      const updatedWt: TaskWorktreeInfo = {
-        ...task.worktree,
+  async inspectSessionWorktree(sessionRef: string): Promise<SessionWorktreeInspection> {
+    let ws = this.workSessions.getWorkSession(sessionRef);
+    if (!ws.worktree) return { session: ws };
+    const live = await inspectGitWorktreeStatus(ws.worktree);
+    if (ws.worktree.status === 'active' && !live.existsOnDisk && !live.registeredInGit) {
+      const nextStatus: WorktreeInfo['status'] = live.branchExists ? 'missing' : 'cleaned';
+      const updatedWt: WorktreeInfo = {
+        ...ws.worktree,
         status: nextStatus,
         ...(nextStatus === 'cleaned' ? { cleanedAt: new Date().toISOString() } : {}),
       };
-      const restoreCwd = (await dirExists(task.worktree.sourceCwd))
-        ? task.worktree.sourceCwd
-        : task.worktree.repoRoot;
-      task = this.store.updateTaskWorktreeBinding(task.id, restoreCwd, updatedWt);
-      return { task, worktree: updatedWt, live };
+      const restoreCwd = (await dirExists(ws.worktree.sourceCwd))
+        ? ws.worktree.sourceCwd
+        : ws.worktree.repoRoot;
+      ws = this.store.updateWorkSessionWorktreeBinding(ws.id, restoreCwd, updatedWt);
+      return { session: ws, worktree: updatedWt, live };
     }
-    return { task, worktree: task.worktree, live };
+    return { session: ws, worktree: ws.worktree, live };
   }
 
-  async cleanupTaskWorktree(
-    taskRef: string,
-    options: CleanupTaskWorktreeOptions = {},
-  ): Promise<CleanupTaskWorktreeResult> {
-    const task = this.planner.getTask(taskRef);
-    if (!task.worktree) {
-      throw new Error(`Task '${task.code}' has no worktree bound.`);
+  async cleanupSessionWorktree(
+    sessionRef: string,
+    options: CleanupSessionWorktreeOptions = {},
+  ): Promise<CleanupSessionWorktreeResult> {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    if (!ws.worktree) {
+      throw new Error(`Work session '${ws.code}' has no worktree bound.`);
     }
 
     const res = await removeGitWorktree({
-      worktree: task.worktree,
+      worktree: ws.worktree,
       ...(options.deleteBranch !== undefined ? { deleteBranch: options.deleteBranch } : {}),
       ...(options.force !== undefined ? { force: options.force } : {}),
     });
 
-    if (!res.ok) {
-      return { task, result: res };
-    }
+    if (!res.ok) return { session: ws, result: res };
 
-    const cleanedWt: TaskWorktreeInfo = {
-      ...task.worktree,
+    const cleanedWt: WorktreeInfo = {
+      ...ws.worktree,
       status: 'cleaned',
       cleanedAt: new Date().toISOString(),
     };
-    const restoreCwd = (await dirExists(task.worktree.sourceCwd))
-      ? task.worktree.sourceCwd
-      : task.worktree.repoRoot;
-    const updated = this.store.updateTaskWorktreeBinding(task.id, restoreCwd, cleanedWt);
-    return { task: updated, result: res };
+    const restoreCwd = (await dirExists(ws.worktree.sourceCwd))
+      ? ws.worktree.sourceCwd
+      : ws.worktree.repoRoot;
+    const updated = this.store.updateWorkSessionWorktreeBinding(ws.id, restoreCwd, cleanedWt);
+    return { session: updated, result: res };
   }
 
-  /**
-   * Safely cleans a task's worktree ONLY if it is completely untouched (clean + 0 commits ahead).
-   * Preserves any worktree with uncommitted edits or local commits without error.
-   */
-  async autoCleanUntouchedWorktree(taskId: string): Promise<{
+  async autoCleanUntouchedWorktree(workSessionId: string): Promise<{
     readonly cleaned: boolean;
     readonly preservedReason?: string;
-    readonly worktree?: TaskWorktreeInfo;
+    readonly worktree?: WorktreeInfo;
   }> {
-    const task = this.store.getTaskById(taskId);
-    if (!task?.worktree || task.worktree.status !== 'active') {
+    const ws = this.store.getWorkSessionById(workSessionId);
+    if (!ws?.worktree || ws.worktree.status !== 'active') {
       return { cleaned: false };
     }
-    const status = await inspectGitWorktreeStatus(task.worktree);
+    const status = await inspectGitWorktreeStatus(ws.worktree);
     if (!status.isUntouched) {
       const reason = !status.isClean
         ? `dirty (${status.dirtyCount} modified, ${status.untrackedCount} untracked)`
         : `${status.commitsAheadOfBase} commit(s) ahead of base`;
-      return { cleaned: false, preservedReason: reason, worktree: task.worktree };
+      return { cleaned: false, preservedReason: reason, worktree: ws.worktree };
     }
-    const res = await this.cleanupTaskWorktree(task.id, { deleteBranch: true, force: false });
+    const res = await this.cleanupSessionWorktree(ws.id, { deleteBranch: true, force: false });
     return {
       cleaned: res.result.ok,
       ...(!res.result.ok ? { preservedReason: res.result.message } : {}),
-      ...(res.task.worktree ? { worktree: res.task.worktree } : {}),
+      ...(res.session.worktree ? { worktree: res.session.worktree } : {}),
     };
   }
 
-  /**
-   * Safe best-effort cleanup for a worktree snapshot whose task row was already deleted
-   * (e.g. `abortTask`). Strictly refuses dirty or >0-commit worktrees.
-   */
-  async autoCleanUntouchedWorktreeInfo(worktree: TaskWorktreeInfo | undefined): Promise<{
+  async autoCleanUntouchedWorktreeInfo(worktree: WorktreeInfo | undefined): Promise<{
     readonly cleaned: boolean;
     readonly preservedReason?: string;
   }> {
@@ -382,22 +348,22 @@ export class WorktreeService {
     const domain = this.domains.resolve(options?.domainSlug);
     const effectiveCwd = this.domains.resolveCwd(domain, options?.cwd);
     const repoWorktrees = await listGitWorktrees(effectiveCwd);
-    const tasks = this.planner.listTasks(domain.slug, false, { archived: 'all' });
-    const withWt = tasks.filter((t): t is Task & { readonly worktree: TaskWorktreeInfo } =>
-      Boolean(t.worktree),
+    const sessions = this.workSessions.listWorkSessions(domain.slug, false, { archived: 'all' });
+    const withWt = sessions.filter((s): s is WorkSession & { readonly worktree: WorktreeInfo } =>
+      Boolean(s.worktree),
     );
-    const taskWorktrees = await Promise.all(
-      withWt.map(async (task) => {
+    const sessionWorktrees = await Promise.all(
+      withWt.map(async (session) => {
         const live =
           options?.includeLiveStatus !== false
-            ? await inspectGitWorktreeStatus(task.worktree).catch(() => undefined)
+            ? await inspectGitWorktreeStatus(session.worktree).catch(() => undefined)
             : undefined;
         return {
-          taskCode: task.code,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          archived: Boolean(task.archivedAt),
-          worktree: task.worktree,
+          sessionCode: session.code,
+          sessionTitle: session.title,
+          sessionStatus: session.status,
+          archived: Boolean(session.archivedAt),
+          worktree: session.worktree,
           ...(live ? { live } : {}),
         };
       }),
@@ -408,7 +374,7 @@ export class WorktreeService {
       autoWorktreeEnabled: this.isAutoWorktreeEnabled(),
       ...(envOverride !== undefined ? { envOverride } : {}),
       repoWorktrees,
-      taskWorktrees,
+      sessionWorktrees,
     };
   }
 
@@ -416,29 +382,29 @@ export class WorktreeService {
     readonly ok: boolean;
     readonly repoRoot?: string;
     readonly message: string;
-    readonly reconciledTaskCodes: readonly string[];
+    readonly reconciledSessionCodes: readonly string[];
   }> {
     const domain = this.domains.resolve(domainSlug);
     const effectiveCwd = this.domains.resolveCwd(domain, cwd);
     const pruneRes = await pruneGitWorktrees(effectiveCwd);
-    const tasks = this.planner.listTasks(domain.slug, false, { archived: 'all' });
-    const reconciledTaskCodes: string[] = [];
-    for (const task of tasks) {
-      if (task.worktree?.status === 'active') {
-        const inspected = await this.inspectTaskWorktree(task.id);
+    const sessions = this.workSessions.listWorkSessions(domain.slug, false, { archived: 'all' });
+    const reconciledSessionCodes: string[] = [];
+    for (const session of sessions) {
+      if (session.worktree?.status === 'active') {
+        const inspected = await this.inspectSessionWorktree(session.id);
         if (inspected.worktree && inspected.worktree.status !== 'active') {
-          reconciledTaskCodes.push(task.code);
+          reconciledSessionCodes.push(session.code);
         }
       }
     }
     return {
       ...pruneRes,
-      reconciledTaskCodes,
+      reconciledSessionCodes,
     };
   }
 }
 
-export function formatTaskWorktreeLine(worktree?: TaskWorktreeInfo): string | undefined {
+export function formatSessionWorktreeLine(worktree?: WorktreeInfo): string | undefined {
   if (!worktree) return undefined;
   const displayPath = formatDisplayPath(worktree.worktreePath);
   const baseTag = worktree.baseCommit
@@ -448,18 +414,18 @@ export function formatTaskWorktreeLine(worktree?: TaskWorktreeInfo): string | un
 }
 
 export type ParsedWorktreeSlashCommand =
-  | { readonly action: 'status'; readonly taskRef?: string }
+  | { readonly action: 'status'; readonly sessionRef?: string }
   | { readonly action: 'list' }
   | {
       readonly action: 'create';
-      readonly taskRef?: string;
+      readonly sessionRef?: string;
       readonly baseRef?: string;
       readonly targetRepoCwd?: string;
       readonly branchName?: string;
     }
   | {
       readonly action: 'clean';
-      readonly taskRef?: string;
+      readonly sessionRef?: string;
       readonly deleteBranch: boolean;
       readonly force: boolean;
     }
@@ -494,11 +460,11 @@ export function parseWorktreeSlashArgs(rawRest: string): ParsedWorktreeSlashComm
     return { action: 'prune' };
   }
   if (head === 'status') {
-    const taskRef = restTokens.join(' ').trim();
-    return { action: 'status', ...(taskRef ? { taskRef } : {}) };
+    const sessionRef = restTokens.join(' ').trim();
+    return { action: 'status', ...(sessionRef ? { sessionRef } : {}) };
   }
   if (head === 'create' || head === 'prepare' || head === 'add') {
-    let taskRef: string | undefined;
+    let sessionRef: string | undefined;
     let baseRef: string | undefined;
     let targetRepoCwd: string | undefined;
     let branchName: string | undefined;
@@ -510,20 +476,20 @@ export function parseWorktreeSlashArgs(rawRest: string): ParsedWorktreeSlashComm
         targetRepoCwd = restTokens[++i]!;
       } else if (tok === '--branch' && restTokens[i + 1]) {
         branchName = restTokens[++i]!;
-      } else if (!tok.startsWith('--') && !taskRef) {
-        taskRef = tok;
+      } else if (!tok.startsWith('--') && !sessionRef) {
+        sessionRef = tok;
       }
     }
     return {
       action: 'create',
-      ...(taskRef ? { taskRef } : {}),
+      ...(sessionRef ? { sessionRef } : {}),
       ...(baseRef ? { baseRef } : {}),
       ...(targetRepoCwd ? { targetRepoCwd } : {}),
       ...(branchName ? { branchName } : {}),
     };
   }
   if (head === 'clean' || head === 'remove' || head === 'rm') {
-    let taskRef: string | undefined;
+    let sessionRef: string | undefined;
     let deleteBranch = true;
     let force = false;
     for (const tok of restTokens) {
@@ -531,13 +497,13 @@ export function parseWorktreeSlashArgs(rawRest: string): ParsedWorktreeSlashComm
         deleteBranch = false;
       } else if (tok === '--force' || tok === '-f') {
         force = true;
-      } else if (!tok.startsWith('-') && !taskRef) {
-        taskRef = tok;
+      } else if (!tok.startsWith('-') && !sessionRef) {
+        sessionRef = tok;
       }
     }
     return {
       action: 'clean',
-      ...(taskRef ? { taskRef } : {}),
+      ...(sessionRef ? { sessionRef } : {}),
       deleteBranch,
       force,
     };
@@ -548,13 +514,13 @@ export function parseWorktreeSlashArgs(rawRest: string): ParsedWorktreeSlashComm
   };
 }
 
-export function formatWorktreeInspectionReport(inspected: TaskWorktreeInspection): string {
-  const { task, worktree, live } = inspected;
+export function formatWorktreeInspectionReport(inspected: SessionWorktreeInspection): string {
+  const { session, worktree, live } = inspected;
   if (!worktree) {
-    return `Task ${task.code} (${task.title}) has no bound worktree.\nCWD: ${task.cwd}`;
+    return `Session ${session.code} (${session.title}) has no bound worktree.\nCWD: ${session.cwd}`;
   }
   const lines = [
-    `Task: ${task.code} — ${task.title}`,
+    `Session: ${session.code} — ${session.title}`,
     `Branch: ${worktree.branch}  (status: ${worktree.status})`,
     `Path: ${formatDisplayPath(worktree.worktreePath)}`,
     `Main Repo: ${formatDisplayPath(worktree.repoRoot)}`,
@@ -579,20 +545,20 @@ export function formatDomainWorktreesReport(overview: DomainWorktreesOverview): 
   const lines: string[] = [
     `Default auto-worktree: ${overview.autoWorktreeEnabled ? 'on' : 'off'}${envNote}`,
   ];
-  if (overview.taskWorktrees.length > 0) {
-    lines.push('', 'Task Worktrees:');
-    for (const item of overview.taskWorktrees) {
+  if (overview.sessionWorktrees.length > 0) {
+    lines.push('', 'Session Worktrees:');
+    for (const item of overview.sessionWorktrees) {
       const liveBits = item.live
         ? item.live.isClean
           ? `clean, ${item.live.unmergedIntoDefault} unmerged`
           : `${item.live.dirtyCount} dirty + ${item.live.untrackedCount} untracked, ${item.live.unmergedIntoDefault} unmerged`
         : item.worktree.status;
       lines.push(
-        `  - ${item.taskCode} [${item.taskStatus}${item.archived ? '/archived' : ''}] ${item.worktree.branch} (${item.worktree.status} · ${liveBits}) → ${formatDisplayPath(item.worktree.worktreePath)}`,
+        `  - ${item.sessionCode} [${item.sessionStatus}${item.archived ? '/archived' : ''}] ${item.worktree.branch} (${item.worktree.status} · ${liveBits}) → ${formatDisplayPath(item.worktree.worktreePath)}`,
       );
     }
   } else {
-    lines.push('', '(No task worktrees recorded in this domain)');
+    lines.push('', '(No session worktrees recorded in this domain)');
   }
   if (overview.repoWorktrees.length > 0) {
     lines.push('', 'Git Worktrees:');

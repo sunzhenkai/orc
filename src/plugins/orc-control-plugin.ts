@@ -4,6 +4,9 @@ import type { OrcApp } from '../app/orc-app.js';
 import {
   formatWorkspaceInitReport,
   isOrcConfigSection,
+  isReadOnlyOrcPluginInvocation,
+  isReadOnlyOrcSlashCommand,
+  normalizeOrcCommand,
   ORC_CONFIG_SECTIONS,
   parseOrcCommandArgs,
   type OrcConfigSection,
@@ -11,89 +14,22 @@ import {
 import { requireOutputMode } from '../domain/output-mode.js';
 import { parseReviewEngineStrict } from '../domain/review.js';
 import {
+  clampMainOffloadElapsedMs,
+  clampMainOffloadSteps,
   formatAgentPresetSpec,
   formatBinding,
+  isMainReasoningEffort,
   parseBindingSpec,
   parsePermissionModeStrict,
   parseReasoningEffortStrict,
-  type ConversationMode,
+  parseSessionStyleStrict,
   type UiPreferences,
 } from '../domain/types.js';
 import type { AgentPlugin, RegisteredPluginTool } from './types.js';
 
+export { isReadOnlyOrcPluginInvocation, isReadOnlyOrcSlashCommand, normalizeOrcCommand };
+
 const FORBIDDEN_LIVE_COMMANDS = new Set(['exit', 'quit']);
-
-const READONLY_COMMAND_PREFIXES: readonly string[] = [
-  '$help',
-  '$doctor',
-  '$orc config',
-  '$orc status',
-  '$context list',
-  '$domain list',
-  '$session list',
-  '$sessions',
-  '$task list',
-  '$task show',
-  '$show',
-  '$task archives',
-  '$task archived',
-  '$subtasks',
-  '$logs',
-  '$agent list',
-  '$agents',
-  '$role list',
-  '$role show',
-  '$role council list',
-  '$role council show',
-  '$roles',
-  '$provider list',
-  '$review inspect',
-  '$review probe',
-  '$review prefs',
-  '$board',
-  '$lang',
-];
-
-export function normalizeOrcCommand(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('$')) return trimmed;
-  if (trimmed.startsWith('/')) return `$${trimmed.slice(1)}`;
-  return `$${trimmed}`;
-}
-
-export function isReadOnlyOrcSlashCommand(raw: string): boolean {
-  const normalized = normalizeOrcCommand(raw).replace(/\s+/gu, ' ').toLowerCase();
-  if (!normalized.startsWith('$')) return false;
-  if (normalized === '$lang' || normalized === '$lang show') return true;
-  if (normalized.startsWith('$lang ')) return false;
-  if (
-    normalized === '$worktree' ||
-    normalized === '$worktree status' ||
-    normalized.startsWith('$worktree status ') ||
-    normalized === '$worktree list'
-  ) {
-    return true;
-  }
-  if (normalized.startsWith('$worktree ')) return false;
-  return READONLY_COMMAND_PREFIXES.some(
-    (prefix) => normalized === prefix || normalized.startsWith(`${prefix} `),
-  );
-}
-
-export function isReadOnlyOrcPluginInvocation(
-  toolName: string,
-  args?: Record<string, unknown>,
-): boolean {
-  const lower = toolName.toLowerCase();
-  if (lower.endsWith('orc_exec_command')) {
-    return typeof args?.['command'] === 'string' && isReadOnlyOrcSlashCommand(args['command']);
-  }
-  if (lower.endsWith('orc_init_workspace')) {
-    return args?.['dryRun'] === true;
-  }
-  return false;
-}
 
 export async function buildOrcConfigSnapshot(
   app: OrcApp,
@@ -247,7 +183,7 @@ export async function formatOrcConfigSummary(
   const wtEffective = app.worktrees.isAutoWorktreeEnabled();
   const wtLabel = `${wtEffective ? 'on' : 'off'}${envWt !== undefined ? ' (env)' : ''}`;
   const lines: string[] = [
-    `Preferences: mode=${prefs.workMode}  permission=${prefs.permissionMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}  worktree=${wtLabel}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  autoTrack=${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}  sidebar=${prefs.showTaskSidebar ? 'on' : 'off'}`,
+    `Preferences: defaultStyle=${prefs.defaultSessionStyle}  mainEffort=${prefs.mainReasoningEffort}  mainOffload=${prefs.mainOffloadMaxReadonlySteps}steps/${Math.round(prefs.mainOffloadMaxElapsedMs / 1000)}s  permission=${prefs.permissionMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}  worktree=${wtLabel}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  sidebar=${prefs.showSessionSidebar ? 'on' : 'off'}`,
     `Harness: default=${settings.defaultKind}  activeProvider=${app.agents.getActiveProviderId() ?? '-'}  acpDefault=${settings.acp.defaultAgentId ?? '-'}  acpReadonlyOnly=${settings.acp.defaults.readonlyOnly ? 'yes' : 'no'}`,
     `Providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
     `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
@@ -275,7 +211,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
     name: 'Live orc Process & Config Control',
     description:
       'Inspect live orc state, read/update orc configuration, initialize workspaces, and invoke live orc commands',
-    modes: ['chat', 'orchestrator', 'sage'],
+    modes: ['main', 'work_session'],
 
     buildSystemPrompt(ctx) {
       if (!ctx.processControl && !app) return undefined;
@@ -285,19 +221,19 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
       ];
       if (ctx.processControl) {
         lines.push(
-          '- Call `orc_get_state` to inspect active mode, domain, tasks, workers, agent/model, and todo progress.',
+          '- Call `orc_get_state` to inspect active view, domain, active work session, agent/model, and task progress.',
         );
       }
       if (app) {
         lines.push(
           '- Call `orc_get_config` to read sanitized orc configuration (preferences, agents, providers, presets, roles, domains, review, workspace).',
-          '- Call `orc_update_config` to update orc preferences, default harness, providers, presets, roles, domains, ACP timeouts, or review preferences.',
+          '- Call `orc_update_config` to update orc preferences (including `mainReasoningEffort`, `defaultSessionStyle`, `mainOffloadMaxReadonlySteps`, `mainOffloadMaxElapsedMs`), default harness, providers, presets, roles, domains, ACP timeouts, or review preferences.',
           '- Call `orc_init_workspace` to initialize `.tmp/` and `.worktrees/` in a workspace and optionally add them to `.gitignore` (default: true in git repos).',
         );
       }
       if (ctx.processControl) {
         lines.push(
-          '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$switch sage`, `$switch orchestrator`, `$board workers`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$lang zh`, `$task list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
+          '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$main think low`, `$main style sage`, `$board`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$lang zh`, `$session list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
         );
       }
       return lines.join('\n');
@@ -456,14 +392,33 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               const prefsArg = asPlainObject(args['preferences']);
               if (prefsArg) {
                 const patch: Partial<UiPreferences> = {};
-                if (prefsArg['workMode'] !== undefined) {
-                  const wm = String(prefsArg['workMode']).trim().toLowerCase();
-                  if (wm !== 'chat' && wm !== 'orchestrator' && wm !== 'sage') {
+                if (prefsArg['defaultSessionStyle'] !== undefined) {
+                  (patch as Record<string, unknown>)['defaultSessionStyle'] =
+                    parseSessionStyleStrict(String(prefsArg['defaultSessionStyle']));
+                }
+                if (prefsArg['mainReasoningEffort'] !== undefined) {
+                  const eff = String(prefsArg['mainReasoningEffort']).trim().toLowerCase();
+                  if (!isMainReasoningEffort(eff)) {
                     throw new Error(
-                      `Invalid workMode '${wm}'. Expected 'chat', 'orchestrator', or 'sage'.`,
+                      `Invalid mainReasoningEffort '${eff}'. Expected 'none', 'low', or 'medium'.`,
                     );
                   }
-                  (patch as Record<string, unknown>)['workMode'] = wm as ConversationMode;
+                  (patch as Record<string, unknown>)['mainReasoningEffort'] = eff;
+                }
+                if (prefsArg['mainBindingSpec'] !== undefined) {
+                  const spec = prefsArg['mainBindingSpec'];
+                  (patch as Record<string, unknown>)['mainBinding'] =
+                    spec === null || String(spec).trim() === ''
+                      ? undefined
+                      : parseBindingSpec(String(spec));
+                }
+                if (prefsArg['mainOffloadMaxReadonlySteps'] !== undefined) {
+                  (patch as Record<string, unknown>)['mainOffloadMaxReadonlySteps'] =
+                    clampMainOffloadSteps(prefsArg['mainOffloadMaxReadonlySteps']);
+                }
+                if (prefsArg['mainOffloadMaxElapsedMs'] !== undefined) {
+                  (patch as Record<string, unknown>)['mainOffloadMaxElapsedMs'] =
+                    clampMainOffloadElapsedMs(prefsArg['mainOffloadMaxElapsedMs']);
                 }
                 if (prefsArg['permissionMode'] !== undefined) {
                   (patch as Record<string, unknown>)['permissionMode'] =
@@ -491,13 +446,9 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 if (typeof prefsArg['expandDetails'] === 'boolean') {
                   (patch as Record<string, unknown>)['expandDetails'] = prefsArg['expandDetails'];
                 }
-                if (typeof prefsArg['autoTrackOrchestratorTasks'] === 'boolean') {
-                  (patch as Record<string, unknown>)['autoTrackOrchestratorTasks'] =
-                    prefsArg['autoTrackOrchestratorTasks'];
-                }
-                if (typeof prefsArg['showTaskSidebar'] === 'boolean') {
-                  (patch as Record<string, unknown>)['showTaskSidebar'] =
-                    prefsArg['showTaskSidebar'];
+                if (typeof prefsArg['showSessionSidebar'] === 'boolean') {
+                  (patch as Record<string, unknown>)['showSessionSidebar'] =
+                    prefsArg['showSessionSidebar'];
                 }
                 if (prefsArg['llmHarnessKind'] !== undefined) {
                   const hk = String(prefsArg['llmHarnessKind']).trim().toLowerCase();

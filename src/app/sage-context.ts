@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Task, TaskWrapupRecord } from '../domain/types.js';
-import type { OrcApp } from './orc-app.js';
+import type { SessionWrapupRecord, WorkSession } from '../domain/types.js';
 import type { AgentPluginContext } from '../plugins/types.js';
+import type { OrcApp } from './orc-app.js';
 
 const MAX_SAGE_CONTEXT_CHARS = 2600;
 const MAX_ANCESTOR_PROBE = 4;
@@ -75,22 +75,20 @@ function clipText(text: string, maxLen: number): string {
 }
 
 /**
- * Builds a bounded, zero-coupling context brief for Sage mode combining:
- * 1. Workspace knowledge/project anchor paths (for Stage 1 thorough reconnaissance)
- * 2. Recent domain wrap-up memory (knowledge additions, corrections, lessons & open gaps)
- * 3. Specialist Council readiness
- * 4. Persisted user Code Review preferences
+ * Builds a bounded, zero-coupling context brief for Sage-style work sessions combining:
+ * 1. Workspace knowledge/project anchor paths
+ * 2. Specialist Council readiness
+ * 3. Persisted user Code Review preferences
+ * 4. Recent domain wrap-up memory (knowledge additions, corrections, lessons & open gaps)
  */
 export function buildSageContextBrief(app: OrcApp, ctx: AgentPluginContext): string {
   const sections: string[] = ['### Sage Context Snapshot (Auto-Aggregated)'];
 
-  // 1. Workspace knowledge & project anchors
   const anchors = probeWorkspaceKnowledgeAnchors(ctx.cwd);
   if (anchors.length > 0) {
     sections.push(`- **Workspace Anchors**: ${anchors.map((a) => `\`${a}\``).join(', ')}`);
   }
 
-  // 2. Specialist Council readiness
   try {
     const roleCfg = app.roles.getConfig();
     const activePreset = roleCfg.council.activePreset;
@@ -106,27 +104,25 @@ export function buildSageContextBrief(app: OrcApp, ctx: AgentPluginContext): str
     // Non-fatal
   }
 
-  // 3. User Code Review preferences
   try {
     const reviewPrefs = app.review.getPreferences();
     const engineLabel = reviewPrefs.defaultEngine ?? 'builtin (default)';
     const saveLabel = reviewPrefs.saveByDefault ? 'save=on' : 'save=off';
     sections.push(
-      `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel} (inspect live diff scope via \`orch_get_review_prefs\`, execute via \`orch_run_review\`)`,
+      `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel} (inspect via \`orch_get_review_prefs\`, execute via \`orch_run_review\`)`,
     );
   } catch {
     // Non-fatal
   }
 
-  // 4. Recent domain wrap-ups (knowledge, corrections, lessons & open gaps)
   try {
-    const recentWrapups = app.store.listDomainTaskWrapups(ctx.domainId, { limit: 5 });
+    const recentWrapups = app.store.listDomainSessionWrapups(ctx.domainId, { limit: 5 });
     const corrections: string[] = [];
     const knowledgeAndLessons: string[] = [];
     const openFollowUps: string[] = [];
 
     for (const w of recentWrapups) {
-      const code = w.taskCode ?? w.taskId;
+      const code = w.sessionCode ?? w.workSessionId;
       for (const item of w.knowledgeCorrected) {
         if (corrections.length < 4) corrections.push(`[${code}] ${clipText(item, 140)}`);
       }
@@ -168,7 +164,7 @@ export function buildSageContextBrief(app: OrcApp, ctx: AgentPluginContext): str
       }
       if (openFollowUps.length > 0) {
         sections.push(
-          '  - *Open gaps / follow-ups in domain* (query full list via `orch_list_wrapups` or `$task wrapup`):',
+          '  - *Open gaps / follow-ups in domain* (query full list via `session_list_wrapups` or `$session wrapup`):',
           ...openFollowUps.map((f) => `    - ${f}`),
         );
       }
@@ -182,9 +178,12 @@ export function buildSageContextBrief(app: OrcApp, ctx: AgentPluginContext): str
   return `${joined.slice(0, MAX_SAGE_CONTEXT_CHARS - 20).trimEnd()}\n…[context truncated]`;
 }
 
-export function formatTaskWrapupDetail(task: Pick<Task, 'code' | 'title'>, wrapup: TaskWrapupRecord): string {
+export function formatSessionWrapupDetail(
+  session: Pick<WorkSession, 'code' | 'title'>,
+  wrapup: SessionWrapupRecord,
+): string {
   const lines: string[] = [
-    `Task: ${task.code} — ${task.title}`,
+    `Session: ${session.code} — ${session.title}`,
     `Updated: ${wrapup.updatedAt}`,
   ];
   if (wrapup.deliverySummary) {
@@ -209,7 +208,7 @@ export function formatTaskWrapupDetail(task: Pick<Task, 'code' | 'title'>, wrapu
       'Follow-ups / Open Gaps:',
       ...wrapup.followUps.map((f) => {
         const prio = f.priority ? `/${f.priority}` : '';
-        const linked = f.linkedTaskCode ? ` -> ${f.linkedTaskCode}` : '';
+        const linked = f.linkedSessionCode ? ` -> ${f.linkedSessionCode}` : '';
         const note = f.note ? ` (${f.note})` : '';
         return `  - [${f.id}] (${f.status} · ${f.category}${prio}) ${f.title}${linked}${note}`;
       }),
@@ -222,17 +221,17 @@ export function formatTaskWrapupDetail(task: Pick<Task, 'code' | 'title'>, wrapu
       ...wrapup.externalSyncNotes.map((item) => `  - ${item}`),
     );
   }
-  lines.push('', `Use \`$task wrapup ${task.code} clear\` to delete this wrap-up record.`);
+  lines.push('', `Use \`$session wrapup ${session.code} clear\` to delete this wrap-up record.`);
   return lines.join('\n');
 }
 
-export function formatDomainWrapupsList(wrapups: readonly TaskWrapupRecord[]): string {
+export function formatDomainWrapupsList(wrapups: readonly SessionWrapupRecord[]): string {
   if (wrapups.length === 0) {
-    return '(No task wrap-ups recorded in this domain yet.)';
+    return '(No session wrap-ups recorded in this domain yet.)';
   }
   return [
     ...wrapups.map((w) => {
-      const code = w.taskCode ?? w.taskId;
+      const code = w.sessionCode ?? w.workSessionId;
       const openCount = w.followUps.filter((f) => f.status === 'open').length;
       const summary = w.deliverySummary
         ? clipText(w.deliverySummary, 72)
@@ -243,6 +242,6 @@ export function formatDomainWrapupsList(wrapups: readonly TaskWrapupRecord[]): s
       return `- ${code} (${w.updatedAt.slice(0, 10)}) +${w.knowledgeAdded.length}k / ~${w.knowledgeCorrected.length}c / ${w.lessonsLearned.length}L / ${openCount} open · ${summary}`;
     }),
     '',
-    'Inspect one: $task wrapup <taskCode>  |  Delete one: $task wrapup <taskCode> clear',
+    'Inspect one: $session wrapup <sessionCode>  |  Delete one: $session wrapup <sessionCode> clear',
   ].join('\n');
 }

@@ -5,36 +5,35 @@ import {
 } from '../adapters/git/git-delivery-inspector.js';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
-import { canTransitionTask } from '../domain/task-state-machine.js';
 import {
-  formatTaskPolicyCompact,
-  taskStatusToCheckpointStage,
-  type Subtask,
-  type Task,
-  type TaskCheckpoint,
-  type TaskExecutionPolicy,
-  type TaskHandoffDeliveryState,
-  type TaskHandoffOutcome,
-  type TaskHandoffSummarySource,
-  type TaskHandoffView,
-  type TaskPhaseGate,
-  type TaskQuickAction,
-  type TaskStatus,
-  type TaskTransitionActor,
+  canTransitionWorkSession,
+  formatWorkSessionPolicyCompact,
+  type SessionCheckpoint,
+  type SessionHandoffDeliveryState,
+  type SessionHandoffOutcome,
+  type SessionHandoffSummarySource,
+  type SessionHandoffView,
+  type SessionQuickAction,
+  type SessionTask,
+  type WorkSession,
+  type WorkSessionPhaseGate,
+  type WorkSessionPolicy,
+  type WorkSessionStatus,
+  type WorkSessionTransitionActor,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { DeniedPermissionRecord } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DomainService } from './domain-service.js';
-import type { PlannerService } from './planner-service.js';
+import type { WorkSessionService } from './work-session-service.js';
 import { t } from '../i18n/index.js';
 
 export const ORC_HANDOFF_SUMMARIZER_MARKER = '[orc:handoff-summarizer]';
 
 const AUTO_SUMMARY_SINGLE_DISPLAY_RE =
-  /^(?:自动总结后台任务汇报：|Auto-summarize background task report:\s*)[A-Za-z0-9]+-\d+\s+\([\s\S]*\)$/u;
+  /^(?:自动总结后台会话汇报：|自动总结后台任务汇报：|Auto-summarize background (?:session|task) report:\s*)[A-Za-z0-9]+-\d+\s+\([\s\S]*\)$/u;
 const AUTO_SUMMARY_BATCH_DISPLAY_RE =
-  /^(?:自动合并总结\s+\d+\s+条后台任务汇报：|Auto-summarize\s+\d+\s+background task reports:\s*)[A-Za-z0-9]+-\d+(?:,\s*[A-Za-z0-9]+-\d+)+$/u;
+  /^(?:自动合并总结\s+\d+\s+条后台(?:会话|任务)汇报：|Auto-summarize\s+\d+\s+background (?:session|task) reports:\s*)[A-Za-z0-9]+-\d+(?:,\s*[A-Za-z0-9]+-\d+)+$/u;
 
 /**
  * Returns true when `text` is a synthetic auto-summary display prompt whose task code(s) and
@@ -52,16 +51,16 @@ const DEFAULT_DISTILL_TIMEOUT_MS = 25_000;
 const SHORT_PLAIN_REPLY_LIMIT = 260;
 const HEURISTIC_MARKDOWN_MAX_CHARS = 2400;
 
-export interface TaskHandoffServiceOptions {
+export interface SessionHandoffServiceOptions {
   readonly distillTimeoutMs?: number;
 }
 
-export type TaskHandoffEvent =
-  | { readonly kind: 'created'; readonly handoff: TaskHandoffView }
+export type SessionHandoffEvent =
+  | { readonly kind: 'created'; readonly handoff: SessionHandoffView }
   | { readonly kind: 'updated'; readonly domainId: string; readonly ids: readonly string[] };
 
 export interface RecordBackgroundFinishInput {
-  readonly taskId: string;
+  readonly workSessionId: string;
   readonly turnOutcome: 'completed' | 'failed';
   readonly originSessionId?: string;
   readonly replyText?: string;
@@ -74,7 +73,7 @@ export interface RecordBackgroundFinishInput {
   readonly interruptedReason?: string;
   readonly deniedPermissions?: readonly DeniedPermissionRecord[];
   readonly durationMs: number;
-  readonly deliveryState?: TaskHandoffDeliveryState;
+  readonly deliveryState?: SessionHandoffDeliveryState;
   readonly onDistillingStart?: () => void;
 }
 
@@ -83,8 +82,8 @@ interface StructuredSummaryResult {
   readonly summaryMarkdown: string;
   readonly artifacts: readonly string[];
   readonly followUpHint: string;
-  readonly quickActions: readonly TaskQuickAction[];
-  readonly summarySource: TaskHandoffSummarySource;
+  readonly quickActions: readonly SessionQuickAction[];
+  readonly summarySource: SessionHandoffSummarySource;
 }
 
 const MAX_CONTEXTUAL_REPLY_ACTIONS = 5;
@@ -201,10 +200,10 @@ export function isPlaceholderQuickReplyAction(action: {
 }
 
 function sanitizeContextualReplyActions(
-  replies: readonly TaskQuickAction[],
+  replies: readonly SessionQuickAction[],
   maxCount = MAX_CONTEXTUAL_REPLY_ACTIONS,
-): TaskQuickAction[] {
-  const out: TaskQuickAction[] = [];
+): SessionQuickAction[] {
+  const out: SessionQuickAction[] = [];
   const seenPrompts = new Set<string>();
   for (const item of replies) {
     if (out.length >= maxCount) break;
@@ -255,7 +254,7 @@ function trimQuickActionLabel(raw: string, maxLen = 22): string {
  * output or distilled nextStep text so short turns and fallbacks still yield actionable,
  * task-specific quick dispositions.
  */
-export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAction[] {
+export function extractReplyQuickActionsFromText(rawText?: string): SessionQuickAction[] {
   if (!rawText || !rawText.trim()) return [];
   const bounded = rawText.replace(/\r\n/gu, '\n').slice(0, 6000);
   // Strip fenced code blocks so code samples never masquerade as choices
@@ -474,7 +473,7 @@ export function extractReplyQuickActionsFromText(rawText?: string): TaskQuickAct
     chosen = extractInlineNumberedChoices();
   }
 
-  const rawExtracted: TaskQuickAction[] = [];
+  const rawExtracted: SessionQuickAction[] = [];
   for (const opt of chosen) {
     const cleanRaw = stripMarkdownNoise(opt.text).replace(RECOMMENDED_MARKER_RE, '').trim();
     const cleanFull = stripQuestionOptionLead(cleanRaw);
@@ -499,8 +498,8 @@ function normalizeContextualReplyActions(
     readonly description?: string;
     readonly recommended?: boolean;
   }[],
-): TaskQuickAction[] {
-  const candidates: TaskQuickAction[] = [];
+): SessionQuickAction[] {
+  const candidates: SessionQuickAction[] = [];
   for (const item of rawActions) {
     const prompt = item.prompt.trim();
     const label = trimQuickActionLabel(item.label, 22);
@@ -527,9 +526,9 @@ function mentionsPendingGitDelivery(text?: string): boolean {
 }
 
 function mergeGitDeliveryQuickActions(
-  existing: readonly TaskQuickAction[],
+  existing: readonly SessionQuickAction[],
   gitDelivery?: GitDeliverySnapshot,
-): TaskQuickAction[] {
+): SessionQuickAction[] {
   const sanitizedExisting = sanitizeContextualReplyActions(
     existing,
     MAX_CONTEXTUAL_REPLY_ACTIONS,
@@ -558,17 +557,17 @@ function mergeGitDeliveryQuickActions(
  * auto-summary digest packets, and `Ctrl+N` Task Inbox.
  */
 export function buildQuickActionsForHandoff(args: {
-  readonly taskStatus: TaskStatus;
-  readonly outcome: TaskHandoffOutcome;
-  readonly phaseGate?: TaskPhaseGate;
-  readonly contextualReplies?: readonly TaskQuickAction[];
-}): TaskQuickAction[] {
+  readonly workSessionStatus: WorkSessionStatus;
+  readonly outcome: SessionHandoffOutcome;
+  readonly phaseGate?: WorkSessionPhaseGate;
+  readonly contextualReplies?: readonly SessionQuickAction[];
+}): SessionQuickAction[] {
   const contextual = sanitizeContextualReplyActions(
     args.contextualReplies ?? [],
     MAX_CONTEXTUAL_REPLY_ACTIONS,
   );
 
-  if (args.outcome === 'completed' || args.taskStatus === 'completed') {
+  if (args.outcome === 'done' || args.workSessionStatus === 'done') {
     const hasRecReply = contextual.some((r) => r.recommended);
     return [
       ...contextual,
@@ -576,54 +575,54 @@ export function buildQuickActionsForHandoff(args: {
         id: 'ack',
         label: '标已读',
         kind: 'dismiss',
-        description: '从待处置列表移除（任务已完成）',
+        description: '从待处置列表移除（会话已完成）',
         ...(!hasRecReply && contextual.length === 0 ? { recommended: true } : {}),
       },
       {
         id: 'archive',
         label: '归档',
         kind: 'archive',
-        description: '归档任务并移出待处置列表',
+        description: '归档工作会话并移出待处置列表',
       },
       {
         id: 'open',
-        label: '进任务',
+        label: '进会话',
         kind: 'inspect',
-        description: '切入任务完整会话查看详情',
+        description: '切入工作会话查看完整详情',
       },
     ];
   }
 
-  if (args.taskStatus === 'cancelled') {
+  if (args.workSessionStatus === 'cancelled') {
     return [
       {
         id: 'archive',
         label: '归档',
         kind: 'archive',
-        description: '归档已取消任务并移出待处置列表',
+        description: '归档已取消会话并移出待处置列表',
         recommended: true,
       },
       {
         id: 'ack',
         label: '标已读',
         kind: 'dismiss',
-        description: '从待处置列表移除（任务已取消）',
+        description: '从待处置列表移除（会话已取消）',
       },
       {
         id: 'open',
-        label: '进任务',
+        label: '进会话',
         kind: 'inspect',
-        description: '切入任务完整会话查看详情',
+        description: '切入工作会话查看详情',
       },
     ];
   }
 
-  const isFailed = args.outcome === 'failed' || args.taskStatus === 'failed';
+  const isFailed = args.outcome === 'failed' || args.workSessionStatus === 'failed';
   const isFailedOrPaused =
     isFailed ||
-    args.taskStatus === 'paused' ||
+    args.workSessionStatus === 'paused' ||
     args.outcome === 'blocked' ||
-    args.taskStatus === 'blocked';
+    args.workSessionStatus === 'blocked';
 
   if (isFailedOrPaused) {
     const cappedReplies = contextual.slice(0, 2);
@@ -634,14 +633,14 @@ export function buildQuickActionsForHandoff(args: {
         id: 'retry',
         label: '重试续跑',
         kind: 'resume',
-        description: '按断点或原目标重新续跑该任务',
+        description: '按断点或原目标重新续跑该工作会话',
         ...(!hasRecReply ? { recommended: true } : {}),
       },
       {
         id: 'open',
-        label: '进任务',
+        label: '进会话',
         kind: 'inspect',
-        description: '切入任务完整会话查看报错与上下文',
+        description: '切入工作会话查看报错与上下文',
       },
       ...(isFailed
         ? [
@@ -649,7 +648,7 @@ export function buildQuickActionsForHandoff(args: {
               id: 'archive',
               label: '归档',
               kind: 'archive' as const,
-              description: '归档失败任务并移出待处置列表',
+              description: '归档失败会话并移出待处置列表',
             },
           ]
         : []),
@@ -657,29 +656,22 @@ export function buildQuickActionsForHandoff(args: {
         id: 'ack',
         label: '标已读',
         kind: 'dismiss',
-        description: '移出待处置列表，保留任务原状态',
+        description: '移出待处置列表，保留会话原状态',
       },
       {
         id: 'cancel',
         label: '取消',
         kind: 'cancel',
-        description: '取消该任务',
+        description: '取消该工作会话',
       },
     ];
   }
 
   const hasRecReply = contextual.some((r) => r.recommended);
-  const isPlanReviewStage = args.taskStatus === 'plan_ready';
-  const isExploringPlanApproval =
-    args.taskStatus === 'exploring' && args.phaseGate === 'plan_approval';
-  const isPreExecutionStage =
-    args.taskStatus === 'draft' ||
-    args.taskStatus === 'exploring' ||
-    args.taskStatus === 'planning' ||
-    args.taskStatus === 'plan_ready' ||
-    args.taskStatus === 'approved';
+  const isPlanApprovalPending =
+    args.workSessionStatus === 'waiting' && args.phaseGate === 'plan_approval';
   const omitCompleteAction =
-    !canTransitionTask(args.taskStatus, 'completed') || isExploringPlanApproval;
+    !canTransitionWorkSession(args.workSessionStatus, 'done') || isPlanApprovalPending;
 
   return [
     ...contextual,
@@ -689,21 +681,19 @@ export function buildQuickActionsForHandoff(args: {
             id: 'done',
             label: '验收完成',
             kind: 'complete' as const,
-            description: '确认验收并将任务标为 completed',
-            ...(!hasRecReply && contextual.length === 0 && !isPreExecutionStage
-              ? { recommended: true }
-              : {}),
+            description: '确认验收并将工作会话标为 done',
+            ...(!hasRecReply && contextual.length === 0 ? { recommended: true } : {}),
           },
         ]
       : []),
     {
       id: 'open',
-      label: '进任务',
+      label: '进会话',
       kind: 'inspect',
-      description: isPlanReviewStage
-        ? '切入任务审批 4 段方案（Ctrl+P / $approve）'
-        : '切入任务完整会话查看全貌',
-      ...(!hasRecReply && contextual.length === 0 && isPreExecutionStage
+      description: isPlanApprovalPending
+        ? '切入工作会话审批 4 段方案（Ctrl+P / $approve）'
+        : '切入工作会话查看全貌',
+      ...(!hasRecReply && contextual.length === 0 && isPlanApprovalPending
         ? { recommended: true }
         : {}),
     },
@@ -711,43 +701,35 @@ export function buildQuickActionsForHandoff(args: {
       id: 'ack',
       label: '标已读',
       kind: 'dismiss',
-      description: '仅清出待处置，不完结任务',
+      description: '仅清出待处置，不完结会话',
     },
     {
       id: 'cancel',
       label: '取消',
       kind: 'cancel',
-      description: '取消该任务',
+      description: '取消该工作会话',
     },
   ];
 }
 
-function isEndedHandoffState(handoff: TaskHandoffView): boolean {
+function isEndedHandoffState(handoff: SessionHandoffView): boolean {
   return (
-    handoff.outcome === 'completed' ||
-    handoff.currentTaskStatus === 'completed' ||
+    handoff.outcome === 'done' ||
+    handoff.currentSessionStatus === 'done' ||
     handoff.outcome === 'failed' ||
-    handoff.currentTaskStatus === 'failed' ||
-    handoff.currentTaskStatus === 'cancelled'
+    handoff.currentSessionStatus === 'failed' ||
+    handoff.currentSessionStatus === 'cancelled'
   );
 }
 
 /**
  * Returns the persisted `quickActions` for a handoff, or synthesizes an equivalent list
- * on the fly for pre-v7 SQLite rows, minimal test fixtures, legacy completed handoffs
- * whose persisted actions omitted contextual replies, and ended handoffs lacking `archive`.
+ * on the fly when absent or outdated relative to the current session status.
  */
-export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly TaskQuickAction[] {
-  if (handoff.taskId.startsWith('session:')) {
-    return handoff.quickActions && handoff.quickActions.length > 0
-      ? handoff.quickActions
-      : [
-          { id: 'open', kind: 'inspect', label: '切回会话', recommended: true },
-          { id: 'ack', kind: 'dismiss', label: '标已读' },
-        ];
-  }
-
-  const recoverFromSummary = (preferFollowUpOnly: boolean): TaskQuickAction[] => {
+export function resolveEffectiveQuickActions(
+  handoff: SessionHandoffView,
+): readonly SessionQuickAction[] {
+  const recoverFromSummary = (preferFollowUpOnly: boolean): SessionQuickAction[] => {
     if (handoff.followUpHint?.trim()) {
       const fromHint = extractReplyQuickActionsFromText(handoff.followUpHint);
       if (fromHint.length > 0 || preferFollowUpOnly) return fromHint;
@@ -767,15 +749,16 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
         (a, idx) =>
           a.id !== existingReplies[idx]?.id || a.label !== existingReplies[idx]?.label,
       );
-    const isCompleted =
-      handoff.outcome === 'completed' || handoff.currentTaskStatus === 'completed';
-    if (filteredReplies.length === 0 && isCompleted) {
+    const isDone = handoff.outcome === 'done' || handoff.currentSessionStatus === 'done';
+    if (filteredReplies.length === 0 && isDone) {
       const recoveredReplies = recoverFromSummary(true);
       if (recoveredReplies.length > 0) {
         return buildQuickActionsForHandoff({
-          taskStatus: handoff.currentTaskStatus,
+          workSessionStatus: handoff.currentSessionStatus,
           outcome: handoff.outcome,
-          ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
+          ...(handoff.sessionPolicy?.phaseGate
+            ? { phaseGate: handoff.sessionPolicy.phaseGate }
+            : {}),
           contextualReplies: recoveredReplies,
         });
       }
@@ -783,29 +766,35 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
     const hasArchiveAction = handoff.quickActions.some((a) => a.kind === 'archive');
     if (isEndedHandoffState(handoff) && !hasArchiveAction) {
       return buildQuickActionsForHandoff({
-        taskStatus: handoff.currentTaskStatus,
+        workSessionStatus: handoff.currentSessionStatus,
         outcome: handoff.outcome,
-        ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
+        ...(handoff.sessionPolicy?.phaseGate
+          ? { phaseGate: handoff.sessionPolicy.phaseGate }
+          : {}),
         contextualReplies: filteredReplies,
       });
     }
     const disallowComplete =
-      !canTransitionTask(handoff.currentTaskStatus, 'completed') ||
-      (handoff.currentTaskStatus === 'exploring' &&
-        handoff.taskPolicy?.phaseGate === 'plan_approval');
+      !canTransitionWorkSession(handoff.currentSessionStatus, 'done') ||
+      (handoff.currentSessionStatus === 'waiting' &&
+        handoff.sessionPolicy?.phaseGate === 'plan_approval');
     if (disallowComplete && handoff.quickActions.some((a) => a.kind === 'complete')) {
       return buildQuickActionsForHandoff({
-        taskStatus: handoff.currentTaskStatus,
+        workSessionStatus: handoff.currentSessionStatus,
         outcome: handoff.outcome,
-        ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
+        ...(handoff.sessionPolicy?.phaseGate
+          ? { phaseGate: handoff.sessionPolicy.phaseGate }
+          : {}),
         contextualReplies: filteredReplies,
       });
     }
     if (repliesChanged) {
       return buildQuickActionsForHandoff({
-        taskStatus: handoff.currentTaskStatus,
+        workSessionStatus: handoff.currentSessionStatus,
         outcome: handoff.outcome,
-        ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
+        ...(handoff.sessionPolicy?.phaseGate
+          ? { phaseGate: handoff.sessionPolicy.phaseGate }
+          : {}),
         contextualReplies: filteredReplies,
       });
     }
@@ -813,18 +802,18 @@ export function resolveEffectiveQuickActions(handoff: TaskHandoffView): readonly
   }
 
   return buildQuickActionsForHandoff({
-    taskStatus: handoff.currentTaskStatus,
+    workSessionStatus: handoff.currentSessionStatus,
     outcome: handoff.outcome,
-    ...(handoff.taskPolicy?.phaseGate ? { phaseGate: handoff.taskPolicy.phaseGate } : {}),
+    ...(handoff.sessionPolicy?.phaseGate ? { phaseGate: handoff.sessionPolicy.phaseGate } : {}),
     contextualReplies: recoverFromSummary(false),
   });
 }
 
 export function resolveQuickActionToken(
-  actions: readonly TaskQuickAction[],
+  actions: readonly SessionQuickAction[],
   rawToken: string,
   options?: { readonly allowAliases?: boolean },
-): TaskQuickAction | undefined {
+): SessionQuickAction | undefined {
   const tok = rawToken.trim().toLowerCase();
   if (!tok) return undefined;
   const exact = actions.find((a) => a.id.toLowerCase() === tok);
@@ -845,10 +834,10 @@ export function resolveQuickActionToken(
 
 export type QuickActionSelectionParseResult =
   | { readonly kind: 'none' }
-  | { readonly kind: 'single'; readonly action: TaskQuickAction; readonly rest: string }
+  | { readonly kind: 'single'; readonly action: SessionQuickAction; readonly rest: string }
   | {
       readonly kind: 'multi_reply';
-      readonly actions: readonly TaskQuickAction[];
+      readonly actions: readonly SessionQuickAction[];
       readonly extraNote: string;
     }
   | { readonly kind: 'error'; readonly message: string };
@@ -865,7 +854,7 @@ const BARE_DIGIT_TOKEN_RE = /^\d+$/u;
  * - or `none` when the input is freeform text / non-action command.
  */
 export function parseQuickActionSelectionSpec(
-  actions: readonly TaskQuickAction[],
+  actions: readonly SessionQuickAction[],
   rawInput: string,
   options?: { readonly allowAliases?: boolean },
 ): QuickActionSelectionParseResult {
@@ -894,7 +883,7 @@ export function parseQuickActionSelectionSpec(
     if (segments.length >= 2 && isActionLikeSegment(segments[0]!)) {
       // Distinguish `1，先只改本地` (single reply + Chinese comma + freeform note) from true multi-select
       if (isActionLikeSegment(segments[1]!)) {
-        const picked: TaskQuickAction[] = [];
+        const picked: SessionQuickAction[] = [];
         const seen = new Set<string>();
         const invalidIds: string[] = [];
         const nonReplyTokens: string[] = [];
@@ -967,7 +956,7 @@ export function parseQuickActionSelectionSpec(
   }
 
   // Consume additional whitespace-separated reply IDs at the start of `firstRest`
-  const picked: TaskQuickAction[] = [firstAction];
+  const picked: SessionQuickAction[] = [firstAction];
   const seen = new Set<string>([firstAction.id]);
   let cursor = firstRest;
   while (cursor.length > 0) {
@@ -1011,7 +1000,7 @@ export interface ComposedQuickReplySubmission {
  * into a single background follow-up prompt and unified disposition metadata (`actionId`/`actionLabel`).
  */
 export function composeQuickReplySubmission(
-  selectedReplies: readonly TaskQuickAction[],
+  selectedReplies: readonly SessionQuickAction[],
   extraNote?: string,
 ): ComposedQuickReplySubmission | undefined {
   const replies = selectedReplies.filter((a) => a.kind === 'reply');
@@ -1046,7 +1035,7 @@ export function composeQuickReplySubmission(
   };
 }
 
-export function formatQuickActionsCompact(actions: readonly TaskQuickAction[]): string {
+export function formatQuickActionsCompact(actions: readonly SessionQuickAction[]): string {
   return actions
     .map((a) => `[${a.id}] ${a.label}${a.recommended ? '（推荐）' : ''}`)
     .join(' / ');
@@ -1135,17 +1124,17 @@ function extractSummarySection(text?: string): string | undefined {
 }
 
 function classifyHandoffOutcome(
-  task: Task,
+  session: WorkSession,
   turnOutcome: 'completed' | 'failed',
-): TaskHandoffOutcome {
-  if (turnOutcome === 'failed' || task.status === 'failed') return 'failed';
-  if (task.status === 'blocked') return 'blocked';
-  if (task.status === 'completed') return 'completed';
+): SessionHandoffOutcome {
+  if (turnOutcome === 'failed' || session.status === 'failed') return 'failed';
+  if (session.status === 'blocked') return 'blocked';
+  if (session.status === 'done') return 'done';
   return 'awaiting_action';
 }
 
 const GENERIC_FOLLOWUP_BOILERPLATE_RE =
-  /^(?:执行失败|任务受阻待拍板|任务已完成|方案已就绪（任务未结束）|方案探查中（审批前工作区已锁定）|意图与方案待确认|本轮对话已结束（任务尚未完结）)[:：][\s\S]*(?:\$do|Ctrl\+N)/u;
+  /^(?:执行失败|会话受阻待拍板|任务受阻待拍板|会话已完成|任务已完成|方案已就绪|意图与方案待确认|本轮对话已结束)[:：][\s\S]*(?:\$do|Ctrl\+N)/u;
 
 export function isGenericFollowUpBoilerplate(text?: string): boolean {
   const trimmed = text?.trim();
@@ -1153,64 +1142,50 @@ export function isGenericFollowUpBoilerplate(text?: string): boolean {
   return GENERIC_FOLLOWUP_BOILERPLATE_RE.test(trimmed);
 }
 
-function defaultFollowUpHint(task: Task, outcome: TaskHandoffOutcome): string {
+function defaultFollowUpHint(session: WorkSession, outcome: SessionHandoffOutcome): string {
   if (outcome === 'failed') {
-    return '执行失败：可在主会话用 $do 重试续跑，或按 Ctrl+N 直接对话/查看任务上下文。';
+    return '执行失败：可在主会话用 $do 重试续跑，或按 Ctrl+N 直接对话/查看会话上下文。';
   }
   if (outcome === 'blocked') {
-    return '任务受阻待拍板：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接回复补充信息。';
+    return '会话受阻待拍板：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接回复补充信息。';
   }
-  if (outcome === 'completed') {
-    return '任务已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。';
+  if (outcome === 'done') {
+    return '会话已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。';
   }
-  if (task.status === 'plan_ready') {
-    return '方案已就绪（任务未结束）：可在主会话用 $do 进任务审批，或按 Ctrl+N 直接对话。';
+  if (session.status === 'waiting' && session.policy.phaseGate === 'plan_approval') {
+    return '方案待审批（审批前工作区已锁定）：可在主会话用 $do 进会话审批，或按 Ctrl+N 补充约束。';
   }
-  if (task.status === 'exploring' && task.policy.phaseGate === 'plan_approval') {
-    return '方案探查中（审批前工作区已锁定）：可在 Ctrl+N 补充约束，或等待 4 段方案就绪后审批。';
-  }
-  if (
-    task.status === 'exploring' &&
-    (task.policy.preset === 'shape' || task.policy.workflow === 'sage')
-  ) {
-    return '意图与方案待确认：可在主会话用 $do 选方案拍板，或按 Ctrl+N 补充背景继续对齐。';
-  }
-  return '本轮对话已结束（任务尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。';
+  return '本轮对话已结束（等待确认或继续）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。';
 }
 
 export function formatOutcomeLabel(
-  outcome: TaskHandoffOutcome,
-  taskStatus: Task['status'],
-  policy?: Partial<TaskExecutionPolicy>,
+  outcome: SessionHandoffOutcome,
+  sessionStatus: WorkSessionStatus,
+  policy?: Partial<WorkSessionPolicy>,
 ): string {
   switch (outcome) {
-    case 'completed':
+    case 'done':
       return t('task.outcome.completed');
     case 'failed':
       return t('task.outcome.failed');
     case 'blocked':
       return t('task.outcome.blocked');
     default:
-      if (taskStatus === 'plan_ready') return t('task.outcome.planReady');
-      if (taskStatus === 'exploring') {
-        if (policy?.phaseGate === 'plan_approval') return t('task.outcome.planApproval');
-        if (policy?.preset === 'shape' || policy?.workflow === 'sage') {
-          return t('task.outcome.intentConfirm');
-        }
-        return t('task.outcome.exploringConfirm');
+      if (sessionStatus === 'waiting' && policy?.phaseGate === 'plan_approval') {
+        return t('task.outcome.planApproval');
       }
-      if (taskStatus === 'paused') return t('task.outcome.paused');
-      if (taskStatus === 'cancelled') return t('task.outcome.cancelled');
+      if (sessionStatus === 'paused') return t('task.outcome.paused');
+      if (sessionStatus === 'cancelled') return t('task.outcome.cancelled');
       return t('task.outcome.awaiting');
   }
 }
 
 export function formatOutcomeLabelZh(
-  outcome: TaskHandoffOutcome,
-  taskStatus: Task['status'],
-  policy?: Partial<TaskExecutionPolicy>,
+  outcome: SessionHandoffOutcome,
+  sessionStatus: WorkSessionStatus,
+  policy?: Partial<WorkSessionPolicy>,
 ): string {
-  return formatOutcomeLabel(outcome, taskStatus, policy);
+  return formatOutcomeLabel(outcome, sessionStatus, policy);
 }
 
 export interface HandoffDispositionItem {
@@ -1266,11 +1241,11 @@ function formatStructuredMarkdown(parts: {
 }
 
 function shouldUseLlmDistillation(
-  outcome: TaskHandoffOutcome,
+  outcome: SessionHandoffOutcome,
   rawText: string,
-  subtasks: readonly Subtask[],
+  tasks: readonly SessionTask[],
 ): boolean {
-  if (subtasks.length >= 2) return true;
+  if (tasks.filter((t) => Boolean(t.key)).length >= 2) return true;
   const trimmed = rawText.trim();
   if (!trimmed) return false;
   if (outcome === 'failed' && trimmed.length <= SHORT_PLAIN_REPLY_LIMIT) return false;
@@ -1412,12 +1387,12 @@ function parseLlmDistillationResponse(
 }
 
 /**
- * Owns the post-turn / post-run human-readable summary generation, persistent Task Inbox
- * (`task_handoffs`), non-blocking main-session digest packet building, and in-place quick
- * disposition helpers shared across TUI, REPL, CLI, and Orchestrator plugin tools.
+ * Owns the post-turn / post-run human-readable summary generation, persistent Inbox
+ * (`session_handoffs`), non-blocking Main digest packet building, and in-place quick
+ * disposition helpers shared across TUI, REPL, CLI, and MCP plugins.
  */
-export class TaskHandoffService {
-  private readonly listeners = new Set<(event: TaskHandoffEvent) => void>();
+export class SessionHandoffService {
+  private readonly listeners = new Set<(event: SessionHandoffEvent) => void>();
   private readonly distillTimeoutMs: number;
 
   constructor(
@@ -1425,21 +1400,21 @@ export class TaskHandoffService {
     private readonly domains: DomainService,
     private readonly agents: AgentService,
     private readonly bridge: AgentExecutionPort,
-    private readonly planner: PlannerService,
+    private readonly workSessions: WorkSessionService,
     private readonly checkpoints: CheckpointService,
-    options: TaskHandoffServiceOptions = {},
+    options: SessionHandoffServiceOptions = {},
   ) {
     this.distillTimeoutMs = options.distillTimeoutMs ?? DEFAULT_DISTILL_TIMEOUT_MS;
   }
 
-  subscribe(listener: (event: TaskHandoffEvent) => void): () => void {
+  subscribe(listener: (event: SessionHandoffEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
 
-  private emit(event: TaskHandoffEvent): void {
+  private emit(event: SessionHandoffEvent): void {
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -1450,57 +1425,56 @@ export class TaskHandoffService {
   }
 
   private buildHeuristicSummary(
-    task: Task,
-    outcome: TaskHandoffOutcome,
+    session: WorkSession,
+    outcome: SessionHandoffOutcome,
     input: RecordBackgroundFinishInput,
-    subtasks: readonly Subtask[],
-    checkpoint: TaskCheckpoint | undefined,
+    tasks: readonly SessionTask[],
+    checkpoint: SessionCheckpoint | undefined,
   ): StructuredSummaryResult {
+    const keyedTasks = tasks.filter((t) => Boolean(t.key));
     const artifacts = new Set<string>([
       ...(input.directArtifacts ?? []),
       ...extractArtifactsFromText(input.replyText),
       ...extractArtifactsFromText(input.directSummary),
     ]);
-    for (const sub of subtasks) {
-      for (const a of sub.artifacts) {
+    for (const item of keyedTasks) {
+      for (const a of item.artifacts) {
         if (a.trim()) artifacts.add(a.trim());
       }
     }
     const artifactList = [...artifacts].slice(0, 12);
-    const followUpHint = defaultFollowUpHint(task, outcome);
+    const followUpHint = defaultFollowUpHint(session, outcome);
     const extractedReplies = extractReplyQuickActionsFromText(
       input.replyText ?? input.directSummary,
     );
     const contextualReplies = mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery);
     const quickActions = buildQuickActionsForHandoff({
-      taskStatus: task.status,
+      workSessionStatus: session.status,
       outcome,
-      ...(task.policy.phaseGate ? { phaseGate: task.policy.phaseGate } : {}),
+      ...(session.policy.phaseGate ? { phaseGate: session.policy.phaseGate } : {}),
       contextualReplies,
     });
 
     if (outcome === 'failed') {
       const errMsg = clipText(input.error?.trim() || '后台执行发生未知错误', 220);
-      const failedSubs = subtasks.filter((s) => s.status === 'failed');
-      const outputs: string[] = failedSubs.map(
-        (s) => `[${s.key}] ${s.title}：${clipText(s.error ?? '失败', 100)}`,
+      const failedTasks = keyedTasks.filter((t) => t.status === 'failed');
+      const outputs: string[] = failedTasks.map(
+        (t) => `[${t.key}] ${t.title}：${clipText(t.error ?? '失败', 100)}`,
       );
-      const runProgress = input.progressSummary?.trim() || this.summarizeLatestFailedRun(task.id);
-      if (runProgress) {
-        outputs.push(`中断前进度：${runProgress}`);
-      }
+      const runProgress = input.progressSummary?.trim() || this.summarizeLatestFailedRun(session.id);
+      if (runProgress) outputs.push(`中断前进度：${runProgress}`);
       if (input.partialReplyText?.trim()) {
         outputs.push(`中断前部分输出：${clipText(stripMarkdownNoise(input.partialReplyText), 180)}`);
       }
-      const orchSession = this.store.getSession(task.orchestratorSessionId);
-      const hasSavedAcpSession = Boolean(orchSession?.acpSessionId);
+      const wsTranscript = this.store.getSession(session.transcriptSessionId);
+      const hasSavedAcpSession = Boolean(wsTranscript?.acpSessionId);
       const nextStep = hasSavedAcpSession
         ? '执行失败（已保留原 ACP 会话与中断前进度）：可在收件箱按 r 原会话续跑、f 补充追问，或 c 交主会话排障。'
         : followUpHint;
       return {
         headline: clipText(`执行失败：${errMsg}`, 110),
         summaryMarkdown: formatStructuredMarkdown({
-          conclusion: `${task.code}（${task.title}）执行失败：${errMsg}`,
+          conclusion: `${session.code}（${session.title}）执行失败：${errMsg}`,
           ...(outputs.length > 0 ? { outputs } : {}),
           nextStep,
         }),
@@ -1532,7 +1506,7 @@ export class TaskHandoffService {
       return {
         headline: clipText(`受阻待确认：${blocker}`, 110),
         summaryMarkdown: formatStructuredMarkdown({
-          conclusion: `${task.code}（${task.title}）当前受阻：${clipText(blocker, 260)}`,
+          conclusion: `${session.code}（${session.title}）当前受阻：${clipText(blocker, 260)}`,
           ...(blockedOutputs.length > 0 ? { outputs: blockedOutputs } : {}),
           nextStep: checkpoint?.nextAction ? clipText(checkpoint.nextAction, 200) : followUpHint,
         }),
@@ -1543,19 +1517,16 @@ export class TaskHandoffService {
       };
     }
 
-    // Completed or awaiting_action
     const outputs: string[] = [];
-    if (subtasks.length > 0) {
-      const doneCount = subtasks.filter(
-        (s) => s.status === 'completed' || s.status === 'skipped',
-      ).length;
-      for (const sub of subtasks.slice(0, 10)) {
-        const subDesc = sub.summary
-          ? clipText(stripMarkdownNoise(sub.summary), 240)
-          : sub.error
-            ? `失败：${clipText(sub.error, 160)}`
-            : sub.status;
-        outputs.push(`[${sub.key}] ${sub.title} (${sub.status})：${subDesc}`);
+    if (keyedTasks.length > 0) {
+      const doneCount = keyedTasks.filter((t) => t.status === 'done' || t.status === 'skipped').length;
+      for (const item of keyedTasks.slice(0, 10)) {
+        const desc = item.summary
+          ? clipText(stripMarkdownNoise(item.summary), 240)
+          : item.error
+            ? `失败：${clipText(item.error, 160)}`
+            : item.status;
+        outputs.push(`[${item.key}] ${item.title} (${item.status})：${desc}`);
       }
       if (input.gitDelivery?.hasPendingDelivery && input.gitDelivery.summaryLine) {
         outputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
@@ -1565,12 +1536,12 @@ export class TaskHandoffService {
       }
       const conclusion =
         input.directSummary?.trim() ||
-        task.verificationSummary?.trim() ||
-        `已完成 ${doneCount}/${subtasks.length} 个子任务（当前状态：${task.status}）。`;
+        session.verificationSummary?.trim() ||
+        `已完成 ${doneCount}/${keyedTasks.length} 个子任务（当前状态：${session.status}）。`;
       const cleanConclusion = prepareStructuredMarkdownBody(conclusion, 1200);
       const nextStep = input.gitDelivery?.hasPendingDelivery
         ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
-        : checkpoint?.nextAction && outcome !== 'completed' && outcome !== 'awaiting_action'
+        : checkpoint?.nextAction && outcome !== 'done' && outcome !== 'awaiting_action'
           ? clipText(checkpoint.nextAction, 320)
           : undefined;
       return {
@@ -1598,12 +1569,12 @@ export class TaskHandoffService {
       extractSummarySection(input.replyText) ||
       input.directSummary?.trim() ||
       input.replyText?.trim() ||
-      task.verificationSummary?.trim() ||
+      session.verificationSummary?.trim() ||
       usableCheckpointSummary ||
-      `${task.code} 本轮执行已结束（当前状态：${task.status}）。`;
+      `${session.code} 本轮执行已结束（当前状态：${session.status}）。`;
 
     const structuredConclusion = prepareStructuredMarkdownBody(rawSource, HEURISTIC_MARKDOWN_MAX_CHARS);
-    const headlineBase = stripMarkdownNoise(rawSource) || `${task.code} 本轮执行已完成。`;
+    const headlineBase = stripMarkdownNoise(rawSource) || `${session.code} 本轮执行已完成。`;
     if (input.gitDelivery?.hasPendingDelivery && input.gitDelivery.summaryLine) {
       outputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
     }
@@ -1628,8 +1599,8 @@ export class TaskHandoffService {
     };
   }
 
-  private summarizeLatestFailedRun(taskId: string): string | undefined {
-    const latestRun = this.store.listRuns({ taskId, limit: 1 })[0];
+  private summarizeLatestFailedRun(workSessionId: string): string | undefined {
+    const latestRun = this.store.listRuns({ workSessionId, limit: 1 })[0];
     if (!latestRun) return undefined;
     const events = this.store.listRunEvents(latestRun.id);
     let started = 0;
@@ -1655,14 +1626,14 @@ export class TaskHandoffService {
   }
 
   private async tryDistillWithLlm(
-    task: Task,
-    outcome: TaskHandoffOutcome,
+    session: WorkSession,
+    outcome: SessionHandoffOutcome,
     input: RecordBackgroundFinishInput,
-    subtasks: readonly Subtask[],
-    checkpoint: TaskCheckpoint | undefined,
+    tasks: readonly SessionTask[],
+    checkpoint: SessionCheckpoint | undefined,
     heuristic: StructuredSummaryResult,
   ): Promise<StructuredSummaryResult | null> {
-    const domain = this.store.getDomainById(task.domainId) ?? this.domains.resolve();
+    const domain = this.store.getDomainById(session.domainId) ?? this.domains.resolve();
     const activeProvider = this.agents.getActiveProvider();
 
     let resolved: ReturnType<AgentService['resolveBinding']>;
@@ -1679,10 +1650,10 @@ export class TaskHandoffService {
           permissionModeOverride: 'readonly',
         });
       } else {
-        const session = this.store.getSession(task.orchestratorSessionId);
+        const transcript = this.store.getSession(session.transcriptSessionId);
         resolved = this.agents.resolveBinding({
           domain,
-          ...(session?.binding ? { sessionBinding: session.binding } : {}),
+          ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
           permissionModeOverride: 'readonly',
         });
       }
@@ -1690,19 +1661,20 @@ export class TaskHandoffService {
       return null;
     }
 
-    const ephemeralSessionId = `handoff_sum_${task.id}_${Date.now()}`;
+    const ephemeralSessionId = `handoff_sum_${session.id}_${Date.now()}`;
     const sourceBlocks: string[] = [
-      `任务：${task.code} — ${task.title}`,
-      `原始目标：${clipText(task.problem, 400)}`,
-      `当前状态：${task.status}（结局分类：${formatOutcomeLabelZh(outcome, task.status, task.policy)}）`,
+      `工作会话：${session.code} — ${session.title}`,
+      `原始目标：${clipText(session.goal, 400)}`,
+      `当前状态：${session.status}（结局分类：${formatOutcomeLabelZh(outcome, session.status, session.policy)}）`,
     ];
     if (input.error?.trim()) {
       sourceBlocks.push(`报错信息：${clipText(input.error.trim(), 500)}`);
     }
-    if (subtasks.length > 0) {
+    const keyedTasks = tasks.filter((t) => Boolean(t.key));
+    if (keyedTasks.length > 0) {
       sourceBlocks.push(
-        '子任务结果：',
-        ...subtasks.slice(0, 8).map((s) => {
+        '会话内任务结果：',
+        ...keyedTasks.slice(0, 8).map((s) => {
           const detail = s.summary
             ? clipText(s.summary, 240)
             : s.error
@@ -1733,12 +1705,12 @@ export class TaskHandoffService {
 
     const systemPrompt = [
       ORC_HANDOFF_SUMMARIZER_MARKER,
-      '你是 orc 任务结果的人话简报提炼器。将后台任务的原始输出整理成面向主会话用户、一眼能看出结论与处置方案的简体中文汇报。',
+      '你是 orc 工作会话结果的人话简报提炼器。将后台工作会话的原始输出整理成面向主会话用户、一眼能看出结论与处置方案的简体中文汇报。',
       '严格要求：',
-      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"outputs":["未被 dispositions 覆盖的补充事实、改动明细或文件路径，无则空数组"],"nextStep":"只写需要用户拍板/确认的点或建议下一步（1-2句），无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台任务的明确指令","recommended":true}]}。',
-      '2. 只要原文包含针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户二选一的方案，务必放入 dispositions（按对象逐条拆清 target/tag/action/reason，不要把“诊断+方案+命令”揉进 outputs 长句里）；确无处置动作时 dispositions 为空数组 []。',
-      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台任务执行实质动作的业务回复项（即使任务状态为 completed，只要存在具体可执行的后续操作、清理/拉取/提交/修复/核查动作或需拍板的实质方案，也应提炼；支持多选组合时将独立可选方案拆清；确实无可执行动作时输出空数组 []）。严格禁止输出任何无用占位项：不要编造“验收完成/标已读/归档/取消”等通用系统按钮（系统会自动附加）；不要输出“暂不推送/先不提交/保持现状/先不动/保留本地/我先本地预览/我新开会话/确认并结束本轮”等无实质动作或用户自操作项；不要输出需要用户额外填空的残缺项（如“我提供路径：”“具体期望是：…”“按我的新要求调整”）；不要把原文中仅作状态提醒的“其他并发任务合入的无关提交/顺带代推他任务提交”提炼为快捷按钮。若原文给出完整收尾链（提交→合入→构建/清 worktree→扫描推送）与局部降级选项，请保留完整收尾项为 recommended: true、降级项为并列备选，不要人为拆成半截收尾。',
-      '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果任务只是单轮对话结束（状态非 completed），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交、未合入或未推送改动，必须在 conclusion 或 nextStep 中明确写清仓库/分支与未提交/未推送状态，严禁宣称“任务可视为完成/已彻底完结”，并给出可执行的提交/合入/推送/查看 diff 等 quickActions。',
+      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"outputs":["未被 dispositions 覆盖的补充事实、改动明细或文件路径，无则空数组"],"nextStep":"只写需要用户拍板/确认的点或建议下一步（1-2句），无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台会话的明确指令","recommended":true}]}。',
+      '2. 只要原文包含针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户二选一的方案，务必放入 dispositions；确无处置动作时 dispositions 为空数组 []。',
+      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（验收完成/标已读/归档/取消）重复的项。',
+      '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，必须在 conclusion 或 nextStep 中写清仓库/分支与状态，并给出可执行 quickActions。',
     ].join('\n');
 
     const controller = new AbortController();
@@ -1748,7 +1720,7 @@ export class TaskHandoffService {
     try {
       const response = await this.bridge.execute({
         sessionId: ephemeralSessionId,
-        cwd: task.cwd,
+        cwd: session.cwd,
         input: sourceBlocks.join('\n\n'),
         systemPrompt,
         history: [],
@@ -1810,9 +1782,9 @@ export class TaskHandoffService {
         input.gitDelivery,
       );
       const quickActions = buildQuickActionsForHandoff({
-        taskStatus: task.status,
+        workSessionStatus: session.status,
         outcome,
-        ...(task.policy.phaseGate ? { phaseGate: task.policy.phaseGate } : {}),
+        ...(session.policy.phaseGate ? { phaseGate: session.policy.phaseGate } : {}),
         contextualReplies,
       });
 
@@ -1839,50 +1811,42 @@ export class TaskHandoffService {
     }
   }
 
-  /**
-   * Generates a structured human-readable handoff report for a finished background task turn/run
-   * (lightweight LLM distillation for rich/multi-subtask outputs with guaranteed deterministic
-   * fallback) and persists it into SQLite `task_handoffs`.
-   */
   async recordFromBackgroundFinish(
     input: RecordBackgroundFinishInput,
-  ): Promise<TaskHandoffView | undefined> {
-    const task = this.store.getTaskById(input.taskId);
-    if (!task) return undefined;
+  ): Promise<SessionHandoffView | undefined> {
+    const session = this.store.getWorkSessionById(input.workSessionId);
+    if (!session) return undefined;
 
-    const outcome = classifyHandoffOutcome(task, input.turnOutcome);
-    const subtasks = this.store.listSubtasks(task.id);
-    const checkpoint = this.store.getLatestTaskCheckpoint(task.id);
-    const heuristic = this.buildHeuristicSummary(task, outcome, input, subtasks, checkpoint);
+    const outcome = classifyHandoffOutcome(session, input.turnOutcome);
+    const tasks = this.store.listSessionTasks('work_session', session.id);
+    const checkpoint = this.store.getLatestSessionCheckpoint(session.id);
+    const heuristic = this.buildHeuristicSummary(session, outcome, input, tasks, checkpoint);
 
     const rawText = input.replyText?.trim() || input.directSummary?.trim() || '';
     let chosen = heuristic;
-    if (shouldUseLlmDistillation(outcome, rawText, subtasks)) {
+    if (shouldUseLlmDistillation(outcome, rawText, tasks)) {
       input.onDistillingStart?.();
       const distilled = await this.tryDistillWithLlm(
-        task,
+        session,
         outcome,
         input,
-        subtasks,
+        tasks,
         checkpoint,
         heuristic,
       );
-      if (distilled) {
-        chosen = distilled;
-      }
+      if (distilled) chosen = distilled;
     }
 
-    // Re-check task still exists and was not archived while summarizing
-    const freshTask = this.store.getTaskById(task.id);
-    if (!freshTask || freshTask.archivedAt) return undefined;
+    const freshSession = this.store.getWorkSessionById(session.id);
+    if (!freshSession || freshSession.archivedAt) return undefined;
 
-    const created = this.store.createTaskHandoff({
-      domainId: freshTask.domainId,
-      taskId: freshTask.id,
-      ...(input.originSessionId ?? freshTask.originSessionId
-        ? { originSessionId: input.originSessionId ?? freshTask.originSessionId }
+    const created = this.store.createSessionHandoff({
+      domainId: freshSession.domainId,
+      workSessionId: freshSession.id,
+      ...(input.originSessionId ?? freshSession.originSessionId
+        ? { originSessionId: input.originSessionId ?? freshSession.originSessionId }
         : {}),
-      taskStatus: freshTask.status,
+      workSessionStatus: freshSession.status,
       outcome,
       headline: chosen.headline,
       summaryMarkdown: chosen.summaryMarkdown,
@@ -1898,19 +1862,19 @@ export class TaskHandoffService {
     return created;
   }
 
-  listPending(domainSlug?: string, limit = 30): TaskHandoffView[] {
+  listPending(domainSlug?: string, limit = 30): SessionHandoffView[] {
     const domain = this.domains.resolve(domainSlug);
-    return this.store.listTaskHandoffs({
+    return this.store.listSessionHandoffs({
       domainId: domain.id,
       deliveryState: 'pending',
       limit,
     });
   }
 
-  listUnsummarizedPending(domainSlug?: string, limit = 30): TaskHandoffView[] {
+  listUnsummarizedPending(domainSlug?: string, limit = 30): SessionHandoffView[] {
     const domain = this.domains.resolve(domainSlug);
     return this.store
-      .listTaskHandoffs({
+      .listSessionHandoffs({
         domainId: domain.id,
         deliveryState: 'pending',
         limit: Math.max(limit * 2, 60),
@@ -1919,58 +1883,53 @@ export class TaskHandoffService {
       .slice(0, limit);
   }
 
-  listRecent(domainSlug?: string, limit = 30): TaskHandoffView[] {
+  listRecent(domainSlug?: string, limit = 30): SessionHandoffView[] {
     const domain = this.domains.resolve(domainSlug);
-    return this.store.listTaskHandoffs({
+    return this.store.listSessionHandoffs({
       domainId: domain.id,
       limit,
     });
   }
 
-  getLatestForTask(taskRef: string): TaskHandoffView | undefined {
-    const task = this.planner.getTask(taskRef);
-    return this.store.getLatestTaskHandoff(task.id);
+  getLatestForSession(sessionRef: string): SessionHandoffView | undefined {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    return this.store.getLatestSessionHandoff(ws.id);
   }
 
-  /**
-   * Resolves target handoffs for `$digest` / `$task ack` / Inbox actions.
-   * - `refs` omitted or `['all']`: returns all pending handoffs in the domain.
-   * - Specific refs: matches handoff IDs, exact/fuzzy task codes, or falls back to a task's latest handoff.
-   */
   resolveHandoffsForAction(
     domainSlug?: string,
     refs?: readonly string[],
     options?: { readonly includeNonPendingForExplicitRef?: boolean },
-  ): TaskHandoffView[] {
+  ): SessionHandoffView[] {
     const domain = this.domains.resolve(domainSlug);
     const cleaned = (refs ?? []).map((r) => r.trim()).filter(Boolean);
     if (cleaned.length === 0 || cleaned.some((r) => r.toLowerCase() === 'all')) {
-      return this.store.listTaskHandoffs({
+      return this.store.listSessionHandoffs({
         domainId: domain.id,
         deliveryState: 'pending',
         limit: 50,
       });
     }
 
-    const found: TaskHandoffView[] = [];
+    const found: SessionHandoffView[] = [];
     const seen = new Set<string>();
     for (const ref of cleaned) {
-      const byId = this.store.getTaskHandoffById(ref);
+      const byId = this.store.getSessionHandoffById(ref);
       if (byId && !seen.has(byId.id)) {
         seen.add(byId.id);
         found.push(byId);
         continue;
       }
-      const task = this.planner.resolveTaskOrThrow(ref, { domainSlug: domain.slug });
-      const pendingForTask = this.store.listTaskHandoffs({
-        taskId: task.id,
+      const ws = this.workSessions.resolveWorkSessionOrThrow(ref, { domainSlug: domain.slug });
+      const pendingForWs = this.store.listSessionHandoffs({
+        workSessionId: ws.id,
         deliveryState: 'pending',
         limit: 1,
       })[0];
       const target =
-        pendingForTask ??
+        pendingForWs ??
         (options?.includeNonPendingForExplicitRef
-          ? this.store.getLatestTaskHandoff(task.id)
+          ? this.store.getLatestSessionHandoff(ws.id)
           : undefined);
       if (target && !seen.has(target.id)) {
         seen.add(target.id);
@@ -1985,7 +1944,7 @@ export class TaskHandoffService {
     meta: { readonly sessionId: string; readonly messageId?: string },
     domainSlug?: string,
   ): number {
-    const updated = this.store.updateTaskHandoffState(ids, 'digested', {
+    const updated = this.store.updateSessionHandoffState(ids, 'digested', {
       digestedSessionId: meta.sessionId,
       ...(meta.messageId ? { digestedMessageId: meta.messageId } : {}),
     });
@@ -1996,17 +1955,12 @@ export class TaskHandoffService {
     return updated;
   }
 
-  /**
-   * Records that pending handoffs have been automatically summarized in the Main Session
-   * while intentionally keeping `deliveryState === 'pending'` so they remain available in
-   * the `Ctrl+N` Task Inbox until the user explicitly disposes of them (`d`/`f`/`r`/`m`/`x`).
-   */
   markAutoSummarized(
     ids: readonly string[],
     meta: { readonly sessionId: string; readonly messageId?: string },
     domainSlug?: string,
   ): number {
-    const updated = this.store.markTaskHandoffsSummarized(ids, {
+    const updated = this.store.markSessionHandoffsSummarized(ids, {
       digestedSessionId: meta.sessionId,
       ...(meta.messageId ? { digestedMessageId: meta.messageId } : {}),
     });
@@ -2018,7 +1972,7 @@ export class TaskHandoffService {
   }
 
   markDismissed(ids: readonly string[], domainSlug?: string): number {
-    const updated = this.store.updateTaskHandoffState(ids, 'dismissed');
+    const updated = this.store.updateSessionHandoffState(ids, 'dismissed');
     if (updated > 0) {
       const domain = this.domains.resolve(domainSlug);
       this.emit({ kind: 'updated', domainId: domain.id, ids });
@@ -2026,91 +1980,81 @@ export class TaskHandoffService {
     return updated;
   }
 
-  dismissForTask(taskId: string): number {
-    const task = this.store.getTaskById(taskId);
-    const updated = this.store.dismissPendingHandoffsForTask(taskId);
-    if (updated > 0 && task) {
-      this.emit({ kind: 'updated', domainId: task.domainId, ids: [] });
+  dismissForSession(workSessionId: string): number {
+    const ws = this.store.getWorkSessionById(workSessionId);
+    const updated = this.store.dismissPendingHandoffsForWorkSession(workSessionId);
+    if (updated > 0 && ws) {
+      this.emit({ kind: 'updated', domainId: ws.domainId, ids: [] });
     }
     return updated;
   }
 
-  /**
-   * Completes a task directly from Main Session / Inbox / Sidebar, automatically populating
-   * `verificationSummary` from the latest handoff headline when omitted, and clears its
-   * pending inbox handoffs.
-   */
-  completeTaskFromMain(
-    taskRef: string,
+  completeSessionFromMain(
+    sessionRef: string,
     options?: {
       readonly verificationSummary?: string;
       readonly reason?: string;
-      readonly actor?: TaskTransitionActor;
+      readonly actor?: WorkSessionTransitionActor;
     },
-  ): Task {
-    const task = this.planner.getTask(taskRef);
-    const latestHandoff = this.store.getLatestTaskHandoff(task.id);
-    const latestCheckpoint = this.store.getLatestTaskCheckpoint(task.id);
+  ): WorkSession {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    const latestHandoff = this.store.getLatestSessionHandoff(ws.id);
+    const latestCheckpoint = this.store.getLatestSessionCheckpoint(ws.id);
     const effectiveSummary =
       options?.verificationSummary?.trim() ||
-      task.verificationSummary?.trim() ||
+      ws.verificationSummary?.trim() ||
       latestHandoff?.headline ||
       latestCheckpoint?.contextSummary ||
-      `Confirmed completion of ${task.code}: ${task.title}`;
+      `Confirmed completion of ${ws.code}: ${ws.title}`;
 
     const completed =
-      task.status === 'completed'
-        ? task
-        : this.planner.completeTask(task.id, {
+      ws.status === 'done'
+        ? ws
+        : this.workSessions.completeWorkSession(ws.id, {
             verificationSummary: effectiveSummary,
-            reason: options?.reason ?? 'Completed after reviewing task handoff',
+            reason: options?.reason ?? 'Completed after reviewing session handoff',
             actor: options?.actor ?? 'user',
           });
 
     this.checkpoints.saveCheckpoint(completed.id, {
-      stage: taskStatusToCheckpointStage(completed.status),
+      stage: completed.status,
       ...(latestCheckpoint?.confirmedIntent
         ? { confirmedIntent: latestCheckpoint.confirmedIntent }
         : {}),
       ...(latestCheckpoint?.criterion ? { criterion: latestCheckpoint.criterion } : {}),
       decisions: latestCheckpoint?.decisions ?? [],
       blockers: [],
-      nextAction: 'Task completed.',
+      nextAction: 'Work session completed.',
       contextSummary: effectiveSummary,
     });
 
-    this.dismissForTask(completed.id);
+    this.dismissForSession(completed.id);
     return completed;
   }
 
-  /**
-   * Builds a concise, human-readable digest prompt fed into the main Orchestrator session
-   * when the user triggers `$digest` / `Ctrl+N` digest / Sidebar `c`, or when finished
-   * background tasks are auto-summarized in Main Session.
-   */
   buildMainSessionDigestPrompt(
-    handoffs: readonly TaskHandoffView[],
+    handoffs: readonly SessionHandoffView[],
     options?: { readonly userNote?: string; readonly autoSummary?: boolean },
   ): { readonly input: string; readonly displayInput: string } {
-    const codes = handoffs.map((h) => h.taskCode);
-    const prefix = options?.autoSummary ? '自动总结后台任务汇报' : '消化后台任务汇报';
+    const codes = handoffs.map((h) => h.sessionCode);
+    const prefix = options?.autoSummary ? '自动总结后台会话汇报' : '消化后台会话汇报';
     const batchPrefix = options?.autoSummary ? '自动合并总结' : '合并消化';
     const displayBase =
       codes.length === 1
-        ? `${prefix}：${codes[0]} (${handoffs[0]!.taskTitle})`
-        : `${batchPrefix} ${codes.length} 条后台任务汇报：${codes.join(', ')}`;
+        ? `${prefix}：${codes[0]} (${handoffs[0]!.sessionTitle})`
+        : `${batchPrefix} ${codes.length} 条后台会话汇报：${codes.join(', ')}`;
     const displayInput = options?.userNote?.trim()
       ? `${displayBase} — ${options.userNote.trim()}`
       : displayBase;
 
     const blocks = handoffs.map((h) => {
-      const outcomeZh = formatOutcomeLabelZh(h.outcome, h.currentTaskStatus, h.taskPolicy);
+      const outcomeZh = formatOutcomeLabelZh(h.outcome, h.currentSessionStatus, h.sessionPolicy);
       const actions = resolveEffectiveQuickActions(h);
       const lines = [
-        `### ${h.taskCode}: ${h.taskTitle}`,
+        `### ${h.sessionCode}: ${h.sessionTitle}`,
         options?.autoSummary
-          ? `- 当前状态：${h.currentTaskStatus}（${outcomeZh}）`
-          : `- 当前状态：${h.currentTaskStatus}（${outcomeZh}） | 摘要来源：${h.summarySource}`,
+          ? `- 当前状态：${h.currentSessionStatus}（${outcomeZh}）`
+          : `- 当前状态：${h.currentSessionStatus}（${outcomeZh}） | 摘要来源：${h.summarySource}`,
         h.summaryMarkdown,
       ];
       if (actions.length > 0) {
@@ -2124,27 +2068,21 @@ export class TaskHandoffService {
 
     const instructionLines = options?.autoSummary
       ? [
-          '以下是后台任务传回主会话的结构化人话简报（注意：单次对话结束进入 verifying/plan_ready 不代表任务已完结，仅 completed 代表完结）：',
+          '以下是后台工作会话传回主会话的结构化人话简报（注意：单轮结束进入 waiting 不代表已完成，仅 done 代表完结）：',
           '',
           ...blocks,
           '',
-          '请作为主会话 Orchestrator 给用户一条极简简体中文播报，只说两件事：',
+          '请作为主会话指挥台给用户一条极简简体中文播报，只说两件事：',
           '1. 什么情况：一句话说明当前结果、进展或卡点/失败原因；',
-          '2. 需要用户干嘛：一句话说明需要用户确认或决定什么（若有专属快捷处置选项可顺带点出编号与动作），并提示可在主会话直接回复、敲 `$do` 快捷处置，或按 `Ctrl+N` 打开处置弹窗对话/查看详情。',
-          '严格要求：',
-          '- 仅基于上方简报作答，禁止调用任何工具（不要调用 `orch_get_task_result`、不要跑 git/shell 命令、不要读文件或顺带展开未列出的其他任务）；',
-          '- 单任务控制在 2-3 行内，多任务按任务编号各用 1-2 行列出；',
-          '- 不要列文件路径、file:// 链接、commit 列表、代码改动明细、长篇方案选项或处置弹窗快捷键教程。',
+          '2. 需要用户干嘛：一句话说明需要确认或决定什么（可点出快捷处置编号与动作），并提示可在主会话直接回复、敲 `$do` 快捷处置，或按 `Ctrl+N` 打开收件箱。',
+          '严格要求：仅基于上方简报作答，禁止调用任何工具；单会话 2-3 行内，多会话各 1-2 行。',
         ]
       : [
-          '以下是后台任务传回主会话的结构化人话简报（注意：任务单次对话结束进入 verifying/plan_ready 等状态并不代表任务已完结，除非状态已明确为 completed）：',
+          '以下是后台工作会话传回主会话的结构化人话简报：',
           '',
           ...blocks,
           '',
-          '请作为主会话 Orchestrator 用简洁的简体中文向用户汇报两件事：',
-          '1. 什么情况：每个任务当前结果/状态或卡点；',
-          '2. 需要用户干嘛：需要确认、决策或处理的事项（可提示主会话用 `$do` 快捷处置，或按 `Ctrl+N` 弹窗对话处理，无需展开快捷键教程）。',
-          '保持精简，避免堆砌文件路径、代码细节和冗长选项；仅在简报信息不足或用户附加要求明确需要时，再调用 `orch_get_task_result` 按需拉取，不要臆测未核实内容。',
+          '请作为主会话指挥台用简洁简体中文汇报：1) 什么情况；2) 需要用户确认/拍板的事项。仅在简报信息不足时再调用 `session_get_result` 按需拉取。',
         ];
     if (options?.userNote?.trim()) {
       instructionLines.push('', `用户附加要求：${options.userNote.trim()}`);
@@ -2156,21 +2094,17 @@ export class TaskHandoffService {
     };
   }
 
-  /**
-   * Builds a lightweight non-intrusive system context block injected into the main
-   * Orchestrator session when the user sends a regular message while pending handoffs exist.
-   */
-  buildAmbientPendingContext(handoffs: readonly TaskHandoffView[]): string | undefined {
+  buildAmbientPendingContext(handoffs: readonly SessionHandoffView[]): string | undefined {
     if (handoffs.length === 0) return undefined;
     const lines = [
-      '## Pending Background Task Reports (Auto-injected into Main Session)',
-      '以下后台任务刚产出了人话简报并等待主会话感知（单次对话结束进入 verifying 不代表任务已完成）。若用户本轮消息涉及这些任务，请直接结合简报回答或协助调用 `orch_complete_task` / `orch_dispatch_task` / `orch_get_task_result` 处置；若用户本轮聊无关事项，简短响应用户主问题即可，无需强行展开：',
+      '## Pending Background Work Session Reports (Auto-injected into Main)',
+      '以下后台工作会话产出了简报并等待感知。若用户本轮消息涉及这些会话，直接结合简报回答或调用 `session_complete` / `session_dispatch` / `session_get_result` 处置；若聊无关事项则简短回应主问题即可：',
     ];
     for (const h of handoffs.slice(0, 6)) {
       const actions = resolveEffectiveQuickActions(h);
       lines.push(
         '',
-        `- **${h.taskCode}** (${h.taskTitle}) [${h.currentTaskStatus} · ${formatOutcomeLabelZh(h.outcome, h.currentTaskStatus, h.taskPolicy)}]`,
+        `- **${h.sessionCode}** (${h.sessionTitle}) [${h.currentSessionStatus} · ${formatOutcomeLabelZh(h.outcome, h.currentSessionStatus, h.sessionPolicy)}]`,
         `  ${h.summaryMarkdown.replace(/\n/gu, '\n  ')}`,
         ...(actions.length > 0 ? [`  可用快捷处置：${formatQuickActionsCompact(actions)}`] : []),
       );
@@ -2178,39 +2112,37 @@ export class TaskHandoffService {
     return lines.join('\n');
   }
 
-  /**
-   * Returns a structured, context-budgeted task result packet for `orch_get_task_result`.
-   */
-  buildTaskResultPacket(
-    taskRef: string,
+  buildSessionResultPacket(
+    sessionRef: string,
     options?: {
       readonly includeTranscript?: boolean;
       readonly maxMessages?: number;
       readonly maxChars?: number;
     },
   ): Record<string, unknown> {
-    const task = this.planner.getTask(taskRef);
-    const latestHandoff = this.store.getLatestTaskHandoff(task.id);
-    const checkpoint = this.store.getLatestTaskCheckpoint(task.id);
-    const subtasks = this.store.listSubtasks(task.id);
-    const messages = this.store.listMessages(task.orchestratorSessionId);
-    const orchSession = this.store.getSession(task.orchestratorSessionId);
-    const latestRun = this.store.listRuns({ taskId: task.id, limit: 1 })[0];
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const latestHandoff = this.store.getLatestSessionHandoff(session.id);
+    const checkpoint = this.store.getLatestSessionCheckpoint(session.id);
+    const tasks = this.store.listSessionTasks('work_session', session.id);
+    const messages = this.store.listMessages(session.transcriptSessionId);
+    const transcriptSession = this.store.getSession(session.transcriptSessionId);
+    const latestRun = this.store.listRuns({ workSessionId: session.id, limit: 1 })[0];
     const latestRunProgress =
       latestRun && (latestRun.status === 'failed' || latestRun.status === 'cancelled')
-        ? this.summarizeLatestFailedRun(task.id)
+        ? this.summarizeLatestFailedRun(session.id)
         : undefined;
 
     const packet: Record<string, unknown> = {
-      task: {
-        code: task.code,
-        title: task.title,
-        status: task.status,
-        tier: task.tier,
-        policy: formatTaskPolicyCompact(task.policy),
-        problem: task.problem,
-        ...(task.verificationSummary ? { verificationSummary: task.verificationSummary } : {}),
-        hasSavedAcpSession: Boolean(orchSession?.acpSessionId),
+      session: {
+        code: session.code,
+        title: session.title,
+        status: session.status,
+        policy: formatWorkSessionPolicyCompact(session.policy),
+        goal: session.goal,
+        ...(session.verificationSummary
+          ? { verificationSummary: session.verificationSummary }
+          : {}),
+        hasSavedAcpSession: Boolean(transcriptSession?.acpSessionId),
       },
       ...(latestRun
         ? {
@@ -2245,13 +2177,14 @@ export class TaskHandoffService {
             nextAction: checkpoint.nextAction,
           }
         : null,
-      subtasks: subtasks.map((s) => ({
-        key: s.key,
-        title: s.title,
-        status: s.status,
-        ...(s.summary ? { summary: s.summary } : {}),
-        ...(s.artifacts.length > 0 ? { artifacts: s.artifacts } : {}),
-        ...(s.error ? { error: s.error } : {}),
+      tasks: tasks.map((t) => ({
+        id: t.id,
+        ...(t.key ? { key: t.key } : {}),
+        title: t.title,
+        status: t.status,
+        ...(t.summary ? { summary: t.summary } : {}),
+        ...(t.artifacts.length > 0 ? { artifacts: t.artifacts } : {}),
+        ...(t.error ? { error: t.error } : {}),
       })),
       transcriptMessageCount: messages.length,
     };
