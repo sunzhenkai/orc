@@ -49,10 +49,19 @@ import {
   type TaskTier,
   type TaskTransitionActor,
   type TaskTransitionRecord,
+  type TaskWrapupFollowUp,
+  type TaskWrapupRecord,
   type TodoItem,
   type TodoScopeType,
   type TodoStatus,
   type UpdateDomainInput,
+  type UpsertTaskWrapupInput,
+  WRAPUP_FOLLOWUP_CATEGORIES,
+  WRAPUP_FOLLOWUP_PRIORITIES,
+  WRAPUP_FOLLOWUP_STATUSES,
+  type WrapupFollowUpCategory,
+  type WrapupFollowUpPriority,
+  type WrapupFollowUpStatus,
 } from '../../domain/types.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
 
@@ -531,6 +540,48 @@ const MIGRATIONS: readonly {
     sql: `
       CREATE INDEX IF NOT EXISTS idx_tasks_owner_token ON tasks(owner_token);
       CREATE INDEX IF NOT EXISTS idx_role_delegations_owner_token ON role_delegations(owner_token);
+    `,
+  },
+  {
+    version: 10,
+    disableForeignKeys: true,
+    sql: `
+      CREATE TABLE sessions_v10 (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('chat', 'orchestrator', 'sage', 'task_orchestrator', 'subtask')),
+        task_id TEXT,
+        subtask_id TEXT,
+        title TEXT NOT NULL,
+        binding_json TEXT,
+        acp_session_id TEXT,
+        cwd TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO sessions_v10 (
+        id, domain_id, kind, task_id, subtask_id, title, binding_json, acp_session_id, cwd, created_at, updated_at
+      )
+      SELECT id, domain_id, kind, task_id, subtask_id, title, binding_json, acp_session_id, cwd, created_at, updated_at
+      FROM sessions;
+      DROP TABLE sessions;
+      ALTER TABLE sessions_v10 RENAME TO sessions;
+      CREATE INDEX IF NOT EXISTS idx_sessions_domain ON sessions(domain_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS task_wrapups (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        delivery_summary TEXT NOT NULL DEFAULT '',
+        knowledge_added_json TEXT NOT NULL DEFAULT '[]',
+        knowledge_corrected_json TEXT NOT NULL DEFAULT '[]',
+        lessons_learned_json TEXT NOT NULL DEFAULT '[]',
+        follow_ups_json TEXT NOT NULL DEFAULT '[]',
+        external_sync_notes_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_wrapups_domain ON task_wrapups(domain_id, updated_at DESC);
     `,
   },
 ];
@@ -1406,9 +1457,9 @@ export class SqliteStore {
     const now = nowIso();
     this.db.exec('BEGIN;');
     try {
-      // Unlink main chat/orchestrator sessions pointing to this task (never delete main sessions)
+      // Unlink main chat/orchestrator/sage sessions pointing to this task (never delete main sessions)
       this.db
-        .prepare("UPDATE sessions SET task_id = NULL, updated_at = ? WHERE task_id = ? AND kind IN ('chat', 'orchestrator')")
+        .prepare("UPDATE sessions SET task_id = NULL, updated_at = ? WHERE task_id = ? AND kind IN ('chat', 'orchestrator', 'sage')")
         .run(now, id);
 
       // Remove task-scoped todos and any session-scoped todos on task-owned sessions
@@ -2859,5 +2910,270 @@ export class SqliteStore {
       )
       .run(now, taskId);
     return Number(res.changes);
+  }
+
+  // ---- Task Wrapups (Structured Knowledge, Lessons & Follow-up Tracking) ----
+
+  private normalizeWrapupStrings(
+    items: readonly unknown[] | undefined,
+    maxItems = 20,
+    maxLen = 500,
+  ): string[] {
+    if (!Array.isArray(items)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of items) {
+      if (typeof raw !== 'string') continue;
+      const cleaned = raw.replace(/\s+/gu, ' ').trim();
+      if (!cleaned) continue;
+      const clipped = cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+      if (seen.has(clipped)) continue;
+      seen.add(clipped);
+      out.push(clipped);
+      if (out.length >= maxItems) break;
+    }
+    return out;
+  }
+
+  private normalizeWrapupFollowUps(
+    items: readonly Partial<TaskWrapupFollowUp>[] | undefined,
+    maxItems = 20,
+  ): TaskWrapupFollowUp[] {
+    if (!Array.isArray(items)) return [];
+    const out: TaskWrapupFollowUp[] = [];
+    const usedIds = new Set<string>();
+    let seq = 1;
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rawTitle = typeof raw.title === 'string' ? raw.title.replace(/\s+/gu, ' ').trim() : '';
+      if (!rawTitle) continue;
+      const title = rawTitle.length > 300 ? `${rawTitle.slice(0, 299)}…` : rawTitle;
+      const rawCat = typeof raw.category === 'string' ? raw.category.trim().toLowerCase() : 'followup';
+      const category: WrapupFollowUpCategory = (
+        WRAPUP_FOLLOWUP_CATEGORIES as readonly string[]
+      ).includes(rawCat)
+        ? (rawCat as WrapupFollowUpCategory)
+        : 'followup';
+      const rawStatus = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : 'open';
+      const status: WrapupFollowUpStatus = (
+        WRAPUP_FOLLOWUP_STATUSES as readonly string[]
+      ).includes(rawStatus)
+        ? (rawStatus as WrapupFollowUpStatus)
+        : 'open';
+      const rawPrio = typeof raw.priority === 'string' ? raw.priority.trim().toLowerCase() : '';
+      const priority: WrapupFollowUpPriority | undefined = (
+        WRAPUP_FOLLOWUP_PRIORITIES as readonly string[]
+      ).includes(rawPrio)
+        ? (rawPrio as WrapupFollowUpPriority)
+        : undefined;
+      let id =
+        typeof raw.id === 'string' && raw.id.trim()
+          ? raw.id.trim().slice(0, 32)
+          : `F-${seq}`;
+      while (usedIds.has(id)) {
+        seq += 1;
+        id = `F-${seq}`;
+      }
+      usedIds.add(id);
+      seq += 1;
+      const linkedTaskCode =
+        typeof raw.linkedTaskCode === 'string' && raw.linkedTaskCode.trim()
+          ? raw.linkedTaskCode.trim().slice(0, 32)
+          : undefined;
+      const rawNote = typeof raw.note === 'string' ? raw.note.replace(/\s+/gu, ' ').trim() : '';
+      const note = rawNote
+        ? rawNote.length > 400
+          ? `${rawNote.slice(0, 399)}…`
+          : rawNote
+        : undefined;
+      out.push({
+        id,
+        title,
+        category,
+        ...(priority ? { priority } : {}),
+        status,
+        ...(linkedTaskCode ? { linkedTaskCode } : {}),
+        ...(note ? { note } : {}),
+      });
+      if (out.length >= maxItems) break;
+    }
+    return out;
+  }
+
+  private mapTaskWrapup(row: Record<string, unknown>): TaskWrapupRecord {
+    const taskCode = asOptString(row['task_code']);
+    const taskTitle = asOptString(row['task_title']);
+    return {
+      id: asString(row['id']),
+      taskId: asString(row['task_id']),
+      ...(taskCode ? { taskCode } : {}),
+      ...(taskTitle ? { taskTitle } : {}),
+      domainId: asString(row['domain_id']),
+      deliverySummary: asString(row['delivery_summary']),
+      knowledgeAdded: this.normalizeWrapupStrings(
+        parseJson<unknown[]>(row['knowledge_added_json']),
+      ),
+      knowledgeCorrected: this.normalizeWrapupStrings(
+        parseJson<unknown[]>(row['knowledge_corrected_json']),
+      ),
+      lessonsLearned: this.normalizeWrapupStrings(
+        parseJson<unknown[]>(row['lessons_learned_json']),
+      ),
+      followUps: this.normalizeWrapupFollowUps(
+        parseJson<Partial<TaskWrapupFollowUp>[]>(row['follow_ups_json']),
+      ),
+      externalSyncNotes: this.normalizeWrapupStrings(
+        parseJson<unknown[]>(row['external_sync_notes_json']),
+      ),
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  upsertTaskWrapup(input: UpsertTaskWrapupInput): TaskWrapupRecord {
+    const existing = this.getTaskWrapup(input.taskId);
+    const now = nowIso();
+    const deliverySummaryRaw =
+      input.deliverySummary !== undefined
+        ? input.deliverySummary.replace(/\s+/gu, ' ').trim()
+        : existing?.deliverySummary ?? '';
+    const deliverySummary =
+      deliverySummaryRaw.length > 1000
+        ? `${deliverySummaryRaw.slice(0, 999)}…`
+        : deliverySummaryRaw;
+    const knowledgeAdded =
+      input.knowledgeAdded !== undefined
+        ? this.normalizeWrapupStrings(input.knowledgeAdded)
+        : existing?.knowledgeAdded ?? [];
+    const knowledgeCorrected =
+      input.knowledgeCorrected !== undefined
+        ? this.normalizeWrapupStrings(input.knowledgeCorrected)
+        : existing?.knowledgeCorrected ?? [];
+    const lessonsLearned =
+      input.lessonsLearned !== undefined
+        ? this.normalizeWrapupStrings(input.lessonsLearned)
+        : existing?.lessonsLearned ?? [];
+    const followUps =
+      input.followUps !== undefined
+        ? this.normalizeWrapupFollowUps(input.followUps)
+        : existing?.followUps ?? [];
+    const externalSyncNotes =
+      input.externalSyncNotes !== undefined
+        ? this.normalizeWrapupStrings(input.externalSyncNotes)
+        : existing?.externalSyncNotes ?? [];
+
+    if (existing) {
+      this.db
+        .prepare(`
+          UPDATE task_wrapups
+          SET delivery_summary = ?,
+              knowledge_added_json = ?,
+              knowledge_corrected_json = ?,
+              lessons_learned_json = ?,
+              follow_ups_json = ?,
+              external_sync_notes_json = ?,
+              updated_at = ?
+          WHERE task_id = ?
+        `)
+        .run(
+          deliverySummary,
+          JSON.stringify(knowledgeAdded),
+          JSON.stringify(knowledgeCorrected),
+          JSON.stringify(lessonsLearned),
+          JSON.stringify(followUps),
+          JSON.stringify(externalSyncNotes),
+          now,
+          input.taskId,
+        );
+    } else {
+      const id = newId('wrp');
+      this.db
+        .prepare(`
+          INSERT INTO task_wrapups (
+            id, task_id, domain_id, delivery_summary,
+            knowledge_added_json, knowledge_corrected_json, lessons_learned_json,
+            follow_ups_json, external_sync_notes_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          id,
+          input.taskId,
+          input.domainId,
+          deliverySummary,
+          JSON.stringify(knowledgeAdded),
+          JSON.stringify(knowledgeCorrected),
+          JSON.stringify(lessonsLearned),
+          JSON.stringify(followUps),
+          JSON.stringify(externalSyncNotes),
+          now,
+          now,
+        );
+    }
+    return this.getTaskWrapup(input.taskId)!;
+  }
+
+  getTaskWrapup(taskId: string): TaskWrapupRecord | undefined {
+    const row = this.db
+      .prepare(`
+        SELECT w.*, t.code AS task_code, t.title AS task_title
+        FROM task_wrapups w
+        INNER JOIN tasks t ON t.id = w.task_id
+        WHERE w.task_id = ?
+      `)
+      .get(taskId) as Record<string, unknown> | undefined;
+    return row ? this.mapTaskWrapup(row) : undefined;
+  }
+
+  listDomainTaskWrapups(
+    domainId: string,
+    options?: { readonly limit?: number; readonly onlyWithOpenFollowUps?: boolean },
+  ): TaskWrapupRecord[] {
+    const limit = Math.min(Math.max(options?.limit ?? 10, 1), 50);
+    const rows = this.db
+      .prepare(`
+        SELECT w.*, t.code AS task_code, t.title AS task_title
+        FROM task_wrapups w
+        INNER JOIN tasks t ON t.id = w.task_id
+        WHERE w.domain_id = ?
+        ORDER BY w.updated_at DESC, w.rowid DESC
+        LIMIT ?
+      `)
+      .all(domainId, options?.onlyWithOpenFollowUps ? Math.max(limit * 3, 30) : limit) as Array<
+      Record<string, unknown>
+    >;
+    const mapped = rows.map((r) => this.mapTaskWrapup(r));
+    if (!options?.onlyWithOpenFollowUps) return mapped;
+    return mapped.filter((w) => w.followUps.some((f) => f.status === 'open')).slice(0, limit);
+  }
+
+  resolveTaskWrapupFollowUps(
+    taskId: string,
+    followUpIds: readonly string[],
+    options?: { readonly status?: WrapupFollowUpStatus; readonly linkedTaskCode?: string; readonly note?: string },
+  ): TaskWrapupRecord | undefined {
+    const existing = this.getTaskWrapup(taskId);
+    if (!existing) return undefined;
+    const idSet = new Set(followUpIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
+    if (idSet.size === 0) return existing;
+    const targetStatus: WrapupFollowUpStatus = options?.status ?? 'resolved';
+    let changed = false;
+    const updatedFollowUps = existing.followUps.map((f) => {
+      if (!idSet.has(f.id.toLowerCase())) return f;
+      changed = true;
+      return {
+        ...f,
+        status: targetStatus,
+        ...(options?.linkedTaskCode ? { linkedTaskCode: options.linkedTaskCode } : {}),
+        ...(options?.note
+          ? { note: f.note ? `${f.note} · ${options.note}` : options.note }
+          : {}),
+      };
+    });
+    if (!changed) return existing;
+    return this.upsertTaskWrapup({
+      taskId: existing.taskId,
+      domainId: existing.domainId,
+      followUps: updatedFollowUps,
+    });
   }
 }

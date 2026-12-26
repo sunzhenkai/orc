@@ -65,7 +65,7 @@ export function createTodosPlugin(todos: TodoService, planner: PlannerService): 
     id: 'todos',
     name: 'Multi-level Task Todos',
     description: 'Hierarchical step checklist showing progress toward completing the current task',
-    modes: ['chat', 'orchestrator', 'subtask'],
+    modes: ['chat', 'orchestrator', 'sage', 'subtask'],
 
     buildSystemPrompt(ctx) {
       const scope = resolveTodoScope(ctx, planner);

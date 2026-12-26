@@ -95,7 +95,7 @@ function nextActionHint(
   if (task.status === 'exploring' && task.policy.phaseGate === 'plan_approval') {
     return t('tui.mission.gatePlanApproval');
   }
-  if (task.status === 'exploring' && task.policy.preset === 'shape') {
+  if (task.status === 'exploring' && (task.policy.preset === 'shape' || task.policy.workflow === 'sage')) {
     return t('tui.mission.gateIntentConfirm');
   }
   if (task.status === 'verifying') {
@@ -214,7 +214,13 @@ export class MissionStripComponent implements Component {
     if (!task && !hasTodos) return [];
 
     const safeWidth = Math.max(12, width);
-    const mode = attachedSubtaskKey ? 'subtask' : task ? 'task' : 'chat';
+    const mode = attachedSubtaskKey
+      ? 'subtask'
+      : task?.policy.workflow === 'sage'
+        ? 'sage'
+        : task
+          ? 'task'
+          : 'chat';
     const track = getTrackStyle(mode);
     const hasWaitingSub = subtasks.some((s) => s.status === 'waiting_approval');
     const visualState = task ? resolveTaskVisualState(task.status, liveMeta, hasWaitingSub) : undefined;

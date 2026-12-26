@@ -2,6 +2,7 @@ export const TUI_EN = {
   // LaunchDeck
   'tui.deck.workspace': 'WORKSPACE',
   'tui.deck.modeOrchestrator': ' ORCHESTRATOR ',
+  'tui.deck.modeSage': ' SAGE ',
   'tui.deck.modeChat': ' CHAT ',
   'tui.deck.agent': 'agent ',
   'tui.deck.loaded': 'loaded ',
@@ -432,6 +433,22 @@ export const TUI_EN = {
   'tui.app.deleteArchiveOnly':
     'Safe guard: deletion is only allowed in Archive tab; run $task archive first, then delete in $board archive.',
   'tui.app.promptLabel': 'Instruction: {prompt}',
+
+  // Mode Switcher ($switch / Ctrl+K)
+  'tui.switch.chatDesc': 'Lightweight chat · live orc process commands & multi-level Todos',
+  'tui.switch.orchestratorDesc':
+    'Task Orchestrator · dispatch background tasks, 6-role DAG workers & breakpoint resume',
+  'tui.switch.sageLabel': 'Sage',
+  'tui.switch.sageDesc':
+    'Sage · context-aware exploration, intent alignment, right-sized plan/roles, review & full wrap-up',
+  'tui.switch.chatNotice': 'Agent can inspect & run live orc commands and track multi-level Todos.',
+  'tui.switch.orchestratorNotice':
+    'Describe your goal naturally — Orchestrator dispatches tasks, coordinates roles/DAG workers & saves breakpoints.',
+  'tui.switch.sageNotice':
+    'Describe your goal naturally — Sage explores context first, aligns intent, picks the best plan/roles/review & wraps up end-to-end.',
+  'tui.switch.boardRemovedTitle': 'Board has been removed from $switch.',
+  'tui.switch.boardRemovedBody':
+    'Press Ctrl+B or run $board [tasks|todos|workers|archive] to open Mission Board. Usage: $switch [chat | orchestrator | sage]',
 } as const;
 
 export type TuiMessageKey = keyof typeof TUI_EN;
@@ -440,6 +457,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   // LaunchDeck
   'tui.deck.workspace': '工作区',
   'tui.deck.modeOrchestrator': ' 编排模式 ',
+  'tui.deck.modeSage': ' 智者模式 ',
   'tui.deck.modeChat': ' 对话模式 ',
   'tui.deck.agent': '代理 ',
   'tui.deck.loaded': '已载入 ',
@@ -866,4 +884,19 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.app.deleteArchiveOnly':
     '为防误删，仅支持在任务归档页面删除；请先执行 $task archive 归档，再通过 $board archive 在归档页删除。',
   'tui.app.promptLabel': '指示：{prompt}',
+
+  // Mode Switcher ($switch / Ctrl+K)
+  'tui.switch.chatDesc': '轻量对话 · 支持实时 orc 进程控制与多级待办树',
+  'tui.switch.orchestratorDesc': '任务编排 · 管理后台任务、六角色专家调度、DAG 子任务与断点续跑',
+  'tui.switch.sageLabel': 'Sage（智者）',
+  'tui.switch.sageDesc':
+    '智者模式 · 综合上下文详尽探索，贯通确认意图→最适方案→角色/子任务实施→偏好验证→完整收尾与知识/缺口沉淀',
+  'tui.switch.chatNotice': '可直接自由对话、执行 orc 进程控制命令并维护多级待办树。',
+  'tui.switch.orchestratorNotice':
+    '直接描述目标——编排模式会自动派发与跟踪任务、调度专家/DAG 子任务并保存断点。',
+  'tui.switch.sageNotice':
+    '直接描述目标——智者模式会先综合上下文只读探索并确认意图，再自动选出最合适的方案、角色、验证与完整收尾路径。',
+  'tui.switch.boardRemovedTitle': '$switch 已移除 board 入口。',
+  'tui.switch.boardRemovedBody':
+    '请直接使用 Ctrl+B 或 $board [tasks|todos|workers|archive] 打开任务看板；模式切换用法：$switch [chat | orchestrator | sage]',
 };
