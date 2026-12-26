@@ -122,6 +122,9 @@ export const TUI_EN = {
   'tui.mission.moreTodos': '… +{count} more steps (Ctrl+O or Ctrl+B)',
   'tui.mission.stuckHint':
     '⚠ Still running ({prefix} {dur}) · suspected stuck{reason} · Esc pause · Ctrl+X main',
+  'tui.mission.runningHint': 'Running ({prefix} {dur}){detail} · Esc pause · Ctrl+X main',
+  'tui.mission.runningWaitingApproval': ' · waiting approval',
+  'tui.mission.runningQueuedSlot': ' · queued for agent slot',
 
   // TaskSidebar
   'tui.sidebar.title': '◆ Tasks',
@@ -556,6 +559,9 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.mission.moreTodos': '… 另有 {count} 步 (Ctrl+O 或 Ctrl+B 查看)',
   'tui.mission.stuckHint':
     '⚠ 仍在运行 ({prefix} {dur}) · 疑似卡死{reason} · Esc 暂停 · Ctrl+X 回主会话',
+  'tui.mission.runningHint': '运行中 ({prefix} {dur}){detail} · Esc 暂停 · Ctrl+X 回主会话',
+  'tui.mission.runningWaitingApproval': ' · 等待审批',
+  'tui.mission.runningQueuedSlot': ' · 排队等待执行槽',
 
   // TaskSidebar
   'tui.sidebar.title': '◆ 任务',

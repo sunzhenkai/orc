@@ -78,7 +78,7 @@ import {
   type RoleId,
   type SingleBindingRoleId,
 } from '../../domain/roles.js';
-import { findReferencedTaskCodes } from '../../domain/task-intake.js';
+import { extractSuggestedTaskTitle, findReferencedTaskCodes } from '../../domain/task-intake.js';
 import {
   DEFAULT_UI_PREFERENCES,
   REASONING_EFFORT_OPTIONS,
@@ -5802,7 +5802,12 @@ export class OrcTuiController {
           } else {
             detail = 'Press Ctrl+X anytime to return to Main Session.';
           }
-          const title = `Entered task ${this.activeTask.code}: ${this.activeTask.title}`;
+          const cleanTaskTitle = sanitizeInlineText(this.activeTask.title);
+          const displayTaskTitle =
+            cleanTaskTitle.length > 72
+              ? `${cleanTaskTitle.slice(0, 71).trimEnd()}…`
+              : cleanTaskTitle;
+          const title = `Entered task ${this.activeTask.code}: ${displayTaskTitle}`;
           const noticeOpts = { dedupKey: 'nav:enter-task', transient: true } as const;
           if (liveView) {
             this.feed.addNoticeBeforeLiveStream(liveView.stream, 'ok', title, detail, noticeOpts);
@@ -7793,6 +7798,7 @@ export class OrcTuiController {
       readonly tier?: ReturnType<typeof parseTaskTierStrict>;
       readonly assessment?: TaskIntakeAssessment;
       readonly autoCreated?: boolean;
+      readonly commandText?: string;
       readonly disposition?: {
         readonly actionId?: string;
         readonly actionLabel?: string;
@@ -7893,8 +7899,10 @@ export class OrcTuiController {
 
     const mainId = this.mainSessionId();
     const viewingTargetTask = Boolean(this.activeTask && this.activeTask.id === handle.task.id);
+    const cleanHandleTitle = sanitizeInlineText(handle.task.title);
     if (viewingTargetTask) {
       this.activeTask = handle.task;
+      this.feed.pruneNoticesByDedupKey('nav:enter-task');
       if (handle.queuedFollowUp) {
         this.feed.addNotice(
           'info',
@@ -7904,7 +7912,9 @@ export class OrcTuiController {
       } else {
         const liveView = this.app.backgroundTasks.getLiveView(handle.task.id);
         if (liveView) {
-          this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+          this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode(), {
+            forceUserMessage: true,
+          });
         }
       }
       this.workspaceLayout.scrollToBottom();
@@ -7912,12 +7922,17 @@ export class OrcTuiController {
       // Mirror disposition choice to Main Session so returning via Ctrl+X shows what was selected
       if (opts.disposition && mainId !== this.activeFeedSessionId) {
         const mainDispTitle = dispChoiceLabel
-          ? `已选择处置 ${dispChoiceLabel} → ${handle.task.code}: ${handle.task.title}`
-          : `已发送处置回复 → ${handle.task.code}: ${handle.task.title}`;
+          ? `已选择处置 ${dispChoiceLabel} → ${handle.task.code}: ${cleanHandleTitle}`
+          : `已发送处置回复 → ${handle.task.code}: ${cleanHandleTitle}`;
         this.appendToSessionFeed(mainId, (feed, trackMode) => {
-          feed.addUserMessage(userInput, trackMode, attachedFiles, mentionedSkills, [
-            { code: handle.task.code, title: handle.task.title },
-          ]);
+          feed.addUserMessage(
+            userInput,
+            trackMode,
+            attachedFiles,
+            mentionedSkills,
+            [{ code: handle.task.code, title: cleanHandleTitle }],
+            { foreignTaskDispatch: true },
+          );
           feed.addNotice(
             'ok',
             mainDispTitle,
@@ -7928,47 +7943,84 @@ export class OrcTuiController {
         });
       }
     } else {
-      if (!this.busy) {
-        this.feed.addUserMessage(userInput, this.currentTrackMode(), attachedFiles, mentionedSkills, [
-          { code: handle.task.code, title: handle.task.title },
-        ]);
-      }
+      const viewingOtherTask = Boolean(this.activeTask);
       const presetBadge = formatTaskPresetBadge(handle.task.policy, handle.task.status);
       const badgeStr = presetBadge ? `${presetBadge} · ${handle.task.tier}` : handle.task.tier;
       const noticeTone: NoticeFeedItem['tone'] = opts.disposition ? 'ok' : 'info';
       const label = opts.disposition
         ? dispChoiceLabel
-          ? `已选择处置 ${dispChoiceLabel} → ${handle.task.code}: ${handle.task.title}`
-          : `已发送处置回复 → ${handle.task.code}: ${handle.task.title}`
+          ? `已选择处置 ${dispChoiceLabel} → ${handle.task.code}: ${cleanHandleTitle}`
+          : `已发送处置回复 → ${handle.task.code}: ${cleanHandleTitle}`
         : handle.task.autoCreated
-          ? `Auto-tracked task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${handle.task.title}`
+          ? `Auto-tracked task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${cleanHandleTitle}`
           : opts.preset
-            ? `Dispatched $${opts.preset} task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`
-            : `Dispatched background task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${handle.task.title}`;
-      const bodyParts = [
+            ? `Dispatched $${opts.preset} task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${cleanHandleTitle}`
+            : `Dispatched background task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${cleanHandleTitle}`;
+      const mainBodyParts = [
         ...(opts.disposition && this.busy ? [`回复内容：${userInput}`] : []),
         ...(handle.task.routeReason && !opts.disposition ? [handle.task.routeReason] : []),
         ...(handle.queuedFollowUp
           ? [`Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`]
           : ['Running in background — main window stays ready; press Ctrl+R to view live output.']),
       ];
-      this.feed.addNotice(noticeTone, label, bodyParts.join('\n'));
-      this.workspaceLayout.scrollToBottom();
 
-      // If triggered from a different Task Window (e.g. viewing P-2 while disposing P-1), also mirror to Main Session
-      if (opts.disposition && mainId !== this.activeFeedSessionId) {
-        this.appendToSessionFeed(mainId, (feed, trackMode) => {
-          feed.addUserMessage(userInput, trackMode, attachedFiles, mentionedSkills, [
-            { code: handle.task.code, title: handle.task.title },
-          ]);
-          feed.addNotice(
-            'ok',
-            label,
-            handle.queuedFollowUp
-              ? `Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`
-              : 'Running in background — press Ctrl+R to view live output.',
-          );
+      if (viewingOtherTask) {
+        // Inside another task window (e.g. viewing P-28 while launching P-30 via $ship/$task bg):
+        // keep the current task's transcript clean with a transient receipt notice only, and mirror
+        // the persistent dispatch entry to Main Session.
+        const rawCmd = opts.commandText ? sanitizeInlineText(opts.commandText) : undefined;
+        const taskWindowBodyParts = [
+          ...(opts.disposition
+            ? [`回复内容：${userInput}`]
+            : rawCmd
+              ? [`Command: ${rawCmd.length > 100 ? `${rawCmd.slice(0, 99).trimEnd()}…` : rawCmd}`]
+              : []),
+          ...(handle.task.routeReason && !opts.disposition ? [handle.task.routeReason] : []),
+          ...(handle.queuedFollowUp
+            ? [`Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`]
+            : [
+                `Running in background — staying in ${this.activeTask!.code}; press Ctrl+R to switch tasks.`,
+              ]),
+        ];
+        this.feed.addNotice(noticeTone, label, taskWindowBodyParts.join('\n'), {
+          transient: true,
         });
+        this.workspaceLayout.scrollToBottom();
+
+        if (mainId !== this.activeFeedSessionId) {
+          this.appendToSessionFeed(mainId, (feed, trackMode) => {
+            feed.addUserMessage(
+              userInput,
+              trackMode,
+              attachedFiles,
+              mentionedSkills,
+              [{ code: handle.task.code, title: cleanHandleTitle }],
+              { foreignTaskDispatch: true },
+            );
+            feed.addNotice(
+              noticeTone,
+              label,
+              opts.disposition
+                ? handle.queuedFollowUp
+                  ? `Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`
+                  : 'Running in background — press Ctrl+R to view live output.'
+                : mainBodyParts.join('\n'),
+            );
+          });
+        }
+      } else {
+        if (!this.busy) {
+          this.feed.addUserMessage(
+            userInput,
+            this.currentTrackMode(),
+            attachedFiles,
+            mentionedSkills,
+            [{ code: handle.task.code, title: cleanHandleTitle }],
+            { foreignTaskDispatch: true },
+          );
+        }
+        this.feed.addNotice(noticeTone, label, mainBodyParts.join('\n'));
+        this.workspaceLayout.scrollToBottom();
       }
     }
 
@@ -9258,6 +9310,7 @@ export class OrcTuiController {
             preset,
             title: parsed.title,
             problem: parsed.problem,
+            commandText: trimmed,
             autoCreated: false,
           });
           return;
@@ -10635,11 +10688,16 @@ export class OrcTuiController {
               return;
             }
             const sepIdx = body.indexOf('::');
-            const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+            const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+            const title =
+              sepIdx >= 0
+                ? sanitizeInlineText(rawTitle).slice(0, 80).trim() || extractSuggestedTaskTitle(body)
+                : extractSuggestedTaskTitle(rawTitle);
             const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
             await this.dispatchTaskInBackground(problem, {
               title,
               problem,
+              commandText: trimmed,
               ...(preset ? { preset } : {}),
               ...(tier ? { tier } : {}),
               autoCreated: false,
@@ -10665,7 +10723,11 @@ export class OrcTuiController {
               break;
             }
             const sepIdx = body.indexOf('::');
-            const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+            const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+            const title =
+              sepIdx >= 0
+                ? sanitizeInlineText(rawTitle).slice(0, 80).trim() || extractSuggestedTaskTitle(body)
+                : extractSuggestedTaskTitle(rawTitle);
             const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
             this.rememberTaskReturnModeIfEntering();
             this.activeTask = this.app.planner.createTask({
