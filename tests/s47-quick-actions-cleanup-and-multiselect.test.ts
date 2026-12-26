@@ -18,10 +18,10 @@ import {
   isPlaceholderQuickReplyAction,
   parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
-} from '../src/app/task-handoff-service.js';
+} from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { FuzzyPickerModal } from '../src/cli/tui/components/pickers.js';
-import type { TaskHandoffView, TaskQuickAction } from '../src/domain/types.js';
+import type { SessionHandoffView, SessionQuickAction } from '../src/domain/types.js';
 
 const tempDirs: string[] = [];
 
@@ -203,15 +203,14 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
     expect(extractedMulti[1]!.label).toContain('README');
 
     // Legacy persisted handoff rows transparently strip placeholders, re-index, and restore baseline recommendation when empty
-    const legacyMixed: TaskHandoffView = {
+    const legacyMixed: SessionHandoffView = {
       id: 'hof_legacy_mixed',
       domainId: 'dom_1',
-      taskId: 'tsk_1',
-      taskCode: 'P-10',
-      taskTitle: '发布与清理',
-      taskTier: 'simple',
-      taskStatus: 'verifying',
-      currentTaskStatus: 'verifying',
+      workSessionId: 'ws_1',
+      sessionCode: 'S-10',
+      sessionTitle: '发布与清理',
+      workSessionStatus: 'waiting',
+      currentSessionStatus: 'waiting',
       outcome: 'awaiting_action',
       headline: '待选择',
       summaryMarkdown: '**结论**：待选择',
@@ -221,7 +220,7 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         { id: '2', label: '暂不推送', kind: 'reply', prompt: '先不推送，保留本地提交，我稍后再决定' },
         { id: '3', label: '先看改动清单', kind: 'reply', prompt: '先给我看 diff 摘要再决定' },
         { id: 'done', label: '验收完成', kind: 'complete' },
-        { id: 'open', label: '进任务', kind: 'inspect' },
+        { id: 'open', label: '进会话', kind: 'inspect' },
         { id: 'ack', label: '标已读', kind: 'dismiss' },
         { id: 'cancel', label: '取消', kind: 'cancel' },
       ],
@@ -238,14 +237,14 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
     ]);
     expect(healedMixed.map((a) => a.id)).toEqual(['1', '2', 'done', 'open', 'ack', 'cancel']);
 
-    const legacyAllPlaceholders: TaskHandoffView = {
+    const legacyAllPlaceholders: SessionHandoffView = {
       ...legacyMixed,
       id: 'hof_legacy_all_ph',
       quickActions: [
         { id: '1', label: '保持现状', kind: 'reply', prompt: '保持现状即可，不需要调整' },
         { id: '2', label: '调整标签样式', kind: 'reply', prompt: '我想调整样式，具体期望是：…' },
         { id: 'done', label: '验收完成', kind: 'complete' },
-        { id: 'open', label: '进任务', kind: 'inspect' },
+        { id: 'open', label: '进会话', kind: 'inspect' },
         { id: 'ack', label: '标已读', kind: 'dismiss' },
         { id: 'cancel', label: '取消', kind: 'cancel' },
       ],
@@ -257,8 +256,8 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
   });
 
   it('parses and composes single and multi-select quick-action specs cleanly while rejecting invalid mixes and preserving freeform text', () => {
-    const actions: TaskQuickAction[] = buildQuickActionsForHandoff({
-      taskStatus: 'verifying',
+    const actions: SessionQuickAction[] = buildQuickActionsForHandoff({
+      workSessionStatus: 'waiting',
       outcome: 'awaiting_action',
       contextualReplies: [
         { id: '1', label: '官网 site 双语', kind: 'reply', prompt: '选 1：官网 site 双语', recommended: true },
@@ -380,14 +379,14 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('$task bg orc 支持中英文 :: 评估中英文支持方案');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await ctrl.handleSubmit('$main style orchestrator');
+        await ctrl.handleSubmit('$bg orc 支持中英文 :: 评估中英文支持方案');
+        await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 1);
 
         // Verify summarizer prompt forbids placeholders AND persisted quickActions dropped both placeholders
-        expect(capturedSummarizerPrompts[0]).toContain('严格禁止输出任何无用占位项');
-        const hof = app.handoffs.getLatestForTask('P-1')!;
+        expect(capturedSummarizerPrompts[0]).toContain('严格禁止输出无用占位项');
+        const hof = app.handoffs.getLatestForSession('S-1')!;
         expect(hof.quickActions.filter((a) => a.kind === 'reply').map((a) => `${a.id}:${a.label}`)).toEqual([
           '1:官网 site 双语',
           '2:README 中英',
@@ -452,16 +451,16 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         expect(overlay.getSelectedReplyIds().sort()).toEqual(['1', '3']);
         term.sendInput('\r');
         await waitFor(() => followUpPrompts.length === 1);
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         expect(followUpPrompts[0]).toContain('合并执行以下 2 项快捷处置');
         expect(followUpPrompts[0]).toContain('官网 site 双语');
         expect(followUpPrompts[0]).toContain('CLI/TUI i18n');
 
-        // Both Main Session and P-1 Task Window print the combined disposition `[1+3]`
+        // Both Main Session and S-1 WorkSession Window print the combined disposition `[1+3]`
         const mainPlain = feedText(ctrl);
-        expect(mainPlain).toContain('已选择处置 [1+3] 官网 site 双语 + CLI/TUI i18n → P-1: orc 支持中英文');
-        await ctrl.handleSubmit('$task use P-1');
-        expect(feedText(ctrl)).toContain('已选择处置 [1+3] 官网 site 双语 + CLI/TUI i18n → P-1: orc 支持中英文');
+        expect(mainPlain).toContain('已选择处置 [1+3] 官网 site 双语 + CLI/TUI i18n → S-1: orc 支持中英文');
+        await ctrl.handleSubmit('$session use S-1');
+        expect(feedText(ctrl)).toContain('已选择处置 [1+3] 官网 site 双语 + CLI/TUI i18n → S-1: orc 支持中英文');
         term.sendInput('\x18'); // return to Main
 
         // Turn 2 produced a new pending handoff -> test Inbox Composer `$1,done` error & `$1,2 附带说明`!
@@ -477,7 +476,7 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         for (const ch of '$1,2 保留原有中文默认') term.sendInput(ch);
         term.sendInput('\r');
         await waitFor(() => followUpPrompts.length === 2);
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         expect(followUpPrompts[1]).toContain('合并执行以下 2 项快捷处置');
         expect(followUpPrompts[1]).toContain('官网 site 双语');
         expect(followUpPrompts[1]).toContain('README 中英');
@@ -552,29 +551,29 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('$task bg 任务甲 :: 任务甲初始化');
-        await ctrl.handleSubmit('$task bg 任务乙 :: 任务乙初始化');
-        await app.backgroundTasks.waitForTasks(['P-1', 'P-2']);
+        await ctrl.handleSubmit('$main style orchestrator');
+        await ctrl.handleSubmit('$bg 任务甲 :: 任务甲初始化');
+        await ctrl.handleSubmit('$bg 任务乙 :: 任务乙初始化');
+        await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
         expect(p1Turns).toBe(1);
         expect(p2Turns).toBe(1);
         await waitFor(() => ctrl.getPendingHandoffCount() === 2);
 
-        // 1. `$do P-1 1,done` warns and does NOT dispatch
-        await ctrl.handleSubmit('$do P-1 1,done');
+        // 1. `$do S-1 1,done` warns and does NOT dispatch
+        await ctrl.handleSubmit('$do S-1 1,done');
         expect(dispatchedPrompts).toHaveLength(0);
         expect(feedText(ctrl)).toContain('多选仅支持业务回复选项');
 
-        // 2. `$do P-1 1,3 先只改本地` merges options 1 & 3 + note in one turn and prints `[1+3]`
-        await ctrl.handleSubmit('$do P-1 1,3 先只改本地');
+        // 2. `$do S-1 1,3 先只改本地` merges options 1 & 3 + note in one turn and prints `[1+3]`
+        await ctrl.handleSubmit('$do S-1 1,3 先只改本地');
         await waitFor(() => dispatchedPrompts.length === 1);
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         expect(dispatchedPrompts[0]!.input).toContain('改官网双语');
         expect(dispatchedPrompts[0]!.input).toContain('建 CLI i18n');
         expect(dispatchedPrompts[0]!.input).toContain('补充要求：先只改本地');
-        expect(feedText(ctrl)).toContain('已选择处置 [1+3] 改官网双语 + 建 CLI i18n → P-1: 任务甲');
+        expect(feedText(ctrl)).toContain('已选择处置 [1+3] 改官网双语 + 建 CLI i18n → S-1: 任务甲');
 
-        // 3. Bare `$do` opens multi-select FuzzyPickerModal across pending P-1 and P-2!
+        // 3. Bare `$do` opens multi-select FuzzyPickerModal across pending S-1 and S-2!
         await waitFor(() => ctrl.getPendingHandoffCount() === 2);
         let capturedPicker: FuzzyPickerModal<unknown> | undefined;
         const origOpenOverlay = (ctrl as unknown as { openOverlay: (...args: unknown[]) => void }).openOverlay.bind(ctrl);
@@ -592,7 +591,7 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         expect(capturedPicker).toBeInstanceOf(FuzzyPickerModal);
         const picker = capturedPicker!;
 
-        // List order starts with newest pending handoff (P-1 has 3 replies + 4 system = 7 items; then P-2)
+        // List order starts with newest pending handoff (S-1 has 3 replies + 4 system = 7 items; then S-2)
         // Toggle item 0 (reply 1) via Space (empty query), move down to item 1 (reply 2) and toggle via Tab
         picker.handleInput(' ');
         expect(picker.getSelectedIds()).toHaveLength(1);
@@ -608,15 +607,15 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         const withSysWarn = stripAnsi(picker.render(92).join('\n'));
         expect(withSysWarn).toContain('系统动作不可混入多选');
 
-        // Move down to second task's first reply and press Tab -> blocked with cross-task warning!
+        // Move down to second session's first reply and press Tab -> blocked with cross-session warning!
         picker.handleInput('\x1b[B'); // open
         picker.handleInput('\x1b[B'); // ack
         picker.handleInput('\x1b[B'); // cancel
-        picker.handleInput('\x1b[B'); // other task's reply 1
+        picker.handleInput('\x1b[B'); // other session's reply 1
         picker.handleInput('\t');
         expect(picker.getSelectedIds()).toHaveLength(2);
         const withCrossWarn = stripAnsi(picker.render(92).join('\n'));
-        expect(withCrossWarn).toContain('多选仅支持同一任务');
+        expect(withCrossWarn).toContain('多选仅支持同一工作会话');
 
         // Narrow render safety with notice + checked rows
         picker.setMaxHeightProvider(() => 14);
@@ -629,26 +628,26 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         // Press Enter -> closes picker and dispatches ONE merged turn for the 2 checked replies!
         picker.handleInput('\r');
         await waitFor(() => dispatchedPrompts.length === 2);
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         expect(dispatchedPrompts[1]!.input).toContain('合并执行以下 2 项快捷处置');
         expect(dispatchedPrompts[1]!.input).toContain('改官网双语');
         expect(dispatchedPrompts[1]!.input).toContain('补 README');
 
-        // 4. Dismiss P-1 so only P-2 remains -> single-pending shorthand `$do 1 2` works!
-        app.handoffs.dismissForTask(app.planner.getTask('P-1').id);
+        // 4. Dismiss S-1 so only S-2 remains -> single-pending shorthand `$do 1 2` works!
+        app.handoffs.dismissForSession(app.workSessions.getWorkSession('S-1').id);
         await waitFor(() => ctrl.getPendingHandoffCount() === 1);
         await ctrl.handleSubmit('$do 1 2');
         await waitFor(() => dispatchedPrompts.length === 3);
-        await app.backgroundTasks.waitForTasks(['P-2']);
+        await app.workSessionRunner.waitForSessions(['S-2']);
         expect(dispatchedPrompts[2]!.input).toContain('清理缓存');
         expect(dispatchedPrompts[2]!.input).toContain('刷新索引');
-        expect(feedText(ctrl)).toContain('已选择处置 [1+2] 清理缓存 + 刷新索引 → P-2: 任务乙');
+        expect(feedText(ctrl)).toContain('已选择处置 [1+2] 清理缓存 + 刷新索引 → S-2: 任务乙');
 
-        // 5. Freeform text starting with digits (`$do P-2 100个文件都要查`) routes as freeform reply
+        // 5. Freeform text starting with digits (`$do S-2 100个文件都要查`) routes as freeform reply
         await waitFor(() => ctrl.getPendingHandoffCount() === 1);
-        await ctrl.handleSubmit('$do P-2 100个文件都要查');
+        await ctrl.handleSubmit('$do S-2 100个文件都要查');
         await waitFor(() => dispatchedPrompts.length === 4);
-        await app.backgroundTasks.waitForTasks(['P-2']);
+        await app.workSessionRunner.waitForSessions(['S-2']);
         expect(dispatchedPrompts[3]!.input).toBe('100个文件都要查');
 
         // 6. Single-select zero regression in `$do` picker: pressing Enter with 0 checked items executes immediately
@@ -659,7 +658,7 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         expect(capturedPicker!.getSelectedIds()).toEqual([]);
         capturedPicker!.handleInput('\r');
         await waitFor(() => dispatchedPrompts.length === 5);
-        await app.backgroundTasks.waitForTasks(['P-2']);
+        await app.workSessionRunner.waitForSessions(['S-2']);
         expect(dispatchedPrompts[4]!.input).toContain('清理缓存');
       } finally {
         ctrl.stop();

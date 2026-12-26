@@ -3,15 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
-import type {
-  AgentExecutionPort,
-  ExecuteAgentRequest,
-  ExecuteAgentResponse,
-} from '../src/adapters/harnix/bridge.js';
+import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
+import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
 
@@ -26,30 +23,6 @@ afterEach(async () => {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
-
-class FakeBridge implements AgentExecutionPort {
-  constructor(
-    private readonly handler: (
-      req: ExecuteAgentRequest,
-    ) => Promise<{ text: string; thinking?: string }> | { text: string; thinking?: string },
-  ) {}
-
-  async execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
-    const out = await this.handler(request);
-    return {
-      result: {
-        text: out.text,
-        thinking: out.thinking ?? '',
-        toolCalls: [],
-        usage: { inputTokens: 16, outputTokens: 16, totalTokens: 32 },
-      },
-      warnings: [],
-    };
-  }
-
-  async closeSession(): Promise<void> {}
-  async closeAll(): Promise<void> {}
-}
 
 class MemoryTerminal implements Terminal {
   columns: number;
@@ -198,77 +171,77 @@ describe('Disposition selection results visibility in Main Session and Task Wind
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
+        await ctrl.handleSubmit('$main style orchestrator');
 
-        // 1. Dispatch P-1 (quick reply + complete), P-2 (dismiss/ack), P-3 (archive)
-        await ctrl.handleSubmit('$task bg 发版确认 :: 准备发布');
-        await ctrl.handleSubmit('$task bg 清理缓存 :: 清理本地临时目录');
-        await ctrl.handleSubmit('$task bg 归档演练 :: 检查旧日志');
-        await app.backgroundTasks.waitForTasks(['P-1', 'P-2', 'P-3']);
+        // 1. Dispatch S-1 (quick reply + complete), S-2 (dismiss/ack), S-3 (complete)
+        await ctrl.handleSubmit('$bg 发版确认 :: 准备发布');
+        await ctrl.handleSubmit('$bg 清理缓存 :: 清理本地临时目录');
+        await ctrl.handleSubmit('$bg 归档演练 :: 检查旧日志');
+        await app.workSessionRunner.waitForSessions(['S-1', 'S-2', 'S-3']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 3);
 
-        // 2. Open Ctrl+N Inbox and select quick action [1] on P-1 (action bar: Shift+Tab then '1')
+        // 2. Open Ctrl+N Inbox and select quick action [1] on S-1 (action bar: Shift+Tab then '1')
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
-        while (overlay.getSelectedHandoff()?.taskCode !== 'P-1') {
+        while (overlay.getSelectedHandoff()?.sessionCode !== 'S-1') {
           term.sendInput('\x1b[1;5B');
         }
         term.sendInput('\x1b[Z'); // focus Quick Action Bar
         term.sendInput('1'); // choose [1] 推送到远端
         await waitFor(() => task1TurnCount === 2);
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
 
-        // 3. In the still-open Inbox, dismiss (已读) P-2 via 'm'
-        while (overlay.getSelectedHandoff()?.taskCode !== 'P-2') {
+        // 3. In the still-open Inbox, dismiss (已读) S-2 via 'm'
+        while (overlay.getSelectedHandoff()?.sessionCode !== 'S-2') {
           term.sendInput('\x1b[1;5B');
         }
         if (overlay.getFocusArea() !== 'actions') {
           term.sendInput('\x1b[Z');
         }
         term.sendInput('m'); // dismiss_one (ack)
-        expect(app.handoffs.listPending('personal').some((h) => h.taskCode === 'P-2')).toBe(false);
+        expect(app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-2')).toBe(false);
 
-        // 4. Complete P-3 via 'd'
-        while (overlay.getSelectedHandoff()?.taskCode !== 'P-3') {
+        // 4. Complete S-3 via 'd'
+        while (overlay.getSelectedHandoff()?.sessionCode !== 'S-3') {
           term.sendInput('\x1b[1;5B');
         }
         if (overlay.getFocusArea() !== 'actions') {
           term.sendInput('\x1b[Z');
         }
-        term.sendInput('d'); // complete_task
-        expect(app.planner.getTask('P-3').status).toBe('completed');
+        term.sendInput('d'); // complete_session
+        expect(app.workSessions.getWorkSession('S-3').status).toBe('done');
 
-        // Close overlay if P-1's second turn handoff is still open
+        // Close overlay if S-1's second turn handoff is still open
         if (ctrl.isInboxOverlayOpen()) {
           term.sendInput('\x1b');
         }
 
         // Verify ALL disposition choices are printed in Main Session!
         const mainPlain = feedText(ctrl);
-        expect(mainPlain).toContain('已选择处置 [1] 确认推送到 origin/main → P-1: 发版确认');
+        expect(mainPlain).toContain('已选择处置 [1] 确认推送到 origin/main → S-1: 发版确认');
         expect(mainPlain).toContain('选 1：确认推送到 origin/main');
-        expect(mainPlain).toContain('Marked P-2 handoff as read: 清理缓存');
-        expect(mainPlain).toContain('Completed task P-3: 归档演练');
+        expect(mainPlain).toContain('Marked S-2 handoff as read: 清理缓存');
+        expect(mainPlain).toContain('Completed work session S-3: 归档演练');
 
-        // Verify P-1's Task Window prints the quick-reply disposition choice BEFORE the follow-up reply!
-        await ctrl.handleSubmit('$task use P-1');
-        const p1Plain = feedText(ctrl);
-        const dispIdx = p1Plain.indexOf('已选择处置 [1] 确认推送到 origin/main → P-1: 发版确认');
-        const replyIdx = p1Plain.indexOf('选 1：确认推送到 origin/main');
+        // Verify S-1's Session Window prints the quick-reply disposition choice BEFORE the follow-up reply!
+        await ctrl.handleSubmit('$session use S-1');
+        const s1Plain = feedText(ctrl);
+        const dispIdx = s1Plain.indexOf('已选择处置 [1] 确认推送到 origin/main → S-1: 发版确认');
+        const replyIdx = s1Plain.indexOf('选 1：确认推送到 origin/main');
         expect(dispIdx).toBeGreaterThan(-1);
         expect(replyIdx).toBeGreaterThan(dispIdx);
 
-        // Verify P-2's Task Window prints the dismiss (已读) disposition result!
-        await ctrl.handleSubmit('$task use P-2');
-        const p2Plain = feedText(ctrl);
-        expect(p2Plain).toContain('Marked P-2 handoff as read: 清理缓存');
-        expect(p2Plain).toContain(t('tui.app.dismissedBody').slice(0, 14));
+        // Verify S-2's Session Window prints the dismiss (已读) disposition result!
+        await ctrl.handleSubmit('$session use S-2');
+        const s2Plain = feedText(ctrl);
+        expect(s2Plain).toContain('Marked S-2 handoff as read: 清理缓存');
+        expect(s2Plain).toContain(t('tui.app.dismissedBody').slice(0, 14));
 
-        // Verify P-3's Task Window prints the complete disposition result!
-        await ctrl.handleSubmit('$task use P-3');
-        const p3Plain = feedText(ctrl);
-        expect(p3Plain).toContain('Completed task P-3: 归档演练');
+        // Verify S-3's Session Window prints the complete disposition result!
+        await ctrl.handleSubmit('$session use S-3');
+        const s3Plain = feedText(ctrl);
+        expect(s3Plain).toContain('Completed work session S-3: 归档演练');
       } finally {
         ctrl.stop();
       }
@@ -340,52 +313,52 @@ describe('Disposition selection results visibility in Main Session and Task Wind
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
+        await ctrl.handleSubmit('$main style orchestrator');
 
-        // Create P-1 and P-2
-        await ctrl.handleSubmit('$task bg 线上告警 :: 排查告警');
-        await ctrl.handleSubmit('$task bg 清理分支 :: 检查旧分支');
-        await app.backgroundTasks.waitForTasks(['P-1', 'P-2']);
+        // Create S-1 and S-2
+        await ctrl.handleSubmit('$bg 线上告警 :: 排查告警');
+        await ctrl.handleSubmit('$bg 清理分支 :: 检查旧分支');
+        await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 2);
 
-        // Case A: Inside P-1's Task Window, choose quick action [1] via `$do P-1 1`, then cancel P-2 via `$do P-2 cancel`
-        await ctrl.handleSubmit('$task use P-1');
-        await ctrl.handleSubmit('$do P-1 1');
+        // Case A: Inside S-1's Session Window, choose quick action [1] via `$do S-1 1`, then cancel S-2 via `$do S-2 cancel`
+        await ctrl.handleSubmit('$session use S-1');
+        await ctrl.handleSubmit('$do S-1 1');
         await waitFor(() => p1TurnCount === 2);
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
 
-        // P-1 Task Window shows the chosen disposition
-        expect(feedText(ctrl)).toContain('已选择处置 [1] 按方案 1 立即修复并跑测试 → P-1: 线上告警');
+        // S-1 Session Window shows the chosen disposition
+        expect(feedText(ctrl)).toContain('已选择处置 [1] 按方案 1 立即修复并跑测试 → S-1: 线上告警');
 
-        await ctrl.handleSubmit('$do P-2 cancel');
-        expect(app.planner.getTask('P-2').status).toBe('cancelled');
+        await ctrl.handleSubmit('$do S-2 cancel');
+        expect(app.workSessions.getWorkSession('S-2').status).toBe('cancelled');
 
-        // Return to Main Session via Ctrl+X -> MUST show BOTH P-1's quick-reply disposition AND P-2's cancel disposition!
+        // Return to Main Session via Ctrl+X -> MUST show BOTH S-1's quick-reply disposition AND S-2's cancel disposition!
         term.sendInput('\x18');
         const mainAfterReturn = feedText(ctrl);
-        expect(mainAfterReturn).toContain('已选择处置 [1] 按方案 1 立即修复并跑测试 → P-1: 线上告警');
+        expect(mainAfterReturn).toContain('已选择处置 [1] 按方案 1 立即修复并跑测试 → S-1: 线上告警');
         expect(mainAfterReturn).toContain('按方案 1 立即修复并跑测试');
-        expect(mainAfterReturn).toContain('Cancelled P-2: 清理分支');
+        expect(mainAfterReturn).toContain('Cancelled S-2: 清理分支');
 
-        // Also check P-2's Task Window -> MUST show P-2's cancel disposition!
-        await ctrl.handleSubmit('$task use P-2');
-        expect(feedText(ctrl)).toContain('Cancelled P-2: 清理分支');
+        // Also check S-2's Session Window -> MUST show S-2's cancel disposition!
+        await ctrl.handleSubmit('$session use S-2');
+        expect(feedText(ctrl)).toContain('Cancelled S-2: 清理分支');
         term.sendInput('\x18');
 
-        // Case B: While Main Session is BUSY, `$do P-1 1` still prints the chosen disposition & prompt in Main Session!
-        await waitFor(() => app.handoffs.listPending('personal').some((h) => h.taskCode === 'P-1'));
+        // Case B: While Main Session is BUSY, `$do S-1 1` still prints the chosen disposition & prompt in Main Session!
+        await waitFor(() => app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-1'));
         const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
 
-        await ctrl.handleSubmit('$do P-1 1');
+        await ctrl.handleSubmit('$do S-1 1');
         await waitFor(() => p1TurnCount === 3);
         const busyMainPlain = feedText(ctrl);
-        expect(busyMainPlain).toContain('已选择处置 [1] 按方案 1 立即修复并跑测试 → P-1: 线上告警');
+        expect(busyMainPlain).toContain('已选择处置 [1] 按方案 1 立即修复并跑测试 → S-1: 线上告警');
         expect(busyMainPlain).toContain('回复内容：选 1：按方案 1 立即修复并跑测试');
 
         busyGate.resolve('main done');
         await busyPromise;
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
       } finally {
         ctrl.stop();
       }

@@ -1127,14 +1127,14 @@ function classifyHandoffOutcome(
   session: WorkSession,
   turnOutcome: 'completed' | 'failed',
 ): SessionHandoffOutcome {
-  if (turnOutcome === 'failed' || session.status === 'failed') return 'failed';
   if (session.status === 'blocked') return 'blocked';
+  if (turnOutcome === 'failed' || session.status === 'failed') return 'failed';
   if (session.status === 'done') return 'done';
   return 'awaiting_action';
 }
 
 const GENERIC_FOLLOWUP_BOILERPLATE_RE =
-  /^(?:执行失败|会话受阻待拍板|任务受阻待拍板|会话已完成|任务已完成|方案已就绪|意图与方案待确认|本轮对话已结束)[:：][\s\S]*(?:\$do|Ctrl\+N)/u;
+  /^(?:执行失败|会话受阻待拍板|任务受阻待拍板|会话已完成|任务已完成|方案已就绪|方案待审批|意图与方案待确认|本轮对话已结束)(?:（[^）]*）)?[:：][\s\S]*(?:\$do|Ctrl\+N)/u;
 
 export function isGenericFollowUpBoilerplate(text?: string): boolean {
   const trimmed = text?.trim();
@@ -1709,8 +1709,9 @@ export class SessionHandoffService {
       '严格要求：',
       '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"outputs":["未被 dispositions 覆盖的补充事实、改动明细或文件路径，无则空数组"],"nextStep":"只写需要用户拍板/确认的点或建议下一步（1-2句），无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台会话的明确指令","recommended":true}]}。',
       '2. 只要原文包含针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户二选一的方案，务必放入 dispositions；确无处置动作时 dispositions 为空数组 []。',
-      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（验收完成/标已读/归档/取消）重复的项。',
+      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（验收完成/标已读/归档/取消）重复的项。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true。',
       '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，必须在 conclusion 或 nextStep 中写清仓库/分支与状态，并给出可执行 quickActions。',
+      '5. 并发会话隔离约束：如检测到与本会话改动无关的未推送提交，提醒可能是其他并发会话合入的无关提交，建议核对后再决定是否推送，切勿擅自推走无关改动。',
     ].join('\n');
 
     const controller = new AbortController();
@@ -2082,7 +2083,7 @@ export class SessionHandoffService {
           '',
           ...blocks,
           '',
-          '请作为主会话指挥台用简洁简体中文汇报：1) 什么情况；2) 需要用户确认/拍板的事项。仅在简报信息不足时再调用 `session_get_result` 按需拉取。',
+          '请作为主会话指挥台用简洁简体中文汇报：1) 什么情况；2) 需要用户干嘛（确认/拍板的事项）。仅在简报信息不足时再调用 `session_get_result` 按需拉取。',
         ];
     if (options?.userNote?.trim()) {
       instructionLines.push('', `用户附加要求：${options.userNote.trim()}`);

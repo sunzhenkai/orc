@@ -121,6 +121,13 @@ export interface RunSessionTasksResult {
   readonly tasks: readonly SessionTask[];
   readonly failedKeys: readonly string[];
   readonly directReply?: string;
+  readonly directThinking?: string;
+  readonly directUsage?: { readonly inputTokens?: number; readonly outputTokens?: number; readonly totalTokens?: number; readonly turns?: number };
+  readonly directAgentRef?: string;
+  readonly directModel?: string;
+  readonly directWarnings?: readonly string[];
+  readonly directSummary?: string;
+  readonly directArtifacts?: readonly string[];
   readonly directError?: string;
   readonly warnings?: readonly string[];
 }
@@ -301,10 +308,16 @@ function extractJsonArrayFromText(raw: string): unknown {
 }
 
 function extractSummaryFromOutput(text: string): string {
-  const match = /^##\s*(?:Summary|总结|结果)\s*\n+([\s\S]*?)(?=\n##\s|$)/imu.exec(text);
-  const raw = (match?.[1] ?? text).trim();
+  const cleaned = text.replace(/\n\s*ARTIFACTS\s*:\s*[^\n]*$/imu, '').trim();
+  const match = /^##\s*(?:Summary|总结|结果)\s*\n+([\s\S]*?)(?=\n##\s|$)/imu.exec(cleaned);
+  const raw = (match?.[1] ?? cleaned).replace(/\n\s*ARTIFACTS\s*:\s*[^\n]*$/imu, '').trim();
   if (raw.length <= 500) return raw;
   return `${raw.slice(0, 497).trimEnd()}...`;
+}
+
+function isPlaceholderArtifact(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return !lower || lower === 'none' || lower === 'n/a' || lower === '无' || lower === '-' || lower === '(none)';
 }
 
 function extractArtifactsFromOutput(text: string): string[] {
@@ -316,7 +329,16 @@ function extractArtifactsFromOutput(text: string): string[] {
         .replace(/^\s*[-*•]\s*/u, '')
         .replace(/`/gu, '')
         .trim();
-      if (cleaned && cleaned.length < 180) {
+      if (cleaned && cleaned.length < 180 && !isPlaceholderArtifact(cleaned)) {
+        artifacts.add(cleaned);
+      }
+    }
+  }
+  const inline = /^\s*ARTIFACTS\s*:\s*(.+)$/imu.exec(text);
+  if (inline?.[1]) {
+    for (const part of inline[1].split(/[,，]/u)) {
+      const cleaned = part.replace(/`/gu, '').trim();
+      if (cleaned && cleaned.length < 180 && !isPlaceholderArtifact(cleaned)) {
         artifacts.add(cleaned);
       }
     }
@@ -652,7 +674,7 @@ export class SessionTaskService {
       throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
     }
 
-    return this.store.createSessionTask({
+    const created = this.store.createSessionTask({
       scopeType: 'work_session',
       scopeId: session.id,
       key,
@@ -667,13 +689,21 @@ export class SessionTaskService {
       ...(input.note ? { note: input.note.trim() } : {}),
       status: 'pending',
     });
+    return this.ensureWorkerSession(session, created);
   }
 
   replaceExecutableTasks(
     sessionRef: string,
     inputs: readonly ExecutableSessionTaskInput[],
+    options?: { readonly force?: boolean },
   ): SessionTask[] {
     const session = this.workSessions.getWorkSession(sessionRef);
+    const existing = this.store.listSessionTasks('work_session', session.id);
+    if (!options?.force && existing.some((t) => t.status === 'done')) {
+      throw new Error(
+        `Session '${session.code}' already has completed tasks. Pass force=true to replace them.`,
+      );
+    }
     const normalized = inputs.map((item, idx) => ({
       key: (item.key?.trim() || `T${idx + 1}`).toUpperCase(),
       title: item.title.trim(),
@@ -1171,6 +1201,7 @@ export class SessionTaskService {
       }
 
       const summary = extractSummaryFromOutput(res.reply.content);
+      const artifacts = extractArtifactsFromOutput(res.reply.content);
       const finalSession = options.enterWaiting
         ? this.workSessions.transitionWorkSession(active.id, 'waiting', {
             verificationSummary: summary,
@@ -1187,6 +1218,13 @@ export class SessionTaskService {
         tasks: this.store.listSessionTasks('work_session', active.id),
         failedKeys: [],
         directReply: res.reply.content,
+        ...(res.reply.thinking ? { directThinking: res.reply.thinking } : {}),
+        directUsage: res.usage,
+        directAgentRef: res.agentRef,
+        ...(res.model ? { directModel: res.model } : {}),
+        directWarnings: res.warnings,
+        directSummary: summary,
+        directArtifacts: artifacts,
         warnings: res.warnings,
       };
     } catch (err) {
@@ -1407,6 +1445,7 @@ export class SessionTaskService {
     sessionRef: string,
     taskRef: string,
     options?: {
+      readonly newBinding?: AgentBinding;
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
       readonly signal?: AbortSignal;
@@ -1416,8 +1455,55 @@ export class SessionTaskService {
     const session = this.workSessions.getWorkSession(sessionRef);
     const task = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
-    this.store.updateSessionTask(task.id, { status: 'pending', error: null, finishedAt: null });
-    return this.runTask(session.id, task.id, options);
+    this.store.updateSessionTask(task.id, {
+      status: 'pending',
+      error: null,
+      finishedAt: null,
+      ...(options?.newBinding ? { binding: options.newBinding } : {}),
+    });
+    const res = await this.runTask(session.id, task.id, options);
+    const freshSession = this.store.getWorkSessionById(session.id);
+    if (freshSession && freshSession.status === 'failed' && res.task.status === 'done') {
+      const all = this.store.listSessionTasks('work_session', session.id);
+      const executable = all.filter((t) => Boolean(t.key || t.objective.trim() || t.roleId || t.binding));
+      const hasFailed = executable.some((t) => t.status === 'failed');
+      if (!hasFailed) {
+        const allDone =
+          executable.length > 0 && executable.every((t) => t.status === 'done' || t.status === 'skipped');
+        if (allDone) {
+          const summary = executable
+            .map((t) => `${t.key ?? t.id}: ${t.summary || 'done'}`)
+            .join('; ')
+            .slice(0, 500);
+          if (freshSession.status === 'failed') {
+            this.workSessions.transitionWorkSession(session.id, 'active', {
+              reason: `Task ${res.task.key ?? res.task.id} retry succeeded`,
+              actor: 'system',
+            });
+          }
+          const latestWs = this.store.getWorkSessionById(session.id) ?? freshSession;
+          if (latestWs.policy.verificationMode === 'strict') {
+            this.workSessions.transitionWorkSession(session.id, 'waiting', {
+              verificationSummary: summary,
+              reason: `Task ${res.task.key ?? res.task.id} retry succeeded; awaiting strict verification`,
+              actor: 'system',
+            });
+          } else {
+            this.workSessions.completeWorkSession(session.id, {
+              verificationSummary: summary,
+              reason: `All tasks done after retrying ${res.task.key ?? res.task.id}`,
+              actor: 'system',
+            });
+          }
+        } else {
+          this.workSessions.transitionWorkSession(session.id, 'active', {
+            reason: `Task ${res.task.key ?? res.task.id} retry succeeded`,
+            actor: 'system',
+          });
+        }
+      }
+    }
+    return res;
   }
 
   async chatWithTaskWorker(

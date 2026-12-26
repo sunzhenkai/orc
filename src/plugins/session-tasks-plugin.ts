@@ -430,6 +430,7 @@ export function createSessionTasksPlugin(
                     typeof args['concurrency'] === 'number' ? args['concurrency'] : 2,
                   permissionMode: ctx.permissionMode,
                   enterWaiting: true,
+                  ...(ctx.leaseToken ? { leaseToken: ctx.leaseToken } : {}),
                   signal: execCtx.signal,
                   ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
                 });
@@ -440,6 +441,9 @@ export function createSessionTasksPlugin(
                       sessionStatus: res.session.status,
                       failedKeys: res.failedKeys,
                       taskCount: res.tasks.length,
+                      ...(res.directReply ? { directReply: res.directReply } : {}),
+                      ...(res.directSummary ? { directSummary: res.directSummary } : {}),
+                      ...(res.directArtifacts ? { directArtifacts: res.directArtifacts } : {}),
                     },
                     null,
                     2,

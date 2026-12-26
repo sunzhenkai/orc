@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { HarnessEvent, HarnessLivenessInfo, HarnessPlanEntry } from 'harnix';
+import type { HarnessEvent, HarnessLivenessInfo, HarnessPlanEntry, HarnessSlashCommand } from 'harnix';
 import {
   extractTouchedPathsFromRunEvents,
   extractTouchedPathsFromTools,
@@ -186,6 +186,11 @@ export type WorkSessionRunnerEvent =
       readonly view: WorkSessionLiveView;
     }
   | { readonly kind: 'cancelled'; readonly workSessionId: string; readonly sessionCode: string }
+  | {
+      readonly kind: 'commands_updated';
+      readonly workSessionId: string;
+      readonly commands: readonly HarnessSlashCommand[];
+    }
   | { readonly kind: 'finished'; readonly event: WorkSessionFinishedEvent };
 
 export interface SessionMcpBridgePayload {
@@ -219,6 +224,7 @@ export interface DispatchWorkSessionTurnOptions {
   readonly reasoningEffort?: ReasoningEffort;
   readonly outputMode?: OutputMode;
   readonly injectWorkspaceContext?: boolean;
+  readonly systemPromptOverride?: string;
   readonly processControl?: OrcProcessControlPort;
   readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
   readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
@@ -242,6 +248,8 @@ export interface DispatchWorkSessionRunTasksOptions {
 export interface DispatchWorkSessionResumeOptions {
   readonly sessionRef: string;
   readonly userNote?: string;
+  readonly resetFailed?: boolean;
+  readonly concurrency?: number;
   readonly originSessionId?: string;
   readonly overrideBinding?: AgentBinding;
   readonly agentLabel?: string;
@@ -279,6 +287,7 @@ interface ActiveRun {
   healthInspecting: boolean;
   suppressedByAbort: boolean;
   suppressedByCancel: boolean;
+  suppressedByPause: boolean;
 }
 
 /**
@@ -288,7 +297,9 @@ interface ActiveRun {
  */
 export class WorkSessionRunner {
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly settlingPromises = new Set<Promise<unknown>>();
   private readonly listeners = new Set<(event: WorkSessionRunnerEvent) => void>();
+  private closed = false;
   private readonly healthInspectCooldownMs: number;
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
@@ -337,15 +348,8 @@ export class WorkSessionRunner {
     return {
       ...run.view,
       queuedFollowUps: run.followUpQueue.map((q) => q.displayInput ?? q.input),
-      stream: {
-        ...run.view.stream,
-        tools: run.view.stream.tools.map((t) => ({ ...t })),
-        warnings: [...run.view.stream.warnings],
-        planEntries: [...run.view.stream.planEntries],
-        ...(run.view.stream.transitionNotes
-          ? { transitionNotes: [...run.view.stream.transitionNotes] }
-          : {}),
-      },
+      // Preserve live stream object identity for MessageFeedComponent reference binding
+      stream: run.view.stream,
     };
   }
 
@@ -422,7 +426,7 @@ export class WorkSessionRunner {
     }
   }
 
-  private applyHarnessEvent(run: ActiveRun, event: HarnessEvent): void {
+  private applyHarnessEvent(run: ActiveRun, event: HarnessEvent): Promise<void> | void {
     const view = run.view as {
       lastActivityAt: number;
       activeToolName?: string;
@@ -437,6 +441,9 @@ export class WorkSessionRunner {
       stream.text += event.text;
       view.suspectedStuck = false;
       stream.suspectedStuck = false;
+      stream.livenessNote = undefined;
+      delete view.healthAssessment;
+      run.lastHealthInspectAt = 0;
       this.emit({
         kind: 'stream_delta',
         workSessionId: run.workSessionId,
@@ -450,6 +457,9 @@ export class WorkSessionRunner {
       stream.thinking += event.text;
       view.suspectedStuck = false;
       stream.suspectedStuck = false;
+      stream.livenessNote = undefined;
+      delete view.healthAssessment;
+      run.lastHealthInspectAt = 0;
       this.emit({
         kind: 'stream_delta',
         workSessionId: run.workSessionId,
@@ -473,6 +483,31 @@ export class WorkSessionRunner {
       view.activeToolName = event.title ? `${event.toolName}(${event.title})` : event.toolName;
       view.suspectedStuck = false;
       stream.suspectedStuck = false;
+      stream.livenessNote = undefined;
+      delete view.healthAssessment;
+      run.lastHealthInspectAt = 0;
+    } else if (event.type === 'tool.updated') {
+      const tool = run.toolById.get(event.toolCallId);
+      if (tool) {
+        if (event.title) tool.title = event.title;
+        if (event.output !== undefined) {
+          const outText =
+            typeof event.output === 'string' ? event.output : JSON.stringify(event.output);
+          if (outText) {
+            tool.output = `${tool.output ?? ''}${outText}`.slice(-1200);
+          }
+        }
+      }
+    } else if (event.type === 'permission.resolved') {
+      if (event.decision.outcome === 'deny') {
+        const matched =
+          run.toolById.get(event.requestId) ??
+          [...run.toolById.values()].reverse().find((t) => t.status === 'running' || !t.deniedReason);
+        if (matched) {
+          matched.deniedReason = event.decision.reason ?? 'denied';
+          matched.status = 'error';
+        }
+      }
     } else if (event.type === 'tool.completed') {
       const tool = run.toolById.get(event.toolCallId);
       if (tool) {
@@ -489,6 +524,13 @@ export class WorkSessionRunner {
       }
     } else if (event.type === 'plan.updated') {
       stream.planEntries = event.entries;
+    } else if (event.type === 'agent.commands_updated') {
+      this.emit({
+        kind: 'commands_updated',
+        workSessionId: run.workSessionId,
+        commands: event.commands,
+      });
+      return;
     } else if (event.type === 'agent.liveness') {
       view.lastLiveness = event.liveness;
       const suspicious =
@@ -496,8 +538,14 @@ export class WorkSessionRunner {
         Boolean(event.liveness.waitingForInput) ||
         (!event.liveness.processAlive && event.liveness.silentMs > 15_000);
       if (suspicious) {
-        void this.maybeInspectHealth(run, event.liveness);
-      } else {
+        this.emit({
+          kind: 'updated',
+          workSessionId: run.workSessionId,
+          sessionCode: run.view.sessionCode,
+          view: this.snapshotView(run),
+        });
+        return this.maybeInspectHealth(run, event.liveness);
+      } else if (view.healthAssessment?.verdict !== 'waiting_input') {
         view.suspectedStuck = false;
         stream.suspectedStuck = false;
         stream.livenessNote = undefined;
@@ -558,7 +606,9 @@ export class WorkSessionRunner {
       const stuck = verdict.verdict !== 'working';
       (run.view as { suspectedStuck: boolean }).suspectedStuck = stuck;
       run.view.stream.suspectedStuck = stuck;
-      run.view.stream.livenessNote = stuck ? `${verdict.reason}（${verdict.suggestion}）` : undefined;
+      run.view.stream.livenessNote = stuck
+        ? `${verdict.reason}（${verdict.suggestion}）`
+        : `观察正常：${verdict.reason}`;
       this.emit({
         kind: 'updated',
         workSessionId: run.workSessionId,
@@ -576,7 +626,10 @@ export class WorkSessionRunner {
     session: WorkSession,
     runId: string | undefined,
     tools: readonly WorkSessionLiveTool[],
-  ): Promise<GitDeliverySnapshot | undefined> {
+  ): Promise<{
+    readonly gitDelivery?: GitDeliverySnapshot;
+    readonly touchedPaths: readonly string[];
+  }> {
     try {
       const toolPaths = extractTouchedPathsFromTools(tools, session.cwd);
       const eventPaths = runId
@@ -584,14 +637,18 @@ export class WorkSessionRunner {
         : [];
       const merged = [...new Set([...toolPaths, ...eventPaths])];
       if (merged.length === 0 && session.worktree?.status !== 'active') {
-        return undefined;
+        return { touchedPaths: merged };
       }
-      return await inspectGitDeliveryState({
+      const gitDelivery = await inspectGitDeliveryState({
         cwd: session.cwd,
         touchedPaths: merged,
+        ...(session.worktree?.status === 'active'
+          ? { extraRepoRoots: [session.worktree.worktreePath] }
+          : {}),
       });
+      return { gitDelivery, touchedPaths: merged };
     } catch {
-      return undefined;
+      return { touchedPaths: [] };
     }
   }
 
@@ -693,9 +750,11 @@ export class WorkSessionRunner {
       healthInspecting: false,
       suppressedByAbort: false,
       suppressedByCancel: false,
+      suppressedByPause: false,
     };
 
     this.activeRuns.set(session.id, run);
+    this.trackSettlingPromise(promise);
     this.emit({ kind: 'started', session, view: this.snapshotView(run) });
 
     void this.executeTurnLoop(run, session, options).then((finished) => {
@@ -703,6 +762,13 @@ export class WorkSessionRunner {
     });
 
     return { session, queued: false, promise };
+  }
+
+  private trackSettlingPromise(promise: Promise<unknown>): void {
+    this.settlingPromises.add(promise);
+    void promise.finally(() => {
+      this.settlingPromises.delete(promise);
+    });
   }
 
   private async executeTurnLoop(
@@ -758,25 +824,29 @@ export class WorkSessionRunner {
         const mcp = currentOptions.buildMcpBridge?.(currentSession);
         const onAskBase = currentOptions.onAskPermission?.(currentSession);
         const onAskPermission: InteractivePermissionPrompt | undefined = onAskBase
-          ? async (req, kind) => {
+          ? (req, kind) => {
               this.setWaitingApproval(currentSession.id, true);
-              try {
-                return await onAskBase(req, kind);
-              } finally {
+              const pending = onAskBase(req, kind);
+              void pending.finally(() => {
                 this.setWaitingApproval(currentSession.id, false);
-              }
+              });
+              return pending;
             }
           : undefined;
 
         let turnInput = currentOptions.input;
         let skipUserPersist = Boolean(currentOptions.skipUserMessagePersist);
         let recoveries = 0;
+        let emptyBlockedReason: string | undefined;
+        let emptyBlockedBlockers: string[] = [];
+        let deferredEmptyDenialWarnings: string[] = [];
 
         while (true) {
           const res = await this.chat.sendMessage({
             sessionId: currentSession.transcriptSessionId,
             workSessionId: currentSession.id,
             sessionCode: currentSession.code,
+            leaseToken: run.leaseToken,
             agentMode: 'work_session',
             input: turnInput,
             ...(currentOptions.displayInput && recoveries === 0
@@ -796,6 +866,9 @@ export class WorkSessionRunner {
             ...(currentOptions.injectWorkspaceContext !== undefined
               ? { injectWorkspaceContext: currentOptions.injectWorkspaceContext }
               : {}),
+            ...(currentOptions.systemPromptOverride
+              ? { systemPromptOverride: currentOptions.systemPromptOverride }
+              : {}),
             ...(currentOptions.processControl
               ? { processControl: currentOptions.processControl }
               : {}),
@@ -810,7 +883,19 @@ export class WorkSessionRunner {
 
           lastRunId = res.runId;
           lastReplyText = res.reply.content;
-          lastDenied = res.deniedPermissions;
+          if (!run.view.stream.text && res.reply.content) {
+            run.view.stream.text = res.reply.content;
+          }
+          if (!run.view.stream.thinking && res.reply.thinking) {
+            run.view.stream.thinking = res.reply.thinking;
+          }
+          if (res.deniedPermissions && res.deniedPermissions.length > 0) {
+            lastDenied = res.deniedPermissions;
+          }
+          const emptyDenialWarnings = res.warnings.filter((w) => isEmptyReplyAfterDenialWarning(w));
+          if (emptyDenialWarnings.length > 0) {
+            deferredEmptyDenialWarnings = emptyDenialWarnings;
+          }
           appendUniqueWarnings(
             run.view.stream.warnings,
             res.warnings.filter((w) => !isEmptyReplyAfterDenialWarning(w)),
@@ -832,9 +917,15 @@ export class WorkSessionRunner {
             const notes = run.view.stream.transitionNotes ?? [];
             notes.push({
               afterToolCount: run.view.stream.tools.length,
-              message: '检测到只读门禁拦截导致空回复，正在自动续跑…',
+              message: '↻ 检测到只读门禁拦截导致空回复，正在自动续跑…',
             });
             run.view.stream.transitionNotes = notes;
+            this.emit({
+              kind: 'updated',
+              workSessionId: run.workSessionId,
+              sessionCode: run.view.sessionCode,
+              view: this.snapshotView(run),
+            });
             continue;
           }
 
@@ -844,12 +935,57 @@ export class WorkSessionRunner {
             ...(res.deniedPermissions ? { deniedPermissions: res.deniedPermissions } : {}),
           });
           if (emptyCheck) {
+            const finalEmptyWarnings =
+              emptyDenialWarnings.length > 0
+                ? emptyDenialWarnings
+                : deferredEmptyDenialWarnings;
+            if (finalEmptyWarnings.length > 0) {
+              appendUniqueWarnings(run.view.stream.warnings, finalEmptyWarnings);
+            } else if ((res.deniedPermissions?.length ?? 0) > 0) {
+              appendUniqueWarnings(run.view.stream.warnings, [
+                `Empty reply after permission denial: ${emptyCheck.reason}`,
+              ]);
+            }
+            const effectiveDenied =
+              res.deniedPermissions && res.deniedPermissions.length > 0
+                ? res.deniedPermissions
+                : lastDenied;
+            const deniedSummary =
+              effectiveDenied && effectiveDenied.length > 0
+                ? formatDeniedSummary(effectiveDenied)
+                : undefined;
+            emptyBlockedReason =
+              recoveries > 0
+                ? `自动只读续跑 1 次后仍未产生回复（${deniedSummary ?? emptyCheck.reason}）`
+                : emptyCheck.reason;
+            emptyBlockedBlockers = [
+              emptyBlockedReason,
+              ...(effectiveDenied
+                ?.map((d) => d.reason)
+                .filter((r): r is string => Boolean(r)) ?? []),
+            ];
             lastOutcome = 'failed';
-            lastError = emptyCheck.reason;
+            lastError = emptyBlockedReason;
           } else {
             lastOutcome = 'completed';
           }
           break;
+        }
+
+        if (emptyBlockedReason && this.store.getWorkSessionById(run.workSessionId)) {
+          const curWs = this.store.getWorkSessionById(run.workSessionId)!;
+          if (curWs.status === 'active') {
+            currentSession = this.workSessions.transitionWorkSession(curWs.id, 'blocked', {
+              reason: emptyBlockedReason,
+              actor: 'system',
+            }).session;
+          }
+          this.checkpoints.saveCheckpoint(curWs.id, {
+            stage: 'blocked',
+            nextAction: '检查被拒权限或直接补充指令后续跑 ($session resume)',
+            contextSummary: emptyBlockedReason,
+            blockers: emptyBlockedBlockers,
+          });
         }
 
         if (lastOutcome !== 'completed' || run.followUpQueue.length === 0) {
@@ -890,14 +1026,49 @@ export class WorkSessionRunner {
           : 'error';
     if (lastError) run.view.stream.errorMessage = lastError;
 
+    if (this.closed) {
+      this.releaseLease(run);
+      if (this.activeRuns.get(run.workSessionId) === run) {
+        this.activeRuns.delete(run.workSessionId);
+      }
+      return {
+        session: currentSession,
+        outcome: lastOutcome,
+        ...(lastError ? { error: lastError } : {}),
+        durationMs,
+      };
+    }
+
     // Transition session state cleanly if still present
     let finalSession = this.store.getWorkSessionById(run.workSessionId) ?? currentSession;
-    if (this.store.getWorkSessionById(run.workSessionId)) {
+    if (this.store.getWorkSessionById(run.workSessionId) && !run.suppressedByPause) {
       if (lastOutcome === 'failed' && finalSession.status === 'active') {
         finalSession = this.workSessions.transitionWorkSession(finalSession.id, 'failed', {
           reason: lastError || 'Work session turn failed',
           actor: 'system',
         }).session;
+        if (run.view.stream.tools.length > 0 || run.view.stream.text.trim().length > 0) {
+          const startedTools = run.view.stream.tools.length;
+          const completedTools = run.view.stream.tools.filter((t) => t.status !== 'running').length;
+          const toolLabels = run.view.stream.tools
+            .slice(-6)
+            .map((t) => `${t.name}${t.title ? `(${t.title})` : ''}[${t.status}]`)
+            .join(', ');
+          const textTail = run.view.stream.text.trim().slice(-300);
+          const summaryParts = [
+            lastError ? `Error: ${lastError}` : undefined,
+            startedTools > 0
+              ? `已执行 ${startedTools} 次工具（完成 ${completedTools} 次${toolLabels ? `，最近：${toolLabels}` : ''}）`
+              : undefined,
+            textTail ? `Partial output: ${textTail}` : undefined,
+          ].filter(Boolean);
+          this.checkpoints.saveCheckpoint(finalSession.id, {
+            stage: 'failed',
+            nextAction: '检查报错并执行 $session resume 续跑',
+            contextSummary: summaryParts.join('\n'),
+            ...(lastError ? { blockers: [lastError] } : {}),
+          });
+        }
       } else if (
         lastOutcome === 'completed' &&
         finalSession.status === 'active'
@@ -919,16 +1090,17 @@ export class WorkSessionRunner {
       }
     }
 
-    // Emit persistent SessionHandoff (unless aborted/deleted/explicitly disabled)
+    // Emit persistent SessionHandoff (unless aborted/cancelled/paused/deleted/explicitly disabled)
     let handoff: SessionHandoffView | undefined;
     if (
       initialOptions.emitHandoff !== false &&
       !run.suppressedByAbort &&
       !run.suppressedByCancel &&
+      !run.suppressedByPause &&
       lastOutcome !== 'cancelled' &&
       this.store.getWorkSessionById(run.workSessionId)
     ) {
-      const gitDelivery = await this.collectGitDelivery(
+      const deliveryInfo = await this.collectGitDelivery(
         finalSession,
         lastRunId,
         run.view.stream.tools,
@@ -936,18 +1108,30 @@ export class WorkSessionRunner {
       handoff = await this.handoffs
         .recordFromBackgroundFinish({
           workSessionId: finalSession.id,
-          turnOutcome: lastOutcome === 'failed' ? 'failed' : 'completed',
+          turnOutcome:
+            finalSession.status === 'blocked'
+              ? 'completed'
+              : lastOutcome === 'failed'
+                ? 'failed'
+                : 'completed',
           ...(initialOptions.originSessionId
             ? { originSessionId: initialOptions.originSessionId }
             : {}),
           ...(lastReplyText ? { replyText: lastReplyText } : {}),
           ...(run.view.stream.text ? { partialReplyText: run.view.stream.text } : {}),
-          ...(gitDelivery ? { gitDelivery } : {}),
+          ...(deliveryInfo.touchedPaths.length > 0
+            ? { directArtifacts: deliveryInfo.touchedPaths }
+            : {}),
+          ...(deliveryInfo.gitDelivery ? { gitDelivery: deliveryInfo.gitDelivery } : {}),
           ...(lastError ? { error: lastError } : {}),
+          ...(finalSession.status === 'blocked' && lastError
+            ? { interruptedReason: lastError }
+            : {}),
           ...(lastDenied && lastDenied.length > 0 ? { deniedPermissions: lastDenied } : {}),
           durationMs,
           onDistillingStart: () => {
             (run.view as { distilling: boolean }).distilling = true;
+            run.view.stream.livenessNote = '整理人话汇报中…';
             this.emit({
               kind: 'updated',
               workSessionId: run.workSessionId,
@@ -1029,6 +1213,7 @@ export class WorkSessionRunner {
       healthInspecting: false,
       suppressedByAbort: false,
       suppressedByCancel: false,
+      suppressedByPause: false,
     };
 
     this.activeRuns.set(session.id, run);
@@ -1069,6 +1254,18 @@ export class WorkSessionRunner {
           signal: controller.signal,
         });
         directReply = res.directReply;
+        if (!run.view.stream.text && res.directReply) {
+          run.view.stream.text = res.directReply;
+        }
+        if (!run.view.stream.thinking && res.directThinking) {
+          run.view.stream.thinking = res.directThinking;
+        }
+        if (res.directUsage?.totalTokens) {
+          run.view.stream.tokens = (run.view.stream.tokens ?? 0) + res.directUsage.totalTokens;
+        }
+        if (res.directWarnings && res.directWarnings.length > 0) {
+          appendUniqueWarnings(run.view.stream.warnings, res.directWarnings);
+        }
         if (res.directError || res.failedKeys.length > 0) {
           outcome = 'failed';
           error = res.directError ?? `Failed task(s): ${res.failedKeys.join(', ')}`;
@@ -1083,9 +1280,28 @@ export class WorkSessionRunner {
       }
 
       const durationMs = Date.now() - run.view.startedAt;
+      const queuedAfterTasks = run.followUpQueue.splice(0);
+      const droppedFollowUps =
+        outcome === 'completed'
+          ? []
+          : queuedAfterTasks.map((q) => q.displayInput ?? q.input);
       run.view.stream.durationMs = durationMs;
       run.view.stream.status =
         outcome === 'completed' ? 'done' : outcome === 'cancelled' ? 'cancelled' : 'error';
+
+      if (this.closed) {
+        this.releaseLease(run);
+        if (this.activeRuns.get(session.id) === run) {
+          this.activeRuns.delete(session.id);
+        }
+        resolvePromise({
+          session,
+          outcome,
+          ...(error ? { error } : {}),
+          durationMs,
+        });
+        return;
+      }
 
       const fresh = this.store.getWorkSessionById(session.id) ?? session;
       let handoff: SessionHandoffView | undefined;
@@ -1093,17 +1309,21 @@ export class WorkSessionRunner {
         options.emitHandoff !== false &&
         !run.suppressedByAbort &&
         !run.suppressedByCancel &&
+        !run.suppressedByPause &&
         outcome !== 'cancelled' &&
         this.store.getWorkSessionById(session.id)
       ) {
-        const gitDelivery = await this.collectGitDelivery(fresh, undefined, run.view.stream.tools);
+        const deliveryInfo = await this.collectGitDelivery(fresh, undefined, run.view.stream.tools);
         handoff = await this.handoffs
           .recordFromBackgroundFinish({
             workSessionId: fresh.id,
             turnOutcome: outcome === 'failed' ? 'failed' : 'completed',
             ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
-            ...(directReply ? { directSummary: directReply } : {}),
-            ...(gitDelivery ? { gitDelivery } : {}),
+            ...(directReply ? { replyText: directReply, directSummary: directReply } : {}),
+            ...(deliveryInfo.touchedPaths.length > 0
+              ? { directArtifacts: deliveryInfo.touchedPaths }
+              : {}),
+            ...(deliveryInfo.gitDelivery ? { gitDelivery: deliveryInfo.gitDelivery } : {}),
             ...(error ? { error } : {}),
             durationMs,
           })
@@ -1121,12 +1341,24 @@ export class WorkSessionRunner {
         ...(directReply ? { summary: directReply.slice(0, 300) } : {}),
         ...(handoff ? { handoff } : {}),
         ...(error ? { error } : {}),
+        ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {}),
         durationMs,
       };
       this.emit({ kind: 'finished', event: finished });
       resolvePromise(finished);
+
+      if (
+        outcome === 'completed' &&
+        queuedAfterTasks.length > 0 &&
+        this.store.getWorkSessionById(session.id)
+      ) {
+        for (const item of queuedAfterTasks) {
+          this.dispatchTurn(item.options);
+        }
+      }
     })();
 
+    this.trackSettlingPromise(promise);
     return { session, queued: false, promise };
   }
 
@@ -1134,13 +1366,68 @@ export class WorkSessionRunner {
     readonly snapshot: SessionResumeSnapshot;
     readonly handle: WorkSessionHandle;
   } {
-    const snapshot = this.checkpoints.buildResumeSnapshot(options.sessionRef);
+    let ws = this.workSessions.getWorkSession(options.sessionRef);
+    if (ws.archivedAt) {
+      ws = this.workSessions.unarchiveWorkSession(ws.id, {
+        reason: 'Auto-unarchived on resume',
+        actor: 'user',
+      });
+    }
+
+    const existing = this.activeRuns.get(ws.id);
+    if (existing && !options.userNote?.trim()) {
+      const snapshot = this.checkpoints.buildResumeSnapshot(ws.id);
+      return {
+        snapshot,
+        handle: { session: ws, queued: false, promise: existing.promise },
+      };
+    }
+
+    const allTasks = this.store.listSessionTasks('work_session', ws.id);
+    const shouldResetFailed = options.resetFailed ?? ws.status === 'failed';
+    for (const task of allTasks) {
+      if (
+        task.status === 'in_progress' ||
+        task.status === 'waiting_approval' ||
+        (shouldResetFailed && (task.status === 'failed' || task.status === 'blocked'))
+      ) {
+        this.store.updateSessionTask(task.id, { status: 'pending', error: null });
+      }
+    }
+
+    const refreshedTasks = this.store.listSessionTasks('work_session', ws.id);
+    const executableRemaining = refreshedTasks.filter(
+      (t) =>
+        Boolean(t.key || t.objective.trim() || t.roleId || t.binding) &&
+        t.status !== 'done' &&
+        t.status !== 'skipped',
+    );
+    const snapshot = this.checkpoints.buildResumeSnapshot(ws.id);
+
+    if (executableRemaining.length > 0 && !options.userNote?.trim()) {
+      const handle = this.dispatchRunTasks({
+        sessionRef: ws.id,
+        ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+        ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
+        ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
+        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+        ...(options.emitHandoff !== undefined ? { emitHandoff: options.emitHandoff } : {}),
+      });
+      return { snapshot, handle };
+    }
+
+    const nextActionText = snapshot.checkpoint?.nextAction?.trim();
     const input = options.userNote?.trim()
-      ? `${snapshot.resumePrompt}\n\n## User Resume Instruction\n${options.userNote.trim()}`
-      : `${snapshot.resumePrompt}\n\nPlease resume from this breakpoint and continue execution.`;
+      ? `Resume ${snapshot.session.code} from breakpoint: ${options.userNote.trim()}`
+      : nextActionText
+        ? `Resume ${snapshot.session.code} from breakpoint. Next action: ${nextActionText}`
+        : `Resume ${snapshot.session.code} from breakpoint and continue execution.`;
     const handle = this.dispatchTurn({
       sessionRef: snapshot.session.id,
       input,
+      systemPromptOverride: snapshot.resumePrompt,
       displayInput: options.userNote?.trim()
         ? `Resume ${snapshot.session.code}: ${options.userNote.trim()}`
         : `Resume ${snapshot.session.code}`,
@@ -1167,10 +1454,17 @@ export class WorkSessionRunner {
     const run = this.activeRuns.get(ws.id);
     const hadRunningJob = Boolean(run);
     if (run) {
-      if (mode === 'cancel') run.suppressedByCancel = true;
+      if (mode === 'cancel') {
+        run.suppressedByCancel = true;
+      } else {
+        run.suppressedByPause = true;
+        this.activeRuns.delete(ws.id);
+        this.releaseLease(run);
+      }
       run.controller.abort(new Error(`Work session ${mode}d by user`));
       this.emit({ kind: 'cancelled', workSessionId: ws.id, sessionCode: ws.code });
     }
+    void this.bridge.closeSession(ws.transcriptSessionId).catch(() => {});
     this.delegations.cancelDelegationsForWorkSession(ws.id);
 
     const updated =
@@ -1182,6 +1476,9 @@ export class WorkSessionRunner {
         : this.sessionTasks.pauseSession(ws.id, reason ?? 'Paused by user');
     if (mode === 'cancel') {
       this.handoffs.dismissForSession(ws.id);
+      if (this.worktrees && updated.worktree?.status === 'active') {
+        void this.worktrees.autoCleanUntouchedWorktree(updated.id).catch(() => {});
+      }
     }
     return { session: updated, hadRunningJob };
   }
@@ -1191,11 +1488,25 @@ export class WorkSessionRunner {
     readonly hadRunningJob: boolean;
   } {
     const ws = this.workSessions.getWorkSession(sessionRef);
+    if (!ws.archivedAt) {
+      throw new Error(
+        `Cannot permanently delete active session '${ws.code}'. Archive it first before deleting.`,
+      );
+    }
     const run = this.activeRuns.get(ws.id);
     const hadRunningJob = Boolean(run);
     if (run) {
       run.suppressedByAbort = true;
+      this.activeRuns.delete(ws.id);
+      this.releaseLease(run);
       run.controller.abort(new Error('Aborted by user'));
+    }
+    const tasks = this.store.listSessionTasks('work_session', ws.id);
+    void this.bridge.closeSession(ws.transcriptSessionId).catch(() => {});
+    for (const task of tasks) {
+      if (task.workerSessionId) {
+        void this.bridge.closeSession(task.workerSessionId).catch(() => {});
+      }
     }
     this.delegations.cancelDelegationsForWorkSession(ws.id);
     const wt = ws.worktree;
@@ -1217,6 +1528,8 @@ export class WorkSessionRunner {
     const ws = this.workSessions.getWorkSession(sessionRef);
     if (this.activeRuns.has(ws.id)) {
       this.pauseOrCancelSession(ws.id, 'pause', 'Paused before archiving');
+    } else {
+      void this.bridge.closeSession(ws.transcriptSessionId).catch(() => {});
     }
     this.handoffs.dismissForSession(ws.id);
     const archived = this.workSessions.archiveWorkSession(ws.id, {
@@ -1287,11 +1600,22 @@ export class WorkSessionRunner {
   }
 
   async cancelAll(): Promise<void> {
+    this.closed = true;
     const runs = [...this.activeRuns.values()];
+    this.activeRuns.clear();
     for (const run of runs) {
       run.suppressedByCancel = true;
       run.controller.abort(new Error('Process shutting down'));
+      this.releaseLease(run);
     }
-    await Promise.allSettled(runs.map((r) => r.promise));
+    const pending = [...new Set<Promise<unknown>>([...runs.map((r) => r.promise), ...this.settlingPromises])];
+    if (pending.length === 0) return;
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 150);
+        timer.unref?.();
+      }),
+    ]);
   }
 }

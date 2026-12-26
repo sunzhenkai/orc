@@ -199,7 +199,7 @@ rl.on('line', (line) => {
         sessionId: params.sessionId,
         update: {
           sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: '## Summary\\nACP reply using model=' + currentModel + '\\nARTIFACTS: acp-out.txt' },
+          content: { type: 'text', text: '## Summary\\nACP reply using model=' + currentModel + '\\n\\n## Artifacts\\n- acp-out.txt' },
         },
       },
     });
@@ -232,7 +232,7 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     }
   });
 
-  it('executes heterogeneous subtasks through real HarnixBridge (native + pi + acp with set_config_option model switch)', async () => {
+  it('executes heterogeneous session tasks through real HarnixBridge (native + pi + acp with set_config_option model switch)', async () => {
     mockServer = await startMockOpenAiServer();
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orc-real-bridge-'));
     const acpScriptPath = path.join(tmpDir, 'mock-acp.mjs');
@@ -286,16 +286,17 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     const acpModels = await app.agents.listAcpModels('mock-acp', tmpDir);
     expect(acpModels.availableModels.map((m) => m.id)).toEqual(['acp-default', 'acp-pro']);
 
-    // Build a 3-subtask DAG combining native + pi + acp (with model switch to acp-pro)
-    const task = app.planner.createTask({
+    // Build a 3-task DAG combining native + pi + acp (with model switch to acp-pro)
+    const ws = app.workSessions.createWorkSession({
       domainSlug: 'work',
       title: 'Heterogeneous Real Bridge Verification',
-      problem: 'Run S1 on native, S2 on acp with model switch, S3 on pi',
+      goal: 'Run T1 on native, T2 on acp with model switch, T3 on pi',
       cwd: tmpDir,
+      useWorktree: false,
     });
 
-    app.orchestrator.addSubtask(task.code, {
-      key: 'S1',
+    app.sessionTasks.addExecutableTask(ws.code, {
+      key: 'T1',
       title: 'Native step',
       objective: 'Say hi from native',
       binding: {
@@ -305,11 +306,11 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
         permissionMode: 'readonly',
       },
     });
-    app.orchestrator.addSubtask(task.code, {
-      key: 'S2',
+    app.sessionTasks.addExecutableTask(ws.code, {
+      key: 'T2',
       title: 'ACP step with dynamic model switch',
       objective: 'Run on acp-pro',
-      dependsOn: ['S1'],
+      dependsOn: ['T1'],
       binding: {
         harnessKind: 'acp',
         acpAgentId: 'mock-acp',
@@ -317,11 +318,11 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
         permissionMode: 'readonly',
       },
     });
-    app.orchestrator.addSubtask(task.code, {
-      key: 'S3',
+    app.sessionTasks.addExecutableTask(ws.code, {
+      key: 'T3',
       title: 'Pi step',
       objective: 'Summarize on pi',
-      dependsOn: ['S2'],
+      dependsOn: ['T2'],
       binding: {
         harnessKind: 'pi',
         providerId: 'local-openai',
@@ -330,19 +331,19 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
       },
     });
 
-    const result = await app.orchestrator.runTask(task.code);
-    expect(result.task.status).toBe('completed');
-    expect(result.subtasks.every((s) => s.status === 'completed')).toBe(true);
+    const result = await app.sessionTasks.runSessionTasks(ws.code);
+    expect(result.session.status).toBe('done');
+    expect(result.tasks.every((t) => t.status === 'done')).toBe(true);
 
     // Verify native & pi actually hit the mock OpenAI SSE server with distinct models
     expect(mockServer.receivedModels).toEqual(['model-native-fast', 'model-pi-reasoner']);
 
     // Verify ACP actually switched model to acp-pro and persisted remote acpSessionId
-    const s2 = result.subtasks.find((s) => s.key === 'S2')!;
-    expect(s2.summary).toContain('model=acp-pro');
-    expect(s2.artifacts).toEqual(['acp-out.txt']);
-    const s2Session = app.chat.getSession(s2.sessionId);
-    expect(s2Session.acpSessionId).toBe('acp_ses_1');
+    const t2 = result.tasks.find((t) => t.key === 'T2')!;
+    expect(t2.summary).toContain('model=acp-pro');
+    expect(t2.artifacts).toEqual(['acp-out.txt']);
+    const t2Session = app.chat.getSession(t2.workerSessionId!);
+    expect(t2Session.acpSessionId).toBe('acp_ses_1');
   });
 
   it('forwards ACP run_command permission requests to onAskPermission in ask mode even when harnix_settings.acp.defaults.readonlyOnly is true, and blocks in readonly mode', async () => {
@@ -383,7 +384,7 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
       true,
     );
 
-    const session = app.chat.createChatSession({
+    const session = app.chat.createMainSession({
       domainSlug: 'personal',
       cwd: tmpDir,
       binding: { harnessKind: 'acp', acpAgentId: 'mock-acp' },

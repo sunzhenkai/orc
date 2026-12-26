@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { getRunnableSubtasks, validateSubtaskDag } from '../src/domain/dag.js';
+import { getRunnableSessionTasks, validateSessionTaskDag } from '../src/domain/dag.js';
 import { parseAndValidatePlan } from '../src/domain/plan-parser.js';
-import { canTransitionTask, formatBinding, parseBindingSpec, type Subtask } from '../src/domain/types.js';
+import {
+  canTransitionWorkSession,
+  formatBinding,
+  parseBindingSpec,
+  type SessionTask,
+} from '../src/domain/types.js';
 
 describe('domain/types', () => {
   it('parses and formats compact agent binding specs', () => {
@@ -23,12 +28,14 @@ describe('domain/types', () => {
     expect(formatBinding(b2)).toBe('native:openai@gpt-4o [readonly]');
   });
 
-  it('rejects invalid agent specs and checks task transitions', () => {
+  it('rejects invalid agent specs and checks work session transitions', () => {
     expect(() => parseBindingSpec('invalid-spec')).toThrow(/Invalid agent spec/);
     expect(() => parseBindingSpec('unknown:foo')).toThrow(/Invalid harness kind/);
-    expect(canTransitionTask('draft', 'planning')).toBe(true);
-    expect(canTransitionTask('draft', 'completed')).toBe(false);
-    expect(canTransitionTask('plan_ready', 'approved')).toBe(true);
+    expect(canTransitionWorkSession('active', 'waiting')).toBe(true);
+    expect(canTransitionWorkSession('failed', 'done')).toBe(false);
+    expect(canTransitionWorkSession('done', 'waiting')).toBe(false);
+    expect(canTransitionWorkSession('waiting', 'done')).toBe(true);
+    expect(canTransitionWorkSession('done', 'active')).toBe(true);
   });
 });
 
@@ -73,45 +80,46 @@ describe('domain/plan-parser', () => {
 
 describe('domain/dag', () => {
   it('produces valid topological order and detects cycles / missing refs', () => {
-    const ok = validateSubtaskDag([
-      { key: 'S1', dependsOn: [] },
-      { key: 'S2', dependsOn: ['S1'] },
-      { key: 'S3', dependsOn: ['S1'] },
-      { key: 'S4', dependsOn: ['S2', 'S3'] },
+    const ok = validateSessionTaskDag([
+      { key: 'T1', dependsOn: [] },
+      { key: 'T2', dependsOn: ['T1'] },
+      { key: 'T3', dependsOn: ['T1'] },
+      { key: 'T4', dependsOn: ['T2', 'T3'] },
     ]);
     expect(ok.valid).toBe(true);
-    expect(ok.order[0]).toBe('S1');
-    expect(ok.order[3]).toBe('S4');
+    expect(ok.order[0]).toBe('T1');
+    expect(ok.order[3]).toBe('T4');
 
-    const cycle = validateSubtaskDag([
-      { key: 'S1', dependsOn: ['S2'] },
-      { key: 'S2', dependsOn: ['S1'] },
+    const cycle = validateSessionTaskDag([
+      { key: 'T1', dependsOn: ['T2'] },
+      { key: 'T2', dependsOn: ['T1'] },
     ]);
     expect(cycle.valid).toBe(false);
     expect(cycle.errors[0]).toMatch(/Cycle detected/);
 
-    const unknown = validateSubtaskDag([{ key: 'S1', dependsOn: ['S9'] }]);
+    const unknown = validateSessionTaskDag([{ key: 'T1', dependsOn: ['T9'] }]);
     expect(unknown.valid).toBe(false);
-    expect(unknown.errors[0]).toMatch(/unknown subtask 'S9'/);
+    expect(unknown.errors[0]).toMatch(/unknown task 'T9'/);
   });
 
-  it('computes runnable subtasks based on upstream completion', () => {
-    const base: Omit<Subtask, 'id' | 'key' | 'dependsOn' | 'status'> = {
-      taskId: 't1',
+  it('computes runnable session tasks based on upstream completion', () => {
+    const base: Omit<SessionTask, 'id' | 'key' | 'dependsOn' | 'status'> = {
+      scopeType: 'work_session',
+      scopeId: 'wses_1',
+      position: 0,
       title: 'step',
       objective: 'obj',
       acceptance: 'acc',
-      sessionId: 'ses1',
       artifacts: [],
       attempts: 0,
       createdAt: '2026-12-17T00:00:00Z',
       updatedAt: '2026-12-17T00:00:00Z',
     };
-    const subtasks: Subtask[] = [
-      { ...base, id: '1', key: 'S1', dependsOn: [], status: 'completed' },
-      { ...base, id: '2', key: 'S2', dependsOn: ['S1'], status: 'pending' },
-      { ...base, id: '3', key: 'S3', dependsOn: ['S2'], status: 'pending' },
+    const tasks: SessionTask[] = [
+      { ...base, id: '1', key: 'T1', dependsOn: [], status: 'done' },
+      { ...base, id: '2', key: 'T2', dependsOn: ['T1'], status: 'pending' },
+      { ...base, id: '3', key: 'T3', dependsOn: ['T2'], status: 'pending' },
     ];
-    expect(getRunnableSubtasks(subtasks).map((s) => s.key)).toEqual(['S2']);
+    expect(getRunnableSessionTasks(tasks).map((t) => t.key)).toEqual(['T2']);
   });
 });

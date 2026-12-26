@@ -1,5 +1,17 @@
+import { execFile } from 'node:child_process';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+  extractTouchedPathsFromRunEvents,
+  extractTouchedPathsFromTools,
+  inspectGitDeliveryState,
+} from '../adapters/git/git-delivery-inspector.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
+  buildDangerousActionGuardLines,
+  buildDeliveryWrapupProtocolLines,
+  buildNonInteractiveCliDisciplineLines,
   buildWorkSessionPresetSystemDirective,
   buildWorktreePolicyLines,
   extractSuggestedSessionTitle,
@@ -18,8 +30,53 @@ import {
   type WorkSessionPreset,
 } from '../domain/types.js';
 import type { OrcApp } from '../app/orc-app.js';
+import { ReviewDisambiguationError, ReviewEmptyScopeError } from '../app/review-service.js';
 import { buildSageContextBrief } from '../app/sage-context.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
+
+const execFileAsync = promisify(execFile);
+
+async function resolveGitCommonDir(dir: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--git-common-dir'], {
+      cwd: dir,
+      timeout: 3000,
+    });
+    const raw = stdout.trim();
+    if (!raw) return undefined;
+    const resolved = path.resolve(dir, raw);
+    try {
+      return fsSync.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+async function isWithinAuthorizedReviewRepo(
+  app: OrcApp,
+  baseCwd: string,
+  targetCwd: string,
+): Promise<{ readonly allowed: boolean; readonly allowedRoot: string }> {
+  const baseInspect = await app.review.inspect({ cwd: baseCwd }).catch(() => undefined);
+  const allowedRoot = baseInspect?.gitRoot ?? path.resolve(baseCwd);
+  const rel = path.relative(allowedRoot, targetCwd);
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return { allowed: true, allowedRoot };
+  }
+  if (baseInspect?.gitRoot) {
+    const [baseCommon, targetCommon] = await Promise.all([
+      resolveGitCommonDir(baseInspect.gitRoot),
+      resolveGitCommonDir(targetCwd),
+    ]);
+    if (baseCommon && targetCommon && baseCommon === targetCommon) {
+      return { allowed: true, allowedRoot };
+    }
+  }
+  return { allowed: false, allowedRoot };
+}
 
 function resolveWorkSessionRef(
   app: OrcApp,
@@ -48,7 +105,7 @@ function buildMainCommandDeckPrompt(app: OrcApp, ctx: AgentPluginContext): strin
   const activeSessions = app.workSessions
     .listWorkSessions(ctx.domainSlug, false, { archived: 'exclude' })
     .slice(0, 8);
-  const pendingHandoffs = app.handoffs.listPending(ctx.domainSlug, 6);
+  const pendingHandoffs = app.handoffs.listUnsummarizedPending(ctx.domainSlug, 6);
 
   const lines: string[] = [
     '## Main Command Deck — Single-Active Read-Only Front Desk',
@@ -99,6 +156,11 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       ...(ws ? { session: ws } : {}),
       autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
     }),
+    ...buildNonInteractiveCliDisciplineLines(),
+    ...buildDangerousActionGuardLines(),
+    ...(!ws || (ws.policy.preset !== 'research' && ws.policy.phaseGate !== 'readonly_only')
+      ? buildDeliveryWrapupProtocolLines()
+      : []),
   ];
 
   if (ws) {
@@ -379,8 +441,14 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             try {
               const ws = resolveWorkSessionRef(app, ctx, args);
               const toStatus = parseWorkSessionStatusStrict(String(args['toStatus'] ?? ''));
+              const reason = typeof args['reason'] === 'string' ? args['reason'] : undefined;
+              if (toStatus === 'cancelled') {
+                const cancelled = app.workSessionRunner.cancelSession(ws.id, reason);
+                notifyState();
+                return { content: JSON.stringify(cancelled, null, 2), isError: false };
+              }
               const res = app.workSessions.transitionWorkSession(ws.id, toStatus, {
-                ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+                ...(reason ? { reason } : {}),
                 ...(typeof args['verificationSummary'] === 'string'
                   ? { verificationSummary: args['verificationSummary'] }
                   : {}),
@@ -452,28 +520,115 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           pluginId: 'work-sessions',
           tier: 'orchestrator_plan',
           name: 'session_complete',
-          description: 'Mark a WorkSession as done (requires verificationSummary under strict policy).',
+          description:
+            'Mark a WorkSession as done (requires verificationSummary under strict policy; blocked when touched Git repos have uncommitted/unmerged/unpushed changes unless force=true).',
           parameters: {
             type: 'object',
             properties: {
               sessionRef: { type: 'string' },
               verificationSummary: { type: 'string' },
               reason: { type: 'string' },
+              force: { type: 'boolean' },
             },
           },
-          execute(args) {
+          async execute(args) {
             try {
               const ws = resolveWorkSessionRef(app, ctx, args);
+              const force = args['force'] === true;
+              const verificationSummary =
+                typeof args['verificationSummary'] === 'string'
+                  ? args['verificationSummary']
+                  : undefined;
+              const reason = typeof args['reason'] === 'string' ? args['reason'] : undefined;
+
+              if (!force && ctx.mode !== 'main') {
+                const liveTools = app.workSessionRunner.getLiveView(ws.id)?.stream.tools ?? [];
+                const toolPaths = extractTouchedPathsFromTools(liveTools, ws.cwd);
+                const runs = app.store.listRuns({ workSessionId: ws.id });
+                const latestRun = runs[runs.length - 1];
+                const eventPaths = latestRun
+                  ? extractTouchedPathsFromRunEvents(app.store.listRunEvents(latestRun.id), ws.cwd)
+                  : [];
+                const mergedPaths = [...new Set([...toolPaths, ...eventPaths])];
+                const extraRepoRoots =
+                  ws.worktree?.status === 'active' ? [ws.worktree.worktreePath] : undefined;
+                if (mergedPaths.length > 0 || (extraRepoRoots && extraRepoRoots.length > 0)) {
+                  const gitDelivery = await inspectGitDeliveryState({
+                    cwd: ws.cwd,
+                    touchedPaths: mergedPaths,
+                    ...(extraRepoRoots ? { extraRepoRoots } : {}),
+                  }).catch(() => undefined);
+                  if (gitDelivery?.hasPendingDelivery) {
+                    const held =
+                      ws.status === 'active'
+                        ? app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+                            ...(verificationSummary ? { verificationSummary } : {}),
+                            reason:
+                              'Delivery gate: pending Git changes (uncommitted/unmerged/unpushed) require user decision before closing.',
+                            actor: 'system',
+                          }).session
+                        : ws;
+                    const latestCp = app.checkpoints.getLatest(held.id);
+                    app.checkpoints.saveCheckpoint(held.id, {
+                      stage: held.status,
+                      ...(latestCp?.confirmedIntent
+                        ? { confirmedIntent: latestCp.confirmedIntent }
+                        : {}),
+                      ...(latestCp?.criterion ? { criterion: latestCp.criterion } : {}),
+                      decisions: latestCp?.decisions ?? [],
+                      blockers: [],
+                      nextAction: `Pending Git delivery (${gitDelivery.summaryLine}). Confirm commit/merge/push/deploy with user before completing.`,
+                      contextSummary:
+                        verificationSummary ||
+                        reason ||
+                        `Verified locally; awaiting delivery disposition (${gitDelivery.summaryLine}).`,
+                    });
+                    notifyState();
+                    return {
+                      content: JSON.stringify(
+                        {
+                          ok: false,
+                          gated: true,
+                          reason: 'delivery_gate_pending_git_changes',
+                          status: held.status,
+                          sessionCode: held.code,
+                          deliverySummary: gitDelivery.summaryLine,
+                          pendingRepos: gitDelivery.repos
+                            .filter((r) => r.pendingItems.length > 0)
+                            .map((r) => ({
+                              repo: r.repoName,
+                              path: r.displayRoot,
+                              branch: r.branch,
+                              isWorktree: r.isWorktree,
+                              dirtyCount: r.dirtyCount,
+                              untrackedCount: r.untrackedCount,
+                              unmergedCount: r.unmergedCount,
+                              aheadCount: r.aheadCount,
+                              pendingItems: r.pendingItems,
+                            })),
+                          gitDelivery,
+                          guidance:
+                            'Local edits are still uncommitted, unmerged, or unpushed. Keep the session in waiting, audit all remaining wrap-up steps once read-only, and present ONE complete end-to-end delivery option (- [1] (推荐) covering commit → merge → rebuild/worktree cleanup → secret-scan & push) plus narrower fallbacks (- [2] ...). Only pass force=true if the user explicitly asked to close without committing/pushing, OR if this session’s own commits are already delivered and the only remaining ahead commit belongs to an unrelated concurrent session (state that reason explicitly).',
+                          message:
+                            'Blocked premature session_complete: touched Git repo(s) still have uncommitted/unmerged/unpushed changes. Hold in waiting and ask the user whether to commit/merge/push, or pass force=true if the user explicitly approved leaving them pending.',
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: false,
+                    };
+                  }
+                }
+              }
+
               const completed = app.workSessions.completeWorkSession(ws.id, {
-                ...(typeof args['verificationSummary'] === 'string'
-                  ? { verificationSummary: args['verificationSummary'] }
-                  : {}),
-                ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+                ...(verificationSummary ? { verificationSummary } : {}),
+                ...(reason ? { reason } : {}),
                 actor: ctx.mode === 'main' ? 'user' : 'agent',
               });
               app.handoffs.dismissForSession(completed.id);
               notifyState();
-              return { content: JSON.stringify(completed, null, 2), isError: false };
+              return { content: JSON.stringify({ ok: true, ...completed }, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }
@@ -518,11 +673,13 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           execute(args) {
             try {
               const ws = resolveWorkSessionRef(app, ctx, args);
-              const res = app.workSessionRunner.pauseOrCancelSession(
-                ws.id,
-                'pause',
-                typeof args['reason'] === 'string' ? args['reason'] : undefined,
-              );
+              const reason = typeof args['reason'] === 'string' ? args['reason'] : undefined;
+              if (ctx.sessionId === ws.transcriptSessionId) {
+                const paused = app.sessionTasks.pauseSession(ws.id, reason ?? 'Paused by agent');
+                notifyState();
+                return { content: JSON.stringify({ session: paused, hadRunningJob: false }, null, 2), isError: false };
+              }
+              const res = app.workSessionRunner.pauseOrCancelSession(ws.id, 'pause', reason);
               notifyState();
               return { content: JSON.stringify(res, null, 2), isError: false };
             } catch (err) {
@@ -906,7 +1063,10 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               knowledgeCorrected: { type: 'array', items: { type: 'string' } },
               lessonsLearned: { type: 'array', items: { type: 'string' } },
               followUps: { type: 'array' },
+              replaceFollowUps: { type: 'boolean' },
               externalSyncNotes: { type: 'array', items: { type: 'string' } },
+              resolveFromSessionRef: { type: 'string' },
+              resolveFollowUpIds: { type: 'array', items: { type: 'string' } },
             },
           },
           execute(args) {
@@ -934,10 +1094,29 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                       >,
                     }
                   : {}),
+                ...(typeof args['replaceFollowUps'] === 'boolean'
+                  ? { replaceFollowUps: args['replaceFollowUps'] }
+                  : {}),
                 ...(Array.isArray(args['externalSyncNotes'])
                   ? { externalSyncNotes: args['externalSyncNotes'].map(String) }
                   : {}),
               });
+              if (
+                typeof args['resolveFromSessionRef'] === 'string' &&
+                args['resolveFromSessionRef'].trim() &&
+                Array.isArray(args['resolveFollowUpIds']) &&
+                args['resolveFollowUpIds'].length > 0
+              ) {
+                const priorWs = app.workSessions.resolveWorkSessionOrThrow(
+                  args['resolveFromSessionRef'].trim(),
+                  { domainSlug: ctx.domainSlug, archived: 'all' },
+                );
+                app.store.resolveSessionWrapupFollowUps(
+                  priorWs.id,
+                  args['resolveFollowUpIds'].map(String),
+                  { status: 'resolved', linkedSessionCode: ws.code },
+                );
+              }
               notifyState();
               return { content: JSON.stringify(rec, null, 2), isError: false };
             } catch (err) {
@@ -1095,6 +1274,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 parentSessionId: ctx.sessionId,
                 ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
                 permissionMode: 'readonly',
+                ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 signal: execCtx.signal,
               });
               return { content: res.content, isError: false };
@@ -1126,6 +1306,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 cwd: ctx.cwd,
                 parentSessionId: ctx.sessionId,
                 ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 ...(typeof args['preset'] === 'string' ? { preset: args['preset'] } : {}),
                 signal: execCtx.signal,
               });
@@ -1164,14 +1345,55 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           },
           async execute(args) {
             try {
-              const targetCwd =
+              const rawCwd =
                 typeof args['cwd'] === 'string' && args['cwd'].trim()
                   ? args['cwd'].trim()
-                  : ctx.cwd;
+                  : undefined;
+              const targetCwd = rawCwd ? path.resolve(ctx.cwd, rawCwd) : ctx.cwd;
+              if (rawCwd) {
+                const boundary = await isWithinAuthorizedReviewRepo(app, ctx.cwd, targetCwd);
+                if (!boundary.allowed) {
+                  return {
+                    content: `Requested review cwd '${targetCwd}' is outside the authorized Git repository (${boundary.allowedRoot}).`,
+                    isError: true,
+                  };
+                }
+              }
               const prefs = app.review.getPreferences();
-              const inspection = await app.review.inspect({ cwd: targetCwd });
+              let gitPayload: Record<string, unknown> | null = null;
+              let inspection: Awaited<ReturnType<typeof app.review.inspect>> | undefined;
+              let gitNote: string | undefined;
+              try {
+                inspection = await app.review.inspect({ cwd: targetCwd });
+                gitPayload = {
+                  repoName: inspection.repoName,
+                  gitRoot: inspection.gitRoot,
+                  branch: inspection.branch,
+                  defaultBranch: inspection.defaultBranch,
+                  dirty: inspection.dirty,
+                  dirtyCount: inspection.dirtyPaths.length,
+                  aheadOfDefault: inspection.aheadOfDefault,
+                  recommendation: inspection.recommendation,
+                  reason: inspection.reason,
+                };
+              } catch (inspectErr) {
+                gitNote = inspectErr instanceof Error ? inspectErr.message : String(inspectErr);
+              }
               return {
-                content: JSON.stringify({ preferences: prefs, inspection }, null, 2),
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    preferences: {
+                      defaultEngine: prefs.defaultEngine ?? 'builtin',
+                      saveByDefault: prefs.saveByDefault,
+                    },
+                    git: gitPayload,
+                    ...(inspection ? { inspection } : {}),
+                    ...(gitNote ? { gitNote } : {}),
+                  },
+                  null,
+                  2,
+                ),
                 isError: false,
               };
             } catch (err) {
@@ -1188,26 +1410,106 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             type: 'object',
             properties: {
               cwd: { type: 'string' },
+              mode: { type: 'string', enum: ['uncommitted', 'default-branch', 'commit', 'range'] },
+              commit: { type: 'string' },
+              fromRef: { type: 'string' },
+              toRef: { type: 'string' },
+              contextNote: { type: 'string' },
               focus: { type: 'string' },
               engine: { type: 'string', enum: ['builtin', 'acp'] },
+              save: { type: 'boolean' },
             },
           },
           async execute(args, execCtx) {
             try {
+              const rawCwd =
+                typeof args['cwd'] === 'string' && args['cwd'].trim()
+                  ? args['cwd'].trim()
+                  : undefined;
+              const targetCwd = rawCwd ? path.resolve(ctx.cwd, rawCwd) : ctx.cwd;
+              if (rawCwd) {
+                const boundary = await isWithinAuthorizedReviewRepo(app, ctx.cwd, targetCwd);
+                if (!boundary.allowed) {
+                  return {
+                    content: `Requested review cwd '${targetCwd}' is outside the authorized Git repository (${boundary.allowedRoot}).`,
+                    isError: true,
+                  };
+                }
+              }
+              const contextNote =
+                typeof args['contextNote'] === 'string' && args['contextNote'].trim()
+                  ? args['contextNote'].trim()
+                  : typeof args['focus'] === 'string' && args['focus'].trim()
+                    ? args['focus'].trim()
+                    : undefined;
               const res = await app.review.runReview({
                 domainSlug: ctx.domainSlug,
-                cwd:
-                  typeof args['cwd'] === 'string' && args['cwd'].trim()
-                    ? args['cwd'].trim()
-                    : ctx.cwd,
-                ...(typeof args['focus'] === 'string' ? { focus: args['focus'] } : {}),
+                cwd: targetCwd,
+                ...(args['mode'] === 'uncommitted' ||
+                args['mode'] === 'default-branch' ||
+                args['mode'] === 'commit' ||
+                args['mode'] === 'range'
+                  ? { mode: args['mode'] }
+                  : {}),
+                ...(typeof args['commit'] === 'string' ? { commit: args['commit'] } : {}),
+                ...(typeof args['fromRef'] === 'string' ? { fromRef: args['fromRef'] } : {}),
+                ...(typeof args['toRef'] === 'string' ? { toRef: args['toRef'] } : {}),
+                ...(contextNote ? { contextNote } : {}),
                 ...(args['engine'] === 'builtin' || args['engine'] === 'acp'
                   ? { engine: args['engine'] }
                   : {}),
+                ...(typeof args['save'] === 'boolean' ? { save: args['save'] } : {}),
                 signal: execCtx.signal,
               });
-              return { content: res.rawOutput || res.message, isError: res.status === 'error' };
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: res.status !== 'error',
+                    status: res.status,
+                    engine: res.engine,
+                    agentRef: res.agentRef,
+                    model: res.model,
+                    counts: res.summary.counts,
+                    filesReviewed: res.summary.filesReviewed,
+                    findings: res.findings,
+                    warnings: res.warnings,
+                    message: res.message,
+                    ...(res.savedFiles ? { savedFiles: res.savedFiles } : {}),
+                  },
+                  null,
+                  2,
+                ),
+                isError: res.status === 'error',
+              };
             } catch (err) {
+              if (err instanceof ReviewEmptyScopeError) {
+                return {
+                  content: JSON.stringify(
+                    { ok: false, reason: 'nothing_to_review', message: err.message },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+              if (err instanceof ReviewDisambiguationError) {
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: false,
+                      reason: 'scope_ambiguous',
+                      message: err.message,
+                      dirtyCount: err.inspection.dirtyPaths.length,
+                      aheadOfDefault: err.inspection.aheadOfDefault,
+                      branch: err.inspection.branch,
+                      defaultBranch: err.inspection.defaultBranch,
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }
           },
@@ -1280,6 +1582,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   parentSessionId: ctx.sessionId,
                   ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
                   permissionMode: ctx.permissionMode,
+                  ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 });
                 notifyState();
                 return { content: JSON.stringify(bg, null, 2), isError: false };
@@ -1290,6 +1593,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 parentSessionId: ctx.sessionId,
                 ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
                 permissionMode: ctx.permissionMode,
+                ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 signal: execCtx.signal,
                 ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
               });

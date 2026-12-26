@@ -7,7 +7,7 @@ import { HarnixBridge, type ExecuteAgentRequest } from '../src/adapters/harnix/b
 import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import {
   assessTaskHealthHeuristic,
   ORC_HEALTH_OBSERVER_MARKER,
@@ -18,11 +18,11 @@ import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js'
 import { StatusLineComponent } from '../src/cli/tui/components/status-line.js';
 import { TaskSidebarComponent } from '../src/cli/tui/components/task-sidebar.js';
 import {
-  formatTaskStatusBadge,
-  formatTaskStatusIcon,
-  resolveTaskVisualState,
+  formatWorkSessionStatusBadge,
+  formatWorkSessionStatusIcon,
+  resolveWorkSessionVisualState,
 } from '../src/cli/tui/task-status-icons.js';
-import { createOrchestratorPlugin } from '../src/plugins/orchestrator-plugin.js';
+import { createWorkSessionsPlugin } from '../src/plugins/work-sessions-plugin.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -214,14 +214,14 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     expect(k1).toContain('"idleTimeoutAction":"abort"');
 
     await realBridge.closeAll();
-    app.close();
+    await app.close();
   });
 
-  it('runs readonly TaskHealthObserver on suspected_stuck, avoids false positives on working verdict, renders orange alerts on stuck verdict without killing the task, enforces cooldown, exposes telemetry in orch_check_tasks, and auto-clears on resumed activity', async () => {
+  it('runs readonly TaskHealthObserver on suspected_stuck, avoids false positives on working verdict, renders orange alerts on stuck verdict without killing the session, enforces cooldown, exposes live status in session_list, and auto-clears on resumed activity', async () => {
     const homeDir = await makeTempDir('orc-s31-obs-');
     const workDir = await makeTempDir('orc-s31-work-');
     const taskGate = new Deferred<void>();
-    let emitTaskEvent: ((event: HarnessEvent) => Promise<void>) | undefined;
+    let emitSessionEvent: ((event: HarnessEvent) => Promise<void>) | undefined;
     let observerCallCount = 0;
     let nextObserverVerdict: 'working' | 'stuck' = 'working';
     const observerRequests: ExecuteAgentRequest[] = [];
@@ -252,16 +252,15 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
       if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
         return {
           text: JSON.stringify({
-            headline: '任务顺利完成',
+            headline: '工作会话顺利完成',
             conclusion: '恢复活动后完成全部构建。',
-            keyChanges: ['修复完成'],
-            verification: 'tests passed',
+            outputs: ['修复完成'],
             nextStep: '可验收',
           }),
         };
       }
 
-      emitTaskEvent = async (event: HarnessEvent) => {
+      emitSessionEvent = async (event: HarnessEvent) => {
         await req.onEvent?.(event);
       };
       await req.onEvent?.({
@@ -295,25 +294,25 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     const domain = app.domains.create({
       slug: 'obs-demo',
       name: 'Observer Demo',
-      rootPath: workDir,
+      defaultCwd: workDir,
     });
-    const task = app.planner.createTask({
+    const ws = app.workSessions.createWorkSession({
       domainSlug: domain.slug,
-      title: '观察者健康检查测试任务',
-      problem: '验证观察优先告警与自动恢复',
+      title: '观察者健康检查测试会话',
+      goal: '验证观察优先告警与自动恢复',
       cwd: workDir,
     });
 
-    const started = app.backgroundTasks.dispatchTaskTurn({
-      taskRef: task.id,
+    const started = app.workSessionRunner.dispatchTurn({
+      sessionRef: ws.id,
       input: '执行全量验证',
     });
-    expect(started.queuedFollowUp).toBe(false);
-    await waitFor(() => Boolean(emitTaskEvent));
+    expect(started.queued).toBe(false);
+    await waitFor(() => Boolean(emitSessionEvent));
 
     // Phase 1: suspected_stuck arrives, observer judges 'working' -> NO false positive warning
     nextObserverVerdict = 'working';
-    await emitTaskEvent!({
+    await emitSessionEvent!({
       type: 'agent.liveness',
       runId: 'run_obs_1',
       timestamp: new Date().toISOString(),
@@ -329,7 +328,7 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
       },
     });
     await waitFor(() => observerCallCount === 1);
-    await waitFor(() => app.backgroundTasks.getLiveView(task.id)?.healthAssessment?.verdict === 'working');
+    await waitFor(() => app.workSessionRunner.getLiveView(ws.id)?.healthAssessment?.verdict === 'working');
 
     const workingReq = observerRequests[0]!;
     expect(workingReq.binding.harnessKind).toBe('native');
@@ -337,16 +336,16 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     expect(workingReq.reasoningEffort).toBe('low');
     expect(workingReq.history).toEqual([]);
 
-    const viewAfterWorking = app.backgroundTasks.getLiveView(task.id)!;
+    const viewAfterWorking = app.workSessionRunner.getLiveView(ws.id)!;
     expect(viewAfterWorking.suspectedStuck).toBe(false);
-    expect(app.backgroundTasks.getSuspectedStuckCount()).toBe(0);
+    expect(app.workSessionRunner.listRunningViews().filter((v) => v.suspectedStuck)).toHaveLength(0);
     expect(viewAfterWorking.stream.livenessNote).toContain('观察正常');
-    expect(app.backgroundTasks.isTaskRunning(task.id)).toBe(true);
+    expect(app.workSessionRunner.isRunning(ws.id)).toBe(true);
 
     // Phase 2: Wait out short test cooldown, emit suspected_stuck -> observer judges 'stuck'
     await new Promise((r) => setTimeout(r, 150));
     nextObserverVerdict = 'stuck';
-    await emitTaskEvent!({
+    await emitSessionEvent!({
       type: 'agent.liveness',
       runId: 'run_obs_1',
       timestamp: new Date().toISOString(),
@@ -363,19 +362,19 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
       },
     });
     await waitFor(() => observerCallCount === 2);
-    await waitFor(() => app.backgroundTasks.getLiveView(task.id)?.suspectedStuck === true);
+    await waitFor(() => app.workSessionRunner.getLiveView(ws.id)?.suspectedStuck === true);
 
-    const viewAfterStuck = app.backgroundTasks.getLiveView(task.id)!;
+    const viewAfterStuck = app.workSessionRunner.getLiveView(ws.id)!;
     expect(viewAfterStuck.suspectedStuck).toBe(true);
     expect(viewAfterStuck.healthAssessment?.verdict).toBe('stuck');
     expect(viewAfterStuck.healthAssessment?.source).toBe('llm');
-    expect(app.backgroundTasks.getSuspectedStuckCount()).toBe(1);
-    // Crucial: task is NEVER killed automatically!
-    expect(app.backgroundTasks.isTaskRunning(task.id)).toBe(true);
-    expect(app.store.getTaskById(task.id)?.status).toBe('running');
+    expect(app.workSessionRunner.listRunningViews().filter((v) => v.suspectedStuck)).toHaveLength(1);
+    // Crucial: session is NEVER killed automatically!
+    expect(app.workSessionRunner.isRunning(ws.id)).toBe(true);
+    expect(app.store.getWorkSessionById(ws.id)?.status).toBe('active');
 
     // Emit another suspected_stuck immediately within cooldown -> must NOT re-invoke observer LLM
-    await emitTaskEvent!({
+    await emitSessionEvent!({
       type: 'agent.liveness',
       runId: 'run_obs_1',
       timestamp: new Date().toISOString(),
@@ -393,49 +392,49 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     await new Promise((r) => setTimeout(r, 30));
     expect(observerCallCount).toBe(2);
 
-    // Verify visual status icons & priority (waiting_approval > suspected_stuck > waiting_slot > live_running)
-    expect(resolveTaskVisualState('running', { suspectedStuck: true })).toBe('suspected_stuck');
+    // Verify visual status icons & priority (waiting_approval > suspected_stuck > live_running)
+    expect(resolveWorkSessionVisualState('active', { suspectedStuck: true })).toBe('suspected_stuck');
     expect(
-      resolveTaskVisualState('running', { waitingApproval: true, suspectedStuck: true }),
+      resolveWorkSessionVisualState('active', { waitingApproval: true, suspectedStuck: true }),
     ).toBe('waiting_approval');
-    expect(
-      resolveTaskVisualState('running', { suspectedStuck: true, waitingSlot: true }),
-    ).toBe('suspected_stuck');
-    expect(stripAnsi(formatTaskStatusIcon('suspected_stuck', 0))).toBe('⠋');
-    expect(stripAnsi(formatTaskStatusIcon('suspected_stuck', 1))).toBe('⠙');
-    expect(stripAnsi(formatTaskStatusBadge('suspected_stuck', 0))).toBe('⠋ stuck?');
+    expect(stripAnsi(formatWorkSessionStatusIcon('suspected_stuck', 0))).toBe('⠋');
+    expect(stripAnsi(formatWorkSessionStatusIcon('suspected_stuck', 1))).toBe('⠙');
+    expect(stripAnsi(formatWorkSessionStatusBadge('suspected_stuck', 0))).toBe(`⠋ ${t('tui.badge.stuck')}`);
 
     // Verify TUI components render orange ⚠ alerts consistently
     const liveMap = new Map([
       [
-        task.id,
+        ws.id,
         {
           startedAt: viewAfterStuck.startedAt,
-          activeToolName: viewAfterStuck.activeToolName,
+          ...(viewAfterStuck.activeToolName ? { activeToolName: viewAfterStuck.activeToolName } : {}),
           waitingApproval: false,
           suspectedStuck: true,
-          stuckReason: viewAfterStuck.healthAssessment?.reason,
-          livenessNote: viewAfterStuck.stream.livenessNote,
+          ...(viewAfterStuck.healthAssessment?.reason
+            ? { stuckReason: viewAfterStuck.healthAssessment.reason }
+            : {}),
+          ...(viewAfterStuck.stream.livenessNote
+            ? { livenessNote: viewAfterStuck.stream.livenessNote }
+            : {}),
           queuedCount: 0,
-          source: 'background' as const,
         },
       ],
     ]);
     const sidebar = new TaskSidebarComponent(
       {
         domainSlug: domain.slug,
-        tasks: [
+        sessions: [
           {
-            task: app.store.getTaskById(task.id)!,
-            completedSubtasks: 0,
-            totalSubtasks: 0,
+            session: app.store.getWorkSessionById(ws.id)!,
+            completedTasks: 0,
+            totalTasks: 0,
             isActive: true,
           },
         ],
-        activeTaskId: task.id,
+        activeWorkSessionId: ws.id,
         currentPermissionMode: 'ask',
         busy: false,
-        liveByTaskId: liveMap,
+        liveByWorkSessionId: liveMap,
       },
       () => {},
       () => {},
@@ -448,82 +447,75 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     const statusLine = new StatusLineComponent({
       sidebarEnabled: true,
       sidebarFocused: false,
-      hasActiveTask: true,
-      openTaskCount: 1,
-      totalTaskCount: 1,
+      hasActiveWorkSession: true,
+      openSessionCount: 1,
+      totalSessionCount: 1,
       busy: false,
       backgroundRunningCount: 1,
       suspectedStuckCount: 1,
     });
     const statusRendered = stripAnsi(statusLine.render(130).join('\n'));
-    expect(statusRendered).toContain('⚠ 1 stuck?');
+    expect(statusRendered).toContain(t('tui.status.stuckCount', { count: 1 }));
 
     const feed = new MessageFeedComponent();
     feed.attachBackgroundLiveView(viewAfterStuck, 'task');
     const feedRendered = stripAnsi(feed.render(100).join('\n'));
     expect(feedRendered).toContain('⚠');
     expect(feedRendered).toContain('进程静默无子进程');
-    expect(feedRendered).toContain('按 p 暂停');
+    expect(feedRendered).toContain(t('tui.feed.stuckActionHint', { note: '进程静默无子进程' }).split('·')[1]!.trim().slice(0, 4));
 
-    // Verify orch_check_tasks exposes live telemetry & healthAssessment
-    const plugin = createOrchestratorPlugin(app);
+    // Verify work-sessions plugin exposes running session telemetry
+    const plugin = createWorkSessionsPlugin(app);
     const pluginCtx = {
       domainSlug: domain.slug,
       domainId: domain.id,
-      sessionId: task.orchestratorSessionId,
-      mode: 'orchestrator' as const,
+      sessionId: ws.transcriptSessionId,
+      mode: 'work_session' as const,
       cwd: workDir,
       permissionMode: 'readonly' as const,
-      activeTaskId: task.id,
+      outputMode: 'standard' as const,
+      workSessionId: ws.id,
+      sessionCode: ws.code,
     };
-    const checkTool = plugin.createTools!(pluginCtx).find((t) => t.name === 'orch_check_tasks')!;
-    const checkRaw = await checkTool.execute(
-      { taskRefs: [task.code] },
+    const listTool = plugin.createTools!(pluginCtx).find((tool) => tool.name === 'session_list')!;
+    const listRaw = await listTool.execute(
+      { query: ws.code },
       {
-        sessionId: task.orchestratorSessionId,
-        cwd: workDir,
+        runId: 'r_list_obs',
+        sessionId: ws.transcriptSessionId,
+        signal: new AbortController().signal,
       },
     );
-    const checkPayload = JSON.parse(checkRaw.content) as {
-      ok: boolean;
-      suspectedStuckCount: number;
-      tasks: Array<{
-        code: string;
-        suspectedStuck?: boolean;
-        silentMs?: number;
-        elapsedMs?: number;
-        toolCount?: number;
-        recentTools?: Array<{ name: string }>;
-        liveness?: { status: string };
-        healthAssessment?: { verdict: string; reason: string };
-      }>;
-    };
-    expect(checkPayload.ok).toBe(true);
-    expect(checkPayload.suspectedStuckCount).toBe(1);
-    expect(checkPayload.tasks[0]?.suspectedStuck).toBe(true);
-    expect(checkPayload.tasks[0]?.toolCount).toBe(1);
-    expect(checkPayload.tasks[0]?.recentTools?.[0]?.name).toBe('run_command');
-    expect(checkPayload.tasks[0]?.liveness?.status).toBe('suspected_stuck');
-    expect(checkPayload.tasks[0]?.healthAssessment?.verdict).toBe('stuck');
+    const listPayload = JSON.parse(listRaw.content) as Array<{
+      code: string;
+      running: boolean;
+      status: string;
+    }>;
+    expect(listPayload).toHaveLength(1);
+    expect(listPayload[0]?.code).toBe(ws.code);
+    expect(listPayload[0]?.running).toBe(true);
+    expect(viewAfterStuck.stream.tools).toHaveLength(1);
+    expect(viewAfterStuck.stream.tools[0]?.name).toBe('run_command');
+    expect(viewAfterStuck.lastLiveness?.status).toBe('suspected_stuck');
 
     // Phase 3: Resumed activity automatically clears suspected_stuck warning without manual reset
-    await emitTaskEvent!({
+    await emitSessionEvent!({
       type: 'text.delta',
       runId: 'run_obs_1',
       timestamp: new Date().toISOString(),
       text: '已恢复输出，测试通过。',
     });
-    const viewAfterResume = app.backgroundTasks.getLiveView(task.id)!;
+    const viewAfterResume = app.workSessionRunner.getLiveView(ws.id)!;
     expect(viewAfterResume.suspectedStuck).toBe(false);
     expect(Boolean(viewAfterResume.stream.suspectedStuck)).toBe(false);
     expect(viewAfterResume.stream.livenessNote).toBeUndefined();
-    expect(app.backgroundTasks.getSuspectedStuckCount()).toBe(0);
+    expect(app.workSessionRunner.listRunningViews().filter((v) => v.suspectedStuck)).toHaveLength(0);
 
-    // Finish task cleanly
+    // Finish session cleanly
     taskGate.resolve();
-    await app.backgroundTasks.waitForTasks([task.code]);
-    expect(app.store.getTaskById(task.id)?.status).toBe('verifying');
-    app.close();
+    await app.workSessionRunner.waitForSessions([ws.code]);
+    expect(app.store.getWorkSessionById(ws.id)?.status).toBe('waiting');
+    await app.close();
   });
 
   it('falls back deterministically to heuristic assessment when no active LLM provider is available', async () => {
@@ -532,9 +524,9 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     const domain = app.domains.resolve();
 
     const base: Omit<TaskHealthSnapshot, 'liveness'> = {
-      taskId: 'tsk_h',
-      taskCode: 'H-1',
-      taskTitle: 'Heuristic test',
+      workSessionId: 'wses_h',
+      sessionCode: 'S-1',
+      sessionTitle: 'Heuristic test',
       cwd: homeDir,
       domainId: domain.id,
       startedAt: Date.now() - 250_000,
@@ -592,7 +584,7 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     });
     expect(stuck.verdict).toBe('stuck');
     expect(stuck.source).toBe('heuristic');
-    app.close();
+    await app.close();
   });
 
   it('persists acpSessionId immediately on agent.session_bound, retains interrupted tool/text progress on failure or cancel, and avoids spurious progress messages on 0-tool instant errors', async () => {
@@ -701,7 +693,7 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     const domain = app.domains.create({
       slug: 'rec-demo',
       name: 'Recovery Demo',
-      rootPath: workDir,
+      defaultCwd: workDir,
       defaultBinding: {
         harnessKind: 'acp',
         acpAgentId: 'codex',
@@ -709,99 +701,99 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
     });
 
     // Case A: Early session_bound + tool/text progress before failure
-    const taskA = app.planner.createTask({
+    const wsA = app.workSessions.createWorkSession({
       domainSlug: domain.slug,
-      title: '长任务中断恢复验证',
-      problem: '验证早落库 acpSessionId 与进度留痕',
+      title: '长会话中断恢复验证',
+      goal: '验证早落库 acpSessionId 与进度留痕',
       cwd: workDir,
     });
-    app.backgroundTasks.dispatchTaskTurn({
-      taskRef: taskA.id,
+    app.workSessionRunner.dispatchTurn({
+      sessionRef: wsA.id,
       input: '修复并跑全量测试',
     });
 
     // Verify acpSessionId is persisted IMMEDIATELY while the turn is still in flight!
     await boundReady.promise;
     await waitFor(
-      () => app.store.getSession(taskA.orchestratorSessionId)?.acpSessionId === 'acp_sess_early_42',
+      () => app.store.getSession(wsA.transcriptSessionId)?.acpSessionId === 'acp_sess_early_42',
     );
-    expect(app.store.getSession(taskA.orchestratorSessionId)?.acpSessionId).toBe(
+    expect(app.store.getSession(wsA.transcriptSessionId)?.acpSessionId).toBe(
       'acp_sess_early_42',
     );
 
     continueFailure.resolve();
-    await app.backgroundTasks.waitForTasks([taskA.code]);
+    await app.workSessionRunner.waitForSessions([wsA.code]);
 
-    expect(app.store.getTaskById(taskA.id)?.status).toBe('failed');
-    expect(app.store.getSession(taskA.orchestratorSessionId)?.acpSessionId).toBe(
+    expect(app.store.getWorkSessionById(wsA.id)?.status).toBe('failed');
+    expect(app.store.getSession(wsA.transcriptSessionId)?.acpSessionId).toBe(
       'acp_sess_early_42',
     );
 
-    const messagesA = app.store.listMessages(taskA.orchestratorSessionId);
+    const messagesA = app.store.listMessages(wsA.transcriptSessionId);
     const partialMsgA = messagesA.find((m) => m.role === 'assistant' && m.content.includes('[中断前进度'));
     expect(partialMsgA).toBeDefined();
     expect(partialMsgA!.content).toContain('已修改前两处并启动全量验证');
     expect(partialMsgA!.content).toContain('已执行 2 次工具');
 
-    const chkA = app.store.getLatestTaskCheckpoint(taskA.id);
+    const chkA = app.store.getLatestSessionCheckpoint(wsA.id);
     expect(chkA?.contextSummary).toContain('已执行 2 次工具');
 
-    const handoffA = app.handoffs.listPending(domain.slug).find((h) => h.taskId === taskA.id);
+    const handoffA = app.handoffs.listPending(domain.slug).find((h) => h.workSessionId === wsA.id);
     expect(handoffA).toBeDefined();
     expect(handoffA!.summaryMarkdown).toContain('中断前进度');
     expect(handoffA!.summaryMarkdown).toContain('已保留原 ACP 会话');
 
-    const packetA = app.handoffs.buildTaskResultPacket(taskA.id) as {
-      task: { hasSavedAcpSession?: boolean };
+    const packetA = app.handoffs.buildSessionResultPacket(wsA.id) as {
+      session: { hasSavedAcpSession?: boolean };
       latestRun?: { status: string; progressSummary?: string };
     };
-    expect(packetA.task.hasSavedAcpSession).toBe(true);
+    expect(packetA.session.hasSavedAcpSession).toBe(true);
     expect(packetA.latestRun?.status).toBe('failed');
     expect(packetA.latestRun?.progressSummary).toContain('已执行 2 次工具');
 
     // Case B: Manual cancel after tool progress -> run recorded as 'cancelled' + progress retained
     scenario = 'cancel_with_progress';
-    const taskB = app.planner.createTask({
+    const wsB = app.workSessions.createWorkSession({
       domainSlug: domain.slug,
       title: '手动取消进度留痕验证',
-      problem: '验证手动取消留痕',
+      goal: '验证手动取消留痕',
       cwd: workDir,
     });
-    app.backgroundTasks.dispatchTaskTurn({
-      taskRef: taskB.id,
+    app.workSessionRunner.dispatchTurn({
+      sessionRef: wsB.id,
       input: '执行修改后手动取消',
     });
     await cancelReady.promise;
-    expect(app.backgroundTasks.cancelTask(taskB.id).wasRunning).toBe(true);
-    await waitFor(() => !app.backgroundTasks.isTaskRunning(taskB.id));
+    expect(app.workSessionRunner.pauseOrCancelSession(wsB.id, 'cancel').hadRunningJob).toBe(true);
+    await waitFor(() => !app.workSessionRunner.isRunning(wsB.id));
 
-    expect(app.store.getSession(taskB.orchestratorSessionId)?.acpSessionId).toBe(
+    expect(app.store.getSession(wsB.transcriptSessionId)?.acpSessionId).toBe(
       'acp_sess_cancel_77',
     );
-    const runsB = app.store.listRuns({ taskId: taskB.id, limit: 5 });
+    const runsB = app.store.listRuns({ workSessionId: wsB.id, limit: 5 });
     expect(runsB[0]?.status).toBe('cancelled');
-    const messagesB = app.store.listMessages(taskB.orchestratorSessionId);
+    const messagesB = app.store.listMessages(wsB.transcriptSessionId);
     const partialMsgB = messagesB.find((m) => m.role === 'assistant' && m.content.includes('[中断前进度'));
     expect(partialMsgB).toBeDefined();
     expect(partialMsgB!.content).toContain('edit_file');
 
     // Case C: 0-tool, 0-text instant error -> NO spurious [中断前进度] message
     scenario = 'instant_error';
-    const taskC = app.planner.createTask({
+    const wsC = app.workSessions.createWorkSession({
       domainSlug: domain.slug,
       title: '瞬时报错无冗余进度验证',
-      problem: '验证零进度不写假进度',
+      goal: '验证零进度不写假进度',
       cwd: workDir,
     });
-    app.backgroundTasks.dispatchTaskTurn({
-      taskRef: taskC.id,
+    app.workSessionRunner.dispatchTurn({
+      sessionRef: wsC.id,
       input: '立刻失败的请求',
     });
-    await app.backgroundTasks.waitForTasks([taskC.code]);
+    await app.workSessionRunner.waitForSessions([wsC.code]);
 
-    const messagesC = app.store.listMessages(taskC.orchestratorSessionId);
+    const messagesC = app.store.listMessages(wsC.transcriptSessionId);
     expect(messagesC.some((m) => m.role === 'assistant')).toBe(false);
 
-    app.close();
+    await app.close();
   });
 });

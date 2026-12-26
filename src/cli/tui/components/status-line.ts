@@ -244,13 +244,13 @@ export class StatusLineComponent implements Component {
       },
       {
         id: 'expand',
-        priority: 6,
+        priority: 8,
         full: keyHint('Ctrl+O', t('tui.status.expand')),
         compact: keyHint('^O', t('tui.status.expandCompact')),
       },
       {
         id: 'preset',
-        priority: 8,
+        priority: 7,
         full: keyHint('Shift+Tab', t('tui.status.preset')),
         compact: keyHint('S-Tab', t('tui.status.preset')),
       },

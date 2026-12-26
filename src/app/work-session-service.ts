@@ -147,6 +147,7 @@ export class WorkSessionService {
 
     const presetResolved = options.preset
       ? resolvePresetLaunchConfig(options.preset, {
+          style: defaultStyle,
           ...(options.policy ? { policy: options.policy } : {}),
           ...(options.routeReason ? { routeReason: options.routeReason } : {}),
         })

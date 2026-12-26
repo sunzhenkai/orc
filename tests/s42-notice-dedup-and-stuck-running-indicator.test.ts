@@ -3,24 +3,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { TUI, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
-import type {
-  AgentExecutionPort,
-  ExecuteAgentRequest,
-  ExecuteAgentResponse,
-} from '../src/adapters/harnix/bridge.js';
+import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { ComposerDockComponent } from '../src/cli/tui/components/composer-dock.js';
 import { LaunchDeckComponent } from '../src/cli/tui/components/launch-deck.js';
 import { MissionStripComponent } from '../src/cli/tui/components/mission-strip.js';
-import { TaskSidebarComponent, type TaskSidebarLiveMeta } from '../src/cli/tui/components/task-sidebar.js';
 import {
-  formatTaskStatusBadge,
-  formatTaskStatusIcon,
+  TaskSidebarComponent,
+  type SessionSidebarLiveMeta,
+} from '../src/cli/tui/components/task-sidebar.js';
+import {
+  formatWorkSessionStatusBadge,
+  formatWorkSessionStatusIcon,
   getSpinnerFrame,
 } from '../src/cli/tui/task-status-icons.js';
-import type { Task } from '../src/domain/types.js';
+import type { WorkSession } from '../src/domain/types.js';
+import { FakeBridge } from './helpers/fake-bridge.js';
 
 const ANSI_STUCK_ORANGE = '\x1b[38;2;251;146;60m';
 const ANSI_RUNNING_GREEN = '\x1b[38;2;74;222;128m';
@@ -38,32 +38,6 @@ afterEach(async () => {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
-
-class FakeBridge implements AgentExecutionPort {
-  constructor(
-    private readonly handler: (
-      req: ExecuteAgentRequest,
-    ) => Promise<{ text: string; thinking?: string }> | { text: string; thinking?: string } = async (
-      req,
-    ) => ({ text: `reply: ${req.input}` }),
-  ) {}
-
-  async execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
-    const out = await this.handler(request);
-    return {
-      result: {
-        text: out.text,
-        thinking: out.thinking ?? '',
-        toolCalls: [],
-        usage: { inputTokens: 16, outputTokens: 16, totalTokens: 32 },
-      },
-      warnings: [],
-    };
-  }
-
-  async closeSession(): Promise<void> {}
-  async closeAll(): Promise<void> {}
-}
 
 class MemoryTerminal implements Terminal {
   columns: number;
@@ -161,24 +135,23 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   });
 }
 
-function makeFakeTask(overrides: Partial<Task>): Task {
+function makeFakeWorkSession(overrides: Partial<WorkSession>): WorkSession {
   const now = new Date().toISOString();
   return {
-    id: 't_1',
+    id: 'ws_1',
     domainId: 'dom_1',
-    code: 'P-2',
+    code: 'S-2',
     title: '看下 adx-service !554 评论',
-    problem: 'Investigate MR !554',
+    goal: 'Investigate MR !554',
     cwd: '/tmp',
-    status: 'running',
-    tier: 'simple',
+    status: 'active',
     policy: {
-      planMode: 'none',
-      executionMode: 'direct',
-      reviewMode: 'quick',
+      style: 'orchestrator',
       phaseGate: 'none',
+      verificationMode: 'quick',
     },
-    orchestratorSessionId: 'ses_1',
+    autoCreated: false,
+    transcriptSessionId: 'ses_1',
     createdAt: now,
     updatedAt: now,
     ...overrides,
@@ -186,7 +159,7 @@ function makeFakeTask(overrides: Partial<Task>): Task {
 }
 
 describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicators', () => {
-  it('never stacks duplicate Entered task / Returned to main session notices across repeated task↔main round-trips, and keeps Entered task above live background stream', async () => {
+  it('never stacks duplicate Entered session / Returned to Main notices across repeated session↔main round-trips, and keeps Entered session above live background stream', async () => {
     const dir = await makeTempDir('orc-s42-nav-dedup-');
     const bgGate = new Deferred<string>();
     let bgStarted = false;
@@ -222,41 +195,43 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('$task bg 看下 adx-service !554 :: 检查 MR !554');
+        await ctrl.handleSubmit('$main style orchestrator');
+        await ctrl.handleSubmit('$bg 看下 adx-service !554 :: 检查 MR !554');
         await waitFor(() => bgStarted);
-        await waitFor(() => app.backgroundTasks.getLiveView(app.planner.getTask('P-1').id)?.suspectedStuck === true);
+        await waitFor(
+          () => app.workSessionRunner.getLiveView(app.workSessions.getWorkSession('S-1').id)?.suspectedStuck === true,
+        );
 
-        // Bounce between P-1 and Main Session 4 times (plus re-selecting P-1 while already inside P-1)
+        // Bounce between S-1 and Main Session 4 times (plus re-selecting S-1 while already inside S-1)
         for (let round = 0; round < 4; round += 1) {
-          await ctrl.handleSubmit('$task use P-1');
-          // Re-selecting the same active task must be a no-op for notices
-          await ctrl.handleSubmit('$task use P-1');
+          await ctrl.handleSubmit('$session use S-1');
+          // Re-selecting the same active work session must be a no-op for notices
+          await ctrl.handleSubmit('$session use S-1');
 
-          const taskPlain = feedText(ctrl);
-          const enteredMatches = taskPlain.match(/Entered task P-1:/gu) ?? [];
-          expect(enteredMatches, `round ${round} task feed:\n${taskPlain}`).toHaveLength(1);
+          const sessionPlain = feedText(ctrl);
+          const enteredMatches = sessionPlain.match(/Entered session S-1:/gu) ?? [];
+          expect(enteredMatches, `round ${round} session feed:\n${sessionPlain}`).toHaveLength(1);
 
-          // Entered task banner must stay ABOVE the attached live stream, never below it
-          const enteredIdx = taskPlain.indexOf('Entered task P-1:');
-          const streamIdx = taskPlain.indexOf('已触发 L1 stage helm tag');
+          // Entered session banner must stay ABOVE the attached live stream, never below it
+          const enteredIdx = sessionPlain.indexOf('Entered session S-1:');
+          const streamIdx = sessionPlain.indexOf('已触发 L1 stage helm tag');
           expect(enteredIdx).toBeGreaterThan(-1);
           expect(streamIdx).toBeGreaterThan(enteredIdx);
 
           if (round === 0) {
-            // Live suspected_stuck task must keep an animated spinner across real 120ms ticks
+            // Live suspected_stuck session must keep an animated spinner across real 120ms ticks
             const initialSidebar = stripAnsi(ctrl.taskSidebar.render(56, 16).join('\n'));
             const initialStrip = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
             const stuckTagEscaped = t('tui.mission.stuckTag').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-            const stripRe = new RegExp(`┃ ([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1 \\[simple\\] ${stuckTagEscaped}`, 'u');
-            const sbMatch = initialSidebar.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1/u);
+            const stripRe = new RegExp(`┃ ([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) S-1 \\[OR\\](?: \\[orch\\])? ${stuckTagEscaped}`, 'u');
+            const sbMatch = initialSidebar.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) S-1/u);
             const stripMatch = initialStrip.match(stripRe);
             expect(sbMatch, initialSidebar).not.toBeNull();
             expect(stripMatch, initialStrip).not.toBeNull();
             await waitFor(() => {
               const nextSidebar = stripAnsi(ctrl.taskSidebar.render(56, 16).join('\n'));
               const nextStrip = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
-              const nextSb = nextSidebar.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1/u);
+              const nextSb = nextSidebar.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) S-1/u);
               const nextSt = nextStrip.match(stripRe);
               return Boolean(
                 nextSb && nextSb[1] !== sbMatch![1] && nextSt && nextSt[1] !== stripMatch![1],
@@ -266,31 +241,31 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
 
           // Press Ctrl+X back to Main Session
           term.sendInput('\x18');
-          expect(ctrl.getActiveTask()).toBeUndefined();
+          expect(ctrl.getActiveWorkSession()).toBeUndefined();
           const mainPlain = feedText(ctrl);
           const returnedMatches =
-            mainPlain.match(/Returned to Orchestrator main session \(Ctrl\+X\)\./gu) ?? [];
+            mainPlain.match(/Returned to Main session \(Ctrl\+X\)\./gu) ?? [];
           expect(returnedMatches, `round ${round} main feed:\n${mainPlain}`).toHaveLength(1);
         }
 
-        // Calling `$task resume P-1` repeatedly while already running must not pile up notices
-        await ctrl.handleSubmit('$task resume P-1');
-        await ctrl.handleSubmit('$task resume P-1');
+        // Calling `$session resume S-1` repeatedly while already running must not pile up notices
+        await ctrl.handleSubmit('$session resume S-1');
+        await ctrl.handleSubmit('$session resume S-1');
         const afterResumePlain = feedText(ctrl);
-        expect(afterResumePlain.match(/Attached to running P-1:/gu) ?? []).toHaveLength(1);
-        expect(afterResumePlain.match(/Entered task P-1:/gu) ?? []).toHaveLength(0);
-        expect(afterResumePlain.indexOf('Attached to running P-1:')).toBeLessThan(
+        expect(afterResumePlain.match(/Attached to running S-1:/gu) ?? []).toHaveLength(1);
+        expect(afterResumePlain.match(/Entered session S-1:/gu) ?? []).toHaveLength(0);
+        expect(afterResumePlain.indexOf('Attached to running S-1:')).toBeLessThan(
           afterResumePlain.indexOf('已触发 L1 stage helm tag'),
         );
 
         // Return to Main: main feed still has single Returned notice (no attach-only spam mirrored)
         term.sendInput('\x18');
         const finalMain = feedText(ctrl);
-        expect(finalMain.match(/Returned to Orchestrator main session \(Ctrl\+X\)\./gu) ?? []).toHaveLength(1);
-        expect(finalMain).not.toContain('Attached to running P-1:');
+        expect(finalMain.match(/Returned to Main session \(Ctrl\+X\)\./gu) ?? []).toHaveLength(1);
+        expect(finalMain).not.toContain('Attached to running S-1:');
 
         bgGate.resolve('部署完成');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
       } finally {
         ctrl.stop();
       }
@@ -299,7 +274,7 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
     }
   });
 
-  it('coalesces repeated mode switches, preference toggles, and identical transient hints without dropping distinct messages', async () => {
+  it('coalesces repeated style switches, preference toggles, and identical transient hints without dropping distinct messages', async () => {
     const dir = await makeTempDir('orc-s42-general-dedup-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
@@ -313,17 +288,17 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
       try {
         void ctrl.run();
 
-        // 1. Repeated mode switches between Chat and Orchestrator leave at most 1 notice per session
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('$switch chat');
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('$switch orchestrator');
+        // 1. Repeated default session style switches coalesce cleanly to at most 1 notice
+        await ctrl.handleSubmit('$main style orchestrator');
+        await ctrl.handleSubmit('$main style sage');
+        await ctrl.handleSubmit('$main style orchestrator');
+        await ctrl.handleSubmit('$main style orchestrator');
         const orchPlain = feedText(ctrl);
-        expect(orchPlain.match(/Switched mode → Orchestrator/gu) ?? []).toHaveLength(1);
+        expect(orchPlain.match(/Default WorkSession style → Orchestrator/gu) ?? []).toHaveLength(1);
 
-        await ctrl.handleSubmit('$switch chat');
-        const chatPlain = feedText(ctrl);
-        expect(chatPlain.match(/Switched mode → Chat/gu) ?? []).toHaveLength(1);
+        await ctrl.handleSubmit('$main style sage');
+        const sagePlain = feedText(ctrl);
+        expect(sagePlain.match(/Default WorkSession style → Sage/gu) ?? []).toHaveLength(1);
 
         // 2. Consecutive preference toggles coalesce to the latest effective value
         await ctrl.handleSubmit('$permission ask');
@@ -366,18 +341,18 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
   it('keeps an animated running indicator while coloring suspected_stuck orange across TaskSidebar, MissionStrip, ComposerDock, and static LaunchDeck', async () => {
     await withColorEnv(() => {
       // 1. Unified icons: suspected_stuck animates across spinner frames in warning orange (not static ⚠)
-      const icon0 = formatTaskStatusIcon('suspected_stuck', 0);
-      const icon1 = formatTaskStatusIcon('suspected_stuck', 1);
+      const icon0 = formatWorkSessionStatusIcon('suspected_stuck', 0);
+      const icon1 = formatWorkSessionStatusIcon('suspected_stuck', 1);
       expect(icon0).toContain(ANSI_STUCK_ORANGE);
       expect(icon0).not.toContain(ANSI_RUNNING_GREEN);
       expect(stripAnsi(icon0)).toBe(getSpinnerFrame(0));
       expect(stripAnsi(icon1)).toBe(getSpinnerFrame(1));
       expect(stripAnsi(icon0)).not.toBe(stripAnsi(icon1));
-      expect(formatTaskStatusBadge('suspected_stuck', 2)).toContain(ANSI_STUCK_ORANGE);
-      expect(stripAnsi(formatTaskStatusBadge('suspected_stuck', 2))).toBe(`${getSpinnerFrame(2)} stuck?`);
+      expect(formatWorkSessionStatusBadge('suspected_stuck', 2)).toContain(ANSI_STUCK_ORANGE);
+      expect(stripAnsi(formatWorkSessionStatusBadge('suspected_stuck', 2))).toBe(`${getSpinnerFrame(2)} stuck?`);
 
-      const task = makeFakeTask({});
-      const liveMeta: TaskSidebarLiveMeta = {
+      const session = makeFakeWorkSession({});
+      const liveMeta: SessionSidebarLiveMeta = {
         startedAt: Date.now() - 125_000,
         activeToolName: 'run_command',
         waitingApproval: false,
@@ -388,16 +363,16 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
         source: 'background',
       };
 
-      // 2. TaskSidebar: row animates with orange spinner, colors code/title orange, and detail keeps running duration
-      const liveMap = new Map<string, TaskSidebarLiveMeta>([[task.id, liveMeta]]);
+      // 2. TaskSidebar: row animates with orange spinner, colors code orange, and keeps running duration without green leak
+      const liveMap = new Map<string, SessionSidebarLiveMeta>([[session.id, liveMeta]]);
       const sidebar = new TaskSidebarComponent(
         {
           domainSlug: 'personal',
-          tasks: [{ task, completedSubtasks: 0, totalSubtasks: 0, isActive: true }],
-          activeTaskId: task.id,
+          sessions: [{ session, completedTasks: 0, totalTasks: 0, isActive: true }],
+          activeWorkSessionId: session.id,
           currentPermissionMode: 'ask',
           busy: false,
-          liveByTaskId: liveMap,
+          liveByWorkSessionId: liveMap,
           spinnerTick: 0,
         },
         () => {},
@@ -405,29 +380,30 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
       );
       const sbFrame0Raw = sidebar.render(64, 12).join('\n');
       const sbFrame0 = stripAnsi(sbFrame0Raw);
-      expect(sbFrame0).toContain(`${getSpinnerFrame(0)} P-2`);
-      expect(sbFrame0).toContain(t('tui.sidebar.stuckDetail', { prefix: 'bg', dur: '2m', reason: '' }).split('· p')[0]!.trim());
+      expect(sbFrame0).toContain(`${getSpinnerFrame(0)} S-2`);
+      expect(sbFrame0).toContain('2m');
       expect(sbFrame0Raw).toContain(`${ANSI_STUCK_ORANGE}${getSpinnerFrame(0)}`);
-      expect(sbFrame0Raw).toContain(`${ANSI_STUCK_ORANGE}P-2`);
+      expect(sbFrame0Raw).toContain(`${ANSI_STUCK_ORANGE}S-2`);
+      expect(sbFrame0Raw).not.toContain(ANSI_RUNNING_GREEN);
 
       sidebar.update({
         domainSlug: 'personal',
-        tasks: [{ task, completedSubtasks: 0, totalSubtasks: 0, isActive: true }],
-        activeTaskId: task.id,
+        sessions: [{ session, completedTasks: 0, totalTasks: 0, isActive: true }],
+        activeWorkSessionId: session.id,
         currentPermissionMode: 'ask',
         busy: false,
-        liveByTaskId: liveMap,
+        liveByWorkSessionId: liveMap,
         spinnerTick: 3,
       });
       const sbFrame3 = stripAnsi(sidebar.render(64, 12).join('\n'));
-      expect(sbFrame3).toContain(`${getSpinnerFrame(3)} P-2`);
+      expect(sbFrame3).toContain(`${getSpinnerFrame(3)} S-2`);
 
-      // 3. MissionStrip: orange left bar + orange spinning icon + ⚠ 疑似卡死 + running duration hint
+      // 3. MissionStrip: orange left bar + orange spinning icon + ⚠ stuck? + running duration hint
       const strip = new MissionStripComponent({
-        task,
-        subtasks: [],
-        runningSinceBySubtaskKey: new Map(),
-        activeToolBySubtaskKey: new Map(),
+        session,
+        tasks: [],
+        runningSinceByTaskKey: new Map(),
+        activeToolByTaskKey: new Map(),
         liveMeta,
         spinnerTick: 4,
       });
@@ -435,16 +411,16 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
       const stripPlain = stripAnsi(stripRaw);
       expect(stripRaw).toContain(`${ANSI_STUCK_ORANGE}┃`);
       expect(stripRaw).toContain(`${ANSI_STUCK_ORANGE}${getSpinnerFrame(4)}`);
-      expect(stripPlain).toContain(`┃ ${getSpinnerFrame(4)} P-2 [simple] ${t('tui.mission.stuckTag')}`);
+      expect(stripPlain).toContain(`┃ ${getSpinnerFrame(4)} S-2 [OR] [orch] ${t('tui.mission.stuckTag')}`);
       expect(stripPlain).toContain(t('tui.mission.stuckHint', { prefix: 'bg', dur: '2m', reason: '' }).split(')')[0]!);
 
       // 4. ComposerDock: orange animated spinner + orange stuck label (never green while suspected_stuck)
       const mockTui = new TUI(new MemoryTerminal(120, 30));
       const composer = new ComposerDockComponent(mockTui, {
         mode: 'task',
-        hasActiveTask: true,
+        hasActiveWorkSession: true,
         domainSlug: 'personal',
-        contextLabel: 'P-2',
+        contextLabel: 'S-2',
         agentLabel: 'acp:antigravity',
         reasoningEffort: 'medium',
         permissionMode: 'ask',
@@ -458,11 +434,11 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
         suspectedStuckCount: 1,
         activeTaskBackgroundStartedAt: liveMeta.startedAt,
         activeTaskSuspectedStuck: true,
-        activeTaskBackgroundLabel: '⚠ P-2 stuck?',
+        activeTaskBackgroundLabel: '⚠ S-2 stuck?',
       });
       const compFrame0Raw = composer.render(120).join('\n');
       expect(compFrame0Raw).toContain(`${ANSI_STUCK_ORANGE}${getSpinnerFrame(0)}`);
-      expect(compFrame0Raw).toContain(`${ANSI_STUCK_ORANGE}⚠ P-2 stuck?`);
+      expect(compFrame0Raw).toContain(`${ANSI_STUCK_ORANGE}⚠ S-2 stuck?`);
       composer.tickSpinner();
       const compFrame1Raw = composer.render(120).join('\n');
       expect(compFrame1Raw).toContain(`${ANSI_STUCK_ORANGE}${getSpinnerFrame(1)}`);
@@ -477,18 +453,17 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
         updatedAt: now,
       };
       const deck = new LaunchDeckComponent({
-        version: '0.1.0',
+        version: '0.2.0',
         activeDomain: fakeDomain,
         domains: [fakeDomain],
-        conversationMode: 'orchestrator',
+        defaultSessionStyle: 'orchestrator',
         activeAgentLabel: 'acp:antigravity',
-        tasks: [task],
-        recentSessions: [],
-        liveByTaskId: liveMap,
+        sessions: [session],
+        liveByWorkSessionId: liveMap,
       });
       const deckRaw = deck.render(110).join('\n');
       const deckPlain = stripAnsi(deckRaw);
-      expect(deckPlain).toContain('▶ stuck?');
+      expect(deckPlain).toContain(`▶ ${t('tui.badge.stuck')}`);
       expect(deckPlain).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
       expect(deckRaw).toContain(`${ANSI_STUCK_ORANGE}▶`);
     });

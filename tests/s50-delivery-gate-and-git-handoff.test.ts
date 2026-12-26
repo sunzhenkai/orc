@@ -12,12 +12,12 @@ import {
 } from '../src/adapters/git/git-delivery-inspector.js';
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import {
   buildDeliveryWrapupProtocolLines,
-  buildTaskPresetSystemDirective,
+  buildWorkSessionPresetSystemDirective,
   resolvePresetLaunchConfig,
-} from '../src/domain/task-presets.js';
+} from '../src/domain/work-session-presets.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const execFileAsync = promisify(execFile);
@@ -82,18 +82,21 @@ afterEach(async () => {
 });
 
 describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship Completion Discipline', () => {
-  it('instructs $ship preset not to close via orch_complete_task while uncommitted/unmerged/undeployed changes remain', () => {
+  it('instructs $ship preset not to close via session_complete while uncommitted/unmerged/undeployed changes remain', () => {
     const ship = resolvePresetLaunchConfig('ship');
-    const directive = buildTaskPresetSystemDirective({
-      code: 'P-29',
-      status: 'running',
+    const directive = buildWorkSessionPresetSystemDirective({
+      code: 'S-29',
+      status: 'active',
       policy: ship.policy,
     });
     expect(directive).toBeDefined();
-    expect(directive).toContain('Delivery completion boundary');
-    expect(directive).toContain('uncommitted, unmerged, unpushed');
-    expect(directive).toContain('do NOT call `orch_complete_task`');
-    expect(directive).toContain('verifying');
+    expect(directive).toContain('Delivery Wrap-up Protocol');
+    expect(directive).toContain('uncommitted/unmerged/unpushed');
+    expect(directive).toContain('session_complete');
+    const protocol = buildDeliveryWrapupProtocolLines().join('\n');
+    expect(protocol).toContain('uncommitted, unmerged, unpushed');
+    expect(protocol).toContain('do **NOT** call `session_complete`');
+    expect(protocol).toContain('waiting');
   });
 
   it('extracts touched file paths from mutating tool calls and ignores readonly tools', () => {
@@ -222,7 +225,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
     expect(wtLabels).toEqual(['合入主分支并推送', '仅本地合入主分支']);
   });
 
-  it('gates premature orch_complete_task in $ship when touched Git repo is dirty and injects real Git status + quick actions into handoff', async () => {
+  it('gates premature session_complete in $ship when touched Git repo is dirty and injects real Git status + quick actions into handoff', async () => {
     const orcHome = await makeTempDir('orc-s50-home-');
     const workspaceDir = await makeTempDir('orc-s50-ws-');
     const { repoDir } = await initRepoWithBareRemote(workspaceDir, 'demo-app');
@@ -246,7 +249,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
         };
       }
 
-      // Main background turn: edits a file in nested git repo, tries calling orch_complete_task,
+      // Background turn: edits a file in nested git repo, tries calling session_complete,
       // and writes a reply that omits git commit/push/deploy status (the exact P-29 failure mode).
       await fs.writeFile(editedFile, '# updated by P-29 repro\n', 'utf8');
       await req.onEvent?.({
@@ -271,7 +274,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
         content: 'ok',
       });
 
-      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'orch_complete_task');
+      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'session_complete');
       expect(completeTool).toBeDefined();
       const toolOut = await completeTool!.execute(
         { verificationSummary: '70/70 tests passed, build passed.' },
@@ -295,35 +298,35 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
       seedProvider(app);
       app.updateUiPreferences({ permissionMode: 'auto' });
 
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      const handle = app.workSessionRunner.dispatchTurn({
         preset: 'ship',
         title: 'demo-app : 笔记/日记 支持文档内搜索',
-        problem: 'demo-app : 笔记/日记 支持文档内搜索',
+        goal: 'demo-app : 笔记/日记 支持文档内搜索',
         input: 'demo-app : 笔记/日记 支持文档内搜索',
         cwd: workspaceDir,
       });
 
       const finished = await handle.promise;
 
-      // 1. orch_complete_task must have gated and held the task in verifying (NOT completed)
+      // 1. session_complete must have gated and held the session in waiting (NOT done)
       expect(gateResultJson?.['ok']).toBe(false);
       expect(gateResultJson?.['gated']).toBe(true);
       expect(gateResultJson?.['reason']).toBe('delivery_gate_pending_git_changes');
-      expect(gateResultJson?.['status']).toBe('verifying');
-      expect(finished.status).toBe('verifying');
+      expect(gateResultJson?.['status']).toBe('waiting');
+      expect(finished.session.status).toBe('waiting');
 
       // 2. Summarizer prompt received real Git delivery facts
       expect(summarizerInput).toContain('工作区 Git 交付现状（系统实测');
       expect(summarizerInput).toContain('未提交');
 
-      // 3. Handoff is awaiting_action (NOT completed), includes real artifacts, real git status, and commit/push actions
-      const handoff = app.handoffs.getLatestForTask(finished.id);
+      // 3. Handoff is awaiting_action (NOT done), includes real artifacts, real git status, and commit/push actions
+      const handoff = app.handoffs.getLatestForSession(finished.session.id);
       expect(handoff).toBeDefined();
       expect(handoff!.outcome).toBe('awaiting_action');
       expect(handoff!.artifacts.some((a) => a.endsWith('README.md'))).toBe(true);
       expect(handoff!.summaryMarkdown).toContain('Git 交付状态（实测）');
       expect(handoff!.summaryMarkdown).toContain('未提交');
-      const replyLabels = handoff!.quickActions
+      const replyLabels = (handoff!.quickActions ?? [])
         .filter((a) => a.kind === 'reply')
         .map((a) => a.label);
       expect(replyLabels).toContain('提交并推送改动');
@@ -333,7 +336,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
     }
   });
 
-  it('allows orch_complete_task when changes are committed+pushed cleanly or when force=true is explicitly passed', async () => {
+  it('allows session_complete when changes are committed+pushed cleanly or when force=true is explicitly passed', async () => {
     const orcHome = await makeTempDir('orc-s50-pass-home-');
     const workspaceDir = await makeTempDir('orc-s50-pass-ws-');
     const { repoDir } = await initRepoWithBareRemote(workspaceDir, 'app');
@@ -373,7 +376,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
         await git(repoDir, ['push', 'origin', 'main']);
       }
 
-      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'orch_complete_task');
+      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'session_complete');
       const res = await completeTool!.execute(
         {
           verificationSummary: 'all verified',
@@ -391,27 +394,27 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
       app.updateUiPreferences({ permissionMode: 'auto' });
 
       // Case A: Committed and pushed cleanly -> completes without gating
-      const cleanTask = await app.backgroundTasks.dispatchTaskTurn({
+      const cleanEvent = await app.workSessionRunner.dispatchTurn({
         preset: 'ship',
         title: 'Clean synced delivery',
-        problem: 'Clean synced delivery',
+        goal: 'Clean synced delivery',
         input: 'Clean synced delivery',
         cwd: workspaceDir,
       }).promise;
       expect(lastToolResult?.['ok']).toBe(true);
-      expect(cleanTask.status).toBe('completed');
+      expect(cleanEvent.session.status).toBe('done');
 
       // Case B: Uncommitted changes, but explicit force=true -> bypasses gate
       forceMode = true;
-      const forcedTask = await app.backgroundTasks.dispatchTaskTurn({
+      const forcedEvent = await app.workSessionRunner.dispatchTurn({
         preset: 'ship',
         title: 'User-approved local-only close',
-        problem: 'User-approved local-only close',
+        goal: 'User-approved local-only close',
         input: 'User-approved local-only close',
         cwd: workspaceDir,
       }).promise;
       expect(lastToolResult?.['ok']).toBe(true);
-      expect(forcedTask.status).toBe('completed');
+      expect(forcedEvent.session.status).toBe('done');
     } finally {
       app.close();
     }
@@ -421,7 +424,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
     const orcHome = await makeTempDir('orc-s50-heur-home-');
     const workspaceDir = await makeTempDir('orc-s50-heur-ws-');
     const { repoDir } = await initRepoWithBareRemote(workspaceDir, 'orc');
-    const wtDir = path.join(workspaceDir, 'worktrees', 'P-99', 'orc');
+    const wtDir = path.join(workspaceDir, 'worktrees', 'S-99', 'orc');
     await fs.mkdir(path.dirname(wtDir), { recursive: true });
     await git(repoDir, ['worktree', 'add', '-b', 'fix/demo-wt', wtDir, 'main']);
     const wtFile = path.join(wtDir, 'README.md');
@@ -452,22 +455,22 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
       seedProvider(app);
       app.updateUiPreferences({ permissionMode: 'auto' });
 
-      const finished = await app.backgroundTasks.dispatchTaskTurn({
+      const finished = await app.workSessionRunner.dispatchTurn({
         preset: 'ship',
         title: '修 README',
-        problem: '修 README',
+        goal: '修 README',
         input: '修 README',
         cwd: workspaceDir,
       }).promise;
 
       expect(summarizerCalled).toBe(false);
-      expect(finished.status).toBe('verifying');
-      const handoff = app.handoffs.getLatestForTask(finished.id);
+      expect(finished.session.status).toBe('waiting');
+      const handoff = app.handoffs.getLatestForSession(finished.session.id);
       expect(handoff).toBeDefined();
       expect(handoff!.summarySource).toBe('heuristic');
       expect(handoff!.summaryMarkdown).toContain('Git 交付状态（实测）');
       expect(handoff!.summaryMarkdown).toContain('worktree');
-      const heurLabels = handoff!.quickActions
+      const heurLabels = (handoff!.quickActions ?? [])
         .filter((a) => a.kind === 'reply')
         .map((a) => a.label);
       expect(heurLabels).toContain('提交、合入并推送');
@@ -572,20 +575,20 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
     expect(leafDeleted.repos[0]!.dirtyCount).toBe(1);
   });
 
-  it('injects the slim single-round Delivery Wrap-up Protocol into Orchestrator and mutating presets, exempts $research, and adds concurrent-task guardrails to summarizer & gate guidance', async () => {
+  it('injects the slim single-round Delivery Wrap-up Protocol into WorkSessions and mutating presets, exempts $research, and adds concurrent-session guardrails to summarizer & gate guidance', async () => {
     const protocolText = buildDeliveryWrapupProtocolLines().join('\n');
     expect(protocolText).toContain('Delivery Wrap-up Protocol');
     expect(protocolText).toContain('Audit once read-only before asking');
     expect(protocolText).toContain('Bundle the full routine chain into ONE explicit choice');
-    expect(protocolText).toContain('Concurrent-task isolation');
+    expect(protocolText).toContain('Concurrent-session isolation');
     // Must stay self-contained and never leak personal external skill coupling
     expect(protocolText).not.toMatch(/session-wrap|taskrail|way2better/iu);
 
     // Mutating presets reference the single-round protocol
     for (const preset of ['ship', 'fix', 'shape', 'epic'] as const) {
       const cfg = resolvePresetLaunchConfig(preset);
-      const directive = buildTaskPresetSystemDirective(
-        { code: 'P-40', status: 'running', policy: cfg.policy },
+      const directive = buildWorkSessionPresetSystemDirective(
+        { code: 'S-40', status: 'active', policy: cfg.policy },
         { hasApprovedPlan: true },
       );
       expect(directive).toContain('Delivery Wrap-up Protocol');
@@ -630,7 +633,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
         toolName: 'edit_file',
         input: { Path: editedFile },
       });
-      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'orch_complete_task');
+      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'session_complete');
       const res = await completeTool!.execute({ verificationSummary: 'tests pass' }, { signal: req.signal });
       gateGuidance = String((JSON.parse(res.content) as Record<string, unknown>)['guidance'] ?? '');
       // Long reply to trigger LLM summarizer
@@ -644,28 +647,28 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
       seedProvider(app);
       app.updateUiPreferences({ permissionMode: 'auto' });
 
-      await app.backgroundTasks.dispatchTaskTurn({
+      await app.workSessionRunner.dispatchTurn({
         preset: 'research',
         title: '只读调研',
-        problem: '只读调研',
+        goal: '只读调研',
         input: '只读调研一下架构',
         cwd: workspaceDir,
       }).promise;
 
-      await app.backgroundTasks.dispatchTaskTurn({
+      await app.workSessionRunner.dispatchTurn({
         preset: 'fix',
         title: '修复交付流程',
-        problem: '修复交付流程',
+        goal: '修复交付流程',
         input: '修复交付流程',
         cwd: workspaceDir,
       }).promise;
 
       expect(capturedPrompts.get('research')).not.toContain('Delivery Wrap-up Protocol');
       expect(capturedPrompts.get('fix')).toContain('Delivery Wrap-up Protocol');
-      expect(capturedPrompts.get('fix')).toContain('Concurrent-task isolation');
+      expect(capturedPrompts.get('fix')).toContain('Concurrent-session isolation');
       expect(gateGuidance).toContain('ONE complete end-to-end delivery option');
-      expect(gateGuidance).toContain('unrelated concurrent task');
-      expect(summarizerSystemPrompt).toContain('其他并发任务合入的无关提交');
+      expect(gateGuidance).toMatch(/unrelated concurrent (?:task|session)/u);
+      expect(summarizerSystemPrompt).toMatch(/其他并发(?:任务|会话)合入的无关提交/u);
       expect(summarizerSystemPrompt).toContain('保留完整收尾项为 recommended: true');
     } finally {
       app.close();

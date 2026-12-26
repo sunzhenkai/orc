@@ -474,7 +474,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       );
 
       // 1. Native harness: receives AGENTS.md + <available_skills> in system message and <activated_skill> in user message
-      const nativeSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
+      const nativeSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: projectDir });
       const nativeRes = await app.chat.sendMessage({
         sessionId: nativeSession.id,
         input: '/code-audit inspect src/index.ts',
@@ -497,7 +497,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(storedNativeMsgs[0]?.content).not.toContain('AUDIT_SKILL_INSTRUCTIONS_V1');
 
       // 2. Built-in Pi harness: also receives AGENTS.md + <available_skills> + <activated_skill>
-      const piSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
+      const piSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: projectDir });
       await app.chat.sendMessage({
         sessionId: piSession.id,
         input: '/code-audit check pi path',
@@ -517,7 +517,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       // 3. Real ACP harness across 2 turns:
       //    Turn 1 receives <available_skills> without duplicating workspace AGENTS.md
       //    Turn 2 (historyReplayed === true) still receives full <activated_skill> on explicit /code-audit
-      const acpSession = app.chat.createChatSession({ domainSlug: 'personal', cwd: projectDir });
+      const acpSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: projectDir });
       await app.chat.sendMessage({
         sessionId: acpSession.id,
         input: 'Hello ACP first turn',
@@ -596,7 +596,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const cmdPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
-      expect(cmdPopup).toContain('switch');
+      expect(cmdPopup).toContain('main');
       expect(cmdPopup).not.toContain('/code-audit');
       expect(cmdPopup).not.toContain('[Skill:');
 
@@ -606,15 +606,15 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
-      // `$switch ` triggers argument completion automatically and Tab applies `orchestrator`
-      for (const ch of '$switch o') term.sendInput(ch);
+      // `$main ` triggers argument completion automatically and Tab applies `style orchestrator`
+      for (const ch of '$main style o') term.sendInput(ch);
       await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(true);
       const argPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(argPopup).toContain('orchestrator');
       term.sendInput('\t');
-      await waitFor(() => ctrl.composer.editor.getText() === '$switch orchestrator');
-      expect(ctrl.composer.editor.getText()).toBe('$switch orchestrator');
+      await waitFor(() => ctrl.composer.editor.getText() === '$main style orchestrator');
+      expect(ctrl.composer.editor.getText()).toBe('$main style orchestrator');
       ctrl.composer.editor.setText('');
 
       // 1. Leading `/` opens skills list ONLY (excludes built-in commands)
@@ -624,7 +624,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       const allSkillsPopup = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(allSkillsPopup).toContain('/proj-helper');
       expect(allSkillsPopup).toContain('/code-audit');
-      expect(allSkillsPopup).not.toContain('switch');
+      expect(allSkillsPopup).not.toContain('main');
 
       // Filtering `/code-a` + pressing Enter applies `/code-audit ` WITHOUT submitting
       for (const ch of 'code-a') term.sendInput(ch);
@@ -689,7 +689,12 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       await waitTick();
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       term.sendInput('\r');
-      await waitFor(() => captured.length >= 1 && app.backgroundTasks.getRunningCount() === 0);
+      await waitFor(
+        () =>
+          captured.length >= 1 &&
+          !ctrl!.isMainRunning() &&
+          app.workSessionRunner.getRunningCount() === 0,
+      );
 
       expect(captured).toHaveLength(1);
       expect(captured[0]!.input).toContain('CODE_AUDIT_BODY');
@@ -741,9 +746,14 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
-      // 6. Direct `/<skill-name> ...` invokes the skill directly via chat turn
+      // 6. Direct `/<skill-name> ...` invokes the skill directly via Main turn
       await ctrl.handleSubmit('/code-audit 快速审查');
-      await waitFor(() => captured.length >= 2 && app.backgroundTasks.getRunningCount() === 0);
+      await waitFor(
+        () =>
+          captured.length >= 2 &&
+          !ctrl!.isMainRunning() &&
+          app.workSessionRunner.getRunningCount() === 0,
+      );
       expect(captured).toHaveLength(2);
       expect(captured[1]!.input).toContain('CODE_AUDIT_BODY');
 
@@ -813,13 +823,13 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
     const ac = new OrcAutocompleteProvider({
       cwd: projectDir,
-      activeMode: 'orchestrator',
+      activeMode: 'main',
       promptTemplates: [],
       acpCommands: acpPayload,
       skills: discovered,
       domainSlugs: ['personal'],
-      taskCodes: [],
-      subtaskKeys: [],
+      sessionCodes: [],
+      taskKeys: [],
       providerIds: ['openai'],
     });
     const signal = new AbortController().signal;
@@ -918,7 +928,12 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
       // Direct `/taskflow` still triggers the universal skill
       await ctrl.handleSubmit('/taskflow execute');
-      await waitFor(() => captured.length >= 3 && app.backgroundTasks.getRunningCount() === 0);
+      await waitFor(
+        () =>
+          captured.length >= 3 &&
+          !ctrl!.isMainRunning() &&
+          app.workSessionRunner.getRunningCount() === 0,
+      );
       expect(captured).toHaveLength(3);
       expect(captured[2]!.input).toContain('TASKFLOW_BODY');
 
