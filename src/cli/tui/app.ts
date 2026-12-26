@@ -928,6 +928,7 @@ export class OrcTuiController {
     this.launchDeck = new LaunchDeckComponent(this.buildLaunchDeckData(initialLiveByTaskId));
     this.feed = new MessageFeedComponent();
     this.feed.setExpandDetails(this.expandDetails);
+    this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
     this.missionStrip = new MissionStripComponent(this.buildMissionStripState(initialLiveByTaskId));
     this.composer = new ComposerDockComponent(this.tui, this.buildComposerStatus(initialLiveByTaskId));
     this.taskSidebar = new TaskSidebarComponent(
@@ -1065,6 +1066,10 @@ export class OrcTuiController {
     if (this.conversationMode === 'sage') return 'sage';
     if (this.conversationMode === 'orchestrator') return 'task';
     return 'chat';
+  }
+
+  private shouldHideFeedToolLogs(): boolean {
+    return this.currentTrackMode() === 'sage';
   }
 
   private currentSession(): Session {
@@ -1733,6 +1738,7 @@ export class OrcTuiController {
   }
 
   refreshUi(): void {
+    this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
     const taskRows = this.buildTaskRows();
     const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
     const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
@@ -2066,6 +2072,7 @@ export class OrcTuiController {
 
     const messages = this.app.chat.listMessages(targetSessionId);
     const trackMode = this.currentTrackMode();
+    this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
     const cached = this.feedCacheBySessionId.get(targetSessionId);
     const excludeCode = this.activeTask?.code;
     let domainTasksCache: readonly Task[] | undefined;
@@ -5080,6 +5087,7 @@ export class OrcTuiController {
     this.outputMode = prefs.outputMode;
     this.injectWorkspaceContext = prefs.injectWorkspaceContext;
     this.expandDetails = prefs.expandDetails;
+    this.feed.setExpandDetails(this.expandDetails);
     this.showTaskSidebar = prefs.showTaskSidebar;
     const latestActiveDomain = this.app.domains.getActive();
     if (latestActiveDomain.id !== this.domain.id) {
