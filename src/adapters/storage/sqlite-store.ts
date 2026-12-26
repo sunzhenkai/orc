@@ -7,6 +7,7 @@ import {
   DEFAULT_TASK_TIER,
   normalizePermissionMode,
   normalizeStoredTaskPolicy,
+  normalizeStoredTaskWorktree,
   normalizeTaskTier,
   resolveTaskPolicy,
   TASK_TIER_PRESETS,
@@ -49,6 +50,7 @@ import {
   type TaskTier,
   type TaskTransitionActor,
   type TaskTransitionRecord,
+  type TaskWorktreeInfo,
   type TaskWrapupFollowUp,
   type TaskWrapupRecord,
   type TodoItem,
@@ -583,6 +585,11 @@ const MIGRATIONS: readonly {
       );
       CREATE INDEX IF NOT EXISTS idx_task_wrapups_domain ON task_wrapups(domain_id, updated_at DESC);
     `,
+  },
+  {
+    version: 11,
+    ensureColumns: [{ table: 'tasks', column: 'worktree_json', definition: 'TEXT' }],
+    sql: '',
   },
 ];
 
@@ -1214,6 +1221,7 @@ export class SqliteStore {
     const policy = normalizeStoredTaskPolicy(parsedPolicy, tier);
     const permissionMode = normalizePermissionMode(row['permission_mode']);
     const archivedAt = asOptString(row['archived_at']);
+    const worktree = normalizeStoredTaskWorktree(parseJson<unknown>(row['worktree_json']));
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
@@ -1228,6 +1236,7 @@ export class SqliteStore {
       ...(routeReason !== undefined ? { routeReason } : {}),
       ...(verificationSummary !== undefined ? { verificationSummary } : {}),
       cwd: asString(row['cwd']),
+      ...(worktree !== undefined ? { worktree } : {}),
       ...(originSessionId !== undefined ? { originSessionId } : {}),
       orchestratorSessionId: asString(row['orchestrator_session_id']),
       activePlanVersion: rawPlanVer === null || rawPlanVer === undefined ? null : asNumber(rawPlanVer),
@@ -1261,6 +1270,7 @@ export class SqliteStore {
     readonly title: string;
     readonly problem: string;
     readonly cwd: string;
+    readonly worktree?: TaskWorktreeInfo;
     readonly tier?: TaskTier;
     readonly policy?: Partial<TaskExecutionPolicy>;
     readonly permissionMode?: PermissionMode;
@@ -1289,9 +1299,9 @@ export class SqliteStore {
         INSERT INTO tasks (
           id, domain_id, code, title, problem, status, tier, policy_json, permission_mode,
           auto_created, route_reason, verification_summary,
-          cwd, origin_session_id, orchestrator_session_id, active_plan_version,
+          cwd, worktree_json, origin_session_id, orchestrator_session_id, active_plan_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
       `)
       .run(
         id,
@@ -1305,6 +1315,7 @@ export class SqliteStore {
         input.autoCreated ? 1 : 0,
         input.routeReason?.trim() || null,
         input.cwd,
+        input.worktree ? JSON.stringify(input.worktree) : null,
         input.originSessionId ?? null,
         orchSession.id,
         now,
@@ -1369,6 +1380,7 @@ export class SqliteStore {
       readonly routeReason?: string | null;
       readonly verificationSummary?: string | null;
       readonly cwd?: string;
+      readonly worktree?: TaskWorktreeInfo | null;
       readonly activePlanVersion?: number | null;
       readonly archivedAt?: string | null;
     },
@@ -1404,12 +1416,20 @@ export class SqliteStore {
         : patch.archivedAt !== undefined
           ? patch.archivedAt
           : (existing.archivedAt ?? null);
+    const nextWorktreeJson =
+      patch.worktree === null
+        ? null
+        : patch.worktree !== undefined
+          ? JSON.stringify(patch.worktree)
+          : existing.worktree
+            ? JSON.stringify(existing.worktree)
+            : null;
 
     this.db
       .prepare(`
         UPDATE tasks
         SET title = ?, problem = ?, status = ?, tier = ?, policy_json = ?, permission_mode = ?,
-            route_reason = ?, verification_summary = ?, cwd = ?, active_plan_version = ?,
+            route_reason = ?, verification_summary = ?, cwd = ?, worktree_json = ?, active_plan_version = ?,
             archived_at = ?, updated_at = ?
         WHERE id = ?
       `)
@@ -1423,12 +1443,57 @@ export class SqliteStore {
         nextRouteReason,
         nextVerification,
         patch.cwd ?? existing.cwd,
+        nextWorktreeJson,
         nextPlanVer,
         nextArchivedAt,
         now,
         id,
       );
     return this.getTaskById(id)!;
+  }
+
+  /**
+   * Atomically updates a task's cwd & worktree binding along with all task-owned sessions
+   * (`task_orchestrator` and `subtask`). Resets `acp_session_id` whenever `cwd` actually
+   * changes so external ACP agents open a fresh session bound to the new working directory.
+   */
+  updateTaskWorktreeBinding(
+    taskId: string,
+    nextCwd: string,
+    worktree: TaskWorktreeInfo | null,
+  ): Task {
+    const existing = this.getTaskById(taskId);
+    if (!existing) throw new Error(`Task '${taskId}' not found`);
+    const resolvedNextCwd = path.resolve(nextCwd);
+    const cwdChanged = path.resolve(existing.cwd) !== resolvedNextCwd;
+    const now = nowIso();
+    const worktreeJson = worktree ? JSON.stringify(worktree) : null;
+
+    this.db.exec('BEGIN;');
+    try {
+      this.db
+        .prepare('UPDATE tasks SET cwd = ?, worktree_json = ?, updated_at = ? WHERE id = ?')
+        .run(resolvedNextCwd, worktreeJson, now, taskId);
+
+      if (cwdChanged) {
+        this.db
+          .prepare(
+            "UPDATE sessions SET cwd = ?, acp_session_id = NULL, updated_at = ? WHERE id = ? OR (task_id = ? AND kind IN ('task_orchestrator', 'subtask'))",
+          )
+          .run(resolvedNextCwd, now, existing.orchestratorSessionId, taskId);
+      } else {
+        this.db
+          .prepare(
+            "UPDATE sessions SET cwd = ?, updated_at = ? WHERE id = ? OR (task_id = ? AND kind IN ('task_orchestrator', 'subtask'))",
+          )
+          .run(resolvedNextCwd, now, existing.orchestratorSessionId, taskId);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+    return this.getTaskById(taskId)!;
   }
 
   deleteTask(id: string): { readonly deleted: boolean; readonly ownedSessionIds: readonly string[] } {

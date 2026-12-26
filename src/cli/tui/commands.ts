@@ -347,6 +347,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
   { name: 'task', group: 'Workspace', argumentHint: '[list|show|wrapup [query]|use [query]|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status|auto]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, inspect wrapups, or cancel tasks' },
+  { name: 'worktree', group: 'Workspace', argumentHint: '[status [task]|list|create [task] [--base <ref>]|clean [task] [--force]|prune|on|off]', description: 'Inspect, create, clean, prune, or toggle default Git worktree isolation for tasks' },
   { name: 'do', group: 'Workspace', argumentHint: '[<taskCode>] [<actionId|1,2|prompt>]', description: 'Quickly dispose of a pending task report from Main Session (supports multi-select 1,2 & picker)' },
   { name: 'inbox', group: 'Workspace', description: 'Open Task Inbox to review human summaries & dispose of finished background tasks (Ctrl+N)' },
   { name: 'digest', group: 'Workspace', argumentHint: '[<taskCode|all>] [:: <note>]', description: 'Digest pending background task summary report(s) into Main Orchestrator session (queues if busy)' },
@@ -1012,6 +1013,17 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           description: 'Show current orc configuration snapshot',
           autoSubmitOnConfirm: true,
         } as OrcAutocompleteItem,
+      ]);
+    }
+    if (cmdName === 'worktree') {
+      return filterItems([
+        { value: 'status', label: 'status', description: t('cmd.arg.wtStatus') },
+        { value: 'list', label: 'list', description: t('cmd.arg.wtList') },
+        { value: 'create', label: 'create', description: t('cmd.arg.wtCreate') },
+        { value: 'clean', label: 'clean', description: t('cmd.arg.wtClean') },
+        { value: 'prune', label: 'prune', description: t('cmd.arg.wtPrune') },
+        { value: 'on', label: 'on', description: t('cmd.arg.wtOn') },
+        { value: 'off', label: 'off', description: t('cmd.arg.wtOff') },
       ]);
     }
     if (cmdName === 'context') {

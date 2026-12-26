@@ -169,6 +169,17 @@ function assessOrcControlEscalation(
     return undefined;
   }
 
+  if (lowerTool.endsWith('orch_cleanup_worktree')) {
+    if (args['force'] === true) {
+      return {
+        category: 'git_destructive',
+        reasonKey: 'danger.reason.gitWorktreeForceRemove',
+        matched: 'orch_cleanup_worktree(force=true)',
+      };
+    }
+    return undefined;
+  }
+
   if (lowerTool.endsWith('orc_exec_command')) {
     const rawCmd = typeof args['command'] === 'string' ? args['command'].trim() : '';
     if (!rawCmd) return undefined;
@@ -199,6 +210,16 @@ function assessOrcControlEscalation(
       return {
         category: 'privilege_escalation',
         reasonKey: 'danger.reason.orcAutoPermission',
+        matched: trimMatchedSnippet(normalized),
+      };
+    }
+    if (
+      /^\$worktree\s+(?:clean|remove|rm)\b/u.test(lowerCmd) &&
+      /(?:^|\s)(?:--force|-f)(?:\s|$)/u.test(lowerCmd)
+    ) {
+      return {
+        category: 'git_destructive',
+        reasonKey: 'danger.reason.gitWorktreeForceRemove',
         matched: trimMatchedSnippet(normalized),
       };
     }
@@ -291,6 +312,14 @@ const SHELL_PATTERN_RULES: readonly PatternRule[] = [
     reasonKey: 'danger.reason.gitBranchDelete',
     pattern: new RegExp(
       String.raw`${GIT_PREFIX}\s+branch(?:\s+[^;&|\n]*?)?\s(?:-[a-zA-Z]*D[a-zA-Z]*|--delete\s+--force|--force\s+--delete)${CMD_END}`,
+      'u',
+    ),
+  },
+  {
+    category: 'git_destructive',
+    reasonKey: 'danger.reason.gitWorktreeForceRemove',
+    pattern: new RegExp(
+      String.raw`${GIT_PREFIX}\s+worktree\s+remove(?:\s+[^;&|\n]*?)?\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)${CMD_END}`,
       'u',
     ),
   },
