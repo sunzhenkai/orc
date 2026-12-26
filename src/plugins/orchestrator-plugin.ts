@@ -1,3 +1,7 @@
+import {
+  extractTouchedPathsFromRunEvents,
+  inspectGitDeliveryState,
+} from '../adapters/git/git-delivery-inspector.js';
 import type { OrcApp } from '../app/orc-app.js';
 import { t } from '../i18n/index.js';
 import type { ManualSubtaskInput } from '../app/orchestrator.js';
@@ -88,6 +92,7 @@ function buildSageOrchestratorPrompt(app: OrcApp, ctx: AgentPluginContext): stri
     '  2. Follow the task policy: for `planMode=none`, jump straight to execution; for `planMode=light`, outline concise steps/todos and run directly; for `planMode=formal`, write a 4-section plan (`orch_save_plan`), align tradeoffs with the user, and approve (`orch_approve_plan`) before entering `running`.',
     '  3. For `executionMode=dag`, split into subtasks (`orch_set_subtasks`), assign roles (`role:explorer`, `role:oracle`, `role:designer`, `role:fixer`) or explicit `harness:id@model` (`orch_assign_worker`), and run (`orch_run_task` / `orch_run_subtask`). For `executionMode=direct`, execute or delegate directly without unnecessary DAG splitting.',
     '  4. Advance lifecycle explicitly (`orch_transition_task`) and close verified work via `orch_complete_task` (strict verification requires concrete `verificationSummary`). **Always persist breakpoints** (`orch_save_checkpoint`) at major milestones.',
+    '- **Delivery completion discipline**: Distinguish local verification from actual delivery. If workspace code changes remain uncommitted, unmerged, unpushed, or awaiting user-authorized deployment/install, do **NOT** call `orch_complete_task` — finish the turn in `verifying`, state the exact repo/branch/worktree & commit/deploy status, and present concrete next-step options (`- [1] (推荐) ...` / `- [2] ...`). `orch_complete_task` enforces a Git delivery gate and will demote premature completions back to `verifying` unless `force: true` is explicitly passed after user confirmation.',
     '- Ask the user only for real decisions, tradeoffs, formal plan approval, or risky/irreversible actions.',
     '- **Non-interactive CLI discipline (background & subtask turns)**: Background tasks and subtasks have NO human attached to a terminal even if an ACP runner allocates a PTY. Always pass explicit non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for every CLI command that could prompt for `[y/N]` confirmation, password, or pager — never launch a command that blocks waiting on stdin.',
   ];
@@ -648,7 +653,7 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
         tier: 'orchestrator_plan',
         name: 'orch_complete_task',
         description:
-          'Complete a task with verification evidence. Under strict verification mode, requires a concrete verificationSummary and records the verifying -> completed transition.',
+          'Complete a task with verification evidence. Under strict verification mode, requires a concrete verificationSummary and records the verifying -> completed transition. Enforces a Git delivery gate: if touched Git repos still have uncommitted changes, unmerged branches, or unpushed commits, transitions to verifying instead unless `force: true` is explicitly passed after user confirmation.',
         parameters: {
           type: 'object',
           properties: {
@@ -658,9 +663,14 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               description: 'Concrete summary of tests/checks performed (required for strict verification)',
             },
             reason: { type: 'string' },
+            force: {
+              type: 'boolean',
+              description:
+                'Bypass the Git delivery gate only when the user explicitly approved closing the task without committing/merging/pushing pending changes',
+            },
           },
         },
-        execute(args) {
+        async execute(args) {
           try {
             const ref = resolveTargetTaskRef(ctx, args['taskRef']);
             const verificationSummary =
@@ -671,6 +681,83 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               typeof args['reason'] === 'string' && args['reason'].trim()
                 ? args['reason'].trim()
                 : undefined;
+            const force = args['force'] === true;
+
+            const targetTask = app.planner.getTask(ref);
+            if (!force) {
+              const recentRuns = app.store.listRuns({ taskId: targetTask.id, limit: 8 });
+              const touchedSet = new Set<string>();
+              for (const run of recentRuns) {
+                const events = app.store.listRunEvents(run.id);
+                for (const p of extractTouchedPathsFromRunEvents(events, targetTask.cwd)) {
+                  touchedSet.add(p);
+                }
+              }
+              const delivery = await inspectGitDeliveryState({
+                touchedPaths: [...touchedSet],
+                cwd: targetTask.cwd,
+              });
+              if (delivery.hasPendingDelivery) {
+                let gatedTask = targetTask;
+                if (targetTask.status !== 'verifying' && targetTask.status !== 'completed') {
+                  gatedTask = app.planner.transitionTask(ref, 'verifying', {
+                    ...(verificationSummary ? { verificationSummary } : {}),
+                    reason: `Delivery gate held completion in verifying: ${delivery.summaryLine}`,
+                    actor: 'orchestrator',
+                  }).task;
+                }
+                const latestCp = app.store.getLatestTaskCheckpoint(gatedTask.id);
+                app.checkpoints.saveCheckpoint(gatedTask.id, {
+                  stage: 'verifying',
+                  ...(latestCp?.confirmedIntent ? { confirmedIntent: latestCp.confirmedIntent } : {}),
+                  ...(latestCp?.criterion ? { criterion: latestCp.criterion } : {}),
+                  decisions: latestCp?.decisions ?? [],
+                  blockers: [],
+                  nextAction: `Pending Git delivery (${delivery.summaryLine}). Confirm commit/merge/push/deploy with user before completing.`,
+                  contextSummary:
+                    verificationSummary ||
+                    reason ||
+                    `Verified locally; awaiting delivery disposition (${delivery.summaryLine}).`,
+                });
+                ctx.onTrackerSignal?.({
+                  kind: 'task_mutated',
+                  taskId: gatedTask.id,
+                  action: 'transition_task',
+                });
+                ctx.processControl?.onStateChanged?.();
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: false,
+                      gated: true,
+                      reason: 'delivery_gate_pending_git_changes',
+                      taskCode: gatedTask.code,
+                      status: gatedTask.status,
+                      deliverySummary: delivery.summaryLine,
+                      pendingRepos: delivery.repos
+                        .filter((r) => r.pendingItems.length > 0)
+                        .map((r) => ({
+                          repo: r.repoName,
+                          path: r.displayRoot,
+                          branch: r.branch,
+                          isWorktree: r.isWorktree,
+                          dirtyCount: r.dirtyCount,
+                          untrackedCount: r.untrackedCount,
+                          unmergedCount: r.unmergedCount,
+                          aheadCount: r.aheadCount,
+                          pendingItems: r.pendingItems,
+                        })),
+                      guidance:
+                        'Local edits are still uncommitted, unmerged, or unpushed. Keep the task in verifying, report the exact Git/deployment state to the user, and offer concrete next-step options (- [1] ... / - [2] ...). Only pass force=true if the user explicitly asked to close without committing/pushing.',
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+            }
+
             const completed = app.planner.completeTask(ref, {
               ...(verificationSummary ? { verificationSummary } : {}),
               ...(reason ? { reason } : {}),
