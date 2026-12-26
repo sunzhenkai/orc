@@ -10,6 +10,9 @@ import type { HarnessKind } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import type { DiagnosticsReport } from '../app/diagnostics-service.js';
+import {
+  formatTaskWorktreeLine,
+} from '../app/worktree-service.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -1260,10 +1263,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--phase-gate <gate>', 'Workspace write gate: none | plan_approval | readonly_only')
     .option('--permission <mode>', 'Permission mode: readonly | ask | auto (defaults to current preference)')
     .option('--cwd <dir>', 'Working directory')
+    .option('--worktree', 'Force creating an isolated Git worktree for this task')
+    .option('--no-worktree', 'Disable Git worktree isolation for this task')
+    .option('--base <ref>', 'Base Git ref when creating the task worktree (defaults to HEAD)')
     .option('-a, --agent <spec>', 'Orchestrator agent binding (<native|pi|acp>:<id>[@model])')
     .option('-m, --model <model>', 'Model override')
     .option('--json', 'Output JSON')
-    .action(async (title: string, opts) => {
+    .action(async (title: string, opts, cmd) => {
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -1274,6 +1280,10 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const preset = opts.preset ? parseTaskPresetStrict(String(opts.preset)) : undefined;
         const workflow = opts.workflow ? parseTaskWorkflowStrict(String(opts.workflow)) : undefined;
         const tier = opts.tier ? parseTaskTierStrict(String(opts.tier)) : undefined;
+        const wtSource = cmd.getOptionValueSource?.('worktree');
+        const useWorktree: boolean | undefined =
+          wtSource === 'cli' ? Boolean(opts.worktree) : undefined;
+        const baseRef = typeof opts.base === 'string' && opts.base.trim() ? opts.base.trim() : undefined;
         const policyPatch: Partial<TaskExecutionPolicy> = {
           ...(workflow ? { workflow } : {}),
           ...(workflow === 'sage' && opts.requireExplore === undefined
@@ -1288,23 +1298,35 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.phaseGate ? { phaseGate: parseTaskPhaseGateStrict(String(opts.phaseGate)) } : {}),
         };
         const hasPolicy = Object.keys(policyPatch).length > 0;
-        const task = app.planner.createTask({
+        let task = app.planner.createTask({
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
           title,
           problem: opts.problem ?? title,
           ...(preset ? { preset } : {}),
           ...(tier ? { tier } : {}),
           ...(hasPolicy ? { policy: policyPatch } : {}),
+          ...(useWorktree !== undefined ? { useWorktree } : {}),
           ...(permissionMode ? { permissionMode } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(binding ? { binding } : {}),
         });
+        const wtRes = await app.worktrees
+          .ensureTaskWorktree(task.id, {
+            ...(useWorktree !== undefined ? { useWorktree } : {}),
+            ...(baseRef ? { baseRef } : {}),
+          })
+          .catch(() => undefined);
+        if (wtRes?.task) {
+          task = wtRes.task;
+        }
         if (opts.json) {
           printJson(task);
           return;
         }
+        const wtLine = formatTaskWorktreeLine(task.worktree);
         process.stdout.write(
-          `${fmt.green(`Created task ${task.code}`)} [${task.tier} · ${formatTaskPolicyCompact(task.policy)}]: ${task.title}\n`,
+          `${fmt.green(`Created task ${task.code}`)} [${task.tier} · ${formatTaskPolicyCompact(task.policy)}]: ${task.title}\n` +
+            (wtLine ? `  worktree: ${fmt.cyan(wtLine)}\n` : ''),
         );
       });
     });
@@ -1314,18 +1336,35 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Promote an existing general chat session into a structured task')
     .option('-t, --title <title>', 'Task title override')
     .option('-p, --problem <text>', 'Problem statement override')
+    .option('--no-worktree', 'Disable Git worktree isolation for the promoted task')
     .option('--json', 'Output JSON')
-    .action(async (sessionId: string, opts) => {
+    .action(async (sessionId: string, opts, cmd) => {
       await withApp(async (app) => {
-        const task = app.planner.promoteSessionToTask(sessionId, {
+        const wtSource = cmd.getOptionValueSource?.('worktree');
+        const useWorktree: boolean | undefined =
+          wtSource === 'cli' ? Boolean(opts.worktree) : undefined;
+        let task = app.planner.promoteSessionToTask(sessionId, {
           ...(opts.title ? { title: opts.title } : {}),
           ...(opts.problem ? { problem: opts.problem } : {}),
+          ...(useWorktree === false ? { policy: { noWorktree: true } } : {}),
         });
+        const wtRes = await app.worktrees
+          .ensureTaskWorktree(task.id, {
+            ...(useWorktree !== undefined ? { useWorktree } : {}),
+          })
+          .catch(() => undefined);
+        if (wtRes?.task) {
+          task = wtRes.task;
+        }
         if (opts.json) {
           printJson(task);
           return;
         }
-        process.stdout.write(`${fmt.green(`Promoted session ${sessionId} -> task ${task.code}`)}\n`);
+        const wtLine = formatTaskWorktreeLine(task.worktree);
+        process.stdout.write(
+          `${fmt.green(`Promoted session ${sessionId} -> task ${task.code}`)}\n` +
+            (wtLine ? `  worktree: ${fmt.cyan(wtLine)}\n` : ''),
+        );
       });
     });
 
@@ -1345,10 +1384,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           printJson(overview);
           return;
         }
+        const wtShowLine = formatTaskWorktreeLine(overview.task.worktree);
         process.stdout.write(
           `${fmt.bold(`${overview.task.code}: ${overview.task.title}`)}  tier=${fmt.cyan(overview.task.tier)}  status=${fmt.yellow(overview.task.status)}${overview.task.archivedAt ? `  archived=${overview.task.archivedAt}` : ''}  permission=${overview.task.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatTaskPolicyCompact(overview.task.policy)}${overview.task.autoCreated ? '  [auto]' : ''}\n` +
             `allowed-next: ${overview.allowedNextStatuses.join(', ') || '(none)'}\n` +
             `cwd: ${overview.task.cwd}\n` +
+            (wtShowLine ? `worktree: ${fmt.cyan(wtShowLine)}\n` : '') +
             `problem: ${overview.task.problem}\n` +
             (overview.task.routeReason ? `route-reason: ${overview.task.routeReason}\n` : '') +
             (overview.task.verificationSummary
@@ -3162,6 +3203,213 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             `${tag} ${item.title}\n  ${item.detail}${item.fixHint ? `\n  Fix: ${item.fixHint}` : ''}\n`,
           );
         }
+      });
+    });
+
+  // ---- worktree ----
+  const wtCmd = program
+    .command('worktree')
+    .alias('wt')
+    .description('Inspect, create, clean, prune, or toggle default Git worktree isolation for tasks');
+
+  wtCmd
+    .command('list')
+    .description('List Git worktrees in the workspace and all task worktree bindings')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Repository directory (default: domain/current cwd)')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const overview = await app.worktrees.listDomainWorktrees({
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        });
+        if (opts.json) {
+          printJson(overview);
+          return;
+        }
+        const envNote = overview.envOverride !== undefined ? ' (ORC_WORKTREE env)' : '';
+        process.stdout.write(
+          `Default auto-worktree: ${overview.autoWorktreeEnabled ? fmt.green('on') : fmt.yellow('off')}${envNote}\n`,
+        );
+        if (overview.taskWorktrees.length > 0) {
+          process.stdout.write(
+            `\n${fmt.bold('Task Worktrees:')}\n${renderTable(
+              ['Task', 'Status', 'Branch', 'WT State', 'Dirty', 'Unmerged', 'Path'],
+              overview.taskWorktrees.map((item) => [
+                item.taskCode,
+                item.taskStatus,
+                item.worktree.branch,
+                item.worktree.status,
+                item.live ? String(item.live.dirtyCount + item.live.untrackedCount) : '-',
+                item.live ? String(item.live.unmergedIntoDefault) : '-',
+                item.worktree.worktreePath,
+              ]),
+            )}\n`,
+          );
+        } else {
+          process.stdout.write(`${fmt.dim('(No task worktrees recorded in this domain)')}\n`);
+        }
+        if (overview.repoWorktrees.length > 0) {
+          process.stdout.write(
+            `\n${fmt.bold('Git Worktrees:')}\n${overview.repoWorktrees
+              .map(
+                (w) =>
+                  `  ${w.isMain ? '*' : '-'} ${w.path}  [${w.branch ?? (w.detached ? 'detached' : 'bare')}]${w.prunable ? ' (prunable)' : ''}`,
+              )
+              .join('\n')}\n`,
+          );
+        }
+      });
+    });
+
+  wtCmd
+    .command('status <taskRef>')
+    .description('Inspect live Git worktree status for a specific task')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          archived: 'all',
+        });
+        const inspected = await app.worktrees.inspectTaskWorktree(resolved.id);
+        if (opts.json) {
+          printJson(inspected);
+          return;
+        }
+        if (!inspected.worktree) {
+          process.stdout.write(
+            `${fmt.dim(`Task ${inspected.task.code} has no bound worktree (cwd: ${inspected.task.cwd})`)}\n`,
+          );
+          return;
+        }
+        const live = inspected.live;
+        process.stdout.write(
+          `${fmt.bold(`${inspected.task.code} worktree`)}: ${inspected.worktree.branch} (${inspected.worktree.status})\n` +
+            `  path: ${inspected.worktree.worktreePath}\n` +
+            `  main: ${inspected.worktree.repoRoot}\n` +
+            `  base: ${inspected.worktree.baseBranch}${inspected.worktree.baseCommit ? `@${inspected.worktree.baseCommit.slice(0, 7)}` : ''}\n` +
+            (live
+              ? `  live: exists=${live.existsOnDisk} clean=${live.isClean} dirty=${live.dirtyCount} untracked=${live.untrackedCount} ahead=${live.commitsAheadOfBase} unmerged=${live.unmergedIntoDefault}\n`
+              : ''),
+        );
+      });
+    });
+
+  wtCmd
+    .command('create <taskRef>')
+    .description('Create or reuse an isolated Git worktree for an existing task')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--repo <dir>', 'Target Git repository path (for multi-repo workspaces)')
+    .option('--base <ref>', 'Base Git ref (defaults to HEAD)')
+    .option('--branch <name>', 'Custom branch name')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+        });
+        const res = await app.worktrees.ensureTaskWorktree(resolved.id, {
+          useWorktree: true,
+          recreateIfCleaned: true,
+          ...(opts.repo ? { targetRepoCwd: String(opts.repo) } : {}),
+          ...(opts.base ? { baseRef: String(opts.base) } : {}),
+          ...(opts.branch ? { branchName: String(opts.branch) } : {}),
+        });
+        if (res.status === 'failed') process.exitCode = 1;
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        if (res.worktree && (res.status === 'created' || res.status === 'reused')) {
+          process.stdout.write(
+            `${fmt.green(`${res.status === 'created' ? 'Created' : 'Reused'} worktree for ${res.task.code}`)}: ${res.worktree.branch} (${res.worktree.worktreePath})\n`,
+          );
+        } else {
+          process.stdout.write(
+            `${fmt.yellow(`Worktree ${res.status} for ${res.task.code}`)}${res.reason ? `: ${res.reason}` : ''}\n`,
+          );
+        }
+      });
+    });
+
+  wtCmd
+    .command('clean <taskRef>')
+    .description('Safely remove a task Git worktree and merged/untouched branch (refuses dirty/unmerged unless --force)')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--keep-branch', 'Keep the Git branch after removing the worktree')
+    .option('-f, --force', 'Force remove even if dirty or unmerged')
+    .option('--json', 'Output JSON')
+    .action(async (taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const resolved = app.planner.resolveTaskOrThrow(taskRef, {
+          ...(opts.domain ? { domainSlug: opts.domain } : {}),
+          archived: 'all',
+        });
+        const res = await app.worktrees.cleanupTaskWorktree(resolved.id, {
+          deleteBranch: !opts.keepBranch,
+          force: Boolean(opts.force),
+        });
+        if (!res.result.ok) process.exitCode = 1;
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${res.result.ok ? fmt.green(res.result.message) : fmt.red(res.result.message)}\n`,
+        );
+      });
+    });
+
+  wtCmd
+    .command('prune')
+    .description('Prune stale Git worktree registrations and reconcile task worktree records')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Repository directory')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const res = await app.worktrees.prune(opts.cwd, opts.domain);
+        if (!res.ok) process.exitCode = 1;
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${res.ok ? fmt.green(res.message) : fmt.yellow(res.message)}${res.reconciledTaskCodes.length > 0 ? ` (reconciled: ${res.reconciledTaskCodes.join(', ')})` : ''}\n`,
+        );
+      });
+    });
+
+  wtCmd
+    .command('mode [state]')
+    .description('Inspect or toggle default automatic Git worktree isolation (on | off)')
+    .option('--json', 'Output JSON')
+    .action(async (state: string | undefined, opts) => {
+      await withApp(async (app) => {
+        if (state) {
+          const lower = state.trim().toLowerCase();
+          if (lower !== 'on' && lower !== 'off' && lower !== 'true' && lower !== 'false') {
+            throw new Error(`Invalid worktree mode '${state}'. Expected 'on' or 'off'.`);
+          }
+          app.worktrees.setPreferenceEnabled(lower === 'on' || lower === 'true');
+        }
+        const effective = app.worktrees.isAutoWorktreeEnabled();
+        const pref = app.worktrees.getPreferenceEnabled();
+        const envOverride = app.worktrees.getEnvOverride();
+        if (opts.json) {
+          printJson({
+            useWorktree: pref,
+            effective,
+            ...(envOverride !== undefined ? { envOverride } : {}),
+          });
+          return;
+        }
+        process.stdout.write(
+          `Default auto-worktree: ${effective ? fmt.green('on') : fmt.yellow('off')} (saved=${pref ? 'on' : 'off'}${envOverride !== undefined ? `, ORC_WORKTREE=${envOverride ? 'on' : 'off'}` : ''})\n`,
+        );
       });
     });
 

@@ -5,6 +5,7 @@ import {
   formatBinding,
   formatTaskPolicyCompact,
   formatTaskPresetBadge,
+  formatWorktreeShortBadge,
   type Subtask,
   type Task,
   type TaskCheckpoint,
@@ -234,9 +235,11 @@ export class MissionStripComponent implements Component {
       const autoTag = task.autoCreated ? ` ${palette.subtle('auto')}` : '';
       const presetLabel = formatTaskPresetBadge(task.policy, task.status);
       const presetTag = presetLabel ? ` ${palette.info(`[${presetLabel}]`)}` : '';
+      const wtLabel = formatWorktreeShortBadge(task.worktree);
+      const wtTag = wtLabel ? ` ${palette.subtle(`[${wtLabel}]`)}` : '';
       const stuckTag = isSuspectedStuck ? ` ${palette.bold(palette.stuck(t('tui.mission.stuckTag')))}` : '';
       const codeStyled = isSuspectedStuck ? palette.bold(palette.stuck(task.code)) : track.accent(task.code);
-      const prefix = `${bar} ${taskIcon} ${codeStyled} ${tierBadge(task.tier)}${presetTag}${stuckTag}${autoTag} `;
+      const prefix = `${bar} ${taskIcon} ${codeStyled} ${tierBadge(task.tier)}${presetTag}${wtTag}${stuckTag}${autoTag} `;
       const cleanTitle = sanitizeInlineText(task.title);
       const availForTitleWithRail = safeWidth - visibleWidth(prefix) - visibleWidth(rail) - 2;
       const shownTitle =

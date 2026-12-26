@@ -24,6 +24,7 @@ import {
   isAbortError,
 } from '../domain/task-state-machine.js';
 import {
+  buildNonInteractiveCliDisciplineLines,
   evaluateTaskTransition,
   formatBinding,
   parseBindingSpec,
@@ -48,6 +49,7 @@ import type { CheckpointService, TaskResumeSnapshot } from './checkpoint-service
 import type { DelegationService } from './delegation-service.js';
 import type { PlannerService } from './planner-service.js';
 import type { RoleService } from './role-service.js';
+import type { WorktreeService } from './worktree-service.js';
 
 const SplitSubtaskSchema = z.object({
   key: z.string().min(1).max(24),
@@ -159,11 +161,13 @@ function extractSummaryFromOutput(text: string): string {
 export interface OrchestratorOptions {
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
+  readonly worktrees?: WorktreeService;
 }
 
 export class Orchestrator {
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
+  private readonly worktrees?: WorktreeService;
 
   constructor(
     private readonly store: SqliteStore,
@@ -178,6 +182,7 @@ export class Orchestrator {
     this.instanceToken =
       options.instanceToken ?? `orchinst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+    if (options.worktrees) this.worktrees = options.worktrees;
   }
 
   private acquireExclusiveTaskLease(
@@ -504,6 +509,11 @@ export class Orchestrator {
     const lines = [
       `# Subtask Execution Brief: ${task.code} / ${subtask.key}`,
       `Working Directory: ${task.cwd}`,
+      ...(task.worktree?.status === 'active'
+        ? [
+            `Isolated Git Worktree: ${task.worktree.worktreePath} (branch: ${task.worktree.branch}, base: ${task.worktree.baseBranch}, main repo: ${task.worktree.repoRoot})`,
+          ]
+        : []),
       `Assigned Agent: ${formatBinding(subtask.binding)}`,
       '',
       '## Parent Problem',
@@ -538,7 +548,7 @@ export class Orchestrator {
     lines.push(
       '',
       '## Non-Interactive Execution',
-      'This subtask runs headless without a human attached to stdin (even if the runner allocates a PTY). Always pass non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for CLI commands so they never block waiting for confirmation prompts, passwords, or pagers.',
+      ...buildNonInteractiveCliDisciplineLines(),
       '',
       '## Reporting Requirement',
       'When finished, include a concise `## Summary` section describing what you changed/verified, and list modified or created files on a line starting with `ARTIFACTS: path1, path2`.',
@@ -718,6 +728,11 @@ export class Orchestrator {
     const briefLines = [
       `# Direct Task Execution: ${task.code} — ${task.title}`,
       `Working Directory: ${task.cwd}`,
+      ...(task.worktree?.status === 'active'
+        ? [
+            `Isolated Git Worktree: ${task.worktree.worktreePath} (branch: ${task.worktree.branch}, base: ${task.worktree.baseBranch}, main repo: ${task.worktree.repoRoot})`,
+          ]
+        : []),
       `Tier: ${task.tier} | Policy: ${task.policy.planMode}/${task.policy.executionMode}/${task.policy.verificationMode}`,
       '',
       '## Problem / Goal',
@@ -729,7 +744,7 @@ export class Orchestrator {
     briefLines.push(
       '',
       '## Non-Interactive Execution',
-      'This task runs headless without a human attached to stdin (even if the runner allocates a PTY). Always pass non-interactive flags (`--yes`, `-y`, `--non-interactive`, `--batch`, `--no-pager`) or redirect `< /dev/null` for CLI commands so they never block waiting for confirmation prompts, passwords, or pagers.',
+      ...buildNonInteractiveCliDisciplineLines(),
       '',
       '## Reporting Requirement',
       'Execute the task cleanly and verify your result. End with a concise `## Summary` describing changes and verification performed, and list touched files on a line starting with `ARTIFACTS: path1, path2`.',
@@ -955,9 +970,16 @@ export class Orchestrator {
   }
 
   private async runTaskWithLease(
-    task: Task,
+    initialTask: Task,
     options: RunTaskOptions,
   ): Promise<RunTaskResult> {
+    let task = initialTask;
+    if (this.worktrees && !task.worktree) {
+      const wtRes = await this.worktrees.ensureTaskWorktree(task.id).catch(() => undefined);
+      if (wtRes?.task) {
+        task = wtRes.task;
+      }
+    }
     const effectivePermissionMode = this.planner.resolveTaskPermissionMode(
       task.id,
       options.permissionMode,

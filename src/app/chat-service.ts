@@ -32,6 +32,7 @@ import type { DomainService } from './domain-service.js';
 import type { RoleService } from './role-service.js';
 import type { OrchestratorTurnTracker, TaskTrackerService } from './task-tracker-service.js';
 import type { WorkspaceService } from './workspace-service.js';
+import type { WorktreeService } from './worktree-service.js';
 import {
   resolveToolTierFromMap,
   type AgentPluginRegistry,
@@ -133,6 +134,7 @@ export class ChatService {
   private readonly lastAppliedOutputModeBySession = new Map<string, OutputMode>();
   private readonly lastAppliedPhaseGateBySession = new Map<string, TaskPhaseGate>();
   private taskTracker: TaskTrackerService | undefined;
+  private worktrees: WorktreeService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -146,6 +148,10 @@ export class ChatService {
 
   setTaskTracker(tracker: TaskTrackerService): void {
     this.taskTracker = tracker;
+  }
+
+  setWorktrees(worktrees: WorktreeService): void {
+    this.worktrees = worktrees;
   }
 
   createChatSession(options?: {
@@ -542,10 +548,34 @@ export class ChatService {
         return finalizeMainDeckHandoff(preTurnEscalated);
       }
 
+      // If foreground Orchestrator/Sage just auto-created a task (without escalating to background),
+      // provision its isolated worktree BEFORE building plugin context or launching the agent turn.
+      const autoCreatedTask = turnTracker?.getAutoCreatedTask();
+      if (autoCreatedTask && this.worktrees) {
+        await this.worktrees.ensureTaskWorktree(autoCreatedTask.id).catch(() => undefined);
+      }
+
+      const refreshedSession = this.store.getSession(session.id) ?? session;
       const effectiveOutputMode: OutputMode = options.disableOutputMode
         ? 'standard'
         : (options.outputMode ?? this.resolveDefaultOutputMode());
       const resolvedTaskId = turnTracker?.getActiveTaskId() ?? initialBoundTaskId;
+      const latestTrackedTask = resolvedTaskId ? this.store.getTaskById(resolvedTaskId) : undefined;
+      const effectiveCwd =
+        latestTrackedTask?.worktree?.status === 'active'
+          ? latestTrackedTask.cwd
+          : refreshedSession.cwd;
+      const cwdDiffersFromSession = path.resolve(effectiveCwd) !== path.resolve(session.cwd);
+
+      if (cwdDiffersFromSession && this.workspace) {
+        const wtRuntimeCtx = await this.workspace.buildRuntimeContext(effectiveCwd, {
+          harnessKind: resolved.binding.harnessKind,
+          injectWorkspaceContext,
+        });
+        workspaceSystemPrompt = wtRuntimeCtx.systemPrompt;
+        readonlyAllowedRoots = wtRuntimeCtx.readonlyAllowedRoots;
+      }
+
       const resolvedTaskCode =
         turnTracker?.getActiveTaskCode() ??
         options.activeTaskCode ??
@@ -560,7 +590,7 @@ export class ChatService {
               ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
               ...(resolvedTaskCode ? { taskCode: resolvedTaskCode } : {}),
               ...(options.subtaskKey ? { subtaskKey: options.subtaskKey } : {}),
-              cwd: session.cwd,
+              cwd: effectiveCwd,
               permissionMode: effectivePermissionMode,
               outputMode: effectiveOutputMode,
               ...(isMainDeckNonBlocking ? { mainDeckNonBlocking: true } : {}),
@@ -645,7 +675,10 @@ export class ChatService {
         effectiveModelInput = `${acpPhaseGateDirective}\n\n${effectiveModelInput}`;
       }
 
-      let liveAcpSessionId: string | undefined = session.acpSessionId;
+      const effectiveAcpSessionId = cwdDiffersFromSession
+        ? undefined
+        : refreshedSession.acpSessionId;
+      let liveAcpSessionId: string | undefined = effectiveAcpSessionId;
       let streamedText = '';
       let streamedThinking = '';
       let toolCompletedCount = 0;
@@ -665,8 +698,8 @@ export class ChatService {
       try {
         const response = await this.bridge.execute({
           sessionId: session.id,
-          ...(session.acpSessionId ? { acpSessionId: session.acpSessionId } : {}),
-          cwd: session.cwd,
+          ...(effectiveAcpSessionId ? { acpSessionId: effectiveAcpSessionId } : {}),
+          cwd: effectiveCwd,
           input: effectiveModelInput,
           ...(systemPrompt ? { systemPrompt } : {}),
           history,
