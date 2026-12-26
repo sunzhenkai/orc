@@ -552,7 +552,7 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
     }
   });
 
-  it('hides command/tool logs in Sage conversation feed by default while keeping thinking, transition notes, council seats, and Ctrl+O expand toggle', async () => {
+  it('hides command/tool logs in Sage and Orchestrator main sessions by default while showing them inside task sessions, chat mode, council seats, and Ctrl+O expand toggle', async () => {
     // 1. Direct MessageFeedComponent behavior
     const feed = new MessageFeedComponent();
     const ast = feed.startAssistantMessage('acp:antigravity@gemini-4-neon');
@@ -590,31 +590,31 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
     ast.text = '已完成分析，请确认方案。';
     ast.status = 'done';
 
-    // Default (non-Sage): shows tool logs
+    // Default (task / chat feed): shows tool logs
     const defaultOut = stripAnsi(feed.render(120).join('\n'));
     expect(defaultOut).toContain('run_command');
     expect(defaultOut).toContain('read_file');
     expect(defaultOut).toContain('ENOENT: file not found');
 
-    // Sage compact mode (hideToolLogs=true, expandDetails=false): hides normal tool logs, keeps thinking/notes/seats/text
+    // Main-session compact mode (hideToolLogs=true, expandDetails=false): hides normal tool logs, keeps thinking/notes/seats/text
     feed.setHideToolLogs(true);
-    const sageCompactOut = stripAnsi(feed.render(120).join('\n'));
-    expect(sageCompactOut).not.toContain('run_command');
-    expect(sageCompactOut).not.toContain('read_file');
-    expect(sageCompactOut).not.toContain('ENOENT: file not found');
-    expect(sageCompactOut).toContain('Thinking');
-    expect(sageCompactOut).toContain('↻ 工具被门禁拦截（write_file），已自动只读续跑');
-    expect(sageCompactOut).toContain('seat[architect]');
-    expect(sageCompactOut).toContain('已完成分析，请确认方案。');
+    const mainCompactOut = stripAnsi(feed.render(120).join('\n'));
+    expect(mainCompactOut).not.toContain('run_command');
+    expect(mainCompactOut).not.toContain('read_file');
+    expect(mainCompactOut).not.toContain('ENOENT: file not found');
+    expect(mainCompactOut).toContain('Thinking');
+    expect(mainCompactOut).toContain('↻ 工具被门禁拦截（write_file），已自动只读续跑');
+    expect(mainCompactOut).toContain('seat[architect]');
+    expect(mainCompactOut).toContain('已完成分析，请确认方案。');
 
     // Ctrl+O expanded mode (expandDetails=true): reveals hidden tool logs & outputs
     feed.setExpandDetails(true);
-    const sageExpandedOut = stripAnsi(feed.render(120).join('\n'));
-    expect(sageExpandedOut).toContain('run_command');
-    expect(sageExpandedOut).toContain('read_file');
-    expect(sageExpandedOut).toContain('ENOENT: file not found');
+    const mainExpandedOut = stripAnsi(feed.render(120).join('\n'));
+    expect(mainExpandedOut).toContain('run_command');
+    expect(mainExpandedOut).toContain('read_file');
+    expect(mainExpandedOut).toContain('ENOENT: file not found');
 
-    // 2. OrcTuiController integration across Sage, Ctrl+O ($expand), Orchestrator, and Chat modes
+    // 2. OrcTuiController integration across Sage/Orchestrator main sessions vs task sessions, Ctrl+O ($expand), and Chat mode
     const dir = await makeTempDir('orc-s51-hide-tools-');
     const bridge = new FakeBridge(async (req) => {
       req.onEvent?.({ type: 'thought.delta', text: 'Inspecting layout constraints' });
@@ -647,49 +647,81 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       });
       ctrl.tui.start();
 
-      // Switch to Sage mode and dispatch a task
+      // Sage main session hides tool logs by default (even on an inline Q&A turn emitting read-only tools)
       await ctrl.handleSubmit('$switch sage');
       expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      await ctrl.handleSubmit('解释一下当前目录里有什么文件？');
+      const sageMainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(sageMainFeed).toContain('已定位布局问题。');
+      expect(sageMainFeed).toContain('Thinking');
+      expect(sageMainFeed).not.toContain('run_command');
+      expect(sageMainFeed).not.toContain('ls -la src/');
+
+      // $expand (Ctrl+O) reveals the tool log in Sage main session, and toggling again hides it
+      await ctrl.handleSubmit('$expand');
+      const expandedMainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(expandedMainFeed).toContain('run_command');
+      expect(expandedMainFeed).toContain('ls -la src/');
+
+      await ctrl.handleSubmit('$expand');
+      const collapsedMainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(collapsedMainFeed).not.toContain('run_command');
+      expect(collapsedMainFeed).not.toContain('ls -la src/');
+
+      // Dispatch a Sage task, then enter it -> task session DOES show tool logs
       await ctrl.handleSubmit('排查星门笔记宽度问题');
       const sageTask = app.planner.listTasks('personal')[0]!;
       await app.backgroundTasks.waitForTasks([sageTask.id]);
 
-      // Enter the Sage task and run a follow-up turn emitting tool events on the attached live view
       await ctrl.handleSubmit(`$task use ${sageTask.code}`);
-      expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      expect(ctrl.feed.getHideToolLogs()).toBe(false);
       await ctrl.handleSubmit('继续分析宽度溢出原因');
       await app.backgroundTasks.waitForTasks([sageTask.id]);
       const sageTaskFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
       expect(sageTaskFeed).toContain('已定位布局问题。');
-      expect(sageTaskFeed).toContain('Thinking');
-      expect(sageTaskFeed).not.toContain('run_command');
-      expect(sageTaskFeed).not.toContain('ls -la src/');
+      expect(sageTaskFeed).toContain('run_command');
+      expect(sageTaskFeed).toContain('ls -la src/');
 
-      // $expand (Ctrl+O) reveals the tool log in Sage mode, and toggling again hides it
-      await ctrl.handleSubmit('$expand');
-      const expandedFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(expandedFeed).toContain('run_command');
-      expect(expandedFeed).toContain('ls -la src/');
+      // Returning to Sage main via Ctrl+X re-enables main-session tool hiding
+      term.sendInput('\x18');
+      expect(ctrl.getActiveTask()).toBeUndefined();
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
 
-      await ctrl.handleSubmit('$expand');
-      const collapsedAgainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(collapsedAgainFeed).not.toContain('run_command');
-      expect(collapsedAgainFeed).not.toContain('ls -la src/');
-
-      // Switching to Orchestrator or Chat re-enables tool logs
+      // Orchestrator main session also hides tool logs by default, while entering an Orchestrator task shows them
       await ctrl.handleSubmit('$switch orchestrator');
-      expect(ctrl.feed.getHideToolLogs()).toBe(false);
-      const orchAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
-      orchAst.tools.push({
-        id: 'tc_orch',
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      const orchMainAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
+      orchMainAst.tools.push({
+        id: 'tc_orch_main',
         name: 'run_command',
         title: 'git status',
         status: 'ok',
         startedAt: Date.now(),
       });
-      orchAst.status = 'done';
+      orchMainAst.text = '主会话回复。';
+      orchMainAst.status = 'done';
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('run_command');
+
+      const orchTask = app.planner.createTask({
+        domainSlug: 'personal',
+        title: 'Orchestrator Task',
+        problem: 'Inspect task tool rendering',
+        cwd: dir,
+      });
+      await ctrl.handleSubmit(`$task use ${orchTask.code}`);
+      expect(ctrl.feed.getHideToolLogs()).toBe(false);
+      const orchTaskAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
+      orchTaskAst.tools.push({
+        id: 'tc_orch_task',
+        name: 'run_command',
+        title: 'git diff',
+        status: 'ok',
+        startedAt: Date.now(),
+      });
+      orchTaskAst.status = 'done';
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('run_command');
 
+      // Chat mode keeps showing tool logs by default
       await ctrl.handleSubmit('$switch chat');
       expect(ctrl.feed.getHideToolLogs()).toBe(false);
     } finally {
