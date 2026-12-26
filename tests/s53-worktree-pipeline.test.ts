@@ -606,7 +606,8 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       expect(stRes.live.existsOnDisk).toBe(true);
       expect(stRes.live.isClean).toBe(true);
 
-      // 2. Foreground Orchestrator auto-track provisions worktree BEFORE Turn 1 bridge.execute
+      // 2. Foreground Orchestrator auto-track (opt-in) provisions worktree BEFORE Turn 1 bridge.execute
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const fgSession = app.chat.createOrchestratorSession({ cwd: subRepo });
       const fgRes = await app.chat.sendMessage({
         sessionId: fgSession.id,
