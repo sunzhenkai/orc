@@ -36,6 +36,7 @@ import type {
   BackgroundTaskEvent,
   TaskMcpBridgePayload,
 } from '../../app/background-task-service.js';
+import type { MainDeckTurnHooks } from '../../app/chat-service.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
 import {
@@ -791,6 +792,7 @@ export class OrcTuiController {
   private pendingShellContext: string | undefined;
 
   private activeAbort: AbortController | undefined;
+  private activeMainDeckHooks: MainDeckTurnHooks | undefined;
   private busy = false;
   private busyLabel = '';
   private busyStartedAt: number | undefined;
@@ -1069,7 +1071,7 @@ export class OrcTuiController {
   }
 
   private shouldHideFeedToolLogs(): boolean {
-    return this.currentTrackMode() === 'sage';
+    return this.isTaskDeckMode() && !this.activeTask && !this.attachedSubtask;
   }
 
   private currentSession(): Session {
@@ -4907,6 +4909,8 @@ export class OrcTuiController {
                 };
               }
             }
+            const isMainDeckContext =
+              this.isTaskDeckMode() && !this.activeTask && !this.attachedSubtask;
             return {
               mode: this.currentAgentMode(),
               domainId: this.domain.id,
@@ -4919,6 +4923,14 @@ export class OrcTuiController {
               cwd: this.currentCwd(),
               permissionMode: this.permissionMode,
               outputMode: this.outputMode,
+              ...(isMainDeckContext ? { mainDeckNonBlocking: true } : {}),
+              ...(this.activeMainDeckHooks
+                ? {
+                    onTaskCreated: (task: Task) => this.activeMainDeckHooks?.onTaskCreated?.(task),
+                    onTaskDispatched: (taskId: string) =>
+                      this.activeMainDeckHooks?.onTaskDispatched?.(taskId),
+                  }
+                : {}),
               processControl: this.buildProcessControlPort(),
               onAskPermission: resolveScopedPrompt(scope),
             };
@@ -7988,6 +8000,7 @@ export class OrcTuiController {
       readonly tier?: ReturnType<typeof parseTaskTierStrict>;
       readonly assessment?: TaskIntakeAssessment;
       readonly autoCreated?: boolean;
+      readonly skipMainUserMessage?: boolean;
       readonly commandText?: string;
       readonly disposition?: {
         readonly actionId?: string;
@@ -8206,7 +8219,7 @@ export class OrcTuiController {
           });
         }
       } else {
-        if (!this.busy) {
+        if (!this.busy && !opts.skipMainUserMessage) {
           this.feed.addUserMessage(
             userInput,
             this.currentTrackMode(),
@@ -9155,6 +9168,8 @@ export class OrcTuiController {
     );
     let busyOutcome: BusyOutcome = 'completed';
     let feedItem: AssistantFeedItem | undefined;
+    let handoffTask: Task | undefined;
+    let consumedShellContext: string | undefined;
     const shownInput = turnOptions?.displayInput ?? userInput;
 
     try {
@@ -9166,6 +9181,7 @@ export class OrcTuiController {
 
       let finalInput = atRes.augmentedInput;
       if (this.pendingShellContext) {
+        consumedShellContext = this.pendingShellContext;
         finalInput = `${finalInput}\n\n${this.pendingShellContext}`;
         this.pendingShellContext = undefined;
       }
@@ -9177,6 +9193,12 @@ export class OrcTuiController {
       const isMainOrchestratorTurn =
         this.isTaskDeckMode() && !this.activeTask && !this.attachedSubtask;
       const explicitDigestIds = turnOptions?.digestHandoffIds ?? [];
+      const isMainDeckNonBlocking =
+        isMainOrchestratorTurn && explicitDigestIds.length === 0 && !turnOptions?.autoSummary;
+      const mainDeckHooks: MainDeckTurnHooks | undefined = isMainDeckNonBlocking ? {} : undefined;
+      if (mainDeckHooks) {
+        this.activeMainDeckHooks = mainDeckHooks;
+      }
       const ambientHandoffs =
         isMainOrchestratorTurn && explicitDigestIds.length === 0
           ? this.app.handoffs.listUnsummarizedPending(this.domain.slug)
@@ -9294,6 +9316,12 @@ export class OrcTuiController {
                 ? { systemPromptOverride: mergedSystemPromptOverride }
                 : {}),
               ...(turnOptions?.disableAutoTaskCreate ? { disableAutoTaskCreate: true } : {}),
+              ...(isMainDeckNonBlocking
+                ? {
+                    mainDeckNonBlocking: true,
+                    ...(mainDeckHooks ? { mainDeckHooks } : {}),
+                  }
+                : {}),
               processControl,
               ...(acpMcpServers ? { mcpServers: acpMcpServers } : {}),
               ...(acpEnvOverrides ? { extraEnvOverrides: acpEnvOverrides } : {}),
@@ -9311,7 +9339,11 @@ export class OrcTuiController {
         explicitDigestIds.length > 0
           ? explicitDigestIds
           : ambientHandoffs.map((h) => h.id);
-      if (!ac.signal.aborted && consumedHandoffIds.length > 0) {
+      if (
+        !ac.signal.aborted &&
+        !('escalatedToBackgroundTask' in result && result.escalatedToBackgroundTask) &&
+        consumedHandoffIds.length > 0
+      ) {
         if (turnOptions?.autoSummary) {
           this.app.handoffs.markAutoSummarized(
             consumedHandoffIds,
@@ -9327,7 +9359,18 @@ export class OrcTuiController {
         }
       }
 
-      if (result.autoCreatedTask) {
+      if ('escalatedToBackgroundTask' in result && result.escalatedToBackgroundTask) {
+        handoffTask = result.escalatedToBackgroundTask;
+        if (result.session.kind === 'orchestrator') {
+          this.orchestratorSession = result.session;
+        } else if (result.session.kind === 'sage') {
+          this.sageSession = result.session;
+        }
+        if (feedItem) {
+          this.feed.removeItem(feedItem.id);
+          feedItem = undefined;
+        }
+      } else if (!isMainDeckNonBlocking && result.autoCreatedTask) {
         const tracked = result.activeTask ?? result.autoCreatedTask;
         this.activeTask = tracked;
         if (result.session.kind === 'orchestrator') {
@@ -9340,7 +9383,7 @@ export class OrcTuiController {
           `Auto-tracked task ${tracked.code} [${tracked.tier} · ${formatTaskPolicyCompact(tracked.policy)}]: ${tracked.title}`,
           tracked.routeReason,
         );
-      } else if (result.activeTask) {
+      } else if (!isMainDeckNonBlocking && result.activeTask) {
         this.activeTask = result.activeTask;
         if (this.conversationMode === 'orchestrator' && result.session.kind === 'orchestrator') {
           this.orchestratorSession = result.session;
@@ -9356,20 +9399,22 @@ export class OrcTuiController {
           this.chatSession = result.session;
         }
       }
-      feedItem.agentLabel = `${result.agentRef}${result.model ? `@${result.model}` : ''}`;
-      if (!feedItem.text && result.reply.content) {
-        feedItem.text = result.reply.content;
+      if (feedItem) {
+        feedItem.agentLabel = `${result.agentRef}${result.model ? `@${result.model}` : ''}`;
+        if (!feedItem.text && result.reply.content) {
+          feedItem.text = result.reply.content;
+        }
+        if (!feedItem.thinking && result.reply.thinking) {
+          feedItem.thinking = result.reply.thinking;
+        }
+        const totalTok =
+          result.usage.totalTokens ??
+          ((result.usage.inputTokens ?? 0) + (result.usage.outputTokens ?? 0));
+        if (totalTok > 0) feedItem.tokens = totalTok;
+        feedItem.durationMs = Date.now() - startedAt;
+        feedItem.warnings.push(...result.warnings);
+        feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
       }
-      if (!feedItem.thinking && result.reply.thinking) {
-        feedItem.thinking = result.reply.thinking;
-      }
-      const totalTok =
-        result.usage.totalTokens ??
-        ((result.usage.inputTokens ?? 0) + (result.usage.outputTokens ?? 0));
-      if (totalTok > 0) feedItem.tokens = totalTok;
-      feedItem.durationMs = Date.now() - startedAt;
-      feedItem.warnings.push(...result.warnings);
-      feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
       if (ac.signal.aborted) busyOutcome = 'cancelled';
     } catch (err) {
       busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
@@ -9387,7 +9432,19 @@ export class OrcTuiController {
         this.feed.addNotice('err', formatAgentErrorMessage(err instanceof Error ? err.message : String(err)));
       }
     } finally {
+      this.activeMainDeckHooks = undefined;
       this.setBusy(false, '', busyOutcome);
+    }
+
+    if (handoffTask && !this.closed) {
+      if (consumedShellContext && !this.pendingShellContext) {
+        this.pendingShellContext = consumedShellContext;
+      }
+      await this.dispatchTaskInBackground(userInput, {
+        taskRef: handoffTask.id,
+        autoCreated: handoffTask.autoCreated,
+        skipMainUserMessage: true,
+      });
     }
   }
 

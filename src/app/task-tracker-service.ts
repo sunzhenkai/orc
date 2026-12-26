@@ -4,7 +4,9 @@ import {
   assessInTurnEscalation,
   assessOrchestratorInput,
   evaluateTaskTransition,
+  extractShellCommandFromRequest,
   extractSuggestedTaskTitle,
+  isSafeReadOnlyShellCommand,
   taskStatusToCheckpointStage,
   type PermissionMode,
   type Task,
@@ -16,7 +18,7 @@ import type { CheckpointService } from './checkpoint-service.js';
 import type { PlannerService } from './planner-service.js';
 import type { TodoService } from './todo-service.js';
 
-const MUTATING_WORKSPACE_TOOL_NAMES = new Set([
+const DIRECT_MUTATING_WORKSPACE_TOOL_NAMES = new Set([
   'write_file',
   'edit_file',
   'create_file',
@@ -24,6 +26,9 @@ const MUTATING_WORKSPACE_TOOL_NAMES = new Set([
   'remove_file',
   'apply_patch',
   'patch_file',
+]);
+
+const SHELL_EXECUTION_TOOL_NAMES = new Set([
   'run_command',
   'run_shell',
   'bash',
@@ -31,6 +36,29 @@ const MUTATING_WORKSPACE_TOOL_NAMES = new Set([
   'exec',
   'execute_command',
 ]);
+
+const READONLY_WORKSPACE_TOOL_NAMES = new Set([
+  'read_file',
+  'list_dir',
+  'list_files',
+  'find_files',
+  'find_by_name',
+  'glob',
+  'grep',
+  'grep_search',
+  'search_files',
+  'view_file',
+]);
+
+function isReadOnlyShellToolEvent(
+  event: Extract<HarnessEvent, { readonly type: 'tool.started' }>,
+): boolean {
+  const rawCmd =
+    extractShellCommandFromRequest({ input: event.input }) ??
+    (typeof event.title === 'string' && event.title.trim() ? event.title.trim() : undefined);
+  if (!rawCmd) return false;
+  return isSafeReadOnlyShellCommand(rawCmd);
+}
 
 export interface BeginOrchestratorTurnInput {
   readonly domainSlug: string;
@@ -41,6 +69,13 @@ export interface BeginOrchestratorTurnInput {
   readonly workflow?: TaskWorkflow;
   readonly permissionMode: PermissionMode;
   readonly autoTrackEnabled: boolean;
+  /**
+   * When true (TUI Main Deck turns with no active task), newly auto-tracked or agent-created
+   * tasks never hijack the main session's `taskId` or UI focus; escalation hands off cleanly
+   * to BackgroundTaskService via `onEscalateToBackground`.
+   */
+  readonly mainDeckNonBlocking?: boolean;
+  readonly onEscalateToBackground?: (task: Task) => void;
   readonly processControl?: OrcProcessControlPort;
 }
 
@@ -61,6 +96,7 @@ export interface FinishOrchestratorTurnOutcome {
 export interface FinishOrchestratorTurnResult {
   readonly activeTask?: Task;
   readonly autoCreatedTask?: Task;
+  readonly escalatedToBackgroundTask?: Task;
 }
 
 export interface OrchestratorTurnTracker {
@@ -69,6 +105,9 @@ export interface OrchestratorTurnTracker {
   getActiveTaskId(): string | undefined;
   getActiveTaskCode(): string | undefined;
   getAutoCreatedTask(): Task | undefined;
+  getEscalatedToBackgroundTask(): Task | undefined;
+  onTaskCreatedInMainDeck(task: Task): void;
+  onTaskDispatchedInMainDeck(taskId: string): void;
   onTaskFocused(task: Task | null): void;
   onTrackerSignal(signal: TrackerToolSignal): void;
   onHarnessEvent(event: HarnessEvent): void;
@@ -105,9 +144,13 @@ export class TaskTrackerService {
     const initialTask = input.initialTaskId
       ? this.store.getTaskById(input.initialTaskId)
       : undefined;
+    const nonBlockingMainDeck = Boolean(input.mainDeckNonBlocking && !isOpenTask(initialTask));
 
     let activeTask: Task | undefined = isOpenTask(initialTask) ? initialTask : undefined;
     let autoCreatedTask: Task | undefined;
+    let escalatedToBackgroundTask: Task | undefined;
+    let pendingMainDeckCreatedTask: Task | undefined;
+    let postCreateReadOnlyToolCount = 0;
     let runId: string | undefined;
 
     let todoCount = 0;
@@ -128,6 +171,22 @@ export class TaskTrackerService {
       this.store.linkSessionDelegationsToTask(input.sessionId, task.id, turnStartedIso);
       input.processControl?.selectTask?.(task.code);
       input.processControl?.onStateChanged?.();
+    };
+
+    const handoffTaskToBackground = (task: Task): void => {
+      if (escalatedToBackgroundTask) return;
+      escalatedToBackgroundTask = task;
+      pendingMainDeckCreatedTask = undefined;
+      if (runId) {
+        this.store.linkRunToTask(runId, task.id);
+      }
+      this.store.linkSessionDelegationsToTask(input.sessionId, task.id, turnStartedIso);
+      const movedTodos = this.todos.rebindScope('session', input.sessionId, 'task', task.id);
+      if (movedTodos > 0) {
+        input.processControl?.onTodosChanged?.('task', task.id);
+      }
+      input.processControl?.onStateChanged?.();
+      input.onEscalateToBackground?.(task);
     };
 
     const tryAutoAdvance = (targetStatus: 'exploring' | 'running', reason: string): void => {
@@ -167,6 +226,13 @@ export class TaskTrackerService {
     };
 
     const tryEscalateInTurn = (): void => {
+      if (escalatedToBackgroundTask) return;
+      if (nonBlockingMainDeck && pendingMainDeckCreatedTask) {
+        if (todoCount >= 2 || writeDelegationCount >= 1 || mutatingToolCallCount >= 1) {
+          handoffTaskToBackground(pendingMainDeckCreatedTask);
+        }
+        return;
+      }
       if (activeTask || !canAutoCreate) return;
       const esc = assessInTurnEscalation({
         userInput: input.userInput,
@@ -201,17 +267,26 @@ export class TaskTrackerService {
 
       autoCreatedTask = created;
       hadMeaningfulProgress = true;
-      bindActiveTask(created);
 
       this.checkpoints.saveCheckpoint(created.id, {
         stage: 'intent',
-        nextAction: 'Continue tracking active execution steps and verify before completion.',
+        nextAction:
+          created.policy.workflow === 'sage'
+            ? 'Thorough read-only search & knowledge exploration: confirm real intent, boundaries, and best execution path before editing.'
+            : 'Continue tracking active execution steps and verify before completion.',
         contextSummary: esc.routeReason,
       });
 
+      if (nonBlockingMainDeck) {
+        handoffTaskToBackground(created);
+        return;
+      }
+
+      bindActiveTask(created);
+
       if (writeDelegationCount > 0 || mutatingToolCallCount > 0) {
         tryAutoAdvance('running', 'In-turn execution activity started');
-      } else if (consultRoleCount > 0) {
+      } else if (consultRoleCount > 0 || created.policy.requireExplore) {
         tryAutoAdvance('exploring', 'In-turn reconnaissance started');
       }
     };
@@ -237,27 +312,35 @@ export class TaskTrackerService {
         });
         autoCreatedTask = created;
         hadMeaningfulProgress = true;
-        bindActiveTask(created);
 
         const initialNextAction =
-          created.policy.planMode === 'formal'
-            ? 'Explore context if needed, draft 4-section plan, align with user and approve before execution.'
-            : created.policy.planMode === 'light'
-              ? 'Outline concrete steps (todos), execute cleanly, and verify before completion.'
-              : 'Execute directly and confirm result.';
+          created.policy.workflow === 'sage'
+            ? 'Thorough read-only search & knowledge exploration: confirm real intent, boundaries, and best execution path before editing.'
+            : created.policy.planMode === 'formal'
+              ? 'Explore context if needed, draft 4-section plan, align with user and approve before execution.'
+              : created.policy.planMode === 'light'
+                ? 'Outline concrete steps (todos), execute cleanly, and verify before completion.'
+                : 'Execute directly and confirm result.';
         this.checkpoints.saveCheckpoint(created.id, {
           stage: 'intent',
           nextAction: initialNextAction,
           contextSummary: assessment.routeReason,
         });
+
+        if (nonBlockingMainDeck) {
+          handoffTaskToBackground(created);
+        } else {
+          bindActiveTask(created);
+        }
       }
     }
 
     return {
       attachRun: (attachedRunId: string) => {
         runId = attachedRunId;
-        if (activeTask) {
-          this.store.linkRunToTask(attachedRunId, activeTask.id);
+        const targetId = activeTask?.id ?? escalatedToBackgroundTask?.id;
+        if (targetId) {
+          this.store.linkRunToTask(attachedRunId, targetId);
         }
       },
 
@@ -272,6 +355,32 @@ export class TaskTrackerService {
       getActiveTaskCode: () => activeTask?.code,
 
       getAutoCreatedTask: () => autoCreatedTask,
+
+      getEscalatedToBackgroundTask: () => escalatedToBackgroundTask,
+
+      onTaskCreatedInMainDeck: (task: Task) => {
+        hadMeaningfulProgress = true;
+        if (todoCount > 0 && !activeTask) {
+          const moved = this.todos.rebindScope('session', input.sessionId, 'task', task.id);
+          if (moved > 0) {
+            input.processControl?.onTodosChanged?.('task', task.id);
+          }
+        }
+        if (nonBlockingMainDeck) {
+          pendingMainDeckCreatedTask = task;
+          postCreateReadOnlyToolCount = 0;
+          input.processControl?.onStateChanged?.();
+          return;
+        }
+        bindActiveTask(task);
+      },
+
+      onTaskDispatchedInMainDeck: (taskId: string) => {
+        if (pendingMainDeckCreatedTask?.id === taskId) {
+          pendingMainDeckCreatedTask = undefined;
+          postCreateReadOnlyToolCount = 0;
+        }
+      },
 
       onTaskFocused: (task: Task | null) => {
         if (!task) {
@@ -292,6 +401,14 @@ export class TaskTrackerService {
       },
 
       onTrackerSignal: (signal: TrackerToolSignal) => {
+        if (signal.kind === 'task_dispatched') {
+          if (pendingMainDeckCreatedTask?.id === signal.taskId) {
+            pendingMainDeckCreatedTask = undefined;
+            postCreateReadOnlyToolCount = 0;
+          }
+          hadMeaningfulProgress = true;
+          return;
+        }
         if (signal.kind === 'todo_updated') {
           todoCount = Math.max(todoCount, signal.totalCount);
           hadMeaningfulProgress = true;
@@ -301,6 +418,10 @@ export class TaskTrackerService {
         if (signal.kind === 'consult_role') {
           consultRoleCount += 1;
           hadMeaningfulProgress = true;
+          if (nonBlockingMainDeck && pendingMainDeckCreatedTask && !escalatedToBackgroundTask) {
+            handoffTaskToBackground(pendingMainDeckCreatedTask);
+            return;
+          }
           tryAutoAdvance('exploring', `Consulted @${signal.role}`);
           return;
         }
@@ -308,7 +429,9 @@ export class TaskTrackerService {
           writeDelegationCount += 1;
           hadMeaningfulProgress = true;
           tryEscalateInTurn();
-          tryAutoAdvance('running', `Delegated implementation to @${signal.role}`);
+          if (!escalatedToBackgroundTask) {
+            tryAutoAdvance('running', `Delegated implementation to @${signal.role}`);
+          }
           return;
         }
         if (signal.kind === 'checkpoint_saved') {
@@ -330,15 +453,44 @@ export class TaskTrackerService {
         }
         if (event.type !== 'tool.started') return;
         const normalized = normalizePluginToolName(event.toolName);
-        if (MUTATING_WORKSPACE_TOOL_NAMES.has(normalized)) {
+        const isShell = SHELL_EXECUTION_TOOL_NAMES.has(normalized);
+        const isReadOnlyShell = isShell && isReadOnlyShellToolEvent(event);
+        const isMutating =
+          DIRECT_MUTATING_WORKSPACE_TOOL_NAMES.has(normalized) || (isShell && !isReadOnlyShell);
+
+        if (isMutating) {
           mutatingToolCallCount += 1;
           mutatingToolCallIds.add(event.toolCallId);
           tryEscalateInTurn();
-          tryAutoAdvance('running', `Workspace tool '${normalized}' invoked`);
+          if (!escalatedToBackgroundTask) {
+            tryAutoAdvance('running', `Workspace tool '${normalized}' invoked`);
+          }
+          return;
+        }
+
+        if (isReadOnlyShell || READONLY_WORKSPACE_TOOL_NAMES.has(normalized)) {
+          if (nonBlockingMainDeck && pendingMainDeckCreatedTask && !escalatedToBackgroundTask) {
+            postCreateReadOnlyToolCount += 1;
+            if (postCreateReadOnlyToolCount >= 2) {
+              handoffTaskToBackground(pendingMainDeckCreatedTask);
+            }
+            return;
+          }
+          if (activeTask && activeTask.status === 'draft' && activeTask.policy.requireExplore) {
+            tryAutoAdvance('exploring', `Read-only tool '${normalized}' invoked`);
+          }
         }
       },
 
       finishTurn: (outcome: FinishOrchestratorTurnOutcome): FinishOrchestratorTurnResult => {
+        if (escalatedToBackgroundTask) {
+          const fresh =
+            this.store.getTaskById(escalatedToBackgroundTask.id) ?? escalatedToBackgroundTask;
+          return {
+            ...(autoCreatedTask ? { autoCreatedTask: fresh } : {}),
+            escalatedToBackgroundTask: fresh,
+          };
+        }
         if (!activeTask) {
           return { ...(autoCreatedTask ? { autoCreatedTask } : {}) };
         }

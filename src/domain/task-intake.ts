@@ -65,9 +65,12 @@ const PURE_QA_PATTERNS: readonly RegExp[] = [
 ];
 
 const ZH_DELIVERY_ACTION_RE =
-  /(?:实现|新增|增加|添加|构建|搭建|开发|重构|改造|迁移|升级|修复|修一下|解决|制定|设计|接入|集成|支持|完善|补齐|补充|优化|重写|拆分|拆解|编写|加上|做成|落盘|自动创建|自动跟踪|梳理|盘点|清理|整理|调研|分析|评估|巡检|核查|审计|部署|发布|同步|备份|导出|生成|汇总|撰写|对比|验证|测试|压测|配置|安装|更新|删除|删掉|移除|合并|提交|推送|初始化)/gu;
+  /(?:实现|新增|增加|添加|构建|搭建|开发|重构|改造|迁移|升级|修复|修一下|解决|制定|设计|接入|集成|支持|完善|补齐|补充|优化|重写|拆分|拆解|编写|加上|做成|落盘|自动创建|自动跟踪|梳理|盘点|清理|整理|调研|分析|评估|巡检|核查|审计|部署|发布|同步|备份|导出|生成|汇总|撰写|对比|验证|测试|压测|配置|安装|更新|删除|删掉|移除|合并|提交|推送|初始化|调整|修改|改动|更改|改成|改为|改一下|改下|去掉|隐藏|不展示|不要展示|不显示|不要显示|取消|禁用|启用|开启|关闭|禁止|限制|适配|替换|换成|切换|加宽|变宽|加高|缩窄|调大|调小|处理)/gu;
 const EN_DELIVERY_ACTION_RE =
-  /\b(?:implement|add|build|create|refactor|migrate|upgrade|fix|resolve|design|integrate|support|optimize|rewrite|split|decompose|write|introduce|enable|automate|track|audit|analyze|analyse|cleanup|clean|organize|inventory|survey|research|inspect|benchmark|deploy|configure|setup|generate|draft|prepare|verify|test|update|remove|delete|merge|publish|sync|backup|export)\b/giu;
+  /\b(?:implement|add|build|create|refactor|migrate|upgrade|fix|resolve|design|integrate|support|optimize|rewrite|split|decompose|write|introduce|enable|automate|track|audit|analyze|analyse|cleanup|clean|organize|inventory|survey|research|inspect|benchmark|deploy|configure|setup|generate|draft|prepare|verify|test|update|remove|delete|merge|publish|sync|backup|export|adjust|hide|disable|toggle|change|modify|resize|widen|narrow|prevent|move|rename|format|align|adapt|replace|switch)\b/giu;
+
+const ZH_UI_TWEAK_RE =
+  /(?:再?[宽窄大小高矮长短快慢亮暗]一点|再(?:宽|窄|大|小|高|矮|长|短|快|慢)些)/u;
 
 const DELIVERABLE_ARTIFACT_RE =
   /(?:方案|报告|清单|文档|脚本|计划|策略|提案|指南|手册|台账|架构图|流程图|\b(?:plan|proposal|report|checklist|runbook|script|playbook|migration|guide|spec)\b)/iu;
@@ -283,6 +286,8 @@ export function assessOrchestratorInput(
     };
   }
 
+  const hasUiTweak = ZH_UI_TWEAK_RE.test(scoringText);
+
   // Score complexity & long-horizon signals
   const signals: string[] = [];
   let score = 0;
@@ -290,6 +295,11 @@ export function assessOrchestratorInput(
   if (hasDeliveryAction) {
     signals.push(`delivery_actions:${actionVerbCount}`);
     score += actionVerbCount >= 2 ? 3 : 1;
+  }
+
+  if (hasUiTweak) {
+    signals.push('ui_tweak');
+    score += 1;
   }
 
   if (hasDeliverableArtifact) {
@@ -335,7 +345,7 @@ export function assessOrchestratorInput(
   }
 
   // Non-action conversational text with low score
-  if (!hasDeliveryAction && !needsExplore && score < 3) {
+  if (!hasDeliveryAction && !hasUiTweak && !needsExplore && score < 3) {
     return {
       classification: 'conversation',
       shouldAutoCreate: false,

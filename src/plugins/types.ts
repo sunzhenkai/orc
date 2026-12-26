@@ -23,7 +23,8 @@ export type TrackerToolSignal =
   | { readonly kind: 'consult_role'; readonly role: string }
   | { readonly kind: 'delegate_role'; readonly role: string }
   | { readonly kind: 'checkpoint_saved'; readonly taskId: string }
-  | { readonly kind: 'task_mutated'; readonly taskId: string; readonly action: string };
+  | { readonly kind: 'task_mutated'; readonly taskId: string; readonly action: string }
+  | { readonly kind: 'task_dispatched'; readonly taskId: string };
 
 /**
  * Permission tier for plugin tools (encodes D-5 / Q2 policy):
@@ -112,6 +113,9 @@ export interface AgentPluginContext {
   readonly onAskPermission?: InteractivePermissionPrompt;
   readonly getActiveTaskId?: () => string | undefined;
   readonly getActiveTaskCode?: () => string | undefined;
+  readonly mainDeckNonBlocking?: boolean;
+  readonly onTaskCreated?: (task: Task) => void;
+  readonly onTaskDispatched?: (taskId: string) => void;
   readonly onTaskFocused?: (task: Task | null) => void;
   readonly onTrackerSignal?: (signal: TrackerToolSignal) => void;
 }

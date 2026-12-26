@@ -285,6 +285,14 @@ export class MessageFeedComponent implements Component {
     return item;
   }
 
+  removeItem(id: string): boolean {
+    const idx = this.items.findIndex((item) => item.id === id);
+    if (idx < 0) return false;
+    this.items.splice(idx, 1);
+    this.mdCache.delete(id);
+    return true;
+  }
+
   /**
    * Attaches a live background task view to the feed without duplicating the
    * user message (or an already-persisted finished user+assistant pair during

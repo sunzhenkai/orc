@@ -246,6 +246,18 @@ function buildSagePrompt(app: OrcApp, ctx: AgentPluginContext): string {
     '',
     sageContextBrief,
     '',
+    ...(!liveTaskId
+      ? [
+          '### Main Session Dispatch Discipline (Non-Blocking Sage Deck)',
+          '- You are currently on the **Sage Main Session** (the non-blocking command & conversation deck), NOT inside a task session.',
+          '- Answer pure Q&A, quick explanations, status checks, or pending handoff dispositions (`orch_list_handoffs` / `orch_get_task_result` / `orch_ack_handoff` / `orch_check_tasks`) directly and concisely.',
+          '- **Never run multi-step codebase exploration, debugging, or workspace edits inline in the Main Session**: whenever a user request is an engineering, investigation, or UI/code adjustment task, immediately call **`orch_dispatch_task`** (inherits `workflow: "sage"` and runs asynchronously on an isolated task session starting in `exploring`) and return a brief confirmation so the Main Session stays free. Do NOT call `orch_create_task` and then execute the task inline in the Main Session.',
+          '',
+        ]
+      : [
+          '- **Non-blocking Parallel Background Tasks & Handoffs**: If the user asks for an additional independent task, call `orch_dispatch_task` to launch it asynchronously on its own isolated task session instead of mixing it into the current task. Use `orch_list_handoffs` / `orch_get_task_result` / `orch_ack_handoff` / `orch_check_tasks` to inspect sibling tasks.',
+          '',
+        ]),
     '### Five-Stage Adaptive Execution Loop (Never Rigid, Never Sloppy)',
     '1. **Confirm Intent First (Thorough Search & Knowledge Exploration)**:',
     '   - Before editing files or proposing changes, run a thorough read-only reconnaissance across ALL relevant context: codebase & sibling call sites, workspace docs (`AGENTS.md`, `README.md`, `GLOSSARY.md`, `docs/`, `docs/adr/`), prior domain wrap-ups (`orch_list_wrapups` for knowledge corrections, lessons, and open gaps), and any available workspace/global `/skills` or external tools/MCP servers.',
@@ -582,10 +594,16 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                     : 'Execute directly and verify outcome.',
               contextSummary: problem,
             });
-            ctx.onTaskFocused?.(task);
-            ctx.onTrackerSignal?.({ kind: 'task_mutated', taskId: task.id, action: 'create_task' });
-            ctx.processControl?.selectTask?.(task.code);
-            ctx.processControl?.onStateChanged?.();
+            if (ctx.mainDeckNonBlocking) {
+              ctx.onTaskCreated?.(task);
+              ctx.onTrackerSignal?.({ kind: 'task_mutated', taskId: task.id, action: 'create_task' });
+              ctx.processControl?.onStateChanged?.();
+            } else {
+              ctx.onTaskFocused?.(task);
+              ctx.onTrackerSignal?.({ kind: 'task_mutated', taskId: task.id, action: 'create_task' });
+              ctx.processControl?.selectTask?.(task.code);
+              ctx.processControl?.onStateChanged?.();
+            }
             return {
               content: JSON.stringify(
                 {
@@ -593,6 +611,12 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
                   task,
                   allowedNextStatuses: app.planner.getAllowedNextStatuses(task.id),
                   checkpoint: chk,
+                  ...(ctx.mainDeckNonBlocking
+                    ? {
+                        mainDeckHint:
+                          'Created on non-blocking Main Session without hijacking focus. Call orch_dispatch_task(taskRef, prompt) to run this task asynchronously in background, then reply briefly so the Main Session stays free.',
+                      }
+                    : {}),
                 },
                 null,
                 2,
@@ -1799,6 +1823,8 @@ export function createOrchestratorPlugin(app: OrcApp): AgentPlugin {
               ...(ctx.processControl ? { processControl: ctx.processControl } : {}),
               ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
             });
+            ctx.onTaskDispatched?.(handle.task.id);
+            ctx.onTrackerSignal?.({ kind: 'task_dispatched', taskId: handle.task.id });
             ctx.processControl?.onStateChanged?.();
             return {
               content: JSON.stringify(
