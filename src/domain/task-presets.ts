@@ -167,14 +167,26 @@ export interface ParsedPresetLaunchArgs {
   readonly title: string;
   readonly problem: string;
   readonly prompt: string;
+  readonly useWorktree?: boolean;
 }
 
 /**
- * Parses `$<preset> <goal> [:: <details>]` cleanly while preserving full prompt context.
+ * Parses `$<preset> [--no-worktree | --worktree] <goal> [:: <details>]` cleanly while
+ * preserving full prompt context.
  */
 export function parsePresetLaunchArgs(rawArg: string): ParsedPresetLaunchArgs | null {
-  const trimmed = rawArg.trim();
+  let trimmed = rawArg.trim();
   if (!trimmed) return null;
+
+  let useWorktree: boolean | undefined;
+  while (trimmed.startsWith('--')) {
+    const m = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(trimmed);
+    if (!m?.[1]) break;
+    useWorktree = m[1] === '--worktree';
+    trimmed = trimmed.slice(m[0].length).trim();
+  }
+  if (!trimmed) return null;
+
   const sepIdx = trimmed.indexOf('::');
   if (sepIdx >= 0) {
     const head = trimmed.slice(0, sepIdx).trim();
@@ -182,12 +194,18 @@ export function parsePresetLaunchArgs(rawArg: string): ParsedPresetLaunchArgs | 
     if (!head && !tail) return null;
     const title = head ? extractSuggestedTaskTitle(head) : extractSuggestedTaskTitle(tail);
     const problem = head && tail ? `${head}\n\n${tail}` : head || tail;
-    return { title, problem, prompt: problem };
+    return {
+      title,
+      problem,
+      prompt: problem,
+      ...(useWorktree !== undefined ? { useWorktree } : {}),
+    };
   }
   return {
     title: extractSuggestedTaskTitle(trimmed),
     problem: trimmed,
     prompt: trimmed,
+    ...(useWorktree !== undefined ? { useWorktree } : {}),
   };
 }
 
@@ -294,7 +312,7 @@ export function buildTaskPresetSystemDirective(
           '- Step 1 (current alignment turn): Inspect existing code/context read-only (never ask what you can verify yourself) and do **NOT** edit repository files yet. Deliver a concise alignment brief in the user language containing:',
           '  1. **目标与边界理解**：1–3 句复述你的理解与已核实的一手现状；',
           '  2. **关键未知 / 取舍**：仅列出真正需要用户拍板的 1–3 个核心点；',
-          '  3. **可选方案**：给出 2–3 个清晰选项，使用 `- [1] (推荐) ...` / `- [2] ...` 格式（便于用户直接用 `$do` 或收件箱一键拍板）。',
+          '  3. **可选方案**：给出 2–3 个清晰选项，使用 `- [1] (推荐) ...` / `- [2] ...` 格式（便于用户直接用 `$do` 或收件箱一键拍板）；默认基于独立 worktree 隔离实施，**不要**把“直接在当前 main/master 工作区叠加修改”作为推荐选项。',
           '- End this alignment turn cleanly in `exploring` awaiting user confirmation.',
           '- **When the user confirms a direction in a follow-up**: adjust complexity via `orch_update_task_policy` if needed (downgrade to `simple` if trivial, keep `medium` for direct multi-step, or upgrade to `complex` for formal plan + DAG), transition (`orch_transition_task` → `running`), and execute directly. If the user is only adding context and still deciding, stay in `exploring` and refine options without writing.',
         ].join('\n');
