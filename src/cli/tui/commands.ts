@@ -26,6 +26,7 @@ import {
   parseTaskPhaseGateStrict,
   parseTaskPresetStrict,
   parseTaskTierStrict,
+  parseTaskWorkflowStrict,
   parseVerificationModeStrict,
   TASK_LAUNCH_PRESETS,
   TASK_STATUSES,
@@ -344,7 +345,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
 
   // Workspace & Navigation
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
-  { name: 'session', group: 'Workspace', argumentHint: '[list|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
+  { name: 'session', group: 'Workspace', argumentHint: '[list|all|use <id>|new [title]]', description: 'Browse, resume, or create conversation sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh session in the current mode' },
   { name: 'task', group: 'Workspace', argumentHint: '[list|show|wrapup [query]|use [query]|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status|auto]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, inspect wrapups, or cancel tasks' },
   { name: 'do', group: 'Workspace', argumentHint: '[<taskCode>] [<actionId|1,2|prompt>]', description: 'Quickly dispose of a pending task report from Main Session (supports multi-select 1,2 & picker)' },
@@ -433,7 +434,7 @@ export const TASK_CONTEXT_SHORTHAND_COMMANDS: readonly TaskContextShorthandMeta[
   { name: 'cancel', group: 'Task', argumentHint: '[reason]', description: 'Cancel current task (keep history)' },
   { name: 'rename', group: 'Task', argumentHint: '<new title>', description: 'Rename current task' },
   { name: 'show', group: 'Task', description: 'Show current task overview & history' },
-  { name: 'policy', group: 'Task', argumentHint: '<tier|plan=...|exec=...|verify=...> [reason]', description: 'Adjust current task tier/policy mid-flight' },
+  { name: 'policy', group: 'Task', argumentHint: '<tier|workflow=...|plan=...|exec=...|verify=...> [reason]', description: 'Adjust current task tier/policy mid-flight' },
   { name: 'status', group: 'Task', argumentHint: '<nextStatus> [reason]', description: 'Transition current task through state machine' },
   { name: 'ack', group: 'Task', description: 'Mark current task pending handoff read/dismissed' },
 ];
@@ -509,6 +510,8 @@ export function parseTaskPolicyArguments(rawArg: string): {
       patch['verificationMode'] = parseVerificationModeStrict(tok.slice(7));
     } else if (tok.startsWith('gate=')) {
       patch['phaseGate'] = parseTaskPhaseGateStrict(tok.slice(5));
+    } else if (tok.startsWith('workflow=')) {
+      patch['workflow'] = parseTaskWorkflowStrict(tok.slice(9));
     } else if (tok.startsWith('explore=')) {
       const val = tok.slice(8).trim().toLowerCase();
       if (val === 'true' || val === 'on' || val === '1') patch['requireExplore'] = true;
@@ -945,6 +948,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
     if (cmdName === 'session') {
       return filterItems([
+        { value: 'all', label: 'all', description: 'Browse running & recent sessions across all modes' },
         { value: 'list', label: 'list', description: 'List sessions in current domain' },
         { value: 'new', label: 'new', description: 'Start a fresh session' },
         ...(sources.sessionIds ?? []).slice(0, 8).map((id) => ({
@@ -1447,6 +1451,8 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { token: 'gate=none', desc: 'Unlock workspace write phase gate', axis: 'gate' },
         { token: 'gate=plan_approval', desc: 'Lock workspace writes until plan approved', axis: 'gate' },
         { token: 'gate=readonly_only', desc: 'Keep workspace permanently read-only', axis: 'gate' },
+        { token: 'workflow=orchestrator', desc: 'Human-driven Orchestrator workflow', axis: 'workflow' },
+        { token: 'workflow=sage', desc: 'Agent-driven Sage workflow (reconnaissance + wrap-up)', axis: 'workflow' },
         { token: 'preset=ship', desc: 'Switch to $ship fast-delivery preset', axis: 'preset' },
         { token: 'preset=shape', desc: 'Switch to $shape intent-alignment preset', axis: 'preset' },
         { token: 'preset=fix', desc: 'Switch to $fix root-cause fix preset', axis: 'preset' },
@@ -1474,6 +1480,8 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           usedAxes.add('tier');
         } else if (tok.startsWith('gate=')) {
           usedAxes.add('gate');
+        } else if (tok.startsWith('workflow=')) {
+          usedAxes.add('workflow');
         } else if (tok.startsWith('preset=')) {
           usedAxes.add('preset');
         } else if (tok.startsWith('plan=')) {

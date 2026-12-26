@@ -31,10 +31,12 @@ import { CheckpointService } from './checkpoint-service.js';
 import { DelegationService } from './delegation-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
+import { NotificationService } from './notification-service.js';
 import { Orchestrator } from './orchestrator.js';
 import { PlannerService } from './planner-service.js';
 import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
+import { SessionRunnerService } from './session-runner-service.js';
 import { TaskHandoffService } from './task-handoff-service.js';
 import { TaskHealthObserver } from './task-health-observer.js';
 import { TaskTrackerService } from './task-tracker-service.js';
@@ -75,10 +77,12 @@ export class OrcApp {
   readonly todos: TodoService;
   readonly checkpoints: CheckpointService;
   readonly handoffs: TaskHandoffService;
+  readonly notifications: NotificationService;
   readonly healthObserver: TaskHealthObserver;
   readonly tracker: TaskTrackerService;
   readonly orchestrator: Orchestrator;
   readonly backgroundTasks: BackgroundTaskService;
+  readonly sessionRunner: SessionRunnerService;
   readonly plugins: AgentPluginRegistry;
   readonly workspace: WorkspaceService;
   readonly diagnostics: DiagnosticsService;
@@ -150,6 +154,8 @@ export class OrcApp {
         ? [{ distillTimeoutMs: options.handoffDistillTimeoutMs }]
         : []),
     );
+    this.notifications = new NotificationService(this.domains, this.handoffs);
+    this.sessionRunner = new SessionRunnerService(this.store, this.chat);
     this.healthObserver = new TaskHealthObserver(
       this.store,
       this.domains,
@@ -318,7 +324,16 @@ export class OrcApp {
     return next;
   }
 
+  private closed = false;
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
   async close(): Promise<void> {
+    this.closed = true;
+    this.notifications.close();
+    await this.sessionRunner.cancelAll();
     await this.backgroundTasks.cancelAll();
     await this.delegations.cancelAll();
     await this.bridge.closeAll();

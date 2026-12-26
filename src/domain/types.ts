@@ -286,7 +286,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   llmHarnessKind: 'native',
   workMode: 'orchestrator',
   lastBoardTab: 'tasks',
-  autoTrackOrchestratorTasks: true,
+  autoTrackOrchestratorTasks: false,
   showTaskSidebar: true,
 };
 

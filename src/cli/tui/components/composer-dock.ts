@@ -373,6 +373,7 @@ export interface ComposerInboxItem {
   readonly taskCode: string;
   readonly outcome: TaskHandoffOutcome;
   readonly headline: string;
+  readonly kind?: 'task' | 'session';
 }
 
 export interface ComposerStatus {
@@ -407,6 +408,7 @@ export interface ComposerStatus {
   readonly activeTaskWaitingApproval?: boolean;
   readonly activeTaskWaitingSlot?: boolean;
   readonly activeTaskSuspectedStuck?: boolean;
+  readonly activeSessionRunning?: boolean;
 }
 
 function formatEffort(effort: ReasoningEffort): string {
@@ -535,13 +537,18 @@ export class ComposerDockComponent implements Component, Focusable {
                 : ''
             } ${palette.subtle(t('tui.composer.escCancel'))}`
       : this.status.activeTaskBackgroundStartedAt !== undefined
-        ? this.status.activeTaskWaitingApproval
-          ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? t('tui.composer.waitingApproval')))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(t('tui.composer.escPause'))}`
-          : this.status.activeTaskSuspectedStuck
-            ? `${palette.bold(palette.stuck(spinnerFrame))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? `⚠ ${t('tui.composer.stuckSuffix')}`))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(t('tui.composer.escPause'))}`
-            : this.status.activeTaskWaitingSlot
-              ? `${palette.info('⋯')} ${palette.info(this.status.activeTaskBackgroundLabel ?? t('tui.composer.queued'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(t('tui.composer.escPause'))}`
-              : `${palette.running(spinnerFrame)} ${palette.running(this.status.activeTaskBackgroundLabel ?? t('tui.composer.background'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(t('tui.composer.escPause'))}`
+        ? (() => {
+            const escHint = this.status.activeSessionRunning
+              ? t('tui.composer.escCancel')
+              : t('tui.composer.escPause');
+            return this.status.activeTaskWaitingApproval
+              ? `${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? t('tui.composer.waitingApproval')))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)}${this.status.activeSessionRunning ? '' : ` ${palette.subtle(escHint)}`}`
+              : this.status.activeTaskSuspectedStuck
+                ? `${palette.bold(palette.stuck(spinnerFrame))} ${palette.bold(palette.stuck(this.status.activeTaskBackgroundLabel ?? `⚠ ${t('tui.composer.stuckSuffix')}`))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(escHint)}`
+                : this.status.activeTaskWaitingSlot
+                  ? `${palette.info('⋯')} ${palette.info(this.status.activeTaskBackgroundLabel ?? t('tui.composer.queued'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(escHint)}`
+                  : `${palette.running(spinnerFrame)} ${palette.running(this.status.activeTaskBackgroundLabel ?? t('tui.composer.background'))}${palette.subtle(` ${formatDurationMs(Date.now() - this.status.activeTaskBackgroundStartedAt)}`)} ${palette.subtle(escHint)}`;
+          })()
         : (() => {
             const sep = ` ${palette.subtle('·')} `;
             const bgCount = this.status.backgroundRunningCount ?? 0;
@@ -685,7 +692,8 @@ export class ComposerDockComponent implements Component, Focusable {
           const hint = palette.faint(
             this.status.busy
               ? t('tui.composer.placeholderBusy')
-              : this.status.activeTaskBackgroundStartedAt !== undefined
+              : this.status.activeSessionRunning ||
+                  this.status.activeTaskBackgroundStartedAt !== undefined
                 ? t('tui.composer.placeholderTaskBg')
                 : this.status.hasActiveTask
                   ? t('tui.composer.placeholderTask')

@@ -146,6 +146,7 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new SpyTerminal(130, 30);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
       void ctrl.run();
@@ -203,6 +204,7 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new SpyTerminal(130, 30);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       ctrl.tui.start();
@@ -272,6 +274,7 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
+      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new SpyTerminal(130, 30);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       ctrl.tui.start();

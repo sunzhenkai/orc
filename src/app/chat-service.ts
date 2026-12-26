@@ -401,8 +401,17 @@ export class ChatService {
       preWarnings.push(...skillRes.warnings);
     }
 
-    // Auto-title fresh chat sessions from the first user prompt (keep clean title without expanded skill bodies)
-    if (session.kind === 'chat' && priorMessages.length === 0 && session.title === 'New Chat') {
+    // Auto-title fresh interactive sessions from the first real user prompt
+    // (skip internal digest/auto-summary synthetic prompts; keep clean title without expanded skill bodies)
+    const isDefaultSessionTitle =
+      (session.kind === 'chat' && session.title === 'New Chat') ||
+      (session.kind === 'orchestrator' && session.title === 'Orchestrator') ||
+      (session.kind === 'sage' && session.title === 'Sage');
+    if (
+      priorMessages.length === 0 &&
+      isDefaultSessionTitle &&
+      !/^(?:自动总结|自动合并总结|消化后台任务|合并消化)/u.test(persistedUserText.trim())
+    ) {
       const compact = persistedUserText.replace(/\s+/gu, ' ').trim().slice(0, 60);
       if (compact) {
         this.store.updateSession(session.id, { title: compact });
@@ -454,9 +463,10 @@ export class ChatService {
               ...(initialBoundTaskId ? { initialTaskId: initialBoundTaskId } : {}),
               ...(effectiveAgentMode === 'sage' ? { workflow: 'sage' } : {}),
               permissionMode: effectivePermissionMode,
-              autoTrackEnabled: options.disableAutoTaskCreate
-                ? false
-                : this.resolveAutoTrackOrchestratorTasks(),
+              autoTrackEnabled:
+                options.disableAutoTaskCreate || effectiveAgentMode === 'sage'
+                  ? false
+                  : this.resolveAutoTrackOrchestratorTasks(),
               ...(isMainDeckNonBlocking
                 ? {
                     mainDeckNonBlocking: true,
@@ -614,18 +624,11 @@ export class ChatService {
           }
         : undefined;
 
-      const requireWriteApproval = isTaskDrivingMode
-        ? () => {
-            const liveId = turnTracker?.getActiveTaskId() ?? resolvedTaskId;
-            if (!liveId) return false;
-            const liveTask = this.store.getTaskById(liveId);
-            if (!liveTask) return false;
-            return (
-              liveTask.policy.workflow === 'sage' &&
-              (liveTask.status === 'exploring' || liveTask.status === 'draft')
-            );
-          }
-        : undefined;
+      // Sage mode is Agent-driven: do NOT inject a mechanical `requireWriteApproval` modal
+      // during `exploring`/`draft` under `auto` mode. Dangerous/irreversible actions remain
+      // enforced at runtime by `DangerGuard`, and explicit `$epic`/`$research` hard phase gates
+      // remain enforced by `isWorkspaceReadOnly`.
+      const requireWriteApproval = undefined;
 
       const effectiveDangerGuard = options.dangerGuard ?? this.resolveDangerGuard();
 
