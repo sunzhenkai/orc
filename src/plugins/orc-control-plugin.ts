@@ -67,6 +67,15 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   if (!normalized.startsWith('$')) return false;
   if (normalized === '$lang' || normalized === '$lang show') return true;
   if (normalized.startsWith('$lang ')) return false;
+  if (
+    normalized === '$worktree' ||
+    normalized === '$worktree status' ||
+    normalized.startsWith('$worktree status ') ||
+    normalized === '$worktree list'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$worktree ')) return false;
   return READONLY_COMMAND_PREFIXES.some(
     (prefix) => normalized === prefix || normalized.startsWith(`${prefix} `),
   );
@@ -234,8 +243,11 @@ export async function formatOrcConfigSummary(
       : `git (.gitignore missing: ${ws.missingGitignoreEntries.join(', ')})`
     : 'not a git repo';
 
+  const envWt = app.worktrees.getEnvOverride();
+  const wtEffective = app.worktrees.isAutoWorktreeEnabled();
+  const wtLabel = `${wtEffective ? 'on' : 'off'}${envWt !== undefined ? ' (env)' : ''}`;
   const lines: string[] = [
-    `Preferences: mode=${prefs.workMode}  permission=${prefs.permissionMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  autoTrack=${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}  sidebar=${prefs.showTaskSidebar ? 'on' : 'off'}`,
+    `Preferences: mode=${prefs.workMode}  permission=${prefs.permissionMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}  worktree=${wtLabel}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  autoTrack=${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}  sidebar=${prefs.showTaskSidebar ? 'on' : 'off'}`,
     `Harness: default=${settings.defaultKind}  activeProvider=${app.agents.getActiveProviderId() ?? '-'}  acpDefault=${settings.acp.defaultAgentId ?? '-'}  acpReadonlyOnly=${settings.acp.defaults.readonlyOnly ? 'yes' : 'no'}`,
     `Providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
     `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
@@ -381,7 +393,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               preferences: {
                 type: 'object',
                 description:
-                  'UI & runtime preferences patch: { workMode, permissionMode, dangerGuard, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, autoTrackOrchestratorTasks, showTaskSidebar, llmHarnessKind }',
+                  'UI & runtime preferences patch: { workMode, permissionMode, dangerGuard, useWorktree, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, autoTrackOrchestratorTasks, showTaskSidebar, llmHarnessKind }',
               },
               defaultHarness: {
                 type: 'string',
@@ -459,6 +471,9 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 }
                 if (typeof prefsArg['dangerGuard'] === 'boolean') {
                   (patch as Record<string, unknown>)['dangerGuard'] = prefsArg['dangerGuard'];
+                }
+                if (typeof prefsArg['useWorktree'] === 'boolean') {
+                  (patch as Record<string, unknown>)['useWorktree'] = prefsArg['useWorktree'];
                 }
                 if (prefsArg['reasoningEffort'] !== undefined) {
                   (patch as Record<string, unknown>)['reasoningEffort'] =

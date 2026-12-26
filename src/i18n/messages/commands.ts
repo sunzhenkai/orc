@@ -14,6 +14,7 @@ export const COMMANDS_EN = {
   'cmd.desc.session': 'Browse, resume, or create conversation sessions',
   'cmd.desc.new': 'Start a fresh session in the current mode',
   'cmd.desc.task': 'Manage, switch, run, reply, complete, digest, archive, pause, resume, or cancel tasks',
+  'cmd.desc.worktree': 'Inspect, create, clean, prune, or toggle default Git worktree isolation for tasks',
   'cmd.desc.do': 'Quickly dispose of a pending task report right from Main Session (no modal)',
   'cmd.desc.inbox': 'Open Task Inbox to review human summaries & dispose of finished background tasks (Ctrl+N)',
   'cmd.desc.digest': 'Digest pending background task summary report(s) into Main Orchestrator session (queues if busy)',
@@ -93,6 +94,13 @@ export const COMMANDS_EN = {
   'cmd.arg.ctxList': 'Show loaded context files, skills & templates',
   'cmd.arg.ctxOn': 'Auto-inject workspace context files',
   'cmd.arg.ctxOff': 'Disable auto context injection',
+  'cmd.arg.wtStatus': 'Show worktree status for active task (or list domain worktrees)',
+  'cmd.arg.wtList': 'List all Git worktrees and task bindings',
+  'cmd.arg.wtCreate': 'Create or reuse an isolated Git worktree for a task',
+  'cmd.arg.wtClean': 'Safely remove a clean/merged task worktree & branch',
+  'cmd.arg.wtPrune': 'Prune stale Git worktree metadata and reconcile task bindings',
+  'cmd.arg.wtOn': 'Enable automatic Git worktree isolation by default (recommended)',
+  'cmd.arg.wtOff': 'Disable automatic Git worktree isolation by default',
 } as const;
 
 export type CommandsMessageKey = keyof typeof COMMANDS_EN;
@@ -113,6 +121,7 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.desc.session': '浏览、恢复或新建对话会话',
   'cmd.desc.new': '在当前模式下开启新会话',
   'cmd.desc.task': '管理、切换、运行、回复、完结、消化、归档、暂停、恢复或取消任务',
+  'cmd.desc.worktree': '查看、创建、安全清理、修剪或开关任务默认 Git worktree 隔离',
   'cmd.desc.do': '在主会话中直接快速处置待办汇报（无需弹窗）',
   'cmd.desc.inbox': '打开任务待办箱查看简报并处置已结束的后台任务（Ctrl+N）',
   'cmd.desc.digest': '将待处置的后台任务简报汇入主编排会话（忙时自动排队）',
@@ -192,4 +201,11 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.arg.ctxList': '查看已加载的上下文文件、技能与模板',
   'cmd.arg.ctxOn': '开启工作区上下文文件自动注入',
   'cmd.arg.ctxOff': '关闭自动上下文注入',
+  'cmd.arg.wtStatus': '查看当前任务的 worktree 状态（无选中任务时列全量）',
+  'cmd.arg.wtList': '列出当前仓库与工作域的全部 worktree 及任务绑定',
+  'cmd.arg.wtCreate': '为任务创建或复用独立 Git worktree（.worktrees/）',
+  'cmd.arg.wtClean': '安全清理干净且已合入的任务 worktree 与分支',
+  'cmd.arg.wtPrune': '清理失效的 Git worktree 元数据并同步任务状态',
+  'cmd.arg.wtOn': '默认开启任务自动 Git worktree 隔离（推荐）',
+  'cmd.arg.wtOff': '关闭任务自动 Git worktree 隔离',
 };

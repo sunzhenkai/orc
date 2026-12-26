@@ -40,6 +40,7 @@ import { TaskHealthObserver } from './task-health-observer.js';
 import { TaskTrackerService } from './task-tracker-service.js';
 import { TodoService } from './todo-service.js';
 import { WorkspaceService } from './workspace-service.js';
+import { WorktreeService } from './worktree-service.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 
@@ -57,6 +58,7 @@ export interface CreateOrcAppOptions {
   readonly healthInspectCooldownMs?: number;
   readonly recoverOnStart?: boolean;
   readonly staleLeaseTtlMs?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 export class OrcApp {
@@ -81,6 +83,7 @@ export class OrcApp {
   readonly backgroundTasks: BackgroundTaskService;
   readonly plugins: AgentPluginRegistry;
   readonly workspace: WorkspaceService;
+  readonly worktrees: WorktreeService;
   readonly diagnostics: DiagnosticsService;
 
   constructor(options: CreateOrcAppOptions = {}) {
@@ -127,6 +130,13 @@ export class OrcApp {
       this.roles,
     );
     this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
+    this.worktrees = new WorktreeService(
+      this.store,
+      this.domains,
+      this.planner,
+      options.env ? { env: options.env } : undefined,
+    );
+    this.chat.setWorktrees(this.worktrees);
     const reviewOrcHome =
       options.orcHome ?? (options.homeDir ? path.join(options.homeDir, '.orc') : undefined);
     this.review = new ReviewService(
@@ -169,7 +179,11 @@ export class OrcApp {
       this.checkpoints,
       this.roles,
       this.delegations,
-      { instanceToken: this.instanceToken, staleLeaseTtlMs: this.staleLeaseTtlMs },
+      {
+        instanceToken: this.instanceToken,
+        staleLeaseTtlMs: this.staleLeaseTtlMs,
+        worktrees: this.worktrees,
+      },
     );
     this.backgroundTasks = new BackgroundTaskService(
       this.store,
@@ -189,6 +203,7 @@ export class OrcApp {
           : {}),
         instanceToken: this.instanceToken,
         staleLeaseTtlMs: this.staleLeaseTtlMs,
+        worktrees: this.worktrees,
       },
     );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
@@ -277,6 +292,10 @@ export class OrcApp {
         typeof raw?.dangerGuard === 'boolean'
           ? raw.dangerGuard
           : DEFAULT_UI_PREFERENCES.dangerGuard,
+      useWorktree:
+        typeof raw?.useWorktree === 'boolean'
+          ? raw.useWorktree
+          : DEFAULT_UI_PREFERENCES.useWorktree,
       workMode: normalizeConversationMode(raw?.workMode) ?? DEFAULT_UI_PREFERENCES.workMode,
       outputMode: normalizeOutputMode(raw?.outputMode),
       language: normalizeLanguagePreference(raw?.language),

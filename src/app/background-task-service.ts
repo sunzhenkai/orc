@@ -55,6 +55,7 @@ import {
   type TaskHealthToolSnapshot,
   type TaskStuckAssessment,
 } from './task-health-observer.js';
+import type { WorktreeService } from './worktree-service.js';
 
 const DEFAULT_HEALTH_INSPECT_COOLDOWN_MS = 180_000;
 const MAX_PERMISSION_DENIAL_AUTO_RECOVERIES = 1;
@@ -110,6 +111,7 @@ export interface BackgroundTaskServiceOptions {
   readonly healthInspectCooldownMs?: number;
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
+  readonly worktrees?: WorktreeService;
 }
 
 export interface BackgroundTaskLiveTool {
@@ -195,6 +197,8 @@ export interface DispatchBackgroundTaskTurnOptions {
   readonly title?: string;
   readonly problem?: string;
   readonly cwd?: string;
+  readonly useWorktree?: boolean;
+  readonly baseRef?: string;
   readonly preset?: TaskPreset;
   readonly workflow?: TaskWorkflow;
   readonly tier?: TaskTier;
@@ -543,6 +547,7 @@ export class BackgroundTaskService {
   private readonly healthInspectCooldownMs: number;
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
+  private readonly worktrees?: WorktreeService;
 
   constructor(
     private readonly store: SqliteStore,
@@ -563,6 +568,7 @@ export class BackgroundTaskService {
     this.instanceToken =
       options.instanceToken ?? `bginst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+    if (options.worktrees) this.worktrees = options.worktrees;
   }
 
   getActiveTaskIds(): ReadonlySet<string> {
@@ -1028,6 +1034,7 @@ export class BackgroundTaskService {
         title,
         problem,
         ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.useWorktree !== undefined ? { useWorktree: options.useWorktree } : {}),
         ...(options.preset ? { preset: options.preset } : {}),
         tier: explicitTier ?? assessed.recommendedTier,
         ...(effectivePolicy ? { policy: effectivePolicy } : {}),
@@ -1159,6 +1166,28 @@ export class BackgroundTaskService {
       let usedAcp = false;
 
       try {
+        // Provision isolated Git worktree BEFORE the very first turn so task.cwd,
+        // task.orchestratorSessionId, ACP session cwd, and IPC scope are bound cleanly.
+        if (this.worktrees && (!options.taskRef || options.useWorktree === true)) {
+          const wtRes = await this.worktrees
+            .ensureTaskWorktree(finalTask.id, {
+              ...(options.useWorktree !== undefined ? { useWorktree: options.useWorktree } : {}),
+              ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+            })
+            .catch(() => undefined);
+          if (wtRes?.task) {
+            finalTask = wtRes.task;
+            if (wtRes.status === 'created') {
+              this.emit({
+                kind: 'updated',
+                taskId: job.taskId,
+                taskCode: job.taskCode,
+                view: this.buildLiveView(job),
+              });
+            }
+          }
+        }
+
         while (currentTurn) {
           if (controller.signal.aborted) {
             finalOutcome = 'cancelled';
@@ -2308,10 +2337,14 @@ export class BackgroundTaskService {
     }
 
     const cancelledDelegations = this.delegations?.cancelDelegationsForTask(task.id) ?? 0;
+    const savedWorktree = task.worktree;
     const deleted = this.planner.deleteTask(task.id);
 
     for (const sid of deleted.ownedSessionIds) {
       void this.bridge.closeSession(sid).catch(() => {});
+    }
+    if (savedWorktree?.status === 'active' && this.worktrees) {
+      void this.worktrees.autoCleanUntouchedWorktreeInfo(savedWorktree).catch(() => {});
     }
 
     return {
@@ -2368,6 +2401,9 @@ export class BackgroundTaskService {
         ? `Cancelled: ${reason.trim()}`
         : `Cancelled task ${cancelled.code}.`,
     });
+    if (cancelled.worktree?.status === 'active' && this.worktrees) {
+      void this.worktrees.autoCleanUntouchedWorktree(cancelled.id).catch(() => {});
+    }
 
     return {
       task: cancelled,
@@ -2500,10 +2536,13 @@ export class BackgroundTaskService {
         if (item.trim()) touchedSet.add(item.trim());
       }
     }
-    if (touchedSet.size === 0) return undefined;
+    const extraRepoRoots =
+      task.worktree?.status === 'active' ? [task.worktree.worktreePath] : undefined;
+    if (touchedSet.size === 0 && !extraRepoRoots) return undefined;
     const snapshot = await inspectGitDeliveryState({
       touchedPaths: [...touchedSet],
       cwd: task.cwd,
+      ...(extraRepoRoots ? { extraRepoRoots } : {}),
     });
     return snapshot.touchedPaths.length > 0 || snapshot.repos.length > 0 ? snapshot : undefined;
   }
