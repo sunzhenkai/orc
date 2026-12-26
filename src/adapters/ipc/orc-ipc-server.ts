@@ -6,6 +6,10 @@ import path from 'node:path';
 import type { HarnessToolResult, PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
 import {
+  assessDangerousAction,
+  formatDangerousInferredKind,
+} from '../../domain/types.js';
+import {
   isReadOnlyOrcPluginInvocation,
   isReadOnlyOrcSlashCommand,
 } from '../../plugins/orc-control-plugin.js';
@@ -30,6 +34,8 @@ export interface OrcIpcServerOptions {
   readonly getContext: (scope?: IpcContextScope) => AgentPluginContext;
   readonly onAskPermission?: (scope?: IpcContextScope) => InteractivePermissionPrompt | undefined;
   readonly isWorkspaceReadOnly?: (scope?: IpcContextScope) => boolean;
+  readonly getDangerGuard?: () => boolean;
+  readonly requireWriteApproval?: (scope?: IpcContextScope) => boolean;
 }
 
 function readScopeHeaders(req: http.IncomingMessage): IpcContextScope | undefined {
@@ -230,24 +236,6 @@ export class OrcIpcServer {
       };
     }
 
-    if (tool.tier === 'orchestrator_plan' || ctx.permissionMode === 'auto') {
-      return { allowed: true };
-    }
-
-    // tier === 'side_effect' && permissionMode === 'ask'
-    const tierScopeKey = `${scope?.taskId ?? ctx.taskId ?? 'global'}:${tool.tier}`;
-    if (this.sessionAllowedTiers.has(tierScopeKey)) {
-      return { allowed: true };
-    }
-
-    const ask = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
-    if (!ask) {
-      return {
-        allowed: false,
-        reason: `Tool '${tool.name}' requires interactive approval in ask mode.`,
-      };
-    }
-
     const permReq: PermissionRequest = {
       requestId: `ipc_${crypto.randomUUID().slice(0, 8)}`,
       toolName: tool.name,
@@ -258,6 +246,51 @@ export class OrcIpcServer {
           : tool.name,
       input: args,
     };
+
+    const dangerGuardEnabled = this.options.getDangerGuard ? this.options.getDangerGuard() : true;
+    if (dangerGuardEnabled && tool.tier === 'side_effect') {
+      const danger = assessDangerousAction(permReq);
+      if (danger) {
+        const ask = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
+        if (!ask) {
+          return {
+            allowed: false,
+            reason: 'dangerous_action_requires_confirmation',
+          };
+        }
+        const outcome = await ask(permReq, formatDangerousInferredKind(danger.category));
+        if (outcome === 'allow_once' || outcome === 'allow_kind') {
+          return { allowed: true };
+        }
+        return { allowed: false, reason: `User denied dangerous tool '${tool.name}'.` };
+      }
+    }
+
+    if (tool.tier === 'orchestrator_plan') {
+      return { allowed: true };
+    }
+
+    if (ctx.permissionMode === 'auto' && !this.options.requireWriteApproval?.(scope)) {
+      return { allowed: true };
+    }
+
+    // tier === 'side_effect' && (permissionMode === 'ask' || Sage exploring/draft write approval)
+    const tierScopeKey = `${scope?.taskId ?? ctx.taskId ?? 'global'}:${tool.tier}`;
+    if (this.sessionAllowedTiers.has(tierScopeKey)) {
+      return { allowed: true };
+    }
+
+    const ask = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
+    if (!ask) {
+      return {
+        allowed: false,
+        reason:
+          ctx.permissionMode === 'auto'
+            ? 'sage_exploring_write_requires_confirmation'
+            : `Tool '${tool.name}' requires interactive approval in ask mode.`,
+      };
+    }
+
     const outcome = await ask(permReq, 'orc_control');
     if (outcome === 'allow_kind') {
       this.sessionAllowedTiers.add(tierScopeKey);

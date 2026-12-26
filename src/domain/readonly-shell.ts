@@ -163,6 +163,19 @@ export function extractShellCommandFromRequest(
     if (typeof val === 'string' && val.trim().length > 0) {
       return val.trim();
     }
+    if (
+      Array.isArray(val) &&
+      val.length > 0 &&
+      val.every((item): item is string => typeof item === 'string')
+    ) {
+      const joined = val
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+        .join(' ');
+      if (joined.length > 0) {
+        return joined;
+      }
+    }
   }
   return undefined;
 }

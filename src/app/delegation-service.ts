@@ -224,6 +224,11 @@ export class DelegationService {
     return normalizeOutputMode(raw?.outputMode);
   }
 
+  private resolveDangerGuard(): boolean {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return typeof raw?.dangerGuard === 'boolean' ? raw.dangerGuard : true;
+  }
+
   private getAcpSemaphore(acpAgentId: string, maxConcurrentSessions: number): ConcurrencySemaphore {
     const limit = Math.max(1, maxConcurrentSessions);
     const existing = this.acpSemaphores.get(acpAgentId);
@@ -411,6 +416,7 @@ export class DelegationService {
             ? { readonlyAllowedRoots: prepared.readonlyAllowedRoots }
             : {}),
           reasoningEffort: resolved.effectiveReasoningEffort,
+          dangerGuard: this.resolveDangerGuard(),
           ...(options.isWorkspaceReadOnly
             ? { isWorkspaceReadOnly: options.isWorkspaceReadOnly }
             : {}),
@@ -632,6 +638,7 @@ export class DelegationService {
                   ? { readonlyAllowedRoots: runtimeCtx.readonlyAllowedRoots }
                   : {}),
                 reasoningEffort: entry.effectiveReasoningEffort,
+                dangerGuard: this.resolveDangerGuard(),
                 ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
                 ...(options.signal ? { signal: options.signal } : {}),
                 ...(options.onSeatEvent
@@ -858,6 +865,7 @@ export class DelegationService {
             settings: plan.master.resolved.settings,
             ...(plan.master.resolved.provider ? { provider: plan.master.resolved.provider } : {}),
             reasoningEffort: plan.master.effectiveReasoningEffort,
+            dangerGuard: this.resolveDangerGuard(),
             ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
             ...(options.signal ? { signal: options.signal } : {}),
             ...(options.onMasterEvent ? { onEvent: options.onMasterEvent } : {}),

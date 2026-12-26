@@ -103,7 +103,9 @@ export {
 } from './task-state-machine.js';
 export {
   buildAcpTurnPhaseGateDirective,
+  buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
+  buildNonInteractiveCliDisciplineLines,
   buildTaskPresetSystemDirective,
   formatTaskPresetBadge,
   getLocalizedTaskPresetDescription,
@@ -122,6 +124,16 @@ export {
   extractShellCommandFromRequest,
   isSafeReadOnlyShellCommand,
 } from './readonly-shell.js';
+export {
+  assessDangerousAction,
+  DANGEROUS_ACTION_CATEGORIES,
+  DANGEROUS_INFERRED_KIND_PREFIX,
+  formatDangerousInferredKind,
+  isDangerousInferredKind,
+  parseDangerousCategoryFromKind,
+  type DangerousActionAssessment,
+  type DangerousActionCategory,
+} from './dangerous-actions.js';
 export {
   assessInTurnEscalation,
   assessOrchestratorInput,
@@ -250,6 +262,7 @@ export interface ModelMetadataSummary {
 export interface UiPreferences {
   readonly reasoningEffort: ReasoningEffort;
   readonly permissionMode: PermissionMode;
+  readonly dangerGuard: boolean;
   readonly outputMode: OutputMode;
   readonly language: LanguagePreference;
   readonly injectWorkspaceContext: boolean;
@@ -265,6 +278,7 @@ export interface UiPreferences {
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   reasoningEffort: 'medium',
   permissionMode: 'ask',
+  dangerGuard: true,
   outputMode: 'standard',
   language: 'auto',
   injectWorkspaceContext: true,
@@ -623,6 +637,7 @@ export interface UpsertTaskWrapupInput {
   readonly knowledgeCorrected?: readonly string[];
   readonly lessonsLearned?: readonly string[];
   readonly followUps?: readonly Partial<TaskWrapupFollowUp>[];
+  readonly replaceFollowUps?: boolean;
   readonly externalSyncNotes?: readonly string[];
 }
 

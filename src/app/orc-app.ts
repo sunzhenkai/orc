@@ -273,6 +273,10 @@ export class OrcApp {
     return {
       ...DEFAULT_UI_PREFERENCES,
       ...(raw ?? {}),
+      dangerGuard:
+        typeof raw?.dangerGuard === 'boolean'
+          ? raw.dangerGuard
+          : DEFAULT_UI_PREFERENCES.dangerGuard,
       workMode: normalizeConversationMode(raw?.workMode) ?? DEFAULT_UI_PREFERENCES.workMode,
       outputMode: normalizeOutputMode(raw?.outputMode),
       language: normalizeLanguagePreference(raw?.language),
