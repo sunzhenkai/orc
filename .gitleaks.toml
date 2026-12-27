@@ -1,0 +1,13 @@
+# 继承 gitleaks v8 内置默认规则，不替换它们。
+[extend]
+useDefault = true
+
+# danger.reason.infraK8s 是 22 字符的 i18n 消息键，不是凭据。
+# 其中的数字 8 会绕过 generic-api-key 对纯字母标识符的默认放行。
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "放行 i18n 消息键 danger.reason.infraK8s"
+regexTarget = "secret"
+regexes = ['''^danger\.reason\.infraK8s$''']
