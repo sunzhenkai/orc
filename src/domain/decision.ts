@@ -63,6 +63,7 @@ export interface DecisionConfigPatch {
 export const DECISION_TIMEOUT_MIN_MS = 500;
 export const DECISION_TIMEOUT_MAX_MS = 60_000;
 export const DEFAULT_DECISION_TIMEOUT_MS = 8_000;
+export const DEFAULT_ACP_DECISION_TIMEOUT_MS = 20_000;
 
 export const DEFAULT_DECISION_SCENARIOS: DecisionScenarioToggles = {
   main_route: true,
