@@ -309,7 +309,7 @@ export function buildWorkSessionPresetSystemDirective(
         return [
           `## Work Session Preset: $epic (重编排 · ${session.code} · 审批前禁写工作区)`,
           '- **Workspace writes/edits and mutating shell commands are mechanically locked** (`phaseGate=plan_approval`) until a 4-section plan is approved.',
-          '- Explore read-only (you may consult `@explorer` / `@oracle` / `@council`), call `session_save_plan` with all 4 sections (`## 问题分析`, `## 实施步骤`, `## 风险与应对`, `## 验收标准`), and highlight key tradeoffs for user approval (`Ctrl+P` / `$approve`).',
+          '- Explore read-only (you may consult `@explorer` / `@oracle` / `@reviewer` / `@council`), call `session_save_plan` with all 4 sections (`## 问题分析`, `## 实施步骤`, `## 风险与应对`, `## 验收标准`), and highlight key tradeoffs for user approval (`Ctrl+P` / `$approve`).',
         ].join('\n');
       }
       return [

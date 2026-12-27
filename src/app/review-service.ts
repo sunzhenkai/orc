@@ -359,6 +359,17 @@ export class ReviewService {
         });
         overrideBinding = parsed.binding;
       }
+    } else if (this.roles.getRoleBinding('reviewer')) {
+      const roleExec = this.roles.resolveRoleExecution('reviewer', {
+        domain,
+        callerPermissionMode: 'readonly',
+      });
+      overrideBinding = {
+        ...roleExec.binding,
+        ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+        permissionMode: 'readonly',
+      };
+      roleReasoningEffort = roleExec.effectiveReasoningEffort;
     } else if (options.activeBinding) {
       overrideBinding = {
         ...options.activeBinding,

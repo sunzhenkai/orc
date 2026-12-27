@@ -225,8 +225,8 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
     await app.decisions.close();
     expect(closedSessions).toEqual([seenSessionIds[2]]);
 
-    // 4. Audit logs & stats persisted in SQLite v13
-    expect(LATEST_MIGRATION_VERSION).toBe(13);
+    // 4. Audit logs & stats persisted in SQLite v13+
+    expect(LATEST_MIGRATION_VERSION).toBeGreaterThanOrEqual(13);
     const logs = app.decisions.listLogs({ domainSlug: 'personal' });
     expect(logs).toHaveLength(4);
     const stats = app.decisions.getStats({ domainSlug: 'personal' });

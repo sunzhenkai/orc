@@ -31,7 +31,7 @@ function maskCodeSpans(text: string): string {
 
 /**
  * Parses an explicit `@role` invocation from user input:
- * - Leading `@orchestrator`, `@explorer`, `@oracle`, `@council[:preset]`, `@designer`, `@fixer`
+ * - Leading `@orchestrator`, `@explorer`, `@oracle`, `@reviewer`, `@council[:preset]`, `@designer`, `@fixer`
  * - Inline `@council[:preset]` anywhere outside code blocks/spans
  *
  * Returns `null` for ordinary prompts or `@path` file references.

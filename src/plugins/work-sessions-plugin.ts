@@ -1257,11 +1257,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           tier: 'readonly',
           name: 'orch_consult_role',
           description:
-            'Synchronously consult a read-only specialist role (explorer, oracle, designer) for analysis or review.',
+            'Synchronously consult a read-only specialist role (explorer, oracle, reviewer, designer) for analysis or review.',
           parameters: {
             type: 'object',
             properties: {
-              roleId: { type: 'string', enum: ['explorer', 'oracle', 'designer'] },
+              roleId: { type: 'string', enum: ['explorer', 'oracle', 'reviewer', 'designer'] },
               prompt: { type: 'string' },
             },
             required: ['roleId', 'prompt'],
@@ -1269,9 +1269,14 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           async execute(args, execCtx) {
             try {
               const roleRaw = String(args['roleId'] ?? '').trim().toLowerCase();
-              if (roleRaw !== 'explorer' && roleRaw !== 'oracle' && roleRaw !== 'designer') {
+              if (
+                roleRaw !== 'explorer' &&
+                roleRaw !== 'oracle' &&
+                roleRaw !== 'reviewer' &&
+                roleRaw !== 'designer'
+              ) {
                 return {
-                  content: `orch_consult_role supports read-only roles: explorer, oracle, designer (got '${roleRaw}').`,
+                  content: `orch_consult_role supports read-only roles: explorer, oracle, reviewer, designer (got '${roleRaw}').`,
                   isError: true,
                 };
               }
@@ -1426,6 +1431,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               contextNote: { type: 'string' },
               focus: { type: 'string' },
               engine: { type: 'string', enum: ['builtin', 'acp'] },
+              agentSpec: {
+                type: 'string',
+                description:
+                  'Optional agent, preset, or role spec (e.g. "@reviewer", "@oracle", "acp:codex"); defaults to configured @reviewer role when omitted',
+              },
               save: { type: 'boolean' },
             },
           },
@@ -1466,6 +1476,9 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 ...(contextNote ? { contextNote } : {}),
                 ...(args['engine'] === 'builtin' || args['engine'] === 'acp'
                   ? { engine: args['engine'] }
+                  : {}),
+                ...(typeof args['agentSpec'] === 'string' && args['agentSpec'].trim()
+                  ? { agentSpec: args['agentSpec'].trim() }
                   : {}),
                 ...(typeof args['save'] === 'boolean' ? { save: args['save'] } : {}),
                 signal: execCtx.signal,
@@ -1566,11 +1579,14 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           tier: 'side_effect',
           name: 'orch_delegate_role',
           description:
-            'Delegate an implementation or analysis sub-request to a specialist role (e.g. fixer, explorer, oracle, designer) inside this WorkSession.',
+            'Delegate an implementation or analysis sub-request to a specialist role (e.g. fixer, explorer, oracle, reviewer, designer) inside this WorkSession.',
           parameters: {
             type: 'object',
             properties: {
-              roleId: { type: 'string', enum: ['explorer', 'oracle', 'designer', 'fixer'] },
+              roleId: {
+                type: 'string',
+                enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+              },
               prompt: { type: 'string' },
               background: { type: 'boolean' },
             },

@@ -302,7 +302,7 @@ export function createSessionTasksPlugin(
           tier: 'orchestrator_plan',
           name: 'task_assign_worker',
           description:
-            'Assign a specialist role (@explorer/@oracle/@designer/@fixer) or model/agent spec to a WorkSession task so it can execute as an isolated worker.',
+            'Assign a specialist role (@explorer/@oracle/@reviewer/@designer/@fixer) or model/agent spec to a WorkSession task so it can execute as an isolated worker.',
           parameters: {
             type: 'object',
             properties: {

@@ -614,7 +614,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $role [list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]',
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  $review [uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]',
-        '  @explorer / @oracle / @designer / @fixer <q>  Invoke a bound specialist role directly',
+        '  @explorer / @oracle / @reviewer / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  $think [off|low|medium|high]                  Set or cycle reasoning effort',
         '  $permission [readonly|ask|auto|guard [on|off]] Switch tool permission mode or danger guard (default: on)',
         t('repl.help.outputLine'),
@@ -3741,7 +3741,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           }
         }
 
-        // Direct @council / @explorer / @oracle / @designer / @fixer invocations
+        // Direct @council / @explorer / @oracle / @reviewer / @designer / @fixer invocations
         const roleInvocation = parseRoleInvocation(trimmed);
         if (roleInvocation && roleInvocation.roleId !== 'orchestrator' && roleInvocation.prompt) {
           const renderer = createStreamRenderer({

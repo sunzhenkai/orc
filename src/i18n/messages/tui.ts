@@ -935,7 +935,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
 
   // Mode Switcher ($switch / Ctrl+K)
   'tui.switch.chatDesc': '轻量对话 · 支持实时 orc 进程控制与多级待办树',
-  'tui.switch.orchestratorDesc': '任务编排 · 管理后台任务、六角色专家调度、DAG 子任务与断点续跑',
+  'tui.switch.orchestratorDesc': '任务编排 · 管理后台任务、七角色专家调度、DAG 子任务与断点续跑',
   'tui.switch.sageLabel': 'Sage（智者）',
   'tui.switch.sageDesc':
     '智者模式 · 综合上下文详尽探索，贯通确认意图→最适方案→角色/子任务实施→偏好验证→完整收尾与知识/缺口沉淀',

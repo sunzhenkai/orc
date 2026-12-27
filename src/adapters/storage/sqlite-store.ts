@@ -1209,6 +1209,50 @@ const MIGRATIONS: readonly {
       CREATE INDEX IF NOT EXISTS idx_decision_logs_session ON decision_logs(session_id, created_at DESC);
     `,
   },
+  {
+    version: 14,
+    disableForeignKeys: true,
+    sql: `
+      CREATE TABLE role_delegations_v14 (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        parent_session_id TEXT,
+        work_session_id TEXT,
+        role_id TEXT NOT NULL CHECK (length(trim(role_id)) > 0),
+        mode TEXT NOT NULL CHECK (mode IN ('sync','background','direct','council')),
+        prompt TEXT NOT NULL,
+        binding_label TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+        result_summary TEXT,
+        result_content TEXT,
+        council_payload_json TEXT,
+        error TEXT,
+        duration_ms INTEGER,
+        owner_pid INTEGER,
+        owner_token TEXT,
+        heartbeat_at TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO role_delegations_v14 (
+        id, domain_id, parent_session_id, work_session_id, role_id, mode, prompt, binding_label,
+        status, result_summary, result_content, council_payload_json, error, duration_ms,
+        owner_pid, owner_token, heartbeat_at, started_at, finished_at, created_at, updated_at
+      )
+      SELECT
+        id, domain_id, parent_session_id, work_session_id, role_id, mode, prompt, binding_label,
+        status, result_summary, result_content, council_payload_json, error, duration_ms,
+        owner_pid, owner_token, heartbeat_at, started_at, finished_at, created_at, updated_at
+      FROM role_delegations;
+      DROP TABLE role_delegations;
+      ALTER TABLE role_delegations_v14 RENAME TO role_delegations;
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_domain ON role_delegations(domain_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_ws ON role_delegations(work_session_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_role_delegations_owner_token ON role_delegations(owner_token);
+    `,
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

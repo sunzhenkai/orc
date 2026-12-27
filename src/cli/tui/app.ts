@@ -7966,7 +7966,7 @@ export class OrcTuiController {
       if (!roleArg || !specArg) {
         this.feed.addNotice(
           'warn',
-          'Usage: $role set <orchestrator|explorer|oracle|designer|fixer> <preset|harness:id[@model]|inherit> [--effort <off|low|medium|high>]',
+          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer> <preset|harness:id[@model]|inherit> [--effort <off|low|medium|high>]',
         );
         this.refreshUi();
         return;
@@ -7997,7 +7997,7 @@ export class OrcTuiController {
       }
       if (target === 'all') {
         this.app.roles.resetAllRoles(this.domain);
-        this.feed.addNotice('ok', 'Reset all 6 specialist roles and Council seats to defaults.');
+        this.feed.addNotice('ok', 'Reset all 7 specialist roles and Council seats to defaults.');
       } else {
         const updated = this.app.roles.resetRole(target, this.domain);
         this.feed.addNotice('ok', `Reset @${updated.id} → ${updated.effectiveLabel}`);

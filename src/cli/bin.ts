@@ -2705,14 +2705,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       });
     });
 
-  // ---- role (6-Role Pantheon & Council Configuration) ----
+  // ---- role (7-Role Pantheon & Council Configuration) ----
   const roleCmd = program
     .command('role')
     .description(t('cli.cmd.role'));
 
   roleCmd
     .command('list')
-    .description('List all 6 specialist roles and their harness+model bindings')
+    .description('List all 7 specialist roles and their harness+model bindings')
     .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
@@ -2820,7 +2820,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             printJson({ roles });
             return;
           }
-          process.stdout.write(`${fmt.green('Reset all 6 specialist roles and Council seats.')}\n`);
+          process.stdout.write(`${fmt.green('Reset all 7 specialist roles and Council seats.')}\n`);
           return;
         }
         const updated = app.roles.resetRole(roleArg, domain);

@@ -25,7 +25,7 @@ export const COMMANDS_EN = {
   'cmd.desc.agent': 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)',
   'cmd.desc.model': 'Select model & reasoning effort for the active agent (Ctrl+L)',
   'cmd.desc.preset': 'Manage or cycle agent+model+effort presets (Shift+Tab)',
-  'cmd.desc.role': 'Inspect or configure the 6 specialist roles & Council seats (presets or harness+model)',
+  'cmd.desc.role': 'Inspect or configure the 7 specialist roles & Council seats (presets or harness+model)',
   'cmd.desc.decision': 'Configure Decision LLM / inherited agent, decision scenarios, audit logs & dry-run tests',
   'cmd.desc.council': 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)',
   'cmd.desc.review': 'Run read-only code review (builtin way2cr or ACP native review)',
@@ -136,7 +136,7 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.desc.agent': '切换当前代理或预设、查看引擎、发现 ACP 或健康探测（Ctrl+G）',
   'cmd.desc.model': '为当前代理选择模型与思考强度（Ctrl+L）',
   'cmd.desc.preset': '管理或循环切换 Agent+Model+Effort 预设（Shift+Tab）',
-  'cmd.desc.role': '查看或配置 6 位专家角色与 Council 席位',
+  'cmd.desc.role': '查看或配置 7 位专家角色与 Council 席位',
   'cmd.desc.decision': '配置 Decision 决策引擎（专用 Decision LLM / 继承默认代理、场景开关、审计与测试）',
   'cmd.desc.council': '并行询问全部 Council 席位并综合为统一结论（@council）',
   'cmd.desc.review': '运行只读代码审查（内置 way2cr 或 ACP 原生审查）',
@@ -191,7 +191,7 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
 
   // Argument completions
   'cmd.arg.switchChat': '轻量对话：支持实时 orc 命令控制与多级待办树',
-  'cmd.arg.switchOrchestrator': '任务编排：管理后台任务、六角色调度、DAG 子任务与断点续跑',
+  'cmd.arg.switchOrchestrator': '任务编排：管理后台任务、七角色调度、DAG 子任务与断点续跑',
   'cmd.arg.switchSage':
     '智者模式：综合上下文自动探索最佳路径，贯通确认意图→方案→实施→验证→完整收尾与知识/缺口沉淀',
   'cmd.arg.outputStandard': '标准模式：保持当前完整正常输出（默认）',

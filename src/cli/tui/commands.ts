@@ -537,7 +537,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'agent', group: 'Agent', argumentHint: '[<preset>|native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)' },
   { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent (Ctrl+L)' },
   { name: 'preset', group: 'Agent', argumentHint: '[list|use <id>|save <id>|add <id> <spec> [--effort <level>]|remove <id>|move <id> <pos>|next]', description: 'Manage or cycle agent+model+effort presets (Shift+Tab)' },
-  { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 6 specialist roles & Council seats (presets or harness+model)' },
+  { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 7 specialist roles & Council seats (presets or harness+model)' },
   { name: 'decision', group: 'Agent', argumentHint: '[show|on|off|agent <spec|preset|inherit|auto>|think <level>|timeout <ms>|confidence <level>|scenario <name> <on|off>|stats|history|test <sc> <input>]', description: 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
@@ -1031,7 +1031,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       };
     });
 
-    // Specialist roles (`@council`, `@explorer`, `@oracle`, `@designer`, `@fixer`, `@orchestrator`)
+    // Specialist roles (`@council`, `@explorer`, `@oracle`, `@reviewer`, `@designer`, `@fixer`, `@orchestrator`)
     const summaryByRole = new Map(
       (sources.roleCompletions ?? []).map((r) => [r.id, r.bindingSummary]),
     );
@@ -1294,7 +1294,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         ]);
       }
       return filterItems([
-        { value: 'list', label: 'list', description: 'List all 6 specialist roles & harness+model bindings' },
+        { value: 'list', label: 'list', description: 'List all 7 specialist roles & harness+model bindings' },
         { value: 'council', label: 'council', description: 'Manage Council master, seats & presets' },
         ...ROLE_IDS.filter((r) => r !== 'council').map((r) => ({
           value: `set ${r}`,
