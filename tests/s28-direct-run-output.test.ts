@@ -150,8 +150,28 @@ function stripAnsi(text: string): string {
     .replace(/\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)/gu, '');
 }
 
-function waitTick(ms = 20): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function waitForPromise<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function seedProvider(app: ReturnType<typeof createOrcApp>): void {
@@ -419,6 +439,10 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
       const input = new PassThrough();
       const output = new PassThrough();
       const replOut: string[] = [];
+      const promptOut: string[] = [];
+      output.on('data', (chunk: string | Buffer) => {
+        promptOut.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+      });
       const origStdout = process.stdout.write.bind(process.stdout);
       process.stdout.write = ((chunk: string | Uint8Array) => {
         replOut.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
@@ -431,9 +455,12 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
           input,
           output,
         });
-        await waitTick();
+        // 等到 REPL 真正打出提示符后再写入命令，避免固定短 sleep 在 CI 负载下丢输入。
+        await waitFor(() => stripAnsi(promptOut.join('')).includes('>'));
         input.write('$run\n');
-        await waitTick(80);
+        await waitFor(() =>
+          stripAnsi(replOut.join('')).includes(`Session ${sRepl.code} finished with status: done`),
+        );
         input.write('$exit\n');
         await replPromise;
       } finally {
@@ -517,11 +544,16 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
   it('keeps DAG foreground $run free of spurious direct feed items, surfaces real direct artifacts cleanly, and marks cancelled direct runs cancelled', async () => {
     const dir = await makeTempDir('orc-s28-edge-cases-');
     let abortableReject: ((err: Error) => void) | undefined;
+    let signalAbortableReady!: () => void;
+    const abortableReady = new Promise<void>((resolve) => {
+      signalAbortableReady = resolve;
+    });
 
     const bridge = new FakeBridge(async (req) => {
       if (req.input.includes('ABORT_ME')) {
         return new Promise((_resolve, reject) => {
           abortableReject = reject;
+          signalAbortableReady();
           req.signal?.addEventListener(
             'abort',
             () => reject(new Error('Prompt aborted by user')),
@@ -594,7 +626,8 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
         style: 'sage',
       });
       const abortRun = ctrl.handleSubmit(`$session run ${sAbort.code}`);
-      await waitTick(30);
+      // 用 bridge 启动信号等待可取消执行真正挂起，避免 30ms 固定 sleep 在 CI 上抖动。
+      await waitForPromise(abortableReady, 5000, 'abortable direct run did not start');
       expect(abortableReject).toBeDefined();
       term.sendInput('\x1b'); // Esc cancels active foreground run
       await abortRun;
