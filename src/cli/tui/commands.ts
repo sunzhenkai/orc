@@ -520,7 +520,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'main', group: 'Mode', argumentHint: '[show|think <off|low|medium|high|inherit>|style <sage|orchestrator>|agent <spec|inherit>]', description: 'Inspect or configure single-active Main session (think / default session style / dedicated agent)' },
   { name: 'bg', group: 'Mode', argumentHint: '[[title ::] <prompt>]', description: 'Offload active Main turn or launch a new background WorkSession immediately (Ctrl+J)' },
   { name: 'board', group: 'Mode', argumentHint: '[sessions|tasks|archive]', description: 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)' },
-  { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus]', description: 'Show, hide, or focus the right Sessions Sidebar (Ctrl+T / Ctrl+R)' },
+  { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus|search|clear]', description: 'Show, hide, focus, or search the right Sessions Sidebar (Ctrl+T / Ctrl+R / /)' },
 
   // Workspace, Layer 2 Sessions & Layer 3 Tasks
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
@@ -1164,6 +1164,8 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'show', label: 'show', description: 'Show the right Sessions Sidebar' },
         { value: 'hide', label: 'hide', description: 'Hide the right Sessions Sidebar' },
         { value: 'focus', label: 'focus', description: 'Focus the right Sessions Sidebar to switch sessions (Ctrl+R)' },
+        { value: 'search', label: 'search', description: 'Search/filter sessions in the right Sessions Sidebar (/)' },
+        { value: 'clear', label: 'clear', description: 'Clear active search filter in the right Sessions Sidebar' },
       ]);
     }
     if (cmdName === 'think') {

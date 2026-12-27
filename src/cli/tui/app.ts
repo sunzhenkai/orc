@@ -1933,6 +1933,8 @@ export class OrcTuiController {
     return {
       sidebarEnabled: this.showTaskSidebar,
       sidebarFocused: this.sidebarFocused,
+      sidebarSearchActive: this.sidebarFocused && this.taskSidebar.isSearchActive(),
+      sidebarFiltered: this.taskSidebar.hasSearchQuery(),
       hasActiveWorkSession: Boolean(this.activeWorkSession),
       openSessionCount,
       totalSessionCount: sessionRows.length,
@@ -2696,7 +2698,12 @@ export class OrcTuiController {
           return { consume: true };
         }
         if (this.sidebarFocused) {
-          this.setSidebarFocused(false);
+          if (this.taskSidebar.isSearchActive() || this.taskSidebar.hasSearchQuery()) {
+            this.taskSidebar.clearSearch();
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          } else {
+            this.setSidebarFocused(false);
+          }
           return { consume: true };
         }
         if (this.composer.editor.getText().trim().length > 0) {
@@ -2721,7 +2728,12 @@ export class OrcTuiController {
       if (matchesKey(data, 'escape')) {
         if (this.sidebarFocused) {
           if (!repeated) {
-            this.setSidebarFocused(false);
+            if (this.taskSidebar.isSearchActive() || this.taskSidebar.hasSearchQuery()) {
+              this.taskSidebar.clearSearch();
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            } else {
+              this.setSidebarFocused(false);
+            }
           }
           return { consume: true };
         }
@@ -3156,6 +3168,7 @@ export class OrcTuiController {
     this.app.updateUiPreferences({ showSessionSidebar: next });
     if (!next && this.sidebarFocused) {
       this.sidebarFocused = false;
+      this.taskSidebar.exitSearchMode();
       this.tui.setFocus(this.composer);
     }
     this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
@@ -3166,6 +3179,7 @@ export class OrcTuiController {
     if (!focused) {
       if (!this.sidebarFocused) return;
       this.sidebarFocused = false;
+      this.taskSidebar.exitSearchMode();
       this.tui.setFocus(this.composer);
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       return;
@@ -3372,6 +3386,16 @@ export class OrcTuiController {
 
   private handleTaskSidebarAction(action: TaskSidebarAction): void {
     switch (action.type) {
+      case 'focus_search':
+        if (!this.sidebarFocused) {
+          this.setSidebarFocused(true);
+        } else {
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        }
+        return;
+      case 'search_state_changed':
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        return;
       case 'unfocus':
         this.setSidebarFocused(false);
         return;
@@ -3495,6 +3519,7 @@ export class OrcTuiController {
     this.closeOverlay();
     if (this.sidebarFocused) {
       this.sidebarFocused = false;
+      this.taskSidebar.exitSearchMode();
       this.statusLine.update(this.buildStatusLineState());
     }
     const maxHeightPct = options?.maxHeightPct ?? 82;
@@ -3583,6 +3608,7 @@ export class OrcTuiController {
       this.activeOverlay.hide();
       this.activeOverlay = undefined;
       this.sidebarFocused = false;
+      this.taskSidebar.exitSearchMode();
       this.tui.setFocus(this.composer);
       this.tui.requestRender();
       if (!this.closed && !this.activeApprovalEntry && this.approvalQueue.length > 0) {
@@ -10539,7 +10565,8 @@ export class OrcTuiController {
         }
 
         case 'sidebar': {
-          const lower = rest.toLowerCase();
+          const trimmed = rest.trim();
+          const lower = trimmed.toLowerCase();
           if (!lower || lower === 'toggle') {
             this.toggleTaskSidebar();
             return;
@@ -10556,7 +10583,43 @@ export class OrcTuiController {
             this.setSidebarFocused(true);
             return;
           }
-          this.feed.addNotice('warn', 'Usage: $sidebar [show | hide | toggle | focus]');
+          if (lower === 'clear') {
+            this.taskSidebar.clearSearch();
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            return;
+          }
+          const searchMatch = /^(?:search|find)(?:\s+(.*))?$/iu.exec(trimmed);
+          if (searchMatch) {
+            const initialQuery = (searchMatch[1] ?? '').trim();
+            const termWidth = this.tui.terminal.columns || 120;
+            if (!this.showTaskSidebar && termWidth >= MIN_SPLIT_WIDTH) {
+              this.toggleTaskSidebar(true);
+            }
+            if (!this.workspaceLayout.isSplitActiveForWidth(termWidth)) {
+              if (this.busy) {
+                this.feed.addNotice(
+                  'warn',
+                  'Cannot switch session while a turn is running',
+                  'Wait for completion or press Esc to cancel.',
+                  { dedupKey: 'hint:busy-blocked', transient: true },
+                );
+                this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+                return;
+              }
+              this.openWorkSessionQuickPicker({
+                ...(initialQuery ? { initialQuery } : {}),
+              });
+              return;
+            }
+            this.setSidebarFocused(true);
+            this.taskSidebar.startSearch(initialQuery);
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            return;
+          }
+          this.feed.addNotice(
+            'warn',
+            'Usage: $sidebar [show | hide | toggle | focus | search [query] | clear]',
+          );
           this.refreshUi();
           return;
         }

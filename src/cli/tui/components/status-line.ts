@@ -12,6 +12,8 @@ export interface StatusSegment {
 export interface StatusLineState {
   readonly sidebarEnabled: boolean;
   readonly sidebarFocused: boolean;
+  readonly sidebarSearchActive?: boolean;
+  readonly sidebarFiltered?: boolean;
   readonly hasActiveWorkSession: boolean;
   readonly openSessionCount: number;
   readonly totalSessionCount: number;
@@ -128,6 +130,8 @@ export class StatusLineComponent implements Component {
     const {
       sidebarEnabled,
       sidebarFocused,
+      sidebarSearchActive = false,
+      sidebarFiltered = false,
       hasActiveWorkSession,
       openSessionCount,
       totalSessionCount,
@@ -165,12 +169,19 @@ export class StatusLineComponent implements Component {
           };
 
     const focusSegment: StatusSegment = sidebarFocused
-      ? {
-          id: 'sidebar_focus',
-          priority: 1,
-          full: `${palette.task('↑↓/Enter')} ${palette.ink(t('tui.status.switchCompact'))} ${palette.subtle('·')} ${palette.muted('p')} ${palette.subtle(t('tui.status.pause'))} ${palette.subtle('·')} ${palette.muted('x')} ${palette.subtle(t('tui.status.abort'))} ${palette.subtle('·')} ${palette.muted('u')} ${palette.subtle(t('tui.status.clear'))} ${palette.subtle('·')} ${palette.muted('Esc')} ${palette.subtle(t('tui.status.editor'))}`,
-          compact: `${palette.task('↑↓/↵')} ${palette.ink(t('tui.status.switchCompact'))} ${palette.subtle(`· x ${t('tui.status.abort')} · Esc`)}`,
-        }
+      ? sidebarSearchActive
+        ? {
+            id: 'sidebar_focus',
+            priority: 1,
+            full: `${palette.task('↑↓/Enter')} ${palette.ink(t('tui.status.switchCompact'))} ${palette.subtle('·')} ${palette.muted('Tab')} ${palette.subtle(t('tui.status.filter'))} ${palette.subtle('·')} ${palette.muted('Esc')} ${palette.subtle(t('tui.status.clearSearch'))}`,
+            compact: `${palette.task('↑↓/↵')} ${palette.ink(t('tui.status.switchCompact'))} ${palette.subtle(`· Esc ${t('tui.status.clearSearch')}`)}`,
+          }
+        : {
+            id: 'sidebar_focus',
+            priority: 1,
+            full: `${palette.task('/')} ${palette.ink(t('tui.status.search'))} ${palette.subtle('·')} ${palette.task('↑↓/Enter')} ${palette.ink(t('tui.status.switchCompact'))} ${palette.subtle('·')} ${palette.muted('p')} ${palette.subtle(t('tui.status.pause'))} ${palette.subtle('·')} ${palette.muted('u')} ${palette.subtle(t('tui.status.clear'))} ${palette.subtle('·')} ${palette.muted('Esc')} ${palette.subtle(sidebarFiltered ? t('tui.status.clearSearch') : t('tui.status.editor'))}`,
+            compact: `${palette.task('/')} ${palette.ink(t('tui.status.search'))} ${palette.subtle('·')} ${palette.task('↑↓/↵')} ${palette.ink(t('tui.status.switchCompact'))} ${palette.subtle('· Esc')}`,
+          }
       : splitActive
         ? {
             id: 'sidebar_focus',

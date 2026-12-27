@@ -7,11 +7,14 @@ import {
 } from '@mariozechner/pi-tui';
 import {
   formatWorkSessionPresetBadge,
+  scoreWorkSessionCandidate,
+  searchWorkSessionCandidates,
   type PermissionMode,
   type SessionHandoffView,
   type SessionTaskStatus,
   type SessionTaskTreeNode,
   type WorkSession,
+  type WorkSessionSearchCandidate,
 } from '../../../domain/types.js';
 import { t } from '../../../i18n/index.js';
 import { MOUSE_DOUBLE_CLICK_MS } from '../mouse.js';
@@ -71,6 +74,8 @@ export type TaskSidebarAction =
   | { readonly type: 'complete_session'; readonly sessionCode: string }
   | { readonly type: 'view_plan'; readonly sessionCode: string }
   | { readonly type: 'view_task'; readonly sessionCode: string; readonly taskId: string }
+  | { readonly type: 'focus_search' }
+  | { readonly type: 'search_state_changed' }
   | { readonly type: 'unfocus' }
   | { readonly type: 'hide' };
 
@@ -101,6 +106,35 @@ function compactPermissionLabel(mode: PermissionMode, short = false): string {
 
 function compactStyleTag(style: WorkSession['policy']['style']): string {
   return style === 'sage' ? palette.sage('SG') : palette.task('OR');
+}
+
+function sliceTailToWidth(text: string, maxWidth: number): string {
+  if (maxWidth <= 0) return '';
+  if (visibleWidth(text) <= maxWidth) return text;
+  if (maxWidth === 1) return '…';
+  const chars = [...text];
+  let out = '';
+  const budget = maxWidth - 1;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const candidate = chars[i]! + out;
+    if (visibleWidth(candidate) > budget) break;
+    out = candidate;
+  }
+  return `…${out}`;
+}
+
+function collectFlatTaskSearchText(roots: readonly SessionTaskTreeNode[] | undefined): string {
+  if (!roots || roots.length === 0) return '';
+  const parts: string[] = [];
+  const visit = (nodes: readonly SessionTaskTreeNode[]): void => {
+    for (const node of nodes) {
+      if (node.key) parts.push(node.key);
+      if (node.title) parts.push(node.title);
+      if (node.children.length > 0) visit(node.children);
+    }
+  };
+  visit(roots);
+  return parts.join(' ');
 }
 
 interface SidebarFlatTaskItem {
@@ -229,7 +263,11 @@ export class TaskSidebarComponent implements Component, Focusable {
   focused = false;
   private state: TaskSidebarState;
   private orderedSessions: readonly BoardSessionRow[] = [];
-  /** -1 = pinned Main row, 0..N-1 = WorkSession index (or parent session when selectedTaskId is set) */
+  private filteredSessions: readonly BoardSessionRow[] = [];
+  private searchActive = false;
+  private searchQuery = '';
+  private readonly taskMatchedSessionIds = new Set<string>();
+  /** -1 = pinned Main row, 0..N-1 = visible WorkSession index (or parent session when selectedTaskId is set) */
   private selectedIndex = -1;
   private selectedTaskId: string | undefined;
   private lastWindowStart = 0;
@@ -240,6 +278,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   private readonly foldOverrides = new Map<string, boolean>();
   private renderedRowTargets = new Map<
     number,
+    | { readonly kind: 'search' }
     | { readonly kind: 'main' }
     | { readonly kind: 'session'; readonly index: number; readonly id: string }
     | {
@@ -259,13 +298,135 @@ export class TaskSidebarComponent implements Component, Focusable {
   ) {
     this.state = initial;
     this.orderedSessions = orderSidebarSessions(initial.sessions);
+    this.filteredSessions = this.orderedSessions;
     this.syncInitialSelection();
+  }
+
+  private recomputeFilteredSessions(): void {
+    const q = this.searchQuery.trim();
+    this.taskMatchedSessionIds.clear();
+    if (!q) {
+      this.filteredSessions = this.orderedSessions;
+      return;
+    }
+
+    interface SidebarSearchCandidate extends WorkSessionSearchCandidate {
+      readonly row: BoardSessionRow;
+      readonly baseCandidate: WorkSessionSearchCandidate;
+      readonly hasTaskText: boolean;
+    }
+
+    const candidates: SidebarSearchCandidate[] = this.orderedSessions.map((row) => {
+      const ws = row.session;
+      const taskText = collectFlatTaskSearchText(row.taskTree);
+      const baseCandidate: WorkSessionSearchCandidate = {
+        id: ws.id,
+        code: ws.code,
+        title: ws.title,
+        goal: ws.goal,
+        status: ws.status,
+        style: ws.policy.style,
+      };
+      return {
+        ...baseCandidate,
+        goal: taskText ? `${ws.goal} ${taskText}`.trim() : ws.goal,
+        row,
+        baseCandidate,
+        hasTaskText: taskText.length > 0,
+      };
+    });
+
+    const matches = searchWorkSessionCandidates(candidates, q);
+    const out: BoardSessionRow[] = [];
+    for (const m of matches) {
+      out.push(m.item.row);
+      if (m.item.hasTaskText && scoreWorkSessionCandidate(m.item.baseCandidate, q) === null) {
+        this.taskMatchedSessionIds.add(m.item.row.session.id);
+      }
+    }
+    this.filteredSessions = out;
+  }
+
+  private applySearchQueryChange(nextQuery: string): void {
+    const prevSelectedId =
+      this.selectedIndex >= 0 ? this.filteredSessions[this.selectedIndex]?.session.id : undefined;
+    this.searchQuery = nextQuery;
+    this.transientHint = undefined;
+    this.manualWindowStart = undefined;
+    this.selectedTaskId = undefined;
+    this.recomputeFilteredSessions();
+
+    if (this.searchQuery.trim().length > 0) {
+      this.selectedIndex = this.filteredSessions.length > 0 ? 0 : -1;
+    } else if (prevSelectedId) {
+      const idx = this.filteredSessions.findIndex((r) => r.session.id === prevSelectedId);
+      if (idx >= 0) this.selectedIndex = idx;
+      else this.syncInitialSelection();
+    } else {
+      this.syncInitialSelection();
+    }
+    this.onChange();
+  }
+
+  isSearchActive(): boolean {
+    return this.searchActive;
+  }
+
+  getSearchQuery(): string {
+    return this.searchQuery;
+  }
+
+  hasSearchQuery(): boolean {
+    return this.searchQuery.length > 0;
+  }
+
+  getFilteredSessions(): readonly BoardSessionRow[] {
+    return this.filteredSessions;
+  }
+
+  startSearch(initialQuery?: string): void {
+    this.searchActive = true;
+    this.transientHint = undefined;
+    if (initialQuery !== undefined) {
+      this.applySearchQueryChange(initialQuery);
+      return;
+    }
+    if (this.searchQuery.trim().length > 0 && this.selectedIndex < 0 && this.filteredSessions.length > 0) {
+      this.selectedIndex = 0;
+    }
+    this.onChange();
+  }
+
+  exitSearchMode(): void {
+    if (!this.searchActive) return;
+    this.searchActive = false;
+    this.onChange();
+  }
+
+  clearSearch(): void {
+    if (!this.searchActive && this.searchQuery.length === 0) return;
+    const prevSelectedId =
+      this.selectedIndex >= 0 ? this.filteredSessions[this.selectedIndex]?.session.id : undefined;
+    this.searchActive = false;
+    this.searchQuery = '';
+    this.transientHint = undefined;
+    this.manualWindowStart = undefined;
+    this.selectedTaskId = undefined;
+    this.recomputeFilteredSessions();
+    if (prevSelectedId) {
+      const idx = this.filteredSessions.findIndex((r) => r.session.id === prevSelectedId);
+      if (idx >= 0) this.selectedIndex = idx;
+      else this.syncInitialSelection();
+    } else {
+      this.syncInitialSelection();
+    }
+    this.onChange();
   }
 
   private syncInitialSelection(): void {
     this.selectedTaskId = undefined;
     if (this.state.activeWorkSessionId) {
-      const idx = this.orderedSessions.findIndex(
+      const idx = this.filteredSessions.findIndex(
         (r) => r.session.id === this.state.activeWorkSessionId,
       );
       if (idx >= 0) {
@@ -273,7 +434,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         return;
       }
     }
-    this.selectedIndex = -1;
+    this.selectedIndex = this.searchQuery.trim().length > 0 && this.filteredSessions.length > 0 ? 0 : -1;
   }
 
   private clampSelection(): void {
@@ -287,12 +448,12 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
       this.selectedTaskId = undefined;
     }
-    if (this.orderedSessions.length === 0) {
+    if (this.filteredSessions.length === 0) {
       this.selectedIndex = -1;
       return;
     }
-    if (this.selectedIndex >= this.orderedSessions.length) {
-      this.selectedIndex = this.orderedSessions.length - 1;
+    if (this.selectedIndex >= this.filteredSessions.length) {
+      this.selectedIndex = this.filteredSessions.length - 1;
     }
     if (this.selectedIndex < -1) {
       this.selectedIndex = -1;
@@ -300,13 +461,16 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   private resolveCollapsed(row: BoardSessionRow): boolean {
-    return this.foldOverrides.get(row.session.id) ?? isClosedSession(row.session.status);
+    const explicit = this.foldOverrides.get(row.session.id);
+    if (explicit !== undefined) return explicit;
+    if (this.taskMatchedSessionIds.has(row.session.id)) return false;
+    return isClosedSession(row.session.status);
   }
 
   private buildDisplayRows(): readonly SidebarDisplayRow[] {
     const out: SidebarDisplayRow[] = [];
-    for (let idx = 0; idx < this.orderedSessions.length; idx += 1) {
-      const row = this.orderedSessions[idx]!;
+    for (let idx = 0; idx < this.filteredSessions.length; idx += 1) {
+      const row = this.filteredSessions[idx]!;
       const taskRoots = row.taskTree ?? [];
       const hasTasks = taskRoots.length > 0;
       const isCollapsed = hasTasks && this.resolveCollapsed(row);
@@ -337,7 +501,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   getSelectedSession(): BoardSessionRow | undefined {
-    return this.selectedIndex >= 0 ? this.orderedSessions[this.selectedIndex] : undefined;
+    return this.selectedIndex >= 0 ? this.filteredSessions[this.selectedIndex] : undefined;
   }
 
   getSelectedTask(): SessionTaskTreeNode | undefined {
@@ -401,6 +565,13 @@ export class TaskSidebarComponent implements Component, Focusable {
     const hit = this.renderedRowTargets.get(panelRow);
     if (!hit) return 'none';
 
+    if (hit.kind === 'search') {
+      this.lastClick = undefined;
+      this.startSearch();
+      this.onAction({ type: 'focus_search' });
+      return 'selected';
+    }
+
     const key =
       hit.kind === 'main' ? '__main__' : hit.kind === 'task' ? `task:${hit.taskId}` : hit.id;
     const prev = this.lastClick;
@@ -422,15 +593,20 @@ export class TaskSidebarComponent implements Component, Focusable {
     if (isDouble) {
       this.lastClick = undefined;
       if (hit.kind === 'main') {
+        if (this.searchActive) this.clearSearch();
         this.onAction({ type: 'select_main' });
       } else if (hit.kind === 'task') {
-        const row = this.orderedSessions[hit.sessionIndex];
+        const row = this.filteredSessions[hit.sessionIndex];
         if (row) {
+          if (this.searchActive) this.clearSearch();
           this.onAction({ type: 'view_task', sessionCode: row.session.code, taskId: hit.taskId });
         }
       } else {
-        const row = this.orderedSessions[hit.index];
-        if (row) this.onAction({ type: 'select_session', sessionCode: row.session.code });
+        const row = this.filteredSessions[hit.index];
+        if (row) {
+          if (this.searchActive) this.clearSearch();
+          this.onAction({ type: 'select_session', sessionCode: row.session.code });
+        }
       }
       this.onChange();
       return 'activated';
@@ -442,7 +618,8 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   scrollBy(delta: number): boolean {
-    const totalRows = this.lastDisplayRowCount > 0 ? this.lastDisplayRowCount : this.orderedSessions.length;
+    const totalRows =
+      this.lastDisplayRowCount > 0 ? this.lastDisplayRowCount : this.filteredSessions.length;
     if (totalRows === 0 || this.lastViewportCapacity <= 0) return false;
     const maxStart = Math.max(0, totalRows - this.lastViewportCapacity);
     const current = this.manualWindowStart ?? this.lastWindowStart;
@@ -456,11 +633,12 @@ export class TaskSidebarComponent implements Component, Focusable {
 
   update(next: TaskSidebarState): void {
     const prevSelectedId =
-      this.selectedIndex >= 0 ? this.orderedSessions[this.selectedIndex]?.session.id : undefined;
+      this.selectedIndex >= 0 ? this.filteredSessions[this.selectedIndex]?.session.id : undefined;
     const prevSelectedTaskId = this.selectedTaskId;
     const prevActiveId = this.state.activeWorkSessionId;
     this.state = next;
     this.orderedSessions = orderSidebarSessions(next.sessions);
+    this.recomputeFilteredSessions();
 
     if (this.foldOverrides.size > 0) {
       const activeIds = new Set(this.orderedSessions.map((r) => r.session.id));
@@ -475,7 +653,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       this.selectedTaskId = prevSelectedTaskId;
       this.clampSelection();
     } else if (prevSelectedId) {
-      const keptIdx = this.orderedSessions.findIndex((r) => r.session.id === prevSelectedId);
+      const keptIdx = this.filteredSessions.findIndex((r) => r.session.id === prevSelectedId);
       if (keptIdx >= 0) this.selectedIndex = keptIdx;
       else this.clampSelection();
     } else {
@@ -492,12 +670,116 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   handleInput(data: string): void {
+    if (this.searchActive) {
+      if (matchesKey(data, 'escape')) {
+        this.clearSearch();
+        this.onAction({ type: 'search_state_changed' });
+        return;
+      }
+      if (matchesKey(data, 'ctrl+t')) {
+        this.searchActive = false;
+        this.onAction({ type: 'hide' });
+        return;
+      }
+      if (matchesKey(data, 'tab')) {
+        this.exitSearchMode();
+        this.onAction({ type: 'search_state_changed' });
+        return;
+      }
+      if (matchesKey(data, 'down')) {
+        const maxPos = this.buildDisplayRows().length;
+        const curPos = this.currentFlatPosition();
+        const nextPos = Math.min(maxPos, curPos + 1);
+        if (nextPos !== curPos) {
+          this.applyFlatPosition(nextPos);
+          this.manualWindowStart = undefined;
+          this.onChange();
+        }
+        return;
+      }
+      if (matchesKey(data, 'up')) {
+        const curPos = this.currentFlatPosition();
+        const minPos = this.searchQuery.trim().length > 0 && this.filteredSessions.length > 0 ? 1 : 0;
+        const nextPos = Math.max(minPos, curPos - 1);
+        if (nextPos !== curPos) {
+          this.applyFlatPosition(nextPos);
+          this.manualWindowStart = undefined;
+          this.onChange();
+        }
+        return;
+      }
+      if (matchesKey(data, 'enter')) {
+        if (this.selectedTaskId) {
+          const task = this.getSelectedTask();
+          const row = this.getSelectedSession();
+          if (task && row) {
+            this.clearSearch();
+            this.onAction({ type: 'search_state_changed' });
+            this.onAction({
+              type: 'view_task',
+              sessionCode: row.session.code,
+              taskId: task.id,
+            });
+          }
+        } else if (this.selectedIndex >= 0) {
+          const row = this.filteredSessions[this.selectedIndex];
+          if (row) {
+            this.clearSearch();
+            this.onAction({ type: 'search_state_changed' });
+            this.onAction({ type: 'select_session', sessionCode: row.session.code });
+          }
+        } else if (this.searchQuery.trim().length === 0) {
+          this.clearSearch();
+          this.onAction({ type: 'search_state_changed' });
+          this.onAction({ type: 'select_main' });
+        }
+        return;
+      }
+      if (matchesKey(data, 'backspace')) {
+        if (this.searchQuery.length > 0) {
+          const chars = [...this.searchQuery];
+          chars.pop();
+          this.applySearchQueryChange(chars.join(''));
+        }
+        return;
+      }
+      if (matchesKey(data, 'ctrl+u')) {
+        if (this.searchQuery.length > 0) {
+          this.applySearchQueryChange('');
+        }
+        return;
+      }
+      if (matchesKey(data, 'ctrl+w')) {
+        if (this.searchQuery.length > 0) {
+          this.applySearchQueryChange(this.searchQuery.replace(/\s*\S+\s*$/u, ''));
+        }
+        return;
+      }
+      if (data.length > 0 && !data.startsWith('\x1b') && data.charCodeAt(0) >= 0x20) {
+        const sanitized = data.replace(/[\r\n\t]+/gu, ' ');
+        if (sanitized.length > 0) {
+          this.applySearchQueryChange(`${this.searchQuery}${sanitized}`);
+        }
+      }
+      return;
+    }
+
     if (matchesKey(data, 'escape')) {
-      this.onAction({ type: 'unfocus' });
+      if (this.searchQuery.length > 0) {
+        this.clearSearch();
+        this.onAction({ type: 'search_state_changed' });
+      } else {
+        this.onAction({ type: 'unfocus' });
+      }
       return;
     }
     if (matchesKey(data, 'ctrl+t')) {
       this.onAction({ type: 'hide' });
+      return;
+    }
+    if (data === '/' || data === 'f' || matchesKey(data, 'ctrl+f')) {
+      this.startSearch();
+      this.onAction({ type: 'search_state_changed' });
       return;
     }
     if (matchesKey(data, 'down') || data === 'j') {
@@ -535,7 +817,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       } else if (this.selectedIndex === -1) {
         this.onAction({ type: 'select_main' });
       } else {
-        const row = this.orderedSessions[this.selectedIndex];
+        const row = this.filteredSessions[this.selectedIndex];
         if (row) this.onAction({ type: 'select_session', sessionCode: row.session.code });
       }
       return;
@@ -547,7 +829,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       return;
     }
     if (data === 'Z') {
-      const sessionsWithTasks = this.orderedSessions.filter(
+      const sessionsWithTasks = this.filteredSessions.filter(
         (r) => (r.taskTree?.length ?? 0) > 0,
       );
       if (sessionsWithTasks.length > 0) {
@@ -722,6 +1004,45 @@ export class TaskSidebarComponent implements Component, Focusable {
 
     lines.push(palette.border('─'.repeat(innerWidth)));
 
+    // Inline search bar (shown when typing search or filter query is active)
+    const isFiltering = this.searchQuery.trim().length > 0;
+    if (this.searchActive || this.searchQuery.length > 0) {
+      const panelRowForSearch = 2 + lines.length;
+      this.renderedRowTargets.set(panelRowForSearch, { kind: 'search' });
+      const countText = isFiltering ? ` ${this.filteredSessions.length}/${totalCount}` : '';
+      const countStyled = countText ? palette.subtle(countText) : '';
+      const countWidth = visibleWidth(countText);
+      const prefixPlain = '/ ';
+      const cursorPlain = this.searchActive ? '_' : '';
+      const queryBudget = Math.max(
+        1,
+        innerWidth - visibleWidth(prefixPlain) - visibleWidth(cursorPlain) - countWidth,
+      );
+      const cleanQuery = sanitizeInlineText(this.searchQuery);
+      let leftText: string;
+      if (cleanQuery.length > 0) {
+        const fittedQuery = sliceTailToWidth(cleanQuery, queryBudget);
+        leftText = `${palette.task(prefixPlain)}${palette.ink(fittedQuery)}${this.searchActive ? palette.task('_') : ''}`;
+      } else {
+        const placeholder = truncateToWidth(
+          t('tui.sidebar.searchPlaceholder'),
+          queryBudget,
+          '…',
+          false,
+        );
+        leftText = `${palette.task(prefixPlain)}${palette.faint(placeholder)}${this.searchActive ? palette.task('_') : ''}`;
+      }
+      const gapSpaces = Math.max(
+        0,
+        innerWidth - visibleWidth(leftText) - countWidth,
+      );
+      const searchLine = fitWidth(
+        `${leftText}${' '.repeat(gapSpaces)}${countStyled}`,
+        innerWidth,
+      );
+      lines.push(this.searchActive ? palette.selectedRow(searchLine) : searchLine);
+    }
+
     // Layer 2 Unified WorkSessions list + indented Layer 3 SessionTasks
     const displayRows = this.buildDisplayRows();
     this.lastDisplayRowCount = displayRows.length;
@@ -735,9 +1056,14 @@ export class TaskSidebarComponent implements Component, Focusable {
         : Math.max(4, Math.min(24, displayRows.length));
     this.lastViewportCapacity = listCapacity;
 
-    if (this.orderedSessions.length === 0) {
-      lines.push(fitWidth(palette.subtle('  (No work sessions yet)'), innerWidth));
-      lines.push(fitWidth(palette.faint('  $ship / $fix / $bg to start'), innerWidth));
+    if (this.filteredSessions.length === 0) {
+      if (isFiltering) {
+        lines.push(fitWidth(`  ${palette.subtle(t('tui.sidebar.noSearchMatches'))}`, innerWidth));
+        lines.push(fitWidth(`  ${palette.faint(t('tui.sidebar.searchClearHint'))}`, innerWidth));
+      } else {
+        lines.push(fitWidth(palette.subtle('  (No work sessions yet)'), innerWidth));
+        lines.push(fitWidth(palette.faint('  $ship / $fix / $bg to start'), innerWidth));
+      }
     } else {
       const sessionStartLineByIndex = new Map<number, number>();
       const sessionEndLineByIndex = new Map<number, number>();
@@ -895,16 +1221,28 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
     }
 
-    const leftTitle = `${palette.bold(palette.task(t('tui.sidebar.title')))} ${palette.subtle(`${openCount}/${totalCount}`)}`;
-    const rightTitle = this.focused
-      ? palette.amberPill(' FOCUS ')
-      : safeWidth >= 28
-        ? palette.subtle('Ctrl+R')
-        : undefined;
+    const countHeader = isFiltering
+      ? `${this.filteredSessions.length}/${totalCount}`
+      : `${openCount}/${totalCount}`;
+    const leftTitle = `${palette.bold(palette.task(t('tui.sidebar.title')))} ${palette.subtle(countHeader)}`;
+    const rightTitle =
+      this.focused && this.searchActive
+        ? palette.amberPill(t('tui.sidebar.searchPill'))
+        : this.focused
+          ? palette.amberPill(t('tui.sidebar.focusPill'))
+          : isFiltering
+            ? palette.task(`/${this.filteredSessions.length}`)
+            : safeWidth >= 28
+              ? palette.subtle('Ctrl+R')
+              : undefined;
     const leftFooter = this.focused
-      ? this.selectedTaskId
-        ? `${palette.muted('↵')} ${palette.subtle('view')} ${palette.muted('space')} ${palette.subtle('fold')} ${palette.muted('u')} ${palette.subtle('Main')}`
-        : `${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('space')} ${palette.subtle('fold')} ${palette.muted('r/p/a/d')} ${palette.subtle('act')} ${palette.muted('u')} ${palette.subtle('Main')}`
+      ? this.searchActive
+        ? `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))} ${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('Tab')} ${palette.subtle(t('tui.sidebar.filterShort'))} ${palette.muted('Esc')} ${palette.subtle(t('tui.sidebar.clearShort'))}`
+        : this.searchQuery.length > 0
+          ? `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.editShort'))} ${palette.muted('Esc')} ${palette.subtle(t('tui.sidebar.clearShort'))} ${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')}`
+          : this.selectedTaskId
+            ? `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.searchShort'))} ${palette.muted('↵')} ${palette.subtle('view')} ${palette.muted('space')} ${palette.subtle('fold')} ${palette.muted('u')} ${palette.subtle('Main')}`
+            : `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.searchShort'))} ${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')} ${palette.muted('u')} ${palette.subtle('Main')}`
       : `${palette.muted('Ctrl+T')} ${palette.subtle(t('tui.status.hideCompact'))} · ${palette.muted('Ctrl+N')} ${palette.subtle('inbox')}`;
 
     const rendered = renderPanel({
