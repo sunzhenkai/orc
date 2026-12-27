@@ -1,2 +1,5 @@
 # Test placeholder env var name (ORC_NONEXISTENT_API_KEY_999) used to verify missing-key diagnostics, not a real secret.
 8157e5c8e3ddf808dfe8dbe0dd5cb8ea6d049769:tests/s4-workspace-diagnostics.test.ts:generic-api-key:149
+# i18n 消息键 danger.reason.infraK8s（22 字符）被 generic-api-key 误报，并非真实密钥。
+e54fd5330dd9af073eae4b74a417374282898195:src/domain/dangerous-actions.ts:generic-api-key:393
+e54fd5330dd9af073eae4b74a417374282898195:src/i18n/messages/common.ts:generic-api-key:47
