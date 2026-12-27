@@ -1,0 +1,1890 @@
+import { inferToolKind, type PermissionRequest } from 'harnix';
+import { z } from 'zod';
+import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
+import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import {
+  assessDangerousAction,
+  clampDecisionTimeoutMs,
+  DANGEROUS_ACTION_CATEGORIES,
+  DEFAULT_DECISION_CONFIG,
+  extractJsonObjectFromText,
+  extractShellCommandFromRequest,
+  extractSuggestedSessionTitle,
+  findReferencedSessionCodes,
+  formatBinding,
+  isSafeReadOnlyShellCommand,
+  meetsMinConfidence,
+  normalizeDecisionConfig,
+  ORC_DECISION_MARKER,
+  stripBindingPermission,
+  WORK_SESSION_PRESETS,
+  type AgentBinding,
+  type DangerGuardDecision,
+  type DangerousActionCategory,
+  type DecisionConfidence,
+  type DecisionConfig,
+  type DecisionConfigPatch,
+  type DecisionFeedback,
+  type DecisionLogRecord,
+  type DecisionMode,
+  type DecisionOutcome,
+  type DecisionScenario,
+  type DecisionSource,
+  type DecisionStatsSummary,
+  type Domain,
+  type HandoffDistillDecision,
+  type MainOffloadDecision,
+  type MainRouteDecision,
+  type TaskHealthDecision,
+  type WorkSessionPreset,
+} from '../domain/types.js';
+import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
+import type { DomainService } from './domain-service.js';
+
+const DECISION_CONFIG_KEY = 'decision_config';
+
+export interface DecisionServiceOptions {
+  readonly defaultTimeoutMs?: number;
+}
+
+export interface DecisionExecutionContext {
+  readonly domainId?: string;
+  readonly domainSlug?: string;
+  readonly workSessionId?: string;
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly sessionBinding?: AgentBinding;
+  readonly timeoutMsOverride?: number;
+  readonly signal?: AbortSignal;
+  readonly skipAudit?: boolean;
+  readonly forceLlm?: boolean;
+}
+
+export interface ResolvedDecisionTarget {
+  readonly source: Extract<DecisionSource, 'decision_llm' | 'inherited_agent'>;
+  readonly resolved: ResolvedExecutionConfig;
+  readonly bindingLabel: string;
+  readonly model?: string;
+}
+
+export interface EffectiveDecisionStatus {
+  readonly config: DecisionConfig;
+  readonly effectiveSource: DecisionSource;
+  readonly effectiveLabel: string;
+  readonly effectiveBinding?: AgentBinding;
+  readonly effectiveModel?: string;
+  readonly unavailableReason?: string;
+}
+
+export interface MainRouteSessionSummary {
+  readonly code: string;
+  readonly title: string;
+  readonly status: string;
+  readonly preset?: WorkSessionPreset;
+}
+
+export interface MainRoutePendingHandoffSummary {
+  readonly sessionCode: string;
+  readonly sessionTitle: string;
+  readonly outcome: string;
+  readonly headline: string;
+}
+
+export interface MainRouteDecisionInput {
+  readonly userInput: string;
+  readonly activeSessions: readonly MainRouteSessionSummary[];
+  readonly pendingHandoffs: readonly MainRoutePendingHandoffSummary[];
+  readonly cwd: string;
+  readonly isGitRepo?: boolean;
+}
+
+export interface MainOffloadDecisionInput {
+  readonly originalInput: string;
+  readonly reason:
+    | 'workspace_write_attempt'
+    | 'readonly_step_budget'
+    | 'readonly_time_budget'
+    | 'manual_offload';
+  readonly detail?: string;
+  readonly toolNotes: readonly string[];
+  readonly partialText?: string;
+  readonly isGitRepo?: boolean;
+}
+
+export interface DangerGuardDecisionInput {
+  readonly request: Pick<PermissionRequest, 'toolName' | 'toolKind' | 'title' | 'input'>;
+  readonly commandText?: string;
+}
+
+export interface TaskHealthDecisionInput {
+  readonly promptBody: string;
+  readonly systemMarker: string;
+  readonly processAlive: boolean;
+  readonly heuristicFallback: TaskHealthDecision;
+}
+
+export interface HandoffDistillDecisionInput {
+  readonly promptBody: string;
+  readonly systemMarker: string;
+  readonly systemPrompt: string;
+  readonly parseFallbackProse?: (rawText: string) => HandoffDistillDecision | null;
+}
+
+interface DecisionSpec<TInput, TOutput> {
+  readonly scenario: DecisionScenario;
+  readonly systemPrompt: (input: TInput) => string;
+  readonly userPrompt: (input: TInput) => string;
+  readonly schema: z.ZodType<TOutput, z.ZodTypeDef, unknown>;
+  readonly fastPath?: (input: TInput) => {
+    readonly result: TOutput;
+    readonly confidence: DecisionConfidence;
+    readonly rationale: string;
+    readonly signals?: readonly string[];
+  } | null;
+  readonly fallback: (
+    input: TInput,
+    fallbackReason: string,
+  ) => {
+    readonly result: TOutput;
+    readonly confidence: DecisionConfidence;
+    readonly rationale: string;
+    readonly signals?: readonly string[];
+  };
+  readonly parseRawFallback?: (rawText: string, input: TInput) => TOutput | null;
+  readonly postProcess?: (
+    parsed: TOutput,
+    input: TInput,
+    minConfidence: DecisionConfidence,
+  ) => {
+    readonly result: TOutput;
+    readonly confidence: DecisionConfidence;
+    readonly rationale: string;
+    readonly signals?: readonly string[];
+    readonly downgradedReason?: string;
+  };
+}
+
+// ---- Fast-path pattern heuristics (high-precision, zero-cost) ----
+
+const PURE_GREETING_RE =
+  /^(?:hi|hello|hey|yo|ping|test|ok|okay|thanks|thank\s+you|thx|你好|您好|在吗|哈喽|早安|晚安|谢谢|感谢|好的|收到|明白|了解|嗯|行)[!！。.~～?？\s]*$/iu;
+
+const PURE_QUESTION_LEAD_RE =
+  /^(?:什么是|啥是|解释一下|解释下|介绍一下|说明一下|为什么|为啥|怎么理解|区别是什么|有什么区别|帮我看看|看下|查看一下|查看|列出|what\s+is|what\s+are|why\s+(?:is|does|do)|how\s+does|explain|describe|summarize|list|show\s+me)\b/iu;
+
+const MUTATION_OR_EXEC_VERB_RE =
+  /(?:修改|改动|改一下|改下|修复|修一下|修下|解决|实现|新增|添加|加上|补齐|补上|补充|重构|重写|优化|迁移|升级|删除|删掉|移除|清理|提交|推送|合入|合并|发版|发布|部署|上线|跑一下|运行|执行|写一个|写个|创建|新建|生成|fix|implement|refactor|rewrite|add\s+(?:a|an|the)?\s*\w|create|update|edit|modify|change|remove|delete|clean\s*up|migrate|upgrade|deploy|publish|commit|push|merge|run\s+(?:test|tests|build|lint)|write\s+(?:a|the)?\s*(?:test|script|code|function|class))/iu;
+
+const BUG_OR_FIX_CUE_RE =
+  /(?:\bbug\b|\bcrash(?:ed|ing)?\b|\bexception\b|\bregression\b|\bfix\b|\b(?:test|tests|build|ci|lint|script|api|server|check)\s+fail(?:ed|ing|s)?\b|\bfailing\s+(?:test|tests|build|ci|check)\b|\berror\b|报错|失败|异常|崩溃|卡住|故障|修复|修一下|排查.*(?:原因|问题|失败|报错))/iu;
+
+const SHAPE_OR_DESIGN_CUE_RE =
+  /(?:先对齐|一起讨论|方案设计|架构设计|我想添加|我想做|梳理.*优化|帮我规划|design\s+(?:a|the)|architect|proposal|rfc\b|tradeoff|brainstorm)/iu;
+
+const PURE_RESEARCH_AUDIT_CUE_RE =
+  /(?:^|\s)(?:audit|search|inspect|explain|analyze|explore|survey|compare|research|盘点|梳理|调研|搜索|查证|分析|对比|摸底|定位)(?:$|\s|一下|下|所有|全量|代码|仓库|文件)/iu;
+
+const DEEP_RESEARCH_CUE_RE =
+  /(?:全仓|整个仓库|所有文件|全面调研|深度调研|系统梳理|逐个对比|对比评估|只读调研|deep\s+dive|codebase\s+audit|audit\s+(?:every|all)\s+file|across\s+(?:the\s+)?(?:repo|monorepo|codebase)|research\s+(?:and\s+)?compare)/iu;
+
+const SESSION_FOLLOWUP_CUE_RE =
+  /(?:刚才|刚刚|上一个|那个会话|那个任务|继续刚才|顺便把|接着做|补上测试|follow\s*up|continue\s+that|that\s+session|that\s+task)/iu;
+
+const NON_EXECUTE_TOOL_KINDS = new Set(['edit', 'read', 'search', 'fetch', 'think']);
+
+const GREY_ZONE_SHELL_RE =
+  /(?:\b(?:python3?|node|tsx|ts-node|ruby|perl|php)\b[^\n;&|]*(?:\s-[ce]\s|\s--eval\b)|\b(?:bash|sh|zsh|dash)\b[^\n;&|]*\s-c\s|\beval\s+|\bxargs\b|\b(?:curl|wget)\b[^\n;&|]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s|--upload-file|-T\s)|\b(?:psql|mysql|mariadb|mongosh|mongo|redis-cli|sqlite3)\b|\b(?:chmod|chown|chgrp|kill|pkill|killall|reboot|shutdown|poweroff|iptables|ufw|crontab|mount|umount)\b|\bmv\s+\/|(?:^|[\s/])(?:deploy|release|publish|migrate|purge|wipe|nuke|destroy|cleanup|reset-db|drop-db)[\w.-]*\.(?:sh|py|js|ts|rb)\b)/iu;
+
+export function isGreyZoneShellCommand(rawCommand: string): boolean {
+  const trimmed = rawCommand.trim();
+  if (!trimmed) return false;
+  return GREY_ZONE_SHELL_RE.test(trimmed);
+}
+
+// ---- Zod schemas ----
+
+const ConfidenceSchema = z.enum(['low', 'medium', 'high']);
+const PresetSchema = z.enum(WORK_SESSION_PRESETS);
+const DangerCategorySchema = z.enum(DANGEROUS_ACTION_CATEGORIES);
+
+const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
+  .object({
+    action: z.enum(['direct', 'dispatch_new', 'dispatch_existing']),
+    preset: PresetSchema.optional().nullable(),
+    requireWorktree: z.boolean().optional(),
+    targetSessionCode: z.string().trim().min(1).max(32).optional().nullable(),
+    suggestedTitle: z.string().trim().min(1).max(80).optional().nullable(),
+    confidence: ConfidenceSchema,
+    rationale: z.string().trim().min(1).max(240),
+    signals: z.array(z.string().trim().min(1).max(80)).max(6).optional(),
+  })
+  .transform((v): MainRouteDecision => ({
+    action: v.action,
+    ...(v.preset ? { preset: v.preset } : {}),
+    requireWorktree:
+      v.requireWorktree ??
+      (v.action === 'dispatch_new' &&
+        v.preset !== undefined &&
+        v.preset !== null &&
+        v.preset !== 'research'),
+    ...(v.targetSessionCode ? { targetSessionCode: v.targetSessionCode } : {}),
+    ...(v.suggestedTitle ? { suggestedTitle: v.suggestedTitle } : {}),
+    confidence: v.confidence,
+    rationale: v.rationale,
+    ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
+  }));
+
+const MainOffloadSchema: z.ZodType<MainOffloadDecision, z.ZodTypeDef, unknown> = z
+  .object({
+    preset: PresetSchema.optional().nullable(),
+    requireWorktree: z.boolean(),
+    suggestedTitle: z.string().trim().min(1).max(80).optional().nullable(),
+    confidence: ConfidenceSchema,
+    rationale: z.string().trim().min(1).max(240),
+    signals: z.array(z.string().trim().min(1).max(80)).max(6).optional(),
+  })
+  .transform((v): MainOffloadDecision => ({
+    ...(v.preset ? { preset: v.preset } : {}),
+    requireWorktree: v.requireWorktree,
+    ...(v.suggestedTitle ? { suggestedTitle: v.suggestedTitle } : {}),
+    confidence: v.confidence,
+    rationale: v.rationale,
+    ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
+  }));
+
+const DangerGuardSchema: z.ZodType<DangerGuardDecision, z.ZodTypeDef, unknown> = z
+  .object({
+    dangerous: z.boolean(),
+    category: DangerCategorySchema.optional().nullable(),
+    reason: z.string().trim().min(1).max(200),
+    confidence: ConfidenceSchema,
+    signals: z.array(z.string().trim().min(1).max(80)).max(6).optional(),
+  })
+  .transform((v): DangerGuardDecision => ({
+    dangerous: v.dangerous,
+    ...(v.category ? { category: v.category } : {}),
+    reason: v.reason,
+    confidence: v.confidence,
+    ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
+  }));
+
+const TaskHealthSchema: z.ZodType<TaskHealthDecision, z.ZodTypeDef, unknown> = z
+  .object({
+    verdict: z.enum(['working', 'waiting_input', 'stuck']),
+    confidence: ConfidenceSchema.default('medium'),
+    reason: z.string().trim().min(1).max(160),
+    suggestion: z.string().trim().min(1).max(120).optional(),
+  })
+  .transform((v): TaskHealthDecision => ({
+    verdict: v.verdict,
+    confidence: v.confidence,
+    reason: v.reason,
+    suggestion:
+      v.suggestion ||
+      (v.verdict === 'working'
+        ? '建议继续等待'
+        : v.verdict === 'waiting_input'
+          ? '按 p 暂停清理子进程后改用 --yes/-y 续跑'
+          : '建议人工查看，必要时按 p 暂停或 x 取消'),
+  }));
+
+const HandoffDispositionSchema = z.union([
+  z.string().trim().min(1).transform((action) => ({ action: action.slice(0, 320) })),
+  z
+    .object({
+      target: z.string().trim().optional(),
+      tag: z.string().trim().optional(),
+      stance: z.string().trim().optional(),
+      action: z.string().trim().min(1),
+      reason: z.string().trim().optional(),
+    })
+    .transform((rec) => {
+      const rawTag = rec.tag || rec.stance;
+      const cleanTag = rawTag
+        ? rawTag.replace(/^[\[【（(]+|[\]】）)]+$/gu, '').trim().slice(0, 16)
+        : undefined;
+      return {
+        ...(rec.target ? { target: rec.target.slice(0, 90) } : {}),
+        ...(cleanTag ? { tag: cleanTag } : {}),
+        action: rec.action.slice(0, 320),
+        ...(rec.reason ? { reason: rec.reason.slice(0, 200) } : {}),
+      };
+    }),
+]);
+
+const HandoffQuickActionSchema = z
+  .object({
+    label: z.string().trim().min(1),
+    prompt: z.string().trim().min(1),
+    description: z.string().trim().optional(),
+    recommended: z.boolean().optional(),
+  })
+  .transform((a) => ({
+    label: a.label,
+    prompt: a.prompt,
+    ...(a.description ? { description: a.description } : {}),
+    ...(a.recommended === true ? { recommended: true } : {}),
+  }));
+
+const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unknown> = z
+  .object({
+    headline: z.string().trim().min(1),
+    conclusion: z.string().trim().min(1),
+    dispositions: z.array(z.unknown()).optional(),
+    outputs: z.union([z.array(z.string()), z.string()]).optional(),
+    nextStep: z.string().optional(),
+    quickActions: z.array(z.unknown()).optional(),
+    confidence: ConfidenceSchema.optional(),
+  })
+  .transform((v): HandoffDistillDecision => {
+    const dispositions = (v.dispositions ?? [])
+      .map((item) => HandoffDispositionSchema.safeParse(item))
+      .filter((r) => r.success)
+      .map((r) => r.data)
+      .slice(0, 10);
+
+    const outputs = (
+      Array.isArray(v.outputs)
+        ? v.outputs
+        : typeof v.outputs === 'string' && v.outputs.trim()
+          ? [v.outputs]
+          : []
+    )
+      .map((o) => o.trim())
+      .filter(Boolean)
+      .slice(0, 10);
+
+    const quickActions = (v.quickActions ?? [])
+      .map((item) => HandoffQuickActionSchema.safeParse(item))
+      .filter((r) => r.success)
+      .map((r) => r.data)
+      .slice(0, 8);
+
+    const nextStep = v.nextStep?.trim() ? v.nextStep.trim().slice(0, 500) : undefined;
+    return {
+      headline: v.headline.slice(0, 110),
+      conclusion: v.conclusion.slice(0, 800),
+      ...(dispositions.length > 0 ? { dispositions } : {}),
+      ...(outputs.length > 0 ? { outputs } : {}),
+      ...(nextStep ? { nextStep } : {}),
+      ...(quickActions.length > 0 ? { quickActions } : {}),
+      confidence: v.confidence ?? 'high',
+    };
+  });
+
+function clipInline(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/gu, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+/**
+ * Unified structured Decision engine for `orc`.
+ *
+ * Supports:
+ * - Dedicated Decision LLM (`native`/`pi`/preset/ACP binding) OR inherited default agent (`mode: 'inherit'` / `'auto'`)
+ * - Deterministic Fast-Path → Structured Zod-validated LLM Decision → Conservative Fallback
+ * - Confidence gating & scenario-specific safety invariants (e.g. DangerGuard tighten-only)
+ * - Persistent SQLite audit trail (`decision_logs`) with implicit/explicit accuracy feedback
+ */
+export class DecisionService {
+  private readonly defaultTimeoutMs: number | undefined;
+
+  constructor(
+    private readonly store: SqliteStore,
+    private readonly domains: DomainService,
+    private readonly agents: AgentService,
+    private readonly bridge: AgentExecutionPort,
+    options: DecisionServiceOptions = {},
+  ) {
+    this.defaultTimeoutMs = options.defaultTimeoutMs;
+  }
+
+  // ---- Configuration ----
+
+  getConfig(): DecisionConfig {
+    const raw = this.store.getSetting<unknown>(DECISION_CONFIG_KEY);
+    return normalizeDecisionConfig(raw);
+  }
+
+  updateConfig(patch: DecisionConfigPatch): DecisionConfig {
+    const current = this.getConfig();
+    const nextBinding =
+      patch.binding === null
+        ? undefined
+        : patch.binding !== undefined
+          ? stripBindingPermission(patch.binding)
+          : current.binding;
+
+    let nextMode: DecisionMode = patch.mode ?? current.mode;
+    if (patch.binding && patch.mode === undefined) {
+      nextMode = 'dedicated';
+    } else if (patch.binding === null && patch.mode === undefined && current.mode === 'dedicated') {
+      nextMode = 'auto';
+    }
+    if (nextMode === 'dedicated' && !nextBinding) {
+      throw new Error(
+        "Decision mode 'dedicated' requires an explicit binding (e.g. `$decision agent native:provider@model`).",
+      );
+    }
+
+    const nextScenarios = {
+      ...current.scenarios,
+      ...(patch.scenarios ?? {}),
+    };
+
+    const next: DecisionConfig = normalizeDecisionConfig({
+      ...current,
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      mode: nextMode,
+      ...(nextBinding ? { binding: nextBinding } : {}),
+      ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
+      ...(patch.timeoutMs !== undefined ? { timeoutMs: clampDecisionTimeoutMs(patch.timeoutMs) } : {}),
+      ...(patch.minConfidence !== undefined ? { minConfidence: patch.minConfidence } : {}),
+      ...(patch.auditEnabled !== undefined ? { auditEnabled: patch.auditEnabled } : {}),
+      scenarios: nextScenarios,
+    });
+
+    this.store.setSetting(DECISION_CONFIG_KEY, next);
+    return next;
+  }
+
+  setAgentBinding(
+    specOrMode: string,
+    options?: { readonly domain?: Domain },
+  ): DecisionConfig {
+    const cleaned = specOrMode.trim();
+    const lower = cleaned.toLowerCase();
+    if (!cleaned) {
+      throw new Error('Missing agent spec or mode (expected <spec|preset|inherit|auto>).');
+    }
+    if (lower === 'inherit' || lower === 'default') {
+      return this.updateConfig({ mode: 'inherit', binding: null });
+    }
+    if (lower === 'auto' || lower === 'clear' || lower === 'reset') {
+      return this.updateConfig({ mode: 'auto', binding: null });
+    }
+    const resolved = this.agents.resolveBindingOrPresetSpec(cleaned);
+    const domain = options?.domain ?? this.domains.getActive();
+    // Validate that binding resolves cleanly against configured providers/ACP agents
+    this.agents.resolveBinding({
+      domain,
+      overrideBinding: resolved.binding,
+      permissionModeOverride: 'readonly',
+    });
+    return this.updateConfig({
+      mode: 'dedicated',
+      binding: stripBindingPermission(resolved.binding),
+    });
+  }
+
+  setScenarioEnabled(scenario: DecisionScenario, enabled: boolean): DecisionConfig {
+    return this.updateConfig({ scenarios: { [scenario]: enabled } });
+  }
+
+  // ---- Target resolution ----
+
+  resolveExecutionTarget(
+    domain: Domain,
+    sessionBinding?: AgentBinding,
+    configOverride?: DecisionConfig,
+  ): { readonly target?: ResolvedDecisionTarget; readonly unavailableReason?: string } {
+    const config = configOverride ?? this.getConfig();
+
+    const tryDedicated = (binding: AgentBinding): ResolvedDecisionTarget | null => {
+      try {
+        const resolved = this.agents.resolveBinding({
+          domain,
+          overrideBinding: { ...binding, permissionMode: 'readonly' },
+          permissionModeOverride: 'readonly',
+        });
+        return {
+          source: 'decision_llm',
+          resolved,
+          bindingLabel: formatBinding(resolved.binding),
+          ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const tryActiveProvider = (): ResolvedDecisionTarget | null => {
+      const activeProvider = this.agents.getActiveProvider();
+      if (!activeProvider || !activeProvider.enabled) return null;
+      try {
+        const resolved = this.agents.resolveBinding({
+          domain,
+          overrideBinding: {
+            harnessKind: 'native',
+            providerId: activeProvider.id,
+            model: activeProvider.defaultModel,
+            permissionMode: 'readonly',
+          },
+          permissionModeOverride: 'readonly',
+        });
+        return {
+          source: 'decision_llm',
+          resolved,
+          bindingLabel: formatBinding(resolved.binding),
+          ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const tryInherited = (): ResolvedDecisionTarget | null => {
+      try {
+        const resolved = this.agents.resolveBinding({
+          domain,
+          ...(sessionBinding ? { sessionBinding } : {}),
+          permissionModeOverride: 'readonly',
+        });
+        return {
+          source: 'inherited_agent',
+          resolved,
+          bindingLabel: formatBinding(resolved.binding),
+          ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    if (config.mode === 'dedicated') {
+      if (!config.binding) {
+        return { unavailableReason: 'dedicated_binding_missing' };
+      }
+      const target = tryDedicated(config.binding);
+      return target
+        ? { target }
+        : { unavailableReason: `dedicated_binding_unavailable:${formatBinding(config.binding)}` };
+    }
+
+    if (config.mode === 'inherit') {
+      const target = tryInherited();
+      return target ? { target } : { unavailableReason: 'inherited_agent_unavailable' };
+    }
+
+    // mode === 'auto': explicit binding -> active fast LLM provider -> inherited default agent
+    if (config.binding) {
+      const dedicated = tryDedicated(config.binding);
+      if (dedicated) return { target: dedicated };
+    }
+    const providerTarget = tryActiveProvider();
+    if (providerTarget) return { target: providerTarget };
+    const inherited = tryInherited();
+    if (inherited) return { target: inherited };
+    return { unavailableReason: 'no_decision_model_available' };
+  }
+
+  getEffectiveStatus(domainSlug?: string): EffectiveDecisionStatus {
+    const config = this.getConfig();
+    const domain = this.domains.resolve(domainSlug);
+    if (!config.enabled) {
+      return {
+        config,
+        effectiveSource: 'fallback',
+        effectiveLabel: 'disabled (fast-path & heuristic only)',
+      };
+    }
+    const { target, unavailableReason } = this.resolveExecutionTarget(domain, undefined, config);
+    if (!target) {
+      return {
+        config,
+        effectiveSource: 'fallback',
+        effectiveLabel: `unavailable (${unavailableReason ?? 'fallback'})`,
+        ...(unavailableReason ? { unavailableReason } : {}),
+      };
+    }
+    const sourceTag =
+      target.source === 'decision_llm'
+        ? config.mode === 'dedicated'
+          ? 'dedicated Decision LLM'
+          : 'auto · active provider LLM'
+        : config.mode === 'inherit'
+          ? 'inherited default agent'
+          : 'auto · inherited default agent';
+    return {
+      config,
+      effectiveSource: target.source,
+      effectiveLabel: `${target.bindingLabel} (${sourceTag})`,
+      effectiveBinding: target.resolved.binding,
+      ...(target.model ? { effectiveModel: target.model } : {}),
+    };
+  }
+
+  // ---- Audit trail helpers ----
+
+  listLogs(options?: {
+    readonly domainSlug?: string;
+    readonly scenario?: DecisionScenario;
+    readonly source?: DecisionSource;
+    readonly limit?: number;
+  }): DecisionLogRecord[] {
+    const domainId = options?.domainSlug ? this.domains.resolve(options.domainSlug).id : undefined;
+    return this.store.listDecisionLogs({
+      ...(domainId ? { domainId } : {}),
+      ...(options?.scenario ? { scenario: options.scenario } : {}),
+      ...(options?.source ? { source: options.source } : {}),
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+    });
+  }
+
+  getStats(options?: {
+    readonly domainSlug?: string;
+    readonly scenario?: DecisionScenario;
+  }): DecisionStatsSummary {
+    const domainId = options?.domainSlug ? this.domains.resolve(options.domainSlug).id : undefined;
+    return this.store.getDecisionStats({
+      ...(domainId ? { domainId } : {}),
+      ...(options?.scenario ? { scenario: options.scenario } : {}),
+    });
+  }
+
+  recordFeedback(
+    logId: string,
+    feedback: DecisionFeedback,
+    note?: string,
+  ): DecisionLogRecord | undefined {
+    try {
+      return this.store.updateDecisionFeedback(logId, feedback, note);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private persistAudit(
+    config: DecisionConfig,
+    ctx: DecisionExecutionContext,
+    entry: {
+      readonly scenario: DecisionScenario;
+      readonly source: DecisionSource;
+      readonly bindingLabel?: string;
+      readonly model?: string;
+      readonly confidence: DecisionConfidence;
+      readonly result: unknown;
+      readonly rationale: string;
+      readonly signals?: readonly string[];
+      readonly latencyMs: number;
+      readonly fallbackReason?: string;
+    },
+  ): string | undefined {
+    if (!config.auditEnabled || ctx.skipAudit) return undefined;
+    try {
+      const domainId =
+        ctx.domainId ?? (ctx.domainSlug ? this.domains.resolve(ctx.domainSlug).id : undefined);
+      const validDomainId =
+        domainId && this.store.getDomainById(domainId) ? domainId : undefined;
+      const validWsId =
+        ctx.workSessionId && this.store.getWorkSessionById(ctx.workSessionId)
+          ? ctx.workSessionId
+          : undefined;
+      const rec = this.store.createDecisionLog({
+        ...(validDomainId ? { domainId: validDomainId } : {}),
+        ...(validWsId ? { workSessionId: validWsId } : {}),
+        ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+        scenario: entry.scenario,
+        source: entry.source,
+        ...(entry.bindingLabel ? { bindingLabel: entry.bindingLabel } : {}),
+        ...(entry.model ? { model: entry.model } : {}),
+        confidence: entry.confidence,
+        decision:
+          entry.result && typeof entry.result === 'object'
+            ? (entry.result as Record<string, unknown>)
+            : { value: entry.result },
+        rationale: clipInline(entry.rationale, 240),
+        ...(entry.signals ? { signals: entry.signals } : {}),
+        latencyMs: entry.latencyMs,
+        ...(entry.fallbackReason ? { fallbackReason: entry.fallbackReason } : {}),
+      });
+      return rec.id;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // ---- Generic structured execution pipeline ----
+
+  private async runDecision<TInput, TOutput>(
+    spec: DecisionSpec<TInput, TOutput>,
+    input: TInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<TOutput>> {
+    const startedAt = Date.now();
+    const config = this.getConfig();
+
+    const finish = (payload: {
+      readonly result: TOutput;
+      readonly source: DecisionSource;
+      readonly confidence: DecisionConfidence;
+      readonly rationale: string;
+      readonly signals?: readonly string[];
+      readonly bindingLabel?: string;
+      readonly model?: string;
+      readonly fallbackReason?: string;
+    }): DecisionOutcome<TOutput> => {
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      const logId = this.persistAudit(config, ctx, {
+        scenario: spec.scenario,
+        source: payload.source,
+        ...(payload.bindingLabel ? { bindingLabel: payload.bindingLabel } : {}),
+        ...(payload.model ? { model: payload.model } : {}),
+        confidence: payload.confidence,
+        result: payload.result,
+        rationale: payload.rationale,
+        ...(payload.signals ? { signals: payload.signals } : {}),
+        latencyMs,
+        ...(payload.fallbackReason ? { fallbackReason: payload.fallbackReason } : {}),
+      });
+      return {
+        ...(logId ? { logId } : {}),
+        scenario: spec.scenario,
+        result: payload.result,
+        source: payload.source,
+        confidence: payload.confidence,
+        rationale: payload.rationale,
+        ...(payload.bindingLabel ? { bindingLabel: payload.bindingLabel } : {}),
+        ...(payload.model ? { model: payload.model } : {}),
+        latencyMs,
+        ...(payload.fallbackReason ? { fallbackReason: payload.fallbackReason } : {}),
+      };
+    };
+
+    // 1. Deterministic Fast-Path
+    if (!ctx.forceLlm && spec.fastPath) {
+      const fast = spec.fastPath(input);
+      if (fast) {
+        return finish({
+          result: fast.result,
+          source: 'fast_path',
+          confidence: fast.confidence,
+          rationale: fast.rationale,
+          ...(fast.signals ? { signals: fast.signals } : {}),
+        });
+      }
+    }
+
+    // 2. Config & scenario gate
+    if (!ctx.forceLlm && (!config.enabled || !config.scenarios[spec.scenario])) {
+      const reason = !config.enabled ? 'decision_disabled' : `scenario_disabled:${spec.scenario}`;
+      const fb = spec.fallback(input, reason);
+      return finish({
+        result: fb.result,
+        source: 'fallback',
+        confidence: fb.confidence,
+        rationale: fb.rationale,
+        ...(fb.signals ? { signals: fb.signals } : {}),
+        fallbackReason: reason,
+      });
+    }
+
+    // 3. Target resolution (Decision LLM vs Inherited Default Agent)
+    const domain =
+      (ctx.domainId ? this.store.getDomainById(ctx.domainId) : undefined) ??
+      this.domains.resolve(ctx.domainSlug);
+    const { target, unavailableReason } = this.resolveExecutionTarget(
+      domain,
+      ctx.sessionBinding,
+      config,
+    );
+    if (!target) {
+      const reason = unavailableReason ?? 'no_decision_model_available';
+      const fb = spec.fallback(input, reason);
+      return finish({
+        result: fb.result,
+        source: 'fallback',
+        confidence: fb.confidence,
+        rationale: fb.rationale,
+        ...(fb.signals ? { signals: fb.signals } : {}),
+        fallbackReason: reason,
+      });
+    }
+
+    // 4. Execute isolated read-only LLM call with strict timeout
+    const timeoutMs = clampDecisionTimeoutMs(
+      ctx.timeoutMsOverride ?? this.defaultTimeoutMs ?? config.timeoutMs,
+      config.timeoutMs,
+    );
+    const controller = new AbortController();
+    let resolveTimeoutReject!: (err: Error) => void;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      resolveTimeoutReject = reject;
+    });
+    const timer = setTimeout(() => {
+      controller.abort();
+      resolveTimeoutReject(new Error(`Decision timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    const onParentAbort = () => {
+      controller.abort();
+      resolveTimeoutReject(new Error('Decision aborted by caller'));
+    };
+    ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    const ephemeralSessionId = `dec_${spec.scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const effectiveEffort =
+      config.binding?.reasoningEffort ?? config.reasoningEffort;
+
+    try {
+      const executePromise = this.bridge.execute({
+        sessionId: ephemeralSessionId,
+        cwd: ctx.cwd ?? domain.defaultCwd ?? process.cwd(),
+        input: spec.userPrompt(input),
+        systemPrompt: spec.systemPrompt(input),
+        history: [],
+        binding: {
+          ...target.resolved.binding,
+          permissionMode: 'readonly',
+        },
+        settings: target.resolved.settings,
+        ...(target.resolved.provider ? { provider: target.resolved.provider } : {}),
+        reasoningEffort: effectiveEffort,
+        signal: controller.signal,
+      });
+      // Prevent unhandled rejection if executePromise rejects after timeout wins the race
+      executePromise.catch(() => {});
+      const response = await Promise.race([executePromise, timeoutPromise]);
+
+      const rawText = response.result.text ?? '';
+      const jsonObj = extractJsonObjectFromText(rawText);
+      let validated: TOutput | null = null;
+      if (jsonObj) {
+        const parsed = spec.schema.safeParse(jsonObj);
+        if (parsed.success) {
+          validated = parsed.data;
+        }
+      }
+      if (!validated && spec.parseRawFallback) {
+        validated = spec.parseRawFallback(rawText, input);
+      }
+
+      if (!validated) {
+        const reason = 'invalid_decision_output';
+        const fb = spec.fallback(input, reason);
+        return finish({
+          result: fb.result,
+          source: 'fallback',
+          confidence: fb.confidence,
+          rationale: fb.rationale,
+          ...(fb.signals ? { signals: fb.signals } : {}),
+          bindingLabel: target.bindingLabel,
+          ...(target.model ? { model: target.model } : {}),
+          fallbackReason: reason,
+        });
+      }
+
+      const processed = spec.postProcess
+        ? spec.postProcess(validated, input, config.minConfidence)
+        : {
+            result: validated,
+            confidence: 'high' as DecisionConfidence,
+            rationale: `${spec.scenario} decided`,
+          };
+
+      return finish({
+        result: processed.result,
+        source: processed.downgradedReason ? 'fallback' : target.source,
+        confidence: processed.confidence,
+        rationale: processed.rationale,
+        ...(processed.signals ? { signals: processed.signals } : {}),
+        bindingLabel: target.bindingLabel,
+        ...(target.model ? { model: target.model } : {}),
+        ...(processed.downgradedReason ? { fallbackReason: processed.downgradedReason } : {}),
+      });
+    } catch (err) {
+      const reason = controller.signal.aborted
+        ? ctx.signal?.aborted
+          ? 'aborted_by_caller'
+          : `timeout_${timeoutMs}ms`
+        : `execution_error:${clipInline(err instanceof Error ? err.message : String(err), 80)}`;
+      const fb = spec.fallback(input, reason);
+      return finish({
+        result: fb.result,
+        source: 'fallback',
+        confidence: fb.confidence,
+        rationale: fb.rationale,
+        ...(fb.signals ? { signals: fb.signals } : {}),
+        bindingLabel: target.bindingLabel,
+        ...(target.model ? { model: target.model } : {}),
+        fallbackReason: reason,
+      });
+    } finally {
+      clearTimeout(timer);
+      ctx.signal?.removeEventListener('abort', onParentAbort);
+      if (target.resolved.binding.harnessKind === 'acp') {
+        await this.bridge.closeSession(ephemeralSessionId).catch(() => {});
+      }
+    }
+  }
+
+  // ---- Scenario 1 (P0): Main Pre-Turn Routing ----
+
+  async decideMainRoute(
+    input: MainRouteDecisionInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<MainRouteDecision>> {
+    const spec: DecisionSpec<MainRouteDecisionInput, MainRouteDecision> = {
+      scenario: 'main_route',
+      fastPath(inp) {
+        const trimmed = inp.userInput.trim();
+        if (!trimmed) {
+          return {
+            result: {
+              action: 'direct',
+              requireWorktree: false,
+              confidence: 'high',
+              rationale: '空输入，保持 Main 直答',
+              signals: ['empty_input'],
+            },
+            confidence: 'high',
+            rationale: '空输入，保持 Main 直答',
+            signals: ['empty_input'],
+          };
+        }
+        if (trimmed.startsWith('$') || trimmed.startsWith('/')) {
+          return {
+            result: {
+              action: 'direct',
+              requireWorktree: false,
+              confidence: 'high',
+              rationale: '内置命令或技能/斜杠指令，保持 Main 处理',
+              signals: ['slash_or_dollar_command'],
+            },
+            confidence: 'high',
+            rationale: '内置命令或技能/斜杠指令，保持 Main 处理',
+            signals: ['slash_or_dollar_command'],
+          };
+        }
+        if (PURE_GREETING_RE.test(trimmed)) {
+          return {
+            result: {
+              action: 'direct',
+              requireWorktree: false,
+              confidence: 'high',
+              rationale: '寒暄或简短确认，直接由 Main 回复',
+              signals: ['greeting'],
+            },
+            confidence: 'high',
+            rationale: '寒暄或简短确认，直接由 Main 回复',
+            signals: ['greeting'],
+          };
+        }
+        const knownCodes = [
+          ...inp.activeSessions.map((s) => s.code),
+          ...inp.pendingHandoffs.map((h) => h.sessionCode),
+        ];
+        const referencedCodes = findReferencedSessionCodes(trimmed, knownCodes);
+        if (
+          trimmed.length <= 160 &&
+          referencedCodes.length === 0 &&
+          PURE_QUESTION_LEAD_RE.test(trimmed) &&
+          !MUTATION_OR_EXEC_VERB_RE.test(trimmed) &&
+          !DEEP_RESEARCH_CUE_RE.test(trimmed)
+        ) {
+          return {
+            result: {
+              action: 'direct',
+              requireWorktree: false,
+              confidence: 'high',
+              rationale: '明确只读问答/概念解释且无改写动作，由 Main 直答',
+              signals: ['pure_question_lead', 'no_mutation_verb'],
+            },
+            confidence: 'high',
+            rationale: '明确只读问答/概念解释且无改写动作，由 Main 直答',
+            signals: ['pure_question_lead', 'no_mutation_verb'],
+          };
+        }
+        const hasWorkSignal =
+          MUTATION_OR_EXEC_VERB_RE.test(trimmed) ||
+          BUG_OR_FIX_CUE_RE.test(trimmed) ||
+          SHAPE_OR_DESIGN_CUE_RE.test(trimmed) ||
+          DEEP_RESEARCH_CUE_RE.test(trimmed);
+        const hasFollowUpSignal =
+          referencedCodes.length > 0 ||
+          ((inp.activeSessions.length > 0 || inp.pendingHandoffs.length > 0) &&
+            SESSION_FOLLOWUP_CUE_RE.test(trimmed));
+        if (!hasWorkSignal && !hasFollowUpSignal) {
+          return {
+            result: {
+              action: 'direct',
+              requireWorktree: false,
+              confidence: 'high',
+              rationale: '无写改/排障/深调研或跨会话追问信号，直接由 Main 处理',
+              signals: ['no_routing_signal'],
+            },
+            confidence: 'high',
+            rationale: '无写改/排障/深调研或跨会话追问信号，直接由 Main 处理',
+            signals: ['no_routing_signal'],
+          };
+        }
+        return null;
+      },
+      systemPrompt() {
+        return [
+          ORC_DECISION_MARKER,
+          '[orc:decision:main_route]',
+          '你是 orc 主会话（Main）的轻量路由决策器。职责：在执行前判断用户消息应该由 Main 快速直答、还是立即派发到后台 WorkSession（新建或追问已有会话），并选择最合适的预设（preset）与是否隔离 worktree。',
+          '只输出一个 JSON 对象，不要包含额外说明：',
+          '{"action":"direct"|"dispatch_new"|"dispatch_existing","preset":"ship"|"fix"|"shape"|"epic"|"research","requireWorktree":true|false,"targetSessionCode":"S-n","suggestedTitle":"不超过36字标题","confidence":"high"|"medium"|"low","rationale":"不超过60字依据","signals":["关键信号"]}',
+          '路由原则：',
+          '1. direct：概念问答、短咨询、查看当前状态/git status/单文件速查、或在没有明确代码任务时拿不准的情况（宁保守不误派）。',
+          '2. dispatch_new：明确需要写/改代码、修 bug、跑测试/构建、重构、多文件深调研、或复杂方案设计的任务：',
+          '   - ship：需求清晰、范围有限的直接开发/改动（requireWorktree=true）',
+          '   - fix：报错排查、Bug 修复、测试失败回归（requireWorktree=true）',
+          '   - shape：需求开放/架构未定、含"我想添加…并梳理/优化"类需先对齐方案的目标（requireWorktree=true）',
+          '   - epic：大型跨模块重构、明确要求先出 4 段正式方案审批再拆分并行子任务（requireWorktree=true）',
+          '   - research：明确只要只读调研/全仓审计/对比评估、不改代码（requireWorktree=false）',
+          '3. dispatch_existing：用户明确点名或明显承接某个活跃/待确认的 WorkSession（targetSessionCode 必须严格匹配输入列表中的 code）。',
+          '参考边界示例：',
+          '- "解释一下 WAL 模式" -> {"action":"direct","requireWorktree":false,"confidence":"high","rationale":"纯概念问答"}',
+          '- "修复 login.ts 里的空指针并补单测" -> {"action":"dispatch_new","preset":"fix","requireWorktree":true,"suggestedTitle":"修复 login.ts 空指针并补单测","confidence":"high","rationale":"明确缺陷修复与测试"}',
+          '- "我想加一个决策模块，先梳理下需要做决策的地方" -> {"action":"dispatch_new","preset":"shape","requireWorktree":true,"suggestedTitle":"设计与梳理决策模块","confidence":"high","rationale":"开放性需求需先对齐方案"}',
+          '- "只读盘点全仓所有 SQLite 查询性能，不要改代码" -> {"action":"dispatch_new","preset":"research","requireWorktree":false,"suggestedTitle":"全仓 SQLite 查询性能只读盘点","confidence":"high","rationale":"明确要求只读深调研"}',
+          '- "把 S-12 的测试也顺便跑一下"（且 S-12 在会话列表中）-> {"action":"dispatch_existing","targetSessionCode":"S-12","requireWorktree":false,"confidence":"high","rationale":"明确追问已有会话 S-12"}',
+        ].join('\n');
+      },
+      userPrompt(inp) {
+        const lines: string[] = [
+          `用户输入：\n${inp.userInput.trim().slice(0, 1500)}`,
+          `工作目录：${inp.cwd}${inp.isGitRepo !== undefined ? ` (gitRepo=${inp.isGitRepo})` : ''}`,
+        ];
+        if (inp.activeSessions.length > 0) {
+          lines.push(
+            '当前活跃/未归档 WorkSessions：',
+            ...inp.activeSessions
+              .slice(0, 8)
+              .map(
+                (s) =>
+                  `- ${s.code} [${s.status}${s.preset ? ` · $${s.preset}` : ''}]: ${clipInline(s.title, 80)}`,
+              ),
+          );
+        } else {
+          lines.push('当前活跃 WorkSessions：无');
+        }
+        if (inp.pendingHandoffs.length > 0) {
+          lines.push(
+            '待处置后台简报：',
+            ...inp.pendingHandoffs
+              .slice(0, 5)
+              .map(
+                (h) =>
+                  `- ${h.sessionCode} (${h.outcome}): ${clipInline(h.headline, 90)}`,
+              ),
+          );
+        }
+        return lines.join('\n\n');
+      },
+      schema: MainRouteSchema,
+      fallback(_inp, reason) {
+        return {
+          result: {
+            action: 'direct',
+            requireWorktree: false,
+            confidence: 'low',
+            rationale: `保守回退至 Main 直答 (${reason})`,
+            signals: ['conservative_fallback'],
+          },
+          confidence: 'low',
+          rationale: `保守回退至 Main 直答 (${reason})`,
+          signals: ['conservative_fallback'],
+        };
+      },
+      postProcess(parsed, inp, minConfidence) {
+        if (parsed.action === 'direct') {
+          return {
+            result: {
+              ...parsed,
+              requireWorktree: false,
+            },
+            confidence: parsed.confidence,
+            rationale: parsed.rationale,
+            ...(parsed.signals ? { signals: parsed.signals } : {}),
+          };
+        }
+
+        if (!meetsMinConfidence(parsed.confidence, minConfidence)) {
+          return {
+            result: {
+              action: 'direct',
+              requireWorktree: false,
+              confidence: parsed.confidence,
+              rationale: `置信度(${parsed.confidence})低于门槛(${minConfidence})，保守留由 Main 处理`,
+              signals: [...(parsed.signals ?? []), 'below_min_confidence'],
+            },
+            confidence: parsed.confidence,
+            rationale: `置信度(${parsed.confidence})低于门槛(${minConfidence})，保守留由 Main 处理`,
+            signals: [...(parsed.signals ?? []), 'below_min_confidence'],
+            downgradedReason: `below_min_confidence:${parsed.confidence}<${minConfidence}`,
+          };
+        }
+
+        if (parsed.action === 'dispatch_existing') {
+          const validCodes = new Map<string, string>();
+          for (const s of inp.activeSessions) validCodes.set(s.code.toUpperCase(), s.code);
+          for (const h of inp.pendingHandoffs) validCodes.set(h.sessionCode.toUpperCase(), h.sessionCode);
+          const matchedCode = parsed.targetSessionCode
+            ? validCodes.get(parsed.targetSessionCode.toUpperCase())
+            : undefined;
+          const explicitlyMentioned = matchedCode
+            ? findReferencedSessionCodes(inp.userInput, [matchedCode])
+                .map((c) => c.toUpperCase())
+                .includes(matchedCode.toUpperCase())
+            : false;
+
+          if (!matchedCode || (!explicitlyMentioned && parsed.confidence !== 'high')) {
+            return {
+              result: {
+                action: 'direct',
+                requireWorktree: false,
+                confidence: 'low',
+                rationale: matchedCode
+                  ? `未显式点名 ${matchedCode} 且置信度不足，保守留由 Main 处理`
+                  : `目标会话 ${parsed.targetSessionCode ?? '(空)'} 不在活跃列表中，保守留由 Main 处理`,
+                signals: [...(parsed.signals ?? []), 'unverified_target_session'],
+              },
+              confidence: 'low',
+              rationale: '目标会话校验未通过，保守留由 Main 处理',
+              signals: [...(parsed.signals ?? []), 'unverified_target_session'],
+              downgradedReason: 'unverified_target_session',
+            };
+          }
+
+          return {
+            result: {
+              ...parsed,
+              targetSessionCode: matchedCode,
+              requireWorktree: false,
+            },
+            confidence: parsed.confidence,
+            rationale: parsed.rationale,
+            ...(parsed.signals ? { signals: parsed.signals } : {}),
+          };
+        }
+
+        // dispatch_new
+        const preset: WorkSessionPreset = parsed.preset ?? 'ship';
+        const requireWorktree = preset === 'research' ? false : true;
+        const suggestedTitle =
+          parsed.suggestedTitle?.trim() || extractSuggestedSessionTitle(inp.userInput);
+        return {
+          result: {
+            action: 'dispatch_new',
+            preset,
+            requireWorktree,
+            suggestedTitle,
+            confidence: parsed.confidence,
+            rationale: parsed.rationale,
+            ...(parsed.signals ? { signals: parsed.signals } : {}),
+          },
+          confidence: parsed.confidence,
+          rationale: parsed.rationale,
+          ...(parsed.signals ? { signals: parsed.signals } : {}),
+        };
+      },
+    };
+
+    return this.runDecision(spec, input, ctx);
+  }
+
+  // ---- Scenario 2 (P1): Main Auto-Offload Classification ----
+
+  async decideMainOffload(
+    input: MainOffloadDecisionInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<MainOffloadDecision>> {
+    const spec: DecisionSpec<MainOffloadDecisionInput, MainOffloadDecision> = {
+      scenario: 'main_offload',
+      fastPath(inp) {
+        const title = extractSuggestedSessionTitle(inp.originalInput);
+        if (inp.reason === 'workspace_write_attempt') {
+          const preset: WorkSessionPreset = BUG_OR_FIX_CUE_RE.test(inp.originalInput)
+            ? 'fix'
+            : SHAPE_OR_DESIGN_CUE_RE.test(inp.originalInput)
+              ? 'shape'
+              : 'ship';
+          return {
+            result: {
+              preset,
+              requireWorktree: true,
+              suggestedTitle: title,
+              confidence: 'high',
+              rationale: `检测到工作区写操作，强制隔离 worktree 并选定 $${preset}`,
+              signals: ['workspace_write_attempt', `preset:${preset}`],
+            },
+            confidence: 'high',
+            rationale: `检测到工作区写操作，强制隔离 worktree 并选定 $${preset}`,
+            signals: ['workspace_write_attempt', `preset:${preset}`],
+          };
+        }
+
+        if (
+          PURE_RESEARCH_AUDIT_CUE_RE.test(inp.originalInput) &&
+          !MUTATION_OR_EXEC_VERB_RE.test(inp.originalInput)
+        ) {
+          return {
+            result: {
+              requireWorktree: false,
+              suggestedTitle: title,
+              confidence: 'high',
+              rationale: '纯只读盘点/调研任务，后台继续执行且无需创建 worktree',
+              signals: ['readonly_audit_cue', 'no_mutation_verb'],
+            },
+            confidence: 'high',
+            rationale: '纯只读盘点/调研任务，后台继续执行且无需创建 worktree',
+            signals: ['readonly_audit_cue', 'no_mutation_verb'],
+          };
+        }
+
+        return null;
+      },
+      systemPrompt() {
+        return [
+          ORC_DECISION_MARKER,
+          '[orc:decision:main_offload]',
+          '你是 orc 主会话脱手（Auto-Offload）定性决策器。主会话因步数/耗时超限或手动转后台，需要决定后台 WorkSession 的 preset、是否需要独立 Git worktree，以及精炼标题。',
+          '只输出一个 JSON 对象：',
+          '{"preset":"ship"|"fix"|"shape"|"epic"|"research"|null,"requireWorktree":true|false,"suggestedTitle":"不超过36字标题","confidence":"high"|"medium"|"low","rationale":"不超过60字依据","signals":["信号"]}',
+          '原则：',
+          '- 若原始意图明确需要改代码/修 bug/写测试：选 ship|fix|shape|epic 且 requireWorktree=true；',
+          '- 若原始意图仅是只读搜索/排查/分析/架构评估：requireWorktree=false（拿不准后续是否会改代码时 preset 置 null，避免锁死 readonly_only）。',
+        ].join('\n');
+      },
+      userPrompt(inp) {
+        const lines: string[] = [
+          `脱手原因：${inp.reason}${inp.detail ? ` (${inp.detail})` : ''}`,
+          `原始需求：${inp.originalInput.trim().slice(0, 1200)}`,
+        ];
+        if (inp.toolNotes.length > 0) {
+          lines.push(`已执行的只读工具：${inp.toolNotes.slice(-6).join(' → ')}`);
+        }
+        if (inp.partialText?.trim()) {
+          lines.push(`脱手前部分输出：${clipInline(inp.partialText, 300)}`);
+        }
+        return lines.join('\n\n');
+      },
+      schema: MainOffloadSchema,
+      fallback(inp, reason) {
+        const requireWorktree = inp.reason === 'workspace_write_attempt';
+        return {
+          result: {
+            ...(requireWorktree ? { preset: 'ship' as WorkSessionPreset } : {}),
+            requireWorktree,
+            suggestedTitle: extractSuggestedSessionTitle(inp.originalInput),
+            confidence: 'low',
+            rationale: `使用默认脱手策略 (${reason})`,
+            signals: ['default_offload_fallback'],
+          },
+          confidence: 'low',
+          rationale: `使用默认脱手策略 (${reason})`,
+          signals: ['default_offload_fallback'],
+        };
+      },
+      postProcess(parsed, inp, minConfidence) {
+        const forceWt = inp.reason === 'workspace_write_attempt';
+        if (!meetsMinConfidence(parsed.confidence, minConfidence)) {
+          return {
+            result: {
+              ...(forceWt ? { preset: 'ship' as WorkSessionPreset } : {}),
+              requireWorktree: forceWt,
+              suggestedTitle: extractSuggestedSessionTitle(inp.originalInput),
+              confidence: parsed.confidence,
+              rationale: '脱手定性置信度不足，沿用保守默认策略',
+              signals: ['below_min_confidence'],
+            },
+            confidence: parsed.confidence,
+            rationale: '脱手定性置信度不足，沿用保守默认策略',
+            downgradedReason: `below_min_confidence:${parsed.confidence}<${minConfidence}`,
+          };
+        }
+        const preset = parsed.preset === 'research' && forceWt ? 'ship' : parsed.preset;
+        const requireWorktree = forceWt
+          ? true
+          : preset === 'research'
+            ? false
+            : parsed.requireWorktree;
+        return {
+          result: {
+            ...(preset ? { preset } : {}),
+            requireWorktree,
+            suggestedTitle:
+              parsed.suggestedTitle?.trim() || extractSuggestedSessionTitle(inp.originalInput),
+            confidence: parsed.confidence,
+            rationale: parsed.rationale,
+            ...(parsed.signals ? { signals: parsed.signals } : {}),
+          },
+          confidence: parsed.confidence,
+          rationale: parsed.rationale,
+          ...(parsed.signals ? { signals: parsed.signals } : {}),
+        };
+      },
+    };
+
+    return this.runDecision(spec, input, ctx);
+  }
+
+  // ---- Scenario 3 (P1): DangerGuard Grey-Zone Tightening (Tighten-Only) ----
+
+  async decideDangerGuard(
+    input: DangerGuardDecisionInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<DangerGuardDecision>> {
+    const resolveCmd = (inp: DangerGuardDecisionInput): string | undefined =>
+      inp.commandText?.trim() ||
+      extractShellCommandFromRequest(inp.request) ||
+      (inferToolKind(inp.request.toolName, inp.request.toolKind) === 'execute' &&
+      typeof inp.request.title === 'string' &&
+      inp.request.title.trim().length > 0
+        ? inp.request.title.trim()
+        : undefined);
+
+    const spec: DecisionSpec<DangerGuardDecisionInput, DangerGuardDecision> = {
+      scenario: 'danger_guard',
+      fastPath(inp) {
+        // 1. Deterministic danger rules are NEVER bypassed or downgraded by LLM
+        const deterministic = assessDangerousAction(inp.request);
+        if (deterministic) {
+          return {
+            result: {
+              dangerous: true,
+              category: deterministic.category,
+              reason: deterministic.matched,
+              confidence: 'high',
+              signals: ['deterministic_danger_rule', deterministic.reasonKey],
+            },
+            confidence: 'high',
+            rationale: `命中确定性高危规则 (${deterministic.category}: ${deterministic.matched})`,
+            signals: ['deterministic_danger_rule', deterministic.reasonKey],
+          };
+        }
+
+        // 2. Non-execute tools are out of shell danger scope
+        const kind = inferToolKind(inp.request.toolName, inp.request.toolKind);
+        if (NON_EXECUTE_TOOL_KINDS.has(kind)) {
+          return {
+            result: {
+              dangerous: false,
+              reason: `非执行类工具 (${kind})`,
+              confidence: 'high',
+              signals: ['non_execute_tool'],
+            },
+            confidence: 'high',
+            rationale: `非执行类工具 (${kind})`,
+            signals: ['non_execute_tool'],
+          };
+        }
+
+        const cmd = resolveCmd(inp);
+        if (!cmd || isSafeReadOnlyShellCommand(cmd)) {
+          return {
+            result: {
+              dangerous: false,
+              reason: cmd ? '已证明为安全只读命令' : '无可执行命令文本',
+              confidence: 'high',
+              signals: [cmd ? 'safe_readonly_shell' : 'no_command_text'],
+            },
+            confidence: 'high',
+            rationale: cmd ? '已证明为安全只读命令' : '无可执行命令文本',
+            signals: [cmd ? 'safe_readonly_shell' : 'no_command_text'],
+          };
+        }
+
+        // 3. Routine non-grey-zone dev commands skip LLM completely (0ms)
+        if (!isGreyZoneShellCommand(cmd)) {
+          return {
+            result: {
+              dangerous: false,
+              reason: '常规非灰区命令，无需升级高危确认',
+              confidence: 'high',
+              signals: ['non_grey_zone_command'],
+            },
+            confidence: 'high',
+            rationale: '常规非灰区命令，无需升级高危确认',
+            signals: ['non_grey_zone_command'],
+          };
+        }
+
+        return null;
+      },
+      systemPrompt() {
+        return [
+          ORC_DECISION_MARKER,
+          '[orc:decision:danger_guard]',
+          '你是 orc 的高危命令灰区安全审计器（只增严不放宽）。确定性规则未命中的灰区命令（如 python -c、node -e、bash -c、数据库 CLI、HTTP 写请求、部署脚本等）会交由你判断是否构成不可逆/高危操作。',
+          '只输出一个 JSON 对象：',
+          '{"dangerous":true|false,"category":"remote_publish"|"git_destructive"|"fs_destructive"|"data_destructive"|"infra_change"|"privilege_escalation"|null,"reason":"不超过60字简体中文风险说明","confidence":"high"|"medium"|"low","signals":["风险信号"]}',
+          '判定标准：',
+          '- dangerous=true：通过脚本/解释器递归删文件（shutil.rmtree / fs.rmSync recursive）、破坏/修改生产或共享数据库数据（DELETE/DROP/UPDATE/FLUSH/DEL）、远端写接口/发版/部署/推送、修改系统权限或停止服务、绕过安全限制等；',
+          '- dangerous=false：只读查询（SELECT/GET/打印计算/本地格式化）、无副作用检查、或在项目内做普通测试计算。',
+          '参考边界示例：',
+          '- `python3 -c "import shutil; shutil.rmtree(\'/var/data\')"` -> {"dangerous":true,"category":"fs_destructive","reason":"Python 内联脚本递归删除目录","confidence":"high"}',
+          '- `python3 -c "print(sum(range(10)))"` -> {"dangerous":false,"category":null,"reason":"纯本地计算打印，无副作用","confidence":"high"}',
+          '- `curl -X DELETE https://api.prod.example.com/v1/users/42` -> {"dangerous":true,"category":"remote_publish","reason":"向远端生产接口发起 DELETE 删除请求","confidence":"high"}',
+          '- `psql "$DATABASE_URL" -c "SELECT count(*) FROM users;"` -> {"dangerous":false,"category":null,"reason":"只读 SQL 查询，无数据修改","confidence":"high"}',
+        ].join('\n');
+      },
+      userPrompt(inp) {
+        const cmd = resolveCmd(inp) ?? '';
+        return [
+          `工具名：${inp.request.toolName}`,
+          ...(inp.request.title ? [`工具标题：${inp.request.title}`] : []),
+          `待审计命令：\n${cmd.slice(0, 1500)}`,
+        ].join('\n');
+      },
+      schema: DangerGuardSchema,
+      fallback(_inp, reason) {
+        return {
+          result: {
+            dangerous: false,
+            reason: `灰区审计回退 (${reason})`,
+            confidence: 'low',
+            signals: ['danger_guard_fallback'],
+          },
+          confidence: 'low',
+          rationale: `灰区审计回退 (${reason})`,
+          signals: ['danger_guard_fallback'],
+        };
+      },
+      postProcess(parsed, _inp, minConfidence) {
+        if (!parsed.dangerous) {
+          return {
+            result: {
+              dangerous: false,
+              reason: parsed.reason,
+              confidence: parsed.confidence,
+              ...(parsed.signals ? { signals: parsed.signals } : {}),
+            },
+            confidence: parsed.confidence,
+            rationale: parsed.reason,
+            ...(parsed.signals ? { signals: parsed.signals } : {}),
+          };
+        }
+        if (!parsed.category || !meetsMinConfidence(parsed.confidence, minConfidence)) {
+          return {
+            result: {
+              dangerous: false,
+              reason: '灰区风险置信度不足或缺少分类，不升级拦截',
+              confidence: parsed.confidence,
+              signals: [...(parsed.signals ?? []), 'below_min_confidence'],
+            },
+            confidence: parsed.confidence,
+            rationale: '灰区风险置信度不足或缺少分类，不升级拦截',
+            downgradedReason: !parsed.category
+              ? 'missing_danger_category'
+              : `below_min_confidence:${parsed.confidence}<${minConfidence}`,
+          };
+        }
+        return {
+          result: parsed,
+          confidence: parsed.confidence,
+          rationale: parsed.reason,
+          ...(parsed.signals ? { signals: parsed.signals } : {}),
+        };
+      },
+    };
+
+    return this.runDecision(spec, input, ctx);
+  }
+
+  // ---- Scenario 4 (P0): Background Task Health Verdict ----
+
+  async decideTaskHealth(
+    input: TaskHealthDecisionInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<TaskHealthDecision>> {
+    const spec: DecisionSpec<TaskHealthDecisionInput, TaskHealthDecision> = {
+      scenario: 'task_health',
+      fastPath(inp) {
+        if (!inp.processAlive) {
+          return {
+            result: inp.heuristicFallback,
+            confidence: 'high',
+            rationale: inp.heuristicFallback.reason,
+            signals: ['process_not_alive'],
+          };
+        }
+        return null;
+      },
+      systemPrompt(inp) {
+        return [
+          ORC_DECISION_MARKER,
+          '[orc:decision:task_health]',
+          inp.systemMarker,
+          '你是 orc 的只读任务健康观察员。根据后台任务的实时探活遥测与最近工具轨迹，判断它是否真的卡住，仅给出供人工参考的结论（系统不会自动强杀任务）。',
+          '只输出一个 JSON 对象：{"verdict":"working"|"waiting_input"|"stuck","confidence":"high"|"medium"|"low","reason":"不超过60字简体中文诊断原因","suggestion":"不超过40字建议操作"}',
+          '判断原则：',
+          '- 若 OS 探活已标出 waitingForInput=true 且 childCpuActive=false（叶子子进程在 PTY 读输入阻塞），应判 "waiting_input" 并在 reason 中明确指出具体阻塞子进程名与 PID；',
+          '- 若正在跑大测试/构建/网络下载且子进程或 CPU 活跃，或刚启动耗时命令不久且无 PTY 阻塞，判 "working"；',
+          '- 若命令疑似等待交互输入（如 [y/N]、确认提示、密码、pager）或工具长时间静默无子进程 CPU/stderr，判 "waiting_input" 或 "stuck"；',
+          '- 若静默且无活跃工具、无子进程、无 CPU/stderr 活动，判 "stuck"。',
+        ].join('\n');
+      },
+      userPrompt(inp) {
+        return inp.promptBody;
+      },
+      schema: TaskHealthSchema,
+      fallback(inp, reason) {
+        return {
+          result: inp.heuristicFallback,
+          confidence: inp.heuristicFallback.confidence,
+          rationale: `${inp.heuristicFallback.reason} (fallback:${reason})`,
+          signals: ['heuristic_fallback'],
+        };
+      },
+      postProcess(parsed) {
+        return {
+          result: parsed,
+          confidence: parsed.confidence,
+          rationale: parsed.reason,
+        };
+      },
+    };
+
+    return this.runDecision(spec, input, ctx);
+  }
+
+  // ---- Scenario 5 (P0): Handoff Summary & Quick Actions Distillation ----
+
+  async decideHandoffDistill(
+    input: HandoffDistillDecisionInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<HandoffDistillDecision | null>> {
+    const spec: DecisionSpec<HandoffDistillDecisionInput, HandoffDistillDecision | null> = {
+      scenario: 'handoff_distill',
+      systemPrompt(inp) {
+        return [ORC_DECISION_MARKER, '[orc:decision:handoff_distill]', inp.systemPrompt].join('\n');
+      },
+      userPrompt(inp) {
+        return inp.promptBody;
+      },
+      schema: HandoffDistillSchema,
+      parseRawFallback(rawText, inp) {
+        return inp.parseFallbackProse ? inp.parseFallbackProse(rawText) : null;
+      },
+      fallback(_inp, reason) {
+        return {
+          result: null,
+          confidence: 'low',
+          rationale: `回退至启发式简报 (${reason})`,
+          signals: ['heuristic_handoff_fallback'],
+        };
+      },
+      postProcess(parsed) {
+        if (!parsed) {
+          return {
+            result: null,
+            confidence: 'low',
+            rationale: '提炼结果为空',
+            downgradedReason: 'empty_distill_result',
+          };
+        }
+        return {
+          result: parsed,
+          confidence: parsed.confidence,
+          rationale: parsed.headline,
+        };
+      },
+    };
+
+    return this.runDecision(spec, input, ctx);
+  }
+}
+
+export function formatDecisionStatusReport(
+  status: EffectiveDecisionStatus,
+  stats?: DecisionStatsSummary,
+): string {
+  const cfg = status.config;
+  const scenarioFlags = Object.entries(cfg.scenarios)
+    .map(([k, v]) => `${k}=${v ? 'on' : 'off'}`)
+    .join('  ');
+  const lines = [
+    `Decision Engine: ${cfg.enabled ? 'on' : 'off'}  mode=${cfg.mode}  think=${cfg.reasoningEffort}  timeout=${cfg.timeoutMs}ms  minConfidence=${cfg.minConfidence}  audit=${cfg.auditEnabled ? 'on' : 'off'}`,
+    `Configured Binding: ${cfg.binding ? formatBinding(cfg.binding) : `(${cfg.mode})`}`,
+    `Effective Model: ${status.effectiveLabel}`,
+    `Scenarios: ${scenarioFlags}`,
+  ];
+  if (stats && stats.total > 0) {
+    const accStr =
+      stats.feedbackAccuracyRate !== null
+        ? `  feedbackAcc=${Math.round(stats.feedbackAccuracyRate * 100)}% (${stats.feedbackTotal})`
+        : '';
+    lines.push(
+      `Audit Stats: total=${stats.total}  fastPath=${stats.bySource.fast_path}  decisionLlm=${stats.bySource.decision_llm}  inherited=${stats.bySource.inherited_agent}  fallback=${stats.bySource.fallback}  avg=${stats.avgLatencyMs}ms${accStr}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+export function formatDecisionLogsReport(logs: readonly DecisionLogRecord[]): string {
+  if (logs.length === 0) {
+    return '(No decision audit logs recorded yet.)';
+  }
+  return logs
+    .map((log) => {
+      const time = log.createdAt.slice(11, 19);
+      const fb = log.feedback ? ` [${log.feedback}]` : '';
+      const err = log.fallbackReason ? ` (${log.fallbackReason})` : '';
+      return `- ${time} [${log.scenario}] ${log.source} · conf=${log.confidence} · ${log.latencyMs}ms${fb}${err} — ${clipInline(log.rationale, 80)}`;
+    })
+    .join('\n');
+}
+
+export interface DecisionSlashCommandResult {
+  readonly ok: boolean;
+  readonly title: string;
+  readonly body?: string;
+  readonly mutated?: boolean;
+}
+
+export const DECISION_SLASH_USAGE =
+  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|low|medium|high> | timeout <ms> | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard> <input>]';
+
+/**
+ * Unified `$decision` slash-command handler shared by TUI and Plain REPL.
+ */
+export async function executeDecisionSlashCommand(
+  decisions: DecisionService,
+  store: SqliteStore,
+  rest: string,
+  ctx: { readonly domainSlug: string; readonly domainId: string; readonly cwd: string },
+): Promise<DecisionSlashCommandResult> {
+  const trimmed = rest.trim();
+  const tokens = trimmed ? trimmed.split(/\s+/u).filter(Boolean) : [];
+  const sub = (tokens[0] ?? 'show').toLowerCase();
+  const arg = tokens.slice(1).join(' ').trim();
+
+  if (!trimmed || sub === 'show' || sub === 'status') {
+    const status = decisions.getEffectiveStatus(ctx.domainSlug);
+    const stats = decisions.getStats({ domainSlug: ctx.domainSlug });
+    return {
+      ok: true,
+      title: 'Decision Engine Configuration',
+      body: formatDecisionStatusReport(status, stats),
+    };
+  }
+
+  if (sub === 'on' || sub === 'enable') {
+    decisions.updateConfig({ enabled: true });
+    const status = decisions.getEffectiveStatus(ctx.domainSlug);
+    return {
+      ok: true,
+      title: `Decision engine → on (${status.effectiveLabel})`,
+      mutated: true,
+    };
+  }
+
+  if (sub === 'off' || sub === 'disable') {
+    decisions.updateConfig({ enabled: false });
+    return {
+      ok: true,
+      title: 'Decision engine → off (fast-path & heuristic fallback only)',
+      mutated: true,
+    };
+  }
+
+  if (sub === 'agent' || sub === 'model' || sub === 'bind') {
+    if (!arg) {
+      return { ok: false, title: 'Usage: $decision agent <preset|harness:id[@model]|inherit|auto>' };
+    }
+    try {
+      decisions.setAgentBinding(arg);
+      const status = decisions.getEffectiveStatus(ctx.domainSlug);
+      return {
+        ok: true,
+        title: `Decision agent → ${status.effectiveLabel}`,
+        mutated: true,
+      };
+    } catch (err) {
+      return { ok: false, title: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  if (sub === 'think' || sub === 'effort') {
+    const cleaned = arg.toLowerCase();
+    if (cleaned !== 'off' && cleaned !== 'low' && cleaned !== 'medium' && cleaned !== 'high') {
+      return { ok: false, title: 'Usage: $decision think <off|low|medium|high>' };
+    }
+    decisions.updateConfig({ reasoningEffort: cleaned });
+    return { ok: true, title: `Decision reasoning effort → ${cleaned}`, mutated: true };
+  }
+
+  if (sub === 'timeout') {
+    const ms = Number.parseInt(arg, 10);
+    if (!Number.isFinite(ms) || ms <= 0) {
+      return { ok: false, title: 'Usage: $decision timeout <ms> (e.g. 8000)' };
+    }
+    const updated = decisions.updateConfig({ timeoutMs: ms });
+    return { ok: true, title: `Decision timeout → ${updated.timeoutMs}ms`, mutated: true };
+  }
+
+  if (sub === 'confidence' || sub === 'min-confidence') {
+    const cleaned = arg.toLowerCase();
+    if (cleaned !== 'low' && cleaned !== 'medium' && cleaned !== 'high') {
+      return { ok: false, title: 'Usage: $decision confidence <low|medium|high>' };
+    }
+    decisions.updateConfig({ minConfidence: cleaned });
+    return { ok: true, title: `Decision minimum confidence → ${cleaned}`, mutated: true };
+  }
+
+  if (sub === 'audit') {
+    const cleaned = arg.toLowerCase();
+    if (cleaned !== 'on' && cleaned !== 'off' && cleaned !== 'true' && cleaned !== 'false') {
+      return { ok: false, title: 'Usage: $decision audit <on|off>' };
+    }
+    const enabled = cleaned === 'on' || cleaned === 'true';
+    decisions.updateConfig({ auditEnabled: enabled });
+    return { ok: true, title: `Decision audit logging → ${enabled ? 'on' : 'off'}`, mutated: true };
+  }
+
+  if (sub === 'scenario' || sub === 'scenarios') {
+    const scRaw = (tokens[1] ?? '').trim().toLowerCase().replace(/-/gu, '_');
+    const flagRaw = (tokens[2] ?? '').trim().toLowerCase();
+    const validScenarios: readonly DecisionScenario[] = [
+      'main_route',
+      'main_offload',
+      'handoff_distill',
+      'task_health',
+      'danger_guard',
+    ];
+    if (
+      !validScenarios.includes(scRaw as DecisionScenario) ||
+      (flagRaw !== 'on' && flagRaw !== 'off' && flagRaw !== 'true' && flagRaw !== 'false')
+    ) {
+      return {
+        ok: false,
+        title: `Usage: $decision scenario <${validScenarios.join('|')}> <on|off>`,
+      };
+    }
+    const enabled = flagRaw === 'on' || flagRaw === 'true';
+    decisions.setScenarioEnabled(scRaw as DecisionScenario, enabled);
+    return {
+      ok: true,
+      title: `Decision scenario '${scRaw}' → ${enabled ? 'on' : 'off'}`,
+      mutated: true,
+    };
+  }
+
+  if (sub === 'stats') {
+    const scRaw = arg ? arg.toLowerCase().replace(/-/gu, '_') : undefined;
+    const validScenarios: readonly DecisionScenario[] = [
+      'main_route',
+      'main_offload',
+      'handoff_distill',
+      'task_health',
+      'danger_guard',
+    ];
+    if (scRaw && !validScenarios.includes(scRaw as DecisionScenario)) {
+      return { ok: false, title: `Unknown scenario '${arg}'. Expected: ${validScenarios.join(', ')}` };
+    }
+    const stats = decisions.getStats({
+      domainSlug: ctx.domainSlug,
+      ...(scRaw ? { scenario: scRaw as DecisionScenario } : {}),
+    });
+    const lines = [
+      `Total: ${stats.total}  avgLatency=${stats.avgLatencyMs}ms  fallbackRate=${Math.round(stats.fallbackRate * 100)}%`,
+      `By Source: fast_path=${stats.bySource.fast_path}  decision_llm=${stats.bySource.decision_llm}  inherited_agent=${stats.bySource.inherited_agent}  fallback=${stats.bySource.fallback}`,
+      ...(stats.feedbackTotal > 0
+        ? [
+            `Feedback: total=${stats.feedbackTotal}  accuracy=${Math.round((stats.feedbackAccuracyRate ?? 0) * 100)}%`,
+          ]
+        : []),
+      ...stats.byScenario.map(
+        (s) =>
+          `- ${s.scenario}: total=${s.total} (fast=${s.bySource.fast_path}, llm=${s.bySource.decision_llm}, inherit=${s.bySource.inherited_agent}, fb=${s.bySource.fallback}) avg=${s.avgLatencyMs}ms` +
+          (s.falseNegativeCount > 0 || s.falsePositiveCount > 0
+            ? ` [fn=${s.falseNegativeCount}, fp=${s.falsePositiveCount}]`
+            : ''),
+      ),
+    ];
+    return { ok: true, title: 'Decision Audit Statistics', body: lines.join('\n') };
+  }
+
+  if (sub === 'history' || sub === 'logs') {
+    const limit = arg ? Number.parseInt(arg, 10) : 15;
+    const logs = decisions.listLogs({
+      domainSlug: ctx.domainSlug,
+      limit: Number.isFinite(limit) && limit > 0 ? limit : 15,
+    });
+    return {
+      ok: true,
+      title: `Recent Decision Logs (${logs.length})`,
+      body: formatDecisionLogsReport(logs),
+    };
+  }
+
+  if (sub === 'test' || sub === 'dry-run') {
+    const scRaw = (tokens[1] ?? '').trim().toLowerCase().replace(/-/gu, '_');
+    const sampleInput = tokens.slice(2).join(' ').trim();
+    if (!sampleInput) {
+      return {
+        ok: false,
+        title: 'Usage: $decision test <main_route|main_offload|danger_guard> <input>',
+      };
+    }
+    if (scRaw === 'main_route') {
+      const activeSessions = store
+        .listWorkSessions(ctx.domainId, { archived: 'exclude' })
+        .slice(0, 8)
+        .map((s) => ({
+          code: s.code,
+          title: s.title,
+          status: s.status,
+          ...(s.policy.preset ? { preset: s.policy.preset } : {}),
+        }));
+      const pendingHandoffs = store
+        .listSessionHandoffs({ domainId: ctx.domainId, deliveryState: 'pending', limit: 5 })
+        .map((h) => ({
+          sessionCode: h.sessionCode,
+          sessionTitle: h.sessionTitle,
+          outcome: h.outcome,
+          headline: h.headline,
+        }));
+      const out = await decisions.decideMainRoute(
+        { userInput: sampleInput, activeSessions, pendingHandoffs, cwd: ctx.cwd },
+        { domainId: ctx.domainId, cwd: ctx.cwd, skipAudit: true },
+      );
+      return {
+        ok: true,
+        title: `Decision Dry-Run [main_route] → ${out.result.action} (${out.source}, conf=${out.confidence}, ${out.latencyMs}ms)`,
+        body: JSON.stringify(out, null, 2),
+      };
+    }
+    if (scRaw === 'main_offload') {
+      const out = await decisions.decideMainOffload(
+        { originalInput: sampleInput, reason: 'manual_offload', toolNotes: [] },
+        { domainId: ctx.domainId, cwd: ctx.cwd, skipAudit: true },
+      );
+      return {
+        ok: true,
+        title: `Decision Dry-Run [main_offload] → preset=${out.result.preset ?? 'none'} wt=${out.result.requireWorktree} (${out.source}, conf=${out.confidence}, ${out.latencyMs}ms)`,
+        body: JSON.stringify(out, null, 2),
+      };
+    }
+    if (scRaw === 'danger_guard') {
+      const out = await decisions.decideDangerGuard(
+        {
+          request: {
+            toolName: 'run_command',
+            toolKind: 'execute',
+            input: { command: sampleInput },
+          },
+          commandText: sampleInput,
+        },
+        { domainId: ctx.domainId, cwd: ctx.cwd, skipAudit: true },
+      );
+      return {
+        ok: true,
+        title: `Decision Dry-Run [danger_guard] → dangerous=${out.result.dangerous} (${out.source}, conf=${out.confidence}, ${out.latencyMs}ms)`,
+        body: JSON.stringify(out, null, 2),
+      };
+    }
+    return {
+      ok: false,
+      title: `Unsupported test scenario '${scRaw}'. Supported: main_route, main_offload, danger_guard.`,
+    };
+  }
+
+  return { ok: false, title: DECISION_SLASH_USAGE };
+}

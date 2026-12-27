@@ -2,6 +2,7 @@ import type { HarnessLivenessInfo } from 'harnix';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import type { AgentService } from './agent-service.js';
+import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 
 export const ORC_HEALTH_OBSERVER_MARKER = '[orc:health-observer]';
@@ -48,6 +49,7 @@ export interface TaskHealthSnapshot {
 
 export interface TaskHealthObserverOptions {
   readonly inspectTimeoutMs?: number;
+  readonly decisions?: DecisionService;
 }
 
 function formatDurationZh(ms: number): string {
@@ -263,6 +265,7 @@ function parseObserverLlmResponse(
  */
 export class TaskHealthObserver {
   private readonly inspectTimeoutMs: number;
+  private readonly decisions: DecisionService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -272,32 +275,11 @@ export class TaskHealthObserver {
     options: TaskHealthObserverOptions = {},
   ) {
     this.inspectTimeoutMs = options.inspectTimeoutMs ?? DEFAULT_INSPECT_TIMEOUT_MS;
+    this.decisions = options.decisions;
   }
 
   async inspect(snapshot: TaskHealthSnapshot, signal?: AbortSignal): Promise<TaskStuckAssessment> {
     const heuristic = assessTaskHealthHeuristic(snapshot);
-    const activeProvider = this.agents.getActiveProvider();
-    if (!activeProvider || !activeProvider.enabled) {
-      return heuristic;
-    }
-
-    const domain = this.store.getDomainById(snapshot.domainId) ?? this.domains.resolve();
-    let resolved: ReturnType<AgentService['resolveBinding']>;
-    try {
-      resolved = this.agents.resolveBinding({
-        domain,
-        overrideBinding: {
-          harnessKind: 'native',
-          providerId: activeProvider.id,
-          model: activeProvider.defaultModel,
-          permissionMode: 'readonly',
-        },
-        permissionModeOverride: 'readonly',
-      });
-    } catch {
-      return heuristic;
-    }
-
     const lines: string[] = [
       `工作会话：${snapshot.sessionCode} — ${clipInline(snapshot.sessionTitle, 140)}`,
       `总运行时间：${formatDurationZh(snapshot.elapsedMs)} | 静默时长：${formatDurationZh(snapshot.liveness.silentMs)}`,
@@ -336,6 +318,65 @@ export class TaskHealthObserver {
       lines.push(`输出尾部：\n${snapshot.partialTextTail.trim().slice(-400)}`);
     } else if (snapshot.partialThinkingTail?.trim()) {
       lines.push(`思考尾部：\n${snapshot.partialThinkingTail.trim().slice(-400)}`);
+    }
+
+    if (this.decisions) {
+      const ws = this.store.getWorkSessionById(snapshot.workSessionId);
+      const transcript = ws ? this.store.getSession(ws.transcriptSessionId) : undefined;
+      const outcome = await this.decisions.decideTaskHealth(
+        {
+          promptBody: lines.join('\n'),
+          systemMarker: ORC_HEALTH_OBSERVER_MARKER,
+          processAlive: snapshot.liveness.processAlive,
+          heuristicFallback: {
+            verdict: heuristic.verdict,
+            confidence: heuristic.confidence,
+            reason: heuristic.reason,
+            suggestion: heuristic.suggestion,
+          },
+        },
+        {
+          domainId: snapshot.domainId,
+          workSessionId: snapshot.workSessionId,
+          ...(transcript ? { sessionId: transcript.id } : {}),
+          ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
+          cwd: snapshot.cwd,
+          timeoutMsOverride: this.inspectTimeoutMs,
+          ...(signal ? { signal } : {}),
+        },
+      );
+      const isLlm = outcome.source === 'decision_llm' || outcome.source === 'inherited_agent';
+      return {
+        verdict: outcome.result.verdict,
+        confidence: outcome.result.confidence,
+        reason: clipInline(outcome.result.reason, 120),
+        suggestion: clipInline(outcome.result.suggestion, 100),
+        source: isLlm ? 'llm' : 'heuristic',
+        inspectedAt: Date.now(),
+        silentMs: snapshot.liveness.silentMs,
+      };
+    }
+
+    const activeProvider = this.agents.getActiveProvider();
+    if (!activeProvider || !activeProvider.enabled) {
+      return heuristic;
+    }
+
+    const domain = this.store.getDomainById(snapshot.domainId) ?? this.domains.resolve();
+    let resolved: ReturnType<AgentService['resolveBinding']>;
+    try {
+      resolved = this.agents.resolveBinding({
+        domain,
+        overrideBinding: {
+          harnessKind: 'native',
+          providerId: activeProvider.id,
+          model: activeProvider.defaultModel,
+          permissionMode: 'readonly',
+        },
+        permissionModeOverride: 'readonly',
+      });
+    } catch {
+      return heuristic;
     }
 
     const systemPrompt = [

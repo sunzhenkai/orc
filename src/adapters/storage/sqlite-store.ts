@@ -23,8 +23,19 @@ import {
   type AgentBinding,
   type BoardTab,
   type CouncilRunPayload,
+  type CreateDecisionLogInput,
   type CreateDomainInput,
+  type DecisionConfidence,
+  type DecisionFeedback,
+  type DecisionLogRecord,
+  type DecisionScenario,
+  type DecisionScenarioStats,
+  type DecisionSource,
+  type DecisionStatsSummary,
   type Domain,
+  DECISION_CONFIDENCES,
+  DECISION_SCENARIOS,
+  DECISION_SOURCES,
   type MessageRole,
   type PermissionMode,
   type PlanSections,
@@ -1170,6 +1181,33 @@ const MIGRATIONS: readonly {
         }
       }
     },
+  },
+  {
+    version: 13,
+    sql: `
+      CREATE TABLE IF NOT EXISTS decision_logs (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT REFERENCES domains(id) ON DELETE CASCADE,
+        work_session_id TEXT REFERENCES work_sessions(id) ON DELETE SET NULL,
+        session_id TEXT,
+        scenario TEXT NOT NULL CHECK (scenario IN ('main_route', 'main_offload', 'handoff_distill', 'task_health', 'danger_guard')),
+        source TEXT NOT NULL CHECK (source IN ('fast_path', 'decision_llm', 'inherited_agent', 'fallback')),
+        binding_label TEXT,
+        model TEXT,
+        confidence TEXT NOT NULL CHECK (confidence IN ('low', 'medium', 'high')),
+        decision_json TEXT NOT NULL,
+        rationale TEXT NOT NULL DEFAULT '',
+        signals_json TEXT NOT NULL DEFAULT '[]',
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        fallback_reason TEXT,
+        feedback TEXT CHECK (feedback IS NULL OR feedback IN ('confirmed', 'overridden', 'false_positive', 'false_negative')),
+        feedback_note TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_created ON decision_logs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_domain_scenario ON decision_logs(domain_id, scenario, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_session ON decision_logs(session_id, created_at DESC);
+    `,
   },
 ];
 
@@ -3994,5 +4032,248 @@ export class SqliteStore {
       domainId: existing.domainId,
       followUps: updatedFollowUps,
     });
+  }
+
+  // ---- Decision Audit Logs (v13) ----
+
+  private mapDecisionLog(row: Record<string, unknown>): DecisionLogRecord {
+    const decision = parseJson<Record<string, unknown>>(row['decision_json']) ?? {};
+    const signals = parseJson<string[]>(row['signals_json']) ?? [];
+    const domainId = asOptString(row['domain_id']);
+    const workSessionId = asOptString(row['work_session_id']);
+    const sessionId = asOptString(row['session_id']);
+    const bindingLabel = asOptString(row['binding_label']);
+    const model = asOptString(row['model']);
+    const fallbackReason = asOptString(row['fallback_reason']);
+    const feedback = asOptString(row['feedback']) as DecisionFeedback | undefined;
+    const feedbackNote = asOptString(row['feedback_note']);
+    return {
+      id: asString(row['id']),
+      ...(domainId ? { domainId } : {}),
+      ...(workSessionId ? { workSessionId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      scenario: asString(row['scenario']) as DecisionScenario,
+      source: asString(row['source']) as DecisionSource,
+      ...(bindingLabel ? { bindingLabel } : {}),
+      ...(model ? { model } : {}),
+      confidence: asString(row['confidence']) as DecisionConfidence,
+      decision,
+      rationale: asString(row['rationale']),
+      signals: Array.isArray(signals) ? signals.filter((s): s is string => typeof s === 'string') : [],
+      latencyMs: asNumber(row['latency_ms']),
+      ...(fallbackReason ? { fallbackReason } : {}),
+      ...(feedback ? { feedback } : {}),
+      ...(feedbackNote ? { feedbackNote } : {}),
+      createdAt: asString(row['created_at']),
+    };
+  }
+
+  createDecisionLog(input: CreateDecisionLogInput): DecisionLogRecord {
+    const id = newId('dec');
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO decision_logs (
+          id, domain_id, work_session_id, session_id, scenario, source,
+          binding_label, model, confidence, decision_json, rationale,
+          signals_json, latency_ms, fallback_reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.domainId ?? null,
+        input.workSessionId ?? null,
+        input.sessionId ?? null,
+        input.scenario,
+        input.source,
+        input.bindingLabel ?? null,
+        input.model ?? null,
+        input.confidence,
+        JSON.stringify(input.decision),
+        input.rationale,
+        JSON.stringify(input.signals ?? []),
+        Math.max(0, Math.round(input.latencyMs)),
+        input.fallbackReason ?? null,
+        now,
+      );
+    return this.getDecisionLog(id)!;
+  }
+
+  getDecisionLog(id: string): DecisionLogRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM decision_logs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapDecisionLog(row) : undefined;
+  }
+
+  updateDecisionFeedback(
+    id: string,
+    feedback: DecisionFeedback,
+    note?: string,
+  ): DecisionLogRecord | undefined {
+    const res = this.db
+      .prepare('UPDATE decision_logs SET feedback = ?, feedback_note = ? WHERE id = ?')
+      .run(feedback, note ?? null, id);
+    if (Number(res.changes) === 0) return undefined;
+    return this.getDecisionLog(id);
+  }
+
+  listDecisionLogs(options?: {
+    readonly domainId?: string;
+    readonly scenario?: DecisionScenario;
+    readonly source?: DecisionSource;
+    readonly limit?: number;
+  }): DecisionLogRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (options?.domainId) {
+      clauses.push('domain_id = ?');
+      params.push(options.domainId);
+    }
+    if (options?.scenario) {
+      clauses.push('scenario = ?');
+      params.push(options.scenario);
+    }
+    if (options?.source) {
+      clauses.push('source = ?');
+      params.push(options.source);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(options?.limit ?? 30, 1), 200);
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM decision_logs ${where} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDecisionLog(r));
+  }
+
+  getDecisionStats(options?: {
+    readonly domainId?: string;
+    readonly scenario?: DecisionScenario;
+  }): DecisionStatsSummary {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (options?.domainId) {
+      clauses.push('domain_id = ?');
+      params.push(options.domainId);
+    }
+    if (options?.scenario) {
+      clauses.push('scenario = ?');
+      params.push(options.scenario);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT scenario, source, confidence, latency_ms, feedback FROM decision_logs ${where}`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const emptySources = (): Record<DecisionSource, number> => ({
+      fast_path: 0,
+      decision_llm: 0,
+      inherited_agent: 0,
+      fallback: 0,
+    });
+    const emptyConfs = (): Record<DecisionConfidence, number> => ({
+      low: 0,
+      medium: 0,
+      high: 0,
+    });
+
+    const totalBySource = emptySources();
+    let totalLatency = 0;
+    let feedbackTotal = 0;
+    let feedbackPositive = 0;
+
+    const perScenario = new Map<
+      DecisionScenario,
+      {
+        total: number;
+        bySource: Record<DecisionSource, number>;
+        byConfidence: Record<DecisionConfidence, number>;
+        latencySum: number;
+        confirmedCount: number;
+        overriddenCount: number;
+        falsePositiveCount: number;
+        falseNegativeCount: number;
+      }
+    >();
+
+    for (const row of rows) {
+      const scenario = asString(row['scenario']) as DecisionScenario;
+      if (!(DECISION_SCENARIOS as readonly string[]).includes(scenario)) continue;
+      const source = asString(row['source']) as DecisionSource;
+      const confidence = asString(row['confidence']) as DecisionConfidence;
+      const latency = asNumber(row['latency_ms']);
+      const feedback = asOptString(row['feedback']) as DecisionFeedback | undefined;
+
+      let bucket = perScenario.get(scenario);
+      if (!bucket) {
+        bucket = {
+          total: 0,
+          bySource: emptySources(),
+          byConfidence: emptyConfs(),
+          latencySum: 0,
+          confirmedCount: 0,
+          overriddenCount: 0,
+          falsePositiveCount: 0,
+          falseNegativeCount: 0,
+        };
+        perScenario.set(scenario, bucket);
+      }
+
+      bucket.total += 1;
+      bucket.latencySum += latency;
+      totalLatency += latency;
+      if ((DECISION_SOURCES as readonly string[]).includes(source)) {
+        bucket.bySource[source] += 1;
+        totalBySource[source] += 1;
+      }
+      if ((DECISION_CONFIDENCES as readonly string[]).includes(confidence)) {
+        bucket.byConfidence[confidence] += 1;
+      }
+      if (feedback) {
+        feedbackTotal += 1;
+        if (feedback === 'confirmed') {
+          bucket.confirmedCount += 1;
+          feedbackPositive += 1;
+        } else if (feedback === 'overridden') {
+          bucket.overriddenCount += 1;
+        } else if (feedback === 'false_positive') {
+          bucket.falsePositiveCount += 1;
+        } else if (feedback === 'false_negative') {
+          bucket.falseNegativeCount += 1;
+        }
+      }
+    }
+
+    const byScenario: DecisionScenarioStats[] = [];
+    for (const scenario of DECISION_SCENARIOS) {
+      const b = perScenario.get(scenario);
+      if (!b) continue;
+      byScenario.push({
+        scenario,
+        total: b.total,
+        bySource: b.bySource,
+        byConfidence: b.byConfidence,
+        avgLatencyMs: b.total > 0 ? Math.round(b.latencySum / b.total) : 0,
+        confirmedCount: b.confirmedCount,
+        overriddenCount: b.overriddenCount,
+        falsePositiveCount: b.falsePositiveCount,
+        falseNegativeCount: b.falseNegativeCount,
+      });
+    }
+
+    const total = rows.length;
+    return {
+      total,
+      bySource: totalBySource,
+      byScenario,
+      avgLatencyMs: total > 0 ? Math.round(totalLatency / total) : 0,
+      fallbackRate: total > 0 ? Number((totalBySource.fallback / total).toFixed(4)) : 0,
+      feedbackTotal,
+      feedbackAccuracyRate:
+        feedbackTotal > 0 ? Number((feedbackPositive / feedbackTotal).toFixed(4)) : null,
+    };
   }
 }

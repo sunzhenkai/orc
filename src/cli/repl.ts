@@ -6,6 +6,7 @@ import {
   type HerdrAgentReporter,
 } from '../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
+import { executeDecisionSlashCommand } from '../app/decision-service.js';
 import type { OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -1142,6 +1143,22 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               process.stdout.write(
                 `${fmt.yellow('Usage: $main [show | think <off|low|medium|high|inherit> | style <sage|orchestrator> | agent <spec|inherit>]')}\n\n`,
               );
+              continue;
+            }
+
+            case 'decision': {
+              const res = await executeDecisionSlashCommand(
+                app.decisions,
+                app.store,
+                rest,
+                {
+                  domainSlug: domain.slug,
+                  domainId: domain.id,
+                  cwd: activeWorkSession?.cwd ?? mainSession.cwd,
+                },
+              );
+              const header = res.ok ? fmt.green(res.title) : fmt.yellow(res.title);
+              process.stdout.write(`${header}${res.body ? `\n${res.body}` : ''}\n\n`);
               continue;
             }
 

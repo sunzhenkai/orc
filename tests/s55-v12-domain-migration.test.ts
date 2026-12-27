@@ -526,8 +526,8 @@ describe('S55 Slice 1 — 3-Layer Domain Model, Main Guard & SQLite v11→v12 Mi
 
       const store = new SqliteStore({ dbPath });
       try {
-        expect(LATEST_MIGRATION_VERSION).toBe(12);
-        expect(fs.existsSync(`${dbPath}.bak-v11-to-v12`)).toBe(true);
+        expect(LATEST_MIGRATION_VERSION).toBeGreaterThanOrEqual(12);
+        expect(fs.existsSync(`${dbPath}.bak-v11-to-v${LATEST_MIGRATION_VERSION}`)).toBe(true);
 
         // Foreign key check must be clean and legacy tables dropped
         expect(store.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);

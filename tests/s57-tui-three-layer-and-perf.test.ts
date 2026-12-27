@@ -10,6 +10,7 @@ import type {
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
+import { ORC_DECISION_MARKER } from '../src/domain/types.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { BoardOverlayComponent } from '../src/cli/tui/components/board-overlay.js';
 import { TaskSidebarComponent } from '../src/cli/tui/components/task-sidebar.js';
@@ -348,6 +349,16 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     const releaseBg = new Deferred<void>();
 
     const bridge = new FakeBridge(async (req) => {
+      if (req.systemPrompt?.includes(ORC_DECISION_MARKER)) {
+        return makeOkResponse(
+          JSON.stringify({
+            action: 'direct',
+            requireWorktree: false,
+            confidence: 'high',
+            rationale: 'keep in main for manual offload test',
+          }),
+        );
+      }
       if (req.mainReadonlyGuard) {
         mainStarted.resolve();
         // Wait until aborted by manual offload

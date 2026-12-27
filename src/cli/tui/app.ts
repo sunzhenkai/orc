@@ -34,6 +34,7 @@ import {
 } from '../../adapters/workspace/workspace-inspector.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
 import type { MainRunnerEvent } from '../../app/main-session-runner.js';
+import { executeDecisionSlashCommand } from '../../app/decision-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -395,6 +396,19 @@ export function classifyBusySubmission(
 
     case 'main':
       return { kind: 'immediate', affectsNextTurn: Boolean(rest && rest.toLowerCase() !== 'show') };
+
+    case 'decision': {
+      const sub = rest.trim().split(/\s+/u)[0]?.toLowerCase() ?? 'show';
+      const isReadOnly =
+        !rest.trim() ||
+        sub === 'show' ||
+        sub === 'status' ||
+        sub === 'stats' ||
+        sub === 'history' ||
+        sub === 'logs' ||
+        sub === 'test';
+      return { kind: 'immediate', affectsNextTurn: !isReadOnly };
+    }
 
     case 'digest':
       return { kind: 'queue' };
@@ -9983,6 +9997,26 @@ export class OrcTuiController {
           this.feed.addNotice(
             'warn',
             'Usage: $main [show | think <off|low|medium|high|inherit> | style <sage|orchestrator> | agent <spec|inherit>]',
+          );
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+
+        case 'decision': {
+          const res = await executeDecisionSlashCommand(
+            this.app.decisions,
+            this.app.store,
+            rest,
+            {
+              domainSlug: this.domain.slug,
+              domainId: this.domain.id,
+              cwd: this.activeWorkSession?.cwd ?? this.mainSession.cwd,
+            },
+          );
+          this.feed.addNotice(
+            res.ok ? (res.mutated ? 'ok' : 'info') : 'warn',
+            res.title,
+            res.body,
           );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
