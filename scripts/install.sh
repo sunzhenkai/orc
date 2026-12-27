@@ -70,7 +70,7 @@ node_version_ok() {
   minor="${minor%%.*}"
   case "$major" in ''|*[!0-9]*) return 1 ;; esac
   case "$minor" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$major" -gt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -ge 5 ]; }
+  [ "$major" -gt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -ge 13 ]; }
 }
 
 ensure_node() {
@@ -101,9 +101,9 @@ ensure_node() {
   done
 
   if command -v node >/dev/null 2>&1; then
-    err "Node.js >= 22.5.0 is required (found $(node -v) at $(command -v node)); orc uses built-in node:sqlite"
+    err "Node.js >= 22.13.0 is required (found $(node -v) at $(command -v node)); orc uses built-in node:sqlite"
   else
-    err "Node.js >= 22.5.0 is required but 'node' was not found in PATH"
+    err "Node.js >= 22.13.0 is required but 'node' was not found in PATH"
   fi
 }
 
@@ -324,7 +324,7 @@ node_is_supported() {
   minor="\${minor%%.*}"
   case "\$major" in ''|*[!0-9]*) return 1 ;; esac
   case "\$minor" in ''|*[!0-9]*) return 1 ;; esac
-  [ "\$major" -gt 22 ] || { [ "\$major" -eq 22 ] && [ "\$minor" -ge 5 ]; }
+  [ "\$major" -gt 22 ] || { [ "\$major" -eq 22 ] && [ "\$minor" -ge 13 ]; }
 }
 
 NODE_BIN="\${ORC_NODE_BIN:-}"
@@ -341,7 +341,7 @@ if [ -z "\$NODE_BIN" ]; then
 fi
 
 if [ -z "\$NODE_BIN" ]; then
-  echo "error: orc requires Node.js >= 22.5.0 (add node to PATH or set ORC_NODE_BIN)" >&2
+  echo "error: orc requires Node.js >= 22.13.0 (add node to PATH or set ORC_NODE_BIN)" >&2
   exit 1
 fi
 

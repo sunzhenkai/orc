@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   CombinedAutocompleteProvider,
@@ -257,6 +258,181 @@ function resolveDefaultFdPath(): string | null {
   }
   cachedDefaultFdPath = null;
   return null;
+}
+
+const AT_FILE_FALLBACK_MAX_WALK = 400;
+const AT_FILE_FALLBACK_MAX_RESULTS = 20;
+const AT_FILE_FALLBACK_SKIP_DIRS = new Set(['.git', 'node_modules']);
+
+function toPosixPath(value: string): string {
+  return value.replace(/\\/gu, '/');
+}
+
+function scoreAtFileEntry(filePath: string, query: string, isDirectory: boolean): number {
+  const fileName = path.basename(filePath);
+  const lowerFileName = fileName.toLowerCase();
+  const lowerQuery = query.toLowerCase();
+  let score = 0;
+  if (!query) {
+    score = 1;
+  } else if (lowerFileName === lowerQuery) {
+    score = 100;
+  } else if (lowerFileName.startsWith(lowerQuery)) {
+    score = 80;
+  } else if (lowerFileName.includes(lowerQuery)) {
+    score = 50;
+  } else if (filePath.toLowerCase().includes(lowerQuery)) {
+    score = 30;
+  }
+  if (isDirectory && score > 0) score += 10;
+  return score;
+}
+
+function buildAtFileCompletionValue(
+  displayPath: string,
+  isDirectory: boolean,
+  isQuotedPrefix: boolean,
+): string {
+  const pathValue = isDirectory ? `${displayPath}/` : displayPath;
+  if (isQuotedPrefix || pathValue.includes(' ')) {
+    return `@"${pathValue}"`;
+  }
+  return `@${pathValue}`;
+}
+
+function parseAtFilePrefix(atPrefix: string): { rawQuery: string; isQuotedPrefix: boolean } {
+  if (atPrefix.startsWith('@"')) {
+    return { rawQuery: atPrefix.slice(2), isQuotedPrefix: true };
+  }
+  if (atPrefix.startsWith('@')) {
+    return { rawQuery: atPrefix.slice(1), isQuotedPrefix: false };
+  }
+  return { rawQuery: atPrefix, isQuotedPrefix: false };
+}
+
+function expandHomePath(input: string): string {
+  if (input === '~') return os.homedir();
+  if (input.startsWith('~/')) {
+    const expanded = path.join(os.homedir(), input.slice(2));
+    return input.endsWith('/') && !expanded.endsWith('/') ? `${expanded}/` : expanded;
+  }
+  return input;
+}
+
+function resolveAtFileWalkRoot(
+  cwd: string,
+  rawQuery: string,
+): { baseDir: string; query: string; displayBase: string } | null {
+  const normalizedQuery = toPosixPath(rawQuery);
+  const slashIndex = normalizedQuery.lastIndexOf('/');
+  if (slashIndex === -1) {
+    return { baseDir: cwd, query: rawQuery, displayBase: '' };
+  }
+
+  const displayBase = normalizedQuery.slice(0, slashIndex + 1);
+  const query = normalizedQuery.slice(slashIndex + 1);
+  let baseDir: string;
+  if (displayBase.startsWith('~/')) {
+    baseDir = expandHomePath(displayBase);
+  } else if (displayBase.startsWith('/')) {
+    baseDir = displayBase;
+  } else {
+    baseDir = path.join(cwd, displayBase);
+  }
+
+  try {
+    if (!fs.statSync(baseDir).isDirectory()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return { baseDir, query, displayBase };
+}
+
+async function walkAtFileEntries(
+  baseDir: string,
+  signal: AbortSignal,
+): Promise<Array<{ path: string; isDirectory: boolean }>> {
+  const results: Array<{ path: string; isDirectory: boolean }> = [];
+  const queue: string[] = [''];
+
+  while (queue.length > 0 && results.length < AT_FILE_FALLBACK_MAX_WALK) {
+    if (signal.aborted) return results;
+    const rel = queue.shift() ?? '';
+    const abs = rel ? path.join(baseDir, rel) : baseDir;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(abs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (signal.aborted) return results;
+      if (entry.name === '.git') continue;
+
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      let isDirectory = entry.isDirectory();
+      if (!isDirectory && entry.isSymbolicLink()) {
+        try {
+          isDirectory = (await fs.promises.stat(path.join(abs, entry.name))).isDirectory();
+        } catch {
+          isDirectory = false;
+        }
+      }
+
+      results.push({ path: toPosixPath(childRel), isDirectory });
+      if (entry.isDirectory() && !AT_FILE_FALLBACK_SKIP_DIRS.has(entry.name)) {
+        queue.push(childRel);
+      }
+      if (results.length >= AT_FILE_FALLBACK_MAX_WALK) break;
+    }
+  }
+
+  return results;
+}
+
+/**
+ * pi-tui 的 `@file` 模糊搜索依赖可选的 `fd`/`fdfind`。
+ * CI 与多数用户环境没有该二进制时，回退到 Node 目录遍历，保证 `@README` / `@src/` 仍可用。
+ */
+async function listAtFileSuggestionsFallback(
+  cwd: string,
+  atPrefix: string,
+  signal: AbortSignal,
+): Promise<AutocompleteSuggestions | null> {
+  if (signal.aborted) return null;
+  const { rawQuery, isQuotedPrefix } = parseAtFilePrefix(atPrefix);
+  const scoped = resolveAtFileWalkRoot(cwd, rawQuery);
+  if (!scoped) return null;
+
+  const entries = await walkAtFileEntries(scoped.baseDir, signal);
+  if (signal.aborted) return null;
+
+  const scored = entries
+    .map((entry) => ({
+      ...entry,
+      score: scoreAtFileEntry(entry.path, scoped.query, entry.isDirectory),
+    }))
+    .filter((entry) => entry.score > 0);
+  scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+
+  const items: AutocompleteItem[] = [];
+  for (const entry of scored.slice(0, AT_FILE_FALLBACK_MAX_RESULTS)) {
+    const displayPath = scoped.displayBase
+      ? `${toPosixPath(scoped.displayBase)}${entry.path}`
+      : entry.path;
+    const entryName = path.basename(entry.path);
+    items.push({
+      value: buildAtFileCompletionValue(displayPath, entry.isDirectory, isQuotedPrefix),
+      label: `${entryName}${entry.isDirectory ? '/' : ''}`,
+      description: displayPath,
+    });
+  }
+
+  if (items.length === 0) return null;
+  return { items, prefix: atPrefix };
 }
 
 export interface SkillTriggerContext {
@@ -654,6 +830,7 @@ function scoreSlashEntry(
 export class OrcAutocompleteProvider implements AutocompleteProvider {
   private inner: CombinedAutocompleteProvider;
   private sources: DynamicCompletionSources;
+  private fdPath: string | null = null;
   private commandItems: OrcAutocompleteItem[] = [];
   private skillItems: OrcAutocompleteItem[] = [];
   private roleItems: OrcAutocompleteItem[] = [];
@@ -873,8 +1050,21 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     this.commandItems = slashItems;
     // Pass empty command list to CombinedAutocompleteProvider so pi-tui does not hijack `/`
     // for built-in commands; inner provider is reserved exclusively for `@file` and explicit Tab path lookup.
-    const fdPath = sources.fdPath !== undefined ? sources.fdPath : resolveDefaultFdPath();
-    return new CombinedAutocompleteProvider([], sources.cwd, fdPath);
+    this.fdPath = sources.fdPath !== undefined ? sources.fdPath : resolveDefaultFdPath();
+    return new CombinedAutocompleteProvider([], sources.cwd, this.fdPath);
+  }
+
+  private async getAtFileSuggestions(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    options: { signal: AbortSignal; force?: boolean },
+    atFilePrefix: string,
+  ): Promise<AutocompleteSuggestions | null> {
+    if (this.fdPath) {
+      return this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
+    }
+    return listAtFileSuggestionsFallback(this.sources.cwd, atFilePrefix, options.signal);
   }
 
   private filterSlashEntries(
@@ -1580,21 +1770,21 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     const atRoleCtx = extractAtRoleTriggerContext(textBeforeCursor);
     if (atRoleCtx) {
       const matchedRoles = this.filterSlashEntries(this.roleItems, atRoleCtx.query);
-      const innerRes = atFilePrefix
-        ? await this.inner.getSuggestions(lines, cursorLine, cursorCol, options)
+      const fileRes = atFilePrefix
+        ? await this.getAtFileSuggestions(lines, cursorLine, cursorCol, options, atFilePrefix)
         : null;
       if (matchedRoles.length > 0) {
-        const fileItems = innerRes?.prefix === atRoleCtx.prefix ? innerRes.items : [];
+        const fileItems = fileRes?.prefix === atRoleCtx.prefix ? fileRes.items : [];
         return {
           items: [...matchedRoles, ...fileItems],
           prefix: atRoleCtx.prefix,
         };
       }
-      return innerRes;
+      return fileRes;
     }
 
     if (atFilePrefix) {
-      return this.inner.getSuggestions(lines, cursorLine, cursorCol, options);
+      return this.getAtFileSuggestions(lines, cursorLine, cursorCol, options, atFilePrefix);
     }
 
     if (!options.force) {

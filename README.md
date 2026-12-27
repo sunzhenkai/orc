@@ -26,7 +26,7 @@ src/
 
 ## Requirements
 
-- **Node.js >= 22.5.0** (uses built-in `node:sqlite`, zero native C++ build dependencies)
+- **Node.js >= 22.13.0** (uses built-in `node:sqlite` without `--experimental-sqlite`; zero native C++ build dependencies)
 - **pnpm >= 10** (auto-resolved via `pnpm`, `corepack`, or `npx` during one-line install)
 
 ## Install
