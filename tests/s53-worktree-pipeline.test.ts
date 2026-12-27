@@ -5,18 +5,21 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
+import {
+  buildPermissionHandler,
+  type ExecuteAgentRequest,
+} from '../src/adapters/harnix/bridge.js';
 import { initWorkspace } from '../src/adapters/workspace/workspace-inspector.js';
 import { createOrcApp } from '../src/app/orc-app.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { parseWorktreeSlashArgs } from '../src/app/worktree-service.js';
 import { buildCli } from '../src/cli/bin.js';
 import { startChatRepl } from '../src/cli/repl.js';
-import { MissionStripComponent } from '../src/cli/tui/components/mission-strip.js';
 import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
+import { MissionStripComponent } from '../src/cli/tui/components/mission-strip.js';
 import {
   assessDangerousAction,
-  buildTaskWorktreeNames,
+  buildSessionWorktreeNames,
   DEFAULT_UI_PREFERENCES,
   parsePresetLaunchArgs,
   parseWorktreeEnvFlag,
@@ -74,7 +77,10 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   app.agents.setDefaultHarnessKind('native');
 }
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 4000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!(await predicate())) {
     if (Date.now() > deadline) {
@@ -92,8 +98,8 @@ afterEach(async () => {
   }
 });
 
-describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () => {
-  it('validates domain worktree naming, defaults, preset flags, and dangerous-action guard for forced removal', () => {
+describe('Slice 53: On-Demand Git Worktree Isolation & End-to-End Pipeline', () => {
+  it('validates domain worktree naming, on-demand defaults, preset flags, and dangerous-action guard for forced removal', () => {
     expect(DEFAULT_UI_PREFERENCES.useWorktree).toBe(true);
     expect(parseWorktreeEnvFlag({})).toBeUndefined();
     expect(parseWorktreeEnvFlag({ ORC_WORKTREE: 'off' })).toBe(false);
@@ -103,28 +109,41 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
     expect(slugifyWorktreeSegment('Fix Markdown & Overflow Isolation')).toBe(
       'fix-markdown-overflow-isolation',
     );
-    expect(slugifyWorktreeSegment('纯中文任务标题')).toBe('');
+    expect(slugifyWorktreeSegment('纯中文会话标题')).toBe('');
 
-    expect(buildTaskWorktreeNames('P-12', 'Fix Markdown width')).toEqual({
-      dirName: 'p-12-fix-markdown-width',
-      branchName: 'task/p-12-fix-markdown-width',
+    expect(buildSessionWorktreeNames('S-12', 'Fix Markdown width')).toEqual({
+      dirName: 's-12-fix-markdown-width',
+      branchName: 'session/s-12-fix-markdown-width',
     });
-    expect(buildTaskWorktreeNames('P-12', '纯中文任务')).toEqual({
-      dirName: 'p-12',
-      branchName: 'task/p-12',
+    expect(buildSessionWorktreeNames('S-12', '纯中文会话')).toEqual({
+      dirName: 's-12',
+      branchName: 'session/s-12',
     });
 
+    // On-demand worktree policy (D-4): coding presets or requireWorktree auto-provision; generic defers
     expect(
-      shouldAutoProvisionWorktree({ phaseGate: 'none' }, { defaultEnabled: true }),
+      shouldAutoProvisionWorktree({ phaseGate: 'none', preset: 'ship' }, { defaultEnabled: true }),
     ).toBe(true);
     expect(
-      shouldAutoProvisionWorktree({ phaseGate: 'readonly_only', preset: 'research' }, { defaultEnabled: true }),
+      shouldAutoProvisionWorktree({ phaseGate: 'none' }, { defaultEnabled: true, requireWorktree: true }),
+    ).toBe(true);
+    expect(
+      shouldAutoProvisionWorktree({ phaseGate: 'none' }, { defaultEnabled: true }),
     ).toBe(false);
     expect(
-      shouldAutoProvisionWorktree({ noWorktree: true }, { defaultEnabled: true }),
+      shouldAutoProvisionWorktree(
+        { phaseGate: 'readonly_only', preset: 'research' },
+        { defaultEnabled: true },
+      ),
     ).toBe(false);
     expect(
-      shouldAutoProvisionWorktree({ noWorktree: true }, { defaultEnabled: false, explicitOverride: true }),
+      shouldAutoProvisionWorktree({ noWorktree: true, preset: 'ship' }, { defaultEnabled: true }),
+    ).toBe(false);
+    expect(
+      shouldAutoProvisionWorktree(
+        { noWorktree: true },
+        { defaultEnabled: false, explicitOverride: true },
+      ),
     ).toBe(true);
 
     expect(parsePresetLaunchArgs('--no-worktree fix button width')).toMatchObject({
@@ -137,9 +156,9 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
     });
 
     expect(parseWorktreeSlashArgs('')).toEqual({ action: 'status' });
-    expect(parseWorktreeSlashArgs('clean P-1 --keep-branch --force')).toEqual({
+    expect(parseWorktreeSlashArgs('clean S-1 --keep-branch --force')).toEqual({
       action: 'clean',
-      taskRef: 'P-1',
+      sessionRef: 'S-1',
       deleteBranch: false,
       force: true,
     });
@@ -147,9 +166,9 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
 
     // Read-only classification must allow status/list but never clean/create/off
     expect(isReadOnlyOrcSlashCommand('$worktree')).toBe(true);
-    expect(isReadOnlyOrcSlashCommand('$worktree status P-1')).toBe(true);
+    expect(isReadOnlyOrcSlashCommand('$worktree status S-1')).toBe(true);
     expect(isReadOnlyOrcSlashCommand('$worktree list')).toBe(true);
-    expect(isReadOnlyOrcSlashCommand('$worktree clean P-1 --force')).toBe(false);
+    expect(isReadOnlyOrcSlashCommand('$worktree clean S-1 --force')).toBe(false);
     expect(isReadOnlyOrcSlashCommand('$worktree off')).toBe(false);
 
     // Dangerous-Action Guard protects forced worktree removal while permitting safe removal
@@ -157,7 +176,7 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       assessDangerousAction({
         toolName: 'run_command',
         toolKind: 'execute',
-        input: { command: 'git worktree remove --force .worktrees/p-1' },
+        input: { command: 'git worktree remove --force .worktrees/s-1' },
       }),
     ).toMatchObject({
       category: 'git_destructive',
@@ -167,14 +186,14 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       assessDangerousAction({
         toolName: 'run_command',
         toolKind: 'execute',
-        input: { command: 'git worktree remove .worktrees/p-1' },
+        input: { command: 'git worktree remove .worktrees/s-1' },
       }),
     ).toBeUndefined();
     expect(
       assessDangerousAction({
-        toolName: 'orch_cleanup_worktree',
+        toolName: 'session_cleanup_worktree',
         toolKind: 'execute',
-        input: { taskRef: 'P-1', force: true },
+        input: { sessionRef: 'S-1', force: true },
       }),
     ).toMatchObject({
       category: 'git_destructive',
@@ -182,16 +201,16 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
     });
     expect(
       assessDangerousAction({
-        toolName: 'orch_cleanup_worktree',
+        toolName: 'session_cleanup_worktree',
         toolKind: 'execute',
-        input: { taskRef: 'P-1', force: false },
+        input: { sessionRef: 'S-1', force: false },
       }),
     ).toBeUndefined();
     expect(
       assessDangerousAction({
         toolName: 'orc_exec_command',
         toolKind: 'execute',
-        input: { command: '$worktree clean P-1 --force' },
+        input: { command: '$worktree clean S-1 --force' },
       }),
     ).toMatchObject({
       category: 'git_destructive',
@@ -245,22 +264,23 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       seedProvider(app);
       expect(app.worktrees.isAutoWorktreeEnabled()).toBe(true);
 
-      const handle = app.backgroundTasks.dispatchTaskTurn({
-        workflow: 'sage',
+      const handle = app.workSessionRunner.dispatchTurn({
+        style: 'sage',
+        preset: 'fix',
         title: '修复 Markdown 宽度自适应',
-        problem: '修复 Markdown + 块文档 + 阅读浮层宽度自适应与溢出隔离',
+        goal: '修复 Markdown + 块文档 + 阅读浮层宽度自适应与溢出隔离',
         input: '修复 Markdown + 块文档 + 阅读浮层宽度自适应与溢出隔离',
         cwd: repoDir,
         permissionMode: 'auto',
       });
 
-      const finished = await handle.promise;
+      const finished = (await handle.promise).session;
       expect(finished.worktree).toBeDefined();
       expect(finished.worktree!.status).toBe('active');
       expect(finished.worktree!.worktreePath.startsWith(path.join(repoDir, '.worktrees'))).toBe(
         true,
       );
-      expect(finished.worktree!.branch).toMatch(/^task\/p-1-/u);
+      expect(finished.worktree!.branch).toMatch(/^session\/s-1-/u);
       expect(finished.worktree!.baseBranch).toBe('master');
       expect(finished.cwd).toBe(finished.worktree!.worktreePath);
       expect(capturedCwd).toBe(finished.worktree!.worktreePath);
@@ -269,7 +289,7 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       expect(capturedSystemPrompt).toContain('Git Worktree Isolation (ACTIVE');
       expect(capturedSystemPrompt).toContain(finished.worktree!.branch);
       expect(capturedSystemPrompt).toContain('NEVER');
-      expect(capturedSystemPrompt).toContain(`Worktree: ${finished.worktree!.branch}`);
+      expect(capturedSystemPrompt).toContain(`branch \`${finished.worktree!.branch}\``);
 
       // Master working tree remains 100% untouched!
       expect(await fs.readFile(path.join(repoDir, 'README.md'), 'utf8')).toBe(
@@ -281,10 +301,10 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
 
       // MissionStrip renders compact worktree branch badge
       const strip = new MissionStripComponent({
-        task: finished,
-        subtasks: [],
-        runningSinceBySubtaskKey: new Map(),
-        activeToolBySubtaskKey: new Map(),
+        session: finished,
+        tasks: [],
+        runningSinceByTaskKey: new Map(),
+        activeToolByTaskKey: new Map(),
       });
       const rendered = strip.render(140).join('\n');
       expect(rendered).toContain(`⎇ ${finished.worktree!.branch}`);
@@ -301,12 +321,13 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
     const app = createOrcApp({ dbPath: ':memory:', homeDir: tmp, bridge: new FakeBridge(), env: {} });
     try {
       seedProvider(app);
-      const task = app.planner.createTask({
+      const ws = app.workSessions.createWorkSession({
         title: 'Add health route',
-        problem: 'Add /health endpoint',
+        goal: 'Add /health endpoint',
+        preset: 'ship',
         cwd: repoDir,
       });
-      const res = await app.worktrees.ensureTaskWorktree(task.id);
+      const res = await app.worktrees.ensureSessionWorktree(ws.id);
       expect(res.status).toBe('created');
       expect(res.worktree!.worktreePath.startsWith(path.join(repoDir, '.worktrees'))).toBe(true);
 
@@ -314,14 +335,17 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       expect(await fs.readFile(path.join(repoDir, '.gitignore'), 'utf8')).toBe(originalGitignore);
       expect(await git(repoDir, ['status', '--porcelain'])).toBe('');
 
-      const excludeContent = await fs.readFile(path.join(repoDir, '.git', 'info', 'exclude'), 'utf8');
+      const excludeContent = await fs.readFile(
+        path.join(repoDir, '.git', 'info', 'exclude'),
+        'utf8',
+      );
       expect(excludeContent).toContain('/.worktrees/');
     } finally {
       await app.close();
     }
   });
 
-  it('preserves relative subdir, prevents nested worktrees inside a linked worktree, and serializes concurrent ensureTaskWorktree calls', async () => {
+  it('preserves relative subdir, prevents nested worktrees inside a linked worktree, and serializes concurrent ensureSessionWorktree calls', async () => {
     const tmp = await makeTempDir('orc-s53-subdir-nested-');
     const repoDir = await initRealGitRepo(tmp, 'mono', 'main');
     const subDir = path.join(repoDir, 'packages', 'web');
@@ -335,27 +359,29 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       seedProvider(app);
 
       // 1. Subdirectory start + concurrent ensure calls
-      const t1 = app.planner.createTask({
+      const s1 = app.workSessions.createWorkSession({
         title: 'Web layout tweak',
-        problem: 'Update web layout',
+        goal: 'Update web layout',
+        preset: 'ship',
         cwd: subDir,
       });
       const [r1, r2] = await Promise.all([
-        app.worktrees.ensureTaskWorktree(t1.id),
-        app.worktrees.ensureTaskWorktree(t1.id),
+        app.worktrees.ensureSessionWorktree(s1.id),
+        app.worktrees.ensureSessionWorktree(s1.id),
       ]);
       expect(r1.status).toBe('created');
-      expect(r2.task.worktree?.worktreePath).toBe(r1.task.worktree?.worktreePath);
-      expect(r1.task.cwd).toBe(path.join(r1.worktree!.worktreePath, 'packages', 'web'));
+      expect(r2.session.worktree?.worktreePath).toBe(r1.session.worktree?.worktreePath);
+      expect(r1.session.cwd).toBe(path.join(r1.worktree!.worktreePath, 'packages', 'web'));
       expect(r1.worktree!.repoRoot).toBe(repoDir);
 
-      // 2. Creating a second task while cwd is inside t1's linked worktree -> sibling, NOT nested!
-      const t2 = app.planner.createTask({
-        title: 'Sibling task from linked wt',
-        problem: 'Must not nest under t1 worktree',
-        cwd: r1.task.cwd,
+      // 2. Creating a second session while cwd is inside s1's linked worktree -> sibling, NOT nested!
+      const s2 = app.workSessions.createWorkSession({
+        title: 'Sibling session from linked wt',
+        goal: 'Must not nest under s1 worktree',
+        preset: 'fix',
+        cwd: r1.session.cwd,
       });
-      const rSibling = await app.worktrees.ensureTaskWorktree(t2.id);
+      const rSibling = await app.worktrees.ensureSessionWorktree(s2.id);
       expect(rSibling.status).toBe('created');
       expect(rSibling.worktree!.repoRoot).toBe(repoDir);
       expect(path.dirname(rSibling.worktree!.worktreePath)).toBe(path.join(repoDir, '.worktrees'));
@@ -365,7 +391,7 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
     }
   });
 
-  it('skips auto-worktree for $research, --no-worktree, disabled preference, non-git dirs, and unborn git repos', async () => {
+  it('skips auto-worktree for $research, --no-worktree, generic on-demand deferral, disabled preference, non-git dirs, and unborn git repos', async () => {
     const tmp = await makeTempDir('orc-s53-skip-');
     const repoDir = await initRealGitRepo(tmp, 'app', 'main');
     const nonGitDir = await makeTempDir('orc-s53-nongit-');
@@ -378,51 +404,66 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       seedProvider(app);
 
       // $research skips
-      const researchTask = app.planner.createTask({
+      const researchWs = app.workSessions.createWorkSession({
         preset: 'research',
         title: 'Survey architecture',
-        problem: 'Read-only survey',
+        goal: 'Read-only survey',
         cwd: repoDir,
       });
-      expect((await app.worktrees.ensureTaskWorktree(researchTask.id)).reason).toBe('readonly_task');
+      expect((await app.worktrees.ensureSessionWorktree(researchWs.id)).reason).toBe(
+        'readonly_session',
+      );
 
-      // --no-worktree persists on policy and stays skipped on orchestrator.runTask
-      const optOutTask = app.planner.createTask({
-        tier: 'simple',
+      // Generic session without coding preset defers on demand
+      const genericWs = app.workSessions.createWorkSession({
+        title: 'Generic discussion',
+        goal: 'No coding preset yet',
+        cwd: repoDir,
+      });
+      expect((await app.worktrees.ensureSessionWorktree(genericWs.id)).reason).toBe(
+        'on_demand_deferred',
+      );
+
+      // --no-worktree persists on policy and stays skipped on sessionTasks.runSessionTasks
+      const optOutWs = app.workSessions.createWorkSession({
+        preset: 'ship',
         title: 'Quick in-place fix',
-        problem: 'Fix directly',
+        goal: 'Fix directly',
         cwd: repoDir,
         useWorktree: false,
       });
-      expect(optOutTask.policy.noWorktree).toBe(true);
-      const runOut = await app.orchestrator.runTask(optOutTask.id);
-      expect(runOut.task.worktree).toBeUndefined();
-      expect(runOut.task.cwd).toBe(repoDir);
+      expect(optOutWs.policy.noWorktree).toBe(true);
+      const runOut = await app.sessionTasks.runSessionTasks(optOutWs.id);
+      expect(runOut.session.worktree).toBeUndefined();
+      expect(runOut.session.cwd).toBe(repoDir);
 
       // Non-git dir skips
-      const nonGitTask = app.planner.createTask({
+      const nonGitWs = app.workSessions.createWorkSession({
+        preset: 'ship',
         title: 'Scratch notes',
-        problem: 'Notes in non-git folder',
+        goal: 'Notes in non-git folder',
         cwd: nonGitDir,
       });
-      expect((await app.worktrees.ensureTaskWorktree(nonGitTask.id)).reason).toBe('not_git_repo');
+      expect((await app.worktrees.ensureSessionWorktree(nonGitWs.id)).reason).toBe('not_git_repo');
 
       // Unborn git repo (no commits) skips
-      const unbornTask = app.planner.createTask({
-        title: 'Empty repo task',
-        problem: 'No HEAD yet',
+      const unbornWs = app.workSessions.createWorkSession({
+        preset: 'ship',
+        title: 'Empty repo session',
+        goal: 'No HEAD yet',
         cwd: unbornDir,
       });
-      expect((await app.worktrees.ensureTaskWorktree(unbornTask.id)).reason).toBe('unborn_repo');
+      expect((await app.worktrees.ensureSessionWorktree(unbornWs.id)).reason).toBe('unborn_repo');
 
       // Global preference off skips
       app.worktrees.setPreferenceEnabled(false);
-      const disabledTask = app.planner.createTask({
-        title: 'Disabled preference task',
-        problem: 'Should skip when global off',
+      const disabledWs = app.workSessions.createWorkSession({
+        preset: 'ship',
+        title: 'Disabled preference session',
+        goal: 'Should skip when global off',
         cwd: repoDir,
       });
-      expect((await app.worktrees.ensureTaskWorktree(disabledTask.id)).reason).toBe(
+      expect((await app.worktrees.ensureSessionWorktree(disabledWs.id)).reason).toBe(
         'disabled_by_config',
       );
     } finally {
@@ -449,7 +490,7 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       }
       // Simulate shell-only mutation (NO edit_file tool event emitted!)
       await fs.writeFile(path.join(req.cwd, 'README.md'), '# shell edit in worktree\n', 'utf8');
-      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'orch_complete_task');
+      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'session_complete');
       expect(completeTool).toBeDefined();
       const res = await completeTool!.execute(
         { verificationSummary: 'tests pass' },
@@ -464,56 +505,59 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       seedProvider(app);
       app.updateUiPreferences({ permissionMode: 'auto' });
 
-      const finished = await app.backgroundTasks.dispatchTaskTurn({
-        preset: 'ship',
-        title: 'Shell edit delivery test',
-        problem: 'Modify README via shell inside worktree',
-        input: 'Modify README via shell inside worktree',
-        cwd: repoDir,
-      }).promise;
+      const finished = (
+        await app.workSessionRunner.dispatchTurn({
+          preset: 'ship',
+          title: 'Shell edit delivery test',
+          goal: 'Modify README via shell inside worktree',
+          input: 'Modify README via shell inside worktree',
+          cwd: repoDir,
+        }).promise
+      ).session;
 
       // 1. Delivery gate caught the dirty worktree even with zero file-edit tool events!
       expect(completeToolResult?.['ok']).toBe(false);
       expect(completeToolResult?.['gated']).toBe(true);
-      expect(finished.status).toBe('verifying');
+      expect(finished.status).toBe('waiting');
       expect(finished.worktree?.status).toBe('active');
       const wtPath = finished.worktree!.worktreePath;
       const wtBranch = finished.worktree!.branch;
 
       // Handoff surfaced worktree merge quick actions
-      const handoff = app.handoffs.getLatestForTask(finished.id);
+      const handoff = app.handoffs.getLatestForSession(finished.id);
       expect(handoff?.summaryMarkdown).toContain('worktree');
 
       // 2. Cleanup refuses dirty worktree
-      const dirtyClean = await app.worktrees.cleanupTaskWorktree(finished.id);
+      const dirtyClean = await app.worktrees.cleanupSessionWorktree(finished.id);
       expect(dirtyClean.result.ok).toBe(false);
       expect(dirtyClean.result.reason).toBe('dirty_worktree');
 
       // 3. Commit in worktree (still unmerged) -> cleanup STILL refuses!
       await git(wtPath, ['add', 'README.md']);
       await git(wtPath, ['commit', '-m', 'feat: worktree change']);
-      const unmergedClean = await app.worktrees.cleanupTaskWorktree(finished.id);
+      const unmergedClean = await app.worktrees.cleanupSessionWorktree(finished.id);
       expect(unmergedClean.result.ok).toBe(false);
       expect(unmergedClean.result.reason).toBe('unmerged_commits');
 
-      // 4. Merge into main -> cleanup succeeds, deletes branch, restores task.cwd!
+      // 4. Merge into main -> cleanup succeeds, deletes branch, restores session.cwd!
       await git(repoDir, ['merge', '--ff-only', wtBranch]);
-      const okClean = await app.worktrees.cleanupTaskWorktree(finished.id);
+      const okClean = await app.worktrees.cleanupSessionWorktree(finished.id);
       expect(okClean.result.ok).toBe(true);
       expect(okClean.result.removedWorktree).toBe(true);
       expect(okClean.result.deletedBranch).toBe(true);
-      expect(okClean.task.worktree?.status).toBe('cleaned');
-      expect(okClean.task.cwd).toBe(repoDir);
+      expect(okClean.session.worktree?.status).toBe('cleaned');
+      expect(okClean.session.cwd).toBe(repoDir);
       await expect(fs.access(wtPath)).rejects.toThrow();
 
       // 5. Cancel untouched worktree auto-cleans safely; cancel dirty worktree preserves it
-      const untouchedTask = app.planner.createTask({
+      const untouchedWs = app.workSessions.createWorkSession({
+        preset: 'ship',
         title: 'Untouched cancel test',
-        problem: 'Cancel before any edits',
+        goal: 'Cancel before any edits',
         cwd: repoDir,
       });
-      const wtUntouched = (await app.worktrees.ensureTaskWorktree(untouchedTask.id)).worktree!;
-      app.backgroundTasks.cancelTask(untouchedTask.id, 'no longer needed');
+      const wtUntouched = (await app.worktrees.ensureSessionWorktree(untouchedWs.id)).worktree!;
+      app.workSessionRunner.cancelSession(untouchedWs.id, 'no longer needed');
       await waitFor(async () => {
         try {
           await fs.access(wtUntouched.worktreePath);
@@ -523,14 +567,15 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
         }
       });
 
-      const dirtyCancelTask = app.planner.createTask({
+      const dirtyCancelWs = app.workSessions.createWorkSession({
+        preset: 'ship',
         title: 'Dirty cancel test',
-        problem: 'Must preserve edits on cancel',
+        goal: 'Must preserve edits on cancel',
         cwd: repoDir,
       });
-      const wtDirtyCancel = (await app.worktrees.ensureTaskWorktree(dirtyCancelTask.id)).worktree!;
+      const wtDirtyCancel = (await app.worktrees.ensureSessionWorktree(dirtyCancelWs.id)).worktree!;
       await fs.writeFile(path.join(wtDirtyCancel.worktreePath, 'draft.txt'), 'precious\n', 'utf8');
-      app.backgroundTasks.cancelTask(dirtyCancelTask.id, 'cancelled with edits');
+      app.workSessionRunner.cancelSession(dirtyCancelWs.id, 'cancelled with edits');
       // Wait briefly and confirm dirty worktree was NOT deleted
       await new Promise((r) => setTimeout(r, 150));
       expect(await fs.readFile(path.join(wtDirtyCancel.worktreePath, 'draft.txt'), 'utf8')).toBe(
@@ -541,16 +586,28 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
     }
   });
 
-  it('supports meta-workspace orch_prepare_worktree (with acpSessionId reset & review), foreground auto-track, CLI, and REPL $worktree', async () => {
+  it('supports meta-workspace session_prepare_worktree (with acpSessionId reset), Main write-offload worktree provisioning, CLI, and REPL $worktree', async () => {
     const tmp = await makeTempDir('orc-s53-surfaces-');
     const metaWs = path.join(tmp, 'meta-workspace');
     await fs.mkdir(metaWs, { recursive: true });
     await initWorkspace(metaWs); // creates metaWs/.worktrees/
     const subRepo = await initRealGitRepo(path.join(metaWs, 'repos'), 'target-app', 'main');
 
-    let foregroundObservedCwd = '';
+    let offloadedObservedCwd = '';
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
-      foregroundObservedCwd = req.cwd;
+      if (req.mainReadonlyGuard) {
+        const permHandler = buildPermissionHandler({
+          mode: 'auto',
+          mainReadonlyGuard: req.mainReadonlyGuard,
+          ...(req.toolTierResolver ? { toolTierResolver: req.toolTierResolver } : {}),
+        });
+        await permHandler(
+          { requestId: 'wr_offload', toolName: 'edit_file', toolKind: 'edit', input: { path: 'README.md' } },
+          req.signal ?? new AbortController().signal,
+        );
+        throw new Error('Aborted for offload');
+      }
+      offloadedObservedCwd = req.cwd;
       return { text: 'ok' };
     });
 
@@ -559,75 +616,72 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
       seedProvider(app);
       app.updateUiPreferences({ permissionMode: 'auto' });
 
-      // 1. Meta-workspace: orch_prepare_worktree targets sub-repo and places worktree in metaWs/.worktrees/
-      const metaTask = app.planner.createTask({
+      // 1. Meta-workspace: session_prepare_worktree targets sub-repo and places worktree in metaWs/.worktrees/
+      const metaSession = app.workSessions.createWorkSession({
         title: 'Meta workspace target fix',
-        problem: 'Fix sub-repo from meta workspace',
+        goal: 'Fix sub-repo from meta workspace',
         cwd: metaWs,
       });
-      app.store.updateSession(metaTask.orchestratorSessionId, { acpSessionId: 'old-acp-id' });
+      app.store.updateSession(metaSession.transcriptSessionId, { acpSessionId: 'old-acp-id' });
       const domain = app.domains.getActive();
       const bundle = app.plugins.resolve({
-        mode: 'orchestrator',
+        mode: 'work_session',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: metaTask.orchestratorSessionId,
-        taskId: metaTask.id,
-        taskCode: metaTask.code,
-        cwd: metaTask.cwd,
+        sessionId: metaSession.transcriptSessionId,
+        workSessionId: metaSession.id,
+        sessionCode: metaSession.code,
+        cwd: metaSession.cwd,
         permissionMode: 'auto',
         outputMode: 'standard',
       });
-      const prepareTool = bundle.tools.find((t) => t.name === 'orch_prepare_worktree')!;
-      const statusTool = bundle.tools.find((t) => t.name === 'orch_worktree_status')!;
+      const prepareTool = bundle.tools.find((t) => t.name === 'session_prepare_worktree')!;
       const execCtx = {
         runId: 'r_wt',
-        sessionId: metaTask.orchestratorSessionId,
+        sessionId: metaSession.transcriptSessionId,
         signal: new AbortController().signal,
       };
       const prepRes = JSON.parse(
         (await prepareTool.execute({ targetRepoCwd: 'repos/target-app' }, execCtx)).content,
-      ) as { ok: boolean; status: string; worktree: { worktreePath: string; branch: string } };
-      expect(prepRes.ok).toBe(true);
+      ) as { status: string; worktree: { worktreePath: string; branch: string } };
       expect(prepRes.status).toBe('created');
       expect(prepRes.worktree.worktreePath.startsWith(path.join(metaWs, '.worktrees'))).toBe(true);
 
       // Session cwd updated and stale acpSessionId cleared
-      const updatedSession = app.store.getSession(metaTask.orchestratorSessionId)!;
+      const updatedSession = app.store.getSession(metaSession.transcriptSessionId)!;
       expect(updatedSession.cwd).toBe(prepRes.worktree.worktreePath);
       expect(updatedSession.acpSessionId).toBeUndefined();
 
-      // Status tool reports live worktree metadata
-      const stRes = JSON.parse((await statusTool.execute({}, execCtx)).content) as {
-        ok: boolean;
-        live: { existsOnDisk: boolean; isClean: boolean };
-      };
-      expect(stRes.ok).toBe(true);
-      expect(stRes.live.existsOnDisk).toBe(true);
-      expect(stRes.live.isClean).toBe(true);
+      // Inspection reports live worktree metadata
+      const inspected = await app.worktrees.inspectSessionWorktree(metaSession.id);
+      expect(inspected.live?.existsOnDisk).toBe(true);
+      expect(inspected.live?.isClean).toBe(true);
 
-      // 2. Foreground Orchestrator auto-track (opt-in) provisions worktree BEFORE Turn 1 bridge.execute
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
-      const fgSession = app.chat.createOrchestratorSession({ cwd: subRepo });
-      const fgRes = await app.chat.sendMessage({
-        sessionId: fgSession.id,
-        input: '实现用户登录态校验与单测回归，步骤：1. 加中间件 2. 补单元测试',
+      // 2. Main pre-write auto-offload provisions worktree BEFORE offloaded WorkSession Turn 1 executes
+      const mainSession = app.chat.getOrCreateMainSession('personal', subRepo);
+      const offloadRes = await app.mainRunner.dispatchTurn({
+        domainSlug: 'personal',
+        sessionId: mainSession.id,
+        cwd: subRepo,
+        input: '实现用户登录态校验与单测回归',
         permissionMode: 'auto',
-      });
-      expect(fgRes.autoCreatedTask).toBeDefined();
-      const autoTaskFresh = app.planner.getTask(fgRes.autoCreatedTask!.id);
-      expect(autoTaskFresh.worktree?.status).toBe('active');
-      expect(foregroundObservedCwd).toBe(autoTaskFresh.worktree!.worktreePath);
+      }).promise;
+      expect(offloadRes.outcome).toBe('offloaded');
+      expect(offloadRes.offloadedWorkSession).toBeDefined();
+      await app.workSessionRunner.waitForSessions([offloadRes.offloadedWorkSession!.id]);
+      const offloadedFresh = app.workSessions.getWorkSession(offloadRes.offloadedWorkSession!.id);
+      expect(offloadedFresh.worktree?.status).toBe('active');
+      expect(offloadedObservedCwd).toBe(offloadedFresh.worktree!.worktreePath);
 
       // 3. Autocomplete exposes $worktree and its subcommands
       const acProvider = new OrcAutocompleteProvider({
         cwd: subRepo,
-        activeMode: 'orchestrator',
+        activeMode: 'main',
         promptTemplates: [],
         acpCommands: [],
         domainSlugs: ['personal'],
-        taskCodes: [autoTaskFresh.code],
-        subtaskKeys: [],
+        sessionCodes: [offloadedFresh.code],
+        taskKeys: [],
         providerIds: [],
       });
       const wtSuggestions = await acProvider.getSuggestions(['$worktree '], 0, 10, {
@@ -637,8 +691,7 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
         expect.arrayContaining(['status', 'list', 'create', 'clean', 'prune', 'on', 'off']),
       );
 
-      // 4. CLI `orc worktree mode|list|clean --json` and `orc task new --no-worktree --json`
-      //    (uses a real SQLite file so each CLI invocation opens/closes cleanly like production)
+      // 4. CLI `orc session new --preset ship|--no-worktree --json` and `orc worktree clean --json`
       const cliDbPath = path.join(tmp, 'cli-worktree.db');
       let cliOut = '';
       const origWrite = process.stdout.write.bind(process.stdout);
@@ -650,29 +703,50 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
         const makeCliApp = () =>
           createOrcApp({ dbPath: cliDbPath, homeDir: tmp, bridge: new FakeBridge(), env: {} });
         const cli = buildCli(makeCliApp);
-        await cli.parseAsync(['node', 'orc', 'task', 'new', 'CLI auto wt task', '--cwd', subRepo, '--json']);
-        const cliTask = JSON.parse(cliOut) as { code: string; worktree?: { status: string; branch: string } };
-        expect(cliTask.worktree?.status).toBe('active');
+        await cli.parseAsync([
+          'node',
+          'orc',
+          'session',
+          'new',
+          'CLI auto wt session',
+          '--preset',
+          'ship',
+          '--cwd',
+          subRepo,
+          '--json',
+        ]);
+        const cliSession = JSON.parse(cliOut) as {
+          code: string;
+          worktree?: { status: string; branch: string };
+        };
+        expect(cliSession.worktree?.status).toBe('active');
 
         cliOut = '';
         await cli.parseAsync([
           'node',
           'orc',
-          'task',
+          'session',
           'new',
-          'CLI opt-out task',
+          'CLI opt-out session',
+          '--preset',
+          'ship',
           '--cwd',
           subRepo,
           '--no-worktree',
           '--json',
         ]);
-        const optOutCli = JSON.parse(cliOut) as { worktree?: unknown; policy: { noWorktree?: boolean } };
+        const optOutCli = JSON.parse(cliOut) as {
+          worktree?: unknown;
+          policy: { noWorktree?: boolean };
+        };
         expect(optOutCli.worktree).toBeUndefined();
         expect(optOutCli.policy.noWorktree).toBe(true);
 
         cliOut = '';
-        await cli.parseAsync(['node', 'orc', 'worktree', 'clean', cliTask.code, '--json']);
-        const cleanJson = JSON.parse(cliOut) as { result: { ok: boolean; removedWorktree: boolean } };
+        await cli.parseAsync(['node', 'orc', 'worktree', 'clean', cliSession.code, '--json']);
+        const cleanJson = JSON.parse(cliOut) as {
+          result: { ok: boolean; removedWorktree: boolean };
+        };
         expect(cleanJson.result.ok).toBe(true);
         expect(cleanJson.result.removedWorktree).toBe(true);
       } finally {
@@ -705,10 +779,12 @@ describe('Slice 53: Default Git Worktree Isolation & End-to-End Pipeline', () =>
 
       // 6. orc_get_config / orc_update_config expose & toggle preferences.useWorktree
       const controlBundle = app.plugins.resolve({
-        mode: 'orchestrator',
+        mode: 'work_session',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: metaTask.orchestratorSessionId,
+        sessionId: metaSession.transcriptSessionId,
+        workSessionId: metaSession.id,
+        sessionCode: metaSession.code,
         cwd: subRepo,
         permissionMode: 'auto',
         outputMode: 'standard',

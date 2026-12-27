@@ -6,13 +6,13 @@ import path from 'node:path';
 import type { HarnessToolResult, PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
 import {
+  isReadOnlyOrcPluginInvocation,
+  isReadOnlyOrcSlashCommand,
+} from '../../domain/orc-command.js';
+import {
   assessDangerousAction,
   formatDangerousInferredKind,
 } from '../../domain/types.js';
-import {
-  isReadOnlyOrcPluginInvocation,
-  isReadOnlyOrcSlashCommand,
-} from '../../plugins/orc-control-plugin.js';
 import type { AgentPluginRegistry } from '../../plugins/registry.js';
 import type { AgentPluginContext, RegisteredPluginTool } from '../../plugins/types.js';
 
@@ -25,8 +25,9 @@ export interface AcpStdioMcpServerConfig {
 
 export interface IpcContextScope {
   readonly sessionId?: string;
-  readonly taskId?: string;
-  readonly taskCode?: string;
+  readonly workSessionId?: string;
+  readonly sessionCode?: string;
+  readonly taskKey?: string;
 }
 
 export interface OrcIpcServerOptions {
@@ -35,27 +36,28 @@ export interface OrcIpcServerOptions {
   readonly onAskPermission?: (scope?: IpcContextScope) => InteractivePermissionPrompt | undefined;
   readonly isWorkspaceReadOnly?: (scope?: IpcContextScope) => boolean;
   readonly getDangerGuard?: () => boolean;
-  readonly requireWriteApproval?: (scope?: IpcContextScope) => boolean;
+}
+
+const MAIN_ALLOWED_CONTROL_PLUGINS = new Set(['orc_update_config', 'orc_init_workspace']);
+
+function readHeader(req: http.IncomingMessage, name: string): string | undefined {
+  const raw = req.headers[name];
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
 }
 
 function readScopeHeaders(req: http.IncomingMessage): IpcContextScope | undefined {
-  const sessionId =
-    typeof req.headers['x-orc-session-id'] === 'string' && req.headers['x-orc-session-id'].trim()
-      ? req.headers['x-orc-session-id'].trim()
-      : undefined;
-  const taskId =
-    typeof req.headers['x-orc-task-id'] === 'string' && req.headers['x-orc-task-id'].trim()
-      ? req.headers['x-orc-task-id'].trim()
-      : undefined;
-  const taskCode =
-    typeof req.headers['x-orc-task-code'] === 'string' && req.headers['x-orc-task-code'].trim()
-      ? req.headers['x-orc-task-code'].trim()
-      : undefined;
-  if (!sessionId && !taskId && !taskCode) return undefined;
+  const sessionId = readHeader(req, 'x-orc-session-id');
+  const workSessionId = readHeader(req, 'x-orc-work-session-id');
+  const sessionCode = readHeader(req, 'x-orc-session-code');
+  const taskKey = readHeader(req, 'x-orc-task-key');
+  if (!sessionId && !workSessionId && !sessionCode && !taskKey) return undefined;
   return {
     ...(sessionId ? { sessionId } : {}),
-    ...(taskId ? { taskId } : {}),
-    ...(taskCode ? { taskCode } : {}),
+    ...(workSessionId ? { workSessionId } : {}),
+    ...(sessionCode ? { sessionCode } : {}),
+    ...(taskKey ? { taskKey } : {}),
   };
 }
 
@@ -86,6 +88,12 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return parsed as Record<string, unknown>;
 }
 
+interface AllowedTierEntry {
+  readonly scopeKey: string;
+  readonly workSessionId?: string;
+  readonly sessionId?: string;
+}
+
 /**
  * Per-process loopback IPC control server (127.0.0.1 ephemeral port + random bearer token).
  * Exposes the live AgentPluginRegistry and OrcProcessControlPort to external ACP agents
@@ -96,7 +104,7 @@ export class OrcIpcServer {
   private server: http.Server | undefined;
   private boundUrl: string | undefined;
   private configFilePath: string | undefined;
-  private readonly sessionAllowedTiers = new Set<string>();
+  private readonly sessionAllowedTiers = new Map<string, AllowedTierEntry>();
 
   constructor(private readonly options: OrcIpcServerOptions) {
     this.token = crypto.randomBytes(24).toString('hex');
@@ -110,14 +118,22 @@ export class OrcIpcServer {
     return this.configFilePath;
   }
 
-  clearSessionAllowedTiers(sessionId?: string): void {
-    if (!sessionId) {
+  /**
+   * Clears cached side-effect tier approvals matching either `workSessionId` OR `sessionId`
+   * (or clears all cached approvals when omitted).
+   */
+  clearSessionAllowedTiers(idOrWorkSessionId?: string): void {
+    if (!idOrWorkSessionId) {
       this.sessionAllowedTiers.clear();
       return;
     }
-    const prefix = `${sessionId}:`;
-    for (const key of this.sessionAllowedTiers) {
-      if (key.startsWith(prefix)) {
+    const prefix = `${idOrWorkSessionId}:`;
+    for (const [key, entry] of this.sessionAllowedTiers.entries()) {
+      if (
+        key.startsWith(prefix) ||
+        entry.workSessionId === idOrWorkSessionId ||
+        entry.sessionId === idOrWorkSessionId
+      ) {
         this.sessionAllowedTiers.delete(key);
       }
     }
@@ -179,8 +195,11 @@ export class OrcIpcServer {
       { name: 'ORC_IPC_CONFIG', value: this.configFilePath },
     ];
     if (scope?.sessionId) env.push({ name: 'ORC_IPC_SESSION_ID', value: scope.sessionId });
-    if (scope?.taskId) env.push({ name: 'ORC_IPC_TASK_ID', value: scope.taskId });
-    if (scope?.taskCode) env.push({ name: 'ORC_IPC_TASK_CODE', value: scope.taskCode });
+    if (scope?.workSessionId) {
+      env.push({ name: 'ORC_IPC_WORK_SESSION_ID', value: scope.workSessionId });
+    }
+    if (scope?.sessionCode) env.push({ name: 'ORC_IPC_SESSION_CODE', value: scope.sessionCode });
+    if (scope?.taskKey) env.push({ name: 'ORC_IPC_TASK_KEY', value: scope.taskKey });
     return {
       name: 'orc',
       command: process.execPath,
@@ -194,8 +213,9 @@ export class OrcIpcServer {
     return {
       ORC_IPC_CONFIG: this.configFilePath,
       ...(scope?.sessionId ? { ORC_IPC_SESSION_ID: scope.sessionId } : {}),
-      ...(scope?.taskId ? { ORC_IPC_TASK_ID: scope.taskId } : {}),
-      ...(scope?.taskCode ? { ORC_IPC_TASK_CODE: scope.taskCode } : {}),
+      ...(scope?.workSessionId ? { ORC_IPC_WORK_SESSION_ID: scope.workSessionId } : {}),
+      ...(scope?.sessionCode ? { ORC_IPC_SESSION_CODE: scope.sessionCode } : {}),
+      ...(scope?.taskKey ? { ORC_IPC_TASK_KEY: scope.taskKey } : {}),
     };
   }
 
@@ -231,20 +251,6 @@ export class OrcIpcServer {
       return { allowed: true };
     }
 
-    if (ctx.permissionMode === 'readonly') {
-      return {
-        allowed: false,
-        reason: `Tool '${tool.name}' is blocked in readonly permission mode.`,
-      };
-    }
-
-    if (tool.tier === 'side_effect' && this.options.isWorkspaceReadOnly?.(scope)) {
-      return {
-        allowed: false,
-        reason: `Tool '${tool.name}' is blocked by the task workspace read-only phase gate.`,
-      };
-    }
-
     const permReq: PermissionRequest = {
       requestId: `ipc_${crypto.randomUUID().slice(0, 8)}`,
       toolName: tool.name,
@@ -255,6 +261,33 @@ export class OrcIpcServer {
           : tool.name,
       input: args,
     };
+
+    // Main pre-execution readonly guard: intercept mutating side_effect tools BEFORE execution
+    if (
+      ctx.mainReadonlyGuard &&
+      tool.tier === 'side_effect' &&
+      !MAIN_ALLOWED_CONTROL_PLUGINS.has(tool.name)
+    ) {
+      ctx.mainReadonlyGuard.onWriteAttempt(permReq, `plugin:${tool.name}`);
+      return {
+        allowed: false,
+        reason: 'main_session_offload_triggered',
+      };
+    }
+
+    if (ctx.permissionMode === 'readonly') {
+      return {
+        allowed: false,
+        reason: `Tool '${tool.name}' is blocked in readonly permission mode.`,
+      };
+    }
+
+    if (tool.tier === 'side_effect' && this.options.isWorkspaceReadOnly?.(scope)) {
+      return {
+        allowed: false,
+        reason: `Tool '${tool.name}' is blocked by the work session read-only phase gate.`,
+      };
+    }
 
     const dangerGuardEnabled = this.options.getDangerGuard ? this.options.getDangerGuard() : true;
     if (dangerGuardEnabled && tool.tier === 'side_effect') {
@@ -279,13 +312,14 @@ export class OrcIpcServer {
       return { allowed: true };
     }
 
-    if (ctx.permissionMode === 'auto' && !this.options.requireWriteApproval?.(scope)) {
+    if (ctx.permissionMode === 'auto') {
       return { allowed: true };
     }
 
-    // tier === 'side_effect' && permissionMode === 'ask' (scoped per task or session so
-    // approving a side-effect tier in Session A never leaks into concurrent Session B)
-    const tierScopeKey = `${scope?.taskId ?? ctx.taskId ?? scope?.sessionId ?? ctx.sessionId ?? 'global'}:${tool.tier}`;
+    // tier === 'side_effect' && permissionMode === 'ask': isolated per workSessionId or sessionId
+    const workSessionId = scope?.workSessionId ?? ctx.workSessionId;
+    const sessionId = scope?.sessionId ?? ctx.sessionId;
+    const tierScopeKey = `${workSessionId ?? sessionId ?? 'global'}:${tool.tier}`;
     if (this.sessionAllowedTiers.has(tierScopeKey)) {
       return { allowed: true };
     }
@@ -294,16 +328,17 @@ export class OrcIpcServer {
     if (!ask) {
       return {
         allowed: false,
-        reason:
-          ctx.permissionMode === 'auto'
-            ? 'sage_exploring_write_requires_confirmation'
-            : `Tool '${tool.name}' requires interactive approval in ask mode.`,
+        reason: `Tool '${tool.name}' requires interactive approval in ask mode.`,
       };
     }
 
     const outcome = await ask(permReq, 'orc_control');
     if (outcome === 'allow_kind') {
-      this.sessionAllowedTiers.add(tierScopeKey);
+      this.sessionAllowedTiers.set(tierScopeKey, {
+        scopeKey: tierScopeKey,
+        ...(workSessionId ? { workSessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      });
       return { allowed: true };
     }
     if (outcome === 'allow_once') {

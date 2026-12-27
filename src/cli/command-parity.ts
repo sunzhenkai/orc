@@ -1,7 +1,7 @@
-import { TASK_LAUNCH_PRESETS } from '../domain/types.js';
+import { WORK_SESSION_LAUNCH_PRESETS } from '../domain/types.js';
 import {
   ORC_SLASH_COMMANDS,
-  TASK_CONTEXT_SHORTHAND_COMMANDS,
+  SESSION_CONTEXT_SHORTHAND_COMMANDS,
 } from './tui/commands.js';
 
 export interface ParsedDollarCommand {
@@ -12,7 +12,7 @@ export interface ParsedDollarCommand {
 
 /**
  * Parses a `$command [args]` line strictly at a whitespace boundary so prefixes like
- * `$task-foo` or `$runnable` never collide with `$task` or `$run`, while currency literals
+ * `$session-foo` or `$runnable` never collide with `$session` or `$run`, while currency literals
  * (`$100`, `$$`) remain ordinary chat text.
  */
 export function parseDollarCommand(raw: string): ParsedDollarCommand | null {
@@ -42,9 +42,9 @@ export interface CommandParityEntry {
 
 export const TUI_ONLY_COMMAND_ALTERNATIVES: Readonly<Record<string, string>> = {
   board:
-    'Interactive Mission Board overlay is TUI-only. In plain REPL, use `$task list`, `$task archives`, or `$logs`.',
+    'Interactive Mission Board overlay is TUI-only. In plain REPL, use `$session list`, `$session archives`, `$task list`, or `$logs`.',
   sidebar:
-    'Task Sidebar layout is TUI-only. In plain REPL, use `$task list` and `$task use <code|query>`.',
+    'Sessions Sidebar layout is TUI-only. In plain REPL, use `$session list`, `$session use <code|query>`, and `$main`.',
   clear:
     'Interactive feed clearing is TUI-only (your terminal scrollback is unaffected in plain REPL).',
   expand:
@@ -63,6 +63,7 @@ export const COMMAND_ALIASES: Readonly<Record<string, string>> = {
   perm: 'permission',
   sessions: 'session',
   use: 'session',
+  tasks: 'task',
   agents: 'agent',
   discover: 'agent',
   probe: 'agent',
@@ -88,19 +89,19 @@ export const COMMAND_PARITY_TABLE: readonly CommandParityEntry[] = ORC_SLASH_COM
   };
 });
 
-export const TASK_LAUNCH_PRESET_COMMAND_SET: ReadonlySet<string> = new Set(
-  TASK_LAUNCH_PRESETS.map((p) => p.command),
+export const WORK_SESSION_LAUNCH_PRESET_COMMAND_SET: ReadonlySet<string> = new Set(
+  WORK_SESSION_LAUNCH_PRESETS.map((p) => p.command),
 );
 
-export const TASK_SHORTHAND_COMMAND_SET: ReadonlySet<string> = new Set(
-  TASK_CONTEXT_SHORTHAND_COMMANDS.map((c) => c.name),
+export const SESSION_SHORTHAND_COMMAND_SET: ReadonlySet<string> = new Set(
+  SESSION_CONTEXT_SHORTHAND_COMMANDS.map((c) => c.name),
 );
 
 export const KNOWN_DOLLAR_COMMAND_SET: ReadonlySet<string> = new Set([
   ...COMMAND_PARITY_TABLE.map((c) => c.name),
   ...Object.keys(COMMAND_ALIASES),
-  ...TASK_LAUNCH_PRESET_COMMAND_SET,
-  ...TASK_SHORTHAND_COMMAND_SET,
+  ...WORK_SESSION_LAUNCH_PRESET_COMMAND_SET,
+  ...SESSION_SHORTHAND_COMMAND_SET,
 ]);
 
 export function getTuiOnlyCommandHint(name: string): string | undefined {

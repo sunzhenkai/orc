@@ -30,6 +30,10 @@ export class FakeBridge implements AgentExecutionPort {
   private handler: FakeHandler;
   private readonly acpCommandsByAgent = new Map<string, readonly HarnessSlashCommand[]>();
   private readonly acpProbeResultsByAgent = new Map<string, ProbeAcpCommandsResult>();
+  private readonly acpSemaphores = new Map<
+    string,
+    { limit: number; active: number; queue: Array<() => void> }
+  >();
 
   constructor(handler?: FakeHandler) {
     this.handler =
@@ -94,7 +98,41 @@ export class FakeBridge implements AgentExecutionPort {
     };
   }
 
+  private async runWithAcpLimit<T>(
+    acpAgentId: string,
+    limit: number,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const safeLimit = Math.max(1, limit);
+    let slot = this.acpSemaphores.get(acpAgentId);
+    if (!slot || slot.limit !== safeLimit) {
+      slot = { limit: safeLimit, active: 0, queue: [] };
+      this.acpSemaphores.set(acpAgentId, slot);
+    }
+    if (slot.active >= slot.limit) {
+      await new Promise<void>((resolve) => slot!.queue.push(resolve));
+    }
+    slot.active += 1;
+    try {
+      return await fn();
+    } finally {
+      slot.active -= 1;
+      const next = slot.queue.shift();
+      if (next) next();
+    }
+  }
+
   async execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
+    if (request.binding.harnessKind === 'acp') {
+      const acpAgentId =
+        request.binding.acpAgentId ?? request.settings?.acp?.defaultAgentId ?? 'default';
+      const limit = request.settings?.acp?.maxConcurrentSessions ?? 2;
+      return this.runWithAcpLimit(acpAgentId, limit, () => this.executeInner(request));
+    }
+    return this.executeInner(request);
+  }
+
+  private async executeInner(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
     const callIndex = this.calls.length;
     this.calls.push(request);
     const out = await this.handler(request, callIndex);

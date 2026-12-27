@@ -14,33 +14,36 @@ import {
   type ResolvedLocaleInfo,
 } from '../domain/i18n.js';
 import { normalizeOutputMode } from '../domain/output-mode.js';
-import { canTransitionTask } from '../domain/task-state-machine.js';
 import {
+  canTransitionWorkSession,
+  clampMainOffloadElapsedMs,
+  clampMainOffloadSteps,
   DEFAULT_UI_PREFERENCES,
-  normalizeConversationMode,
+  isMainReasoningEffort,
+  normalizeSessionStyle,
+  type AgentBinding,
   type UiPreferences,
 } from '../domain/types.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
-import { createOrchestratorPlugin } from '../plugins/orchestrator-plugin.js';
 import { AgentPluginRegistry } from '../plugins/registry.js';
-import { createTodosPlugin } from '../plugins/todos-plugin.js';
+import { createSessionTasksPlugin } from '../plugins/session-tasks-plugin.js';
+import { createWorkSessionsPlugin } from '../plugins/work-sessions-plugin.js';
+import { ActiveTurnHookRegistry } from './active-turn-hooks.js';
 import { AgentService } from './agent-service.js';
-import { BackgroundTaskService } from './background-task-service.js';
 import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
 import { DelegationService } from './delegation-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
+import { MainSessionRunner } from './main-session-runner.js';
 import { NotificationService } from './notification-service.js';
-import { Orchestrator } from './orchestrator.js';
-import { PlannerService } from './planner-service.js';
 import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
-import { SessionRunnerService } from './session-runner-service.js';
-import { TaskHandoffService } from './task-handoff-service.js';
+import { SessionHandoffService } from './session-handoff-service.js';
+import { SessionTaskService } from './session-task-service.js';
 import { TaskHealthObserver } from './task-health-observer.js';
-import { TaskTrackerService } from './task-tracker-service.js';
-import { TodoService } from './todo-service.js';
+import { WorkSessionRunner } from './work-session-runner.js';
+import { WorkSessionService } from './work-session-service.js';
 import { WorkspaceService } from './workspace-service.js';
 import { WorktreeService } from './worktree-service.js';
 
@@ -69,22 +72,21 @@ export class OrcApp {
   readonly store: SqliteStore;
   readonly secrets: SecretStore;
   readonly bridge: AgentExecutionPort;
+  readonly turnHooks: ActiveTurnHookRegistry;
   readonly domains: DomainService;
   readonly agents: AgentService;
   readonly roles: RoleService;
   readonly delegations: DelegationService;
   readonly chat: ChatService;
-  readonly planner: PlannerService;
+  readonly workSessions: WorkSessionService;
+  readonly sessionTasks: SessionTaskService;
   readonly review: ReviewService;
-  readonly todos: TodoService;
   readonly checkpoints: CheckpointService;
-  readonly handoffs: TaskHandoffService;
+  readonly handoffs: SessionHandoffService;
   readonly notifications: NotificationService;
   readonly healthObserver: TaskHealthObserver;
-  readonly tracker: TaskTrackerService;
-  readonly orchestrator: Orchestrator;
-  readonly backgroundTasks: BackgroundTaskService;
-  readonly sessionRunner: SessionRunnerService;
+  readonly workSessionRunner: WorkSessionRunner;
+  readonly mainRunner: MainSessionRunner;
   readonly plugins: AgentPluginRegistry;
   readonly workspace: WorkspaceService;
   readonly worktrees: WorktreeService;
@@ -98,14 +100,19 @@ export class OrcApp {
       ...(options.orcHome ? { orcHome: options.orcHome } : {}),
     });
     const senvLoader = options.senvLoader ?? new SenvProviderLoader();
-    const catalog = options.catalog ?? new ModelsDevCatalog(options.orcHome ? { orcHome: options.orcHome } : undefined);
-    const acpModelCache = new AcpModelDiskCache(options.orcHome ? { orcHome: options.orcHome } : undefined);
+    const catalog =
+      options.catalog ??
+      new ModelsDevCatalog(options.orcHome ? { orcHome: options.orcHome } : undefined);
+    const acpModelCache = new AcpModelDiskCache(
+      options.orcHome ? { orcHome: options.orcHome } : undefined,
+    );
     this.secrets =
       options.secrets ??
       new FileSecretStore(options.orcHome, {
         senvResolver: (ref) => senvLoader.resolveCredentialSync(ref),
       });
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
+    this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
     this.agents = new AgentService(this.store, this.secrets, this.bridge, senvLoader, catalog, {
       acpModelCache,
@@ -132,15 +139,15 @@ export class OrcApp {
       this.workspace,
       this.plugins,
       this.roles,
+      this.turnHooks,
     );
-    this.planner = new PlannerService(this.store, this.domains, this.chat, this.bridge);
+    this.workSessions = new WorkSessionService(this.store, this.domains, this.chat, this.bridge);
     this.worktrees = new WorktreeService(
       this.store,
       this.domains,
-      this.planner,
+      this.workSessions,
       options.env ? { env: options.env } : undefined,
     );
-    this.chat.setWorktrees(this.worktrees);
     const reviewOrcHome =
       options.orcHome ?? (options.homeDir ? path.join(options.homeDir, '.orc') : undefined);
     this.review = new ReviewService(
@@ -151,21 +158,33 @@ export class OrcApp {
       this.bridge,
       ...(reviewOrcHome ? [{ orcHome: reviewOrcHome }] : []),
     );
-    this.todos = new TodoService(this.store);
-    this.checkpoints = new CheckpointService(this.store, this.planner, this.todos);
-    this.handoffs = new TaskHandoffService(
+    this.sessionTasks = new SessionTaskService(
+      this.store,
+      this.agents,
+      this.chat,
+      this.workSessions,
+      this.roles,
+      this.delegations,
+      {
+        instanceToken: this.instanceToken,
+        staleLeaseTtlMs: this.staleLeaseTtlMs,
+        worktrees: this.worktrees,
+      },
+    );
+    this.checkpoints = new CheckpointService(this.store, this.workSessions, this.sessionTasks);
+    this.sessionTasks.setCheckpoints(this.checkpoints);
+    this.handoffs = new SessionHandoffService(
       this.store,
       this.domains,
       this.agents,
       this.bridge,
-      this.planner,
+      this.workSessions,
       this.checkpoints,
       ...(options.handoffDistillTimeoutMs !== undefined
         ? [{ distillTimeoutMs: options.handoffDistillTimeoutMs }]
         : []),
     );
     this.notifications = new NotificationService(this.domains, this.handoffs);
-    this.sessionRunner = new SessionRunnerService(this.store, this.chat);
     this.healthObserver = new TaskHealthObserver(
       this.store,
       this.domains,
@@ -175,31 +194,15 @@ export class OrcApp {
         ? [{ inspectTimeoutMs: options.healthInspectTimeoutMs }]
         : []),
     );
-    this.tracker = new TaskTrackerService(this.store, this.planner, this.todos, this.checkpoints);
-    this.chat.setTaskTracker(this.tracker);
-    this.orchestrator = new Orchestrator(
-      this.store,
-      this.agents,
-      this.chat,
-      this.planner,
-      this.checkpoints,
-      this.roles,
-      this.delegations,
-      {
-        instanceToken: this.instanceToken,
-        staleLeaseTtlMs: this.staleLeaseTtlMs,
-        worktrees: this.worktrees,
-      },
-    );
-    this.backgroundTasks = new BackgroundTaskService(
+    this.workSessionRunner = new WorkSessionRunner(
       this.store,
       this.domains,
       this.agents,
       this.bridge,
       this.chat,
-      this.planner,
+      this.workSessions,
       this.checkpoints,
-      this.orchestrator,
+      this.sessionTasks,
       this.delegations,
       this.handoffs,
       this.healthObserver,
@@ -212,11 +215,18 @@ export class OrcApp {
         worktrees: this.worktrees,
       },
     );
+    this.mainRunner = new MainSessionRunner(
+      this.store,
+      this.domains,
+      this.agents,
+      this.chat,
+      this.workSessionRunner,
+    );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 
     this.plugins.register(createOrcControlPlugin(this));
-    this.plugins.register(createTodosPlugin(this.todos, this.planner));
-    this.plugins.register(createOrchestratorPlugin(this));
+    this.plugins.register(createSessionTasksPlugin(this.sessionTasks, this.workSessions));
+    this.plugins.register(createWorkSessionsPlugin(this));
     this.syncActiveLocale(options.language);
 
     if (options.recoverOnStart) {
@@ -225,13 +235,12 @@ export class OrcApp {
   }
 
   /**
-   * Reclaims stale role delegations and in-flight tasks left behind by crashed/dead processes.
-   * Strictly checks PID liveness and lease heartbeat TTL so active runs in sibling processes are untouched.
+   * Reclaims stale role delegations and in-flight WorkSessions left behind by crashed processes.
    */
   recoverStaleRuns(): {
     readonly recoveredDelegations: number;
-    readonly recoveredTaskIds: readonly string[];
-    readonly recoveredSubtaskCount: number;
+    readonly recoveredWorkSessionIds: readonly string[];
+    readonly recoveredTaskCount: number;
   } {
     const recoveredDelegations = this.store.recoverStaleRoleDelegations({
       activeIds: this.delegations.getActiveDelegationIds(),
@@ -239,53 +248,53 @@ export class OrcApp {
       staleTtlMs: this.staleLeaseTtlMs,
     });
 
-    const staleTasks = this.store.listStaleInFlightTasks({
-      activeTaskIds: this.backgroundTasks.getActiveTaskIds(),
+    const staleSessions = this.store.listStaleInFlightWorkSessions({
+      activeWorkSessionIds: new Set(this.workSessionRunner.getActiveSessionIds()),
       selfOwnerToken: this.instanceToken,
       staleTtlMs: this.staleLeaseTtlMs,
     });
 
-    const recoveredTaskIds: string[] = [];
-    let recoveredSubtaskCount = 0;
+    const recoveredWorkSessionIds: string[] = [];
+    let recoveredTaskCount = 0;
 
-    for (const task of staleTasks) {
-      const subtasks = this.store.listSubtasks(task.id);
+    for (const ws of staleSessions) {
+      const tasks = this.store.listSessionTasks('work_session', ws.id);
       const resetKeys: string[] = [];
-      for (const sub of subtasks) {
-        if (sub.status === 'running' || sub.status === 'waiting_approval') {
-          this.store.updateSubtask(sub.id, { status: 'ready', error: null });
-          resetKeys.push(sub.key);
-          recoveredSubtaskCount += 1;
+      for (const task of tasks) {
+        if (task.status === 'in_progress' || task.status === 'waiting_approval') {
+          this.store.updateSessionTask(task.id, { status: 'pending', error: null });
+          resetKeys.push(task.key ?? task.id);
+          recoveredTaskCount += 1;
         }
       }
-      this.store.releaseTaskLease(task.id);
-      if (canTransitionTask(task.status, 'paused') && task.status !== 'paused') {
+      this.store.releaseWorkSessionLease(ws.id);
+      if (canTransitionWorkSession(ws.status, 'paused') && ws.status !== 'paused') {
         const reason =
           resetKeys.length > 0
-            ? `Recovered after previous process exit (reset subtask(s): ${resetKeys.join(', ')})`
+            ? `Recovered after previous process exit (reset task(s): ${resetKeys.join(', ')})`
             : 'Recovered after previous process exit';
-        this.planner.transitionTask(task.id, 'paused', {
+        this.workSessions.transitionWorkSession(ws.id, 'paused', {
           reason,
           actor: 'system',
         });
-        const latest = this.store.getLatestTaskCheckpoint(task.id);
-        this.checkpoints.saveCheckpoint(task.id, {
+        const latest = this.store.getLatestSessionCheckpoint(ws.id);
+        this.checkpoints.saveCheckpoint(ws.id, {
           stage: 'paused',
           ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
           ...(latest?.criterion ? { criterion: latest.criterion } : {}),
           decisions: latest?.decisions ?? [],
-          blockers: ['Previous orc process exited unexpectedly while task was active.'],
-          nextAction: 'Resume task from interrupted breakpoint.',
+          blockers: ['Previous orc process exited unexpectedly while session was active.'],
+          nextAction: 'Resume work session from interrupted breakpoint.',
           contextSummary: reason,
         });
-        recoveredTaskIds.push(task.id);
+        recoveredWorkSessionIds.push(ws.id);
       }
     }
 
     return {
       recoveredDelegations,
-      recoveredTaskIds,
-      recoveredSubtaskCount,
+      recoveredWorkSessionIds,
+      recoveredTaskCount,
     };
   }
 
@@ -302,7 +311,24 @@ export class OrcApp {
         typeof raw?.useWorktree === 'boolean'
           ? raw.useWorktree
           : DEFAULT_UI_PREFERENCES.useWorktree,
-      workMode: normalizeConversationMode(raw?.workMode) ?? DEFAULT_UI_PREFERENCES.workMode,
+      defaultSessionStyle:
+        normalizeSessionStyle(raw?.defaultSessionStyle) ??
+        DEFAULT_UI_PREFERENCES.defaultSessionStyle,
+      mainReasoningEffort: isMainReasoningEffort(raw?.mainReasoningEffort)
+        ? raw.mainReasoningEffort
+        : DEFAULT_UI_PREFERENCES.mainReasoningEffort,
+      mainOffloadMaxReadonlySteps: clampMainOffloadSteps(
+        raw?.mainOffloadMaxReadonlySteps,
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxReadonlySteps,
+      ),
+      mainOffloadMaxElapsedMs: clampMainOffloadElapsedMs(
+        raw?.mainOffloadMaxElapsedMs,
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxElapsedMs,
+      ),
+      showSessionSidebar:
+        typeof raw?.showSessionSidebar === 'boolean'
+          ? raw.showSessionSidebar
+          : DEFAULT_UI_PREFERENCES.showSessionSidebar,
       outputMode: normalizeOutputMode(raw?.outputMode),
       language: normalizeLanguagePreference(raw?.language),
     };
@@ -322,19 +348,37 @@ export class OrcApp {
     return info;
   }
 
-  updateUiPreferences(patch: Partial<UiPreferences>): UiPreferences {
-    const next: UiPreferences = {
-      ...this.getUiPreferences(),
+  updateUiPreferences(
+    patch: Partial<Omit<UiPreferences, 'mainBinding'>> & {
+      readonly mainBinding?: AgentBinding | undefined;
+    },
+  ): UiPreferences {
+    const current = this.getUiPreferences();
+    const merged: Record<string, unknown> = {
+      ...current,
       ...patch,
-      ...(patch.workMode !== undefined
-        ? { workMode: normalizeConversationMode(patch.workMode) ?? DEFAULT_UI_PREFERENCES.workMode }
-        : {}),
-      ...(patch.outputMode !== undefined
-        ? { outputMode: normalizeOutputMode(patch.outputMode) }
-        : {}),
-      ...(patch.language !== undefined
-        ? { language: normalizeLanguagePreference(patch.language) }
-        : {}),
+    };
+    if ('mainBinding' in patch && patch.mainBinding === undefined) {
+      delete merged['mainBinding'];
+    }
+    const next: UiPreferences = {
+      ...(merged as unknown as UiPreferences),
+      defaultSessionStyle:
+        normalizeSessionStyle(merged['defaultSessionStyle']) ??
+        DEFAULT_UI_PREFERENCES.defaultSessionStyle,
+      mainReasoningEffort: isMainReasoningEffort(merged['mainReasoningEffort'])
+        ? merged['mainReasoningEffort']
+        : DEFAULT_UI_PREFERENCES.mainReasoningEffort,
+      mainOffloadMaxReadonlySteps: clampMainOffloadSteps(
+        merged['mainOffloadMaxReadonlySteps'],
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxReadonlySteps,
+      ),
+      mainOffloadMaxElapsedMs: clampMainOffloadElapsedMs(
+        merged['mainOffloadMaxElapsedMs'],
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxElapsedMs,
+      ),
+      outputMode: normalizeOutputMode(merged['outputMode'] as string | undefined),
+      language: normalizeLanguagePreference(merged['language'] as string | undefined),
     };
     this.store.setSetting(UI_PREFERENCES_KEY, next);
     if (patch.language !== undefined) {
@@ -352,8 +396,9 @@ export class OrcApp {
   async close(): Promise<void> {
     this.closed = true;
     this.notifications.close();
-    await this.sessionRunner.cancelAll();
-    await this.backgroundTasks.cancelAll();
+    this.turnHooks.clearAll();
+    await this.mainRunner.cancelAll();
+    await this.workSessionRunner.cancelAll();
     await this.delegations.cancelAll();
     await this.bridge.closeAll();
     this.store.close();

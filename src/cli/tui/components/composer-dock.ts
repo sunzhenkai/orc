@@ -14,7 +14,7 @@ import type {
   OutputMode,
   PermissionMode,
   ReasoningEffort,
-  TaskHandoffOutcome,
+  SessionHandoffOutcome,
 } from '../../../domain/types.js';
 import {
   extractAtFileTriggerContext,
@@ -370,15 +370,15 @@ export function handleOrcEditorInput(
 }
 
 export interface ComposerInboxItem {
-  readonly taskCode: string;
-  readonly outcome: TaskHandoffOutcome;
+  readonly sessionCode: string;
+  readonly outcome: SessionHandoffOutcome;
   readonly headline: string;
-  readonly kind?: 'task' | 'session';
 }
 
 export interface ComposerStatus {
   readonly mode: TrackMode;
-  readonly hasActiveTask?: boolean;
+  readonly hasActiveWorkSession?: boolean;
+  readonly mainRunning?: boolean;
   readonly domainSlug: string;
   readonly contextLabel: string;
   readonly activePresetLabel?: string;
@@ -610,7 +610,7 @@ export class ComposerDockComponent implements Component, Focusable {
       const leftBudget = showHint ? innerAvail - hintWidth - 2 : innerAvail;
       const previews = inboxItems.slice(0, 2).map((item) => {
         const icon =
-          item.outcome === 'completed'
+          item.outcome === 'done'
             ? palette.ok('✓')
             : item.outcome === 'failed'
               ? palette.err('✗')
@@ -618,7 +618,7 @@ export class ComposerDockComponent implements Component, Focusable {
                 ? palette.stuck('!')
                 : palette.chat('◎');
         const shortHead = item.headline.replace(/\s+/gu, ' ').trim().slice(0, 22);
-        return `${icon} ${palette.bold(palette.ink(item.taskCode))} ${palette.muted(shortHead)}`;
+        return `${icon} ${palette.bold(palette.ink(item.sessionCode))} ${palette.muted(shortHead)}`;
       });
       const extra =
         inboxItems.length > 2 ? palette.subtle(` +${inboxItems.length - 2}`) : '';
@@ -690,16 +690,18 @@ export class ComposerDockComponent implements Component, Focusable {
         if (isEmpty && i === 0) {
           // Keep the cursor segment from Editor intact and show subtle hint right after it
           const hint = palette.faint(
-            this.status.busy
-              ? t('tui.composer.placeholderBusy')
-              : this.status.activeSessionRunning ||
-                  this.status.activeTaskBackgroundStartedAt !== undefined
-                ? t('tui.composer.placeholderTaskBg')
-                : this.status.hasActiveTask
-                  ? t('tui.composer.placeholderTask')
-                  : inboxItems.length > 0
-                    ? t('tui.composer.placeholderInbox')
-                    : t('tui.composer.placeholderDefault'),
+            this.status.mainRunning
+              ? t('tui.composer.placeholderMainRunning')
+              : this.status.busy
+                ? t('tui.composer.placeholderBusy')
+                : this.status.activeSessionRunning ||
+                    this.status.activeTaskBackgroundStartedAt !== undefined
+                  ? t('tui.composer.placeholderTaskBg')
+                  : this.status.hasActiveWorkSession
+                    ? t('tui.composer.placeholderTask')
+                    : inboxItems.length > 0
+                      ? t('tui.composer.placeholderInbox')
+                      : t('tui.composer.placeholderDefault'),
           );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {

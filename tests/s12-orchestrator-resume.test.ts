@@ -35,152 +35,160 @@ const SAMPLE_PLAN = [
   '重启后 S1 不重跑，S2 收到 S1 产物交接并完成。',
 ].join('\n');
 
-describe('Slice 3: Orchestrator mode, full lifecycle & cross-restart breakpoint resume', () => {
-  it('exposes orchestrator tools in orchestrator/sage modes (isolated from chat and subtask) with pure orchestration copy', async () => {
+describe('Slice 3: 3-layer plugin modes, full WorkSession lifecycle & cross-restart breakpoint resume', () => {
+  it('exposes mode-appropriate tools across main, work_session, and task_worker with isolated orchestrator prompt copy', async () => {
     const app = createOrcApp({ dbPath: ':memory:', bridge: new FakeBridge() });
     try {
       const domain = app.domains.resolve('personal');
-      const chatBundle = app.plugins.resolve({
-        mode: 'chat',
+      const ws = app.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: 'Orchestrator Policy Check',
+        goal: 'Coordinate tasks without Sage persona copy',
+        style: 'orchestrator',
+      });
+
+      const mainBundle = app.plugins.resolve({
+        mode: 'main',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: 'ses_c',
+        sessionId: 'ses_m',
         cwd: '/tmp',
         permissionMode: 'ask',
       });
-      const orchBundle = app.plugins.resolve({
-        mode: 'orchestrator',
+      const workBundle = app.plugins.resolve({
+        mode: 'work_session',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: 'ses_o',
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
         cwd: '/tmp',
         permissionMode: 'ask',
       });
-      const subBundle = app.plugins.resolve({
-        mode: 'subtask',
+      const workerBundle = app.plugins.resolve({
+        mode: 'task_worker',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: 'ses_s',
+        sessionId: 'ses_w',
+        workSessionId: ws.id,
+        sessionCode: ws.code,
         cwd: '/tmp',
         permissionMode: 'ask',
       });
 
-      expect(chatBundle.tools.some((t) => t.name === 'orch_create_task')).toBe(false);
-      expect(chatBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(true);
-      expect(chatBundle.tools.some((t) => t.name === 'todo_set_tree')).toBe(true);
+      // Main is read-only command deck: has session_dispatch/session_create/orc_exec_command/task_set_tree,
+      // but never write/worker execution tools
+      expect(mainBundle.tools.some((t) => t.name === 'session_dispatch')).toBe(true);
+      expect(mainBundle.tools.some((t) => t.name === 'session_create')).toBe(true);
+      expect(mainBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(true);
+      expect(mainBundle.tools.some((t) => t.name === 'task_set_tree')).toBe(true);
+      expect(mainBundle.tools.some((t) => t.name === 'task_run')).toBe(false);
+      expect(mainBundle.tools.some((t) => t.name === 'orch_delegate_role')).toBe(false);
+      expect(mainBundle.tools.some((t) => t.name === 'session_prepare_worktree')).toBe(false);
+      expect(mainBundle.systemPrompt).toContain('Main Command Deck');
 
-      expect(orchBundle.tools.some((t) => t.name === 'orch_create_task')).toBe(true);
-      expect(orchBundle.tools.some((t) => t.name === 'orch_assign_worker')).toBe(true);
-      expect(orchBundle.tools.some((t) => t.name === 'orch_resume_task')).toBe(true);
-      expect(orchBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(true);
-      expect(orchBundle.tools.some((t) => t.name === 'todo_set_tree')).toBe(true);
-      expect(orchBundle.systemPrompt).toContain('编排模式');
-      expect(orchBundle.systemPrompt).not.toContain('智者');
-      expect(orchBundle.systemPrompt?.toLowerCase()).not.toContain('sharp sage');
+      // WorkSession has full orchestration, worker execution, worktree & resume tools
+      expect(workBundle.tools.some((t) => t.name === 'session_create')).toBe(true);
+      expect(workBundle.tools.some((t) => t.name === 'task_assign_worker')).toBe(true);
+      expect(workBundle.tools.some((t) => t.name === 'task_run')).toBe(true);
+      expect(workBundle.tools.some((t) => t.name === 'session_resume')).toBe(true);
+      expect(workBundle.tools.some((t) => t.name === 'orch_delegate_role')).toBe(true);
+      expect(workBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(true);
+      expect(workBundle.tools.some((t) => t.name === 'task_set_tree')).toBe(true);
+      expect(workBundle.systemPrompt).toContain(`WorkSession ${ws.code}`);
+      expect(workBundle.systemPrompt).toContain('orchestrator');
+      expect(workBundle.systemPrompt).not.toContain('Sage Style Guidelines');
 
-      expect(subBundle.tools.some((t) => t.name === 'orch_create_task')).toBe(false);
-      expect(subBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(false);
-      expect(subBundle.tools.some((t) => t.name === 'todo_set_tree')).toBe(true);
+      // TaskWorker is isolated: checklist tracking only, no session/process/recursive worker control
+      expect(workerBundle.tools.some((t) => t.name === 'session_create')).toBe(false);
+      expect(workerBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(false);
+      expect(workerBundle.tools.some((t) => t.name === 'task_run')).toBe(false);
+      expect(workerBundle.tools.some((t) => t.name === 'orch_delegate_role')).toBe(false);
+      expect(workerBundle.tools.some((t) => t.name === 'task_set_tree')).toBe(true);
     } finally {
       await app.close();
     }
   });
 
-  it('drives complete task lifecycle and resumes cleanly across process restarts without re-running completed subtasks', async () => {
+  it('drives complete work session lifecycle and resumes cleanly across process restarts without re-running completed tasks', async () => {
     const dir = await makeTempDir('orc-resume-');
     const dbPath = path.join(dir, 'orc.db');
-    const executedSubtaskPrompts: string[] = [];
+    const executedTaskPrompts: string[] = [];
 
-    // ---- Process #1: Create task, plan, approve, split, assign distinct workers, run S1, crash mid-S2 ----
-    let createdTaskCode = '';
-    let subtaskSawPermissionPrompt = false;
+    // ---- Process #1: Create work session from Main, plan, approve, split, assign distinct workers, run T1, crash mid-T2 ----
+    let createdSessionCode = '';
+    let createdSessionId = '';
+    let taskWorkerSawPermissionPrompt = false;
+
     const bridge1 = new FakeBridge(async (req) => {
-      if (req.input.includes('# Subtask Execution Brief:')) {
-        subtaskSawPermissionPrompt = Boolean(req.onAskPermission);
-        executedSubtaskPrompts.push(req.input);
+      if (req.input.includes('# Task Execution Brief:')) {
+        taskWorkerSawPermissionPrompt = Boolean(req.onAskPermission);
+        executedTaskPrompts.push(req.input);
         return {
-          text: '## Summary\nBuilt checkpoint store cleanly.\n\nARTIFACTS: src/checkpoint.ts',
+          text: '## Summary\nBuilt checkpoint store cleanly.\n\n## Artifacts\n- src/checkpoint.ts',
         };
       }
 
-      // Simulate Orchestrator agent using its plugin tools in turn 1
       const tools = req.extraTools ?? [];
       const byName = new Map(tools.map((t) => [t.name, t]));
       const ac = new AbortController();
-      const ctx = { runId: 'r_orch_1', sessionId: req.sessionId, signal: ac.signal };
+      const ctx = { runId: 'r_ws_1', sessionId: req.sessionId, signal: ac.signal };
 
-      const created = JSON.parse(
-        (
-          await byName.get('orch_create_task')!.execute(
-            {
-              title: 'Add Breakpoint Resume',
-              problem: 'Persist checkpoints so tasks survive restarts.',
-              confirmedIntent: 'Support full breakpoint resume across process exits',
-              criterion: 'S1 does not re-run after restart and S2 completes with handoff',
-            },
-            ctx,
-          )
-        ).content,
-      ) as { task: { code: string; id: string } };
-      createdTaskCode = created.task.code;
+      // Turn 1 (Main): create the orchestrator-style WorkSession
+      if (!createdSessionCode) {
+        const created = JSON.parse(
+          (
+            await byName.get('session_create')!.execute(
+              {
+                title: 'Add Breakpoint Resume',
+                goal: 'Persist checkpoints so work sessions survive restarts.',
+                style: 'orchestrator',
+                useWorktree: false,
+              },
+              ctx,
+            )
+          ).content,
+        ) as { id: string; code: string };
+        createdSessionId = created.id;
+        createdSessionCode = created.code;
+        return { text: `已创建工作会话 ${createdSessionCode}。` };
+      }
 
-      await byName.get('todo_set_tree')!.execute(
-        {
-          taskRef: createdTaskCode,
-          nodes: [
-            {
-              id: '1',
-              title: 'Phase 1: Persistence',
-              status: 'completed',
-              ownerSubtaskKey: 'S1',
-              children: [{ id: '1.1', title: 'Add checkpoint table', status: 'completed' }],
-            },
-            {
-              id: '2',
-              title: 'Phase 2: Resume engine',
-              status: 'in_progress',
-              ownerSubtaskKey: 'S2',
-            },
-          ],
-        },
-        ctx,
-      );
-
-      const savedPlan = await byName.get('orch_save_plan')!.execute(
-        { taskRef: createdTaskCode, markdown: SAMPLE_PLAN },
+      // Turn 2 (WorkSession): plan -> approve -> split -> assign workers -> run T1 -> save checkpoint
+      const savedPlan = await byName.get('session_save_plan')!.execute(
+        { sessionRef: createdSessionCode, markdown: SAMPLE_PLAN },
         ctx,
       );
       expect(savedPlan.isError).toBe(false);
 
-      const approved = await byName.get('orch_approve_plan')!.execute(
-        { taskRef: createdTaskCode },
+      const approved = await byName.get('session_approve_plan')!.execute(
+        { sessionRef: createdSessionCode },
         ctx,
       );
       expect(approved.isError).toBe(false);
 
-      const avail = JSON.parse((await byName.get('orch_list_available_agents')!.execute({}, ctx)).content) as {
-        providers: Array<{ id: string }>;
-      };
+      const avail = JSON.parse(
+        (await byName.get('orch_discover_agents')!.execute({}, ctx)).content,
+      ) as { providers: Array<{ id: string }> };
       expect(avail.providers.map((p) => p.id)).toContain('openai');
 
-      const splitRes = await byName.get('orch_set_subtasks')!.execute(
+      const splitRes = await byName.get('session_split_tasks')!.execute(
         {
-          taskRef: createdTaskCode,
-          subtasks: [
+          sessionRef: createdSessionCode,
+          tasks: [
             {
-              key: 'S1',
+              key: 'T1',
               title: 'Build checkpoint store',
               objective: 'Implement SQLite checkpoint table',
               acceptance: 'Checkpoints persist cleanly',
               dependsOn: [],
-              agentSpec: 'native:openai@gpt-4o',
             },
             {
-              key: 'S2',
+              key: 'T2',
               title: 'Wire resume logic',
               objective: 'Load checkpoint and continue remaining work',
-              acceptance: 'Resume skips S1 and completes S2',
-              dependsOn: ['S1'],
+              acceptance: 'Resume skips T1 and completes T2',
+              dependsOn: ['T1'],
             },
           ],
         },
@@ -188,35 +196,54 @@ describe('Slice 3: Orchestrator mode, full lifecycle & cross-restart breakpoint 
       );
       expect(splitRes.isError).toBe(false);
 
-      // Reassign S2 to pi:openai@gpt-4o-mini explicitly
-      const assigned = await byName.get('orch_assign_worker')!.execute(
-        { taskRef: createdTaskCode, subtaskKey: 'S2', agentSpec: 'pi:openai@gpt-4o-mini' },
+      // Assign distinct heterogeneous workers to T1 & T2
+      const assignedT1 = await byName.get('task_assign_worker')!.execute(
+        { sessionRef: createdSessionCode, taskRef: 'T1', spec: 'native:openai@gpt-4o' },
         ctx,
       );
-      expect(assigned.isError).toBe(false);
+      expect(assignedT1.isError).toBe(false);
 
-      // Execute ONLY S1 in Process #1
-      const runS1 = await byName.get('orch_run_subtask')!.execute(
-        { taskRef: createdTaskCode, subtaskKey: 'S1' },
+      const assignedT2 = await byName.get('task_assign_worker')!.execute(
+        { sessionRef: createdSessionCode, taskRef: 'T2', spec: 'pi:openai@gpt-4o-mini' },
         ctx,
       );
-      expect(runS1.isError).toBe(false);
+      expect(assignedT2.isError).toBe(false);
 
-      // Save an explicit checkpoint before simulated crash
-      await byName.get('orch_save_checkpoint')!.execute(
+      // Add a nested checklist child task under T2
+      const childTask = await byName.get('task_upsert')!.execute(
         {
-          taskRef: createdTaskCode,
-          stage: 'executing',
-          confirmedIntent: 'Support full breakpoint resume across process exits',
-          criterion: 'S1 does not re-run after restart and S2 completes with handoff',
-          decisions: ['Use SQLite task_checkpoints'],
-          nextAction: 'Run S2 after verifying S1 handoff',
-          contextSummary: 'S1 finished; S2 is ready to run.',
+          sessionRef: createdSessionCode,
+          parentId: 'T2',
+          title: 'Phase 2: Resume engine verification',
+          status: 'pending',
         },
         ctx,
       );
+      expect(childTask.isError).toBe(false);
 
-      return { text: `已为 ${createdTaskCode} 完成 S1，准备推进 S2。` };
+      // Execute ONLY T1 in Process #1
+      const runT1 = await byName.get('task_run')!.execute(
+        { sessionRef: createdSessionCode, taskRef: 'T1' },
+        ctx,
+      );
+      expect(runT1.isError).toBe(false);
+
+      // Save an explicit checkpoint before simulated crash
+      const savedChk = await byName.get('session_save_checkpoint')!.execute(
+        {
+          sessionRef: createdSessionCode,
+          stage: 'active',
+          confirmedIntent: 'Support full breakpoint resume across process exits',
+          criterion: 'T1 does not re-run after restart and T2 completes with handoff',
+          decisions: ['Use SQLite session_checkpoints'],
+          nextAction: 'Run T2 after verifying T1 handoff',
+          contextSummary: 'T1 finished; T2 is ready to run.',
+        },
+        ctx,
+      );
+      expect(savedChk.isError).toBe(false);
+
+      return { text: `已为 ${createdSessionCode} 完成 T1，准备推进 T2。` };
     });
 
     const app1 = createOrcApp({ dbPath, orcHome: dir, bridge: bridge1 });
@@ -232,94 +259,118 @@ describe('Slice 3: Orchestrator mode, full lifecycle & cross-restart breakpoint 
       });
       app1.agents.setDefaultHarnessKind('native');
       const domain = app1.domains.resolve('personal');
-      const orchSession = app1.chat.getOrCreateOrchestratorSession(domain, dir);
+      const mainSession = app1.chat.getOrCreateMainSession(domain, dir);
 
+      // Turn 1 on Main creates the WorkSession
       await app1.chat.sendMessage({
-        sessionId: orchSession.id,
-        agentMode: 'orchestrator',
+        sessionId: mainSession.id,
+        agentMode: 'main',
         input: '帮我给 orc 加上断点续作能力',
+      });
+      expect(createdSessionCode).toBe('S-1');
+
+      // Turn 2 inside WorkSession executes lifecycle up through T1
+      const ws = app1.workSessions.getWorkSession(createdSessionCode);
+      await app1.chat.sendMessage({
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        agentMode: 'work_session',
+        input: '规划、拆分并先执行 T1',
         onAskPermission: async () => 'allow_once',
       });
-      expect(subtaskSawPermissionPrompt).toBe(true);
+      expect(taskWorkerSawPermissionPrompt).toBe(true);
 
-      // Simulate an abrupt process crash while S2 was marked 'running'
-      const task = app1.planner.getTask(createdTaskCode);
-      const s2 = app1.store.getSubtaskByKey(task.id, 'S2')!;
-      app1.store.updateSubtask(s2.id, { status: 'running' });
-      app1.store.updateTask(task.id, { status: 'running' });
-      app1.chat.bindSessionTask(orchSession.id, task.id);
+      // Simulate an abrupt process crash while T2 was marked 'in_progress' under a dead-PID lease
+      const t2 = app1.store.getSessionTaskByKey('work_session', ws.id, 'T2')!;
+      app1.store.updateSessionTask(t2.id, { status: 'in_progress' });
+      app1.store.updateWorkSession(ws.id, { status: 'active' });
+      app1.store.acquireWorkSessionLease(ws.id, 99_999_999, 'crashed_inst_1');
     } finally {
       await app1.close();
     }
 
-    expect(executedSubtaskPrompts).toHaveLength(1);
-    expect(executedSubtaskPrompts[0]).toContain('/ S1');
+    expect(executedTaskPrompts).toHaveLength(1);
+    expect(executedTaskPrompts[0]).toContain('· T1 —');
 
-    // ---- Process #2: Reopen DB from disk, verify auto-injected resume context & execute remaining DAG ----
-    let seenSystemPromptInProcess2 = '';
+    // ---- Process #2: Reopen DB from disk, recover crashed task/session, verify resume snapshot & execute remaining DAG ----
+    let seenResumePromptInProcess2 = '';
     const bridge2 = new FakeBridge(async (req) => {
-      if (req.input.includes('# Subtask Execution Brief:')) {
-        executedSubtaskPrompts.push(req.input);
+      if (req.input.includes('# Task Execution Brief:')) {
+        executedTaskPrompts.push(req.input);
         return {
-          text: '## Summary\nWired resume handler using S1 checkpoint store.\n\nARTIFACTS: src/resume.ts',
+          text: '## Summary\nWired resume handler using T1 checkpoint store.\n\n## Artifacts\n- src/resume.ts',
         };
       }
 
-      seenSystemPromptInProcess2 = req.systemPrompt ?? '';
+      seenResumePromptInProcess2 = `${req.systemPrompt ?? ''}\n${req.input}`;
       const tools = req.extraTools ?? [];
       const byName = new Map(tools.map((t) => [t.name, t]));
       const ac = new AbortController();
-      const ctx = { runId: 'r_orch_2', sessionId: req.sessionId, signal: ac.signal };
+      const ctx = { runId: 'r_ws_2', sessionId: req.sessionId, signal: ac.signal };
 
-      // Recover crashed S2 and inspect resume snapshot
-      const resumeRes = JSON.parse(
-        (await byName.get('orch_resume_task')!.execute({ taskRef: createdTaskCode }, ctx)).content,
-      ) as {
-        recoveredSubtaskKeys: string[];
-        completedSubtasks: string[];
-        remainingSubtasks: Array<{ key: string }>;
-      };
-      expect(resumeRes.recoveredSubtaskKeys).toEqual(['S2']);
-      expect(resumeRes.completedSubtasks).toEqual(['S1']);
-      expect(resumeRes.remainingSubtasks.map((s) => s.key)).toEqual(['S2']);
-
-      // Run remaining DAG -> must skip S1 and run ONLY S2!
+      // Run remaining DAG -> must skip T1 and run ONLY T2!
       const runRes = JSON.parse(
-        (await byName.get('orch_run_task')!.execute({ taskRef: createdTaskCode }, ctx)).content,
-      ) as { ok: boolean; status: string };
-      expect(runRes.ok).toBe(true);
-      expect(runRes.status).toBe('completed');
+        (await byName.get('task_run')!.execute({ sessionRef: createdSessionCode }, ctx)).content,
+      ) as { sessionStatus: string; failedKeys: string[] };
+      expect(runRes.failedKeys).toEqual([]);
+      expect(runRes.sessionStatus).toBe('waiting');
 
-      return { text: `已从断点续作并完成 ${createdTaskCode}。` };
+      // Complete the WorkSession cleanly
+      const doneRes = await byName.get('session_complete')!.execute(
+        {
+          sessionRef: createdSessionCode,
+          verificationSummary: 'T1 skipped and T2 completed with handoff.',
+        },
+        ctx,
+      );
+      expect(doneRes.isError).toBe(false);
+
+      return { text: `已从断点续作并完成 ${createdSessionCode}。` };
     });
 
     const app2 = createOrcApp({ dbPath, orcHome: dir, bridge: bridge2 });
     try {
-      const domain = app2.domains.resolve('personal');
-      const orchSession = app2.chat.getOrCreateOrchestratorSession(domain, dir);
-      expect(orchSession.taskId).toBeDefined();
+      // Recover stale in-flight WorkSession and crashed in_progress T2 on restart
+      const recovery = app2.recoverStaleRuns();
+      expect(recovery.recoveredWorkSessionIds).toContain(createdSessionId);
+      expect(recovery.recoveredTaskCount).toBe(1);
+      expect(app2.store.getSessionTaskByKey('work_session', createdSessionId, 'T2')?.status).toBe(
+        'pending',
+      );
+      expect(app2.workSessions.getWorkSession(createdSessionCode).status).toBe('paused');
 
-      await app2.chat.sendMessage({
-        sessionId: orchSession.id,
-        agentMode: 'orchestrator',
-        input: '继续之前的任务',
+      // Dispatch breakpoint resume via WorkSessionRunner
+      const { snapshot, handle } = app2.workSessionRunner.dispatchResume({
+        sessionRef: createdSessionCode,
+        userNote: '继续之前的任务',
+        emitHandoff: false,
       });
+      expect(snapshot.completedTasks.map((t) => t.key)).toEqual(['T1']);
+      expect(snapshot.remainingTasks.some((t) => t.key === 'T2')).toBe(true);
 
-      // Verify resume prompt was auto-injected into Orchestrator's system prompt
-      expect(seenSystemPromptInProcess2).toContain('Breakpoint Resume Snapshot');
-      expect(seenSystemPromptInProcess2).toContain('Run S2 after verifying S1 handoff');
-      expect(seenSystemPromptInProcess2).toContain('Phase 2: Resume engine [S2]');
+      const finished = await handle.promise;
+      expect(finished.outcome).toBe('completed');
 
-      // Verify S1 was NOT re-executed, ONLY S2 ran in Process #2, and S2 got S1's handoff!
-      expect(executedSubtaskPrompts).toHaveLength(2);
-      expect(executedSubtaskPrompts[1]).toContain('/ S2');
-      expect(executedSubtaskPrompts[1]).toContain('Built checkpoint store cleanly.');
-      expect(executedSubtaskPrompts[1]).toContain('src/checkpoint.ts');
+      // Verify breakpoint resume snapshot was injected into Process #2's WorkSession turn
+      expect(seenResumePromptInProcess2).toContain('Breakpoint Resume Snapshot');
+      expect(seenResumePromptInProcess2).toContain(
+        'Support full breakpoint resume across process exits',
+      );
+      expect(seenResumePromptInProcess2).toContain('Built checkpoint store cleanly.');
+      expect(seenResumePromptInProcess2).toContain('src/checkpoint.ts');
+      expect(seenResumePromptInProcess2).toContain('Phase 2: Resume engine verification');
 
-      const finalTask = app2.planner.getTask(createdTaskCode);
-      expect(finalTask.status).toBe('completed');
-      const finalChk = app2.checkpoints.getLatest(createdTaskCode);
-      expect(finalChk?.stage).toBe('completed');
+      // Verify T1 was NOT re-executed, ONLY T2 ran in Process #2, and T2 got T1's handoff!
+      expect(executedTaskPrompts).toHaveLength(2);
+      expect(executedTaskPrompts[1]).toContain('· T2 —');
+      expect(executedTaskPrompts[1]).toContain('Built checkpoint store cleanly.');
+      expect(executedTaskPrompts[1]).toContain('src/checkpoint.ts');
+
+      const finalSession = app2.workSessions.getWorkSession(createdSessionCode);
+      expect(finalSession.status).toBe('done');
+      const finalChk = app2.checkpoints.getLatest(createdSessionCode);
+      expect(finalChk).toBeDefined();
     } finally {
       await app2.close();
     }

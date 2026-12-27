@@ -96,7 +96,7 @@ export interface RoleDelegationRecord {
   readonly id: string;
   readonly domainId: string;
   readonly parentSessionId?: string;
-  readonly taskId?: string;
+  readonly workSessionId?: string;
   readonly roleId: RoleId;
   readonly mode: RoleDelegationMode;
   readonly prompt: string;

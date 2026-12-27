@@ -1,0 +1,730 @@
+import type { HarnessEvent } from 'harnix';
+import type {
+  AgentExecutionPort,
+  InteractivePermissionPrompt,
+} from '../adapters/harnix/bridge.js';
+import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { parseAndValidatePlan } from '../domain/plan-parser.js';
+import {
+  canTransitionWorkSession,
+  DEFAULT_UI_PREFERENCES,
+  DEFAULT_WORK_SESSION_POLICY,
+  evaluateWorkSessionTransition,
+  extractSuggestedSessionTitle,
+  formatWorkSessionPolicyCompact,
+  getAllowedNextWorkSessionStatuses,
+  getWorkSessionLaunchPreset,
+  isAbortError,
+  normalizePermissionMode,
+  normalizeSessionStyle,
+  resolvePresetLaunchConfig,
+  resolveWorkSessionPolicy,
+  resolveWorkSessionQueryFromList,
+  searchWorkSessionCandidates,
+  type AgentBinding,
+  type PermissionMode,
+  type ReasoningEffort,
+  type SessionArchiveFilter,
+  type SessionPlan,
+  type SessionStyle,
+  type UiPreferences,
+  type WorkSession,
+  type WorkSessionPolicy,
+  type WorkSessionPolicyPatch,
+  type WorkSessionPreset,
+  type WorkSessionQueryResolution,
+  type WorkSessionSearchMatch,
+  type WorkSessionStatus,
+  type WorkSessionTransitionActor,
+  type WorkSessionTransitionContext,
+  type WorkSessionTransitionRecord,
+} from '../domain/types.js';
+import type { ChatService } from './chat-service.js';
+import type { DomainService } from './domain-service.js';
+
+const UI_PREFERENCES_KEY = 'ui_preferences';
+
+const PLAN_SYSTEM_PROMPT = `You are the Lead Solution Architect inside orc (a multi-agent orchestration workbench).
+Your job is to analyze a concrete engineering or workflow problem and produce an actionable, structured Markdown plan.
+
+STRICT OUTPUT REQUIREMENT:
+Your Markdown plan MUST contain these exact 4 level-2 headings, each with substantive, concrete content:
+## 问题分析
+(Root cause, context, constraints, and key assumptions)
+
+## 实施步骤
+(Numbered, concrete, actionable steps that can be tracked or split into tasks)
+
+## 风险与应对
+(Key technical or execution risks with concrete mitigations and rollback approach)
+
+## 验收标准
+(Concrete, checkable criteria and commands/outputs to verify completion)
+
+Do not skip any of the 4 sections. Keep the plan crisp, concrete, and ready for execution.`;
+
+export interface CreateWorkSessionOptions {
+  readonly domainSlug?: string;
+  readonly title?: string;
+  readonly goal: string;
+  readonly cwd?: string;
+  readonly useWorktree?: boolean;
+  readonly preset?: WorkSessionPreset;
+  readonly style?: SessionStyle;
+  readonly policy?: WorkSessionPolicyPatch;
+  readonly permissionMode?: PermissionMode;
+  readonly autoCreated?: boolean;
+  readonly routeReason?: string;
+  readonly originSessionId?: string;
+  readonly binding?: AgentBinding;
+}
+
+export interface TransitionWorkSessionOptions {
+  readonly reason?: string;
+  readonly actor?: WorkSessionTransitionActor;
+  readonly verificationSummary?: string;
+}
+
+export interface UpdateWorkSessionPolicyOptions {
+  readonly reason?: string;
+  readonly actor?: WorkSessionTransitionActor;
+}
+
+export interface CompleteWorkSessionOptions {
+  readonly verificationSummary?: string;
+  readonly reason?: string;
+  readonly actor?: WorkSessionTransitionActor;
+}
+
+export interface GenerateSessionPlanOptions {
+  readonly overrideBinding?: AgentBinding;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly signal?: AbortSignal;
+  readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
+  readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+/**
+ * Layer 2 (`WorkSession`) domain service: lifecycle CRUD, `S-n` numbering & fuzzy lookup
+ * (compatible with legacy `P-1..P-34`), 7-state transition validation, 4-section plans,
+ * archiving, and Main-to-WorkSession promotion.
+ */
+export class WorkSessionService {
+  constructor(
+    private readonly store: SqliteStore,
+    private readonly domains: DomainService,
+    private readonly chat: ChatService,
+    _bridge?: AgentExecutionPort,
+  ) {}
+
+  private resolveDefaultPermissionMode(): PermissionMode {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return normalizePermissionMode(raw?.permissionMode) ?? DEFAULT_UI_PREFERENCES.permissionMode;
+  }
+
+  private resolveDefaultSessionStyle(): SessionStyle {
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return normalizeSessionStyle(raw?.defaultSessionStyle) ?? DEFAULT_UI_PREFERENCES.defaultSessionStyle;
+  }
+
+  resolvePermissionMode(sessionRef: string, override?: PermissionMode): PermissionMode {
+    if (override) return override;
+    const ws = this.getWorkSession(sessionRef);
+    return ws.permissionMode ?? this.resolveDefaultPermissionMode();
+  }
+
+  setPermissionMode(sessionRef: string, permissionMode: PermissionMode): WorkSession {
+    const ws = this.getWorkSession(sessionRef);
+    if (ws.permissionMode === permissionMode) return ws;
+    return this.store.updateWorkSession(ws.id, { permissionMode });
+  }
+
+  createWorkSession(options: CreateWorkSessionOptions): WorkSession {
+    const domain = this.domains.resolve(options.domainSlug);
+    const cwd = this.domains.resolveCwd(domain, options.cwd);
+    const defaultStyle = options.style ?? this.resolveDefaultSessionStyle();
+
+    const presetResolved = options.preset
+      ? resolvePresetLaunchConfig(options.preset, {
+          style: defaultStyle,
+          ...(options.policy ? { policy: options.policy } : {}),
+          ...(options.routeReason ? { routeReason: options.routeReason } : {}),
+        })
+      : undefined;
+
+    const basePolicy: WorkSessionPolicy = presetResolved
+      ? resolveWorkSessionPolicy({ style: defaultStyle }, presetResolved.policy)
+      : resolveWorkSessionPolicy(
+          { ...DEFAULT_WORK_SESSION_POLICY, style: defaultStyle },
+          options.policy,
+        );
+
+    const finalPolicy: WorkSessionPolicy =
+      options.useWorktree === false ? { ...basePolicy, noWorktree: true } : basePolicy;
+
+    const title =
+      options.title?.replace(/\s+/gu, ' ').trim() ||
+      extractSuggestedSessionTitle(options.goal);
+    const routeReason = presetResolved?.routeReason ?? options.routeReason;
+    const permissionMode =
+      options.permissionMode ?? options.binding?.permissionMode ?? this.resolveDefaultPermissionMode();
+
+    return this.store.createWorkSession({
+      domainId: domain.id,
+      title,
+      goal: options.goal.trim(),
+      cwd,
+      status: 'active',
+      policy: finalPolicy,
+      permissionMode,
+      ...(options.autoCreated !== undefined ? { autoCreated: options.autoCreated } : {}),
+      ...(routeReason ? { routeReason } : {}),
+      ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
+      ...(options.binding ? { binding: options.binding } : {}),
+    });
+  }
+
+  promoteMainToWorkSession(
+    mainSessionId: string,
+    options?: {
+      readonly title?: string;
+      readonly goal?: string;
+      readonly cwd?: string;
+      readonly preset?: WorkSessionPreset;
+      readonly style?: SessionStyle;
+      readonly policy?: WorkSessionPolicyPatch;
+      readonly permissionMode?: PermissionMode;
+      readonly routeReason?: string;
+      readonly binding?: AgentBinding;
+      readonly useWorktree?: boolean;
+    },
+  ): WorkSession {
+    const session = this.chat.getSession(mainSessionId);
+    const domain = this.store.getDomainById(session.domainId);
+    if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
+
+    const transcript = this.chat.buildPromotionGoalSummary(session.id);
+    const goal = options?.goal?.trim() || transcript || session.title;
+    const title =
+      options?.title?.trim() || extractSuggestedSessionTitle(goal) || 'Promoted Session';
+
+    return this.createWorkSession({
+      domainSlug: domain.slug,
+      title,
+      goal,
+      cwd: options?.cwd ?? session.cwd,
+      ...(options?.preset ? { preset: options.preset } : {}),
+      ...(options?.style ? { style: options.style } : {}),
+      ...(options?.policy ? { policy: options.policy } : {}),
+      ...(options?.permissionMode
+        ? { permissionMode: options.permissionMode }
+        : session.binding?.permissionMode
+          ? { permissionMode: session.binding.permissionMode }
+          : {}),
+      ...(options?.routeReason ? { routeReason: options.routeReason } : {}),
+      originSessionId: session.id,
+      ...(options?.binding
+        ? { binding: options.binding }
+        : session.binding
+          ? { binding: session.binding }
+          : {}),
+      ...(options?.useWorktree !== undefined ? { useWorktree: options.useWorktree } : {}),
+    });
+  }
+
+  buildTransitionContext(
+    workSessionId: string,
+    extra?: Partial<WorkSessionTransitionContext>,
+  ): WorkSessionTransitionContext {
+    const plan = this.store.getSessionPlan(workSessionId);
+    return {
+      hasApprovedPlan: plan?.status === 'approved',
+      hasPendingDraftPlan: plan?.status === 'draft',
+      ...(extra ?? {}),
+    };
+  }
+
+  getAllowedNextStatuses(sessionRef: string): readonly WorkSessionStatus[] {
+    const ws = this.getWorkSession(sessionRef);
+    return getAllowedNextWorkSessionStatuses(ws, this.buildTransitionContext(ws.id));
+  }
+
+  listTransitions(sessionRef: string, limit = 50): WorkSessionTransitionRecord[] {
+    const ws = this.getWorkSession(sessionRef);
+    return this.store.listWorkSessionTransitions(ws.id, limit);
+  }
+
+  transitionWorkSession(
+    sessionRef: string,
+    toStatus: WorkSessionStatus,
+    options: TransitionWorkSessionOptions = {},
+  ): { readonly session: WorkSession; readonly transitions: readonly WorkSessionTransitionRecord[] } {
+    const ws = this.getWorkSession(sessionRef);
+    const verificationSummary = options.verificationSummary?.trim();
+    const actor = options.actor ?? 'system';
+    const effectiveSummary = verificationSummary || ws.verificationSummary;
+    const ctx = this.buildTransitionContext(ws.id, {
+      ...(effectiveSummary ? { verificationSummary: effectiveSummary } : {}),
+      actor,
+    });
+
+    const evalRes = evaluateWorkSessionTransition(ws, toStatus, ctx);
+    if (!evalRes.allowed) {
+      throw new Error(
+        `Cannot transition work session '${ws.code}' from '${ws.status}' to '${toStatus}': ${evalRes.reason}`,
+      );
+    }
+
+    if (ws.status === toStatus) {
+      const updated =
+        verificationSummary && verificationSummary !== ws.verificationSummary
+          ? this.store.updateWorkSession(ws.id, { verificationSummary })
+          : ws;
+      return { session: updated, transitions: [] };
+    }
+
+    const updated = this.store.updateWorkSession(ws.id, {
+      status: toStatus,
+      ...(verificationSummary ? { verificationSummary } : {}),
+    });
+    const rec = this.store.recordWorkSessionTransition({
+      workSessionId: ws.id,
+      fromStatus: ws.status,
+      toStatus,
+      ...(options.reason ? { reason: options.reason } : {}),
+      actor,
+    });
+    return { session: updated, transitions: [rec] };
+  }
+
+  updateWorkSessionPolicy(
+    sessionRef: string,
+    patch: WorkSessionPolicyPatch,
+    options: UpdateWorkSessionPolicyOptions = {},
+  ): WorkSession {
+    const ws = this.getWorkSession(sessionRef);
+    const presetSpec = patch.preset ? getWorkSessionLaunchPreset(patch.preset) : undefined;
+    const basePolicy = presetSpec ? { ...ws.policy, ...presetSpec.policy } : ws.policy;
+    const nextPolicy = resolveWorkSessionPolicy(basePolicy, patch);
+
+    const updated = this.store.updateWorkSession(ws.id, {
+      policy: nextPolicy,
+      ...(options.reason?.trim() ? { routeReason: options.reason.trim() } : {}),
+    });
+
+    this.store.recordWorkSessionTransition({
+      workSessionId: ws.id,
+      fromStatus: ws.status,
+      toStatus: updated.status,
+      reason:
+        options.reason?.trim() ||
+        `Policy updated: ${formatWorkSessionPolicyCompact(nextPolicy)}`,
+      actor: options.actor ?? 'system',
+    });
+
+    return updated;
+  }
+
+  completeWorkSession(sessionRef: string, options: CompleteWorkSessionOptions = {}): WorkSession {
+    return this.transitionWorkSession(sessionRef, 'done', {
+      ...(options.verificationSummary ? { verificationSummary: options.verificationSummary } : {}),
+      reason: options.reason ?? 'Work session verified and completed',
+      actor: options.actor ?? 'system',
+    }).session;
+  }
+
+  getWorkSession(ref: string): WorkSession {
+    const ws = this.store.getWorkSessionByRef(ref);
+    if (!ws) throw new Error(`Work session '${ref}' not found`);
+    return ws;
+  }
+
+  getWorkSessionOptional(ref: string): WorkSession | undefined {
+    return this.store.getWorkSessionByRef(ref);
+  }
+
+  listWorkSessions(
+    domainSlug?: string,
+    allDomains = false,
+    options?: { readonly archived?: SessionArchiveFilter },
+  ): WorkSession[] {
+    const filterOpts = options?.archived ? { archived: options.archived } : undefined;
+    if (allDomains) return this.store.listWorkSessions(undefined, filterOpts);
+    const domain = this.domains.resolve(domainSlug);
+    return this.store.listWorkSessions(domain.id, filterOpts);
+  }
+
+  listArchivedWorkSessions(domainSlug?: string, allDomains = false): WorkSession[] {
+    return this.listWorkSessions(domainSlug, allDomains, { archived: 'only' });
+  }
+
+  searchWorkSessions(
+    query: string,
+    options?: {
+      readonly domainSlug?: string;
+      readonly allDomains?: boolean;
+      readonly archived?: SessionArchiveFilter;
+    },
+  ): WorkSessionSearchMatch<WorkSession>[] {
+    const sessions = this.listWorkSessions(
+      options?.domainSlug,
+      Boolean(options?.allDomains),
+      options?.archived ? { archived: options.archived } : undefined,
+    );
+    return searchWorkSessionCandidates(sessions, query);
+  }
+
+  resolveWorkSessionQuery(
+    query: string,
+    options?: {
+      readonly domainSlug?: string;
+      readonly allDomains?: boolean;
+      readonly archived?: SessionArchiveFilter;
+    },
+  ): WorkSessionQueryResolution {
+    const trimmed = query.trim();
+    if (!trimmed) return { kind: 'none', query: trimmed };
+    const archived = options?.archived ?? 'exclude';
+    const exact = this.store.getWorkSessionByRef(trimmed);
+    if (exact) {
+      const allowed =
+        archived === 'all' ||
+        (archived === 'only' ? Boolean(exact.archivedAt) : !exact.archivedAt);
+      if (allowed) return { kind: 'exact', session: exact };
+    }
+    const sessions = this.listWorkSessions(options?.domainSlug, Boolean(options?.allDomains), {
+      archived,
+    });
+    return resolveWorkSessionQueryFromList(sessions, trimmed);
+  }
+
+  resolveWorkSessionOrThrow(
+    query: string,
+    options?: {
+      readonly domainSlug?: string;
+      readonly allDomains?: boolean;
+      readonly archived?: SessionArchiveFilter;
+    },
+  ): WorkSession {
+    const resolved = this.resolveWorkSessionQuery(query, options);
+    if (resolved.kind === 'exact' || resolved.kind === 'unique') {
+      return resolved.session;
+    }
+    if (resolved.kind === 'ambiguous') {
+      const preview = resolved.matches
+        .slice(0, 6)
+        .map((m) => `${m.item.code} (${m.item.title})`)
+        .join(', ');
+      throw new Error(
+        `Multiple work sessions match '${resolved.query}': ${preview}. Specify a session code or a more specific query.`,
+      );
+    }
+    throw new Error(`Work session '${query}' not found`);
+  }
+
+  archiveWorkSession(
+    sessionRef: string,
+    options?: { readonly reason?: string; readonly actor?: WorkSessionTransitionActor },
+  ): WorkSession {
+    const ws = this.getWorkSession(sessionRef);
+    if (ws.archivedAt) return ws;
+    const archivedAt = new Date().toISOString();
+    const updated = this.store.updateWorkSession(ws.id, { archivedAt });
+    this.store.recordWorkSessionTransition({
+      workSessionId: ws.id,
+      fromStatus: ws.status,
+      toStatus: updated.status,
+      reason: options?.reason?.trim() ? `Archived: ${options.reason.trim()}` : 'Archived session',
+      actor: options?.actor ?? 'user',
+    });
+    return updated;
+  }
+
+  unarchiveWorkSession(
+    sessionRef: string,
+    options?: { readonly reason?: string; readonly actor?: WorkSessionTransitionActor },
+  ): WorkSession {
+    const ws = this.getWorkSession(sessionRef);
+    if (!ws.archivedAt) return ws;
+    const updated = this.store.updateWorkSession(ws.id, { archivedAt: null });
+    this.store.recordWorkSessionTransition({
+      workSessionId: ws.id,
+      fromStatus: ws.status,
+      toStatus: updated.status,
+      reason: options?.reason?.trim() || 'Unarchived session',
+      actor: options?.actor ?? 'user',
+    });
+    return updated;
+  }
+
+  renameWorkSession(sessionRef: string, newTitle: string): WorkSession {
+    const clean = newTitle.trim();
+    if (!clean) throw new Error('New session title cannot be empty.');
+    const ws = this.getWorkSession(sessionRef);
+    const updated = this.store.updateWorkSession(ws.id, { title: clean });
+    if (this.store.getSession(ws.transcriptSessionId)) {
+      this.store.updateSession(ws.transcriptSessionId, {
+        title: `[${updated.code}] ${clean}`,
+      });
+    }
+    return updated;
+  }
+
+  cancelWorkSession(
+    sessionRef: string,
+    options?: { readonly reason?: string; readonly actor?: WorkSessionTransitionActor },
+  ): WorkSession {
+    const ws = this.getWorkSession(sessionRef);
+    if (ws.status === 'cancelled') return ws;
+    if (ws.status === 'done') {
+      throw new Error(
+        `Work session '${ws.code}' is already done. Archive it instead via '$session archive ${ws.code}'.`,
+      );
+    }
+    return this.transitionWorkSession(ws.id, 'cancelled', {
+      reason: options?.reason?.trim() || 'Cancelled by user',
+      actor: options?.actor ?? 'user',
+    }).session;
+  }
+
+  deleteWorkSession(sessionRef: string): {
+    readonly session: WorkSession;
+    readonly ownedSessionIds: readonly string[];
+  } {
+    const ws = this.getWorkSession(sessionRef);
+    if (!ws.archivedAt) {
+      throw new Error(
+        `Cannot delete unarchived session '${ws.code}'. Archive it first (e.g. '$session archive ${ws.code}' or 'orc session archive ${ws.code}'), then delete it from the Archive tab.`,
+      );
+    }
+    const res = this.store.deleteWorkSession(ws.id);
+    if (!res.deleted) throw new Error(`Work session '${sessionRef}' not found`);
+    return {
+      session: ws,
+      ownedSessionIds: res.ownedSessionIds,
+    };
+  }
+
+  pruneClosedWorkSessions(options?: {
+    readonly domainSlug?: string;
+    readonly includeFailed?: boolean;
+    readonly skipSessionIds?: ReadonlySet<string>;
+  }): readonly { readonly session: WorkSession; readonly ownedSessionIds: readonly string[] }[] {
+    const sessions = this.listWorkSessions(options?.domainSlug, false, { archived: 'only' });
+    const targets = sessions.filter((s) => {
+      if (options?.skipSessionIds?.has(s.id)) return false;
+      if (s.status === 'done' || s.status === 'cancelled') return true;
+      return Boolean(options?.includeFailed && s.status === 'failed');
+    });
+    const removed: Array<{ readonly session: WorkSession; readonly ownedSessionIds: readonly string[] }> = [];
+    for (const session of targets) {
+      const res = this.store.deleteWorkSession(session.id);
+      if (res.deleted) {
+        removed.push({ session, ownedSessionIds: res.ownedSessionIds });
+      }
+    }
+    return removed;
+  }
+
+  getActivePlan(sessionRef: string): SessionPlan | undefined {
+    const ws = this.getWorkSession(sessionRef);
+    return this.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined);
+  }
+
+  listPlans(sessionRef: string): SessionPlan[] {
+    const ws = this.getWorkSession(sessionRef);
+    return this.store.listSessionPlans(ws.id);
+  }
+
+  async generatePlan(
+    sessionRef: string,
+    options: GenerateSessionPlanOptions = {},
+  ): Promise<{ readonly session: WorkSession; readonly plan: SessionPlan; readonly warnings: readonly string[] }> {
+    const ws = this.getWorkSession(sessionRef);
+    if (!canTransitionWorkSession(ws.status, 'active')) {
+      throw new Error(`Cannot plan work session '${ws.code}' from status '${ws.status}'.`);
+    }
+    if (ws.status !== 'active') {
+      this.transitionWorkSession(ws.id, 'active', {
+        reason: 'Generating structured 4-section plan',
+        actor: 'agent',
+      });
+    }
+
+    const prompt = [
+      `Work Session: ${ws.code} — ${ws.title}`,
+      `Working Directory: ${ws.cwd}`,
+      '',
+      'Goal:',
+      ws.goal,
+      '',
+      'Please produce the structured 4-section Markdown implementation plan now.',
+    ].join('\n');
+
+    return this.runPlanningTurn(ws, prompt, options);
+  }
+
+  async revisePlan(
+    sessionRef: string,
+    feedback: string,
+    options: GenerateSessionPlanOptions = {},
+  ): Promise<{ readonly session: WorkSession; readonly plan: SessionPlan; readonly warnings: readonly string[] }> {
+    const ws = this.getWorkSession(sessionRef);
+    const currentPlan = this.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined);
+    if (!currentPlan) {
+      throw new Error(
+        `Work session '${ws.code}' has no existing plan to revise. Generate a plan first.`,
+      );
+    }
+
+    if (ws.status !== 'active') {
+      this.transitionWorkSession(ws.id, 'active', {
+        reason: `Revising Plan v${currentPlan.version}`,
+        actor: 'agent',
+      });
+    }
+    const prompt = [
+      `Please revise Plan v${currentPlan.version} for session ${ws.code} based on this feedback:`,
+      feedback.trim(),
+      '',
+      'Output the complete updated Markdown plan containing all 4 required sections (## 问题分析, ## 实施步骤, ## 风险与应对, ## 验收标准).',
+    ].join('\n');
+
+    return this.runPlanningTurn(ws, prompt, options);
+  }
+
+  private async runPlanningTurn(
+    ws: WorkSession,
+    prompt: string,
+    options: GenerateSessionPlanOptions,
+  ): Promise<{ readonly session: WorkSession; readonly plan: SessionPlan; readonly warnings: readonly string[] }> {
+    const warnings: string[] = [];
+    const permissionMode: PermissionMode = options.permissionMode ?? 'readonly';
+
+    try {
+      const first = await this.chat.sendMessage({
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        input: prompt,
+        ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+        permissionMode,
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        systemPromptOverride: PLAN_SYSTEM_PROMPT,
+        disableOutputMode: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+      });
+      warnings.push(...first.warnings);
+
+      let markdown = first.reply.content;
+      let parsed = parseAndValidatePlan(markdown);
+
+      if (!parsed.valid && !options.signal?.aborted) {
+        const repairPrompt = [
+          `Your previous plan is missing required section(s): ${parsed.missingSections.join(', ')}.`,
+          'Please output the complete revised Markdown plan with all 4 exact level-2 headings:',
+          '## 问题分析',
+          '## 实施步骤',
+          '## 风险与应对',
+          '## 验收标准',
+        ].join('\n');
+
+        const retry = await this.chat.sendMessage({
+          sessionId: ws.transcriptSessionId,
+          workSessionId: ws.id,
+          sessionCode: ws.code,
+          input: repairPrompt,
+          ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+          permissionMode,
+          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          systemPromptOverride: PLAN_SYSTEM_PROMPT,
+          disableOutputMode: true,
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+          ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+        });
+        warnings.push(...retry.warnings);
+        markdown = retry.reply.content;
+        parsed = parseAndValidatePlan(markdown);
+      }
+
+      if (options.signal?.aborted) {
+        const latest = this.store.getWorkSessionById(ws.id);
+        if (latest && latest.status === 'active') {
+          this.transitionWorkSession(ws.id, 'paused', {
+            reason: 'Plan generation aborted by caller',
+            actor: 'system',
+          });
+        }
+        throw new Error('Plan generation aborted by caller');
+      }
+
+      if (!parsed.valid || !parsed.sections) {
+        this.transitionWorkSession(ws.id, 'failed', {
+          reason: `Plan validation failed (missing: ${parsed.missingSections.join(', ')})`,
+          actor: 'system',
+        });
+        throw new Error(
+          `Generated plan failed validation. Missing required section(s): ${parsed.missingSections.join(', ')}`,
+        );
+      }
+
+      const plan = this.store.createSessionPlan({
+        workSessionId: ws.id,
+        markdown,
+        sections: parsed.sections,
+      });
+      this.store.updateWorkSession(ws.id, { activePlanVersion: plan.version });
+      const updated = this.transitionWorkSession(ws.id, 'waiting', {
+        reason: `Plan v${plan.version} ready for review`,
+        actor: 'agent',
+      }).session;
+      return { session: updated, plan, warnings };
+    } catch (err) {
+      const latest = this.store.getWorkSessionById(ws.id);
+      if (latest && latest.status === 'active') {
+        const targetStatus: WorkSessionStatus = isAbortError(err, options.signal) ? 'paused' : 'failed';
+        this.transitionWorkSession(ws.id, targetStatus, {
+          reason:
+            targetStatus === 'paused'
+              ? 'Plan generation cancelled by caller'
+              : err instanceof Error
+                ? err.message
+                : String(err),
+          actor: 'system',
+        });
+      }
+      throw err;
+    }
+  }
+
+  approvePlan(
+    sessionRef: string,
+    version?: number,
+  ): { readonly session: WorkSession; readonly plan: SessionPlan } {
+    const ws = this.getWorkSession(sessionRef);
+    const targetVersion = version ?? ws.activePlanVersion;
+    if (targetVersion === null) {
+      throw new Error(
+        `Work session '${ws.code}' has no plan yet. Generate a plan before approving.`,
+      );
+    }
+    const prevStatus = ws.status;
+    const plan = this.store.approveSessionPlan(ws.id, targetVersion);
+    let updated = this.getWorkSession(ws.id);
+    if (prevStatus !== 'active' && canTransitionWorkSession(prevStatus, 'active')) {
+      updated = this.store.updateWorkSession(ws.id, { status: 'active' });
+    }
+    this.store.recordWorkSessionTransition({
+      workSessionId: ws.id,
+      fromStatus: prevStatus,
+      toStatus: updated.status,
+      reason: `Approved Plan v${plan.version}`,
+      actor: 'user',
+    });
+    return { session: updated, plan };
+  }
+}

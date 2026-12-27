@@ -2,14 +2,14 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
-import { LATEST_MIGRATION_VERSION, SqliteStore } from '../src/adapters/storage/sqlite-store.js';
+import { LATEST_MIGRATION_VERSION } from '../src/adapters/storage/sqlite-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
-import { formatOutcomeLabel } from '../src/app/task-handoff-service.js';
+import { formatOutcomeLabel } from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
-import { formatTaskPresetBadge } from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -38,6 +38,144 @@ function addTestProvider(app: ReturnType<typeof createOrcApp>): void {
     apiKey: 'unit-test-key',
   });
   app.agents.setDefaultHarnessKind('native');
+}
+
+/**
+ * Seeds a genuine SQLite v9 database (with v9 lease columns, pre-v10 sage/wrapups, pre-v12 3-layer)
+ * to verify backup + lossless upgrade through v10..v12.
+ */
+function seedLegacyV9Database(
+  dbPath: string,
+  cwd: string,
+): { readonly domainId: string; readonly chatSesId: string; readonly orchSesId: string; readonly taskId: string } {
+  const db = new DatabaseSync(dbPath);
+  const now = new Date().toISOString();
+  const domainId = 'dom_v9';
+  const chatSesId = 'ses_v9_chat';
+  const orchSesId = 'ses_v9_orch';
+  const wsSesId = 'ses_v9_task';
+  const taskId = 'tsk_v9';
+  try {
+    db.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE domains (
+        id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '', default_cwd TEXT, system_prompt TEXT,
+        default_binding_json TEXT, allowed_providers_json TEXT, env_passthrough_json TEXT,
+        is_active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE providers (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, base_url TEXT NOT NULL,
+        api_key_env TEXT, secret_ref TEXT, default_model TEXT NOT NULL,
+        models_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, domain_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('chat','orchestrator','task_orchestrator','subtask')),
+        task_id TEXT, subtask_id TEXT, title TEXT NOT NULL, binding_json TEXT,
+        acp_session_id TEXT, cwd TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+        thinking TEXT, tool_calls_json TEXT, usage_json TEXT, created_at TEXT NOT NULL
+      );
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, domain_id TEXT NOT NULL, code TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL, problem TEXT NOT NULL, status TEXT NOT NULL,
+        tier TEXT NOT NULL DEFAULT 'medium', policy_json TEXT NOT NULL DEFAULT '{}',
+        auto_created INTEGER NOT NULL DEFAULT 0, route_reason TEXT, verification_summary TEXT,
+        cwd TEXT NOT NULL, origin_session_id TEXT, orchestrator_session_id TEXT NOT NULL,
+        active_plan_version INTEGER, permission_mode TEXT, archived_at TEXT,
+        owner_pid INTEGER, owner_token TEXT, heartbeat_at TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE task_plans (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, version INTEGER NOT NULL,
+        markdown TEXT NOT NULL, sections_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE subtasks (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL,
+        objective TEXT NOT NULL, acceptance TEXT NOT NULL DEFAULT '', depends_on_json TEXT NOT NULL DEFAULT '[]',
+        role_id TEXT, binding_json TEXT, status TEXT NOT NULL, session_id TEXT NOT NULL,
+        summary TEXT, artifacts_json TEXT NOT NULL DEFAULT '[]', error TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0, started_at TEXT, finished_at TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE task_todos (
+        id TEXT PRIMARY KEY, scope_type TEXT NOT NULL, scope_id TEXT NOT NULL, parent_id TEXT,
+        position INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, status TEXT NOT NULL,
+        note TEXT, owner_subtask_key TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE task_checkpoints (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, version INTEGER NOT NULL, stage TEXT NOT NULL,
+        confirmed_intent TEXT, criterion TEXT, decisions_json TEXT NOT NULL DEFAULT '[]',
+        blockers_json TEXT NOT NULL DEFAULT '[]', next_action TEXT NOT NULL DEFAULT '',
+        context_summary TEXT NOT NULL DEFAULT '', active_subtask_keys_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE task_transitions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL, from_tier TEXT NOT NULL, to_tier TEXT NOT NULL,
+        reason TEXT, actor TEXT NOT NULL DEFAULT 'system', created_at TEXT NOT NULL
+      );
+      CREATE TABLE task_handoffs (
+        id TEXT PRIMARY KEY, domain_id TEXT NOT NULL, task_id TEXT NOT NULL, origin_session_id TEXT,
+        task_status TEXT NOT NULL, outcome TEXT NOT NULL, headline TEXT NOT NULL,
+        summary_markdown TEXT NOT NULL, artifacts_json TEXT NOT NULL DEFAULT '[]',
+        follow_up_hint TEXT, quick_actions_json TEXT NOT NULL DEFAULT '[]',
+        summary_source TEXT NOT NULL, delivery_state TEXT NOT NULL DEFAULT 'pending',
+        digested_session_id TEXT, digested_message_id TEXT, duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE runs (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, task_id TEXT, subtask_id TEXT,
+        harness_kind TEXT NOT NULL, agent_ref TEXT NOT NULL, model TEXT, status TEXT NOT NULL,
+        usage_json TEXT, error TEXT, started_at TEXT NOT NULL, finished_at TEXT
+      );
+      CREATE TABLE run_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, type TEXT NOT NULL,
+        payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE role_delegations (
+        id TEXT PRIMARY KEY, domain_id TEXT NOT NULL, parent_session_id TEXT, task_id TEXT,
+        role_id TEXT NOT NULL, mode TEXT NOT NULL, prompt TEXT NOT NULL, binding_label TEXT NOT NULL,
+        status TEXT NOT NULL, result_summary TEXT, result_content TEXT, council_payload_json TEXT,
+        error TEXT, duration_ms INTEGER, owner_pid INTEGER, owner_token TEXT, heartbeat_at TEXT,
+        started_at TEXT NOT NULL, finished_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+    `);
+
+    const insMig = db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)');
+    for (let v = 1; v <= 9; v += 1) {
+      insMig.run(v, now);
+    }
+
+    db.prepare(
+      `INSERT INTO domains (id, slug, name, description, default_cwd, is_active, created_at, updated_at)
+       VALUES (?, 'personal', 'Personal', '', ?, 1, ?, ?)`,
+    ).run(domainId, cwd, now, now);
+    db.prepare(
+      `INSERT INTO sessions (id, domain_id, kind, title, cwd, created_at, updated_at)
+       VALUES (?, ?, 'chat', 'Legacy Chat', ?, ?, ?)`,
+    ).run(chatSesId, domainId, cwd, now, now);
+    db.prepare(
+      `INSERT INTO sessions (id, domain_id, kind, title, cwd, created_at, updated_at)
+       VALUES (?, ?, 'orchestrator', 'Legacy Orch', ?, ?, ?)`,
+    ).run(orchSesId, domainId, cwd, now, now);
+    db.prepare(
+      `INSERT INTO sessions (id, domain_id, kind, task_id, title, cwd, created_at, updated_at)
+       VALUES (?, ?, 'task_orchestrator', ?, 'Legacy Task', ?, ?, ?)`,
+    ).run(wsSesId, domainId, taskId, cwd, now, now);
+    db.prepare(
+      `INSERT INTO tasks (id, domain_id, code, title, problem, status, tier, policy_json, cwd, orchestrator_session_id, created_at, updated_at)
+       VALUES (?, ?, 'P-1', 'Legacy Task', 'Existing v9 task without workflow field', 'draft', 'medium', '{}', ?, ?, ?, ?)`,
+    ).run(taskId, domainId, cwd, wsSesId, now, now);
+  } finally {
+    db.close();
+  }
+  return { domainId, chatSesId, orchSesId, taskId };
 }
 
 class MemoryTerminal implements Terminal {
@@ -84,6 +222,16 @@ class MemoryTerminal implements Terminal {
   setProgress(): void {}
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error('Timed out waiting for condition in s51 test');
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
 function stripAnsi(text: string): string {
   // eslint-disable-next-line no-control-regex
   return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
@@ -96,86 +244,50 @@ afterEach(async () => {
   }
 });
 
-describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review & wrap-up tools', () => {
-  it('migrates legacy SQLite v9 database safely to v10 with backup, sage sessions & task_wrapups cascade', async () => {
+describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, review & wrap-up tools', () => {
+  it('migrates legacy SQLite v9 database safely to v12 with backup, main/work sessions & session_wrapups cascade', async () => {
     const dir = await makeTempDir('orc-s51-v9-');
     const dbPath = path.join(dir, 'orc.db');
+    const { domainId, chatSesId, orchSesId, taskId } = seedLegacyV9Database(dbPath, dir);
 
-    // Seed a database and roll back v10 artifacts to simulate a real v9 database
-    const seed = new SqliteStore({ dbPath });
-    const domain = seed.getDomainBySlug('personal')!;
-    const chatSes = seed.createSession({ domainId: domain.id, kind: 'chat', title: 'Legacy Chat', cwd: dir });
-    const orchSes = seed.createSession({ domainId: domain.id, kind: 'orchestrator', title: 'Legacy Orch', cwd: dir });
-    const legacyTask = seed.createTask({
-      domainId: domain.id,
-      domainSlug: domain.slug,
-      title: 'Legacy Task',
-      problem: 'Existing v9 task without workflow field',
-      cwd: dir,
-    });
-    seed.db.exec(`
-      PRAGMA foreign_keys = OFF;
-      DROP TABLE IF EXISTS task_wrapups;
-      CREATE TABLE sessions_v9 (
-        id TEXT PRIMARY KEY,
-        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
-        kind TEXT NOT NULL CHECK (kind IN ('chat', 'orchestrator', 'task_orchestrator', 'subtask')),
-        task_id TEXT,
-        subtask_id TEXT,
-        title TEXT NOT NULL,
-        binding_json TEXT,
-        acp_session_id TEXT,
-        cwd TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      INSERT INTO sessions_v9 SELECT * FROM sessions;
-      DROP TABLE sessions;
-      ALTER TABLE sessions_v9 RENAME TO sessions;
-      DELETE FROM schema_migrations WHERE version >= 10;
-      PRAGMA foreign_keys = ON;
-    `);
-    seed.close();
-
-    // Open with v10 -> creates backup, preserves existing rows, enables 'sage' sessions and task_wrapups
+    // Open with v12 -> creates backup, preserves existing rows, migrates to 3-layer sessions & session_wrapups
     const app = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
       const backupStat = await fs.stat(`${dbPath}.bak-v9-to-v${LATEST_MIGRATION_VERSION}`);
       expect(backupStat.size).toBeGreaterThan(0);
 
-      expect(app.store.getSession(chatSes.id)?.kind).toBe('chat');
-      expect(app.store.getSession(orchSes.id)?.kind).toBe('orchestrator');
+      expect(app.store.getSession(chatSesId)?.kind).toBe('main');
+      expect(app.store.getSession(orchSesId)?.kind).toBe('main');
 
-      const reloadedLegacy = app.store.getTaskById(legacyTask.id)!;
+      const reloadedLegacy = app.store.getWorkSessionById(taskId)!;
+      expect(reloadedLegacy.code).toBe('P-1');
       expect(reloadedLegacy.title).toBe('Legacy Task');
-      expect(reloadedLegacy.policy.workflow).toBeUndefined();
+      expect(reloadedLegacy.policy.style).toBe('orchestrator');
 
-      const sageSes = app.chat.createSageSession({ domainSlug: 'personal', cwd: dir, taskId: legacyTask.id });
-      expect(sageSes.kind).toBe('sage');
-      expect(app.chat.listSageSessions('personal').some((s) => s.id === sageSes.id)).toBe(true);
+      const mainSes = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      expect(mainSes.kind).toBe('main');
+      expect(app.chat.listMainSessions('personal').some((s) => s.id === mainSes.id)).toBe(true);
 
-      const wrapup = app.store.upsertTaskWrapup({
-        taskId: legacyTask.id,
-        domainId: domain.id,
+      const wrapup = app.store.upsertSessionWrapup({
+        workSessionId: taskId,
+        domainId,
         deliverySummary: 'Merged to main and verified.',
-        knowledgeAdded: ['SQLite v10 adds task_wrapups'],
+        knowledgeAdded: ['SQLite v12 migrates task_wrapups to session_wrapups'],
         followUps: [{ title: 'Add CLI wrapup listing', category: 'followup', priority: 'low' }],
       });
-      expect(wrapup.taskCode).toBe(legacyTask.code);
+      expect(wrapup.sessionCode).toBe(reloadedLegacy.code);
       expect(wrapup.followUps).toHaveLength(1);
 
-      // Deleting the task unlinks sage session without deleting it, and cascades task_wrapups
-      app.store.deleteTask(legacyTask.id);
-      const survivingSage = app.store.getSession(sageSes.id);
-      expect(survivingSage).toBeDefined();
-      expect(survivingSage?.taskId).toBeUndefined();
-      expect(app.store.getTaskWrapup(legacyTask.id)).toBeUndefined();
+      // Deleting the work session leaves Main sessions intact and cascades session_wrapups
+      app.store.deleteWorkSession(taskId);
+      expect(app.store.getSession(mainSes.id)).toBeDefined();
+      expect(app.store.getSessionWrapup(taskId)).toBeUndefined();
     } finally {
       await app.close();
     }
   });
 
-  it('builds comprehensive Sage context brief (workspace anchors, Council readiness, review prefs & prior wrap-up memory) and separates Orchestrator pure orchestration prompt', async () => {
+  it('builds comprehensive Sage context brief (workspace anchors, Council readiness, review prefs & prior wrap-up memory) and separates Orchestrator prompt', async () => {
     const dir = await makeTempDir('orc-s51-ctx-');
     await fs.writeFile(path.join(dir, 'README.md'), '# Demo Repo\n', 'utf8');
     await fs.writeFile(path.join(dir, 'AGENTS.md'), '# Agent Rules\n', 'utf8');
@@ -192,14 +304,22 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       );
 
       const domain = app.domains.resolve('personal');
-      const priorTask = app.planner.createTask({
+      const priorWs = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
         title: 'Prior auth migration',
-        problem: 'Migrate session tokens',
+        goal: 'Migrate session tokens',
         cwd: dir,
+        style: 'sage',
       });
-      app.store.upsertTaskWrapup({
-        taskId: priorTask.id,
+      const orchWs = app.workSessions.createWorkSession({
+        domainSlug: domain.slug,
+        title: 'Orchestrator task session',
+        goal: 'Coordinate subtasks',
+        cwd: dir,
+        style: 'orchestrator',
+      });
+      app.store.upsertSessionWrapup({
+        workSessionId: priorWs.id,
         domainId: domain.id,
         deliverySummary: 'Shipped token migration.',
         knowledgeAdded: ['Session TTL defaults to 7d in auth config'],
@@ -217,24 +337,28 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       });
 
       const sageBundle = app.plugins.resolve({
-        mode: 'sage',
+        mode: 'work_session',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: 'ses_sage_1',
+        sessionId: priorWs.transcriptSessionId,
+        workSessionId: priorWs.id,
+        sessionCode: priorWs.code,
         cwd: dir,
         permissionMode: 'ask',
       });
       const orchBundle = app.plugins.resolve({
-        mode: 'orchestrator',
+        mode: 'work_session',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: 'ses_orch_1',
+        sessionId: orchWs.transcriptSessionId,
+        workSessionId: orchWs.id,
+        sessionCode: orchWs.code,
         cwd: dir,
         permissionMode: 'ask',
       });
 
-      // Sage prompt aggregates all context & 5-stage loop
-      expect(sageBundle.systemPrompt).toContain('Sage Mode (智者模式');
+      // Sage-style WorkSession prompt aggregates all context & guidelines
+      expect(sageBundle.systemPrompt).toContain('Sage Style Guidelines');
       expect(sageBundle.systemPrompt).toContain('`README.md`');
       expect(sageBundle.systemPrompt).toContain('`AGENTS.md`');
       expect(sageBundle.systemPrompt).toContain('`docs/adr/`');
@@ -244,32 +368,31 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       expect(sageBundle.systemPrompt).toContain('Session TTL defaults to 7d');
       expect(sageBundle.systemPrompt).toContain('Backfill audit log retention test');
 
-      // Orchestrator prompt is pure orchestration without 智者 / Sage Mode copy
-      expect(orchBundle.systemPrompt).toContain('Orchestrator Mode (编排模式');
-      expect(orchBundle.systemPrompt).not.toContain('智者');
+      // Orchestrator-style WorkSession prompt does not inject Sage Context Snapshot
+      expect(orchBundle.systemPrompt).toContain('WorkSession');
       expect(orchBundle.systemPrompt).not.toContain('Sage Context Snapshot');
 
-      // Shared new tools exposed in both sage and orchestrator modes
+      // Shared tools exposed in both sage and orchestrator WorkSessions
       for (const toolName of [
         'orch_get_review_prefs',
         'orch_run_review',
-        'orch_record_wrapup',
-        'orch_list_wrapups',
+        'session_record_wrapup',
+        'session_list_wrapups',
         'orc_update_config',
-        'todo_set_tree',
+        'task_set_tree',
       ]) {
         expect(sageBundle.tools.some((t) => t.name === toolName)).toBe(true);
         expect(orchBundle.tools.some((t) => t.name === toolName)).toBe(true);
       }
 
-      // orc_update_config accepts workMode='sage'
+      // orc_update_config accepts defaultSessionStyle='sage'
       const updateCfgTool = sageBundle.tools.find((t) => t.name === 'orc_update_config')!;
       const cfgRes = await updateCfgTool.execute(
-        { preferences: { workMode: 'sage' } },
-        { runId: 'r_cfg', sessionId: 'ses_sage_1', signal: new AbortController().signal },
+        { preferences: { defaultSessionStyle: 'sage' } },
+        { runId: 'r_cfg', sessionId: priorWs.transcriptSessionId, signal: new AbortController().signal },
       );
       expect(cfgRes.isError).toBe(false);
-      expect(app.getUiPreferences().workMode).toBe('sage');
+      expect(app.getUiPreferences().defaultSessionStyle).toBe('sage');
     } finally {
       await app.close();
     }
@@ -307,18 +430,31 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       addTestProvider(app);
       app.review.updatePreferences({ defaultEngine: 'builtin', saveByDefault: false });
       const domain = app.domains.resolve('personal');
+      const ws = app.workSessions.createWorkSession({
+        domainSlug: domain.slug,
+        title: 'Review session',
+        goal: 'Run code review',
+        cwd: repoDir,
+        style: 'sage',
+      });
       const bundle = app.plugins.resolve({
-        mode: 'sage',
+        mode: 'work_session',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: 'ses_rev',
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
         cwd: repoDir,
         permissionMode: 'readonly',
       });
 
       const prefsTool = bundle.tools.find((t) => t.name === 'orch_get_review_prefs')!;
       const runTool = bundle.tools.find((t) => t.name === 'orch_run_review')!;
-      const execCtx = { runId: 'r_rev', sessionId: 'ses_rev', signal: new AbortController().signal };
+      const execCtx = {
+        runId: 'r_rev',
+        sessionId: ws.transcriptSessionId,
+        signal: new AbortController().signal,
+      };
 
       // Clean repo -> nothing_to_review (structured, non-throwing)
       const emptyRes = await runTool.execute({}, execCtx);
@@ -363,40 +499,45 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
     }
   });
 
-  it('persists idempotent wrap-ups, clamps malformed entries, resolves prior domain follow-ups, and surfaces wrap-up in task overview', async () => {
+  it('persists idempotent wrap-ups, clamps malformed entries, resolves prior domain follow-ups, and lists open follow-ups accurately', async () => {
     const dir = await makeTempDir('orc-s51-wrapup-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
       const domain = app.domains.resolve('personal');
-      const task1 = app.planner.createTask({
+      const ws1 = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
-        title: 'Task 1',
-        problem: 'First task',
+        title: 'Session 1',
+        goal: 'First session',
         cwd: dir,
+        style: 'sage',
       });
-      const task2 = app.planner.createTask({
+      const ws2 = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
-        title: 'Task 2',
-        problem: 'Second task closing prior gap',
+        title: 'Session 2',
+        goal: 'Second session closing prior gap',
         cwd: dir,
+        style: 'sage',
       });
 
       const bundle = app.plugins.resolve({
-        mode: 'sage',
+        mode: 'work_session',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: 'ses_w',
-        taskId: task1.id,
-        taskCode: task1.code,
+        sessionId: ws1.transcriptSessionId,
+        workSessionId: ws1.id,
+        sessionCode: ws1.code,
         cwd: dir,
         permissionMode: 'ask',
       });
-      const recordTool = bundle.tools.find((t) => t.name === 'orch_record_wrapup')!;
-      const listTool = bundle.tools.find((t) => t.name === 'orch_list_wrapups')!;
-      const overviewTool = bundle.tools.find((t) => t.name === 'orch_get_task_overview')!;
-      const execCtx = { runId: 'r_w', sessionId: 'ses_w', signal: new AbortController().signal };
+      const recordTool = bundle.tools.find((t) => t.name === 'session_record_wrapup')!;
+      const listTool = bundle.tools.find((t) => t.name === 'session_list_wrapups')!;
+      const execCtx = {
+        runId: 'r_w',
+        sessionId: ws1.transcriptSessionId,
+        signal: new AbortController().signal,
+      };
 
-      // Upsert twice on task1 -> idempotent single row, invalid category/status normalized safely
+      // Upsert twice on ws1 -> idempotent single row, invalid category/status normalized safely
       await recordTool.execute(
         {
           deliverySummary: 'Initial summary',
@@ -419,46 +560,43 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
         },
         execCtx,
       );
+      expect(secondRes.isError).toBe(false);
       const secondParsed = JSON.parse(secondRes.content);
-      expect(secondParsed.ok).toBe(true);
-      expect(secondParsed.wrapup.deliverySummary).toBe('Final merged & pushed');
-      expect(secondParsed.wrapup.knowledgeAdded).toEqual(['Fact A']); // preserved from prior upsert
+      expect(secondParsed.deliverySummary).toBe('Final merged & pushed');
+      expect(secondParsed.knowledgeAdded).toEqual(['Fact A']); // preserved from prior upsert
+      expect(secondParsed.followUps[0].id).toBe('F-1');
 
-      // Overview includes wrapup
-      const ovRes = await overviewTool.execute({ taskRef: task1.code }, execCtx);
-      const ovParsed = JSON.parse(ovRes.content);
-      expect(ovParsed.wrapup.deliverySummary).toBe('Final merged & pushed');
-      expect(ovParsed.wrapup.followUps[0].id).toBe('F-1');
+      // List open follow-ups sees ws1
+      const openBefore = JSON.parse(
+        (await listTool.execute({ onlyOpenFollowUps: true }, execCtx)).content,
+      ) as Array<{ workSessionId: string; followUps: Array<{ id: string; status: string }> }>;
+      expect(openBefore).toHaveLength(1);
+      expect(openBefore[0]!.workSessionId).toBe(ws1.id);
 
-      // List open follow-ups sees task1
-      const openBefore = JSON.parse((await listTool.execute({ onlyOpenFollowUps: true }, execCtx)).content);
-      expect(openBefore.openFollowUpCount).toBe(1);
-      expect(openBefore.wrapups).toHaveLength(1);
-
-      // Task 2 resolves Task 1's F-1
-      const resolveRes = await recordTool.execute(
+      // Session 2 resolves Session 1's F-1 via session_record_wrapup
+      await recordTool.execute(
         {
-          taskRef: task2.code,
+          sessionRef: ws2.code,
           deliverySummary: 'Closed missing edge test',
-          resolveFromTaskRef: task1.code,
+          resolveFromSessionRef: ws1.code,
           resolveFollowUpIds: ['F-1'],
         },
         execCtx,
       );
-      const resolveParsed = JSON.parse(resolveRes.content);
-      expect(resolveParsed.resolvedPrior.taskCode).toBe(task1.code);
-      expect(resolveParsed.resolvedPrior.followUps[0].status).toBe('resolved');
-      expect(resolveParsed.resolvedPrior.followUps[0].linkedTaskCode).toBe(task2.code);
+      const ws1Wrapup = app.store.getSessionWrapup(ws1.id)!;
+      expect(ws1Wrapup.followUps[0]?.status).toBe('resolved');
+      expect(ws1Wrapup.followUps[0]?.linkedSessionCode).toBe(ws2.code);
 
-      const openAfter = JSON.parse((await listTool.execute({ onlyOpenFollowUps: true }, execCtx)).content);
-      expect(openAfter.openFollowUpCount).toBe(0);
-      expect(openAfter.wrapups).toHaveLength(0);
+      const openAfter = JSON.parse(
+        (await listTool.execute({ onlyOpenFollowUps: true }, execCtx)).content,
+      ) as Array<unknown>;
+      expect(openAfter).toHaveLength(0);
     } finally {
       await app.close();
     }
   });
 
-  it('drives TUI Sage mode end-to-end: $switch 智者, exploring-first background dispatch, $task show wrapup, Ctrl+X return to Sage & restart persistence', async () => {
+  it('drives TUI Sage style end-to-end: $main style 智者, Sage WorkSession dispatch, $session show wrapup, Ctrl+X return to Main & restart persistence', async () => {
     const dir = await makeTempDir('orc-s51-tui-');
     const dbPath = path.join(dir, 'orc.db');
     let capturedSystemPrompt = '';
@@ -485,74 +623,68 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       });
       ctrl.tui.start();
 
-      // Switch via Chinese alias `$switch 智者`
-      await ctrl.handleSubmit('$switch 智者');
-      expect(ctrl.getConversationMode()).toBe('sage');
-      expect(app1.getUiPreferences().workMode).toBe('sage');
-      const deckRender = stripAnsi(ctrl.tui.render(124).join('\n'));
-      expect(deckRender).toContain('personal · Sage');
-      const wideDeckRender = stripAnsi(ctrl.tui.render(140).join('\n'));
-      expect(wideDeckRender).toContain('SAGE');
+      // Switch default session style via Chinese alias `$main style 智者`
+      await ctrl.handleSubmit('$main style 智者');
+      expect(ctrl.getDefaultSessionStyle()).toBe('sage');
+      expect(app1.getUiPreferences().defaultSessionStyle).toBe('sage');
+      const deckRender = stripAnsi(ctrl.tui.render(140).join('\n'));
+      expect(deckRender).toContain('MAIN');
+      expect(deckRender).toContain('SAGE');
 
-      // Submit an explicit Sage background task -> workflow='sage' & exploring first (plain prompts run directly in Sage session without regex hijacking)
-      await ctrl.handleSubmit('$task bg --workflow sage 重构支付重试模块 :: 重构支付重试模块并补齐单测');
-      const tasks = app1.planner.listTasks('personal');
-      expect(tasks).toHaveLength(1);
-      const sageTask = tasks[0]!;
-      expect(sageTask.policy.workflow).toBe('sage');
-      expect(sageTask.policy.requireExplore).toBe(true);
+      // Dispatch an explicit Sage WorkSession -> style='sage', awaits disposition after turn
+      await ctrl.handleSubmit('$bg --style sage 重构支付重试模块 :: 重构支付重试模块并补齐单测');
+      const sessions = app1.workSessions.listWorkSessions('personal');
+      expect(sessions).toHaveLength(1);
+      const sageWs = sessions[0]!;
+      expect(sageWs.policy.style).toBe('sage');
 
-      await app1.backgroundTasks.waitForTasks([sageTask.id]);
-      const afterTurn = app1.store.getTaskById(sageTask.id)!;
-      // Stays in exploring (awaiting intent alignment), NEVER auto-completed or jumped straight to running
-      expect(afterTurn.status).toBe('exploring');
-      expect(capturedSystemPrompt).toContain('Sage Mode (智者模式');
-      expect(capturedSystemPrompt).toContain('Sage Workflow Phase: Intent & Context Reconnaissance');
-      expect(formatTaskPresetBadge(afterTurn.policy, afterTurn.status)).toMatch(/sage·align|智者·待对齐/u);
+      await app1.workSessionRunner.waitForSessions([sageWs.id]);
+      const afterTurn = app1.store.getWorkSessionById(sageWs.id)!;
+      expect(afterTurn.status).toBe('waiting');
+      expect(capturedSystemPrompt).toContain('Sage Style Guidelines');
+      expect(capturedSystemPrompt).toContain('Sage Context Snapshot');
       expect(formatOutcomeLabel('awaiting_action', afterTurn.status, afterTurn.policy)).toMatch(
-        /Align Intent|意图待对齐/u,
+        /Awaiting|本轮结束·待处置/u,
       );
 
-      // Persist wrap-up and verify `$task show` renders it
-      app1.store.upsertTaskWrapup({
-        taskId: sageTask.id,
-        domainId: sageTask.domainId,
+      // Persist wrap-up and verify `$session show` renders it
+      app1.store.upsertSessionWrapup({
+        workSessionId: sageWs.id,
+        domainId: sageWs.domainId,
         deliverySummary: 'Pending final push',
         knowledgeAdded: ['Retry uses exponential backoff'],
         followUps: [{ title: 'Add jitter metric', category: 'gap', status: 'open' }],
       });
-      await ctrl.handleSubmit(`$task show ${sageTask.code}`);
+      await ctrl.handleSubmit(`$session show ${sageWs.code}`);
       const showRender = stripAnsi(ctrl.tui.render(124).join('\n'));
-      expect(showRender).toContain('Workflow: sage');
+      expect(showRender).toContain('Style: sage');
       expect(showRender).toContain('Wrap-up: +1 knowledge');
       expect(showRender).toContain('Add jitter metric');
 
-      // Enter the Sage task and return via Ctrl+X -> returns to Sage main deck (not Orchestrator)
-      await ctrl.handleSubmit(`$task use ${sageTask.code}`);
-      expect(ctrl.getActiveTask()?.id).toBe(sageTask.id);
-      expect(ctrl.getConversationMode()).toBe('sage');
+      // Enter the Sage WorkSession and return via Ctrl+X -> returns to Main while keeping defaultSessionStyle='sage'
+      await ctrl.handleSubmit(`$session use ${sageWs.code}`);
+      expect(ctrl.getActiveWorkSession()?.id).toBe(sageWs.id);
       term.sendInput('\x18'); // Ctrl+X
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(ctrl.getConversationMode()).toBe('sage');
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
+      expect(ctrl.getDefaultSessionStyle()).toBe('sage');
       ctrl.stop();
     } finally {
       await app1.close();
     }
 
-    // Restarting orc remembers Sage mode
+    // Restarting orc remembers defaultSessionStyle='sage'
     const app2 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
       const term2 = new MemoryTerminal(124, 36);
       const ctrl2 = new OrcTuiController(app2, { cwd: dir, terminal: term2 });
-      expect(ctrl2.getConversationMode()).toBe('sage');
-      expect(ctrl2.feed.getHideToolLogs()).toBe(true);
+      expect(ctrl2.getDefaultSessionStyle()).toBe('sage');
       ctrl2.stop();
     } finally {
       await app2.close();
     }
   });
 
-  it('hides command/tool logs in Sage and Orchestrator main sessions by default while showing them inside task sessions, chat mode, council seats, and Ctrl+O expand toggle', async () => {
+  it('supports MessageFeedComponent compact tool hiding, council seat preservation, and TUI $expand toggle across Main and WorkSessions', async () => {
     // 1. Direct MessageFeedComponent behavior
     const feed = new MessageFeedComponent();
     const ast = feed.startAssistantMessage('acp:antigravity@gemini-4-neon');
@@ -590,13 +722,13 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
     ast.text = '已完成分析，请确认方案。';
     ast.status = 'done';
 
-    // Default (task / chat feed): shows tool logs
+    // Default feed: shows tool logs
     const defaultOut = stripAnsi(feed.render(120).join('\n'));
     expect(defaultOut).toContain('run_command');
     expect(defaultOut).toContain('read_file');
     expect(defaultOut).toContain('ENOENT: file not found');
 
-    // Main-session compact mode (hideToolLogs=true, expandDetails=false): hides normal tool logs, keeps thinking/notes/seats/text
+    // Compact mode (hideToolLogs=true, expandDetails=false): hides normal tool logs, keeps thinking/notes/seats/text
     feed.setHideToolLogs(true);
     const mainCompactOut = stripAnsi(feed.render(120).join('\n'));
     expect(mainCompactOut).not.toContain('run_command');
@@ -614,7 +746,7 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
     expect(mainExpandedOut).toContain('read_file');
     expect(mainExpandedOut).toContain('ENOENT: file not found');
 
-    // 2. OrcTuiController integration across Sage/Orchestrator main sessions vs task sessions, Ctrl+O ($expand), and Chat mode
+    // 2. OrcTuiController integration across Main, $expand toggle, and Sage/Orchestrator WorkSessions
     const dir = await makeTempDir('orc-s51-hide-tools-');
     const bridge = new FakeBridge(async (req) => {
       req.onEvent?.({ type: 'thought.delta', text: 'Inspecting layout constraints' });
@@ -647,83 +779,61 @@ describe('Slice 51: Sage mode, SQLite v10 migration, context aggregation, review
       });
       ctrl.tui.start();
 
-      // Sage main session hides tool logs by default (even on an inline Q&A turn emitting read-only tools)
-      await ctrl.handleSubmit('$switch sage');
-      expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      // Main session executes read-only Q&A and renders Thinking + answer
+      await ctrl.handleSubmit('$main style sage');
       await ctrl.handleSubmit('解释一下当前目录里有什么文件？');
-      const sageMainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(sageMainFeed).toContain('已定位布局问题。');
-      expect(sageMainFeed).toContain('Thinking');
-      expect(sageMainFeed).not.toContain('run_command');
-      expect(sageMainFeed).not.toContain('ls -la src/');
+      await waitFor(() => !ctrl!.isMainRunning());
+      const mainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(mainFeed).toContain('已定位布局问题。');
+      expect(mainFeed).toContain('Thinking');
 
-      // $expand (Ctrl+O) reveals the tool log in Sage main session, and toggling again hides it
+      // $expand toggles expandDetails cleanly on and off
+      expect(app.getUiPreferences().expandDetails).toBe(false);
       await ctrl.handleSubmit('$expand');
-      const expandedMainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(expandedMainFeed).toContain('run_command');
-      expect(expandedMainFeed).toContain('ls -la src/');
-
+      expect(app.getUiPreferences().expandDetails).toBe(true);
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('run_command');
       await ctrl.handleSubmit('$expand');
-      const collapsedMainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(collapsedMainFeed).not.toContain('run_command');
-      expect(collapsedMainFeed).not.toContain('ls -la src/');
+      expect(app.getUiPreferences().expandDetails).toBe(false);
 
-      // Dispatch an explicit Sage task, then enter it -> task session DOES show tool logs
-      await ctrl.handleSubmit('$task bg --workflow sage 排查笔记宽度问题 :: 排查笔记宽度问题');
-      const sageTask = app.planner.listTasks('personal')[0]!;
-      await app.backgroundTasks.waitForTasks([sageTask.id]);
+      // Dispatch an explicit Sage WorkSession, enter it -> shows tool logs cleanly
+      await ctrl.handleSubmit('$bg --style sage 排查笔记宽度问题 :: 排查笔记宽度问题');
+      const sageWs = app.workSessions.listWorkSessions('personal')[0]!;
+      await app.workSessionRunner.waitForSessions([sageWs.id]);
 
-      await ctrl.handleSubmit(`$task use ${sageTask.code}`);
+      await ctrl.handleSubmit(`$session use ${sageWs.code}`);
       expect(ctrl.feed.getHideToolLogs()).toBe(false);
       await ctrl.handleSubmit('继续分析宽度溢出原因');
-      await app.backgroundTasks.waitForTasks([sageTask.id]);
-      const sageTaskFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(sageTaskFeed).toContain('已定位布局问题。');
-      expect(sageTaskFeed).toContain('run_command');
-      expect(sageTaskFeed).toContain('ls -la src/');
+      await app.workSessionRunner.waitForSessions([sageWs.id]);
+      const sageWsFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(sageWsFeed).toContain('已定位布局问题。');
+      expect(sageWsFeed).toContain('run_command');
+      expect(sageWsFeed).toContain('ls -la src/');
 
-      // Returning to Sage main via Ctrl+X re-enables Sage main-session tool hiding
+      // Returning to Main via Ctrl+X preserves clean session state
       term.sendInput('\x18');
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
-      // Orchestrator is human-driven & transparent: shows full tool cards by default (both main session and tasks)
-      await ctrl.handleSubmit('$switch orchestrator');
-      expect(ctrl.feed.getHideToolLogs()).toBe(false);
-      const orchMainAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
-      orchMainAst.tools.push({
-        id: 'tc_orch_main',
-        name: 'run_command',
-        title: 'git status',
-        status: 'ok',
-        startedAt: Date.now(),
-      });
-      orchMainAst.text = '主会话回复。';
-      orchMainAst.status = 'done';
-      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('run_command');
-
-      const orchTask = app.planner.createTask({
+      // Orchestrator-style WorkSession also shows full tool cards cleanly
+      await ctrl.handleSubmit('$main style orchestrator');
+      const orchWs = app.workSessions.createWorkSession({
         domainSlug: 'personal',
-        title: 'Orchestrator Task',
-        problem: 'Inspect task tool rendering',
+        title: 'Orchestrator WorkSession',
+        goal: 'Inspect session tool rendering',
         cwd: dir,
+        style: 'orchestrator',
       });
-      await ctrl.handleSubmit(`$task use ${orchTask.code}`);
+      await ctrl.handleSubmit(`$session use ${orchWs.code}`);
       expect(ctrl.feed.getHideToolLogs()).toBe(false);
-      const orchTaskAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
-      orchTaskAst.tools.push({
-        id: 'tc_orch_task',
+      const orchWsAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
+      orchWsAst.tools.push({
+        id: 'tc_orch_ws',
         name: 'run_command',
         title: 'git diff',
         status: 'ok',
         startedAt: Date.now(),
       });
-      orchTaskAst.status = 'done';
+      orchWsAst.status = 'done';
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('run_command');
-
-      // Chat mode keeps showing tool logs by default
-      await ctrl.handleSubmit('$switch chat');
-      expect(ctrl.feed.getHideToolLogs()).toBe(false);
     } finally {
       ctrl?.stop();
       await app.close();

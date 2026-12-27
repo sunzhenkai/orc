@@ -10,12 +10,13 @@ import type {
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { TaskInboxOverlayComponent } from '../src/cli/tui/components/task-inbox-overlay.js';
 import { dimBackdropLine } from '../src/cli/tui/layout-safety.js';
 import { normalizeMarkdownForTerminal } from '../src/cli/tui/markdown-utils.js';
 import { buildMarkdownTheme, palette } from '../src/cli/tui/theme.js';
+import type { SessionHandoffView } from '../src/domain/types.js';
 
 const tempDirs: string[] = [];
 
@@ -42,15 +43,30 @@ class FakeBridge implements AgentExecutionPort {
     const out = await this.handler(request);
     return {
       result: {
+        runId: `run_${Date.now()}`,
+        sessionId: request.sessionId,
         text: out.text,
         thinking: out.thinking ?? '',
-        toolCalls: [],
-        usage: { inputTokens: 16, outputTokens: 16, totalTokens: 32 },
+        stopReason: 'completed',
+        messages: [],
+        usage: { turns: 1, toolCalls: 0, inputTokens: 16, outputTokens: 16, totalTokens: 32 },
       },
       warnings: [],
     };
   }
 
+  listDescriptors() {
+    return [];
+  }
+  async discoverLocalAcpAgents() {
+    return [];
+  }
+  async probe() {
+    return { ok: true, kind: 'native' as const, message: 'ok' };
+  }
+  async probeAcpModels() {
+    return { availableModels: [], source: 'none' as const };
+  }
   async closeSession(): Promise<void> {}
   async closeAll(): Promise<void> {}
 }
@@ -130,10 +146,10 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   });
 }
 
-describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering & Task Inbox Visual Polish', () => {
-  it('auto-summarizes finished background tasks when Main Orchestrator is idle, keeps Ctrl+N disposition pending with 已总结 badge, and avoids duplicate ambient injection', async () => {
+describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering & Session Inbox Visual Polish', () => {
+  it('auto-summarizes finished background work sessions when Main is idle, keeps Ctrl+N disposition pending with 已播报/Briefed badge, and avoids duplicate ambient injection', async () => {
     const dir = await makeTempDir('orc-s29-auto-summary-');
-    const p1Gate = new Deferred<string>();
+    const s1Gate = new Deferred<string>();
     const mainDigestCalls: string[] = [];
     const regularMainCalls: Array<{ input: string; systemPrompt?: string }> = [];
 
@@ -144,18 +160,18 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
             headline: 'host-a 磁盘排查完成（120G/300G），建议优先 T1+T4',
             conclusion: '当前 host-a 占用 120G/300G，建议优先执行 T1 安全速清与 T4 journald 限额。',
             outputs: ['T1 安全速清：28.4GB', 'T4 防反弹：journald 200M 上限'],
-            nextStep: '等待确认是否执行 T1 + T4，可按 d 验收或 f 原地追问。',
+            nextStep: '等待确认是否执行 T1 + T4，可按 d 验收或直接追问。',
           }),
         };
       }
-      if (req.input.includes('以下是后台任务传回主会话的结构化人话简报')) {
+      if (req.input.includes('以下是后台工作会话传回主会话的结构化人话简报')) {
         mainDigestCalls.push(req.input);
         return {
-          text: '主会话自动总结：P-1 已完成 host-a 磁盘分层梳理（120G/300G），推荐先落地**「T1 安全速清 + T4 限额」**方案。',
+          text: '主会话自动总结：S-1 已完成 host-a 磁盘分层梳理（120G/300G），推荐先落地**「T1 安全速清 + T4 限额」**方案。',
         };
       }
       if (req.input.includes('梳理 host-a')) {
-        return { text: await p1Gate.promise };
+        return { text: await s1Gate.promise };
       }
       regularMainCalls.push({
         input: req.input,
@@ -167,7 +183,6 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -177,12 +192,11 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
-        expect(app.planner.listTasks('personal')).toHaveLength(1);
+        await ctrl.handleSubmit('$bg 梳理 host-a 磁盘清理方案');
+        expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
 
-        // Finish P-1 while Main Orchestrator is idle -> auto-summary runs automatically!
-        p1Gate.resolve(
+        // Finish S-1 while Main is idle -> auto-summary runs automatically!
+        s1Gate.resolve(
           [
             '## 梳理结果',
             '当前 `/` 占用 **120G/300G**，清理档位如下：',
@@ -191,39 +205,36 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
             '- **T4 防反弹**：journald 上限 200M',
           ].join('\n'),
         );
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
 
         await waitFor(() => mainDigestCalls.length === 1 && !ctrl.isBusy());
 
-        // Main session persisted the auto-summary & did NOT spawn a spurious task
-        expect(app.planner.listTasks('personal').map((t) => t.code)).toEqual(['P-1']);
+        // Main session persisted the auto-summary & did NOT spawn a spurious work session
+        expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toEqual(['S-1']);
         expect(mainDigestCalls[0]).toContain('什么情况');
         expect(mainDigestCalls[0]).toContain('需要用户干嘛');
         expect(mainDigestCalls[0]).toContain('禁止调用任何工具');
         expect(mainDigestCalls[0]).not.toContain('- 产物：');
-        const mainSes = app.chat.getOrCreateOrchestratorSession(
-          app.domains.resolve('personal'),
-          dir,
-        );
+        const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
         const mainMsgs = app.chat.listMessages(mainSes.id);
-        expect(mainMsgs.some((m) => m.content.includes('自动总结后台任务汇报：P-1'))).toBe(true);
-        expect(mainMsgs.some((m) => m.content.includes('主会话自动总结：P-1'))).toBe(true);
+        expect(mainMsgs.some((m) => m.content.includes('自动总结后台会话汇报：S-1'))).toBe(true);
+        expect(mainMsgs.some((m) => m.content.includes('主会话自动总结：S-1'))).toBe(true);
 
         // Handoff stays `pending` in Ctrl+N Inbox with `digestedSessionId` set!
-        const latest = app.handoffs.getLatestForTask('P-1')!;
+        const latest = app.handoffs.getLatestForSession('S-1')!;
         expect(latest.deliveryState).toBe('pending');
         expect(latest.digestedSessionId).toBe(mainSes.id);
         expect(ctrl.getPendingHandoffCount()).toBe(1);
         expect(app.handoffs.listUnsummarizedPending('personal')).toHaveLength(0);
 
-        // Opening Ctrl+N shows `已总结` badge, always-on composer & quick actions without raw `**` or legacy `c 交主会话` clutter
+        // Opening Ctrl+N shows summarized badge, always-on composer & quick actions without raw `**` or legacy `c 交主会话` clutter
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const inboxPlain = stripAnsi(ctrl.getInboxOverlay()!.render(126).join('\n'));
         expect(inboxPlain).toContain(t('tui.inbox.summarizedPill').trim());
         expect(inboxPlain).not.toContain('**结论**');
         expect(inboxPlain).toContain(t('tui.inbox.quickBarIdle').trim());
-        expect(inboxPlain).toContain(t('tui.inbox.chatTitle', { code: 'P-1' }).replace(/^◆\s*/u, ''));
+        expect(inboxPlain).toContain(t('tui.inbox.chatTitle', { code: 'S-1' }).replace(/^◆\s*/u, ''));
         expect(inboxPlain).not.toContain('c 交主会话');
         expect(inboxPlain).not.toContain('↵/c');
 
@@ -239,18 +250,18 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         await new Promise((r) => setTimeout(r, 60));
         expect(mainDigestCalls).toHaveLength(1);
 
-        // Sending a regular Main message does NOT duplicate already-summarized P-1 into systemPrompt
-        // and does NOT wipe P-1 out of Ctrl+N Inbox before user explicitly disposes it
+        // Sending a regular Main message does NOT duplicate already-summarized S-1 into systemPrompt
+        // and does NOT wipe S-1 out of Ctrl+N Inbox before user explicitly disposes it
         await ctrl.handleSubmit('聊点别的：今天天气如何？');
         expect(regularMainCalls).toHaveLength(1);
-        expect(regularMainCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Task Reports');
+        expect(regularMainCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Work Session Reports');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-        // Explicit Shift+Tab -> `d` disposition inside Ctrl+N completes P-1 and clears pending count to 0
+        // Explicit Shift+Tab -> `d` disposition inside Ctrl+N completes S-1 and clears pending count to 0
         term.sendInput('\x0e');
         term.sendInput('\x1b[Z');
         term.sendInput('d');
-        expect(app.planner.getTask('P-1').status).toBe('completed');
+        expect(app.workSessions.getWorkSession('S-1').status).toBe('done');
         expect(ctrl.getPendingHandoffCount()).toBe(0);
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
       } finally {
@@ -261,17 +272,17 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
     }
   });
 
-  it('coalesces concurrent completions into one batch summary, defers while busy or in sibling task view, triggers on Ctrl+X return, and avoids retry loops on error', async () => {
+  it('coalesces concurrent completions into one batch summary, defers while busy or in sibling work session view, triggers on Ctrl+X return, and avoids retry loops on error', async () => {
     const dir = await makeTempDir('orc-s29-debounce-defer-');
-    const p1Gate = new Deferred<string>();
-    const p2Gate = new Deferred<string>();
-    const p3Gate = new Deferred<string>();
+    const s1Gate = new Deferred<string>();
+    const s2Gate = new Deferred<string>();
+    const s3Gate = new Deferred<string>();
     const busyGate = new Deferred<string>();
     const digestInputs: string[] = [];
     let failNextDigest = false;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
-      if (req.input.includes('以下是后台任务传回主会话的结构化人话简报')) {
+      if (req.input.includes('以下是后台工作会话传回主会话的结构化人话简报')) {
         digestInputs.push(req.input);
         if (failNextDigest) {
           failNextDigest = false;
@@ -282,16 +293,15 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       if (req.input.includes('HOLD_MAIN_BUSY')) {
         return { text: await busyGate.promise };
       }
-      if (req.input.includes('梳理 host-a')) return { text: await p1Gate.promise };
-      if (req.input.includes('梳理 host-b')) return { text: await p2Gate.promise };
-      if (req.input.includes('梳理 nas')) return { text: await p3Gate.promise };
+      if (req.input.includes('梳理 host-a')) return { text: await s1Gate.promise };
+      if (req.input.includes('梳理 host-b')) return { text: await s2Gate.promise };
+      if (req.input.includes('梳理 nas')) return { text: await s3Gate.promise };
       return { text: 'ok' };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -301,30 +311,29 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
 
-        // 1. Two tasks finish back-to-back -> debounced into ONE batch Main summary
-        await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
-        await ctrl.handleSubmit('梳理 host-b 机器磁盘清理方案');
+        // 1. Two sessions finish back-to-back -> debounced into ONE batch Main summary
+        await ctrl.handleSubmit('$bg 梳理 host-a 磁盘清理方案');
+        await ctrl.handleSubmit('$bg 梳理 host-b 机器磁盘清理方案');
 
-        p1Gate.resolve('HOST-A 清理建议：清理 docker 释放 28GB。');
-        p2Gate.resolve('HOST-B 清理建议：清理 DerivedData 释放 42GB。');
-        await app.backgroundTasks.waitForTasks(['P-1', 'P-2']);
+        s1Gate.resolve('HOST-A 清理建议：清理 docker 释放 28GB。');
+        s2Gate.resolve('HOST-B 清理建议：清理 DerivedData 释放 42GB。');
+        await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
 
         await waitFor(() => digestInputs.length === 1 && !ctrl.isBusy());
-        expect(digestInputs[0]).toContain('P-1');
-        expect(digestInputs[0]).toContain('P-2');
+        expect(digestInputs[0]).toContain('S-1');
+        expect(digestInputs[0]).toContain('S-2');
         expect(ctrl.getPendingHandoffCount()).toBe(2);
 
-        // 2. Busy Main defers auto-summary until busy turn finishes; sibling task view also defers until Ctrl+X
-        await ctrl.handleSubmit('梳理 nas 磁盘清理方案');
-        await ctrl.handleSubmit('$task use P-1');
-        expect(ctrl.getActiveTask()?.code).toBe('P-1');
+        // 2. Sibling session view defers auto-summary until Ctrl+X
+        await ctrl.handleSubmit('$bg 梳理 nas 磁盘清理方案');
+        await ctrl.handleSubmit('$session use S-1');
+        expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
 
-        p3Gate.resolve('NAS 清理建议：删除过期快照释放 120GB。');
-        await app.backgroundTasks.waitForTasks(['P-3']);
+        s3Gate.resolve('NAS 清理建议：删除过期快照释放 120GB。');
+        await app.workSessionRunner.waitForSessions(['S-3']);
         await new Promise((r) => setTimeout(r, 80));
-        // Must NOT trigger while focused on sibling task P-1!
+        // Must NOT trigger while focused on sibling work session S-1!
         expect(digestInputs).toHaveLength(1);
 
         // Simulate failure on next auto-summary when returning via Ctrl+X -> tries once, NO infinite retry loop!
@@ -338,13 +347,13 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         await new Promise((r) => setTimeout(r, 80));
         expect(digestInputs).toHaveLength(2);
 
-        // Manual `$digest P-3` still succeeds cleanly and marks P-3 digested
-        await ctrl.handleSubmit('$digest P-3');
+        // Manual `$digest S-3` still succeeds cleanly and marks S-3 digested
+        await ctrl.handleSubmit('$digest S-3');
         expect(digestInputs).toHaveLength(3);
         expect(digestInputs[2]).toContain('什么情况');
         expect(digestInputs[2]).toContain('需要用户干嘛');
         expect(digestInputs[2]).not.toContain('禁止调用任何工具');
-        expect(app.handoffs.getLatestForTask('P-3')?.deliveryState).toBe('digested');
+        expect(app.handoffs.getLatestForSession('S-3')?.deliveryState).toBe('digested');
       } finally {
         ctrl.stop();
       }
@@ -377,14 +386,15 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      const handle = app.workSessionRunner.dispatchTurn({
         title: '梳理 host-a 磁盘清理方案',
+        goal: '梳理 host-a 磁盘清理方案',
         input: '梳理 host-a 磁盘清理方案',
-        tier: 'simple',
+        style: 'sage',
       });
       await handle.promise;
 
-      const hof = app.handoffs.getLatestForTask(handle.task.id)!;
+      const hof = app.handoffs.getLatestForSession(handle.session.id)!;
       expect(hof.summarySource).toBe('heuristic');
       expect(hof.summaryMarkdown.length).toBeGreaterThan(400);
       expect(hof.summaryMarkdown).toContain('T1 安全速清');
@@ -434,33 +444,32 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         '**关键产出**：',
         ...Array.from({ length: 24 }, (_, idx) => `- **条目 ${idx + 1}**：检查路径 \`/var/data/item-${idx + 1}\` 可释放 ${idx + 2}GB`),
         '',
-        '**需关注与下一步**：请确认执行档位，可按 d 验收完成或 f 追问。',
+        '**需关注与下一步**：请确认执行档位，可按 d 验收完成或直接追问。',
       ].join('\n');
 
       const fullReplyText = [
         '## 完整原始回复',
         '',
-        '这里是后台任务会话中保存的**「完整详细原始回复」**内容，包含全部命令明细：',
+        '这里是后台工作会话中保存的**「完整详细原始回复」**内容，包含全部命令明细：',
         '- `docker builder prune -af`',
         '- `journalctl --vacuum-size=200M`',
       ].join('\n');
 
-      const handoff = {
+      const handoff: SessionHandoffView = {
         id: 'hof_test_1',
         domainId: 'dom_1',
-        taskId: 'tsk_1',
-        taskCode: 'P-3',
-        taskTitle: '梳理 host-a 磁盘清理方案',
-        taskTier: 'simple' as const,
-        taskStatus: 'verifying' as const,
-        currentTaskStatus: 'verifying' as const,
-        outcome: 'awaiting_action' as const,
+        workSessionId: 'wses_1',
+        sessionCode: 'S-3',
+        sessionTitle: '梳理 host-a 磁盘清理方案',
+        workSessionStatus: 'waiting',
+        currentSessionStatus: 'waiting',
+        outcome: 'awaiting_action',
         headline: '已完成 host-a 磁盘分层梳理（120G/300G）',
         summaryMarkdown: longSummary,
         artifacts: ['docs/host-a-disk-cleanup.md'],
         followUpHint: '可按 d 验收完成',
-        summarySource: 'llm' as const,
-        deliveryState: 'pending' as const,
+        summarySource: 'llm',
+        deliveryState: 'pending',
         digestedSessionId: 'ses_main',
         durationMs: 8600,
         createdAt: new Date().toISOString(),
@@ -473,7 +482,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
           domainSlug: 'personal',
           handoffs: [handoff],
           busy: false,
-          fullReplyByTaskId: new Map([['tsk_1', fullReplyText]]),
+          fullReplyByWorkSessionId: new Map([['wses_1', fullReplyText]]),
         },
         (action) => {
           actions.push(action);
@@ -499,12 +508,12 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(initialPlain).toContain(t('tui.inbox.summarizedPill').trim());
       expect(initialPlain).toContain('▼');
       expect(initialPlain).toContain(t('tui.inbox.quickBarIdle').trim());
-      expect(initialPlain).toContain(t('tui.inbox.chatTitle', { code: 'P-3' }).replace(/^◆\s*/u, ''));
+      expect(initialPlain).toContain(t('tui.inbox.chatTitle', { code: 'S-3' }).replace(/^◆\s*/u, ''));
       expect(initialPlain).not.toContain('c 交主会话');
       expect(initialPlain).not.toContain('↵/c');
       expect(initialLines.join('\n')).toContain('\x1b[1m');
 
-      // Empty Enter in always-on composer does nothing; typing text + Enter immediately emits reply_task
+      // Empty Enter in always-on composer does nothing; typing text + Enter immediately emits reply_session
       overlay.handleInput('\r');
       overlay.handleInput('\n');
       overlay.handleInput('\x1b[13u');
@@ -513,13 +522,13 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       overlay.handleInput('确认推送');
       overlay.handleInput('\r');
       expect(actions).toHaveLength(1);
-      expect(actions[0]).toMatchObject({ type: 'reply_task', prompt: '确认推送' });
+      expect(actions[0]).toMatchObject({ type: 'reply_session', prompt: '确认推送' });
 
       // Shift+Tab moves focus to Quick Action Bar where `c` still supports digest_one
       overlay.handleInput('\x1b[Z');
       expect(overlay.getFocusArea()).toBe('actions');
       overlay.handleInput('c');
-      expect(actions.map((a) => a.type)).toEqual(['reply_task', 'digest_one']);
+      expect(actions.map((a) => a.type)).toEqual(['reply_session', 'digest_one']);
 
       // Empty state also matches backdrop background so rounded corners stay clean
       const emptyOverlay = new TaskInboxOverlayComponent(
@@ -548,7 +557,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       overlay.handleInput('k'); // in Action Bar focus: k scrolls detail up by 1
       expect(overlay.getDetailScrollOffset()).toBe(offsetAfterPage - 1);
 
-      // Toggle full reply via `Ctrl+O` -> shows full task reply & resets scroll to 0
+      // Toggle full reply via `Ctrl+O` -> shows full session reply & resets scroll to 0
       overlay.handleInput('\x0f');
       expect(overlay.isShowingFullReply()).toBe(true);
       expect(overlay.getDetailScrollOffset()).toBe(0);
@@ -579,17 +588,17 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       try {
         seedProvider(app);
         const domain = app.domains.resolve('personal');
-        const task = app.planner.createTask({
+        const ws = app.workSessions.createWorkSession({
           domainSlug: 'personal',
           title: '梳理 host-a 磁盘清理方案',
-          problem: '梳理 host-a 磁盘',
+          goal: '梳理 host-a 磁盘',
           cwd: dir,
-          tier: 'simple',
+          style: 'sage',
         });
-        app.store.createTaskHandoff({
+        app.store.createSessionHandoff({
           domainId: domain.id,
-          taskId: task.id,
-          taskStatus: 'verifying',
+          workSessionId: ws.id,
+          workSessionStatus: 'waiting',
           outcome: 'awaiting_action',
           headline: 'host-a 排查完成',
           summaryMarkdown: '**结论**：优先**「T1 安全速清」**落地。',
@@ -611,7 +620,6 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
           });
           try {
             void ctrl.run();
-            await ctrl.handleSubmit('$switch orchestrator');
             term.sendInput('\x0e');
             expect(ctrl.isInboxOverlayOpen()).toBe(true);
             const base = ctrl.tui.render(cols);

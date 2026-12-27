@@ -1,22 +1,15 @@
 import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
-import type { LanguagePreference, Locale } from './i18n.js';
+import type { LanguagePreference } from './i18n.js';
 import type { OutputMode } from './output-mode.js';
 import type { RoleDelegationMode, RoleDelegationStatus, RoleId, SpecialistRoleId } from './roles.js';
 import type {
-  TaskExecutionMode,
-  TaskExecutionPolicy,
-  TaskLifecycleStage,
-  TaskPhaseGate,
-  TaskPlanMode,
-  TaskPreset,
-  TaskStatus,
-  TaskTier,
-  TaskTransitionActor,
-  TaskTransitionRecord,
-  TaskVerificationMode,
-  TaskWorkflow,
-} from './task-state-machine.js';
-import type { TaskWorktreeInfo } from './worktree.js';
+  SessionStyle,
+  WorkSessionPolicy,
+  WorkSessionStatus,
+} from './work-session-state-machine.js';
+import type { WorktreeInfo } from './worktree.js';
+
+export type PluginToolTier = 'readonly' | 'tracking' | 'orchestrator_plan' | 'side_effect';
 
 export type { OutputMode } from './output-mode.js';
 export {
@@ -46,81 +39,70 @@ export {
 export { ConcurrencySemaphore } from './concurrency.js';
 export {
   buildDynamicStageRail,
-  canTransitionTask,
-  checkpointStageToTaskStatus,
-  DEFAULT_TASK_TIER,
-  evaluateTaskTransition,
-  formatTaskPolicyCompact,
-  getAllowedNextStatuses,
-  inferTierFromPolicy,
-  isTaskExecutionMode,
-  isTaskPhaseGate,
-  isTaskPlanMode,
-  isTaskPreset,
-  isTaskStatus,
-  isTaskTier,
-  isTaskVerificationMode,
-  isTaskWorkflow,
-  isTaskWorkspaceWriteGated,
-  normalizeStoredTaskPolicy,
-  normalizeTaskTier,
-  parseExecutionModeStrict,
-  parsePlanModeStrict,
-  parseTaskPhaseGateStrict,
-  parseTaskPresetStrict,
-  parseTaskStatusStrict,
-  parseTaskTierStrict,
-  parseTaskWorkflowStrict,
-  parseVerificationModeStrict,
+  canTransitionWorkSession,
+  DEFAULT_SESSION_STYLE,
+  DEFAULT_WORK_SESSION_POLICY,
+  detectEmptyOrInterruptedTurn,
+  evaluateWorkSessionTransition,
+  formatWorkSessionPolicyCompact,
+  getAllowedNextWorkSessionStatuses,
+  isAbortError,
+  isClosedWorkSessionStatus,
+  isSessionStyle,
+  isWorkSessionPhaseGate,
+  isWorkSessionPreset,
+  isWorkSessionStatus,
+  isWorkSessionVerificationMode,
+  isWorkSessionWorkspaceWriteGated,
+  mapLegacyTaskStatusToWorkSessionStatus,
+  normalizeSessionStyle,
+  normalizeStoredWorkSessionPolicy,
+  parseSessionStyleStrict,
+  parseWorkSessionPhaseGateStrict,
+  parseWorkSessionPresetStrict,
+  parseWorkSessionStatusStrict,
+  parseWorkSessionVerificationModeStrict,
   resolveEffectivePhaseGate,
-  resolveTaskPolicy,
-  TASK_EXECUTION_MODES,
-  TASK_PHASE_GATES,
-  TASK_PLAN_MODES,
-  TASK_PRESETS,
-  TASK_STATUSES,
-  TASK_TIER_PRESETS,
-  TASK_TIERS,
-  TASK_VERIFICATION_MODES,
-  TASK_WORKFLOWS,
-  taskStatusToCheckpointStage,
-  VALID_TASK_TRANSITIONS,
+  resolveWorkSessionPolicy,
+  SESSION_STYLES,
+  VALID_WORK_SESSION_TRANSITIONS,
+  WORK_SESSION_PHASE_GATES,
+  WORK_SESSION_PRESETS,
+  WORK_SESSION_STATUSES,
+  WORK_SESSION_VERIFICATION_MODES,
   type DynamicStageNode,
-  type TaskExecutionMode,
-  type TaskExecutionPolicy,
-  type TaskExecutionPolicyPatch,
-  type TaskLifecycleStage,
-  type TaskPhaseGate,
-  type TaskPlanMode,
-  type TaskPreset,
-  type TaskStatus,
-  type TaskTier,
-  type TaskTransitionActor,
-  type TaskTransitionContext,
-  type TaskTransitionEvaluation,
-  type TaskTransitionRecord,
-  type TaskVerificationMode,
-  type TaskWorkflow,
-} from './task-state-machine.js';
+  type EmptyOrInterruptedTurnInput,
+  type SessionStyle,
+  type WorkSessionPhaseGate,
+  type WorkSessionPolicy,
+  type WorkSessionPolicyPatch,
+  type WorkSessionPreset,
+  type WorkSessionStatus,
+  type WorkSessionTransitionActor,
+  type WorkSessionTransitionContext,
+  type WorkSessionTransitionEvaluation,
+  type WorkSessionTransitionRecord,
+  type WorkSessionVerificationMode,
+} from './work-session-state-machine.js';
 export {
   buildAcpTurnPhaseGateDirective,
   buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
   buildNonInteractiveCliDisciplineLines,
-  buildTaskPresetSystemDirective,
-  formatTaskPresetBadge,
-  getLocalizedTaskPresetDescription,
-  getLocalizedTaskPresetRouteReason,
-  getTaskLaunchPreset,
-  isTaskLaunchPresetCommand,
+  buildWorkSessionPresetSystemDirective,
+  formatWorkSessionPresetBadge,
+  getLocalizedWorkSessionPresetDescription,
+  getLocalizedWorkSessionPresetRouteReason,
+  getWorkSessionLaunchPreset,
+  isWorkSessionLaunchPresetCommand,
   parsePresetLaunchArgs,
   resolvePresetLaunchConfig,
-  TASK_LAUNCH_PRESET_MAP,
-  TASK_LAUNCH_PRESETS,
+  WORK_SESSION_LAUNCH_PRESET_MAP,
+  WORK_SESSION_LAUNCH_PRESETS,
   type ParsedPresetLaunchArgs,
   type ResolvedPresetLaunchConfig,
-  type TaskLaunchPresetSpec,
-} from './task-presets.js';
+  type WorkSessionLaunchPresetSpec,
+} from './work-session-presets.js';
 export {
   extractShellCommandFromRequest,
   isSafeReadOnlyShellCommand,
@@ -136,39 +118,31 @@ export {
   type DangerousActionCategory,
 } from './dangerous-actions.js';
 export {
-  buildTaskWorktreeNames,
+  buildSessionWorktreeNames,
   buildWorktreePolicyLines,
   formatWorktreeShortBadge,
-  isTaskWorktreeStatus,
-  normalizeStoredTaskWorktree,
+  isWorktreeStatus,
+  normalizeStoredWorktree,
   parseWorktreeEnvFlag,
   sanitizeCustomBranchName,
   shouldAutoProvisionWorktree,
   slugifyWorktreeSegment,
-  TASK_WORKTREE_STATUSES,
-  type TaskWorktreeInfo,
-  type TaskWorktreeNamePair,
-  type TaskWorktreeStatus,
+  WORKTREE_STATUSES,
   type WorktreeDirectiveOptions,
+  type WorktreeInfo,
+  type WorktreeNamePair,
+  type WorktreeStatus,
 } from './worktree.js';
 export {
-  assessInTurnEscalation,
-  assessOrchestratorInput,
-  extractSuggestedTaskTitle,
-  type InTurnEscalationObservation,
-  type TaskIntakeAssessment,
-  type TaskIntakeClassification,
-  type TaskIntakeConfidence,
-} from './task-intake.js';
-export {
-  resolveTaskQueryFromList,
-  scoreTaskCandidate,
-  searchTaskCandidates,
-  type TaskQueryResolution,
-  type TaskSearchCandidate,
-  type TaskSearchMatch,
-} from './task-search.js';
-
+  extractSuggestedSessionTitle,
+  findReferencedSessionCodes,
+  resolveWorkSessionQueryFromList,
+  scoreWorkSessionCandidate,
+  searchWorkSessionCandidates,
+  type WorkSessionQueryResolution,
+  type WorkSessionSearchCandidate,
+  type WorkSessionSearchMatch,
+} from './work-session-search.js';
 export {
   DEFAULT_AGENT_PRESETS_CONFIG,
   doesBindingMatchPreset,
@@ -190,22 +164,26 @@ export {
   type AgentPreset,
   type AgentPresetsConfig,
 } from './agent-presets.js';
-
-export type {
-  CouncilConfig,
-  CouncilRunPayload,
-  CouncilSeat,
-  CouncilSeatResult,
-  RoleBindingProfile,
-  RoleDelegationMode,
-  RoleDelegationRecord,
-  RoleDelegationStatus,
-  RoleId,
-  RolePermissionPolicy,
-  RoleProfilesConfig,
-  RoleSpec,
-  SingleBindingRoleId,
-  SpecialistRoleId,
+export {
+  isRoleId,
+  isSingleBindingRoleId,
+  isSpecialistRoleId,
+  normalizeRoleId,
+  parseRoleAssignReference,
+  type CouncilConfig,
+  type CouncilRunPayload,
+  type CouncilSeat,
+  type CouncilSeatResult,
+  type RoleBindingProfile,
+  type RoleDelegationMode,
+  type RoleDelegationRecord,
+  type RoleDelegationStatus,
+  type RoleId,
+  type RolePermissionPolicy,
+  type RoleProfilesConfig,
+  type RoleSpec,
+  type SingleBindingRoleId,
+  type SpecialistRoleId,
 } from './roles.js';
 
 export const PERMISSION_MODES = ['readonly', 'ask', 'auto'] as const;
@@ -231,33 +209,33 @@ export function parsePermissionModeStrict(raw: string): PermissionMode {
   }
   return normalized;
 }
+
 export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
-export const CONVERSATION_MODES = ['chat', 'orchestrator', 'sage'] as const;
-export type ConversationMode = (typeof CONVERSATION_MODES)[number];
-export type WorkMode = ConversationMode | 'board';
+export type MainReasoningEffort = ReasoningEffort | 'inherit';
 
-export function isConversationMode(value: unknown): value is ConversationMode {
-  return typeof value === 'string' && (CONVERSATION_MODES as readonly string[]).includes(value);
+export function isMainReasoningEffort(value: unknown): value is MainReasoningEffort {
+  return (
+    value === 'inherit' ||
+    value === 'off' ||
+    value === 'low' ||
+    value === 'medium' ||
+    value === 'high'
+  );
 }
 
-export function normalizeConversationMode(raw: unknown): ConversationMode | undefined {
-  if (typeof raw !== 'string') return undefined;
+export function parseMainReasoningEffortStrict(raw: string): MainReasoningEffort {
   const cleaned = raw.trim().toLowerCase();
-  if (cleaned === '智者') return 'sage';
-  return isConversationMode(cleaned) ? cleaned : undefined;
-}
-
-export function parseConversationModeStrict(raw: string): ConversationMode {
-  const normalized = normalizeConversationMode(raw);
-  if (!normalized) {
+  if (!isMainReasoningEffort(cleaned)) {
     throw new Error(
-      `Invalid workMode '${raw}'. Expected one of: ${CONVERSATION_MODES.join(', ')}.`,
+      `Invalid main reasoning effort '${raw}'. Expected one of: off, low, medium, high, inherit.`,
     );
   }
-  return normalized;
+  return cleaned;
 }
-export type BoardTab = 'tasks' | 'todos' | 'workers' | 'archive';
-export type TaskArchiveFilter = 'exclude' | 'only' | 'all';
+
+export const BOARD_TABS = ['sessions', 'tasks', 'archive'] as const;
+export type BoardTab = (typeof BOARD_TABS)[number];
+export type SessionArchiveFilter = 'exclude' | 'only' | 'all';
 
 export interface AgentBinding {
   readonly harnessKind: HarnessKind;
@@ -276,8 +254,27 @@ export interface ModelMetadataSummary {
   readonly reasoning?: boolean;
 }
 
+export const MAIN_OFFLOAD_STEP_MIN = 1;
+export const MAIN_OFFLOAD_STEP_MAX = 50;
+export const MAIN_OFFLOAD_ELAPSED_MIN_MS = 5_000;
+export const MAIN_OFFLOAD_ELAPSED_MAX_MS = 300_000;
+
+export function clampMainOffloadSteps(value: unknown, fallback = 5): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback;
+  return Math.max(MAIN_OFFLOAD_STEP_MIN, Math.min(MAIN_OFFLOAD_STEP_MAX, n));
+}
+
+export function clampMainOffloadElapsedMs(value: unknown, fallback = 25_000): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback;
+  return Math.max(MAIN_OFFLOAD_ELAPSED_MIN_MS, Math.min(MAIN_OFFLOAD_ELAPSED_MAX_MS, n));
+}
+
 export interface UiPreferences {
   readonly reasoningEffort: ReasoningEffort;
+  readonly mainReasoningEffort: MainReasoningEffort;
+  readonly mainBinding?: AgentBinding;
+  readonly mainOffloadMaxReadonlySteps: number;
+  readonly mainOffloadMaxElapsedMs: number;
   readonly permissionMode: PermissionMode;
   readonly dangerGuard: boolean;
   readonly useWorktree: boolean;
@@ -287,14 +284,16 @@ export interface UiPreferences {
   readonly expandDetails: boolean;
   readonly activeProviderId?: string;
   readonly llmHarnessKind: LlmHarnessKind;
-  readonly workMode: ConversationMode;
+  readonly defaultSessionStyle: SessionStyle;
   readonly lastBoardTab?: BoardTab;
-  readonly autoTrackOrchestratorTasks: boolean;
-  readonly showTaskSidebar: boolean;
+  readonly showSessionSidebar: boolean;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   reasoningEffort: 'medium',
+  mainReasoningEffort: 'low',
+  mainOffloadMaxReadonlySteps: 5,
+  mainOffloadMaxElapsedMs: 25_000,
   permissionMode: 'ask',
   dangerGuard: true,
   useWorktree: true,
@@ -303,10 +302,9 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   injectWorkspaceContext: true,
   expandDetails: false,
   llmHarnessKind: 'native',
-  workMode: 'orchestrator',
-  lastBoardTab: 'tasks',
-  autoTrackOrchestratorTasks: false,
-  showTaskSidebar: true,
+  defaultSessionStyle: 'sage',
+  lastBoardTab: 'sessions',
+  showSessionSidebar: true,
 };
 
 export interface Domain {
@@ -371,14 +369,20 @@ export interface CreateProviderInput {
   readonly enabled?: boolean;
 }
 
-export type SessionKind = 'chat' | 'orchestrator' | 'sage' | 'task_orchestrator' | 'subtask';
+/**
+ * Layer-aligned conversation transcript kinds:
+ * - `main`: Layer 1 single-active Main Command Deck transcript
+ * - `work`: Layer 2 WorkSession conversation transcript (1:1 with `work_sessions`)
+ * - `task_worker`: Layer 3 on-demand executable SessionTask worker transcript
+ */
+export type SessionKind = 'main' | 'work' | 'task_worker';
 
 export interface Session {
   readonly id: string;
   readonly domainId: string;
   readonly kind: SessionKind;
-  readonly taskId?: string;
-  readonly subtaskId?: string;
+  readonly workSessionId?: string;
+  readonly sessionTaskId?: string;
   readonly title: string;
   readonly binding?: AgentBinding;
   readonly acpSessionId?: string;
@@ -407,62 +411,93 @@ export interface PlanSections {
   readonly acceptance: string;
 }
 
-export type TaskPlanStatus = 'draft' | 'approved' | 'superseded';
+export type SessionPlanStatus = 'draft' | 'approved' | 'superseded';
 
-export interface TaskPlan {
+export interface SessionPlan {
   readonly id: string;
-  readonly taskId: string;
+  readonly workSessionId: string;
   readonly version: number;
   readonly markdown: string;
   readonly sections: PlanSections;
-  readonly status: TaskPlanStatus;
+  readonly status: SessionPlanStatus;
   readonly createdAt: string;
 }
 
-export interface Task {
+/**
+ * Layer 2 entity: independent concurrent workstream (`S-n`, preserving migrated `P-n` codes).
+ */
+export interface WorkSession {
   readonly id: string;
   readonly domainId: string;
   readonly code: string;
   readonly title: string;
-  readonly problem: string;
-  readonly status: TaskStatus;
-  readonly tier: TaskTier;
-  readonly policy: TaskExecutionPolicy;
+  readonly goal: string;
+  readonly status: WorkSessionStatus;
+  readonly policy: WorkSessionPolicy;
   readonly permissionMode?: PermissionMode;
   readonly autoCreated: boolean;
   readonly routeReason?: string;
   readonly verificationSummary?: string;
   readonly cwd: string;
-  readonly worktree?: TaskWorktreeInfo;
+  readonly worktree?: WorktreeInfo;
   readonly originSessionId?: string;
-  readonly orchestratorSessionId: string;
+  readonly transcriptSessionId: string;
   readonly activePlanVersion: number | null;
   readonly archivedAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
 
-export type SubtaskStatus =
-  | 'pending'
-  | 'ready'
-  | 'running'
-  | 'waiting_approval'
-  | 'completed'
-  | 'failed'
-  | 'skipped';
+/**
+ * Layer 3 entity: unified SessionTask (progressively grows from lightweight checklist to
+ * DAG-scheduled executable worker task).
+ */
+export type SessionTaskScopeType = 'work_session' | 'main';
 
-export interface Subtask {
+export const SESSION_TASK_STATUSES = [
+  'pending',
+  'in_progress',
+  'waiting_approval',
+  'done',
+  'failed',
+  'blocked',
+  'cancelled',
+  'skipped',
+] as const;
+export type SessionTaskStatus = (typeof SESSION_TASK_STATUSES)[number];
+
+export function isSessionTaskStatus(value: unknown): value is SessionTaskStatus {
+  return (
+    typeof value === 'string' && (SESSION_TASK_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function normalizeSessionTaskStatus(raw: unknown): SessionTaskStatus {
+  if (typeof raw !== 'string') return 'pending';
+  const cleaned = raw.trim().toLowerCase();
+  if (isSessionTaskStatus(cleaned)) return cleaned;
+  if (cleaned === 'ready') return 'pending';
+  if (cleaned === 'running') return 'in_progress';
+  if (cleaned === 'completed') return 'done';
+  return 'pending';
+}
+
+export interface SessionTask {
   readonly id: string;
-  readonly taskId: string;
-  readonly key: string;
+  readonly scopeType: SessionTaskScopeType;
+  readonly scopeId: string;
+  readonly key?: string;
+  readonly parentId?: string;
+  readonly position: number;
   readonly title: string;
   readonly objective: string;
   readonly acceptance: string;
   readonly dependsOn: readonly string[];
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
-  readonly status: SubtaskStatus;
-  readonly sessionId: string;
+  readonly status: SessionTaskStatus;
+  readonly workerSessionId?: string;
+  readonly note?: string;
   readonly summary?: string;
   readonly artifacts: readonly string[];
   readonly error?: string;
@@ -473,11 +508,42 @@ export interface Subtask {
   readonly updatedAt: string;
 }
 
+export interface SessionTaskTreeNode extends SessionTask {
+  readonly depth: number;
+  readonly children: readonly SessionTaskTreeNode[];
+}
+
+export interface SessionTaskTreeInput {
+  readonly id?: string;
+  readonly key?: string;
+  readonly title: string;
+  readonly objective?: string;
+  readonly acceptance?: string;
+  readonly dependsOn?: readonly string[];
+  readonly roleId?: SpecialistRoleId;
+  readonly binding?: AgentBinding;
+  readonly status?: SessionTaskStatus;
+  readonly note?: string;
+  readonly children?: readonly SessionTaskTreeInput[];
+}
+
+export interface SessionTaskSummary {
+  readonly total: number;
+  readonly pending: number;
+  readonly inProgress: number;
+  readonly waitingApproval: number;
+  readonly done: number;
+  readonly blocked: number;
+  readonly failed: number;
+  readonly cancelled: number;
+  readonly skipped: number;
+}
+
 export interface RunRecord {
   readonly id: string;
   readonly sessionId: string;
-  readonly taskId?: string;
-  readonly subtaskId?: string;
+  readonly workSessionId?: string;
+  readonly sessionTaskId?: string;
   readonly harnessKind: HarnessKind;
   readonly agentRef: string;
   readonly model?: string;
@@ -496,76 +562,36 @@ export interface RunEventRecord {
   readonly createdAt: string;
 }
 
-export type TodoScopeType = 'task' | 'session';
-export type TodoStatus = 'pending' | 'in_progress' | 'completed' | 'blocked' | 'cancelled';
-
-export interface TodoItem {
+export interface SessionCheckpoint {
   readonly id: string;
-  readonly scopeType: TodoScopeType;
-  readonly scopeId: string;
-  readonly parentId?: string;
-  readonly position: number;
-  readonly title: string;
-  readonly status: TodoStatus;
-  readonly note?: string;
-  readonly ownerSubtaskKey?: string;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
-
-export interface TodoTreeNode extends TodoItem {
-  readonly depth: number;
-  readonly children: readonly TodoTreeNode[];
-}
-
-export interface TodoTreeInput {
-  readonly id?: string;
-  readonly title: string;
-  readonly status?: TodoStatus;
-  readonly note?: string;
-  readonly ownerSubtaskKey?: string;
-  readonly children?: readonly TodoTreeInput[];
-}
-
-export interface TodoSummary {
-  readonly total: number;
-  readonly pending: number;
-  readonly inProgress: number;
-  readonly completed: number;
-  readonly blocked: number;
-  readonly cancelled: number;
-}
-
-export interface TaskCheckpoint {
-  readonly id: string;
-  readonly taskId: string;
+  readonly workSessionId: string;
   readonly version: number;
-  readonly stage: TaskLifecycleStage;
+  readonly stage: WorkSessionStatus;
   readonly confirmedIntent?: string;
   readonly criterion?: string;
   readonly decisions: readonly string[];
   readonly blockers: readonly string[];
   readonly nextAction: string;
   readonly contextSummary: string;
-  readonly activeSubtaskKeys: readonly string[];
+  readonly activeTaskKeys: readonly string[];
   readonly createdAt: string;
 }
 
-export const TASK_HANDOFF_OUTCOMES = ['awaiting_action', 'completed', 'failed', 'blocked'] as const;
-export type TaskHandoffOutcome = (typeof TASK_HANDOFF_OUTCOMES)[number];
+export const SESSION_HANDOFF_OUTCOMES = ['awaiting_action', 'done', 'failed', 'blocked'] as const;
+export type SessionHandoffOutcome = (typeof SESSION_HANDOFF_OUTCOMES)[number];
 
-export const TASK_HANDOFF_SUMMARY_SOURCES = ['llm', 'heuristic'] as const;
-export type TaskHandoffSummarySource = (typeof TASK_HANDOFF_SUMMARY_SOURCES)[number];
+export const SESSION_HANDOFF_SUMMARY_SOURCES = ['llm', 'heuristic'] as const;
+export type SessionHandoffSummarySource = (typeof SESSION_HANDOFF_SUMMARY_SOURCES)[number];
 
-export const TASK_HANDOFF_DELIVERY_STATES = [
+export const SESSION_HANDOFF_DELIVERY_STATES = [
   'pending',
   'digested',
   'dismissed',
   'superseded',
 ] as const;
-export type TaskHandoffDeliveryState = (typeof TASK_HANDOFF_DELIVERY_STATES)[number];
+export type SessionHandoffDeliveryState = (typeof SESSION_HANDOFF_DELIVERY_STATES)[number];
 
-export const TASK_QUICK_ACTION_KINDS = [
+export const SESSION_QUICK_ACTION_KINDS = [
   'reply',
   'complete',
   'archive',
@@ -574,31 +600,31 @@ export const TASK_QUICK_ACTION_KINDS = [
   'dismiss',
   'cancel',
 ] as const;
-export type TaskQuickActionKind = (typeof TASK_QUICK_ACTION_KINDS)[number];
+export type SessionQuickActionKind = (typeof SESSION_QUICK_ACTION_KINDS)[number];
 
-export interface TaskQuickAction {
+export interface SessionQuickAction {
   readonly id: string;
   readonly label: string;
-  readonly kind: TaskQuickActionKind;
+  readonly kind: SessionQuickActionKind;
   readonly prompt?: string;
   readonly description?: string;
   readonly recommended?: boolean;
 }
 
-export interface TaskHandoff {
+export interface SessionHandoff {
   readonly id: string;
   readonly domainId: string;
-  readonly taskId: string;
+  readonly workSessionId: string;
   readonly originSessionId?: string;
-  readonly taskStatus: TaskStatus;
-  readonly outcome: TaskHandoffOutcome;
+  readonly workSessionStatus: WorkSessionStatus;
+  readonly outcome: SessionHandoffOutcome;
   readonly headline: string;
   readonly summaryMarkdown: string;
   readonly artifacts: readonly string[];
   readonly followUpHint?: string;
-  readonly quickActions?: readonly TaskQuickAction[];
-  readonly summarySource: TaskHandoffSummarySource;
-  readonly deliveryState: TaskHandoffDeliveryState;
+  readonly quickActions?: readonly SessionQuickAction[];
+  readonly summarySource: SessionHandoffSummarySource;
+  readonly deliveryState: SessionHandoffDeliveryState;
   readonly digestedSessionId?: string;
   readonly digestedMessageId?: string;
   readonly durationMs: number;
@@ -606,12 +632,11 @@ export interface TaskHandoff {
   readonly updatedAt: string;
 }
 
-export interface TaskHandoffView extends TaskHandoff {
-  readonly taskCode: string;
-  readonly taskTitle: string;
-  readonly taskTier: TaskTier;
-  readonly currentTaskStatus: TaskStatus;
-  readonly taskPolicy?: TaskExecutionPolicy;
+export interface SessionHandoffView extends SessionHandoff {
+  readonly sessionCode: string;
+  readonly sessionTitle: string;
+  readonly currentSessionStatus: WorkSessionStatus;
+  readonly sessionPolicy?: WorkSessionPolicy;
 }
 
 export const WRAPUP_FOLLOWUP_CATEGORIES = ['gap', 'followup', 'debt', 'risk'] as const;
@@ -623,59 +648,59 @@ export type WrapupFollowUpStatus = (typeof WRAPUP_FOLLOWUP_STATUSES)[number];
 export const WRAPUP_FOLLOWUP_PRIORITIES = ['low', 'medium', 'high'] as const;
 export type WrapupFollowUpPriority = (typeof WRAPUP_FOLLOWUP_PRIORITIES)[number];
 
-export interface TaskWrapupFollowUp {
+export interface SessionWrapupFollowUp {
   readonly id: string;
   readonly title: string;
   readonly category: WrapupFollowUpCategory;
   readonly priority?: WrapupFollowUpPriority;
   readonly status: WrapupFollowUpStatus;
-  readonly linkedTaskCode?: string;
+  readonly linkedSessionCode?: string;
   readonly note?: string;
 }
 
-export interface TaskWrapupRecord {
+export interface SessionWrapupRecord {
   readonly id: string;
-  readonly taskId: string;
-  readonly taskCode?: string;
-  readonly taskTitle?: string;
+  readonly workSessionId: string;
+  readonly sessionCode?: string;
+  readonly sessionTitle?: string;
   readonly domainId: string;
   readonly deliverySummary: string;
   readonly knowledgeAdded: readonly string[];
   readonly knowledgeCorrected: readonly string[];
   readonly lessonsLearned: readonly string[];
-  readonly followUps: readonly TaskWrapupFollowUp[];
+  readonly followUps: readonly SessionWrapupFollowUp[];
   readonly externalSyncNotes: readonly string[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }
 
-export interface UpsertTaskWrapupInput {
-  readonly taskId: string;
+export interface UpsertSessionWrapupInput {
+  readonly workSessionId: string;
   readonly domainId: string;
   readonly deliverySummary?: string;
   readonly knowledgeAdded?: readonly string[];
   readonly knowledgeCorrected?: readonly string[];
   readonly lessonsLearned?: readonly string[];
-  readonly followUps?: readonly Partial<TaskWrapupFollowUp>[];
+  readonly followUps?: readonly Partial<SessionWrapupFollowUp>[];
   readonly replaceFollowUps?: boolean;
   readonly externalSyncNotes?: readonly string[];
 }
 
 export interface WorkerEntry {
   readonly id: string;
-  readonly role: 'orchestrator' | 'subtask' | 'delegation';
+  readonly role: 'session' | 'task' | 'delegation';
   readonly specialistRole?: RoleId;
   readonly delegationId?: string;
   readonly delegationMode?: RoleDelegationMode;
   readonly domainId: string;
-  readonly taskId: string;
-  readonly taskCode: string;
-  readonly taskTitle: string;
-  readonly taskStatus: TaskStatus;
-  readonly subtaskId?: string;
-  readonly subtaskKey?: string;
-  readonly subtaskTitle?: string;
-  readonly status: SubtaskStatus | TaskStatus | RoleDelegationStatus;
+  readonly workSessionId?: string;
+  readonly sessionCode: string;
+  readonly sessionTitle: string;
+  readonly sessionStatus: WorkSessionStatus;
+  readonly taskId?: string;
+  readonly taskKey?: string;
+  readonly taskTitle?: string;
+  readonly status: SessionTaskStatus | WorkSessionStatus | RoleDelegationStatus;
   readonly dependsOn: readonly string[];
   readonly binding?: AgentBinding;
   readonly effectiveAgentLabel: string;
@@ -691,13 +716,6 @@ export interface OrcSettingsBundle {
   readonly harnix: HarnixSettings;
 }
 
-/**
- * Parses compact agent binding spec such as:
- * - "acp:opencode"
- * - "acp:opencode@claude-sonnet-4"
- * - "native:openai@gpt-4o"
- * - "pi:anthropic@claude-3-7-sonnet"
- */
 export function parseBindingSpec(
   spec: string,
   options?: { readonly model?: string; readonly permissionMode?: PermissionMode },

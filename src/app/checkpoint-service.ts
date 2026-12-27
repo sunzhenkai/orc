@@ -1,61 +1,69 @@
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
-  buildTaskPresetSystemDirective,
+  buildWorkSessionPresetSystemDirective,
   formatBinding,
-  formatTaskPolicyCompact,
+  formatWorkSessionPolicyCompact,
   resolveEffectivePhaseGate,
-  type Subtask,
-  type Task,
-  type TaskCheckpoint,
-  type TaskLifecycleStage,
-  type TaskPlan,
+  type SessionCheckpoint,
+  type SessionPlan,
+  type SessionTask,
+  type WorkSession,
+  type WorkSessionStatus,
 } from '../domain/types.js';
-import type { PlannerService } from './planner-service.js';
-import { formatTodoTreeLines, type TodoService, type TodoTreeSnapshot } from './todo-service.js';
+import {
+  formatSessionTaskTreeLines,
+  type SessionTaskService,
+  type SessionTaskTreeSnapshot,
+} from './session-task-service.js';
+import type { WorkSessionService } from './work-session-service.js';
 
 export interface SaveCheckpointInput {
-  readonly stage: TaskLifecycleStage;
+  readonly stage: WorkSessionStatus;
   readonly confirmedIntent?: string;
   readonly criterion?: string;
   readonly decisions?: readonly string[];
   readonly blockers?: readonly string[];
   readonly nextAction: string;
   readonly contextSummary: string;
-  readonly activeSubtaskKeys?: readonly string[];
+  readonly activeTaskKeys?: readonly string[];
 }
 
-export interface TaskResumeSnapshot {
-  readonly task: Task;
-  readonly plan?: TaskPlan;
-  readonly checkpoint?: TaskCheckpoint;
-  readonly subtasks: readonly Subtask[];
-  readonly completedSubtasks: readonly Subtask[];
-  readonly remainingSubtasks: readonly Subtask[];
-  readonly todos: TodoTreeSnapshot;
+export interface SessionResumeSnapshot {
+  readonly session: WorkSession;
+  readonly plan?: SessionPlan;
+  readonly checkpoint?: SessionCheckpoint;
+  readonly tasks: readonly SessionTask[];
+  readonly completedTasks: readonly SessionTask[];
+  readonly remainingTasks: readonly SessionTask[];
+  readonly tree: SessionTaskTreeSnapshot;
   readonly resumePrompt: string;
 }
 
 /**
- * Persistent task checkpoint & breakpoint-resume packet builder.
+ * Persistent WorkSession checkpoint & breakpoint-resume packet builder.
  */
 export class CheckpointService {
   constructor(
     private readonly store: SqliteStore,
-    private readonly planner: PlannerService,
-    private readonly todos: TodoService,
+    private readonly workSessions: WorkSessionService,
+    private readonly sessionTasks: SessionTaskService,
   ) {}
 
-  saveCheckpoint(taskRef: string, input: SaveCheckpointInput): TaskCheckpoint {
-    const task = this.planner.getTask(taskRef);
-    const subtasks = this.store.listSubtasks(task.id);
+  saveCheckpoint(sessionRef: string, input: SaveCheckpointInput): SessionCheckpoint {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    const tasks = this.store.listSessionTasks('work_session', ws.id);
     const activeKeys =
-      input.activeSubtaskKeys ??
-      subtasks
-        .filter((s) => s.status === 'running' || s.status === 'ready' || s.status === 'failed')
-        .map((s) => s.key);
+      input.activeTaskKeys ??
+      tasks
+        .filter(
+          (t) =>
+            Boolean(t.key) &&
+            (t.status === 'in_progress' || t.status === 'pending' || t.status === 'failed'),
+        )
+        .map((t) => t.key!);
 
-    return this.store.createTaskCheckpoint({
-      taskId: task.id,
+    return this.store.createSessionCheckpoint({
+      workSessionId: ws.id,
       stage: input.stage,
       ...(input.confirmedIntent?.trim() ? { confirmedIntent: input.confirmedIntent.trim() } : {}),
       ...(input.criterion?.trim() ? { criterion: input.criterion.trim() } : {}),
@@ -63,79 +71,71 @@ export class CheckpointService {
       blockers: (input.blockers ?? []).map((b) => b.trim()).filter(Boolean),
       nextAction: input.nextAction.trim(),
       contextSummary: input.contextSummary.trim(),
-      activeSubtaskKeys: activeKeys,
+      activeTaskKeys: activeKeys,
     });
   }
 
-  getLatest(taskRef: string): TaskCheckpoint | undefined {
-    const task = this.planner.getTask(taskRef);
-    return this.store.getLatestTaskCheckpoint(task.id);
+  getLatest(sessionRef: string): SessionCheckpoint | undefined {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    return this.store.getLatestSessionCheckpoint(ws.id);
   }
 
-  list(taskRef: string, limit = 20): TaskCheckpoint[] {
-    const task = this.planner.getTask(taskRef);
-    return this.store.listTaskCheckpoints(task.id, limit);
+  list(sessionRef: string, limit = 20): SessionCheckpoint[] {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    return this.store.listSessionCheckpoints(ws.id, limit);
   }
 
-  buildResumeSnapshot(taskRef: string): TaskResumeSnapshot {
-    const task = this.planner.getTask(taskRef);
-    const plan = this.store.getTaskPlan(task.id, task.activePlanVersion ?? undefined);
-    const checkpoint = this.store.getLatestTaskCheckpoint(task.id);
-    const subtasks = this.store.listSubtasks(task.id);
-    const completedSubtasks = subtasks.filter(
-      (s) => s.status === 'completed' || s.status === 'skipped',
-    );
-    const remainingSubtasks = subtasks.filter(
-      (s) => s.status !== 'completed' && s.status !== 'skipped',
-    );
-    const todos = this.todos.getTree('task', task.id);
+  buildResumeSnapshot(sessionRef: string): SessionResumeSnapshot {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const plan = this.store.getSessionPlan(session.id, session.activePlanVersion ?? undefined);
+    const checkpoint = this.store.getLatestSessionCheckpoint(session.id);
+    const tree = this.sessionTasks.getTree('work_session', session.id);
+    const tasks = tree.flat;
+    const completedTasks = tasks.filter((t) => t.status === 'done' || t.status === 'skipped');
+    const remainingTasks = tasks.filter((t) => t.status !== 'done' && t.status !== 'skipped');
 
-    const allowedNext = this.planner.getAllowedNextStatuses(task.id);
+    const allowedNext = this.workSessions.getAllowedNextStatuses(session.id);
     const hasApprovedPlan = plan?.status === 'approved';
-    const effectiveGate = resolveEffectivePhaseGate(task, { hasApprovedPlan });
-    const presetTag = task.policy.preset ? ` | Preset: $${task.policy.preset}` : '';
-    const workflowTag = task.policy.workflow === 'sage' ? ' | Workflow: Sage (智者)' : '';
-    const gateTag = effectiveGate !== 'none' ? ` | Phase Gate: ${effectiveGate} (workspace read-only)` : '';
+    const effectiveGate = resolveEffectivePhaseGate(session, { hasApprovedPlan });
+    const presetTag = session.policy.preset ? ` | Preset: $${session.policy.preset}` : '';
+    const styleTag = ` | Style: ${session.policy.style}`;
+    const gateTag =
+      effectiveGate !== 'none' ? ` | Phase Gate: ${effectiveGate} (workspace read-only)` : '';
+
     const lines: string[] = [
-      `# Breakpoint Resume Snapshot: ${task.code} — ${task.title}`,
-      `Status: ${task.status} | Tier: ${task.tier}${workflowTag}${presetTag}${gateTag} | Policy: ${formatTaskPolicyCompact(task.policy)}${task.autoCreated ? ' | Auto-tracked' : ''} | CWD: ${task.cwd}`,
-      ...(task.worktree
+      `# Breakpoint Resume Snapshot: ${session.code} — ${session.title}`,
+      `Status: ${session.status}${styleTag}${presetTag}${gateTag} | Policy: ${formatWorkSessionPolicyCompact(session.policy)}${session.autoCreated ? ' | Auto-offloaded' : ''} | CWD: ${session.cwd}`,
+      ...(session.worktree
         ? [
-            `Worktree: ${task.worktree.branch} (${task.worktree.worktreePath}, base=${task.worktree.baseBranch}${task.worktree.baseCommit ? `@${task.worktree.baseCommit.slice(0, 7)}` : ''}, main=${task.worktree.repoRoot}, status=${task.worktree.status})`,
+            `Worktree: ${session.worktree.branch} (${session.worktree.worktreePath}, base=${session.worktree.baseBranch}${session.worktree.baseCommit ? `@${session.worktree.baseCommit.slice(0, 7)}` : ''}, main=${session.worktree.repoRoot}, status=${session.worktree.status})`,
           ]
         : []),
       `Allowed Next Statuses: ${allowedNext.join(', ') || '(terminal)'}`,
     ];
-    const presetDirective = buildTaskPresetSystemDirective(task, { hasApprovedPlan });
+
+    const presetDirective = buildWorkSessionPresetSystemDirective(session, { hasApprovedPlan });
     if (presetDirective) {
       lines.push('', presetDirective);
-    } else if (task.policy.workflow === 'sage') {
-      if (task.status === 'exploring' || task.status === 'draft') {
-        lines.push(
-          '',
-          `## Sage Workflow Phase: Intent & Context Reconnaissance (${task.code})`,
-          '- Conduct thorough read-only search & knowledge exploration first (codebase, workspace docs/ADRs, prior domain wrap-ups via `orch_list_wrapups`, available skills/tools, and `@explorer` if broad). Do **NOT** edit repository files before aligning intent.',
-          '- Present verified firsthand facts, boundaries, and recommended path (`- [1] (推荐) ...` / `- [2] ...`). When this task runs in an isolated worktree (or default worktree mode), keep the recommendation in the isolated worktree/branch — NEVER propose editing directly on the main `main`/`master` checkout unless the user explicitly opts out. For a truly tiny, low-risk, unambiguous edit, combine intent confirmation with the minimal plan in one turn so the user can approve once; for complex/architectural/ambiguous tasks, align intent/tradeoffs first and escalate to `planMode=formal` + `phaseGate=plan_approval` if formal plan review is warranted.',
-          '- **When the user confirms direction in a follow-up**: transition the task via `orch_transition_task` → `running` (or `planning` if formal 4-section plan approval is needed) before making workspace edits; if the user is only adding context or still deciding, stay in `exploring` and refine options without writing.',
-        );
-      } else {
-        lines.push(
-          '',
-          `## Sage Workflow Phase: Adaptive Delivery & Complete Wrap-up (${task.code})`,
-          '- Follow the confirmed intent & right-sized plan (cover all sibling call sites/docs/tests without over-engineering). Choose optimal roles (`explorer`/`oracle`/`designer`/`fixer`/`council`) and only split DAG subtasks when genuine parallelism or independent boundaries exist.',
-          '- Before wrap-up, inspect `orch_get_review_prefs`, run `orch_run_review` (or `@oracle`) when warranted by risk & user preferences, run real tests/checks, persist structured wrap-up via `orch_record_wrapup` (knowledge added, knowledge corrected, lessons learned, open gaps/follow-ups), and finish with the single-round delivery & knowledge wrap-up bundle before `orch_complete_task`.',
-        );
-      }
+    } else if (session.policy.style === 'sage') {
+      lines.push(
+        '',
+        `## Sage Work Session Discipline (${session.code})`,
+        '- Gather firsthand facts before editing; use `task_set_tree` / `task_upsert` to keep progress visible and upgrade to `task_assign_worker` / `task_run` when parallel work helps.',
+        '- Before finishing: run real verification checks, inspect `orch_get_review_prefs` / run `orch_run_review` when warranted, record structured learnings via `session_record_wrapup`, and complete cleanly via `session_complete` (or `session_transition` → `waiting` when user sign-off is needed).',
+      );
     }
-    if (task.routeReason) {
-      lines.push(`Route Rationale: ${task.routeReason}`);
+
+    if (session.routeReason) {
+      lines.push(`Route Rationale: ${session.routeReason}`);
     }
-    if (task.verificationSummary) {
-      lines.push(`Verification Summary: ${task.verificationSummary}`);
+    if (session.verificationSummary) {
+      lines.push(`Verification Summary: ${session.verificationSummary}`);
     }
 
     if (checkpoint) {
-      lines.push(`Checkpoint: v${checkpoint.version} (stage=${checkpoint.stage}, at ${checkpoint.createdAt})`);
+      lines.push(
+        `Checkpoint: v${checkpoint.version} (stage=${checkpoint.stage}, at ${checkpoint.createdAt})`,
+      );
       if (checkpoint.confirmedIntent) {
         lines.push(`Confirmed Intent: ${checkpoint.confirmedIntent}`);
       }
@@ -155,45 +155,47 @@ export class CheckpointService {
         lines.push('', '## Next Action', checkpoint.nextAction);
       }
     } else {
-      lines.push('', '## Problem', task.problem);
+      lines.push('', '## Goal', session.goal);
     }
 
     if (plan) {
       lines.push('', `## Active Plan: v${plan.version} (${plan.status})`);
     }
 
-    if (subtasks.length > 0) {
+    const keyedTasks = tasks.filter((t) => Boolean(t.key));
+    if (keyedTasks.length > 0) {
+      const doneKeyed = keyedTasks.filter((t) => t.status === 'done' || t.status === 'skipped');
       lines.push(
         '',
-        `## Subtasks (${completedSubtasks.length}/${subtasks.length} done — DO NOT re-run completed subtasks)`,
+        `## Executable Tasks (${doneKeyed.length}/${keyedTasks.length} done — DO NOT re-run completed tasks)`,
       );
-      for (const s of subtasks) {
-        const deps = s.dependsOn.length > 0 ? ` ←${s.dependsOn.join(',')}` : '';
-        const summary = s.summary ? ` | summary: ${s.summary.slice(0, 140)}` : '';
-        const err = s.error ? ` | error: ${s.error.slice(0, 140)}` : '';
-        const artifacts = s.artifacts.length > 0 ? ` | artifacts: ${s.artifacts.join(', ')}` : '';
+      for (const t of keyedTasks) {
+        const deps = t.dependsOn.length > 0 ? ` ←${t.dependsOn.join(',')}` : '';
+        const summary = t.summary ? ` | summary: ${t.summary.slice(0, 140)}` : '';
+        const err = t.error ? ` | error: ${t.error.slice(0, 140)}` : '';
+        const artifacts = t.artifacts.length > 0 ? ` | artifacts: ${t.artifacts.join(', ')}` : '';
         lines.push(
-          `- [${s.key}] (${s.status}) ${s.title}${deps} · worker=${formatBinding(s.binding)}${summary}${artifacts}${err}`,
+          `- [${t.key}] (${t.status}) ${t.title}${deps} · worker=${formatBinding(t.binding)}${summary}${artifacts}${err}`,
         );
       }
     }
 
-    if (todos.flat.length > 0) {
+    if (tree.flat.length > 0) {
       lines.push(
         '',
-        `## Current Task Steps (Todos ${todos.summary.completed}/${todos.summary.total})`,
-        ...formatTodoTreeLines(todos.roots, { showIds: true }),
+        `## Session Task Tree (${tree.summary.done}/${tree.summary.total} done)`,
+        ...formatSessionTaskTreeLines(tree.roots, { showIds: true }),
       );
     }
 
     return {
-      task,
+      session,
       ...(plan ? { plan } : {}),
       ...(checkpoint ? { checkpoint } : {}),
-      subtasks,
-      completedSubtasks,
-      remainingSubtasks,
-      todos,
+      tasks,
+      completedTasks,
+      remainingTasks,
+      tree,
       resumePrompt: lines.join('\n'),
     };
   }

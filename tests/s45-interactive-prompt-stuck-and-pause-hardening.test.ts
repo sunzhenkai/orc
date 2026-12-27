@@ -15,7 +15,7 @@ import {
   ORC_HEALTH_OBSERVER_MARKER,
 } from '../src/app/task-health-observer.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
-import { createOrchestratorPlugin } from '../src/plugins/orchestrator-plugin.js';
+import { createWorkSessionsPlugin } from '../src/plugins/work-sessions-plugin.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -127,7 +127,7 @@ function makeAcpEntry(id: string, overrides: Partial<AcpAgentEntry> = {}): AcpAg
 }
 
 describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation, Pause Cleanup & Non-Interactive Guardrails', () => {
-  it('immediately detects PTY waitingForInput even when parent CPU ticks, preserves diagnosis across subsequent waiting_tool heartbeats, and exposes blockedChildren in orch_check_tasks', async () => {
+  it('immediately detects PTY waitingForInput even when parent CPU ticks, preserves diagnosis across subsequent waiting_tool heartbeats, and retains blockedChildren & outputTail telemetry', async () => {
     const homeDir = await makeTempDir('orc-s45-waiting-');
     const workDir = await makeTempDir('orc-s45-waiting-work-');
     const gate = new Deferred<void>();
@@ -175,15 +175,15 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
     const app = createOrcApp({ homeDir, bridge, healthInspectCooldownMs: 60_000 });
     try {
       seedProvider(app);
-      const domain = app.domains.create({ slug: 's45-d', name: 'S45', rootPath: workDir });
-      const task = app.planner.createTask({
+      const domain = app.domains.create({ slug: 's45-d', name: 'S45', defaultCwd: workDir });
+      const ws = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
         title: '同步发布测试任务',
-        problem: '验证交互提示阻塞识别与诊断保活',
+        goal: '验证交互提示阻塞识别与诊断保活',
         cwd: workDir,
       });
 
-      app.backgroundTasks.dispatchTaskTurn({ taskRef: task.id, input: '发布并同步' });
+      app.workSessionRunner.dispatchTurn({ sessionRef: ws.id, input: '发布并同步' });
       await waitFor(() => Boolean(emitEvent));
 
       const blockedChild = {
@@ -219,13 +219,17 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
       });
 
       await waitFor(() => observerCalls === 1);
-      const view1 = app.backgroundTasks.getLiveView(task.id)!;
+      const view1 = app.workSessionRunner.getLiveView(ws.id)!;
       expect(view1.suspectedStuck).toBe(true);
       expect(view1.healthAssessment?.verdict).toBe('waiting_input');
       expect(view1.healthAssessment?.confidence).toBe('high');
       expect(view1.healthAssessment?.reason).toContain('cli sync pkg-demo');
       expect(view1.healthAssessment?.reason).toContain('PID 51234');
       expect(view1.stream.livenessNote).toContain('cli sync pkg-demo');
+      expect(view1.lastLiveness?.waitingForInput).toBe(true);
+      expect(view1.lastLiveness?.blockedChildren?.[0]?.pid).toBe(51234);
+      expect(view1.lastLiveness?.blockedChildren?.[0]?.command).toBe('cli sync pkg-demo');
+      expect(view1.stream.tools[0]?.output).toContain('[y/N]');
 
       // Subsequent 30s periodic waiting_tool heartbeat WITHOUT waitingForInput must NOT overwrite diagnosis!
       await emitEvent!({
@@ -247,7 +251,7 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
         },
       });
 
-      const view2 = app.backgroundTasks.getLiveView(task.id)!;
+      const view2 = app.workSessionRunner.getLiveView(ws.id)!;
       expect(view2.suspectedStuck).toBe(true);
       expect(view2.stream.suspectedStuck).toBe(true);
       expect(view2.stream.livenessNote).toContain('cli sync pkg-demo');
@@ -255,45 +259,11 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
         'Waiting on run_command (silent 1m32s · 2 child procs)',
       );
 
-      // Verify orch_check_tasks surfaces waitingForInput, blockedChildren, and active tool outputTail
-      const plugin = createOrchestratorPlugin(app);
-      const checkTool = plugin
-        .createTools!({
-          domainSlug: domain.slug,
-          domainId: domain.id,
-          sessionId: 'ses_main',
-          mode: 'orchestrator',
-          cwd: workDir,
-          permissionMode: 'readonly',
-        })
-        .find((t) => t.name === 'orch_check_tasks')!;
-
-      const rawCheck = await checkTool.execute(
-        { taskRefs: [task.code] },
-        { sessionId: 'ses_main', cwd: workDir },
-      );
-      const parsedCheck = JSON.parse(rawCheck.content) as {
-        ok: boolean;
-        suspectedStuckCount: number;
-        tasks: Array<{
-          code: string;
-          waitingForInput?: boolean;
-          blockedChildren?: Array<{ pid: number; command: string }>;
-          recentTools?: Array<{ title?: string; outputTail?: string }>;
-        }>;
-      };
-      expect(parsedCheck.ok).toBe(true);
-      expect(parsedCheck.suspectedStuckCount).toBe(1);
-      expect(parsedCheck.tasks[0]?.waitingForInput).toBe(true);
-      expect(parsedCheck.tasks[0]?.blockedChildren?.[0]?.pid).toBe(51234);
-      expect(parsedCheck.tasks[0]?.blockedChildren?.[0]?.command).toBe('cli sync pkg-demo');
-      expect(parsedCheck.tasks[0]?.recentTools?.[0]?.outputTail).toContain('[y/N]');
-
       // Also verify heuristic detects prompt in activeTool.outputTail even without OS waitingForInput flag
       const outPromptAssessment = assessTaskHealthHeuristic({
-        taskId: task.id,
-        taskCode: task.code,
-        taskTitle: task.title,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        sessionTitle: ws.title,
         cwd: workDir,
         domainId: domain.id,
         startedAt: Date.now() - 120_000,
@@ -318,25 +288,25 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
       expect(outPromptAssessment.verdict).toBe('waiting_input');
       expect(outPromptAssessment.confidence).toBe('high');
 
-      // Resumed activity clears suspectedStuck cleanly
+      // Resumed activity clears suspectedStuck and stale livenessNote cleanly
       await emitEvent!({
         type: 'text.delta',
         runId: 'run_s45_1',
         timestamp: new Date().toISOString(),
         text: '恢复继续执行。',
       });
-      const view3 = app.backgroundTasks.getLiveView(task.id)!;
+      const view3 = app.workSessionRunner.getLiveView(ws.id)!;
       expect(view3.suspectedStuck).toBe(false);
       expect(view3.stream.livenessNote).toBeUndefined();
 
       gate.resolve();
-      await app.backgroundTasks.waitForTasks([task.code]);
+      await app.workSessionRunner.waitForSessions([ws.code]);
     } finally {
       await app.close();
     }
   });
 
-  it('stops live background job and closes ACP session on cross-task orch_pause_task and orch_transition_task(cancelled), preventing resurrection or contradictory paused handoffs', async () => {
+  it('stops live background job and closes ACP session on cross-session session_pause and session_transition(cancelled), preventing resurrection or contradictory paused handoffs', async () => {
     const homeDir = await makeTempDir('orc-s45-pause-');
     const workDir = await makeTempDir('orc-s45-pause-work-');
     const task1Started = new Deferred<void>();
@@ -353,7 +323,7 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
         });
         task1Started.resolve();
         // Simulate an external kill unblocking the tool so the mock returns text AFTER pause
-        // instead of throwing, verifying BackgroundTaskService still suppresses resurrection & handoff!
+        // instead of throwing, verifying WorkSessionRunner still suppresses resurrection & handoff!
         await task1Release.promise;
         return { text: '旧进程意外唤醒后的延迟回复，不应生成矛盾 handoff' };
       }
@@ -383,121 +353,112 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
     const app = createOrcApp({ homeDir, bridge: spyBridge });
     try {
       seedProvider(app);
-      const domain = app.domains.create({ slug: 's45-p', name: 'S45 Pause', rootPath: workDir });
+      const domain = app.domains.create({ slug: 's45-p', name: 'S45 Pause', defaultCwd: workDir });
 
-      const task1 = app.planner.createTask({
+      const ws1 = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
         title: '卡在交互提示的后台任务',
-        problem: '验证跨任务 orch_pause_task 真正止血',
+        goal: '验证跨会话 session_pause 真正止血',
         cwd: workDir,
       });
-      const task2 = app.planner.createTask({
+      const ws2 = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
-        title: '被 orch_transition_task 取消的后台任务',
-        problem: '验证跨任务 transition cancelled 真正中止后台 job',
+        title: '被 session_transition 取消的后台任务',
+        goal: '验证跨会话 transition cancelled 真正中止后台 job',
         cwd: workDir,
       });
 
-      const handle1 = app.backgroundTasks.dispatchTaskTurn({
-        taskRef: task1.id,
+      const handle1 = app.workSessionRunner.dispatchTurn({
+        sessionRef: ws1.id,
         input: '挂起任务一',
       });
-      const handle2 = app.backgroundTasks.dispatchTaskTurn({
-        taskRef: task2.id,
+      const handle2 = app.workSessionRunner.dispatchTurn({
+        sessionRef: ws2.id,
         input: '挂起任务二',
       });
       await task1Started.promise;
       await task2Started.promise;
 
-      const plugin = createOrchestratorPlugin(app);
+      const plugin = createWorkSessionsPlugin(app);
       const otherTools = plugin.createTools!({
         domainSlug: domain.slug,
         domainId: domain.id,
         sessionId: 'ses_takeover_other',
-        mode: 'orchestrator',
+        mode: 'main',
         cwd: workDir,
         permissionMode: 'auto',
       });
-      const pauseTool = otherTools.find((t) => t.name === 'orch_pause_task')!;
-      const transitionTool = otherTools.find((t) => t.name === 'orch_transition_task')!;
+      const pauseTool = otherTools.find((t) => t.name === 'session_pause')!;
+      const transitionTool = otherTools.find((t) => t.name === 'session_transition')!;
 
-      // 1. Cross-task orch_pause_task must abort job, trigger closeSession, and mark paused
+      // 1. Cross-session session_pause must abort job, trigger closeSession, and mark paused
       const pauseRaw = await pauseTool.execute(
-        { taskRef: task1.code, reason: '卡在交互提示，由接管会话暂停清理' },
+        { sessionRef: ws1.code, reason: '卡在交互提示，由接管会话暂停清理' },
         { sessionId: 'ses_takeover_other', cwd: workDir },
       );
       const pauseRes = JSON.parse(pauseRaw.content) as {
-        ok: boolean;
-        wasRunning: boolean;
-        task: { status: string };
+        hadRunningJob: boolean;
+        session: { status: string };
       };
-      expect(pauseRes.ok).toBe(true);
-      expect(pauseRes.wasRunning).toBe(true);
-      expect(pauseRes.task.status).toBe('paused');
+      expect(pauseRes.hadRunningJob).toBe(true);
+      expect(pauseRes.session.status).toBe('paused');
       expect(task1Aborted).toBe(true);
-      expect(closedSessions).toContain(task1.orchestratorSessionId);
+      expect(closedSessions).toContain(ws1.transcriptSessionId);
 
       // Even if the underlying run resolves late with text (like after external SIGTERM on a child),
-      // task1 must STAY paused and MUST NOT emit a contradictory awaiting_action handoff!
+      // ws1 must STAY paused and MUST NOT emit a contradictory awaiting_action handoff!
       task1Release.resolve();
       await handle1.promise;
-      expect(app.store.getTaskById(task1.id)?.status).toBe('paused');
-      expect(app.handoffs.listRecent(domain.slug).filter((h) => h.taskId === task1.id)).toHaveLength(
-        0,
-      );
+      expect(app.store.getWorkSessionById(ws1.id)?.status).toBe('paused');
+      expect(
+        app.handoffs.listRecent(domain.slug).filter((h) => h.workSessionId === ws1.id),
+      ).toHaveLength(0);
 
-      // 2. Cross-task orch_transition_task(toStatus='cancelled') stops running background task2
+      // 2. Cross-session session_transition(toStatus='cancelled') stops running background ws2
       const cancelRaw = await transitionTool.execute(
-        { taskRef: task2.code, toStatus: 'cancelled', reason: '外部取消卡死任务' },
+        { sessionRef: ws2.code, toStatus: 'cancelled', reason: '外部取消卡死任务' },
         { sessionId: 'ses_takeover_other', cwd: workDir },
       );
-      const cancelRes = JSON.parse(cancelRaw.content) as {
-        ok: boolean;
-        wasRunning: boolean;
-        status: string;
-      };
-      expect(cancelRes.ok).toBe(true);
-      expect(cancelRes.wasRunning).toBe(true);
+      const cancelRes = JSON.parse(cancelRaw.content) as { status: string };
       expect(cancelRes.status).toBe('cancelled');
       expect(task2Aborted).toBe(true);
-      expect(closedSessions).toContain(task2.orchestratorSessionId);
+      expect(closedSessions).toContain(ws2.transcriptSessionId);
       await handle2.promise;
-      expect(app.store.getTaskById(task2.id)?.status).toBe('cancelled');
+      expect(app.store.getWorkSessionById(ws2.id)?.status).toBe('cancelled');
 
-      // 3. Self-pause (inside the task's own orchestrator session) stays non-destructive to the active tool reply
-      const selfTask = app.planner.createTask({
+      // 3. Self-pause (inside the session's own transcript session) stays non-destructive to the active tool reply
+      const selfWs = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
         title: '自暂停任务',
-        problem: '验证自暂停不中断工具返回',
+        goal: '验证自暂停不中断工具返回',
         cwd: workDir,
       });
-      app.planner.transitionTask(selfTask.id, 'running', { reason: 'start', actor: 'orchestrator' });
       const selfPauseTool = plugin
         .createTools!({
           domainSlug: domain.slug,
           domainId: domain.id,
-          sessionId: selfTask.orchestratorSessionId,
-          taskId: selfTask.id,
-          taskCode: selfTask.code,
-          mode: 'orchestrator',
+          sessionId: selfWs.transcriptSessionId,
+          workSessionId: selfWs.id,
+          sessionCode: selfWs.code,
+          mode: 'work_session',
           cwd: workDir,
           permissionMode: 'auto',
         })
-        .find((t) => t.name === 'orch_pause_task')!;
+        .find((t) => t.name === 'session_pause')!;
       const selfRaw = await selfPauseTool.execute(
         { reason: '等待外部确认' },
-        { sessionId: selfTask.orchestratorSessionId, cwd: workDir },
+        { sessionId: selfWs.transcriptSessionId, cwd: workDir },
       );
-      const selfRes = JSON.parse(selfRaw.content) as { ok: boolean; wasRunning: boolean };
-      expect(selfRes.ok).toBe(true);
-      expect(selfRes.wasRunning).toBe(false);
-      expect(app.store.getTaskById(selfTask.id)?.status).toBe('paused');
+      const selfRes = JSON.parse(selfRaw.content) as { hadRunningJob: boolean; session: { status: string } };
+      expect(selfRes.hadRunningJob).toBe(false);
+      expect(selfRes.session.status).toBe('paused');
+      expect(app.store.getWorkSessionById(selfWs.id)?.status).toBe('paused');
     } finally {
       await app.close();
     }
   });
 
-  it('emits one deduped non-intrusive warning in TUI Main Session when a background task hits waiting_input, and resets after recovery', async () => {
+  it('emits one deduped non-intrusive warning in TUI Main Session when a background work session hits waiting_input, and resets after recovery', async () => {
     const dir = await makeTempDir('orc-s45-tui-');
     const bgGate = new Deferred<string>();
     let emitBgEvent: ((ev: HarnessEvent) => Promise<void>) | undefined;
@@ -526,8 +487,8 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('$task bg 发布校验 :: 后台同步发布');
+        await ctrl.handleSubmit('$main style orchestrator');
+        await ctrl.handleSubmit('$bg 发布校验 :: 后台同步发布');
         await waitFor(() => Boolean(emitBgEvent));
 
         const blocked1 = {
@@ -564,7 +525,7 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
         }
 
         const expectedStuckTitle = t('tui.app.stuckTitle', {
-          code: 'P-1',
+          code: 'S-1',
           kind: t('tui.app.stuckWaitingInput'),
         });
         const stuckEscaped = expectedStuckTitle.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
@@ -607,7 +568,7 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
         expect(plain2).toContain('PID 61002');
 
         bgGate.resolve('完成');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
       } finally {
         ctrl.stop();
       }
@@ -672,14 +633,22 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
         expect(fp.envOverrides['CUSTOM_FLAG']).toBe('1');
         expect(ORC_NON_INTERACTIVE_ENV_DEFAULTS['CI']).toBeUndefined();
 
-        // 3. Orchestrator system prompt includes non-interactive CLI guidance
+        // 3. WorkSession system prompt includes non-interactive CLI guidance
         const domain = app.domains.resolve();
-        const plugin = createOrchestratorPlugin(app);
+        const ws = app.workSessions.createWorkSession({
+          domainSlug: domain.slug,
+          title: '非交互护栏提示词校验',
+          goal: 'Verify work session system prompt contains non-interactive CLI discipline',
+          cwd: workDir,
+        });
+        const plugin = createWorkSessionsPlugin(app);
         const sysPrompt = plugin.buildSystemPrompt!({
           domainId: domain.id,
           domainSlug: domain.slug,
-          sessionId: 'ses_prompt_check',
-          mode: 'orchestrator',
+          sessionId: ws.transcriptSessionId,
+          workSessionId: ws.id,
+          sessionCode: ws.code,
+          mode: 'work_session',
           cwd: workDir,
           permissionMode: 'auto',
         });

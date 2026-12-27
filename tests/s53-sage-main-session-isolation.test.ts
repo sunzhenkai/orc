@@ -3,11 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
+import {
+  buildPermissionHandler,
+  type ExecuteAgentRequest,
+} from '../src/adapters/harnix/bridge.js';
 import type { OrcIpcServer } from '../src/adapters/ipc/orc-ipc-server.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
-import { assessOrchestratorInput } from '../src/domain/types.js';
+import { isSafeReadOnlyShellCommand } from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -97,11 +100,6 @@ async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void
   }
 }
 
-function stripAnsi(text: string): string {
-  // eslint-disable-next-line no-control-regex
-  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
-}
-
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -109,46 +107,82 @@ afterEach(async () => {
   }
 });
 
-describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guard & Background Handoff', () => {
-  it('routes Chinese adjustment/hide/UI-tweak task prompts to background dispatch while keeping Q&A, quoted critiques, and short autoCreate bounds intact', () => {
-    for (const prompt of [
-      'demo-app : 笔记目录展开/折叠自动调整显示内容区域宽度，现在展开目录有内容需要水平滚动',
-      'orc : tasks 侧边栏再宽一点',
-      '主会话不展示这些工具调用日志',
-      '隐藏主会话里的工具调用明细',
-      '去掉侧边栏冗余边框',
-      'Hide tool logs in Sage main session',
-      'Adjust note content width when outline toggles',
-    ]) {
-      const res = assessOrchestratorInput(prompt);
-      expect(res.shouldDispatchBackground, prompt).toBe(true);
-      expect(res.classification, prompt).not.toBe('conversation');
+describe('Slice 53: Main Session Isolation, Read-Only Shell Escalation Guard & Background WorkSession Handoff', () => {
+  it('intercepts workspace writes in Main and auto-offloads into a WorkSession while allowing safe read-only shell commands in Main', async () => {
+    // 1. Safe readonly shell classification vs mutating shells
+    for (const cmd of ['rg -n "overflow-x" src/', 'git diff HEAD~1', 'git status', 'ls -la src/']) {
+      expect(isSafeReadOnlyShellCommand(cmd), cmd).toBe(true);
+    }
+    for (const cmd of ['pnpm test', 'sed -i s/a/b/ file.ts', 'echo hi > out.txt', 'rm -f a.txt']) {
+      expect(isSafeReadOnlyShellCommand(cmd), cmd).toBe(false);
     }
 
-    // Preserve s21 headless contract for short config edit (`shouldAutoCreate: false`, TUI bg: true)
-    const shortConfigEdit = assessOrchestratorInput('改下超时配置');
-    expect(shortConfigEdit.shouldAutoCreate).toBe(false);
-    expect(shortConfigEdit.shouldDispatchBackground).toBe(true);
+    // 2. Main pre-execution write guard offloads write attempts into an auto-created WorkSession
+    const dir = await makeTempDir('orc-s53-offload-');
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.mainReadonlyGuard) {
+        const permHandler = buildPermissionHandler({
+          mode: 'auto',
+          mainReadonlyGuard: req.mainReadonlyGuard,
+          ...(req.toolTierResolver ? { toolTierResolver: req.toolTierResolver } : {}),
+        });
+        // Safe readonly shell is allowed in Main without triggering offload
+        const roDecision = await permHandler(
+          {
+            requestId: 'ro_1',
+            toolName: 'run_command',
+            toolKind: 'execute',
+            input: { command: 'git status' },
+          },
+          req.signal ?? new AbortController().signal,
+        );
+        expect(roDecision.outcome).toBe('allow');
+        expect(req.signal?.aborted).toBe(false);
 
-    // Pure Q&A, greetings, pending task references stay in main session
-    for (const prompt of [
-      '你好',
-      '继续',
-      '解释一下 SQLite WAL 模式在这个项目里起什么作用？',
-      '为什么这个字体看起来大一点？',
-      '列出当前项目所有的插件',
-      'What is WAL mode in SQLite?',
-    ]) {
-      const res = assessOrchestratorInput(prompt);
-      expect(res.shouldDispatchBackground, prompt).toBe(false);
-      expect(res.classification, prompt).toBe('conversation');
+        // Mutating file edit triggers pre-execution offload and aborts the Main turn
+        const writeDecision = await permHandler(
+          {
+            requestId: 'wr_1',
+            toolName: 'edit_file',
+            toolKind: 'edit',
+            input: { path: 'src/layout.css' },
+          },
+          req.signal ?? new AbortController().signal,
+        );
+        expect(writeDecision.outcome).toBe('deny');
+        expect(writeDecision.reason).toBe('main_session_offload_triggered');
+        expect(req.signal?.aborted).toBe(true);
+        throw new Error('Aborted for offload');
+      }
+      return { text: '已在隔离 WorkSession 中完成宽度调整。' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      addTestProvider(app);
+      const mainSes = app.chat.getOrCreateMainSession('personal', dir);
+      const handle = app.mainRunner.dispatchTurn({
+        domainSlug: 'personal',
+        sessionId: mainSes.id,
+        cwd: dir,
+        input: '调整笔记宽度避免横向滚动',
+        permissionMode: 'auto',
+      });
+      const mainRes = await handle.promise;
+      expect(mainRes.outcome).toBe('offloaded');
+      expect(mainRes.offloadReason).toBe('workspace_write_attempt');
+      expect(mainRes.offloadedWorkSession).toBeDefined();
+      expect(mainRes.offloadedWorkSession!.autoCreated).toBe(true);
+
+      await app.workSessionRunner.waitForSessions([mainRes.offloadedWorkSession!.id]);
+      const ws = app.workSessions.getWorkSession(mainRes.offloadedWorkSession!.id);
+      expect(ws.policy.style).toBe('sage');
+    } finally {
+      await app.close();
     }
-
-    const pendingRef = assessOrchestratorInput('让 P-2 选 1', { pendingTaskCodes: ['P-2'] });
-    expect(pendingRef.shouldDispatchBackground).toBe(false);
   });
 
-  it('does not treat read-only shell commands as mutating workspace tools or skip Sage exploring status', async () => {
+  it('does not treat read-only shell commands as mutating workspace tools in Main or clear phaseGate in a gated WorkSession', async () => {
     const dir = await makeTempDir('orc-s53-ro-shell-');
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       await req.onEvent?.({
@@ -186,55 +220,56 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       addTestProvider(app);
-      const domain = app.domains.resolve('personal');
-      const sageSes = app.chat.getOrCreateSageSession(domain, dir);
+      const mainSes = app.chat.getOrCreateMainSession('personal', dir);
 
-      // 1. Main-session Q&A running 3 read-only shell commands must NOT falsely auto-escalate into a task
-      const qaRes = await app.chat.sendMessage({
-        sessionId: sageSes.id,
-        agentMode: 'sage',
+      // 1. Main-session Q&A running 3 read-only shell commands (<= maxReadonlySteps=5) stays in Main without spawning a WorkSession
+      const mainRes = await app.mainRunner.dispatchTurn({
+        domainSlug: 'personal',
+        sessionId: mainSes.id,
+        cwd: dir,
         input: '解释一下布局约束是怎么写的？',
-      });
-      expect(qaRes.autoCreatedTask).toBeUndefined();
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
+      }).promise;
+      expect(mainRes.outcome).toBe('completed');
+      expect(mainRes.offloadedWorkSession).toBeUndefined();
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
 
-      // 2. Inside a Sage task in `exploring`, read-only shell commands must keep status at `exploring` (NOT jump to `running`)
-      const sageTask = app.planner.createTask({
+      // 2. Inside a plan-gated WorkSession, read-only shell commands keep phaseGate='plan_approval' intact
+      const gatedWs = app.workSessions.createWorkSession({
         domainSlug: 'personal',
         title: 'Investigate layout overflow',
-        problem: 'Check overflow width',
+        goal: 'Check overflow width',
         cwd: dir,
-        tier: 'simple',
-        policy: { workflow: 'sage', requireExplore: true },
+        preset: 'epic',
       });
-      app.planner.transitionTask(sageTask.id, 'exploring', { reason: 'Start exploring', actor: 'orchestrator' });
 
       await app.chat.sendMessage({
-        sessionId: sageTask.orchestratorSessionId,
-        agentMode: 'sage',
-        activeTaskId: sageTask.id,
-        activeTaskCode: sageTask.code,
+        sessionId: gatedWs.transcriptSessionId,
+        agentMode: 'work_session',
+        workSessionId: gatedWs.id,
+        sessionCode: gatedWs.code,
         input: '先只读查一下相关 CSS',
       });
-      expect(app.store.getTaskById(sageTask.id)?.status).toBe('exploring');
+      const reloaded = app.store.getWorkSessionById(gatedWs.id)!;
+      expect(reloaded.status).toBe('active');
+      expect(reloaded.policy.phaseGate).toBe('plan_approval');
     } finally {
       await app.close();
     }
   });
 
-  it('runs Sage sessions directly and concurrently without regex hijacking or locking Ctrl+R/Ctrl+X/Ctrl+K', async () => {
+  it('runs multiple Sage WorkSessions concurrently without blocking Main, surfaces real SessionHandoff notifications, and preserves isolated transcripts', async () => {
     const dir = await makeTempDir('orc-s53-concurrent-sage-');
-    const ses1Gate = new Deferred<string>();
-    const ses2Gate = new Deferred<string>();
+    const ws1Gate = new Deferred<string>();
+    const ws2Gate = new Deferred<string>();
     const seenSessionIdsByPrompt: Array<{ input: string; sessionId: string }> = [];
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       seenSessionIdsByPrompt.push({ input: req.input, sessionId: req.sessionId });
       if (req.input.includes('笔记目录展开/折叠自动调整')) {
-        return { text: await ses1Gate.promise };
+        return { text: await ws1Gate.promise };
       }
       if (req.input.includes('并发第二个 Sage 会话')) {
-        return { text: await ses2Gate.promise };
+        return { text: await ws2Gate.promise };
       }
       return { text: '主会话正常应答。' };
     });
@@ -251,46 +286,51 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
       });
       ctrl.tui.start();
 
-      await ctrl.handleSubmit('$switch sage');
-      const domain = app.domains.resolve('personal');
-      const sageSes1 = app.chat.getOrCreateSageSession(domain, dir);
+      await ctrl.handleSubmit('$main style sage');
 
-      // 1. Submit long prompt on Sage session 1 -> runs directly in Sage session (no forced regex Task creation)
-      const turn1 = ctrl.handleSubmit(
-        'demo-app : 笔记目录展开/折叠自动调整显示内容区域宽度，现在展开目录有内容需要水平滚动',
+      // 1. Dispatch Sage WorkSession 1 in background -> Main remains completely free
+      await ctrl.handleSubmit(
+        '$bg --style sage 笔记布局 :: demo-app : 笔记目录展开/折叠自动调整显示内容区域宽度，现在展开目录有内容需要水平滚动',
       );
-      await waitFor(() => app.sessionRunner.isSessionRunning(sageSes1.id));
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      const ws1 = app.workSessions.getWorkSession('S-1');
+      await waitFor(() => app.workSessionRunner.isRunning(ws1.id));
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
-      // 2. Non-blocking: open a second concurrent Sage session while Session 1 is still streaming!
-      await ctrl.handleSubmit('$new 第二个会话');
-      const sageSes2 = app.chat.listSageSessions('personal').find((s) => s.id !== sageSes1.id)!;
-      expect(sageSes2).toBeDefined();
+      // 2. Non-blocking: dispatch a second concurrent Sage WorkSession while S-1 is still running!
+      await ctrl.handleSubmit('$bg --style sage 第二个会话 :: 并发第二个 Sage 会话');
+      const ws2 = app.workSessions.getWorkSession('S-2');
+      await waitFor(() => app.workSessionRunner.isRunning(ws2.id));
+      expect(app.workSessionRunner.getRunningCount()).toBe(2);
 
-      const turn2 = ctrl.handleSubmit('并发第二个 Sage 会话');
-      await waitFor(() => app.sessionRunner.isSessionRunning(sageSes2.id));
-      expect(app.sessionRunner.getRunningCount()).toBe(2);
+      // 3. Main Q&A still runs concurrently while both WorkSessions are active!
+      await ctrl.handleSubmit('快速问一下主会话是否阻塞？');
+      await waitFor(() => !ctrl!.isMainRunning());
 
-      // 3. Finish Session 1 while viewing Session 2 -> global session notice arrives without blocking!
-      ses1Gate.resolve('已完成笔记布局摸底并修复容器宽度。');
-      await turn1;
-      expect(app.notifications.getSessionNotice(sageSes1.id)).toBeDefined();
+      // 4. Enter S-2 while S-1 finishes -> real SessionHandoff notification arrives without blocking!
+      await ctrl.handleSubmit(`$session use ${ws2.code}`);
+      ws1Gate.resolve('已完成笔记布局摸底并修复容器宽度。');
+      await app.workSessionRunner.waitForSessions([ws1.id]);
+      await waitFor(() => app.notifications.getPendingCount('personal') >= 1);
+      expect(
+        app.notifications
+          .listAllPending({ domainSlug: 'personal' })
+          .some((handoff) => handoff.workSessionId === ws1.id),
+      ).toBe(true);
 
-      // 4. Finish Session 2 cleanly
-      ses2Gate.resolve('第二个 Sage 会话已完成。');
-      await turn2;
+      // 5. Finish S-2 cleanly and confirm isolated transcriptSessionIds
+      ws2Gate.resolve('第二个 Sage 会话已完成。');
+      await app.workSessionRunner.waitForSessions([ws2.id]);
 
       expect(
         seenSessionIdsByPrompt.some(
           (entry) =>
-            entry.input.includes('笔记') && entry.sessionId === sageSes1.id,
+            entry.input.includes('笔记') && entry.sessionId === ws1.transcriptSessionId,
         ),
       ).toBe(true);
       expect(
         seenSessionIdsByPrompt.some(
           (entry) =>
-            entry.input.includes('并发第二个') && entry.sessionId === sageSes2.id,
+            entry.input.includes('并发第二个') && entry.sessionId === ws2.transcriptSessionId,
         ),
       ).toBe(true);
     } finally {
@@ -299,7 +339,7 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
     }
   });
 
-  it('supports explicit orch_create_task + orch_dispatch_task and prevents ACP IPC orch_create_task from hijacking focus', async () => {
+  it('supports explicit session_create + session_dispatch from Main and prevents ACP IPC session_create from hijacking focus', async () => {
     const dir = await makeTempDir('orc-s53-create-main-');
     const mainSessionIdBox = { id: '' };
 
@@ -312,21 +352,21 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
       };
 
       if (req.input.includes('probe_gamma_3') && req.sessionId === mainSessionIdBox.id) {
-        const createRes = await tools.get('orch_create_task')!.execute(
-          { title: 'Created And Dispatched', problem: 'Properly dispatched' },
+        const createRes = await tools.get('session_create')!.execute(
+          { title: 'Created And Dispatched', goal: 'Properly dispatched' },
           ctx,
         );
-        const created = JSON.parse(createRes.content).task;
-        const dispatchRes = await tools.get('orch_dispatch_task')!.execute(
-          { taskRef: created.code, prompt: 'Run properly in background' },
+        const created = JSON.parse(createRes.content) as { code: string };
+        const dispatchRes = await tools.get('session_dispatch')!.execute(
+          { sessionRef: created.code, prompt: 'Run properly in background' },
           ctx,
         );
-        expect(JSON.parse(dispatchRes.content).background).toBe(true);
+        expect(JSON.parse(dispatchRes.content).dispatched).toBe(true);
         expect(req.signal?.aborted).toBe(false);
-        return { text: `已派发后台任务 ${created.code}。` };
+        return { text: `已派发后台工作会话 ${created.code}。` };
       }
 
-      return { text: '后台任务完成。' };
+      return { text: '后台工作会话完成。' };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
@@ -340,20 +380,24 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
         autoSummaryOnFinish: false,
       });
       ctrl.tui.start();
-      await ctrl.handleSubmit('$switch sage');
-      const domain = app.domains.resolve('personal');
-      const sageMainSes = app.chat.getOrCreateSageSession(domain, dir);
-      mainSessionIdBox.id = sageMainSes.id;
+      await ctrl.handleSubmit('$main style sage');
+      const mainSes = app.chat.getOrCreateMainSession('personal', dir);
+      mainSessionIdBox.id = mainSes.id;
 
       await ctrl.handleSubmit('probe_gamma_3');
-      const taskC = app.planner.listTasks('personal').find((t) => t.title === 'Created And Dispatched')!;
-      await app.backgroundTasks.waitForTasks([taskC.id]);
-      expect(app.store.getTaskById(taskC.id)?.policy.workflow).toBe('sage');
+      await waitFor(() => !ctrl!.isMainRunning());
+      const wsC = app.workSessions
+        .listWorkSessions('personal')
+        .find((s) => s.title === 'Created And Dispatched')!;
+      expect(wsC).toBeDefined();
+      await app.workSessionRunner.waitForSessions([wsC.id]);
+      expect(app.store.getWorkSessionById(wsC.id)?.policy.style).toBe('sage');
 
-      // Return to Sage main session, then call ACP MCP IPC orch_create_task (no task headers) -> must NOT hijack focus
+      // On Main deck, calling ACP MCP IPC session_create (no workSession headers) must NOT hijack focus
       term.sendInput('\x18');
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      const ensureIpc = (ctrl as unknown as { ensureIpcServer: () => Promise<OrcIpcServer> }).ensureIpcServer;
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
+      const ensureIpc = (ctrl as unknown as { ensureIpcServer: () => Promise<OrcIpcServer> })
+        .ensureIpcServer;
       const ipc = await ensureIpc.call(ctrl);
       const ipcResp = await fetch(`${ipc.url}/tools/call`, {
         method: 'POST',
@@ -362,65 +406,65 @@ describe('Slice 53: Sage Main Session Isolation, Read-Only Shell Escalation Guar
           Authorization: `Bearer ${ipc.token}`,
         },
         body: JSON.stringify({
-          name: 'orch_create_task',
-          arguments: { title: 'IPC Main Deck Task', problem: 'Created via ACP MCP on main deck' },
+          name: 'session_create',
+          arguments: { title: 'IPC Main Deck Session', goal: 'Created via ACP MCP on main deck' },
         }),
       });
       expect(ipcResp.status).toBe(200);
       const ipcJson = (await ipcResp.json()) as { ok: boolean; result: { content: string } };
       const ipcPayload = JSON.parse(ipcJson.result.content) as {
-        ok: boolean;
-        task: { policy: { workflow?: string } };
-        mainDeckHint?: string;
+        code: string;
+        policy: { style: string };
       };
-      expect(ipcPayload.ok).toBe(true);
-      expect(ipcPayload.task.policy.workflow).toBe('sage');
-      expect(ipcPayload.mainDeckHint).toContain('orch_dispatch_task');
-      expect(ctrl.getActiveTask()).toBeUndefined();
-      expect(app.store.getSession(sageMainSes.id)?.taskId).toBeUndefined();
+      expect(ipcPayload.code).toMatch(/^S-\d+$/u);
+      expect(ipcPayload.policy.style).toBe('sage');
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
+      expect(app.store.getSession(mainSes.id)?.workSessionId).toBeUndefined();
     } finally {
       ctrl?.stop();
       await app.close();
     }
   });
 
-  it('builds distinct agent-driven Sage prompt with autonomous session guidance and wrap-up discipline', async () => {
+  it('builds distinct Main Command Deck prompt vs isolated WorkSession Sage prompt', async () => {
     const dir = await makeTempDir('orc-s53-sage-prompt-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
       const domain = app.domains.resolve('personal');
       const mainBundle = app.plugins.resolve({
-        mode: 'sage',
+        mode: 'main',
         domainId: domain.id,
         domainSlug: domain.slug,
         sessionId: 'ses_main',
         cwd: dir,
         permissionMode: 'auto',
       });
-      expect(mainBundle.systemPrompt).toContain('Agent-Driven Session Autonomy');
-      expect(mainBundle.systemPrompt).toContain('orch_dispatch_task');
-      expect(mainBundle.systemPrompt).toContain('orch_record_wrapup');
+      expect(mainBundle.systemPrompt).toContain('Main Command Deck');
+      expect(mainBundle.systemPrompt).toContain('strictly read-only');
+      expect(mainBundle.systemPrompt).toContain('session_dispatch');
 
-      const task = app.planner.createTask({
+      const ws = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
-        title: 'Sage Task',
-        problem: 'Run isolated Sage task',
+        title: 'Sage Session',
+        goal: 'Run isolated Sage WorkSession',
         cwd: dir,
-        policy: { workflow: 'sage', requireExplore: true },
+        style: 'sage',
       });
-      const taskBundle = app.plugins.resolve({
-        mode: 'sage',
+      const wsBundle = app.plugins.resolve({
+        mode: 'work_session',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: task.orchestratorSessionId,
-        taskId: task.id,
-        taskCode: task.code,
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
         cwd: dir,
         permissionMode: 'auto',
       });
-      expect(taskBundle.systemPrompt).not.toContain('You are currently on the **Sage Main Session**');
-      expect(taskBundle.systemPrompt).toContain('Adaptive End-to-End Execution Loop');
-      expect(taskBundle.systemPrompt).toContain('orch_dispatch_task');
+      expect(wsBundle.systemPrompt).not.toContain('Main Command Deck');
+      expect(wsBundle.systemPrompt).toContain('WorkSession');
+      expect(wsBundle.systemPrompt).toContain('Sage Style Guidelines');
+      expect(wsBundle.systemPrompt).toContain('session_record_wrapup');
+      expect(wsBundle.systemPrompt).toContain('Sage Context Snapshot');
     } finally {
       await app.close();
     }

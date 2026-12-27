@@ -148,12 +148,12 @@ export function buildOrcAssistantDirective(options: {
     '## `$orc` Internal Management Mode',
     `You were invoked explicitly via \`$orc\` to manage **orc itself** (workspace initialization, configuration, preferences, agents/models/providers/presets/roles/domains, or live runtime commands) for cwd \`${options.cwd}\` in domain \`${options.domainSlug}\`.`,
     'Rules for this turn:',
-    '- Use orc\'s built-in internal MCP / plugin tools directly instead of editing unrelated project code or creating business tasks:',
-    '  1. `orc_get_state` — inspect live mode, domain, session, active task, agent/model, permission/effort/output mode, and todos.',
+    '- Use orc\'s built-in internal MCP / plugin tools directly instead of editing unrelated project code or creating business sessions:',
+    '  1. `orc_get_state` — inspect live view, domain, main/work session, active tasks, agent/model, permission/effort/output mode.',
     '  2. `orc_get_config` — read sanitized orc configuration (`preferences`, `agents`, `providers`, `presets`, `roles`, `domains`, `review`, `workspace`, or `all`).',
     '  3. `orc_update_config` — update orc configuration cleanly (preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role).',
     '  4. `orc_init_workspace` — initialize a workspace by creating `.tmp/` (temporary files) and `.worktrees/` (git worktrees); inside a git repo, `addToGitignore` defaults to `true` (pass `dryRun: true` first only if the user explicitly asked to preview or be prompted before touching `.gitignore`).',
-    '  5. `orc_exec_command` — execute any orc `$` built-in command in the live process (e.g. `$switch`, `$domain`, `$agent`, `$model`, `$preset`, `$role`, `$provider`, `$think`, `$permission`, `$output`, `$doctor`).',
+    '  5. `orc_exec_command` — execute any orc `$` built-in command in the live process (e.g. `$main`, `$domain`, `$agent`, `$model`, `$preset`, `$role`, `$provider`, `$think`, `$permission`, `$output`, `$doctor`).',
     '- Never expose plaintext API keys or secrets.',
     '- Keep your reply concise and report concrete tool results and updated configuration values.',
   ].join('\n');
@@ -164,4 +164,81 @@ export function wrapOrcPromptForTurn(
   options: { readonly cwd: string; readonly domainSlug: string },
 ): string {
   return `${buildOrcAssistantDirective(options)}\n\n[User $orc Request]\n${prompt.trim()}`;
+}
+
+const READONLY_ORC_COMMAND_PREFIXES: readonly string[] = [
+  '$help',
+  '$doctor',
+  '$orc config',
+  '$orc status',
+  '$context list',
+  '$domain list',
+  '$session list',
+  '$session show',
+  '$session archives',
+  '$session archived',
+  '$sessions',
+  '$show',
+  '$task list',
+  '$tasks',
+  '$inbox',
+  '$digest',
+  '$logs',
+  '$agent list',
+  '$agents',
+  '$role list',
+  '$role show',
+  '$role council list',
+  '$role council show',
+  '$roles',
+  '$provider list',
+  '$review inspect',
+  '$review probe',
+  '$review prefs',
+  '$board',
+];
+
+export function normalizeOrcCommand(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('$')) return trimmed;
+  if (trimmed.startsWith('/')) return `$${trimmed.slice(1)}`;
+  return `$${trimmed}`;
+}
+
+export function isReadOnlyOrcSlashCommand(raw: string): boolean {
+  const normalized = normalizeOrcCommand(raw).replace(/\s+/gu, ' ').toLowerCase();
+  if (!normalized.startsWith('$')) return false;
+  if (normalized === '$lang' || normalized === '$lang show') return true;
+  if (normalized.startsWith('$lang ')) return false;
+  if (normalized === '$main' || normalized === '$main show' || normalized === '$main status') {
+    return true;
+  }
+  if (normalized.startsWith('$main ')) return false;
+  if (
+    normalized === '$worktree' ||
+    normalized === '$worktree status' ||
+    normalized.startsWith('$worktree status ') ||
+    normalized === '$worktree list'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$worktree ')) return false;
+  return READONLY_ORC_COMMAND_PREFIXES.some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix} `),
+  );
+}
+
+export function isReadOnlyOrcPluginInvocation(
+  toolName: string,
+  args?: Record<string, unknown>,
+): boolean {
+  const lower = toolName.toLowerCase();
+  if (lower.endsWith('orc_exec_command')) {
+    return typeof args?.['command'] === 'string' && isReadOnlyOrcSlashCommand(args['command']);
+  }
+  if (lower.endsWith('orc_init_workspace')) {
+    return args?.['dryRun'] === true;
+  }
+  return false;
 }

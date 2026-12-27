@@ -1,43 +1,31 @@
 import type { HarnessTool } from 'harnix';
-import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
+import type {
+  InteractivePermissionPrompt,
+  MainReadonlyGuard,
+} from '../adapters/harnix/bridge.js';
 import type {
   BoardTab,
-  ConversationMode,
   LanguagePreference,
   Locale,
+  MainReasoningEffort,
   OutputMode,
   PermissionMode,
+  PluginToolTier,
   ReasoningEffort,
-  Task,
-  TaskExecutionPolicy,
-  TaskStatus,
-  TaskTier,
-  TodoScopeType,
-  WorkMode,
+  SessionStyle,
+  SessionTaskScopeType,
+  WorkSession,
+  WorkSessionPolicy,
+  WorkSessionStatus,
 } from '../domain/types.js';
 
-export type AgentMode = 'chat' | 'orchestrator' | 'sage' | 'subtask';
+export type { PluginToolTier } from '../domain/types.js';
 
-export type TrackerToolSignal =
-  | { readonly kind: 'todo_updated'; readonly scopeType: TodoScopeType; readonly scopeId: string; readonly totalCount: number }
-  | { readonly kind: 'consult_role'; readonly role: string }
-  | { readonly kind: 'delegate_role'; readonly role: string }
-  | { readonly kind: 'checkpoint_saved'; readonly taskId: string }
-  | { readonly kind: 'task_mutated'; readonly taskId: string; readonly action: string }
-  | { readonly kind: 'task_dispatched'; readonly taskId: string };
-
-/**
- * Permission tier for plugin tools (encodes D-5 / Q2 policy):
- * - readonly: always allowed (even in readonly mode), never prompts
- * - tracking: internal orc progress tracking (todos, checkpoints), allowed without popup
- * - orchestrator_plan: task/plan/subtask/worker state planning, allowed in ask & auto without popup, denied in readonly
- * - side_effect: mutates live environment or triggers execution (run), prompts in ask, allowed in auto, denied in readonly
- */
-export type PluginToolTier = 'readonly' | 'tracking' | 'orchestrator_plan' | 'side_effect';
+export type AgentMode = 'main' | 'work_session' | 'task_worker';
 
 export interface LiveOrcStateSnapshot {
-  readonly workMode: WorkMode;
-  readonly conversationMode: ConversationMode;
+  readonly activeView: 'main' | 'work_session' | 'board';
+  readonly defaultSessionStyle: SessionStyle;
   readonly boardTab?: BoardTab;
   readonly domain: {
     readonly id: string;
@@ -48,32 +36,32 @@ export interface LiveOrcStateSnapshot {
   readonly domains: readonly { readonly slug: string; readonly name: string; readonly isActive: boolean }[];
   readonly sessionId: string;
   readonly sessionTitle: string;
-  readonly activeTask?: {
+  readonly activeWorkSession?: {
     readonly id: string;
     readonly code: string;
     readonly title: string;
-    readonly status: string;
-    readonly tier: TaskTier;
-    readonly policy: TaskExecutionPolicy;
+    readonly status: WorkSessionStatus;
+    readonly policy: WorkSessionPolicy;
     readonly permissionMode?: PermissionMode;
     readonly autoCreated: boolean;
-    readonly allowedNextStatuses: readonly TaskStatus[];
+    readonly allowedNextStatuses: readonly WorkSessionStatus[];
     readonly activePlanVersion: number | null;
-    readonly subtaskCount: number;
-    readonly completedSubtaskCount: number;
+    readonly taskCount: number;
+    readonly completedTaskCount: number;
     readonly latestCheckpointVersion?: number;
     readonly latestCheckpointStage?: string;
     readonly nextAction?: string;
   };
-  readonly attachedSubtaskKey?: string;
+  readonly attachedTaskKey?: string;
   readonly activeAgentLabel: string;
   readonly permissionMode: PermissionMode;
   readonly reasoningEffort: ReasoningEffort;
+  readonly mainReasoningEffort: MainReasoningEffort;
   readonly outputMode?: OutputMode;
   readonly language?: LanguagePreference;
   readonly effectiveLocale?: Locale;
-  readonly todosSummary: {
-    readonly scopeType: TodoScopeType;
+  readonly tasksSummary: {
+    readonly scopeType: SessionTaskScopeType;
     readonly scopeId: string;
     readonly total: number;
     readonly completed: number;
@@ -92,9 +80,9 @@ export interface OrcProcessControlPort {
   getState(): LiveOrcStateSnapshot;
   executeCommand(command: string): Promise<OrcCommandExecutionResult>;
   isReadOnlyCommand?(command: string): boolean;
-  selectTask?(taskRef: string | null): void;
-  switchMode?(mode: WorkMode, boardTab?: BoardTab): void;
-  onTodosChanged?(scopeType: TodoScopeType, scopeId: string): void;
+  selectWorkSession?(sessionRef: string | null): void;
+  openBoard?(boardTab?: BoardTab): void;
+  onTasksChanged?(scopeType: SessionTaskScopeType, scopeId: string): void;
   onStateChanged?(): void;
 }
 
@@ -103,21 +91,23 @@ export interface AgentPluginContext {
   readonly domainId: string;
   readonly domainSlug: string;
   readonly sessionId: string;
-  readonly taskId?: string;
-  readonly taskCode?: string;
-  readonly subtaskKey?: string;
+  readonly workSessionId?: string;
+  readonly sessionCode?: string;
+  readonly taskKey?: string;
+  readonly leaseToken?: string;
   readonly cwd: string;
   readonly permissionMode: PermissionMode;
   readonly outputMode?: OutputMode;
   readonly processControl?: OrcProcessControlPort;
+  readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly onAskPermission?: InteractivePermissionPrompt;
-  readonly getActiveTaskId?: () => string | undefined;
-  readonly getActiveTaskCode?: () => string | undefined;
-  readonly mainDeckNonBlocking?: boolean;
-  readonly onTaskCreated?: (task: Task) => void;
-  readonly onTaskDispatched?: (taskId: string) => void;
-  readonly onTaskFocused?: (task: Task | null) => void;
-  readonly onTrackerSignal?: (signal: TrackerToolSignal) => void;
+  readonly getActiveWorkSessionId?: () => string | undefined;
+  readonly getActiveSessionCode?: () => string | undefined;
+  readonly onWorkSessionCreated?: (session: WorkSession) => void;
+  readonly onWorkSessionDispatched?: (workSessionId: string) => void;
+  readonly onWorkSessionFocused?: (session: WorkSession | null) => void;
+  readonly onTasksChanged?: (scopeType: SessionTaskScopeType, scopeId: string) => void;
+  readonly onStateChanged?: () => void;
 }
 
 export interface RegisteredPluginTool extends HarnessTool {

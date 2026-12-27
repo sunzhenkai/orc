@@ -2,12 +2,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { BackgroundTaskEvent } from '../src/app/background-task-service.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import {
   buildQuickActionsForHandoff,
   resolveEffectiveQuickActions,
-} from '../src/app/task-handoff-service.js';
+} from '../src/app/session-handoff-service.js';
+import type { WorkSessionRunnerEvent } from '../src/app/work-session-runner.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -61,8 +61,8 @@ afterEach(async () => {
   }
 });
 
-describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation & state-machine enforcement', () => {
-  it('A2: executes queued follow-ups submitted during run_task and during handoff distillation, and surfaces droppedFollowUps on failure', async () => {
+describe('Slice 46 (#295-s2): WorkSession lifecycle interrupts, follow-up preservation & state-machine enforcement', () => {
+  it('A2: executes queued follow-ups submitted during dispatchRunTasks and surfaces droppedFollowUps on failure', async () => {
     const dir = await makeTempDir('orc-s46-a2-');
     const runStarted = createDeferred<void>();
     const releaseRun = createDeferred<void>();
@@ -70,7 +70,7 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
 
     const bridge = new FakeBridge(async (req) => {
       seenInputs.push(req.input);
-      if (req.input.includes('Direct Task Execution')) {
+      if (req.input.includes('Direct Work Session Execution')) {
         runStarted.resolve();
         await releaseRun.promise;
         return { text: '## Summary\nDirect run succeeded cleanly.\nARTIFACTS: src/a.ts' };
@@ -85,28 +85,28 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
     try {
       seedProvider(app);
 
-      // 1. Follow-up queued during `dispatchRunTask` (mode='run_task') MUST run after run_task completes
-      const task1 = app.planner.createTask({
-        title: 'Run task follow-up preservation',
-        problem: 'Verify run_task executes follow-up queue',
+      // 1. Follow-up queued during `dispatchRunTasks` (mode='run_tasks') MUST run after run_tasks completes
+      const ws1 = app.workSessions.createWorkSession({
+        title: 'Run tasks follow-up preservation',
+        goal: 'Verify dispatchRunTasks executes follow-up queue',
         cwd: dir,
-        tier: 'simple',
+        policy: { verificationMode: 'quick' },
       });
-      const runHandle = app.backgroundTasks.dispatchRunTask({ taskRef: task1.id });
+      const runHandle = app.workSessionRunner.dispatchRunTasks({ sessionRef: ws1.id });
       await runStarted.promise;
 
-      const queued = app.backgroundTasks.dispatchTaskTurn({
-        taskRef: task1.id,
+      const queued = app.workSessionRunner.dispatchTurn({
+        sessionRef: ws1.id,
         input: 'FOLLOW_UP_AFTER_RUN_TASK',
       });
-      expect(queued.queuedFollowUp).toBe(true);
+      expect(queued.queued).toBe(true);
 
       releaseRun.resolve();
       await runHandle.promise;
       await waitFor(
         () =>
           seenInputs.some((x) => x.includes('FOLLOW_UP_AFTER_RUN_TASK')) &&
-          app.backgroundTasks.getRunningCount() === 0,
+          app.workSessionRunner.getRunningCount() === 0,
       );
       expect(seenInputs.some((x) => x.includes('FOLLOW_UP_AFTER_RUN_TASK'))).toBe(true);
 
@@ -124,18 +124,17 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
       const app2 = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: failBridge });
       try {
         seedProvider(app2);
-        const events: BackgroundTaskEvent[] = [];
-        app2.backgroundTasks.subscribe((ev) => events.push(ev));
+        const events: WorkSessionRunnerEvent[] = [];
+        app2.workSessionRunner.subscribe((ev) => events.push(ev));
 
-        const h = app2.backgroundTasks.dispatchTaskTurn({
+        const h = app2.workSessionRunner.dispatchTurn({
           title: 'Fail with queued follow-up',
           input: 'FAIL_HOLD',
           cwd: dir,
-          tier: 'simple',
         });
         await failStarted.promise;
-        app2.backgroundTasks.dispatchTaskTurn({
-          taskRef: h.task.id,
+        app2.workSessionRunner.dispatchTurn({
+          sessionRef: h.session.id,
           input: 'DO_NOT_SILENTLY_LOSE_ME',
         });
         releaseFail.resolve();
@@ -155,14 +154,14 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
     }
   });
 
-  it('A3 & B3: aborting a running DAG subtask resets subtask to ready (not failed) so resume succeeds cleanly, and aborting direct/planning transitions to paused', async () => {
+  it('A3 & B3: aborting a running DAG task resets task to pending (not failed) so resume succeeds cleanly, and aborting direct/planning transitions to paused', async () => {
     const dir = await makeTempDir('orc-s46-a3-');
     let s1Attempts = 0;
     const s1Started = createDeferred<void>();
     const directStarted = createDeferred<void>();
 
     const bridge = new FakeBridge(async (req) => {
-      if (req.input.includes('/ S1\n') || req.input.includes('Do S1')) {
+      if (req.input.includes('· S1') || req.input.includes('Do S1')) {
         s1Attempts += 1;
         if (s1Attempts === 1) {
           s1Started.resolve();
@@ -181,7 +180,7 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
         }
         return { text: '## Summary\nS1 completed after resume.\nARTIFACTS: src/s1.ts' };
       }
-      if (req.input.includes('/ S2\n') || req.input.includes('Do S2')) {
+      if (req.input.includes('· S2') || req.input.includes('Do S2')) {
         return { text: '## Summary\nS2 completed cleanly.\nARTIFACTS: src/s2.ts' };
       }
       if (req.input.includes('ABORT_DIRECT')) {
@@ -206,56 +205,57 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
     try {
       seedProvider(app);
 
-      // 1. DAG pause -> resume must NOT fail with phantom `Subtask(s) failed: `
-      const dagTask = app.planner.createTask({
+      // 1. DAG pause -> resume must NOT fail with phantom `Task(s) failed:`
+      const dagSession = app.workSessions.createWorkSession({
         title: 'DAG pause resume test',
-        problem: 'Verify pause/resume on DAG',
+        goal: 'Verify pause/resume on DAG',
         cwd: dir,
-        tier: 'simple',
-        policy: { executionMode: 'dag', planMode: 'none', verificationMode: 'quick' },
+        policy: { verificationMode: 'quick' },
       });
-      app.orchestrator.replaceSubtasks(dagTask.id, [
+      app.sessionTasks.replaceExecutableTasks(dagSession.id, [
         { key: 'S1', title: 'First step', objective: 'Do S1' },
         { key: 'S2', title: 'Second step', objective: 'Do S2', dependsOn: ['S1'] },
       ]);
 
-      const run1 = app.backgroundTasks.dispatchRunTask({ taskRef: dagTask.id });
+      const run1 = app.workSessionRunner.dispatchRunTasks({ sessionRef: dagSession.id });
       await s1Started.promise;
-      app.backgroundTasks.pauseOrCancelTask(dagTask.id, 'User paused mid-S1');
+      app.workSessionRunner.pauseOrCancelSession(dagSession.id, 'pause', 'User paused mid-S1');
       await run1.promise;
 
-      const s1AfterPause = app.store.getSubtaskByKey(dagTask.id, 'S1')!;
-      expect(s1AfterPause.status).toBe('ready');
-      expect(app.planner.getTask(dagTask.id).status).toBe('paused');
+      const s1AfterPause = app.store.getSessionTaskByKey('work_session', dagSession.id, 'S1')!;
+      expect(s1AfterPause.status).toBe('pending');
+      expect(app.workSessions.getWorkSession(dagSession.id).status).toBe('paused');
 
-      // Resume without resetFailed=true must cleanly execute S1 then S2 and complete
-      const resumed = app.backgroundTasks.dispatchResumeTask({ taskRef: dagTask.id });
-      expect(resumed.mode).toBe('dag_run');
-      const finalTask = await resumed.handle.promise;
-      expect(finalTask.status).toBe('completed');
-      expect(app.store.getSubtaskByKey(dagTask.id, 'S1')!.status).toBe('completed');
-      expect(app.store.getSubtaskByKey(dagTask.id, 'S2')!.status).toBe('completed');
+      // Re-dispatching DAG tasks must cleanly execute S1 then S2 and finish done
+      const resumed = app.workSessionRunner.dispatchRunTasks({ sessionRef: dagSession.id });
+      const finalEvent = await resumed.promise;
+      expect(finalEvent.session.status).toBe('done');
+      expect(app.store.getSessionTaskByKey('work_session', dagSession.id, 'S1')!.status).toBe('done');
+      expect(app.store.getSessionTaskByKey('work_session', dagSession.id, 'S2')!.status).toBe('done');
 
       // 2. Direct execution abort -> paused (NOT failed)
-      const directTask = app.planner.createTask({
+      const directSession = app.workSessions.createWorkSession({
         title: 'Direct abort test',
-        problem: 'ABORT_DIRECT',
+        goal: 'ABORT_DIRECT',
         cwd: dir,
-        tier: 'simple',
+        policy: { verificationMode: 'quick' },
       });
       const ac = new AbortController();
-      const directPromise = app.orchestrator.runTask(directTask.id, { signal: ac.signal });
+      const directPromise = app.sessionTasks.runSessionTasks(directSession.id, {
+        signal: ac.signal,
+      });
       await directStarted.promise;
       ac.abort();
       const directRes = await directPromise;
-      expect(directRes.task.status).toBe('paused');
+      expect(directRes.session.status).toBe('paused');
       expect(directRes.failedKeys).toEqual([]);
+
       // 3. Planning turn abort -> paused (NOT failed)
-      const planTask = app.planner.createTask({
+      const planSession = app.workSessions.createWorkSession({
         title: 'Plan abort test',
-        problem: 'ABORT_DIRECT plan',
+        goal: 'ABORT_DIRECT plan',
         cwd: dir,
-        tier: 'complex',
+        preset: 'epic',
       });
       const planAc = new AbortController();
       const planStarted = createDeferred<void>();
@@ -278,27 +278,27 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
       const planApp = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: planBridge });
       try {
         seedProvider(planApp);
-        const pt = planApp.planner.createTask({
+        const pt = planApp.workSessions.createWorkSession({
           title: 'Plan abort',
-          problem: 'Need plan',
+          goal: 'Need plan',
           cwd: dir,
-          tier: 'complex',
+          preset: 'epic',
         });
-        const planPromise = planApp.planner.generatePlan(pt.id, { signal: planAc.signal });
+        const planPromise = planApp.workSessions.generatePlan(pt.id, { signal: planAc.signal });
         await planStarted.promise;
         planAc.abort();
         await expect(planPromise).rejects.toThrow(/abort/i);
-        expect(planApp.planner.getTask(pt.id).status).toBe('paused');
+        expect(planApp.workSessions.getWorkSession(pt.id).status).toBe('paused');
       } finally {
         await planApp.close();
       }
-      expect(planTask.status).toBe('draft');
+      expect(planSession.status).toBe('active');
     } finally {
       await app.close();
     }
   });
 
-  it('A4: empty or cancelled direct/subtask runs never mark completed with fake fallback summary', async () => {
+  it('A4: empty or cancelled direct/task runs never mark done with fake fallback summary', async () => {
     const dir = await makeTempDir('orc-s46-a4-');
     const bridge = new FakeBridge(async () => ({ text: '   ' }));
 
@@ -306,120 +306,137 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
     try {
       seedProvider(app);
 
-      // Direct run returning empty reply -> blocked (never completed with 'Direct execution completed')
-      const directTask = app.planner.createTask({
+      // Direct run returning empty reply -> failed (never done with fake fallback summary)
+      const directSession = app.workSessions.createWorkSession({
         title: 'Empty direct reply',
-        problem: 'Do something',
+        goal: 'Do something',
         cwd: dir,
-        tier: 'simple',
+        policy: { verificationMode: 'quick' },
       });
-      const directRes = await app.orchestrator.runTask(directTask.id);
-      expect(directRes.task.status).toBe('blocked');
-      expect(directRes.task.verificationSummary).toBeUndefined();
+      const directRes = await app.sessionTasks.runSessionTasks(directSession.id);
+      expect(directRes.session.status).toBe('failed');
+      expect(directRes.session.verificationSummary).toBeUndefined();
 
-      // DAG subtask returning empty reply -> failed, parent -> failed (downstream S2 skipped/not run)
-      const dagTask = app.planner.createTask({
-        title: 'Empty subtask reply',
-        problem: 'Run DAG',
+      // DAG task returning empty reply -> failed, parent -> failed (downstream S2 stays pending)
+      const dagSession = app.workSessions.createWorkSession({
+        title: 'Empty task reply',
+        goal: 'Run DAG',
         cwd: dir,
-        tier: 'simple',
-        policy: { executionMode: 'dag', planMode: 'none', verificationMode: 'quick' },
+        policy: { verificationMode: 'quick' },
       });
-      app.orchestrator.replaceSubtasks(dagTask.id, [
+      app.sessionTasks.replaceExecutableTasks(dagSession.id, [
         { key: 'S1', title: 'Empty step', objective: 'Will return empty' },
         { key: 'S2', title: 'Downstream step', objective: 'Depends on S1', dependsOn: ['S1'] },
       ]);
-      const dagRes = await app.orchestrator.runTask(dagTask.id);
-      expect(dagRes.task.status).toBe('failed');
+      const dagRes = await app.sessionTasks.runSessionTasks(dagSession.id);
+      expect(dagRes.session.status).toBe('failed');
       expect(dagRes.failedKeys).toEqual(['S1']);
-      expect(app.store.getSubtaskByKey(dagTask.id, 'S1')!.status).toBe('failed');
-      expect(app.store.getSubtaskByKey(dagTask.id, 'S2')!.status).toBe('pending');
+      expect(app.store.getSessionTaskByKey('work_session', dagSession.id, 'S1')!.status).toBe(
+        'failed',
+      );
+      expect(app.store.getSessionTaskByKey('work_session', dagSession.id, 'S2')!.status).toBe(
+        'pending',
+      );
     } finally {
       await app.close();
     }
   });
 
-  it('B1: enforces state machine on pauseTask, approvePlan, markSubtaskCompleted (strict verifying), retrySubtask parent sync, and replaceSubtasks guard', async () => {
+  it('B1: enforces state machine on pauseSession, approvePlan, strict verification (waiting before done), retryTask parent sync, and DAG validation', async () => {
     const dir = await makeTempDir('orc-s46-b1-');
-    let attempt = 0;
-    const bridge = new FakeBridge(async () => {
-      attempt += 1;
-      if (attempt === 1) throw new Error('Transient failure');
-      return { text: '## Summary\nFixed cleanly.\nARTIFACTS: src/fix.ts' };
+    let flakyAttempt = 0;
+    const bridge = new FakeBridge(async (req) => {
+      if (req.input.includes('Run once fails then passes')) {
+        flakyAttempt += 1;
+        if (flakyAttempt === 1) throw new Error('Transient failure');
+        return { text: '## Summary\nFixed cleanly.\nARTIFACTS: src/fix.ts' };
+      }
+      return { text: '## Summary\nBuilt feature cleanly.\nARTIFACTS: src/x.ts' };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
 
-      // Completed task cannot be paused or re-approved
-      const doneTask = app.planner.createTask({
-        title: 'Already completed',
-        problem: 'Done',
+      // Done session cannot be paused or re-approved
+      const doneSession = app.workSessions.createWorkSession({
+        title: 'Already done',
+        goal: 'Done',
         cwd: dir,
-        tier: 'simple',
+        policy: { verificationMode: 'quick' },
       });
-      app.store.createTaskPlan({
-        taskId: doneTask.id,
+      const createdPlan = app.store.createSessionPlan({
+        workSessionId: doneSession.id,
         markdown: '## 问题分析\na\n## 实施步骤\nb\n## 风险与应对\nc\n## 验收标准\nd',
         sections: { analysis: 'a', steps: 'b', risks: 'c', acceptance: 'd' },
       });
-      app.planner.transitionTask(doneTask.id, 'running');
-      app.planner.completeTask(doneTask.id, { verificationSummary: 'Verified' });
-      expect(() => app.orchestrator.pauseTask(doneTask.id)).toThrow(/not permitted/i);
-      expect(() => app.planner.approvePlan(doneTask.id)).toThrow(/Cannot approve plan/i);
+      app.store.updateWorkSession(doneSession.id, { activePlanVersion: createdPlan.version });
+      app.workSessions.completeWorkSession(doneSession.id, { verificationSummary: 'Verified' });
+      expect(() => app.sessionTasks.pauseSession(doneSession.id)).toThrow(/Cannot transition/i);
+      expect(() => app.workSessions.approvePlan(doneSession.id)).toThrow(/Cannot approve plan/i);
 
-      // Strict task: markSubtaskCompleted on final subtask enters verifying (NOT completed)
-      const strictTask = app.planner.createTask({
+      // Strict session: agent transition to done without verificationSummary is refused;
+      // runSessionTasks with enterWaiting enters waiting (NOT done) until verified
+      const strictSession = app.workSessions.createWorkSession({
         title: 'Strict verification DAG',
-        problem: 'Must verify strictly',
+        goal: 'Must verify strictly',
         cwd: dir,
-        tier: 'complex',
-        policy: { planMode: 'none', executionMode: 'dag', verificationMode: 'strict' },
+        policy: { verificationMode: 'strict' },
       });
-      app.orchestrator.replaceSubtasks(strictTask.id, [
-        { key: 'S1', title: 'Only subtask', objective: 'Build feature' },
-      ]);
-      app.planner.transitionTask(strictTask.id, 'running');
-      app.orchestrator.markSubtaskCompleted(strictTask.id, 'S1', 'Implemented S1', ['src/x.ts']);
-      expect(app.planner.getTask(strictTask.id).status).toBe('verifying');
-
-      // replaceSubtasks refuses to wipe completed subtasks unless force=true
       expect(() =>
-        app.orchestrator.replaceSubtasks(strictTask.id, [
-          { key: 'S2', title: 'Replacement', objective: 'New' },
-        ]),
-      ).toThrow(/already completed/i);
-      const forced = app.orchestrator.replaceSubtasks(
-        strictTask.id,
-        [{ key: 'S2', title: 'Replacement', objective: 'New' }],
-        { force: true },
-      );
-      expect(forced.map((s) => s.key)).toEqual(['S2']);
+        app.workSessions.transitionWorkSession(strictSession.id, 'done', { actor: 'agent' }),
+      ).toThrow(/Strict verification requires/i);
 
-      // retrySubtask reconciles failed parent task when the failed subtask succeeds
-      const retryTask = app.planner.createTask({
-        title: 'Retry sync parent',
-        problem: 'Test retry sync',
-        cwd: dir,
-        tier: 'simple',
-        policy: { planMode: 'none', executionMode: 'dag', verificationMode: 'quick' },
+      app.sessionTasks.replaceExecutableTasks(strictSession.id, [
+        { key: 'S1', title: 'Only task', objective: 'Build feature' },
+      ]);
+      const strictRun = await app.sessionTasks.runSessionTasks(strictSession.id, {
+        enterWaiting: true,
       });
-      app.orchestrator.replaceSubtasks(retryTask.id, [
+      expect(strictRun.session.status).toBe('waiting');
+      expect(app.store.getSessionTaskByKey('work_session', strictSession.id, 'S1')!.status).toBe(
+        'done',
+      );
+      const strictDone = app.workSessions.completeWorkSession(strictSession.id, {
+        verificationSummary: 'Verified S1 end-to-end',
+      });
+      expect(strictDone.status).toBe('done');
+
+      // replaceExecutableTasks rejects cyclic DAG
+      const dagValidationSession = app.workSessions.createWorkSession({
+        title: 'DAG validation',
+        goal: 'Reject cycle',
+        cwd: dir,
+      });
+      expect(() =>
+        app.sessionTasks.replaceExecutableTasks(dagValidationSession.id, [
+          { key: 'S1', title: 'A', objective: 'A', dependsOn: ['S2'] },
+          { key: 'S2', title: 'B', objective: 'B', dependsOn: ['S1'] },
+        ]),
+      ).toThrow(/Invalid task DAG/i);
+
+      // retryTask reconciles failed parent WorkSession when the failed task succeeds
+      const retrySession = app.workSessions.createWorkSession({
+        title: 'Retry sync parent',
+        goal: 'Test retry sync',
+        cwd: dir,
+        policy: { verificationMode: 'quick' },
+      });
+      app.sessionTasks.replaceExecutableTasks(retrySession.id, [
         { key: 'S1', title: 'Flaky step', objective: 'Run once fails then passes' },
       ]);
-      const firstRun = await app.orchestrator.runTask(retryTask.id);
-      expect(firstRun.task.status).toBe('failed');
+      const firstRun = await app.sessionTasks.runSessionTasks(retrySession.id);
+      expect(firstRun.session.status).toBe('failed');
 
-      await app.orchestrator.retrySubtask(retryTask.id, 'S1');
-      // Parent failed -> running -> completed (quick verification) via state machine
-      expect(app.planner.getTask(retryTask.id).status).toBe('completed');
+      const retried = await app.sessionTasks.retryTask(retrySession.id, 'S1');
+      expect(retried.task.status).toBe('done');
+      expect(app.workSessions.getWorkSession(retrySession.id).status).toBe('done');
     } finally {
       await app.close();
     }
   });
 
-  it('B4 & checkpoint nextAction: omits unreachable done action for draft/planning/approved handoffs and refreshes stale nextAction on stage change', async () => {
+  it('B4 & checkpoint nextAction: omits unreachable done action for failed/plan-gated handoffs and refreshes stale nextAction on stage change', async () => {
     const dir = await makeTempDir('orc-s46-b4-');
     const bridge = new FakeBridge(async (req) => {
       await req.onEvent?.({
@@ -430,41 +447,48 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
         toolName: 'run_command',
         input: { command: 'pnpm test' },
       });
-      return { text: 'All verification checks look ready.' };
+      return { text: '## Summary\nAll verification checks look ready.\nARTIFACTS: src/check.ts' };
     });
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
 
-      // Unreachable statuses never include `done` quick action
-      for (const st of ['draft', 'planning', 'plan_ready', 'approved'] as const) {
-        const actions = buildQuickActionsForHandoff({
-          taskStatus: st,
-          outcome: 'awaiting_action',
-        });
-        expect(actions.some((a) => a.kind === 'complete')).toBe(false);
-      }
-      // Reachable status (`verifying`) still includes `done`
-      const verifyingActions = buildQuickActionsForHandoff({
-        taskStatus: 'verifying',
-        outcome: 'awaiting_action',
+      // Unreachable / plan-gated statuses never include `done` quick action
+      const failedActions = buildQuickActionsForHandoff({
+        workSessionStatus: 'failed',
+        outcome: 'failed',
       });
-      expect(verifyingActions.some((a) => a.kind === 'complete')).toBe(true);
+      expect(failedActions.some((a) => a.kind === 'complete')).toBe(false);
 
-      // Legacy persisted handoff row with `done` on a `planning` task strips `done` on read
-      const t = app.planner.createTask({
-        title: 'Planning task handoff',
-        problem: 'Drafting plan',
-        cwd: dir,
-        tier: 'medium',
-      });
-      app.planner.transitionTask(t.id, 'planning');
-      const h = app.store.createTaskHandoff({
-        domainId: t.domainId,
-        taskId: t.id,
-        taskStatus: 'planning',
+      const planGatedActions = buildQuickActionsForHandoff({
+        workSessionStatus: 'waiting',
         outcome: 'awaiting_action',
-        headline: 'Planning update',
+        phaseGate: 'plan_approval',
+      });
+      expect(planGatedActions.some((a) => a.kind === 'complete')).toBe(false);
+
+      // Reachable status (`waiting` without plan gate) still includes `done`
+      const waitingActions = buildQuickActionsForHandoff({
+        workSessionStatus: 'waiting',
+        outcome: 'awaiting_action',
+        phaseGate: 'none',
+      });
+      expect(waitingActions.some((a) => a.kind === 'complete')).toBe(true);
+
+      // Persisted handoff row with `done` on a plan_approval waiting session strips `done` on read
+      const ws = app.workSessions.createWorkSession({
+        title: 'Plan-gated session handoff',
+        goal: 'Drafting plan',
+        cwd: dir,
+        preset: 'epic',
+      });
+      app.workSessions.transitionWorkSession(ws.id, 'waiting');
+      const h = app.store.createSessionHandoff({
+        domainId: ws.domainId,
+        workSessionId: ws.id,
+        workSessionStatus: 'waiting',
+        outcome: 'awaiting_action',
+        headline: 'Plan ready for review',
         summaryMarkdown: 'Drafting...',
         quickActions: [{ id: 'done', label: '验收完成', kind: 'complete' }],
         summarySource: 'heuristic',
@@ -472,31 +496,32 @@ describe('Slice 46 (#295-s2): Task lifecycle interrupts, follow-up preservation 
       const resolved = resolveEffectiveQuickActions(h);
       expect(resolved.some((a) => a.kind === 'complete')).toBe(false);
 
-      // Checkpoint nextAction refreshes when task advances to a new stage
-      const cpTask = app.planner.createTask({
+      // Checkpoint nextAction refreshes when session advances from paused to waiting
+      const cpSession = app.workSessions.createWorkSession({
         title: 'NextAction refresh test',
-        problem: 'Verify nextAction updates',
+        goal: 'Verify nextAction updates',
         cwd: dir,
-        tier: 'medium',
+        policy: { verificationMode: 'strict' },
       });
-      app.checkpoints.saveCheckpoint(cpTask.id, {
+      app.sessionTasks.replaceExecutableTasks(cpSession.id, [
+        { key: 'S1', title: 'Verify step', objective: 'Check verification results' },
+      ]);
+      app.workSessions.transitionWorkSession(cpSession.id, 'paused');
+      app.checkpoints.saveCheckpoint(cpSession.id, {
         stage: 'paused',
         decisions: [],
         blockers: [],
-        nextAction: 'Resume task from interrupted breakpoint.',
+        nextAction: 'Resume session from interrupted breakpoint.',
         contextSummary: 'Paused earlier',
       });
-      app.planner.transitionTask(cpTask.id, 'running');
-      app.planner.transitionTask(cpTask.id, 'verifying');
-      await app.chat.sendMessage({
-        sessionId: cpTask.orchestratorSessionId,
-        input: 'Check verification results',
-        agentMode: 'orchestrator',
-        activeTaskId: cpTask.id,
+
+      const res = await app.sessionTasks.runSessionTasks(cpSession.id, {
         permissionMode: 'auto',
+        enterWaiting: true,
       });
-      const latestCp = app.store.getLatestTaskCheckpoint(cpTask.id)!;
-      expect(latestCp.stage).toBe('verifying');
+      expect(res.session.status).toBe('waiting');
+      const latestCp = app.store.getLatestSessionCheckpoint(cpSession.id)!;
+      expect(latestCp.stage).toBe('waiting');
       expect(latestCp.nextAction).toContain('Verify acceptance criteria');
       expect(latestCp.nextAction).not.toContain('interrupted breakpoint');
     } finally {

@@ -121,11 +121,11 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
         const plain = stripAnsi(lines.join('\n'));
         expect(plain).toContain('orc');
         expect(plain).toContain('personal');
-        expect(plain).toContain('think:med');
+        expect(plain).toContain('think:low');
         expect(plain).toContain('permission:ask');
         if (width >= 96) {
-          expect(plain).toContain('WORKSPACE');
-          expect(plain).toContain('ACTIVE TASKS');
+          expect(plain).toContain('MAIN');
+          expect(plain).toContain('ACTIVE SESSIONS');
           expect(plain).toContain('RECENT & ENGINES');
         }
       }
@@ -136,7 +136,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
     }
   });
 
-  it('supports Shift+Tab preset cycle, Ctrl+O expand toggle, local !/!! shell, @file attach, streaming tools, /promote, Ctrl+P PlanViewer approval & /attach', async () => {
+  it('supports Shift+Tab preset cycle, Ctrl+O expand toggle, local !/!! shell, @file attach, streaming tools, Main promote, Ctrl+P PlanViewer approval & $attach', async () => {
     const projectDir = await makeTempDir('orc-tui-flow-');
     await fs.writeFile(path.join(projectDir, 'note.txt'), 'token-bucket-spec-42');
 
@@ -203,7 +203,6 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
         binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o-mini' },
         reasoningEffort: 'low',
       });
-      app.updateUiPreferences({ workMode: 'chat' });
 
       const term = new MemoryTerminal(120, 36);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
@@ -237,8 +236,12 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       expect(rendered).toContain('▾ Thinking');
       expect(rendered).toContain('Checking workspace file reference.');
 
-      // 5. Promote chat -> Task, generate plan, open Ctrl+P PlanViewer and press 'a' to approve
-      await ctrl.handleSubmit('$promote Rate Limiter');
+      // 5. Promote Main -> WorkSession, generate plan, open Ctrl+P PlanViewer and press 'a' to approve
+      const mainSession = app.chat.listMainSessions('personal')[0]!;
+      const promoted = app.workSessions.promoteMainToWorkSession(mainSession.id, {
+        title: 'Rate Limiter',
+      });
+      await ctrl.handleSubmit(`$session use ${promoted.code}`);
       await ctrl.handleSubmit('$plan');
       rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
       expect(rendered).toContain('Plan v1');
@@ -250,25 +253,26 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       term.sendInput('a');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
-      const tasks = app.planner.listTasks('personal');
-      expect(tasks[0]?.status).toBe('approved');
+      const sessions = app.workSessions.listWorkSessions('personal');
+      expect(sessions[0]?.status).toBe('active');
+      expect(app.workSessions.getActivePlan(sessions[0]!.code)?.status).toBe('approved');
 
-      // 6. Add subtasks & attach to S1 -> verify Mission Strip & subtask track
-      app.orchestrator.addSubtask(tasks[0]!.code, {
-        key: 'S1',
+      // 6. Add executable session task & attach to T1 -> verify Mission Strip & task worker track
+      app.sessionTasks.addExecutableTask(sessions[0]!.code, {
+        key: 'T1',
         title: 'Implement middleware',
         objective: 'Write limiter',
       });
-      await ctrl.handleSubmit('$attach S1');
+      await ctrl.handleSubmit('$attach T1');
       rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
-      expect(rendered).toContain('S1');
+      expect(rendered).toContain('T1');
       expect(rendered).toContain('[attach]');
 
       await ctrl.handleSubmit('$done Middleware implemented');
-      const subs = app.orchestrator.listSubtasks(tasks[0]!.code);
-      expect(subs[0]?.status).toBe('completed');
+      const tasks = app.sessionTasks.listTasks(sessions[0]!.code);
+      expect(tasks[0]?.status).toBe('done');
 
-      // 7. Ctrl+K Quick Switcher opens & Esc closes cleanly
+      // 7. Ctrl+K Style Switcher opens & Esc closes cleanly
       term.sendInput('\x0b');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       term.sendInput('\x1b');

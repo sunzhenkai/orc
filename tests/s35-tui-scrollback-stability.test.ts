@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
+import { t } from '../src/i18n/index.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -132,12 +133,12 @@ function populateLongFeed(ctrl: OrcTuiController, pairs = 16): void {
 }
 
 describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J Flicker)', () => {
-  it('keeps native scrollback intact across real 120ms spinner ticks while background tasks run and LaunchDeck is scrolled above viewport', async () => {
-    const dir = await makeTempDir('orc-s34-spinner-');
+  it('keeps native scrollback intact across real 120ms spinner ticks while background work sessions run and LaunchDeck is scrolled above viewport', async () => {
+    const dir = await makeTempDir('orc-s35-spinner-');
     const bgHold = new Deferred<string>();
     let bgStarted = false;
 
-    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+    const bridge = new FakeBridge(async (_req: ExecuteAgentRequest) => {
       bgStarted = true;
       return { text: await bgHold.promise };
     });
@@ -146,36 +147,37 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new SpyTerminal(130, 30);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
       void ctrl.run();
 
       // While LaunchDeck is still visible on screen (not yet scrolled), refreshUi updates it normally
       expect(ctrl.workspaceLayout.hasScrolledAboveTop()).toBe(false);
-      await ctrl.handleSubmit('$switch orchestrator');
+      await ctrl.handleSubmit('$main style orchestrator');
       flushRender(ctrl);
-      expect(stripAnsi(ctrl.launchDeck.render(97).join('\n'))).toContain('ORCHESTRATOR');
+      const deckPlain = stripAnsi(ctrl.launchDeck.render(97).join('\n'));
+      expect(deckPlain).toContain('MAIN');
+      expect(deckPlain).toContain(t('tui.deck.modeOrchestrator').trim());
 
       // Fill conversation well past terminal height so LaunchDeck sits in scrollback
       populateLongFeed(ctrl, 16);
-      await ctrl.handleSubmit('梳理服务部署方案');
+      await ctrl.handleSubmit('$bg 梳理服务部署方案');
       await waitFor(() => bgStarted);
       flushRender(ctrl);
 
       expect(ctrl.workspaceLayout.hasScrolledAboveTop()).toBe(true);
       const sidebarBefore = stripAnsi(ctrl.taskSidebar.render(32, 24).join('\n'));
-      const initialFrameMatch = sidebarBefore.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1/u);
+      const initialFrameMatch = sidebarBefore.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) S-1/u);
       expect(initialFrameMatch, sidebarBefore).not.toBeNull();
 
-      // Snapshot redraw counters AFTER task has started and rendered once
+      // Snapshot redraw counters AFTER session has started and rendered once
       term.resetWrites();
       const redrawsBefore = ctrl.tui.fullRedraws;
 
       // Wait through several real 120ms spinnerTimer ticks and confirm sidebar animates
       await waitFor(() => {
         const cur = stripAnsi(ctrl!.taskSidebar.render(32, 24).join('\n'));
-        const m = cur.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) P-1/u);
+        const m = cur.match(/([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) S-1/u);
         return Boolean(m && m[1] !== initialFrameMatch![1]);
       }, 1500);
       await new Promise((r) => setTimeout(r, 380));
@@ -191,7 +193,7 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
       expect(stripAnsi(ctrl.launchDeck.render(97).join('\n'))).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
 
       bgHold.resolve('部署方案已完成');
-      await app.backgroundTasks.waitForTasks(['P-1']);
+      await app.workSessionRunner.waitForSessions(['S-1']);
     } finally {
       ctrl?.stop();
       await app.close();
@@ -199,12 +201,11 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
   });
 
   it('does not trigger fullRender/\\x1b[3J] when a long streaming reply updates usage, completes, runs a tool above viewport, or streams long expanded thinking', async () => {
-    const dir = await makeTempDir('orc-s34-feed-');
+    const dir = await makeTempDir('orc-s35-feed-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new SpyTerminal(130, 30);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       ctrl.tui.start();
@@ -269,12 +270,11 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
   });
 
   it('prevents SplitWorkspace shrink from triggering \\x1b[3J] when sidebar is active, absorbs padding on growth, and resets cleanly on $clear/resize', async () => {
-    const dir = await makeTempDir('orc-s34-shrink-');
+    const dir = await makeTempDir('orc-s35-shrink-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new SpyTerminal(130, 30);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       ctrl.tui.start();
@@ -303,6 +303,7 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
       ast.text += '\nStreaming response line 2';
       flushRender(ctrl);
       expect(ctrl.tui.fullRedraws - redrawsBefore).toBe(0);
+      expect(term.countClearScrollback()).toBe(0);
       expect((ctrl.tui as unknown as { previousLines: string[] }).previousLines.length).toBe(30);
 
       // Explicit $clear resets scroll floor so viewport returns to exact terminal height
