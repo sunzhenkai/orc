@@ -2,6 +2,9 @@
 
 Open-source, CLI-first, chat-native **multi-domain AI orchestration workbench** powered by [harnix](https://github.com/sunzhenkai/harnix).
 
+> [!NOTE]
+> **Active Development (Pre-1.0):** `orc` is under active, rapid iteration. CLI commands, TUI keybindings, configuration formats, and workflows are still evolving and may introduce breaking changes without prior notice before v1.0.
+
 `orc` v0.2 organizes terminal AI collaboration into a clean **three-layer architecture (`Main → Session → Task`)** so your front-desk conversation never blocks on long background coding or research:
 
 - **Layer 1 — Single-Active `Main` (Read-Only Command Deck)**: every domain (`personal`, `work`, or custom) has one active `Main` session that stays strictly workspace-readonly and fast by default (`mainReasoningEffort: low`, optional dedicated `mainBinding` via `$main agent`). A **4-layer Main Anti-Blocking Guard** automatically offloads workspace writes (even under `permission: auto`, with zero main-checkout mutation) or stalled read-only tool loops (`> 5` steps or `>= 25s` before substantive text streams) into isolated background `WorkSession`s, and lets you push any active Main turn to the background on demand via `Ctrl+J` or `$bg`.
