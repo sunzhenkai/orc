@@ -57,6 +57,10 @@ import {
   resolveEffectiveQuickActions,
 } from '../../app/session-handoff-service.js';
 import {
+  buildFallbackUserMessageSummary,
+  shouldSummarizeMainUserMessage,
+} from '../../app/user-message-summarizer.js';
+import {
   formatDomainWrapupsList,
   formatSessionWrapupDetail,
 } from '../../app/sage-context.js';
@@ -189,6 +193,7 @@ import {
   type FeedItem,
   type FeedTaskRef,
   type NoticeFeedItem,
+  type UserFeedItem,
 } from './components/message-feed.js';
 import { MissionStripComponent } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
@@ -950,6 +955,7 @@ export class OrcTuiController {
     this.feed = new MessageFeedComponent();
     this.feed.setExpandDetails(this.expandDetails);
     this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
+    this.feed.setCompactLongUserMessages(this.shouldCompactLongUserMessages());
     this.missionStrip = new MissionStripComponent(this.buildMissionStripState(initialLiveBySessionId));
     this.composer = new ComposerDockComponent(this.tui, this.buildComposerStatus(initialLiveBySessionId));
     this.taskSidebar = new TaskSidebarComponent(
@@ -1112,6 +1118,67 @@ export class OrcTuiController {
 
   private shouldHideFeedToolLogs(): boolean {
     return false;
+  }
+
+  private shouldCompactLongUserMessages(): boolean {
+    return !this.activeWorkSession && !this.attachedTask;
+  }
+
+  private scheduleMainUserMessageSummary(
+    sessionId: string,
+    item: UserFeedItem,
+    options?: { readonly workSessionCode?: string },
+  ): void {
+    if (sessionId !== this.mainSession.id) return;
+    if (!shouldSummarizeMainUserMessage(item.text)) return;
+
+    const cached = this.app.userMessageSummarizer.getCachedSummary(item.text);
+    if (cached) {
+      item.summary = cached;
+      item.summarizing = false;
+      return;
+    }
+
+    item.summarizing = true;
+    const applyUpdate = (update: { readonly summary?: string; readonly summarizing: boolean }) => {
+      if (this.closed || this.app.isClosed()) return;
+      if (this.activeFeedSessionId === sessionId) {
+        this.feed.updateUserMessageSummary(item.id, update);
+      }
+      const cachedFeed = this.feedCacheBySessionId.get(sessionId);
+      if (cachedFeed) {
+        const cachedItem = cachedFeed.items.find(
+          (i): i is UserFeedItem => i.kind === 'user' && i.id === item.id,
+        );
+        if (cachedItem) {
+          if (update.summary !== undefined) cachedItem.summary = update.summary;
+          cachedItem.summarizing = update.summarizing;
+        }
+      }
+      if (this.activeFeedSessionId === sessionId) {
+        this.feed.invalidate();
+        this.tui.requestRender();
+      }
+    };
+
+    const fallbackBinding = this.bindingOverride ?? this.mainSession.binding;
+    void this.app.userMessageSummarizer
+      .summarize({
+        text: item.text,
+        domainId: this.domain.id,
+        cwd: this.mainSession.cwd,
+        ...(fallbackBinding ? { sessionBinding: fallbackBinding } : {}),
+        ...(options?.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
+      })
+      .then((result) => {
+        applyUpdate({
+          ...(result.source !== 'heuristic' ? { summary: result.summary } : {}),
+          summarizing: false,
+        });
+      })
+      .catch(() => {
+        applyUpdate({ summarizing: false });
+      });
   }
 
   private isCurrentSessionRunning(): boolean {
@@ -1916,6 +1983,7 @@ export class OrcTuiController {
     if (options?.dirtyCompletions ?? true) this.completionsDirty = true;
 
     this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
+    this.feed.setCompactLongUserMessages(this.shouldCompactLongUserMessages());
     const sessionRows = this.getSessionRows();
     const pendingHandoffs = this.getPendingHandoffs();
     const liveBySessionId = this.buildLiveSessionMetaMap(sessionRows);
@@ -2131,6 +2199,9 @@ export class OrcTuiController {
     }
 
     const scratch = new MessageFeedComponent();
+    if (sessionId === this.mainSession.id) {
+      scratch.setCompactLongUserMessages(true);
+    }
     const messages = this.app.chat.listMessages(sessionId);
     const resolveUserTasks = this.buildResolveUserTasks(options?.excludeSessionCode);
     const cached = this.feedCacheBySessionId.get(sessionId);
@@ -2152,6 +2223,9 @@ export class OrcTuiController {
         options?.historyLabel ??
         (sessionId === this.mainSession.id ? this.mainSession.title : sessionId);
       scratch.loadHistory(messages, trackMode, label, { resolveUserTasks });
+    }
+    if (sessionId === this.mainSession.id) {
+      scratch.hydrateUserSummaries((text) => this.app.userMessageSummarizer.getCachedSummary(text));
     }
 
     append(scratch, trackMode);
@@ -2233,6 +2307,7 @@ export class OrcTuiController {
     const messages = this.app.chat.listMessages(targetSessionId);
     const trackMode = this.currentTrackMode();
     this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
+    this.feed.setCompactLongUserMessages(this.shouldCompactLongUserMessages());
     const cached = this.feedCacheBySessionId.get(targetSessionId);
     const excludeCode = this.activeWorkSession?.code;
     let domainSessionsCache: readonly WorkSession[] | undefined;
@@ -2280,6 +2355,12 @@ export class OrcTuiController {
       this.feed.clear();
     }
 
+    if (targetSessionId === this.mainSession.id) {
+      this.feed.hydrateUserSummaries((text) =>
+        this.app.userMessageSummarizer.getCachedSummary(text),
+      );
+    }
+
     if (!options?.deferLiveAttach) {
       if (this.activeWorkSession && !this.attachedTask) {
         const liveView = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
@@ -2292,6 +2373,11 @@ export class OrcTuiController {
           this.feed.attachBackgroundLiveView(
             { userInput: mainLive.userInput, stream: mainLive.stream },
             trackMode,
+            {
+              compactUserMessage: true,
+              onUserMessageAdded: (item) =>
+                this.scheduleMainUserMessageSummary(this.mainSession.id, item),
+            },
           );
         }
       }
@@ -3607,7 +3693,12 @@ export class OrcTuiController {
             stream: ev.view.stream,
           },
           this.currentTrackMode(),
-          { forceUserMessage: true },
+          {
+            forceUserMessage: true,
+            compactUserMessage: true,
+            onUserMessageAdded: (item) =>
+              this.scheduleMainUserMessageSummary(this.mainSession.id, item),
+          },
         );
       }
       this.syncWorkingIndicators();
@@ -3630,7 +3721,12 @@ export class OrcTuiController {
             stream: ev.view.stream,
           },
           this.currentTrackMode(),
-          { forceUserMessage: true },
+          {
+            forceUserMessage: true,
+            compactUserMessage: true,
+            onUserMessageAdded: (item) =>
+              this.scheduleMainUserMessageSummary(this.mainSession.id, item),
+          },
         );
       }
       this.renderLiveTick();
@@ -8478,14 +8574,25 @@ export class OrcTuiController {
           ? `已选择处置 ${dispChoiceLabel} → ${handle.session.code}: ${cleanHandleTitle}`
           : `已发送处置回复 → ${handle.session.code}: ${cleanHandleTitle}`;
         this.appendToSessionFeed(mainId, (feed, trackMode) => {
-          feed.addUserMessage(
+          const inlineDispSummary =
+            dispChoiceLabel && userInput.length <= 400 ? dispChoiceLabel : undefined;
+          const userItem = feed.addUserMessage(
             userInput,
             trackMode,
             attachedFiles,
             mentionedSkills,
             [{ code: handle.session.code, title: cleanHandleTitle }],
-            { foreignTaskDispatch: true },
+            {
+              foreignTaskDispatch: true,
+              compactInFeed: true,
+              ...(inlineDispSummary ? { summary: inlineDispSummary } : {}),
+            },
           );
+          if (!inlineDispSummary) {
+            this.scheduleMainUserMessageSummary(mainId, userItem, {
+              workSessionCode: handle.session.code,
+            });
+          }
           feed.addNotice(
             'ok',
             mainDispTitle,
@@ -8512,8 +8619,11 @@ export class OrcTuiController {
         : opts.preset
           ? `Dispatched $${opts.preset} session ${handle.session.code} [${badgeStr}] (${formatWorkSessionPolicyCompact(handle.session.policy)}): ${cleanHandleTitle}`
           : `Dispatched background session ${handle.session.code} [${badgeStr}] (${formatWorkSessionPolicyCompact(handle.session.policy)}): ${cleanHandleTitle}`;
+      const compactReplyPreview = shouldSummarizeMainUserMessage(userInput)
+        ? buildFallbackUserMessageSummary(userInput)
+        : userInput;
       const mainBodyParts = [
-        ...(opts.disposition && this.isBusy() ? [`回复内容：${userInput}`] : []),
+        ...(opts.disposition && this.isBusy() ? [`回复内容：${compactReplyPreview}`] : []),
         ...(handle.session.routeReason && !opts.disposition ? [handle.session.routeReason] : []),
         ...(handle.queued
           ? [`Queued follow-up for ${handle.session.code}.`]
@@ -8542,14 +8652,27 @@ export class OrcTuiController {
 
         if (mainId !== this.activeFeedSessionId) {
           this.appendToSessionFeed(mainId, (feed, trackMode) => {
-            feed.addUserMessage(
+            const inlineDispSummary =
+              opts.disposition && dispChoiceLabel && userInput.length <= 400
+                ? dispChoiceLabel
+                : undefined;
+            const userItem = feed.addUserMessage(
               userInput,
               trackMode,
               attachedFiles,
               mentionedSkills,
               [{ code: handle.session.code, title: cleanHandleTitle }],
-              { foreignTaskDispatch: true },
+              {
+                foreignTaskDispatch: true,
+                compactInFeed: true,
+                ...(inlineDispSummary ? { summary: inlineDispSummary } : {}),
+              },
             );
+            if (!inlineDispSummary) {
+              this.scheduleMainUserMessageSummary(mainId, userItem, {
+                workSessionCode: handle.session.code,
+              });
+            }
             feed.addNotice(
               noticeTone,
               label,
@@ -8563,14 +8686,27 @@ export class OrcTuiController {
         }
       } else {
         if (!this.busy && !opts.skipMainUserMessage) {
-          this.feed.addUserMessage(
+          const inlineDispSummary =
+            opts.disposition && dispChoiceLabel && userInput.length <= 400
+              ? dispChoiceLabel
+              : undefined;
+          const userItem = this.feed.addUserMessage(
             userInput,
             this.currentTrackMode(),
             attachedFiles,
             mentionedSkills,
             [{ code: handle.session.code, title: cleanHandleTitle }],
-            { foreignTaskDispatch: true },
+            {
+              foreignTaskDispatch: true,
+              compactInFeed: true,
+              ...(inlineDispSummary ? { summary: inlineDispSummary } : {}),
+            },
           );
+          if (!inlineDispSummary) {
+            this.scheduleMainUserMessageSummary(mainId, userItem, {
+              workSessionCode: handle.session.code,
+            });
+          }
         }
         this.feed.addNotice(noticeTone, label, mainBodyParts.join('\n'));
         this.workspaceLayout.scrollToBottom();
@@ -8675,13 +8811,16 @@ export class OrcTuiController {
       const taskRefs = this.resolveReferencedSessionRefs(displayInput, {
         ...(this.activeWorkSession ? { excludeCode: this.activeWorkSession.code } : {}),
       });
-      this.feed.addUserMessage(
+      const userItem = this.feed.addUserMessage(
         displayInput,
         this.currentTrackMode(),
         atRes.references.map((r) => r.relPath),
         mentionedSkills,
         taskRefs,
       );
+      if (!this.activeWorkSession && !this.attachedTask) {
+        this.scheduleMainUserMessageSummary(this.mainSession.id, userItem);
+      }
 
       const roleView = this.app.roles.getRoleView(roleId, this.domain);
       feedItem = this.feed.startAssistantMessage(`@${roleId} · ${roleView.effectiveLabel}`);
@@ -8763,13 +8902,16 @@ export class OrcTuiController {
       const taskRefs = this.resolveReferencedSessionRefs(displayInput, {
         ...(this.activeWorkSession ? { excludeCode: this.activeWorkSession.code } : {}),
       });
-      this.feed.addUserMessage(
+      const userItem = this.feed.addUserMessage(
         displayInput,
         this.currentTrackMode(),
         atRes.references.map((r) => r.relPath),
         undefined,
         taskRefs,
       );
+      if (!this.activeWorkSession && !this.attachedTask) {
+        this.scheduleMainUserMessageSummary(this.mainSession.id, userItem);
+      }
 
       feedItem = this.feed.startAssistantMessage(`@council:${presetLabel}`);
       const onMasterEvent = this.attachStreamToFeedItem(feedItem);
@@ -9091,7 +9233,10 @@ export class OrcTuiController {
     let feedItem: AssistantFeedItem | undefined;
 
     try {
-      this.feed.addUserMessage(displayInput, this.currentTrackMode());
+      const userItem = this.feed.addUserMessage(displayInput, this.currentTrackMode());
+      if (!this.activeWorkSession && !this.attachedTask) {
+        this.scheduleMainUserMessageSummary(this.mainSession.id, userItem);
+      }
       const activeInfo = this.resolveActiveBindingInfo();
       const activeBinding = this.resolveCurrentReviewBinding();
       const engineHint = parsed.engine ?? this.app.review.getPreferences().defaultEngine ?? 'builtin';
@@ -9734,7 +9879,12 @@ export class OrcTuiController {
             stream: liveView.stream,
           },
           this.currentTrackMode(),
-          { forceUserMessage: true },
+          {
+            forceUserMessage: true,
+            compactUserMessage: true,
+            onUserMessageAdded: (item) =>
+              this.scheduleMainUserMessageSummary(this.mainSession.id, item),
+          },
         );
       }
     }

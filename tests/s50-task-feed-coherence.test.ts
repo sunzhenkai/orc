@@ -10,6 +10,7 @@ import type {
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
+import { ORC_USER_MESSAGE_SUMMARIZER_MARKER } from '../src/app/user-message-summarizer.js';
 import type { WorkSessionLiveView } from '../src/app/work-session-runner.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
@@ -248,6 +249,9 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
     let s1Turn2Started = false;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_USER_MESSAGE_SUMMARIZER_MARKER)) {
+        return { text: JSON.stringify({ summary: '分析 orc 交互输出中的不合理点并给出收敛建议。' }) };
+      }
       if (req.input.includes('有哪些不合理的地方')) {
         s1TurnCount += 1;
         return { text: '核心问题是 3 处。需要我直接按这 3 点在 orc 里做一版收敛修改吗？' };

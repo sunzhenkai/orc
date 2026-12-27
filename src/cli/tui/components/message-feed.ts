@@ -12,6 +12,10 @@ import type {
   WorkSessionStreamNote,
 } from '../../../app/work-session-runner.js';
 import { isAutoSummaryDisplayInput } from '../../../app/session-handoff-service.js';
+import {
+  buildFallbackUserMessageSummary,
+  shouldSummarizeMainUserMessage,
+} from '../../../app/user-message-summarizer.js';
 import type { StoredMessage } from '../../../domain/types.js';
 import {
   buildMarkdownTheme,
@@ -70,6 +74,12 @@ export interface UserFeedItem {
   readonly kind: 'user';
   readonly id: string;
   readonly text: string;
+  /** Concise agent-generated summary shown in Main session instead of full raw text. */
+  summary?: string;
+  /** True while an async agent summary is still being generated for this Main user message. */
+  summarizing?: boolean;
+  /** When true, collapse verbose user text in this feed even before feed-wide toggle. */
+  readonly compactInFeed?: boolean;
   readonly attachedFiles?: readonly string[];
   readonly activatedSkills?: readonly string[];
   readonly tasks?: readonly FeedTaskRef[];
@@ -203,6 +213,7 @@ export class MessageFeedComponent implements Component {
   private items: FeedItem[] = [];
   private expandDetails = false;
   private hideToolLogs = false;
+  private compactLongUserMessages = false;
   private mdCache = new Map<string, { text: string; component: Markdown }>();
   private seq = 0;
 
@@ -220,6 +231,14 @@ export class MessageFeedComponent implements Component {
 
   getHideToolLogs(): boolean {
     return this.hideToolLogs;
+  }
+
+  setCompactLongUserMessages(compact: boolean): void {
+    this.compactLongUserMessages = compact;
+  }
+
+  getCompactLongUserMessages(): boolean {
+    return this.compactLongUserMessages;
   }
 
   clear(): void {
@@ -254,7 +273,12 @@ export class MessageFeedComponent implements Component {
     attachedFiles?: readonly string[],
     activatedSkills?: readonly string[],
     tasks?: readonly FeedTaskRef[],
-    options?: { readonly foreignTaskDispatch?: boolean },
+    options?: {
+      readonly foreignTaskDispatch?: boolean;
+      readonly compactInFeed?: boolean;
+      readonly summary?: string;
+      readonly summarizing?: boolean;
+    },
   ): UserFeedItem {
     const normalizedTasks = normalizeFeedTaskRefs(tasks);
     const item: UserFeedItem = {
@@ -262,6 +286,9 @@ export class MessageFeedComponent implements Component {
       id: this.nextId('usr'),
       text,
       mode,
+      ...(options?.summary ? { summary: options.summary } : {}),
+      ...(options?.summarizing ? { summarizing: true } : {}),
+      ...(options?.compactInFeed ? { compactInFeed: true } : {}),
       ...(attachedFiles && attachedFiles.length > 0 ? { attachedFiles } : {}),
       ...(activatedSkills && activatedSkills.length > 0 ? { activatedSkills } : {}),
       ...(normalizedTasks.length > 0 ? { tasks: normalizedTasks } : {}),
@@ -269,6 +296,36 @@ export class MessageFeedComponent implements Component {
     };
     this.items.push(item);
     return item;
+  }
+
+  updateUserMessageSummary(
+    itemId: string,
+    update: { readonly summary?: string; readonly summarizing?: boolean },
+  ): boolean {
+    const target = this.items.find(
+      (i): i is UserFeedItem => i.kind === 'user' && i.id === itemId,
+    );
+    if (!target) return false;
+    if (update.summary !== undefined) {
+      target.summary = update.summary;
+    }
+    if (update.summarizing !== undefined) {
+      target.summarizing = update.summarizing;
+    }
+    return true;
+  }
+
+  hydrateUserSummaries(lookup: (text: string) => string | undefined): void {
+    for (const item of this.items) {
+      if (item.kind !== 'user' || item.summary || !shouldSummarizeMainUserMessage(item.text)) {
+        continue;
+      }
+      const cached = lookup(item.text);
+      if (cached) {
+        item.summary = cached;
+        item.summarizing = false;
+      }
+    }
   }
 
   pruneNoticesByDedupKey(dedupKey: string): void {
@@ -309,7 +366,11 @@ export class MessageFeedComponent implements Component {
   attachBackgroundLiveView(
     liveView: WorkSessionLiveView | LiveStreamAttachmentView,
     mode: TrackMode,
-    options?: { readonly forceUserMessage?: boolean },
+    options?: {
+      readonly forceUserMessage?: boolean;
+      readonly compactUserMessage?: boolean;
+      readonly onUserMessageAdded?: (item: UserFeedItem) => void;
+    },
   ): AssistantFeedItem {
     const existing = this.items.find(
       (i): i is AssistantFeedItem => i.kind === 'assistant' && i.liveSource === liveView.stream,
@@ -390,13 +451,15 @@ export class MessageFeedComponent implements Component {
     }
     if (!alreadyHasUser && liveView.userInput.trim()) {
       const taskRefs = 'taskRefs' in liveView ? liveView.taskRefs : undefined;
-      this.addUserMessage(
+      const addedUser = this.addUserMessage(
         liveView.userInput,
         mode,
         liveView.attachedFiles,
         liveView.activatedSkills,
         taskRefs,
+        options?.compactUserMessage ? { compactInFeed: true } : undefined,
       );
+      options?.onUserMessageAdded?.(addedUser);
     }
 
     const item = buildLiveAssistantItem(this.nextId('bgast'));
@@ -771,6 +834,38 @@ export class MessageFeedComponent implements Component {
     }
     const knownSkillSet = new Set(item.activatedSkills ?? []);
     const bodyWidth = Math.max(20, width - 4);
+    const shouldCompact =
+      !this.expandDetails &&
+      (this.compactLongUserMessages || Boolean(item.compactInFeed)) &&
+      shouldSummarizeMainUserMessage(item.text);
+
+    if (shouldCompact) {
+      const trimmedText = item.text.trim();
+      const lineCount = trimmedText.split(/\r?\n/u).length;
+      const summaryBody = item.summary?.trim() || buildFallbackUserMessageSummary(trimmedText);
+      for (const rawLine of summaryBody.split('\n')) {
+        const styledLine =
+          knownSkillSet.size > 0
+            ? highlightSkillTokensInPlainText(rawLine, knownSkillSet, palette.ink)
+            : palette.ink(rawLine);
+        const wrapped = wrapTextWithAnsi(styledLine, bodyWidth);
+        if (wrapped.length === 0) {
+          lines.push(`${bar} `);
+        } else {
+          for (const w of wrapped) {
+            lines.push(fitWidth(`${bar} ${w}`, width));
+          }
+        }
+      }
+      const metaText = item.summarizing
+        ? t('tui.feed.userSummarizingMeta', { lines: lineCount })
+        : item.summary?.trim()
+          ? t('tui.feed.userSummaryMeta', { lines: lineCount })
+          : t('tui.feed.userCollapsedMeta', { lines: lineCount });
+      lines.push(fitWidth(`${bar} ${palette.subtle(metaText)}`, width));
+      return lines;
+    }
+
     for (const rawLine of item.text.split('\n')) {
       const styledLine =
         knownSkillSet.size > 0
