@@ -42,11 +42,13 @@ import {
 } from '../domain/types.js';
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
+import type { IssueLogService } from './issue-log-service.js';
 
 const DECISION_CONFIG_KEY = 'decision_config';
 
 export interface DecisionServiceOptions {
   readonly defaultTimeoutMs?: number;
+  readonly issueLog?: IssueLogService;
 }
 
 export interface DecisionExecutionContext {
@@ -437,6 +439,7 @@ interface WarmAcpDecisionSlot {
 
 export class DecisionService {
   private readonly defaultTimeoutMs: number | undefined;
+  private issueLog: IssueLogService | undefined;
   private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot>();
   private warmAcpSeq = 0;
 
@@ -448,6 +451,11 @@ export class DecisionService {
     options: DecisionServiceOptions = {},
   ) {
     this.defaultTimeoutMs = options.defaultTimeoutMs;
+    this.issueLog = options.issueLog;
+  }
+
+  setIssueLog(issueLog: IssueLogService): void {
+    this.issueLog = issueLog;
   }
 
   /**
@@ -1068,11 +1076,32 @@ export class DecisionService {
       });
     } catch (err) {
       shouldInvalidateAcpSlot = true;
+      const isCallerAbort = Boolean(controller.signal.aborted && ctx.signal?.aborted);
+      const isTimeout = Boolean(controller.signal.aborted && !ctx.signal?.aborted);
       const reason = controller.signal.aborted
         ? ctx.signal?.aborted
           ? 'aborted_by_caller'
           : `timeout_${timeoutMs}ms`
         : `execution_error:${clipInline(err instanceof Error ? err.message : String(err), 80)}`;
+      if (!isCallerAbort) {
+        this.issueLog?.recordRuntimeError({
+          level: isTimeout ? 'warn' : 'error',
+          source: 'decision',
+          code: isTimeout ? 'DECISION_TIMEOUT' : 'DECISION_EXECUTION_ERROR',
+          error: isTimeout ? undefined : err,
+          message: `Decision scenario '${spec.scenario}' fallback: ${reason}`,
+          ...(ctx.domainSlug ? { domainSlug: ctx.domainSlug } : {}),
+          ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+          ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+          agentRef: target.bindingLabel,
+          ...(target.model ? { model: target.model } : {}),
+          metadata: {
+            scenario: spec.scenario,
+            timeoutMs,
+            reason,
+          },
+        });
+      }
       const fb = spec.fallback(input, reason);
       return finish({
         result: fb.result,

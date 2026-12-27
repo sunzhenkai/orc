@@ -2,6 +2,12 @@ import path from 'node:path';
 import type { HarnessKind } from 'harnix';
 import type { OrcApp } from '../app/orc-app.js';
 import {
+  ISSUE_CATEGORIES,
+  ISSUE_SEVERITIES,
+  parseIssueCategoryStrict,
+  parseIssueSeverityStrict,
+} from '../app/issue-log-service.js';
+import {
   formatWorkspaceInitReport,
   isOrcConfigSection,
   isReadOnlyOrcPluginInvocation,
@@ -258,6 +264,9 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
           '- Call `orc_get_config` to read sanitized orc configuration (preferences, agents, providers, presets, roles, decision, domains, review, workspace).',
           '- Call `orc_update_config` to update orc preferences (including `mainReasoningEffort`, `defaultSessionStyle`, `mainOffloadMaxReadonlySteps`, `mainOffloadMaxElapsedMs`), default harness, providers, presets, roles, decision engine (`decision`: dedicated Decision LLM or `inherit` default agent, scenarios, timeout, minConfidence), domains, ACP timeouts, or review preferences.',
           '- Call `orc_init_workspace` to initialize `.tmp/` and `.worktrees/` in a workspace and optionally add them to `.gitignore` (default: true in git repos).',
+          '- Call `orc_record_issue` whenever you encounter an orc bug, anomaly, or unexpected behavior to persist a redacted diagnostic snapshot to `~/.orc/logs/`.',
+          '- Call `orc_list_issues` to inspect recent recorded issues, runtime errors, and doctor self-evolution reports.',
+          '- Call `orc_doctor_evolve` to run context-based orc self-evolution exploration and persist the Markdown report to disk.',
         );
       }
       if (ctx.processControl) {
@@ -918,6 +927,261 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
           },
         };
         tools.push(initWorkspaceTool);
+
+        const recordIssueTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'side_effect',
+          name: 'orc_record_issue',
+          description:
+            'Record an orc bug, anomaly, or unexpected behavior along with a redacted runtime context snapshot (messages, run events, decision logs, runtime errors) to ~/.orc/logs/issues.jsonl and a Markdown file.',
+          parameters: {
+            type: 'object',
+            properties: {
+              description: {
+                type: 'string',
+                description: 'Detailed description of the problem or unexpected behavior',
+              },
+              title: {
+                type: 'string',
+                description: 'Optional concise title (derived from description if omitted)',
+              },
+              category: {
+                type: 'string',
+                enum: [...ISSUE_CATEGORIES],
+                description: 'Issue category (default: unexpected)',
+              },
+              severity: {
+                type: 'string',
+                enum: [...ISSUE_SEVERITIES],
+                description: 'Issue severity (default: medium)',
+              },
+              expected: {
+                type: 'string',
+                description: 'Optional expected behavior',
+              },
+              actual: {
+                type: 'string',
+                description: 'Optional actual observed behavior',
+              },
+              tags: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional lowercase tags for grouping',
+              },
+              extraContext: {
+                type: 'object',
+                description: 'Optional additional structured context (automatically redacted)',
+              },
+            },
+            required: ['description'],
+          },
+          execute(args) {
+            try {
+              const description =
+                typeof args['description'] === 'string' ? args['description'].trim() : '';
+              if (!description) {
+                return { content: 'Missing required argument: description', isError: true };
+              }
+              const category =
+                typeof args['category'] === 'string' && args['category'].trim()
+                  ? parseIssueCategoryStrict(args['category'])
+                  : undefined;
+              const severity =
+                typeof args['severity'] === 'string' && args['severity'].trim()
+                  ? parseIssueSeverityStrict(args['severity'])
+                  : undefined;
+              const tags = Array.isArray(args['tags'])
+                ? args['tags'].filter((t): t is string => typeof t === 'string')
+                : undefined;
+              const live = ctx.processControl?.getState();
+              const extraContext = asPlainObject(args['extraContext']);
+              const record = app.issueLog.recordIssue({
+                description,
+                ...(typeof args['title'] === 'string' && args['title'].trim()
+                  ? { title: args['title'].trim() }
+                  : {}),
+                ...(category ? { category } : {}),
+                ...(severity ? { severity } : {}),
+                source: 'agent',
+                ...(typeof args['expected'] === 'string' && args['expected'].trim()
+                  ? { expected: args['expected'].trim() }
+                  : {}),
+                ...(typeof args['actual'] === 'string' && args['actual'].trim()
+                  ? { actual: args['actual'].trim() }
+                  : {}),
+                ...(tags ? { tags } : {}),
+                domainSlug: live?.domain.slug ?? ctx.domainSlug,
+                cwd: live?.domain.cwd ?? ctx.cwd,
+                ...(live?.activeView ? { viewMode: live.activeView } : {}),
+                permissionMode: live?.permissionMode ?? ctx.permissionMode,
+                ...(live?.reasoningEffort ? { reasoningEffort: live.reasoningEffort } : {}),
+                ...(live?.outputMode ? { outputMode: live.outputMode } : {}),
+                sessionId: live?.sessionId ?? ctx.sessionId,
+                ...(live?.activeWorkSession?.id
+                  ? { workSessionId: live.activeWorkSession.id }
+                  : {}),
+                ...(live?.attachedTaskKey ? { taskKey: live.attachedTaskKey } : {}),
+                ...(live?.activeAgentLabel ? { agentRef: live.activeAgentLabel } : {}),
+                ...(extraContext ? { extraContext } : {}),
+              });
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    id: record.id,
+                    title: record.title,
+                    category: record.category,
+                    severity: record.severity,
+                    markdownPath: record.markdownPath,
+                    issuesIndexPath: app.issueLog.getLogPaths().issuesIndexPath,
+                    relatedErrorCount: record.relatedErrorIds.length,
+                    contextSummary: record.contextSummary,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(recordIssueTool);
+
+        const listIssuesTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'readonly',
+          name: 'orc_list_issues',
+          description:
+            'Inspect recorded orc issues, recent auto-captured runtime errors, log file paths, and saved doctor self-evolution reports.',
+          parameters: {
+            type: 'object',
+            properties: {
+              limit: {
+                type: 'number',
+                description: 'Maximum items per section (default: 10)',
+              },
+              includeErrors: {
+                type: 'boolean',
+                description: 'Include recent auto-captured runtime errors (default: true)',
+              },
+              includeEvolutionHistory: {
+                type: 'boolean',
+                description: 'Include recent doctor self-evolution reports (default: true)',
+              },
+            },
+          },
+          execute(args) {
+            try {
+              const limit =
+                typeof args['limit'] === 'number' && Number.isFinite(args['limit'])
+                  ? Math.max(1, Math.min(50, Math.floor(args['limit'])))
+                  : 10;
+              const includeErrors = args['includeErrors'] !== false;
+              const includeEvolutionHistory = args['includeEvolutionHistory'] !== false;
+              const issues = app.issueLog.listIssues({ limit }).map((i) => ({
+                id: i.id,
+                timestamp: i.timestamp,
+                source: i.source,
+                category: i.category,
+                severity: i.severity,
+                title: i.title,
+                contextSummary: i.contextSummary,
+                markdownPath: i.markdownPath,
+              }));
+              const payload: Record<string, unknown> = {
+                paths: app.issueLog.getLogPaths(),
+                stats: app.issueLog.summarizeLogStats(),
+                issues,
+              };
+              if (includeErrors) {
+                payload['runtimeErrors'] = app.issueLog.listRuntimeErrors({ limit });
+              }
+              if (includeEvolutionHistory) {
+                payload['evolutionReports'] = app.diagnostics.listEvolutionReports(limit);
+              }
+              return {
+                content: JSON.stringify(payload, null, 2),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(listIssuesTool);
+
+        const doctorEvolveTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'side_effect',
+          name: 'orc_doctor_evolve',
+          description:
+            'Run context-based orc self-evolution exploration using recorded issues, runtime errors, decision logs, work session outcomes, and static diagnostics, and write the Markdown report to disk.',
+          parameters: {
+            type: 'object',
+            properties: {
+              focus: {
+                type: 'string',
+                description: 'Optional focus topic or symptom to explore',
+              },
+              mode: {
+                type: 'string',
+                enum: ['auto', 'llm', 'heuristic'],
+                description: 'Exploration mode: auto (default), llm, or heuristic (offline/local)',
+              },
+              outPath: {
+                type: 'string',
+                description: 'Optional output Markdown file path (default: ~/.orc/logs/doctor/evolution-*.md)',
+              },
+            },
+          },
+          async execute(args) {
+            try {
+              const domain = app.domains.resolve(ctx.domainSlug);
+              const cwd = ctx.cwd;
+              const rawMode =
+                typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : 'auto';
+              const mode =
+                rawMode === 'heuristic' || rawMode === 'llm' || rawMode === 'auto'
+                  ? rawMode
+                  : 'auto';
+              const ws = await app.workspace.inspect(cwd).catch(() => undefined);
+              const report = await app.diagnostics.exploreSelfEvolution({
+                domain,
+                cwd,
+                ...(typeof args['focus'] === 'string' && args['focus'].trim()
+                  ? { focus: args['focus'].trim() }
+                  : {}),
+                mode,
+                ...(typeof args['outPath'] === 'string' && args['outPath'].trim()
+                  ? { outPath: args['outPath'].trim() }
+                  : {}),
+                ...(ws ? { workspace: ws } : {}),
+              });
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    id: report.id,
+                    mode: report.mode,
+                    ...(report.fallbackReason ? { fallbackReason: report.fallbackReason } : {}),
+                    reportPath: report.reportPath,
+                    historyPath: report.historyPath,
+                    summary: report.summary,
+                    stats: report.stats,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(doctorEvolveTool);
       }
 
       const execCommandTool: RegisteredPluginTool = {

@@ -28,6 +28,7 @@ import type { AgentService } from './agent-service.js';
 import type { ChatService } from './chat-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
+import type { IssueLogService } from './issue-log-service.js';
 import type {
   SessionMcpBridgePayload,
   WorkSessionLiveStream,
@@ -249,6 +250,7 @@ export class MainSessionRunner {
     private readonly chat: ChatService,
     private readonly workSessionRunner: WorkSessionRunner,
     private readonly decisions?: DecisionService,
+    private readonly issueLog?: IssueLogService,
   ) {}
 
   subscribe(listener: (event: MainRunnerEvent) => void): () => void {
@@ -796,6 +798,17 @@ export class MainSessionRunner {
           ? 'cancelled'
           : 'error';
     if (error) run.view.stream.errorMessage = error;
+    if (outcome === 'failed') {
+      const domainSlug =
+        options.domainSlug ?? this.store.listDomains().find((d) => d.id === domainId)?.slug;
+      this.issueLog?.recordRuntimeError({
+        source: 'main_runner',
+        message: error || 'Main session turn failed',
+        ...(domainSlug ? { domainSlug } : {}),
+        sessionId: session.id,
+        metadata: { durationMs },
+      });
+    }
 
     let droppedInputs: string[] | undefined;
     if (outcome === 'failed' || outcome === 'cancelled') {

@@ -70,6 +70,7 @@ export const COMMAND_ALIASES: Readonly<Record<string, string>> = {
   presets: 'preset',
   roles: 'role',
   senv: 'provider',
+  bug: 'issue',
 };
 
 /**

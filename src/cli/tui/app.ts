@@ -32,7 +32,18 @@ import {
   extractSkillMentionNames,
   type WorkspaceSnapshot,
 } from '../../adapters/workspace/workspace-inspector.js';
-import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
+import {
+  formatEvolutionHistory,
+  parseDoctorCommandArgs,
+  type DiagnosticsReport,
+} from '../../app/diagnostics-service.js';
+import {
+  formatIssueList,
+  formatIssuePathsReport,
+  formatRuntimeErrorList,
+  installProcessErrorHooks,
+  parseIssueCommandArgs,
+} from '../../app/issue-log-service.js';
 import type { MainRunnerEvent } from '../../app/main-session-runner.js';
 import { executeDecisionSlashCommand } from '../../app/decision-service.js';
 import type { OrcApp } from '../../app/orc-app.js';
@@ -387,6 +398,8 @@ export function classifyBusySubmission(
     case 'bg':
     case 'agents':
     case 'logs':
+    case 'issue':
+    case 'bug':
     case 'ship':
     case 'shape':
     case 'fix':
@@ -716,12 +729,23 @@ export function classifyBusySubmission(
     case 'discover':
     case 'probe':
     case 'senv':
-    case 'doctor':
       return {
         kind: 'blocked',
         command: `$${cmdName}`,
         reason: 'Unavailable while a turn is running; wait for completion or press Esc to cancel.',
       };
+
+    case 'doctor': {
+      const sub = rest.trim().split(/\s+/u)[0]?.toLowerCase() ?? '';
+      if (sub === 'history' || sub === 'list' || sub === 'ls' || sub === 'show' || sub === 'view') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      return {
+        kind: 'blocked',
+        command: '$doctor',
+        reason: 'Unavailable while a turn is running; wait for completion or press Esc to cancel.',
+      };
+    }
 
     default: {
       if (isSessionContextShorthandCommand(cmdName)) {
@@ -10683,27 +10707,186 @@ export class OrcTuiController {
         }
 
         case 'doctor': {
+          const parsed = parseDoctorCommandArgs(rest);
+          if (parsed.kind === 'history') {
+            const entries = this.app.diagnostics.listEvolutionReports(parsed.limit ?? 20);
+            this.feed.addNotice(
+              'info',
+              `Doctor Self-Evolution Reports (${entries.length})`,
+              formatEvolutionHistory(entries),
+            );
+            this.refreshUi();
+            return;
+          }
+          if (parsed.kind === 'show') {
+            const found = this.app.diagnostics.getEvolutionReport(parsed.target);
+            if (!found) {
+              this.feed.addNotice(
+                'warn',
+                `Doctor evolution report '${parsed.target}' not found. Run $doctor history to list saved reports.`,
+              );
+            } else {
+              this.feed.addNotice(
+                'info',
+                `Doctor Evolution Report ${found.entry.id} (${found.entry.reportPath})`,
+                found.markdown ?? '(Report file is missing on disk)',
+              );
+            }
+            this.refreshUi();
+            return;
+          }
+          if (parsed.kind === 'evolve') {
+            await this.refreshWorkspaceAndDiagnostics();
+            this.feed.addNotice(
+              'info',
+              `Running orc self-evolution exploration (${parsed.mode})…`,
+              parsed.focus ? `Focus: ${parsed.focus}` : undefined,
+            );
+            this.refreshUi();
+            const evo = await this.app.diagnostics.exploreSelfEvolution({
+              domain: this.domain,
+              cwd: this.currentCwd(),
+              mode: parsed.mode,
+              ...(parsed.focus ? { focus: parsed.focus } : {}),
+              ...(parsed.outPath ? { outPath: parsed.outPath } : {}),
+              ...(this.mainSession.binding ? { sessionBinding: this.mainSession.binding } : {}),
+              ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+              ...(this.workspaceSnapshot ? { workspace: this.workspaceSnapshot } : {}),
+            });
+            const preview =
+              evo.markdown.length > 2400
+                ? `${evo.markdown.slice(0, 2400)}\n…\n(Full report saved to ${evo.reportPath})`
+                : evo.markdown;
+            this.feed.addNotice(
+              'ok',
+              `Doctor self-evolution report saved -> ${evo.reportPath} (${evo.summary})`,
+              preview,
+            );
+            this.refreshUi();
+            return;
+          }
+
           await this.refreshWorkspaceAndDiagnostics();
           const rep = this.diagnosticsReport;
+          const logHint = rep?.logSummary
+            ? `Log telemetry: ${rep.logSummary.totalIssues} issue(s), ${rep.logSummary.totalRuntimeErrors} runtime error(s) — run $doctor evolve to analyze and write an evolution report.`
+            : undefined;
           if (!rep || rep.items.length === 0) {
             this.feed.addNotice(
               'ok',
               `All checks passed (ready ACP: ${rep?.readyAcpCount ?? 0}, providers: ${rep?.readyProviderCount ?? 0}).`,
+              logHint,
             );
           } else {
             const hasErrors = rep.items.some((i) => i.severity === 'error');
-            const body = rep.items
-              .map(
+            const body = [
+              ...rep.items.map(
                 (i) =>
                   `[${i.severity.toUpperCase()}] ${i.title}\n  ${i.detail}${i.fixHint ? `\n  Fix: ${i.fixHint}` : ''}`,
-              )
-              .join('\n');
+              ),
+              ...(logHint ? ['', logHint] : []),
+            ].join('\n');
             this.feed.addNotice(
               hasErrors ? 'err' : 'warn',
               `Diagnostics found ${rep.items.length} item(s)`,
               body,
             );
           }
+          this.refreshUi();
+          return;
+        }
+
+        case 'bug':
+        case 'issue': {
+          const parsed = parseIssueCommandArgs(rest);
+          if (parsed.kind === 'overview') {
+            const stats = this.app.issueLog.summarizeLogStats();
+            const recent = this.app.issueLog.listIssues({ limit: 5 });
+            const paths = this.app.issueLog.getLogPaths();
+            const body = [
+              formatIssuePathsReport(paths, stats),
+              '',
+              'Recent issues:',
+              formatIssueList(recent),
+              '',
+              'Usage: $issue [--category bug|unexpected|ux|performance|improvement] [--severity low|medium|high|critical] <description>',
+              '       $issue list [n] | $issue show [1|id] | $issue errors [n] | $issue path',
+            ].join('\n');
+            this.feed.addNotice('info', 'Issue & Runtime Error Log', body);
+            this.refreshUi();
+            return;
+          }
+          if (parsed.kind === 'path') {
+            const paths = this.app.issueLog.getLogPaths();
+            const stats = this.app.issueLog.summarizeLogStats();
+            this.feed.addNotice('info', 'Issue & Runtime Log Paths', formatIssuePathsReport(paths, stats));
+            this.refreshUi();
+            return;
+          }
+          if (parsed.kind === 'list') {
+            const issues = this.app.issueLog.listIssues({ limit: parsed.limit ?? 15 });
+            this.feed.addNotice('info', `Recorded Issues (${issues.length})`, formatIssueList(issues));
+            this.refreshUi();
+            return;
+          }
+          if (parsed.kind === 'errors') {
+            const errs = this.app.issueLog.listRuntimeErrors({ limit: parsed.limit ?? 20 });
+            this.feed.addNotice(
+              'info',
+              `Recent Runtime Errors (${errs.length})`,
+              formatRuntimeErrorList(errs),
+            );
+            this.refreshUi();
+            return;
+          }
+          if (parsed.kind === 'show') {
+            const found = this.app.issueLog.getIssue(parsed.target);
+            if (!found) {
+              this.feed.addNotice(
+                'warn',
+                `Issue '${parsed.target}' not found. Run $issue list to view recorded issues.`,
+              );
+            } else {
+              this.feed.addNotice(
+                'info',
+                `Issue ${found.record.id} (${found.record.markdownPath})`,
+                found.markdown ?? JSON.stringify(found.record, null, 2),
+              );
+            }
+            this.refreshUi();
+            return;
+          }
+
+          const viewMode = this.attachedTask
+            ? 'task_worker'
+            : this.activeWorkSession
+              ? 'work_session'
+              : 'main';
+          const effectiveBinding = this.bindingOverride ?? this.mainSession.binding;
+          const record = this.app.issueLog.recordIssue({
+            description: parsed.description,
+            ...(parsed.category ? { category: parsed.category } : {}),
+            ...(parsed.severity ? { severity: parsed.severity } : {}),
+            ...(parsed.expected ? { expected: parsed.expected } : {}),
+            ...(parsed.actual ? { actual: parsed.actual } : {}),
+            tags: parsed.tags,
+            source: 'user',
+            domain: this.domain,
+            cwd: this.currentCwd(),
+            viewMode,
+            permissionMode: this.permissionMode,
+            reasoningEffort: this.reasoningEffort,
+            outputMode: this.outputMode,
+            sessionId: this.activeWorkSession?.transcriptSessionId ?? this.mainSession.id,
+            ...(this.activeWorkSession ? { workSession: this.activeWorkSession } : {}),
+            ...(this.attachedTask?.key ? { taskKey: this.attachedTask.key } : {}),
+            ...(effectiveBinding ? { binding: effectiveBinding } : {}),
+          });
+          this.feed.addNotice(
+            'ok',
+            `Saved issue ${record.id} -> ${record.markdownPath}`,
+            `Category: ${record.category} · Severity: ${record.severity} · Context: ${record.contextSummary}\nLinked recent runtime errors: ${record.relatedErrorIds.length} · Tip: run $doctor evolve to analyze logs & generate evolution proposals.`,
+          );
           this.refreshUi();
           return;
         }
@@ -12404,7 +12587,9 @@ export class OrcTuiController {
       process.on('SIGTERM', onSignal);
       process.on('SIGHUP', onSignal);
       process.on('exit', onExit);
+      const disposeProcessErrorHooks = installProcessErrorHooks(this.app.issueLog);
       this.signalCleanup = () => {
+        disposeProcessErrorHooks();
         process.off('SIGTERM', onSignal);
         process.off('SIGHUP', onSignal);
         process.off('exit', onExit);

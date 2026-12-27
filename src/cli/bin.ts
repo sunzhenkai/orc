@@ -13,7 +13,18 @@ import {
   formatDecisionLogsReport,
   formatDecisionStatusReport,
 } from '../app/decision-service.js';
-import type { DiagnosticsReport } from '../app/diagnostics-service.js';
+import {
+  formatEvolutionHistory,
+  type DiagnosticsReport,
+  type DoctorEvolutionMode,
+} from '../app/diagnostics-service.js';
+import {
+  formatIssueList,
+  formatIssuePathsReport,
+  formatRuntimeErrorList,
+  parseIssueCategoryStrict,
+  parseIssueSeverityStrict,
+} from '../app/issue-log-service.js';
 import {
   formatSessionWorktreeLine,
 } from '../app/worktree-service.js';
@@ -224,6 +235,13 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     }
     try {
       return await fn(app);
+    } catch (err) {
+      app.issueLog.recordRuntimeError({
+        source: 'cli',
+        error: err,
+        metadata: { argv: process.argv.slice(2, 6) },
+      });
+      throw err;
     } finally {
       if (handleSignals) {
         process.off('SIGINT', onSignal);
@@ -3467,19 +3485,26 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   // ---- doctor ----
-  program
+  const doctorCmd = program
     .command('doctor')
-    .description('Run workspace, credentials, ACP binary & skill collision diagnostics')
+    .description('Run workspace, credentials, ACP binary & skill diagnostics, or context-based self-evolution exploration')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--cwd <dir>', 'Working directory override')
+    .option('--evolve', 'Also run context-based orc self-evolution exploration and write report to file')
+    .option('--offline', 'Use deterministic local heuristic mode for self-evolution (no LLM call)')
+    .option('--focus <topic>', 'Optional focus topic for self-evolution exploration')
+    .option('-o, --out <file>', 'Custom output Markdown file path for self-evolution report')
+    .option('-a, --agent <spec>', 'Override agent spec for self-evolution exploration')
+    .option('-m, --model <model>', 'Override model for self-evolution exploration')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const cwd = app.domains.resolveCwd(domain, opts.cwd);
+        let workspace: Awaited<ReturnType<typeof app.workspace.inspect>> | undefined;
         let report: DiagnosticsReport;
         try {
-          const workspace = await app.workspace.inspect(cwd);
+          workspace = await app.workspace.inspect(cwd);
           report = app.diagnostics.inspect({ domain, workspace });
         } catch (err) {
           report = {
@@ -3495,6 +3520,45 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             readyProviderCount: 0,
           };
         }
+
+        if (opts.evolve) {
+          const overrideBinding = resolveCliBinding(app, opts, 'readonly');
+          const mode: DoctorEvolutionMode = opts.offline ? 'heuristic' : 'auto';
+          const evo = await app.diagnostics.exploreSelfEvolution({
+            domain,
+            cwd,
+            mode,
+            ...(opts.focus ? { focus: String(opts.focus) } : {}),
+            ...(opts.out ? { outPath: String(opts.out) } : {}),
+            ...(overrideBinding ? { overrideBinding } : {}),
+            ...(workspace ? { workspace } : {}),
+          });
+          const hasErrors = report.items.some((i) => i.severity === 'error');
+          if (hasErrors) process.exitCode = 1;
+          if (opts.json) {
+            printJson({
+              ok: !hasErrors,
+              domain: domain.slug,
+              cwd,
+              ...report,
+              evolution: {
+                id: evo.id,
+                mode: evo.mode,
+                ...(evo.fallbackReason ? { fallbackReason: evo.fallbackReason } : {}),
+                reportPath: evo.reportPath,
+                historyPath: evo.historyPath,
+                summary: evo.summary,
+                stats: evo.stats,
+              },
+            });
+            return;
+          }
+          process.stdout.write(
+            `${fmt.green(`Saved doctor self-evolution report -> ${evo.reportPath}`)}\n${fmt.dim(evo.summary)}\n\n${evo.markdown}\n`,
+          );
+          return;
+        }
+
         const hasErrors = report.items.some((i) => i.severity === 'error');
         if (hasErrors) process.exitCode = 1;
         if (opts.json) {
@@ -3510,19 +3574,254 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           process.stdout.write(
             `${fmt.green(`All checks passed (ready ACP: ${report.readyAcpCount}, providers: ${report.readyProviderCount}).`)}\n`,
           );
-          return;
+        } else {
+          for (const item of report.items) {
+            const tag =
+              item.severity === 'error'
+                ? fmt.red('[ERROR]')
+                : item.severity === 'warn'
+                  ? fmt.yellow('[WARN]')
+                  : fmt.cyan('[INFO]');
+            process.stdout.write(
+              `${tag} ${item.title}\n  ${item.detail}${item.fixHint ? `\n  Fix: ${item.fixHint}` : ''}\n`,
+            );
+          }
         }
-        for (const item of report.items) {
-          const tag =
-            item.severity === 'error'
-              ? fmt.red('[ERROR]')
-              : item.severity === 'warn'
-                ? fmt.yellow('[WARN]')
-                : fmt.cyan('[INFO]');
+        if (report.logSummary) {
           process.stdout.write(
-            `${tag} ${item.title}\n  ${item.detail}${item.fixHint ? `\n  Fix: ${item.fixHint}` : ''}\n`,
+            `${fmt.dim(`Logs: ${report.logSummary.totalIssues} issue(s), ${report.logSummary.totalRuntimeErrors} runtime error(s) — run \`orc doctor evolve\` to analyze and write an evolution report.`)}\n`,
           );
         }
+      });
+    });
+
+  doctorCmd
+    .command('evolve [focus...]')
+    .description('Run context-based orc self-evolution exploration and write Markdown report to file')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Working directory override')
+    .option('--offline', 'Use deterministic local heuristic analysis without LLM call')
+    .option('-o, --out <file>', 'Custom output Markdown file path')
+    .option('-a, --agent <spec>', 'Override agent spec')
+    .option('-m, --model <model>', 'Override model')
+    .option('--json', t('cli.opt.json'))
+    .action(async (focusParts: string[], opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const cwd = app.domains.resolveCwd(domain, opts.cwd);
+        const workspace = await app.workspace.inspect(cwd).catch(() => undefined);
+        const overrideBinding = resolveCliBinding(app, opts, 'readonly');
+        const focus = focusParts.join(' ').trim() || undefined;
+        const mode: DoctorEvolutionMode = opts.offline ? 'heuristic' : 'auto';
+        const evo = await app.diagnostics.exploreSelfEvolution({
+          domain,
+          cwd,
+          mode,
+          ...(focus ? { focus } : {}),
+          ...(opts.out ? { outPath: String(opts.out) } : {}),
+          ...(overrideBinding ? { overrideBinding } : {}),
+          ...(workspace ? { workspace } : {}),
+        });
+        if (opts.json) {
+          printJson({
+            ok: true,
+            id: evo.id,
+            mode: evo.mode,
+            ...(evo.fallbackReason ? { fallbackReason: evo.fallbackReason } : {}),
+            domain: evo.domainSlug,
+            cwd: evo.cwd,
+            reportPath: evo.reportPath,
+            historyPath: evo.historyPath,
+            summary: evo.summary,
+            stats: evo.stats,
+          });
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved doctor self-evolution report -> ${evo.reportPath}`)}\n${fmt.dim(evo.summary)}\n\n${evo.markdown}\n`,
+        );
+      });
+    });
+
+  doctorCmd
+    .command('history')
+    .description('List saved doctor self-evolution exploration reports')
+    .option('-n, --limit <count>', 'Maximum entries to list', '20')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const limit = Number.parseInt(String(opts.limit ?? '20'), 10);
+        const entries = app.diagnostics.listEvolutionReports(Number.isFinite(limit) ? limit : 20);
+        if (opts.json) {
+          printJson(entries);
+          return;
+        }
+        process.stdout.write(`${formatEvolutionHistory(entries)}\n`);
+      });
+    });
+
+  doctorCmd
+    .command('show [target]')
+    .description('Show a saved doctor self-evolution report (1 = latest, or report id)')
+    .option('--json', t('cli.opt.json'))
+    .action(async (target: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const found = app.diagnostics.getEvolutionReport(target ?? '1');
+        if (!found) {
+          throw new Error(`Doctor evolution report '${target ?? '1'}' not found.`);
+        }
+        if (opts.json) {
+          printJson(found);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.dim(`File: ${found.entry.reportPath}`)}\n${found.markdown ?? '(Report file missing)'}\n`,
+        );
+      });
+    });
+
+  // ---- issue ----
+  const issueCmd = program
+    .command('issue [description...]')
+    .alias('bug')
+    .description('Record a problem or unexpected behavior snapshot to ~/.orc/logs/ or inspect issue & runtime error logs')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--cwd <dir>', 'Working directory override')
+    .option('-c, --category <category>', 'Category: bug | unexpected | ux | performance | improvement | other')
+    .option('-s, --severity <severity>', 'Severity: low | medium | high | critical')
+    .option('--title <title>', 'Optional concise title')
+    .option('-e, --expected <text>', 'Expected behavior')
+    .option('-a, --actual <text>', 'Actual observed behavior')
+    .option('-t, --tag <tag...>', 'Tag(s) for grouping')
+    .option('--json', t('cli.opt.json'))
+    .action(async (descParts: string[], opts) => {
+      await withApp(async (app) => {
+        const description = descParts.join(' ').trim();
+        if (!description) {
+          const paths = app.issueLog.getLogPaths();
+          const stats = app.issueLog.summarizeLogStats();
+          const issues = app.issueLog.listIssues({ limit: 5 });
+          if (opts.json) {
+            printJson({ paths, stats, recentIssues: issues });
+            return;
+          }
+          process.stdout.write(`${formatIssuePathsReport(paths, stats)}\n\n${formatIssueList(issues)}\n`);
+          return;
+        }
+        const domain = app.domains.resolve(opts.domain);
+        const cwd = app.domains.resolveCwd(domain, opts.cwd);
+        const category = opts.category ? parseIssueCategoryStrict(String(opts.category)) : undefined;
+        const severity = opts.severity ? parseIssueSeverityStrict(String(opts.severity)) : undefined;
+        const tags = Array.isArray(opts.tag)
+          ? opts.tag.map((t: unknown) => String(t))
+          : typeof opts.tag === 'string'
+            ? [opts.tag]
+            : [];
+        const record = app.issueLog.recordIssue({
+          description,
+          ...(opts.title ? { title: String(opts.title) } : {}),
+          ...(category ? { category } : {}),
+          ...(severity ? { severity } : {}),
+          ...(opts.expected ? { expected: String(opts.expected) } : {}),
+          ...(opts.actual ? { actual: String(opts.actual) } : {}),
+          tags,
+          source: 'user',
+          domain,
+          cwd,
+          viewMode: 'cli',
+        });
+        if (opts.json) {
+          printJson(record);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved issue ${record.id} -> ${record.markdownPath}`)}\n` +
+            `${fmt.dim(`category=${record.category} severity=${record.severity} · ${record.contextSummary} · relatedErrors=${record.relatedErrorIds.length}`)}\n`,
+        );
+      });
+    });
+
+  issueCmd
+    .command('list')
+    .description('List recent recorded issue snapshots')
+    .option('-n, --limit <count>', 'Maximum issues to display', '20')
+    .option('-c, --category <category>', 'Filter by category')
+    .option('-s, --severity <severity>', 'Filter by severity')
+    .option('-d, --domain <slug>', 'Filter by domain slug')
+    .option('-q, --query <text>', 'Filter by keyword')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const limit = Number.parseInt(String(opts.limit ?? '20'), 10);
+        const issues = app.issueLog.listIssues({
+          limit: Number.isFinite(limit) ? limit : 20,
+          ...(opts.category ? { category: parseIssueCategoryStrict(String(opts.category)) } : {}),
+          ...(opts.severity ? { severity: parseIssueSeverityStrict(String(opts.severity)) } : {}),
+          ...(opts.domain ? { domainSlug: String(opts.domain) } : {}),
+          ...(opts.query ? { query: String(opts.query) } : {}),
+        });
+        if (opts.json) {
+          printJson(issues);
+          return;
+        }
+        process.stdout.write(`${formatIssueList(issues)}\n`);
+      });
+    });
+
+  issueCmd
+    .command('show [target]')
+    .description('Show a recorded issue snapshot (1 = latest, or issue id)')
+    .option('--json', t('cli.opt.json'))
+    .action(async (target: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const found = app.issueLog.getIssue(target ?? '1');
+        if (!found) {
+          throw new Error(`Issue '${target ?? '1'}' not found.`);
+        }
+        if (opts.json) {
+          printJson(found);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.dim(`File: ${found.record.markdownPath}`)}\n${found.markdown ?? JSON.stringify(found.record, null, 2)}\n`,
+        );
+      });
+    });
+
+  issueCmd
+    .command('errors')
+    .description('List recent auto-captured runtime errors')
+    .option('-n, --limit <count>', 'Maximum entries to display', '30')
+    .option('-d, --domain <slug>', 'Filter by domain slug')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const limit = Number.parseInt(String(opts.limit ?? '30'), 10);
+        const errors = app.issueLog.listRuntimeErrors({
+          limit: Number.isFinite(limit) ? limit : 30,
+          ...(opts.domain ? { domainSlug: String(opts.domain) } : {}),
+        });
+        if (opts.json) {
+          printJson(errors);
+          return;
+        }
+        process.stdout.write(`${formatRuntimeErrorList(errors)}\n`);
+      });
+    });
+
+  issueCmd
+    .command('path')
+    .description('Print issue & runtime error log file paths')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const paths = app.issueLog.getLogPaths();
+        const stats = app.issueLog.summarizeLogStats();
+        if (opts.json) {
+          printJson({ paths, stats });
+          return;
+        }
+        process.stdout.write(`${formatIssuePathsReport(paths, stats)}\n`);
       });
     });
 

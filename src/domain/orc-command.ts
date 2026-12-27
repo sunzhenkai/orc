@@ -169,7 +169,6 @@ export function wrapOrcPromptForTurn(
 
 const READONLY_ORC_COMMAND_PREFIXES: readonly string[] = [
   '$help',
-  '$doctor',
   '$orc config',
   '$orc status',
   '$context list',
@@ -231,6 +230,41 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
     return true;
   }
   if (normalized.startsWith('$decision ')) return false;
+  if (
+    normalized === '$doctor' ||
+    normalized === '$doctor history' ||
+    normalized.startsWith('$doctor history ') ||
+    normalized === '$doctor list' ||
+    normalized.startsWith('$doctor list ') ||
+    normalized === '$doctor show' ||
+    normalized.startsWith('$doctor show ')
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$doctor ')) return false;
+  if (
+    normalized === '$issue' ||
+    normalized === '$bug' ||
+    normalized === '$issue list' ||
+    normalized.startsWith('$issue list ') ||
+    normalized === '$issue show' ||
+    normalized.startsWith('$issue show ') ||
+    normalized === '$issue errors' ||
+    normalized.startsWith('$issue errors ') ||
+    normalized === '$issue path' ||
+    normalized === '$issue paths' ||
+    normalized === '$bug list' ||
+    normalized.startsWith('$bug list ') ||
+    normalized === '$bug show' ||
+    normalized.startsWith('$bug show ') ||
+    normalized === '$bug errors' ||
+    normalized.startsWith('$bug errors ') ||
+    normalized === '$bug path' ||
+    normalized === '$bug paths'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$issue ') || normalized.startsWith('$bug ')) return false;
   if (
     normalized === '$worktree' ||
     normalized === '$worktree status' ||

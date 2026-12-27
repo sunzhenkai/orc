@@ -36,6 +36,7 @@ import type { ActiveTurnHookRegistry, ActiveTurnHooks } from './active-turn-hook
 import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
+import type { IssueLogService } from './issue-log-service.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
 
@@ -137,6 +138,7 @@ export class ChatService {
     private readonly roles?: RoleService,
     private readonly turnHookRegistry?: ActiveTurnHookRegistry,
     private readonly decisions?: DecisionService,
+    private readonly issueLog?: IssueLogService,
   ) {}
 
   createMainSession(options?: {
@@ -721,6 +723,22 @@ export class ChatService {
           error: message,
         });
         this.store.appendRunEvent(run.id, 'run.error', { message });
+      }
+      if (!isAborted) {
+        this.issueLog?.recordRuntimeError({
+          source: 'chat',
+          error: err,
+          message,
+          domainSlug: domain.slug,
+          sessionId: session.id,
+          agentRef: resolved.agentRef,
+          ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+          metadata: {
+            runId: run.id,
+            toolCallCount: toolStartedCount,
+            toolCompletedCount,
+          },
+        });
       }
       throw err;
     } finally {

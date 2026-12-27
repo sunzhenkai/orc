@@ -41,6 +41,7 @@ import {
 import type { CheckpointService, SessionResumeSnapshot } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
+import type { IssueLogService } from './issue-log-service.js';
 import type { SessionHandoffService } from './session-handoff-service.js';
 import type { SessionTaskService, TaskRunCallbacks } from './session-task-service.js';
 import {
@@ -105,6 +106,7 @@ export interface WorkSessionRunnerOptions {
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
   readonly worktrees?: WorktreeService;
+  readonly issueLog?: IssueLogService;
 }
 
 export interface WorkSessionLiveTool {
@@ -309,6 +311,7 @@ export class WorkSessionRunner {
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
   private readonly worktrees: WorktreeService | undefined;
+  private readonly issueLog: IssueLogService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -330,6 +333,7 @@ export class WorkSessionRunner {
       options.instanceToken ?? `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     this.worktrees = options.worktrees;
+    this.issueLog = options.issueLog;
   }
 
   subscribe(listener: (event: WorkSessionRunnerEvent) => void): () => void {
@@ -1030,6 +1034,17 @@ export class WorkSessionRunner {
           ? 'cancelled'
           : 'error';
     if (lastError) run.view.stream.errorMessage = lastError;
+    if (lastOutcome === 'failed') {
+      this.issueLog?.recordRuntimeError({
+        source: 'work_session',
+        message: lastError || 'Work session turn failed',
+        workSessionId: run.workSessionId,
+        workSessionCode: run.view.sessionCode,
+        sessionId: currentSession.transcriptSessionId,
+        ...(run.view.stream.agentLabel ? { agentRef: run.view.stream.agentLabel } : {}),
+        metadata: { durationMs },
+      });
+    }
 
     if (this.closed) {
       this.releaseLease(run);
@@ -1314,6 +1329,17 @@ export class WorkSessionRunner {
       run.view.stream.durationMs = durationMs;
       run.view.stream.status =
         outcome === 'completed' ? 'done' : outcome === 'cancelled' ? 'cancelled' : 'error';
+      if (outcome === 'failed') {
+        this.issueLog?.recordRuntimeError({
+          source: 'session_task',
+          message: error || 'Work session task execution failed',
+          workSessionId: session.id,
+          workSessionCode: session.code,
+          sessionId: session.transcriptSessionId,
+          ...(run.view.stream.agentLabel ? { agentRef: run.view.stream.agentLabel } : {}),
+          metadata: { durationMs },
+        });
+      }
 
       if (this.closed) {
         this.releaseLease(run);

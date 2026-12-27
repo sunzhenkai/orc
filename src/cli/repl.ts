@@ -7,6 +7,17 @@ import {
 } from '../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
 import { executeDecisionSlashCommand } from '../app/decision-service.js';
+import {
+  formatEvolutionHistory,
+  parseDoctorCommandArgs,
+} from '../app/diagnostics-service.js';
+import {
+  formatIssueList,
+  formatIssuePathsReport,
+  formatRuntimeErrorList,
+  installProcessErrorHooks,
+  parseIssueCommandArgs,
+} from '../app/issue-log-service.js';
 import type { OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -625,7 +636,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $worktree [status|list|create|clean|prune|on|off]  Manage WorkSession Git worktrees & default isolation',
         '  $context [list|on|off]                        Inspect workspace context/skills or toggle auto-injection',
         '  $prompt [template] [args] | $tpl:<name>       List or expand custom prompt templates (.orc/prompts/)',
-        '  $doctor                                       Run workspace, credentials, ACP binary & skill diagnostics',
+        '  $doctor [evolve [--offline] [--out <file>] [focus] | history | show [1|id]]  Diagnostics & context-based self-evolution',
+        '  $issue [<desc> | list | show [1|id] | errors | path]  Record problem snapshot to ~/.orc/logs/ (alias: $bug)',
         '  $help | $exit                                 Help / Quit (Ctrl+C cancels active turn; double Ctrl+C exits)',
         '',
       ].join('\n'),
@@ -805,6 +817,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   };
   process.on('SIGTERM', onSignal);
   process.on('SIGHUP', onSignal);
+  const disposeProcessErrorHooks = installProcessErrorHooks(app.issueLog);
 
   herdr.start({
     sessionId: currentSessionId(),
@@ -2516,6 +2529,46 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             }
 
             case 'doctor': {
+              const parsed = parseDoctorCommandArgs(rest);
+              if (parsed.kind === 'history') {
+                const entries = app.diagnostics.listEvolutionReports(parsed.limit ?? 20);
+                process.stdout.write(`${formatEvolutionHistory(entries)}\n\n`);
+                continue;
+              }
+              if (parsed.kind === 'show') {
+                const found = app.diagnostics.getEvolutionReport(parsed.target);
+                if (!found) {
+                  process.stdout.write(
+                    `${fmt.yellow(`Doctor evolution report '${parsed.target}' not found.`)}\n\n`,
+                  );
+                } else {
+                  process.stdout.write(
+                    `${fmt.dim(`File: ${found.entry.reportPath}`)}\n${found.markdown ?? '(Report file missing)'}\n\n`,
+                  );
+                }
+                continue;
+              }
+              if (parsed.kind === 'evolve') {
+                const ws = await app.workspace.inspect(currentCwd()).catch(() => undefined);
+                const evo = await withWorking((signal) =>
+                  app.diagnostics.exploreSelfEvolution({
+                    domain,
+                    cwd: currentCwd(),
+                    mode: parsed.mode,
+                    ...(parsed.focus ? { focus: parsed.focus } : {}),
+                    ...(parsed.outPath ? { outPath: parsed.outPath } : {}),
+                    ...(mainSession.binding ? { sessionBinding: mainSession.binding } : {}),
+                    ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                    ...(ws ? { workspace: ws } : {}),
+                    signal,
+                  }),
+                );
+                process.stdout.write(
+                  `${fmt.green(`Saved doctor self-evolution report -> ${evo.reportPath}`)}\n${fmt.dim(evo.summary)}\n\n${evo.markdown}\n`,
+                );
+                continue;
+              }
+
               let report: ReturnType<typeof app.diagnostics.inspect>;
               try {
                 const ws = await app.workspace.inspect(currentCwd());
@@ -2541,7 +2594,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               }
               if (report.items.length === 0) {
                 process.stdout.write(
-                  `${fmt.green(`All checks passed (ready ACP: ${report.readyAcpCount}, providers: ${report.readyProviderCount}).`)}\n\n`,
+                  `${fmt.green(`All checks passed (ready ACP: ${report.readyAcpCount}, providers: ${report.readyProviderCount}).`)}\n`,
                 );
               } else {
                 for (const item of report.items) {
@@ -2555,8 +2608,83 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     `${tag} ${item.title}\n  ${item.detail}${item.fixHint ? `\n  Fix: ${item.fixHint}` : ''}\n`,
                   );
                 }
-                process.stdout.write('\n');
               }
+              if (report.logSummary) {
+                process.stdout.write(
+                  `${fmt.dim(`Logs: ${report.logSummary.totalIssues} issue(s), ${report.logSummary.totalRuntimeErrors} runtime error(s) — run $doctor evolve to analyze and write an evolution report.`)}\n`,
+                );
+              }
+              process.stdout.write('\n');
+              continue;
+            }
+
+            case 'bug':
+            case 'issue': {
+              const parsed = parseIssueCommandArgs(rest);
+              if (parsed.kind === 'overview') {
+                const stats = app.issueLog.summarizeLogStats();
+                const recent = app.issueLog.listIssues({ limit: 5 });
+                process.stdout.write(
+                  `${formatIssuePathsReport(app.issueLog.getLogPaths(), stats)}\n\n${formatIssueList(recent)}\n\n`,
+                );
+                continue;
+              }
+              if (parsed.kind === 'path') {
+                process.stdout.write(
+                  `${formatIssuePathsReport(app.issueLog.getLogPaths(), app.issueLog.summarizeLogStats())}\n\n`,
+                );
+                continue;
+              }
+              if (parsed.kind === 'list') {
+                const issues = app.issueLog.listIssues({ limit: parsed.limit ?? 15 });
+                process.stdout.write(`${formatIssueList(issues)}\n\n`);
+                continue;
+              }
+              if (parsed.kind === 'errors') {
+                const errs = app.issueLog.listRuntimeErrors({ limit: parsed.limit ?? 20 });
+                process.stdout.write(`${formatRuntimeErrorList(errs)}\n\n`);
+                continue;
+              }
+              if (parsed.kind === 'show') {
+                const found = app.issueLog.getIssue(parsed.target);
+                if (!found) {
+                  process.stdout.write(`${fmt.yellow(`Issue '${parsed.target}' not found.`)}\n\n`);
+                } else {
+                  process.stdout.write(
+                    `${fmt.dim(`File: ${found.record.markdownPath}`)}\n${found.markdown ?? JSON.stringify(found.record, null, 2)}\n\n`,
+                  );
+                }
+                continue;
+              }
+              const viewMode = attachedTask
+                ? 'task_worker'
+                : activeWorkSession
+                  ? 'work_session'
+                  : 'main';
+              const effectiveBinding = bindingOverride ?? mainSession.binding;
+              const record = app.issueLog.recordIssue({
+                description: parsed.description,
+                ...(parsed.category ? { category: parsed.category } : {}),
+                ...(parsed.severity ? { severity: parsed.severity } : {}),
+                ...(parsed.expected ? { expected: parsed.expected } : {}),
+                ...(parsed.actual ? { actual: parsed.actual } : {}),
+                tags: parsed.tags,
+                source: 'user',
+                domain,
+                cwd: currentCwd(),
+                viewMode,
+                permissionMode,
+                reasoningEffort,
+                outputMode,
+                sessionId: currentSessionId(),
+                ...(activeWorkSession ? { workSession: activeWorkSession } : {}),
+                ...(attachedTask?.key ? { taskKey: attachedTask.key } : {}),
+                ...(effectiveBinding ? { binding: effectiveBinding } : {}),
+              });
+              process.stdout.write(
+                `${fmt.green(`Saved issue ${record.id} -> ${record.markdownPath}`)}\n` +
+                  `${fmt.dim(`category=${record.category} severity=${record.severity} · ${record.contextSummary} · relatedErrors=${record.relatedErrorIds.length}`)}\n\n`,
+              );
               continue;
             }
 
@@ -3822,6 +3950,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       }
     }
   } finally {
+    disposeProcessErrorHooks();
     rl.off('SIGINT', handleSigint);
     process.off('SIGINT', handleSigint);
     process.off('SIGTERM', onSignal);

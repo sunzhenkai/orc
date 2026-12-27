@@ -573,7 +573,8 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Init workspace (.tmp/.worktrees) or manage orc config & runtime via internal MCP' },
   { name: 'context', group: 'System', argumentHint: '[list|on|off]', description: 'Inspect or toggle auto-loaded workspace context files & skills' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
-  { name: 'doctor', group: 'System', description: 'Run workspace, credentials, ACP binary & skill collision diagnostics' },
+  { name: 'doctor', group: 'System', argumentHint: '[evolve [--offline] [--out <file>] [focus] | history | show [1|id]]', description: 'Run static health diagnostics or context-based self-evolution exploration saved to file' },
+  { name: 'issue', group: 'System', argumentHint: '<description> | list | show [1|id] | errors | path', description: 'Record a problem or unexpected behavior snapshot to ~/.orc/logs/ or inspect issue & runtime error logs' },
   { name: 'expand', group: 'System', description: 'Toggle collapsed thinking, tool cards & session task tree (Ctrl+O)' },
   { name: 'clear', group: 'System', description: 'Clear visible message feed (keeps persisted history)' },
   { name: 'help', group: 'System', description: 'Show keyboard shortcuts & command reference' },
@@ -1650,6 +1651,25 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           label: `role:${r}`,
           description: `Bind task to ${BUILT_IN_ROLE_SPECS[r].name} role`,
         })),
+      ]);
+    }
+    if (cmdName === 'doctor') {
+      return filterItems([
+        { value: 'evolve', label: 'evolve', description: 'Run context-based orc self-evolution exploration & save Markdown report' },
+        { value: 'evolve --offline', label: 'evolve --offline', description: 'Run local heuristic self-evolution report without LLM call' },
+        { value: 'history', label: 'history', description: 'List previously saved doctor self-evolution reports' },
+        { value: 'show 1', label: 'show 1', description: 'Show the latest saved doctor self-evolution report' },
+      ]);
+    }
+    if (cmdName === 'issue' || cmdName === 'bug') {
+      return filterItems([
+        { value: 'list', label: 'list', description: 'List recent recorded issue snapshots' },
+        { value: 'show 1', label: 'show 1', description: 'Show the latest recorded issue Markdown snapshot' },
+        { value: 'errors', label: 'errors', description: 'List recent auto-captured runtime errors' },
+        { value: 'path', label: 'path', description: 'Show ~/.orc/logs/ file paths & summary' },
+        { value: '--category bug ', label: '--category bug', description: 'Record an issue categorized as bug' },
+        { value: '--category unexpected ', label: '--category unexpected', description: 'Record unexpected behavior' },
+        { value: '--severity high ', label: '--severity high', description: 'Record a high-severity issue' },
       ]);
     }
     if (cmdName === 'attach' || cmdName === 'retry' || cmdName === 'logs') {

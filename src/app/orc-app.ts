@@ -36,6 +36,7 @@ import { DecisionService } from './decision-service.js';
 import { DelegationService } from './delegation-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
+import { IssueLogService } from './issue-log-service.js';
 import { MainSessionRunner } from './main-session-runner.js';
 import { NotificationService } from './notification-service.js';
 import { ReviewService } from './review-service.js';
@@ -96,6 +97,7 @@ export class OrcApp {
   readonly plugins: AgentPluginRegistry;
   readonly workspace: WorkspaceService;
   readonly worktrees: WorktreeService;
+  readonly issueLog: IssueLogService;
   readonly diagnostics: DiagnosticsService;
 
   constructor(options: CreateOrcAppOptions = {}) {
@@ -128,6 +130,8 @@ export class OrcApp {
       options.homeDir ? { homeDir: options.homeDir } : undefined,
     );
     this.roles = new RoleService(this.store, this.agents);
+    const resolvedOrcHome =
+      options.orcHome ?? (options.homeDir ? path.join(options.homeDir, '.orc') : undefined);
     this.decisions = new DecisionService(
       this.store,
       this.domains,
@@ -137,6 +141,14 @@ export class OrcApp {
         ? [{ defaultTimeoutMs: options.decisionTimeoutMs }]
         : []),
     );
+    this.issueLog = new IssueLogService(
+      this.store,
+      this.domains,
+      this.agents,
+      this.decisions,
+      ...(resolvedOrcHome ? [{ orcHome: resolvedOrcHome }] : []),
+    );
+    this.decisions.setIssueLog(this.issueLog);
     this.delegations = new DelegationService(
       this.store,
       this.domains,
@@ -156,6 +168,7 @@ export class OrcApp {
       this.roles,
       this.turnHooks,
       this.decisions,
+      this.issueLog,
     );
     this.workSessions = new WorkSessionService(this.store, this.domains, this.chat, this.bridge);
     this.worktrees = new WorktreeService(
@@ -164,15 +177,13 @@ export class OrcApp {
       this.workSessions,
       options.env ? { env: options.env } : undefined,
     );
-    const reviewOrcHome =
-      options.orcHome ?? (options.homeDir ? path.join(options.homeDir, '.orc') : undefined);
     this.review = new ReviewService(
       this.store,
       this.domains,
       this.agents,
       this.roles,
       this.bridge,
-      ...(reviewOrcHome ? [{ orcHome: reviewOrcHome }] : []),
+      ...(resolvedOrcHome ? [{ orcHome: resolvedOrcHome }] : []),
     );
     this.sessionTasks = new SessionTaskService(
       this.store,
@@ -244,6 +255,7 @@ export class OrcApp {
         instanceToken: this.instanceToken,
         staleLeaseTtlMs: this.staleLeaseTtlMs,
         worktrees: this.worktrees,
+        issueLog: this.issueLog,
       },
     );
     this.mainRunner = new MainSessionRunner(
@@ -253,8 +265,15 @@ export class OrcApp {
       this.chat,
       this.workSessionRunner,
       this.decisions,
+      this.issueLog,
     );
-    this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
+    this.diagnostics = new DiagnosticsService(this.agents, this.secrets, {
+      store: this.store,
+      decisions: this.decisions,
+      issueLog: this.issueLog,
+      bridge: this.bridge,
+      ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
+    });
 
     this.plugins.register(createOrcControlPlugin(this));
     this.plugins.register(createSessionTasksPlugin(this.sessionTasks, this.workSessions));
@@ -321,6 +340,20 @@ export class OrcApp {
         });
         recoveredWorkSessionIds.push(ws.id);
       }
+    }
+
+    if (recoveredDelegations > 0 || recoveredWorkSessionIds.length > 0) {
+      this.issueLog.recordRuntimeError({
+        level: 'warn',
+        source: 'process',
+        code: 'STALE_RUN_RECOVERED',
+        message: `Recovered stale runs after unexpected previous exit (sessions=${recoveredWorkSessionIds.length}, tasks=${recoveredTaskCount}, delegations=${recoveredDelegations})`,
+        metadata: {
+          recoveredDelegations,
+          recoveredWorkSessionIds,
+          recoveredTaskCount,
+        },
+      });
     }
 
     return {
