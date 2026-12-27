@@ -827,6 +827,7 @@ export class OrcTuiController {
   private completionsDirty = true;
   private cachedSessionRows: BoardSessionRow[] = [];
   private cachedArchivedSessionRows: BoardSessionRow[] = [];
+  private cachedMainTaskTree: readonly SessionTaskTreeNode[] = [];
   private cachedPendingHandoffs: SessionHandoffView[] = [];
   private cachedSessionTokens = 0;
   private cachedSessionTokensForId = '';
@@ -1306,6 +1307,7 @@ export class OrcTuiController {
       const archived = this.app.workSessions.listArchivedWorkSessions(this.domain.slug);
       this.cachedSessionRows = this.mapWorkSessionsToBoardRows(active);
       this.cachedArchivedSessionRows = this.mapWorkSessionsToBoardRows(archived);
+      this.cachedMainTaskTree = this.app.sessionTasks.getTree('main', this.mainSession.id).roots;
       this.sessionsDirty = false;
     } else {
       // Update lightweight isActive marker in memory without querying SQLite
@@ -1700,7 +1702,8 @@ export class OrcTuiController {
 
   private mapWorkSessionsToBoardRows(sessions: readonly WorkSession[]): BoardSessionRow[] {
     return sessions.map((session) => {
-      const tasks = this.app.sessionTasks.listTasks(session.id);
+      const taskTree = this.app.sessionTasks.getTree('work_session', session.id);
+      const tasks = taskTree.flat;
       const completedTasks = tasks.filter(
         (t) => t.status === 'done' || t.status === 'skipped',
       ).length;
@@ -1710,6 +1713,7 @@ export class OrcTuiController {
         session,
         completedTasks,
         totalTasks: tasks.length,
+        ...(taskTree.roots.length > 0 ? { taskTree: taskTree.roots } : {}),
         ...(latestCheckpoint ? { latestCheckpoint } : {}),
         ...(hasWaitingApprovalTask ? { hasWaitingApprovalTask: true } : {}),
         isActive: this.activeWorkSession?.id === session.id,
@@ -1801,6 +1805,7 @@ export class OrcTuiController {
       ...(live ? { readonlyToolCount: live.readonlyToolCount } : {}),
       ...(live ? { maxReadonlySteps: live.maxReadonlySteps } : {}),
       ...(live && live.queuedInputs.length > 0 ? { queuedCount: live.queuedInputs.length } : {}),
+      ...(this.cachedMainTaskTree.length > 0 ? { taskTree: this.cachedMainTaskTree } : {}),
       isActive: !this.activeWorkSession && !this.attachedTask,
     };
   }
@@ -1818,6 +1823,7 @@ export class OrcTuiController {
       main: this.buildMainSidebarMeta(),
       sessions: sessionRows,
       ...(this.activeWorkSession ? { activeWorkSessionId: this.activeWorkSession.id } : {}),
+      ...(this.attachedTask?.key ? { attachedTaskKey: this.attachedTask.key } : {}),
       totalPendingNoticeCount: pendingHandoffs.length,
       currentPermissionMode: this.permissionMode,
       busy: this.busy,
@@ -3559,7 +3565,18 @@ export class OrcTuiController {
         }
         entry.resolve(outcome);
         this.closeOverlay();
-        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        this.refreshUi({
+          dirtySessions: Boolean(entry.workSessionId),
+          dirtyInbox: false,
+          dirtyCompletions: false,
+        });
+        if (entry.workSessionId) {
+          queueMicrotask(() => {
+            if (!this.closed && !this.app.isClosed()) {
+              this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+            }
+          });
+        }
         this.pumpApprovalQueue();
       },
       {
@@ -3656,7 +3673,11 @@ export class OrcTuiController {
           resolve,
         });
         this.pumpApprovalQueue();
-        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        this.refreshUi({
+          dirtySessions: Boolean(source?.workSessionId),
+          dirtyInbox: false,
+          dirtyCompletions: false,
+        });
       });
   }
 
@@ -3845,6 +3866,10 @@ export class OrcTuiController {
       this.completionsDirty = true;
       this.syncWorkingIndicators();
       this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: true });
+      return;
+    }
+    if (ev.kind === 'tasks_updated') {
+      this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       return;
     }
     if (ev.kind === 'cancelled') {
@@ -6129,8 +6154,7 @@ export class OrcTuiController {
           this.feed.addNotice('divider', `Task ${key}: ${task.title}`);
           const item = this.feed.startAssistantMessage(label);
           feedByTask.set(key, item);
-          this.missionStrip.update(this.buildMissionStripState());
-          this.tui.requestRender();
+          this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
         },
         onTaskEvent: (task, ev) => {
           const key = task.key ?? task.id;
@@ -6151,8 +6175,7 @@ export class OrcTuiController {
             item.warnings.push(...warnings);
           }
           this.feed.addNotice('ok', `[${key}] done`);
-          this.missionStrip.update(this.buildMissionStripState());
-          this.tui.requestRender();
+          this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
         },
         onTaskError: (task, err) => {
           const key = task.key ?? task.id;
@@ -6164,8 +6187,7 @@ export class OrcTuiController {
             item.errorMessage = err;
           }
           this.feed.addNotice('err', `[${key}] failed: ${err}`);
-          this.missionStrip.update(this.buildMissionStripState());
-          this.tui.requestRender();
+          this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
         },
       });
       this.activeWorkSession = res.session;

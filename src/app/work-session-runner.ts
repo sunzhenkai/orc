@@ -185,6 +185,11 @@ export type WorkSessionRunnerEvent =
       readonly sessionCode: string;
       readonly view: WorkSessionLiveView;
     }
+  | {
+      readonly kind: 'tasks_updated';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+    }
   | { readonly kind: 'cancelled'; readonly workSessionId: string; readonly sessionCode: string }
   | {
       readonly kind: 'commands_updated';
@@ -1227,7 +1232,28 @@ export class WorkSessionRunner {
         const onAskBase = options.onAskPermission?.(session);
         const callbacks: TaskRunCallbacks = {
           onDirectEvent: (_s, ev) => this.applyHarnessEvent(run, ev),
+          onTaskStart: () => {
+            this.emit({
+              kind: 'tasks_updated',
+              workSessionId: session.id,
+              sessionCode: session.code,
+            });
+          },
           onTaskEvent: (_t, ev) => this.applyHarnessEvent(run, ev),
+          onTaskFinish: () => {
+            this.emit({
+              kind: 'tasks_updated',
+              workSessionId: session.id,
+              sessionCode: session.code,
+            });
+          },
+          onTaskError: () => {
+            this.emit({
+              kind: 'tasks_updated',
+              workSessionId: session.id,
+              sessionCode: session.code,
+            });
+          },
           ...(onAskBase
             ? {
                 onAskPermission: async (req, kind) => {
