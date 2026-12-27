@@ -42,6 +42,7 @@ import { RoleService } from './role-service.js';
 import { SessionHandoffService } from './session-handoff-service.js';
 import { SessionTaskService } from './session-task-service.js';
 import { TaskHealthObserver } from './task-health-observer.js';
+import { UserMessageSummarizer } from './user-message-summarizer.js';
 import { WorkSessionRunner } from './work-session-runner.js';
 import { WorkSessionService } from './work-session-service.js';
 import { WorkspaceService } from './workspace-service.js';
@@ -59,6 +60,7 @@ export interface CreateOrcAppOptions {
   readonly senvLoader?: SenvProviderLoader;
   readonly catalog?: ModelsDevCatalog;
   readonly handoffDistillTimeoutMs?: number;
+  readonly userMessageSummaryTimeoutMs?: number;
   readonly healthInspectTimeoutMs?: number;
   readonly healthInspectCooldownMs?: number;
   readonly recoverOnStart?: boolean;
@@ -83,6 +85,7 @@ export class OrcApp {
   readonly review: ReviewService;
   readonly checkpoints: CheckpointService;
   readonly handoffs: SessionHandoffService;
+  readonly userMessageSummarizer: UserMessageSummarizer;
   readonly notifications: NotificationService;
   readonly healthObserver: TaskHealthObserver;
   readonly workSessionRunner: WorkSessionRunner;
@@ -182,6 +185,15 @@ export class OrcApp {
       this.checkpoints,
       ...(options.handoffDistillTimeoutMs !== undefined
         ? [{ distillTimeoutMs: options.handoffDistillTimeoutMs }]
+        : []),
+    );
+    this.userMessageSummarizer = new UserMessageSummarizer(
+      this.store,
+      this.domains,
+      this.agents,
+      this.bridge,
+      ...(options.userMessageSummaryTimeoutMs !== undefined
+        ? [{ timeoutMs: options.userMessageSummaryTimeoutMs }]
         : []),
     );
     this.notifications = new NotificationService(this.domains, this.handoffs);
@@ -395,6 +407,7 @@ export class OrcApp {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.userMessageSummarizer.close();
     this.notifications.close();
     this.turnHooks.clearAll();
     await this.mainRunner.cancelAll();
