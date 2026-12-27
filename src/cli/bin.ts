@@ -44,6 +44,10 @@ import {
   formatWorkspaceInitGitignorePrompt,
   formatWorkspaceInitReport,
 } from '../domain/orc-command.js';
+import {
+  executeKbSlashCommand,
+  formatPostCompletionConfigSummary,
+} from './kb-wrap-commands.js';
 import { requireOutputMode } from '../domain/output-mode.js';
 import { formatLanguageStatus, formatLocaleName, t } from '../i18n/index.js';
 import {
@@ -500,6 +504,205 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         process.stdout.write(`${fmt.green(`Updated domain '${updated.slug}'`)}\n`);
+      });
+    });
+
+  // ---- kb (Knowledge Base Abstraction Layer) ----
+  const kbCmd = program
+    .command('kb')
+    .description('Manage configured knowledge base sources (LLMWiki, local Markdown, etc.)');
+
+  kbCmd
+    .command('list')
+    .description('List configured knowledge sources (sanitized, never exposes secrets)')
+    .option('-d, --domain <slug>', 'Filter/annotate for domain slug')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const res = await executeKbSlashCommand(app, {
+          domainSlug: domain.slug,
+          cwd: domain.defaultCwd ?? process.cwd(),
+          rest: 'list',
+        });
+        if (opts.json) {
+          printJson(res.data);
+          return;
+        }
+        process.stdout.write(`${res.body}\n`);
+      });
+    });
+
+  kbCmd
+    .command('add <id>')
+    .description('Register a knowledge base source (stored locally in ~/.orc/orc.db)')
+    .requiredOption('-k, --kind <kind>', 'Adapter kind: llmwiki | local-markdown')
+    .option('--name <name>', 'Display name')
+    .option('--url <baseUrl>', 'Base URL (for llmwiki, e.g. https://wiki.example.com)')
+    .option('--dir <rootDir>', 'Root directory (for local-markdown, e.g. ./docs/wiki)')
+    .option('--api-key-env <envVar>', 'Environment variable holding API key')
+    .option('--secret-ref <ref>', 'Secret reference (e.g. senv:env:<group>/<key> or local ref)')
+    .option('--api-key <key>', 'Store API key in local 0600 ~/.orc/secrets.json')
+    .option('--ca-cert <path>', 'Custom root CA PEM file path (keeps TLS verification enabled)')
+    .option('--ca-cert-env <envVar>', 'Env var holding custom root CA PEM file path')
+    .option('--space <spaceId>', 'Default space ID (for multi-space backends)')
+    .option(
+      '--domain-space <mapping>',
+      'Map orc domain to KB space (<domain>=<space>, repeatable)',
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option('--domains <csv>', 'Comma-separated orc domain slugs allowed to use this source')
+    .option('--visibility <level>', 'private | shared | public', 'private')
+    .option('--write-mode <mode>', 'Default write mode: create | append | patch | ingest')
+    .option('--readonly', 'Mark knowledge source read-only')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const parts: string[] = ['add', id, '--kind', String(opts.kind)];
+        if (opts.name) parts.push('--name', String(opts.name));
+        if (opts.url) parts.push('--url', String(opts.url));
+        if (opts.dir) parts.push('--dir', String(opts.dir));
+        if (opts.apiKeyEnv) parts.push('--api-key-env', String(opts.apiKeyEnv));
+        if (opts.secretRef) parts.push('--secret-ref', String(opts.secretRef));
+        if (opts.apiKey) parts.push('--api-key', String(opts.apiKey));
+        if (opts.caCert) parts.push('--ca-cert', String(opts.caCert));
+        if (opts.caCertEnv) parts.push('--ca-cert-env', String(opts.caCertEnv));
+        if (opts.space) parts.push('--space', String(opts.space));
+        for (const ds of (opts.domainSpace as string[]) ?? []) {
+          parts.push('--domain-space', ds);
+        }
+        if (opts.domains) parts.push('--domains', String(opts.domains));
+        if (opts.visibility) parts.push('--visibility', String(opts.visibility));
+        if (opts.writeMode) parts.push('--write-mode', String(opts.writeMode));
+        if (opts.readonly) parts.push('--readonly');
+
+        const domain = app.domains.getActive();
+        const quoted = parts.map((p) => (/\s/u.test(p) ? JSON.stringify(p) : p)).join(' ');
+        const res = await executeKbSlashCommand(app, {
+          domainSlug: domain.slug,
+          cwd: domain.defaultCwd ?? process.cwd(),
+          rest: quoted,
+        });
+        if (opts.json) {
+          printJson(res.data);
+          return;
+        }
+        process.stdout.write(`${fmt.green(res.title)}\n${res.body}\n`);
+      });
+    });
+
+  kbCmd
+    .command('remove <id>')
+    .alias('rm')
+    .description('Remove a configured knowledge source')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const removed = app.knowledge.removeSource(id);
+        if (opts.json) {
+          printJson({ removed, id });
+          return;
+        }
+        process.stdout.write(
+          removed
+            ? `${fmt.green(`Removed knowledge source '${id}'`)}\n`
+            : `${fmt.yellow(`Knowledge source '${id}' not found.`)}\n`,
+        );
+      });
+    });
+
+  kbCmd
+    .command('probe [id]')
+    .description('Check connectivity and credentials for configured knowledge source(s)')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--json', 'Output JSON')
+    .action(async (id: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const res = await executeKbSlashCommand(app, {
+          domainSlug: domain.slug,
+          cwd: domain.defaultCwd ?? process.cwd(),
+          rest: id ? `probe ${id}` : 'probe',
+        });
+        if (opts.json) {
+          printJson(res.data);
+          return;
+        }
+        process.stdout.write(`${res.ok ? fmt.green(res.title) : fmt.yellow(res.title)}\n${res.body}\n`);
+        if (!res.ok) process.exitCode = 1;
+      });
+    });
+
+  kbCmd
+    .command('spaces [id]')
+    .description('List spaces for a multi-space knowledge source (e.g. LLMWiki)')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--writable', 'Only list writable spaces')
+    .option('--json', 'Output JSON')
+    .action(async (id: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const rest = ['spaces', ...(id ? [id] : []), ...(opts.writable ? ['--writable'] : [])].join(' ');
+        const res = await executeKbSlashCommand(app, {
+          domainSlug: domain.slug,
+          cwd: domain.defaultCwd ?? process.cwd(),
+          rest,
+        });
+        if (opts.json) {
+          printJson(res.data);
+          return;
+        }
+        process.stdout.write(`${fmt.bold(res.title)}\n${res.body}\n`);
+      });
+    });
+
+  kbCmd
+    .command('search <query>')
+    .description('Search configured knowledge source(s)')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-s, --source <id>', 'Target knowledge source ID')
+    .option('--mode <mode>', 'hybrid | keyword | semantic')
+    .option('--space <spaceId>', 'Target space ID')
+    .option('--limit <n>', 'Max hits', '10')
+    .option('--json', 'Output JSON')
+    .action(async (query: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const parts = ['search', JSON.stringify(query)];
+        if (opts.source) parts.push('--source', String(opts.source));
+        if (opts.mode) parts.push('--mode', String(opts.mode));
+        if (opts.space) parts.push('--space', String(opts.space));
+        if (opts.limit) parts.push('--limit', String(opts.limit));
+        const res = await executeKbSlashCommand(app, {
+          domainSlug: domain.slug,
+          cwd: domain.defaultCwd ?? process.cwd(),
+          rest: parts.join(' '),
+        });
+        if (opts.json) {
+          printJson(res.data);
+          return;
+        }
+        process.stdout.write(`${fmt.bold(res.title)}\n${res.body}\n`);
+      });
+    });
+
+  const wrapCmd = program
+    .command('wrap')
+    .description('Inspect or configure optional post-completion workflows (wrap / memory / better)');
+
+  wrapCmd
+    .command('config')
+    .description('Show post-completion workflow configuration')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const cfg = app.postCompletion.getConfig();
+        if (opts.json) {
+          printJson(cfg);
+          return;
+        }
+        process.stdout.write(`${formatPostCompletionConfigSummary(cfg)}\n`);
       });
     });
 

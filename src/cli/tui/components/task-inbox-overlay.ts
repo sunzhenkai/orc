@@ -18,7 +18,11 @@ import {
   parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
 } from '../../../app/session-handoff-service.js';
-import type { SessionHandoffView, SessionQuickAction } from '../../../domain/types.js';
+import type {
+  PostCompletionActionKind,
+  SessionHandoffView,
+  SessionQuickAction,
+} from '../../../domain/types.js';
 import {
   COMMAND_INVOKE_PREFIX,
   parseSessionContextResumeArgs,
@@ -68,6 +72,8 @@ export interface TaskInboxData {
   readonly contextMarkdownByWorkSessionId?: ReadonlyMap<string, string>;
   /** True when a `!!<cmd>` shell output is queued to attach to the next reply. */
   readonly hasPendingShellContext?: boolean;
+  /** Whether done sessions should display optional wrap/memory/better quick actions (default true). */
+  readonly showDonePostCompletionActions?: boolean;
 }
 
 export interface TaskInboxOverlayOptions {
@@ -116,6 +122,13 @@ export type TaskInboxAction =
       readonly handoffId: string;
       readonly sessionCode: string;
       readonly reason?: string;
+    }
+  | {
+      readonly type: 'post_completion';
+      readonly handoffId: string;
+      readonly sessionCode: string;
+      readonly action: PostCompletionActionKind;
+      readonly userNote?: string;
     }
   | {
       readonly type: 'run_command';
@@ -217,6 +230,12 @@ function actionIcon(action: SessionQuickAction): string {
       return '·';
     case 'cancel':
       return '✕';
+    case 'wrap':
+      return '✦';
+    case 'memory':
+      return '◈';
+    case 'better':
+      return '▲';
   }
 }
 
@@ -236,6 +255,12 @@ function actionKeyHint(action: SessionQuickAction): string {
       return 'm';
     case 'cancel':
       return 'x';
+    case 'wrap':
+      return 'w';
+    case 'memory':
+      return 's';
+    case 'better':
+      return 'b';
   }
 }
 
@@ -467,7 +492,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   getSelectedQuickActions(): readonly SessionQuickAction[] {
     const selected = this.getSelectedHandoff();
     if (!selected) return [];
-    return resolveEffectiveQuickActions(selected);
+    return resolveEffectiveQuickActions(selected, {
+      includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+    });
   }
 
   getSelectedActionIndex(): number {
@@ -807,6 +834,17 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           sessionCode: selected.sessionCode,
         });
         return;
+      case 'wrap':
+      case 'memory':
+      case 'better':
+        this.onAction({
+          type: 'post_completion',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          action: action.kind,
+          ...(extraNote?.trim() ? { userNote: extraNote.trim() } : {}),
+        });
+        return;
     }
   }
 
@@ -826,7 +864,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const cmd = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
       const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
 
-      const actions = resolveEffectiveQuickActions(selected);
+      const actions = resolveEffectiveQuickActions(selected, {
+        includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+      });
       const parsedQuick = parseQuickActionSelectionSpec(actions, trimmed.slice(1), {
         allowAliases: false,
       });
@@ -982,6 +1022,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           handoffId: selected.id,
           sessionCode: selected.sessionCode,
           ...(rest ? { reason: rest } : {}),
+        });
+        return;
+      }
+      if (cmd === 'wrap' || cmd === 'memory' || cmd === 'better' || cmd === 'retro') {
+        const postKind: PostCompletionActionKind =
+          cmd === 'retro' ? 'better' : cmd;
+        const note = stripOptionalLeadingSeparator(rest);
+        this.onAction({
+          type: 'post_completion',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          action: postKind,
+          ...(note ? { userNote: note } : {}),
         });
         return;
       }
@@ -1178,7 +1231,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
 
-      const actions = resolveEffectiveQuickActions(selected);
+      const actions = resolveEffectiveQuickActions(selected, {
+        includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+      });
       this.pruneSelectedReplies(actions);
       if (matchesKey(data, 'tab')) {
         if (actions.length === 0 || this.selectedActionIdx >= actions.length - 1) {
@@ -1290,6 +1345,27 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         }
         return;
       }
+      if (data === 'w' || data === 'W') {
+        const wrapAction = actions.find((act) => act.kind === 'wrap');
+        if (wrapAction) {
+          this.executeQuickAction(selected, wrapAction);
+        }
+        return;
+      }
+      if (data === 's' || data === 'S') {
+        const memoryAction = actions.find((act) => act.kind === 'memory');
+        if (memoryAction) {
+          this.executeQuickAction(selected, memoryAction);
+        }
+        return;
+      }
+      if (data === 'b' || data === 'B') {
+        const betterAction = actions.find((act) => act.kind === 'better');
+        if (betterAction) {
+          this.executeQuickAction(selected, betterAction);
+        }
+        return;
+      }
       return;
     }
 
@@ -1331,7 +1407,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const isEmpty = this.editor.getText().length === 0;
     if (!acOpen && isEmpty) {
       if (matchesKey(data, 'tab')) {
-        const actions = resolveEffectiveQuickActions(selected);
+        const actions = resolveEffectiveQuickActions(selected, {
+        includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+      });
         if (actions.length > 0) {
           this.setFocusArea('actions', { initialActionIndex: 0 });
         }

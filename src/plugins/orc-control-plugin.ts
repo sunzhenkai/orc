@@ -31,7 +31,11 @@ import {
   parseDecisionConfidenceStrict,
   parseDecisionModeStrict,
   parseDecisionScenarioStrict,
+  parseKnowledgeProviderKindStrict,
+  parseKnowledgeVisibilityStrict,
+  parseKnowledgeWriteModeStrict,
   parsePermissionModeStrict,
+  parsePostCompletionActionStrict,
   parseReasoningEffortStrict,
   parseSessionStyleStrict,
   type DecisionConfigPatch,
@@ -176,6 +180,15 @@ export async function buildOrcConfigSnapshot(
     out['review'] = app.review.getPreferences();
   }
 
+  if (include('knowledge')) {
+    const activeDomain = app.domains.getActive();
+    out['knowledge'] = app.knowledge.getSanitizedConfigSnapshot(activeDomain.slug);
+  }
+
+  if (include('wrap')) {
+    out['wrap'] = app.postCompletion.getSanitizedConfigSnapshot();
+  }
+
   if (include('workspace')) {
     out['workspace'] = await app.workspace.inspectWorkspaceInit(cwd);
   }
@@ -202,6 +215,8 @@ export async function formatOrcConfigSummary(
   const roles = app.roles.listRoles(activeDomain);
   const decisionStatus = app.decisions.getEffectiveStatus(activeDomain.slug);
   const reviewPrefs = app.review.getPreferences();
+  const kbCfg = app.knowledge.getRegistryConfig();
+  const wrapCfg = app.postCompletion.getConfig();
   const ws = await app.workspace.inspectWorkspaceInit(cwd);
 
   const dirStatus = ws.directories
@@ -225,6 +240,8 @@ export async function formatOrcConfigSummary(
     `Decision: ${decisionStatus.config.enabled ? 'on' : 'off'}  mode=${decisionStatus.config.mode}  effective=${decisionStatus.effectiveLabel}  think=${decisionStatus.config.reasoningEffort}  minConf=${decisionStatus.config.minConfidence}`,
     `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd})`,
     `Review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
+    `Knowledge (${kbCfg.sources.length}): default=${kbCfg.defaultSourceId ?? '-'}  [${kbCfg.sources.map((s) => `${s.id}:${s.kind}${s.enabled ? '' : '(off)'}`).join(', ') || 'none'}]`,
+    `Post-Completion: doneQuickActions=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}  hooks=[${Object.keys(wrapCfg.hooks).join(', ') || 'none'}]`,
     `Workspace (${ws.cwd}): ${dirStatus}  ${gitSummary}`,
   ];
   return lines.join('\n');
@@ -419,6 +436,16 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 type: 'object',
                 description:
                   'Configure Decision engine: { enabled?, mode?: "auto"|"dedicated"|"inherit", agentSpec?: string|null ("inherit"|"auto"|<preset|harness:id[@model]>), reasoningEffort?: "off"|"low"|"medium"|"high", timeoutMs?: number, minConfidence?: "low"|"medium"|"high", auditEnabled?: boolean, scenarios?: { main_route?, main_offload?, handoff_distill?, task_health?, danger_guard?, session_title? } }',
+              },
+              knowledge: {
+                type: 'object',
+                description:
+                  'Manage knowledge base sources: { action: "add"|"update"|"remove"|"default", id, kind?: "llmwiki"|"local-markdown", name?, baseUrl?, rootDir?, apiKeyEnv?, secretRef?, caCertPath?, caCertEnv?, defaultSpace?, domainSpaces?, domains?, visibility?: "private"|"shared"|"public", readonly?, enabled?, defaultWriteMode? }',
+              },
+              postCompletion: {
+                type: 'object',
+                description:
+                  'Configure post-completion workflows (wrap/memory/better): { showDoneQuickActions?: boolean, hook?: { action: "wrap"|"memory"|"better", skillName?: string|null, extraInstructions?: string|null } }',
               },
             },
           },
@@ -835,10 +862,150 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 void DECISION_SCENARIOS;
               }
 
+              const kbArg = asPlainObject(args['knowledge']);
+              if (kbArg) {
+                const action = String(kbArg['action'] ?? '').trim().toLowerCase();
+                const id = typeof kbArg['id'] === 'string' ? kbArg['id'].trim() : '';
+                if (!id) throw new Error('knowledge operation requires id.');
+                const parseDomains = (v: unknown): string[] | undefined =>
+                  Array.isArray(v)
+                    ? v.map((d) => String(d).trim()).filter(Boolean)
+                    : undefined;
+                const parseDomainSpaces = (v: unknown): Record<string, string> | undefined => {
+                  const obj = asPlainObject(v);
+                  if (!obj) return undefined;
+                  const out: Record<string, string> = {};
+                  for (const [k, val] of Object.entries(obj)) {
+                    if (typeof val === 'string' && val.trim()) out[k.trim()] = val.trim();
+                  }
+                  return out;
+                };
+                if (action === 'add') {
+                  const kind = parseKnowledgeProviderKindStrict(String(kbArg['kind'] ?? ''));
+                  const created = app.knowledge.addSource({
+                    id,
+                    kind,
+                    ...(typeof kbArg['name'] === 'string' ? { name: kbArg['name'] } : {}),
+                    ...(typeof kbArg['baseUrl'] === 'string' ? { baseUrl: kbArg['baseUrl'] } : {}),
+                    ...(typeof kbArg['rootDir'] === 'string' ? { rootDir: kbArg['rootDir'] } : {}),
+                    ...(typeof kbArg['apiKeyEnv'] === 'string' ? { apiKeyEnv: kbArg['apiKeyEnv'] } : {}),
+                    ...(typeof kbArg['secretRef'] === 'string' ? { secretRef: kbArg['secretRef'] } : {}),
+                    ...(typeof kbArg['caCertPath'] === 'string' ? { caCertPath: kbArg['caCertPath'] } : {}),
+                    ...(typeof kbArg['caCertEnv'] === 'string' ? { caCertEnv: kbArg['caCertEnv'] } : {}),
+                    ...(typeof kbArg['defaultSpace'] === 'string' ? { defaultSpace: kbArg['defaultSpace'] } : {}),
+                    ...(parseDomainSpaces(kbArg['domainSpaces'])
+                      ? { domainSpaces: parseDomainSpaces(kbArg['domainSpaces'])! }
+                      : {}),
+                    ...(parseDomains(kbArg['domains']) ? { domains: parseDomains(kbArg['domains'])! } : {}),
+                    ...(typeof kbArg['visibility'] === 'string'
+                      ? { visibility: parseKnowledgeVisibilityStrict(kbArg['visibility']) }
+                      : {}),
+                    ...(typeof kbArg['readonly'] === 'boolean' ? { readonly: kbArg['readonly'] } : {}),
+                    ...(typeof kbArg['enabled'] === 'boolean' ? { enabled: kbArg['enabled'] } : {}),
+                    ...(typeof kbArg['defaultWriteMode'] === 'string'
+                      ? { defaultWriteMode: parseKnowledgeWriteModeStrict(kbArg['defaultWriteMode']) }
+                      : {}),
+                  });
+                  applied.push(`knowledge.add(${created.id})`);
+                } else if (action === 'update') {
+                  const updated = app.knowledge.updateSource(id, {
+                    ...(typeof kbArg['name'] === 'string' ? { name: kbArg['name'] } : {}),
+                    ...(typeof kbArg['enabled'] === 'boolean' ? { enabled: kbArg['enabled'] } : {}),
+                    ...(typeof kbArg['readonly'] === 'boolean' ? { readonly: kbArg['readonly'] } : {}),
+                    ...(typeof kbArg['visibility'] === 'string'
+                      ? { visibility: parseKnowledgeVisibilityStrict(kbArg['visibility']) }
+                      : {}),
+                    ...(kbArg['domains'] === null
+                      ? { domains: null }
+                      : parseDomains(kbArg['domains'])
+                        ? { domains: parseDomains(kbArg['domains'])! }
+                        : {}),
+                    ...(kbArg['defaultSpace'] === null
+                      ? { defaultSpace: null }
+                      : typeof kbArg['defaultSpace'] === 'string'
+                        ? { defaultSpace: kbArg['defaultSpace'] }
+                        : {}),
+                    ...(kbArg['domainSpaces'] === null
+                      ? { domainSpaces: null }
+                      : parseDomainSpaces(kbArg['domainSpaces'])
+                        ? { domainSpaces: parseDomainSpaces(kbArg['domainSpaces'])! }
+                        : {}),
+                    ...(typeof kbArg['baseUrl'] === 'string' ? { baseUrl: kbArg['baseUrl'] } : {}),
+                    ...(kbArg['apiKeyEnv'] === null
+                      ? { apiKeyEnv: null }
+                      : typeof kbArg['apiKeyEnv'] === 'string'
+                        ? { apiKeyEnv: kbArg['apiKeyEnv'] }
+                        : {}),
+                    ...(kbArg['secretRef'] === null
+                      ? { secretRef: null }
+                      : typeof kbArg['secretRef'] === 'string'
+                        ? { secretRef: kbArg['secretRef'] }
+                        : {}),
+                    ...(kbArg['caCertPath'] === null
+                      ? { caCertPath: null }
+                      : typeof kbArg['caCertPath'] === 'string'
+                        ? { caCertPath: kbArg['caCertPath'] }
+                        : {}),
+                    ...(kbArg['caCertEnv'] === null
+                      ? { caCertEnv: null }
+                      : typeof kbArg['caCertEnv'] === 'string'
+                        ? { caCertEnv: kbArg['caCertEnv'] }
+                        : {}),
+                    ...(typeof kbArg['rootDir'] === 'string' ? { rootDir: kbArg['rootDir'] } : {}),
+                    ...(kbArg['defaultWriteMode'] === null
+                      ? { defaultWriteMode: null }
+                      : typeof kbArg['defaultWriteMode'] === 'string'
+                        ? { defaultWriteMode: parseKnowledgeWriteModeStrict(kbArg['defaultWriteMode']) }
+                        : {}),
+                  });
+                  applied.push(`knowledge.update(${updated.id})`);
+                } else if (action === 'remove') {
+                  if (!app.knowledge.removeSource(id)) {
+                    throw new Error(`Knowledge source '${id}' not found.`);
+                  }
+                  applied.push(`knowledge.remove(${id})`);
+                } else if (action === 'default') {
+                  const def = app.knowledge.setDefaultSource(id);
+                  applied.push(`knowledge.default(${def.id})`);
+                } else {
+                  throw new Error(
+                    `Invalid knowledge action '${action}'. Expected 'add', 'update', 'remove', or 'default'.`,
+                  );
+                }
+              }
+
+              const postArg = asPlainObject(args['postCompletion']);
+              if (postArg) {
+                const hookObj = asPlainObject(postArg['hook']);
+                app.postCompletion.updateConfig({
+                  ...(typeof postArg['showDoneQuickActions'] === 'boolean'
+                    ? { showDoneQuickActions: postArg['showDoneQuickActions'] }
+                    : {}),
+                  ...(hookObj
+                    ? {
+                        hook: {
+                          action: parsePostCompletionActionStrict(String(hookObj['action'] ?? '')),
+                          ...(hookObj['skillName'] === null
+                            ? { skillName: null }
+                            : typeof hookObj['skillName'] === 'string'
+                              ? { skillName: hookObj['skillName'] }
+                              : {}),
+                          ...(hookObj['extraInstructions'] === null
+                            ? { extraInstructions: null }
+                            : typeof hookObj['extraInstructions'] === 'string'
+                              ? { extraInstructions: hookObj['extraInstructions'] }
+                              : {}),
+                        },
+                      }
+                    : {}),
+                });
+                applied.push('postCompletion');
+              }
+
               if (applied.length === 0) {
                 return {
                   content:
-                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role, decision.',
+                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role, decision, knowledge, postCompletion.',
                   isError: true,
                 };
               }

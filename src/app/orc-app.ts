@@ -24,6 +24,7 @@ import {
   type AgentBinding,
   type UiPreferences,
 } from '../domain/types.js';
+import { createKnowledgePlugin } from '../plugins/knowledge-plugin.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
 import { AgentPluginRegistry } from '../plugins/registry.js';
 import { createSessionTasksPlugin } from '../plugins/session-tasks-plugin.js';
@@ -37,8 +38,10 @@ import { DelegationService } from './delegation-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
 import { IssueLogService } from './issue-log-service.js';
+import { KnowledgeService } from './knowledge-service.js';
 import { MainSessionRunner } from './main-session-runner.js';
 import { NotificationService } from './notification-service.js';
+import { PostCompletionService } from './post-completion-service.js';
 import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
 import { SessionHandoffService } from './session-handoff-service.js';
@@ -97,6 +100,8 @@ export class OrcApp {
   readonly plugins: AgentPluginRegistry;
   readonly workspace: WorkspaceService;
   readonly worktrees: WorktreeService;
+  readonly knowledge: KnowledgeService;
+  readonly postCompletion: PostCompletionService;
   readonly issueLog: IssueLogService;
   readonly diagnostics: DiagnosticsService;
 
@@ -122,6 +127,7 @@ export class OrcApp {
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
+    this.knowledge = new KnowledgeService(this.store, this.secrets);
     this.agents = new AgentService(this.store, this.secrets, this.bridge, senvLoader, catalog, {
       acpModelCache,
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
@@ -273,6 +279,17 @@ export class OrcApp {
       this.decisions,
       this.issueLog,
     );
+    this.postCompletion = new PostCompletionService(
+      this.store,
+      this.domains,
+      this.workSessions,
+      this.workSessionRunner,
+      this.handoffs,
+      this.knowledge,
+    );
+    this.handoffs.setShowDonePostCompletionActionsProvider(
+      () => this.postCompletion.getConfig().showDoneQuickActions,
+    );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets, {
       store: this.store,
       decisions: this.decisions,
@@ -282,6 +299,7 @@ export class OrcApp {
     });
 
     this.plugins.register(createOrcControlPlugin(this));
+    this.plugins.register(createKnowledgePlugin(this));
     this.plugins.register(createSessionTasksPlugin(this.sessionTasks, this.workSessions));
     this.plugins.register(createWorkSessionsPlugin(this));
     this.syncActiveLocale(options.language);

@@ -38,6 +38,12 @@ import {
   type DiagnosticsReport,
 } from '../../app/diagnostics-service.js';
 import {
+  executeKbSlashCommand,
+  formatDonePostCompletionHint,
+  formatPostCompletionConfigSummary,
+  parsePostCompletionCommand,
+} from '../kb-wrap-commands.js';
+import {
   formatIssueList,
   formatIssuePathsReport,
   formatRuntimeErrorList,
@@ -114,7 +120,9 @@ import {
 } from '../../domain/work-session-search.js';
 import {
   DEFAULT_UI_PREFERENCES,
+  POST_COMPLETION_ACTION_SPECS,
   REASONING_EFFORT_OPTIONS,
+  type PostCompletionActionKind,
   assessDangerousAction,
   doesBindingMatchPreset,
   findMatchingAgentPreset,
@@ -636,6 +644,13 @@ export function classifyBusySubmission(
       }
       return { kind: 'queue' };
     }
+
+    case 'kb':
+    case 'wrap':
+    case 'memory':
+    case 'better':
+    case 'retro':
+      return { kind: 'immediate', affectsNextTurn: false };
 
     case 'prompt':
       return rest
@@ -1995,6 +2010,7 @@ export class OrcTuiController {
       fullReplyByWorkSessionId,
       contextMarkdownByWorkSessionId,
       hasPendingShellContext: Boolean(this.pendingShellContext),
+      showDonePostCompletionActions: this.app.postCompletion.getConfig().showDoneQuickActions,
     };
   }
 
@@ -5102,6 +5118,23 @@ export class OrcTuiController {
         return;
       }
 
+      case 'post_completion': {
+        const overlay = this.activeInboxOverlay;
+        const spec = POST_COMPLETION_ACTION_SPECS[action.action];
+        void this.triggerPostCompletionInUi(action.sessionCode, action.action, {
+          ...(action.userNote ? { userNote: action.userNote } : {}),
+          source: 'inbox',
+        });
+        this.refreshOrCloseInboxOverlay();
+        if (this.activeInboxOverlay === overlay) {
+          overlay?.setFeedback({
+            level: 'ok',
+            message: `已触发 ${spec.labelZh} ($${spec.command}) → ${action.sessionCode}`,
+          });
+        }
+        return;
+      }
+
       case 'run_command': {
         void this.handleInboxInlineCommand(action.sessionCode, action.rawInput);
         return;
@@ -5166,6 +5199,14 @@ export class OrcTuiController {
       case 'cancel':
         this.cancelSessionInUi(handoff.sessionCode, 'Cancelled via $do');
         return;
+      case 'wrap':
+      case 'memory':
+      case 'better':
+        void this.triggerPostCompletionInUi(handoff.sessionCode, action.kind, {
+          ...(options?.summaryOverride ? { userNote: options.summaryOverride } : {}),
+          source: 'do',
+        });
+        return;
     }
   }
 
@@ -5174,8 +5215,11 @@ export class OrcTuiController {
       readonly handoff: SessionHandoffView;
       readonly action: SessionQuickAction;
     }>[] = [];
+    const showPost = this.app.postCompletion.getConfig().showDoneQuickActions;
     for (const h of handoffs) {
-      const actions = resolveEffectiveQuickActions(h);
+      const actions = resolveEffectiveQuickActions(h, {
+        includeDonePostCompletionActions: showPost,
+      });
       for (const action of actions) {
         items.push({
           id: `${h.id}:${action.id}`,
@@ -5251,7 +5295,9 @@ export class OrcTuiController {
     );
 
     if (matchedHandoff) {
-      const actions = resolveEffectiveQuickActions(matchedHandoff);
+      const actions = resolveEffectiveQuickActions(matchedHandoff, {
+        includeDonePostCompletionActions: this.app.postCompletion.getConfig().showDoneQuickActions,
+      });
       if (!tail) {
         this.openQuickDispositionPicker([matchedHandoff]);
         return;
@@ -5282,7 +5328,9 @@ export class OrcTuiController {
 
     if (pending.length === 1) {
       const only = pending[0]!;
-      const actions = resolveEffectiveQuickActions(only);
+      const actions = resolveEffectiveQuickActions(only, {
+        includeDonePostCompletionActions: this.app.postCompletion.getConfig().showDoneQuickActions,
+      });
       const parsed = parseQuickActionSelectionSpec(actions, rest);
       if (parsed.kind === 'multi_reply') {
         this.executeMultiReplyQuickActionsInUi(only, parsed.actions, parsed.extraNote);
@@ -5338,14 +5386,18 @@ export class OrcTuiController {
       }
       const inCompletedSession = !options?.keepFocus && this.activeWorkSession?.id === completed.id;
       const baseBody = completed.verificationSummary?.trim() || '已选择处置：验收完成';
+      const postHint = this.app.postCompletion.getConfig().showDoneQuickActions
+        ? formatDonePostCompletionHint(completed.code)
+        : undefined;
+      const mainBody = postHint ? [baseBody, postHint].join('\n') : baseBody;
       const sessionBody = inCompletedSession
-        ? [baseBody, 'Press Ctrl+X to return to Main Session.'].join('\n')
-        : baseBody;
+        ? [baseBody, ...(postHint ? [postHint] : []), 'Press Ctrl+X to return to Main Session.'].join('\n')
+        : mainBody;
       this.recordSessionDispositionNotice(
         completed,
         'ok',
         `Completed work session ${completed.code}: ${completed.title}`,
-        baseBody,
+        mainBody,
         { sessionWindowBody: sessionBody },
       );
       this.refreshUi();
@@ -5355,6 +5407,146 @@ export class OrcTuiController {
       this.feed.addNotice('err', message);
       this.refreshUi();
       return { ok: false, error: message };
+    }
+  }
+
+  private async triggerPostCompletionInUi(
+    sessionRef: string,
+    action: PostCompletionActionKind,
+    options?: {
+      readonly userNote?: string;
+      readonly source?: 'inbox' | 'do' | 'reply';
+    },
+  ): Promise<void> {
+    try {
+      const target = this.app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
+        domainSlug: this.domain.slug,
+        archived: 'all',
+      });
+      const built = this.app.postCompletion.buildPromptForSession(target, action, {
+        ...(options?.userNote ? { userNote: options.userNote } : {}),
+      });
+      if (built.effectiveCwd !== target.cwd) {
+        this.app.store.updateWorkSession(target.id, { cwd: built.effectiveCwd });
+      }
+      this.app.handoffs.dismissForSession(target.id);
+      const spec = POST_COMPLETION_ACTION_SPECS[action];
+      await this.dispatchWorkSessionInBackground(built.prompt, {
+        sessionRef: target.id,
+        cwd: built.effectiveCwd,
+        displayInput: built.displayInput,
+        autoCreated: false,
+        disposition: {
+          actionId: spec.command,
+          actionLabel: spec.labelZh,
+          source: options?.source ?? 'reply',
+        },
+      });
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private async handleKbCommandInUi(rest: string): Promise<void> {
+    try {
+      const res = await executeKbSlashCommand(this.app, {
+        domainSlug: this.domain.slug,
+        cwd: this.currentCwd(),
+        rest,
+      });
+      this.feed.addNotice(res.ok ? 'ok' : 'warn', res.title, res.body);
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private async handlePostCompletionCommandInUi(
+    cmdName: string,
+    rest: string,
+  ): Promise<void> {
+    try {
+      const parsed = parsePostCompletionCommand(cmdName, rest);
+      if (parsed.kind === 'config_show') {
+        this.feed.addNotice(
+          'info',
+          'Post-Completion Workflows ($wrap / $memory / $better)',
+          formatPostCompletionConfigSummary(this.app.postCompletion.getConfig()),
+        );
+        this.refreshUi();
+        return;
+      }
+      if (parsed.kind === 'toggle_quick_actions') {
+        const next = this.app.postCompletion.updateConfig({
+          showDoneQuickActions: parsed.enabled,
+        });
+        this.feed.addNotice(
+          'ok',
+          `Done quick actions → ${next.showDoneQuickActions ? 'on' : 'off'}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (parsed.kind === 'set_hook') {
+        const next = this.app.postCompletion.updateConfig({
+          hook: {
+            action: parsed.action,
+            ...(parsed.skillName !== undefined ? { skillName: parsed.skillName } : {}),
+            ...(parsed.extraInstructions !== undefined
+              ? { extraInstructions: parsed.extraInstructions }
+              : {}),
+          },
+        });
+        this.feed.addNotice(
+          'ok',
+          `Updated local hook for $${parsed.action}`,
+          formatPostCompletionConfigSummary(next),
+        );
+        this.refreshUi();
+        return;
+      }
+
+      if (parsed.sessionQuery) {
+        this.resolveWorkSessionForTuiAction(parsed.sessionQuery, {
+          pickerTitle: `Select Session for $${parsed.action} (${this.domain.slug})`,
+          archived: 'all',
+          onResolved: (s) => {
+            void this.triggerPostCompletionInUi(s.code, parsed.action, {
+              ...(parsed.userNote ? { userNote: parsed.userNote } : {}),
+            });
+          },
+        });
+        return;
+      }
+
+      if (this.activeWorkSession) {
+        await this.triggerPostCompletionInUi(this.activeWorkSession.code, parsed.action, {
+          ...(parsed.userNote ? { userNote: parsed.userNote } : {}),
+        });
+        return;
+      }
+
+      const sessions = this.app.workSessions.listWorkSessions(this.domain.slug, false, {
+        archived: 'exclude',
+      });
+      const candidate =
+        sessions.find((s) => s.status === 'done') ?? sessions[0];
+      if (!candidate) {
+        this.feed.addNotice(
+          'warn',
+          `当前域暂无可收尾的工作会话。用法：$${parsed.action} <sessionCode> [:: <备注>]`,
+        );
+        this.refreshUi();
+        return;
+      }
+      await this.triggerPostCompletionInUi(candidate.code, parsed.action, {
+        ...(parsed.userNote ? { userNote: parsed.userNote } : {}),
+      });
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
     }
   }
 
@@ -8529,6 +8721,7 @@ export class OrcTuiController {
       readonly autoCreated?: boolean;
       readonly skipMainUserMessage?: boolean;
       readonly commandText?: string;
+      readonly displayInput?: string;
       readonly disposition?: {
         readonly actionId?: string;
         readonly actionLabel?: string;
@@ -8602,7 +8795,7 @@ export class OrcTuiController {
       autoCreated: opts.autoCreated ?? false,
       originSessionId: this.mainSession.id,
       input: finalInput,
-      displayInput: userInput,
+      displayInput: opts.displayInput ?? userInput,
       attachedFiles,
       activatedSkills: mentionedSkills,
       ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
@@ -10503,6 +10696,19 @@ export class OrcTuiController {
 
         case 'review': {
           await this.handleReviewSlashCommand(rest);
+          return;
+        }
+
+        case 'kb': {
+          await this.handleKbCommandInUi(rest);
+          return;
+        }
+
+        case 'wrap':
+        case 'memory':
+        case 'better':
+        case 'retro': {
+          await this.handlePostCompletionCommandInUi(cmdName, rest);
           return;
         }
 

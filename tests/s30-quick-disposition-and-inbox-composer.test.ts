@@ -381,8 +381,21 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       workSessionStatus: 'done',
       outcome: 'done',
     });
-    expect(doneActions.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
+    expect(doneActions.map((a) => a.id)).toEqual([
+      'ack',
+      'archive',
+      'open',
+      'wrap',
+      'memory',
+      'better',
+    ]);
     expect(doneActions[0]!.recommended).toBe(true);
+    const doneWithoutPost = buildQuickActionsForHandoff({
+      workSessionStatus: 'done',
+      outcome: 'done',
+      includeDonePostCompletionActions: false,
+    });
+    expect(doneWithoutPost.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
 
     const cancelledActions = buildQuickActionsForHandoff({
       workSessionStatus: 'cancelled',
@@ -839,7 +852,16 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         },
       ],
     });
-    expect(doneWithFollowUps.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open']);
+    expect(doneWithFollowUps.map((a) => a.id)).toEqual([
+      '1',
+      '2',
+      'ack',
+      'archive',
+      'open',
+      'wrap',
+      'memory',
+      'better',
+    ]);
     expect(doneWithFollowUps[0]!.recommended).toBe(true);
     expect(doneWithFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
@@ -858,16 +880,26 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       'ack',
       'archive',
       'open',
+      'wrap',
+      'memory',
+      'better',
     ]);
     expect(doneUnstarredFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
-    // Done with no contextual replies retains [ack(recommended), archive, open] baseline
+    // Done with no contextual replies retains [ack(recommended), archive, open, wrap, memory, better] baseline
     const donePlain = buildQuickActionsForHandoff({
       workSessionStatus: 'done',
       outcome: 'done',
       contextualReplies: [],
     });
-    expect(donePlain.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
+    expect(donePlain.map((a) => a.id)).toEqual([
+      'ack',
+      'archive',
+      'open',
+      'wrap',
+      'memory',
+      'better',
+    ]);
     expect(donePlain[0]!.recommended).toBe(true);
 
     // 2. Inline numbered choices inside `需关注与下一步`
@@ -936,7 +968,16 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       updatedAt: '2026-12-24T16:51:32.669Z',
     };
     const recoveredS1 = resolveEffectiveQuickActions(persistedS1Like);
-    expect(recoveredS1.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open']);
+    expect(recoveredS1.map((a) => a.id)).toEqual([
+      '1',
+      '2',
+      'ack',
+      'archive',
+      'open',
+      'wrap',
+      'memory',
+      'better',
+    ]);
     expect(recoveredS1.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
     const persistedS3Like: SessionHandoffView = {
@@ -948,7 +989,14 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       followUpHint: s3NoAction,
     };
     const resolvedS3 = resolveEffectiveQuickActions(persistedS3Like);
-    expect(resolvedS3.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
+    expect(resolvedS3.map((a) => a.id)).toEqual([
+      'ack',
+      'archive',
+      'open',
+      'wrap',
+      'memory',
+      'better',
+    ]);
     expect(resolvedS3[0]!.recommended).toBe(true);
 
     // Legacy persisted failed handoff without `archive` also gets upgraded transparently while preserving replies
@@ -1124,6 +1172,9 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           'ack',
           'archive',
           'open',
+          'wrap',
+          'memory',
+          'better',
         ]);
         expect(mainSummaryCalls[0]).toContain('[1] 批量清理已合入分支');
         expect(mainSummaryCalls[0]).toContain('[2] 联网 fetch 刷新远端');
@@ -1167,6 +1218,9 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           'ack',
           'archive',
           'open',
+          'wrap',
+          'memory',
+          'better',
         ]);
 
         // Trigger `$do S-2 2` with ZERO Main LLM calls -> reopens done S-2 and runs option 2

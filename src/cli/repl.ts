@@ -24,6 +24,12 @@ import {
   ReviewEmptyScopeError,
 } from '../app/review-service.js';
 import {
+  executeKbSlashCommand,
+  formatDonePostCompletionHint,
+  formatPostCompletionConfigSummary,
+  parsePostCompletionCommand,
+} from './kb-wrap-commands.js';
+import {
   formatDomainWrapupsList,
   formatSessionWrapupDetail,
 } from '../app/sage-context.js';
@@ -2760,7 +2766,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 const completed = app.handoffs.completeSessionFromMain(target.id, {
                   actor: 'user',
                 });
-                process.stdout.write(`${fmt.green(`Completed session ${completed.code}`)}\n\n`);
+                const hint = app.postCompletion.getConfig().showDoneQuickActions
+                  ? `\n${fmt.dim(formatDonePostCompletionHint(completed.code))}`
+                  : '';
+                process.stdout.write(`${fmt.green(`Completed session ${completed.code}`)}${hint}\n\n`);
               } else if (actionLower === 'ack' || actionLower === 'dismiss') {
                 const hs = app.handoffs.resolveHandoffsForAction(domain.slug, [target.code]);
                 app.handoffs.markDismissed(
@@ -2773,6 +2782,39 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 process.stdout.write(`${fmt.green(`Cancelled session ${cancelled.code}`)}\n\n`);
               } else if (actionLower === 'digest') {
                 await runDigestCommand(target.code);
+              } else if (
+                actionLower === 'w' ||
+                actionLower === 'wrap' ||
+                actionLower === 's' ||
+                actionLower === 'k' ||
+                actionLower === 'memory' ||
+                actionLower === 'mem' ||
+                actionLower === 'b' ||
+                actionLower === 'better' ||
+                actionLower === 'retro'
+              ) {
+                const postKind =
+                  actionLower === 'w' || actionLower === 'wrap'
+                    ? 'wrap'
+                    : actionLower === 's' || actionLower === 'k' || actionLower === 'memory' || actionLower === 'mem'
+                      ? 'memory'
+                      : 'better';
+                const dispatched = app.postCompletion.dispatch({
+                  sessionRef: target.id,
+                  action: postKind,
+                  domainSlug: domain.slug,
+                  originSessionId: mainSession.id,
+                  permissionMode,
+                  reasoningEffort,
+                  outputMode,
+                  processControl: buildReplProcessControl(),
+                  ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                  onAskPermission: () => onAskPermission,
+                });
+                const finished = await waitWorkSessionHandleWithStream(dispatched.handle);
+                process.stdout.write(
+                  `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                );
               } else {
                 const handle = app.workSessionRunner.dispatchTurn({
                   sessionRef: target.id,
@@ -3442,6 +3484,88 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   `${fmt.yellow('Usage: $role [list | set <role> <spec|inherit> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
                 );
               }
+              continue;
+            }
+
+            case 'kb': {
+              const res = await executeKbSlashCommand(app, {
+                domainSlug: domain.slug,
+                cwd: currentCwd(),
+                rest,
+              });
+              process.stdout.write(
+                `${res.ok ? fmt.green(res.title) : fmt.yellow(res.title)}\n${res.body}\n\n`,
+              );
+              continue;
+            }
+
+            case 'wrap':
+            case 'memory':
+            case 'better':
+            case 'retro': {
+              const parsed = parsePostCompletionCommand(cmdName, rest);
+              if (parsed.kind === 'config_show') {
+                process.stdout.write(
+                  `${fmt.bold('Post-Completion Workflows')}\n${formatPostCompletionConfigSummary(app.postCompletion.getConfig())}\n\n`,
+                );
+                continue;
+              }
+              if (parsed.kind === 'toggle_quick_actions') {
+                const next = app.postCompletion.updateConfig({
+                  showDoneQuickActions: parsed.enabled,
+                });
+                process.stdout.write(
+                  `${fmt.green(`Done quick actions -> ${next.showDoneQuickActions ? 'on' : 'off'}`)}\n\n`,
+                );
+                continue;
+              }
+              if (parsed.kind === 'set_hook') {
+                const next = app.postCompletion.updateConfig({
+                  hook: {
+                    action: parsed.action,
+                    ...(parsed.skillName !== undefined ? { skillName: parsed.skillName } : {}),
+                    ...(parsed.extraInstructions !== undefined
+                      ? { extraInstructions: parsed.extraInstructions }
+                      : {}),
+                  },
+                });
+                process.stdout.write(
+                  `${fmt.green(`Updated local hook for $${parsed.action}`)}\n${formatPostCompletionConfigSummary(next)}\n\n`,
+                );
+                continue;
+              }
+
+              const targetRef =
+                parsed.sessionQuery ??
+                activeWorkSession?.code ??
+                app.workSessions
+                  .listWorkSessions(domain.slug, false, { archived: 'exclude' })
+                  .find((s) => s.status === 'done')?.code ??
+                app.workSessions.listWorkSessions(domain.slug, false, { archived: 'exclude' })[0]
+                  ?.code;
+              if (!targetRef) {
+                process.stdout.write(
+                  `${fmt.yellow(`No work session found. Usage: $${parsed.action} <sessionCode> [:: <note>]`)}\n\n`,
+                );
+                continue;
+              }
+              const dispatched = app.postCompletion.dispatch({
+                sessionRef: targetRef,
+                action: parsed.action,
+                domainSlug: domain.slug,
+                ...(parsed.userNote ? { userNote: parsed.userNote } : {}),
+                originSessionId: mainSession.id,
+                permissionMode,
+                reasoningEffort,
+                outputMode,
+                processControl: buildReplProcessControl(),
+                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                onAskPermission: () => onAskPermission,
+              });
+              const finished = await waitWorkSessionHandleWithStream(dispatched.handle);
+              process.stdout.write(
+                `${fmt.green(`Finished $${parsed.action} on ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+              );
               continue;
             }
 

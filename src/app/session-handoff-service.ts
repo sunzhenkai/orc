@@ -8,6 +8,7 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   canTransitionWorkSession,
   formatWorkSessionPolicyCompact,
+  POST_COMPLETION_ACTION_SPECS,
   type SessionCheckpoint,
   type SessionHandoffDeliveryState,
   type SessionHandoffOutcome,
@@ -563,6 +564,7 @@ export function buildQuickActionsForHandoff(args: {
   readonly outcome: SessionHandoffOutcome;
   readonly phaseGate?: WorkSessionPhaseGate;
   readonly contextualReplies?: readonly SessionQuickAction[];
+  readonly includeDonePostCompletionActions?: boolean;
 }): SessionQuickAction[] {
   const contextual = sanitizeContextualReplyActions(
     args.contextualReplies ?? [],
@@ -571,6 +573,29 @@ export function buildQuickActionsForHandoff(args: {
 
   if (args.outcome === 'done' || args.workSessionStatus === 'done') {
     const hasRecReply = contextual.some((r) => r.recommended);
+    const postActions: SessionQuickAction[] =
+      args.includeDonePostCompletionActions !== false
+        ? [
+            {
+              id: 'wrap',
+              label: POST_COMPLETION_ACTION_SPECS.wrap.labelZh,
+              kind: 'wrap',
+              description: POST_COMPLETION_ACTION_SPECS.wrap.descriptionZh,
+            },
+            {
+              id: 'memory',
+              label: POST_COMPLETION_ACTION_SPECS.memory.labelZh,
+              kind: 'memory',
+              description: POST_COMPLETION_ACTION_SPECS.memory.descriptionZh,
+            },
+            {
+              id: 'better',
+              label: POST_COMPLETION_ACTION_SPECS.better.labelZh,
+              kind: 'better',
+              description: POST_COMPLETION_ACTION_SPECS.better.descriptionZh,
+            },
+          ]
+        : [];
     return [
       ...contextual,
       {
@@ -592,6 +617,7 @@ export function buildQuickActionsForHandoff(args: {
         kind: 'inspect',
         description: '切入工作会话查看完整详情',
       },
+      ...postActions,
     ];
   }
 
@@ -730,7 +756,9 @@ function isEndedHandoffState(handoff: SessionHandoffView): boolean {
  */
 export function resolveEffectiveQuickActions(
   handoff: SessionHandoffView,
+  options?: { readonly includeDonePostCompletionActions?: boolean },
 ): readonly SessionQuickAction[] {
+  const includeDonePost = options?.includeDonePostCompletionActions !== false;
   const recoverFromSummary = (preferFollowUpOnly: boolean): SessionQuickAction[] => {
     if (handoff.followUpHint?.trim()) {
       const fromHint = extractReplyQuickActionsFromText(handoff.followUpHint);
@@ -762,8 +790,23 @@ export function resolveEffectiveQuickActions(
             ? { phaseGate: handoff.sessionPolicy.phaseGate }
             : {}),
           contextualReplies: recoveredReplies,
+          includeDonePostCompletionActions: includeDonePost,
         });
       }
+    }
+    const hasPostActions = handoff.quickActions.some(
+      (a) => a.kind === 'wrap' || a.kind === 'memory' || a.kind === 'better',
+    );
+    if (isDone && hasPostActions !== includeDonePost) {
+      return buildQuickActionsForHandoff({
+        workSessionStatus: handoff.currentSessionStatus,
+        outcome: handoff.outcome,
+        ...(handoff.sessionPolicy?.phaseGate
+          ? { phaseGate: handoff.sessionPolicy.phaseGate }
+          : {}),
+        contextualReplies: filteredReplies,
+        includeDonePostCompletionActions: includeDonePost,
+      });
     }
     const hasArchiveAction = handoff.quickActions.some((a) => a.kind === 'archive');
     if (isEndedHandoffState(handoff) && !hasArchiveAction) {
@@ -774,6 +817,7 @@ export function resolveEffectiveQuickActions(
           ? { phaseGate: handoff.sessionPolicy.phaseGate }
           : {}),
         contextualReplies: filteredReplies,
+        includeDonePostCompletionActions: includeDonePost,
       });
     }
     const disallowComplete =
@@ -788,6 +832,7 @@ export function resolveEffectiveQuickActions(
           ? { phaseGate: handoff.sessionPolicy.phaseGate }
           : {}),
         contextualReplies: filteredReplies,
+        includeDonePostCompletionActions: includeDonePost,
       });
     }
     if (repliesChanged) {
@@ -798,6 +843,7 @@ export function resolveEffectiveQuickActions(
           ? { phaseGate: handoff.sessionPolicy.phaseGate }
           : {}),
         contextualReplies: filteredReplies,
+        includeDonePostCompletionActions: includeDonePost,
       });
     }
     return handoff.quickActions;
@@ -808,6 +854,7 @@ export function resolveEffectiveQuickActions(
     outcome: handoff.outcome,
     ...(handoff.sessionPolicy?.phaseGate ? { phaseGate: handoff.sessionPolicy.phaseGate } : {}),
     contextualReplies: recoverFromSummary(false),
+    includeDonePostCompletionActions: includeDonePost,
   });
 }
 
@@ -831,6 +878,15 @@ export function resolveQuickActionToken(
     return actions.find((a) => a.kind === 'dismiss');
   }
   if (tok === 'x') return actions.find((a) => a.kind === 'cancel');
+  if (tok === 'w' || tok === 'wrap' || tok === 'check') {
+    return actions.find((a) => a.kind === 'wrap');
+  }
+  if (tok === 's' || tok === 'k' || tok === 'memory' || tok === 'mem' || tok === 'save') {
+    return actions.find((a) => a.kind === 'memory');
+  }
+  if (tok === 'b' || tok === 'better' || tok === 'retro' || tok === 'improve') {
+    return actions.find((a) => a.kind === 'better');
+  }
   return undefined;
 }
 
@@ -1409,6 +1465,7 @@ export class SessionHandoffService {
   private readonly listeners = new Set<(event: SessionHandoffEvent) => void>();
   private readonly distillTimeoutMs: number;
   private readonly decisions: DecisionService | undefined;
+  private showDonePostCompletionActionsProvider: (() => boolean) | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -1421,6 +1478,16 @@ export class SessionHandoffService {
   ) {
     this.distillTimeoutMs = options.distillTimeoutMs ?? DEFAULT_DISTILL_TIMEOUT_MS;
     this.decisions = options.decisions;
+  }
+
+  setShowDonePostCompletionActionsProvider(provider: (() => boolean) | undefined): void {
+    this.showDonePostCompletionActionsProvider = provider;
+  }
+
+  private shouldIncludeDonePostCompletionActions(): boolean {
+    return this.showDonePostCompletionActionsProvider
+      ? this.showDonePostCompletionActionsProvider()
+      : true;
   }
 
   subscribe(listener: (event: SessionHandoffEvent) => void): () => void {
@@ -1469,6 +1536,7 @@ export class SessionHandoffService {
       outcome,
       ...(session.policy.phaseGate ? { phaseGate: session.policy.phaseGate } : {}),
       contextualReplies,
+      includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(),
     });
 
     if (outcome === 'failed') {
@@ -1837,6 +1905,7 @@ export class SessionHandoffService {
       outcome,
       ...(session.policy.phaseGate ? { phaseGate: session.policy.phaseGate } : {}),
       contextualReplies,
+      includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(),
     });
 
     return {

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveEffectiveKnowledgeSpace } from '../domain/knowledge.js';
 import type { SessionWrapupRecord, WorkSession } from '../domain/types.js';
 import type { AgentPluginContext } from '../plugins/types.js';
 import type { OrcApp } from './orc-app.js';
@@ -111,6 +112,23 @@ export function buildSageContextBrief(app: OrcApp, ctx: AgentPluginContext): str
     sections.push(
       `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel} (inspect via \`orch_get_review_prefs\`, execute via \`orch_run_review\`)`,
     );
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const kbSources = app.knowledge.listSources({ domainSlug: ctx.domainSlug });
+    if (kbSources.length > 0) {
+      const kbSummary = kbSources
+        .map((s) => {
+          const sp = resolveEffectiveKnowledgeSpace(s, ctx.domainSlug);
+          return `\`${s.id}\`(${s.kind}/${s.visibility}${sp ? `/space=${sp}` : ''}${s.readonly ? '/ro' : ''})`;
+        })
+        .join(', ');
+      sections.push(
+        `- **Knowledge Sources**: ${kbSummary} (query via \`kb_search\` / \`kb_read\`, write confirmed entries via \`kb_write\`)`,
+      );
+    }
   } catch {
     // Non-fatal
   }

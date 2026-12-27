@@ -13,6 +13,8 @@ export const ORC_CONFIG_SECTIONS = [
   'decision',
   'domains',
   'review',
+  'knowledge',
+  'wrap',
   'workspace',
 ] as const;
 
@@ -195,6 +197,12 @@ const READONLY_ORC_COMMAND_PREFIXES: readonly string[] = [
   '$review inspect',
   '$review probe',
   '$review prefs',
+  '$kb list',
+  '$kb probe',
+  '$kb spaces',
+  '$kb search',
+  '$wrap config',
+  '$wrap status',
   '$board',
 ];
 
