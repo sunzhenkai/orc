@@ -413,7 +413,7 @@ article code,
   color: #a3aebb;
 }
 .path {
-  grid-template-columns: repeat(8, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 5px;
   text-align: center;
   margin-top: 20px;
@@ -443,9 +443,6 @@ dd {
   }
   .deck .modes {
     gap: 16px;
-  }
-  .path {
-    grid-template-columns: repeat(4, 1fr);
   }
   nav {
     gap: 16px;
@@ -580,7 +577,7 @@ dd {
     gap: 6px;
   }
   .path {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, 1fr);
   }
   .modes {
     gap: 0 16px;

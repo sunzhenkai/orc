@@ -17,7 +17,7 @@ export interface TaskPresetInfo {
   readonly cmd: string;
   readonly title: string;
   readonly style: 'sage' | 'orchestrator';
-  readonly phaseGate: 'none' | 'intent_confirm' | 'plan_approval' | 'readonly_only';
+  readonly phaseGate: 'none' | 'plan_approval' | 'readonly_only';
   readonly verificationMode: 'quick' | 'strict';
   readonly gateLabel: string;
   readonly summary: string;
@@ -68,26 +68,26 @@ export function siteData(t: Translate) {
       tag: 'THREE-LAYER MODEL',
       title: t('Main → Session → Task 三层解耦', 'Main → Session → Task'),
       summary: t(
-        '单一只读主会话做前台指挥，并发后台工作会话独立实施，清单按需升级 DAG。',
-        'Single read-only Main deck, concurrent WorkSessions, and checklist-to-DAG Tasks.',
+        '单一只读主会话做前台指挥（长输入自动摘要、静默隐藏原始工具日志），并发工作会话独立实施，清单按需升级 DAG。',
+        'Single read-only Main deck (compact long prompts, clean feed), concurrent WorkSessions, and checklist-to-DAG Tasks.',
       ),
     },
     {
       code: '02',
-      tag: 'ANTI-BLOCKING GUARD',
-      title: t('主会话四层防阻塞与写前拦截', 'Four-layer Main guard'),
+      tag: 'DECISION ENGINE',
+      title: t('统一 Decision 引擎与主会话防阻塞', 'Unified Decision engine & Main guard'),
       summary: t(
-        '写操作零污染自动转入隔离 worktree 后台会话，超时/超步熔断或 Ctrl+J 一键转后台。',
-        'Pre-write offload to isolated worktrees, step/time budget fuse, and instant Ctrl+J offload.',
+        '专职或继承决策模型驱动前台路由、写前/超时自动脱手、简报提炼与灰区复核，支持 ACP 保活、审计统计与模拟评测。',
+        'Dedicated or inherited Decision LLM for routing, pre-write/budget offload, handoff distillation, and grey-zone checks with audit stats.',
       ),
     },
     {
       code: '03',
       tag: '7-STATE WORKSESSION',
-      title: t('7 态精简状态机与按需 Worktree', '7-state sessions & worktrees'),
+      title: t('7 态工作会话、Worktree 与任务树边栏', '7-state sessions, worktrees & sidebar tree'),
       summary: t(
-        'active / waiting / paused / blocked / done / failed / cancelled 加正交软归档，编码预设自动隔离分支。',
-        'Clean 7-state machine with soft archive and on-demand Git worktrees for coding presets.',
+        '7 态状态机加正交软归档，编码预设自动隔离分支；右侧 Sessions 边栏缩进展示子任务状态，支持折叠与直选详情。',
+        '7-state lifecycle with soft archive, auto Git worktrees, and an indented Sessions sidebar with foldable, inspectable tasks.',
       ),
     },
     {
@@ -95,8 +95,8 @@ export function siteData(t: Translate) {
       tag: 'HETEROGENEOUS DAG',
       title: t('异构多 Agent 与合议庭编排', 'Mixed agents & Council'),
       summary: t(
-        '为每个子任务和专家角色绑定不同 Agent 与模型，支持多席位并行 @council 共识。',
-        'Bind distinct harnesses and models per Task or specialist role, plus parallel @council verdicts.',
+        '为每个子任务和专家角色绑定不同 Agent 与模型，支持多席位并行 @council 共识与 7 维度只读代码审查。',
+        'Bind distinct harnesses and models per Task or specialist role, plus parallel @council verdicts and 7-dimension code review.',
       ),
     },
     {
@@ -104,8 +104,8 @@ export function siteData(t: Translate) {
       tag: 'SAFETY & HANDOFF',
       title: t('高危拦截与结构化简报收件箱', 'DangerGuard & Session Inbox'),
       summary: t(
-        '6 类高危命令强制逐次确认；后台会话结束生成人话简报，通过 Ctrl+N / $do 随时处置。',
-        'Per-call DangerGuard confirmation and persistent human-readable handoffs via Ctrl+N and $do.',
+        '6 类高危命令加灰区审计逐次确认；后台会话产出结构化简报，通过 Ctrl+N / Tab 快捷处置或 $do 随时收口。',
+        'Per-call DangerGuard confirmation and persistent handoffs with Tab quick-dispositions via Ctrl+N and $do.',
       ),
     },
     {
@@ -113,8 +113,8 @@ export function siteData(t: Translate) {
       tag: 'HARNIX ENGINE',
       title: t('基于 harnix，不重造运行时', 'Built on harnix'),
       summary: t(
-        '复用本机 ACP 编码 Agent 与模型目录，单点信号量限流，无阻塞渲染缓存。',
-        'Reuse local ACP coding agents and provider catalogs with centralized concurrency control.',
+        '复用本机 ACP 编码 Agent 与模型目录，单点进程池与信号量限流，零 SQLite 帧缓存渲染。',
+        'Reuse local ACP coding agents and provider catalogs with pooled processes and zero-SQLite cached rendering.',
       ),
     },
   ];
@@ -145,10 +145,10 @@ export function siteData(t: Translate) {
     {
       name: 'phaseGate',
       display: t('写门禁阶段', 'Phase gate'),
-      values: ['none', 'intent_confirm', 'plan_approval', 'readonly_only'],
+      values: ['none', 'plan_approval', 'readonly_only'],
       desc: t(
-        '按确定性选择直接实施、先只读对齐意图、先批 4 段正式方案，或全程只读零副作用。',
-        'Direct writes, read-only intent alignment, four-part plan approval, or strict read-only.',
+        '按任务确定性选择直接实施、先批 4 段正式方案，或全程只读零副作用。',
+        'Direct writes, four-part plan approval, or strict read-only.',
       ),
     },
     {
@@ -183,16 +183,15 @@ export function siteData(t: Translate) {
       cmd: '$shape',
       title: t('先对齐', 'Shape'),
       style: 'sage',
-      phaseGate: 'intent_confirm',
+      phaseGate: 'none',
       verificationMode: 'strict',
-      gateLabel: t('写门禁锁定 · 待意图拍板', 'Confirm intent before writes'),
+      gateLabel: t('首轮对齐意图 · 严格验收', 'Align intent first · strict verification'),
       summary: t(
-        '方案与边界尚未敲定：首轮机械禁写，先呈现一手代码现状与 2–3 个清晰选项，等你拍板后再解锁实施。',
-        'Inspect read-only and align on options before unlocking workspace writes.',
+        '方案与边界尚未敲定：首轮只读摸底、澄清理解并呈现 2–3 个清晰选项，等你拍板后再进入实施与严格回归。',
+        'Inspect read-only and align on 2–3 options on the first turn before implementing with strict verification.',
       ),
       example: t('$shape 设计多租户配额告警方案', '$shape Design multi-tenant quota alerts'),
       activeStates: ['active', 'waiting', 'done'],
-      gatedStates: ['active'],
     },
     {
       id: 'fix',
@@ -332,15 +331,15 @@ export function siteData(t: Translate) {
         {
           key: 'Ctrl+T / Ctrl+R',
           desc: t(
-            '显隐或聚焦右侧 Sessions 边栏（置顶 MAIN 行 + 全部 S-n 会话：↵ 打开、r 续跑、p 暂停、a 归档、u 回主会话）',
-            'Toggle or focus the unified Sessions sidebar',
+            '显隐或聚焦右侧 Sessions 边栏（置顶 MAIN + 缩进展示子任务状态：↑↓ 选会话或任务、↵ 打开/看详情、Space/z 折叠，已完成默认折叠）',
+            'Toggle or focus Sessions sidebar (pinned MAIN + indented session tasks: ↑↓ select session/task, Enter open/inspect, Space/z fold)',
           ),
         },
         {
           key: 'Ctrl+N / Ctrl+X',
           desc: t(
-            'Ctrl+N 打开结构化简报收件箱快捷处置；Ctrl+X 从任意工作会话一键返回主会话',
-            'Open Session Inbox (Ctrl+N) or return to Main (Ctrl+X)',
+            'Ctrl+N 打开简报收件箱（Tab 轮换快捷处置，处理完自动退出）；Ctrl+X 从任意工作会话一键返回主会话',
+            'Open Session Inbox (Ctrl+N, Tab cycles quick dispositions) or return to Main (Ctrl+X)',
           ),
         },
         {
@@ -356,7 +355,10 @@ export function siteData(t: Translate) {
         },
         {
           key: 'Ctrl+P / Ctrl+O',
-          desc: t('Ctrl+P 审阅 4 段方案（[A] 批准 / [R] 修订）；Ctrl+O 展开或折叠思考/工具/任务树', 'Review plans (Ctrl+P) or toggle details (Ctrl+O)'),
+          desc: t(
+            'Ctrl+P 审阅 4 段方案（[A] 批准 / [R] 修订）；Ctrl+O 展开或折叠长输入摘要、思考/工具卡片与任务树',
+            'Review plans (Ctrl+P) or toggle compact prompt summaries, thinking/tool cards & task trees (Ctrl+O)',
+          ),
         },
         {
           key: 'Shift+Tab · $ / @ !',
@@ -422,6 +424,13 @@ export function siteData(t: Translate) {
           ),
         },
         {
+          key: '$decision [show|on|off|agent|scenario|stats|test]',
+          desc: t(
+            '配置统一 Decision 引擎（专职/继承/自动选模）、5 大决策场景开关、审计统计与模拟干跑',
+            'Configure Decision engine (dedicated/inherit/auto), 5 scenario toggles, audit stats, and dry-run tests',
+          ),
+        },
+        {
           key: '$role · $council · $review · $permission',
           desc: t(
             '配置 6 专家角色与多模型合议庭、运行 7 维度只读代码审查、切换权限与高危守护',
@@ -465,6 +474,13 @@ export function siteData(t: Translate) {
         {
           key: 'orc review uncommitted --engine builtin',
           desc: t('对未提交改动执行只读 7 维度分级审查并可保存报告', 'Review uncommitted changes'),
+        },
+        {
+          key: 'orc decision show / test main_route "..."',
+          desc: t(
+            '查看 Decision 引擎生效模型与审计统计，或干跑路由/脱手/高危灰区决策',
+            'Inspect effective Decision model & audit stats, or dry-run routing/offload/danger decisions',
+          ),
         },
         {
           key: 'orc council "<question>" --json',
