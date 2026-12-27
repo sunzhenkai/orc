@@ -581,6 +581,24 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'exit', group: 'System', description: 'Quit orc' },
 ];
 
+export const BUILT_IN_COMMAND_ALIASES: readonly string[] = [
+  'quit',
+  'roles',
+  'presets',
+  'perm',
+  'bug',
+  'discover',
+  'senv',
+  'engine',
+  'agents',
+  'probe',
+];
+
+export const BUILT_IN_COMMAND_NAME_SET: ReadonlySet<string> = new Set([
+  ...ORC_SLASH_COMMANDS.map((c) => c.name.toLowerCase()),
+  ...BUILT_IN_COMMAND_ALIASES,
+]);
+
 export type SessionContextShorthandName =
   | 'archive'
   | 'pause'
@@ -834,6 +852,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
   private sources: DynamicCompletionSources;
   private fdPath: string | null = null;
   private commandItems: OrcAutocompleteItem[] = [];
+  private commandNameSet = new Set<string>();
   private skillItems: OrcAutocompleteItem[] = [];
   private roleItems: OrcAutocompleteItem[] = [];
 
@@ -1050,6 +1069,13 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     });
 
     this.commandItems = slashItems;
+    const nextCommandNames = new Set(slashItems.map((item) => item.value.toLowerCase()));
+    if (!isInbox) {
+      for (const name of BUILT_IN_COMMAND_NAME_SET) {
+        nextCommandNames.add(name);
+      }
+    }
+    this.commandNameSet = nextCommandNames;
     // Pass empty command list to CombinedAutocompleteProvider so pi-tui does not hijack `/`
     // for built-in commands; inner provider is reserved exclusively for `@file` and explicit Tab path lookup.
     this.fdPath = sources.fdPath !== undefined ? sources.fdPath : resolveDefaultFdPath();
@@ -1953,6 +1979,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return true;
     }
     return extractExplicitPathTriggerContext(textBeforeCursor) !== null;
+  }
+
+  getCommandNames(): ReadonlySet<string> {
+    return this.commandNameSet;
   }
 
   getSkillCount(): number {

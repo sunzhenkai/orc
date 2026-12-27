@@ -15,7 +15,10 @@ import {
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { OrcAutocompleteProvider, filterNonSkillAcpCommands } from '../src/cli/tui/commands.js';
-import { highlightSkillTokensInEditorLine } from '../src/cli/tui/components/composer-dock.js';
+import {
+  highlightSkillTokensInEditorLine,
+  highlightSkillTokensInPlainText,
+} from '../src/cli/tui/components/composer-dock.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -615,6 +618,31 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       term.sendInput('\t');
       await waitFor(() => ctrl.composer.editor.getText() === '$main style orchestrator');
       expect(ctrl.composer.editor.getText()).toBe('$main style orchestrator');
+
+      // Selected `$command` renders with distinct warm amber color (different from `/skill` fuchsia)
+      const cmdComposerLines = ctrl.composer.render(120);
+      for (const line of cmdComposerLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(120);
+      }
+      const rawCmdComposer = cmdComposerLines.join('\n');
+      expect(rawCmdComposer).toContain('\x1b[38;2;251;191;36m$main\x1b[39m');
+      expect(rawCmdComposer).not.toContain('\x1b[38;2;232;121;249m$main\x1b[39m');
+      ctrl.composer.editor.setText('');
+
+      // Selecting `$ship` + `/code-audit` in the same composer input distinguishes command vs skill with different colors
+      for (const ch of '$sh') term.sendInput(ch);
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
+      term.sendInput('\t');
+      await waitFor(() => ctrl.composer.editor.getText().startsWith('$'));
+      const selectedCmdText = ctrl.composer.editor.getText();
+      const selectedCmdToken = selectedCmdText.trim().split(/\s+/u)[0]!;
+      for (const ch of '/code-a') term.sendInput(ch);
+      await waitFor(() => ctrl.composer.editor.isShowingAutocomplete());
+      term.sendInput('\r');
+      await waitFor(() => ctrl.composer.editor.getText().includes('/code-audit '));
+      const comboRaw = ctrl.composer.render(120).join('\n');
+      expect(comboRaw).toContain(`\x1b[38;2;251;191;36m${selectedCmdToken}\x1b[39m`);
+      expect(comboRaw).toContain('\x1b[38;2;232;121;249m/code-audit\x1b[39m');
       ctrl.composer.editor.setText('');
 
       // 1. Leading `/` opens skills list ONLY (excludes built-in commands)
@@ -792,6 +820,64 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
     const noColorOut = highlightSkillTokensInEditorLine(`/taskrail \x1b[7m \x1b[0m`, known);
     expect(noColorOut).not.toContain('\x1b[38;2;');
     expect(visibleWidth(noColorOut)).toBe(visibleWidth(`/taskrail \x1b[7m \x1b[0m`));
+  });
+
+  it('distinguishes $command, /skill, and @role tokens with different colors while guarding non-commands and cursor state', () => {
+    const knownSkills = new Set(['taskrail', 'way2fix']);
+    const commandNames = new Set(['ship', 'tpl:review', '1']);
+
+    // 1. Combined line: $command (warm amber), /skill (vivid fuchsia), @role (cool cyan)
+    const combo = '$ship /way2fix @council 修一下 $ship 与 $unknown';
+    const colored = highlightSkillTokensInEditorLine(combo, knownSkills, { commandNames });
+    expect(colored).toContain('\x1b[1m\x1b[38;2;251;191;36m$ship\x1b[39m\x1b[22m');
+    expect(colored).toContain('\x1b[1m\x1b[38;2;232;121;249m/way2fix\x1b[39m\x1b[22m');
+    expect(colored).toContain('\x1b[1m\x1b[38;2;56;189;248m@council\x1b[39m\x1b[22m');
+    // Second inline `$ship` and `$unknown` remain unstyled
+    expect(colored.match(/38;2;251;191;36m/gu)?.length).toBe(1);
+    expect(colored).not.toContain('38;2;251;191;36m$unknown');
+    expect(visibleWidth(colored)).toBe(visibleWidth(combo));
+    expect(stripAnsi(colored)).toBe(combo);
+
+    // 2. Cursor inside `$command` preserves hardware cursor marker, reverse-video cell & width
+    const cmdWithCursor = `$s${CURSOR_MARKER}\x1b[7mh\x1b[0mip /taskrail`;
+    const cursorColored = highlightSkillTokensInEditorLine(cmdWithCursor, knownSkills, { commandNames });
+    expect(cursorColored).toContain(CURSOR_MARKER);
+    expect(cursorColored).toContain('\x1b[7m\x1b[1m\x1b[38;2;251;191;36mh\x1b[39m\x1b[22m\x1b[0m');
+    expect(cursorColored).toContain('\x1b[38;2;251;191;36m$s\x1b[39m');
+    expect(cursorColored).toContain('\x1b[38;2;251;191;36mip\x1b[39m');
+    expect(cursorColored).toContain('\x1b[38;2;232;121;249m/taskrail\x1b[39m');
+    expect(visibleWidth(cursorColored)).toBe(visibleWidth(cmdWithCursor));
+    expect(stripAnsi(cursorColored)).toBe(stripAnsi(cmdWithCursor));
+
+    // 3. Dynamic prompt templates, inbox quick-action IDs, and case-insensitive commands
+    const tplColored = highlightSkillTokensInPlainText('$TPL:REVIEW /taskrail', knownSkills, (s) => s, {
+      commandNames,
+    });
+    expect(tplColored).toContain('\x1b[38;2;251;191;36m$TPL:REVIEW\x1b[39m');
+    expect(tplColored).toContain('\x1b[38;2;232;121;249m/taskrail\x1b[39m');
+
+    const quickColored = highlightSkillTokensInEditorLine('$1 确认合并', knownSkills, { commandNames });
+    expect(quickColored).toContain('\x1b[38;2;251;191;36m$1\x1b[39m');
+
+    // 4. Non-first lines (allowCommandAtLineStart: false) skip `$command` while keeping `/skill`
+    const line2 = highlightSkillTokensInEditorLine('$ship /taskrail', knownSkills, {
+      commandNames,
+      allowCommandAtLineStart: false,
+    });
+    expect(line2).not.toContain('38;2;251;191;36m');
+    expect(line2).toContain('\x1b[38;2;232;121;249m/taskrail\x1b[39m');
+
+    // 5. Rejects `$ship/sub`, `$100`, and respects NO_COLOR
+    expect(highlightSkillTokensInEditorLine('$ship/sub', knownSkills, { commandNames })).not.toContain(
+      '38;2;251;191;36m',
+    );
+    expect(highlightSkillTokensInEditorLine('$100 预算', knownSkills, { commandNames })).not.toContain(
+      '38;2;251;191;36m',
+    );
+
+    process.env['NO_COLOR'] = '1';
+    const noColorCmd = highlightSkillTokensInEditorLine('$ship /taskrail', knownSkills, { commandNames });
+    expect(noColorCmd).not.toContain('\x1b[38;2;');
   });
 
   it('filters ACP-advertised commands that collide with discovered skills out of $ completion, submission, and busy queue while keeping non-skill ACP commands', async () => {

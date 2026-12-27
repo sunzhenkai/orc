@@ -882,7 +882,9 @@ export class MessageFeedComponent implements Component {
       for (const rawLine of summaryBody.split('\n')) {
         const styledLine =
           knownSkillSet.size > 0
-            ? highlightSkillTokensInPlainText(rawLine, knownSkillSet, palette.ink)
+            ? highlightSkillTokensInPlainText(rawLine, knownSkillSet, palette.ink, {
+                allowCommandAtLineStart: false,
+              })
             : palette.ink(rawLine);
         const wrapped = wrapTextWithAnsi(styledLine, bodyWidth);
         if (wrapped.length === 0) {
@@ -905,7 +907,9 @@ export class MessageFeedComponent implements Component {
     for (const rawLine of item.text.split('\n')) {
       const styledLine =
         knownSkillSet.size > 0
-          ? highlightSkillTokensInPlainText(rawLine, knownSkillSet, palette.ink)
+          ? highlightSkillTokensInPlainText(rawLine, knownSkillSet, palette.ink, {
+              allowCommandAtLineStart: false,
+            })
           : palette.ink(rawLine);
       const wrapped = wrapTextWithAnsi(styledLine, bodyWidth);
       if (wrapped.length === 0) {

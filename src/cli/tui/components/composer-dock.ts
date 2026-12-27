@@ -17,6 +17,8 @@ import type {
   SessionHandoffOutcome,
 } from '../../../domain/types.js';
 import {
+  BUILT_IN_COMMAND_NAME_SET,
+  COMMAND_INVOKE_PREFIX,
   extractAtFileTriggerContext,
   extractCommandArgumentContext,
   extractCommandTriggerContext,
@@ -44,8 +46,27 @@ export const EDITOR_BORDER_SENTINEL = '\u0000ORC_BORDER\u0000';
 const BORDER_SENTINEL = EDITOR_BORDER_SENTINEL;
 // eslint-disable-next-line no-control-regex
 const ESCAPE_OR_CURSOR_REGEX = /\x1b_[^\x07]*\x07|\x1b\[7m([\s\S]*?)\x1b\[0m|\x1b\[[0-9;?]*[A-Za-z]/gu;
+const COMMAND_TOKEN_MATCH_REGEX = /^(\s*)(\$[^\s$/()（）]+)(?=$|\s)/u;
 const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?!\/)/gu;
 const ROLE_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(@[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)/gu;
+
+interface CommandNameAwareProvider {
+  getCommandNames?: () => ReadonlySet<string>;
+}
+
+export interface TokenHighlightOptions {
+  readonly commandNames?: ReadonlySet<string>;
+  readonly allowCommandAtLineStart?: boolean;
+}
+
+export function resolveProviderCommandNames(
+  provider?: AutocompleteProvider,
+  explicitCommandNames?: ReadonlySet<string>,
+): ReadonlySet<string> {
+  if (explicitCommandNames) return explicitCommandNames;
+  const fromProvider = (provider as CommandNameAwareProvider | undefined)?.getCommandNames?.();
+  return fromProvider ?? BUILT_IN_COMMAND_NAME_SET;
+}
 
 interface PiEditorInternalAccess {
   autocompleteState?: 'regular' | 'force' | null;
@@ -65,14 +86,33 @@ interface ParsedRenderSegment {
 interface HighlightRange {
   readonly start: number;
   readonly end: number;
-  readonly kind: 'skill' | 'role';
+  readonly kind: 'command' | 'skill' | 'role';
 }
 
 function findTokenHighlightRanges(
   plain: string,
   knownSkillNames: ReadonlySet<string>,
+  options?: TokenHighlightOptions,
 ): HighlightRange[] {
   const ranges: HighlightRange[] = [];
+
+  const allowCommand = options?.allowCommandAtLineStart ?? true;
+  const knownCommandNames = options?.commandNames ?? BUILT_IN_COMMAND_NAME_SET;
+  if (allowCommand && knownCommandNames.size > 0 && plain.includes(COMMAND_INVOKE_PREFIX)) {
+    const match = COMMAND_TOKEN_MATCH_REGEX.exec(plain);
+    const leading = match?.[1] ?? '';
+    const rawToken = match?.[2];
+    if (rawToken) {
+      const cmdName = rawToken.slice(COMMAND_INVOKE_PREFIX.length).toLowerCase();
+      if (cmdName && knownCommandNames.has(cmdName)) {
+        ranges.push({
+          start: leading.length,
+          end: leading.length + rawToken.length,
+          kind: 'command',
+        });
+      }
+    }
+  }
 
   if (knownSkillNames.size > 0 && plain.includes(SKILL_INVOKE_PREFIX)) {
     SKILL_TOKEN_MATCH_REGEX.lastIndex = 0;
@@ -108,19 +148,22 @@ function findTokenHighlightRanges(
   return ranges;
 }
 
-function styleTokenKind(kind: 'skill' | 'role', text: string): string {
-  return kind === 'skill' ? palette.skillToken(text) : palette.roleToken(text);
+function styleTokenKind(kind: 'command' | 'skill' | 'role', text: string): string {
+  if (kind === 'command') return palette.commandToken(text);
+  if (kind === 'skill') return palette.skillToken(text);
+  return palette.roleToken(text);
 }
 
 /**
- * Highlights known `/skill-name` and `@role` tokens inside a plain (un-styled) text line.
+ * Highlights known `$command`, `/skill-name`, and `@role` tokens inside a plain (un-styled) text line.
  */
 export function highlightSkillTokensInPlainText(
   text: string,
   knownSkillNames: ReadonlySet<string>,
   baseColor: (s: string) => string = (s) => s,
+  options?: TokenHighlightOptions,
 ): string {
-  const ranges = findTokenHighlightRanges(text, knownSkillNames);
+  const ranges = findTokenHighlightRanges(text, knownSkillNames, options);
   if (ranges.length === 0) return baseColor(text);
 
   let out = '';
@@ -140,17 +183,24 @@ export function highlightSkillTokensInPlainText(
 }
 
 /**
- * Highlights known `/skill-name` and `@role` tokens in a rendered pi-tui Editor line while preserving
+ * Highlights known `$command`, `/skill-name`, and `@role` tokens in a rendered pi-tui Editor line while preserving
  * hardware cursor markers (APC `\x1b_pi:c\x07`), reverse-video cursor cells (`\x1b[7m...\x1b[0m`),
  * and exact visible column widths across ASCII and CJK text.
  */
 export function highlightSkillTokensInEditorLine(
   renderedLine: string,
   knownSkillNames: ReadonlySet<string>,
+  options?: TokenHighlightOptions,
 ): string {
+  const allowCommand = options?.allowCommandAtLineStart ?? true;
+  const knownCommandNames = options?.commandNames ?? BUILT_IN_COMMAND_NAME_SET;
+  const hasCommand =
+    allowCommand &&
+    knownCommandNames.size > 0 &&
+    renderedLine.includes(COMMAND_INVOKE_PREFIX);
   const hasSkill = knownSkillNames.size > 0 && renderedLine.includes(SKILL_INVOKE_PREFIX);
   const hasRole = renderedLine.includes('@');
-  if (!hasSkill && !hasRole) {
+  if (!hasCommand && !hasSkill && !hasRole) {
     return renderedLine;
   }
 
@@ -210,7 +260,7 @@ export function highlightSkillTokensInEditorLine(
     pendingEscapes = '';
   }
 
-  const ranges = findTokenHighlightRanges(plain, knownSkillNames);
+  const ranges = findTokenHighlightRanges(plain, knownSkillNames, options);
   if (ranges.length === 0) {
     return renderedLine;
   }
@@ -454,6 +504,7 @@ export class ComposerDockComponent implements Component, Focusable {
   private status: ComposerStatus;
   private spinnerTick = 0;
   private skillNames = new Set<string>();
+  private commandNames?: Set<string>;
 
   constructor(tui: TUI, initialStatus: ComposerStatus) {
     this.status = initialStatus;
@@ -479,6 +530,10 @@ export class ComposerDockComponent implements Component, Focusable {
 
   setSkillNames(names: Iterable<string>): void {
     this.skillNames = new Set(names);
+  }
+
+  setCommandNames(names: Iterable<string>): void {
+    this.commandNames = new Set(Array.from(names, (name) => name.toLowerCase()));
   }
 
   setStatus(next: ComposerStatus): void {
@@ -633,6 +688,10 @@ export class ComposerDockComponent implements Component, Focusable {
     }
 
     // Queued follow-up messages sit cleanly above the composer dock
+    const activeCommandNames = resolveProviderCommandNames(
+      this.autocompleteProvider,
+      this.commandNames,
+    );
     const queued = this.status.queuedMessages ?? [];
     if (queued.length > 0) {
       const maxShown = 3;
@@ -649,7 +708,11 @@ export class ComposerDockComponent implements Component, Focusable {
       const shown = queued.slice(0, maxShown);
       for (let i = 0; i < shown.length; i += 1) {
         const preview = shown[i]!.replace(/\s+/gu, ' ').trim();
-        const row = `${palette.subtle(`${i + 1}.`)} ${palette.ink(preview)}`;
+        const styledPreview = highlightSkillTokensInPlainText(preview, this.skillNames, palette.ink, {
+          commandNames: activeCommandNames,
+          allowCommandAtLineStart: true,
+        });
+        const row = `${palette.subtle(`${i + 1}.`)} ${styledPreview}`;
         out.push(`${palette.border('│')} ${fitWidth(row, innerWidth)} ${palette.border('│')}`);
       }
       if (queued.length > maxShown) {
@@ -705,7 +768,10 @@ export class ComposerDockComponent implements Component, Focusable {
           );
           content = fitWidth(`${content.trimEnd()} ${hint}`, contentAvail);
         } else {
-          content = highlightSkillTokensInEditorLine(content, this.skillNames);
+          content = highlightSkillTokensInEditorLine(content, this.skillNames, {
+            commandNames: activeCommandNames,
+            allowCommandAtLineStart: i === 0,
+          });
           content = fitWidth(content, contentAvail);
         }
         out.push(`${track.border('│')} ${prefix}${content} ${track.border('│')}`);

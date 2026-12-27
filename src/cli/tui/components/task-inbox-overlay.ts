@@ -46,6 +46,7 @@ import {
   EDITOR_BORDER_SENTINEL,
   handleOrcEditorInput,
   highlightSkillTokensInEditorLine,
+  resolveProviderCommandNames,
   splitEditorRenderLines,
 } from './composer-dock.js';
 
@@ -338,6 +339,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private maxHeightProvider: (() => number) | undefined;
   private _focused = false;
   private skillNames = new Set<string>();
+  private commandNames?: Set<string>;
   private autocompleteProvider: AutocompleteProvider | undefined;
   private feedback: TaskInboxFeedback | undefined;
   private readonly draftByWorkSessionId = new Map<string, string>();
@@ -431,6 +433,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   setSkillNames(names: Iterable<string>): void {
     this.skillNames = new Set(names);
+  }
+
+  setCommandNames(names: Iterable<string>): void {
+    this.commandNames = new Set(Array.from(names, (name) => name.toLowerCase()));
   }
 
   setFeedback(feedback: TaskInboxFeedback | undefined): void {
@@ -1491,6 +1497,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const effectiveBody = rawBodyLines.length > 0 ? rawBodyLines : [''];
     const { lines: visibleBody, startIdx } = clampEditorBodyWindow(effectiveBody, maxBodyBudget);
 
+    const activeCommandNames = resolveProviderCommandNames(
+      this.autocompleteProvider,
+      this.commandNames,
+    );
     for (let i = 0; i < visibleBody.length; i += 1) {
       const absIdx = startIdx + i;
       const prefix = absIdx === 0 ? (isFocused ? palette.task('› ') : palette.subtle('› ')) : palette.faint('· ');
@@ -1503,7 +1513,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         );
         content = fitWidth(`${content.trimEnd()} ${placeholder}`, contentAvail);
       } else {
-        content = highlightSkillTokensInEditorLine(content, this.skillNames);
+        content = highlightSkillTokensInEditorLine(content, this.skillNames, {
+          commandNames: activeCommandNames,
+          allowCommandAtLineStart: absIdx === 0,
+        });
         content = fitWidth(content, contentAvail);
       }
       out.push(fitWidth(`${borderFn('│')} ${prefix}${content} ${borderFn('│')}`, safeInner));
