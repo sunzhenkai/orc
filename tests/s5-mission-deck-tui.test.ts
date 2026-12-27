@@ -226,7 +226,8 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
 
       rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
       expect(rendered).toContain('▸ Thinking');
-      expect(rendered).toContain('read_file');
+      expect(rendered).not.toContain('read_file');
+      expect(rendered).toContain('已完成 1 步操作');
       expect(rendered).toContain('Verify spec');
 
       // 4. Ctrl+O toggles expanded view for thinking & tool details
@@ -234,6 +235,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       expect(ctrl.feed.getExpandDetails()).toBe(true);
       rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
       expect(rendered).toContain('▾ Thinking');
+      expect(rendered).toContain('read_file');
       expect(rendered).toContain('Checking workspace file reference.');
 
       // 5. Promote Main -> WorkSession, generate plan, open Ctrl+P PlanViewer and press 'a' to approve

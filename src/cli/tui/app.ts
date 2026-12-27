@@ -231,7 +231,14 @@ import {
 } from './mouse.js';
 import { ScreenSelectionManager } from './selection.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
-import { formatRelativeTime, formatTokenCount, palette, sanitizeInlineText, type TrackMode } from './theme.js';
+import {
+  formatHumanToolAction,
+  formatRelativeTime,
+  formatTokenCount,
+  palette,
+  sanitizeInlineText,
+  type TrackMode,
+} from './theme.js';
 
 export function resolveOrcBinPath(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1117,7 +1124,7 @@ export class OrcTuiController {
   }
 
   private shouldHideFeedToolLogs(): boolean {
-    return false;
+    return !this.activeWorkSession && !this.attachedTask;
   }
 
   private shouldCompactLongUserMessages(): boolean {
@@ -1530,9 +1537,11 @@ export class OrcTuiController {
               activeTaskWaitingApproval,
               activeTaskBackgroundLabel: activeTaskWaitingApproval
                 ? 'Main waiting approval'
-                : mainLive.activeToolName
+                : mainLive.activeToolName && (!this.shouldHideFeedToolLogs() || this.expandDetails)
                   ? `Main · ${mainLive.activeToolName} (${mainLive.readonlyToolCount}/${mainLive.maxReadonlySteps})`
-                  : `Main running (Ctrl+J bg)`,
+                  : mainLive.activeToolName
+                    ? `Main · ${formatHumanToolAction(mainLive.activeToolName)}${mainLive.readonlyToolCount > 0 ? ` (${mainLive.readonlyToolCount}/${mainLive.maxReadonlySteps})` : ''}`
+                    : `Main 处理中 (Ctrl+J 转后台)`,
             }
           : {}),
     };
@@ -3971,21 +3980,9 @@ export class OrcTuiController {
   }
 
   private returnToMainSession(options?: { readonly silent?: boolean }): void {
-    const alreadyOnMain = !this.activeWorkSession && !this.attachedTask;
     this.activeWorkSession = undefined;
     this.attachedTask = undefined;
     this.loadActiveSessionHistory();
-    if (!options?.silent && !alreadyOnMain) {
-      const pendingCount = this.getPendingHandoffs().length;
-      this.feed.addNotice(
-        'ok',
-        'Returned to Main session (Ctrl+X).',
-        pendingCount > 0
-          ? `${pendingCount} pending session report(s) in Inbox — press Ctrl+N to review/dispose or run $digest.`
-          : undefined,
-        { dedupKey: 'nav:return-main', transient: true },
-      );
-    }
     this.refreshUi();
     if (!options?.silent) {
       this.scheduleAutoSummary();
@@ -5924,24 +5921,8 @@ export class OrcTuiController {
           this.attachedTask = undefined;
           const liveView = this.app.workSessionRunner.getLiveView(target.id);
           this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
-          this.feed.pruneNoticesByDedupKey('nav:enter-session');
-          const cleanTitle = sanitizeInlineText(target.title);
-          const displayTitle =
-            cleanTitle.length > 72 ? `${cleanTitle.slice(0, 71).trimEnd()}…` : cleanTitle;
-          const attachTitle = `Attached to running ${target.code}: ${displayTitle}`;
-          const attachDetail = 'Viewing live stream (Esc pauses, Ctrl+X returns to Main).';
-          const attachOpts = { dedupKey: `nav:resume-running:${target.id}`, transient: true } as const;
           if (liveView) {
             this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
-            this.feed.addNoticeBeforeLiveStream(
-              liveView.stream,
-              'info',
-              attachTitle,
-              attachDetail,
-              attachOpts,
-            );
-          } else {
-            this.feed.addNotice('info', attachTitle, attachDetail, attachOpts);
           }
         }
         this.syncWorkingIndicators();
@@ -6404,63 +6385,19 @@ export class OrcTuiController {
   private selectEntity(target: { kind: 'domain' | 'work_session' | 'task'; id: string }): void {
     try {
       if (target.kind === 'domain') {
-        const prevDomainSlug = this.domain.slug;
-        const hadWsContext = Boolean(this.activeWorkSession || this.attachedTask);
         this.domain = this.app.domains.use(target.id);
         this.activeWorkSession = undefined;
         this.attachedTask = undefined;
         this.mainSession = this.app.chat.getOrCreateMainSession(this.domain, this.options.cwd);
         this.loadActiveSessionHistory();
-        if (prevDomainSlug !== this.domain.slug || hadWsContext) {
-          this.feed.addNotice('ok', `Switched to domain '${this.domain.slug}'`, undefined, {
-            dedupKey: 'nav:switch-domain',
-            transient: true,
-          });
-        }
         void this.refreshWorkspaceAndDiagnostics();
       } else if (target.kind === 'work_session') {
         const nextSession = this.app.workSessions.getWorkSession(target.id);
-        const alreadyFocused =
-          this.activeWorkSession?.id === nextSession.id && !this.attachedTask;
         this.activeWorkSession = nextSession;
         this.attachedTask = undefined;
         const liveView = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
-        const isLiveStreaming = Boolean(liveView && liveView.stream.status === 'streaming');
         this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
-        if (liveView && !isLiveStreaming) {
-          this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
-        }
-        if (!alreadyFocused) {
-          let detail: string | undefined;
-          if (isLiveStreaming) {
-            detail = 'Live background stream attached below (Esc pauses · Ctrl+X returns to Main).';
-          } else if (liveView?.stream.livenessNote) {
-            detail = `${liveView.stream.livenessNote} · Ctrl+X returns to Main.`;
-          } else if (
-            this.activeWorkSession.status === 'paused' ||
-            this.activeWorkSession.status === 'failed' ||
-            this.activeWorkSession.status === 'blocked'
-          ) {
-            const latestChk = this.app.checkpoints.getLatest(this.activeWorkSession.id);
-            const statusLead = latestChk
-              ? `${this.activeWorkSession.status} · Checkpoint v${latestChk.version} (${latestChk.stage}) → ${latestChk.nextAction}`
-              : `Status: ${this.activeWorkSession.status}`;
-            detail = `${statusLead}\nRun $session resume (or press R in Sidebar/Board) to continue · Ctrl+X returns to Main.`;
-          } else {
-            detail = 'Press Ctrl+X anytime to return to Main session.';
-          }
-          const cleanTitle = sanitizeInlineText(this.activeWorkSession.title);
-          const displayTitle =
-            cleanTitle.length > 72 ? `${cleanTitle.slice(0, 71).trimEnd()}…` : cleanTitle;
-          const title = `Entered session ${this.activeWorkSession.code}: ${displayTitle}`;
-          const noticeOpts = { dedupKey: 'nav:enter-session', transient: true } as const;
-          if (isLiveStreaming && liveView) {
-            this.feed.addNoticeBeforeLiveStream(liveView.stream, 'ok', title, detail, noticeOpts);
-          } else {
-            this.feed.addNotice('ok', title, detail, noticeOpts);
-          }
-        }
-        if (isLiveStreaming && liveView) {
+        if (liveView) {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
         }
         void this.refreshWorkspaceAndDiagnostics();
@@ -6471,17 +6408,8 @@ export class OrcTuiController {
           target.id,
         );
         if (task) {
-          const alreadyAttached = this.attachedTask?.id === task.id;
           this.attachedTask = task;
           this.loadActiveSessionHistory();
-          if (!alreadyAttached) {
-            this.feed.addNotice(
-              'ok',
-              `Attached to ${this.activeWorkSession.code}/${task.key ?? task.id} (${task.title})`,
-              'Messages go directly to this task worker. Use $done [summary] or $back.',
-              { dedupKey: 'nav:attach-task', transient: true },
-            );
-          }
         }
       }
       this.refreshUi();
@@ -12110,12 +12038,6 @@ export class OrcTuiController {
           if (this.attachedTask) {
             this.attachedTask = undefined;
             this.loadActiveSessionHistory();
-            this.feed.addNotice(
-              'ok',
-              `Returned to work session ${this.activeWorkSession?.code}`,
-              undefined,
-              { dedupKey: 'nav:return-session', transient: true },
-            );
             this.refreshUi();
           } else if (this.activeWorkSession) {
             this.returnToMainSession();

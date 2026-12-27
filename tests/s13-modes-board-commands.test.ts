@@ -442,7 +442,8 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       expect(ctrl.getDefaultSessionStyle()).toBe('sage');
       expect(ctrl.getActiveWorkSession()?.code).toBe(ws.code);
       const enteredRender = stripAnsi(ctrl.tui.render(124).join('\n'));
-      expect(enteredRender).toContain(`Entered session ${ws.code}`);
+      expect(enteredRender).toContain(ws.code);
+      expect(enteredRender).not.toContain(`Entered session ${ws.code}`);
 
       await ctrl.handleSubmit('$board sessions');
       expect(capturedBoard).toBeDefined();

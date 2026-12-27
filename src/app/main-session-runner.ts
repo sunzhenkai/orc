@@ -174,10 +174,10 @@ function isInternalControlTool(toolName: string): boolean {
   );
 }
 
-function formatOffloadReasonLabel(reason: MainOffloadReason, detail?: string): string {
+function formatOffloadReasonLabel(reason: MainOffloadReason): string {
   switch (reason) {
     case 'workspace_write_attempt':
-      return detail ? `检测到写操作 ${detail}` : '检测到工作区写操作';
+      return '检测到工作区写操作';
     case 'readonly_step_budget':
       return '只读排查超过步数预算';
     case 'readonly_time_budget':
@@ -468,7 +468,7 @@ export class MainSessionRunner {
 
         const ws = handle.session;
         run.offloadedWorkSession = ws;
-        const reasonLabel = formatOffloadReasonLabel(reason, extra?.detail);
+        const reasonLabel = formatOffloadReasonLabel(reason);
         const wtNote =
           ws.worktree?.status === 'active' ? ` · worktree \`${ws.worktree.branch}\`` : '';
         const receiptText = `已转入后台工作会话 **${ws.code}**（${ws.title}）· ${reasonLabel}${wtNote}，主会话保持空闲。`;

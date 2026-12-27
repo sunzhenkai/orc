@@ -136,8 +136,10 @@ describe('Slice 26: WorkSession resume auto-run, use/resume separation, rm conve
       expect(app.workSessions.getWorkSession(s1.id).status).toBe('paused');
       expect(bridge.calls).toHaveLength(0);
       const useFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
-      expect(useFeed).toContain(`Entered session ${s1.code}`);
-      expect(useFeed).toContain('$session resume');
+      expect(useFeed).not.toContain(`Entered session ${s1.code}`);
+      const stripText = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
+      expect(stripText).toContain(s1.code);
+      expect(stripText).toContain('Apply index migration');
 
       // 2. Sidebar Enter on paused session also inspects only (0 bridge calls)
       term.sendInput('\x12'); // focus sidebar

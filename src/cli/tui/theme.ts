@@ -445,3 +445,107 @@ export function formatDurationMs(ms: number): string {
   const rem = Math.round(secs % 60);
   return `${mins}m${rem}s`;
 }
+
+/**
+ * Converts a raw tool name (and optional title / inline argument preview) into a concise
+ * human-readable Chinese action phrase for the Main session, without leaking raw tool
+ * identifiers (`run_command`, `read_file`, etc.), file paths, or shell commands.
+ */
+export function formatHumanToolAction(rawToolName: string, title?: string): string {
+  const trimmed = rawToolName.trim();
+  const parenIdx = trimmed.indexOf('(');
+  const baseRaw = parenIdx >= 0 ? trimmed.slice(0, parenIdx).trim() : trimmed;
+  const inlineDetail =
+    parenIdx >= 0 && trimmed.endsWith(')')
+      ? trimmed.slice(parenIdx + 1, -1).trim()
+      : '';
+  const detail = `${title ?? ''} ${inlineDetail}`.trim().toLowerCase();
+
+  // Strip common MCP / namespace prefixes (e.g. default_api:run_command, mcp__orc__orc_get_state)
+  const normalized = baseRaw
+    .toLowerCase()
+    .replace(/^mcp__[^_]+__/u, '')
+    .replace(/^[a-z0-9_-]+[:./]/u, '');
+
+  if (
+    normalized.startsWith('orc_') ||
+    normalized.startsWith('session_') ||
+    normalized.startsWith('task_')
+  ) {
+    return '正在同步会话状态';
+  }
+  if (
+    normalized === 'read_file' ||
+    normalized === 'view_file' ||
+    normalized === 'view_file_outline' ||
+    normalized === 'view_code_item' ||
+    normalized === 'open_file' ||
+    normalized === 'cat'
+  ) {
+    return '正在查阅文件';
+  }
+  if (
+    normalized === 'grep' ||
+    normalized === 'grep_search' ||
+    normalized === 'ripgrep' ||
+    normalized === 'find_by_name' ||
+    normalized === 'glob' ||
+    normalized === 'list_dir' ||
+    normalized === 'search_files' ||
+    normalized === 'codebase_search'
+  ) {
+    return '正在检索代码';
+  }
+  if (
+    normalized === 'search_web' ||
+    normalized === 'web_search' ||
+    normalized === 'fetch_url' ||
+    normalized === 'web_fetch' ||
+    normalized === 'read_url_content'
+  ) {
+    return '正在联网查询';
+  }
+  if (
+    normalized === 'write_file' ||
+    normalized === 'edit_file' ||
+    normalized === 'replace_file_content' ||
+    normalized === 'multi_replace_file_content' ||
+    normalized === 'patch_file' ||
+    normalized === 'apply_patch'
+  ) {
+    return '准备修改文件';
+  }
+  if (
+    normalized === 'run_command' ||
+    normalized === 'bash' ||
+    normalized === 'shell' ||
+    normalized === 'exec' ||
+    normalized === 'execute_command' ||
+    normalized === 'terminal' ||
+    normalized === 'command_status'
+  ) {
+    if (/(?:^|\s)(?:rg|grep|find|fd|ls|git\s+(?:status|log|diff|show|branch))\b/u.test(detail)) {
+      return '正在检索工作区';
+    }
+    if (/\b(?:test|vitest|jest|pytest|tsc|typecheck|build|lint)\b/u.test(detail)) {
+      return '正在运行检查';
+    }
+    return '正在排查信息';
+  }
+  return '正在排查中';
+}
+
+/**
+ * Replaces raw tool identifiers in liveness hints (e.g. `Waiting on run_command (silent 15s)`)
+ * with human-readable wording when tool logs are hidden in Main session.
+ */
+export function humanizeLivenessNote(note: string): string {
+  const clean = sanitizeInlineText(note);
+  const waitMatch = clean.match(/^Waiting on\s+([^\s(]+)(.*)$/iu);
+  if (waitMatch) {
+    const action = formatHumanToolAction(waitMatch[1]!);
+    const tail = waitMatch[2]?.trim() ?? '';
+    return tail ? `${action} ${tail}` : action;
+  }
+  return clean;
+}

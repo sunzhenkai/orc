@@ -357,7 +357,7 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       },
     );
     const compactStreaming = stripAnsi(compactFeed.render(120).join('\n'));
-    expect(compactStreaming).toContain('处理中 · 已完成 1/2 步');
+    expect(compactStreaming).toContain('处理中 · 已完成 1/2 步（正在运行检查）');
     expect(compactStreaming).toContain('Ctrl+O 展开明细');
     expect(compactStreaming).not.toContain('run_command');
     expect(compactStreaming).not.toContain('read_file');

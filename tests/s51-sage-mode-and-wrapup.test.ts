@@ -779,13 +779,17 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
       });
       ctrl.tui.start();
 
-      // Main session executes read-only Q&A and renders Thinking + answer
+      // Main session hides raw tool logs by default (human-readable summary only)
       await ctrl.handleSubmit('$main style sage');
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
       await ctrl.handleSubmit('解释一下当前目录里有什么文件？');
       await waitFor(() => !ctrl!.isMainRunning());
       const mainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
       expect(mainFeed).toContain('已定位布局问题。');
       expect(mainFeed).toContain('Thinking');
+      expect(mainFeed).toContain('已完成 1 步操作');
+      expect(mainFeed).not.toContain('run_command');
+      expect(mainFeed).not.toContain('ls -la src/');
 
       // $expand toggles expandDetails cleanly on and off
       expect(app.getUiPreferences().expandDetails).toBe(false);
@@ -794,6 +798,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('run_command');
       await ctrl.handleSubmit('$expand');
       expect(app.getUiPreferences().expandDetails).toBe(false);
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('run_command');
 
       // Dispatch an explicit Sage WorkSession, enter it -> shows tool logs cleanly
       await ctrl.handleSubmit('$bg --style sage 排查星门笔记宽度问题 :: 排查星门笔记宽度问题');
@@ -809,12 +814,15 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
       expect(sageWsFeed).toContain('run_command');
       expect(sageWsFeed).toContain('ls -la src/');
 
-      // Returning to Main via Ctrl+X preserves clean session state
+      // Returning to Main via Ctrl+X re-enables Main-session tool hiding without printing a nav notice
       term.sendInput('\x18');
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('Returned to Main session');
 
-      // Orchestrator-style WorkSession also shows full tool cards cleanly
+      // Even under orchestrator default style, Main session still hides raw tool logs
       await ctrl.handleSubmit('$main style orchestrator');
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
       const orchWs = app.workSessions.createWorkSession({
         domainSlug: 'personal',
         title: 'Orchestrator WorkSession',
