@@ -4,7 +4,7 @@ import path from 'node:path';
 import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
-import type { BridgeRunRequest } from '../src/adapters/harnix/bridge.js';
+import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import {
   ApprovalCardComponent,
@@ -15,7 +15,11 @@ import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js'
 import { FuzzyPickerModal } from '../src/cli/tui/components/pickers.js';
 import { PlanViewerComponent } from '../src/cli/tui/components/plan-viewer.js';
 import { compositeOverlayLine } from '../src/cli/tui/layout-safety.js';
-import type { Task, TaskPlan } from '../src/domain/types.js';
+import {
+  DEFAULT_WORK_SESSION_POLICY,
+  type SessionPlan,
+  type WorkSession,
+} from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -153,7 +157,7 @@ describe('Slice 18: TUI line sanitization, CJK overlay alignment & ApprovalCard 
     ).join('\n');
 
     let approvalOutcome: string | undefined;
-    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.onEvent) {
         await req.onEvent({
           type: 'tool.started',
@@ -240,17 +244,17 @@ describe('Slice 18: TUI line sanitization, CJK overlay alignment & ApprovalCard 
         }
 
         // 2. Top border, header, ALL 3 action options, and bottom border must be visible on screen
-        expect(viewportText).toContain('▲ Approval Required');
+        expect(viewportText).toContain('▲ Approval');
         expect(viewportText).toContain('Allow once');
         expect(viewportText).toContain('Allow kind in session');
         expect(viewportText).toContain('Deny');
-        expect(plainViewport.some((l) => l.includes('╭─') && l.includes('Approval Required'))).toBe(true);
+        expect(plainViewport.some((l) => l.includes('╭─') && l.includes('▲ Approval'))).toBe(true);
         expect(plainViewport.some((l) => l.includes('╰─') && l.includes('╯'))).toBe(true);
 
         // 3. Left and right borders of the overlay must align at the EXACT same column on every modal row
         //    (no +1 column jitter when CJK characters cross startCol!)
         const modalTopIdx = plainViewport.findIndex(
-          (l) => l.includes('╭─') && l.includes('Approval Required'),
+          (l) => l.includes('╭─') && l.includes('▲ Approval'),
         );
         expect(modalTopIdx).toBeGreaterThanOrEqual(0);
 
@@ -361,29 +365,31 @@ describe('Slice 18: TUI line sanitization, CJK overlay alignment & ApprovalCard 
     expect(stripAnsi(pickerLines[pickerLines.length - 1]!)).toContain('╯');
 
     const now = new Date().toISOString();
-    const task: Task = {
-      id: 't1',
-      code: 'T1',
+    const ws: WorkSession = {
+      id: 'wses_1',
+      code: 'S-1',
       domainId: 'd1',
-      title: 'Test Task',
+      title: 'Test Session',
       goal: 'Goal',
-      status: 'plan_ready',
-      orchestratorSessionId: 's1',
+      status: 'waiting',
+      policy: DEFAULT_WORK_SESSION_POLICY,
+      autoCreated: false,
+      transcriptSessionId: 'ses_1',
       activePlanVersion: 1,
       cwd: '/tmp',
       createdAt: now,
       updatedAt: now,
     };
-    const plan: TaskPlan = {
+    const plan: SessionPlan = {
       id: 'p1',
-      taskId: 't1',
+      workSessionId: 'wses_1',
       version: 1,
       status: 'draft',
       markdown: Array.from({ length: 40 }, (_, i) => `- Step ${i + 1}`).join('\n'),
       sections: { analysis: 'A', steps: 'S', risks: 'R', acceptance: 'C' },
       createdAt: now,
     };
-    const viewer = new PlanViewerComponent(task, plan, () => {}, () => {});
+    const viewer = new PlanViewerComponent(ws, plan, () => {}, () => {});
     viewer.setMaxHeightProvider(() => tightH);
     const viewerLines = viewer.render(narrowW);
     expect(viewerLines.length).toBeLessThanOrEqual(tightH);
@@ -395,18 +401,18 @@ describe('Slice 18: TUI line sanitization, CJK overlay alignment & ApprovalCard 
 
     const boardData: BoardData = {
       domainSlug: 'personal',
-      tasks: Array.from({ length: 20 }, (_, i) => ({
-        task: { ...task, id: `t${i}`, code: `T${i}`, title: `Task ${i}` },
-        completedSubtasks: 0,
-        totalSubtasks: 1,
+      sessions: Array.from({ length: 20 }, (_, i) => ({
+        session: { ...ws, id: `wses_${i}`, code: `S-${i + 1}`, title: `Session ${i + 1}` },
+        completedTasks: 0,
+        totalTasks: 1,
         isActive: i === 0,
       })),
-      todoScopes: [],
+      taskScopes: [],
       workers: [],
-      runningSinceBySubtaskKey: new Map(),
-      activeToolBySubtaskKey: new Map(),
+      runningSinceByTaskKey: new Map(),
+      activeToolByTaskKey: new Map(),
     };
-    const board = new BoardOverlayComponent('tasks', boardData, () => {}, () => {});
+    const board = new BoardOverlayComponent('sessions', boardData, () => {}, () => {});
     board.setMaxHeightProvider(() => tightH);
     const boardLines = board.render(narrowW);
     expect(boardLines.length).toBeLessThanOrEqual(tightH);

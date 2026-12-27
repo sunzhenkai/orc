@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import type {
@@ -8,7 +9,6 @@ import type {
   ExecuteAgentRequest,
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
-import { SqliteStore } from '../src/adapters/storage/sqlite-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
 import {
@@ -16,12 +16,12 @@ import {
   buildQuickActionsForHandoff,
   extractReplyQuickActionsFromText,
   resolveEffectiveQuickActions,
-} from '../src/app/task-handoff-service.js';
+} from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
-import { TaskInboxOverlayComponent } from '../src/cli/tui/components/task-inbox-overlay.js';
 import { palette } from '../src/cli/tui/theme.js';
-import { assessOrchestratorInput, findReferencedTaskCodes } from '../src/domain/task-intake.js';
+import { findReferencedSessionCodes } from '../src/domain/work-session-search.js';
+import type { SessionHandoffView } from '../src/domain/types.js';
 
 const tempDirs: string[] = [];
 
@@ -48,15 +48,30 @@ class FakeBridge implements AgentExecutionPort {
     const out = await this.handler(request);
     return {
       result: {
+        runId: `run_${Date.now()}`,
+        sessionId: request.sessionId,
         text: out.text,
         thinking: out.thinking ?? '',
-        toolCalls: [],
-        usage: { inputTokens: 16, outputTokens: 16, totalTokens: 32 },
+        stopReason: 'completed',
+        messages: [],
+        usage: { turns: 1, toolCalls: 0, inputTokens: 16, outputTokens: 16, totalTokens: 32 },
       },
       warnings: [],
     };
   }
 
+  listDescriptors() {
+    return [];
+  }
+  async discoverLocalAcpAgents() {
+    return [];
+  }
+  async probe() {
+    return { ok: true, kind: 'native' as const, message: 'ok' };
+  }
+  async probeAcpModels() {
+    return { availableModels: [], source: 'none' as const };
+  }
   async closeSession(): Promise<void> {}
   async closeAll(): Promise<void> {}
 }
@@ -141,65 +156,155 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   });
 }
 
-describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation & Always-On Task Inbox Composer', () => {
-  it('migrates SQLite v6 -> v7 cleanly, tolerates malformed quick_actions_json, and falls back deterministically for legacy rows', async () => {
+function seedSyntheticV6Database(dbPath: string, cwd: string): { domainId: string; taskId: string } {
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(`
+    CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+    INSERT INTO schema_migrations VALUES
+      (1,'2026-01-01'),(2,'2026-01-01'),(3,'2026-01-01'),(4,'2026-01-01'),(5,'2026-01-01'),(6,'2026-01-01');
+
+    CREATE TABLE domains (
+      id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '', default_cwd TEXT, system_prompt TEXT,
+      default_binding_json TEXT, allowed_providers_json TEXT, env_passthrough_json TEXT,
+      is_active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO domains VALUES ('dom_p','personal','Personal','',NULL,NULL,NULL,NULL,NULL,1,'2026-01-01','2026-01-01');
+
+    CREATE TABLE providers (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, base_url TEXT NOT NULL,
+      api_key_env TEXT, secret_ref TEXT, default_model TEXT NOT NULL, models_json TEXT NOT NULL DEFAULT '[]',
+      enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('chat', 'orchestrator', 'task_orchestrator', 'subtask')),
+      task_id TEXT, subtask_id TEXT, title TEXT NOT NULL, binding_json TEXT, acp_session_id TEXT,
+      cwd TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO sessions VALUES ('ses_v6_1','dom_p','task_orchestrator','tsk_v6_1',NULL,'[P-1] Legacy v6 handoff task',NULL,NULL,'${cwd}','2026-01-01','2026-01-01');
+
+    CREATE TABLE messages (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      role TEXT NOT NULL, content TEXT NOT NULL, thinking TEXT, tool_calls_json TEXT, usage_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      code TEXT NOT NULL UNIQUE, title TEXT NOT NULL, problem TEXT NOT NULL, status TEXT NOT NULL,
+      tier TEXT NOT NULL DEFAULT 'simple', policy_json TEXT NOT NULL, auto_created INTEGER NOT NULL DEFAULT 0,
+      route_reason TEXT, verification_summary TEXT, cwd TEXT NOT NULL, origin_session_id TEXT,
+      orchestrator_session_id TEXT NOT NULL, active_plan_version INTEGER,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, permission_mode TEXT
+    );
+    INSERT INTO tasks VALUES (
+      'tsk_v6_1','dom_p','P-1','Legacy v6 handoff task','Verify v6 -> v12 migration','verifying','simple',
+      '{"planMode":"none","executionMode":"direct","verificationMode":"quick"}',0,
+      NULL,NULL,'${cwd}',NULL,'ses_v6_1',NULL,'2026-01-01','2026-01-01',NULL
+    );
+
+    CREATE TABLE task_plans (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL, markdown TEXT NOT NULL, sections_json TEXT NOT NULL,
+      status TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, version)
+    );
+    CREATE TABLE subtasks (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      key TEXT NOT NULL, title TEXT NOT NULL, objective TEXT NOT NULL, acceptance TEXT NOT NULL DEFAULT '',
+      depends_on_json TEXT NOT NULL DEFAULT '[]', binding_json TEXT, status TEXT NOT NULL,
+      session_id TEXT NOT NULL, summary TEXT, artifacts_json TEXT NOT NULL DEFAULT '[]', error TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0, started_at TEXT, finished_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, role_id TEXT, UNIQUE(task_id, key)
+    );
+    CREATE TABLE task_todos (
+      id TEXT PRIMARY KEY, scope_type TEXT NOT NULL, scope_id TEXT NOT NULL,
+      parent_id TEXT REFERENCES task_todos(id) ON DELETE CASCADE, position INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL, status TEXT NOT NULL, note TEXT, owner_subtask_key TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE task_checkpoints (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL, stage TEXT NOT NULL, confirmed_intent TEXT, criterion TEXT,
+      decisions_json TEXT NOT NULL DEFAULT '[]', blockers_json TEXT NOT NULL DEFAULT '[]',
+      next_action TEXT NOT NULL DEFAULT '', context_summary TEXT NOT NULL DEFAULT '',
+      active_subtask_keys_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, UNIQUE(task_id, version)
+    );
+    CREATE TABLE task_transitions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      from_status TEXT NOT NULL, to_status TEXT NOT NULL, from_tier TEXT NOT NULL, to_tier TEXT NOT NULL,
+      reason TEXT, actor TEXT NOT NULL DEFAULT 'system', created_at TEXT NOT NULL
+    );
+    CREATE TABLE runs (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      task_id TEXT, subtask_id TEXT, harness_kind TEXT NOT NULL, agent_ref TEXT NOT NULL,
+      model TEXT, status TEXT NOT NULL, usage_json TEXT, error TEXT, started_at TEXT NOT NULL, finished_at TEXT
+    );
+    CREATE TABLE run_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+      type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE TABLE role_delegations (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      parent_session_id TEXT, task_id TEXT, role_id TEXT NOT NULL, mode TEXT NOT NULL,
+      prompt TEXT NOT NULL, binding_label TEXT NOT NULL, status TEXT NOT NULL,
+      result_summary TEXT, result_content TEXT, council_payload_json TEXT, error TEXT,
+      duration_ms INTEGER, started_at TEXT NOT NULL, finished_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE task_handoffs (
+      id TEXT PRIMARY KEY,
+      domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      origin_session_id TEXT,
+      task_status TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK (outcome IN ('awaiting_action', 'completed', 'failed', 'blocked')),
+      headline TEXT NOT NULL,
+      summary_markdown TEXT NOT NULL,
+      artifacts_json TEXT NOT NULL DEFAULT '[]',
+      follow_up_hint TEXT,
+      summary_source TEXT NOT NULL CHECK (summary_source IN ('llm', 'heuristic')),
+      delivery_state TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_state IN ('pending', 'digested', 'dismissed', 'superseded')),
+      digested_session_id TEXT,
+      digested_message_id TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO task_handoffs (
+      id, domain_id, task_id, task_status, outcome, headline, summary_markdown,
+      artifacts_json, summary_source, delivery_state, duration_ms, created_at, updated_at
+    ) VALUES (
+      'hof_legacy_v6', 'dom_p', 'tsk_v6_1', 'verifying', 'awaiting_action',
+      '是否推送到远端？',
+      '本地 main 含提交 4907745，是否连带推送？\n- [1] (Recommended) 连带推送 main\n- [2] 先展示 diff 摘要再决定',
+      '[]', 'heuristic', 'pending', 1200, '2026-12-24T12:00:00Z', '2026-12-24T12:00:00Z'
+    );
+  `);
+  db.close();
+  return { domainId: 'dom_p', taskId: 'tsk_v6_1' };
+}
+
+describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation & Always-On Session Inbox Composer', () => {
+  it('migrates SQLite v6 -> v12 cleanly, tolerates malformed quick_actions_json, and falls back deterministically for legacy rows', async () => {
     const dir = await makeTempDir('orc-s30-v7-migration-');
     const dbPath = path.join(dir, 'orc.db');
 
-    // Create a DB, then downgrade task_handoffs to exact v6 schema (without quick_actions_json)
-    const store1 = new SqliteStore({ dbPath });
-    const domain = store1.getActiveDomain()!;
-    const task = store1.createTask({
-      domainId: domain.id,
-      domainSlug: domain.slug,
-      title: 'Legacy v6 handoff task',
-      problem: 'Verify v6 -> v7 migration',
-      cwd: dir,
-      tier: 'simple',
-    });
-    store1.updateTask(task.id, { status: 'verifying' });
-    store1.db.exec(`
-      DROP TABLE task_handoffs;
-      DELETE FROM schema_migrations WHERE version = 7;
-      CREATE TABLE task_handoffs (
-        id TEXT PRIMARY KEY,
-        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        origin_session_id TEXT,
-        task_status TEXT NOT NULL,
-        outcome TEXT NOT NULL CHECK (outcome IN ('awaiting_action', 'completed', 'failed', 'blocked')),
-        headline TEXT NOT NULL,
-        summary_markdown TEXT NOT NULL,
-        artifacts_json TEXT NOT NULL DEFAULT '[]',
-        follow_up_hint TEXT,
-        summary_source TEXT NOT NULL CHECK (summary_source IN ('llm', 'heuristic')),
-        delivery_state TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_state IN ('pending', 'digested', 'dismissed', 'superseded')),
-        digested_session_id TEXT,
-        digested_message_id TEXT,
-        duration_ms INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      INSERT INTO task_handoffs (
-        id, domain_id, task_id, task_status, outcome, headline, summary_markdown,
-        artifacts_json, summary_source, delivery_state, duration_ms, created_at, updated_at
-      ) VALUES (
-        'hof_legacy_v6', '${domain.id}', '${task.id}', 'verifying', 'awaiting_action',
-        '是否推送到远端？',
-        '本地 main 含提交 4907745，是否连带推送？\n- [1] (Recommended) 连带推送 main\n- [2] 先展示 diff 摘要再决定',
-        '[]', 'heuristic', 'pending', 1200, '2026-12-24T12:00:00Z', '2026-12-24T12:00:00Z'
-      );
-    `);
-    store1.close();
+    // Seed exact legacy v6 schema (task_handoffs without quick_actions_json)
+    const { domainId, taskId } = seedSyntheticV6Database(dbPath, dir);
 
-    // Reopen -> migration v7 adds quick_actions_json with default '[]'
+    // Reopen -> migrations v7..v12 add quick_actions_json and migrate losslessly into session_handoffs
     const app = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge(() => ({ text: 'ok' })) });
     try {
       expect(app.store.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 
       // Legacy row has empty persisted quickActions -> resolveEffectiveQuickActions derives contextual + base actions
-      const legacy = app.store.getTaskHandoffById('hof_legacy_v6')!;
+      const legacy = app.store.getSessionHandoffById('hof_legacy_v6')!;
       expect(legacy.quickActions).toEqual([]);
+      expect(legacy.workSessionStatus).toBe('waiting');
       const resolved = resolveEffectiveQuickActions(legacy);
       expect(resolved.filter((a) => a.kind === 'reply').map((a) => a.id)).toEqual(['1', '2']);
       expect(resolved[0]!.recommended).toBe(true);
@@ -207,15 +312,15 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
 
       // Corrupt JSON in quick_actions_json never throws and degrades cleanly
       app.store.db
-        .prepare("UPDATE task_handoffs SET quick_actions_json = '{bad json' WHERE id = ?")
+        .prepare("UPDATE session_handoffs SET quick_actions_json = '{bad json' WHERE id = ?")
         .run('hof_legacy_v6');
-      expect(app.store.getTaskHandoffById('hof_legacy_v6')?.quickActions).toEqual([]);
+      expect(app.store.getSessionHandoffById('hof_legacy_v6')?.quickActions).toEqual([]);
 
       // Valid persisted quickActions round-trip cleanly
-      const saved = app.store.createTaskHandoff({
-        domainId: domain.id,
-        taskId: task.id,
-        taskStatus: 'verifying',
+      const saved = app.store.createSessionHandoff({
+        domainId,
+        workSessionId: taskId,
+        workSessionStatus: 'waiting',
         outcome: 'awaiting_action',
         headline: '新简报',
         summaryMarkdown: '**结论**：就绪',
@@ -237,14 +342,14 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     }
   });
 
-  it('extracts contextual [1]/[2] choices accurately without false positives on plain numbered steps and adapts actions by task state', () => {
-    // 1. Real P-2 screenshot reply with [1] (Recommended) and [2]
-    const p2Reply = [
+  it('extracts contextual [1]/[2] choices accurately without false positives on plain numbered steps and adapts actions by work session state', () => {
+    // 1. Real screenshot reply with [1] (Recommended) and [2]
+    const s2Reply = [
       '本地 main 含非本轮提交 4907745，是否连带推送到 origin/main？',
       '- [1] (Recommended) 经 grepom push 连带推送 main 到 origin/main（含 4907745 与 7f55eda）',
       '- [2] 先展示两笔提交的 diff 摘要供复核',
     ].join('\n');
-    const extracted = extractReplyQuickActionsFromText(p2Reply);
+    const extracted = extractReplyQuickActionsFromText(s2Reply);
     expect(extracted).toHaveLength(2);
     expect(extracted[0]).toMatchObject({
       id: '1',
@@ -259,57 +364,57 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     const plainSteps = [
       '本次已完成以下改动：',
       '1. 更新 src/domain/types.ts 类型定义',
-      '2. 添加 SQLite migration v7',
+      '2. 添加 SQLite migration v12',
       '3. 运行全量测试全部通过',
     ].join('\n');
     expect(extractReplyQuickActionsFromText(plainSteps)).toEqual([]);
 
     // 3. State-adaptive baseline actions
     const failedActions = buildQuickActionsForHandoff({
-      taskStatus: 'failed',
+      workSessionStatus: 'failed',
       outcome: 'failed',
     });
     expect(failedActions.map((a) => a.id)).toEqual(['retry', 'open', 'archive', 'ack', 'cancel']);
     expect(failedActions[0]!.recommended).toBe(true);
 
-    const completedActions = buildQuickActionsForHandoff({
-      taskStatus: 'completed',
-      outcome: 'completed',
+    const doneActions = buildQuickActionsForHandoff({
+      workSessionStatus: 'done',
+      outcome: 'done',
     });
-    expect(completedActions.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
-    expect(completedActions[0]!.recommended).toBe(true);
+    expect(doneActions.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
+    expect(doneActions[0]!.recommended).toBe(true);
 
     const cancelledActions = buildQuickActionsForHandoff({
-      taskStatus: 'cancelled',
+      workSessionStatus: 'cancelled',
       outcome: 'awaiting_action',
     });
     expect(cancelledActions.map((a) => a.id)).toEqual(['archive', 'ack', 'open']);
     expect(cancelledActions[0]!.recommended).toBe(true);
 
-    // Non-ended states (paused / blocked / verifying) do NOT show archive chip in Quick Action Bar
+    // Non-ended states (paused / blocked / waiting) do NOT show archive chip in Quick Action Bar
     const pausedActions = buildQuickActionsForHandoff({
-      taskStatus: 'paused',
+      workSessionStatus: 'paused',
       outcome: 'awaiting_action',
     });
     expect(pausedActions.map((a) => a.id)).toEqual(['retry', 'open', 'ack', 'cancel']);
 
     const blockedActions = buildQuickActionsForHandoff({
-      taskStatus: 'blocked',
+      workSessionStatus: 'blocked',
       outcome: 'blocked',
     });
     expect(blockedActions.map((a) => a.id)).toEqual(['retry', 'open', 'ack', 'cancel']);
 
-    const verifyingActions = buildQuickActionsForHandoff({
-      taskStatus: 'verifying',
+    const waitingActions = buildQuickActionsForHandoff({
+      workSessionStatus: 'waiting',
       outcome: 'awaiting_action',
     });
-    expect(verifyingActions.map((a) => a.id)).toEqual(['done', 'open', 'ack', 'cancel']);
+    expect(waitingActions.map((a) => a.id)).toEqual(['done', 'open', 'ack', 'cancel']);
   });
 
-  it('supports Main-Session zero-LLM $do (including autocomplete, single-task shorthand, busy execution) and prevents natural-language miscreation on pending task references', async () => {
+  it('supports Main-Session zero-LLM $do (including autocomplete, single-session shorthand, busy execution) and prevents natural-language miscreation on pending session references', async () => {
     const dir = await makeTempDir('orc-s30-main-do-');
-    const p1Gate = new Deferred<string>();
-    const p1FollowUpPrompts: string[] = [];
+    const s1Gate = new Deferred<string>();
+    const s1FollowUpPrompts: string[] = [];
     const mainTurnCalls: Array<{ input: string; systemPrompt?: string }> = [];
     const busyMainGate = new Deferred<string>();
 
@@ -328,18 +433,18 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           }),
         };
       }
-      if (req.input.includes('以下是后台任务传回主会话的结构化人话简报')) {
+      if (req.input.includes('以下是后台工作会话传回主会话的结构化人话简报')) {
         mainTurnCalls.push({ input: req.input });
-        return { text: '主会话自动总结：P-1 待确认是否推送，可直接 $do P-1 1 或 Ctrl+N 处理。' };
+        return { text: '主会话自动总结：S-1 待确认是否推送，可直接 $do S-1 1 或 Ctrl+N 处理。' };
       }
       if (req.input.includes('HOLD_MAIN_BUSY')) {
         return { text: await busyMainGate.promise };
       }
       if (req.input.includes('准备发布 orc')) {
-        return { text: await p1Gate.promise };
+        return { text: await s1Gate.promise };
       }
       if (req.input.includes('选 1：经 grepom push')) {
-        p1FollowUpPrompts.push(req.input);
+        s1FollowUpPrompts.push(req.input);
         return { text: '已连带推送 main 到 origin/main。' };
       }
       mainTurnCalls.push({
@@ -352,7 +457,6 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -362,10 +466,9 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('准备发布 orc 主分支变更');
+        await ctrl.handleSubmit('$bg 准备发布 orc 主分支变更');
 
-        p1Gate.resolve(
+        s1Gate.resolve(
           [
             '## 本地分支核查与推送建议',
             '',
@@ -375,7 +478,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
             '- [2] 先展示两笔提交的 diff 摘要与变更文件清单供复核后再决定是否推送',
           ].join('\n'),
         );
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => mainTurnCalls.length === 1 && !ctrl.isBusy());
 
         // Auto-summary digest packet carries LLM-distilled structured quickActions & `$do` guidance without calling tools
@@ -384,70 +487,65 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(mainTurnCalls[0]!.input).toContain('[2] 先展示 diff 摘要');
         expect(mainTurnCalls[0]!.input).toContain('禁止调用任何工具');
 
-        // Verify token-boundary matching + anti-miscreation unit guarantees
-        expect(findReferencedTaskCodes('让P-1选1推上去', ['P-1'])).toEqual(['P-1']);
-        expect(findReferencedTaskCodes('检查 HTTP-1 和 P-10 状态', ['P-1'])).toEqual([]);
-        const nlAssessment = assessOrchestratorInput('让 P-1 选 1 推上去', {
-          pendingTaskCodes: ['P-1'],
-        });
-        expect(nlAssessment.shouldDispatchBackground).toBe(false);
-        expect(nlAssessment.classification).toBe('conversation');
+        // Verify token-boundary matching guarantees
+        expect(findReferencedSessionCodes('让S-1选1推上去', ['S-1'])).toEqual(['S-1']);
+        expect(findReferencedSessionCodes('检查 HTTP-1 和 S-10 状态', ['S-1'])).toEqual([]);
 
-        // Natural language referencing already-summarized pending P-1 stays in Main Orchestrator (no spurious P-2!)
-        // AND injects P-1's summary + quickActions into systemPrompt!
+        // Natural language referencing already-summarized pending S-1 stays in Main (no spurious S-2!)
+        // AND injects S-1's summary + quickActions into systemPrompt!
         mainTurnCalls.length = 0;
-        await ctrl.handleSubmit('帮我确认一下 P-1 选 1 有没有风险再推送');
-        expect(app.planner.listTasks('personal').map((t) => t.code)).toEqual(['P-1']);
+        await ctrl.handleSubmit('帮我确认一下 S-1 选 1 有没有风险再推送');
+        expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toEqual(['S-1']);
         expect(mainTurnCalls).toHaveLength(1);
-        expect(mainTurnCalls[0]!.systemPrompt ?? '').toContain('P-1');
+        expect(mainTurnCalls[0]!.systemPrompt ?? '').toContain('S-1');
         expect(mainTurnCalls[0]!.systemPrompt ?? '').toContain('可用快捷处置');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-        // Unrelated chat still does NOT duplicate already-summarized P-1
+        // Unrelated chat still does NOT duplicate already-summarized S-1
         mainTurnCalls.length = 0;
         await ctrl.handleSubmit('聊点别的：今天天气如何？');
         expect(mainTurnCalls).toHaveLength(1);
-        expect(mainTurnCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Task Reports');
+        expect(mainTurnCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Work Session Reports');
 
-        // `$do ` autocomplete lists P-1's quick actions with autoSubmitOnConfirm
+        // `$do ` autocomplete lists S-1's quick actions with autoSubmitOnConfirm
         const ac = new OrcAutocompleteProvider({
           cwd: dir,
-          activeMode: 'orchestrator',
+          activeMode: 'main',
           promptTemplates: [],
           acpCommands: [],
           domainSlugs: ['personal'],
-          taskCodes: ['P-1'],
+          sessionCodes: ['S-1'],
           pendingQuickDispositions: [
             {
-              handoffId: app.handoffs.getLatestForTask('P-1')!.id,
-              taskCode: 'P-1',
-              taskTitle: '准备发布 orc 主分支变更',
-              actions: resolveEffectiveQuickActions(app.handoffs.getLatestForTask('P-1')!),
+              handoffId: app.handoffs.getLatestForSession('S-1')!.id,
+              sessionCode: 'S-1',
+              sessionTitle: '准备发布 orc 主分支变更',
+              actions: resolveEffectiveQuickActions(app.handoffs.getLatestForSession('S-1')!),
             },
           ],
-          subtaskKeys: [],
+          taskKeys: [],
           providerIds: ['openai'],
         });
         const doSuggestions = await ac.getSuggestions(['$do '], 0, 4, {
           signal: new AbortController().signal,
         });
-        expect(doSuggestions?.items.some((i) => i.value === 'P-1 1')).toBe(true);
-        expect(doSuggestions?.items.some((i) => i.value === 'P-1 done')).toBe(true);
+        expect(doSuggestions?.items.some((i) => i.value === 'S-1 1')).toBe(true);
+        expect(doSuggestions?.items.some((i) => i.value === 'S-1 done')).toBe(true);
 
-        // Zero-LLM `$do 1` (single pending task shorthand) immediately dispatches contextual reply #1!
+        // Zero-LLM `$do 1` (single pending session shorthand) immediately dispatches contextual reply #1!
         mainTurnCalls.length = 0;
         await ctrl.handleSubmit('$do 1');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         expect(mainTurnCalls).toHaveLength(0); // ZERO Main LLM calls!
-        expect(p1FollowUpPrompts).toHaveLength(1);
-        expect(p1FollowUpPrompts[0]).toContain('连带推送 main');
+        expect(s1FollowUpPrompts).toHaveLength(1);
+        expect(s1FollowUpPrompts[0]).toContain('连带推送 main');
 
-        // Now P-1 finished turn 2 -> test `$do P-1 done` while Main Session is BUSY!
+        // Now S-1 finished turn 2 -> test `$do S-1 done` while Main Session is BUSY!
         const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
-        await ctrl.handleSubmit('$do P-1 done 已核对推送记录');
-        expect(app.planner.getTask('P-1').status).toBe('completed');
-        expect(app.planner.getTask('P-1').verificationSummary).toContain('已核对推送记录');
+        await ctrl.handleSubmit('$do S-1 done 已核对推送记录');
+        expect(app.workSessions.getWorkSession('S-1').status).toBe('done');
+        expect(app.workSessions.getWorkSession('S-1').verificationSummary).toContain('已核对推送记录');
         expect(ctrl.getPendingHandoffCount()).toBe(0);
 
         busyMainGate.resolve('主会话完成');
@@ -466,18 +564,18 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     delete process.env['NO_COLOR'];
     process.env['TERM'] = 'xterm-256color';
     const dir = await makeTempDir('orc-s30-inbox-composer-');
-    const taskSubdir = path.join(dir, 'subproj');
+    const sessionSubdir = path.join(dir, 'subproj');
     await fs.mkdir(path.join(dir, '.agents', 'skills', 'way2ship'), { recursive: true });
     await fs.writeFile(
       path.join(dir, '.agents', 'skills', 'way2ship', 'SKILL.md'),
       '---\nname: way2ship\ndescription: Ship verified changes\n---\n# way2ship\n',
       'utf8',
     );
-    await fs.mkdir(taskSubdir, { recursive: true });
-    await fs.writeFile(path.join(taskSubdir, 'notes.md'), '# task notes\n', 'utf8');
+    await fs.mkdir(sessionSubdir, { recursive: true });
+    await fs.writeFile(path.join(sessionSubdir, 'notes.md'), '# session notes\n', 'utf8');
 
-    const p2Gate = new Deferred<string>();
-    const p3Gate = new Deferred<string>();
+    const s2Gate = new Deferred<string>();
+    const s3Gate = new Deferred<string>();
     const busyGate = new Deferred<string>();
     const capturedReplies: Array<{ input: string }> = [];
 
@@ -495,10 +593,10 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         };
       }
       if (req.input.includes('任务二检查')) {
-        return { text: await p2Gate.promise };
+        return { text: await s2Gate.promise };
       }
       if (req.input.includes('任务三并发')) {
-        return { text: await p3Gate.promise };
+        return { text: await s3Gate.promise };
       }
       capturedReplies.push({ input: req.input });
       return { text: '收到后续指令并执行完毕。' };
@@ -507,7 +605,6 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(132, 36);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -517,20 +614,19 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       try {
         void ctrl.run();
         await ctrl.refreshWorkspaceAndDiagnostics();
-        await ctrl.handleSubmit('$switch orchestrator');
 
-        // Dispatch P-1 (completes immediately) and P-2 (long output with distinct full reply)
-        await ctrl.handleSubmit('任务一检查发布状态');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        // Dispatch S-1 (completes immediately) and S-2 (long output with distinct full reply)
+        await ctrl.handleSubmit('$bg 任务一检查发布状态');
+        await app.workSessionRunner.waitForSessions(['S-1']);
 
-        await ctrl.handleSubmit('任务二检查磁盘与配置');
-        p2Gate.resolve(
+        await ctrl.handleSubmit('$bg 任务二检查磁盘与配置');
+        s2Gate.resolve(
           [
             '## 详细巡检报告',
             ...Array.from({ length: 30 }, (_, idx) => `- 检查项 ${idx + 1}：路径 \`/srv/item-${idx + 1}\` 正常`),
           ].join('\n'),
         );
-        await app.backgroundTasks.waitForTasks(['P-2']);
+        await app.workSessionRunner.waitForSessions(['S-2']);
         expect(ctrl.getPendingHandoffCount()).toBe(2);
 
         // Open Ctrl+N -> Composer is immediately focused at the bottom!
@@ -539,7 +635,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         const overlay = ctrl.getInboxOverlay()!;
         expect(overlay.getFocusArea()).toBe('composer');
         expect(overlay.getComposerEditor().focused).toBe(true);
-        expect(overlay.getSelectedHandoff()?.taskCode).toBe('P-2');
+        expect(overlay.getSelectedHandoff()?.sessionCode).toBe('S-2');
 
         // 1. Scroll long detail while Composer has focus (even with draft text typed!)
         term.sendInput('先记个草稿');
@@ -552,24 +648,24 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(overlay.getDetailScrollOffset()).toBe(Math.max(0, afterShiftDown - 2));
         expect(overlay.getComposerEditor().getText()).toBe('先记个草稿');
 
-        // 2. Review Focus: background task finishes while typing -> updateData preserves P-2 selection & draft!
-        const p3Handle = app.backgroundTasks.dispatchTaskTurn({
+        // 2. Review Focus: background session finishes while typing -> updateData preserves S-2 selection & draft!
+        const s3Handle = app.workSessionRunner.dispatchTurn({
           domainSlug: 'personal',
           title: '任务三并发完成',
-          problem: '任务三并发',
+          goal: '任务三并发',
           input: '任务三并发',
-          cwd: taskSubdir,
-          tier: 'simple',
+          cwd: sessionSubdir,
+          style: 'sage',
         });
-        p3Gate.resolve('P-3 并发完成，待确认。');
-        await p3Handle.promise;
-        expect(overlay.getSelectedHandoff()?.taskCode).toBe('P-2');
+        s3Gate.resolve('S-3 并发完成，待确认。');
+        await s3Handle.promise;
+        expect(overlay.getSelectedHandoff()?.sessionCode).toBe('S-2');
         expect(overlay.getComposerEditor().getText()).toBe('先记个草稿');
 
         // 3. Ctrl+O cycles 3 views (summary -> full -> context -> summary) right inside the modal!
         term.sendInput('\x0f');
         expect(overlay.getViewMode()).not.toBe('summary');
-        // Cycle until we hit `context` and verify task metadata + transcript appear
+        // Cycle until we hit `context` and verify session metadata + transcript appear
         let sawContext = overlay.getViewMode() === 'context';
         for (let step = 0; step < 3 && !sawContext; step += 1) {
           term.sendInput('\x0f');
@@ -581,13 +677,13 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(ctxPlain).toContain(t('tui.app.ctxHeadingOverview').replace(/^###\s*/u, ''));
         expect(ctxPlain).toContain('任务二检查');
 
-        // 4. Switch tasks via Ctrl+Down to P-1 and back to P-2 -> per-task draft preserved!
-        const initialCode = overlay.getSelectedHandoff()!.taskCode;
+        // 4. Switch sessions via Ctrl+Down to S-1 and back to S-2 -> per-session draft preserved!
+        const initialCode = overlay.getSelectedHandoff()!.sessionCode;
         term.sendInput('\x1b[1;5B'); // Ctrl+Down
-        expect(overlay.getSelectedHandoff()!.taskCode).not.toBe(initialCode);
+        expect(overlay.getSelectedHandoff()!.sessionCode).not.toBe(initialCode);
         expect(overlay.getComposerEditor().getText()).toBe('');
         term.sendInput('\x1b[1;5A'); // Ctrl+Up
-        expect(overlay.getSelectedHandoff()!.taskCode).toBe(initialCode);
+        expect(overlay.getSelectedHandoff()!.sessionCode).toBe(initialCode);
         expect(overlay.getComposerEditor().getText()).toBe('先记个草稿');
 
         // Clear draft via Ctrl+C (keeps modal open)
@@ -605,7 +701,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         term.sendInput('\x03');
 
-        // 6. `$` completion pins task quick actions and runs `$permission auto` inline without closing modal
+        // 6. `$` completion pins session quick actions and runs `$permission auto` inline without closing modal
         term.sendInput('$');
         await waitFor(() => overlay.getComposerEditor().isShowingAutocomplete());
         // Width/height safety across narrow & wide screens WHILE autocomplete popup is open!
@@ -645,13 +741,13 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         expect(stripAnsi(overlay.render(118).join('\n'))).toContain('shell');
 
-        // Switch to P-1 (which has contextual quick actions [1] & [2]) and execute `$1`!
-        while (overlay.getSelectedHandoff()?.taskCode !== 'P-1') {
+        // Switch to S-1 (which has contextual quick actions [1] & [2]) and execute `$1`!
+        while (overlay.getSelectedHandoff()?.sessionCode !== 'S-1') {
           term.sendInput('\x1b[1;5B');
         }
-        const p1Plain = stripAnsi(overlay.render(122).join('\n'));
-        expect(p1Plain).toContain('1:连带推送 main');
-        expect(p1Plain).toContain('2:先展示 diff 摘要');
+        const s1Plain = stripAnsi(overlay.render(122).join('\n'));
+        expect(s1Plain).toContain('1:连带推送 main');
+        expect(s1Plain).toContain('2:先展示 diff 摘要');
 
         // Send `$1` from composer -> dispatches contextual reply #1 WITH attached !!shell output!
         term.sendInput('$1');
@@ -668,15 +764,15 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
               editorText: overlay.getComposerEditor().getText(),
               ac: overlay.getComposerEditor().isShowingAutocomplete(),
               fb: overlay.getFeedback(),
-              sel: overlay.getSelectedHandoff()?.taskCode,
+              sel: overlay.getSelectedHandoff()?.sessionCode,
               focus: overlay.getFocusArea(),
-              pending: app.handoffs.listPending('personal').map((h) => h.taskCode),
+              pending: app.handoffs.listPending('personal').map((h) => h.sessionCode),
             }),
         );
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
 
-        // 8. Switch to P-3 (whose cwd is `subproj/`) and verify `@notes` resolves `notes.md` from task cwd
-        while (overlay.getSelectedHandoff()?.taskCode !== 'P-3') {
+        // 8. Switch to S-3 (whose cwd is `subproj/`) and verify `@notes` resolves `notes.md` from session cwd
+        while (overlay.getSelectedHandoff()?.sessionCode !== 'S-3') {
           term.sendInput('\x1b[1;5B');
         }
         for (const ch of '@not') {
@@ -690,22 +786,22 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         // 9. Empty composer Tab jumps to Action Bar -> Enter/d executes quick disposition
         term.sendInput('\t');
         expect(overlay.getFocusArea()).toBe('actions');
-        const targetCodeBeforeDone = overlay.getSelectedHandoff()!.taskCode;
+        const targetCodeBeforeDone = overlay.getSelectedHandoff()!.sessionCode;
         term.sendInput('d');
-        expect(app.planner.getTask(targetCodeBeforeDone).status).toBe('completed');
+        expect(app.workSessions.getWorkSession(targetCodeBeforeDone).status).toBe('done');
 
-        // 10. Non-blocking multi-session: while Main Session is running, `$open` inside Inbox switches straight into the task without interrupting the running session!
+        // 10. Non-blocking multi-session: while Main Session is running, `$open` inside Inbox switches straight into the work session without interrupting the running session!
         term.sendInput('\x1b'); // Close overlay momentarily to start busy Main turn
         const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const busyOverlay = ctrl.getInboxOverlay()!;
-        const openTargetCode = busyOverlay.getSelectedHandoff()!.taskCode;
+        const openTargetCode = busyOverlay.getSelectedHandoff()!.sessionCode;
         term.sendInput('$open');
         term.sendInput('\r');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
-        expect(ctrl.getActiveTask()?.code).toBe(openTargetCode);
+        expect(ctrl.getActiveWorkSession()?.code).toBe(openTargetCode);
         term.sendInput('\x18'); // Return cleanly to running Main Session
 
         busyGate.resolve('done');
@@ -722,11 +818,11 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     }
   });
 
-  it('preserves contextual quick actions on completed handoffs, extracts inline decision choices without false positives, and recovers persisted completed rows', () => {
-    // 1. buildQuickActionsForHandoff keeps contextual replies even when task/outcome is completed
-    const completedWithFollowUps = buildQuickActionsForHandoff({
-      taskStatus: 'completed',
-      outcome: 'completed',
+  it('preserves contextual quick actions on done handoffs, extracts inline decision choices without false positives, and recovers persisted done rows', () => {
+    // 1. buildQuickActionsForHandoff keeps contextual replies even when session/outcome is done
+    const doneWithFollowUps = buildQuickActionsForHandoff({
+      workSessionStatus: 'done',
+      outcome: 'done',
       contextualReplies: [
         {
           id: '1',
@@ -743,50 +839,50 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         },
       ],
     });
-    expect(completedWithFollowUps.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open']);
-    expect(completedWithFollowUps[0]!.recommended).toBe(true);
-    expect(completedWithFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
+    expect(doneWithFollowUps.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open']);
+    expect(doneWithFollowUps[0]!.recommended).toBe(true);
+    expect(doneWithFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
     // When contextualReplies exist without explicit recommended flag, ack still must not steal default focus
-    const completedUnstarredFollowUps = buildQuickActionsForHandoff({
-      taskStatus: 'completed',
-      outcome: 'completed',
+    const doneUnstarredFollowUps = buildQuickActionsForHandoff({
+      workSessionStatus: 'done',
+      outcome: 'done',
       contextualReplies: [
         { id: '1', label: '清理第 1 组 8 项', kind: 'reply', prompt: '清理第 1 组 8 项' },
         { id: '2', label: '仅删空壳目录', kind: 'reply', prompt: '仅删空壳目录' },
       ],
     });
-    expect(completedUnstarredFollowUps.map((a) => a.id)).toEqual([
+    expect(doneUnstarredFollowUps.map((a) => a.id)).toEqual([
       '1',
       '2',
       'ack',
       'archive',
       'open',
     ]);
-    expect(completedUnstarredFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
+    expect(doneUnstarredFollowUps.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
-    // Completed with no contextual replies retains [ack(recommended), archive, open] baseline
-    const completedPlain = buildQuickActionsForHandoff({
-      taskStatus: 'completed',
-      outcome: 'completed',
+    // Done with no contextual replies retains [ack(recommended), archive, open] baseline
+    const donePlain = buildQuickActionsForHandoff({
+      workSessionStatus: 'done',
+      outcome: 'done',
       contextualReplies: [],
     });
-    expect(completedPlain.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
-    expect(completedPlain[0]!.recommended).toBe(true);
+    expect(donePlain.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
+    expect(donePlain[0]!.recommended).toBe(true);
 
     // 2. Inline numbered choices inside `需关注与下一步`
-    const p1NextStep =
+    const s1NextStep =
       '有两项待你拍板：1) 是否现在就批量清理「已合入且干净」的分支与空壳目录（需指定范围）；2) 是否先联网 fetch 刷新远端同步状态。另外 2 条未合入远端分支（app-media 的 fix/card-padding、cfg-cli 的 feat/owned-mode-upstream）需确认是合入还是废弃；5 个异常仓的未提交改动需确认取舍。';
-    const p1Inline = extractReplyQuickActionsFromText(p1NextStep);
-    expect(p1Inline).toHaveLength(2);
-    expect(p1Inline[0]).toMatchObject({ id: '1', kind: 'reply' });
-    expect(p1Inline[0]!.label).toContain('批量清理');
-    expect(p1Inline[0]!.label).not.toMatch(/^是否/u);
-    expect(p1Inline[0]!.prompt).toContain('批量清理');
-    expect(p1Inline[1]).toMatchObject({ id: '2', kind: 'reply' });
-    expect(p1Inline[1]!.label).toContain('fetch');
-    expect(p1Inline[1]!.prompt).toContain('fetch');
-    expect(p1Inline[1]!.prompt).not.toContain('另外 2 条未合入远端分支');
+    const s1Inline = extractReplyQuickActionsFromText(s1NextStep);
+    expect(s1Inline).toHaveLength(2);
+    expect(s1Inline[0]).toMatchObject({ id: '1', kind: 'reply' });
+    expect(s1Inline[0]!.label).toContain('批量清理');
+    expect(s1Inline[0]!.label).not.toMatch(/^是否/u);
+    expect(s1Inline[0]!.prompt).toContain('批量清理');
+    expect(s1Inline[1]).toMatchObject({ id: '2', kind: 'reply' });
+    expect(s1Inline[1]!.label).toContain('fetch');
+    expect(s1Inline[1]!.prompt).toContain('fetch');
+    expect(s1Inline[1]!.prompt).not.toContain('另外 2 条未合入远端分支');
 
     // Parenthesized inline choices `(1) ...；(2) ...`
     const parenInline = extractReplyQuickActionsFromText(
@@ -796,7 +892,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     expect(parenInline[0]!.label).toContain('清理第 1 组');
     expect(parenInline[1]!.label).toContain('连同清理');
 
-    // 3. Review Focus: false-positive guards (declarative steps, decimal versions, parenthetical ahead counts, P-3 no-action report)
+    // 3. Review Focus: false-positive guards (declarative steps, decimal versions, parenthetical ahead counts, no-action report)
     expect(
       extractReplyQuickActionsFromText('已完成两项修复：1) 修复了登录超时；2) 补充了单测。'),
     ).toEqual([]);
@@ -811,64 +907,64 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         ].join('\n'),
       ),
     ).toEqual([]);
-    const p3NoAction =
+    const s3NoAction =
       '当前无需处置；若要彻底消除公网 22 端口的扫描噪声，可考虑将 SSH 迁移至内网隧道或改用非标端口（需你决定是否推进）。';
-    expect(extractReplyQuickActionsFromText(p3NoAction)).toEqual([]);
+    expect(extractReplyQuickActionsFromText(s3NoAction)).toEqual([]);
 
-    // 4. resolveEffectiveQuickActions recovers already-persisted completed handoffs (like live P-1) without affecting P-3
-    const persistedP1Like = {
-      id: 'hof_p1_persisted',
+    // 4. resolveEffectiveQuickActions recovers already-persisted done handoffs (like live S-1) without affecting S-3
+    const persistedS1Like: SessionHandoffView = {
+      id: 'hof_s1_persisted',
       domainId: 'dom_1',
-      taskId: 'tsk_1',
-      taskCode: 'P-1',
-      taskTitle: '梳理 repos 代码仓库分支',
-      taskStatus: 'completed' as const,
-      currentTaskStatus: 'completed' as const,
-      outcome: 'completed' as const,
+      workSessionId: 'wses_1',
+      sessionCode: 'S-1',
+      sessionTitle: '梳理 repos 代码仓库分支',
+      workSessionStatus: 'done',
+      currentSessionStatus: 'done',
+      outcome: 'done',
       headline: '已完成 121 个仓库分支盘点',
-      summaryMarkdown: `**结论**：扫描 121 个仓库。\n\n**需关注与下一步**：${p1NextStep}`,
+      summaryMarkdown: `**结论**：扫描 121 个仓库。\n\n**需关注与下一步**：${s1NextStep}`,
       artifacts: [],
-      followUpHint: p1NextStep,
+      followUpHint: s1NextStep,
       quickActions: [
-        { id: 'ack', label: '标已读', kind: 'dismiss' as const, recommended: true },
-        { id: 'open', label: '进任务', kind: 'inspect' as const },
+        { id: 'ack', label: '标已读', kind: 'dismiss', recommended: true },
+        { id: 'open', label: '进会话', kind: 'inspect' },
       ],
-      summarySource: 'llm' as const,
-      deliveryState: 'pending' as const,
+      summarySource: 'llm',
+      deliveryState: 'pending',
       durationMs: 85_000,
       createdAt: '2026-12-24T16:51:32.669Z',
       updatedAt: '2026-12-24T16:51:32.669Z',
     };
-    const recoveredP1 = resolveEffectiveQuickActions(persistedP1Like);
-    expect(recoveredP1.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open']);
-    expect(recoveredP1.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
+    const recoveredS1 = resolveEffectiveQuickActions(persistedS1Like);
+    expect(recoveredS1.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open']);
+    expect(recoveredS1.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
 
-    const persistedP3Like = {
-      ...persistedP1Like,
-      id: 'hof_p3_persisted',
-      taskCode: 'P-3',
-      taskTitle: '看下 edge-host 被爆破情况',
-      summaryMarkdown: `**结论**：零异常登录。\n\n**需关注与下一步**：${p3NoAction}`,
-      followUpHint: p3NoAction,
+    const persistedS3Like: SessionHandoffView = {
+      ...persistedS1Like,
+      id: 'hof_s3_persisted',
+      sessionCode: 'S-3',
+      sessionTitle: '看下 edge-host 被爆破情况',
+      summaryMarkdown: `**结论**：零异常登录。\n\n**需关注与下一步**：${s3NoAction}`,
+      followUpHint: s3NoAction,
     };
-    const resolvedP3 = resolveEffectiveQuickActions(persistedP3Like);
-    expect(resolvedP3.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
-    expect(resolvedP3[0]!.recommended).toBe(true);
+    const resolvedS3 = resolveEffectiveQuickActions(persistedS3Like);
+    expect(resolvedS3.map((a) => a.id)).toEqual(['ack', 'archive', 'open']);
+    expect(resolvedS3[0]!.recommended).toBe(true);
 
     // Legacy persisted failed handoff without `archive` also gets upgraded transparently while preserving replies
-    const persistedFailed = {
-      ...persistedP3Like,
+    const persistedFailed: SessionHandoffView = {
+      ...persistedS3Like,
       id: 'hof_failed_persisted',
-      taskCode: 'P-4',
-      taskStatus: 'failed' as const,
-      currentTaskStatus: 'failed' as const,
-      outcome: 'failed' as const,
+      sessionCode: 'S-4',
+      workSessionStatus: 'failed',
+      currentSessionStatus: 'failed',
+      outcome: 'failed',
       quickActions: [
-        { id: '1', label: '切换镜像重试', kind: 'reply' as const, prompt: '切换镜像重试' },
-        { id: 'retry', label: '重试续跑', kind: 'resume' as const },
-        { id: 'open', label: '进任务', kind: 'inspect' as const },
-        { id: 'ack', label: '标已读', kind: 'dismiss' as const },
-        { id: 'cancel', label: '取消', kind: 'cancel' as const },
+        { id: '1', label: '切换镜像重试', kind: 'reply', prompt: '切换镜像重试' },
+        { id: 'retry', label: '重试续跑', kind: 'resume' },
+        { id: 'open', label: '进会话', kind: 'inspect' },
+        { id: 'ack', label: '标已读', kind: 'dismiss' },
+        { id: 'cancel', label: '取消', kind: 'cancel' },
       ],
     };
     expect(resolveEffectiveQuickActions(persistedFailed).map((a) => a.id)).toEqual([
@@ -880,19 +976,19 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       'cancel',
     ]);
 
-    // Persisted handoff whose task was later cancelled upgrades to [archive(recommended), ack, open]
-    const persistedCancelled = {
-      ...persistedP3Like,
+    // Persisted handoff whose session was later cancelled upgrades to [archive(recommended), ack, open]
+    const persistedCancelled: SessionHandoffView = {
+      ...persistedS3Like,
       id: 'hof_cancelled_persisted',
-      taskCode: 'P-5',
-      taskStatus: 'verifying' as const,
-      currentTaskStatus: 'cancelled' as const,
-      outcome: 'awaiting_action' as const,
+      sessionCode: 'S-5',
+      workSessionStatus: 'waiting',
+      currentSessionStatus: 'cancelled',
+      outcome: 'awaiting_action',
       quickActions: [
-        { id: 'done', label: '验收完成', kind: 'complete' as const },
-        { id: 'open', label: '进任务', kind: 'inspect' as const },
-        { id: 'ack', label: '标已读', kind: 'dismiss' as const },
-        { id: 'cancel', label: '取消', kind: 'cancel' as const },
+        { id: 'done', label: '验收完成', kind: 'complete' },
+        { id: 'open', label: '进会话', kind: 'inspect' },
+        { id: 'ack', label: '标已读', kind: 'dismiss' },
+        { id: 'cancel', label: '取消', kind: 'cancel' },
       ],
     };
     const resolvedCancelled = resolveEffectiveQuickActions(persistedCancelled);
@@ -900,7 +996,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     expect(resolvedCancelled[0]!.recommended).toBe(true);
   });
 
-  it('keeps LLM-distilled and nextStep-fallback quick actions on completed tasks and reopens completed tasks when triggered from Task Inbox or $do', async () => {
+  it('keeps LLM-distilled and nextStep-fallback quick actions on done sessions and reopens done sessions when triggered from Session Inbox or $do', async () => {
     const dir = await makeTempDir('orc-s30-completed-quick-actions-');
     const summarizerPrompts: string[] = [];
     const followUpCalls: Array<{ input: string; sessionId: string }> = [];
@@ -956,17 +1052,17 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         };
       }
 
-      if (req.input.includes('以下是后台任务传回主会话的结构化人话简报')) {
+      if (req.input.includes('以下是后台工作会话传回主会话的结构化人话简报')) {
         mainSummaryCalls.push(req.input);
         return { text: '主会话自动总结完毕。' };
       }
 
       if (req.input.includes('梳理 repos 代码仓库分支')) {
-        // Simulate background agent calling `orch_complete_task` before returning its audit reply
-        appRef!.planner.completeTask('P-1', {
+        // Simulate background agent calling `session_complete` before returning its audit reply
+        appRef!.workSessions.completeWorkSession('S-1', {
           verificationSummary: '扫描 121 个 Git 仓库完成',
           reason: 'Completed read-only branch audit',
-          actor: 'orchestrator',
+          actor: 'agent',
         });
         return {
           text: [
@@ -979,10 +1075,10 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       }
 
       if (req.input.includes('看下哪些 worktree 已经合入可删除了')) {
-        appRef!.planner.completeTask('P-2', {
+        appRef!.workSessions.completeWorkSession('S-2', {
           verificationSummary: '扫描 17 个 worktree 完成',
           reason: 'Completed read-only worktree audit',
-          actor: 'orchestrator',
+          actor: 'agent',
         });
         return {
           text: [
@@ -1002,7 +1098,6 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     appRef = app;
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(140, 38);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -1012,19 +1107,18 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
 
-        // 1. Dispatch P-1 (completes itself as `completed`, LLM returns structured quickActions)
-        await ctrl.handleSubmit('梳理 repos 代码仓库分支');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        // 1. Dispatch S-1 (completes itself as `done`, LLM returns structured quickActions)
+        await ctrl.handleSubmit('$bg 梳理 repos 代码仓库分支');
+        await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => mainSummaryCalls.length === 1 && !ctrl.isBusy());
 
-        expect(summarizerPrompts[0]).toContain('completed');
-        const p1Task = app.planner.getTask('P-1');
-        expect(p1Task.status).toBe('completed');
-        const p1Handoff = app.handoffs.getLatestForTask('P-1')!;
-        expect(p1Handoff.outcome).toBe('completed');
-        expect(p1Handoff.quickActions.map((a) => a.id)).toEqual([
+        expect(summarizerPrompts[0]).toContain('done');
+        const s1Session = app.workSessions.getWorkSession('S-1');
+        expect(s1Session.status).toBe('done');
+        const s1Handoff = app.handoffs.getLatestForSession('S-1')!;
+        expect(s1Handoff.outcome).toBe('done');
+        expect((s1Handoff.quickActions ?? []).map((a) => a.id)).toEqual([
           '1',
           '2',
           'ack',
@@ -1034,7 +1128,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(mainSummaryCalls[0]).toContain('[1] 批量清理已合入分支');
         expect(mainSummaryCalls[0]).toContain('[2] 联网 fetch 刷新远端');
 
-        // Open Ctrl+N Task Inbox -> quick action bar shows contextual options & Shift+Tab focuses option 1
+        // Open Ctrl+N Session Inbox -> quick action bar shows contextual options & Shift+Tab focuses option 1
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
@@ -1045,29 +1139,29 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(overlay.getFocusArea()).toBe('actions');
         expect(overlay.getSelectedActionIndex()).toBe(0);
 
-        // Press `1` on Action Bar -> automatically reopens completed P-1 (`completed -> running`) and executes in original session!
+        // Press `1` on Action Bar -> automatically reopens done S-1 (`done -> active`) and executes in original transcript session!
         term.sendInput('1');
         await waitFor(() => followUpCalls.length === 1);
-        await app.backgroundTasks.waitForTasks(['P-1']);
-        expect(followUpCalls[0]!.sessionId).toBe(p1Task.orchestratorSessionId);
+        await app.workSessionRunner.waitForSessions(['S-1']);
+        expect(followUpCalls[0]!.sessionId).toBe(s1Session.transcriptSessionId);
         expect(followUpCalls[0]!.input).toContain('批量清理');
-        const p1Transitions = app.store.listTaskTransitions(p1Task.id);
+        const s1Transitions = app.store.listWorkSessionTransitions(s1Session.id);
         expect(
-          p1Transitions.some((tr) => tr.fromStatus === 'completed' && tr.toStatus === 'running'),
+          s1Transitions.some((tr) => tr.fromStatus === 'done' && tr.toStatus === 'active'),
         ).toBe(true);
 
-        // Close overlay and dismiss P-1's second handoff so we test P-2 via `$do`
+        // Close overlay and dismiss S-1's second handoff so we test S-2 via `$do`
         if (ctrl.isInboxOverlayOpen()) term.sendInput('\x1b');
-        app.handoffs.dismissForTask(p1Task.id);
+        app.handoffs.dismissForSession(s1Session.id);
 
-        // 2. Dispatch P-2 (completes itself as `completed`, LLM returns quickActions: [] with inline nextStep choices)
-        await ctrl.handleSubmit('看下哪些 worktree 已经合入可删除了');
-        await app.backgroundTasks.waitForTasks(['P-2']);
-        const p2Task = app.planner.getTask('P-2');
-        expect(p2Task.status).toBe('completed');
-        const p2Handoff = app.handoffs.getLatestForTask('P-2')!;
-        expect(p2Handoff.outcome).toBe('completed');
-        expect(p2Handoff.quickActions.map((a) => a.id)).toEqual([
+        // 2. Dispatch S-2 (completes itself as `done`, LLM returns quickActions: [] with inline nextStep choices)
+        await ctrl.handleSubmit('$bg 看下哪些 worktree 已经合入可删除了');
+        await app.workSessionRunner.waitForSessions(['S-2']);
+        const s2Session = app.workSessions.getWorkSession('S-2');
+        expect(s2Session.status).toBe('done');
+        const s2Handoff = app.handoffs.getLatestForSession('S-2')!;
+        expect(s2Handoff.outcome).toBe('done');
+        expect((s2Handoff.quickActions ?? []).map((a) => a.id)).toEqual([
           '1',
           '2',
           'ack',
@@ -1075,17 +1169,17 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           'open',
         ]);
 
-        // Trigger `$do P-2 2` with ZERO Main LLM calls -> reopens completed P-2 and runs option 2
+        // Trigger `$do S-2 2` with ZERO Main LLM calls -> reopens done S-2 and runs option 2
         const summaryCallsBeforeDo = mainSummaryCalls.length;
-        await ctrl.handleSubmit('$do P-2 2');
+        await ctrl.handleSubmit('$do S-2 2');
         await waitFor(() => followUpCalls.length === 2);
-        await app.backgroundTasks.waitForTasks(['P-2']);
+        await app.workSessionRunner.waitForSessions(['S-2']);
         expect(mainSummaryCalls.length).toBe(summaryCallsBeforeDo);
-        expect(followUpCalls[1]!.sessionId).toBe(p2Task.orchestratorSessionId);
+        expect(followUpCalls[1]!.sessionId).toBe(s2Session.transcriptSessionId);
         expect(followUpCalls[1]!.input).toContain('连同清理对应的 5 个已合入本地分支');
-        const p2Transitions = app.store.listTaskTransitions(p2Task.id);
+        const s2Transitions = app.store.listWorkSessionTransitions(s2Session.id);
         expect(
-          p2Transitions.some((tr) => tr.fromStatus === 'completed' && tr.toStatus === 'running'),
+          s2Transitions.some((tr) => tr.fromStatus === 'done' && tr.toStatus === 'active'),
         ).toBe(true);
       } finally {
         ctrl.stop();
@@ -1095,7 +1189,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     }
   });
 
-  it('provides archive quick disposition on completed and ended tasks across Inbox Action Bar (a / Enter), $ autocomplete, and Main Session $do', async () => {
+  it('provides archive quick disposition on done and ended work sessions across Inbox Action Bar (a / Enter), $ autocomplete, and Main Session $do', async () => {
     const dir = await makeTempDir('orc-s30-archive-quick-action-');
     const busyGate = new Deferred<string>();
     const mainTurnCalls: string[] = [];
@@ -1113,70 +1207,67 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       seedProvider(app);
       const domain = app.domains.resolve('personal');
 
-      // P-1: completed task
-      const t1 = app.planner.createTask({
+      // S-1: done session
+      const s1 = app.workSessions.createWorkSession({
         title: '巡检数据库备份',
-        problem: 'Check DB backup',
-        tier: 'simple',
+        goal: 'Check DB backup',
+        style: 'sage',
       });
-      app.planner.transitionTask(t1.id, 'running', { actor: 'system' });
-      app.planner.completeTask(t1.id, {
+      app.workSessions.completeWorkSession(s1.id, {
         verificationSummary: '备份校验通过',
-        actor: 'orchestrator',
+        actor: 'agent',
       });
-      app.store.createTaskHandoff({
+      app.store.createSessionHandoff({
         domainId: domain.id,
-        taskId: t1.id,
-        taskStatus: 'completed',
-        outcome: 'completed',
+        workSessionId: s1.id,
+        workSessionStatus: 'done',
+        outcome: 'done',
         headline: '数据库备份校验通过',
         summaryMarkdown: '**结论**：所有数据库备份均正常。',
         quickActions: buildQuickActionsForHandoff({
-          taskStatus: 'completed',
-          outcome: 'completed',
+          workSessionStatus: 'done',
+          outcome: 'done',
         }),
         summarySource: 'heuristic',
       });
 
-      // P-2: failed task
-      const t2 = app.planner.createTask({
+      // S-2: failed session
+      const s2 = app.workSessions.createWorkSession({
         title: '构建远端镜像',
-        problem: 'Build remote image',
-        tier: 'simple',
+        goal: 'Build remote image',
+        style: 'sage',
       });
-      app.planner.transitionTask(t2.id, 'running', { actor: 'system' });
-      app.planner.transitionTask(t2.id, 'failed', { reason: 'Registry timeout', actor: 'system' });
-      app.store.createTaskHandoff({
+      app.workSessions.transitionWorkSession(s2.id, 'failed', { reason: 'Registry timeout', actor: 'system' });
+      app.store.createSessionHandoff({
         domainId: domain.id,
-        taskId: t2.id,
-        taskStatus: 'failed',
+        workSessionId: s2.id,
+        workSessionStatus: 'failed',
         outcome: 'failed',
         headline: '构建远端镜像失败',
         summaryMarkdown: '**结论**：Registry 超时。',
         quickActions: buildQuickActionsForHandoff({
-          taskStatus: 'failed',
+          workSessionStatus: 'failed',
           outcome: 'failed',
         }),
         summarySource: 'heuristic',
       });
 
-      // P-3: verifying (in-progress / non-ended) task -> should NOT have `archive` chip
-      const t3 = app.planner.createTask({
+      // S-3: waiting (in-progress / non-ended) session -> should NOT have `archive` chip
+      const s3 = app.workSessions.createWorkSession({
         title: '重构路由中间件',
-        problem: 'Refactor router middleware',
-        tier: 'simple',
+        goal: 'Refactor router middleware',
+        style: 'sage',
       });
-      app.planner.transitionTask(t3.id, 'running', { actor: 'system' });
-      app.planner.transitionTask(t3.id, 'verifying', { actor: 'auto_tracker' });
-      app.store.createTaskHandoff({
+      app.workSessions.transitionWorkSession(s3.id, 'waiting', { actor: 'main_guard' });
+      app.store.createSessionHandoff({
         domainId: domain.id,
-        taskId: t3.id,
-        taskStatus: 'verifying',
+        workSessionId: s3.id,
+        workSessionStatus: 'waiting',
         outcome: 'awaiting_action',
         headline: '本轮修改待验收',
         summaryMarkdown: '**结论**：已完成初版改动，待确认。',
         quickActions: buildQuickActionsForHandoff({
-          taskStatus: 'verifying',
+          workSessionStatus: 'waiting',
           outcome: 'awaiting_action',
         }),
         summarySource: 'heuristic',
@@ -1190,28 +1281,27 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
 
-        // Open Ctrl+N Task Inbox
+        // Open Ctrl+N Session Inbox
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const inbox = ctrl.getInboxOverlay()!;
 
-        // Navigate to P-3 (verifying): confirm `a:归档` chip is NOT rendered and pressing `a` in Action Bar does not archive it
-        while (inbox.getSelectedHandoff()?.taskCode !== t3.code) {
+        // Navigate to S-3 (waiting): confirm `a:归档` chip is NOT rendered and pressing `a` in Action Bar does not archive it
+        while (inbox.getSelectedHandoff()?.sessionCode !== s3.code) {
           term.sendInput('\x1b[1;5B');
         }
-        const p3Plain = stripAnsi(inbox.render(120).join('\n'));
-        expect(p3Plain).not.toContain('a:归档');
+        const s3Plain = stripAnsi(inbox.render(120).join('\n'));
+        expect(s3Plain).not.toContain('a:归档');
         term.sendInput('\x1b[Z'); // Shift+Tab -> Action Bar
         expect(inbox.getFocusArea()).toBe('actions');
         term.sendInput('a');
-        expect(app.store.getTaskById(t3.id)?.archivedAt).toBeUndefined();
+        expect(app.store.getWorkSessionById(s3.id)?.archivedAt).toBeUndefined();
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         term.sendInput('\x1b[Z'); // Back to composer
 
-        // Navigate to P-1 (completed): confirm `a:归档` chip is visible and layout is width-safe at 72/120 cols
-        while (inbox.getSelectedHandoff()?.taskCode !== t1.code) {
+        // Navigate to S-1 (done): confirm `a:归档` chip is visible and layout is width-safe at 72/120 cols
+        while (inbox.getSelectedHandoff()?.sessionCode !== s1.code) {
           term.sendInput('\x1b[1;5B');
         }
         for (const width of [72, 120]) {
@@ -1222,7 +1312,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           expect(stripAnsi(lines.join('\n'))).toContain('a:归档');
         }
 
-        // Typing `$` pins `archive` quick disposition at the top of autocomplete for completed P-1
+        // Typing `$` pins `archive` quick disposition at the top of autocomplete for done S-1
         term.sendInput('$');
         await waitFor(() => inbox.getComposerEditor().isShowingAutocomplete());
         const acPlain = stripAnsi(inbox.render(120).join('\n'));
@@ -1231,28 +1321,28 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         term.sendInput('\x1b');
         term.sendInput('\x03');
 
-        // Shift+Tab -> Action Bar -> press `a` archives P-1 directly, keeps Inbox open on remaining tasks, and shows inline ok feedback!
+        // Shift+Tab -> Action Bar -> press `a` archives S-1 directly, keeps Inbox open on remaining sessions, and shows inline ok feedback!
         term.sendInput('\x1b[Z');
         expect(inbox.getFocusArea()).toBe('actions');
         expect(stripAnsi(inbox.render(120).join('\n'))).toContain('m/a/v');
         term.sendInput('a');
-        expect(app.store.getTaskById(t1.id)?.archivedAt).toBeDefined();
-        expect(app.planner.getTask(t1.id).status).toBe('completed');
+        expect(app.store.getWorkSessionById(s1.id)?.archivedAt).toBeDefined();
+        expect(app.workSessions.getWorkSession(s1.id).status).toBe('done');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         expect(inbox.getFeedback()?.level).toBe('ok');
-        expect(inbox.getFeedback()?.message).toContain(`已归档 ${t1.code}`);
+        expect(inbox.getFeedback()?.message).toContain(`已归档 ${s1.code}`);
 
-        // Close Inbox and verify Main Session `$do P-2 a` archives failed P-2 with ZERO Main LLM calls even while busy!
+        // Close Inbox and verify Main Session `$do S-2 a` archives failed S-2 with ZERO Main LLM calls even while busy!
         term.sendInput('\x1b');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
         const callsBefore = mainTurnCalls.length;
         const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
-        await ctrl.handleSubmit(`$do ${t2.code} a 暂时搁置`);
+        await ctrl.handleSubmit(`$do ${s2.code} a 暂时搁置`);
         expect(mainTurnCalls.length).toBe(callsBefore);
-        expect(app.store.getTaskById(t2.id)?.archivedAt).toBeDefined();
-        expect(app.planner.getTask(t2.id).status).toBe('failed');
-        expect(app.handoffs.listPending('personal').map((h) => h.taskCode)).toEqual([t3.code]);
+        expect(app.store.getWorkSessionById(s2.id)?.archivedAt).toBeDefined();
+        expect(app.workSessions.getWorkSession(s2.id).status).toBe('failed');
+        expect(app.handoffs.listPending('personal').map((h) => h.sessionCode)).toEqual([s3.code]);
 
         busyGate.resolve('main done');
         await busyPromise;

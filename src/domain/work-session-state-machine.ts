@@ -1,0 +1,448 @@
+export const SESSION_STYLES = ['sage', 'orchestrator'] as const;
+export type SessionStyle = (typeof SESSION_STYLES)[number];
+
+export const WORK_SESSION_PRESETS = ['ship', 'shape', 'fix', 'epic', 'research'] as const;
+export type WorkSessionPreset = (typeof WORK_SESSION_PRESETS)[number];
+
+export const WORK_SESSION_PHASE_GATES = ['none', 'plan_approval', 'readonly_only'] as const;
+export type WorkSessionPhaseGate = (typeof WORK_SESSION_PHASE_GATES)[number];
+
+export const WORK_SESSION_VERIFICATION_MODES = ['quick', 'strict'] as const;
+export type WorkSessionVerificationMode = (typeof WORK_SESSION_VERIFICATION_MODES)[number];
+
+export const WORK_SESSION_STATUSES = [
+  'active',
+  'waiting',
+  'paused',
+  'blocked',
+  'done',
+  'failed',
+  'cancelled',
+] as const;
+export type WorkSessionStatus = (typeof WORK_SESSION_STATUSES)[number];
+
+export type WorkSessionTransitionActor = 'user' | 'agent' | 'main_guard' | 'system';
+
+export interface WorkSessionPolicy {
+  readonly style: SessionStyle;
+  readonly preset?: WorkSessionPreset;
+  readonly phaseGate: WorkSessionPhaseGate;
+  readonly verificationMode: WorkSessionVerificationMode;
+  readonly noWorktree?: boolean;
+}
+
+export interface WorkSessionPolicyPatch {
+  readonly style?: SessionStyle;
+  readonly preset?: WorkSessionPreset | null;
+  readonly phaseGate?: WorkSessionPhaseGate;
+  readonly verificationMode?: WorkSessionVerificationMode;
+  readonly noWorktree?: boolean;
+}
+
+export interface WorkSessionTransitionRecord {
+  readonly id: number;
+  readonly workSessionId: string;
+  readonly fromStatus: WorkSessionStatus;
+  readonly toStatus: WorkSessionStatus;
+  readonly reason?: string;
+  readonly actor: WorkSessionTransitionActor;
+  readonly createdAt: string;
+}
+
+export const DEFAULT_SESSION_STYLE: SessionStyle = 'sage';
+
+export const DEFAULT_WORK_SESSION_POLICY: WorkSessionPolicy = {
+  style: DEFAULT_SESSION_STYLE,
+  phaseGate: 'none',
+  verificationMode: 'quick',
+};
+
+export function isSessionStyle(value: unknown): value is SessionStyle {
+  return typeof value === 'string' && (SESSION_STYLES as readonly string[]).includes(value);
+}
+
+export function normalizeSessionStyle(raw: unknown): SessionStyle | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === '智者') return 'sage';
+  if (cleaned === 'orch' || cleaned === '编排') return 'orchestrator';
+  return isSessionStyle(cleaned) ? cleaned : undefined;
+}
+
+export function parseSessionStyleStrict(raw: string): SessionStyle {
+  const normalized = normalizeSessionStyle(raw);
+  if (!normalized) {
+    throw new Error(
+      `Invalid session style '${raw}'. Expected one of: ${SESSION_STYLES.join(', ')}.`,
+    );
+  }
+  return normalized;
+}
+
+export function isWorkSessionPreset(value: unknown): value is WorkSessionPreset {
+  return typeof value === 'string' && (WORK_SESSION_PRESETS as readonly string[]).includes(value);
+}
+
+export function parseWorkSessionPresetStrict(raw: string): WorkSessionPreset {
+  const cleaned = raw.trim().toLowerCase();
+  if (!isWorkSessionPreset(cleaned)) {
+    throw new Error(
+      `Invalid session preset '${raw}'. Expected one of: ${WORK_SESSION_PRESETS.join(', ')}.`,
+    );
+  }
+  return cleaned;
+}
+
+export function isWorkSessionPhaseGate(value: unknown): value is WorkSessionPhaseGate {
+  return (
+    typeof value === 'string' && (WORK_SESSION_PHASE_GATES as readonly string[]).includes(value)
+  );
+}
+
+export function parseWorkSessionPhaseGateStrict(raw: string): WorkSessionPhaseGate {
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === 'off' || cleaned === 'clear') return 'none';
+  if (!isWorkSessionPhaseGate(cleaned)) {
+    throw new Error(
+      `Invalid phaseGate '${raw}'. Expected one of: ${WORK_SESSION_PHASE_GATES.join(', ')}.`,
+    );
+  }
+  return cleaned;
+}
+
+export function isWorkSessionVerificationMode(
+  value: unknown,
+): value is WorkSessionVerificationMode {
+  return (
+    typeof value === 'string' &&
+    (WORK_SESSION_VERIFICATION_MODES as readonly string[]).includes(value)
+  );
+}
+
+export function parseWorkSessionVerificationModeStrict(
+  raw: string,
+): WorkSessionVerificationMode {
+  const cleaned = raw.trim().toLowerCase();
+  if (!isWorkSessionVerificationMode(cleaned)) {
+    throw new Error(
+      `Invalid verificationMode '${raw}'. Expected one of: ${WORK_SESSION_VERIFICATION_MODES.join(', ')}.`,
+    );
+  }
+  return cleaned;
+}
+
+export function isWorkSessionStatus(value: unknown): value is WorkSessionStatus {
+  return typeof value === 'string' && (WORK_SESSION_STATUSES as readonly string[]).includes(value);
+}
+
+export function mapLegacyTaskStatusToWorkSessionStatus(raw: unknown): WorkSessionStatus {
+  if (typeof raw !== 'string') return 'active';
+  const cleaned = raw.trim().toLowerCase();
+  if (isWorkSessionStatus(cleaned)) return cleaned;
+  switch (cleaned) {
+    case 'draft':
+    case 'intent':
+    case 'exploring':
+    case 'planning':
+    case 'approved':
+    case 'splitting':
+    case 'running':
+    case 'executing':
+      return 'active';
+    case 'plan_ready':
+    case 'plan_review':
+    case 'verifying':
+      return 'waiting';
+    case 'completed':
+      return 'done';
+    default:
+      return 'active';
+  }
+}
+
+export function parseWorkSessionStatusStrict(raw: string): WorkSessionStatus {
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === 'completed') return 'done';
+  if (cleaned === 'running') return 'active';
+  if (cleaned === 'verifying') return 'waiting';
+  if (!isWorkSessionStatus(cleaned)) {
+    throw new Error(
+      `Invalid work session status '${raw}'. Expected one of: ${WORK_SESSION_STATUSES.join(', ')}.`,
+    );
+  }
+  return cleaned;
+}
+
+export function isClosedWorkSessionStatus(status: WorkSessionStatus): boolean {
+  return status === 'done' || status === 'cancelled';
+}
+
+export function resolveWorkSessionPolicy(
+  base: Partial<WorkSessionPolicy> = DEFAULT_WORK_SESSION_POLICY,
+  patch?: WorkSessionPolicyPatch,
+): WorkSessionPolicy {
+  const style: SessionStyle = patch?.style ?? base.style ?? DEFAULT_SESSION_STYLE;
+  const preset: WorkSessionPreset | undefined =
+    patch?.preset === null ? undefined : (patch?.preset ?? base.preset);
+  const phaseGate: WorkSessionPhaseGate = patch?.phaseGate ?? base.phaseGate ?? 'none';
+  const verificationMode: WorkSessionVerificationMode =
+    patch?.verificationMode ?? base.verificationMode ?? 'quick';
+  const noWorktree: boolean | undefined =
+    patch?.noWorktree !== undefined ? patch.noWorktree : base.noWorktree;
+
+  return {
+    style,
+    ...(preset ? { preset } : {}),
+    phaseGate,
+    verificationMode,
+    ...(noWorktree ? { noWorktree: true } : {}),
+  };
+}
+
+/**
+ * Normalizes both v12 `WorkSessionPolicy` and legacy v11 `TaskExecutionPolicy` JSON payloads.
+ */
+export function normalizeStoredWorkSessionPolicy(raw: unknown): WorkSessionPolicy {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_WORK_SESSION_POLICY };
+  }
+  const obj = raw as Record<string, unknown>;
+  const style =
+    normalizeSessionStyle(obj['style']) ??
+    normalizeSessionStyle(obj['workflow']) ??
+    normalizeSessionStyle(obj['workflowMode']) ??
+    DEFAULT_SESSION_STYLE;
+  const preset = isWorkSessionPreset(obj['preset']) ? obj['preset'] : undefined;
+  const legacyPlanGate = typeof obj['planGate'] === 'string' ? obj['planGate'].toLowerCase() : '';
+  const phaseGate: WorkSessionPhaseGate = isWorkSessionPhaseGate(obj['phaseGate'])
+    ? obj['phaseGate']
+    : legacyPlanGate === 'required' || preset === 'epic'
+      ? 'plan_approval'
+      : preset === 'research'
+        ? 'readonly_only'
+        : 'none';
+  const legacyVerifyGate =
+    typeof obj['verifyGate'] === 'string' ? obj['verifyGate'].toLowerCase() : '';
+  const verificationMode: WorkSessionVerificationMode = isWorkSessionVerificationMode(
+    obj['verificationMode'],
+  )
+    ? obj['verificationMode']
+    : legacyVerifyGate === 'strict' || preset === 'fix' || preset === 'shape' || preset === 'epic'
+      ? 'strict'
+      : 'quick';
+  const noWorktree = obj['noWorktree'] === true || preset === 'research';
+
+  return {
+    style,
+    ...(preset ? { preset } : {}),
+    phaseGate,
+    verificationMode,
+    ...(noWorktree ? { noWorktree: true } : {}),
+  };
+}
+
+export function resolveEffectivePhaseGate(
+  session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
+  ctx?: { readonly hasApprovedPlan?: boolean },
+): WorkSessionPhaseGate {
+  const gate = session.policy.phaseGate ?? 'none';
+  if (gate === 'none') return 'none';
+  if (gate === 'readonly_only') return 'readonly_only';
+  if (ctx?.hasApprovedPlan || session.status === 'done') {
+    return 'none';
+  }
+  return 'plan_approval';
+}
+
+export function isWorkSessionWorkspaceWriteGated(
+  session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
+  ctx?: { readonly hasApprovedPlan?: boolean },
+): boolean {
+  return resolveEffectivePhaseGate(session, ctx) !== 'none';
+}
+
+export function formatWorkSessionPolicyCompact(policy: WorkSessionPolicy): string {
+  const parts: string[] = [policy.style];
+  if (policy.preset) parts.push(`$${policy.preset}`);
+  if (policy.verificationMode === 'strict') parts.push('strict');
+  if (policy.phaseGate === 'plan_approval') parts.push('plan-gate');
+  if (policy.phaseGate === 'readonly_only') parts.push('ro-gate');
+  if (policy.noWorktree) parts.push('no-wt');
+  return parts.join('·');
+}
+
+/**
+ * Clean 7-state WorkSession transition topology.
+ */
+export const VALID_WORK_SESSION_TRANSITIONS: Readonly<
+  Record<WorkSessionStatus, readonly WorkSessionStatus[]>
+> = {
+  active: ['waiting', 'paused', 'blocked', 'done', 'failed', 'cancelled'],
+  waiting: ['active', 'paused', 'blocked', 'done', 'failed', 'cancelled'],
+  paused: ['active', 'waiting', 'blocked', 'done', 'cancelled'],
+  blocked: ['active', 'waiting', 'paused', 'done', 'failed', 'cancelled'],
+  failed: ['active', 'waiting', 'paused', 'blocked', 'cancelled'],
+  done: ['active'],
+  cancelled: ['active'],
+};
+
+export function canTransitionWorkSession(
+  from: WorkSessionStatus,
+  to: WorkSessionStatus,
+): boolean {
+  if (from === to) return true;
+  return VALID_WORK_SESSION_TRANSITIONS[from].includes(to);
+}
+
+export interface WorkSessionTransitionContext {
+  readonly hasApprovedPlan: boolean;
+  readonly hasPendingDraftPlan?: boolean;
+  readonly verificationSummary?: string;
+  readonly actor?: WorkSessionTransitionActor;
+}
+
+export interface WorkSessionTransitionEvaluation {
+  readonly allowed: boolean;
+  readonly reason?: string;
+}
+
+export function evaluateWorkSessionTransition(
+  session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
+  to: WorkSessionStatus,
+  ctx: WorkSessionTransitionContext,
+): WorkSessionTransitionEvaluation {
+  if (session.status === to) return { allowed: true };
+
+  if (!canTransitionWorkSession(session.status, to)) {
+    return {
+      allowed: false,
+      reason: `Cannot transition work session from '${session.status}' to '${to}'. Allowed next states: ${VALID_WORK_SESSION_TRANSITIONS[session.status].join(', ')}.`,
+    };
+  }
+
+  if (to === 'done' && session.policy.verificationMode === 'strict' && ctx.actor !== 'user') {
+    const hasEvidence = Boolean(ctx.verificationSummary?.trim());
+    if (!hasEvidence) {
+      return {
+        allowed: false,
+        reason:
+          'Strict verification requires concrete verificationSummary evidence before marking session done.',
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
+export function getAllowedNextWorkSessionStatuses(
+  session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
+  ctx: WorkSessionTransitionContext,
+): WorkSessionStatus[] {
+  return VALID_WORK_SESSION_TRANSITIONS[session.status].filter(
+    (candidate) => evaluateWorkSessionTransition(session, candidate, ctx).allowed,
+  );
+}
+
+export interface DynamicStageNode {
+  readonly id: string;
+  readonly label: string;
+  readonly state: 'done' | 'current' | 'upcoming' | 'warn' | 'error';
+}
+
+export function buildDynamicStageRail(
+  session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
+  ctx?: { readonly hasApprovedPlan?: boolean; readonly isLiveRunning?: boolean },
+): DynamicStageNode[] {
+  const needsPlanGate = session.policy.phaseGate === 'plan_approval';
+  const approved = Boolean(ctx?.hasApprovedPlan);
+
+  const stages: Array<{ id: string; label: string }> = [
+    ...(needsPlanGate ? [{ id: 'plan', label: 'plan' }] : []),
+    { id: 'active', label: 'active' },
+    { id: 'waiting', label: 'review' },
+    { id: 'done', label: 'done' },
+  ];
+
+  const activeIdx = (() => {
+    if (session.status === 'done') return stages.length - 1;
+    if (needsPlanGate && !approved) return 0;
+    if (session.status === 'waiting') {
+      return stages.findIndex((s) => s.id === 'waiting');
+    }
+    return stages.findIndex((s) => s.id === 'active');
+  })();
+
+  const isWarnStatus = session.status === 'paused' || session.status === 'blocked';
+  const isErrorStatus = session.status === 'failed' || session.status === 'cancelled';
+
+  return stages.map((st, idx) => {
+    if (session.status === 'done') {
+      return { id: st.id, label: st.label, state: 'done' };
+    }
+    if (idx < activeIdx) {
+      return { id: st.id, label: st.label, state: 'done' };
+    }
+    if (idx === activeIdx) {
+      return {
+        id: st.id,
+        label: isWarnStatus || isErrorStatus ? `${st.label}(${session.status})` : st.label,
+        state: isErrorStatus ? 'error' : isWarnStatus ? 'warn' : 'current',
+      };
+    }
+    return { id: st.id, label: st.label, state: 'upcoming' };
+  });
+}
+
+/**
+ * Returns true when an error or AbortSignal indicates caller-initiated cancellation/abort
+ * rather than a genuine execution failure.
+ */
+export function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (rec.name === 'AbortError' || rec.code === 'CANCELLED') return true;
+  if (typeof rec.message === 'string' && /\b(aborted|cancelled by caller)\b/iu.test(rec.message)) {
+    return true;
+  }
+  return false;
+}
+
+export interface EmptyOrInterruptedTurnInput {
+  readonly stopReason?: string;
+  readonly replyContent: string;
+  readonly deniedPermissions?: readonly {
+    readonly toolName?: string;
+    readonly toolTitle?: string;
+    readonly reason?: string;
+  }[];
+  readonly hasProgress?: boolean;
+}
+
+export function detectEmptyOrInterruptedTurn(
+  input: EmptyOrInterruptedTurnInput,
+): { readonly reason: string } | null {
+  const stop = input.stopReason?.trim().toLowerCase();
+  if (stop === 'cancelled') {
+    return { reason: 'Execution turn stopped early (stopReason=cancelled).' };
+  }
+  if (stop === 'error') {
+    return { reason: 'Execution turn ended with error (stopReason=error).' };
+  }
+  if (!input.replyContent.trim() && !input.hasProgress) {
+    const denied = input.deniedPermissions ?? [];
+    if (denied.length > 0) {
+      const summary = denied
+        .slice(0, 3)
+        .map((d) => d.toolTitle || d.toolName || d.reason || 'permission_denied')
+        .join(', ');
+      return {
+        reason: `Execution turn returned empty output after permission denial (${summary}).`,
+      };
+    }
+    return {
+      reason: '本轮执行未产生正文输出（empty output with no recorded progress）。',
+    };
+  }
+  return null;
+}

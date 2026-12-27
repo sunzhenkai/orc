@@ -91,7 +91,7 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     expect(restored.pi.reasoning).toBe(true);
   });
 
-  it('runs multi-turn general chat per domain and persists messages & runs', async () => {
+  it('runs multi-turn main chat per domain and persists messages & runs', async () => {
     const bridge = new FakeBridge();
     app = createOrcApp({
       dbPath: ':memory:',
@@ -107,13 +107,14 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     });
     app.domains.update('personal', { systemPrompt: 'Personal domain rule' });
 
-    const session = app.chat.createChatSession({ domainSlug: 'personal' });
+    const session = app.chat.createMainSession({ domainSlug: 'personal' });
     const turn1 = await app.chat.sendMessage({
       sessionId: session.id,
       input: 'Hello orc',
     });
     expect(turn1.reply.content).toContain('Hello orc');
-    expect(turn1.session.title).toBe('Hello orc');
+    expect(turn1.session.kind).toBe('main');
+    expect(turn1.session.title).toBe('Main');
 
     const turn2 = await app.chat.sendMessage({
       sessionId: session.id,
@@ -261,7 +262,7 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     expect(rendered).toContain('denied: user_denied');
   });
 
-  it('matches existing chat and orchestrator sessions by resolved cwd instead of reusing stale directories', () => {
+  it('matches existing main sessions by resolved cwd instead of reusing stale directories', () => {
     app = createOrcApp({
       dbPath: ':memory:',
       secrets: new MemorySecretStore(),
@@ -269,24 +270,23 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     });
     const domain = app.domains.resolve('personal');
 
-    const chatA = app.chat.getOrCreateLatestChatSession(domain, '/tmp/orc-cwd-a');
-    expect(chatA.cwd).toBe('/tmp/orc-cwd-a');
-    expect(app.chat.getOrCreateLatestChatSession(domain, '/tmp/orc-cwd-a').id).toBe(chatA.id);
+    const mainA = app.chat.getOrCreateMainSession(domain, '/tmp/orc-cwd-a');
+    expect(mainA.kind).toBe('main');
+    expect(mainA.cwd).toBe('/tmp/orc-cwd-a');
+    expect(app.chat.getOrCreateMainSession(domain, '/tmp/orc-cwd-a').id).toBe(mainA.id);
 
-    const chatB = app.chat.getOrCreateLatestChatSession(domain, '/tmp/orc-cwd-b');
-    expect(chatB.id).not.toBe(chatA.id);
-    expect(chatB.cwd).toBe('/tmp/orc-cwd-b');
+    const mainB = app.chat.getOrCreateMainSession(domain, '/tmp/orc-cwd-b');
+    expect(mainB.id).not.toBe(mainA.id);
+    expect(mainB.cwd).toBe('/tmp/orc-cwd-b');
 
-    const orchA = app.chat.getOrCreateOrchestratorSession(domain, '/tmp/orc-cwd-a');
-    expect(orchA.cwd).toBe('/tmp/orc-cwd-a');
-    const orchPwd = app.chat.getOrCreateOrchestratorSession(domain);
-    expect(orchPwd.cwd).toBe(process.cwd());
-    expect(orchPwd.id).not.toBe(orchA.id);
+    const mainPwd = app.chat.getOrCreateMainSession(domain);
+    expect(mainPwd.cwd).toBe(process.cwd());
+    expect(mainPwd.id).not.toBe(mainA.id);
 
     const withDefaultCwd = app.domains.update('personal', { defaultCwd: '/tmp/orc-domain-default' });
-    const orchDefault = app.chat.getOrCreateOrchestratorSession(withDefaultCwd);
-    expect(orchDefault.cwd).toBe('/tmp/orc-domain-default');
-    const orchExplicit = app.chat.getOrCreateOrchestratorSession(withDefaultCwd, '/tmp/orc-explicit');
-    expect(orchExplicit.cwd).toBe('/tmp/orc-explicit');
+    const mainDefault = app.chat.getOrCreateMainSession(withDefaultCwd);
+    expect(mainDefault.cwd).toBe('/tmp/orc-domain-default');
+    const mainExplicit = app.chat.getOrCreateMainSession(withDefaultCwd, '/tmp/orc-explicit');
+    expect(mainExplicit.cwd).toBe('/tmp/orc-explicit');
   });
 });

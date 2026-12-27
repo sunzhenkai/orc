@@ -40,7 +40,7 @@ class HeadlessTerminal implements Terminal {
 function makeProvider(cwd: string): OrcAutocompleteProvider {
   return new OrcAutocompleteProvider({
     cwd,
-    activeMode: 'orchestrator',
+    activeMode: 'main',
     promptTemplates: [],
     acpCommands: [],
     skills: [
@@ -62,9 +62,9 @@ function makeProvider(cwd: string): OrcAutocompleteProvider {
       },
     ],
     domainSlugs: ['personal'],
-    taskCodes: ['P-1'],
-    tasks: [{ code: 'P-1', title: 'Sample task', status: 'exploring', tier: 'medium' }],
-    subtaskKeys: [],
+    sessionCodes: ['S-1'],
+    workSessions: [{ code: 'S-1', title: 'Sample session', status: 'active', style: 'sage' }],
+    taskKeys: [],
     providerIds: ['openai'],
   });
 }
@@ -89,12 +89,12 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     const signal = new AbortController().signal;
 
     const suppressedCases = [
-      '$task bg /taskrail ',
-      '$task bg /way2ship /tmp/a/b.png orc : ',
-      '$task bg /tmp/a/b.png',
-      '$task bg ./src/',
-      '$task bg "quoted',
-      '$task new my-task ',
+      '$bg /taskrail ',
+      '$bg /way2ship /tmp/a/b.png orc : ',
+      '$bg /tmp/a/b.png',
+      '$bg ./src/',
+      '$bg "quoted',
+      '$session new my-session ',
       '$council ',
       '$doctor ',
       'email foo@bar.com ',
@@ -111,13 +111,13 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     }
   });
 
-  it('closes popup instead of switching to cwd files when typing space after /skill or @role or $task bg in ComposerDock', async () => {
+  it('closes popup instead of switching to cwd files when typing space after /skill or @role or $bg in ComposerDock', async () => {
     const dir = await makeWorkspaceFixture();
     const tui = new TUI(new HeadlessTerminal());
     const dock = new ComposerDockComponent(tui, {
-      mode: 'orchestrator',
+      mode: 'sage',
       domainSlug: 'personal',
-      contextLabel: 'Orchestrator',
+      contextLabel: 'Main',
       agentLabel: 'native',
       reasoningEffort: 'medium',
       permissionMode: 'ask',
@@ -139,8 +139,8 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
       await flushAutocomplete();
     };
 
-    // Screenshot 1 scenario: `$task bg /taskrail `
-    await typeText('$task bg /taskrail');
+    // Screenshot 1 scenario: `$bg /taskrail `
+    await typeText('$bg /taskrail');
     expect(dock.editor.isShowingAutocomplete()).toBe(true);
     await typeText(' ');
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
@@ -163,9 +163,9 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     await typeText(' ');
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
 
-    // Explicit `@src/` inside `$task bg` opens file completion popup
+    // Explicit `@src/` inside `$bg` opens file completion popup
     dock.editor.setText('');
-    await typeText('$task bg @src/');
+    await typeText('$bg @src/');
     expect(dock.editor.isShowingAutocomplete()).toBe(true);
     await typeText(' ');
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
@@ -176,12 +176,15 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     const ac = makeProvider(dir);
     const signal = new AbortController().signal;
 
-    // Valid `$task use ` argument completion still works
-    const taskUse = await ac.getSuggestions(['$task use '], 0, '$task use '.length, { signal, force: false });
-    expect(taskUse?.items.some((i) => i.value === 'use P-1')).toBe(true);
+    // Valid `$session use ` argument completion still works
+    const sessionUse = await ac.getSuggestions(['$session use '], 0, '$session use '.length, {
+      signal,
+      force: false,
+    });
+    expect(sessionUse?.items.some((i) => i.value === 'use S-1')).toBe(true);
 
-    // Inline `/skill` inside `$task bg /task` still works
-    const inlineSkill = await ac.getSuggestions(['$task bg /task'], 0, '$task bg /task'.length, {
+    // Inline `/skill` inside `$bg /task` still works
+    const inlineSkill = await ac.getSuggestions(['$bg /task'], 0, '$bg /task'.length, {
       signal,
       force: false,
     });
@@ -195,7 +198,7 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     expect(atFile?.prefix).toBe('@README');
     expect(atFile?.items.some((i) => i.value === '@README.md')).toBe(true);
 
-    const atScoped = await ac.getSuggestions(['$task bg @src/'], 0, '$task bg @src/'.length, {
+    const atScoped = await ac.getSuggestions(['$bg @src/'], 0, '$bg @src/'.length, {
       signal,
       force: false,
     });
@@ -214,15 +217,15 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     });
     expect(forcedPath?.items.some((i) => i.value === 'src/cli/')).toBe(true);
 
-    // Applying `@file` completion right after `$task ` uses file applyCompletion (adds trailing space)
+    // Applying `@file` completion right after `$session ` uses file applyCompletion (adds trailing space)
     const applied = ac.applyCompletion(
-      ['$task @READ'],
+      ['$session @READ'],
       0,
-      '$task @READ'.length,
+      '$session @READ'.length,
       { value: '@README.md', label: 'README.md' },
       '@READ',
     );
-    expect(applied.lines[0]).toBe('$task @README.md ');
+    expect(applied.lines[0]).toBe('$session @README.md ');
   });
 
   it('rejects forced Tab file listing on empty input, trailing spaces, bare words, unknown single-slash skills, #, $, and URLs', async () => {
@@ -233,14 +236,14 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     const suppressedForcedCases = [
       '',
       '   ',
-      '$task bg /taskrail ',
-      '$task bg /way2ship /tmp/a/b.png orc : ',
+      '$bg /taskrail ',
+      '$bg /way2ship /tmp/a/b.png orc : ',
       'open src/ ',
       'open "',
       'open "hello world',
       'open READ',
-      '$task bg R',
-      '$task bg d',
+      '$bg R',
+      '$bg d',
       'just a space ',
       '#src/cli',
       'run $foo/bar',
@@ -286,9 +289,9 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     const dir = await makeWorkspaceFixture();
     const tui = new TUI(new HeadlessTerminal());
     const dock = new ComposerDockComponent(tui, {
-      mode: 'orchestrator',
+      mode: 'sage',
       domainSlug: 'personal',
-      contextLabel: 'Orchestrator',
+      contextLabel: 'Main',
       agentLabel: 'native',
       reasoningEffort: 'medium',
       permissionMode: 'ask',
@@ -315,7 +318,7 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     await flushAutocomplete();
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
 
-    await sendKeys('$task bg /taskrail ');
+    await sendKeys('$bg /taskrail ');
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
     dock.handleInput('\t');
     await flushAutocomplete();
@@ -326,19 +329,19 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     await flushAutocomplete();
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
 
-    // 2. Sticky force leak: open `$task ` via Tab (`autocompleteState = 'force'`),
-    // then keep typing `bg /taskrail ` or `bg R` without picking from the menu
+    // 2. Sticky force leak: open `$session ` via Tab (`autocompleteState = 'force'`),
+    // then keep typing `new /taskrail ` or `R` without picking from the menu
     dock.editor.setText('');
-    await sendKeys('$task ');
+    await sendKeys('$session ');
     dock.handleInput('\x1b'); // Esc closes regular popup
     await flushAutocomplete();
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
 
-    dock.handleInput('\t'); // Opens `$task ` subcommands in Tab-forced state
+    dock.handleInput('\t'); // Opens `$session ` subcommands in Tab-forced state
     await flushAutocomplete();
     expect(dock.editor.isShowingAutocomplete()).toBe(true);
 
-    await sendKeys('bg ');
+    await sendKeys('new ');
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
 
     await sendKeys('/taskrail');

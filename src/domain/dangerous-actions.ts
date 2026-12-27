@@ -169,7 +169,10 @@ function assessOrcControlEscalation(
     return undefined;
   }
 
-  if (lowerTool.endsWith('orch_cleanup_worktree')) {
+  if (
+    lowerTool.endsWith('session_cleanup_worktree') ||
+    lowerTool.endsWith('orch_cleanup_worktree')
+  ) {
     if (args['force'] === true) {
       return {
         category: 'git_destructive',

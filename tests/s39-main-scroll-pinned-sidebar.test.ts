@@ -132,8 +132,8 @@ describe('Slice 39: Main Session Independent Scroll with Pinned Right Task Panel
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      app.planner.createTask({ title: 'Alpha task', problem: 'p1', tier: 'simple' });
-      app.planner.createTask({ title: 'Beta task', problem: 'p2', tier: 'medium' });
+      app.workSessions.createWorkSession({ title: 'Alpha session', goal: 'p1', preset: 'ship' });
+      app.workSessions.createWorkSession({ title: 'Beta session', goal: 'p2', preset: 'shape' });
 
       const term = new SpyTerminal(130, 28);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
@@ -144,7 +144,7 @@ describe('Slice 39: Main Session Independent Scroll with Pinned Right Task Panel
 
       // Populate long main conversation well beyond terminal viewport
       for (let i = 1; i <= 24; i += 1) {
-        ctrl.feed.addUserMessage(`Main message #${i}`, 'orchestrator');
+        ctrl.feed.addUserMessage(`Main message #${i}`, 'chat');
         const ast = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
         ast.text = `Reply body #${i}\nDetail line for #${i}`;
         ast.status = 'done';
@@ -158,7 +158,7 @@ describe('Slice 39: Main Session Independent Scroll with Pinned Right Task Panel
       const frameAtBottom = ctrl.tui.render(130);
       expect(frameAtBottom.length).toBe(term.rows);
       const sidebarAtBottom = extractRightColumn(frameAtBottom, geom.mainWidth, geom.gapWidth);
-      expect(sidebarAtBottom[0]).toContain('◆ Tasks 2/2');
+      expect(sidebarAtBottom[0]).toContain('◆ Sessions 2/2');
       expect(sidebarAtBottom[sidebarAtBottom.length - 1]).toContain('Ctrl+T hide');
       expect(frameAtBottom.map(stripAnsi).join('\n')).toContain('Reply body #24');
       expect(frameAtBottom.map(stripAnsi).join('\n')).not.toContain('Main message #1\n');
@@ -214,7 +214,7 @@ describe('Slice 39: Main Session Independent Scroll with Pinned Right Task Panel
 
       const frameBackAtBottom = ctrl.tui.render(130);
       expect(frameBackAtBottom.map(stripAnsi).join('\n')).toContain('Reply body #24');
-      expect(frameBackAtBottom.map(stripAnsi).join('\n')).not.toContain('▼ 下方还有');
+      expect(frameBackAtBottom.map(stripAnsi).join('\n')).not.toContain('▼');
       expect(extractRightColumn(frameBackAtBottom, geom.mainWidth, geom.gapWidth)).toEqual(
         sidebarAtBottom,
       );
@@ -268,7 +268,7 @@ describe('Slice 39: Main Session Independent Scroll with Pinned Right Task Panel
       expect(topRowAfter).toBe(topRowBefore);
 
       // Submitting a command/prompt snaps back to live bottom
-      await ctrl.handleSubmit('$status');
+      await ctrl.handleSubmit('$main show');
       flushRender(ctrl);
       expect(ctrl.workspaceLayout.getScrollOffset()).toBe(0);
     } finally {
@@ -283,9 +283,9 @@ describe('Slice 39: Main Session Independent Scroll with Pinned Right Task Panel
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      // Create more tasks than fit in the sidebar viewport
+      // Create more work sessions than fit in the sidebar viewport
       for (let i = 1; i <= 26; i += 1) {
-        app.planner.createTask({ title: `Sidebar item ${i}`, problem: `p${i}`, tier: 'simple' });
+        app.workSessions.createWorkSession({ title: `Sidebar item ${i}`, goal: `p${i}`, preset: 'ship' });
       }
 
       const term = new SpyTerminal(130, 24);

@@ -1,5 +1,5 @@
 import { Markdown, isKeyRepeat, matchesKey, type Component } from '@mariozechner/pi-tui';
-import type { Task, TaskPlan } from '../../../domain/types.js';
+import type { SessionPlan, WorkSession } from '../../../domain/types.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { normalizeMarkdownForTerminal } from '../markdown-utils.js';
 import { t, type MessageKey } from '../../../i18n/index.js';
@@ -27,8 +27,8 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
   private maxHeightProvider: (() => number) | undefined;
 
   constructor(
-    private readonly task: Task,
-    private readonly plan: TaskPlan,
+    private readonly session: WorkSession,
+    private readonly plan: SessionPlan,
     private readonly onAction: (action: PlanViewerAction) => void,
     private readonly onChange: () => void,
   ) {}
@@ -156,7 +156,7 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
     return renderPanel({
       width: safeWidth,
       lines: panelLines,
-      leftTitle: `${palette.bold(palette.task(`◆ ${this.task.code}`))} ${palette.ink(t('tui.plan.title', { version: this.plan.version }))} ${statusPill}`,
+      leftTitle: `${palette.bold(palette.task(`◆ ${this.session.code}`))} ${palette.ink(t('tui.plan.title', { version: this.plan.version }))} ${statusPill}`,
       rightTitle: scrollTag,
       leftFooter: `${palette.muted('0-4/←→')} ${palette.subtle(t('tui.plan.footerSection'))}  ${palette.muted('↑↓')} ${palette.subtle(t('tui.plan.footerScroll'))}  ${palette.ok(t('tui.plan.footerApprove'))}  ${palette.task(t('tui.plan.footerRevise'))}  ${palette.subtle(t('tui.plan.footerClose'))}`,
       borderFn: palette.task,

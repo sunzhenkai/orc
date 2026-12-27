@@ -5,7 +5,7 @@ import { StdinBuffer, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import {
   TaskInboxOverlayComponent,
@@ -20,7 +20,7 @@ import {
   isMouseInputSequence,
   parseMouseInput,
 } from '../src/cli/tui/mouse.js';
-import type { TaskHandoffView } from '../src/domain/types.js';
+import type { SessionHandoffView } from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -84,7 +84,7 @@ function stripAnsi(text: string): string {
     .replace(/\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)/gu, '');
 }
 
-function makeLongHandoff(code = 'P-1'): TaskHandoffView {
+function makeLongHandoff(code = 'S-1'): SessionHandoffView {
   const now = new Date().toISOString();
   const lines = [
     '**结论**：已完成全量巡检，待确认处置方案。',
@@ -95,17 +95,19 @@ function makeLongHandoff(code = 'P-1'): TaskHandoffView {
   return {
     id: `ho_${code}`,
     domainId: 'dom_personal',
-    taskId: `task_${code}`,
-    taskCode: code,
-    taskTitle: `长报告任务 ${code}`,
-    currentTaskStatus: 'paused',
-    outcome: 'turn_finished',
+    workSessionId: `ws_${code}`,
+    sessionCode: code,
+    sessionTitle: `长报告会话 ${code}`,
+    workSessionStatus: 'paused',
+    currentSessionStatus: 'paused',
+    outcome: 'awaiting_action',
     headline: '已完成全量巡检，待确认处置方案',
     summaryMarkdown: lines.join('\n'),
     artifacts: [],
     quickActions: [],
+    summarySource: 'heuristic',
     durationMs: 1200,
-    status: 'pending',
+    deliveryState: 'pending',
     createdAt: now,
     updatedAt: now,
   };
@@ -177,7 +179,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     const overlay = new TaskInboxOverlayComponent(
       {
         domainSlug: 'personal',
-        handoffs: [makeLongHandoff('P-1')],
+        handoffs: [makeLongHandoff('S-1')],
         busy: false,
       },
       (action) => actions.push(action),
@@ -282,7 +284,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
       }
       return { text: longReply };
     });
-    const app = createOrcApp({ dataDir, bridge, workspaceRoot: workDir });
+    const app = createOrcApp({ orcHome: dataDir, bridge });
     app.agents.addProvider({
       id: 'openai',
       name: 'OpenAI',
@@ -308,13 +310,13 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
       expect(term.writes).toContain(ENABLE_MOUSE_TRACKING_SEQ);
 
       // Produce a pending handoff with long content
-      const handle = app.backgroundTasks.dispatchTaskTurn({
+      const handle = app.workSessionRunner.dispatchTurn({
         domainSlug: 'personal',
         title: '长汇报滚轮测试',
-        problem: '检查所有节点',
+        goal: '检查所有节点',
         input: '检查所有节点',
         cwd: workDir,
-        tier: 'simple',
+        preset: 'ship',
       });
       await handle.promise;
       expect(ctrl.getPendingHandoffCount()).toBe(1);

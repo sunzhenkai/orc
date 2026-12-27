@@ -37,7 +37,7 @@ export default function MissionDeckDemo({ t }: { t: Translate }) {
         <b aria-hidden="true">● ● ●</b> orc — Mission Deck <small>{t('交互演示', 'Demo')}</small>
       </div>
       <div className="modes">
-        {['Orchestrator', 'Board', '@council'].map((label, i) => (
+        {['WorkSession', 'Board', '@council'].map((label, i) => (
           <button key={label} aria-pressed={mode === i} onClick={() => setMode(i)}>
             {label}
           </button>
@@ -45,7 +45,7 @@ export default function MissionDeckDemo({ t }: { t: Translate }) {
       </div>
       <div className="terminal">
         <div className="prompt">
-          <em>❯ {['$epic', '$task list', '@council'][mode]}</em>{' '}
+          <em>❯ {['$epic', '$session list', '@council'][mode]}</em>{' '}
           {mode === 0
             ? task[0]
             : mode === 2
@@ -73,7 +73,7 @@ export default function MissionDeckDemo({ t }: { t: Translate }) {
                 setMode(0);
               }}
             >
-              <em>W-{14 - i}</em> {name} ↗
+              <em>S-{38 - i}</em> {name} ↗
             </button>
           ))}
         {mode === 2 &&
@@ -86,9 +86,9 @@ export default function MissionDeckDemo({ t }: { t: Translate }) {
       <div className="status">
         <i />{' '}
         {mode === 0
-          ? 'W-' + (14 - selected) + ' · ' + statuses[1]
+          ? 'S-' + (38 - selected) + ' · ' + statuses[1]
           : mode === 1
-            ? t('选择任务查看进度', 'Select a task to inspect')
+            ? t('选择工作会话查看进度', 'Select a session to inspect')
             : t('合议完成', 'Consensus reached')}
         <span>~/work/orc</span>
       </div>

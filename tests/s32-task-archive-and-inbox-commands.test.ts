@@ -121,24 +121,140 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   app.agents.setDefaultHarnessKind('native');
 }
 
-describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold/Title/Resume) & Inbox $task Commands', () => {
-  it('migrates SQLite v7 -> v8 cleanly, enforces archived-only deletion at service seam, and archives live running background tasks without ghost failures', async () => {
+function seedSyntheticV7Database(dbPath: string, cwd: string): { code: string; taskId: string } {
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(`
+    CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+    INSERT INTO schema_migrations VALUES
+      (1,'2026-01-01'),(2,'2026-01-01'),(3,'2026-01-01'),(4,'2026-01-01'),
+      (5,'2026-01-01'),(6,'2026-01-01'),(7,'2026-01-01');
+
+    CREATE TABLE domains (
+      id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '', default_cwd TEXT, system_prompt TEXT,
+      default_binding_json TEXT, allowed_providers_json TEXT, env_passthrough_json TEXT,
+      is_active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO domains VALUES ('dom_p','personal','Personal','',NULL,NULL,NULL,NULL,NULL,1,'2026-01-01','2026-01-01');
+
+    CREATE TABLE providers (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, base_url TEXT NOT NULL,
+      api_key_env TEXT, secret_ref TEXT, default_model TEXT NOT NULL, models_json TEXT NOT NULL DEFAULT '[]',
+      enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('chat', 'orchestrator', 'task_orchestrator', 'subtask')),
+      task_id TEXT, subtask_id TEXT, title TEXT NOT NULL, binding_json TEXT, acp_session_id TEXT,
+      cwd TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO sessions VALUES ('ses_v7_1','dom_p','task_orchestrator','tsk_v7_1',NULL,'[P-1] Legacy Pre-v8 Task',NULL,NULL,'${cwd}','2026-01-01','2026-01-01');
+
+    CREATE TABLE messages (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      role TEXT NOT NULL, content TEXT NOT NULL, thinking TEXT, tool_calls_json TEXT, usage_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      code TEXT NOT NULL UNIQUE, title TEXT NOT NULL, problem TEXT NOT NULL, status TEXT NOT NULL,
+      tier TEXT NOT NULL DEFAULT 'simple', policy_json TEXT NOT NULL, auto_created INTEGER NOT NULL DEFAULT 0,
+      route_reason TEXT, verification_summary TEXT, cwd TEXT NOT NULL, origin_session_id TEXT,
+      orchestrator_session_id TEXT NOT NULL, active_plan_version INTEGER,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, permission_mode TEXT
+    );
+    INSERT INTO tasks VALUES (
+      'tsk_v7_1','dom_p','P-1','Legacy Pre-v8 Task','Must survive migration cleanly','draft','simple',
+      '{"planMode":"none","executionMode":"direct","verificationMode":"quick"}',0,
+      NULL,NULL,'${cwd}',NULL,'ses_v7_1',NULL,'2026-01-01','2026-01-01',NULL
+    );
+
+    CREATE TABLE task_plans (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL, markdown TEXT NOT NULL, sections_json TEXT NOT NULL,
+      status TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, version)
+    );
+    CREATE TABLE subtasks (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      key TEXT NOT NULL, title TEXT NOT NULL, objective TEXT NOT NULL, acceptance TEXT NOT NULL DEFAULT '',
+      depends_on_json TEXT NOT NULL DEFAULT '[]', binding_json TEXT, status TEXT NOT NULL,
+      session_id TEXT NOT NULL, summary TEXT, artifacts_json TEXT NOT NULL DEFAULT '[]', error TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0, started_at TEXT, finished_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, role_id TEXT, UNIQUE(task_id, key)
+    );
+    CREATE TABLE task_todos (
+      id TEXT PRIMARY KEY, scope_type TEXT NOT NULL, scope_id TEXT NOT NULL,
+      parent_id TEXT REFERENCES task_todos(id) ON DELETE CASCADE, position INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL, status TEXT NOT NULL, note TEXT, owner_subtask_key TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE task_checkpoints (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL, stage TEXT NOT NULL, confirmed_intent TEXT, criterion TEXT,
+      decisions_json TEXT NOT NULL DEFAULT '[]', blockers_json TEXT NOT NULL DEFAULT '[]',
+      next_action TEXT NOT NULL DEFAULT '', context_summary TEXT NOT NULL DEFAULT '',
+      active_subtask_keys_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, UNIQUE(task_id, version)
+    );
+    CREATE TABLE task_transitions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      from_status TEXT NOT NULL, to_status TEXT NOT NULL, from_tier TEXT NOT NULL, to_tier TEXT NOT NULL,
+      reason TEXT, actor TEXT NOT NULL DEFAULT 'system', created_at TEXT NOT NULL
+    );
+    CREATE TABLE runs (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      task_id TEXT, subtask_id TEXT, harness_kind TEXT NOT NULL, agent_ref TEXT NOT NULL,
+      model TEXT, status TEXT NOT NULL, usage_json TEXT, error TEXT, started_at TEXT NOT NULL, finished_at TEXT
+    );
+    CREATE TABLE run_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+      type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE TABLE role_delegations (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      parent_session_id TEXT, task_id TEXT, role_id TEXT NOT NULL, mode TEXT NOT NULL,
+      prompt TEXT NOT NULL, binding_label TEXT NOT NULL, status TEXT NOT NULL,
+      result_summary TEXT, result_content TEXT, council_payload_json TEXT, error TEXT,
+      duration_ms INTEGER, started_at TEXT NOT NULL, finished_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE task_handoffs (
+      id TEXT PRIMARY KEY,
+      domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      origin_session_id TEXT,
+      task_status TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK (outcome IN ('awaiting_action', 'completed', 'failed', 'blocked')),
+      headline TEXT NOT NULL,
+      summary_markdown TEXT NOT NULL,
+      artifacts_json TEXT NOT NULL DEFAULT '[]',
+      follow_up_hint TEXT,
+      quick_actions_json TEXT NOT NULL DEFAULT '[]',
+      summary_source TEXT NOT NULL CHECK (summary_source IN ('llm', 'heuristic')),
+      delivery_state TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_state IN ('pending', 'digested', 'dismissed', 'superseded')),
+      digested_session_id TEXT,
+      digested_message_id TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+  db.close();
+  return { code: 'P-1', taskId: 'tsk_v7_1' };
+}
+
+describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold/Title/Resume) & Inbox $session Commands', () => {
+  it('migrates SQLite v7 -> v12 cleanly, enforces archived-only deletion at service seam, and archives live running background sessions without ghost failures', async () => {
     const dir = await makeTempDir('orc-s32-v8-guard-');
     const dbPath = path.join(dir, 'orc.db');
 
-    // Seed a legacy v7 database (simulate pre-v8 schema by dropping archived_at and migration v8 row)
-    const initApp = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
-    const legacyTask = initApp.planner.createTask({
-      title: 'Legacy Pre-v8 Task',
-      problem: 'Must survive migration cleanly',
-      tier: 'simple',
-    });
-    initApp.store.db.exec('DROP INDEX IF EXISTS idx_tasks_domain_archived;');
-    initApp.store.db.exec('ALTER TABLE tasks DROP COLUMN archived_at;');
-    initApp.store.db.exec('DELETE FROM schema_migrations WHERE version >= 8;');
-    await initApp.close();
+    // Seed a legacy v7 database (tasks without archived_at)
+    const legacy = seedSyntheticV7Database(dbPath, dir);
 
-    // Re-open -> auto-migrates to v8 cleanly and idempotently
+    // Re-open -> auto-migrates through v8..v12 cleanly and idempotently
     const gate = new Deferred<string>();
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('LONG_RUNNING_ARCHIVE')) {
@@ -153,67 +269,66 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       const maxVer = new DatabaseSync(dbPath)
         .prepare('SELECT MAX(version) AS v FROM schema_migrations')
         .get() as { v: number };
-      expect(maxVer.v).toBeGreaterThanOrEqual(8);
+      expect(maxVer.v).toBeGreaterThanOrEqual(12);
 
-      const reloaded = app.planner.getTask(legacyTask.code);
+      const reloaded = app.workSessions.getWorkSession(legacy.code);
       expect(reloaded.archivedAt).toBeUndefined();
-      expect(app.planner.listTasks('personal').map((t) => t.code)).toContain(legacyTask.code);
+      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toContain(legacy.code);
 
-      // Service seam hard gate: deleting unarchived task throws and preserves the row
-      expect(() => app.planner.deleteTask(reloaded.id)).toThrow(/Archive it first/u);
-      expect(() => app.backgroundTasks.abortTask(reloaded.id)).toThrow(/Archive it first/u);
-      expect(app.store.getTaskById(reloaded.id)).toBeDefined();
+      // Service seam hard gate: deleting unarchived session throws and preserves the row
+      expect(() => app.workSessions.deleteWorkSession(reloaded.id)).toThrow(/Archive it first/u);
+      expect(() => app.workSessionRunner.abortSession(reloaded.id)).toThrow(/Archive it first/u);
+      expect(app.store.getWorkSessionById(reloaded.id)).toBeDefined();
 
-      // Archive is idempotent, hides task from default listTasks, keeps exact ref lookup
-      const archived1 = app.backgroundTasks.archiveTask(reloaded.id, 'wrap up');
-      expect(archived1.alreadyArchived).toBe(false);
-      expect(archived1.task.archivedAt).toBeDefined();
-      const archived2 = app.backgroundTasks.archiveTask(reloaded.id);
-      expect(archived2.alreadyArchived).toBe(true);
-      expect(archived2.task.archivedAt).toBe(archived1.task.archivedAt);
-      expect(app.planner.listTasks('personal').map((t) => t.code)).not.toContain(reloaded.code);
-      expect(app.planner.listArchivedTasks('personal').map((t) => t.code)).toContain(reloaded.code);
-      expect(app.planner.getTask(reloaded.code).archivedAt).toBeDefined();
+      // Archive is idempotent, hides session from default listWorkSessions, keeps exact ref lookup
+      const archived1 = app.workSessionRunner.archiveSession(reloaded.id, { reason: 'wrap up' });
+      expect(archived1.archivedAt).toBeDefined();
+      const archived2 = app.workSessionRunner.archiveSession(reloaded.id);
+      expect(archived2.archivedAt).toBe(archived1.archivedAt);
+      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).not.toContain(reloaded.code);
+      expect(app.workSessions.listArchivedWorkSessions('personal').map((s) => s.code)).toContain(reloaded.code);
+      expect(app.workSessions.getWorkSession(reloaded.code).archivedAt).toBeDefined();
 
-      // Review Focus #1: archiving a live running background task pauses cleanly, saves checkpoint,
-      // produces zero ghost failure handoffs, and keeps unarchived abortTask from stopping active runs!
-      const bgHandle = app.backgroundTasks.dispatchTaskTurn({
+      // Review Focus #1: archiving a live running background session pauses cleanly, saves checkpoint,
+      // produces zero ghost failure handoffs, and keeps unarchived abortSession from stopping active runs!
+      const bgHandle = app.workSessionRunner.dispatchTurn({
         title: 'Live Running Archive Target',
+        goal: 'LONG_RUNNING_ARCHIVE',
         input: 'LONG_RUNNING_ARCHIVE',
-        tier: 'simple',
+        style: 'sage',
       });
-      await waitFor(() => app.backgroundTasks.isTaskRunning(bgHandle.task.id));
+      await waitFor(() => app.workSessionRunner.isRunning(bgHandle.session.id));
 
-      // Calling abortTask on a running unarchived task MUST reject WITHOUT aborting the run!
-      expect(() => app.backgroundTasks.abortTask(bgHandle.task.id)).toThrow(/Archive it first/u);
-      expect(app.backgroundTasks.isTaskRunning(bgHandle.task.id)).toBe(true);
+      // Calling abortSession on a running unarchived session MUST reject WITHOUT aborting the run!
+      expect(() => app.workSessionRunner.abortSession(bgHandle.session.id)).toThrow(/Archive it first/u);
+      expect(app.workSessionRunner.isRunning(bgHandle.session.id)).toBe(true);
 
       const events: string[] = [];
-      const unsub = app.backgroundTasks.subscribe((ev) => {
+      const unsub = app.workSessionRunner.subscribe((ev) => {
         events.push(ev.kind === 'finished' ? `finished:${ev.event.outcome}` : ev.kind);
       });
-      const liveArch = app.backgroundTasks.archiveTask(bgHandle.task.id, 'pause for later');
+      const liveArch = app.workSessionRunner.archiveSession(bgHandle.session.id, { reason: 'pause for later' });
       gate.resolve('late output after archive');
       await bgHandle.promise.catch(() => {});
       await waitTick(30);
       unsub();
 
-      expect(liveArch.wasRunning).toBe(true);
-      expect(app.backgroundTasks.isTaskRunning(bgHandle.task.id)).toBe(false);
-      const afterLive = app.planner.getTask(bgHandle.task.id);
+      expect(liveArch.archivedAt).toBeDefined();
+      expect(app.workSessionRunner.isRunning(bgHandle.session.id)).toBe(false);
+      const afterLive = app.workSessions.getWorkSession(bgHandle.session.id);
       expect(afterLive.archivedAt).toBeDefined();
       expect(afterLive.status).toBe('paused');
-      expect(app.checkpoints.getLatest(bgHandle.task.id)?.stage).toBe('paused');
+      expect(app.checkpoints.getLatest(bgHandle.session.id)?.stage).toBe('paused');
       expect(app.handoffs.listPending('personal')).toHaveLength(0);
       expect(events).not.toContain('finished:failed');
       expect(events).not.toContain('finished:completed');
-      expect(bridge.closedSessions).toContain(bgHandle.task.orchestratorSessionId);
+      expect(bridge.closedSessions).toContain(bgHandle.session.transcriptSessionId);
     } finally {
       await app.close();
     }
   });
 
-  it('resumes archived tasks across completed/cancelled/failed/paused states via TUI, Archive page, CLI & MCP', async () => {
+  it('resumes archived work sessions across done/cancelled/failed/paused states via TUI, Archive page, CLI & MCP', async () => {
     const dir = await makeTempDir('orc-s32-archived-resume-');
     const dbPath = path.join(dir, 'orc.db');
     const calls: string[] = [];
@@ -222,61 +337,59 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       new FakeBridge(async (req) => {
         calls.push(req.input);
         if (req.input.includes('CALL_MCP_RESUME')) {
-          const resumeTool = (req.extraTools ?? []).find((t) => t.name === 'orch_resume_task');
+          const resumeTool = (req.extraTools ?? []).find((tool) => tool.name === 'session_resume');
           expect(resumeTool).toBeDefined();
           const res = await resumeTool!.execute(
-            { taskRef: '已取消的归档任务' },
+            { sessionRef: '已取消的归档任务' },
             { runId: 'r_mcp_resume', sessionId: req.sessionId, signal: new AbortController().signal },
           );
           expect(res.isError).toBe(false);
-          const payload = JSON.parse(res.content) as { wasArchived: boolean; taskCode: string };
-          expect(payload.wasArchived).toBe(true);
-          return { text: `Resumed ${payload.taskCode}` };
+          const payload = JSON.parse(res.content) as { resumed: boolean; code: string };
+          expect(payload.resumed).toBe(true);
+          return { text: `Resumed ${payload.code}` };
         }
-        return { text: 'Resumed archived task cleanly' };
+        return { text: 'Resumed archived session cleanly' };
       });
 
     const app = createOrcApp({ dbPath, homeDir: dir, bridge: makeBridge() });
     try {
       seedProvider(app);
 
-      // Prepare 4 archived tasks covering completed / cancelled / failed / paused states
-      const tCompleted = app.planner.createTask({
+      // Prepare 4 archived sessions covering done / cancelled / failed / paused states
+      const sDone = app.workSessions.createWorkSession({
         title: '已完成的归档任务',
-        problem: 'Completed work',
-        tier: 'simple',
+        goal: 'Done work',
+        style: 'sage',
       });
-      app.planner.transitionTask(tCompleted.id, 'running');
-      app.planner.completeTask(tCompleted.id, { verificationSummary: 'ok' });
-      app.backgroundTasks.archiveTask(tCompleted.id);
+      app.workSessions.completeWorkSession(sDone.id, { verificationSummary: 'ok' });
+      app.workSessionRunner.archiveSession(sDone.id);
 
-      const tCancelled = app.planner.createTask({
+      const sCancelled = app.workSessions.createWorkSession({
         title: '已取消的归档任务',
-        problem: 'Cancelled work',
-        tier: 'simple',
+        goal: 'Cancelled work',
+        style: 'sage',
       });
-      app.backgroundTasks.cancelTask(tCancelled.id, 'deferred');
-      app.backgroundTasks.archiveTask(tCancelled.id);
+      app.workSessionRunner.cancelSession(sCancelled.id, 'deferred');
+      app.workSessionRunner.archiveSession(sCancelled.id);
 
-      const tFailed = app.planner.createTask({
+      const sFailed = app.workSessions.createWorkSession({
         title: '失败的归档任务',
-        problem: 'Failed work',
-        tier: 'simple',
+        goal: 'Failed work',
+        style: 'sage',
       });
-      app.planner.transitionTask(tFailed.id, 'running');
-      app.planner.transitionTask(tFailed.id, 'failed', { reason: 'timeout' });
-      app.backgroundTasks.archiveTask(tFailed.id);
+      app.workSessions.transitionWorkSession(sFailed.id, 'failed', { reason: 'timeout' });
+      app.workSessionRunner.archiveSession(sFailed.id);
 
-      const tPaused = app.planner.createTask({
+      const sPaused = app.workSessions.createWorkSession({
         title: '暂停的归档任务',
-        problem: 'Paused work',
-        tier: 'simple',
+        goal: 'Paused work',
+        style: 'sage',
       });
-      app.orchestrator.pauseTask(tPaused.id, 'wait review');
-      app.backgroundTasks.archiveTask(tPaused.id);
+      app.sessionTasks.pauseSession(sPaused.id, 'wait review');
+      app.workSessionRunner.archiveSession(sPaused.id);
 
-      expect(app.planner.listTasks('personal')).toHaveLength(0);
-      expect(app.planner.listArchivedTasks('personal')).toHaveLength(4);
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listArchivedWorkSessions('personal')).toHaveLength(4);
 
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
@@ -288,42 +401,43 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       }) as typeof ctrl.tui.showOverlay;
       void ctrl.run();
 
-      // 1. TUI `$task resume <fuzzy archived title>` on completed archived task -> unarchives & runs!
-      await ctrl.handleSubmit('$task resume 已完成的归档');
-      await app.backgroundTasks.waitForTasks([tCompleted.id]);
-      const resumedCompleted = app.planner.getTask(tCompleted.id);
-      expect(resumedCompleted.archivedAt).toBeUndefined();
-      expect(resumedCompleted.status).toBe('verifying');
-      expect(app.planner.listTasks('personal').map((t) => t.code)).toContain(tCompleted.code);
-      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain(`Unarchived & resumed ${tCompleted.code}`);
+      // 1. TUI `$session resume <fuzzy archived title>` on done archived session -> unarchives & runs!
+      await ctrl.handleSubmit('$session resume 已完成的归档');
+      await app.workSessionRunner.waitForSessions([sDone.id]);
+      const resumedDone = app.workSessions.getWorkSession(sDone.id);
+      expect(resumedDone.archivedAt).toBeUndefined();
+      expect(resumedDone.status).toBe('waiting');
+      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toContain(sDone.code);
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain(`Resumed ${sDone.code}`);
 
-      // 2. Archive Page (`$board archive`) pressing `r` on an archived task -> unarchives & resumes!
+      // 2. Archive Page (`$board archive`) pressing `r` on an archived session -> unarchives & resumes!
       await ctrl.handleSubmit('$board archive');
       expect(capturedBoard?.getActiveTab()).toBe('archive');
-      capturedBoard!.handleInput('j'); // move from group header onto first archived task (tPaused)
+      capturedBoard!.handleInput('j'); // move from group header onto first archived session (sPaused)
       const pickedRow = capturedBoard!.getArchivedRows()[1]!;
-      expect(pickedRow.kind).toBe('task');
-      const boardResumedCode = pickedRow.kind === 'task' ? pickedRow.row.task.code : '';
+      expect(pickedRow.kind).toBe('session');
+      const boardResumedCode = pickedRow.kind === 'session' ? pickedRow.row.session.code : '';
       capturedBoard!.handleInput('r');
-      await app.backgroundTasks.waitForTasks([boardResumedCode]);
-      expect(app.planner.getTask(boardResumedCode).archivedAt).toBeUndefined();
-      expect(app.planner.getTask(boardResumedCode).status).toBe('verifying');
+      await app.workSessionRunner.waitForSessions([boardResumedCode]);
+      expect(app.workSessions.getWorkSession(boardResumedCode).archivedAt).toBeUndefined();
+      expect(app.workSessions.getWorkSession(boardResumedCode).status).toBe('waiting');
 
-      // 3. MCP `orch_resume_task` on cancelled archived task -> unarchives cleanly
-      const orchSes = app.chat.getOrCreateOrchestratorSession(app.domains.resolve('personal'), dir);
+      // 3. MCP `session_resume` on cancelled archived session -> unarchives cleanly
+      const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
       await app.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
+        sessionId: mainSes.id,
+        agentMode: 'main',
         input: 'CALL_MCP_RESUME',
       });
-      expect(app.planner.getTask(tCancelled.id).archivedAt).toBeUndefined();
+      await app.workSessionRunner.waitForSessions([sCancelled.id]);
+      expect(app.workSessions.getWorkSession(sCancelled.id).archivedAt).toBeUndefined();
 
       ctrl.stop();
     } finally {
       await app.close();
     }
 
-    // 4. CLI `orc task resume <fuzzy archived>` on failed archived task -> unarchives & executes
+    // 4. CLI `orc session resume <fuzzy archived>` on failed archived session -> unarchives & executes
     const stdoutChunks: string[] = [];
     const origWrite = process.stdout.write.bind(process.stdout);
     process.stdout.write = ((chunk: string | Uint8Array) => {
@@ -333,81 +447,81 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
     try {
       const cli = buildCli(() => createOrcApp({ dbPath, homeDir: dir, bridge: makeBridge() }));
       cli.exitOverride();
-      await cli.parseAsync(['node', 'orc', 'task', 'resume', '失败的归档', '--json']);
+      await cli.parseAsync(['node', 'orc', 'session', 'resume', '失败的归档', '--json']);
       const parsed = JSON.parse(stdoutChunks.join('')) as {
-        task: { code: string; status: string; archivedAt?: string };
+        session: { code: string; status: string; archivedAt?: string };
       };
-      expect(parsed.task.archivedAt).toBeUndefined();
-      expect(parsed.task.status).toBe('verifying');
+      expect(parsed.session.archivedAt).toBeUndefined();
+      expect(parsed.session.status).toBe('waiting');
     } finally {
       process.stdout.write = origWrite;
     }
   });
 
-  it('renders 4.Archive page with time sorting (desc/asc), date-group folding, task ID + title across narrow/wide screens, unarchive & empty-group-safe deletion', async () => {
+  it('renders 3.Archive page with time sorting (desc/asc), date-group folding, session ID + title across narrow/wide screens, unarchive & empty-group-safe deletion', async () => {
     const dir = await makeTempDir('orc-s32-archive-page-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
       seedProvider(app);
-      const tOld = app.planner.createTask({
+      const sOld = app.workSessions.createWorkSession({
         title: '旧任务：梳理监控告警阈值',
-        problem: 'old',
-        tier: 'simple',
+        goal: 'old',
+        style: 'sage',
       });
-      const tMid = app.planner.createTask({
+      const sMid = app.workSessions.createWorkSession({
         title: '中任务：迁移 Redis 连接池',
-        problem: 'mid',
-        tier: 'medium',
+        goal: 'mid',
+        style: 'orchestrator',
       });
-      const tNew1 = app.planner.createTask({
+      const sNew1 = app.workSessions.createWorkSession({
         title: '新任务一：优化归档页折叠',
-        problem: 'new1',
-        tier: 'complex',
+        goal: 'new1',
+        style: 'orchestrator',
       });
-      const tNew2 = app.planner.createTask({
+      const sNew2 = app.workSessions.createWorkSession({
         title: '新任务二：处置页接入命令',
-        problem: 'new2',
-        tier: 'simple',
+        goal: 'new2',
+        style: 'sage',
       });
 
       // Set explicit archivedAt timestamps across 3 calendar days
-      app.store.updateTask(tOld.id, { archivedAt: '2026-12-23T09:15:00.000Z' });
-      app.store.updateTask(tMid.id, { archivedAt: '2026-12-24T11:30:00.000Z' });
-      app.store.updateTask(tNew1.id, { archivedAt: '2026-12-25T00:20:00.000Z' });
-      app.store.updateTask(tNew2.id, { archivedAt: '2026-12-25T01:10:00.000Z' });
+      app.store.updateWorkSession(sOld.id, { archivedAt: '2026-12-23T09:15:00.000Z' });
+      app.store.updateWorkSession(sMid.id, { archivedAt: '2026-12-24T11:30:00.000Z' });
+      app.store.updateWorkSession(sNew1.id, { archivedAt: '2026-12-25T00:20:00.000Z' });
+      app.store.updateWorkSession(sNew2.id, { archivedAt: '2026-12-25T01:10:00.000Z' });
 
       // Pure helper check: desc vs asc order
       const rowsDesc = buildFlattenedArchiveRows(
-        app.planner.listArchivedTasks('personal').map((task) => ({
-          task,
-          completedSubtasks: 0,
-          totalSubtasks: 0,
+        app.workSessions.listArchivedWorkSessions('personal').map((session) => ({
+          session,
+          completedTasks: 0,
+          totalTasks: 0,
           isActive: false,
         })),
         'desc',
         new Set(),
       );
-      const taskCodesDesc = rowsDesc
-        .filter((r) => r.kind === 'task')
-        .map((r) => r.row.task.code);
-      expect(taskCodesDesc).toEqual([tNew2.code, tNew1.code, tMid.code, tOld.code]);
+      const sessionCodesDesc = rowsDesc
+        .filter((r) => r.kind === 'session')
+        .map((r) => r.row.session.code);
+      expect(sessionCodesDesc).toEqual([sNew2.code, sNew1.code, sMid.code, sOld.code]);
 
       const rowsAsc = buildFlattenedArchiveRows(
-        app.planner.listArchivedTasks('personal').map((task) => ({
-          task,
-          completedSubtasks: 0,
-          totalSubtasks: 0,
+        app.workSessions.listArchivedWorkSessions('personal').map((session) => ({
+          session,
+          completedTasks: 0,
+          totalTasks: 0,
           isActive: false,
         })),
         'asc',
         new Set(),
       );
-      const taskCodesAsc = rowsAsc
-        .filter((r) => r.kind === 'task')
-        .map((r) => r.row.task.code);
-      expect(taskCodesAsc).toEqual([tOld.code, tMid.code, tNew1.code, tNew2.code]);
+      const sessionCodesAsc = rowsAsc
+        .filter((r) => r.kind === 'session')
+        .map((r) => r.row.session.code);
+      expect(sessionCodesAsc).toEqual([sOld.code, sMid.code, sNew1.code, sNew2.code]);
 
-      // Live TUI Mission Board `4.Archive` interaction
+      // Live TUI Mission Board `3.Archive` interaction
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       let board: BoardOverlayComponent | undefined;
@@ -418,10 +532,10 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       }) as typeof ctrl.tui.showOverlay;
       void ctrl.run();
 
-      await ctrl.handleSubmit('$task archives');
+      await ctrl.handleSubmit('$session archives');
       expect(board?.getActiveTab()).toBe('archive');
 
-      // Review Focus #4: Both task ID and task title visible & width-safe across 72 & 130 cols
+      // Review Focus #4: Both session ID and title visible & width-safe across 72 & 130 cols
       for (const width of [72, 110, 130]) {
         board!.setMaxHeightProvider(() => 22);
         const lines = board!.render(width);
@@ -430,57 +544,57 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
           expect(visibleWidth(line)).toBeLessThanOrEqual(width);
         }
         const plain = stripAnsi(lines.join('\n'));
-        expect(plain).toContain(tNew2.code);
+        expect(plain).toContain(sNew2.code);
         expect(plain).toContain('新任务二');
-        expect(plain).toContain(t('tui.board.sortDesc'));
+        expect(plain).toContain('sort(desc)');
       }
 
-      // Toggle sort order via 's' -> oldest first (tOld rises to top!)
+      // Toggle sort order via 's' -> oldest first (sOld rises to top!)
       board!.handleInput('s');
       expect(board!.getArchiveSortOrder()).toBe('asc');
       const ascPlain = stripAnsi(board!.render(118).join('\n'));
-      expect(ascPlain).toContain(t('tui.board.sortAsc'));
-      expect(ascPlain.indexOf(tOld.code)).toBeLessThan(ascPlain.indexOf(tNew2.code));
+      expect(ascPlain).toContain('sort(asc)');
+      expect(ascPlain.indexOf(sOld.code)).toBeLessThan(ascPlain.indexOf(sNew2.code));
 
-      // Collapse first date group (2026-12-23, containing tOld) via Enter -> hides tOld and shows [+1]
+      // Collapse first date group (2026-12-23, containing sOld) via Enter -> hides sOld and shows collapsed indicator
       board!.handleInput('\r');
       const foldedOne = stripAnsi(board!.render(118).join('\n'));
-      expect(foldedOne).toContain('[+1]');
-      expect(foldedOne).not.toContain(tOld.code);
+      expect(foldedOne).toContain('(1)');
+      expect(foldedOne).not.toContain(sOld.code);
 
       // Expand back via Space
       board!.handleInput(' ');
       const unfoldedOne = stripAnsi(board!.render(118).join('\n'));
-      expect(unfoldedOne).toContain(tOld.code);
+      expect(unfoldedOne).toContain(sOld.code);
 
       // Press 'z' -> collapse ALL date groups; press 'z' again -> expand ALL
       board!.handleInput('z');
       const allFolded = stripAnsi(board!.render(118).join('\n'));
-      expect(allFolded).not.toContain(tOld.code);
-      expect(allFolded).not.toContain(tMid.code);
-      expect(allFolded).not.toContain(tNew2.code);
+      expect(allFolded).not.toContain(sOld.code);
+      expect(allFolded).not.toContain(sMid.code);
+      expect(allFolded).not.toContain(sNew2.code);
       board!.handleInput('z');
       const allExpanded = stripAnsi(board!.render(118).join('\n'));
-      expect(allExpanded).toContain(tOld.code);
-      expect(allExpanded).toContain(tNew2.code);
+      expect(allExpanded).toContain(sOld.code);
+      expect(allExpanded).toContain(sNew2.code);
 
-      // Review Focus #3: Delete the sole task (tOld) in date group 2026-12-23 -> empty group disappears & cursor clamps cleanly
-      board!.handleInput('j'); // move from 2026-12-23 header onto tOld
+      // Review Focus #3: Delete the sole session (sOld) in date group 2026-12-23 -> empty group disappears & cursor clamps cleanly
+      board!.handleInput('j'); // move from 2026-12-23 header onto sOld
       board!.handleInput('x');
-      expect(stripAnsi(board!.render(118).join('\n'))).toContain(`Delete ${tOld.code}`);
+      expect(stripAnsi(board!.render(118).join('\n'))).toContain(sOld.code);
       board!.handleInput('y');
-      expect(app.store.getTaskById(tOld.id)).toBeUndefined();
+      expect(app.store.getWorkSessionById(sOld.id)).toBeUndefined();
       const afterDeletePlain = stripAnsi(board!.render(118).join('\n'));
-      expect(afterDeletePlain).not.toContain(tOld.code);
+      expect(afterDeletePlain).not.toContain(sOld.code);
       expect(afterDeletePlain).not.toContain('2026-12-23');
-      expect(afterDeletePlain).toContain(tMid.code);
+      expect(afterDeletePlain).toContain(sMid.code);
 
-      // After deleting tOld (and removing empty 2026-12-23 group), cursor index 1 now points directly at tMid!
-      // Press 'u' -> unarchives tMid cleanly back to active list without running
+      // After deleting sOld (and removing empty 2026-12-23 group), cursor index 1 now points directly at sMid!
+      // Press 'u' -> unarchives sMid cleanly back to active list without running
       board!.handleInput('u');
-      expect(app.planner.getTask(tMid.id).archivedAt).toBeUndefined();
-      expect(app.planner.listTasks('personal').map((t) => t.code)).toContain(tMid.code);
-      expect(app.planner.listArchivedTasks('personal').map((t) => t.code)).not.toContain(tMid.code);
+      expect(app.workSessions.getWorkSession(sMid.id).archivedAt).toBeUndefined();
+      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toContain(sMid.code);
+      expect(app.workSessions.listArchivedWorkSessions('personal').map((s) => s.code)).not.toContain(sMid.code);
 
       ctrl.stop();
     } finally {
@@ -488,8 +602,8 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
     }
   });
 
-  it('supports $task commands (including $task archive for selected task), autocomplete, anti-misdelete guard & busy $board guard inside Ctrl+N Task Inbox', async () => {
-    const dir = await makeTempDir('orc-s32-inbox-task-cmd-');
+  it('supports $session commands (including $session archive for selected session), autocomplete, anti-misdelete guard & non-blocking $board inside Ctrl+N Session Inbox', async () => {
+    const dir = await makeTempDir('orc-s32-inbox-session-cmd-');
     const busyGate = new Deferred<string>();
     const bridge = new FakeBridge(async (req) => {
       if (req.input.includes('HOLD_MAIN_BUSY')) {
@@ -502,34 +616,33 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
     try {
       seedProvider(app);
       const domain = app.domains.resolve('personal');
-      const t1 = app.planner.createTask({
+      const s1 = app.workSessions.createWorkSession({
         title: '排查网关超时',
-        problem: 'Check gateway timeout',
-        tier: 'simple',
+        goal: 'Check gateway timeout',
+        style: 'sage',
       });
-      const t2 = app.planner.createTask({
+      const s2 = app.workSessions.createWorkSession({
         title: '整理发布清单',
-        problem: 'Prepare release checklist',
-        tier: 'simple',
+        goal: 'Prepare release checklist',
+        style: 'sage',
       });
-      const t3 = app.planner.createTask({
+      const s3 = app.workSessions.createWorkSession({
         title: '检查磁盘配额',
-        problem: 'Check disk quota',
-        tier: 'simple',
+        goal: 'Check disk quota',
+        style: 'sage',
       });
-      for (const [idx, t] of [t1, t2, t3].entries()) {
-        app.store.createTaskHandoff({
+      for (const [idx, s] of [s1, s2, s3].entries()) {
+        app.store.createSessionHandoff({
           domainId: domain.id,
-          taskId: t.id,
-          taskStatus: 'verifying',
+          workSessionId: s.id,
+          workSessionStatus: 'waiting',
           outcome: 'awaiting_action',
           headline: `汇报 ${idx + 1}`,
-          summaryMarkdown: `**结论**：任务 ${t.code} 汇报完成`,
+          summaryMarkdown: `**结论**：会话 ${s.code} 汇报完成`,
           summarySource: 'heuristic',
         });
       }
 
-      app.updateUiPreferences({ workMode: 'chat' });
       const term = new MemoryTerminal(132, 36);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
       let capturedBoard: BoardOverlayComponent | undefined;
@@ -540,69 +653,69 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       }) as typeof ctrl.tui.showOverlay;
       void ctrl.run();
 
-      // Open Ctrl+N Task Inbox
+      // Open Ctrl+N Session Inbox
       term.sendInput('\x0e');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       const inbox = ctrl.getInboxOverlay()!;
-      const firstCode = inbox.getSelectedHandoff()!.taskCode;
+      const firstCode = inbox.getSelectedHandoff()!.sessionCode;
 
-      // 1. Typing `$ta` shows `task` in autocomplete; typing `$task ` prioritizes `archive` for current task!
-      for (const ch of '$ta') term.sendInput(ch);
+      // 1. Typing `$se` shows `session` in autocomplete; typing `$session ` prioritizes `archive` for current session!
+      for (const ch of '$se') term.sendInput(ch);
       await waitFor(() => inbox.getComposerEditor().isShowingAutocomplete());
-      expect(stripAnsi(inbox.render(120).join('\n'))).toContain('task');
+      expect(stripAnsi(inbox.render(120).join('\n'))).toContain('session');
       term.sendInput('\x1b');
       term.sendInput('\x03');
 
-      for (const ch of '$task ') term.sendInput(ch);
+      for (const ch of '$session ') term.sendInput(ch);
       await waitFor(() => inbox.getComposerEditor().isShowingAutocomplete());
-      const taskAcPlain = stripAnsi(inbox.render(120).join('\n'));
-      expect(taskAcPlain).toContain('archive');
-      expect(taskAcPlain).toContain(firstCode);
+      const sessionAcPlain = stripAnsi(inbox.render(120).join('\n'));
+      expect(sessionAcPlain).toContain('archive');
+      expect(sessionAcPlain).toContain(firstCode);
       term.sendInput('\x1b');
       term.sendInput('\x03');
 
-      // 2. `$task rename 新标题` renames currently selected task inside Inbox immediately
-      for (const ch of '$task rename 网关超时已复核') term.sendInput(ch);
+      // 2. `$session rename 新标题` renames currently selected session inside Inbox immediately
+      for (const ch of '$session rename 网关超时已复核') term.sendInput(ch);
       term.sendInput('\r');
       await waitFor(() => inbox.getFeedback()?.level === 'ok');
-      expect(app.planner.getTask(firstCode).title).toBe('网关超时已复核');
+      expect(app.workSessions.getWorkSession(firstCode).title).toBe('网关超时已复核');
       expect(stripAnsi(inbox.render(120).join('\n'))).toContain('网关超时已复核');
 
-      // 3. `$task rm` in Inbox is blocked (anti-misdelete) and keeps Inbox open
-      for (const ch of '$task rm') term.sendInput(ch);
+      // 3. `$session rm` in Inbox is blocked (anti-misdelete) and keeps Inbox open
+      for (const ch of '$session rm') term.sendInput(ch);
       term.sendInput('\r');
       await waitFor(() => inbox.getFeedback()?.level === 'warn');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       expect(inbox.getFeedback()?.message).toContain(t('tui.app.deleteArchiveOnly').slice(0, 12));
-      expect(app.store.getTaskByRef(firstCode)).toBeDefined();
+      expect(app.store.getWorkSessionByRef(firstCode)).toBeDefined();
 
-      // 4. Review Focus #5: `$task archive` (even with autocomplete open!) submits on single Enter,
-      //    archives ONLY the currently selected task, and keeps remaining pending handoffs open!
-      for (const ch of '$task archive') term.sendInput(ch);
+      // 4. Review Focus #5: `$session archive` (even with autocomplete open!) submits on single Enter,
+      //    archives ONLY the currently selected session, and keeps remaining pending handoffs open!
+      for (const ch of '$session archive') term.sendInput(ch);
       await waitFor(() => inbox.getComposerEditor().isShowingAutocomplete());
       term.sendInput('\r');
-      await waitFor(() => Boolean(app.store.getTaskByRef(firstCode)?.archivedAt));
+      await waitFor(() => Boolean(app.store.getWorkSessionByRef(firstCode)?.archivedAt));
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       expect(app.handoffs.listPending('personal')).toHaveLength(2);
-      expect(inbox.getSelectedHandoff()?.taskCode).not.toBe(firstCode);
+      expect(inbox.getSelectedHandoff()?.sessionCode).not.toBe(firstCode);
       expect(inbox.getFeedback()?.level).toBe('ok');
       expect(inbox.getFeedback()?.message).toContain(
         t('tui.app.archivedTask', { code: firstCode, title: '' }).trim(),
       );
 
-      // 5. Explicit `$task archive <otherCode>` archives the other task without touching currently selected task
-      const currentCode = inbox.getSelectedHandoff()!.taskCode;
+      // 5. Explicit `$session archive <otherCode>` archives the other session without touching currently selected session
+      const currentCode = inbox.getSelectedHandoff()!.sessionCode;
       const otherCode = app.handoffs
         .listPending('personal')
-        .find((h) => h.taskCode !== currentCode)!.taskCode;
-      for (const ch of `$task archive ${otherCode}`) term.sendInput(ch);
+        .find((h) => h.sessionCode !== currentCode)!.sessionCode;
+      for (const ch of `$session archive ${otherCode}`) term.sendInput(ch);
       term.sendInput('\r');
-      await waitFor(() => Boolean(app.store.getTaskByRef(otherCode)?.archivedAt));
-      expect(app.store.getTaskByRef(currentCode)?.archivedAt).toBeUndefined();
+      await waitFor(() => Boolean(app.store.getWorkSessionByRef(otherCode)?.archivedAt));
+      expect(app.store.getWorkSessionByRef(currentCode)?.archivedAt).toBeUndefined();
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
-      expect(inbox.getSelectedHandoff()?.taskCode).toBe(currentCode);
+      expect(inbox.getSelectedHandoff()?.sessionCode).toBe(currentCode);
 
-      // 6. While Main Session is running concurrently, `$board archive` inside Inbox switches straight to 4.Archive non-blockingly!
+      // 6. While Main Session is running concurrently, `$board archive` inside Inbox switches straight to 3.Archive non-blockingly!
       term.sendInput('\x1b');
       const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
       await waitFor(() => ctrl.isBusy());
@@ -616,18 +729,19 @@ describe('Slice 32: Task Archiving, Anti-Misdelete Gate, Archive Page (Sort/Fold
       const archivePlain = stripAnsi(capturedBoard!.render(120).join('\n'));
       expect(archivePlain).toContain(firstCode);
       expect(archivePlain).toContain(otherCode);
-      busyGate.resolve('main done');
-      await busyPromise;
 
-      // 8. Re-open Inbox (1 remaining task) and run `$archive` shorthand -> archives last task and closes Inbox cleanly
+      // 7. Re-open Inbox (1 remaining session) and run `$archive` shorthand -> archives last session and closes Inbox cleanly
       capturedBoard!.handleInput('\x1b');
       term.sendInput('\x0e');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       for (const ch of '$archive') term.sendInput(ch);
       term.sendInput('\r');
       await waitFor(() => !ctrl.isInboxOverlayOpen());
-      expect(app.store.getTaskByRef(currentCode)?.archivedAt).toBeDefined();
+      expect(app.store.getWorkSessionByRef(currentCode)?.archivedAt).toBeDefined();
       expect(app.handoffs.listPending('personal')).toHaveLength(0);
+
+      busyGate.resolve('main done');
+      await busyPromise;
 
       ctrl.stop();
     } finally {

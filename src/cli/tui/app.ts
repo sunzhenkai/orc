@@ -32,25 +32,20 @@ import {
   extractSkillMentionNames,
   type WorkspaceSnapshot,
 } from '../../adapters/workspace/workspace-inspector.js';
-import type {
-  BackgroundTaskEvent,
-  TaskMcpBridgePayload,
-} from '../../app/background-task-service.js';
 import type { DiagnosticsReport } from '../../app/diagnostics-service.js';
-import {
-  extractSessionIdFromHandoff,
-  formatSessionKindTag,
-  isSessionNoticeHandoff,
-} from '../../app/notification-service.js';
+import type { MainRunnerEvent } from '../../app/main-session-runner.js';
 import type { OrcApp } from '../../app/orc-app.js';
 import {
   ReviewDisambiguationError,
   ReviewEmptyScopeError,
 } from '../../app/review-service.js';
-import type { SessionRunnerEvent } from '../../app/session-runner-service.js';
+import type {
+  SessionMcpBridgePayload,
+  WorkSessionRunnerEvent,
+} from '../../app/work-session-runner.js';
 import {
   formatDomainWorktreesReport,
-  formatTaskWorktreeLine,
+  formatSessionWorktreeLine,
   formatWorktreeInspectionReport,
   parseWorktreeSlashArgs,
 } from '../../app/worktree-service.js';
@@ -60,10 +55,10 @@ import {
   formatQuickActionsCompact,
   parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
-} from '../../app/task-handoff-service.js';
+} from '../../app/session-handoff-service.js';
 import {
   formatDomainWrapupsList,
-  formatTaskWrapupDetail,
+  formatSessionWrapupDetail,
 } from '../../app/sage-context.js';
 import {
   formatOutputModeDescription,
@@ -95,67 +90,66 @@ import {
   type RoleId,
   type SingleBindingRoleId,
 } from '../../domain/roles.js';
-import { extractSuggestedTaskTitle, findReferencedTaskCodes } from '../../domain/task-intake.js';
+import {
+  extractSuggestedSessionTitle,
+  findReferencedSessionCodes,
+  searchWorkSessionCandidates,
+} from '../../domain/work-session-search.js';
 import {
   DEFAULT_UI_PREFERENCES,
   REASONING_EFFORT_OPTIONS,
   assessDangerousAction,
-  assessOrchestratorInput,
   doesBindingMatchPreset,
   findMatchingAgentPreset,
   formatAgentPresetSpec,
   formatBinding,
-  formatTaskPolicyCompact,
-  formatTaskPresetBadge,
-  getTaskLaunchPreset,
-  isTaskWorkspaceWriteGated,
-  normalizeConversationMode,
+  formatWorkSessionPolicyCompact,
+  formatWorkSessionPresetBadge,
+  getWorkSessionLaunchPreset,
+  isMainReasoningEffort,
+  isWorkSessionWorkspaceWriteGated,
+  normalizeSessionStyle,
   parseBindingSpec,
   parseDangerousCategoryFromKind,
   parsePresetLaunchArgs,
   parsePresetReference,
   parseReasoningEffortStrict,
-  parseTaskPresetStrict,
-  parseTaskStatusStrict,
-  parseTaskTierStrict,
-  parseTaskWorkflowStrict,
-  searchTaskCandidates,
+  parseSessionStyleStrict,
+  parseWorkSessionPresetStrict,
+  parseWorkSessionStatusStrict,
   stripBindingPermission,
   toAgentPresetBinding,
   type AgentBinding,
   type AgentPreset,
   type BoardTab,
-  type ConversationMode,
   type Domain,
   type LlmHarnessKind,
-  type TaskIntakeAssessment,
+  type MainReasoningEffort,
   type OutputMode,
   type PermissionMode,
   type ReasoningEffort,
   type Session,
+  type SessionArchiveFilter,
+  type SessionHandoffView,
   type SessionKind,
+  type SessionQuickAction,
+  type SessionStyle,
+  type SessionTask,
+  type SessionTaskScopeType,
+  type SessionTaskTreeNode,
   type StoredMessage,
-  type Subtask,
-  type Task,
-  type TaskArchiveFilter,
-  type TaskHandoffView,
-  type TaskPreset,
-  type TaskQuickAction,
-  type TaskWorkflow,
-  type TodoScopeType,
-  type WorkMode,
+  type WorkSession,
+  type WorkSessionPreset,
 } from '../../domain/types.js';
 import {
   formatWorkspaceInitGitignorePrompt,
   formatWorkspaceInitReport,
+  isReadOnlyOrcSlashCommand,
+  normalizeOrcCommand,
   parseOrcCommandArgs,
   wrapOrcPromptForTurn,
 } from '../../domain/orc-command.js';
-import {
-  formatOrcConfigSummary,
-  isReadOnlyOrcSlashCommand,
-  normalizeOrcCommand,
-} from '../../plugins/orc-control-plugin.js';
+import { formatOrcConfigSummary } from '../../plugins/orc-control-plugin.js';
 import type {
   AgentMode,
   LiveOrcStateSnapshot,
@@ -166,26 +160,26 @@ import {
   COMMAND_INVOKE_PREFIX,
   OrcAutocompleteProvider,
   ORC_SLASH_COMMANDS,
-  TASK_CONTEXT_SHORTHAND_COMMANDS,
+  SESSION_CONTEXT_SHORTHAND_COMMANDS,
   filterNonSkillAcpCommands,
-  isTaskContextShorthandCommand,
+  isSessionContextShorthandCommand,
   localizeCommandGroup,
   localizeOrcCommandDescription,
-  localizeTaskShorthandDescription,
-  parseTaskContextResumeArgs,
-  parseTaskPolicyArguments,
+  localizeSessionShorthandDescription,
+  parseSessionContextResumeArgs,
+  parseWorkSessionPolicyArguments,
   stripOptionalLeadingSeparator,
-  type ActiveTaskCompletionContext,
+  type ActiveWorkSessionCompletionContext,
   type PendingQuickDispositionSource,
-  type TaskContextShorthandName,
+  type SessionContextShorthandName,
 } from './commands.js';
 import { ApprovalCardComponent, type ApprovalOutcome } from './components/approval-card.js';
 import {
   BoardOverlayComponent,
   type BoardAction,
   type BoardData,
-  type BoardTaskRow,
-  type BoardTodoScopeItem,
+  type BoardSessionRow,
+  type BoardTaskScopeItem,
 } from './components/board-overlay.js';
 import { ComposerDockComponent, type ComposerInboxItem } from './components/composer-dock.js';
 import { LaunchDeckComponent } from './components/launch-deck.js';
@@ -212,9 +206,9 @@ import {
 } from './components/task-inbox-overlay.js';
 import {
   TaskSidebarComponent,
-  type SidebarSessionRow,
+  type MainSidebarMeta,
+  type SessionSidebarLiveMeta,
   type TaskSidebarAction,
-  type TaskSidebarLiveMeta,
   type TaskSidebarState,
 } from './components/task-sidebar.js';
 import { copyTextToClipboard, type ClipboardCopyResult } from './clipboard.js';
@@ -249,8 +243,8 @@ export function resolveOrcBinPath(): string {
 export interface TuiOptions {
   readonly domainSlug?: string;
   readonly sessionId?: string;
-  readonly taskRef?: string;
-  readonly subtaskKey?: string;
+  readonly workSessionRef?: string;
+  readonly taskKey?: string;
   readonly binding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
   readonly outputMode?: OutputMode;
@@ -261,14 +255,15 @@ export interface TuiOptions {
   readonly herdrReporter?: HerdrAgentReporter;
   /** Optional custom clipboard writer (tests can inject this to capture copied text). */
   readonly clipboardWriter?: (text: string) => ClipboardCopyResult;
-  /** Automatically trigger a Main Orchestrator summary when background tasks finish while Main is idle (default: true). */
+  /** Automatically trigger a Main summary when background work sessions finish while Main is idle (default: false). */
   readonly autoSummaryOnFinish?: boolean;
-  /** Debounce window in milliseconds to coalesce concurrent background task completions into one Main summary (default: 150). */
+  /** Debounce window in milliseconds to coalesce concurrent background session completions into one Main summary (default: 150). */
   readonly autoSummaryDebounceMs?: number;
 }
 
 const EFFORT_CYCLE: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
 const PERM_CYCLE: readonly PermissionMode[] = ['readonly', 'ask', 'auto'];
+const STREAM_REDRAW_THROTTLE_MS = 50;
 
 export type BusyOutcome = 'completed' | 'cancelled' | 'error';
 
@@ -277,8 +272,8 @@ export interface BusySubmissionContext {
   readonly skillNames?: ReadonlySet<string>;
   readonly configuredAcpIds?: ReadonlySet<string>;
   readonly presetIds?: ReadonlySet<string>;
-  readonly hasActiveTask?: boolean;
-  readonly activeTaskCode?: string;
+  readonly hasActiveWorkSession?: boolean;
+  readonly activeSessionCode?: string;
 }
 
 function splitQuotedArgs(raw: string): string[] {
@@ -376,8 +371,8 @@ export function classifyBusySubmission(
     case 'sidebar':
     case 'inbox':
     case 'do':
+    case 'bg':
     case 'agents':
-    case 'subtasks':
     case 'logs':
     case 'ship':
     case 'shape':
@@ -385,6 +380,9 @@ export function classifyBusySubmission(
     case 'epic':
     case 'research':
       return { kind: 'immediate', affectsNextTurn: false };
+
+    case 'main':
+      return { kind: 'immediate', affectsNextTurn: Boolean(rest && rest.toLowerCase() !== 'show') };
 
     case 'digest':
       return { kind: 'queue' };
@@ -616,16 +614,7 @@ export function classifyBusySubmission(
             reason: 'Switching or creating domains is unavailable while a turn is running.',
           };
 
-    case 'session':
-      return rest.toLowerCase() === 'list'
-        ? { kind: 'immediate', affectsNextTurn: false }
-        : {
-            kind: 'blocked',
-            command: '$session',
-            reason: 'Switching or creating sessions is unavailable while a turn is running.',
-          };
-
-    case 'task': {
+    case 'session': {
       if (
         rest === 'list' ||
         rest.startsWith('list ') ||
@@ -635,41 +624,48 @@ export function classifyBusySubmission(
         (rest.startsWith('wrapup ') && !/(?:^|\s)clear$/iu.test(rest.slice(6).trim())) ||
         rest === 'inbox' ||
         rest === 'ack' ||
-        rest.startsWith('ack ') ||
-        rest === 'bg' ||
-        rest.startsWith('bg ')
+        rest.startsWith('ack ')
       ) {
         return { kind: 'immediate', affectsNextTurn: false };
       }
       if (rest === 'digest' || rest.startsWith('digest ')) {
         return { kind: 'queue' };
       }
-      if (rest === 'auto' || rest.startsWith('auto ')) {
-        return { kind: 'immediate', affectsNextTurn: rest.startsWith('auto ') };
-      }
       const sp = rest.indexOf(' ');
-      const taskSub = (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
-      const taskSubRest = sp >= 0 ? rest.slice(sp + 1).trim() : '';
+      const sesSub = (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
+      const sesSubRest = sp >= 0 ? rest.slice(sp + 1).trim() : '';
       if (
-        (taskSub === 'pause' ||
-          taskSub === 'cancel' ||
-          taskSub === 'archive' ||
-          taskSub === 'resume' ||
-          taskSub === 'reply') &&
-        taskSubRest.length > 0
+        (sesSub === 'pause' ||
+          sesSub === 'cancel' ||
+          sesSub === 'archive' ||
+          sesSub === 'resume' ||
+          sesSub === 'reply') &&
+        sesSubRest.length > 0
       ) {
-        const firstTarget = taskSubRest.split(/\s+/u)[0] ?? '';
+        const firstTarget = sesSubRest.split(/\s+/u)[0] ?? '';
         const targetsActive =
-          Boolean(ctx.activeTaskCode) &&
-          firstTarget.toLowerCase() === ctx.activeTaskCode!.toLowerCase();
+          Boolean(ctx.activeSessionCode) &&
+          firstTarget.toLowerCase() === ctx.activeSessionCode!.toLowerCase();
         if (!targetsActive) {
           return { kind: 'immediate', affectsNextTurn: false };
         }
       }
       return {
         kind: 'blocked',
+        command: '$session',
+        reason: 'Switching or mutating the active work session is unavailable while a turn is running.',
+      };
+    }
+
+    case 'task': {
+      const sub = rest.split(/\s+/u)[0]?.toLowerCase() ?? '';
+      if (!sub || sub === 'list' || sub === 'ls') {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      return {
+        kind: 'blocked',
         command: '$task',
-        reason: 'Switching or mutating the active task is unavailable while a turn is running.',
+        reason: 'Mutating session tasks is unavailable while a synchronous turn is running.',
       };
     }
 
@@ -680,12 +676,8 @@ export function classifyBusySubmission(
         reason: 'Clearing the feed is unavailable while a turn is streaming.',
       };
 
-    case 'switch':
     case 'board':
     case 'new':
-    case 'sessions':
-    case 'use':
-    case 'promote':
     case 'back':
     case 'attach':
     case 'done':
@@ -706,15 +698,15 @@ export function classifyBusySubmission(
       };
 
     default: {
-      if (isTaskContextShorthandCommand(cmdName)) {
-        if (ctx.hasActiveTask) {
+      if (isSessionContextShorthandCommand(cmdName)) {
+        if (ctx.hasActiveWorkSession) {
           if (cmdName === 'show' || cmdName === 'ack') {
             return { kind: 'immediate', affectsNextTurn: false };
           }
           return {
             kind: 'blocked',
             command: `$${cmdName}`,
-            reason: 'Mutating the active task is unavailable while a turn is running; wait for completion or press Esc to cancel.',
+            reason: 'Mutating the active work session is unavailable while a turn is running; wait for completion or press Esc to cancel.',
           };
         }
         if (ctx.acpCommandNames?.has(cmdName)) {
@@ -723,7 +715,7 @@ export function classifyBusySubmission(
         return {
           kind: 'blocked',
           command: `$${cmdName}`,
-          reason: `'$${cmdName}' requires an active task context. Enter a task first ($task use) or use '$task ${cmdName}'.`,
+          reason: `'$${cmdName}' requires an active work session context. Enter a work session first ($session use) or use '$session ${cmdName}'.`,
         };
       }
       if (ctx.acpCommandNames?.has(cmdName)) {
@@ -736,24 +728,22 @@ export function classifyBusySubmission(
 
 interface PendingApprovalEntry {
   readonly id: string;
-  readonly taskId?: string;
-  readonly taskCode?: string;
-  readonly taskTitle?: string;
+  readonly workSessionId?: string;
+  readonly sessionCode?: string;
+  readonly sessionTitle?: string;
   readonly sessionId?: string;
   readonly sessionKind?: SessionKind;
-  readonly sessionTitle?: string;
   readonly request: PermissionRequest;
   readonly inferredKind: string;
   readonly resolve: (outcome: ApprovalOutcome) => void;
 }
 
 export interface ApprovalSourceMeta {
-  readonly taskId?: string;
-  readonly taskCode?: string;
-  readonly taskTitle?: string;
+  readonly workSessionId?: string;
+  readonly sessionCode?: string;
+  readonly sessionTitle?: string;
   readonly sessionId?: string;
   readonly sessionKind?: SessionKind;
-  readonly sessionTitle?: string;
 }
 
 export class OrcTuiController {
@@ -774,15 +764,14 @@ export class OrcTuiController {
   private readonly inboxReplyHistory: string[] = [];
 
   private domain: Domain;
-  private conversationMode: ConversationMode;
+  private defaultSessionStyle: SessionStyle;
+  private mainReasoningEffort: MainReasoningEffort;
   private lastBoardTab: BoardTab;
   private showTaskSidebar: boolean;
   private sidebarFocused = false;
-  private activeTask: Task | undefined;
-  private attachedSubtask: Subtask | undefined;
-  private chatSession: Session;
-  private orchestratorSession: Session;
-  private sageSession: Session;
+  private mainSession: Session;
+  private activeWorkSession: WorkSession | undefined;
+  private attachedTask: SessionTask | undefined;
   private activeFeedSessionId: string;
   private readonly feedCacheBySessionId = new Map<
     string,
@@ -792,7 +781,6 @@ export class OrcTuiController {
       readonly lastSyncedMessageId?: string;
     }
   >();
-  private taskReturnMode: ConversationMode | undefined;
   private bindingOverride: AgentBinding | undefined;
   private activePresetId: string | undefined;
   private permissionMode: PermissionMode;
@@ -806,6 +794,17 @@ export class OrcTuiController {
   private ipcClosePromise: Promise<void> | undefined;
   private activeBoardOverlay: BoardOverlayComponent | undefined;
   private activeInboxOverlay: TaskInboxOverlayComponent | undefined;
+
+  // Dirty-flag snapshot caches: prevents SQLite storms on 120ms spinner ticks & streaming deltas
+  private sessionsDirty = true;
+  private inboxDirty = true;
+  private completionsDirty = true;
+  private cachedSessionRows: BoardSessionRow[] = [];
+  private cachedArchivedSessionRows: BoardSessionRow[] = [];
+  private cachedPendingHandoffs: SessionHandoffView[] = [];
+  private cachedSessionTokens = 0;
+  private cachedSessionTokensForId = '';
+  private streamRedrawTimer: ReturnType<typeof setTimeout> | undefined;
 
   private workspaceSnapshot: WorkspaceSnapshot | undefined;
   private diagnosticsReport: DiagnosticsReport | undefined;
@@ -830,16 +829,18 @@ export class OrcTuiController {
   private autoSummaryTimer: ReturnType<typeof setTimeout> | undefined;
   private autoSummaryRunning = false;
   private readonly autoSummaryAttemptedIds = new Set<string>();
-  private readonly notifiedStuckAlertKeyByTaskId = new Map<string, string>();
+  private readonly notifiedStuckAlertKeyBySessionId = new Map<string, string>();
 
-  private readonly runningSinceBySubtaskKey = new Map<string, number>();
-  private readonly activeToolBySubtaskKey = new Map<string, string>();
+  private readonly runningSinceByTaskKey = new Map<string, number>();
+  private readonly activeToolByTaskKey = new Map<string, string>();
+  private cachedBoardTaskScopes: BoardTaskScopeItem[] = [];
+  private cachedBoardWorkers: ReturnType<OrcApp['sessionTasks']['listWorkers']> = [];
   private readonly approvalQueue: PendingApprovalEntry[] = [];
   private activeApprovalEntry: PendingApprovalEntry | undefined;
   private activeApprovalReleaseBlocked: (() => void) | undefined;
   private approvalSeq = 0;
-  private backgroundUnsubscribe: (() => void) | undefined;
-  private sessionRunnerUnsubscribe: (() => void) | undefined;
+  private mainRunnerUnsubscribe: (() => void) | undefined;
+  private workSessionRunnerUnsubscribe: (() => void) | undefined;
   private handoffUnsubscribe: (() => void) | undefined;
   private notificationUnsubscribe: (() => void) | undefined;
   private activeOverlay: OverlayHandle | undefined;
@@ -862,58 +863,51 @@ export class OrcTuiController {
     const harnixSettings = app.agents.getHarnixSettings();
     this.permissionMode = options.permissionMode ?? prefs.permissionMode;
     this.reasoningEffort = options.binding?.reasoningEffort ?? prefs.reasoningEffort;
+    this.mainReasoningEffort = prefs.mainReasoningEffort;
+    this.defaultSessionStyle = prefs.defaultSessionStyle;
     this.outputMode = options.outputMode ?? prefs.outputMode;
     this.app.syncActiveLocale(options.language);
     this.llmHarnessKind =
       prefs.llmHarnessKind ?? (harnixSettings.defaultKind === 'pi' ? 'pi' : 'native');
     this.injectWorkspaceContext = prefs.injectWorkspaceContext;
     this.expandDetails = options.showThinking ? true : prefs.expandDetails;
-    this.lastBoardTab = prefs.lastBoardTab ?? 'tasks';
-    this.showTaskSidebar = prefs.showTaskSidebar;
+    this.lastBoardTab = prefs.lastBoardTab ?? 'sessions';
+    this.showTaskSidebar = prefs.showSessionSidebar;
 
     this.domain = app.domains.resolve(options.domainSlug);
-    this.activeTask = options.taskRef ? app.planner.getTask(options.taskRef) : undefined;
-    if (this.activeTask) {
-      const taskDomain = app.store.getDomainById(this.activeTask.domainId);
-      if (taskDomain) this.domain = taskDomain;
-    }
-
-    this.conversationMode = this.activeTask
-      ? this.modeForTask(this.activeTask)
-      : (prefs.workMode ?? DEFAULT_UI_PREFERENCES.workMode);
-    this.orchestratorSession = app.chat.getOrCreateOrchestratorSession(this.domain, options.cwd);
-    this.sageSession = app.chat.getOrCreateSageSession(this.domain, options.cwd);
-    if (this.conversationMode === 'orchestrator' && !this.activeTask && this.orchestratorSession.taskId) {
-      const boundTask = app.store.getTaskById(this.orchestratorSession.taskId);
-      if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
-        this.activeTask = boundTask;
-      }
-    } else if (this.conversationMode === 'sage' && !this.activeTask && this.sageSession.taskId) {
-      const boundTask = app.store.getTaskById(this.sageSession.taskId);
-      if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
-        this.activeTask = boundTask;
+    const initialRef = options.workSessionRef ?? options.sessionId;
+    if (initialRef) {
+      const ws = app.workSessions.getWorkSessionOptional(initialRef);
+      if (ws) {
+        this.activeWorkSession = ws;
+        const wsDomain = app.store.getDomainById(ws.domainId);
+        if (wsDomain) this.domain = wsDomain;
+      } else {
+        const rawSession = app.store.getSession(initialRef);
+        if (rawSession) {
+          const sesDomain = app.store.getDomainById(rawSession.domainId);
+          if (sesDomain) this.domain = sesDomain;
+          if (rawSession.workSessionId) {
+            const linked = app.store.getWorkSessionById(rawSession.workSessionId);
+            if (linked) this.activeWorkSession = linked;
+          }
+        }
       }
     }
 
-    this.attachedSubtask =
-      this.activeTask && options.subtaskKey
-        ? app.store.getSubtaskByKey(this.activeTask.id, options.subtaskKey)
+    this.mainSession = app.chat.getOrCreateMainSession(this.domain, options.cwd);
+    if (options.sessionId && !this.activeWorkSession) {
+      const explicitMain = app.store.getSession(options.sessionId);
+      if (explicitMain && explicitMain.kind === 'main') {
+        this.mainSession = explicitMain;
+      }
+    }
+
+    this.attachedTask =
+      this.activeWorkSession && options.taskKey
+        ? app.store.getSessionTaskByKey('work_session', this.activeWorkSession.id, options.taskKey)
         : undefined;
 
-    this.chatSession = options.sessionId
-      ? app.chat.getSession(options.sessionId)
-      : app.chat.getOrCreateLatestChatSession(this.domain, options.cwd);
-    if (options.sessionId) {
-      if (this.chatSession.kind === 'orchestrator') {
-        this.conversationMode = 'orchestrator';
-        this.orchestratorSession = this.chatSession;
-      } else if (this.chatSession.kind === 'sage') {
-        this.conversationMode = 'sage';
-        this.sageSession = this.chatSession;
-      } else if (this.chatSession.kind === 'chat' && !this.activeTask) {
-        this.conversationMode = 'chat';
-      }
-    }
     this.bindingOverride = options.binding;
     if (!options.binding) {
       const savedPreset = app.agents.getEffectiveActivePreset(harnixSettings);
@@ -925,7 +919,6 @@ export class OrcTuiController {
           });
           this.activePresetId = savedPreset.id;
         } catch {
-          // Preset is no longer usable; clear stale activePresetId and fall back cleanly
           app.agents.setActiveAgentPresetId(null);
         }
       }
@@ -951,20 +944,20 @@ export class OrcTuiController {
       origTuiStart();
     };
 
-    const initialTaskRows = this.buildTaskRows();
-    const initialLiveByTaskId = this.buildLiveTaskMetaMap(initialTaskRows);
-    this.launchDeck = new LaunchDeckComponent(this.buildLaunchDeckData(initialLiveByTaskId));
+    const initialSessionRows = this.getSessionRows(true);
+    const initialLiveBySessionId = this.buildLiveSessionMetaMap(initialSessionRows);
+    this.launchDeck = new LaunchDeckComponent(this.buildLaunchDeckData(initialLiveBySessionId, initialSessionRows));
     this.feed = new MessageFeedComponent();
     this.feed.setExpandDetails(this.expandDetails);
     this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
-    this.missionStrip = new MissionStripComponent(this.buildMissionStripState(initialLiveByTaskId));
-    this.composer = new ComposerDockComponent(this.tui, this.buildComposerStatus(initialLiveByTaskId));
+    this.missionStrip = new MissionStripComponent(this.buildMissionStripState(initialLiveBySessionId));
+    this.composer = new ComposerDockComponent(this.tui, this.buildComposerStatus(initialLiveBySessionId));
     this.taskSidebar = new TaskSidebarComponent(
-      this.buildTaskSidebarState(initialTaskRows, initialLiveByTaskId),
+      this.buildTaskSidebarState(initialSessionRows, initialLiveBySessionId),
       (action) => this.handleTaskSidebarAction(action),
       () => this.tui.requestRender(),
     );
-    this.statusLine = new StatusLineComponent(this.buildStatusLineState(initialTaskRows));
+    this.statusLine = new StatusLineComponent(this.buildStatusLineState(initialSessionRows));
     this.workspaceLayout = new SplitWorkspaceComponent(
       [this.launchDeck, new Spacer(1), this.feed],
       [this.missionStrip, this.composer],
@@ -974,7 +967,8 @@ export class OrcTuiController {
       this.showTaskSidebar,
     );
 
-    this.autocomplete = new OrcAutocompleteProvider(this.buildCompletionSources());
+    this.autocomplete = new OrcAutocompleteProvider(this.buildCompletionSources(undefined, initialSessionRows));
+    this.completionsDirty = false;
     this.composer.setAutocompleteProvider(this.autocomplete);
     this.inboxAutocomplete = new OrcAutocompleteProvider(this.buildInboxCompletionSources());
 
@@ -985,40 +979,46 @@ export class OrcTuiController {
     };
 
     this.installGlobalKeybindings();
-    this.backgroundUnsubscribe = this.app.backgroundTasks.subscribe((ev) => {
-      this.handleBackgroundTaskEvent(ev);
+    this.mainRunnerUnsubscribe = this.app.mainRunner.subscribe((ev) => {
+      this.handleMainRunnerEvent(ev);
     });
-    this.sessionRunnerUnsubscribe = this.app.sessionRunner.subscribe((ev) => {
-      this.handleSessionRunnerEvent(ev);
+    this.workSessionRunnerUnsubscribe = this.app.workSessionRunner.subscribe((ev) => {
+      this.handleWorkSessionRunnerEvent(ev);
     });
     this.handoffUnsubscribe = this.app.handoffs.subscribe(() => {
       if (!this.closed) {
-        this.refreshUi();
+        this.inboxDirty = true;
+        this.completionsDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: true });
       }
     });
     this.notificationUnsubscribe = this.app.notifications.subscribe(() => {
       if (!this.closed) {
-        this.refreshUi();
+        this.inboxDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
       }
     });
     this.activeFeedSessionId = this.currentSessionId();
     this.loadActiveSessionHistory();
   }
 
-  getRunningBackgroundTaskCount(): number {
-    return this.app.backgroundTasks.getRunningCount();
+  getRunningWorkSessionCount(): number {
+    return this.app.workSessionRunner.getRunningCount();
   }
 
-  getRunningSessionCount(): number {
-    return this.app.sessionRunner.getRunningCount();
+  isMainRunning(): boolean {
+    return this.app.mainRunner.isRunning(this.domain.id);
   }
 
   getTotalRunningCount(): number {
-    return this.app.backgroundTasks.getRunningCount() + this.app.sessionRunner.getRunningCount();
+    return (
+      this.app.workSessionRunner.getRunningCount() +
+      (this.app.mainRunner.isRunning(this.domain.id) ? 1 : 0)
+    );
   }
 
   getPendingHandoffCount(): number {
-    return this.app.notifications.getPendingCount(this.domain.slug);
+    return this.getPendingHandoffs().length;
   }
 
   isInboxOverlayOpen(): boolean {
@@ -1041,8 +1041,12 @@ export class OrcTuiController {
     return this.closed;
   }
 
-  getConversationMode(): ConversationMode {
-    return this.conversationMode;
+  getDefaultSessionStyle(): SessionStyle {
+    return this.defaultSessionStyle;
+  }
+
+  getMainReasoningEffort(): MainReasoningEffort {
+    return this.mainReasoningEffort;
   }
 
   getActiveBoardTab(): BoardTab {
@@ -1057,8 +1061,8 @@ export class OrcTuiController {
     return this.permissionMode;
   }
 
-  getActiveTask(): Task | undefined {
-    return this.activeTask;
+  getActiveWorkSession(): WorkSession | undefined {
+    return this.activeWorkSession;
   }
 
   isTaskSidebarVisible(): boolean {
@@ -1073,8 +1077,14 @@ export class OrcTuiController {
     if (this.queuedInputs.length > 0) {
       return [...this.queuedInputs];
     }
-    if (!this.activeTask && !this.attachedSubtask) {
-      const live = this.app.sessionRunner.getLiveView(this.currentSessionId());
+    if (!this.activeWorkSession && !this.attachedTask) {
+      const live = this.app.mainRunner.getLiveView(this.domain.id);
+      if (live && live.queuedInputs.length > 0) {
+        return [...live.queuedInputs];
+      }
+    }
+    if (this.activeWorkSession && !this.attachedTask) {
+      const live = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
       if (live && live.queuedFollowUps.length > 0) {
         return [...live.queuedFollowUps];
       }
@@ -1082,92 +1092,70 @@ export class OrcTuiController {
     return [];
   }
 
-  private isTaskDeckMode(mode: ConversationMode = this.conversationMode): boolean {
-    return mode === 'orchestrator' || mode === 'sage';
-  }
-
-  private modeForTask(task: Pick<Task, 'policy'>): ConversationMode {
-    return task.policy.workflow === 'sage' ? 'sage' : 'orchestrator';
-  }
-
-  private bindDeckSessionTask(mode: ConversationMode, taskId: string | null): void {
-    if (mode === 'sage') {
-      this.sageSession = this.app.chat.bindSessionTask(this.sageSession.id, taskId);
-    } else if (mode === 'orchestrator') {
-      this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, taskId);
-    }
-  }
-
   private currentCwd(): string {
-    return (
-      this.activeTask?.cwd ??
-      (this.conversationMode === 'sage'
-        ? this.sageSession.cwd
-        : this.conversationMode === 'orchestrator'
-          ? this.orchestratorSession.cwd
-          : this.chatSession.cwd)
-    );
+    return this.activeWorkSession?.cwd ?? this.mainSession.cwd;
   }
 
   private currentAgentMode(): AgentMode {
-    if (this.attachedSubtask && this.activeTask) return 'subtask';
-    if (this.activeTask) return this.modeForTask(this.activeTask);
-    if (this.conversationMode === 'sage') return 'sage';
-    if (this.conversationMode === 'orchestrator') return 'orchestrator';
-    return 'chat';
+    if (this.attachedTask && this.activeWorkSession) return 'task_worker';
+    if (this.activeWorkSession) return 'work_session';
+    return 'main';
   }
 
   private currentTrackMode(): TrackMode {
-    if (this.attachedSubtask && this.activeTask) return 'subtask';
-    if (this.activeTask) return this.activeTask.policy.workflow === 'sage' ? 'sage' : 'task';
-    if (this.conversationMode === 'sage') return 'sage';
-    if (this.conversationMode === 'orchestrator') return 'task';
-    return 'chat';
+    if (this.attachedTask && this.activeWorkSession) return 'subtask';
+    if (this.activeWorkSession) {
+      return this.activeWorkSession.policy.style === 'sage' ? 'sage' : 'task';
+    }
+    return this.defaultSessionStyle === 'sage' ? 'sage' : 'chat';
   }
 
   private shouldHideFeedToolLogs(): boolean {
-    return this.conversationMode === 'sage' && !this.activeTask && !this.attachedSubtask;
+    return false;
   }
 
   private isCurrentSessionRunning(): boolean {
-    if (this.attachedSubtask) return this.busy;
-    if (this.activeTask) return this.app.backgroundTasks.isTaskRunning(this.activeTask.id);
-    return this.app.sessionRunner.isSessionRunning(this.currentSessionId());
+    if (this.attachedTask) return this.busy;
+    if (this.activeWorkSession) {
+      return this.app.workSessionRunner.isRunning(this.activeWorkSession.id);
+    }
+    return this.app.mainRunner.isRunning(this.domain.id);
   }
 
   private currentSession(): Session {
-    if (this.conversationMode === 'sage') return this.sageSession;
-    if (this.conversationMode === 'orchestrator') return this.orchestratorSession;
-    return this.chatSession;
+    if (this.attachedTask?.workerSessionId) {
+      return this.app.store.getSession(this.attachedTask.workerSessionId) ?? this.mainSession;
+    }
+    if (this.activeWorkSession) {
+      return (
+        this.app.store.getSession(this.activeWorkSession.transcriptSessionId) ?? this.mainSession
+      );
+    }
+    return this.mainSession;
   }
 
   private currentSessionId(): string {
-    if (this.attachedSubtask) return this.attachedSubtask.sessionId;
-    if (this.activeTask) return this.activeTask.orchestratorSessionId;
-    return this.currentSession().id;
+    if (this.attachedTask?.workerSessionId) return this.attachedTask.workerSessionId;
+    if (this.activeWorkSession) return this.activeWorkSession.transcriptSessionId;
+    return this.mainSession.id;
   }
 
-  private currentTodoScope(): {
-    readonly scopeType: TodoScopeType;
+  private currentTaskScope(): {
+    readonly scopeType: SessionTaskScopeType;
     readonly scopeId: string;
     readonly label: string;
   } {
-    if (this.activeTask) {
+    if (this.activeWorkSession) {
       return {
-        scopeType: 'task',
-        scopeId: this.activeTask.id,
-        label: `${this.activeTask.code} ${this.activeTask.title}`,
+        scopeType: 'work_session',
+        scopeId: this.activeWorkSession.id,
+        label: `${this.activeWorkSession.code} ${this.activeWorkSession.title}`,
       };
     }
     return {
-      scopeType: 'session',
-      scopeId: this.currentSessionId(),
-      label:
-        this.conversationMode === 'sage'
-          ? 'Sage'
-          : this.conversationMode === 'orchestrator'
-            ? 'Orchestrator'
-            : this.chatSession.title,
+      scopeType: 'main',
+      scopeId: this.mainSession.id,
+      label: 'Main',
     };
   }
 
@@ -1180,19 +1168,18 @@ export class OrcTuiController {
     readonly effectiveModel?: string;
   } {
     try {
+      const prefs = this.app.getUiPreferences();
       const activeSession = this.currentSession();
-      const orchestratorRoleBinding =
-        !this.attachedSubtask && this.isTaskDeckMode() && !activeSession.binding
-          ? this.app.roles.getRoleBinding('orchestrator')
-          : undefined;
+      const mainBinding =
+        !this.activeWorkSession && !this.attachedTask ? prefs.mainBinding : undefined;
       const r = this.app.agents.resolveBinding({
         domain: this.domain,
-        ...(this.attachedSubtask?.binding
-          ? { subtaskBinding: this.attachedSubtask.binding }
-          : activeSession.binding
-            ? { sessionBinding: activeSession.binding }
-            : orchestratorRoleBinding
-              ? { sessionBinding: orchestratorRoleBinding }
+        ...(this.attachedTask?.binding
+          ? { taskBinding: this.attachedTask.binding }
+          : mainBinding
+            ? { sessionBinding: mainBinding }
+            : activeSession.binding
+              ? { sessionBinding: activeSession.binding }
               : {}),
         ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
         permissionModeOverride: this.permissionMode,
@@ -1225,18 +1212,63 @@ export class OrcTuiController {
     return this.resolveActiveBindingInfo().label;
   }
 
+  private getSessionRows(forceRefresh = false): BoardSessionRow[] {
+    if (forceRefresh || this.sessionsDirty) {
+      const active = this.app.workSessions.listWorkSessions(this.domain.slug);
+      const archived = this.app.workSessions.listArchivedWorkSessions(this.domain.slug);
+      this.cachedSessionRows = this.mapWorkSessionsToBoardRows(active);
+      this.cachedArchivedSessionRows = this.mapWorkSessionsToBoardRows(archived);
+      this.sessionsDirty = false;
+    } else {
+      // Update lightweight isActive marker in memory without querying SQLite
+      const activeId = this.activeWorkSession?.id;
+      this.cachedSessionRows = this.cachedSessionRows.map((row) =>
+        row.isActive === (row.session.id === activeId)
+          ? row
+          : { ...row, isActive: row.session.id === activeId },
+      );
+    }
+    return this.cachedSessionRows;
+  }
+
+  private getArchivedSessionRows(forceRefresh = false): BoardSessionRow[] {
+    if (forceRefresh || this.sessionsDirty) {
+      this.getSessionRows(true);
+    }
+    return this.cachedArchivedSessionRows;
+  }
+
+  private getPendingHandoffs(forceRefresh = false): SessionHandoffView[] {
+    if (forceRefresh || this.inboxDirty) {
+      this.cachedPendingHandoffs = this.app.notifications.listAllPending({
+        domainSlug: this.domain.slug,
+      });
+      this.inboxDirty = false;
+    }
+    return this.cachedPendingHandoffs;
+  }
+
+  private getCachedSessionTokens(sessionId: string, forceRefresh = false): number {
+    if (forceRefresh || this.cachedSessionTokensForId !== sessionId) {
+      this.cachedSessionTokens = this.app.chat.getSessionUsageSummary(sessionId).totalTokens;
+      this.cachedSessionTokensForId = sessionId;
+    }
+    return this.cachedSessionTokens;
+  }
+
   private buildLaunchDeckData(
-    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(),
+    liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
+    sessionRows: readonly BoardSessionRow[] = this.getSessionRows(),
   ) {
     return {
-      version: '0.1.0',
-      conversationMode: this.conversationMode,
+      version: '0.2.0',
+      defaultSessionStyle: this.defaultSessionStyle,
+      mainReasoningEffort: this.mainReasoningEffort,
       activeDomain: this.domain,
       domains: this.app.domains.list(),
       activeAgentLabel: this.resolveActiveAgentLabel(),
-      tasks: this.app.planner.listTasks(this.domain.slug),
-      recentSessions: this.app.chat.listChatSessions(this.domain.slug),
-      liveByTaskId,
+      sessions: sessionRows.map((r) => r.session),
+      liveByWorkSessionId,
       spinnerTick: this.spinnerTick,
       ...(this.workspaceSnapshot ? { workspace: this.workspaceSnapshot } : {}),
       ...(this.diagnosticsReport ? { diagnostics: this.diagnosticsReport } : {}),
@@ -1244,36 +1276,53 @@ export class OrcTuiController {
   }
 
   private buildMissionStripState(
-    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(),
+    liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
+    options?: { readonly cachedOnly?: boolean },
   ) {
-    const scope = this.currentTodoScope();
-    const todoSnapshot = this.app.todos.getTree(scope.scopeType, scope.scopeId);
-
-    if (!this.activeTask) {
+    if (options?.cachedOnly) {
+      const liveMeta = this.activeWorkSession
+        ? liveByWorkSessionId.get(this.activeWorkSession.id)
+        : undefined;
       return {
-        subtasks: [] as readonly Subtask[],
-        runningSinceBySubtaskKey: this.runningSinceBySubtaskKey,
-        activeToolBySubtaskKey: this.activeToolBySubtaskKey,
-        todoSnapshot,
-        todoScopeLabel: scope.label,
+        ...(this.activeWorkSession ? { session: this.activeWorkSession } : {}),
+        tasks: [] as readonly SessionTask[],
+        ...(this.attachedTask?.key ? { attachedTaskKey: this.attachedTask.key } : {}),
+        runningSinceByTaskKey: this.runningSinceByTaskKey,
+        activeToolByTaskKey: this.activeToolByTaskKey,
+        expandDetails: this.expandDetails,
+        ...(liveMeta ? { liveMeta } : {}),
+        spinnerTick: this.spinnerTick,
+      };
+    }
+
+    const scope = this.currentTaskScope();
+    const taskTree = this.app.sessionTasks.getTree(scope.scopeType, scope.scopeId);
+
+    if (!this.activeWorkSession) {
+      return {
+        tasks: [] as readonly SessionTask[],
+        runningSinceByTaskKey: this.runningSinceByTaskKey,
+        activeToolByTaskKey: this.activeToolByTaskKey,
+        taskTree,
+        taskScopeLabel: scope.label,
         expandDetails: this.expandDetails,
         spinnerTick: this.spinnerTick,
       };
     }
-    const ov = this.app.orchestrator.getOverview(this.activeTask.id);
-    this.activeTask = ov.task;
-    const latestCheckpoint = this.app.checkpoints.getLatest(ov.task.id);
-    const liveMeta = liveByTaskId.get(ov.task.id);
+    const ov = this.app.sessionTasks.getOverview(this.activeWorkSession.id);
+    this.activeWorkSession = ov.session;
+    const latestCheckpoint = this.app.checkpoints.getLatest(ov.session.id);
+    const liveMeta = liveByWorkSessionId.get(ov.session.id);
     return {
-      task: ov.task,
-      ...(ov.plan ? { plan: ov.plan } : {}),
+      session: ov.session,
+      ...(ov.activePlan ? { plan: ov.activePlan } : {}),
       ...(latestCheckpoint ? { latestCheckpoint } : {}),
-      subtasks: ov.subtasks,
-      ...(this.attachedSubtask ? { attachedSubtaskKey: this.attachedSubtask.key } : {}),
-      runningSinceBySubtaskKey: this.runningSinceBySubtaskKey,
-      activeToolBySubtaskKey: this.activeToolBySubtaskKey,
-      todoSnapshot,
-      todoScopeLabel: scope.label,
+      tasks: ov.tasks,
+      ...(this.attachedTask?.key ? { attachedTaskKey: this.attachedTask.key } : {}),
+      runningSinceByTaskKey: this.runningSinceByTaskKey,
+      activeToolByTaskKey: this.activeToolByTaskKey,
+      taskTree,
+      taskScopeLabel: scope.label,
       expandDetails: this.expandDetails,
       ...(liveMeta ? { liveMeta } : {}),
       spinnerTick: this.spinnerTick,
@@ -1281,25 +1330,21 @@ export class OrcTuiController {
   }
 
   private buildComposerStatus(
-    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(),
+    liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
+    options?: { readonly cachedOnly?: boolean },
   ) {
     const mode = this.currentTrackMode();
     const contextLabel =
-      mode === 'subtask' && this.activeTask && this.attachedSubtask
-        ? `${this.activeTask.code}/${this.attachedSubtask.key} [attach]`
-        : this.conversationMode === 'sage'
-          ? this.activeTask
-            ? `Sage · ${this.activeTask.code} · ${this.activeTask.status}`
-            : 'Sage'
-          : this.conversationMode === 'orchestrator'
-            ? this.activeTask
-              ? `Orchestrator · ${this.activeTask.code} · ${this.activeTask.status}`
-              : 'Orchestrator'
-            : this.activeTask
-              ? `${this.activeTask.code} · ${this.activeTask.status}`
-              : 'Chat';
+      mode === 'subtask' && this.activeWorkSession && this.attachedTask
+        ? `${this.activeWorkSession.code}/${this.attachedTask.key ?? this.attachedTask.id} [attach]`
+        : this.activeWorkSession
+          ? `${this.activeWorkSession.code} · ${this.activeWorkSession.status}`
+          : `Main (${this.defaultSessionStyle})`;
 
-    const usage = this.app.chat.getSessionUsageSummary(this.currentSessionId());
+    const sessionTokens = this.getCachedSessionTokens(
+      this.currentSessionId(),
+      !options?.cachedOnly,
+    );
     const activeInfo = this.resolveActiveBindingInfo();
     const modelMeta = activeInfo.model
       ? this.app.agents.getModelMetadata(activeInfo.providerId, activeInfo.model)
@@ -1312,32 +1357,27 @@ export class OrcTuiController {
       : undefined;
 
     const activeLive =
-      this.activeTask && !this.attachedSubtask
-        ? this.app.backgroundTasks.getLiveView(this.activeTask.id)
+      this.activeWorkSession && !this.attachedTask
+        ? this.app.workSessionRunner.getLiveView(this.activeWorkSession.id)
         : undefined;
-    const activeSessionLive =
-      !this.activeTask && !this.attachedSubtask
-        ? this.app.sessionRunner.getLiveView(this.currentSessionId())
+    const mainLive =
+      !this.activeWorkSession && !this.attachedTask
+        ? this.app.mainRunner.getLiveView(this.domain.id)
         : undefined;
-    const activeLiveMeta = this.activeTask ? liveByTaskId.get(this.activeTask.id) : undefined;
+    const activeLiveMeta = this.activeWorkSession
+      ? liveByWorkSessionId.get(this.activeWorkSession.id)
+      : undefined;
     const activeTaskWaitingApproval = Boolean(
-      activeLive?.waitingApproval ||
-        activeLiveMeta?.waitingApproval ||
-        activeSessionLive?.waitingApproval,
-    );
-    const activeTaskWaitingSlot = Boolean(
-      activeLive?.waitingSlot || activeLiveMeta?.waitingSlot || activeSessionLive?.waitingSlot,
+      activeLive?.waitingApproval || activeLiveMeta?.waitingApproval || mainLive?.waitingApproval,
     );
     const activeTaskSuspectedStuck = Boolean(
-      activeLive?.suspectedStuck ||
-        activeLiveMeta?.suspectedStuck ||
-        activeSessionLive?.suspectedStuck,
+      activeLive?.suspectedStuck || activeLiveMeta?.suspectedStuck,
     );
     const busyWaitingApproval = Boolean(
       this.busy &&
-        (this.activeApprovalEntry !== undefined &&
-          (!this.activeApprovalEntry.taskId ||
-            this.activeApprovalEntry.taskId === this.activeTask?.id)),
+        this.activeApprovalEntry !== undefined &&
+        (!this.activeApprovalEntry.workSessionId ||
+          this.activeApprovalEntry.workSessionId === this.activeWorkSession?.id),
     );
     const fgSuspectedStuck =
       this.busy &&
@@ -1350,47 +1390,45 @@ export class OrcTuiController {
             item.status === 'streaming' &&
             Boolean(item.suspectedStuck),
         );
-    const bgCount = this.getTotalRunningCount();
+    const bgCount = this.app.workSessionRunner.getRunningCount();
     const pendingApprovalCount = this.getPendingApprovalCount();
     const suspectedStuckCount =
-      this.app.backgroundTasks.getSuspectedStuckCount() +
-      this.app.sessionRunner.getSuspectedStuckCount(this.domain.id) +
+      this.app.workSessionRunner.listRunningViews().filter((v) => v.suspectedStuck).length +
       (fgSuspectedStuck ? 1 : 0);
-    // Global, mode-agnostic & session-agnostic notifications: NEVER hide pending items
-    // regardless of active mode, active session, or active task.
-    const pendingAll = this.app.notifications.listAllPendingAsHandoffViews({
-      domainSlug: this.domain.slug,
-    });
+    const pendingAll = this.getPendingHandoffs(!options?.cachedOnly && this.inboxDirty);
     const pendingInboxItems: ComposerInboxItem[] = pendingAll.map((h) => ({
-      taskCode: h.taskCode,
+      sessionCode: h.sessionCode,
       outcome: h.outcome,
       headline: h.headline,
-      kind: isSessionNoticeHandoff(h) ? 'session' : 'task',
     }));
     const visibleQueued =
       activeLive && activeLive.queuedFollowUps.length > 0
         ? [...activeLive.queuedFollowUps]
-        : activeSessionLive && activeSessionLive.queuedFollowUps.length > 0
-          ? [...activeSessionLive.queuedFollowUps]
+        : mainLive && mainLive.queuedInputs.length > 0
+          ? [...mainLive.queuedInputs]
           : [...this.queuedInputs];
 
     const activePreset = this.resolveActivePreset();
-    const activeSessionTag = activeSessionLive
-      ? formatSessionKindTag(activeSessionLive.sessionKind)
-      : undefined;
+    const effectiveEffort: ReasoningEffort =
+      this.bindingOverride?.reasoningEffort ??
+      (!this.activeWorkSession && !this.attachedTask && this.mainReasoningEffort !== 'inherit'
+        ? this.mainReasoningEffort
+        : this.reasoningEffort);
+
     return {
       mode,
-      hasActiveTask: Boolean(this.activeTask),
+      hasActiveWorkSession: Boolean(this.activeWorkSession),
+      mainRunning: Boolean(mainLive),
       domainSlug: this.domain.slug,
       contextLabel,
       ...(activePreset ? { activePresetLabel: activePreset.id } : {}),
       agentLabel: activeInfo.label,
-      reasoningEffort: this.reasoningEffort,
+      reasoningEffort: effectiveEffort,
       permissionMode: this.permissionMode,
       outputMode: this.outputMode,
       displayCwd: this.workspaceSnapshot?.displayCwd ?? this.currentCwd(),
       ...(gitBadge ? { gitBadge } : {}),
-      sessionTokens: usage.totalTokens,
+      sessionTokens,
       ...(modelMeta?.contextWindow ? { contextWindow: modelMeta.contextWindow } : {}),
       ...(this.lastDurationMs !== undefined ? { lastDurationMs: this.lastDurationMs } : {}),
       contextInjected: this.injectWorkspaceContext,
@@ -1409,64 +1447,53 @@ export class OrcTuiController {
         ? {
             activeTaskBackgroundStartedAt: activeLive.startedAt,
             activeTaskWaitingApproval,
-            activeTaskWaitingSlot,
             activeTaskSuspectedStuck,
             activeTaskBackgroundLabel: activeTaskWaitingApproval
-              ? `${activeLive.taskCode} waiting approval`
+              ? `${activeLive.sessionCode} waiting approval`
               : activeTaskSuspectedStuck
-                ? `⚠ ${activeLive.taskCode} stuck?`
-                : activeTaskWaitingSlot
-                  ? `${activeLive.taskCode} queued`
-                  : activeLive.activeToolName
-                    ? `${activeLive.taskCode} · ${activeLive.activeToolName}`
-                    : `${activeLive.taskCode} bg`,
+                ? `⚠ ${activeLive.sessionCode} stuck?`
+                : activeLive.activeToolName
+                  ? `${activeLive.sessionCode} · ${activeLive.activeToolName}`
+                  : `${activeLive.sessionCode} bg`,
           }
-        : activeSessionLive
+        : mainLive
           ? {
               activeSessionRunning: true,
-              activeTaskBackgroundStartedAt: activeSessionLive.startedAt,
+              activeTaskBackgroundStartedAt: mainLive.startedAt,
               activeTaskWaitingApproval,
-              activeTaskWaitingSlot,
-              activeTaskSuspectedStuck,
               activeTaskBackgroundLabel: activeTaskWaitingApproval
-                ? `${activeSessionTag} waiting approval`
-                : activeTaskSuspectedStuck
-                  ? `⚠ ${activeSessionTag} stuck?`
-                  : activeTaskWaitingSlot
-                    ? `${activeSessionTag} queued`
-                    : activeSessionLive.activeToolName && !this.shouldHideFeedToolLogs()
-                      ? `${activeSessionTag} · ${activeSessionLive.activeToolName}`
-                      : `${activeSessionTag} running`,
+                ? 'Main waiting approval'
+                : mainLive.activeToolName
+                  ? `Main · ${mainLive.activeToolName} (${mainLive.readonlyToolCount}/${mainLive.maxReadonlySteps})`
+                  : `Main running (Ctrl+J bg)`,
             }
           : {}),
     };
   }
 
   private buildPendingQuickDispositions(): PendingQuickDispositionSource[] {
-    return this.app.notifications
-      .listAllPendingAsHandoffViews({ domainSlug: this.domain.slug })
-      .map((h) => ({
-        handoffId: h.id,
-        taskCode: h.taskCode,
-        taskTitle: h.taskTitle,
-        actions: resolveEffectiveQuickActions(h),
-      }));
+    return this.getPendingHandoffs().map((h) => ({
+      handoffId: h.id,
+      sessionCode: h.sessionCode,
+      sessionTitle: h.sessionTitle,
+      actions: resolveEffectiveQuickActions(h),
+    }));
   }
 
-  private buildActiveTaskCompletionContext(
-    task: Task | undefined,
-  ): ActiveTaskCompletionContext | undefined {
-    if (!task) return undefined;
+  private buildActiveWorkSessionCompletionContext(
+    session: WorkSession | undefined,
+  ): ActiveWorkSessionCompletionContext | undefined {
+    if (!session) return undefined;
     let allowedNextStatuses: readonly string[] | undefined;
     try {
-      allowedNextStatuses = this.app.planner.getAllowedNextStatuses(task.id);
+      allowedNextStatuses = this.app.workSessions.getAllowedNextStatuses(session.id);
     } catch {
       allowedNextStatuses = undefined;
     }
     return {
-      code: task.code,
-      title: task.title,
-      status: task.status,
+      code: session.code,
+      title: session.title,
+      status: session.status,
       ...(allowedNextStatuses ? { allowedNextStatuses } : {}),
     };
   }
@@ -1475,32 +1502,32 @@ export class OrcTuiController {
     return filterNonSkillAcpCommands(this.acpCommands, this.workspaceSnapshot?.skills);
   }
 
-  private buildCompletionSources(options?: {
-    readonly scope?: 'main' | 'inbox';
-    readonly cwd?: string;
-    readonly activeTask?: Task;
-    readonly inboxSelectedHandoff?: PendingQuickDispositionSource;
-  }) {
-    const tasks = this.app.planner.listTasks(this.domain.slug);
-    const archivedTasks = this.app.planner.listArchivedTasks(this.domain.slug);
-    const runningTaskIds = new Set(
-      this.app.backgroundTasks.listRunningViews().map((v) => v.taskId),
+  private buildCompletionSources(
+    options?: {
+      readonly scope?: 'main' | 'inbox';
+      readonly cwd?: string;
+      readonly activeWorkSession?: WorkSession;
+      readonly inboxSelectedHandoff?: PendingQuickDispositionSource;
+    },
+    preloadedRows?: readonly BoardSessionRow[],
+  ) {
+    const sessionRows = preloadedRows ?? this.getSessionRows();
+    const archivedRows = this.getArchivedSessionRows();
+    const runningSessionIds = new Set(
+      this.app.workSessionRunner.listRunningViews().map((v) => v.workSessionId),
     );
-    const subtasks = this.activeTask ? this.app.orchestrator.listSubtasks(this.activeTask.id) : [];
-    const sessions =
-      this.conversationMode === 'sage'
-        ? this.app.chat.listSageSessions(this.domain.slug)
-        : this.conversationMode === 'orchestrator'
-          ? this.app.chat.listOrchestratorSessions(this.domain.slug)
-          : this.app.chat.listChatSessions(this.domain.slug);
+    const sessionTasks = this.activeWorkSession
+      ? this.app.sessionTasks.listTasks(this.activeWorkSession.id)
+      : [];
     const pendingQuickDispositions = this.buildPendingQuickDispositions();
-    const scopedTask = options?.scope === 'inbox' ? options.activeTask : this.activeTask;
-    const activeTaskContext = this.buildActiveTaskCompletionContext(scopedTask);
+    const scopedSession =
+      options?.scope === 'inbox' ? options.activeWorkSession : this.activeWorkSession;
+    const activeSessionContext = this.buildActiveWorkSessionCompletionContext(scopedSession);
     return {
       cwd: options?.cwd ?? this.currentCwd(),
       ...(options?.scope ? { scope: options.scope } : {}),
       activeMode: this.currentAgentMode(),
-      ...(activeTaskContext ? { activeTask: activeTaskContext } : {}),
+      ...(activeSessionContext ? { activeWorkSession: activeSessionContext } : {}),
       promptTemplates: this.workspaceSnapshot?.promptTemplates ?? [],
       acpCommands: this.getNonSkillAcpCommands(),
       skills: this.workspaceSnapshot?.skills ?? [],
@@ -1517,152 +1544,140 @@ export class OrcTuiController {
         }));
       })(),
       domainSlugs: this.app.domains.list().map((d) => d.slug),
-      taskCodes: tasks.map((t) => t.code),
-      tasks: tasks.map((t) => ({
-        id: t.id,
-        code: t.code,
-        title: t.title,
-        problem: t.problem,
-        status: t.status,
-        tier: t.tier,
-        isActive: this.activeTask?.id === t.id,
-        isRunningBg: runningTaskIds.has(t.id),
+      sessionCodes: sessionRows.map((r) => r.session.code),
+      workSessions: sessionRows.map((r) => ({
+        id: r.session.id,
+        code: r.session.code,
+        title: r.session.title,
+        goal: r.session.goal,
+        status: r.session.status,
+        style: r.session.policy.style,
+        isActive: this.activeWorkSession?.id === r.session.id,
+        isRunningBg: runningSessionIds.has(r.session.id),
       })),
-      archivedTasks: archivedTasks.map((t) => ({
-        id: t.id,
-        code: t.code,
-        title: t.title,
-        problem: t.problem,
-        status: t.status,
-        tier: t.tier,
+      archivedWorkSessions: archivedRows.map((r) => ({
+        id: r.session.id,
+        code: r.session.code,
+        title: r.session.title,
+        goal: r.session.goal,
+        status: r.session.status,
+        style: r.session.policy.style,
         isArchived: true,
       })),
       pendingQuickDispositions,
       ...(options?.inboxSelectedHandoff
         ? { inboxSelectedHandoff: options.inboxSelectedHandoff }
         : {}),
-      subtaskKeys: subtasks.map((s) => s.key),
+      taskKeys: sessionTasks.map((t) => t.key ?? t.id),
       providerIds: this.app.agents.listProviders().map((p) => p.id),
-      sessionIds: sessions.map((s) => s.id),
     };
   }
 
-  private buildInboxCompletionSources(selectedHandoff?: TaskHandoffView) {
-    const targetTask = selectedHandoff
-      ? this.app.store.getTaskById(selectedHandoff.taskId)
+  private buildInboxCompletionSources(selectedHandoff?: SessionHandoffView) {
+    const targetSession = selectedHandoff
+      ? this.app.store.getWorkSessionById(selectedHandoff.workSessionId)
       : undefined;
     const inboxSelectedHandoff: PendingQuickDispositionSource | undefined = selectedHandoff
       ? {
           handoffId: selectedHandoff.id,
-          taskCode: selectedHandoff.taskCode,
-          taskTitle: selectedHandoff.taskTitle,
+          sessionCode: selectedHandoff.sessionCode,
+          sessionTitle: selectedHandoff.sessionTitle,
           actions: resolveEffectiveQuickActions(selectedHandoff),
         }
       : undefined;
     return this.buildCompletionSources({
       scope: 'inbox',
-      cwd: targetTask?.cwd ?? this.currentCwd(),
-      ...(targetTask ? { activeTask: targetTask } : {}),
+      cwd: targetSession?.cwd ?? this.currentCwd(),
+      ...(targetSession ? { activeWorkSession: targetSession } : {}),
       ...(inboxSelectedHandoff ? { inboxSelectedHandoff } : {}),
     });
   }
 
   private currentApprovalSourceMeta(): ApprovalSourceMeta | undefined {
-    if (this.activeTask) {
+    if (this.activeWorkSession) {
       return {
-        taskId: this.activeTask.id,
-        taskCode: this.activeTask.code,
-        taskTitle: this.activeTask.title,
+        workSessionId: this.activeWorkSession.id,
+        sessionCode: this.activeWorkSession.code,
+        sessionTitle: this.activeWorkSession.title,
       };
     }
-    const ses = this.currentSession();
     return {
-      sessionId: ses.id,
-      sessionKind: ses.kind,
-      sessionTitle: ses.title,
+      sessionId: this.mainSession.id,
+      sessionKind: this.mainSession.kind,
+      sessionTitle: this.mainSession.title,
     };
   }
 
-  private mapTasksToBoardRows(tasks: readonly Task[]): BoardTaskRow[] {
-    return tasks.map((task) => {
-      const subs = this.app.orchestrator.listSubtasks(task.id);
-      const completedSubtasks = subs.filter(
-        (s) => s.status === 'completed' || s.status === 'skipped',
+  private mapWorkSessionsToBoardRows(sessions: readonly WorkSession[]): BoardSessionRow[] {
+    return sessions.map((session) => {
+      const tasks = this.app.sessionTasks.listTasks(session.id);
+      const completedTasks = tasks.filter(
+        (t) => t.status === 'done' || t.status === 'skipped',
       ).length;
-      const hasWaitingApprovalSubtask = subs.some((s) => s.status === 'waiting_approval');
-      const latestCheckpoint = this.app.checkpoints.getLatest(task.id);
+      const hasWaitingApprovalTask = tasks.some((t) => t.status === 'waiting_approval');
+      const latestCheckpoint = this.app.checkpoints.getLatest(session.id);
       return {
-        task,
-        completedSubtasks,
-        totalSubtasks: subs.length,
+        session,
+        completedTasks,
+        totalTasks: tasks.length,
         ...(latestCheckpoint ? { latestCheckpoint } : {}),
-        ...(hasWaitingApprovalSubtask ? { hasWaitingApprovalSubtask: true } : {}),
-        isActive: this.activeTask?.id === task.id,
+        ...(hasWaitingApprovalTask ? { hasWaitingApprovalTask: true } : {}),
+        isActive: this.activeWorkSession?.id === session.id,
       };
     });
   }
 
-  private buildTaskRows(): BoardTaskRow[] {
-    return this.mapTasksToBoardRows(this.app.planner.listTasks(this.domain.slug));
-  }
-
-  private buildArchivedTaskRows(): BoardTaskRow[] {
-    return this.mapTasksToBoardRows(this.app.planner.listArchivedTasks(this.domain.slug));
-  }
-
-  private buildLiveTaskMetaMap(
-    taskRows?: readonly BoardTaskRow[],
-  ): ReadonlyMap<string, TaskSidebarLiveMeta> {
-    const pendingApprovalTaskIds = new Set<string>();
-    if (this.activeApprovalEntry?.taskId) {
-      pendingApprovalTaskIds.add(this.activeApprovalEntry.taskId);
+  private buildLiveSessionMetaMap(
+    sessionRows?: readonly BoardSessionRow[],
+  ): ReadonlyMap<string, SessionSidebarLiveMeta> {
+    const pendingApprovalSessionIds = new Set<string>();
+    if (this.activeApprovalEntry?.workSessionId) {
+      pendingApprovalSessionIds.add(this.activeApprovalEntry.workSessionId);
     }
     for (const entry of this.approvalQueue) {
-      if (entry.taskId) pendingApprovalTaskIds.add(entry.taskId);
+      if (entry.workSessionId) pendingApprovalSessionIds.add(entry.workSessionId);
     }
 
-    const subtaskApprovalTaskIds = new Set<string>();
-    if (taskRows) {
-      for (const row of taskRows) {
-        if (row.hasWaitingApprovalSubtask) {
-          subtaskApprovalTaskIds.add(row.task.id);
+    const taskApprovalSessionIds = new Set<string>();
+    if (sessionRows) {
+      for (const row of sessionRows) {
+        if (row.hasWaitingApprovalTask) {
+          taskApprovalSessionIds.add(row.session.id);
         }
       }
     }
 
-    const liveByTaskId = new Map<string, TaskSidebarLiveMeta>();
-    for (const view of this.app.backgroundTasks.listRunningViews()) {
+    const liveBySessionId = new Map<string, SessionSidebarLiveMeta>();
+    for (const view of this.app.workSessionRunner.listRunningViews()) {
       const stuckReason = view.suspectedStuck
         ? (view.healthAssessment?.reason ?? view.lastLiveness?.message ?? view.stream.livenessNote)
         : undefined;
-      liveByTaskId.set(view.taskId, {
+      liveBySessionId.set(view.workSessionId, {
         startedAt: view.startedAt,
         ...(view.activeToolName ? { activeToolName: view.activeToolName } : {}),
         waitingApproval:
           view.waitingApproval ||
-          pendingApprovalTaskIds.has(view.taskId) ||
-          subtaskApprovalTaskIds.has(view.taskId),
-        ...(view.waitingSlot ? { waitingSlot: true } : {}),
+          pendingApprovalSessionIds.has(view.workSessionId) ||
+          taskApprovalSessionIds.has(view.workSessionId),
         ...(view.suspectedStuck ? { suspectedStuck: true } : {}),
         ...(stuckReason ? { stuckReason } : {}),
         ...(view.stream.livenessNote ? { livenessNote: view.stream.livenessNote } : {}),
         queuedCount: view.queuedFollowUps.length,
-        source: 'background',
       });
     }
 
-    if (this.busy && this.activeTask && !liveByTaskId.has(this.activeTask.id)) {
+    if (this.busy && this.activeWorkSession && !liveBySessionId.has(this.activeWorkSession.id)) {
       const fgWaitingApproval =
-        pendingApprovalTaskIds.has(this.activeTask.id) ||
-        (this.activeApprovalEntry !== undefined && !this.activeApprovalEntry.taskId) ||
-        subtaskApprovalTaskIds.has(this.activeTask.id);
+        pendingApprovalSessionIds.has(this.activeWorkSession.id) ||
+        (this.activeApprovalEntry !== undefined && !this.activeApprovalEntry.workSessionId) ||
+        taskApprovalSessionIds.has(this.activeWorkSession.id);
       const fgStreamingItem = [...this.feed.getItems()]
         .reverse()
         .find(
           (item): item is AssistantFeedItem =>
             item.kind === 'assistant' && !item.liveSource && item.status === 'streaming',
         );
-      liveByTaskId.set(this.activeTask.id, {
+      liveBySessionId.set(this.activeWorkSession.id, {
         startedAt: this.busyStartedAt ?? Date.now(),
         ...(this.busyLabel ? { activeToolName: this.busyLabel } : {}),
         waitingApproval: fgWaitingApproval,
@@ -1672,136 +1687,63 @@ export class OrcTuiController {
           : {}),
         ...(fgStreamingItem?.livenessNote ? { livenessNote: fgStreamingItem.livenessNote } : {}),
         queuedCount: this.queuedInputs.length,
-        source: 'foreground',
       });
     }
 
-    for (const taskId of pendingApprovalTaskIds) {
-      if (!liveByTaskId.has(taskId)) {
-        liveByTaskId.set(taskId, {
+    for (const wsId of pendingApprovalSessionIds) {
+      if (!liveBySessionId.has(wsId)) {
+        liveBySessionId.set(wsId, {
           startedAt: Date.now(),
           waitingApproval: true,
           queuedCount: 0,
-          source: 'foreground',
         });
       }
     }
 
-    return liveByTaskId;
+    return liveBySessionId;
   }
 
-  private buildSidebarSessionRows(): SidebarSessionRow[] {
-    const runningViews = this.app.sessionRunner.listRunningViews(this.domain.id);
-    const runningById = new Map(runningViews.map((v) => [v.sessionId, v]));
-    const unreadNotices = this.app.notifications.listSessionNotices(this.domain.slug);
-    const unreadIds = new Set(unreadNotices.map((n) => n.sessionId));
-
-    const allSessions = [
-      ...this.app.chat.listSageSessions(this.domain.slug),
-      ...this.app.chat.listOrchestratorSessions(this.domain.slug),
-      ...this.app.chat.listChatSessions(this.domain.slug),
-    ];
-    const byId = new Map<string, Session>();
-    for (const s of allSessions) {
-      byId.set(s.id, s);
-    }
-
-    const countByKind = new Map<SessionKind, number>();
-    let sessionsWithHistory = 0;
-    const hasHistoryById = new Map<string, boolean>();
-    for (const s of byId.values()) {
-      countByKind.set(s.kind, (countByKind.get(s.kind) ?? 0) + 1);
-      const hasMsgs = this.app.store.listMessages(s.id).length > 0;
-      hasHistoryById.set(s.id, hasMsgs);
-      if (hasMsgs) sessionsWithHistory += 1;
-    }
-
-    const hasMultiSameKind = [...countByKind.values()].some((c) => c >= 2);
-    const shouldSurface =
-      runningById.size > 0 || unreadIds.size > 0 || sessionsWithHistory >= 2 || hasMultiSameKind;
-    if (!shouldSurface) return [];
-
-    const activeNonTaskSessionId =
-      !this.activeTask && !this.attachedSubtask ? this.currentSessionId() : undefined;
-
-    const candidates = [...byId.values()].filter(
-      (s) =>
-        runningById.has(s.id) ||
-        unreadIds.has(s.id) ||
-        s.id === activeNonTaskSessionId ||
-        hasHistoryById.get(s.id) ||
-        (countByKind.get(s.kind) ?? 0) >= 2,
-    );
-
-    const rows: SidebarSessionRow[] = candidates.map((s) => {
-      const live = runningById.get(s.id);
-      return {
-        sessionId: s.id,
-        kind: s.kind,
-        title: s.title,
-        isActive: s.id === activeNonTaskSessionId,
-        isRunning: Boolean(live),
-        ...(live ? { startedAt: live.startedAt } : {}),
-        ...(live?.waitingApproval ? { waitingApproval: true } : {}),
-        ...(live?.suspectedStuck ? { suspectedStuck: true } : {}),
-        ...(unreadIds.has(s.id) ? { hasUnreadNotice: true } : {}),
-        ...(live && live.queuedFollowUps.length > 0
-          ? { queuedCount: live.queuedFollowUps.length }
-          : {}),
-        ...(live?.activeToolName ? { activeToolName: live.activeToolName } : {}),
-      };
-    });
-
-    rows.sort((a, b) => {
-      const rank = (r: SidebarSessionRow): number => {
-        if (r.waitingApproval || r.suspectedStuck) return 0;
-        if (r.isRunning) return 1;
-        if (r.hasUnreadNotice) return 2;
-        if (r.isActive) return 3;
-        return 4;
-      };
-      const ra = rank(a);
-      const rb = rank(b);
-      if (ra !== rb) return ra - rb;
-      const sa = byId.get(a.sessionId);
-      const sb = byId.get(b.sessionId);
-      return Date.parse(sb?.updatedAt ?? '') - Date.parse(sa?.updatedAt ?? '');
-    });
-
-    return rows.slice(0, 12);
+  private buildMainSidebarMeta(): MainSidebarMeta {
+    const live = this.app.mainRunner.getLiveView(this.domain.id);
+    return {
+      running: Boolean(live),
+      ...(live ? { startedAt: live.startedAt } : {}),
+      ...(live ? { readonlyToolCount: live.readonlyToolCount } : {}),
+      ...(live ? { maxReadonlySteps: live.maxReadonlySteps } : {}),
+      ...(live && live.queuedInputs.length > 0 ? { queuedCount: live.queuedInputs.length } : {}),
+      isActive: !this.activeWorkSession && !this.attachedTask,
+    };
   }
 
   private buildTaskSidebarState(
-    taskRows: readonly BoardTaskRow[] = this.buildTaskRows(),
-    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(taskRows),
+    sessionRows: readonly BoardSessionRow[] = this.getSessionRows(),
+    liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(sessionRows),
+    pendingHandoffs: readonly SessionHandoffView[] = this.getPendingHandoffs(),
   ): TaskSidebarState {
-    const pendingHandoffs = this.app.handoffs.listPending(this.domain.slug);
-    const pendingHandoffByTaskId = new Map<string, TaskHandoffView>(
-      pendingHandoffs.map((h) => [h.taskId, h]),
+    const pendingHandoffByWorkSessionId = new Map<string, SessionHandoffView>(
+      pendingHandoffs.map((h) => [h.workSessionId, h]),
     );
-    const sessions = this.buildSidebarSessionRows();
-    const activeSessionId =
-      !this.activeTask && !this.attachedSubtask ? this.currentSessionId() : undefined;
     return {
       domainSlug: this.domain.slug,
-      tasks: taskRows,
-      ...(this.activeTask ? { activeTaskId: this.activeTask.id } : {}),
-      ...(sessions.length > 0 ? { sessions } : {}),
-      ...(activeSessionId ? { activeSessionId } : {}),
-      totalPendingNoticeCount: this.app.notifications.getPendingCount(this.domain.slug),
+      main: this.buildMainSidebarMeta(),
+      sessions: sessionRows,
+      ...(this.activeWorkSession ? { activeWorkSessionId: this.activeWorkSession.id } : {}),
+      totalPendingNoticeCount: pendingHandoffs.length,
       currentPermissionMode: this.permissionMode,
       busy: this.busy,
-      liveByTaskId,
-      pendingHandoffByTaskId,
+      liveByWorkSessionId,
+      pendingHandoffByWorkSessionId,
       spinnerTick: this.spinnerTick,
     };
   }
 
-  private buildStatusLineState(taskRows: readonly BoardTaskRow[] = this.buildTaskRows()): StatusLineState {
-    const openTaskCount = taskRows.filter(
-      (r) => r.task.status !== 'completed' && r.task.status !== 'cancelled',
+  private buildStatusLineState(
+    sessionRows: readonly BoardSessionRow[] = this.getSessionRows(),
+    pendingHandoffs: readonly SessionHandoffView[] = this.getPendingHandoffs(),
+  ): StatusLineState {
+    const openSessionCount = sessionRows.filter(
+      (r) => r.session.status !== 'done' && r.session.status !== 'cancelled',
     ).length;
-    const pendingAll = this.app.notifications.listAllPending({ domainSlug: this.domain.slug });
     const fgSuspectedStuck =
       this.busy &&
       this.feed
@@ -1816,85 +1758,53 @@ export class OrcTuiController {
     return {
       sidebarEnabled: this.showTaskSidebar,
       sidebarFocused: this.sidebarFocused,
-      hasActiveTask: Boolean(this.activeTask),
-      openTaskCount,
-      totalTaskCount: taskRows.length,
+      hasActiveWorkSession: Boolean(this.activeWorkSession),
+      openSessionCount,
+      totalSessionCount: sessionRows.length,
       busy: this.busy,
-      backgroundRunningCount: this.getTotalRunningCount(),
+      mainRunning: this.app.mainRunner.isRunning(this.domain.id),
+      backgroundRunningCount: this.app.workSessionRunner.getRunningCount(),
       pendingApprovalCount: this.getPendingApprovalCount(),
       suspectedStuckCount:
-        this.app.backgroundTasks.getSuspectedStuckCount() +
-        this.app.sessionRunner.getSuspectedStuckCount(this.domain.id) +
+        this.app.workSessionRunner.listRunningViews().filter((v) => v.suspectedStuck).length +
         (fgSuspectedStuck ? 1 : 0),
-      pendingHandoffCount: pendingAll.length,
-      pendingHandoffHasAlert: pendingAll.some((item) => item.hasAlert),
+      pendingHandoffCount: pendingHandoffs.length,
+      pendingHandoffHasAlert: pendingHandoffs.some(
+        (h) => h.outcome === 'failed' || h.outcome === 'blocked',
+      ),
       ...(this.copyNoticeText ? { copyNotice: this.copyNoticeText } : {}),
     };
   }
 
   private buildInboxData(): TaskInboxData {
-    const handoffs = this.app.notifications.listAllPendingAsHandoffViews({
-      domainSlug: this.domain.slug,
-    });
-    const fullReplyByTaskId = new Map<string, string>();
-    const contextMarkdownByTaskId = new Map<string, string>();
+    const handoffs = this.getPendingHandoffs(true);
+    const fullReplyByWorkSessionId = new Map<string, string>();
+    const contextMarkdownByWorkSessionId = new Map<string, string>();
     for (const h of handoffs) {
-      if (fullReplyByTaskId.has(h.taskId)) continue;
-      if (isSessionNoticeHandoff(h)) {
-        const sessionId = extractSessionIdFromHandoff(h);
-        if (!sessionId) continue;
-        const session = this.app.store.getSession(sessionId);
-        const messages = this.app.store.listMessages(sessionId);
-        for (let i = messages.length - 1; i >= 0; i -= 1) {
-          const m = messages[i]!;
-          if (m.role === 'assistant' && m.content.trim()) {
-            fullReplyByTaskId.set(h.taskId, m.content.trim());
-            break;
-          }
-        }
-        const ctxParts: string[] = [
-          `## 会话概览 (${h.taskCode})`,
-          `- 模式：${session ? formatSessionKindTag(session.kind) : h.taskCode}`,
-          `- 标题：${session?.title ?? h.taskTitle}`,
-          `- 目录：${session?.cwd ?? this.currentCwd()}`,
-        ];
-        const nonEmpty = messages.filter((m) => m.content.trim().length > 0);
-        if (nonEmpty.length > 0) {
-          const recent = nonEmpty.slice(-10);
-          ctxParts.push('', `### 最近对话（${recent.length}/${nonEmpty.length}）`);
-          for (const m of recent) {
-            const speaker = m.role === 'user' ? '用户' : m.role === 'assistant' ? '助手' : '系统';
-            const body = m.content.trim();
-            ctxParts.push('', `${speaker}:`, '', body.length > 1600 ? `${body.slice(0, 1599)}…` : body);
-          }
-        }
-        contextMarkdownByTaskId.set(h.taskId, ctxParts.join('\n'));
-        continue;
-      }
-      const task = this.app.store.getTaskById(h.taskId);
-      if (!task) continue;
-      const messages = this.app.store.listMessages(task.orchestratorSessionId);
+      if (fullReplyByWorkSessionId.has(h.workSessionId)) continue;
+      const ws = this.app.store.getWorkSessionById(h.workSessionId);
+      if (!ws) continue;
+      const messages = this.app.store.listMessages(ws.transcriptSessionId);
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const m = messages[i]!;
         if (m.role === 'assistant' && m.content.trim()) {
-          fullReplyByTaskId.set(h.taskId, m.content.trim());
+          fullReplyByWorkSessionId.set(h.workSessionId, m.content.trim());
           break;
         }
       }
 
-      // Build rich task context view: task metadata + checkpoint + subtasks + recent turns
-      const checkpoint = this.app.store.getLatestTaskCheckpoint(task.id);
-      const subtasks = this.app.store.listSubtasks(task.id);
+      const checkpoint = this.app.store.getLatestSessionCheckpoint(ws.id);
+      const tasks = this.app.store.listSessionTasks('work_session', ws.id);
       const ctxParts: string[] = [
         t('tui.app.ctxHeadingOverview'),
         t('tui.app.ctxCodeStatus', {
-          code: task.code,
-          status: task.status,
-          tier: task.tier,
-          policy: formatTaskPolicyCompact(task.policy),
+          code: ws.code,
+          status: ws.status,
+          tier: ws.policy.style,
+          policy: formatWorkSessionPolicyCompact(ws.policy),
         }),
-        t('tui.app.ctxDir', { cwd: task.cwd }),
-        t('tui.app.ctxGoal', { goal: task.problem.replace(/\s+/gu, ' ').trim().slice(0, 320) }),
+        t('tui.app.ctxDir', { cwd: ws.cwd }),
+        t('tui.app.ctxGoal', { goal: ws.goal.replace(/\s+/gu, ' ').trim().slice(0, 320) }),
       ];
       if (checkpoint) {
         ctxParts.push(
@@ -1915,17 +1825,17 @@ export class OrcTuiController {
           }),
         );
       }
-      if (subtasks.length > 0) {
+      if (tasks.length > 0) {
         ctxParts.push(
           '',
-          t('tui.app.ctxSubtasks', { count: subtasks.length }),
-          ...subtasks.slice(0, 8).map((s) => {
-            const detail = s.error
-              ? t('tui.app.ctxSubtaskFailed', { error: s.error.slice(0, 120) })
-              : s.summary
-                ? s.summary.replace(/\s+/gu, ' ').trim().slice(0, 140)
-                : s.status;
-            return `- **${s.key}** [${s.status}] ${s.title} — ${detail}`;
+          t('tui.app.ctxSubtasks', { count: tasks.length }),
+          ...tasks.slice(0, 8).map((taskItem) => {
+            const detail = taskItem.error
+              ? t('tui.app.ctxSubtaskFailed', { error: taskItem.error.slice(0, 120) })
+              : taskItem.summary
+                ? taskItem.summary.replace(/\s+/gu, ' ').trim().slice(0, 140)
+                : taskItem.status;
+            return `- **${taskItem.key ?? taskItem.id}** [${taskItem.status}] ${taskItem.title} — ${detail}`;
           }),
         );
       }
@@ -1950,37 +1860,82 @@ export class OrcTuiController {
           ctxParts.push('', `${speaker}:`, '', clipped);
         }
       }
-      contextMarkdownByTaskId.set(h.taskId, ctxParts.join('\n'));
+      contextMarkdownByWorkSessionId.set(h.workSessionId, ctxParts.join('\n'));
     }
     return {
       domainSlug: this.domain.slug,
       handoffs,
       busy: this.busy,
-      fullReplyByTaskId,
-      contextMarkdownByTaskId,
+      fullReplyByWorkSessionId,
+      contextMarkdownByWorkSessionId,
       hasPendingShellContext: Boolean(this.pendingShellContext),
     };
   }
 
-  refreshUi(): void {
+  /**
+   * Zero-SQLite fast UI redraw used by 50ms throttled streaming deltas and 120ms spinner ticks.
+   * Reads strictly from cached session/inbox snapshots and in-memory live runner views.
+   */
+  private renderLiveTick(): void {
     if (this.closed || this.app.isClosed()) return;
-    this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
-    const taskRows = this.buildTaskRows();
-    const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
-    const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
-    // Freeze LaunchDeck once it has scrolled above the visible viewport so routine UI refreshes
-    // never mutate rows 0..7 and trigger pi-tui fullRender(true) (\x1b[2J\x1b[H\x1b[3J).
-    if (!this.workspaceLayout.hasScrolledAboveTop()) {
-      this.launchDeck.update(this.buildLaunchDeckData(liveByTaskId));
-    }
-    this.missionStrip.update(this.buildMissionStripState(liveByTaskId));
-    this.composer.setStatus(this.buildComposerStatus(liveByTaskId));
-    this.composer.setSkillNames(skillNames);
-    this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
-    this.statusLine.update(this.buildStatusLineState(taskRows));
-    this.autocomplete.update(this.buildCompletionSources());
+    const sessionRows = this.cachedSessionRows;
+    const pendingHandoffs = this.cachedPendingHandoffs;
+    const liveBySessionId = this.buildLiveSessionMetaMap(sessionRows);
+    this.feed.invalidate();
+    this.missionStrip.update(this.buildMissionStripState(liveBySessionId));
+    this.composer.setStatus(this.buildComposerStatus(liveBySessionId, { cachedOnly: true }));
+    this.taskSidebar.update(
+      this.buildTaskSidebarState(sessionRows, liveBySessionId, pendingHandoffs),
+    );
+    this.statusLine.update(this.buildStatusLineState(sessionRows, pendingHandoffs));
     if (this.activeBoardOverlay) {
-      this.activeBoardOverlay.updateData(this.buildBoardData(taskRows, liveByTaskId));
+      this.activeBoardOverlay.updateData(
+        this.buildBoardData(sessionRows, liveBySessionId, { cachedOnly: true }),
+      );
+    }
+    this.tui.requestRender();
+  }
+
+  private scheduleStreamRedraw(): void {
+    if (this.closed || this.streamRedrawTimer) return;
+    this.streamRedrawTimer = setTimeout(() => {
+      this.streamRedrawTimer = undefined;
+      this.renderLiveTick();
+    }, STREAM_REDRAW_THROTTLE_MS);
+    this.streamRedrawTimer.unref?.();
+  }
+
+  refreshUi(options?: {
+    readonly dirtySessions?: boolean;
+    readonly dirtyInbox?: boolean;
+    readonly dirtyCompletions?: boolean;
+  }): void {
+    if (this.closed || this.app.isClosed()) return;
+    if (options?.dirtySessions ?? true) this.sessionsDirty = true;
+    if (options?.dirtyInbox ?? true) this.inboxDirty = true;
+    if (options?.dirtyCompletions ?? true) this.completionsDirty = true;
+
+    this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
+    const sessionRows = this.getSessionRows();
+    const pendingHandoffs = this.getPendingHandoffs();
+    const liveBySessionId = this.buildLiveSessionMetaMap(sessionRows);
+    const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
+    if (!this.workspaceLayout.hasScrolledAboveTop()) {
+      this.launchDeck.update(this.buildLaunchDeckData(liveBySessionId, sessionRows));
+    }
+    this.missionStrip.update(this.buildMissionStripState(liveBySessionId));
+    this.composer.setStatus(this.buildComposerStatus(liveBySessionId));
+    this.composer.setSkillNames(skillNames);
+    this.taskSidebar.update(
+      this.buildTaskSidebarState(sessionRows, liveBySessionId, pendingHandoffs),
+    );
+    this.statusLine.update(this.buildStatusLineState(sessionRows, pendingHandoffs));
+    if (this.completionsDirty) {
+      this.autocomplete.update(this.buildCompletionSources(undefined, sessionRows));
+      this.completionsDirty = false;
+    }
+    if (this.activeBoardOverlay) {
+      this.activeBoardOverlay.updateData(this.buildBoardData(sessionRows, liveBySessionId));
     }
     if (this.activeInboxOverlay) {
       this.activeInboxOverlay.setSkillNames(skillNames);
@@ -2023,7 +1978,7 @@ export class OrcTuiController {
       this.discoveredAcpAgents = discovered;
       this.diagnosticsReport = this.app.diagnostics.inspect({
         domain: this.domain,
-        ...(this.chatSession.binding ? { sessionBinding: this.chatSession.binding } : {}),
+        ...(this.mainSession.binding ? { sessionBinding: this.mainSession.binding } : {}),
         ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
         workspace: this.workspaceSnapshot,
       });
@@ -2082,35 +2037,35 @@ export class OrcTuiController {
       });
   }
 
-  private resolveReferencedTaskRefs(
+  private resolveReferencedSessionRefs(
     text: string,
     options?: {
-      readonly preloadedTasks?: readonly Task[];
+      readonly preloadedSessions?: readonly WorkSession[];
       readonly excludeCode?: string;
     },
   ): readonly FeedTaskRef[] | undefined {
     if (!/[A-Za-z0-9]+-\d+/u.test(text)) return undefined;
-    const tasks =
-      options?.preloadedTasks ??
-      this.app.planner.listTasks(this.domain.slug, false, { archived: 'all' });
-    if (tasks.length === 0) return undefined;
+    const sessions =
+      options?.preloadedSessions ??
+      this.app.workSessions.listWorkSessions(this.domain.slug, false, { archived: 'all' });
+    if (sessions.length === 0) return undefined;
     const excludeLower = options?.excludeCode?.toLowerCase();
-    const byCode = new Map<string, Task>();
+    const byCode = new Map<string, WorkSession>();
     const candidateCodes: string[] = [];
-    for (const t of tasks) {
-      const lower = t.code.toLowerCase();
+    for (const s of sessions) {
+      const lower = s.code.toLowerCase();
       if (excludeLower && lower === excludeLower) continue;
-      byCode.set(lower, t);
-      candidateCodes.push(t.code);
+      byCode.set(lower, s);
+      candidateCodes.push(s.code);
     }
     if (candidateCodes.length === 0) return undefined;
-    const matchedCodes = findReferencedTaskCodes(text, candidateCodes);
+    const matchedCodes = findReferencedSessionCodes(text, candidateCodes);
     if (matchedCodes.length === 0) return undefined;
     const refs: FeedTaskRef[] = [];
     for (const code of matchedCodes) {
-      const task = byCode.get(code.toLowerCase());
-      if (task) {
-        refs.push({ code: task.code, title: task.title });
+      const ws = byCode.get(code.toLowerCase());
+      if (ws) {
+        refs.push({ code: ws.code, title: ws.title });
       }
     }
     return refs.length > 0 ? refs : undefined;
@@ -2128,30 +2083,23 @@ export class OrcTuiController {
     });
   }
 
-  private rememberTaskReturnModeIfEntering(): void {
-    if (!this.activeTask) {
-      this.taskReturnMode = this.conversationMode;
-    }
-  }
-
   private mainSessionId(): string {
-    const mode = this.activeTask ? (this.taskReturnMode ?? this.conversationMode) : this.conversationMode;
-    if (mode === 'chat') return this.chatSession.id;
-    if (mode === 'sage') return this.sageSession.id;
-    return this.orchestratorSession.id;
+    return this.mainSession.id;
   }
 
   private buildResolveUserTasks(
-    excludeTaskCode?: string,
+    excludeSessionCode?: string,
   ): (msg: StoredMessage) => readonly FeedTaskRef[] | undefined {
-    let domainTasksCache: readonly Task[] | undefined;
+    let domainSessionsCache: readonly WorkSession[] | undefined;
     return (msg: StoredMessage) => {
-      if (!domainTasksCache) {
-        domainTasksCache = this.app.planner.listTasks(this.domain.slug, false, { archived: 'all' });
+      if (!domainSessionsCache) {
+        domainSessionsCache = this.app.workSessions.listWorkSessions(this.domain.slug, false, {
+          archived: 'all',
+        });
       }
-      return this.resolveReferencedTaskRefs(msg.content, {
-        preloadedTasks: domainTasksCache,
-        ...(excludeTaskCode ? { excludeCode: excludeTaskCode } : {}),
+      return this.resolveReferencedSessionRefs(msg.content, {
+        preloadedSessions: domainSessionsCache,
+        ...(excludeSessionCode ? { excludeCode: excludeSessionCode } : {}),
       });
     };
   }
@@ -2162,17 +2110,17 @@ export class OrcTuiController {
     options?: {
       readonly trackMode?: TrackMode;
       readonly historyLabel?: string;
-      readonly excludeTaskCode?: string;
+      readonly excludeSessionCode?: string;
       readonly scrollActiveToBottom?: boolean;
     },
   ): void {
     const trackMode =
       options?.trackMode ??
-      (sessionId === this.chatSession.id
-        ? 'chat'
-        : sessionId === this.sageSession.id
+      (sessionId === this.mainSession.id
+        ? this.defaultSessionStyle === 'sage'
           ? 'sage'
-          : 'task');
+          : 'chat'
+        : 'task');
 
     if (sessionId === this.activeFeedSessionId) {
       append(this.feed, this.currentTrackMode());
@@ -2184,7 +2132,7 @@ export class OrcTuiController {
 
     const scratch = new MessageFeedComponent();
     const messages = this.app.chat.listMessages(sessionId);
-    const resolveUserTasks = this.buildResolveUserTasks(options?.excludeTaskCode);
+    const resolveUserTasks = this.buildResolveUserTasks(options?.excludeSessionCode);
     const cached = this.feedCacheBySessionId.get(sessionId);
 
     if (cached) {
@@ -2202,13 +2150,7 @@ export class OrcTuiController {
     } else if (messages.length > 0) {
       const label =
         options?.historyLabel ??
-        (sessionId === this.chatSession.id
-          ? this.chatSession.title
-          : sessionId === this.sageSession.id
-            ? this.sageSession.title
-            : sessionId === this.orchestratorSession.id
-              ? this.orchestratorSession.title
-              : sessionId);
+        (sessionId === this.mainSession.id ? this.mainSession.title : sessionId);
       scratch.loadHistory(messages, trackMode, label, { resolveUserTasks });
     }
 
@@ -2221,61 +2163,53 @@ export class OrcTuiController {
     });
   }
 
-  private recordTaskDispositionNotice(
-    task: Pick<Task, 'id' | 'code' | 'title' | 'orchestratorSessionId'>,
+  private recordSessionDispositionNotice(
+    ws: Pick<WorkSession, 'id' | 'code' | 'title' | 'transcriptSessionId'>,
     tone: NoticeFeedItem['tone'],
     title: string,
     body?: string,
-    options?: { readonly taskWindowBody?: string },
+    options?: { readonly sessionWindowBody?: string },
   ): void {
     const mainId = this.mainSessionId();
     const targetIds = new Set<string>([
       this.activeFeedSessionId,
       mainId,
-      task.orchestratorSessionId,
+      ws.transcriptSessionId,
     ]);
     for (const sid of targetIds) {
       if (!sid) continue;
-      const isTaskWindow = sid === task.orchestratorSessionId;
+      const isSessionWindow = sid === ws.transcriptSessionId;
       const effectiveBody =
-        isTaskWindow && options?.taskWindowBody !== undefined ? options.taskWindowBody : body;
+        isSessionWindow && options?.sessionWindowBody !== undefined
+          ? options.sessionWindowBody
+          : body;
       this.appendToSessionFeed(
         sid,
         (feed) => {
           feed.addNotice(tone, title, effectiveBody);
         },
-        isTaskWindow
-          ? { trackMode: 'task', historyLabel: task.code, excludeTaskCode: task.code }
+        isSessionWindow
+          ? { trackMode: 'task', historyLabel: ws.code, excludeSessionCode: ws.code }
           : {
-              trackMode:
-                sid === this.chatSession.id
-                  ? 'chat'
-                  : sid === this.sageSession.id
-                    ? 'sage'
-                    : 'task',
-              historyLabel:
-                sid === this.chatSession.id
-                  ? this.chatSession.title
-                  : sid === this.sageSession.id
-                    ? this.sageSession.title
-                    : this.orchestratorSession.title,
+              trackMode: this.defaultSessionStyle === 'sage' ? 'sage' : 'chat',
+              historyLabel: this.mainSession.title,
             },
       );
     }
   }
 
-  private dismissHandoffsInUi(handoffs: readonly TaskHandoffView[]): void {
+  private dismissHandoffsInUi(handoffs: readonly SessionHandoffView[]): void {
     if (handoffs.length === 0) return;
     this.app.handoffs.markDismissed(
       handoffs.map((h) => h.id),
       this.domain.slug,
     );
     for (const h of handoffs) {
-      const task = this.app.store.getTaskById(h.taskId);
-      const title = `Marked ${h.taskCode} handoff as read: ${h.taskTitle}`;
+      const ws = this.app.store.getWorkSessionById(h.workSessionId);
+      const title = `Marked ${h.sessionCode} handoff as read: ${h.sessionTitle}`;
       const body = t('tui.app.dismissedBody');
-      if (task) {
-        this.recordTaskDispositionNotice(task, 'ok', title, body);
+      if (ws) {
+        this.recordSessionDispositionNotice(ws, 'ok', title, body);
       } else {
         this.feed.addNotice('ok', title, body);
         this.workspaceLayout.scrollToBottom();
@@ -2300,14 +2234,16 @@ export class OrcTuiController {
     const trackMode = this.currentTrackMode();
     this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
     const cached = this.feedCacheBySessionId.get(targetSessionId);
-    const excludeCode = this.activeTask?.code;
-    let domainTasksCache: readonly Task[] | undefined;
+    const excludeCode = this.activeWorkSession?.code;
+    let domainSessionsCache: readonly WorkSession[] | undefined;
     const resolveUserTasks = (msg: StoredMessage): readonly FeedTaskRef[] | undefined => {
-      if (!domainTasksCache) {
-        domainTasksCache = this.app.planner.listTasks(this.domain.slug, false, { archived: 'all' });
+      if (!domainSessionsCache) {
+        domainSessionsCache = this.app.workSessions.listWorkSessions(this.domain.slug, false, {
+          archived: 'all',
+        });
       }
-      return this.resolveReferencedTaskRefs(msg.content, {
-        preloadedTasks: domainTasksCache,
+      return this.resolveReferencedSessionRefs(msg.content, {
+        preloadedSessions: domainSessionsCache,
         ...(excludeCode ? { excludeCode } : {}),
       });
     };
@@ -2331,34 +2267,32 @@ export class OrcTuiController {
         ...(lastMsg ? { lastSyncedMessageId: lastMsg.id } : {}),
       });
     } else if (!switchedSession && this.feed.getItems().length > 0) {
-      // Same session already mounted: keep in-memory feed intact (e.g. live stream attach).
+      // Same session already mounted: keep in-memory feed intact
     } else if (messages.length > 0) {
       const label =
-        this.attachedSubtask && this.activeTask
-          ? `${this.activeTask.code}/${this.attachedSubtask.key}`
-          : this.activeTask
-            ? this.activeTask.code
-            : this.conversationMode === 'sage'
-              ? this.sageSession.title
-              : this.conversationMode === 'orchestrator'
-                ? this.orchestratorSession.title
-                : this.chatSession.title;
+        this.attachedTask && this.activeWorkSession
+          ? `${this.activeWorkSession.code}/${this.attachedTask.key ?? this.attachedTask.id}`
+          : this.activeWorkSession
+            ? this.activeWorkSession.code
+            : this.mainSession.title;
       this.feed.loadHistory(messages, trackMode, label, { resolveUserTasks });
     } else {
       this.feed.clear();
     }
 
     if (!options?.deferLiveAttach) {
-      if (this.activeTask && !this.attachedSubtask) {
-        const liveView = this.app.backgroundTasks.getLiveView(this.activeTask.id);
+      if (this.activeWorkSession && !this.attachedTask) {
+        const liveView = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
         if (liveView) {
           this.feed.attachBackgroundLiveView(liveView, trackMode);
         }
-      } else if (!this.activeTask && !this.attachedSubtask) {
-        this.app.notifications.dismissForSession(targetSessionId);
-        const sessionLive = this.app.sessionRunner.getLiveView(targetSessionId);
-        if (sessionLive) {
-          this.feed.attachBackgroundLiveView(sessionLive, trackMode);
+      } else if (!this.activeWorkSession && !this.attachedTask) {
+        const mainLive = this.app.mainRunner.getLiveView(this.domain.id);
+        if (mainLive) {
+          this.feed.attachBackgroundLiveView(
+            { userInput: mainLive.userInput, stream: mainLive.stream },
+            trackMode,
+          );
         }
       }
     }
@@ -2562,8 +2496,8 @@ export class OrcTuiController {
           this.cancelActiveRun();
           return { consume: true };
         }
-        if (!this.activeTask && !this.attachedSubtask && this.app.sessionRunner.isSessionRunning(this.currentSessionId())) {
-          this.cancelSessionInUi(this.currentSessionId());
+        if (!this.activeWorkSession && !this.attachedTask && this.app.mainRunner.isRunning(this.domain.id)) {
+          this.cancelMainTurnInUi();
           return { consume: true };
         }
         if (this.sidebarFocused) {
@@ -2597,7 +2531,7 @@ export class OrcTuiController {
           return { consume: true };
         }
         if (this.composer.editor.isShowingAutocomplete()) {
-          return undefined; // Let Editor dismiss autocomplete
+          return undefined;
         }
         if (this.busy && this.activeAbort) {
           if (!repeated) {
@@ -2605,16 +2539,24 @@ export class OrcTuiController {
           }
           return { consume: true };
         }
-        if (this.activeTask && this.app.backgroundTasks.isTaskRunning(this.activeTask.id)) {
+        if (this.activeWorkSession && this.app.workSessionRunner.isRunning(this.activeWorkSession.id)) {
           if (!repeated) {
-            this.pauseTaskInUi(this.activeTask.code, 'Cancelled via Esc');
+            this.pauseSessionInUi(this.activeWorkSession.code, 'Paused via Esc');
           }
           return { consume: true };
         }
-        if (!this.activeTask && !this.attachedSubtask && this.app.sessionRunner.isSessionRunning(this.currentSessionId())) {
+        if (!this.activeWorkSession && !this.attachedTask && this.app.mainRunner.isRunning(this.domain.id)) {
           if (!repeated) {
-            this.cancelSessionInUi(this.currentSessionId());
+            this.cancelMainTurnInUi();
           }
+          return { consume: true };
+        }
+        return undefined;
+      }
+
+      if (matchesKey(data, 'ctrl+j')) {
+        if (!repeated && !this.activeWorkSession && !this.attachedTask && this.app.mainRunner.isRunning(this.domain.id)) {
+          void this.offloadActiveMainTurnInUi();
           return { consume: true };
         }
         return undefined;
@@ -2636,7 +2578,7 @@ export class OrcTuiController {
       }
 
       if (matchesKey(data, 'ctrl+x')) {
-        if (this.attachedSubtask || this.activeTask) {
+        if (this.attachedTask || this.activeWorkSession) {
           if (!repeated) {
             if (this.busy) {
               this.feed.addNotice(
@@ -2668,9 +2610,9 @@ export class OrcTuiController {
       if (matchesKey(data, 'ctrl+k')) {
         if (!repeated) {
           if (this.busy) {
-            this.notifyBusyShortcutBlocked('Ctrl+K (mode switcher)');
+            this.notifyBusyShortcutBlocked('Ctrl+K (session style switcher)');
           } else {
-            this.openModeSwitcher();
+            this.openStyleSwitcher();
           }
         }
         return { consume: true };
@@ -2729,24 +2671,13 @@ export class OrcTuiController {
       !this.closed &&
       (this.busy ||
         this.getTotalRunningCount() > 0 ||
-        this.runningSinceBySubtaskKey.size > 0);
+        this.runningSinceByTaskKey.size > 0);
     if (shouldTick) {
       if (!this.spinnerTimer) {
         this.spinnerTimer = setInterval(() => {
           this.spinnerTick = (this.spinnerTick + 1) % TASK_SPINNER_FRAMES.length;
           this.composer.tickSpinner();
-          const taskRows = this.buildTaskRows();
-          const liveByTaskId = this.buildLiveTaskMetaMap(taskRows);
-          if (this.activeTask) {
-            this.missionStrip.update(this.buildMissionStripState(liveByTaskId));
-          }
-          this.composer.setStatus(this.buildComposerStatus(liveByTaskId));
-          this.taskSidebar.update(this.buildTaskSidebarState(taskRows, liveByTaskId));
-          this.statusLine.update(this.buildStatusLineState(taskRows));
-          if (this.activeBoardOverlay) {
-            this.activeBoardOverlay.updateData(this.buildBoardData(taskRows, liveByTaskId));
-          }
-          this.tui.requestRender();
+          this.renderLiveTick();
         }, 120);
         this.spinnerTimer.unref();
       }
@@ -3014,8 +2945,11 @@ export class OrcTuiController {
         permissionMode: mode,
       };
     }
-    if (this.activeTask) {
-      this.activeTask = this.app.planner.setTaskPermissionMode(this.activeTask.id, mode);
+    if (this.activeWorkSession) {
+      this.activeWorkSession = this.app.workSessions.setPermissionMode(
+        this.activeWorkSession.id,
+        mode,
+      );
     }
   }
 
@@ -3024,12 +2958,12 @@ export class OrcTuiController {
     if (next === this.showTaskSidebar) return;
     this.showTaskSidebar = next;
     this.workspaceLayout.setSidebarEnabled(next);
-    this.app.updateUiPreferences({ showTaskSidebar: next });
+    this.app.updateUiPreferences({ showSessionSidebar: next });
     if (!next && this.sidebarFocused) {
       this.sidebarFocused = false;
       this.tui.setFocus(this.composer);
     }
-    this.refreshUi();
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
     this.tui.requestRender(true);
   }
 
@@ -3038,7 +2972,7 @@ export class OrcTuiController {
       if (!this.sidebarFocused) return;
       this.sidebarFocused = false;
       this.tui.setFocus(this.composer);
-      this.refreshUi();
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       return;
     }
 
@@ -3047,70 +2981,68 @@ export class OrcTuiController {
       this.toggleTaskSidebar(true);
     }
 
-    // On narrow viewports (< MIN_SPLIT_WIDTH), fall back cleanly to the quick task picker modal
     if (!this.workspaceLayout.isSplitActiveForWidth(termWidth)) {
       if (this.busy) {
         this.feed.addNotice(
           'warn',
-          'Cannot switch task while a turn is running',
+          'Cannot switch session while a turn is running',
           'Wait for completion or press Esc to cancel.',
           { dedupKey: 'hint:busy-blocked', transient: true },
         );
-        this.refreshUi();
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
         return;
       }
-      this.openTaskQuickPicker();
+      this.openWorkSessionQuickPicker();
       return;
     }
 
     this.sidebarFocused = true;
     this.tui.setFocus(this.taskSidebar);
-    this.refreshUi();
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }
 
-  private openTaskQuickPicker(options?: {
+  private openWorkSessionQuickPicker(options?: {
     readonly title?: string;
     readonly subtitle?: string;
     readonly initialQuery?: string;
-    readonly tasks?: readonly Task[];
-    readonly onSelect?: (taskCode: string) => void;
+    readonly sessions?: readonly WorkSession[];
+    readonly onSelect?: (sessionCode: string) => void;
   }): void {
-    const rawTasks = options?.tasks ?? this.app.planner.listTasks(this.domain.slug);
-    if (rawTasks.length === 0) {
+    const rawSessions = options?.sessions ?? this.app.workSessions.listWorkSessions(this.domain.slug);
+    if (rawSessions.length === 0) {
       this.feed.addNotice(
         'info',
-        'No tasks in this domain yet.',
-        'Switch to Orchestrator mode (Ctrl+K), use $promote, or run $task new <title> :: <problem>.',
+        'No work sessions in this domain yet.',
+        'Use $ship / $fix / $shape / $epic / $bg, or ask Main to start work.',
       );
       this.refreshUi();
       return;
     }
-    // Order open tasks ahead of completed/cancelled (matching sidebar order)
-    const tasks = [
-      ...rawTasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled'),
-      ...rawTasks.filter((t) => t.status === 'completed' || t.status === 'cancelled'),
+    const sessions = [
+      ...rawSessions.filter((s) => s.status !== 'done' && s.status !== 'cancelled'),
+      ...rawSessions.filter((s) => s.status === 'done' || s.status === 'cancelled'),
     ];
-    const taskByCode = new Map(tasks.map((t) => [t.code, t]));
-    const runningTaskIds = new Set(
-      this.app.backgroundTasks.listRunningViews().map((v) => v.taskId),
+    const sessionByCode = new Map(sessions.map((s) => [s.code, s]));
+    const runningSessionIds = new Set(
+      this.app.workSessionRunner.listRunningViews().map((v) => v.workSessionId),
     );
     const modal = new FuzzyPickerModal(
-      options?.title ?? `Tasks (${this.domain.slug})`,
-      tasks.map((t) => {
-        const isBg = runningTaskIds.has(t.id);
+      options?.title ?? `Sessions (${this.domain.slug})`,
+      sessions.map((s) => {
+        const isBg = runningSessionIds.has(s.id);
         const badge = isBg
           ? 'bg'
-          : this.activeTask?.id === t.id
+          : this.activeWorkSession?.id === s.id
             ? 'active'
             : undefined;
         return {
-          id: t.code,
-          group: t.status.toUpperCase(),
-          label: `${t.code} ${t.title}`,
-          description: `${t.tier} · ${t.permissionMode ?? this.permissionMode}${t.activePlanVersion ? ` · Plan v${t.activePlanVersion}` : ''}`,
+          id: s.code,
+          group: s.status.toUpperCase(),
+          label: `${s.code} ${s.title}`,
+          description: `${s.policy.style} · ${s.permissionMode ?? this.permissionMode}${s.activePlanVersion ? ` · Plan v${s.activePlanVersion}` : ''}`,
           ...(badge ? { badge } : {}),
-          searchText: `${t.code.replace(/-/gu, '')} ${t.problem}`,
-          value: t.code,
+          searchText: `${s.code.replace(/-/gu, '')} ${s.goal}`,
+          value: s.code,
         };
       }),
       (picked) => {
@@ -3118,7 +3050,7 @@ export class OrcTuiController {
         if (options?.onSelect) {
           options.onSelect(picked.value);
         } else {
-          this.switchToTaskFromSidebar(picked.value);
+          this.switchToSessionFromSidebar(picked.value);
         }
       },
       () => this.closeOverlay(),
@@ -3128,9 +3060,9 @@ export class OrcTuiController {
       (items, query) => {
         const itemByCode = new Map(items.map((it) => [it.value, it]));
         const candidates = items
-          .map((it) => taskByCode.get(it.value))
-          .filter((t): t is Task => Boolean(t));
-        return searchTaskCandidates(candidates, query)
+          .map((it) => sessionByCode.get(it.value))
+          .filter((s): s is WorkSession => Boolean(s));
+        return searchWorkSessionCandidates(candidates, query)
           .map((m) => itemByCode.get(m.item.code))
           .filter((it): it is (typeof items)[number] => Boolean(it));
       },
@@ -3138,37 +3070,37 @@ export class OrcTuiController {
     this.openOverlay(modal, '80%');
   }
 
-  private resolveTaskForTuiAction(
+  private resolveWorkSessionForTuiAction(
     query: string,
     options: {
       readonly pickerTitle: string;
       readonly pickerSubtitle?: string;
-      readonly archived?: TaskArchiveFilter;
-      readonly onResolved: (task: Task) => void;
+      readonly archived?: SessionArchiveFilter;
+      readonly onResolved: (session: WorkSession) => void;
     },
   ): void {
-    const resolved = this.app.planner.resolveTaskQuery(query, {
+    const resolved = this.app.workSessions.resolveWorkSessionQuery(query, {
       domainSlug: this.domain.slug,
       ...(options.archived ? { archived: options.archived } : {}),
     });
     if (resolved.kind === 'exact' || resolved.kind === 'unique') {
-      options.onResolved(resolved.task);
+      options.onResolved(resolved.session);
       return;
     }
     if (resolved.kind === 'ambiguous') {
-      this.openTaskQuickPicker({
+      this.openWorkSessionQuickPicker({
         title: options.pickerTitle,
         subtitle: options.pickerSubtitle ?? `${resolved.matches.length} matches`,
         initialQuery: resolved.query,
         ...(options.archived
           ? {
-              tasks: this.app.planner.listTasks(this.domain.slug, false, {
+              sessions: this.app.workSessions.listWorkSessions(this.domain.slug, false, {
                 archived: options.archived,
               }),
             }
           : {}),
         onSelect: (code) => {
-          const picked = this.app.planner.getTask(code);
+          const picked = this.app.workSessions.getWorkSession(code);
           options.onResolved(picked);
         },
       });
@@ -3176,17 +3108,17 @@ export class OrcTuiController {
     }
     this.feed.addNotice(
       'warn',
-      `No task matching '${query}' in domain '${this.domain.slug}'.`,
-      'Use $task list or $task archives to browse tasks.',
+      `No work session matching '${query}' in domain '${this.domain.slug}'.`,
+      'Use $session list or $session archives to browse work sessions.',
     );
     this.refreshUi();
   }
 
-  private switchToTaskFromSidebar(taskCode: string): void {
+  private switchToSessionFromSidebar(sessionCode: string): void {
     if (this.busy) {
       this.feed.addNotice(
         'warn',
-        'Cannot switch task while a turn is running',
+        'Cannot switch session while a turn is running',
         'Wait for completion or press Esc to cancel.',
         { dedupKey: 'hint:busy-blocked', transient: true },
       );
@@ -3194,36 +3126,53 @@ export class OrcTuiController {
       return;
     }
     try {
-      const target = this.app.planner.getTask(taskCode);
-      this.selectEntity({ kind: 'task', id: target.code });
+      const target = this.app.workSessions.getWorkSession(sessionCode);
+      this.selectEntity({ kind: 'work_session', id: target.code });
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
     }
   }
 
-  private cancelSessionInUi(sessionId: string): void {
-    const res = this.app.sessionRunner.cancelSession(sessionId);
-    this.cancelPendingApprovalsForSession(sessionId);
-    if (res.cancelled) {
-      const ses = this.app.store.getSession(sessionId);
-      const label = ses ? `${formatSessionKindTag(ses.kind)} · ${ses.title}` : sessionId;
-      this.feed.addNotice('warn', `已取消会话执行：${label}`, undefined, {
-        dedupKey: `cancel-session:${sessionId}`,
-        transient: true,
-      });
-      if (
-        res.droppedFollowUps.length > 0 &&
-        !this.activeTask &&
-        !this.attachedSubtask &&
-        this.currentSessionId() === sessionId &&
-        !this.composer.editor.getText().trim()
-      ) {
-        this.composer.editor.setText(res.droppedFollowUps.join('\n'));
+  private cancelMainTurnInUi(): void {
+    const { cancelled, droppedInputs } = this.app.mainRunner.cancelDomain(this.domain.id);
+    this.cancelPendingApprovalsForSession(this.mainSession.id);
+    if (droppedInputs.length > 0) {
+      this.queuedInputs.push(...droppedInputs);
+    }
+    if (cancelled || this.queuedInputs.length > 0) {
+      if (this.queuedInputs.length > 0) {
+        this.handleInterruptedQueue('cancelled');
+      }
+      if (cancelled) {
+        this.feed.addNotice('warn', '已取消主会话当前轮次。', undefined, {
+          dedupKey: 'cancel-main',
+          transient: true,
+        });
       }
       this.syncWorkingIndicators();
       this.refreshUi();
     }
+  }
+
+  async offloadActiveMainTurnInUi(): Promise<WorkSession | undefined> {
+    if (!this.app.mainRunner.isRunning(this.domain.id)) {
+      this.feed.addNotice('info', '当前主会话没有运行中的轮次可转入后台。', undefined, {
+        dedupKey: 'hint:offload-idle',
+        transient: true,
+      });
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return undefined;
+    }
+    const offloaded = await this.app.mainRunner.offloadActiveMainTurn(
+      this.domain.id,
+      'manual_offload',
+    );
+    if (offloaded) {
+      this.syncWorkingIndicators();
+      this.refreshUi();
+    }
+    return offloaded;
   }
 
   private handleTaskSidebarAction(action: TaskSidebarAction): void {
@@ -3234,18 +3183,29 @@ export class OrcTuiController {
       case 'hide':
         this.toggleTaskSidebar(false);
         return;
+      case 'select_main':
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            'Cannot return to main session while a turn is running',
+            'Wait for completion or press Esc to cancel.',
+            { dedupKey: 'hint:busy-blocked', transient: true },
+          );
+          this.refreshUi();
+          return;
+        }
+        this.setSidebarFocused(false);
+        this.returnToMainSession();
+        return;
+      case 'offload_main':
+        this.setSidebarFocused(false);
+        void this.offloadActiveMainTurnInUi();
+        return;
       case 'select_session':
-        this.setSidebarFocused(false);
-        this.selectEntity({ kind: 'session', id: action.sessionId });
-        return;
-      case 'cancel_session':
-        this.cancelSessionInUi(action.sessionId);
-        return;
-      case 'select_task':
         if (this.busy) {
           this.feed.addNotice(
             'warn',
-            'Cannot switch task while a turn is running',
+            'Cannot switch session while a turn is running',
             'Wait for completion or press Esc to cancel.',
             { dedupKey: 'hint:busy-blocked', transient: true },
           );
@@ -3253,13 +3213,13 @@ export class OrcTuiController {
           return;
         }
         this.setSidebarFocused(false);
-        this.switchToTaskFromSidebar(action.taskCode);
+        this.switchToSessionFromSidebar(action.sessionCode);
         return;
-      case 'resume_task':
+      case 'resume_session':
         if (this.busy) {
           this.feed.addNotice(
             'warn',
-            'Cannot resume task while a turn is running',
+            'Cannot resume session while a turn is running',
             'Wait for completion or press Esc to cancel.',
             { dedupKey: 'hint:busy-blocked', transient: true },
           );
@@ -3267,40 +3227,40 @@ export class OrcTuiController {
           return;
         }
         this.setSidebarFocused(false);
-        this.resumeTaskInUi(action.taskCode);
+        this.resumeSessionInUi(action.sessionCode);
         return;
-      case 'pause_task':
+      case 'pause_session':
         if (this.busy) {
           this.feed.addNotice(
             'warn',
-            'Cannot pause task while a turn is running',
+            'Cannot pause session while a turn is running',
             'Wait for completion or press Esc to cancel.',
             { dedupKey: 'hint:busy-blocked', transient: true },
           );
           this.refreshUi();
           return;
         }
-        this.pauseTaskInUi(action.taskCode);
+        this.pauseSessionInUi(action.sessionCode);
         return;
-      case 'archive_task':
+      case 'archive_session':
         if (this.busy) {
           this.feed.addNotice(
             'warn',
-            'Cannot archive task while a turn is running',
+            'Cannot archive session while a turn is running',
             'Wait for completion or press Esc to cancel.',
             { dedupKey: 'hint:busy-blocked', transient: true },
           );
           this.refreshUi();
           return;
         }
-        this.archiveTaskInUi(action.taskCode);
+        this.archiveSessionInUi(action.sessionCode);
         return;
-      case 'digest_task':
+      case 'digest_session':
         this.setSidebarFocused(false);
-        void this.digestHandoffsInMainSession([action.taskCode]);
+        void this.digestHandoffsInMainSession([action.sessionCode]);
         return;
-      case 'complete_task':
-        this.completeTaskInUi(action.taskCode, undefined, { keepFocus: true });
+      case 'complete_session':
+        this.completeSessionInUi(action.sessionCode, undefined, { keepFocus: true });
         return;
       case 'view_plan':
         if (this.busy) {
@@ -3314,22 +3274,8 @@ export class OrcTuiController {
           return;
         }
         this.setSidebarFocused(false);
-        this.selectEntity({ kind: 'task', id: action.taskCode });
+        this.selectEntity({ kind: 'work_session', id: action.sessionCode });
         this.openPlanViewer();
-        return;
-      case 'clear_focus':
-        if (this.busy) {
-          this.feed.addNotice(
-            'warn',
-            'Cannot clear task focus while a turn is running',
-            'Wait for completion or press Esc to cancel.',
-            { dedupKey: 'hint:busy-blocked', transient: true },
-          );
-          this.refreshUi();
-          return;
-        }
-        this.setSidebarFocused(false);
-        this.returnToMainSession();
         return;
     }
   }
@@ -3463,30 +3409,22 @@ export class OrcTuiController {
     }
     const entry = this.approvalQueue.shift()!;
     this.activeApprovalEntry = entry;
-    const sessionTag = entry.sessionKind ? formatSessionKindTag(entry.sessionKind) : undefined;
-    const prefix = entry.taskCode
-      ? `[${entry.taskCode}] `
-      : sessionTag
-        ? `[${sessionTag}${entry.sessionTitle ? ` · ${entry.sessionTitle.slice(0, 20)}` : ''}] `
+    const prefix = entry.sessionCode
+      ? `[${entry.sessionCode}] `
+      : entry.sessionKind === 'main'
+        ? '[MAIN] '
         : '';
     const releaseBlocked = this.herdr.enterBlocked(
       `${prefix}${this.formatApprovalBlockedMessage(entry.request, entry.inferredKind)}`,
     );
     this.activeApprovalReleaseBlocked = releaseBlocked;
 
-    const needsSessionDisambiguation =
-      Boolean(sessionTag) &&
-      (this.getTotalRunningCount() > 1 ||
-        entry.sessionId !== this.currentSessionId() ||
-        this.activeTask !== undefined);
-    const sourceLabel = entry.taskCode
-      ? entry.taskTitle
-        ? `[${entry.taskCode}] ${entry.taskTitle.slice(0, 32)}`
-        : `[${entry.taskCode}]`
-      : needsSessionDisambiguation && sessionTag
-        ? entry.sessionTitle
-          ? `[${sessionTag}] ${entry.sessionTitle.slice(0, 32)}`
-          : `[${sessionTag}]`
+    const sourceLabel = entry.sessionCode
+      ? entry.sessionTitle
+        ? `[${entry.sessionCode}] ${entry.sessionTitle.slice(0, 32)}`
+        : `[${entry.sessionCode}]`
+      : entry.sessionKind === 'main'
+        ? '[MAIN]'
         : undefined;
 
     const card = new ApprovalCardComponent(
@@ -3498,15 +3436,21 @@ export class OrcTuiController {
         const release = this.activeApprovalReleaseBlocked;
         this.activeApprovalReleaseBlocked = undefined;
         release?.();
-        if (entry.taskId && !this.approvalQueue.some((e) => e.taskId === entry.taskId)) {
-          this.app.backgroundTasks.setWaitingApproval(entry.taskId, false);
+        if (
+          entry.workSessionId &&
+          !this.approvalQueue.some((e) => e.workSessionId === entry.workSessionId)
+        ) {
+          this.app.workSessionRunner.setWaitingApproval(entry.workSessionId, false);
         }
-        if (entry.sessionId && !this.approvalQueue.some((e) => e.sessionId === entry.sessionId)) {
-          this.app.sessionRunner.setWaitingApproval(entry.sessionId, false);
+        if (
+          entry.sessionId === this.mainSession.id &&
+          !this.approvalQueue.some((e) => e.sessionId === this.mainSession.id)
+        ) {
+          this.app.mainRunner.setWaitingApproval(this.domain.id, false);
         }
-        this.closeOverlay();
         entry.resolve(outcome);
-        this.refreshUi();
+        this.closeOverlay();
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
         this.pumpApprovalQueue();
       },
       {
@@ -3520,17 +3464,17 @@ export class OrcTuiController {
       },
     );
     this.openOverlay(card, '76%');
-    this.refreshUi();
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }
 
-  private cancelPendingApprovalsForTask(taskId: string): void {
+  private cancelPendingApprovalsForWorkSession(workSessionId: string): void {
     for (let i = this.approvalQueue.length - 1; i >= 0; i -= 1) {
-      if (this.approvalQueue[i]!.taskId === taskId) {
+      if (this.approvalQueue[i]!.workSessionId === workSessionId) {
         const [removed] = this.approvalQueue.splice(i, 1);
         removed?.resolve('deny');
       }
     }
-    if (this.activeApprovalEntry?.taskId === taskId) {
+    if (this.activeApprovalEntry?.workSessionId === workSessionId) {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
       const release = this.activeApprovalReleaseBlocked;
@@ -3538,7 +3482,7 @@ export class OrcTuiController {
       release?.();
       this.closeOverlay();
       entry.resolve('deny');
-      this.refreshUi();
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
     }
   }
@@ -3558,7 +3502,7 @@ export class OrcTuiController {
       release?.();
       this.closeOverlay();
       entry.resolve('deny');
-      this.refreshUi();
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
     }
   }
@@ -3585,97 +3529,233 @@ export class OrcTuiController {
           resolve('deny');
           return;
         }
+        if (source?.workSessionId) {
+          this.app.workSessionRunner.setWaitingApproval(source.workSessionId, true);
+        } else if (source?.sessionId === this.mainSession.id) {
+          this.app.mainRunner.setWaitingApproval(this.domain.id, true);
+        }
         this.approvalSeq += 1;
         this.approvalQueue.push({
           id: `apr_${this.approvalSeq}`,
-          ...(source?.taskId ? { taskId: source.taskId } : {}),
-          ...(source?.taskCode ? { taskCode: source.taskCode } : {}),
-          ...(source?.taskTitle ? { taskTitle: source.taskTitle } : {}),
+          ...(source?.workSessionId ? { workSessionId: source.workSessionId } : {}),
+          ...(source?.sessionCode ? { sessionCode: source.sessionCode } : {}),
+          ...(source?.sessionTitle ? { sessionTitle: source.sessionTitle } : {}),
           ...(source?.sessionId ? { sessionId: source.sessionId } : {}),
           ...(source?.sessionKind ? { sessionKind: source.sessionKind } : {}),
-          ...(source?.sessionTitle ? { sessionTitle: source.sessionTitle } : {}),
           request,
           inferredKind,
           resolve,
         });
         this.pumpApprovalQueue();
-        this.refreshUi();
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       });
   }
 
-  private buildSessionMcpProvider(): (session: Session) => Promise<TaskMcpBridgePayload | undefined> {
-    return async (session: Session) => {
-      try {
-        const ipc = await this.ensureIpcServer();
-        const scope: IpcContextScope = {
-          sessionId: session.id,
-        };
-        return {
-          mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
-          extraEnvOverrides: ipc.buildEnvOverrides(scope),
-        };
-      } catch {
-        return undefined;
-      }
+  private buildMainMcpBridgeSync(ipc: OrcIpcServer | undefined): (session: Session) => SessionMcpBridgePayload | undefined {
+    return (session: Session) => {
+      if (!ipc?.url) return undefined;
+      const scope: IpcContextScope = { sessionId: session.id };
+      return {
+        mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        extraEnvOverrides: ipc.buildEnvOverrides(scope),
+      };
     };
   }
 
-  private buildTaskMcpProvider(): (task: Task) => Promise<TaskMcpBridgePayload | undefined> {
-    return async (task: Task) => {
-      try {
-        const ipc = await this.ensureIpcServer();
-        const scope: IpcContextScope = {
-          sessionId: task.orchestratorSessionId,
-          taskId: task.id,
-          taskCode: task.code,
-        };
-        return {
-          mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
-          extraEnvOverrides: ipc.buildEnvOverrides(scope),
-        };
-      } catch {
-        return undefined;
-      }
+  private buildWorkSessionMcpBridgeSync(ipc: OrcIpcServer | undefined): (ws: WorkSession) => SessionMcpBridgePayload | undefined {
+    return (ws: WorkSession) => {
+      if (!ipc?.url) return undefined;
+      const scope: IpcContextScope = {
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+      };
+      return {
+        mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        extraEnvOverrides: ipc.buildEnvOverrides(scope),
+      };
     };
   }
 
-  private handleBackgroundTaskEvent(ev: BackgroundTaskEvent): void {
+  private handleMainRunnerEvent(ev: MainRunnerEvent): void {
     if (this.closed) return;
+    if (ev.kind === 'commands_updated') {
+      if (ev.domainId === this.domain.id) {
+        this.acpCommands = ev.commands;
+        this.completionsDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: true });
+      }
+      return;
+    }
+    if (ev.kind === 'stream_delta') {
+      this.scheduleStreamRedraw();
+      return;
+    }
     if (ev.kind === 'started') {
+      if (
+        !this.activeWorkSession &&
+        !this.attachedTask &&
+        ev.view.domainId === this.domain.id &&
+        !this.feed.hasAttachedLiveStream(ev.view.stream)
+      ) {
+        this.feed.attachBackgroundLiveView(
+          {
+            userInput: ev.view.userInput,
+            ...(ev.view.activatedSkills ? { activatedSkills: ev.view.activatedSkills } : {}),
+            ...(ev.view.attachedFiles ? { attachedFiles: ev.view.attachedFiles } : {}),
+            ...(ev.view.taskRefs ? { taskRefs: ev.view.taskRefs } : {}),
+            stream: ev.view.stream,
+          },
+          this.currentTrackMode(),
+          { forceUserMessage: true },
+        );
+      }
+      this.syncWorkingIndicators();
+      this.renderLiveTick();
+      return;
+    }
+    if (ev.kind === 'updated') {
+      if (
+        !this.activeWorkSession &&
+        !this.attachedTask &&
+        ev.domainId === this.domain.id &&
+        !this.feed.hasAttachedLiveStream(ev.view.stream)
+      ) {
+        this.feed.attachBackgroundLiveView(
+          {
+            userInput: ev.view.userInput,
+            ...(ev.view.activatedSkills ? { activatedSkills: ev.view.activatedSkills } : {}),
+            ...(ev.view.attachedFiles ? { attachedFiles: ev.view.attachedFiles } : {}),
+            ...(ev.view.taskRefs ? { taskRefs: ev.view.taskRefs } : {}),
+            stream: ev.view.stream,
+          },
+          this.currentTrackMode(),
+          { forceUserMessage: true },
+        );
+      }
+      this.renderLiveTick();
+      return;
+    }
+    if (ev.kind === 'offloaded') {
+      this.sessionsDirty = true;
+      this.completionsDirty = true;
+      this.cancelPendingApprovalsForSession(ev.sessionId);
+      const reasonLabel =
+        ev.reason === 'workspace_write_attempt'
+          ? '检测到写操作，已隔离至 worktree 后台工作会话'
+          : ev.reason === 'readonly_step_budget'
+            ? '只读步骤超出主会话预算，已自动转入后台工作会话'
+            : ev.reason === 'readonly_time_budget'
+              ? '只读耗时超出主会话预算，已自动转入后台工作会话'
+              : '已手动转入后台工作会话';
+      const title = `↳ 已转后台工作会话 ${ev.workSession.code}: ${sanitizeInlineText(ev.workSession.title)}`;
+      const body = `${reasonLabel} · 按 Ctrl+R 查看或切换，主会话已释放可继续对话。`;
+      if (!this.activeWorkSession && !this.attachedTask && ev.domainId === this.domain.id) {
+        this.feed.addNotice('ok', title, body, { dedupKey: `offload:${ev.workSession.id}` });
+        this.workspaceLayout.scrollToBottom();
+      } else {
+        this.appendToSessionFeed(ev.sessionId, (feed) => {
+          feed.addNotice('ok', title, body);
+        });
+      }
       this.syncWorkingIndicators();
       this.refreshUi();
       return;
     }
-    if (ev.kind === 'cancelled') {
-      this.notifiedStuckAlertKeyByTaskId.delete(ev.taskId);
-      this.cancelPendingApprovalsForTask(ev.taskId);
+
+    // finished
+    const finished = ev.event;
+    this.cancelPendingApprovalsForSession(finished.sessionId);
+    if (finished.domainId === this.domain.id) {
+      const latestMain = this.app.store.getSession(finished.sessionId);
+      if (latestMain) this.mainSession = latestMain;
+      if (!this.activeWorkSession && !this.attachedTask) {
+        this.lastDurationMs = finished.durationMs;
+      }
+    }
+    this.sessionsDirty = true;
+    this.inboxDirty = true;
+    this.completionsDirty = true;
+    this.syncWorkingIndicators();
+
+    if (finished.droppedInputs && finished.droppedInputs.length > 0) {
+      this.queuedInputs.push(...finished.droppedInputs);
+    }
+    if (
+      (finished.outcome === 'cancelled' || finished.outcome === 'failed') &&
+      !this.closed &&
+      this.queuedInputs.length > 0
+    ) {
+      this.handleInterruptedQueue(finished.outcome === 'cancelled' ? 'cancelled' : 'error');
+    }
+
+    this.refreshUi();
+
+    if (
+      (finished.outcome === 'completed' || finished.outcome === 'offloaded') &&
+      !this.closed &&
+      !this.tui.hasOverlay()
+    ) {
+      if (this.queuedInputs.length > 0) {
+        this.scheduleQueueDrain();
+      } else {
+        this.scheduleAutoSummary();
+      }
+    }
+  }
+
+  private handleWorkSessionRunnerEvent(ev: WorkSessionRunnerEvent): void {
+    if (this.closed) return;
+    if (ev.kind === 'commands_updated') {
+      if (this.activeWorkSession?.id === ev.workSessionId) {
+        this.acpCommands = ev.commands;
+        this.completionsDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: true });
+      }
+      return;
+    }
+    if (ev.kind === 'stream_delta') {
+      if (!ev.view.suspectedStuck) {
+        this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
+      }
+      this.scheduleStreamRedraw();
+      return;
+    }
+    if (ev.kind === 'started') {
+      this.sessionsDirty = true;
+      this.completionsDirty = true;
       this.syncWorkingIndicators();
-      this.refreshUi();
+      this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: true });
+      return;
+    }
+    if (ev.kind === 'cancelled') {
+      this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
+      this.cancelPendingApprovalsForWorkSession(ev.workSessionId);
+      this.ipcServer?.clearSessionAllowedTiers(ev.workSessionId);
+      this.sessionsDirty = true;
+      this.syncWorkingIndicators();
+      this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       return;
     }
     if (ev.kind === 'updated') {
       if (ev.view.suspectedStuck) {
-        const verdict = ev.view.healthAssessment?.verdict ?? (ev.view.lastLiveness?.waitingForInput ? 'waiting_input' : 'stuck');
+        const verdict =
+          ev.view.healthAssessment?.verdict ??
+          (ev.view.lastLiveness?.waitingForInput ? 'waiting_input' : 'stuck');
         const blockedChild =
           ev.view.lastLiveness?.blockedChildren?.find((c) => c.waitingForInput) ??
           ev.view.lastLiveness?.blockedChildren?.[0];
         const alertKey = `${verdict}:${blockedChild?.pid ?? 'none'}`;
-        if (this.notifiedStuckAlertKeyByTaskId.get(ev.taskId) !== alertKey) {
-          this.notifiedStuckAlertKeyByTaskId.set(ev.taskId, alertKey);
-          // Emit a single deduped, non-intrusive warning in Main Session when the user is not
-          // already watching this task so interactive-prompt hangs do not go unnoticed silently.
-          if (
-            this.isTaskDeckMode() &&
-            !this.activeTask &&
-            !this.attachedSubtask
-          ) {
+        if (this.notifiedStuckAlertKeyBySessionId.get(ev.workSessionId) !== alertKey) {
+          this.notifiedStuckAlertKeyBySessionId.set(ev.workSessionId, alertKey);
+          if (!this.activeWorkSession && !this.attachedTask) {
             const isWaitingInput =
               verdict === 'waiting_input' || Boolean(ev.view.lastLiveness?.waitingForInput);
             const reason =
               ev.view.healthAssessment?.reason ??
               ev.view.lastLiveness?.message ??
               ev.view.stream.livenessNote ??
-              '任务静默无进展';
+              '工作会话静默无进展';
             const childHint =
               blockedChild && !reason.includes(String(blockedChild.pid))
                 ? ` [${blockedChild.command} · PID ${blockedChild.pid}]`
@@ -3683,177 +3763,60 @@ export class OrcTuiController {
             this.feed.addNotice(
               'warn',
               t('tui.app.stuckTitle', {
-                code: ev.taskCode,
+                code: ev.sessionCode,
                 kind: isWaitingInput ? t('tui.app.stuckWaitingInput') : t('tui.app.stuckDefault'),
               }),
               t('tui.app.stuckBody', {
                 reason: sanitizeInlineText(reason),
                 childHint,
-                code: ev.taskCode,
+                code: ev.sessionCode,
               }),
-              { dedupKey: `stuck-alert:${ev.taskId}` },
+              { dedupKey: `stuck-alert:${ev.workSessionId}` },
             );
           }
         }
       } else {
-        this.notifiedStuckAlertKeyByTaskId.delete(ev.taskId);
+        this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
       }
-      if (this.activeTask?.id === ev.taskId) {
-        this.activeTask = this.app.store.getTaskById(ev.taskId) ?? this.activeTask;
-        if (!this.attachedSubtask && !this.feed.hasAttachedLiveStream(ev.view.stream)) {
-          this.loadActiveSessionHistory();
+      if (this.activeWorkSession?.id === ev.workSessionId) {
+        if (!this.attachedTask && !this.feed.hasAttachedLiveStream(ev.view.stream)) {
+          this.feed.attachBackgroundLiveView(ev.view, this.currentTrackMode());
         }
       }
-      this.refreshUi();
-      return;
-    }
-    // finished — NEVER inject notices into unrelated task or Chat feeds or interrupt ongoing turns.
-    // Human-readable handoff reports are persisted in `task_handoffs` and surfaced non-intrusively
-    // via StatusLine (`✦ N ready`), Sidebar (`✦`), and the Composer Inbox strip (`Ctrl+N` / `$digest`).
-    // When the Main Orchestrator view is idle with no open overlay, auto-summarize finished reports
-    // in Main Session (debounced) while keeping them pending in `Ctrl+N` until explicitly disposed.
-    const finished = ev.event;
-    this.notifiedStuckAlertKeyByTaskId.delete(finished.task.id);
-    this.cancelPendingApprovalsForTask(finished.task.id);
-    if (this.activeTask?.id === finished.task.id) {
-      this.activeTask = finished.task;
-    }
-    if (finished.droppedFollowUps && finished.droppedFollowUps.length > 0) {
-      const preview = finished.droppedFollowUps.map((q) => `• ${q}`).join('\n');
-      this.feed.addNotice(
-        'warn',
-        `任务 ${finished.task.code} ${finished.outcome === 'failed' ? '执行失败' : '已中止'}，${finished.droppedFollowUps.length} 条排队追加指令未执行`,
-        preview,
-      );
-      if (
-        this.activeTask?.id === finished.task.id &&
-        !this.composer.editor.getText().trim()
-      ) {
-        this.composer.editor.setText(finished.droppedFollowUps[0]!);
-      }
-    }
-    this.syncWorkingIndicators();
-    if (finished.outcome !== 'cancelled' && finished.handoff) {
-      this.scheduleAutoSummary();
-    }
-    this.refreshUi();
-  }
-
-  private handleSessionRunnerEvent(ev: SessionRunnerEvent): void {
-    if (this.closed) return;
-    if (ev.kind === 'started') {
-      this.syncWorkingIndicators();
-      this.refreshUi();
-      return;
-    }
-    if (ev.kind === 'cancelled') {
-      this.cancelPendingApprovalsForSession(ev.sessionId);
-      this.syncWorkingIndicators();
-      this.refreshUi();
-      return;
-    }
-    if (ev.kind === 'updated') {
-      if (
-        !this.attachedSubtask &&
-        this.activeFeedSessionId === ev.sessionId &&
-        !this.feed.hasAttachedLiveStream(ev.view.stream)
-      ) {
-        this.feed.attachBackgroundLiveView(ev.view, this.currentTrackMode(), {
-          forceUserMessage: true,
-        });
-      }
-      this.refreshUi();
+      this.renderLiveTick();
       return;
     }
 
     // finished
     const finished = ev.event;
-    const sid = finished.session.id;
-    this.cancelPendingApprovalsForSession(sid);
-
-    // Keep local session pointers synchronized with updated titles / acpSessionId
-    if (this.chatSession.id === sid) this.chatSession = finished.session;
-    if (this.orchestratorSession.id === sid) this.orchestratorSession = finished.session;
-    if (this.sageSession.id === sid) this.sageSession = finished.session;
-
-    // Mark any explicitly digested or ambiently injected handoffs
-    if (finished.outcome !== 'cancelled' && finished.meta) {
-      const explicitDigestIds = finished.meta.digestHandoffIds ?? [];
-      const consumedIds =
-        explicitDigestIds.length > 0
-          ? explicitDigestIds
-          : (finished.meta.ambientHandoffIds ?? []);
-      if (consumedIds.length > 0) {
-        if (finished.meta.autoSummary) {
-          this.app.handoffs.markAutoSummarized(
-            consumedIds,
-            {
-              sessionId: sid,
-              ...(finished.replyId ? { messageId: finished.replyId } : {}),
-            },
-            this.domain.slug,
-          );
-        } else {
-          this.app.handoffs.markDigested(
-            consumedIds,
-            {
-              sessionId: sid,
-              ...(finished.replyId ? { messageId: finished.replyId } : {}),
-            },
-            this.domain.slug,
-          );
-        }
-      }
+    this.notifiedStuckAlertKeyBySessionId.delete(finished.session.id);
+    this.cancelPendingApprovalsForWorkSession(finished.session.id);
+    this.ipcServer?.clearSessionAllowedTiers(finished.session.id);
+    this.ipcServer?.clearSessionAllowedTiers(finished.session.transcriptSessionId);
+    if (this.activeWorkSession?.id === finished.session.id) {
+      this.activeWorkSession = finished.session;
     }
-
-    const viewingSession =
-      !this.attachedSubtask && this.activeFeedSessionId === sid;
-
-    if (viewingSession) {
-      this.lastDurationMs = finished.durationMs;
-      this.app.notifications.dismissForSession(sid);
-      if (finished.droppedFollowUps && finished.droppedFollowUps.length > 0) {
-        const preview = finished.droppedFollowUps.map((q) => `• ${q}`).join('\n');
-        const restored = !this.composer.editor.getText().trim();
-        if (restored) {
-          this.composer.editor.setText(finished.droppedFollowUps.join('\n'));
-        }
-        this.feed.addNotice(
-          'warn',
-          finished.outcome === 'failed'
-            ? `Queued message(s) restored to composer after error (${finished.droppedFollowUps.length})`
-            : `Queued message(s) restored to composer after cancel (${finished.droppedFollowUps.length})`,
-          preview,
-        );
-      }
-    } else if (finished.outcome !== 'cancelled') {
-      // Non-focused session completed or failed: publish to the global cross-session/cross-mode
-      // NotificationService (surfaces in Composer Action Strip, StatusLine, Sidebar & Ctrl+N Inbox
-      // without polluting the currently viewed session/task feed).
-      this.app.notifications.recordSessionNotice({
-        domainId: finished.session.domainId,
-        sessionId: sid,
-        sessionKind: finished.session.kind,
-        sessionTitle: finished.session.title,
-        outcome: finished.outcome === 'failed' ? 'failed' : 'ready',
-        ...(finished.replyText ? { replyText: finished.replyText } : {}),
-        ...(finished.error ? { error: finished.error } : {}),
-        durationMs: finished.durationMs,
-      });
-    }
-
-    // If chat auto-created a task (when `$task auto on` in Orchestrator), surface cleanly
-    const autoCreated = finished.result?.autoCreatedTask;
-    if (autoCreated && viewingSession) {
-      const tracked = finished.result?.activeTask ?? autoCreated;
+    if (finished.droppedFollowUps && finished.droppedFollowUps.length > 0) {
+      const preview = finished.droppedFollowUps.map((q) => `• ${q}`).join('\n');
       this.feed.addNotice(
-        'info',
-        `Auto-tracked task ${tracked.code} [${tracked.tier} · ${formatTaskPolicyCompact(tracked.policy)}]: ${tracked.title}`,
-        tracked.routeReason,
+        'warn',
+        `工作会话 ${finished.session.code} ${finished.outcome === 'failed' ? '执行失败' : '已中止'}，${finished.droppedFollowUps.length} 条排队追加指令未执行`,
+        preview,
       );
+      if (
+        this.activeWorkSession?.id === finished.session.id &&
+        !this.composer.editor.getText().trim()
+      ) {
+        this.composer.editor.setText(finished.droppedFollowUps[0]!);
+      }
     }
-
+    this.sessionsDirty = true;
+    this.inboxDirty = true;
+    this.completionsDirty = true;
     this.syncWorkingIndicators();
+    if (finished.outcome !== 'cancelled' && finished.handoff) {
+      this.scheduleAutoSummary();
+    }
     this.refreshUi();
   }
 
@@ -3871,7 +3834,7 @@ export class OrcTuiController {
     }
     if (this.tui.hasOverlay()) return false;
     if (this.queuedInputs.length > 0) return false;
-    return this.isTaskDeckMode() && !this.activeTask && !this.attachedSubtask;
+    return !this.activeWorkSession && !this.attachedTask;
   }
 
   private scheduleAutoSummary(): void {
@@ -3911,43 +3874,24 @@ export class OrcTuiController {
     }
   }
 
-  private returnToMainSession(options?: {
-    readonly silent?: boolean;
-    readonly forceMode?: ConversationMode;
-  }): void {
-    const targetMode: ConversationMode =
-      options?.forceMode ?? this.taskReturnMode ?? this.conversationMode ?? 'orchestrator';
-    const alreadyOnTargetMain =
-      !this.activeTask && !this.attachedSubtask && this.conversationMode === targetMode;
-    this.taskReturnMode = undefined;
-    this.activeTask = undefined;
-    this.attachedSubtask = undefined;
-    this.conversationMode = targetMode;
-    this.app.updateUiPreferences({ workMode: targetMode });
-    this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, null);
-    this.sageSession = this.app.chat.bindSessionTask(this.sageSession.id, null);
+  private returnToMainSession(options?: { readonly silent?: boolean }): void {
+    const alreadyOnMain = !this.activeWorkSession && !this.attachedTask;
+    this.activeWorkSession = undefined;
+    this.attachedTask = undefined;
     this.loadActiveSessionHistory();
-    if (!options?.silent && !alreadyOnTargetMain) {
-      if (targetMode === 'chat') {
-        this.feed.addNotice('ok', 'Returned to Chat main session (Ctrl+X).', undefined, {
-          dedupKey: 'nav:return-main',
-          transient: true,
-        });
-      } else {
-        const pendingCount = this.app.handoffs.listPending(this.domain.slug).length;
-        const deckLabel = targetMode === 'sage' ? 'Sage' : 'Orchestrator';
-        this.feed.addNotice(
-          'ok',
-          `Returned to ${deckLabel} main session (Ctrl+X).`,
-          pendingCount > 0
-            ? `${pendingCount} pending task report(s) in Inbox — press Ctrl+N to review/dispose or run $digest.`
-            : undefined,
-          { dedupKey: 'nav:return-main', transient: true },
-        );
-      }
+    if (!options?.silent && !alreadyOnMain) {
+      const pendingCount = this.getPendingHandoffs().length;
+      this.feed.addNotice(
+        'ok',
+        'Returned to Main session (Ctrl+X).',
+        pendingCount > 0
+          ? `${pendingCount} pending session report(s) in Inbox — press Ctrl+N to review/dispose or run $digest.`
+          : undefined,
+        { dedupKey: 'nav:return-main', transient: true },
+      );
     }
     this.refreshUi();
-    if (!options?.silent && this.isTaskDeckMode(targetMode)) {
+    if (!options?.silent) {
       this.scheduleAutoSummary();
     }
   }
@@ -3999,7 +3943,7 @@ export class OrcTuiController {
   }
 
   private async handleInboxInlineCommand(
-    taskCode: string,
+    sessionCode: string,
     rawInput: string,
   ): Promise<void> {
     const trimmed = rawInput.trim();
@@ -4024,8 +3968,8 @@ export class OrcTuiController {
         });
         return;
       }
-      const targetTask = this.app.store.getTaskByRef(taskCode);
-      const cwd = targetTask?.cwd ?? this.currentCwd();
+      const targetSession = this.app.store.getWorkSessionByRef(sessionCode);
+      const cwd = targetSession?.cwd ?? this.currentCwd();
       overlay?.setFeedback({ level: 'info', message: `正在运行：${command.slice(0, 60)}…` });
       try {
         const res = await this.app.workspace.runLocalShell(cwd, command);
@@ -4064,14 +4008,14 @@ export class OrcTuiController {
 
       if (cmdName.startsWith('tpl:')) {
         const tplName = cmdName.slice(4);
-        const targetTask = this.app.store.getTaskByRef(taskCode);
+        const targetSession = this.app.store.getWorkSessionByRef(sessionCode);
         try {
           const expanded = await this.app.workspace.expandPromptTemplate(
-            targetTask?.cwd ?? this.currentCwd(),
+            targetSession?.cwd ?? this.currentCwd(),
             tplName,
             rest,
           );
-          await this.replyToTaskInBackground(taskCode, expanded.prompt);
+          await this.replyToWorkSessionInBackground(sessionCode, expanded.prompt);
           this.refreshOrCloseInboxOverlay();
         } catch (err) {
           overlay?.setFeedback({
@@ -4090,14 +4034,14 @@ export class OrcTuiController {
           overlay?.setFeedback({ level: 'warn', message: '用法：$prompt <template> [args] 或 $tpl:<name>' });
           return;
         }
-        const targetTask = this.app.store.getTaskByRef(taskCode);
+        const targetSession = this.app.store.getWorkSessionByRef(sessionCode);
         try {
           const expanded = await this.app.workspace.expandPromptTemplate(
-            targetTask?.cwd ?? this.currentCwd(),
+            targetSession?.cwd ?? this.currentCwd(),
             tplName,
             tplArgs,
           );
-          await this.replyToTaskInBackground(taskCode, expanded.prompt);
+          await this.replyToWorkSessionInBackground(sessionCode, expanded.prompt);
           this.refreshOrCloseInboxOverlay();
         } catch (err) {
           overlay?.setFeedback({
@@ -4108,7 +4052,6 @@ export class OrcTuiController {
         return;
       }
 
-      // Interactive pickers (`$model`, `$agent` with no args) need overlay slot
       if ((cmdName === 'model' && !rest) || (cmdName === 'agent' && !rest)) {
         if (this.busy) {
           overlay?.setFeedback({
@@ -4122,13 +4065,13 @@ export class OrcTuiController {
         return;
       }
 
-      if (cmdName === 'task') {
-        await this.handleInboxTaskCommand(taskCode, rest, overlay);
+      if (cmdName === 'session') {
+        await this.handleInboxSessionCommand(sessionCode, rest, overlay);
         return;
       }
 
-      if (isTaskContextShorthandCommand(cmdName)) {
-        this.handleInboxCurrentTaskShorthand(taskCode, cmdName, rest, overlay);
+      if (isSessionContextShorthandCommand(cmdName)) {
+        this.handleInboxCurrentSessionShorthand(sessionCode, cmdName, rest, overlay);
         return;
       }
 
@@ -4146,19 +4089,14 @@ export class OrcTuiController {
           this.openBoardOverlay();
           return;
         }
-        if (
-          lower === 'tasks' ||
-          lower === 'todos' ||
-          lower === 'workers' ||
-          lower === 'archive'
-        ) {
+        if (lower === 'sessions' || lower === 'tasks' || lower === 'archive') {
           this.closeOverlay();
           this.openBoardOverlay(lower);
           return;
         }
         overlay?.setFeedback({
           level: 'warn',
-          message: '用法：$board [tasks | todos | workers | archive]',
+          message: '用法：$board [sessions | tasks | archive]',
         });
         return;
       }
@@ -4196,27 +4134,30 @@ export class OrcTuiController {
 
       overlay?.setFeedback({
         level: 'warn',
-        message: `弹窗内暂不支持命令 $${cmdName}，敲 $ 查看当前任务的快捷处置与可用命令。`,
+        message: `弹窗内暂不支持命令 $${cmdName}，敲 $ 查看当前工作会话的快捷处置与可用命令。`,
       });
     }
   }
 
-  private handleInboxCurrentTaskShorthand(
-    selectedTaskCode: string,
-    cmdName: TaskContextShorthandName,
+  private handleInboxCurrentSessionShorthand(
+    selectedSessionCode: string,
+    cmdName: SessionContextShorthandName,
     rest: string,
     overlay: TaskInboxOverlayComponent | undefined,
   ): void {
-    const target = this.app.store.getTaskByRef(selectedTaskCode);
+    const target = this.app.store.getWorkSessionByRef(selectedSessionCode);
     if (!target) {
-      overlay?.setFeedback({ level: 'warn', message: t('tui.app.taskNotFoundCode', { code: selectedTaskCode }) });
+      overlay?.setFeedback({
+        level: 'warn',
+        message: t('tui.app.taskNotFoundCode', { code: selectedSessionCode }),
+      });
       return;
     }
 
     try {
       switch (cmdName) {
         case 'archive': {
-          const archived = this.archiveTaskInUi(target.code, rest || undefined);
+          const archived = this.archiveSessionInUi(target.code, rest || undefined);
           this.refreshOrCloseInboxOverlay();
           if (archived && this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
@@ -4228,36 +4169,42 @@ export class OrcTuiController {
         }
 
         case 'pause': {
-          this.pauseTaskInUi(target.code, rest || undefined);
+          this.pauseSessionInUi(target.code, rest || undefined);
           if (this.activeInboxOverlay === overlay) {
             overlay?.updateData(this.buildInboxData());
-            overlay?.setFeedback({ level: 'ok', message: t('tui.app.pausedTask', { code: target.code }) });
+            overlay?.setFeedback({
+              level: 'ok',
+              message: t('tui.app.pausedTask', { code: target.code }),
+            });
           }
           return;
         }
 
         case 'resume': {
-          const parsed = parseTaskContextResumeArgs(rest);
-          this.resumeTaskInUi(target.code, {
+          const parsed = parseSessionContextResumeArgs(rest);
+          this.resumeSessionInUi(target.code, {
             ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
             ...(parsed.resetFailed ? { resetFailed: true } : {}),
             keepFocus: true,
           });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: t('tui.app.resumedTaskBg', { code: target.code }) });
+            overlay?.setFeedback({
+              level: 'ok',
+              message: t('tui.app.resumedTaskBg', { code: target.code }),
+            });
           }
           return;
         }
 
         case 'complete': {
           const summary = stripOptionalLeadingSeparator(rest);
-          const res = this.completeTaskInUi(target.code, summary, { keepFocus: true });
+          const res = this.completeSessionInUi(target.code, summary, { keepFocus: true });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
             overlay?.setFeedback(
               res.ok
-                ? { level: 'ok', message: t('tui.app.completedTask', { code: res.task.code }) }
+                ? { level: 'ok', message: t('tui.app.completedTask', { code: res.session.code }) }
                 : { level: 'err', message: res.error },
             );
           }
@@ -4265,10 +4212,13 @@ export class OrcTuiController {
         }
 
         case 'cancel': {
-          this.cancelTaskInUi(target.code, rest || 'Cancelled from Task Inbox');
+          this.cancelSessionInUi(target.code, rest || 'Cancelled from Session Inbox');
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: t('tui.app.cancelledTask', { code: target.code }) });
+            overlay?.setFeedback({
+              level: 'ok',
+              message: t('tui.app.cancelledTask', { code: target.code }),
+            });
           }
           return;
         }
@@ -4278,9 +4228,9 @@ export class OrcTuiController {
             overlay?.setFeedback({ level: 'warn', message: t('tui.app.renameUsage') });
             return;
           }
-          const renamed = this.app.planner.renameTask(target.id, rest);
-          if (this.activeTask?.id === renamed.id) {
-            this.activeTask = renamed;
+          const renamed = this.app.workSessions.renameWorkSession(target.id, rest);
+          if (this.activeWorkSession?.id === renamed.id) {
+            this.activeWorkSession = renamed;
           }
           this.refreshUi();
           if (this.activeInboxOverlay === overlay) {
@@ -4293,7 +4243,7 @@ export class OrcTuiController {
         }
 
         case 'show': {
-          this.showTaskOverviewInUi(target.id);
+          this.showSessionOverviewInUi(target.id);
           this.refreshUi();
           if (this.activeInboxOverlay === overlay) {
             const archivedTag = target.archivedAt ? t('tui.app.archivedTag') : '';
@@ -4312,26 +4262,23 @@ export class OrcTuiController {
 
         case 'policy': {
           if (!rest) {
-            overlay?.setFeedback({
-              level: 'warn',
-              message: t('tui.app.policyUsage'),
-            });
+            overlay?.setFeedback({ level: 'warn', message: t('tui.app.policyUsage') });
             return;
           }
-          const { patch, reason } = parseTaskPolicyArguments(rest);
-          const updated = this.app.planner.updateTaskPolicy(target.id, patch, {
+          const { patch, reason } = parseWorkSessionPolicyArguments(rest);
+          const updated = this.app.workSessions.updateWorkSessionPolicy(target.id, patch, {
             ...(reason ? { reason } : {}),
             actor: 'user',
           });
-          if (this.activeTask?.id === updated.id) this.activeTask = updated;
+          if (this.activeWorkSession?.id === updated.id) this.activeWorkSession = updated;
           this.refreshUi();
           if (this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
               level: 'ok',
               message: t('tui.app.policyUpdated', {
                 code: updated.code,
-                tier: updated.tier,
-                policy: formatTaskPolicyCompact(updated.policy),
+                tier: updated.policy.style,
+                policy: formatWorkSessionPolicyCompact(updated.policy),
               }),
             });
           }
@@ -4346,17 +4293,20 @@ export class OrcTuiController {
           const argSp = rest.indexOf(' ');
           const targetRaw = argSp >= 0 ? rest.slice(0, argSp) : rest;
           const reason = argSp >= 0 ? rest.slice(argSp + 1).trim() : undefined;
-          const res = this.app.planner.transitionTask(
+          const res = this.app.workSessions.transitionWorkSession(
             target.id,
-            parseTaskStatusStrict(targetRaw),
+            parseWorkSessionStatusStrict(targetRaw),
             { ...(reason ? { reason } : {}), actor: 'user' },
           );
-          if (this.activeTask?.id === res.task.id) this.activeTask = res.task;
+          if (this.activeWorkSession?.id === res.session.id) this.activeWorkSession = res.session;
           this.refreshUi();
           if (this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
               level: 'ok',
-              message: t('tui.app.statusUpdated', { code: res.task.code, status: res.task.status }),
+              message: t('tui.app.statusUpdated', {
+                code: res.session.code,
+                status: res.session.status,
+              }),
             });
           }
           return;
@@ -4365,12 +4315,18 @@ export class OrcTuiController {
         case 'ack': {
           const targets = this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [target.code]);
           if (targets.length === 0) {
-            overlay?.setFeedback({ level: 'info', message: t('tui.app.noPendingHandoff', { code: target.code }) });
+            overlay?.setFeedback({
+              level: 'info',
+              message: t('tui.app.noPendingHandoff', { code: target.code }),
+            });
           } else {
             this.dismissHandoffsInUi(targets);
             this.refreshOrCloseInboxOverlay();
             if (this.activeInboxOverlay === overlay) {
-              overlay?.setFeedback({ level: 'ok', message: t('tui.app.markedRead', { code: target.code }) });
+              overlay?.setFeedback({
+                level: 'ok',
+                message: t('tui.app.markedRead', { code: target.code }),
+              });
             }
           }
           return;
@@ -4384,15 +4340,15 @@ export class OrcTuiController {
     }
   }
 
-  private async handleInboxTaskCommand(
-    selectedTaskCode: string,
+  private async handleInboxSessionCommand(
+    selectedSessionCode: string,
     rest: string,
     overlay: TaskInboxOverlayComponent | undefined,
   ): Promise<void> {
     if (!rest) {
       overlay?.setFeedback({
         level: 'info',
-        message: t('tui.app.inboxTaskUsage', { code: selectedTaskCode }),
+        message: t('tui.app.inboxTaskUsage', { code: selectedSessionCode }),
       });
       return;
     }
@@ -4403,15 +4359,15 @@ export class OrcTuiController {
 
     const resolveTarget = (
       rawQuery: string,
-      archived: TaskArchiveFilter = 'exclude',
-    ): Task | undefined => {
+      archived: SessionArchiveFilter = 'exclude',
+    ): WorkSession | undefined => {
       const q = rawQuery.trim();
-      if (!q) return this.app.store.getTaskByRef(selectedTaskCode);
-      const resolved = this.app.planner.resolveTaskQuery(q, {
+      if (!q) return this.app.store.getWorkSessionByRef(selectedSessionCode);
+      const resolved = this.app.workSessions.resolveWorkSessionQuery(q, {
         domainSlug: this.domain.slug,
         archived,
       });
-      if (resolved.kind === 'exact' || resolved.kind === 'unique') return resolved.task;
+      if (resolved.kind === 'exact' || resolved.kind === 'unique') return resolved.session;
       if (resolved.kind === 'ambiguous') {
         overlay?.setFeedback({
           level: 'warn',
@@ -4430,15 +4386,15 @@ export class OrcTuiController {
 
     try {
       if (sub === 'archive') {
-        let target: Task | undefined;
+        let target: WorkSession | undefined;
         let reason: string | undefined;
         if (!arg) {
-          target = this.app.store.getTaskByRef(selectedTaskCode);
+          target = this.app.store.getWorkSessionByRef(selectedSessionCode);
         } else {
           const argSp = arg.indexOf(' ');
           const firstTok = argSp >= 0 ? arg.slice(0, argSp) : arg;
           const tail = argSp >= 0 ? arg.slice(argSp + 1).trim() : undefined;
-          const exact = this.app.store.getTaskByRef(firstTok);
+          const exact = this.app.store.getWorkSessionByRef(firstTok);
           if (exact) {
             target = exact;
             reason = tail || undefined;
@@ -4447,7 +4403,7 @@ export class OrcTuiController {
           }
         }
         if (!target) return;
-        const archived = this.archiveTaskInUi(target.code, reason);
+        const archived = this.archiveSessionInUi(target.code, reason);
         this.refreshOrCloseInboxOverlay();
         if (archived && this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
@@ -4461,7 +4417,7 @@ export class OrcTuiController {
       if (sub === 'unarchive') {
         const target = resolveTarget(arg, 'only');
         if (!target) return;
-        const restored = this.unarchiveTaskInUi(target.code);
+        const restored = this.unarchiveSessionInUi(target.code);
         if (restored && this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
             level: 'ok',
@@ -4473,10 +4429,7 @@ export class OrcTuiController {
 
       if (sub === 'archives' || sub === 'archived') {
         if (this.busy) {
-          overlay?.setFeedback({
-            level: 'warn',
-            message: t('tui.app.busyArchiveBlocked'),
-          });
+          overlay?.setFeedback({ level: 'warn', message: t('tui.app.busyArchiveBlocked') });
           return;
         }
         this.closeOverlay();
@@ -4492,19 +4445,19 @@ export class OrcTuiController {
         sub === 'prune' ||
         sub === 'clean'
       ) {
-        overlay?.setFeedback({
-          level: 'warn',
-          message: t('tui.app.deleteArchiveOnly'),
-        });
+        overlay?.setFeedback({ level: 'warn', message: t('tui.app.deleteArchiveOnly') });
         return;
       }
 
       if (sub === 'complete') {
         if (!arg) {
-          this.completeTaskInUi(selectedTaskCode, undefined, { keepFocus: true });
+          this.completeSessionInUi(selectedSessionCode, undefined, { keepFocus: true });
           this.refreshOrCloseInboxOverlay();
           if (this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({ level: 'ok', message: t('tui.app.completedTask', { code: selectedTaskCode }) });
+            overlay?.setFeedback({
+              level: 'ok',
+              message: t('tui.app.completedTask', { code: selectedSessionCode }),
+            });
           }
           return;
         }
@@ -4514,13 +4467,16 @@ export class OrcTuiController {
         const firstSp = head.indexOf(' ');
         const firstTok = firstSp >= 0 ? head.slice(0, firstSp) : head;
         const restAfterFirst = firstSp >= 0 ? head.slice(firstSp + 1).trim() || undefined : undefined;
-        const exact = this.app.store.getTaskByRef(firstTok);
-        const targetCode = exact ? exact.code : selectedTaskCode;
+        const exact = this.app.store.getWorkSessionByRef(firstTok);
+        const targetCode = exact ? exact.code : selectedSessionCode;
         const summary = exact ? (sepSummary ?? restAfterFirst) : (sepSummary ?? arg);
-        this.completeTaskInUi(targetCode, summary, { keepFocus: true });
+        this.completeSessionInUi(targetCode, summary, { keepFocus: true });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: t('tui.app.completedTask', { code: targetCode }) });
+          overlay?.setFeedback({
+            level: 'ok',
+            message: t('tui.app.completedTask', { code: targetCode }),
+          });
         }
         return;
       }
@@ -4533,28 +4489,33 @@ export class OrcTuiController {
         if (retryFailed) {
           head = head.replace(/(?:^|\s)--retry-failed(?:\s|$)/gu, ' ').trim();
         }
-        const target = head ? resolveTarget(head, 'all') : this.app.store.getTaskByRef(selectedTaskCode);
+        const target = head
+          ? resolveTarget(head, 'all')
+          : this.app.store.getWorkSessionByRef(selectedSessionCode);
         if (!target) return;
-        this.resumeTaskInUi(target.code, {
+        this.resumeSessionInUi(target.code, {
           ...(resumePrompt ? { prompt: resumePrompt } : {}),
           ...(retryFailed ? { resetFailed: true } : {}),
           keepFocus: true,
         });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: t('tui.app.resumedTaskBg', { code: target.code }) });
+          overlay?.setFeedback({
+            level: 'ok',
+            message: t('tui.app.resumedTaskBg', { code: target.code }),
+          });
         }
         return;
       }
 
       if (sub === 'pause') {
-        let targetCode = selectedTaskCode;
+        let targetCode = selectedSessionCode;
         let reason: string | undefined;
         if (arg) {
           const argSp = arg.indexOf(' ');
           const firstTok = argSp >= 0 ? arg.slice(0, argSp) : arg;
           const tail = argSp >= 0 ? arg.slice(argSp + 1).trim() : undefined;
-          const exact = this.app.store.getTaskByRef(firstTok);
+          const exact = this.app.store.getWorkSessionByRef(firstTok);
           if (exact) {
             targetCode = exact.code;
             reason = tail || undefined;
@@ -4562,22 +4523,25 @@ export class OrcTuiController {
             reason = arg;
           }
         }
-        this.pauseTaskInUi(targetCode, reason);
+        this.pauseSessionInUi(targetCode, reason);
         if (this.activeInboxOverlay === overlay) {
           overlay?.updateData(this.buildInboxData());
-          overlay?.setFeedback({ level: 'ok', message: t('tui.app.pausedTask', { code: targetCode }) });
+          overlay?.setFeedback({
+            level: 'ok',
+            message: t('tui.app.pausedTask', { code: targetCode }),
+          });
         }
         return;
       }
 
       if (sub === 'cancel') {
-        let target: Task | undefined = this.app.store.getTaskByRef(selectedTaskCode);
+        let target: WorkSession | undefined = this.app.store.getWorkSessionByRef(selectedSessionCode);
         let reason: string | undefined;
         if (arg) {
           const argSp = arg.indexOf(' ');
           const firstTok = argSp >= 0 ? arg.slice(0, argSp) : arg;
           const tail = argSp >= 0 ? arg.slice(argSp + 1).trim() : undefined;
-          const exact = this.app.store.getTaskByRef(firstTok);
+          const exact = this.app.store.getWorkSessionByRef(firstTok);
           if (exact) {
             target = exact;
             reason = tail || undefined;
@@ -4586,28 +4550,28 @@ export class OrcTuiController {
           }
         }
         if (!target) return;
-        this.cancelTaskInUi(target.code, reason ?? 'Cancelled from Task Inbox');
+        this.cancelSessionInUi(target.code, reason ?? 'Cancelled from Session Inbox');
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已取消任务 ${target.code}` });
+          overlay?.setFeedback({ level: 'ok', message: `已取消工作会话 ${target.code}` });
         }
         return;
       }
 
       if (sub === 'rename') {
         if (!arg) {
-          overlay?.setFeedback({ level: 'warn', message: '用法：$task rename [code] <新标题>' });
+          overlay?.setFeedback({ level: 'warn', message: '用法：$session rename [code] <新标题>' });
           return;
         }
         const argSp = arg.indexOf(' ');
         const firstTok = argSp >= 0 ? arg.slice(0, argSp) : arg;
         const restTitle = argSp >= 0 ? arg.slice(argSp + 1).trim() : '';
-        const exact = restTitle ? this.app.store.getTaskByRef(firstTok) : undefined;
-        const targetCode = exact ? exact.code : selectedTaskCode;
+        const exact = restTitle ? this.app.store.getWorkSessionByRef(firstTok) : undefined;
+        const targetCode = exact ? exact.code : selectedSessionCode;
         const nextTitle = exact ? restTitle : arg;
-        const renamed = this.app.planner.renameTask(targetCode, nextTitle);
-        if (this.activeTask?.id === renamed.id) {
-          this.activeTask = renamed;
+        const renamed = this.app.workSessions.renameWorkSession(targetCode, nextTitle);
+        if (this.activeWorkSession?.id === renamed.id) {
+          this.activeWorkSession = renamed;
         }
         this.refreshUi();
         if (this.activeInboxOverlay === overlay) {
@@ -4621,11 +4585,11 @@ export class OrcTuiController {
 
       if (sub === 'reply') {
         if (!arg) {
-          overlay?.setFeedback({ level: 'warn', message: '用法：$task reply [code] <回复内容>' });
+          overlay?.setFeedback({ level: 'warn', message: '用法：$session reply [code] <回复内容>' });
           return;
         }
         const sepIdx = arg.indexOf('::');
-        let targetCode = selectedTaskCode;
+        let targetCode = selectedSessionCode;
         let prompt = arg;
         if (sepIdx >= 0) {
           const head = arg.slice(0, sepIdx).trim();
@@ -4640,25 +4604,27 @@ export class OrcTuiController {
           const argSp = arg.indexOf(' ');
           const firstTok = argSp >= 0 ? arg.slice(0, argSp) : arg;
           const tail = argSp >= 0 ? arg.slice(argSp + 1).trim() : '';
-          const exact = tail ? this.app.store.getTaskByRef(firstTok) : undefined;
+          const exact = tail ? this.app.store.getWorkSessionByRef(firstTok) : undefined;
           if (exact) {
             targetCode = exact.code;
             prompt = tail;
           }
         }
         if (!prompt) {
-          overlay?.setFeedback({ level: 'warn', message: '用法：$task reply [code] <回复内容>' });
+          overlay?.setFeedback({ level: 'warn', message: '用法：$session reply [code] <回复内容>' });
           return;
         }
-        await this.replyToTaskInBackground(targetCode, prompt);
+        await this.replyToWorkSessionInBackground(targetCode, prompt);
         this.refreshOrCloseInboxOverlay();
         return;
       }
 
       if (sub === 'show') {
-        const target = arg ? resolveTarget(arg, 'all') : this.app.store.getTaskByRef(selectedTaskCode);
+        const target = arg
+          ? resolveTarget(arg, 'all')
+          : this.app.store.getWorkSessionByRef(selectedSessionCode);
         if (!target) return;
-        this.showTaskOverviewInUi(target.id);
+        this.showSessionOverviewInUi(target.id);
         this.refreshUi();
         if (this.activeInboxOverlay === overlay) {
           const archivedTag = target.archivedAt ? ' · 已归档' : '';
@@ -4671,57 +4637,57 @@ export class OrcTuiController {
       }
 
       if (sub === 'policy') {
-        const target = this.app.store.getTaskByRef(selectedTaskCode);
+        const target = this.app.store.getWorkSessionByRef(selectedSessionCode);
         if (!target || !arg) {
           overlay?.setFeedback({
             level: 'warn',
-            message: '用法：$task policy <simple|medium|complex|plan=...|exec=...|verify=...>',
+            message: '用法：$session policy <style=...|preset=...|gate=...|verify=...|worktree=...>',
           });
           return;
         }
-        const { patch, reason } = parseTaskPolicyArguments(arg);
-        const updated = this.app.planner.updateTaskPolicy(target.id, patch, {
+        const { patch, reason } = parseWorkSessionPolicyArguments(arg);
+        const updated = this.app.workSessions.updateWorkSessionPolicy(target.id, patch, {
           ...(reason ? { reason } : {}),
           actor: 'user',
         });
-        if (this.activeTask?.id === updated.id) this.activeTask = updated;
+        if (this.activeWorkSession?.id === updated.id) this.activeWorkSession = updated;
         this.refreshUi();
         if (this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
             level: 'ok',
-            message: `已更新 ${updated.code} 策略 → ${updated.tier} (${formatTaskPolicyCompact(updated.policy)})`,
+            message: `已更新 ${updated.code} 策略 → ${formatWorkSessionPolicyCompact(updated.policy)}`,
           });
         }
         return;
       }
 
       if (sub === 'status' || sub === 'transition') {
-        const target = this.app.store.getTaskByRef(selectedTaskCode);
+        const target = this.app.store.getWorkSessionByRef(selectedSessionCode);
         if (!target || !arg) {
-          overlay?.setFeedback({ level: 'warn', message: '用法：$task status <nextStatus> [reason]' });
+          overlay?.setFeedback({ level: 'warn', message: '用法：$session status <nextStatus> [reason]' });
           return;
         }
         const argSp = arg.indexOf(' ');
         const targetRaw = argSp >= 0 ? arg.slice(0, argSp) : arg;
         const reason = argSp >= 0 ? arg.slice(argSp + 1).trim() : undefined;
-        const res = this.app.planner.transitionTask(
+        const res = this.app.workSessions.transitionWorkSession(
           target.id,
-          parseTaskStatusStrict(targetRaw),
+          parseWorkSessionStatusStrict(targetRaw),
           { ...(reason ? { reason } : {}), actor: 'user' },
         );
-        if (this.activeTask?.id === res.task.id) this.activeTask = res.task;
+        if (this.activeWorkSession?.id === res.session.id) this.activeWorkSession = res.session;
         this.refreshUi();
         if (this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
             level: 'ok',
-            message: `${res.task.code} 状态 → ${res.task.status}`,
+            message: `${res.session.code} 状态 → ${res.session.status}`,
           });
         }
         return;
       }
 
       if (sub === 'ack') {
-        const refs = arg ? arg.split(/[\s,]+/u).filter(Boolean) : [selectedTaskCode];
+        const refs = arg ? arg.split(/[\s,]+/u).filter(Boolean) : [selectedSessionCode];
         const targets = this.app.handoffs.resolveHandoffsForAction(
           this.domain.slug,
           refs.some((r) => r.toLowerCase() === 'all') ? undefined : refs,
@@ -4734,7 +4700,7 @@ export class OrcTuiController {
           if (this.activeInboxOverlay === overlay) {
             overlay?.setFeedback({
               level: 'ok',
-              message: `已标记已读：${targets.map((h) => h.taskCode).join(', ')}`,
+              message: `已标记已读：${targets.map((h) => h.sessionCode).join(', ')}`,
             });
           }
         }
@@ -4745,26 +4711,28 @@ export class OrcTuiController {
         if (this.busy) {
           overlay?.setFeedback({
             level: 'warn',
-            message: '主会话正忙，暂不能切离当前视图；可先按 Ctrl+O 在弹窗内查看完整任务上下文。',
+            message: '主会话正忙，暂不能切离当前视图；可先按 Ctrl+O 在弹窗内查看完整上下文。',
           });
           return;
         }
-        const target = arg ? resolveTarget(arg, 'exclude') : this.app.store.getTaskByRef(selectedTaskCode);
+        const target = arg
+          ? resolveTarget(arg, 'exclude')
+          : this.app.store.getWorkSessionByRef(selectedSessionCode);
         if (!target) return;
         this.closeOverlay();
-        this.selectEntity({ kind: 'task', id: target.code });
+        this.selectEntity({ kind: 'work_session', id: target.code });
         return;
       }
 
       if (sub === 'digest') {
         this.closeOverlay();
-        await this.handleSlashCommand(arg ? `$digest ${arg}` : `$digest ${selectedTaskCode}`);
+        await this.handleSlashCommand(arg ? `$digest ${arg}` : `$digest ${selectedSessionCode}`);
         return;
       }
 
-      if (sub === 'list' || sub === 'auto') {
+      if (sub === 'list') {
         const beforeCount = this.feed.getItems().length;
-        await this.handleSlashCommand(`$task ${rest}`);
+        await this.handleSlashCommand(`$session ${rest}`);
         const added = this.feed.getItems().slice(beforeCount);
         const lastNotice = [...added].reverse().find((it) => it.kind === 'notice');
         if (this.activeInboxOverlay === overlay) {
@@ -4777,7 +4745,7 @@ export class OrcTuiController {
             message:
               lastNotice && lastNotice.kind === 'notice'
                 ? lastNotice.title
-                : `已执行 $task ${rest}`,
+                : `已执行 $session ${rest}`,
           });
         }
         return;
@@ -4785,7 +4753,7 @@ export class OrcTuiController {
 
       overlay?.setFeedback({
         level: 'warn',
-        message: `处置页暂不支持 $task ${sub}；可用：archive / rename / complete / resume / pause / cancel / show / policy / status / ack / use / archives`,
+        message: `处置页暂不支持 $session ${sub}；可用：archive / rename / complete / resume / pause / cancel / show / policy / status / ack / use / archives`,
       });
     } catch (err) {
       if (this.activeInboxOverlay === overlay) {
@@ -4795,73 +4763,6 @@ export class OrcTuiController {
         });
       }
     }
-  }
-
-  private resolveSessionIdFromInboxRef(handoffId: string, taskCode: string): string | undefined {
-    const all = this.app.notifications.listAllPendingAsHandoffViews({
-      domainSlug: this.domain.slug,
-    });
-    const matched =
-      all.find((h) => h.id === handoffId) ??
-      all.find((h) => h.taskCode.toLowerCase() === taskCode.toLowerCase());
-    if (!matched || !isSessionNoticeHandoff(matched)) return undefined;
-    return extractSessionIdFromHandoff(matched);
-  }
-
-  private async replyToSessionInBackground(sessionId: string, prompt: string): Promise<void> {
-    const clean = prompt.trim();
-    if (!clean) return;
-    const target = this.app.store.getSession(sessionId);
-    if (!target) {
-      this.feed.addNotice('err', `Session '${sessionId}' not found.`);
-      this.refreshUi();
-      return;
-    }
-    this.app.notifications.dismissForSession(target.id);
-    const agentMode: AgentMode =
-      target.kind === 'sage' ? 'sage' : target.kind === 'orchestrator' ? 'orchestrator' : 'chat';
-    const activeInfo = this.resolveActiveBindingInfo();
-    const handle = this.app.sessionRunner.dispatchTurn({
-      sessionId: target.id,
-      input: clean,
-      displayInput: clean,
-      agentMode,
-      ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
-      agentLabel: activeInfo.label,
-      permissionMode: this.permissionMode,
-      reasoningEffort: this.reasoningEffort,
-      outputMode: this.outputMode,
-      injectWorkspaceContext: this.injectWorkspaceContext,
-      processControl: this.buildProcessControlPort(),
-      isFocusedSession: () =>
-        !this.activeTask && !this.attachedSubtask && this.activeFeedSessionId === target.id,
-      ...(activeInfo.harnessKind === 'acp' ? { mcpProvider: this.buildSessionMcpProvider() } : {}),
-      onAskPermission: this.createPermissionPrompt({
-        sessionId: target.id,
-        sessionKind: target.kind,
-        sessionTitle: target.title,
-      }),
-    });
-    const tag = formatSessionKindTag(target.kind);
-    if (!this.activeTask && !this.attachedSubtask && this.activeFeedSessionId === target.id) {
-      const liveView = this.app.sessionRunner.getLiveView(target.id);
-      if (liveView && !handle.queuedFollowUp) {
-        this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode(), {
-          forceUserMessage: true,
-        });
-      }
-    } else {
-      this.feed.addNotice(
-        'ok',
-        `已向 [${tag}] ${sanitizeInlineText(target.title)} 发送回复`,
-        handle.queuedFollowUp
-          ? `已排入该会话队列 #${handle.queuePosition}。`
-          : '正在后台运行，完成后将通过全局通知提醒（可随时在右侧栏或 Ctrl+N 查看）。',
-        { transient: true },
-      );
-    }
-    this.syncWorkingIndicators();
-    this.refreshUi();
   }
 
   private handleInboxAction(action: TaskInboxAction): void {
@@ -4880,23 +4781,23 @@ export class OrcTuiController {
         void this.digestHandoffsInMainSession('all');
         return;
 
-      case 'complete_task': {
+      case 'complete_session': {
         const overlay = this.activeInboxOverlay;
-        const res = this.completeTaskInUi(action.taskCode, action.summary, { keepFocus: true });
+        const res = this.completeSessionInUi(action.sessionCode, action.summary, { keepFocus: true });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
           overlay?.setFeedback(
             res.ok
-              ? { level: 'ok', message: `已完成任务 ${res.task.code}` }
+              ? { level: 'ok', message: `已完成工作会话 ${res.session.code}` }
               : { level: 'err', message: res.error },
           );
         }
         return;
       }
 
-      case 'archive_task': {
+      case 'archive_session': {
         const overlay = this.activeInboxOverlay;
-        const archived = this.archiveTaskInUi(action.taskCode, action.reason);
+        const archived = this.archiveSessionInUi(action.sessionCode, action.reason);
         this.refreshOrCloseInboxOverlay();
         if (archived && this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
@@ -4907,19 +4808,14 @@ export class OrcTuiController {
         return;
       }
 
-      case 'reply_task': {
+      case 'reply_session': {
         const overlay = this.activeInboxOverlay;
         this.recordInboxHistory(action.prompt);
-        const targetSessionId = this.resolveSessionIdFromInboxRef(action.handoffId, action.taskCode);
-        if (targetSessionId) {
-          void this.replyToSessionInBackground(targetSessionId, action.prompt);
-        } else {
-          void this.replyToTaskInBackground(action.taskCode, action.prompt, {
-            ...(action.actionId ? { actionId: action.actionId } : {}),
-            ...(action.actionLabel ? { actionLabel: action.actionLabel } : {}),
-            source: 'inbox',
-          });
-        }
+        void this.replyToWorkSessionInBackground(action.sessionCode, action.prompt, {
+          ...(action.actionId ? { actionId: action.actionId } : {}),
+          ...(action.actionLabel ? { actionLabel: action.actionLabel } : {}),
+          source: 'inbox',
+        });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
           const choiceLabel =
@@ -4929,29 +4825,28 @@ export class OrcTuiController {
           overlay?.setFeedback({
             level: 'ok',
             message: choiceLabel
-              ? `已选择处置 ${choiceLabel} → ${action.taskCode}`
-              : `已发送回复 → ${action.taskCode}`,
+              ? `已选择处置 ${choiceLabel} → ${action.sessionCode}`
+              : `已发送回复 → ${action.sessionCode}`,
           });
         }
         return;
       }
 
-      case 'resume_task': {
+      case 'resume_session': {
         const overlay = this.activeInboxOverlay;
-        this.resumeTaskInUi(action.taskCode, {
+        this.resumeSessionInUi(action.sessionCode, {
           ...(action.prompt ? { prompt: action.prompt } : {}),
           ...(action.resetFailed ? { resetFailed: true } : {}),
           keepFocus: true,
         });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已在后台继续 ${action.taskCode}` });
+          overlay?.setFeedback({ level: 'ok', message: `已在后台继续 ${action.sessionCode}` });
         }
         return;
       }
 
-      case 'inspect_task': {
-        const targetSessionId = this.resolveSessionIdFromInboxRef(action.handoffId, action.taskCode);
+      case 'inspect_session': {
         if (this.busy) {
           this.activeInboxOverlay?.setFeedback({
             level: 'warn',
@@ -4960,70 +4855,55 @@ export class OrcTuiController {
           return;
         }
         this.closeOverlay();
-        if (targetSessionId) {
-          this.selectEntity({ kind: 'session', id: targetSessionId });
-        } else {
-          this.selectEntity({ kind: 'task', id: action.taskCode });
-        }
+        this.selectEntity({ kind: 'work_session', id: action.sessionCode });
         return;
       }
 
       case 'dismiss_one': {
         const overlay = this.activeInboxOverlay;
-        const targetSessionId = this.resolveSessionIdFromInboxRef(action.handoffId, action.taskCode);
-        if (targetSessionId) {
-          this.app.notifications.dismissForSession(targetSessionId);
-          this.refreshUi();
+        const matched =
+          this.app.handoffs
+            .listPending(this.domain.slug)
+            .find((h) => h.id === action.handoffId) ??
+          this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [action.sessionCode])[0];
+        if (matched) {
+          this.dismissHandoffsInUi([matched]);
         } else {
-          const matched =
-            this.app.handoffs
-              .listPending(this.domain.slug)
-              .find((h) => h.id === action.handoffId) ??
-            this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [action.taskCode])[0];
-          if (matched) {
-            this.dismissHandoffsInUi([matched]);
-          } else {
-            this.app.handoffs.markDismissed([action.handoffId], this.domain.slug);
-            this.refreshUi();
-          }
+          this.app.handoffs.markDismissed([action.handoffId], this.domain.slug);
+          this.refreshUi();
         }
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已标记已读：${action.taskCode}` });
+          overlay?.setFeedback({ level: 'ok', message: `已标记已读：${action.sessionCode}` });
         }
         return;
       }
 
-      case 'cancel_task': {
+      case 'cancel_session': {
         const overlay = this.activeInboxOverlay;
-        this.cancelTaskInUi(action.taskCode, action.reason ?? 'Cancelled from Task Inbox');
+        this.cancelSessionInUi(action.sessionCode, action.reason ?? 'Cancelled from Session Inbox');
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已取消任务 ${action.taskCode}` });
+          overlay?.setFeedback({ level: 'ok', message: `已取消工作会话 ${action.sessionCode}` });
         }
         return;
       }
 
       case 'run_command': {
-        void this.handleInboxInlineCommand(action.taskCode, action.rawInput);
+        void this.handleInboxInlineCommand(action.sessionCode, action.rawInput);
         return;
       }
     }
   }
 
   private executeMultiReplyQuickActionsInUi(
-    handoff: TaskHandoffView,
-    actions: readonly TaskQuickAction[],
+    handoff: SessionHandoffView,
+    actions: readonly SessionQuickAction[],
     extraNote?: string,
   ): void {
     const composed = composeQuickReplySubmission(actions, extraNote);
     if (!composed) return;
-    const sessionId = extractSessionIdFromHandoff(handoff);
-    if (sessionId) {
-      void this.replyToSessionInBackground(sessionId, composed.prompt);
-      return;
-    }
-    void this.replyToTaskInBackground(handoff.taskCode, composed.prompt, {
+    void this.replyToWorkSessionInBackground(handoff.sessionCode, composed.prompt, {
       actionId: composed.actionId,
       actionLabel: composed.actionLabel,
       source: 'do',
@@ -5031,20 +4911,15 @@ export class OrcTuiController {
   }
 
   private executeQuickActionInUi(
-    handoff: TaskHandoffView,
-    action: TaskQuickAction,
+    handoff: SessionHandoffView,
+    action: SessionQuickAction,
     options?: { readonly summaryOverride?: string },
   ): void {
-    const sessionId = extractSessionIdFromHandoff(handoff);
     switch (action.kind) {
       case 'reply': {
         const composed = composeQuickReplySubmission([action], options?.summaryOverride);
         if (!composed) return;
-        if (sessionId) {
-          void this.replyToSessionInBackground(sessionId, composed.prompt);
-          return;
-        }
-        void this.replyToTaskInBackground(handoff.taskCode, composed.prompt, {
+        void this.replyToWorkSessionInBackground(handoff.sessionCode, composed.prompt, {
           actionId: composed.actionId,
           actionLabel: composed.actionLabel,
           source: 'do',
@@ -5052,69 +4927,57 @@ export class OrcTuiController {
         return;
       }
       case 'complete':
-        this.completeTaskInUi(handoff.taskCode, options?.summaryOverride, { keepFocus: true });
+        this.completeSessionInUi(handoff.sessionCode, options?.summaryOverride, { keepFocus: true });
         return;
       case 'archive':
-        this.archiveTaskInUi(handoff.taskCode, options?.summaryOverride);
+        this.archiveSessionInUi(handoff.sessionCode, options?.summaryOverride);
         return;
       case 'resume':
-        this.resumeTaskInUi(handoff.taskCode, { keepFocus: true });
+        this.resumeSessionInUi(handoff.sessionCode, { keepFocus: true });
         return;
       case 'inspect':
         if (this.busy) {
           this.feed.addNotice(
             'warn',
-            `Cannot enter ${handoff.taskCode} while current synchronous command is running`,
+            `Cannot enter ${handoff.sessionCode} while current synchronous command is running`,
             'Press Ctrl+N then Ctrl+O to inspect full context inline.',
           );
           this.refreshUi();
           return;
         }
-        if (sessionId) {
-          this.selectEntity({ kind: 'session', id: sessionId });
-        } else {
-          this.selectEntity({ kind: 'task', id: handoff.taskCode });
-        }
+        this.selectEntity({ kind: 'work_session', id: handoff.sessionCode });
         return;
       case 'dismiss':
-        if (sessionId) {
-          this.app.notifications.dismissForSession(sessionId);
-          this.feed.addNotice('ok', `已标记会话通知为已读：${handoff.taskCode} (${handoff.taskTitle})`, undefined, {
-            transient: true,
-          });
-          this.refreshUi();
-        } else {
-          this.dismissHandoffsInUi([handoff]);
-        }
+        this.dismissHandoffsInUi([handoff]);
         return;
       case 'cancel':
-        this.cancelTaskInUi(handoff.taskCode, 'Cancelled via $do');
+        this.cancelSessionInUi(handoff.sessionCode, 'Cancelled via $do');
         return;
     }
   }
 
-  private openQuickDispositionPicker(handoffs: readonly TaskHandoffView[]): void {
+  private openQuickDispositionPicker(handoffs: readonly SessionHandoffView[]): void {
     const items: PickerItem<{
-      readonly handoff: TaskHandoffView;
-      readonly action: TaskQuickAction;
+      readonly handoff: SessionHandoffView;
+      readonly action: SessionQuickAction;
     }>[] = [];
     for (const h of handoffs) {
       const actions = resolveEffectiveQuickActions(h);
       for (const action of actions) {
         items.push({
           id: `${h.id}:${action.id}`,
-          group: h.taskCode,
+          group: h.sessionCode,
           label: `${action.id}  ${action.label}`,
           description: action.description
-            ? `${action.description} · ${h.taskTitle}`
-            : h.taskTitle,
+            ? `${action.description} · ${h.sessionTitle}`
+            : h.sessionTitle,
           ...(action.recommended ? { badge: '推荐' } : {}),
           value: { handoff: h, action },
         });
       }
     }
     const modal = new FuzzyPickerModal(
-      'Quick Dispose Pending Tasks ($do)',
+      'Quick Dispose Pending Sessions ($do)',
       items,
       (picked) => {
         this.closeOverlay();
@@ -5122,7 +4985,7 @@ export class OrcTuiController {
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      `${handoffs.length} pending task(s) · Tab/Space 多选 · Enter 执行`,
+      `${handoffs.length} pending session(s) · Tab/Space 多选 · Enter 执行`,
       undefined,
       undefined,
       undefined,
@@ -5131,7 +4994,7 @@ export class OrcTuiController {
         getIncompatibleReason: (candidate, selected) => {
           const first = selected[0];
           if (first && first.value.handoff.id !== candidate.value.handoff.id) {
-            return `多选仅支持同一任务（当前已选 ${first.value.handoff.taskCode}），请先提交或按 Backspace 清空。`;
+            return `多选仅支持同一工作会话（当前已选 ${first.value.handoff.sessionCode}），请先提交或按 Backspace 清空。`;
           }
           return undefined;
         },
@@ -5150,14 +5013,12 @@ export class OrcTuiController {
   }
 
   private async handleQuickDoCommand(rest: string): Promise<void> {
-    const pending = this.app.notifications.listAllPendingAsHandoffViews({
-      domainSlug: this.domain.slug,
-    });
+    const pending = this.getPendingHandoffs(true);
     if (pending.length === 0) {
       this.feed.addNotice(
         'info',
-        '当前没有待处置的通知或任务汇报。',
-        '后台任务或其他运行中会话结束后会汇入全局通知，届时可直接使用 $do 或按 Ctrl+N 处理。',
+        '当前没有待处置的工作会话汇报。',
+        '后台工作会话结束后会汇入收件箱，届时可直接使用 $do 或按 Ctrl+N 处理。',
       );
       this.refreshUi();
       return;
@@ -5172,9 +5033,8 @@ export class OrcTuiController {
     const first = (spaceIdx >= 0 ? rest.slice(0, spaceIdx) : rest).trim();
     const tail = spaceIdx >= 0 ? rest.slice(spaceIdx + 1).trim() : '';
 
-    // Check if first token matches a pending task code (e.g. `$do P-2 1` / `$do P-2 1,2` / `$do P-2 done`)
     const matchedHandoff = pending.find(
-      (h) => h.taskCode.toLowerCase() === first.toLowerCase(),
+      (h) => h.sessionCode.toLowerCase() === first.toLowerCase(),
     );
 
     if (matchedHandoff) {
@@ -5198,22 +5058,15 @@ export class OrcTuiController {
         this.feed.addNotice(
           'warn',
           parsed.message,
-          `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${matchedHandoff.taskCode} <回复内容>`,
+          `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${matchedHandoff.sessionCode} <回复内容>`,
         );
         this.refreshUi();
         return;
       }
-      // Freeform text after task/session code (e.g. `$do P-2 先不推，改下文案`) -> direct background reply
-      const sessionId = extractSessionIdFromHandoff(matchedHandoff);
-      if (sessionId) {
-        await this.replyToSessionInBackground(sessionId, tail);
-      } else {
-        await this.replyToTaskInBackground(matchedHandoff.taskCode, tail, { source: 'do' });
-      }
+      await this.replyToWorkSessionInBackground(matchedHandoff.sessionCode, tail, { source: 'do' });
       return;
     }
 
-    // Shorthand without task code when exactly 1 pending task exists (e.g. `$do 1`, `$do 1,2`, `$do done`)
     if (pending.length === 1) {
       const only = pending[0]!;
       const actions = resolveEffectiveQuickActions(only);
@@ -5232,57 +5085,58 @@ export class OrcTuiController {
         this.feed.addNotice(
           'warn',
           parsed.message,
-          `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${only.taskCode} <回复内容>`,
+          `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${only.sessionCode} <回复内容>`,
         );
         this.refreshUi();
         return;
       }
-      // Keep explicit safety: warn with available actions
       this.feed.addNotice(
         'warn',
-        `未识别的快捷处置 '${first}'（当前待处置：${only.taskCode}）`,
-        `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${only.taskCode} <回复内容>`,
+        `未识别的快捷处置 '${first}'（当前待处置：${only.sessionCode}）`,
+        `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${only.sessionCode} <回复内容>`,
       );
       this.refreshUi();
       return;
     }
 
-    const codes = pending.map((h) => h.taskCode).join(', ');
+    const codes = pending.map((h) => h.sessionCode).join(', ');
     this.feed.addNotice(
       'warn',
-      `当前有 ${pending.length} 条待处置任务（${codes}），请指定任务编号`,
-      `示例：$do ${pending[0]!.taskCode} ${resolveEffectiveQuickActions(pending[0]!)[0]?.id ?? 'done'}，或直接输入 $do 打开快捷选择器。`,
+      `当前有 ${pending.length} 条待处置工作会话（${codes}），请指定编号`,
+      `示例：$do ${pending[0]!.sessionCode} ${resolveEffectiveQuickActions(pending[0]!)[0]?.id ?? 'done'}，或直接输入 $do 打开快捷选择器。`,
     );
     this.refreshUi();
   }
 
-  private completeTaskInUi(
-    taskRef: string,
+  private completeSessionInUi(
+    sessionRef: string,
     verificationSummary?: string,
     options?: { readonly keepFocus?: boolean },
-  ): { readonly ok: true; readonly task: Task } | { readonly ok: false; readonly error: string } {
+  ):
+    | { readonly ok: true; readonly session: WorkSession }
+    | { readonly ok: false; readonly error: string } {
     try {
-      const completed = this.app.handoffs.completeTaskFromMain(taskRef, {
+      const completed = this.app.handoffs.completeSessionFromMain(sessionRef, {
         ...(verificationSummary ? { verificationSummary } : {}),
         actor: 'user',
       });
-      if (this.activeTask?.id === completed.id) {
-        this.activeTask = completed;
+      if (this.activeWorkSession?.id === completed.id) {
+        this.activeWorkSession = completed;
       }
-      const inCompletedTask = !options?.keepFocus && this.activeTask?.id === completed.id;
+      const inCompletedSession = !options?.keepFocus && this.activeWorkSession?.id === completed.id;
       const baseBody = completed.verificationSummary?.trim() || '已选择处置：验收完成';
-      const taskBody = inCompletedTask
+      const sessionBody = inCompletedSession
         ? [baseBody, 'Press Ctrl+X to return to Main Session.'].join('\n')
         : baseBody;
-      this.recordTaskDispositionNotice(
+      this.recordSessionDispositionNotice(
         completed,
         'ok',
-        `Completed task ${completed.code}: ${completed.title}`,
+        `Completed work session ${completed.code}: ${completed.title}`,
         baseBody,
-        { taskWindowBody: taskBody },
+        { sessionWindowBody: sessionBody },
       );
       this.refreshUi();
-      return { ok: true, task: completed };
+      return { ok: true, session: completed };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.feed.addNotice('err', message);
@@ -5291,8 +5145,8 @@ export class OrcTuiController {
     }
   }
 
-  private async replyToTaskInBackground(
-    taskRef: string,
+  private async replyToWorkSessionInBackground(
+    sessionRef: string,
     prompt: string,
     disposition?: {
       readonly actionId?: string;
@@ -5302,15 +5156,15 @@ export class OrcTuiController {
   ): Promise<void> {
     const cleanPrompt = prompt.trim();
     if (!cleanPrompt) {
-      this.feed.addNotice('warn', 'Usage: $task reply <code|query> <follow-up prompt>');
+      this.feed.addNotice('warn', 'Usage: $session reply <code|query> <follow-up prompt>');
       this.refreshUi();
       return;
     }
     try {
-      const target = this.app.planner.getTask(taskRef);
-      this.app.handoffs.dismissForTask(target.id);
-      await this.dispatchTaskInBackground(cleanPrompt, {
-        taskRef: target.id,
+      const target = this.app.workSessions.getWorkSession(sessionRef);
+      this.app.handoffs.dismissForSession(target.id);
+      await this.dispatchWorkSessionInBackground(cleanPrompt, {
+        sessionRef: target.id,
         cwd: target.cwd,
         autoCreated: false,
         disposition: disposition ?? { source: 'reply' },
@@ -5325,12 +5179,19 @@ export class OrcTuiController {
     target: 'all' | readonly string[],
     options?: { readonly userNote?: string; readonly autoSummary?: boolean },
   ): Promise<void> {
-    if (this.busy) {
+    if (this.busy || this.app.mainRunner.isRunning(this.domain.id)) {
       if (options?.autoSummary) {
-        // Deferred automatically once current busy turn completes via `setBusy(false)`.
         return;
       }
-      const targetSpec = target === 'all' ? 'all' : target.join(' ');
+      let targetSpec: string;
+      if (target === 'all') {
+        const pendingCodes = this.app.handoffs
+          .listPending(this.domain.slug)
+          .map((h) => h.sessionCode);
+        targetSpec = pendingCodes.length > 0 ? pendingCodes.join(' ') : 'all';
+      } else {
+        targetSpec = target.join(' ');
+      }
       const cmd = options?.userNote?.trim()
         ? `$digest ${targetSpec} :: ${options.userNote.trim()}`
         : `$digest ${targetSpec}`;
@@ -5343,7 +5204,7 @@ export class OrcTuiController {
       return;
     }
 
-    let handoffs: TaskHandoffView[];
+    let handoffs: SessionHandoffView[];
     try {
       handoffs = this.app.handoffs.resolveHandoffsForAction(
         this.domain.slug,
@@ -5362,42 +5223,42 @@ export class OrcTuiController {
       if (!options?.autoSummary) {
         this.feed.addNotice(
           'info',
-          '当前没有待消化的后台任务汇报。',
-          '后台任务单轮或全任务结束后，人话简报会自动汇入收件箱（Ctrl+N）。',
+          '当前没有待消化的后台工作会话汇报。',
+          '后台工作会话结束后，结构化简报会自动汇入收件箱（Ctrl+N）。',
         );
         this.refreshUi();
       }
       return;
     }
 
-    if (this.activeTask || this.attachedSubtask || !this.isTaskDeckMode()) {
+    if (this.activeWorkSession || this.attachedTask) {
       if (options?.autoSummary) return;
-      const targetDeck: ConversationMode =
-        this.taskReturnMode === 'sage' || this.conversationMode === 'sage' ? 'sage' : 'orchestrator';
-      this.returnToMainSession({ silent: true, forceMode: targetDeck });
+      this.returnToMainSession({ silent: true });
     }
 
     const packet = this.app.handoffs.buildMainSessionDigestPrompt(handoffs, options);
-    await this.sendChatTurn(packet.input, {
+    await this.sendMainTurn(packet.input, {
       displayInput: packet.displayInput,
       digestHandoffIds: handoffs.map((h) => h.id),
-      taskRefs: handoffs.map((h) => ({ code: h.taskCode, title: h.taskTitle })),
+      taskRefs: handoffs.map((h) => ({ code: h.sessionCode, title: h.sessionTitle })),
       ...(options?.userNote?.trim()
         ? { skillScanText: options.userNote.trim() }
         : { skipSkillDetection: true }),
       ...(options?.autoSummary ? { autoSummary: true } : {}),
-      disableAutoTaskCreate: true,
     });
   }
 
-  // ---- Mode Switcher, Board Overlay & Live Process Control ----
+  // ---- Style Switcher, Board Overlay & Live Process Control ----
 
-  private isTaskWriteGatedById(taskId: string | undefined): boolean {
-    if (!taskId) return false;
-    const liveTask = this.app.store.getTaskById(taskId);
-    if (!liveTask) return false;
-    const plan = this.app.store.getTaskPlan(liveTask.id, liveTask.activePlanVersion ?? undefined);
-    return isTaskWorkspaceWriteGated(liveTask, {
+  private isWorkSessionWriteGatedById(workSessionId: string | undefined): boolean {
+    if (!workSessionId) return false;
+    const liveSession = this.app.store.getWorkSessionById(workSessionId);
+    if (!liveSession) return false;
+    const plan = this.app.store.getSessionPlan(
+      liveSession.id,
+      liveSession.activePlanVersion ?? undefined,
+    );
+    return isWorkSessionWorkspaceWriteGated(liveSession, {
       hasApprovedPlan: plan?.status === 'approved',
     });
   }
@@ -5409,15 +5270,15 @@ export class OrcTuiController {
     const startPromise = (async (): Promise<OrcIpcServer> => {
       if (!this.ipcServer) {
         const resolveScopedPrompt = (scope?: IpcContextScope): InteractivePermissionPrompt => {
-          if (scope?.taskId || scope?.taskCode) {
-            const scopedTask = scope.taskId
-              ? this.app.store.getTaskById(scope.taskId)
-              : this.app.store.getTaskByRef(scope.taskCode!);
-            if (scopedTask) {
+          if (scope?.workSessionId || scope?.sessionCode) {
+            const scopedWs = scope.workSessionId
+              ? this.app.store.getWorkSessionById(scope.workSessionId)
+              : this.app.store.getWorkSessionByRef(scope.sessionCode!);
+            if (scopedWs) {
               return this.createPermissionPrompt({
-                taskId: scopedTask.id,
-                taskCode: scopedTask.code,
-                taskTitle: scopedTask.title,
+                workSessionId: scopedWs.id,
+                sessionCode: scopedWs.code,
+                sessionTitle: scopedWs.title,
               });
             }
           }
@@ -5437,76 +5298,67 @@ export class OrcTuiController {
         this.ipcServer = new OrcIpcServer({
           registry: this.app.plugins,
           getContext: (scope?: IpcContextScope) => {
-            if (scope?.taskId || scope?.taskCode) {
-              const scopedTask = scope.taskId
-                ? this.app.store.getTaskById(scope.taskId)
-                : this.app.store.getTaskByRef(scope.taskCode!);
-              if (scopedTask) {
+            const resolvedSessionId = scope?.sessionId ?? this.currentSessionId();
+            const liveHooks = this.app.turnHooks.get(resolvedSessionId);
+            if (scope?.workSessionId || scope?.sessionCode) {
+              const scopedWs = scope.workSessionId
+                ? this.app.store.getWorkSessionById(scope.workSessionId)
+                : this.app.store.getWorkSessionByRef(scope.sessionCode!);
+              if (scopedWs) {
                 const scopedDomain =
-                  this.app.store.getDomainById(scopedTask.domainId) ?? this.domain;
+                  this.app.store.getDomainById(scopedWs.domainId) ?? this.domain;
                 const baseCtrl = this.buildProcessControlPort();
                 const bgProcessControl: OrcProcessControlPort = {
                   ...baseCtrl,
-                  selectTask: () => this.refreshUi(),
-                  switchMode: () => this.refreshUi(),
+                  selectWorkSession: () => this.refreshUi(),
+                  openBoard: () => this.refreshUi(),
                 };
+                const wsHooks =
+                  this.app.turnHooks.get(scope.sessionId ?? scopedWs.transcriptSessionId) ??
+                  liveHooks;
                 return {
-                  mode: scopedTask.policy.workflow === 'sage' ? 'sage' : 'orchestrator',
+                  mode: scope.taskKey ? 'task_worker' : 'work_session',
                   domainId: scopedDomain.id,
                   domainSlug: scopedDomain.slug,
-                  sessionId: scope.sessionId ?? scopedTask.orchestratorSessionId,
-                  taskId: scopedTask.id,
-                  taskCode: scopedTask.code,
-                  cwd: scopedTask.cwd,
-                  permissionMode: scopedTask.permissionMode ?? this.permissionMode,
+                  sessionId: scope.sessionId ?? scopedWs.transcriptSessionId,
+                  workSessionId: scopedWs.id,
+                  sessionCode: scopedWs.code,
+                  ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
+                  cwd: scopedWs.cwd,
+                  permissionMode: scopedWs.permissionMode ?? this.permissionMode,
                   outputMode: this.outputMode,
                   processControl: bgProcessControl,
                   onAskPermission: resolveScopedPrompt(scope),
+                  ...(wsHooks ?? {}),
                 };
               }
             }
-            // Per-session isolation for concurrent Chat / Orchestrator / Sage sessions:
-            // resolve true domain, mode, and cwd from the stored session so switching views
-            // in the foreground never contaminates a background session's MCP calls.
             if (scope?.sessionId) {
               const scopedSession = this.app.store.getSession(scope.sessionId);
               if (scopedSession) {
                 const scopedDomain =
                   this.app.store.getDomainById(scopedSession.domainId) ?? this.domain;
                 const scopedMode: AgentMode =
-                  scopedSession.kind === 'sage'
-                    ? 'sage'
-                    : scopedSession.kind === 'orchestrator' ||
-                        scopedSession.kind === 'task_orchestrator'
-                      ? 'orchestrator'
-                      : scopedSession.kind === 'subtask'
-                        ? 'subtask'
-                        : 'chat';
-                const isFocused =
-                  !this.activeTask &&
-                  !this.attachedSubtask &&
-                  this.activeFeedSessionId === scopedSession.id;
-                const baseCtrl = this.buildProcessControlPort();
-                const sessionCtrl: OrcProcessControlPort = isFocused
-                  ? baseCtrl
-                  : {
-                      ...baseCtrl,
-                      selectTask: () => this.refreshUi(),
-                      switchMode: () => this.refreshUi(),
-                    };
+                  scopedSession.kind === 'main'
+                    ? 'main'
+                    : scopedSession.kind === 'task_worker'
+                      ? 'task_worker'
+                      : 'work_session';
+                const linkedWs = scopedSession.workSessionId
+                  ? this.app.store.getWorkSessionById(scopedSession.workSessionId)
+                  : undefined;
                 return {
                   mode: scopedMode,
                   domainId: scopedDomain.id,
                   domainSlug: scopedDomain.slug,
                   sessionId: scopedSession.id,
+                  ...(linkedWs ? { workSessionId: linkedWs.id, sessionCode: linkedWs.code } : {}),
                   cwd: scopedSession.cwd,
                   permissionMode: scopedSession.binding?.permissionMode ?? this.permissionMode,
                   outputMode: this.outputMode,
-                  ...(scopedMode === 'orchestrator' || scopedMode === 'sage'
-                    ? { mainDeckNonBlocking: true }
-                    : {}),
-                  processControl: sessionCtrl,
+                  processControl: this.buildProcessControlPort(),
                   onAskPermission: resolveScopedPrompt(scope),
+                  ...(liveHooks ?? {}),
                 };
               }
             }
@@ -5514,27 +5366,40 @@ export class OrcTuiController {
               mode: this.currentAgentMode(),
               domainId: this.domain.id,
               domainSlug: this.domain.slug,
-              sessionId: scope?.sessionId ?? this.currentSessionId(),
-              ...(this.activeTask
-                ? { taskId: this.activeTask.id, taskCode: this.activeTask.code }
-                : this.isTaskDeckMode() && !this.attachedSubtask
-                  ? { mainDeckNonBlocking: true }
-                  : {}),
-              ...(this.attachedSubtask ? { subtaskKey: this.attachedSubtask.key } : {}),
+              sessionId: resolvedSessionId,
+              ...(this.activeWorkSession
+                ? {
+                    workSessionId: this.activeWorkSession.id,
+                    sessionCode: this.activeWorkSession.code,
+                  }
+                : {}),
+              ...(this.attachedTask?.key ? { taskKey: this.attachedTask.key } : {}),
               cwd: this.currentCwd(),
               permissionMode: this.permissionMode,
               outputMode: this.outputMode,
               processControl: this.buildProcessControlPort(),
               onAskPermission: resolveScopedPrompt(scope),
+              ...(liveHooks ?? {}),
             };
           },
           onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
           isWorkspaceReadOnly: (scope?: IpcContextScope) => {
+            if (scope?.sessionId) {
+              const s = this.app.store.getSession(scope.sessionId);
+              if (s?.kind === 'main') return true;
+            }
             const targetId =
-              scope?.taskId ??
-              (scope?.taskCode ? this.app.store.getTaskByRef(scope.taskCode)?.id : undefined) ??
-              this.activeTask?.id;
-            return this.isTaskWriteGatedById(targetId);
+              scope?.workSessionId ??
+              (scope?.sessionCode
+                ? this.app.store.getWorkSessionByRef(scope.sessionCode)?.id
+                : undefined);
+            if (targetId) {
+              return this.isWorkSessionWriteGatedById(targetId);
+            }
+            if (!this.activeWorkSession && !this.attachedTask) {
+              return true;
+            }
+            return this.isWorkSessionWriteGatedById(this.activeWorkSession?.id);
           },
           getDangerGuard: () => this.app.getUiPreferences().dangerGuard,
         });
@@ -5563,17 +5428,21 @@ export class OrcTuiController {
   private buildProcessControlPort(): OrcProcessControlPort {
     return {
       getState: (): LiveOrcStateSnapshot => {
-        const todoScope = this.currentTodoScope();
-        const todoSnap = this.app.todos.getTree(todoScope.scopeType, todoScope.scopeId);
-        const activeTaskSubs = this.activeTask
-          ? this.app.orchestrator.listSubtasks(this.activeTask.id)
+        const taskScope = this.currentTaskScope();
+        const taskSnap = this.app.sessionTasks.getTree(taskScope.scopeType, taskScope.scopeId);
+        const activeSessionTasks = this.activeWorkSession
+          ? this.app.sessionTasks.listTasks(this.activeWorkSession.id)
           : [];
-        const latestChk = this.activeTask
-          ? this.app.checkpoints.getLatest(this.activeTask.id)
+        const latestChk = this.activeWorkSession
+          ? this.app.checkpoints.getLatest(this.activeWorkSession.id)
           : undefined;
         return {
-          workMode: this.activeBoardOverlay ? 'board' : this.conversationMode,
-          conversationMode: this.conversationMode,
+          activeView: this.activeBoardOverlay
+            ? 'board'
+            : this.activeWorkSession
+              ? 'work_session'
+              : 'main',
+          defaultSessionStyle: this.defaultSessionStyle,
           ...(this.activeBoardOverlay ? { boardTab: this.activeBoardOverlay.getActiveTab() } : {}),
           domain: {
             id: this.domain.id,
@@ -5588,24 +5457,25 @@ export class OrcTuiController {
           })),
           sessionId: this.currentSessionId(),
           sessionTitle: this.currentSession().title,
-          ...(this.activeTask
+          ...(this.activeWorkSession
             ? {
-                activeTask: {
-                  id: this.activeTask.id,
-                  code: this.activeTask.code,
-                  title: this.activeTask.title,
-                  status: this.activeTask.status,
-                  tier: this.activeTask.tier,
-                  policy: this.activeTask.policy,
-                  ...(this.activeTask.permissionMode
-                    ? { permissionMode: this.activeTask.permissionMode }
+                activeWorkSession: {
+                  id: this.activeWorkSession.id,
+                  code: this.activeWorkSession.code,
+                  title: this.activeWorkSession.title,
+                  status: this.activeWorkSession.status,
+                  policy: this.activeWorkSession.policy,
+                  ...(this.activeWorkSession.permissionMode
+                    ? { permissionMode: this.activeWorkSession.permissionMode }
                     : {}),
-                  autoCreated: this.activeTask.autoCreated,
-                  allowedNextStatuses: this.app.planner.getAllowedNextStatuses(this.activeTask.id),
-                  activePlanVersion: this.activeTask.activePlanVersion,
-                  subtaskCount: activeTaskSubs.length,
-                  completedSubtaskCount: activeTaskSubs.filter(
-                    (s) => s.status === 'completed' || s.status === 'skipped',
+                  autoCreated: this.activeWorkSession.autoCreated,
+                  allowedNextStatuses: this.app.workSessions.getAllowedNextStatuses(
+                    this.activeWorkSession.id,
+                  ),
+                  activePlanVersion: this.activeWorkSession.activePlanVersion,
+                  taskCount: activeSessionTasks.length,
+                  completedTaskCount: activeSessionTasks.filter(
+                    (t) => t.status === 'done' || t.status === 'skipped',
                   ).length,
                   ...(latestChk
                     ? {
@@ -5617,19 +5487,20 @@ export class OrcTuiController {
                 },
               }
             : {}),
-          ...(this.attachedSubtask ? { attachedSubtaskKey: this.attachedSubtask.key } : {}),
+          ...(this.attachedTask?.key ? { attachedTaskKey: this.attachedTask.key } : {}),
           activeAgentLabel: this.resolveActiveAgentLabel(),
           permissionMode: this.permissionMode,
           reasoningEffort: this.reasoningEffort,
+          mainReasoningEffort: this.mainReasoningEffort,
           outputMode: this.outputMode,
           language: this.app.getUiPreferences().language,
           effectiveLocale: getActiveLocale(),
-          todosSummary: {
-            scopeType: todoScope.scopeType,
-            scopeId: todoScope.scopeId,
-            total: todoSnap.summary.total,
-            completed: todoSnap.summary.completed,
-            inProgress: todoSnap.summary.inProgress,
+          tasksSummary: {
+            scopeType: taskScope.scopeType,
+            scopeId: taskScope.scopeId,
+            total: taskSnap.summary.total,
+            completed: taskSnap.summary.done,
+            inProgress: taskSnap.summary.inProgress,
           },
         };
       },
@@ -5649,25 +5520,22 @@ export class OrcTuiController {
           stateChanged: true,
         };
       },
-      selectTask: (taskRef: string | null) => {
-        if (taskRef === null) {
-          this.activeTask = undefined;
-          this.attachedSubtask = undefined;
-          this.orchestratorSession = this.app.chat.bindSessionTask(this.orchestratorSession.id, null);
-          this.sageSession = this.app.chat.bindSessionTask(this.sageSession.id, null);
+      selectWorkSession: (sessionRef: string | null) => {
+        if (sessionRef === null) {
+          this.activeWorkSession = undefined;
+          this.attachedTask = undefined;
         } else {
-          const task = this.app.planner.getTask(taskRef);
-          this.rememberTaskReturnModeIfEntering();
-          this.activeTask = task;
-          this.attachedSubtask = undefined;
+          const ws = this.app.workSessions.getWorkSession(sessionRef);
+          this.activeWorkSession = ws;
+          this.attachedTask = undefined;
         }
         this.refreshUi();
       },
-      switchMode: (mode: WorkMode, boardTab?: BoardTab) => {
-        this.switchWorkMode(mode, boardTab);
+      openBoard: (boardTab?: BoardTab) => {
+        this.openBoardOverlay(boardTab);
       },
-      onTodosChanged: () => {
-        this.refreshUi();
+      onTasksChanged: () => {
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       },
       onStateChanged: () => {
         this.syncRuntimeStateFromApp();
@@ -5679,61 +5547,50 @@ export class OrcTuiController {
     const prefs = this.app.getUiPreferences();
     this.permissionMode = prefs.permissionMode;
     this.reasoningEffort = prefs.reasoningEffort;
+    this.mainReasoningEffort = prefs.mainReasoningEffort;
+    this.defaultSessionStyle = prefs.defaultSessionStyle;
     this.outputMode = prefs.outputMode;
     this.injectWorkspaceContext = prefs.injectWorkspaceContext;
     this.expandDetails = prefs.expandDetails;
     this.feed.setExpandDetails(this.expandDetails);
-    this.showTaskSidebar = prefs.showTaskSidebar;
+    this.showTaskSidebar = prefs.showSessionSidebar;
     const latestActiveDomain = this.app.domains.getActive();
     if (latestActiveDomain.id !== this.domain.id) {
       this.domain = latestActiveDomain;
+      this.mainSession = this.app.chat.getOrCreateMainSession(this.domain, this.options.cwd);
     }
     this.refreshUi();
     void this.refreshWorkspaceAndDiagnostics();
   }
 
-  private openModeSwitcher(): void {
-    const items: PickerItem<ConversationMode>[] = [
+  private openStyleSwitcher(): void {
+    const items: PickerItem<SessionStyle>[] = [
       {
-        id: 'mode:chat',
-        group: 'MODE',
-        label: 'Chat',
-        description: t('tui.switch.chatDesc'),
-        ...(this.conversationMode === 'chat' && !this.activeBoardOverlay ? { badge: 'active' } : {}),
-        value: 'chat',
-      },
-      {
-        id: 'mode:orchestrator',
-        group: 'MODE',
-        label: 'Orchestrator',
-        description: t('tui.switch.orchestratorDesc'),
-        ...(this.conversationMode === 'orchestrator' && !this.activeBoardOverlay
-          ? { badge: 'active' }
-          : {}),
-        value: 'orchestrator',
-      },
-      {
-        id: 'mode:sage',
-        group: 'MODE',
+        id: 'style:sage',
+        group: 'DEFAULT SESSION STYLE',
         label: t('tui.switch.sageLabel'),
         description: t('tui.switch.sageDesc'),
-        ...(this.conversationMode === 'sage' && !this.activeBoardOverlay ? { badge: 'active' } : {}),
+        ...(this.defaultSessionStyle === 'sage' ? { badge: 'active' } : {}),
         value: 'sage',
+      },
+      {
+        id: 'style:orchestrator',
+        group: 'DEFAULT SESSION STYLE',
+        label: 'Orchestrator',
+        description: t('tui.switch.orchestratorDesc'),
+        ...(this.defaultSessionStyle === 'orchestrator' ? { badge: 'active' } : {}),
+        value: 'orchestrator',
       },
     ];
 
     const currentLabel =
-      this.conversationMode === 'sage'
-        ? t('tui.switch.sageLabel')
-        : this.conversationMode === 'orchestrator'
-          ? 'Orchestrator'
-          : 'Chat';
-    const modal = new FuzzyPickerModal<ConversationMode>(
-      'Switch Mode',
+      this.defaultSessionStyle === 'sage' ? t('tui.switch.sageLabel') : 'Orchestrator';
+    const modal = new FuzzyPickerModal<SessionStyle>(
+      'Switch Default Session Style (Ctrl+K)',
       items,
       (picked) => {
         this.closeOverlay();
-        this.switchWorkMode(picked.value);
+        this.setDefaultSessionStyle(picked.value);
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
@@ -5742,118 +5599,78 @@ export class OrcTuiController {
     this.openOverlay(modal, '78%');
   }
 
-  switchWorkMode(target: WorkMode, boardTab?: BoardTab): void {
-    if (target === 'board') {
-      this.openBoardOverlay(boardTab);
-      return;
-    }
-
-    this.closeOverlay();
-    this.attachedSubtask = undefined;
-    this.taskReturnMode = undefined;
-
-    if (target === 'chat') {
-      this.conversationMode = 'chat';
-      this.activeTask = undefined;
-      this.app.updateUiPreferences({ workMode: 'chat' });
-      this.loadActiveSessionHistory();
-      this.feed.addNotice(
-        'ok',
-        'Switched mode → Chat',
-        t('tui.switch.chatNotice'),
-        { dedupKey: 'nav:switch-mode', transient: true },
-      );
-      this.refreshUi();
-      return;
-    }
-
-    const currentTaskMode = this.activeTask
-      ? this.activeTask.policy.workflow === 'sage'
-        ? 'sage'
-        : 'orchestrator'
-      : undefined;
-
-    if (target === 'sage') {
-      this.conversationMode = 'sage';
-      this.app.updateUiPreferences({ workMode: 'sage' });
-      this.sageSession = this.app.chat.getOrCreateSageSession(this.domain, this.options.cwd);
-      if (currentTaskMode !== 'sage') {
-        this.activeTask = undefined;
-      }
-      this.loadActiveSessionHistory();
-      const taskNote = this.activeTask
-        ? `Active task: ${this.activeTask.code} (${this.activeTask.status}). Say "继续" or press Ctrl+B for Board.`
-        : t('tui.switch.sageNotice');
-      this.feed.addNotice('ok', 'Switched mode → Sage', taskNote, {
-        dedupKey: 'nav:switch-mode',
-        transient: true,
-      });
-      this.refreshUi();
-      if (!this.activeTask) {
-        this.scheduleAutoSummary();
-      }
-      return;
-    }
-
-    // Orchestrator mode
-    this.conversationMode = 'orchestrator';
-    this.app.updateUiPreferences({ workMode: 'orchestrator' });
-    this.orchestratorSession = this.app.chat.getOrCreateOrchestratorSession(
-      this.domain,
-      this.options.cwd,
+  setDefaultSessionStyle(style: SessionStyle): void {
+    this.defaultSessionStyle = style;
+    this.app.updateUiPreferences({ defaultSessionStyle: style });
+    this.feed.addNotice(
+      'ok',
+      `Default WorkSession style → ${style === 'sage' ? 'Sage' : 'Orchestrator'}`,
+      style === 'sage' ? t('tui.switch.sageNotice') : t('tui.switch.orchestratorNotice'),
+      { dedupKey: 'pref:style', transient: true },
     );
-    if (currentTaskMode !== 'orchestrator') {
-      this.activeTask = undefined;
-    }
-    this.loadActiveSessionHistory();
-    const taskNote = this.activeTask
-      ? `Active task: ${this.activeTask.code} (${this.activeTask.status}). Say "继续" or press Ctrl+B for Board.`
-      : t('tui.switch.orchestratorNotice');
-    this.feed.addNotice('ok', 'Switched mode → Orchestrator', taskNote, {
-      dedupKey: 'nav:switch-mode',
-      transient: true,
-    });
-    this.refreshUi();
-    if (!this.activeTask) {
-      this.scheduleAutoSummary();
-    }
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }
 
   private buildBoardData(
-    taskRows: readonly BoardTaskRow[] = this.buildTaskRows(),
-    liveByTaskId: ReadonlyMap<string, TaskSidebarLiveMeta> = this.buildLiveTaskMetaMap(taskRows),
+    sessionRows: readonly BoardSessionRow[] = this.getSessionRows(),
+    liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(sessionRows),
+    options?: { readonly cachedOnly?: boolean },
   ): BoardData {
-    const todoScopes: BoardTodoScopeItem[] = [];
-    const seenScopeIds = new Set<string>();
-    const addScope = (scopeType: TodoScopeType, scopeId: string, label: string) => {
-      const key = `${scopeType}:${scopeId}`;
-      if (seenScopeIds.has(key)) return;
-      seenScopeIds.add(key);
-      todoScopes.push({
-        id: key,
-        label,
-        snapshot: this.app.todos.getTree(scopeType, scopeId),
-      });
-    };
+    let taskScopes: BoardTaskScopeItem[];
+    let workers: ReturnType<OrcApp['sessionTasks']['listWorkers']>;
+    if (options?.cachedOnly) {
+      taskScopes = this.cachedBoardTaskScopes;
+      workers = this.cachedBoardWorkers;
+    } else {
+      taskScopes = [];
+      const seenScopeIds = new Set<string>();
+      const addScope = (
+        scopeType: SessionTaskScopeType,
+        scopeId: string,
+        label: string,
+        sessionCode?: string,
+      ) => {
+        const key = `${scopeType}:${scopeId}`;
+        if (seenScopeIds.has(key)) return;
+        seenScopeIds.add(key);
+        taskScopes.push({
+          id: key,
+          ...(sessionCode ? { sessionCode } : {}),
+          label,
+          snapshot: this.app.sessionTasks.getTree(scopeType, scopeId),
+        });
+      };
 
-    const curScope = this.currentTodoScope();
-    addScope(curScope.scopeType, curScope.scopeId, curScope.label);
-    for (const row of taskRows) {
-      addScope('task', row.task.id, `${row.task.code} · ${row.task.title}`);
+      const curScope = this.currentTaskScope();
+      addScope(
+        curScope.scopeType,
+        curScope.scopeId,
+        curScope.label,
+        this.activeWorkSession?.code,
+      );
+      for (const row of sessionRows) {
+        addScope(
+          'work_session',
+          row.session.id,
+          `${row.session.code} · ${row.session.title}`,
+          row.session.code,
+        );
+      }
+      addScope('main', this.mainSession.id, 'Main');
+      workers = this.app.sessionTasks.listWorkers({ domainSlug: this.domain.slug });
+      this.cachedBoardTaskScopes = taskScopes;
+      this.cachedBoardWorkers = workers;
     }
-    addScope('session', this.chatSession.id, `Chat · ${this.chatSession.title}`);
-
-    const workers = this.app.orchestrator.listWorkers({ domainSlug: this.domain.slug });
 
     return {
       domainSlug: this.domain.slug,
-      tasks: taskRows,
-      archivedTasks: this.buildArchivedTaskRows(),
-      todoScopes,
+      sessions: sessionRows,
+      archivedSessions: this.getArchivedSessionRows(!options?.cachedOnly && this.sessionsDirty),
+      taskScopes,
       workers,
-      runningSinceBySubtaskKey: this.runningSinceBySubtaskKey,
-      activeToolBySubtaskKey: this.activeToolBySubtaskKey,
-      liveByTaskId,
+      runningSinceByTaskKey: this.runningSinceByTaskKey,
+      activeToolByTaskKey: this.activeToolByTaskKey,
+      liveByWorkSessionId,
       spinnerTick: this.spinnerTick,
     };
   }
@@ -5864,7 +5681,7 @@ export class OrcTuiController {
     this.app.updateUiPreferences({ lastBoardTab: tab });
     const board = new BoardOverlayComponent(
       tab,
-      this.buildBoardData(),
+      this.buildBoardData(this.getSessionRows(true)),
       (action) => this.handleBoardAction(action),
       () => this.tui.requestRender(),
     );
@@ -5881,66 +5698,66 @@ export class OrcTuiController {
         this.lastBoardTab = action.tab;
         this.app.updateUiPreferences({ lastBoardTab: action.tab });
         return;
-      case 'select_task':
+      case 'select_session':
         this.closeOverlay();
-        this.selectEntity({ kind: 'task', id: action.taskCode });
+        this.selectEntity({ kind: 'work_session', id: action.sessionCode });
         return;
-      case 'resume_task':
+      case 'resume_session':
         this.closeOverlay();
-        this.resumeTaskInUi(action.taskCode);
+        this.resumeSessionInUi(action.sessionCode);
         return;
-      case 'pause_task': {
-        this.pauseTaskInUi(action.taskCode);
-        this.activeBoardOverlay?.updateData(this.buildBoardData());
+      case 'pause_session': {
+        this.pauseSessionInUi(action.sessionCode);
+        this.activeBoardOverlay?.updateData(this.buildBoardData(this.getSessionRows(true)));
         this.tui.requestRender();
         return;
       }
-      case 'archive_task': {
-        this.archiveTaskInUi(action.taskCode);
-        this.activeBoardOverlay?.updateData(this.buildBoardData());
+      case 'archive_session': {
+        this.archiveSessionInUi(action.sessionCode);
+        this.activeBoardOverlay?.updateData(this.buildBoardData(this.getSessionRows(true)));
         this.tui.requestRender();
         return;
       }
-      case 'unarchive_task': {
-        this.unarchiveTaskInUi(action.taskCode);
-        this.activeBoardOverlay?.updateData(this.buildBoardData());
+      case 'unarchive_session': {
+        this.unarchiveSessionInUi(action.sessionCode);
+        this.activeBoardOverlay?.updateData(this.buildBoardData(this.getSessionRows(true)));
         this.tui.requestRender();
         return;
       }
-      case 'delete_archived_task': {
-        this.deleteArchivedTaskInUi(action.taskCode);
-        this.activeBoardOverlay?.updateData(this.buildBoardData());
+      case 'delete_archived_session': {
+        this.deleteArchivedSessionInUi(action.sessionCode);
+        this.activeBoardOverlay?.updateData(this.buildBoardData(this.getSessionRows(true)));
         this.tui.requestRender();
         return;
       }
-      case 'inspect_archived_task': {
+      case 'inspect_archived_session': {
         this.closeOverlay();
-        this.showTaskOverviewInUi(action.taskCode);
+        this.showSessionOverviewInUi(action.sessionCode);
         this.refreshUi();
         return;
       }
       case 'view_plan': {
         this.closeOverlay();
-        this.selectEntity({ kind: 'task', id: action.taskCode });
+        this.selectEntity({ kind: 'work_session', id: action.sessionCode });
         this.openPlanViewer();
         return;
       }
       case 'reassign_worker': {
         this.closeOverlay();
-        this.selectEntity({ kind: 'task', id: action.taskCode });
-        void this.openAgentPicker(action.subtaskKey);
+        this.selectEntity({ kind: 'work_session', id: action.sessionCode });
+        void this.openAgentPicker(action.taskKey);
         return;
       }
       case 'attach_worker': {
         this.closeOverlay();
-        this.selectEntity({ kind: 'task', id: action.taskCode });
-        this.selectEntity({ kind: 'subtask', id: action.subtaskKey });
+        this.selectEntity({ kind: 'work_session', id: action.sessionCode });
+        this.selectEntity({ kind: 'task', id: action.taskKey });
         return;
       }
       case 'retry_worker': {
         this.closeOverlay();
-        this.selectEntity({ kind: 'task', id: action.taskCode });
-        void this.handleSlashCommand(`$retry ${action.subtaskKey}`);
+        this.selectEntity({ kind: 'work_session', id: action.sessionCode });
+        void this.handleSlashCommand(`$retry ${action.taskKey}`);
         return;
       }
       case 'inspect_delegation': {
@@ -5973,15 +5790,15 @@ export class OrcTuiController {
             ? `Cancellation requested for background delegation ${action.delegationId}.`
             : `Delegation ${action.delegationId} is no longer running.`,
         );
-        this.activeBoardOverlay?.updateData(this.buildBoardData());
+        this.activeBoardOverlay?.updateData(this.buildBoardData(this.getSessionRows(true)));
         this.tui.requestRender();
         return;
       }
     }
   }
 
-  private resumeTaskInUi(
-    taskRef: string,
+  private resumeSessionInUi(
+    sessionRef: string,
     options?: {
       readonly prompt?: string;
       readonly resetFailed?: boolean;
@@ -5989,39 +5806,85 @@ export class OrcTuiController {
     },
   ): void {
     try {
-      const target = this.app.planner.getTask(taskRef);
-      this.app.handoffs.dismissForTask(target.id);
-      const res = this.app.backgroundTasks.dispatchResumeTask({
-        taskRef: target.id,
-        ...(options?.prompt ? { prompt: options.prompt } : {}),
-        ...(options?.resetFailed !== undefined ? { resetFailed: options.resetFailed } : {}),
+      const target = this.app.workSessions.getWorkSession(sessionRef);
+      const wasAlreadyRunning = this.app.workSessionRunner.isRunning(target.id);
+      if (target.archivedAt) {
+        this.app.workSessions.unarchiveWorkSession(target.id, {
+          reason: 'Unarchived on resume',
+          actor: 'user',
+        });
+      }
+      if (options?.resetFailed) {
+        for (const t of this.app.sessionTasks.listTasks(target.id)) {
+          if (t.status === 'failed') {
+            this.app.store.updateSessionTask(t.id, { status: 'pending', error: null });
+          }
+        }
+      }
+      this.app.handoffs.dismissForSession(target.id);
+      if (wasAlreadyRunning && !options?.prompt?.trim()) {
+        if (!options?.keepFocus) {
+          this.activeWorkSession = target;
+          this.attachedTask = undefined;
+          const liveView = this.app.workSessionRunner.getLiveView(target.id);
+          this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
+          this.feed.pruneNoticesByDedupKey('nav:enter-session');
+          const cleanTitle = sanitizeInlineText(target.title);
+          const displayTitle =
+            cleanTitle.length > 72 ? `${cleanTitle.slice(0, 71).trimEnd()}…` : cleanTitle;
+          const attachTitle = `Attached to running ${target.code}: ${displayTitle}`;
+          const attachDetail = 'Viewing live stream (Esc pauses, Ctrl+X returns to Main).';
+          const attachOpts = { dedupKey: `nav:resume-running:${target.id}`, transient: true } as const;
+          if (liveView) {
+            this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+            this.feed.addNoticeBeforeLiveStream(
+              liveView.stream,
+              'info',
+              attachTitle,
+              attachDetail,
+              attachOpts,
+            );
+          } else {
+            this.feed.addNotice('info', attachTitle, attachDetail, attachOpts);
+          }
+        }
+        this.syncWorkingIndicators();
+        this.refreshUi();
+        return;
+      }
+      const res = this.app.workSessionRunner.dispatchResume({
+        sessionRef: target.id,
+        ...(options?.prompt ? { userNote: options.prompt } : {}),
+        ...(options?.resetFailed ? { resetFailed: true } : {}),
+        originSessionId: this.mainSession.id,
         ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
         agentLabel: this.resolveActiveAgentLabel(),
         permissionMode: this.permissionMode,
         reasoningEffort: this.reasoningEffort,
         outputMode: this.outputMode,
-        injectWorkspaceContext: this.injectWorkspaceContext,
         processControl: this.buildProcessControlPort(),
-        mcpProvider: this.buildTaskMcpProvider(),
-        onAskPermission: this.createPermissionPrompt({
-          taskId: target.id,
-          taskCode: target.code,
-          taskTitle: target.title,
-        }),
+        buildMcpBridge: this.buildWorkSessionMcpBridgeSync(this.ipcServer),
+        onAskPermission: (ws) =>
+          this.createPermissionPrompt({
+            workSessionId: ws.id,
+            sessionCode: ws.code,
+            sessionTitle: ws.title,
+          }),
       });
+      const ws = res.handle.session;
       if (options?.keepFocus) {
         const bodyParts = [
           ...(options.prompt?.trim() ? [`指示：${options.prompt.trim()}`] : []),
           'Running in background — staying on Main Session (press Ctrl+R to inspect live stream).',
         ];
-        this.recordTaskDispositionNotice(
-          res.task,
+        this.recordSessionDispositionNotice(
+          ws,
           'ok',
-          `Resumed ${res.task.code} in background: ${res.task.title}`,
+          `Resumed ${ws.code} in background: ${ws.title}`,
           bodyParts.join('\n'),
         );
-        if (this.activeTask?.id === res.task.id && !this.attachedSubtask) {
-          const liveView = this.app.backgroundTasks.getLiveView(res.task.id);
+        if (this.activeWorkSession?.id === ws.id && !this.attachedTask) {
+          const liveView = this.app.workSessionRunner.getLiveView(ws.id);
           if (liveView) {
             this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
           }
@@ -6030,88 +5893,61 @@ export class OrcTuiController {
         this.refreshUi();
         return;
       }
-      this.rememberTaskReturnModeIfEntering();
-      this.activeTask = res.task;
-      this.attachedSubtask = undefined;
-      const liveView = this.app.backgroundTasks.getLiveView(res.task.id);
+
+      this.activeWorkSession = ws;
+      this.attachedTask = undefined;
+      const liveView = this.app.workSessionRunner.getLiveView(ws.id);
       this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
 
       const snap = res.snapshot;
       const detailsLines: string[] = [];
-      if (res.mode === 'already_running') {
-        detailsLines.push(
-          res.handle.queuedFollowUp
-            ? `Task is already running in background; queued follow-up #${res.handle.queuePosition}.`
-            : 'Task is already running in background; live stream attached below (Esc pauses, Ctrl+X returns to main).',
-        );
+      if (res.handle.queued) {
+        detailsLines.push('Work session is already running in background; queued resume follow-up.');
       } else {
-        if (snap?.checkpoint) {
+        if (snap.checkpoint) {
           detailsLines.push(
             `Checkpoint v${snap.checkpoint.version} (${snap.checkpoint.stage}) → ${snap.checkpoint.nextAction}`,
           );
         } else {
-          detailsLines.push(`Status: ${res.task.status}`);
+          detailsLines.push(`Status: ${ws.status}`);
         }
-        if (snap && snap.subtasks.length > 0) {
+        if (snap.tasks.length > 0) {
           detailsLines.push(
-            `Subtasks: ${snap.completedSubtasks.length}/${snap.subtasks.length} completed (${snap.remainingSubtasks.length} remaining)`,
-          );
-        }
-        if (snap && snap.recoveredSubtaskKeys.length > 0) {
-          detailsLines.push(
-            `Recovered interrupted subtask(s): ${snap.recoveredSubtaskKeys.join(', ')}`,
-          );
-        }
-        if (snap && snap.todos.flat.length > 0) {
-          detailsLines.push(
-            `Todos: ${snap.todos.summary.completed}/${snap.todos.summary.total} steps done`,
+            `Tasks: ${snap.completedTasks.length}/${snap.tasks.length} done (${snap.remainingTasks.length} remaining)`,
           );
         }
         detailsLines.push(
-          res.mode === 'dag_run'
-            ? 'Continuing remaining DAG subtasks in background (Esc pauses, u returns to main deck).'
-            : 'Continuing from breakpoint in background (Esc pauses, u returns to main deck).',
+          'Continuing from breakpoint in background (Esc pauses, Ctrl+X returns to Main).',
         );
       }
 
-      const isAttachOnly = res.mode === 'already_running' && !res.handle.queuedFollowUp;
-      const isLiveStreaming = Boolean(liveView && liveView.stream.status === 'streaming');
-      const headline =
-        res.mode === 'already_running'
-          ? `Attached to running ${res.task.code}: ${res.task.title}`
-          : snap?.wasArchived
-            ? `Unarchived & resumed ${res.task.code}: ${res.task.title}`
-            : `Resumed ${res.task.code}: ${res.task.title}`;
-      if (isAttachOnly && liveView && !isLiveStreaming) {
+      const headline = `Resumed ${ws.code}: ${ws.title}`;
+      if (liveView) {
         this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
-      }
-      if (isAttachOnly && isLiveStreaming && liveView) {
         this.feed.addNoticeBeforeLiveStream(
           liveView.stream,
           'ok',
           headline,
           detailsLines.join('\n'),
-          { dedupKey: 'nav:enter-task', transient: true },
+          { dedupKey: `nav:resume:${ws.id}`, transient: true },
         );
       } else {
-        this.feed.addNotice(
-          'ok',
-          headline,
-          isAttachOnly && liveView && !isLiveStreaming
-            ? liveView.stream.livenessNote
-              ? `${liveView.stream.livenessNote} · Ctrl+X returns to main session.`
-              : 'Press Ctrl+X anytime to return to Main Session.'
-            : detailsLines.join('\n'),
-          isAttachOnly ? { dedupKey: 'nav:enter-task', transient: true } : undefined,
-        );
-      }
-      const mainId = this.mainSessionId();
-      if (!isAttachOnly && mainId !== this.activeFeedSessionId) {
-        this.appendToSessionFeed(mainId, (feed) => {
-          feed.addNotice('ok', headline, options?.prompt?.trim() ? `指示：${options.prompt.trim()}` : undefined);
+        this.feed.addNotice('ok', headline, detailsLines.join('\n'), {
+          dedupKey: `nav:resume:${ws.id}`,
+          transient: true,
         });
       }
-      if (liveView && (!isAttachOnly || isLiveStreaming)) {
+      const mainId = this.mainSessionId();
+      if (mainId !== this.activeFeedSessionId) {
+        this.appendToSessionFeed(mainId, (feed) => {
+          feed.addNotice(
+            'ok',
+            headline,
+            options?.prompt?.trim() ? `指示：${options.prompt.trim()}` : undefined,
+          );
+        });
+      }
+      if (liveView) {
         this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
       }
       this.syncWorkingIndicators();
@@ -6123,38 +5959,39 @@ export class OrcTuiController {
     }
   }
 
-  private async runTaskInUi(
-    target: Task,
+  private async runSessionTasksInUi(
+    target: WorkSession,
     options: { readonly bg: boolean; readonly concurrency: number },
   ): Promise<void> {
-    if (this.activeTask?.id !== target.id) {
-      this.rememberTaskReturnModeIfEntering();
-      this.activeTask = target;
-      this.attachedSubtask = undefined;
+    if (this.activeWorkSession?.id !== target.id) {
+      this.activeWorkSession = target;
+      this.attachedTask = undefined;
       this.loadActiveSessionHistory({ deferLiveAttach: options.bg });
     }
 
     if (options.bg) {
       try {
-        const handle = this.app.backgroundTasks.dispatchRunTask({
-          taskRef: target.id,
+        const handle = this.app.workSessionRunner.dispatchRunTasks({
+          sessionRef: target.id,
           concurrency: options.concurrency,
           permissionMode: this.permissionMode,
           reasoningEffort: this.reasoningEffort,
           agentLabel: this.resolveActiveAgentLabel(),
-          onAskPermission: this.createPermissionPrompt({
-            taskId: target.id,
-            taskCode: target.code,
-            taskTitle: target.title,
-          }),
+          originSessionId: this.mainSession.id,
+          onAskPermission: (ws) =>
+            this.createPermissionPrompt({
+              workSessionId: ws.id,
+              sessionCode: ws.code,
+              sessionTitle: ws.title,
+            }),
         });
-        this.activeTask = handle.task;
+        this.activeWorkSession = handle.session;
         this.feed.addNotice(
           'ok',
-          `Started ${target.code} in background (c=${options.concurrency})`,
-          'Main window remains unblocked; press Ctrl+R to inspect or u to return to Orchestrator deck.',
+          `Started ${target.code} tasks in background (c=${options.concurrency})`,
+          'Main window remains unblocked; press Ctrl+R to inspect or Ctrl+X to return to Main.',
         );
-        const liveView = this.app.backgroundTasks.getLiveView(target.id);
+        const liveView = this.app.workSessionRunner.getLiveView(target.id);
         if (liveView) {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
         }
@@ -6171,165 +6008,146 @@ export class OrcTuiController {
     this.activeAbort = ac;
     let busyOutcome: BusyOutcome = 'completed';
     this.setBusy(true, `Running ${target.code} (c=${options.concurrency})`);
-    const feedBySubtask = new Map<string, AssistantFeedItem>();
+    const feedByTask = new Map<string, AssistantFeedItem>();
     let directFeedItem: AssistantFeedItem | undefined;
     let directStartedAt = Date.now();
-    const ensureDirectFeedItem = (): AssistantFeedItem => {
-      if (!directFeedItem) {
-        directStartedAt = Date.now();
-        directFeedItem = this.feed.startAssistantMessage(this.resolveActiveAgentLabel());
-        this.missionStrip.update(this.buildMissionStripState());
-        this.tui.requestRender();
-      }
-      return directFeedItem;
-    };
+    let directStreamHandler: ((ev: HarnessEvent) => void) | undefined;
 
     try {
-      const res = await this.app.orchestrator.runTask(target.id, {
+      const res = await this.app.sessionTasks.runSessionTasks(target.id, {
         concurrency: options.concurrency,
         permissionMode: this.permissionMode,
         reasoningEffort: this.reasoningEffort,
         signal: ac.signal,
         onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
-        onDirectStart: () => {
-          ensureDirectFeedItem();
+        onDirectStart: (ws) => {
+          directStartedAt = Date.now();
+          directFeedItem = this.feed.startAssistantMessage(
+            `${ws.code} · ${this.resolveActiveAgentLabel()}`,
+          );
+          directStreamHandler = this.attachStreamToFeedItem(directFeedItem);
+          this.tui.requestRender();
         },
-        onDirectEvent: (ev) => {
-          const item = ensureDirectFeedItem();
-          this.attachStreamToFeedItem(item)(ev);
+        onDirectEvent: (_ws, ev) => {
+          directStreamHandler?.(ev);
         },
-        onSubtaskStart: (sub, agentRef, model) => {
-          this.runningSinceBySubtaskKey.set(sub.key, Date.now());
-          const label = `[${sub.key}] ${agentRef}${model ? `@${model}` : ''}`;
-          this.feed.addNotice('divider', `Subtask ${sub.key}: ${sub.title}`);
+        onTaskStart: (task, agentRef, model) => {
+          const key = task.key ?? task.id;
+          this.runningSinceByTaskKey.set(key, Date.now());
+          const label = `[${key}] ${agentRef}${model ? `@${model}` : ''}`;
+          this.feed.addNotice('divider', `Task ${key}: ${task.title}`);
           const item = this.feed.startAssistantMessage(label);
-          feedBySubtask.set(sub.key, item);
+          feedByTask.set(key, item);
           this.missionStrip.update(this.buildMissionStripState());
           this.tui.requestRender();
         },
-        onSubtaskEvent: (sub, ev) => {
-          const item = feedBySubtask.get(sub.key);
+        onTaskEvent: (task, ev) => {
+          const key = task.key ?? task.id;
+          const item = feedByTask.get(key);
           if (item) {
-            this.attachStreamToFeedItem(item, sub.key)(ev);
+            this.attachStreamToFeedItem(item, key)(ev);
           }
         },
-        onSubtaskFinish: (sub, warnings) => {
-          const started = this.runningSinceBySubtaskKey.get(sub.key);
-          this.runningSinceBySubtaskKey.delete(sub.key);
-          this.activeToolBySubtaskKey.delete(sub.key);
-          const item = feedBySubtask.get(sub.key);
+        onTaskFinish: (task, warnings) => {
+          const key = task.key ?? task.id;
+          const started = this.runningSinceByTaskKey.get(key);
+          this.runningSinceByTaskKey.delete(key);
+          this.activeToolByTaskKey.delete(key);
+          const item = feedByTask.get(key);
           if (item) {
             item.status = 'done';
             if (started) item.durationMs = Date.now() - started;
             item.warnings.push(...warnings);
           }
-          this.feed.addNotice('ok', `[${sub.key}] completed`);
+          this.feed.addNotice('ok', `[${key}] done`);
           this.missionStrip.update(this.buildMissionStripState());
           this.tui.requestRender();
         },
-        onSubtaskError: (sub, err) => {
-          this.runningSinceBySubtaskKey.delete(sub.key);
-          this.activeToolBySubtaskKey.delete(sub.key);
-          const item = feedBySubtask.get(sub.key);
+        onTaskError: (task, err) => {
+          const key = task.key ?? task.id;
+          this.runningSinceByTaskKey.delete(key);
+          this.activeToolByTaskKey.delete(key);
+          const item = feedByTask.get(key);
           if (item) {
             item.status = 'error';
             item.errorMessage = err;
           }
-          this.feed.addNotice('err', `[${sub.key}] failed: ${err}`);
+          this.feed.addNotice('err', `[${key}] failed: ${err}`);
           this.missionStrip.update(this.buildMissionStripState());
           this.tui.requestRender();
         },
       });
-      this.activeTask = res.task;
-      const isDirectRun = Boolean(
-        directFeedItem || res.directReply !== undefined || res.failedKeys.includes('DIRECT'),
-      );
-      if (isDirectRun) {
-        const item = ensureDirectFeedItem();
+      this.activeWorkSession = res.session;
+      if (directFeedItem) {
+        if (!directFeedItem.text && res.directReply) {
+          directFeedItem.text = res.directReply;
+        }
+        if (!directFeedItem.thinking && res.directThinking) {
+          directFeedItem.thinking = res.directThinking;
+        }
         if (res.directAgentRef) {
-          item.agentLabel = `${res.directAgentRef}${res.directModel ? `@${res.directModel}` : ''}`;
+          directFeedItem.agentLabel = `${res.directAgentRef}${res.directModel ? `@${res.directModel}` : ''}`;
         }
-        if (!item.text && res.directReply) {
-          item.text = res.directReply;
+        if (res.directUsage?.totalTokens) {
+          directFeedItem.tokens = res.directUsage.totalTokens;
         }
-        if (!item.thinking && res.directThinking) {
-          item.thinking = res.directThinking;
-        }
-        if (res.directUsage) {
-          const totalTok =
-            res.directUsage.totalTokens ??
-            ((res.directUsage.inputTokens ?? 0) + (res.directUsage.outputTokens ?? 0));
-          if (totalTok > 0) item.tokens = totalTok;
-        }
-        item.durationMs = Date.now() - directStartedAt;
         if (res.directWarnings && res.directWarnings.length > 0) {
-          item.warnings.push(...res.directWarnings);
+          directFeedItem.warnings.push(...res.directWarnings);
         }
+        directFeedItem.durationMs = Date.now() - directStartedAt;
         if (ac.signal.aborted) {
-          item.status = 'cancelled';
-        } else if (res.failedKeys.length > 0) {
-          item.status = 'error';
-          if (res.directError && !item.errorMessage) {
-            item.errorMessage = res.directError;
-          }
+          directFeedItem.status = 'cancelled';
+        } else if (res.directError) {
+          directFeedItem.status = 'error';
+          directFeedItem.errorMessage = res.directError;
         } else {
-          item.status = 'done';
+          directFeedItem.status = 'done';
         }
       }
       if (ac.signal.aborted) {
         busyOutcome = 'cancelled';
-      } else if (res.failedKeys.length > 0) {
+      } else if (res.failedKeys.length > 0 || res.directError) {
         busyOutcome = 'error';
       }
-      const noticeParts: string[] = [];
-      if (res.directArtifacts && res.directArtifacts.length > 0) {
-        noticeParts.push(`Artifacts: ${res.directArtifacts.join(', ')}`);
-      }
-      if (!directFeedItem?.text.trim() && res.directSummary) {
-        noticeParts.push(res.directSummary);
-      }
+      const directArtifactsBody =
+        res.directArtifacts && res.directArtifacts.length > 0
+          ? `Artifacts: ${res.directArtifacts.join(', ')}`
+          : undefined;
       this.feed.addNotice(
-        res.failedKeys.length === 0 ? 'ok' : 'warn',
-        `Task ${this.activeTask.code} finished → ${this.activeTask.status}`,
-        noticeParts.length > 0 ? noticeParts.join('\n') : undefined,
+        res.failedKeys.length === 0 && !res.directError ? 'ok' : 'warn',
+        `WorkSession ${this.activeWorkSession.code} tasks finished → ${this.activeWorkSession.status}`,
+        directArtifactsBody,
       );
     } catch (err) {
       busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
-      const msg = err instanceof Error ? err.message : String(err);
-      if (directFeedItem && directFeedItem.status === 'streaming') {
-        directFeedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
-        if (!ac.signal.aborted && !directFeedItem.errorMessage) {
-          directFeedItem.errorMessage = msg;
-        }
+      if (directFeedItem) {
         directFeedItem.durationMs = Date.now() - directStartedAt;
+        directFeedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
+        if (!ac.signal.aborted) {
+          directFeedItem.errorMessage = err instanceof Error ? err.message : String(err);
+        }
       }
-      this.feed.addNotice('err', msg);
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
     } finally {
-      this.runningSinceBySubtaskKey.clear();
-      this.activeToolBySubtaskKey.clear();
+      this.runningSinceByTaskKey.clear();
+      this.activeToolByTaskKey.clear();
       this.setBusy(false, '', busyOutcome);
     }
   }
 
-  private pauseTaskInUi(taskRef: string, reason?: string): void {
+  private pauseSessionInUi(sessionRef: string, reason?: string): void {
     try {
-      const res = this.app.backgroundTasks.pauseOrCancelTask(taskRef, reason);
-      this.cancelPendingApprovalsForTask(res.task.id);
-      if (this.activeTask?.id === res.task.id) {
-        this.activeTask = res.task;
-        if (
-          res.droppedFollowUps.length > 0 &&
-          this.composer.editor.getText().trim().length === 0
-        ) {
-          this.composer.editor.setText(res.droppedFollowUps.join('\n'));
-        }
+      const res = this.app.workSessionRunner.pauseOrCancelSession(sessionRef, 'pause', reason);
+      this.cancelPendingApprovalsForWorkSession(res.session.id);
+      if (this.activeWorkSession?.id === res.session.id) {
+        this.activeWorkSession = res.session;
       }
-      const chk = this.app.checkpoints.getLatest(res.task.id);
-      this.recordTaskDispositionNotice(
-        res.task,
+      const chk = this.app.checkpoints.getLatest(res.session.id);
+      this.recordSessionDispositionNotice(
+        res.session,
         'ok',
-        `Paused ${res.task.code}${res.wasRunning ? ' (background run stopped)' : ''} (checkpoint v${chk?.version ?? 1} saved)`,
-        reason ? `Reason: ${reason}` : 'Resume anytime via $task resume or Ctrl+B Board.',
+        `Paused ${res.session.code}${res.hadRunningJob ? ' (background run stopped)' : ''} (checkpoint v${chk?.version ?? 1} saved)`,
+        reason ? `Reason: ${reason}` : 'Resume anytime via $session resume or Ctrl+B Board.',
       );
       this.syncWorkingIndicators();
       this.refreshUi();
@@ -6339,33 +6157,36 @@ export class OrcTuiController {
     }
   }
 
-  private archiveTaskInUi(taskRef: string, reason?: string): Task | undefined {
+  private archiveSessionInUi(sessionRef: string, reason?: string): WorkSession | undefined {
     try {
-      const res = this.app.backgroundTasks.archiveTask(taskRef, reason);
-      this.cancelPendingApprovalsForTask(res.task.id);
-      const wasActive = this.activeTask?.id === res.task.id;
+      const before = this.app.workSessions.getWorkSession(sessionRef);
+      const alreadyArchived = Boolean(before.archivedAt);
+      const archived = this.app.workSessionRunner.archiveSession(
+        sessionRef,
+        reason ? { reason } : undefined,
+      );
+      this.cancelPendingApprovalsForWorkSession(archived.id);
+      this.ipcServer?.clearSessionAllowedTiers(archived.id);
+      this.ipcServer?.clearSessionAllowedTiers(archived.transcriptSessionId);
+      const wasActive = this.activeWorkSession?.id === archived.id;
       if (wasActive && !this.busy) {
         this.returnToMainSession({ silent: true });
       }
       const extras: string[] = [];
-      if (res.wasRunning) extras.push('background run paused & checkpoint saved');
-      if (res.cancelledDelegations > 0) {
-        extras.push(`${res.cancelledDelegations} delegation(s) cancelled`);
-      }
       if (wasActive && !this.busy) extras.push('focus cleared');
       if (reason?.trim()) extras.push(`Reason: ${reason.trim()}`);
-      extras.push('View, resume, or delete in 4.Archive ($board archive)');
-      this.recordTaskDispositionNotice(
-        res.task,
+      extras.push('View, resume, or delete in 3.Archive ($board archive)');
+      this.recordSessionDispositionNotice(
+        archived,
         'ok',
-        res.alreadyArchived
-          ? `Task ${res.task.code} is already archived: ${res.task.title}`
-          : `Archived ${res.task.code}: ${res.task.title}`,
+        alreadyArchived
+          ? `WorkSession ${archived.code} is already archived: ${archived.title}`
+          : `Archived ${archived.code}: ${archived.title}`,
         extras.join(' · '),
       );
       this.syncWorkingIndicators();
       this.refreshUi();
-      return res.task;
+      return archived;
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
@@ -6373,14 +6194,14 @@ export class OrcTuiController {
     }
   }
 
-  private unarchiveTaskInUi(taskRef: string): Task | undefined {
+  private unarchiveSessionInUi(sessionRef: string): WorkSession | undefined {
     try {
-      const restored = this.app.backgroundTasks.unarchiveTask(taskRef);
-      this.recordTaskDispositionNotice(
+      const restored = this.app.workSessionRunner.unarchiveSession(sessionRef);
+      this.recordSessionDispositionNotice(
         restored,
         'ok',
         `Unarchived ${restored.code}: ${restored.title}`,
-        'Restored to active task list (press Ctrl+R or Ctrl+B → 1.Tasks).',
+        'Restored to active sessions list (press Ctrl+R or Ctrl+B → 1.Sessions).',
       );
       this.refreshUi();
       return restored;
@@ -6391,43 +6212,30 @@ export class OrcTuiController {
     }
   }
 
-  private deleteArchivedTaskInUi(taskRef: string): Task | undefined {
+  private deleteArchivedSessionInUi(sessionRef: string): WorkSession | undefined {
     try {
-      const res = this.app.backgroundTasks.abortTask(taskRef);
-      this.cancelPendingApprovalsForTask(res.task.id);
-      const wasActive = this.activeTask?.id === res.task.id;
-      this.feedCacheBySessionId.delete(res.task.orchestratorSessionId);
+      const res = this.app.workSessionRunner.abortSession(sessionRef);
+      this.cancelPendingApprovalsForWorkSession(res.session.id);
+      this.ipcServer?.clearSessionAllowedTiers(res.session.id);
+      this.ipcServer?.clearSessionAllowedTiers(res.session.transcriptSessionId);
+      const wasActive = this.activeWorkSession?.id === res.session.id;
+      this.feedCacheBySessionId.delete(res.session.transcriptSessionId);
       if (wasActive) {
-        const targetMode: ConversationMode = this.taskReturnMode ?? 'orchestrator';
-        this.taskReturnMode = undefined;
-        this.activeTask = undefined;
-        this.attachedSubtask = undefined;
-        this.conversationMode = targetMode;
-        this.app.updateUiPreferences({ workMode: targetMode });
-        const freshOrch = this.app.store.getSession(this.orchestratorSession.id);
-        if (freshOrch) {
-          this.orchestratorSession = freshOrch;
-        }
-        const freshSage = this.app.store.getSession(this.sageSession.id);
-        if (freshSage) {
-          this.sageSession = freshSage;
-        }
+        this.activeWorkSession = undefined;
+        this.attachedTask = undefined;
         this.loadActiveSessionHistory({ skipSavePrevious: true });
       }
       const extras: string[] = [];
-      if (res.wasRunning) extras.push('background run stopped');
-      if (res.cancelledDelegations > 0) {
-        extras.push(`${res.cancelledDelegations} delegation(s) cancelled`);
-      }
+      if (res.hadRunningJob) extras.push('background run stopped');
       if (wasActive) extras.push('focus cleared');
       this.feed.addNotice(
         'ok',
-        `Deleted ${res.task.code}: ${res.task.title}`,
+        `Deleted ${res.session.code}: ${res.session.title}`,
         extras.length > 0 ? extras.join(' · ') : undefined,
       );
       this.syncWorkingIndicators();
       this.refreshUi();
-      return res.task;
+      return res.session;
     } catch (err) {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
@@ -6435,20 +6243,22 @@ export class OrcTuiController {
     }
   }
 
-  private cancelTaskInUi(taskRef: string, reason?: string): void {
+  private cancelSessionInUi(sessionRef: string, reason?: string): void {
     try {
-      const res = this.app.backgroundTasks.cancelTask(taskRef, reason);
-      this.cancelPendingApprovalsForTask(res.task.id);
-      if (this.activeTask?.id === res.task.id) {
-        this.activeTask = res.task;
+      const res = this.app.workSessionRunner.pauseOrCancelSession(sessionRef, 'cancel', reason);
+      this.cancelPendingApprovalsForWorkSession(res.session.id);
+      this.ipcServer?.clearSessionAllowedTiers(res.session.id);
+      this.ipcServer?.clearSessionAllowedTiers(res.session.transcriptSessionId);
+      if (this.activeWorkSession?.id === res.session.id) {
+        this.activeWorkSession = res.session;
       }
-      this.recordTaskDispositionNotice(
-        res.task,
+      this.recordSessionDispositionNotice(
+        res.session,
         'ok',
-        `Cancelled ${res.task.code}${res.wasRunning ? ' (background run stopped)' : ''}: ${res.task.title}`,
+        `Cancelled ${res.session.code}${res.hadRunningJob ? ' (background run stopped)' : ''}: ${res.session.title}`,
         reason
           ? `Reason: ${reason}`
-          : 'History preserved. Use $task archive to move to 4.Archive.',
+          : 'History preserved. Use $session archive to move to 3.Archive.',
       );
       this.syncWorkingIndicators();
       this.refreshUi();
@@ -6458,25 +6268,29 @@ export class OrcTuiController {
     }
   }
 
-  private showTaskOverviewInUi(taskRef: string): void {
-    const ov = this.app.orchestrator.getOverview(taskRef);
-    const chk = this.app.checkpoints.getLatest(ov.task.id);
-    const wrapup = this.app.store.getTaskWrapup(ov.task.id);
-    if (this.activeTask?.id === ov.task.id) {
-      this.activeTask = ov.task;
+  private showSessionOverviewInUi(sessionRef: string): void {
+    const ov = this.app.sessionTasks.getOverview(sessionRef);
+    const chk = this.app.checkpoints.getLatest(ov.session.id);
+    const wrapup = this.app.store.getSessionWrapup(ov.session.id);
+    if (this.activeWorkSession?.id === ov.session.id) {
+      this.activeWorkSession = ov.session;
     }
     const openFollowUps = wrapup ? wrapup.followUps.filter((f) => f.status === 'open') : [];
-    const wtLine = formatTaskWorktreeLine(ov.task.worktree);
+    const wtLine = formatSessionWorktreeLine(ov.session.worktree);
+    const allowedNext = this.app.workSessions.getAllowedNextStatuses(ov.session.id);
+    const transitionCount = this.app.workSessions.listTransitions(ov.session.id).length;
     const lines = [
-      `Tier: ${ov.task.tier}  |  Policy: ${formatTaskPolicyCompact(ov.task.policy)}${ov.task.policy.workflow === 'sage' ? '  |  Workflow: sage' : ''}  |  Permission: ${ov.task.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.task.autoCreated ? '  |  Auto-tracked' : ''}`,
-      `Status: ${ov.task.status}${ov.task.archivedAt ? ` (archived ${ov.task.archivedAt})` : ''}  |  Next: ${ov.allowedNextStatuses.join(', ') || '(none)'}`,
-      `CWD: ${ov.task.cwd}`,
+      `Style: ${ov.session.policy.style}  |  Policy: ${formatWorkSessionPolicyCompact(ov.session.policy)}  |  Permission: ${ov.session.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.session.autoCreated ? '  |  Auto-offloaded' : ''}`,
+      `Status: ${ov.session.status}${ov.session.archivedAt ? ` (archived ${ov.session.archivedAt})` : ''}  |  Next: ${allowedNext.join(', ') || '(none)'}`,
+      `CWD: ${ov.session.cwd}`,
       ...(wtLine ? [`Worktree: ${wtLine}`] : []),
-      `Problem: ${ov.task.problem}`,
-      ...(ov.task.routeReason ? [`Route: ${ov.task.routeReason}`] : []),
-      ...(ov.task.verificationSummary ? [`Verification: ${ov.task.verificationSummary}`] : []),
-      ov.plan ? `Plan: v${ov.plan.version} (${ov.plan.status}) — press Ctrl+P to inspect` : 'Plan: none',
-      `Subtasks: ${ov.subtasks.length}  |  Transitions: ${ov.transitions.length}`,
+      `Goal: ${ov.session.goal}`,
+      ...(ov.session.routeReason ? [`Route: ${ov.session.routeReason}`] : []),
+      ...(ov.session.verificationSummary ? [`Verification: ${ov.session.verificationSummary}`] : []),
+      ov.activePlan
+        ? `Plan: v${ov.activePlan.version} (${ov.activePlan.status}) — press Ctrl+P to inspect`
+        : 'Plan: none',
+      `Tasks: ${ov.tasks.length}  |  Transitions: ${transitionCount}`,
       ...(chk ? [`Checkpoint: v${chk.version} (${chk.stage}) → ${chk.nextAction}`] : []),
       ...(wrapup
         ? [
@@ -6488,84 +6302,62 @@ export class OrcTuiController {
           ]
         : []),
     ];
-    this.feed.addNotice('info', `${ov.task.code}: ${ov.task.title}`, lines.join('\n'));
+    this.feed.addNotice('info', `${ov.session.code}: ${ov.session.title}`, lines.join('\n'));
   }
 
-  private selectEntity(target: { kind: 'domain' | 'task' | 'session' | 'subtask'; id: string }): void {
+  private selectEntity(target: { kind: 'domain' | 'work_session' | 'task'; id: string }): void {
     try {
       if (target.kind === 'domain') {
         const prevDomainSlug = this.domain.slug;
-        const hadTaskContext = Boolean(this.activeTask || this.attachedSubtask);
-        this.taskReturnMode = undefined;
+        const hadWsContext = Boolean(this.activeWorkSession || this.attachedTask);
         this.domain = this.app.domains.use(target.id);
-        this.activeTask = undefined;
-        this.attachedSubtask = undefined;
-        this.chatSession = this.app.chat.getOrCreateLatestChatSession(this.domain, this.options.cwd);
-        this.orchestratorSession = this.app.chat.getOrCreateOrchestratorSession(
-          this.domain,
-          this.options.cwd,
-        );
-        this.sageSession = this.app.chat.getOrCreateSageSession(this.domain, this.options.cwd);
-        if (this.conversationMode === 'orchestrator' && this.orchestratorSession.taskId) {
-          const boundTask = this.app.store.getTaskById(this.orchestratorSession.taskId);
-          if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
-            this.activeTask = boundTask;
-          }
-        } else if (this.conversationMode === 'sage' && this.sageSession.taskId) {
-          const boundTask = this.app.store.getTaskById(this.sageSession.taskId);
-          if (boundTask && boundTask.status !== 'completed' && boundTask.status !== 'cancelled') {
-            this.activeTask = boundTask;
-          }
-        }
+        this.activeWorkSession = undefined;
+        this.attachedTask = undefined;
+        this.mainSession = this.app.chat.getOrCreateMainSession(this.domain, this.options.cwd);
         this.loadActiveSessionHistory();
-        if (prevDomainSlug !== this.domain.slug || hadTaskContext) {
+        if (prevDomainSlug !== this.domain.slug || hadWsContext) {
           this.feed.addNotice('ok', `Switched to domain '${this.domain.slug}'`, undefined, {
             dedupKey: 'nav:switch-domain',
             transient: true,
           });
         }
         void this.refreshWorkspaceAndDiagnostics();
-      } else if (target.kind === 'task') {
-        const nextTask = this.app.planner.getTask(target.id);
-        const alreadyFocusedTask =
-          this.activeTask?.id === nextTask.id && !this.attachedSubtask;
-        // Preserve the user's global workMode so opening any Task from Sidebar/Board/Inbox
-        // never silently flips between Sage / Orchestrator / Chat; Ctrl+X returns cleanly.
-        this.rememberTaskReturnModeIfEntering();
-        this.activeTask = nextTask;
-        this.attachedSubtask = undefined;
-        const liveView = this.app.backgroundTasks.getLiveView(this.activeTask.id);
+      } else if (target.kind === 'work_session') {
+        const nextSession = this.app.workSessions.getWorkSession(target.id);
+        const alreadyFocused =
+          this.activeWorkSession?.id === nextSession.id && !this.attachedTask;
+        this.activeWorkSession = nextSession;
+        this.attachedTask = undefined;
+        const liveView = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
         const isLiveStreaming = Boolean(liveView && liveView.stream.status === 'streaming');
         this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
         if (liveView && !isLiveStreaming) {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
         }
-        if (!alreadyFocusedTask) {
+        if (!alreadyFocused) {
           let detail: string | undefined;
           if (isLiveStreaming) {
-            detail = 'Live background stream attached below (Esc pauses · Ctrl+X returns to main session).';
+            detail = 'Live background stream attached below (Esc pauses · Ctrl+X returns to Main).';
           } else if (liveView?.stream.livenessNote) {
-            detail = `${liveView.stream.livenessNote} · Ctrl+X returns to main session.`;
+            detail = `${liveView.stream.livenessNote} · Ctrl+X returns to Main.`;
           } else if (
-            this.activeTask.status === 'paused' ||
-            this.activeTask.status === 'failed' ||
-            this.activeTask.status === 'blocked'
+            this.activeWorkSession.status === 'paused' ||
+            this.activeWorkSession.status === 'failed' ||
+            this.activeWorkSession.status === 'blocked'
           ) {
-            const latestChk = this.app.checkpoints.getLatest(this.activeTask.id);
+            const latestChk = this.app.checkpoints.getLatest(this.activeWorkSession.id);
             const statusLead = latestChk
-              ? `${this.activeTask.status} · Checkpoint v${latestChk.version} (${latestChk.stage}) → ${latestChk.nextAction}`
-              : `Status: ${this.activeTask.status}`;
-            detail = `${statusLead}\nRun $task resume (or press R in Sidebar/Board) to continue · Ctrl+X returns to main.`;
+              ? `${this.activeWorkSession.status} · Checkpoint v${latestChk.version} (${latestChk.stage}) → ${latestChk.nextAction}`
+              : `Status: ${this.activeWorkSession.status}`;
+            detail = `${statusLead}\nRun $session resume (or press R in Sidebar/Board) to continue · Ctrl+X returns to Main.`;
           } else {
-            detail = 'Press Ctrl+X anytime to return to Main Session.';
+            detail = 'Press Ctrl+X anytime to return to Main session.';
           }
-          const cleanTaskTitle = sanitizeInlineText(this.activeTask.title);
-          const displayTaskTitle =
-            cleanTaskTitle.length > 72
-              ? `${cleanTaskTitle.slice(0, 71).trimEnd()}…`
-              : cleanTaskTitle;
-          const title = `Entered task ${this.activeTask.code}: ${displayTaskTitle}`;
-          const noticeOpts = { dedupKey: 'nav:enter-task', transient: true } as const;
+          const cleanTitle = sanitizeInlineText(this.activeWorkSession.title);
+          const displayTitle =
+            cleanTitle.length > 72 ? `${cleanTitle.slice(0, 71).trimEnd()}…` : cleanTitle;
+          const title = `Entered session ${this.activeWorkSession.code}: ${displayTitle}`;
+          const noticeOpts = { dedupKey: 'nav:enter-session', transient: true } as const;
           if (isLiveStreaming && liveView) {
             this.feed.addNoticeBeforeLiveStream(liveView.stream, 'ok', title, detail, noticeOpts);
           } else {
@@ -6576,45 +6368,24 @@ export class OrcTuiController {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
         }
         void this.refreshWorkspaceAndDiagnostics();
-      } else if (target.kind === 'subtask' && this.activeTask) {
-        const sub = this.app.store.getSubtaskByKey(this.activeTask.id, target.id);
-        if (sub) {
-          const alreadyAttached = this.attachedSubtask?.id === sub.id;
-          this.attachedSubtask = sub;
+      } else if (target.kind === 'task' && this.activeWorkSession) {
+        const task = this.app.store.getSessionTaskByKey(
+          'work_session',
+          this.activeWorkSession.id,
+          target.id,
+        );
+        if (task) {
+          const alreadyAttached = this.attachedTask?.id === task.id;
+          this.attachedTask = task;
           this.loadActiveSessionHistory();
           if (!alreadyAttached) {
             this.feed.addNotice(
               'ok',
-              `Attached to ${this.activeTask.code}/${sub.key} (${sub.title})`,
-              'Messages go directly to this subtask agent. Use $done [summary] or $back.',
-              { dedupKey: 'nav:attach-subtask', transient: true },
+              `Attached to ${this.activeWorkSession.code}/${task.key ?? task.id} (${task.title})`,
+              'Messages go directly to this task worker. Use $done [summary] or $back.',
+              { dedupKey: 'nav:attach-task', transient: true },
             );
           }
-        }
-      } else if (target.kind === 'session') {
-        const prevSessionId = this.activeFeedSessionId;
-        const ses = this.app.chat.getSession(target.id);
-        this.taskReturnMode = undefined;
-        this.attachedSubtask = undefined;
-        this.activeTask = undefined;
-        if (ses.kind === 'orchestrator') {
-          this.orchestratorSession = ses;
-          this.conversationMode = 'orchestrator';
-        } else if (ses.kind === 'sage') {
-          this.sageSession = ses;
-          this.conversationMode = 'sage';
-        } else {
-          this.chatSession = ses;
-          this.conversationMode = 'chat';
-        }
-        this.app.updateUiPreferences({ workMode: this.conversationMode });
-        this.app.notifications.dismissForSession(ses.id);
-        this.loadActiveSessionHistory();
-        if (prevSessionId !== this.activeFeedSessionId) {
-          this.feed.addNotice('ok', `Switched to session ${ses.id} (${ses.title})`, undefined, {
-            dedupKey: 'nav:resume-session',
-            transient: true,
-          });
         }
       }
       this.refreshUi();
@@ -6647,9 +6418,9 @@ export class OrcTuiController {
     const activeInfo = this.resolveActiveBindingInfo();
     const activePreset = this.resolveActivePreset();
     const savedPresets = this.app.agents.listAgentPresets();
-    const targetSubtask =
-      targetSubtaskKey && this.activeTask
-        ? this.app.store.getSubtaskByKey(this.activeTask.id, targetSubtaskKey)
+    const targetTask =
+      targetSubtaskKey && this.activeWorkSession
+        ? this.app.store.getSessionTaskByKey('work_session', this.activeWorkSession.id, targetSubtaskKey)
         : undefined;
     const configuredAcp = settings.acp.agents;
     const discoveredById = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
@@ -6660,14 +6431,14 @@ export class OrcTuiController {
     for (const preset of savedPresets) {
       const isMatched = targetSubtaskKey
         ? Boolean(
-            targetSubtask?.binding &&
+            targetTask?.binding &&
               doesBindingMatchPreset(preset, {
-                harnessKind: targetSubtask.binding.harnessKind,
-                ...(targetSubtask.binding.providerId ? { providerId: targetSubtask.binding.providerId } : {}),
-                ...(targetSubtask.binding.acpAgentId ? { acpAgentId: targetSubtask.binding.acpAgentId } : {}),
-                ...(targetSubtask.binding.model ? { model: targetSubtask.binding.model } : {}),
-                ...(targetSubtask.binding.reasoningEffort
-                  ? { reasoningEffort: targetSubtask.binding.reasoningEffort }
+                harnessKind: targetTask.binding.harnessKind,
+                ...(targetTask.binding.providerId ? { providerId: targetTask.binding.providerId } : {}),
+                ...(targetTask.binding.acpAgentId ? { acpAgentId: targetTask.binding.acpAgentId } : {}),
+                ...(targetTask.binding.model ? { model: targetTask.binding.model } : {}),
+                ...(targetTask.binding.reasoningEffort
+                  ? { reasoningEffort: targetTask.binding.reasoningEffort }
                   : {}),
               }),
           )
@@ -6828,15 +6599,15 @@ export class OrcTuiController {
         if (!preset) {
           throw new Error(`Agent preset '${presetId}' not found.`);
         }
-        if (targetSubtaskKey && this.activeTask) {
-          const updated = this.app.orchestrator.assignSubtask(
-            this.activeTask.id,
+        if (targetSubtaskKey && this.activeWorkSession) {
+          const updated = this.app.sessionTasks.assignTaskWorker(
+            this.activeWorkSession.id,
             targetSubtaskKey,
             toAgentPresetBinding(preset),
           );
           this.feed.addNotice(
             'ok',
-            `Assigned ${updated.key} → preset:${preset.id} (${formatBinding(updated.binding)})`,
+            `Assigned ${updated.key ?? updated.id} → preset:${preset.id} (${formatBinding(updated.binding)})`,
           );
           this.refreshUi();
           return;
@@ -6845,10 +6616,17 @@ export class OrcTuiController {
         return;
       }
 
-      if (targetSubtaskKey && this.activeTask) {
+      if (targetSubtaskKey && this.activeWorkSession) {
         if (value === 'inherit') {
-          const updated = this.app.orchestrator.assignSubtask(this.activeTask.id, targetSubtaskKey, null);
-          this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
+          const updated = this.app.sessionTasks.assignTaskWorker(
+            this.activeWorkSession.id,
+            targetSubtaskKey,
+            null,
+          );
+          this.feed.addNotice(
+            'ok',
+            `Assigned ${updated.key ?? updated.id} → ${formatBinding(updated.binding)}`,
+          );
           this.refreshUi();
           return;
         }
@@ -6874,8 +6652,15 @@ export class OrcTuiController {
           const id = value.slice(4);
           binding = { harnessKind: 'acp', acpAgentId: id };
         }
-        const updated = this.app.orchestrator.assignSubtask(this.activeTask.id, targetSubtaskKey, binding);
-        this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
+        const updated = this.app.sessionTasks.assignTaskWorker(
+          this.activeWorkSession.id,
+          targetSubtaskKey,
+          binding,
+        );
+        this.feed.addNotice(
+          'ok',
+          `Assigned ${updated.key ?? updated.id} → ${formatBinding(updated.binding)}`,
+        );
         this.refreshUi();
         return;
       }
@@ -7458,28 +7243,31 @@ export class OrcTuiController {
         }
         try {
           const parsed = parseBindingSpec(picked.value, { permissionMode: this.permissionMode });
-          const targetSubtask =
-            targetSubtaskKey && this.activeTask
-              ? this.app.store.getSubtaskByKey(this.activeTask.id, targetSubtaskKey)
+          const targetTask =
+            targetSubtaskKey && this.activeWorkSession
+              ? this.app.store.getSessionTaskByKey('work_session', this.activeWorkSession.id, targetSubtaskKey)
               : undefined;
           const keptEffort: ReasoningEffort =
-            targetSubtaskKey && targetSubtask?.binding?.reasoningEffort
-              ? targetSubtask.binding.reasoningEffort
+            targetSubtaskKey && targetTask?.binding?.reasoningEffort
+              ? targetTask.binding.reasoningEffort
               : this.reasoningEffort;
 
           const applyModelAndEffort = (chosenEffort: ReasoningEffort | undefined): void => {
             try {
-              if (targetSubtaskKey && this.activeTask) {
+              if (targetSubtaskKey && this.activeWorkSession) {
                 const subBinding: AgentBinding = {
                   ...stripBindingPermission(parsed),
                   ...(chosenEffort ? { reasoningEffort: chosenEffort } : {}),
                 };
-                const updated = this.app.orchestrator.assignSubtask(
-                  this.activeTask.id,
+                const updated = this.app.sessionTasks.assignTaskWorker(
+                  this.activeWorkSession.id,
                   targetSubtaskKey,
                   subBinding,
                 );
-                this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
+                this.feed.addNotice(
+                  'ok',
+                  `Assigned ${updated.key ?? updated.id} → ${formatBinding(updated.binding)}`,
+                );
               } else {
                 const finalEffort = chosenEffort ?? keptEffort;
                 if (chosenEffort) {
@@ -8232,31 +8020,37 @@ export class OrcTuiController {
   }
 
   private openPlanViewer(): void {
-    if (!this.activeTask) {
-      this.feed.addNotice('warn', 'No active task selected. Use Ctrl+B Board or $task use <code>.');
+    if (!this.activeWorkSession) {
+      this.feed.addNotice(
+        'warn',
+        'No active work session selected. Use Ctrl+B Board or $session use <code>.',
+      );
       this.refreshUi();
       return;
     }
-    const plan = this.app.planner.getActivePlan(this.activeTask.id);
+    const plan = this.app.workSessions.getActivePlan(this.activeWorkSession.id);
     if (!plan) {
-      this.feed.addNotice('warn', `Task ${this.activeTask.code} has no plan yet. Run $plan first.`);
+      this.feed.addNotice(
+        'warn',
+        `Session ${this.activeWorkSession.code} has no plan yet. Run $plan first.`,
+      );
       this.refreshUi();
       return;
     }
 
     const viewer = new PlanViewerComponent(
-      this.activeTask,
+      this.activeWorkSession,
       plan,
       (action) => {
         this.closeOverlay();
-        if (action === 'approve' && this.activeTask) {
+        if (action === 'approve' && this.activeWorkSession) {
           try {
-            const res = this.app.planner.approvePlan(this.activeTask.id);
-            this.activeTask = res.task;
+            const res = this.app.workSessions.approvePlan(this.activeWorkSession.id);
+            this.activeWorkSession = res.session;
             this.feed.addNotice(
               'ok',
-              `Approved Plan v${res.plan.version} for ${this.activeTask.code}`,
-              'Next: run $split to decompose into heterogeneous subtasks.',
+              `Approved Plan v${res.plan.version} for ${this.activeWorkSession.code}`,
+              'Next: run $split to decompose into heterogeneous session tasks.',
             );
           } catch (err) {
             this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -8272,29 +8066,32 @@ export class OrcTuiController {
     this.openOverlay(viewer, '90%');
   }
 
-  private openSubtaskPicker(
+  private openSessionTaskPicker(
     title: string,
-    onPick: (subtaskKey: string) => void,
+    onPick: (taskKey: string) => void,
   ): void {
-    if (!this.activeTask) {
-      this.feed.addNotice('warn', 'Select a task first ($task or Ctrl+B Board).');
+    if (!this.activeWorkSession) {
+      this.feed.addNotice('warn', 'Select a work session first ($session or Ctrl+B Board).');
       this.refreshUi();
       return;
     }
-    const subtasks = this.app.orchestrator.listSubtasks(this.activeTask.id);
-    if (subtasks.length === 0) {
-      this.feed.addNotice('warn', 'No subtasks yet — run $split after approving the plan.');
+    const tasks = this.app.sessionTasks.listTasks(this.activeWorkSession.id);
+    if (tasks.length === 0) {
+      this.feed.addNotice('warn', 'No tasks yet — run $task add <title> or $split.');
       this.refreshUi();
       return;
     }
-    const items: PickerItem<string>[] = subtasks.map((s) => ({
-      id: s.key,
-      group: s.status.toUpperCase(),
-      label: `${s.key} ${s.title}`,
-      description: formatBinding(s.binding),
-      ...(s.dependsOn.length > 0 ? { badge: `←${s.dependsOn.join(',')}` } : {}),
-      value: s.key,
-    }));
+    const items: PickerItem<string>[] = tasks.map((task) => {
+      const key = task.key ?? task.id;
+      return {
+        id: key,
+        group: task.status.toUpperCase(),
+        label: `${key} ${task.title}`,
+        description: formatBinding(task.binding),
+        ...(task.dependsOn.length > 0 ? { badge: `←${task.dependsOn.join(',')}` } : {}),
+        value: key,
+      };
+    });
     const modal = new FuzzyPickerModal(
       title,
       items,
@@ -8304,7 +8101,7 @@ export class OrcTuiController {
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      this.activeTask.code,
+      this.activeWorkSession.code,
     );
     this.openOverlay(modal, '80%');
   }
@@ -8340,8 +8137,8 @@ export class OrcTuiController {
           };
           feedItem.tools.push(toolEntry);
           if (subtaskKey) {
-            this.activeToolBySubtaskKey.set(subtaskKey, event.toolName);
-            this.missionStrip.update(this.buildMissionStripState());
+            this.activeToolByTaskKey.set(subtaskKey, event.toolName);
+            this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
           }
           break;
         }
@@ -8370,8 +8167,8 @@ export class OrcTuiController {
             existing.durationMs = Date.now() - existing.startedAt;
           }
           if (subtaskKey) {
-            this.activeToolBySubtaskKey.delete(subtaskKey);
-            this.missionStrip.update(this.buildMissionStripState());
+            this.activeToolByTaskKey.delete(subtaskKey);
+            this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
           }
           break;
         }
@@ -8442,7 +8239,10 @@ export class OrcTuiController {
     if (!trimmed) return;
     this.workspaceLayout.scrollToBottom();
 
-    if (this.busy) {
+    if (
+      this.busy ||
+      (!this.activeWorkSession && !this.attachedTask && this.app.mainRunner.isRunning(this.domain.id))
+    ) {
       await this.handleBusySubmission(trimmed, options);
       return;
     }
@@ -8460,18 +8260,9 @@ export class OrcTuiController {
         this.refreshUi();
         return;
       }
-      if (inject && !this.activeTask && !this.attachedSubtask && this.isCurrentSessionRunning()) {
-        const targetSessionId = this.currentSessionId();
-        this.app.sessionRunner.dispatchTurn({
-          sessionId: targetSessionId,
-          input: trimmed,
-          displayInput: trimmed,
-          prepareTurn: async () => {
-            await this.runLocalShellCommand(command, true);
-            return { skip: true };
-          },
-        });
-        this.refreshUi();
+      if (inject && !this.activeWorkSession && !this.attachedTask && this.isCurrentSessionRunning()) {
+        this.queuedInputs.push(trimmed);
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
         return;
       }
       await this.runLocalShellCommand(command, inject);
@@ -8480,7 +8271,7 @@ export class OrcTuiController {
 
     // Built-in commands (`$cmd ...`)
     if (trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
-      const runningBefore = !this.activeTask && !this.attachedSubtask && this.isCurrentSessionRunning();
+      const runningBefore = !this.activeWorkSession && !this.attachedTask && this.isCurrentSessionRunning();
       const firstTok = trimmed.slice(1).split(/\s+/u)[0]?.toLowerCase() ?? '';
       const affectsNextTurn = new Set([
         'permission',
@@ -8491,23 +8282,26 @@ export class OrcTuiController {
         'agent',
         'preset',
         'context',
+        'main',
       ]).has(firstTok);
       const beforeNoticeCount = this.feed.getItems().length;
       await this.handleSlashCommand(trimmed);
       if (runningBefore && affectsNextTurn && !this.closed && this.isCurrentSessionRunning()) {
         this.feed.annotateOkNoticesFrom(beforeNoticeCount, ' (takes effect next turn)');
-        this.refreshUi();
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       }
       return;
     }
 
-    // Direct specialist / Council invocations (`@council`, `@explorer`, `@oracle`, `@designer`, `@fixer`, `@orchestrator`)
+    // Direct specialist / Council invocations
     const roleInvocation = parseRoleInvocation(trimmed);
     if (roleInvocation) {
       if (roleInvocation.roleId === 'orchestrator') {
-        this.switchWorkMode('orchestrator');
+        this.setDefaultSessionStyle('orchestrator');
         if (roleInvocation.prompt) {
-          await this.handleOrchestratorPrompt(roleInvocation.prompt);
+          await this.dispatchWorkSessionInBackground(roleInvocation.prompt, {
+            style: 'orchestrator',
+          });
         }
         return;
       }
@@ -8538,61 +8332,29 @@ export class OrcTuiController {
       return;
     }
 
-    if (this.isTaskDeckMode() && !this.attachedSubtask) {
-      await this.handleOrchestratorPrompt(trimmed);
-      return;
-    }
-
-    await this.sendChatTurn(trimmed);
-  }
-
-  private async handleOrchestratorPrompt(userInput: string): Promise<void> {
-    // When focused inside a specific Task, run follow-up turns asynchronously on that task's
-    // isolated session so the user can watch live output OR switch to other tasks freely.
-    if (this.activeTask) {
-      await this.dispatchTaskInBackground(userInput, {
-        taskRef: this.activeTask.id,
+    if (this.activeWorkSession && !this.attachedTask) {
+      await this.dispatchWorkSessionInBackground(trimmed, {
+        sessionRef: this.activeWorkSession.id,
         autoCreated: false,
       });
       return;
     }
 
-    // Sage mode is agent-driven directly inside concurrent Sage sessions — never hijack
-    // prompts via regex into background Tasks.
-    // Orchestrator mode only auto-dispatches via regex when explicitly opted in (`$task auto on`).
-    if (this.conversationMode === 'orchestrator') {
-      const autoTrackEnabled = this.app.getUiPreferences().autoTrackOrchestratorTasks;
-      if (autoTrackEnabled && this.permissionMode !== 'readonly') {
-        const pendingTaskCodes = this.app.handoffs
-          .listPending(this.domain.slug)
-          .map((h) => h.taskCode);
-        const assessment = assessOrchestratorInput(userInput, { pendingTaskCodes });
-        if (assessment.shouldDispatchBackground) {
-          await this.dispatchTaskInBackground(userInput, {
-            assessment,
-            autoCreated: true,
-          });
-          return;
-        }
-      }
-    }
-
-    await this.sendChatTurn(userInput);
+    await this.sendMainTurn(trimmed);
   }
 
-  private async dispatchTaskInBackground(
+  private async dispatchWorkSessionInBackground(
     userInput: string,
     opts: {
-      readonly taskRef?: string;
+      readonly sessionRef?: string;
       readonly cwd?: string;
       readonly useWorktree?: boolean;
+      readonly requireWorktree?: boolean;
       readonly baseRef?: string;
       readonly title?: string;
-      readonly problem?: string;
-      readonly preset?: TaskPreset;
-      readonly workflow?: TaskWorkflow;
-      readonly tier?: ReturnType<typeof parseTaskTierStrict>;
-      readonly assessment?: TaskIntakeAssessment;
+      readonly goal?: string;
+      readonly preset?: WorkSessionPreset;
+      readonly style?: SessionStyle;
       readonly autoCreated?: boolean;
       readonly skipMainUserMessage?: boolean;
       readonly commandText?: string;
@@ -8603,13 +8365,7 @@ export class OrcTuiController {
       };
     } = {},
   ): Promise<void> {
-    const deckWorkspaceCwd =
-      this.conversationMode === 'sage'
-        ? this.sageSession.cwd
-        : this.conversationMode === 'orchestrator'
-          ? this.orchestratorSession.cwd
-          : this.chatSession.cwd;
-    const effectiveCwd = opts.cwd ?? (opts.taskRef ? this.currentCwd() : deckWorkspaceCwd);
+    const effectiveCwd = opts.cwd ?? (opts.sessionRef ? this.currentCwd() : this.mainSession.cwd);
     const atRes = await this.app.workspace.resolveAtReferences(effectiveCwd, userInput);
     for (const w of atRes.warnings) {
       this.feed.addNotice('warn', w);
@@ -8631,7 +8387,8 @@ export class OrcTuiController {
       new Set(knownSkills.map((s) => s.name)),
     );
     const attachedFiles = atRes.references.map((r) => r.relPath);
-    const agentLabel = this.resolveActiveAgentLabel();
+    const activeInfo = this.resolveActiveBindingInfo();
+    const ipc = activeInfo.harnessKind === 'acp' ? await this.ensureIpcServer().catch(() => undefined) : this.ipcServer;
     const processControl = this.buildProcessControlPort();
 
     const dispChoiceLabel =
@@ -8639,90 +8396,75 @@ export class OrcTuiController {
         ? `[${opts.disposition.actionId}] ${opts.disposition.actionLabel}`
         : opts.disposition?.actionLabel;
 
-    // Record disposition notice in the target task window BEFORE dispatchTaskTurn runs so it
-    // lands strictly ahead of the newly persisted follow-up user message in chronological order.
-    const existingTarget = opts.taskRef ? this.app.store.getTaskByRef(opts.taskRef) : undefined;
+    const existingTarget = opts.sessionRef
+      ? this.app.store.getWorkSessionByRef(opts.sessionRef)
+      : undefined;
     if (opts.disposition && existingTarget) {
-      const taskDispTitle = dispChoiceLabel
+      const dispTitle = dispChoiceLabel
         ? `已选择处置 ${dispChoiceLabel} → ${existingTarget.code}: ${existingTarget.title}`
         : `已发送处置回复 → ${existingTarget.code}: ${existingTarget.title}`;
       this.appendToSessionFeed(
-        existingTarget.orchestratorSessionId,
+        existingTarget.transcriptSessionId,
         (feed) => {
-          feed.addNotice('ok', taskDispTitle);
+          feed.addNotice('ok', dispTitle);
         },
         {
           trackMode: 'task',
           historyLabel: existingTarget.code,
-          excludeTaskCode: existingTarget.code,
+          excludeSessionCode: existingTarget.code,
         },
       );
     }
 
-    // Capture task identity lazily via closure once created so approval prompts carry [P-x]
-    let resolvedTaskMeta: ApprovalSourceMeta = {};
-    const onAskPermission: InteractivePermissionPrompt = (req, kind) =>
-      this.createPermissionPrompt(resolvedTaskMeta)(req, kind);
-
-    const effectiveWorkflow: TaskWorkflow | undefined =
-      opts.workflow ??
-      (!opts.taskRef && !opts.preset && this.conversationMode === 'sage' ? 'sage' : undefined);
-    const originSessionId =
-      this.conversationMode === 'sage' ? this.sageSession.id : this.orchestratorSession.id;
-
-    const handle = this.app.backgroundTasks.dispatchTaskTurn({
-      ...(opts.taskRef ? { taskRef: opts.taskRef } : {}),
+    const handle = this.app.workSessionRunner.dispatchTurn({
+      ...(opts.sessionRef ? { sessionRef: opts.sessionRef } : {}),
       domainSlug: this.domain.slug,
-      ...(opts.title ? { title: opts.title } : opts.assessment ? { title: opts.assessment.suggestedTitle } : {}),
-      ...(opts.problem ? { problem: opts.problem } : { problem: userInput }),
+      ...(opts.title ? { title: opts.title } : {}),
+      ...(opts.goal ? { goal: opts.goal } : { goal: userInput }),
       cwd: effectiveCwd,
       ...(opts.useWorktree !== undefined ? { useWorktree: opts.useWorktree } : {}),
+      ...(opts.requireWorktree !== undefined ? { requireWorktree: opts.requireWorktree } : {}),
       ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
       ...(opts.preset ? { preset: opts.preset } : {}),
-      ...(effectiveWorkflow ? { workflow: effectiveWorkflow } : {}),
-      ...(opts.tier
-        ? { tier: opts.tier }
-        : !opts.preset && opts.assessment
-          ? { tier: opts.assessment.recommendedTier, policy: opts.assessment.recommendedPolicy }
-          : {}),
+      style: opts.style ?? this.defaultSessionStyle,
       autoCreated: opts.autoCreated ?? false,
-      ...(opts.assessment && !effectiveWorkflow ? { routeReason: opts.assessment.routeReason } : {}),
-      originSessionId,
+      originSessionId: this.mainSession.id,
       input: finalInput,
       displayInput: userInput,
       attachedFiles,
       activatedSkills: mentionedSkills,
       ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
-      agentLabel,
+      agentLabel: activeInfo.label,
       permissionMode: this.permissionMode,
       reasoningEffort: this.reasoningEffort,
       outputMode: this.outputMode,
       injectWorkspaceContext: this.injectWorkspaceContext,
       processControl,
-      mcpProvider: this.buildTaskMcpProvider(),
-      onAskPermission,
+      buildMcpBridge: this.buildWorkSessionMcpBridgeSync(ipc),
+      onAskPermission: (ws) =>
+        this.createPermissionPrompt({
+          workSessionId: ws.id,
+          sessionCode: ws.code,
+          sessionTitle: ws.title,
+        }),
     });
 
-    resolvedTaskMeta = {
-      taskId: handle.task.id,
-      taskCode: handle.task.code,
-      taskTitle: handle.task.title,
-    };
-
     const mainId = this.mainSessionId();
-    const viewingTargetTask = Boolean(this.activeTask && this.activeTask.id === handle.task.id);
-    const cleanHandleTitle = sanitizeInlineText(handle.task.title);
-    if (viewingTargetTask) {
-      this.activeTask = handle.task;
-      this.feed.pruneNoticesByDedupKey('nav:enter-task');
-      if (handle.queuedFollowUp) {
+    const viewingTargetSession = Boolean(
+      this.activeWorkSession && this.activeWorkSession.id === handle.session.id,
+    );
+    const cleanHandleTitle = sanitizeInlineText(handle.session.title);
+    if (viewingTargetSession) {
+      this.activeWorkSession = handle.session;
+      this.feed.pruneNoticesByDedupKey('nav:enter-session');
+      if (handle.queued) {
         this.feed.addNotice(
           'info',
-          `Queued follow-up #${handle.queuePosition} for ${handle.task.code}`,
-          'Will run automatically once the current background turn finishes (Ctrl+R to switch tasks).',
+          `Queued follow-up for ${handle.session.code}`,
+          'Will run automatically once the current background turn finishes (Ctrl+R to switch sessions).',
         );
       } else {
-        const liveView = this.app.backgroundTasks.getLiveView(handle.task.id);
+        const liveView = this.app.workSessionRunner.getLiveView(handle.session.id);
         if (liveView) {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode(), {
             forceUserMessage: true,
@@ -8731,70 +8473,69 @@ export class OrcTuiController {
       }
       this.workspaceLayout.scrollToBottom();
 
-      // Mirror disposition choice to Main Session so returning via Ctrl+X shows what was selected
       if (opts.disposition && mainId !== this.activeFeedSessionId) {
         const mainDispTitle = dispChoiceLabel
-          ? `已选择处置 ${dispChoiceLabel} → ${handle.task.code}: ${cleanHandleTitle}`
-          : `已发送处置回复 → ${handle.task.code}: ${cleanHandleTitle}`;
+          ? `已选择处置 ${dispChoiceLabel} → ${handle.session.code}: ${cleanHandleTitle}`
+          : `已发送处置回复 → ${handle.session.code}: ${cleanHandleTitle}`;
         this.appendToSessionFeed(mainId, (feed, trackMode) => {
           feed.addUserMessage(
             userInput,
             trackMode,
             attachedFiles,
             mentionedSkills,
-            [{ code: handle.task.code, title: cleanHandleTitle }],
+            [{ code: handle.session.code, title: cleanHandleTitle }],
             { foreignTaskDispatch: true },
           );
           feed.addNotice(
             'ok',
             mainDispTitle,
-            handle.queuedFollowUp
-              ? `Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`
+            handle.queued
+              ? `Queued follow-up for ${handle.session.code}.`
               : 'Running in background — press Ctrl+R to view live output.',
           );
         });
       }
     } else {
-      const viewingOtherTask = Boolean(this.activeTask);
-      const presetBadge = formatTaskPresetBadge(handle.task.policy, handle.task.status);
-      const badgeStr = presetBadge ? `${presetBadge} · ${handle.task.tier}` : handle.task.tier;
+      const viewingOtherSession = Boolean(this.activeWorkSession);
+      const presetBadge = formatWorkSessionPresetBadge(
+        handle.session.policy,
+        handle.session.status,
+      );
+      const badgeStr = presetBadge
+        ? `${presetBadge} · ${handle.session.policy.style}`
+        : handle.session.policy.style;
       const noticeTone: NoticeFeedItem['tone'] = opts.disposition ? 'ok' : 'info';
       const label = opts.disposition
         ? dispChoiceLabel
-          ? `已选择处置 ${dispChoiceLabel} → ${handle.task.code}: ${cleanHandleTitle}`
-          : `已发送处置回复 → ${handle.task.code}: ${cleanHandleTitle}`
-        : handle.task.autoCreated
-          ? `Auto-tracked task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)} · background): ${cleanHandleTitle}`
-          : opts.preset
-            ? `Dispatched $${opts.preset} task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${cleanHandleTitle}`
-            : `Dispatched background task ${handle.task.code} [${badgeStr}] (${formatTaskPolicyCompact(handle.task.policy)}): ${cleanHandleTitle}`;
+          ? `已选择处置 ${dispChoiceLabel} → ${handle.session.code}: ${cleanHandleTitle}`
+          : `已发送处置回复 → ${handle.session.code}: ${cleanHandleTitle}`
+        : opts.preset
+          ? `Dispatched $${opts.preset} session ${handle.session.code} [${badgeStr}] (${formatWorkSessionPolicyCompact(handle.session.policy)}): ${cleanHandleTitle}`
+          : `Dispatched background session ${handle.session.code} [${badgeStr}] (${formatWorkSessionPolicyCompact(handle.session.policy)}): ${cleanHandleTitle}`;
       const mainBodyParts = [
         ...(opts.disposition && this.isBusy() ? [`回复内容：${userInput}`] : []),
-        ...(handle.task.routeReason && !opts.disposition ? [handle.task.routeReason] : []),
-        ...(handle.queuedFollowUp
-          ? [`Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`]
-          : ['Running in background — main window stays ready; press Ctrl+R to view live output.']),
+        ...(handle.session.routeReason && !opts.disposition ? [handle.session.routeReason] : []),
+        ...(handle.queued
+          ? [`Queued follow-up for ${handle.session.code}.`]
+          : ['Running in background — Main stays ready; press Ctrl+R to view live output.']),
       ];
 
-      if (viewingOtherTask) {
-        // Inside another task window (e.g. viewing P-28 while launching P-30 via $ship/$task bg):
-        // keep the current task's transcript clean with a transient receipt notice only, and mirror
-        // the persistent dispatch entry to Main Session.
+      if (viewingOtherSession) {
         const rawCmd = opts.commandText ? sanitizeInlineText(opts.commandText) : undefined;
-        const taskWindowBodyParts = [
+        const sessionWindowBodyParts = [
           ...(opts.disposition
             ? [`回复内容：${userInput}`]
             : rawCmd
               ? [`Command: ${rawCmd.length > 100 ? `${rawCmd.slice(0, 99).trimEnd()}…` : rawCmd}`]
               : []),
-          ...(handle.task.routeReason && !opts.disposition ? [handle.task.routeReason] : []),
-          ...(handle.queuedFollowUp
-            ? [`Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`]
+          ...(handle.session.routeReason && !opts.disposition ? [handle.session.routeReason] : []),
+          ...(handle.queued
+            ? [`Queued follow-up for ${handle.session.code}.`]
             : [
-                `Running in background — staying in ${this.activeTask!.code}; press Ctrl+R to switch tasks.`,
+                `Running in background — staying in ${this.activeWorkSession!.code}; press Ctrl+R to switch sessions.`,
               ]),
         ];
-        this.feed.addNotice(noticeTone, label, taskWindowBodyParts.join('\n'), {
+        this.feed.addNotice(noticeTone, label, sessionWindowBodyParts.join('\n'), {
           transient: true,
         });
         this.workspaceLayout.scrollToBottom();
@@ -8806,15 +8547,15 @@ export class OrcTuiController {
               trackMode,
               attachedFiles,
               mentionedSkills,
-              [{ code: handle.task.code, title: cleanHandleTitle }],
+              [{ code: handle.session.code, title: cleanHandleTitle }],
               { foreignTaskDispatch: true },
             );
             feed.addNotice(
               noticeTone,
               label,
               opts.disposition
-                ? handle.queuedFollowUp
-                  ? `Queued follow-up #${handle.queuePosition} for ${handle.task.code}.`
+                ? handle.queued
+                  ? `Queued follow-up for ${handle.session.code}.`
                   : 'Running in background — press Ctrl+R to view live output.'
                 : mainBodyParts.join('\n'),
             );
@@ -8827,7 +8568,7 @@ export class OrcTuiController {
             this.currentTrackMode(),
             attachedFiles,
             mentionedSkills,
-            [{ code: handle.task.code, title: cleanHandleTitle }],
+            [{ code: handle.session.code, title: cleanHandleTitle }],
             { foreignTaskDispatch: true },
           );
         }
@@ -8853,8 +8594,8 @@ export class OrcTuiController {
       acpCommandNames,
       configuredAcpIds,
       presetIds,
-      hasActiveTask: Boolean(this.activeTask),
-      ...(this.activeTask ? { activeTaskCode: this.activeTask.code } : {}),
+      hasActiveWorkSession: Boolean(this.activeWorkSession),
+      ...(this.activeWorkSession ? { activeSessionCode: this.activeWorkSession.code } : {}),
     });
 
     if (!options?.fromQueue) {
@@ -8863,7 +8604,7 @@ export class OrcTuiController {
 
     if (decision.kind === 'queue') {
       this.queuedInputs.push(trimmed);
-      this.refreshUi();
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       return;
     }
 
@@ -8873,31 +8614,36 @@ export class OrcTuiController {
         `Unknown command '${COMMAND_INVOKE_PREFIX}${decision.command}'`,
         'Type $ for commands, / for skills, or $help for full reference.',
       );
-      this.refreshUi();
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       return;
     }
 
     if (decision.kind === 'blocked') {
       this.feed.addNotice('warn', `Cannot run '${decision.command}' while busy`, decision.reason);
-      this.refreshUi();
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       return;
     }
 
-    // Immediate non-blocking command
     if (trimmed.startsWith('!')) {
-      this.feed.addNotice(
-        'warn',
-        'Usage: !<command> (run locally) or !!<command> (run & attach output to next turn)',
-      );
-      this.refreshUi();
+      const inject = trimmed.startsWith('!!');
+      const command = (inject ? trimmed.slice(2) : trimmed.slice(1)).trim();
+      if (!command) {
+        this.feed.addNotice(
+          'warn',
+          'Usage: !<command> (run locally) or !!<command> (run & attach output to next turn)',
+        );
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        return;
+      }
+      await this.runLocalShellCommand(command, inject);
       return;
     }
 
     const beforeNoticeCount = this.feed.getItems().length;
     await this.handleSlashCommand(trimmed);
-    if (decision.affectsNextTurn && this.busy && !this.closed) {
+    if (decision.affectsNextTurn && (this.busy || this.isMainRunning()) && !this.closed) {
       this.feed.annotateOkNoticesFrom(beforeNoticeCount, ' (takes effect next turn)');
-      this.refreshUi();
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
     }
   }
 
@@ -8926,8 +8672,8 @@ export class OrcTuiController {
         new Set(knownSkills.map((s) => s.name)),
       );
 
-      const taskRefs = this.resolveReferencedTaskRefs(displayInput, {
-        ...(this.activeTask ? { excludeCode: this.activeTask.code } : {}),
+      const taskRefs = this.resolveReferencedSessionRefs(displayInput, {
+        ...(this.activeWorkSession ? { excludeCode: this.activeWorkSession.code } : {}),
       });
       this.feed.addUserMessage(
         displayInput,
@@ -8942,19 +8688,19 @@ export class OrcTuiController {
       const onEvent = this.attachStreamToFeedItem(feedItem);
       const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
-      const activeTaskIdForSpecialist = this.activeTask?.id;
+      const activeWsIdForSpecialist = this.activeWorkSession?.id;
       const res = await this.app.delegations.runSpecialist(roleId, prompt, {
         domainSlug: this.domain.slug,
         cwd: this.currentCwd(),
         parentSessionId: this.currentSessionId(),
         persistToSessionId: this.currentSessionId(),
         displayInput,
-        ...(activeTaskIdForSpecialist
+        ...(activeWsIdForSpecialist
           ? {
-              taskId: activeTaskIdForSpecialist,
-              isWorkspaceReadOnly: () => this.isTaskWriteGatedById(activeTaskIdForSpecialist),
+              workSessionId: activeWsIdForSpecialist,
+              isWorkspaceReadOnly: () => this.isWorkSessionWriteGatedById(activeWsIdForSpecialist),
             }
-          : {}),
+          : { isWorkspaceReadOnly: () => true }),
         mode: 'direct',
         permissionMode: this.permissionMode,
         reasoningEffort: this.reasoningEffort,
@@ -9014,8 +8760,8 @@ export class OrcTuiController {
 
     try {
       const atRes = await this.app.workspace.resolveAtReferences(this.currentCwd(), prompt);
-      const taskRefs = this.resolveReferencedTaskRefs(displayInput, {
-        ...(this.activeTask ? { excludeCode: this.activeTask.code } : {}),
+      const taskRefs = this.resolveReferencedSessionRefs(displayInput, {
+        ...(this.activeWorkSession ? { excludeCode: this.activeWorkSession.code } : {}),
       });
       this.feed.addUserMessage(
         displayInput,
@@ -9034,7 +8780,7 @@ export class OrcTuiController {
         parentSessionId: this.currentSessionId(),
         persistToSessionId: this.currentSessionId(),
         displayInput,
-        ...(this.activeTask ? { taskId: this.activeTask.id } : {}),
+        ...(this.activeWorkSession ? { workSessionId: this.activeWorkSession.id } : {}),
         ...(preset ? { preset } : {}),
         reasoningEffort: this.reasoningEffort,
         outputMode: this.outputMode,
@@ -9567,9 +9313,9 @@ export class OrcTuiController {
       cwd: this.currentCwd(),
       domainSlug: this.domain.slug,
     });
-    await this.sendChatTurn(wrappedInput, {
+    await this.sendMainTurn(wrappedInput, {
       displayInput: `$orc ${parsed.prompt}`,
-      disableAutoTaskCreate: true,
+      disableAutoOffload: true,
     });
   }
 
@@ -9744,7 +9490,7 @@ export class OrcTuiController {
     }
   }
 
-  private async sendChatTurn(
+  private async sendMainTurn(
     userInput: string,
     turnOptions?: {
       readonly displayInput?: string;
@@ -9753,14 +9499,14 @@ export class OrcTuiController {
       readonly skillScanText?: string;
       readonly skipSkillDetection?: boolean;
       readonly autoSummary?: boolean;
-      readonly disableAutoTaskCreate?: boolean;
+      readonly disableAutoOffload?: boolean;
       readonly systemPromptOverride?: string;
     },
   ): Promise<void> {
     const shownInput = turnOptions?.displayInput ?? userInput;
 
-    // Direct subtask takeover stays synchronous on the subtask session
-    if (this.attachedSubtask && this.activeTask) {
+    // Direct task-worker takeover stays synchronous on the task worker session
+    if (this.attachedTask && this.activeWorkSession) {
       const ac = new AbortController();
       this.activeAbort = ac;
       const startedAt = Date.now();
@@ -9790,13 +9536,12 @@ export class OrcTuiController {
         const mentionedSkills =
           skillText.length === 0
             ? []
-            : extractSkillMentionNames(
-                skillText,
-                new Set(knownSkills.map((s) => s.name)),
-              );
+            : extractSkillMentionNames(skillText, new Set(knownSkills.map((s) => s.name)));
         const taskRefs =
           turnOptions?.taskRefs ??
-          this.resolveReferencedTaskRefs(shownInput, { excludeCode: this.activeTask.code });
+          this.resolveReferencedSessionRefs(shownInput, {
+            excludeCode: this.activeWorkSession.code,
+          });
 
         this.feed.addUserMessage(
           shownInput,
@@ -9806,32 +9551,24 @@ export class OrcTuiController {
           taskRefs,
         );
         feedItem = this.feed.startAssistantMessage(this.resolveActiveAgentLabel());
-        const onEvent = this.attachStreamToFeedItem(feedItem, this.attachedSubtask.key);
+        const taskKey = this.attachedTask.key ?? this.attachedTask.id;
+        const onEvent = this.attachStreamToFeedItem(feedItem, taskKey);
         const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
-        const result = await this.app.orchestrator.chatWithSubtask(
-          this.activeTask.id,
-          this.attachedSubtask.key,
+        const result = await this.app.sessionTasks.chatWithTaskWorker(
+          this.activeWorkSession.id,
+          taskKey,
           finalInput,
           {
-            displayInput: shownInput,
-            ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
             permissionMode: this.permissionMode,
             reasoningEffort: this.reasoningEffort,
-            outputMode: this.outputMode,
-            injectWorkspaceContext: this.injectWorkspaceContext,
             signal: ac.signal,
             onEvent,
             onAskPermission,
           },
         );
-        feedItem.agentLabel = `${result.agentRef}${result.model ? `@${result.model}` : ''}`;
         if (!feedItem.text && result.reply.content) feedItem.text = result.reply.content;
         if (!feedItem.thinking && result.reply.thinking) feedItem.thinking = result.reply.thinking;
-        const totalTok =
-          result.usage.totalTokens ??
-          ((result.usage.inputTokens ?? 0) + (result.usage.outputTokens ?? 0));
-        if (totalTok > 0) feedItem.tokens = totalTok;
         feedItem.durationMs = Date.now() - startedAt;
         feedItem.warnings.push(...result.warnings);
         feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
@@ -9860,215 +9597,196 @@ export class OrcTuiController {
       return;
     }
 
-    // Non-blocking multi-session path: routes Chat / Orchestrator / Sage sessions through
-    // SessionRunnerService so users can switch sessions/modes freely and run sessions concurrently.
-    const targetSessionId = this.currentSessionId();
-    const targetSession = this.app.store.getSession(targetSessionId) ?? this.currentSession();
-    const targetCwd = this.currentCwd();
-    const targetAgentMode = this.currentAgentMode();
-    const targetTrackMode = this.currentTrackMode();
-    const targetActiveTask = this.activeTask;
+    // Single-active Main path routed through MainSessionRunner (workspace readonly + 4-layer anti-blocking guard)
+    const targetCwd = this.mainSession.cwd;
+    const atRes = await this.app.workspace.resolveAtReferences(targetCwd, userInput);
+    for (const w of atRes.warnings) {
+      this.feed.addNotice('warn', w);
+    }
+    let finalInput = atRes.augmentedInput;
+    if (this.pendingShellContext) {
+      finalInput = `${finalInput}\n\n${this.pendingShellContext}`;
+      this.pendingShellContext = undefined;
+    }
 
-    const willQueue = this.app.sessionRunner.isSessionRunning(targetSessionId);
-    const prepareInputBundle = async () => {
-      const atRes = await this.app.workspace.resolveAtReferences(targetCwd, userInput);
-      for (const w of atRes.warnings) {
-        this.feed.addNotice('warn', w);
-      }
-      let finalInput = atRes.augmentedInput;
-      if (this.pendingShellContext) {
-        finalInput = `${finalInput}\n\n${this.pendingShellContext}`;
-        this.pendingShellContext = undefined;
-      }
-
-      // Only Orchestrator main session auto-consumes unsummarized ambient handoffs on plain follow-ups;
-      // concurrent Sage sessions must never silently swallow unrelated background Task notifications.
-      const isOrchestratorMainTurn =
-        this.conversationMode === 'orchestrator' && !targetActiveTask;
-      const isMainDeckTurn = this.isTaskDeckMode() && !targetActiveTask;
-      const explicitDigestIds = turnOptions?.digestHandoffIds ?? [];
-      const ambientHandoffs =
-        isOrchestratorMainTurn && explicitDigestIds.length === 0
-          ? this.app.handoffs.listUnsummarizedPending(this.domain.slug)
-          : [];
-      const contextHandoffs: TaskHandoffView[] = [...ambientHandoffs];
-      if (isMainDeckTurn && explicitDigestIds.length === 0) {
-        const allPending = this.app.handoffs.listPending(this.domain.slug);
-        const referencedCodes = new Set(
-          findReferencedTaskCodes(
-            userInput,
-            allPending.map((h) => h.taskCode),
-          ).map((c) => c.toLowerCase()),
-        );
-        if (referencedCodes.size > 0) {
-          const seenIds = new Set(contextHandoffs.map((h) => h.id));
-          for (const h of allPending) {
-            if (referencedCodes.has(h.taskCode.toLowerCase()) && !seenIds.has(h.id)) {
-              seenIds.add(h.id);
-              contextHandoffs.push(h);
-            }
+    const explicitDigestIds = turnOptions?.digestHandoffIds ?? [];
+    const contextHandoffs: SessionHandoffView[] = [];
+    let ambientDigestIds: string[] = [];
+    if (explicitDigestIds.length === 0) {
+      const allPending = this.getPendingHandoffs();
+      const referencedCodes = new Set(
+        findReferencedSessionCodes(
+          userInput,
+          allPending.map((h) => h.sessionCode),
+        ).map((c) => c.toLowerCase()),
+      );
+      if (referencedCodes.size > 0) {
+        for (const h of allPending) {
+          if (referencedCodes.has(h.sessionCode.toLowerCase())) {
+            contextHandoffs.push(h);
           }
         }
+      } else {
+        const unsummarized = this.app.handoffs.listUnsummarizedPending(this.domain.slug, 6);
+        contextHandoffs.push(...unsummarized);
+        ambientDigestIds = unsummarized.map((h) => h.id);
       }
-      const ambientContext = this.app.handoffs.buildAmbientPendingContext(contextHandoffs);
+    }
+    const ambientContext = this.app.handoffs.buildAmbientPendingContext(contextHandoffs);
+    const activeInfo = this.resolveActiveBindingInfo();
+    const effectiveInput =
+      ambientContext && activeInfo.harnessKind === 'acp'
+        ? `${ambientContext}\n\n${finalInput}`
+        : finalInput;
+    const mergedSystemPromptOverride =
+      [
+        ambientContext && activeInfo.harnessKind !== 'acp' ? ambientContext : undefined,
+        turnOptions?.systemPromptOverride,
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n') || undefined;
 
-      const skillText = turnOptions?.skipSkillDetection
-        ? ''
-        : (turnOptions?.skillScanText ?? shownInput);
-      const knownSkills =
-        skillText.length === 0
-          ? []
-          : (this.workspaceSnapshot?.skills ??
-            (skillText.includes(SKILL_INVOKE_PREFIX)
-              ? await this.app.workspace.listSkills(targetCwd)
-              : []));
-      const mentionedSkills =
-        skillText.length === 0
-          ? []
-          : extractSkillMentionNames(
-              skillText,
-              new Set(knownSkills.map((s) => s.name)),
-            );
-      const taskRefs =
-        turnOptions?.taskRefs ??
-        this.resolveReferencedTaskRefs(shownInput, {
-          ...(targetActiveTask ? { excludeCode: targetActiveTask.code } : {}),
-        });
-
-      const activeInfo = this.resolveActiveBindingInfo();
-      const effectiveInput =
-        ambientContext && activeInfo.harnessKind === 'acp'
-          ? `${ambientContext}\n\n${finalInput}`
-          : finalInput;
-      const mergedSystemPromptOverride =
-        [
-          ambientContext && activeInfo.harnessKind !== 'acp' ? ambientContext : undefined,
-          turnOptions?.systemPromptOverride,
-        ]
-          .filter((s): s is string => Boolean(s && s.trim()))
-          .join('\n\n') || undefined;
-
-      return {
-        atRes,
-        explicitDigestIds,
-        ambientHandoffs,
-        mentionedSkills,
-        taskRefs,
-        activeInfo,
-        effectiveInput,
-        mergedSystemPromptOverride,
-      };
-    };
-
-    const initialBundle = willQueue ? undefined : await prepareInputBundle();
+    const ipc =
+      activeInfo.harnessKind === 'acp'
+        ? await this.ensureIpcServer().catch(() => undefined)
+        : this.ipcServer;
     if (this.closed || this.app.isClosed()) return;
 
-    const approvalSource: ApprovalSourceMeta = targetActiveTask
-      ? {
-          taskId: targetActiveTask.id,
-          taskCode: targetActiveTask.code,
-          taskTitle: targetActiveTask.title,
-        }
-      : {
-          sessionId: targetSession.id,
-          sessionKind: targetSession.kind,
-          sessionTitle: targetSession.title,
-        };
+    const skillScanSource = turnOptions?.skipSkillDetection
+      ? ''
+      : (turnOptions?.skillScanText ?? userInput);
+    const knownSkills =
+      !skillScanSource
+        ? []
+        : (this.workspaceSnapshot?.skills ??
+          (skillScanSource.includes(SKILL_INVOKE_PREFIX)
+            ? await this.app.workspace.listSkills(targetCwd)
+            : []));
+    const mentionedSkills = skillScanSource
+      ? extractSkillMentionNames(
+          skillScanSource,
+          new Set(knownSkills.map((s) => s.name)),
+        )
+      : [];
+    const attachedFiles = atRes.references.map((r) => r.relPath);
+    const taskRefs: FeedTaskRef[] =
+      turnOptions?.taskRefs && turnOptions.taskRefs.length > 0
+        ? [...turnOptions.taskRefs]
+        : contextHandoffs.length > 0 && ambientDigestIds.length === 0
+          ? contextHandoffs.map((h) => ({ code: h.sessionCode, title: h.sessionTitle }))
+          : [];
+    const effectiveMainEffort: ReasoningEffort =
+      this.bindingOverride?.reasoningEffort ??
+      (this.mainReasoningEffort === 'inherit' ? this.reasoningEffort : this.mainReasoningEffort);
 
-    const handle = this.app.sessionRunner.dispatchTurn({
-      sessionId: targetSessionId,
-      input: initialBundle ? initialBundle.effectiveInput : userInput,
+    const handle = this.app.mainRunner.dispatchTurn({
+      domainSlug: this.domain.slug,
+      sessionId: this.mainSession.id,
+      cwd: targetCwd,
+      input: effectiveInput,
       displayInput: shownInput,
-      ...(initialBundle
-        ? {
-            attachedFiles: initialBundle.atRes.references.map((r) => r.relPath),
-            activatedSkills: initialBundle.mentionedSkills,
-          }
-        : {}),
-      agentMode: targetAgentMode,
-      ...(targetActiveTask
-        ? { activeTaskId: targetActiveTask.id, activeTaskCode: targetActiveTask.code }
-        : {}),
+      ...(mentionedSkills.length > 0 ? { activatedSkills: mentionedSkills } : {}),
+      ...(attachedFiles.length > 0 ? { attachedFiles } : {}),
+      ...(taskRefs.length > 0 ? { taskRefs } : {}),
       ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
-      agentLabel: this.resolveActiveAgentLabel(),
       permissionMode: this.permissionMode,
-      reasoningEffort: this.reasoningEffort,
+      reasoningEffort: effectiveMainEffort,
       outputMode: this.outputMode,
       injectWorkspaceContext: this.injectWorkspaceContext,
-      ...(initialBundle?.mergedSystemPromptOverride
-        ? { systemPromptOverride: initialBundle.mergedSystemPromptOverride }
-        : {}),
-      ...(turnOptions?.disableAutoTaskCreate ? { disableAutoTaskCreate: true } : {}),
+      resolveLiveTurnOptions: () => ({
+        ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+        permissionMode: this.permissionMode,
+        reasoningEffort:
+          this.bindingOverride?.reasoningEffort ??
+          (this.mainReasoningEffort === 'inherit'
+            ? this.reasoningEffort
+            : this.mainReasoningEffort),
+        outputMode: this.outputMode,
+        injectWorkspaceContext: this.injectWorkspaceContext,
+      }),
+      ...(mergedSystemPromptOverride ? { systemPromptOverride: mergedSystemPromptOverride } : {}),
+      ...(turnOptions?.disableAutoOffload ? { disableAutoOffload: true } : {}),
       processControl: this.buildProcessControlPort(),
-      isFocusedSession: () => !this.attachedSubtask && this.activeFeedSessionId === targetSessionId,
-      ...((initialBundle?.activeInfo ?? this.resolveActiveBindingInfo()).harnessKind === 'acp'
-        ? { mcpProvider: this.buildSessionMcpProvider() }
-        : {}),
-      ...(willQueue
-        ? {
-            prepareTurn: async () => {
-              const bundle = await prepareInputBundle();
-              return {
-                input: bundle.effectiveInput,
-                displayInput: shownInput,
-                attachedFiles: bundle.atRes.references.map((r) => r.relPath),
-                activatedSkills: bundle.mentionedSkills,
-                permissionMode: this.permissionMode,
-                reasoningEffort: this.reasoningEffort,
-                outputMode: this.outputMode,
-                ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
-                injectWorkspaceContext: this.injectWorkspaceContext,
-                ...(bundle.mergedSystemPromptOverride
-                  ? { systemPromptOverride: bundle.mergedSystemPromptOverride }
-                  : {}),
-              };
-            },
-          }
-        : {}),
-      onEvent: (ev) => {
-        if (ev.type === 'agent.commands_updated') {
-          this.acpCommands = ev.commands;
-          this.autocomplete.update(this.buildCompletionSources());
-        }
-      },
-      onAskPermission: this.createPermissionPrompt(approvalSource),
-      meta: {
-        ...(initialBundle && initialBundle.explicitDigestIds.length > 0
-          ? { digestHandoffIds: initialBundle.explicitDigestIds }
-          : turnOptions?.digestHandoffIds && turnOptions.digestHandoffIds.length > 0
-            ? { digestHandoffIds: turnOptions.digestHandoffIds }
-            : {}),
-        ...(turnOptions?.autoSummary ? { autoSummary: true } : {}),
-        ...(initialBundle?.taskRefs && initialBundle.taskRefs.length > 0
-          ? { taskRefs: initialBundle.taskRefs }
-          : {}),
-        ...(initialBundle && initialBundle.ambientHandoffs.length > 0
-          ? { ambientHandoffIds: initialBundle.ambientHandoffs.map((h) => h.id) }
-          : {}),
-      },
+      buildMainMcpBridge: this.buildMainMcpBridgeSync(ipc),
+      buildWorkSessionMcpBridge: this.buildWorkSessionMcpBridgeSync(ipc),
+      onAskPermission: this.createPermissionPrompt({
+        sessionId: this.mainSession.id,
+        sessionKind: 'main',
+        sessionTitle: this.mainSession.title,
+      }),
+      onWorkSessionAskPermission: (ws) =>
+        this.createPermissionPrompt({
+          workSessionId: ws.id,
+          sessionCode: ws.code,
+          sessionTitle: ws.title,
+        }),
     });
 
-    if (
-      !handle.queuedFollowUp &&
-      !this.attachedSubtask &&
-      this.activeFeedSessionId === targetSessionId
-    ) {
-      const liveView = this.app.sessionRunner.getLiveView(targetSessionId);
-      if (liveView) {
-        this.feed.attachBackgroundLiveView(liveView, targetTrackMode, {
-          forceUserMessage: true,
-        });
+    if (!handle.queued && !this.activeWorkSession && !this.attachedTask) {
+      const liveView = this.app.mainRunner.getLiveView(this.domain.id);
+      if (liveView && !this.feed.hasAttachedLiveStream(liveView.stream)) {
+        this.feed.attachBackgroundLiveView(
+          {
+            userInput: liveView.userInput,
+            ...(liveView.activatedSkills ? { activatedSkills: liveView.activatedSkills } : {}),
+            ...(liveView.attachedFiles ? { attachedFiles: liveView.attachedFiles } : {}),
+            ...(liveView.taskRefs ? { taskRefs: liveView.taskRefs } : {}),
+            stream: liveView.stream,
+          },
+          this.currentTrackMode(),
+          { forceUserMessage: true },
+        );
       }
     }
 
     this.syncWorkingIndicators();
-    this.refreshUi();
+    this.renderLiveTick();
 
-    if (handle.queuedFollowUp) {
+    const finalizeDigest = (finished: Awaited<typeof handle.promise>) => {
+      if (finished.outcome !== 'completed') return;
+      if (explicitDigestIds.length > 0) {
+        if (turnOptions?.autoSummary) {
+          this.app.handoffs.markAutoSummarized(
+            explicitDigestIds,
+            {
+              sessionId: this.mainSession.id,
+              ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
+            },
+            this.domain.slug,
+          );
+        } else {
+          this.app.handoffs.markDigested(
+            explicitDigestIds,
+            {
+              sessionId: this.mainSession.id,
+              ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
+            },
+            this.domain.slug,
+          );
+        }
+        this.inboxDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
+      } else if (ambientDigestIds.length > 0) {
+        this.app.handoffs.markDigested(
+          ambientDigestIds,
+          {
+            sessionId: this.mainSession.id,
+            ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
+          },
+          this.domain.slug,
+        );
+        this.inboxDirty = true;
+        this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
+      }
+    };
+
+    if (handle.queued) {
+      void handle.promise.then(finalizeDigest);
       return;
     }
 
-    await handle.promise;
+    const finished = await handle.promise;
+    finalizeDigest(finished);
   }
 
   private async handleSlashCommand(trimmed: string): Promise<void> {
@@ -10086,7 +9804,14 @@ export class OrcTuiController {
           rest,
         );
         this.feed.addNotice('info', `Expanded prompt template '${expanded.template.name}'`);
-        await this.sendChatTurn(expanded.prompt);
+        if (this.activeWorkSession && !this.attachedTask) {
+          await this.dispatchWorkSessionInBackground(expanded.prompt, {
+            sessionRef: this.activeWorkSession.id,
+            autoCreated: false,
+          });
+        } else {
+          await this.sendMainTurn(expanded.prompt);
+        }
       } catch (err) {
         this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
         this.refreshUi();
@@ -10118,28 +9843,136 @@ export class OrcTuiController {
           this.refreshUi();
           return;
 
-        case 'switch': {
-          if (!rest) {
-            this.openModeSwitcher();
+        case 'main': {
+          const prefs = this.app.getUiPreferences();
+          if (!rest || rest.toLowerCase() === 'show') {
+            const lines = [
+              `Session: ${this.mainSession.id} (single-active Main · workspace readonly)`,
+              `Reasoning effort: ${prefs.mainReasoningEffort}`,
+              `Default WorkSession style: ${prefs.defaultSessionStyle}`,
+              `Dedicated Main agent: ${prefs.mainBinding ? formatBinding(prefs.mainBinding) : '(inherit domain default)'}`,
+              `Auto-offload budget: ${prefs.mainOffloadMaxReadonlySteps} readonly steps / ${Math.round(prefs.mainOffloadMaxElapsedMs / 1000)}s`,
+            ];
+            this.feed.addNotice('info', 'Main Session Configuration', lines.join('\n'));
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
-          const lower = rest.toLowerCase();
-          if (lower === 'board') {
+          const tokens = rest.split(/\s+/u).filter(Boolean);
+          const sub = tokens[0]!.toLowerCase();
+          const arg = tokens.slice(1).join(' ').trim();
+          if (sub === 'think' || sub === 'effort') {
+            if (!arg || !isMainReasoningEffort(arg.toLowerCase())) {
+              this.feed.addNotice('warn', 'Usage: $main think <off|low|medium|high|inherit>');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            const nextEffort = arg.toLowerCase() as MainReasoningEffort;
+            this.mainReasoningEffort = nextEffort;
+            this.app.updateUiPreferences({ mainReasoningEffort: nextEffort });
+            this.feed.addNotice('ok', `Main reasoning effort → ${nextEffort}`, undefined, {
+              dedupKey: 'pref:main-think',
+            });
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            return;
+          }
+          if (sub === 'style') {
+            const nextStyle = normalizeSessionStyle(arg);
+            if (!nextStyle) {
+              this.feed.addNotice('warn', 'Usage: $main style <sage|orchestrator>');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            this.setDefaultSessionStyle(nextStyle);
+            return;
+          }
+          if (sub === 'agent') {
+            if (!arg) {
+              this.feed.addNotice('warn', 'Usage: $main agent <preset|harness:id[@model]|inherit>');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            if (arg.toLowerCase() === 'inherit' || arg.toLowerCase() === 'clear') {
+              this.app.updateUiPreferences({ mainBinding: undefined });
+              this.feed.addNotice('ok', 'Main agent → inherited domain default');
+            } else {
+              const resolved = this.app.agents.resolveBindingOrPresetSpec(arg);
+              this.app.updateUiPreferences({ mainBinding: stripBindingPermission(resolved.binding) });
+              this.feed.addNotice('ok', `Main agent → ${formatBinding(resolved.binding)}`);
+            }
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            return;
+          }
+          this.feed.addNotice(
+            'warn',
+            'Usage: $main [show | think <off|low|medium|high|inherit> | style <sage|orchestrator> | agent <spec|inherit>]',
+          );
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+
+        case 'bg': {
+          if (!rest) {
+            await this.offloadActiveMainTurnInUi();
+            return;
+          }
+          let body = rest;
+          let preset: WorkSessionPreset | undefined;
+          let style: SessionStyle | undefined;
+          let useWorktree: boolean | undefined;
+          let baseRef: string | undefined;
+          while (true) {
+            const presetMatch = /^--preset\s+(\S+)\s+/u.exec(body);
+            if (presetMatch?.[1]) {
+              preset = parseWorkSessionPresetStrict(presetMatch[1]);
+              body = body.slice(presetMatch[0].length).trim();
+              continue;
+            }
+            const styleMatch = /^--style\s+(\S+)\s+/u.exec(body);
+            if (styleMatch?.[1]) {
+              style = parseSessionStyleStrict(styleMatch[1]);
+              body = body.slice(styleMatch[0].length).trim();
+              continue;
+            }
+            const wtMatch = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(body);
+            if (wtMatch?.[1]) {
+              useWorktree = wtMatch[1] === '--worktree';
+              body = body.slice(wtMatch[0].length).trim();
+              continue;
+            }
+            const baseMatch = /^--base\s+(\S+)\s+/u.exec(body);
+            if (baseMatch?.[1]) {
+              baseRef = baseMatch[1];
+              body = body.slice(baseMatch[0].length).trim();
+              continue;
+            }
+            break;
+          }
+          if (!body) {
             this.feed.addNotice(
               'warn',
-              t('tui.switch.boardRemovedTitle'),
-              t('tui.switch.boardRemovedBody'),
+              'Usage: $bg [--preset ship|shape|fix|epic|research] [--style sage|orchestrator] [--worktree|--no-worktree] [--base <ref>] [title ::] <prompt>',
             );
             this.refreshUi();
             return;
           }
-          const resolvedMode = normalizeConversationMode(rest);
-          if (resolvedMode) {
-            this.switchWorkMode(resolvedMode);
-            return;
-          }
-          this.feed.addNotice('warn', 'Usage: $switch [chat | orchestrator | sage]');
-          this.refreshUi();
+          const sepIdx = body.indexOf('::');
+          const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+          const title =
+            sepIdx >= 0
+              ? sanitizeInlineText(rawTitle).slice(0, 80).trim() ||
+                extractSuggestedSessionTitle(body)
+              : extractSuggestedSessionTitle(rawTitle);
+          const goal = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
+          await this.dispatchWorkSessionInBackground(goal, {
+            title,
+            goal,
+            commandText: trimmed,
+            ...(preset ? { preset } : {}),
+            ...(style ? { style } : {}),
+            ...(useWorktree !== undefined ? { useWorktree } : {}),
+            ...(baseRef ? { baseRef } : {}),
+            autoCreated: false,
+          });
           return;
         }
 
@@ -10149,16 +9982,11 @@ export class OrcTuiController {
             this.openBoardOverlay();
             return;
           }
-          if (
-            lower === 'tasks' ||
-            lower === 'todos' ||
-            lower === 'workers' ||
-            lower === 'archive'
-          ) {
+          if (lower === 'sessions' || lower === 'tasks' || lower === 'archive') {
             this.openBoardOverlay(lower);
             return;
           }
-          this.feed.addNotice('warn', 'Usage: $board [tasks | todos | workers | archive]');
+          this.feed.addNotice('warn', 'Usage: $board [sessions | tasks | archive]');
           this.refreshUi();
           return;
         }
@@ -10191,18 +10019,18 @@ export class OrcTuiController {
         case 'fix':
         case 'epic':
         case 'research': {
-          const preset = cmdName as TaskPreset;
-          const spec = getTaskLaunchPreset(preset);
+          const preset = cmdName as WorkSessionPreset;
+          const spec = getWorkSessionLaunchPreset(preset);
           const parsed = parsePresetLaunchArgs(rest);
           if (!parsed) {
             this.feed.addNotice('warn', spec.usage, spec.description);
             this.refreshUi();
             return;
           }
-          await this.dispatchTaskInBackground(parsed.prompt, {
+          await this.dispatchWorkSessionInBackground(parsed.prompt, {
             preset,
             title: parsed.title,
-            problem: parsed.problem,
+            goal: parsed.goal,
             ...(parsed.useWorktree !== undefined ? { useWorktree: parsed.useWorktree } : {}),
             commandText: trimmed,
             autoCreated: false,
@@ -10244,17 +10072,17 @@ export class OrcTuiController {
             grouped.set(groupLabel, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Ctrl+N task inbox · Ctrl+X return main · Ctrl+T toggle task sidebar · Ctrl+R focus task sidebar · Ctrl+K switch mode · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
+            'Shortcuts: Ctrl+J offload Main to bg · Ctrl+N inbox · Ctrl+X return Main · Ctrl+T toggle sidebar · Ctrl+R focus sessions · Ctrl+K style · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
             '',
           ];
           for (const [group, entries] of grouped) {
             bodyLines.push(`[${group}]`);
             bodyLines.push(...entries.map((e) => `  ${e}`));
           }
-          bodyLines.push('[Task Context (active task shorthands)]');
-          for (const c of TASK_CONTEXT_SHORTHAND_COMMANDS) {
+          bodyLines.push('[WorkSession Context (active session shorthands)]');
+          for (const c of SESSION_CONTEXT_SHORTHAND_COMMANDS) {
             bodyLines.push(
-              `  ${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${localizeTaskShorthandDescription(c)}`,
+              `  ${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${localizeSessionShorthandDescription(c)}`,
             );
           }
           this.feed.addNotice('info', t('tui.app.helpTitle'), bodyLines.join('\n'));
@@ -10268,7 +10096,7 @@ export class OrcTuiController {
             this.feed.addNotice(
               'warn',
               parsedWt.error ??
-                'Usage: $worktree [status [task] | list | create [task] [--base <ref>] | clean [task] [--keep-branch] [--force] | prune | on | off]',
+                'Usage: $worktree [status [session] | list | create [session] [--base <ref>] | clean [session] [--keep-branch] [--force] | prune | on | off]',
             );
             this.refreshUi();
             return;
@@ -10297,13 +10125,13 @@ export class OrcTuiController {
             const res = await this.app.worktrees.prune(this.currentCwd(), this.domain.slug);
             this.feed.addNotice(
               res.ok ? 'ok' : 'warn',
-              `${res.message}${res.reconciledTaskCodes.length > 0 ? ` (reconciled: ${res.reconciledTaskCodes.join(', ')})` : ''}`,
+              `${res.message}${res.reconciledSessionCodes.length > 0 ? ` (reconciled: ${res.reconciledSessionCodes.join(', ')})` : ''}`,
             );
             this.refreshUi();
             return;
           }
           if (parsedWt.action === 'status') {
-            const targetRef = parsedWt.taskRef ?? this.activeTask?.id;
+            const targetRef = parsedWt.sessionRef ?? this.activeWorkSession?.id;
             if (!targetRef) {
               const overview = await this.app.worktrees.listDomainWorktrees({
                 domainSlug: this.domain.slug,
@@ -10313,55 +10141,55 @@ export class OrcTuiController {
               this.refreshUi();
               return;
             }
-            const target = this.app.planner.resolveTaskOrThrow(targetRef, {
+            const target = this.app.workSessions.resolveWorkSessionOrThrow(targetRef, {
               domainSlug: this.domain.slug,
               archived: 'all',
             });
-            const inspected = await this.app.worktrees.inspectTaskWorktree(target.id);
-            if (this.activeTask?.id === inspected.task.id) {
-              this.activeTask = inspected.task;
+            const inspected = await this.app.worktrees.inspectSessionWorktree(target.id);
+            if (this.activeWorkSession?.id === inspected.session.id) {
+              this.activeWorkSession = inspected.session;
             }
             this.feed.addNotice(
               'info',
-              `Worktree · ${inspected.task.code}`,
+              `Worktree · ${inspected.session.code}`,
               formatWorktreeInspectionReport(inspected),
             );
             this.refreshUi();
             return;
           }
           if (parsedWt.action === 'create') {
-            const targetRef = parsedWt.taskRef ?? this.activeTask?.id;
+            const targetRef = parsedWt.sessionRef ?? this.activeWorkSession?.id;
             if (!targetRef) {
               this.feed.addNotice(
                 'warn',
-                'Select an active task or pass a task code: $worktree create <taskCode> [--base <ref>]',
+                'Select an active work session or pass a code: $worktree create <sessionCode> [--base <ref>]',
               );
               this.refreshUi();
               return;
             }
-            const target = this.app.planner.resolveTaskOrThrow(targetRef, {
+            const target = this.app.workSessions.resolveWorkSessionOrThrow(targetRef, {
               domainSlug: this.domain.slug,
             });
-            const res = await this.app.worktrees.ensureTaskWorktree(target.id, {
+            const res = await this.app.worktrees.ensureSessionWorktree(target.id, {
               useWorktree: true,
               recreateIfCleaned: true,
               ...(parsedWt.baseRef ? { baseRef: parsedWt.baseRef } : {}),
               ...(parsedWt.targetRepoCwd ? { targetRepoCwd: parsedWt.targetRepoCwd } : {}),
               ...(parsedWt.branchName ? { branchName: parsedWt.branchName } : {}),
             });
-            if (this.activeTask?.id === res.task.id) {
-              this.activeTask = res.task;
+            if (this.activeWorkSession?.id === res.session.id) {
+              this.activeWorkSession = res.session;
             }
             if (res.worktree && (res.status === 'created' || res.status === 'reused')) {
               this.feed.addNotice(
                 'ok',
-                `${res.status === 'created' ? 'Created' : 'Reused'} worktree for ${res.task.code}`,
-                formatTaskWorktreeLine(res.worktree),
+                `${res.status === 'created' ? 'Created' : 'Reused'} worktree for ${res.session.code}`,
+                formatSessionWorktreeLine(res.worktree),
               );
             } else {
               this.feed.addNotice(
                 'warn',
-                `Worktree ${res.status} for ${res.task.code}`,
+                `Worktree ${res.status} for ${res.session.code}`,
                 res.reason,
               );
             }
@@ -10369,25 +10197,25 @@ export class OrcTuiController {
             return;
           }
           if (parsedWt.action === 'clean') {
-            const targetRef = parsedWt.taskRef ?? this.activeTask?.id;
+            const targetRef = parsedWt.sessionRef ?? this.activeWorkSession?.id;
             if (!targetRef) {
               this.feed.addNotice(
                 'warn',
-                'Select an active task or pass a task code: $worktree clean <taskCode> [--keep-branch] [--force]',
+                'Select an active work session or pass a code: $worktree clean <sessionCode> [--keep-branch] [--force]',
               );
               this.refreshUi();
               return;
             }
-            const target = this.app.planner.resolveTaskOrThrow(targetRef, {
+            const target = this.app.workSessions.resolveWorkSessionOrThrow(targetRef, {
               domainSlug: this.domain.slug,
               archived: 'all',
             });
-            const res = await this.app.worktrees.cleanupTaskWorktree(target.id, {
+            const res = await this.app.worktrees.cleanupSessionWorktree(target.id, {
               deleteBranch: parsedWt.deleteBranch,
               force: parsedWt.force,
             });
-            if (this.activeTask?.id === res.task.id) {
-              this.activeTask = res.task;
+            if (this.activeWorkSession?.id === res.session.id) {
+              this.activeWorkSession = res.session;
             }
             this.feed.addNotice(res.result.ok ? 'ok' : 'err', res.result.message);
             this.refreshUi();
@@ -10447,13 +10275,21 @@ export class OrcTuiController {
             return;
           }
           this.reasoningEffort = rest as ReasoningEffort;
+          if (!this.activeWorkSession && !this.attachedTask) {
+            this.mainReasoningEffort = this.reasoningEffort;
+          }
           if (this.bindingOverride) {
             this.bindingOverride = {
               ...this.bindingOverride,
               reasoningEffort: this.reasoningEffort,
             };
           }
-          this.app.updateUiPreferences({ reasoningEffort: this.reasoningEffort });
+          this.app.updateUiPreferences({
+            reasoningEffort: this.reasoningEffort,
+            ...(!this.activeWorkSession && !this.attachedTask
+              ? { mainReasoningEffort: this.mainReasoningEffort }
+              : {}),
+          });
           this.syncActivePresetState();
           this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`, undefined, {
             dedupKey: 'pref:effort',
@@ -10676,7 +10512,7 @@ export class OrcTuiController {
             args,
           );
           this.feed.addNotice('info', `Expanded prompt template '${expanded.template.name}'`);
-          await this.sendChatTurn(expanded.prompt);
+          await this.sendMainTurn(expanded.prompt);
           return;
         }
 
@@ -11138,42 +10974,17 @@ export class OrcTuiController {
 
         case 'new': {
           this.saveCurrentFeedSnapshot();
-          this.taskReturnMode = undefined;
-          this.attachedSubtask = undefined;
-          if (this.conversationMode === 'sage') {
-            this.activeTask = undefined;
-            this.sageSession = this.app.chat.createSageSession({
-              domainSlug: this.domain.slug,
-              ...(rest ? { title: rest } : {}),
-              ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
-              ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
-            });
-            this.activeFeedSessionId = this.currentSessionId();
-            this.feed.clear();
-            this.feed.addNotice('ok', `Started new Sage session ${this.sageSession.id}`);
-          } else if (this.conversationMode === 'orchestrator') {
-            this.activeTask = undefined;
-            this.orchestratorSession = this.app.chat.createOrchestratorSession({
-              domainSlug: this.domain.slug,
-              ...(rest ? { title: rest } : {}),
-              ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
-              ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
-            });
-            this.activeFeedSessionId = this.currentSessionId();
-            this.feed.clear();
-            this.feed.addNotice('ok', `Started new Orchestrator session ${this.orchestratorSession.id}`);
-          } else {
-            this.activeTask = undefined;
-            this.chatSession = this.app.chat.createChatSession({
-              domainSlug: this.domain.slug,
-              ...(rest ? { title: rest } : {}),
-              ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
-              ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
-            });
-            this.activeFeedSessionId = this.currentSessionId();
-            this.feed.clear();
-            this.feed.addNotice('ok', `Started new chat session ${this.chatSession.id}`);
-          }
+          this.activeWorkSession = undefined;
+          this.attachedTask = undefined;
+          this.mainSession = this.app.chat.createMainSession({
+            domainSlug: this.domain.slug,
+            ...(rest ? { title: rest } : {}),
+            ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
+            ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+          });
+          this.activeFeedSessionId = this.currentSessionId();
+          this.feed.clear();
+          this.feed.addNotice('ok', `Started fresh Main session ${this.mainSession.id}`);
           this.workspaceLayout.resetScrollFloor();
           this.tui.requestRender(true);
           this.refreshUi();
@@ -11181,213 +10992,37 @@ export class OrcTuiController {
         }
 
         case 'session': {
-          const parts = rest ? rest.split(/\s+/u) : [];
-          const sub = parts[0]?.toLowerCase();
-          const currentKind =
-            this.conversationMode === 'sage'
-              ? 'sage'
-              : this.conversationMode === 'orchestrator'
-                ? 'orchestrator'
-                : 'chat';
-          const loadAllSessions = (): Session[] =>
-            [
-              ...this.app.chat.listSageSessions(this.domain.slug),
-              ...this.app.chat.listOrchestratorSessions(this.domain.slug),
-              ...this.app.chat.listChatSessions(this.domain.slug),
-            ].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-          const sessions =
-            currentKind === 'sage'
-              ? this.app.chat.listSageSessions(this.domain.slug)
-              : currentKind === 'orchestrator'
-                ? this.app.chat.listOrchestratorSessions(this.domain.slug)
-                : this.app.chat.listChatSessions(this.domain.slug);
-          const formatSessionBadges = (s: Session): string => {
-            const tags: string[] = [];
-            const live = this.app.sessionRunner.getLiveView(s.id);
-            if (live) {
-              tags.push(live.waitingApproval ? '▲ approval' : '▶ running');
-            }
-            if (this.app.notifications.getSessionNotice(s.id)) {
-              tags.push('✦ unread');
-            }
-            return tags.length > 0 ? `[${tags.join(' · ')}] ` : '';
-          };
-
-          if (!sub || sub === 'all') {
-            const showAll = sub === 'all';
-            const pool = showAll ? loadAllSessions() : sessions;
-            if (pool.length === 0) {
-              this.feed.addNotice(
-                'info',
-                showAll ? `No sessions in '${this.domain.slug}' yet.` : `No ${currentKind} sessions yet.`,
-              );
-              this.refreshUi();
-              return;
-            }
-            const activeId = this.currentSession().id;
-            const kindTitle = showAll
-              ? 'All'
-              : currentKind === 'sage'
-                ? 'Sage'
-                : currentKind === 'orchestrator'
-                  ? 'Orchestrator'
-                  : 'Chat';
-            const modal = new FuzzyPickerModal(
-              `${kindTitle} Sessions (${this.domain.slug})`,
-              pool.map((s) => {
-                const live = this.app.sessionRunner.getLiveView(s.id);
-                const unread = Boolean(this.app.notifications.getSessionNotice(s.id));
-                const group = !this.activeTask && s.id === activeId
-                  ? 'CURRENT'
-                  : live
-                    ? 'RUNNING'
-                    : unread
-                      ? 'UNREAD'
-                      : s.kind.toUpperCase();
-                return {
-                  id: s.id,
-                  group,
-                  label: `${formatSessionBadges(s)}${showAll ? `[${formatSessionKindTag(s.kind)}] ` : ''}${s.title}`,
-                  description: `${s.id} · ${formatRelativeTime(s.updatedAt)}`,
-                  value: s.id,
-                };
-              }),
-              (picked) => {
-                this.closeOverlay();
-                this.selectEntity({ kind: 'session', id: picked.value });
-              },
-              () => this.closeOverlay(),
-              () => this.tui.requestRender(),
-            );
-            this.openOverlay(modal, '80%');
-            return;
-          }
-          if (sub === 'list') {
-            const showAll = parts[1]?.toLowerCase() === '--all' || parts[1]?.toLowerCase() === 'all';
-            const pool = showAll ? loadAllSessions() : sessions;
-            const activeId = this.currentSession().id;
-            const body =
-              pool.length > 0
-                ? pool
-                    .map((s) => {
-                      const isRunning = this.app.sessionRunner.isSessionRunning(s.id);
-                      const isUnread = Boolean(this.app.notifications.getSessionNotice(s.id));
-                      const marker = !this.activeTask && s.id === activeId
-                        ? '●'
-                        : isRunning
-                          ? '▶'
-                          : isUnread
-                            ? '✦'
-                            : '○';
-                      const modeTag = showAll ? `[${formatSessionKindTag(s.kind)}] `.padEnd(7) : '';
-                      const badges = formatSessionBadges(s);
-                      return `${marker} ${modeTag}${s.id.padEnd(18)} ${(badges + s.title).slice(0, 42).padEnd(42)} ${formatRelativeTime(s.updatedAt)}`;
-                    })
-                    .join('\n')
-                : `(no ${showAll ? '' : `${currentKind} `}sessions)`;
-            this.feed.addNotice(
-              'info',
-              `Sessions (${this.domain.slug} · ${showAll ? 'all' : currentKind})`,
-              body,
-            );
-            this.refreshUi();
-            return;
-          }
-          if (sub === 'use' && parts[1]) {
-            this.selectEntity({ kind: 'session', id: parts[1] });
-            return;
-          }
-          if (sub === 'new') {
-            const title = parts.slice(1).join(' ').trim();
-            await this.handleSlashCommand(title ? `$new ${title}` : '$new');
-            return;
-          }
-          this.feed.addNotice('warn', 'Usage: $session [list [--all] | all | use <session-id> | new [title]]');
-          this.refreshUi();
-          return;
-        }
-
-        case 'sessions': {
-          // Compatibility alias for $session
-          await this.handleSlashCommand('$session');
-          return;
-        }
-
-        case 'use': {
-          // Compatibility alias for $session use <id>
           if (!rest) {
-            this.feed.addNotice('warn', 'Usage: $session use <session-id> (or run $session)');
-            this.refreshUi();
-            return;
-          }
-          this.selectEntity({ kind: 'session', id: rest });
-          return;
-        }
-
-        case 'promote': {
-          this.saveCurrentFeedSnapshot();
-          this.activeTask = this.app.planner.promoteSessionToTask(this.chatSession.id, {
-            ...(rest ? { title: rest } : {}),
-            permissionMode: this.permissionMode,
-            ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
-          });
-          const wtRes = await this.app.worktrees
-            .ensureTaskWorktree(this.activeTask.id)
-            .catch(() => undefined);
-          if (wtRes?.task) {
-            this.activeTask = wtRes.task;
-          }
-          this.attachedSubtask = undefined;
-          this.conversationMode = 'orchestrator';
-          this.taskReturnMode = 'orchestrator';
-          this.app.updateUiPreferences({ workMode: 'orchestrator' });
-          this.orchestratorSession = this.app.chat.bindSessionTask(
-            this.orchestratorSession.id,
-            this.activeTask.id,
-          );
-          this.activeFeedSessionId = this.currentSessionId();
-          const wtLine = formatTaskWorktreeLine(this.activeTask.worktree);
-          this.feed.addNotice(
-            'ok',
-            `Promoted chat → Task ${this.activeTask.code}: ${this.activeTask.title}`,
-            `${wtLine ? `Worktree: ${wtLine}\n` : ''}Switched to Orchestrator mode. Converse naturally or run $plan.`,
-          );
-          this.refreshUi();
-          return;
-        }
-
-        case 'task': {
-          if (!rest) {
-            this.openTaskQuickPicker();
+            this.openWorkSessionQuickPicker();
             return;
           }
           if (rest === 'list' || rest.startsWith('list ')) {
             const listFlags = rest.slice(4).trim().toLowerCase();
-            const archivedFilter: TaskArchiveFilter = listFlags.includes('--archived')
+            const archivedFilter: SessionArchiveFilter = listFlags.includes('--archived')
               ? 'only'
               : listFlags.includes('--all') || listFlags.includes('--include-archived')
                 ? 'all'
                 : 'exclude';
-            const tasks = this.app.planner.listTasks(this.domain.slug, false, {
+            const sessions = this.app.workSessions.listWorkSessions(this.domain.slug, false, {
               archived: archivedFilter,
             });
             const body =
-              tasks.length > 0
-                ? tasks
+              sessions.length > 0
+                ? sessions
                     .map(
-                      (t) =>
-                        `${this.activeTask?.id === t.id ? '●' : t.archivedAt ? '📦' : '○'} ${(t.autoCreated ? `${t.code}*` : t.code).padEnd(7)} [${t.tier.slice(0, 1).toUpperCase()}] ${t.status.padEnd(11)} ${formatTaskPolicyCompact(t.policy).padEnd(20)} ${t.activePlanVersion ? `v${t.activePlanVersion}` : '-'.padEnd(2)}  ${t.title}${t.archivedAt ? `  (archived ${formatRelativeTime(t.archivedAt)})` : ''}`,
+                      (s) =>
+                        `${this.activeWorkSession?.id === s.id ? '●' : s.archivedAt ? '📦' : '○'} ${(s.autoCreated ? `${s.code}*` : s.code).padEnd(7)} [${s.policy.style === 'sage' ? 'SG' : 'OR'}] ${s.status.padEnd(10)} ${formatWorkSessionPolicyCompact(s.policy).padEnd(20)} ${s.activePlanVersion ? `v${s.activePlanVersion}` : '-'.padEnd(2)}  ${s.title}${s.archivedAt ? `  (archived ${formatRelativeTime(s.archivedAt)})` : ''}`,
                     )
                     .join('\n')
                 : archivedFilter === 'only'
-                  ? '(no archived tasks in this domain)'
-                  : '(no tasks in this domain)';
+                  ? '(no archived work sessions in this domain)'
+                  : '(no work sessions in this domain)';
             const listHeading =
               archivedFilter === 'only'
-                ? `Archived Tasks in '${this.domain.slug}'`
+                ? `Archived WorkSessions in '${this.domain.slug}'`
                 : archivedFilter === 'all'
-                  ? `All Tasks in '${this.domain.slug}'`
-                  : `Tasks in '${this.domain.slug}'`;
+                  ? `All WorkSessions in '${this.domain.slug}'`
+                  : `WorkSessions in '${this.domain.slug}'`;
             this.feed.addNotice('info', listHeading, body);
           } else if (rest === 'archives' || rest === 'archived') {
             this.openBoardOverlay('archive');
@@ -11395,12 +11030,12 @@ export class OrcTuiController {
           } else if (rest === 'archive' || rest.startsWith('archive ')) {
             const arg = rest.slice(7).trim();
             if (!arg) {
-              if (this.activeTask) {
-                this.archiveTaskInUi(this.activeTask.code);
+              if (this.activeWorkSession) {
+                this.archiveSessionInUi(this.activeWorkSession.code);
               } else {
-                this.openTaskQuickPicker({
-                  title: `Archive Task (${this.domain.slug})`,
-                  onSelect: (code) => this.archiveTaskInUi(code),
+                this.openWorkSessionQuickPicker({
+                  title: `Archive WorkSession (${this.domain.slug})`,
+                  onSelect: (code) => this.archiveSessionInUi(code),
                 });
               }
               return;
@@ -11412,44 +11047,41 @@ export class OrcTuiController {
             const sp = arg.indexOf(' ');
             const firstTok = sp >= 0 ? arg.slice(0, sp) : arg;
             const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
-            const exactTarget = this.app.store.getTaskByRef(firstTok);
+            const exactTarget = this.app.store.getWorkSessionByRef(firstTok);
             if (exactTarget) {
-              this.archiveTaskInUi(exactTarget.code, tail || undefined);
+              this.archiveSessionInUi(exactTarget.code, tail || undefined);
               return;
             }
-            this.resolveTaskForTuiAction(arg, {
-              pickerTitle: `Archive Task (${this.domain.slug})`,
-              onResolved: (t) => this.archiveTaskInUi(t.code),
+            this.resolveWorkSessionForTuiAction(arg, {
+              pickerTitle: `Archive WorkSession (${this.domain.slug})`,
+              onResolved: (s) => this.archiveSessionInUi(s.code),
             });
             return;
           } else if (rest === 'unarchive' || rest.startsWith('unarchive ')) {
             const targetQuery = rest.slice(9).trim();
             if (!targetQuery) {
-              const archived = this.app.planner.listArchivedTasks(this.domain.slug);
+              const archived = this.app.workSessions.listArchivedWorkSessions(this.domain.slug);
               if (archived.length === 0) {
-                this.feed.addNotice('info', `No archived tasks in '${this.domain.slug}'.`);
+                this.feed.addNotice('info', `No archived work sessions in '${this.domain.slug}'.`);
                 this.refreshUi();
                 return;
               }
-              this.openTaskQuickPicker({
-                title: `Unarchive Task (${this.domain.slug})`,
-                tasks: archived,
-                onSelect: (code) => this.unarchiveTaskInUi(code),
+              this.openWorkSessionQuickPicker({
+                title: `Unarchive WorkSession (${this.domain.slug})`,
+                sessions: archived,
+                onSelect: (code) => this.unarchiveSessionInUi(code),
               });
               return;
             }
-            this.resolveTaskForTuiAction(targetQuery, {
-              pickerTitle: `Unarchive Task (${this.domain.slug})`,
+            this.resolveWorkSessionForTuiAction(targetQuery, {
+              pickerTitle: `Unarchive WorkSession (${this.domain.slug})`,
               archived: 'only',
-              onResolved: (t) => this.unarchiveTaskInUi(t.code),
+              onResolved: (s) => this.unarchiveSessionInUi(s.code),
             });
             return;
           } else if (rest === 'exit') {
-            if (this.isTaskDeckMode() || this.activeTask) {
-              this.returnToMainSession();
-              return;
-            }
-            this.feed.addNotice('info', `Already in Chat (${this.chatSession.id})`);
+            this.returnToMainSession();
+            return;
           } else if (rest === 'inbox') {
             this.openTaskInboxOverlay();
             return;
@@ -11465,14 +11097,14 @@ export class OrcTuiController {
               refs.length === 0 || refs.some((r) => r.toLowerCase() === 'all') ? undefined : refs,
             );
             if (targets.length === 0) {
-              this.feed.addNotice('info', 'No pending task handoffs to acknowledge.');
+              this.feed.addNotice('info', 'No pending session handoffs to acknowledge.');
             } else {
               this.dismissHandoffsInUi(targets);
             }
           } else if (rest === 'reply' || rest.startsWith('reply ')) {
             const body = rest.slice(5).trim();
             if (!body) {
-              this.feed.addNotice('warn', 'Usage: $task reply <code|query> [::] <follow-up prompt>');
+              this.feed.addNotice('warn', 'Usage: $session reply <code|query> [::] <follow-up prompt>');
               this.refreshUi();
               return;
             }
@@ -11485,7 +11117,7 @@ export class OrcTuiController {
             } else {
               const sp = body.indexOf(' ');
               if (sp < 0) {
-                this.feed.addNotice('warn', 'Usage: $task reply <code|query> <follow-up prompt>');
+                this.feed.addNotice('warn', 'Usage: $session reply <code|query> <follow-up prompt>');
                 this.refreshUi();
                 return;
               }
@@ -11493,34 +11125,37 @@ export class OrcTuiController {
               followUpPrompt = body.slice(sp + 1).trim();
             }
             if (!targetQuery || !followUpPrompt) {
-              this.feed.addNotice('warn', 'Usage: $task reply <code|query> [::] <follow-up prompt>');
+              this.feed.addNotice('warn', 'Usage: $session reply <code|query> [::] <follow-up prompt>');
               this.refreshUi();
               return;
             }
-            this.resolveTaskForTuiAction(targetQuery, {
-              pickerTitle: `Reply to Task (${this.domain.slug})`,
-              onResolved: (t) => {
-                void this.replyToTaskInBackground(t.code, followUpPrompt);
+            this.resolveWorkSessionForTuiAction(targetQuery, {
+              pickerTitle: `Reply to WorkSession (${this.domain.slug})`,
+              onResolved: (s) => {
+                void this.replyToWorkSessionInBackground(s.code, followUpPrompt);
               },
             });
             return;
           } else if (rest === 'wrapup' || rest.startsWith('wrapup ')) {
             const wrapArg = rest.slice(6).trim();
-            const showForTask = (target: Task) => {
-              const record = this.app.store.getTaskWrapup(target.id);
+            const showForSession = (target: WorkSession) => {
+              const record = this.app.store.getSessionWrapup(target.id);
               if (!record) {
-                this.feed.addNotice('info', `No wrap-up recorded for ${target.code} (${target.title}).`);
+                this.feed.addNotice(
+                  'info',
+                  `No wrap-up recorded for ${target.code} (${target.title}).`,
+                );
               } else {
                 this.feed.addNotice(
                   'info',
                   `Wrap-up · ${target.code}`,
-                  formatTaskWrapupDetail(target, record),
+                  formatSessionWrapupDetail(target, record),
                 );
               }
               this.refreshUi();
             };
-            const clearForTask = (target: Task) => {
-              const deleted = this.app.store.deleteTaskWrapup(target.id);
+            const clearForSession = (target: WorkSession) => {
+              const deleted = this.app.store.deleteSessionWrapup(target.id);
               this.feed.addNotice(
                 deleted ? 'ok' : 'info',
                 deleted
@@ -11531,13 +11166,15 @@ export class OrcTuiController {
             };
 
             if (!wrapArg) {
-              if (this.activeTask) {
-                showForTask(this.activeTask);
+              if (this.activeWorkSession) {
+                showForSession(this.activeWorkSession);
               } else {
-                const recent = this.app.store.listDomainTaskWrapups(this.domain.id, { limit: 15 });
+                const recent = this.app.store.listDomainSessionWrapups(this.domain.id, {
+                  limit: 15,
+                });
                 this.feed.addNotice(
                   'info',
-                  `Task Wrap-ups in '${this.domain.slug}'`,
+                  `Session Wrap-ups in '${this.domain.slug}'`,
                   formatDomainWrapupsList(recent),
                 );
                 this.refreshUi();
@@ -11545,109 +11182,99 @@ export class OrcTuiController {
               return;
             }
             if (wrapArg.toLowerCase() === 'clear') {
-              if (!this.activeTask) {
-                this.feed.addNotice('warn', 'Usage: $task wrapup <code|query> clear (or select an active task first).');
+              if (!this.activeWorkSession) {
+                this.feed.addNotice(
+                  'warn',
+                  'Usage: $session wrapup <code|query> clear (or select an active session first).',
+                );
                 this.refreshUi();
                 return;
               }
-              clearForTask(this.activeTask);
+              clearForSession(this.activeWorkSession);
               return;
             }
             const clearSuffixMatch = /^(.+?)\s+clear$/iu.exec(wrapArg);
             if (clearSuffixMatch?.[1]) {
               const targetQuery = clearSuffixMatch[1].trim();
-              this.resolveTaskForTuiAction(targetQuery, {
-                pickerTitle: `Clear Task Wrap-up (${this.domain.slug})`,
+              this.resolveWorkSessionForTuiAction(targetQuery, {
+                pickerTitle: `Clear Wrap-up (${this.domain.slug})`,
                 archived: 'all',
-                onResolved: (t) => clearForTask(t),
+                onResolved: (s) => clearForSession(s),
               });
               return;
             }
-            this.resolveTaskForTuiAction(wrapArg, {
-              pickerTitle: `Inspect Task Wrap-up (${this.domain.slug})`,
+            this.resolveWorkSessionForTuiAction(wrapArg, {
+              pickerTitle: `Inspect Wrap-up (${this.domain.slug})`,
               archived: 'all',
-              onResolved: (t) => showForTask(t),
+              onResolved: (s) => showForSession(s),
             });
             return;
           } else if (rest === 'show' || rest.startsWith('show ')) {
             const targetQuery = rest.slice(4).trim();
             if (targetQuery) {
-              this.resolveTaskForTuiAction(targetQuery, {
-                pickerTitle: `Inspect Task (${this.domain.slug})`,
+              this.resolveWorkSessionForTuiAction(targetQuery, {
+                pickerTitle: `Inspect WorkSession (${this.domain.slug})`,
                 archived: 'all',
-                onResolved: (t) => {
-                  this.showTaskOverviewInUi(t.id);
+                onResolved: (s) => {
+                  this.showSessionOverviewInUi(s.id);
                   this.refreshUi();
                 },
               });
               return;
             }
-            if (!this.activeTask) {
-              this.feed.addNotice('warn', 'No active task selected. Pass a task code/query or use $task use.');
-            } else {
-              this.showTaskOverviewInUi(this.activeTask.id);
-            }
-          } else if (rest === 'auto' || rest.startsWith('auto ')) {
-            const arg = rest.slice(4).trim().toLowerCase();
-            if (!arg) {
-              const enabled = this.app.getUiPreferences().autoTrackOrchestratorTasks;
+            if (!this.activeWorkSession) {
               this.feed.addNotice(
-                'info',
-                `Orchestrator auto task tracking: ${enabled ? 'on' : 'off'}`,
-                'Use $task auto on|off to toggle automatic long-horizon task creation.',
-              );
-            } else if (arg === 'on' || arg === 'off') {
-              const prefs = this.app.updateUiPreferences({
-                autoTrackOrchestratorTasks: arg === 'on',
-              });
-              this.feed.addNotice(
-                'ok',
-                `Orchestrator auto task tracking: ${prefs.autoTrackOrchestratorTasks ? 'on' : 'off'}`,
+                'warn',
+                'No active work session selected. Pass a code/query or use $session use.',
               );
             } else {
-              this.feed.addNotice('warn', 'Usage: $task auto [on|off]');
+              this.showSessionOverviewInUi(this.activeWorkSession.id);
             }
           } else if (rest.startsWith('policy ')) {
-            if (!this.activeTask) {
-              this.feed.addNotice('warn', 'No active task selected.');
+            if (!this.activeWorkSession) {
+              this.feed.addNotice('warn', 'No active work session selected.');
             } else {
-              const { patch, reason } = parseTaskPolicyArguments(rest.slice(7));
-              this.activeTask = this.app.planner.updateTaskPolicy(this.activeTask.id, patch, {
-                ...(reason ? { reason } : {}),
-                actor: 'user',
-              });
+              const { patch, reason } = parseWorkSessionPolicyArguments(rest.slice(7));
+              this.activeWorkSession = this.app.workSessions.updateWorkSessionPolicy(
+                this.activeWorkSession.id,
+                patch,
+                { ...(reason ? { reason } : {}), actor: 'user' },
+              );
               this.feed.addNotice(
                 'ok',
-                `Updated ${this.activeTask.code} policy → ${this.activeTask.tier} (${formatTaskPolicyCompact(this.activeTask.policy)})`,
+                `Updated ${this.activeWorkSession.code} policy → ${formatWorkSessionPolicyCompact(this.activeWorkSession.policy)}`,
               );
             }
           } else if (rest.startsWith('status ') || rest.startsWith('transition ')) {
-            if (!this.activeTask) {
-              this.feed.addNotice('warn', 'No active task selected.');
+            if (!this.activeWorkSession) {
+              this.feed.addNotice('warn', 'No active work session selected.');
             } else {
               const body = rest.replace(/^(?:status|transition)\s+/u, '').trim();
               const sp = body.indexOf(' ');
               const targetRaw = sp >= 0 ? body.slice(0, sp) : body;
               const reason = sp >= 0 ? body.slice(sp + 1).trim() : undefined;
-              const res = this.app.planner.transitionTask(
-                this.activeTask.id,
-                parseTaskStatusStrict(targetRaw),
+              const res = this.app.workSessions.transitionWorkSession(
+                this.activeWorkSession.id,
+                parseWorkSessionStatusStrict(targetRaw),
                 { ...(reason ? { reason } : {}), actor: 'user' },
               );
-              this.activeTask = res.task;
-              this.feed.addNotice('ok', `Task ${this.activeTask.code} → ${this.activeTask.status}`);
+              this.activeWorkSession = res.session;
+              this.feed.addNotice(
+                'ok',
+                `WorkSession ${this.activeWorkSession.code} → ${this.activeWorkSession.status}`,
+              );
             }
           } else if (rest === 'complete' || rest.startsWith('complete ')) {
             const rawArg = rest.slice(8).trim();
             if (!rawArg) {
-              if (!this.activeTask) {
-                this.openTaskQuickPicker({
-                  title: `Complete Task (${this.domain.slug})`,
-                  onSelect: (code) => this.completeTaskInUi(code, undefined, { keepFocus: true }),
+              if (!this.activeWorkSession) {
+                this.openWorkSessionQuickPicker({
+                  title: `Complete WorkSession (${this.domain.slug})`,
+                  onSelect: (code) => this.completeSessionInUi(code, undefined, { keepFocus: true }),
                 });
                 return;
               }
-              this.completeTaskInUi(this.activeTask.code);
+              this.completeSessionInUi(this.activeWorkSession.code);
               return;
             }
             const sepIdx = rawArg.indexOf('::');
@@ -11656,30 +11283,30 @@ export class OrcTuiController {
             const firstSp = headPart.indexOf(' ');
             const firstTok = firstSp >= 0 ? headPart.slice(0, firstSp) : headPart;
             const restAfterFirst = firstSp >= 0 ? headPart.slice(firstSp + 1).trim() || undefined : undefined;
-            const exactTarget = this.app.store.getTaskByRef(firstTok);
+            const exactTarget = this.app.store.getWorkSessionByRef(firstTok);
             if (exactTarget) {
-              this.completeTaskInUi(exactTarget.code, sepSummary ?? restAfterFirst, {
-                keepFocus: this.activeTask?.id !== exactTarget.id,
+              this.completeSessionInUi(exactTarget.code, sepSummary ?? restAfterFirst, {
+                keepFocus: this.activeWorkSession?.id !== exactTarget.id,
               });
               return;
             }
             if (sepIdx >= 0 && headPart) {
-              this.resolveTaskForTuiAction(headPart, {
-                pickerTitle: `Complete Task (${this.domain.slug})`,
-                onResolved: (t) =>
-                  this.completeTaskInUi(t.code, sepSummary, {
-                    keepFocus: this.activeTask?.id !== t.id,
+              this.resolveWorkSessionForTuiAction(headPart, {
+                pickerTitle: `Complete WorkSession (${this.domain.slug})`,
+                onResolved: (s) =>
+                  this.completeSessionInUi(s.code, sepSummary, {
+                    keepFocus: this.activeWorkSession?.id !== s.id,
                   }),
               });
               return;
             }
-            if (this.activeTask) {
-              this.completeTaskInUi(this.activeTask.code, rawArg);
+            if (this.activeWorkSession) {
+              this.completeSessionInUi(this.activeWorkSession.code, rawArg);
               return;
             }
-            this.resolveTaskForTuiAction(rawArg, {
-              pickerTitle: `Complete Task (${this.domain.slug})`,
-              onResolved: (t) => this.completeTaskInUi(t.code, undefined, { keepFocus: true }),
+            this.resolveWorkSessionForTuiAction(rawArg, {
+              pickerTitle: `Complete WorkSession (${this.domain.slug})`,
+              onResolved: (s) => this.completeSessionInUi(s.code, undefined, { keepFocus: true }),
             });
             return;
           } else if (rest === 'resume' || rest.startsWith('resume ')) {
@@ -11696,21 +11323,23 @@ export class OrcTuiController {
               ...(retryFailed ? { resetFailed: true } : {}),
             };
             if (!head) {
-              if (this.activeTask) {
-                this.resumeTaskInUi(this.activeTask.code, resumeOpts);
+              if (this.activeWorkSession) {
+                this.resumeSessionInUi(this.activeWorkSession.code, resumeOpts);
               } else {
-                this.openTaskQuickPicker({
-                  title: `Resume Task (${this.domain.slug})`,
-                  tasks: this.app.planner.listTasks(this.domain.slug, false, { archived: 'all' }),
-                  onSelect: (code) => this.resumeTaskInUi(code, resumeOpts),
+                this.openWorkSessionQuickPicker({
+                  title: `Resume WorkSession (${this.domain.slug})`,
+                  sessions: this.app.workSessions.listWorkSessions(this.domain.slug, false, {
+                    archived: 'all',
+                  }),
+                  onSelect: (code) => this.resumeSessionInUi(code, resumeOpts),
                 });
               }
               return;
             }
-            this.resolveTaskForTuiAction(head, {
-              pickerTitle: `Resume Task (${this.domain.slug})`,
+            this.resolveWorkSessionForTuiAction(head, {
+              pickerTitle: `Resume WorkSession (${this.domain.slug})`,
               archived: 'all',
-              onResolved: (t) => this.resumeTaskInUi(t.code, resumeOpts),
+              onResolved: (s) => this.resumeSessionInUi(s.code, resumeOpts),
             });
             return;
           } else if (rest === 'run' || rest.startsWith('run ')) {
@@ -11731,7 +11360,7 @@ export class OrcTuiController {
                 queryTokens.length === 0 &&
                 i === tokens.length - 1 &&
                 /^\d+$/u.test(tok) &&
-                this.activeTask
+                this.activeWorkSession
               ) {
                 concurrency = Math.max(1, Number.parseInt(tok, 10));
               } else {
@@ -11740,91 +11369,94 @@ export class OrcTuiController {
             }
             const targetQuery = queryTokens.join(' ').trim();
             if (!targetQuery) {
-              if (this.activeTask) {
-                await this.runTaskInUi(this.activeTask, { bg: runInBg, concurrency });
+              if (this.activeWorkSession) {
+                await this.runSessionTasksInUi(this.activeWorkSession, {
+                  bg: runInBg,
+                  concurrency,
+                });
               } else {
-                this.openTaskQuickPicker({
-                  title: `Run Task (${this.domain.slug})`,
+                this.openWorkSessionQuickPicker({
+                  title: `Run WorkSession (${this.domain.slug})`,
                   onSelect: (code) => {
-                    const target = this.app.planner.getTask(code);
-                    void this.runTaskInUi(target, { bg: runInBg, concurrency });
+                    const target = this.app.workSessions.getWorkSession(code);
+                    void this.runSessionTasksInUi(target, { bg: runInBg, concurrency });
                   },
                 });
               }
               return;
             }
-            const resolved = this.app.planner.resolveTaskQuery(targetQuery, {
+            const resolved = this.app.workSessions.resolveWorkSessionQuery(targetQuery, {
               domainSlug: this.domain.slug,
             });
             if (resolved.kind === 'exact' || resolved.kind === 'unique') {
-              await this.runTaskInUi(resolved.task, { bg: runInBg, concurrency });
+              await this.runSessionTasksInUi(resolved.session, { bg: runInBg, concurrency });
               return;
             }
             if (resolved.kind === 'ambiguous') {
-              this.openTaskQuickPicker({
-                title: `Run Task (${this.domain.slug})`,
+              this.openWorkSessionQuickPicker({
+                title: `Run WorkSession (${this.domain.slug})`,
                 initialQuery: targetQuery,
                 onSelect: (code) => {
-                  const target = this.app.planner.getTask(code);
-                  void this.runTaskInUi(target, { bg: runInBg, concurrency });
+                  const target = this.app.workSessions.getWorkSession(code);
+                  void this.runSessionTasksInUi(target, { bg: runInBg, concurrency });
                 },
               });
               return;
             }
             this.feed.addNotice(
               'warn',
-              `No task matching '${targetQuery}' in domain '${this.domain.slug}'.`,
-              'Use $task list or $task use to browse all tasks.',
+              `No work session matching '${targetQuery}' in domain '${this.domain.slug}'.`,
+              'Use $session list or $session use to browse work sessions.',
             );
             this.refreshUi();
             return;
           } else if (rest === 'pause' || rest.startsWith('pause ')) {
             const arg = rest.slice(5).trim();
             if (!arg) {
-              if (!this.activeTask) {
-                this.openTaskQuickPicker({
-                  title: `Pause Task (${this.domain.slug})`,
-                  onSelect: (code) => this.pauseTaskInUi(code),
+              if (!this.activeWorkSession) {
+                this.openWorkSessionQuickPicker({
+                  title: `Pause WorkSession (${this.domain.slug})`,
+                  onSelect: (code) => this.pauseSessionInUi(code),
                 });
                 return;
               }
-              this.pauseTaskInUi(this.activeTask.code);
+              this.pauseSessionInUi(this.activeWorkSession.code);
               return;
             }
             const sp = arg.indexOf(' ');
             const firstTok = sp >= 0 ? arg.slice(0, sp) : arg;
             const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
-            const exactTarget = this.app.store.getTaskByRef(firstTok);
+            const exactTarget = this.app.store.getWorkSessionByRef(firstTok);
             if (exactTarget) {
-              this.pauseTaskInUi(exactTarget.code, tail || undefined);
+              this.pauseSessionInUi(exactTarget.code, tail || undefined);
               return;
             }
-            if (this.activeTask) {
-              this.pauseTaskInUi(this.activeTask.code, arg);
+            if (this.activeWorkSession) {
+              this.pauseSessionInUi(this.activeWorkSession.code, arg);
               return;
             }
-            this.resolveTaskForTuiAction(arg, {
-              pickerTitle: `Pause Task (${this.domain.slug})`,
-              onResolved: (t) => this.pauseTaskInUi(t.code),
+            this.resolveWorkSessionForTuiAction(arg, {
+              pickerTitle: `Pause WorkSession (${this.domain.slug})`,
+              onResolved: (s) => this.pauseSessionInUi(s.code),
             });
             return;
           } else if (/^(?:rm|delete|del|abort|prune|clean)(?:\s+.*)?$/iu.test(rest)) {
             this.feed.addNotice(
               'warn',
-              '为防误删，仅支持在任务归档页面删除任务',
-              '请先执行 $task archive [任务编号] 归档，再通过 $board archive 或 $task archives（Ctrl+B → 4.Archive）在归档页按 x 确认删除。',
+              '为防误删，仅支持在归档页面删除工作会话',
+              '请先执行 $session archive [编号] 归档，再通过 $board archive 或 $session archives（Ctrl+B → 3.Archive）在归档页按 x 确认删除。',
             );
             this.refreshUi();
             return;
           } else if (rest === 'cancel' || rest.startsWith('cancel ')) {
             const arg = rest.slice(6).trim();
             if (!arg) {
-              if (this.activeTask) {
-                this.cancelTaskInUi(this.activeTask.code);
+              if (this.activeWorkSession) {
+                this.cancelSessionInUi(this.activeWorkSession.code);
               } else {
-                this.openTaskQuickPicker({
-                  title: `Cancel Task (${this.domain.slug})`,
-                  onSelect: (code) => this.cancelTaskInUi(code),
+                this.openWorkSessionQuickPicker({
+                  title: `Cancel WorkSession (${this.domain.slug})`,
+                  onSelect: (code) => this.cancelSessionInUi(code),
                 });
               }
               return;
@@ -11832,33 +11464,36 @@ export class OrcTuiController {
             const sp = arg.indexOf(' ');
             const firstTok = sp >= 0 ? arg.slice(0, sp) : arg;
             const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
-            const exactTarget = this.app.store.getTaskByRef(firstTok);
+            const exactTarget = this.app.store.getWorkSessionByRef(firstTok);
             if (exactTarget) {
-              this.cancelTaskInUi(exactTarget.code, tail || undefined);
+              this.cancelSessionInUi(exactTarget.code, tail || undefined);
               return;
             }
-            this.resolveTaskForTuiAction(arg, {
-              pickerTitle: `Cancel Task (${this.domain.slug})`,
-              onResolved: (t) => this.cancelTaskInUi(t.code),
+            this.resolveWorkSessionForTuiAction(arg, {
+              pickerTitle: `Cancel WorkSession (${this.domain.slug})`,
+              onResolved: (s) => this.cancelSessionInUi(s.code),
             });
             return;
           } else if (rest === 'rename' || rest.startsWith('rename ')) {
             const body = rest.slice(6).trim();
             if (!body) {
-              this.feed.addNotice('warn', 'Usage: $task rename [code] <new title>');
+              this.feed.addNotice('warn', 'Usage: $session rename [code] <new title>');
             } else {
               const sp = body.indexOf(' ');
               const firstTok = sp >= 0 ? body.slice(0, sp) : body;
               const restTitle = sp >= 0 ? body.slice(sp + 1).trim() : '';
-              const exactTarget = restTitle ? this.app.store.getTaskByRef(firstTok) : undefined;
-              const targetTask = exactTarget ?? this.activeTask;
+              const exactTarget = restTitle ? this.app.store.getWorkSessionByRef(firstTok) : undefined;
+              const targetSession = exactTarget ?? this.activeWorkSession;
               const nextTitle = exactTarget ? restTitle : body;
-              if (!targetTask) {
-                this.feed.addNotice('warn', 'No active task selected. Usage: $task rename <code> <new title>');
+              if (!targetSession) {
+                this.feed.addNotice(
+                  'warn',
+                  'No active work session selected. Usage: $session rename <code> <new title>',
+                );
               } else {
-                const renamed = this.app.planner.renameTask(targetTask.id, nextTitle);
-                if (this.activeTask?.id === renamed.id) {
-                  this.activeTask = renamed;
+                const renamed = this.app.workSessions.renameWorkSession(targetSession.id, nextTitle);
+                if (this.activeWorkSession?.id === renamed.id) {
+                  this.activeWorkSession = renamed;
                 }
                 this.feed.addNotice('ok', `Renamed ${renamed.code} → ${renamed.title}`);
               }
@@ -11866,105 +11501,31 @@ export class OrcTuiController {
           } else if (rest === 'use' || rest.startsWith('use ')) {
             const query = rest.slice(3).trim();
             if (!query) {
-              this.openTaskQuickPicker();
+              this.openWorkSessionQuickPicker();
               return;
             }
-            this.resolveTaskForTuiAction(query, {
-              pickerTitle: `Switch Task (${this.domain.slug})`,
-              onResolved: (t) => this.switchToTaskFromSidebar(t.code),
-            });
-            return;
-          } else if (rest.startsWith('bg ')) {
-            let body = rest.slice(3).trim();
-            let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
-            let preset: TaskPreset | undefined;
-            let workflow: TaskWorkflow | undefined;
-            let useWorktree: boolean | undefined;
-            let baseRef: string | undefined;
-            while (true) {
-              const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
-              if (tierFlagMatch?.[1]) {
-                tier = parseTaskTierStrict(tierFlagMatch[1]);
-                body = body.slice(tierFlagMatch[0].length).trim();
-                continue;
-              }
-              const presetFlagMatch = /^--preset\s+(\S+)\s+/u.exec(body);
-              if (presetFlagMatch?.[1]) {
-                preset = parseTaskPresetStrict(presetFlagMatch[1]);
-                body = body.slice(presetFlagMatch[0].length).trim();
-                continue;
-              }
-              const workflowFlagMatch = /^--workflow\s+(\S+)\s+/u.exec(body);
-              if (workflowFlagMatch?.[1]) {
-                workflow = parseTaskWorkflowStrict(workflowFlagMatch[1]);
-                body = body.slice(workflowFlagMatch[0].length).trim();
-                continue;
-              }
-              const wtFlagMatch = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(body);
-              if (wtFlagMatch?.[1]) {
-                useWorktree = wtFlagMatch[1] === '--worktree';
-                body = body.slice(wtFlagMatch[0].length).trim();
-                continue;
-              }
-              const baseFlagMatch = /^--base\s+(\S+)\s+/u.exec(body);
-              if (baseFlagMatch?.[1]) {
-                baseRef = baseFlagMatch[1];
-                body = body.slice(baseFlagMatch[0].length).trim();
-                continue;
-              }
-              break;
-            }
-            if (!body) {
-              this.feed.addNotice(
-                'warn',
-                'Usage: $task bg [--preset ship|shape|fix|epic|research] [--workflow orchestrator|sage] [--tier simple|medium|complex] [--no-worktree|--worktree] [--base <ref>] <title> [:: <problem>]',
-              );
-              this.refreshUi();
-              return;
-            }
-            const sepIdx = body.indexOf('::');
-            const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
-            const title =
-              sepIdx >= 0
-                ? sanitizeInlineText(rawTitle).slice(0, 80).trim() || extractSuggestedTaskTitle(body)
-                : extractSuggestedTaskTitle(rawTitle);
-            const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
-            await this.dispatchTaskInBackground(problem, {
-              title,
-              problem,
-              commandText: trimmed,
-              ...(preset ? { preset } : {}),
-              ...(workflow ? { workflow } : {}),
-              ...(tier ? { tier } : {}),
-              ...(useWorktree !== undefined ? { useWorktree } : {}),
-              ...(baseRef ? { baseRef } : {}),
-              autoCreated: false,
+            this.resolveWorkSessionForTuiAction(query, {
+              pickerTitle: `Switch WorkSession (${this.domain.slug})`,
+              onResolved: (s) => this.switchToSessionFromSidebar(s.code),
             });
             return;
           } else if (rest.startsWith('new ')) {
             let body = rest.slice(4).trim();
-            let tier: ReturnType<typeof parseTaskTierStrict> | undefined;
-            let preset: TaskPreset | undefined;
-            let workflow: TaskWorkflow | undefined;
+            let preset: WorkSessionPreset | undefined;
+            let style: SessionStyle | undefined;
             let useWorktree: boolean | undefined;
             let baseRef: string | undefined;
             while (true) {
-              const tierFlagMatch = /^--tier\s+(\S+)\s+/u.exec(body);
-              if (tierFlagMatch?.[1]) {
-                tier = parseTaskTierStrict(tierFlagMatch[1]);
-                body = body.slice(tierFlagMatch[0].length).trim();
-                continue;
-              }
               const presetFlagMatch = /^--preset\s+(\S+)\s+/u.exec(body);
               if (presetFlagMatch?.[1]) {
-                preset = parseTaskPresetStrict(presetFlagMatch[1]);
+                preset = parseWorkSessionPresetStrict(presetFlagMatch[1]);
                 body = body.slice(presetFlagMatch[0].length).trim();
                 continue;
               }
-              const workflowFlagMatch = /^--workflow\s+(\S+)\s+/u.exec(body);
-              if (workflowFlagMatch?.[1]) {
-                workflow = parseTaskWorkflowStrict(workflowFlagMatch[1]);
-                body = body.slice(workflowFlagMatch[0].length).trim();
+              const styleFlagMatch = /^--style\s+(\S+)\s+/u.exec(body);
+              if (styleFlagMatch?.[1]) {
+                style = parseSessionStyleStrict(styleFlagMatch[1]);
+                body = body.slice(styleFlagMatch[0].length).trim();
                 continue;
               }
               const wtFlagMatch = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(body);
@@ -11985,61 +11546,168 @@ export class OrcTuiController {
             const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
             const title =
               sepIdx >= 0
-                ? sanitizeInlineText(rawTitle).slice(0, 80).trim() || extractSuggestedTaskTitle(body)
-                : extractSuggestedTaskTitle(rawTitle);
-            const problem = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
-            const createInSage = workflow === 'sage' || (!workflow && this.conversationMode === 'sage' && !preset);
-            this.rememberTaskReturnModeIfEntering();
-            this.activeTask = this.app.planner.createTask({
+                ? sanitizeInlineText(rawTitle).slice(0, 80).trim() ||
+                  extractSuggestedSessionTitle(body)
+                : extractSuggestedSessionTitle(rawTitle);
+            const goal = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
+            this.activeWorkSession = this.app.workSessions.createWorkSession({
               domainSlug: this.domain.slug,
               title,
-              problem,
+              goal,
               ...(preset ? { preset } : {}),
-              ...(tier ? { tier } : {}),
+              style: style ?? this.defaultSessionStyle,
               ...(useWorktree !== undefined ? { useWorktree } : {}),
-              ...(workflow
-                ? {
-                    policy: {
-                      workflow,
-                      ...(workflow === 'sage' ? { requireExplore: true } : {}),
-                    },
-                  }
-                : createInSage
-                  ? { policy: { workflow: 'sage', requireExplore: true } }
-                  : {}),
               permissionMode: this.permissionMode,
               ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
               ...(this.bindingOverride ? { binding: this.bindingOverride } : {}),
             });
-            const wtRes = await this.app.worktrees
-              .ensureTaskWorktree(this.activeTask.id, {
-                ...(useWorktree !== undefined ? { useWorktree } : {}),
-                ...(baseRef ? { baseRef } : {}),
-              })
-              .catch(() => undefined);
-            if (wtRes?.task) {
-              this.activeTask = wtRes.task;
+            if (useWorktree === true) {
+              const wtRes = await this.app.worktrees
+                .ensureSessionWorktree(this.activeWorkSession.id, {
+                  useWorktree: true,
+                  ...(baseRef ? { baseRef } : {}),
+                })
+                .catch(() => undefined);
+              if (wtRes?.session) {
+                this.activeWorkSession = wtRes.session;
+              }
             }
-            this.attachedSubtask = undefined;
-            const createdMode: ConversationMode = this.modeForTask(this.activeTask);
+            this.attachedTask = undefined;
             this.loadActiveSessionHistory();
-            const wtLine = formatTaskWorktreeLine(this.activeTask.worktree);
+            const wtLine = formatSessionWorktreeLine(this.activeWorkSession.worktree);
             this.feed.addNotice(
               'ok',
-              `Created task ${this.activeTask.code} [${this.activeTask.tier} · ${formatTaskPolicyCompact(this.activeTask.policy)}]: ${this.activeTask.title}`,
-              `${wtLine ? `Worktree: ${wtLine}\n` : ''}${
-                createdMode === 'sage'
-                  ? 'Active in Sage workflow. Start conversing for reconnaissance, alignment & wrap-up (Ctrl+X returns to main session).'
-                  : 'Converse naturally, run $plan, or adjust via $task policy (Ctrl+X returns to main session).'
-              }`,
+              `Created work session ${this.activeWorkSession.code} [${formatWorkSessionPolicyCompact(this.activeWorkSession.policy)}]: ${this.activeWorkSession.title}`,
+              `${wtLine ? `Worktree: ${wtLine}\n` : ''}Converse naturally, run $plan, or manage tasks via $task (Ctrl+X returns to Main).`,
             );
           } else {
             this.feed.addNotice(
               'warn',
-              'Usage: $task [list [--archived|--all] | show [query] | use [query] | exit | new [--tier ...] <title> [:: <problem>] | bg [--tier ...] <prompt> | run [query] [--bg] | pause [code|reason] | resume [query] [:: <note>] | reply <code|query> [::] <prompt> | complete [code|query] [summary] | ack [code|all] | inbox | digest [code|all] | archive [query] | unarchive [query] | archives | cancel [query] | rename [code] <title> | policy <...> | status <next> | auto [on|off]]',
+              'Usage: $session [list [--archived|--all] | show [query] | use [query] | exit | new [--preset ...] <title> [:: <goal>] | run [query] [--bg] | pause [code|reason] | resume [query] [:: <note>] | reply <code|query> [::] <prompt> | complete [code|query] [summary] | ack [code|all] | inbox | digest [code|all] | archive [query] | unarchive [query] | archives | cancel [query] | rename [code] <title> | policy <...> | status <next>]',
             );
           }
           this.refreshUi();
+          return;
+        }
+
+        case 'task': {
+          const scope = this.currentTaskScope();
+          const parts = rest ? rest.split(/\s+/u) : [];
+          const sub = parts[0]?.toLowerCase() ?? 'list';
+          const arg = parts.slice(1).join(' ').trim();
+
+          if (sub === 'list' || sub === 'ls') {
+            const snap = this.app.sessionTasks.getTree(scope.scopeType, scope.scopeId);
+            const lines: string[] = [];
+            const walk = (nodes: readonly SessionTaskTreeNode[]) => {
+              for (const n of nodes) {
+                const indent = '  '.repeat(n.depth);
+                const keyStr = n.key ? `[${n.key}] ` : '';
+                const depStr = n.dependsOn.length > 0 ? ` ←${n.dependsOn.join(',')}` : '';
+                const bindStr =
+                  n.binding || n.workerSessionId || n.roleId
+                    ? ` (${formatBinding(n.binding)})`
+                    : '';
+                lines.push(`${indent}${n.status.padEnd(11)} ${keyStr}${n.title}${depStr}${bindStr}`);
+                walk(n.children);
+              }
+            };
+            walk(snap.roots);
+            const body =
+              lines.length > 0
+                ? lines.join('\n')
+                : `(no tasks in ${scope.label} — use $task add <title> or $split)`;
+            this.feed.addNotice('info', `Tasks (${scope.label})`, body);
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            return;
+          }
+
+          if (sub === 'add') {
+            if (!arg) {
+              this.feed.addNotice('warn', 'Usage: $task add <title>');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            const created = this.app.sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
+              title: arg,
+              status: 'pending',
+            });
+            this.feed.addNotice(
+              'ok',
+              `Added task ${created.key ?? created.id}: ${created.title}`,
+            );
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'done') {
+            const key = parts[1];
+            const summary = parts.slice(2).join(' ').trim() || undefined;
+            if (!key) {
+              this.feed.addNotice('warn', 'Usage: $task done <key> [summary]');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            if (this.activeWorkSession) {
+              const done = this.app.sessionTasks.completeTask(
+                this.activeWorkSession.id,
+                key,
+                summary,
+              );
+              this.feed.addNotice('ok', `Marked task ${done.key ?? done.id} done.`);
+            } else {
+              const done = this.app.sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
+                key,
+                status: 'done',
+                ...(summary ? { summary } : {}),
+              });
+              this.feed.addNotice('ok', `Marked task ${done.key ?? done.id} done.`);
+            }
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'rm' || sub === 'delete' || sub === 'remove') {
+            const key = parts[1];
+            if (!key) {
+              this.feed.addNotice('warn', 'Usage: $task rm <key>');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            const removed = this.app.sessionTasks.removeTask(scope.scopeType, scope.scopeId, key);
+            this.feed.addNotice(
+              removed ? 'ok' : 'warn',
+              removed ? `Removed task ${key}` : `Task '${key}' not found in ${scope.label}`,
+            );
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'assign') {
+            await this.handleSlashCommand(arg ? `$assign ${arg}` : '$assign');
+            return;
+          }
+
+          if (sub === 'run') {
+            await this.handleSlashCommand(arg ? `$run ${arg}` : '$run');
+            return;
+          }
+
+          if (sub === 'retry') {
+            await this.handleSlashCommand(arg ? `$retry ${arg}` : '$retry');
+            return;
+          }
+
+          if (sub === 'attach') {
+            await this.handleSlashCommand(arg ? `$attach ${arg}` : '$attach');
+            return;
+          }
+
+          this.feed.addNotice(
+            'warn',
+            'Usage: $task [list | add <title> | done <key> [summary] | assign <key> <spec> | run [concurrency] | retry <key> | attach <key> | rm <key>]',
+          );
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
 
@@ -12048,8 +11716,8 @@ export class OrcTuiController {
             this.openPlanViewer();
             return;
           }
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select or create a task first ($task new or $promote).');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select or create a work session first ($session new or $epic).');
             this.refreshUi();
             return;
           }
@@ -12058,16 +11726,16 @@ export class OrcTuiController {
           this.activeAbort = ac;
           const startedAt = Date.now();
           let busyOutcome: BusyOutcome = 'completed';
-          this.setBusy(true, `Planning ${this.activeTask.code}`);
+          this.setBusy(true, `Planning ${this.activeWorkSession.code}`);
           try {
-            const res = await this.app.planner.generatePlan(this.activeTask.id, {
+            const res = await this.app.workSessions.generatePlan(this.activeWorkSession.id, {
               ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
               onEvent: this.attachStreamToFeedItem(feedItem),
               onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
             });
-            this.activeTask = res.task;
+            this.activeWorkSession = res.session;
             if (!feedItem.text && res.plan.markdown) {
               feedItem.text = res.plan.markdown;
             }
@@ -12077,7 +11745,7 @@ export class OrcTuiController {
             if (ac.signal.aborted) busyOutcome = 'cancelled';
             this.feed.addNotice(
               'ok',
-              `Plan v${res.plan.version} ready for ${this.activeTask.code}`,
+              `Plan v${res.plan.version} ready for ${this.activeWorkSession.code}`,
               'Press Ctrl+P to review sections, $revise <feedback> to iterate, or $approve.',
             );
           } catch (err) {
@@ -12091,8 +11759,8 @@ export class OrcTuiController {
         }
 
         case 'revise': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select a work session first.');
             this.refreshUi();
             return;
           }
@@ -12106,16 +11774,16 @@ export class OrcTuiController {
           this.activeAbort = ac;
           const startedAt = Date.now();
           let busyOutcome: BusyOutcome = 'completed';
-          this.setBusy(true, `Revising plan for ${this.activeTask.code}`);
+          this.setBusy(true, `Revising plan for ${this.activeWorkSession.code}`);
           try {
-            const res = await this.app.planner.revisePlan(this.activeTask.id, rest, {
+            const res = await this.app.workSessions.revisePlan(this.activeWorkSession.id, rest, {
               ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
               onEvent: this.attachStreamToFeedItem(feedItem),
               onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
             });
-            this.activeTask = res.task;
+            this.activeWorkSession = res.session;
             if (!feedItem.text && res.plan.markdown) {
               feedItem.text = res.plan.markdown;
             }
@@ -12125,7 +11793,7 @@ export class OrcTuiController {
             if (ac.signal.aborted) busyOutcome = 'cancelled';
             this.feed.addNotice(
               'ok',
-              `Plan v${res.plan.version} revised for ${this.activeTask.code}`,
+              `Plan v${res.plan.version} revised for ${this.activeWorkSession.code}`,
               'Press Ctrl+P to inspect or $approve when ready.',
             );
           } catch (err) {
@@ -12139,49 +11807,52 @@ export class OrcTuiController {
         }
 
         case 'approve': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select a work session first.');
             this.refreshUi();
             return;
           }
-          const res = this.app.planner.approvePlan(this.activeTask.id);
-          this.activeTask = res.task;
+          const res = this.app.workSessions.approvePlan(this.activeWorkSession.id);
+          this.activeWorkSession = res.session;
           this.feed.addNotice(
             'ok',
-            `Approved Plan v${res.plan.version} for ${this.activeTask.code}`,
-            'Next: run $split to decompose into DAG subtasks.',
+            `Approved Plan v${res.plan.version} for ${this.activeWorkSession.code}`,
+            'Next: run $split to decompose into DAG tasks.',
           );
           this.refreshUi();
           return;
         }
 
         case 'split': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select a work session first.');
             this.refreshUi();
             return;
           }
           const ac = new AbortController();
           this.activeAbort = ac;
           let busyOutcome: BusyOutcome = 'completed';
-          this.setBusy(true, `Splitting ${this.activeTask.code} into DAG`);
+          this.setBusy(true, `Splitting ${this.activeWorkSession.code} into DAG`);
           try {
-            const res = await this.app.orchestrator.splitTaskWithAgent(this.activeTask.id, {
-              ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
-              reasoningEffort: this.reasoningEffort,
-              signal: ac.signal,
-            });
+            const res = await this.app.sessionTasks.splitSessionWithAgent(
+              this.activeWorkSession.id,
+              {
+                ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+                reasoningEffort: this.reasoningEffort,
+                signal: ac.signal,
+              },
+            );
             if (ac.signal.aborted) busyOutcome = 'cancelled';
-            const summary = res.subtasks
+            const summary = res.tasks
               .map(
-                (s) =>
-                  `${s.key}  ${s.title}  ${s.dependsOn.length ? `←${s.dependsOn.join(',')}` : ''}  (${formatBinding(s.binding)})`,
+                (t) =>
+                  `${t.key ?? t.id}  ${t.title}  ${t.dependsOn.length ? `←${t.dependsOn.join(',')}` : ''}  (${formatBinding(t.binding)})`,
               )
               .join('\n');
             this.feed.addNotice(
               'ok',
-              `Split ${this.activeTask.code} into ${res.subtasks.length} subtask(s)`,
-              `${summary}\n\nUse $assign to customize per-subtask agent+model, then $run.`,
+              `Split ${this.activeWorkSession.code} into ${res.tasks.length} task(s)`,
+              `${summary}\n\nUse $assign to customize per-task agent+model, then $run.`,
             );
           } catch (err) {
             busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
@@ -12192,36 +11863,15 @@ export class OrcTuiController {
           return;
         }
 
-        case 'subtasks': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
-            this.refreshUi();
-            return;
-          }
-          const subs = this.app.orchestrator.listSubtasks(this.activeTask.id);
-          const body =
-            subs.length > 0
-              ? subs
-                  .map(
-                    (s) =>
-                      `${s.key.padEnd(4)} ${s.status.padEnd(10)} ${(s.dependsOn.join(',') || '-').padEnd(8)} ${formatBinding(s.binding).padEnd(26)} ${s.title}`,
-                  )
-                  .join('\n')
-              : '(no subtasks yet — run $split)';
-          this.feed.addNotice('info', `Subtasks for ${this.activeTask.code}`, body);
-          this.refreshUi();
-          return;
-        }
-
         case 'assign': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select a work session first.');
             this.refreshUi();
             return;
           }
           if (!rest) {
-            this.openSubtaskPicker('Pick Subtask to Assign', (subKey) => {
-              void this.openAgentPicker(subKey);
+            this.openSessionTaskPicker('Pick Task to Assign Worker', (taskKey) => {
+              void this.openAgentPicker(taskKey);
             });
             return;
           }
@@ -12234,15 +11884,15 @@ export class OrcTuiController {
           }
           const parsedRole = parseRoleAssignReference(spec);
           if (parsedRole) {
-            const updated = this.app.orchestrator.assignSubtaskRole(
-              this.activeTask.id,
+            const updated = this.app.sessionTasks.assignTaskRole(
+              this.activeWorkSession.id,
               key,
               parsedRole,
             );
             const roleView = this.app.roles.getRoleView(parsedRole, this.domain);
             this.feed.addNotice(
               'ok',
-              `Assigned ${updated.key} → role:${parsedRole} (${roleView.effectiveLabel})`,
+              `Assigned ${updated.key ?? updated.id} → role:${parsedRole} (${roleView.effectiveLabel})`,
             );
             this.refreshUi();
             return;
@@ -12251,20 +11901,23 @@ export class OrcTuiController {
             spec.toLowerCase() === 'inherit'
               ? null
               : this.app.agents.resolveBindingOrPresetSpec(spec).binding;
-          const updated = this.app.orchestrator.assignSubtask(
-            this.activeTask.id,
+          const updated = this.app.sessionTasks.assignTaskWorker(
+            this.activeWorkSession.id,
             key,
             nextBinding,
             ...(spec.toLowerCase() === 'inherit' ? [{ roleId: null }] : []),
           );
-          this.feed.addNotice('ok', `Assigned ${updated.key} → ${formatBinding(updated.binding)}`);
+          this.feed.addNotice(
+            'ok',
+            `Assigned ${updated.key ?? updated.id} → ${formatBinding(updated.binding)}`,
+          );
           this.refreshUi();
           return;
         }
 
         case 'run': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select a work session first.');
             this.refreshUi();
             return;
           }
@@ -12273,42 +11926,48 @@ export class OrcTuiController {
           const concToken = runTokens.find((t) => !t.startsWith('--'));
           const concArg = Number.parseInt(concToken || '1', 10);
           const concurrency = Number.isNaN(concArg) || concArg < 1 ? 1 : concArg;
-          await this.runTaskInUi(this.activeTask, { bg: runInBg, concurrency });
+          await this.runSessionTasksInUi(this.activeWorkSession, { bg: runInBg, concurrency });
           return;
         }
 
         case 'attach': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select a work session first.');
             this.refreshUi();
             return;
           }
           if (!rest) {
-            this.openSubtaskPicker('Attach to Subtask Session', (subKey) => {
-              this.selectEntity({ kind: 'subtask', id: subKey });
+            this.openSessionTaskPicker('Attach to Task Worker Session', (taskKey) => {
+              this.selectEntity({ kind: 'task', id: taskKey });
             });
             return;
           }
-          const sub = this.app.store.getSubtaskByKey(this.activeTask.id, rest);
-          if (!sub) {
-            this.feed.addNotice('err', `Subtask '${rest}' not found in ${this.activeTask.code}`);
+          const task = this.app.store.getSessionTaskByKey(
+            'work_session',
+            this.activeWorkSession.id,
+            rest,
+          );
+          if (!task) {
+            this.feed.addNotice('err', `Task '${rest}' not found in ${this.activeWorkSession.code}`);
             this.refreshUi();
             return;
           }
-          this.selectEntity({ kind: 'subtask', id: sub.key });
+          this.selectEntity({ kind: 'task', id: task.key ?? task.id });
           return;
         }
 
         case 'back': {
-          if (this.attachedSubtask) {
-            this.attachedSubtask = undefined;
+          if (this.attachedTask) {
+            this.attachedTask = undefined;
             this.loadActiveSessionHistory();
-            this.feed.addNotice('ok', `Returned to task ${this.activeTask?.code}`, undefined, {
-              dedupKey: 'nav:return-task',
-              transient: true,
-            });
+            this.feed.addNotice(
+              'ok',
+              `Returned to work session ${this.activeWorkSession?.code}`,
+              undefined,
+              { dedupKey: 'nav:return-session', transient: true },
+            );
             this.refreshUi();
-          } else if (this.activeTask) {
+          } else if (this.activeWorkSession) {
             this.returnToMainSession();
           } else {
             this.refreshUi();
@@ -12317,27 +11976,30 @@ export class OrcTuiController {
         }
 
         case 'done': {
-          if (!this.activeTask || !this.attachedSubtask) {
-            this.feed.addNotice('warn', 'Use $done while attached to a subtask ($attach <key>).');
+          if (!this.activeWorkSession || !this.attachedTask) {
+            this.feed.addNotice('warn', 'Use $done while attached to a task worker ($attach <key>).');
             this.refreshUi();
             return;
           }
           const summary = rest || 'Completed interactively via $attach.';
-          const completed = this.app.orchestrator.markSubtaskCompleted(
-            this.activeTask.id,
-            this.attachedSubtask.key,
+          const completed = this.app.sessionTasks.completeTask(
+            this.activeWorkSession.id,
+            this.attachedTask.key ?? this.attachedTask.id,
             summary,
           );
-          this.attachedSubtask = undefined;
+          this.attachedTask = undefined;
           this.loadActiveSessionHistory();
-          this.feed.addNotice('ok', `Marked ${completed.key} completed. Returned to ${this.activeTask.code}.`);
+          this.feed.addNotice(
+            'ok',
+            `Marked ${completed.key ?? completed.id} done. Returned to ${this.activeWorkSession.code}.`,
+          );
           this.refreshUi();
           return;
         }
 
         case 'retry': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select a work session first.');
             this.refreshUi();
             return;
           }
@@ -12345,7 +12007,7 @@ export class OrcTuiController {
           const key = parts[0];
           const newSpec = parts[1];
           if (!key) {
-            this.feed.addNotice('warn', 'Usage: $retry <subtask-key> [kind:id[@model]]');
+            this.feed.addNotice('warn', 'Usage: $retry <task-key> [kind:id[@model]]');
             this.refreshUi();
             return;
           }
@@ -12356,20 +12018,20 @@ export class OrcTuiController {
           let busyOutcome: BusyOutcome = 'completed';
           this.setBusy(true, `Retrying ${key}`);
           try {
-            const res = await this.app.orchestrator.retrySubtask(this.activeTask.id, key, {
+            const res = await this.app.sessionTasks.retryTask(this.activeWorkSession.id, key, {
               ...(newSpec ? { newBinding: parseBindingSpec(newSpec) } : {}),
               permissionMode: this.permissionMode,
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
               callbacks: {
-                onSubtaskEvent: (_s, ev) => this.attachStreamToFeedItem(feedItem, key)(ev),
+                onTaskEvent: (_t, ev) => this.attachStreamToFeedItem(feedItem, key)(ev),
                 onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
               },
             });
             feedItem.durationMs = Date.now() - startedAt;
             feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
             if (ac.signal.aborted) busyOutcome = 'cancelled';
-            this.feed.addNotice('ok', `✓ [${res.subtask.key}] retry completed`);
+            this.feed.addNotice('ok', `✓ [${res.task.key ?? res.task.id}] retry completed`);
           } catch (err) {
             busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
             feedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
@@ -12381,58 +12043,60 @@ export class OrcTuiController {
         }
 
         case 'logs': {
-          if (!this.activeTask) {
-            this.feed.addNotice('warn', 'Select a task first.');
+          if (!this.activeWorkSession) {
+            this.feed.addNotice('warn', 'Select a work session first.');
             this.refreshUi();
             return;
           }
-          const logs = this.app.orchestrator.getLogs(this.activeTask.id, rest || undefined);
+          const logs = this.app.sessionTasks.getLogs(
+            this.activeWorkSession.id,
+            rest || undefined,
+          );
           const body =
-            logs.length > 0
-              ? logs
+            logs.runs.length > 0
+              ? logs.runs
                   .map(
-                    (l) =>
-                      `${l.run.id}  ${l.run.status.padEnd(10)} ${l.run.agentRef}${l.run.model ? `@${l.run.model}` : ''}  events=${l.events.length}  ${l.run.startedAt.slice(0, 19)}`,
+                    (run) =>
+                      `${run.id}  ${run.status.padEnd(10)} ${run.agentRef}${run.model ? `@${run.model}` : ''}  ${run.startedAt.slice(0, 19)}`,
                   )
                   .join('\n')
               : '(no runs recorded yet)';
-          this.feed.addNotice('info', `Run Logs (${this.activeTask.code})`, body);
+          this.feed.addNotice('info', `Run Logs (${this.activeWorkSession.code})`, body);
           this.refreshUi();
           return;
         }
 
         default: {
           const activeAcpCommands = this.getNonSkillAcpCommands();
-          if (isTaskContextShorthandCommand(cmdName)) {
-            if (this.activeTask) {
-              this.handleCurrentTaskShorthand(cmdName, rest);
+          if (isSessionContextShorthandCommand(cmdName)) {
+            if (this.activeWorkSession) {
+              this.handleCurrentSessionShorthand(cmdName, rest);
               return;
             }
-            const matchedAcpOutsideTask = activeAcpCommands.find(
+            const matchedAcpOutside = activeAcpCommands.find(
               (c) => c.name.replace(/^\/+/u, '').toLowerCase() === cmdName,
             );
-            if (matchedAcpOutsideTask) {
-              const acpName = matchedAcpOutsideTask.name.replace(/^\/+/u, '');
+            if (matchedAcpOutside) {
+              const acpName = matchedAcpOutside.name.replace(/^\/+/u, '');
               const forwarded = rest ? `/${acpName} ${rest}` : `/${acpName}`;
-              await this.sendChatTurn(forwarded);
+              await this.sendMainTurn(forwarded);
               return;
             }
             this.feed.addNotice(
               'warn',
-              `Command '${COMMAND_INVOKE_PREFIX}${cmdName}' requires an active task context`,
-              `Enter a task first ($task use / Ctrl+R) or use '$task ${cmdName}' with a task code.`,
+              `Command '${COMMAND_INVOKE_PREFIX}${cmdName}' requires an active work session context`,
+              `Enter a work session first ($session use / Ctrl+R) or use '$session ${cmdName}' with a code.`,
             );
             this.refreshUi();
             return;
           }
-          // If the command matches an ACP agent advertised slash command, forward with native `/` prefix
           const matchedAcpCmd = activeAcpCommands.find(
             (c) => c.name.replace(/^\/+/u, '').toLowerCase() === cmdName,
           );
           if (matchedAcpCmd) {
             const acpName = matchedAcpCmd.name.replace(/^\/+/u, '');
             const forwarded = rest ? `/${acpName} ${rest}` : `/${acpName}`;
-            await this.sendChatTurn(forwarded);
+            await this.sendMainTurn(forwarded);
             return;
           }
           this.feed.addNotice(
@@ -12449,24 +12113,24 @@ export class OrcTuiController {
     }
   }
 
-  private handleCurrentTaskShorthand(cmdName: TaskContextShorthandName, rest: string): void {
-    const task = this.activeTask;
-    if (!task) return;
+  private handleCurrentSessionShorthand(cmdName: SessionContextShorthandName, rest: string): void {
+    const ws = this.activeWorkSession;
+    if (!ws) return;
 
     switch (cmdName) {
       case 'archive': {
-        this.archiveTaskInUi(task.code, rest || undefined);
+        this.archiveSessionInUi(ws.code, rest || undefined);
         return;
       }
 
       case 'pause': {
-        this.pauseTaskInUi(task.code, rest || undefined);
+        this.pauseSessionInUi(ws.code, rest || undefined);
         return;
       }
 
       case 'resume': {
-        const parsed = parseTaskContextResumeArgs(rest);
-        this.resumeTaskInUi(task.code, {
+        const parsed = parseSessionContextResumeArgs(rest);
+        this.resumeSessionInUi(ws.code, {
           ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
           ...(parsed.resetFailed ? { resetFailed: true } : {}),
         });
@@ -12475,12 +12139,12 @@ export class OrcTuiController {
 
       case 'complete': {
         const summary = stripOptionalLeadingSeparator(rest);
-        this.completeTaskInUi(task.code, summary);
+        this.completeSessionInUi(ws.code, summary);
         return;
       }
 
       case 'cancel': {
-        this.cancelTaskInUi(task.code, rest || undefined);
+        this.cancelSessionInUi(ws.code, rest || undefined);
         return;
       }
 
@@ -12490,9 +12154,9 @@ export class OrcTuiController {
           this.refreshUi();
           return;
         }
-        const renamed = this.app.planner.renameTask(task.id, rest);
-        if (this.activeTask?.id === renamed.id) {
-          this.activeTask = renamed;
+        const renamed = this.app.workSessions.renameWorkSession(ws.id, rest);
+        if (this.activeWorkSession?.id === renamed.id) {
+          this.activeWorkSession = renamed;
         }
         this.feed.addNotice('ok', `Renamed ${renamed.code} → ${renamed.title}`);
         this.refreshUi();
@@ -12500,7 +12164,7 @@ export class OrcTuiController {
       }
 
       case 'show': {
-        this.showTaskOverviewInUi(task.id);
+        this.showSessionOverviewInUi(ws.id);
         this.refreshUi();
         return;
       }
@@ -12509,19 +12173,19 @@ export class OrcTuiController {
         if (!rest) {
           this.feed.addNotice(
             'warn',
-            'Usage: $policy <simple|medium|complex|tier=...|plan=...|exec=...|verify=...> [reason]',
+            'Usage: $policy <style=...|preset=...|gate=...|verify=...|worktree=...> [reason]',
           );
           this.refreshUi();
           return;
         }
-        const { patch, reason } = parseTaskPolicyArguments(rest);
-        this.activeTask = this.app.planner.updateTaskPolicy(task.id, patch, {
+        const { patch, reason } = parseWorkSessionPolicyArguments(rest);
+        this.activeWorkSession = this.app.workSessions.updateWorkSessionPolicy(ws.id, patch, {
           ...(reason ? { reason } : {}),
           actor: 'user',
         });
         this.feed.addNotice(
           'ok',
-          `Updated ${this.activeTask.code} policy → ${this.activeTask.tier} (${formatTaskPolicyCompact(this.activeTask.policy)})`,
+          `Updated ${this.activeWorkSession.code} policy → ${formatWorkSessionPolicyCompact(this.activeWorkSession.policy)}`,
         );
         this.refreshUi();
         return;
@@ -12536,20 +12200,24 @@ export class OrcTuiController {
         const sp = rest.indexOf(' ');
         const targetRaw = sp >= 0 ? rest.slice(0, sp) : rest;
         const reason = sp >= 0 ? rest.slice(sp + 1).trim() : undefined;
-        const res = this.app.planner.transitionTask(task.id, parseTaskStatusStrict(targetRaw), {
-          ...(reason ? { reason } : {}),
-          actor: 'user',
-        });
-        this.activeTask = res.task;
-        this.feed.addNotice('ok', `Task ${this.activeTask.code} → ${this.activeTask.status}`);
+        const res = this.app.workSessions.transitionWorkSession(
+          ws.id,
+          parseWorkSessionStatusStrict(targetRaw),
+          { ...(reason ? { reason } : {}), actor: 'user' },
+        );
+        this.activeWorkSession = res.session;
+        this.feed.addNotice(
+          'ok',
+          `WorkSession ${this.activeWorkSession.code} → ${this.activeWorkSession.status}`,
+        );
         this.refreshUi();
         return;
       }
 
       case 'ack': {
-        const targets = this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [task.code]);
+        const targets = this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [ws.code]);
         if (targets.length === 0) {
-          this.feed.addNotice('info', `No pending task handoff for ${task.code}.`);
+          this.feed.addNotice('info', `No pending handoff for ${ws.code}.`);
           this.refreshUi();
         } else {
           this.dismissHandoffsInUi(targets);
@@ -12608,22 +12276,12 @@ export class OrcTuiController {
   }
 
   private requestGracefulExit(trigger: 'exit' | 'ctrl-c', force = false): void {
-    const runningTaskViews = this.app.backgroundTasks.listRunningViews();
-    const runningSessionViews = this.app.sessionRunner.listRunningViews();
-    const queuedTaskFollowUps = runningTaskViews.reduce(
-      (sum, v) => sum + v.queuedFollowUps.length,
-      0,
-    );
-    const queuedSessionFollowUps = runningSessionViews.reduce(
-      (sum, v) => sum + v.queuedFollowUps.length,
-      0,
-    );
-    const totalQueuedFollowUps = queuedTaskFollowUps + queuedSessionFollowUps;
-    if (
-      runningTaskViews.length === 0 &&
-      runningSessionViews.length === 0 &&
-      totalQueuedFollowUps === 0
-    ) {
+    const runningSessionViews = this.app.workSessionRunner.listRunningViews();
+    const mainLive = this.app.mainRunner.getLiveView(this.domain.id);
+    const queuedFollowUps =
+      runningSessionViews.reduce((sum, v) => sum + v.queuedFollowUps.length, 0) +
+      (mainLive?.queuedInputs.length ?? 0);
+    if (runningSessionViews.length === 0 && !mainLive && queuedFollowUps === 0) {
       this.stop();
       return;
     }
@@ -12632,20 +12290,15 @@ export class OrcTuiController {
     if (!force && now - this.pendingExitConfirmAt >= 10_000) {
       this.pendingExitConfirmAt = now;
       const parts: string[] = [];
-      if (runningTaskViews.length > 0) {
-        const codes = runningTaskViews.map((v) => v.taskCode).join(', ');
-        parts.push(`${runningTaskViews.length} background task(s) (${codes})`);
-      }
       if (runningSessionViews.length > 0) {
-        const titles = runningSessionViews
-          .map((v) => `[${formatSessionKindTag(v.sessionKind)}] ${sanitizeInlineText(v.sessionTitle).slice(0, 24)}`)
-          .join(', ');
-        parts.push(`${runningSessionViews.length} running session(s) (${titles})`);
+        const codes = runningSessionViews.map((v) => v.sessionCode).join(', ');
+        parts.push(`${runningSessionViews.length} background work session(s) (${codes})`);
+      }
+      if (mainLive) {
+        parts.push('Main session');
       }
       const followUpDetail =
-        totalQueuedFollowUps > 0
-          ? ` with ${totalQueuedFollowUps} queued follow-up(s)`
-          : '';
+        queuedFollowUps > 0 ? ` with ${queuedFollowUps} queued follow-up(s)` : '';
       this.feed.addNotice(
         'warn',
         `${parts.join(' & ')} still running${followUpDetail}`,
@@ -12658,13 +12311,17 @@ export class OrcTuiController {
       return;
     }
 
-    for (const view of runningTaskViews) {
+    for (const view of runningSessionViews) {
       const queuedPrompts = [...view.queuedFollowUps];
       try {
-        this.app.backgroundTasks.pauseOrCancelTask(view.taskId, 'Paused on orc exit');
+        this.app.workSessionRunner.pauseOrCancelSession(
+          view.workSessionId,
+          'pause',
+          'Paused on orc exit',
+        );
         if (queuedPrompts.length > 0) {
-          const latest = this.app.checkpoints.getLatest(view.taskId);
-          this.app.checkpoints.saveCheckpoint(view.taskId, {
+          const latest = this.app.checkpoints.getLatest(view.workSessionId);
+          this.app.checkpoints.saveCheckpoint(view.workSessionId, {
             stage: 'paused',
             ...(latest?.confirmedIntent ? { confirmedIntent: latest.confirmedIntent } : {}),
             ...(latest?.criterion ? { criterion: latest.criterion } : {}),
@@ -12681,11 +12338,11 @@ export class OrcTuiController {
         // Best-effort pause during shutdown
       }
     }
-    for (const view of runningSessionViews) {
+    if (mainLive) {
       try {
-        this.app.sessionRunner.cancelSession(view.sessionId);
+        this.app.mainRunner.cancelDomain(this.domain.id);
       } catch {
-        // Best-effort cancel during shutdown
+        // Best-effort cancel
       }
     }
     this.stop();
@@ -12696,10 +12353,10 @@ export class OrcTuiController {
     this.closed = true;
     this.signalCleanup?.();
     this.signalCleanup = undefined;
-    this.backgroundUnsubscribe?.();
-    this.backgroundUnsubscribe = undefined;
-    this.sessionRunnerUnsubscribe?.();
-    this.sessionRunnerUnsubscribe = undefined;
+    this.mainRunnerUnsubscribe?.();
+    this.mainRunnerUnsubscribe = undefined;
+    this.workSessionRunnerUnsubscribe?.();
+    this.workSessionRunnerUnsubscribe = undefined;
     this.handoffUnsubscribe?.();
     this.handoffUnsubscribe = undefined;
     this.notificationUnsubscribe?.();
@@ -12708,6 +12365,10 @@ export class OrcTuiController {
     this.herdrReleasePromise = this.herdr.release();
     this.clearAutoSummaryTimer();
     this.clearCopyNoticeTimer();
+    if (this.streamRedrawTimer) {
+      clearTimeout(this.streamRedrawTimer);
+      this.streamRedrawTimer = undefined;
+    }
     this.clearSelection();
     this.queuedInputs.length = 0;
     if (this.activeAbort) {

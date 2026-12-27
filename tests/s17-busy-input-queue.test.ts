@@ -5,7 +5,7 @@ import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { OrcTuiController, classifyBusySubmission } from '../src/cli/tui/app.js';
-import type { BridgeRunRequest } from '../src/adapters/harnix/bridge.js';
+import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -126,6 +126,9 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       '$think high',
       '$output',
       '$output minimal',
+      '$main think high',
+      '$main style orchestrator',
+      '$worktree on',
       '$context on',
       '$context off',
       '$engine',
@@ -147,7 +150,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       '$role council add arch native:openai@gpt-4o',
       '$role council remove arch',
       '$role council clear',
-      '$assign S1 native:openai@gpt-4o',
+      '$assign T1 native:openai@gpt-4o',
     ]) {
       expect(classifyBusySubmission(cmd, ctx), cmd).toEqual({
         kind: 'immediate',
@@ -155,12 +158,16 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       });
     }
 
-    // Read-only / safe UI / exit commands: immediate + affectsNextTurn=false
+    // Read-only / safe UI / non-blocking dispatch / exit commands: immediate + affectsNextTurn=false
     for (const cmd of [
       '$expand',
       '$help',
       '$exit',
       '$quit',
+      '$main',
+      '$main show',
+      '$bg',
+      '$ship quick patch',
       '$context',
       '$context list',
       '$agent list',
@@ -172,9 +179,9 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       '$role council list',
       '$domain list',
       '$session list',
+      '$session show',
+      '$task',
       '$task list',
-      '$task show',
-      '$subtasks',
       '$logs',
       '$council',
       '!',
@@ -194,6 +201,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       '@council compare redis and nats',
       '@orchestrator split this work',
       '$council compare redis and nats',
+      '$digest',
       '$tpl:review src/app.ts',
       '$prompt review src/app.ts',
       '$compact',
@@ -207,25 +215,23 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
     // Blocked interactive / session-mutating / setBusy-invoking commands
     for (const cmd of [
       '$new',
-      '$switch chat',
       '$board',
       '$clear',
       '$domain',
       '$domain use work',
       '$session',
       '$session use s1',
-      '$task',
-      '$task new x :: y',
-      '$promote',
+      '$task add x',
+      '$task done T1',
       '$plan',
       '$revise fix it',
       '$approve',
       '$split',
       '$run',
-      '$attach S1',
+      '$attach T1',
       '$back',
       '$done',
-      '$retry S1',
+      '$retry T1',
       '$doctor',
       '$agent',
       '$agent discover',
@@ -244,7 +250,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       '$senv',
       '$role',
       '$assign',
-      '$assign S1',
+      '$assign T1',
       '$prompt',
       '@orchestrator',
       '@explorer',
@@ -263,7 +269,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
     const projectDir = await makeTempDir('orc-tui-busy-queue-');
     const calls: { input: string; permissionMode: string | undefined; gate: Deferred<string> }[] = [];
 
-    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       const gate = createDeferred<string>();
       calls.push({
         input: req.input,
@@ -352,7 +358,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       gate: Deferred<string>;
     }[] = [];
 
-    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       const gate = createDeferred<string>();
       calls.push({
         input: req.input,
@@ -384,7 +390,8 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       const turn1 = ctrl.handleSubmit('turn 1');
       await waitFor(() => calls.length === 1);
       expect(calls[0]!.model).toBe('gpt-4o');
-      expect(calls[0]!.effort).toBe('medium');
+      // Main defaults to lightweight reasoningEffort='low' (Layer 1 Main fast-response)
+      expect(calls[0]!.effort).toBe('low');
 
       // Apply multiple config commands while busy
       await ctrl.handleSubmit('$think high');
@@ -455,7 +462,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
     const projectDir = await makeTempDir('orc-tui-busy-cancel-');
     const calls: { input: string; signal: AbortSignal | undefined; gate: Deferred<string> }[] = [];
 
-    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       const gate = createDeferred<string>();
       req.signal?.addEventListener('abort', () => {
         gate.reject(new Error('aborted'));
@@ -521,7 +528,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
     const projectDir = await makeTempDir('orc-tui-busy-error-');
     const calls: { input: string; gate: Deferred<string> }[] = [];
 
-    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       const gate = createDeferred<string>();
       calls.push({ input: req.input, gate });
       const text = await gate.promise;
@@ -568,7 +575,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
     const projectDir = await makeTempDir('orc-tui-busy-blocked-shell-');
     const calls: { input: string; gate: Deferred<string> }[] = [];
 
-    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       const gate = createDeferred<string>();
       calls.push({ input: req.input, gate });
       const text = await gate.promise;
@@ -630,7 +637,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
     let approvalResult: string | undefined;
     const calls: { input: string; gate: Deferred<string> }[] = [];
 
-    const bridge = new FakeBridge(async (req: BridgeRunRequest) => {
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       const gate = createDeferred<string>();
       calls.push({ input: req.input, gate });
       if (calls.length === 1 && req.onAskPermission) {
@@ -659,7 +666,6 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
         apiKey: 'unit-test-key',
       });
       app.agents.setDefaultHarnessKind('native');
-      app.updateUiPreferences({ workMode: 'chat' });
 
       const term = new MemoryTerminal(120, 36);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });

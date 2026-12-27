@@ -10,7 +10,7 @@ import type {
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
 import {
@@ -25,7 +25,7 @@ import {
   tryExtractLegacyDispositionBullet,
 } from '../src/cli/tui/inbox-summary-formatter.js';
 import { palette } from '../src/cli/tui/theme.js';
-import type { TaskHandoffView } from '../src/domain/types.js';
+import type { SessionHandoffView } from '../src/domain/types.js';
 
 const tempDirs: string[] = [];
 
@@ -52,15 +52,30 @@ class FakeBridge implements AgentExecutionPort {
     const out = await this.handler(request);
     return {
       result: {
+        runId: `run_${Date.now()}`,
+        sessionId: request.sessionId,
         text: out.text,
         thinking: out.thinking ?? '',
-        toolCalls: [],
-        usage: { inputTokens: 16, outputTokens: 16, totalTokens: 32 },
+        stopReason: 'completed',
+        messages: [],
+        usage: { turns: 1, toolCalls: 0, inputTokens: 16, outputTokens: 16, totalTokens: 32 },
       },
       warnings: [],
     };
   }
 
+  listDescriptors() {
+    return [];
+  }
+  async discoverLocalAcpAgents() {
+    return [];
+  }
+  async probe() {
+    return { ok: true, kind: 'native' as const, message: 'ok' };
+  }
+  async probeAcpModels() {
+    return { availableModels: [], source: 'none' as const };
+  }
   async closeSession(): Promise<void> {}
   async closeAll(): Promise<void> {}
 }
@@ -127,24 +142,23 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   });
 }
 
-function makeHandoffFixture(overrides: Partial<TaskHandoffView> = {}): TaskHandoffView {
+function makeHandoffFixture(overrides: Partial<SessionHandoffView> = {}): SessionHandoffView {
   return {
-    id: 'hof_s33_1',
+    id: 'hof_s34_1',
     domainId: 'dom_1',
-    taskId: 'tsk_s33_1',
-    taskCode: 'P-5',
-    taskTitle: '使用 grepom 检查 dirty 仓库，给出处理方案',
-    taskTier: 'simple',
-    taskStatus: 'completed',
-    currentTaskStatus: 'completed',
-    outcome: 'completed',
+    workSessionId: 'wses_s34_1',
+    sessionCode: 'S-5',
+    sessionTitle: '使用 grepom 检查 dirty 仓库，给出处理方案',
+    workSessionStatus: 'done',
+    currentSessionStatus: 'done',
+    outcome: 'done',
     headline: '扫描 130 仓发现 4 个 dirty 仓并给出处理方案',
     summaryMarkdown: '**结论**：扫描完成。',
     artifacts: [],
     followUpHint: '',
     quickActions: [
       { id: 'ack', label: '标已读', kind: 'dismiss', recommended: true },
-      { id: 'open', label: '进任务', kind: 'inspect' },
+      { id: 'open', label: '进会话', kind: 'inspect' },
     ],
     summarySource: 'llm',
     deliveryState: 'pending',
@@ -156,9 +170,9 @@ function makeHandoffFixture(overrides: Partial<TaskHandoffView> = {}): TaskHando
   };
 }
 
-describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switching', () => {
+describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switching', () => {
   it('distills structured dispositions into **处置方案** while keeping backward compatibility and replacing stale `按 e` hints with Ctrl+O', async () => {
-    const dir = await makeTempDir('orc-s33-distill-');
+    const dir = await makeTempDir('orc-s34-distill-');
     const capturedPrompts: string[] = [];
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
@@ -224,15 +238,16 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
     try {
       seedProvider(app);
 
-      const h1 = app.backgroundTasks.dispatchTaskTurn({
+      const h1 = app.workSessionRunner.dispatchTurn({
         title: '检查 dirty 仓库',
+        goal: 'DIRTY_SCAN',
         input: 'DIRTY_SCAN',
-        tier: 'simple',
+        style: 'sage',
       });
       await h1.promise;
 
       expect(capturedPrompts[0]).toContain('dispositions');
-      const hof1 = app.handoffs.getLatestForTask(h1.task.id)!;
+      const hof1 = app.handoffs.getLatestForSession(h1.session.id)!;
       expect(hof1.summarySource).toBe('llm');
       expect(hof1.summaryMarkdown).toContain('**结论**：');
       expect(hof1.summaryMarkdown).toContain('**处置方案**：');
@@ -246,13 +261,14 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       );
 
       // Heuristic truncation / code folding now advertises Ctrl+O instead of stale `按 e`
-      const h2 = app.backgroundTasks.dispatchTaskTurn({
+      const h2 = app.workSessionRunner.dispatchTurn({
         title: '长代码启发式截断',
+        goal: 'LONG_CODE_FALLBACK',
         input: 'LONG_CODE_FALLBACK',
-        tier: 'simple',
+        style: 'sage',
       });
       await h2.promise;
-      const hof2 = app.handoffs.getLatestForTask(h2.task.id)!;
+      const hof2 = app.handoffs.getLatestForSession(h2.session.id)!;
       expect(hof2.summarySource).toBe('heuristic');
       expect(hof2.summaryMarkdown).toContain('按 Ctrl+O 切换完整回复');
       expect(hof2.summaryMarkdown).not.toContain('按 e 展开完整回复');
@@ -262,7 +278,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
     }
   });
 
-  it('renders both structured **处置方案** and legacy P-5 inline-plan bullets into scannable cards without misclassifying factual bullets, and supports NO_COLOR', () => {
+  it('renders both structured **处置方案** and legacy S-5 inline-plan bullets into scannable cards without misclassifying factual bullets, and supports NO_COLOR', () => {
     const prevNoColor = process.env['NO_COLOR'];
     const prevTerm = process.env['TERM'];
     delete process.env['NO_COLOR'];
@@ -289,8 +305,8 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
         tryExtractLegacyDispositionBullet('[S1] 更新类型定义 (completed)：修改 src/domain/types.ts'),
       ).toBeNull();
 
-      // 2. Real P-5 legacy summary (already persisted without **处置方案**)
-      const p5LegacySummary = [
+      // 2. Real legacy summary (already persisted without **处置方案**)
+      const legacySummary = [
         '**结论**：已用 grepom 扫描全部 130 仓：116 clean、10 not cloned、4 dirty。',
         '',
         '**关键产出**：',
@@ -303,7 +319,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       ].join('\n');
 
       const rendered = renderInboxSummaryLines({
-        summaryMarkdown: p5LegacySummary,
+        summaryMarkdown: legacySummary,
         quickActions: [
           {
             id: '1',
@@ -349,7 +365,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       // 3. NO_COLOR=1 produces zero ANSI escapes and bracketed disposition tags
       process.env['NO_COLOR'] = '1';
       const noColorLines = renderInboxSummaryLines({
-        summaryMarkdown: p5LegacySummary,
+        summaryMarkdown: legacySummary,
         width: 96,
       });
       const noColorJoined = noColorLines.join('\n');
@@ -390,8 +406,8 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
           domainSlug: 'personal',
           handoffs: [handoff],
           busy: false,
-          fullReplyByTaskId: new Map([['tsk_s33_1', '## 完整原始回复\n包含所有仓库完整扫描日志。']]),
-          contextMarkdownByTaskId: new Map([['tsk_s33_1', '### 任务概览\n- P-5 原始目标']]),
+          fullReplyByWorkSessionId: new Map([['wses_s34_1', '## 完整原始回复\n包含所有仓库完整扫描日志。']]),
+          contextMarkdownByWorkSessionId: new Map([['wses_s34_1', '### 任务概览\n- S-5 原始目标']]),
         },
         (action) => {
           actions.push(action);
@@ -489,7 +505,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
           domainSlug: 'personal',
           handoffs: [handoff],
           busy: false,
-          contextMarkdownByTaskId: new Map([['tsk_s33_1', '### 任务概览\n- P-5']]),
+          contextMarkdownByWorkSessionId: new Map([['wses_s34_1', '### 任务概览\n- S-5']]),
         },
         () => {},
         () => {},
@@ -504,18 +520,18 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       const ac = new OrcAutocompleteProvider({
         cwd: process.cwd(),
         scope: 'inbox',
-        activeMode: 'orchestrator',
+        activeMode: 'main',
         promptTemplates: [],
         acpCommands: [],
         domainSlugs: ['personal'],
-        taskCodes: ['P-5'],
+        sessionCodes: ['S-5'],
         inboxSelectedHandoff: {
           handoffId: handoff.id,
-          taskCode: handoff.taskCode,
-          taskTitle: handoff.taskTitle,
-          actions: handoff.quickActions,
+          sessionCode: handoff.sessionCode,
+          sessionTitle: handoff.sessionTitle,
+          actions: handoff.quickActions ?? [],
         },
-        subtaskKeys: [],
+        taskKeys: [],
         providerIds: ['openai'],
       });
       const allInboxCmds = await ac.getSuggestions(['$'], 0, 1, {
@@ -538,7 +554,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
   });
 
   it('integrates end-to-end inside OrcTuiController: opens Ctrl+N with scannable disposition cards and switches summary/full/context via ←/→ and $full', async () => {
-    const dir = await makeTempDir('orc-s33-e2e-');
+    const dir = await makeTempDir('orc-s34-e2e-');
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
         return {
@@ -575,7 +591,6 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(136, 36);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -584,9 +599,8 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('使用 grepom 盘点 dirty 仓库并给出处理方案');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await ctrl.handleSubmit('$bg 使用 grepom 盘点 dirty 仓库并给出处理方案');
+        await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 1);
 
         // Open Ctrl+N
@@ -640,7 +654,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
     const legacyWrapped = [
       `**结论**：${shortReply}`,
       '',
-      '**需关注与下一步**：本轮对话已结束（任务尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。',
+      '**需关注与下一步**：本轮对话已结束（工作会话尚未完结）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。',
     ].join('\n');
     expect(isFullReplyDistinctFromSummary(shortReply, `**结论**：${shortReply}`)).toBe(false);
     expect(isFullReplyDistinctFromSummary(shortReply, legacyWrapped)).toBe(false);
@@ -650,10 +664,10 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
 
     // 3. TaskInboxOverlay suppresses boilerplate nextStep, duplicate raw status, non-scrollable line count, Ctrl+O/e, redundant Full tab, and raw file:/// URLs
     const legacyHandoff = makeHandoffFixture({
-      taskCode: 'P-26',
-      taskTitle: 'orc : 支持中英文',
-      taskStatus: 'verifying',
-      currentTaskStatus: 'verifying',
+      sessionCode: 'S-26',
+      sessionTitle: 'orc : 支持中英文',
+      workSessionStatus: 'waiting',
+      currentSessionStatus: 'waiting',
       outcome: 'awaiting_action',
       summarySource: 'heuristic',
       durationMs: 28_100,
@@ -664,8 +678,8 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
         domainSlug: 'personal',
         handoffs: [legacyHandoff],
         busy: false,
-        fullReplyByTaskId: new Map([[legacyHandoff.taskId, shortReply]]),
-        contextMarkdownByTaskId: new Map([[legacyHandoff.taskId, '### 任务概览\n- P-26']]),
+        fullReplyByWorkSessionId: new Map([[legacyHandoff.workSessionId, shortReply]]),
+        contextMarkdownByWorkSessionId: new Map([[legacyHandoff.workSessionId, '### 任务概览\n- S-26']]),
       },
       () => {},
       () => {},
@@ -677,7 +691,7 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
     expect(rendered).toContain(`[${t('task.outcome.awaiting')}]`);
     expect(rendered).toContain(t('tui.inbox.summarizedPill').trim());
     expect(rendered).toContain('28.1s');
-    expect(rendered).not.toContain('(verifying');
+    expect(rendered).not.toContain('(waiting');
     expect(rendered).not.toContain('Ctrl+O/e');
     expect(rendered).not.toContain(t('tui.inbox.tabFull'));
     expect(rendered).toContain(t('tui.inbox.tabContext'));
@@ -706,13 +720,14 @@ describe('Slice 34: Task Inbox Disposition Scannability & Explicit View Switchin
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const h = app.backgroundTasks.dispatchTaskTurn({
+      const h = app.workSessionRunner.dispatchTurn({
         title: '推送 main',
+        goal: 'push main',
         input: 'push main',
-        tier: 'simple',
+        style: 'sage',
       });
       await h.promise;
-      const hof = app.handoffs.getLatestForTask(h.task.id)!;
+      const hof = app.handoffs.getLatestForSession(h.session.id)!;
       expect(hof.outcome).toBe('awaiting_action');
       expect(hof.summarySource).toBe('heuristic');
       expect(hof.summaryMarkdown).not.toContain('**需关注与下一步**');

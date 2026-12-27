@@ -10,7 +10,7 @@ import type {
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { buildCli } from '../src/cli/bin.js';
 import { startChatRepl } from '../src/cli/repl.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
@@ -184,7 +184,7 @@ const SAMPLE_LNV_REPORT = [
   'ARTIFACTS: none',
 ].join('\n');
 
-describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', () => {
+describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporting', () => {
   it('returns full directReply/thinking/usage/agent metadata and strips trailing ARTIFACTS from directSummary while ignoring placeholder none artifacts', async () => {
     const dir = await makeTempDir('orc-s28-orch-');
     const bridge = new FakeBridge(async () => ({
@@ -195,21 +195,31 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const task = app.planner.createTask({
+      const ws = app.workSessions.createWorkSession({
         title: '梳理 lnv 磁盘清理方案',
-        problem: '梳理 lnv 磁盘清理方案',
-        tier: 'simple',
+        goal: '梳理 lnv 磁盘清理方案',
+        style: 'sage',
       });
 
       let startCalled = 0;
-      const res = await app.orchestrator.runTask(task.code, {
+      const res = (await app.sessionTasks.runSessionTasks(ws.code, {
         onDirectStart: () => {
           startCalled += 1;
         },
-      });
+      } as Parameters<typeof app.sessionTasks.runSessionTasks>[1])) as Awaited<
+        ReturnType<typeof app.sessionTasks.runSessionTasks>
+      > & {
+        directThinking?: string;
+        directUsage?: { totalTokens?: number };
+        directAgentRef?: string;
+        directModel?: string;
+        directWarnings?: readonly string[];
+        directSummary?: string;
+        directArtifacts?: readonly string[];
+      };
 
       expect(startCalled).toBe(1);
-      expect(res.task.status).toBe('completed');
+      expect(res.session.status).toBe('done');
       expect(res.directReply).toContain('P0 · 根分区零风险清理');
       expect(res.directReply).toContain('/var/lib/mongo');
       expect(res.directThinking).toContain('Inspecting df');
@@ -225,7 +235,7 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
     }
   });
 
-  it('renders full streaming and non-streaming direct task output in TUI foreground $run / $task run without hiding body behind Summary notice', async () => {
+  it('renders full streaming and non-streaming direct work session output in TUI foreground $run / $session run without hiding body behind Summary notice', async () => {
     const dir = await makeTempDir('orc-s28-tui-direct-');
     let mode: 'stream' | 'silent' | 'fail' = 'stream';
 
@@ -263,24 +273,24 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      const tStream = app.planner.createTask({
+      const sStream = app.workSessions.createWorkSession({
         title: '梳理 lnv 磁盘清理方案',
-        problem: '梳理 lnv 磁盘清理方案',
-        tier: 'simple',
+        goal: '梳理 lnv 磁盘清理方案',
+        style: 'sage',
       });
-      const tSilent = app.planner.createTask({
-        title: '非流式直跑任务',
-        problem: '梳理 lnv 磁盘清理方案（非流式）',
-        tier: 'simple',
+      const sSilent = app.workSessions.createWorkSession({
+        title: '非流式直跑工作会话',
+        goal: '梳理 lnv 磁盘清理方案（非流式）',
+        style: 'sage',
       });
-      const tFail = app.planner.createTask({
-        title: '失败直跑任务',
-        problem: '会失败的 direct 任务',
-        tier: 'simple',
+      const sFail = app.workSessions.createWorkSession({
+        title: '失败直跑工作会话',
+        goal: '会失败的 direct 工作会话',
+        style: 'sage',
       });
 
       const term = new MemoryTerminal(130, 40);
-      ctrl = new OrcTuiController(app, { cwd: dir, taskRef: tStream.code, terminal: term });
+      ctrl = new OrcTuiController(app, { cwd: dir, workSessionRef: sStream.code, terminal: term });
       void ctrl.run();
 
       // 1. Streaming direct execution via foreground `$run`
@@ -299,19 +309,19 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
       expect(streamFeedText).toContain('/home/wii/.local/vcpkg/buildtrees');
       expect(streamFeedText).toContain('/var/lib/mongo');
       expect(streamFeedText).toContain('ssh lnv df -h');
-      expect(streamFeedText).toContain(`Task ${tStream.code} finished → completed`);
+      expect(streamFeedText).toContain(`WorkSession ${sStream.code} tasks finished → done`);
 
       // Completion notice must not dump raw `ARTIFACTS: none`
       const finishNotice = ctrl.feed
         .getItems()
-        .find((i) => i.kind === 'notice' && i.title.includes(`Task ${tStream.code} finished`));
+        .find((i) => i.kind === 'notice' && i.title.includes(`WorkSession ${sStream.code} tasks finished`));
       expect(finishNotice?.kind === 'notice' ? finishNotice.body ?? '' : '').not.toContain(
         'ARTIFACTS: none',
       );
 
-      // 2. Non-streaming direct execution via `$task run <code`> still backfills full reply
+      // 2. Non-streaming direct execution via `$session run <code>` still backfills full reply
       mode = 'silent';
-      await ctrl.handleSubmit(`$task run ${tSilent.code}`);
+      await ctrl.handleSubmit(`$session run ${sSilent.code}`);
       const silentFeedText = stripAnsi(ctrl.feed.render(120).join('\n'));
       const silentAssistantItems = ctrl.feed
         .getItems()
@@ -321,9 +331,9 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
       expect(silentFeedText).toContain('P0 · 根分区零风险清理');
       expect(silentFeedText).toContain('/var/lib/mongo');
 
-      // 3. Direct task failure marks assistant feed item as error with message (not stuck streaming)
+      // 3. Direct session failure marks assistant feed item as error with message (not stuck streaming)
       mode = 'fail';
-      await ctrl.handleSubmit(`$task run ${tFail.code}`);
+      await ctrl.handleSubmit(`$session run ${sFail.code}`);
       const failAssistant = ctrl.feed
         .getItems()
         .filter((i): i is AssistantFeedItem => i.kind === 'assistant')
@@ -336,7 +346,7 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
     }
   });
 
-  it('backfills non-streaming direct output into BackgroundTaskService live stream and passes full replyText to TaskHandoffService', async () => {
+  it('backfills non-streaming direct output into WorkSessionRunner live stream and passes full replyText to SessionHandoffService', async () => {
     const dir = await makeTempDir('orc-s28-bg-direct-');
     let summarizerSeenInput = '';
 
@@ -363,14 +373,14 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const task = app.planner.createTask({
+      const ws = app.workSessions.createWorkSession({
         title: '后台直跑 lnv 清理方案',
-        problem: '梳理 lnv 磁盘清理方案',
-        tier: 'simple',
+        goal: '梳理 lnv 磁盘清理方案',
+        style: 'sage',
       });
 
-      const handle = app.backgroundTasks.dispatchRunTask({ taskRef: task.code });
-      const liveView = app.backgroundTasks.getLiveView(task.id)!;
+      const handle = app.workSessionRunner.dispatchRunTasks({ sessionRef: ws.code });
+      const liveView = app.workSessionRunner.getLiveView(ws.id)!;
       expect(liveView).toBeDefined();
 
       await handle.promise;
@@ -382,7 +392,7 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
       expect(summarizerSeenInput).toContain('/home/wii/.local/vcpkg/buildtrees');
       expect(summarizerSeenInput).toContain('/var/lib/mongo');
 
-      const handoff = app.handoffs.getLatestForTask(task.id);
+      const handoff = app.handoffs.getLatestForSession(ws.id);
       expect(handoff?.summarySource).toBe('llm');
       expect(handoff?.artifacts).toEqual([]);
     } finally {
@@ -390,7 +400,7 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
     }
   });
 
-  it('renders full direct output in REPL $run (streaming & non-streaming), CLI orc task run, and orch_run_task plugin result', async () => {
+  it('renders full direct output in REPL $run (streaming & non-streaming), CLI orc session run, and task_run plugin result', async () => {
     const dir = await makeTempDir('orc-s28-repl-cli-');
     const bridge = new SilentStreamBridge(async () => ({
       text: SAMPLE_LNV_REPORT,
@@ -400,11 +410,11 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
     try {
       seedProvider(app);
 
-      // 1. REPL `$run` on a direct task prints full report even without text.delta events
-      const tRepl = app.planner.createTask({
-        title: 'REPL 直跑任务',
-        problem: '梳理 lnv 磁盘清理方案',
-        tier: 'simple',
+      // 1. REPL `$run` on a direct work session prints full report even without text.delta events
+      const sRepl = app.workSessions.createWorkSession({
+        title: 'REPL 直跑会话',
+        goal: '梳理 lnv 磁盘清理方案',
+        style: 'sage',
       });
       const input = new PassThrough();
       const output = new PassThrough();
@@ -417,7 +427,7 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
       try {
         const replPromise = startChatRepl(app, {
           cwd: dir,
-          taskRef: tRepl.code,
+          workSessionRef: sRepl.code,
           input,
           output,
         });
@@ -433,20 +443,20 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
       const replText = stripAnsi(replOut.join(''));
       expect(replText).toContain('P0 · 根分区零风险清理');
       expect(replText).toContain('/var/lib/mongo');
-      expect(replText).toContain(`Task ${tRepl.code} finished with status: completed`);
+      expect(replText).toContain(`Session ${sRepl.code} finished with status: done`);
 
-      // 2. CLI `orc task run` prints full report when bridge does not stream text.delta
+      // 2. CLI `orc session run` prints full report when bridge does not stream text.delta
       const cliDbPath = path.join(dir, 'cli-orc.db');
       const cliSeedApp = createOrcApp({ dbPath: cliDbPath, homeDir: dir, bridge });
-      let cliTaskCode: string;
+      let cliSessionCode: string;
       try {
         seedProvider(cliSeedApp);
-        const tCli = cliSeedApp.planner.createTask({
-          title: 'CLI 直跑任务',
-          problem: '梳理 lnv 磁盘清理方案',
-          tier: 'simple',
+        const sCli = cliSeedApp.workSessions.createWorkSession({
+          title: 'CLI 直跑会话',
+          goal: '梳理 lnv 磁盘清理方案',
+          style: 'sage',
         });
-        cliTaskCode = tCli.code;
+        cliSessionCode = sCli.code;
       } finally {
         await cliSeedApp.close();
       }
@@ -458,7 +468,7 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
       try {
         const cli = buildCli(() => createOrcApp({ dbPath: cliDbPath, homeDir: dir, bridge }));
         cli.exitOverride();
-        await cli.parseAsync(['node', 'orc', 'task', 'run', cliTaskCode]);
+        await cli.parseAsync(['node', 'orc', 'session', 'run', cliSessionCode]);
       } finally {
         process.stdout.write = origStdout;
       }
@@ -466,30 +476,30 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
       expect(cliText).toContain('P0 · 根分区零风险清理');
       expect(cliText).toContain('/var/lib/mongo');
 
-      // 3. `orch_run_task` plugin returns directSummary, directArtifacts, and directReply
-      const tPlugin = app.planner.createTask({
-        title: 'Plugin 直跑任务',
-        problem: '梳理 lnv 磁盘清理方案',
-        tier: 'simple',
+      // 3. `task_run` plugin returns directSummary, directArtifacts, and directReply
+      const sPlugin = app.workSessions.createWorkSession({
+        title: 'Plugin 直跑会话',
+        goal: '梳理 lnv 磁盘清理方案',
+        style: 'sage',
       });
       const bundle = app.plugins.resolve({
-        mode: 'orchestrator',
-        domainId: tPlugin.domainId,
+        mode: 'work_session',
+        domainId: sPlugin.domainId,
         domainSlug: 'personal',
-        sessionId: tPlugin.orchestratorSessionId,
-        taskId: tPlugin.id,
-        taskCode: tPlugin.code,
+        sessionId: sPlugin.transcriptSessionId,
+        workSessionId: sPlugin.id,
+        sessionCode: sPlugin.code,
         cwd: dir,
         permissionMode: 'auto',
         outputMode: 'standard',
       });
-      const runTool = bundle.tools.find((t) => t.name === 'orch_run_task')!;
+      const runTool = bundle.tools.find((t) => t.name === 'task_run')!;
       expect(runTool).toBeDefined();
       const toolRes = await runTool.execute(
-        { taskRef: tPlugin.code },
+        { sessionRef: sPlugin.code },
         {
           runId: 'r_plugin_direct',
-          sessionId: tPlugin.orchestratorSessionId,
+          sessionId: sPlugin.transcriptSessionId,
           signal: new AbortController().signal,
         },
       );
@@ -532,7 +542,7 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
           ].join('\n'),
         };
       }
-      return { text: '## Summary\nSubtask S1 completed cleanly.\nARTIFACTS: src/s1.ts' };
+      return { text: '## Summary\nTask T1 completed cleanly.\nARTIFACTS: src/t1.ts' };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
@@ -540,50 +550,50 @@ describe('Slice 28: Direct Task Execution Full Output Rendering & Reporting', ()
     try {
       seedProvider(app);
 
-      // 1. Direct task with real artifacts surfaces Artifacts line in notice without leaking into directSummary
-      const tArt = app.planner.createTask({
-        title: '带产物的直跑任务',
-        problem: 'WITH_ARTIFACTS',
-        tier: 'simple',
+      // 1. Direct session with real artifacts surfaces Artifacts line in notice without leaking into directSummary
+      const sArt = app.workSessions.createWorkSession({
+        title: '带产物的直跑会话',
+        goal: 'WITH_ARTIFACTS',
+        style: 'sage',
       });
       const term = new MemoryTerminal(130, 36);
-      ctrl = new OrcTuiController(app, { cwd: dir, taskRef: tArt.code, terminal: term });
+      ctrl = new OrcTuiController(app, { cwd: dir, workSessionRef: sArt.code, terminal: term });
       void ctrl.run();
 
       await ctrl.handleSubmit('$run');
       const artNotice = ctrl.feed
         .getItems()
-        .find((i) => i.kind === 'notice' && i.title.includes(`Task ${tArt.code} finished`));
+        .find((i) => i.kind === 'notice' && i.title.includes(`WorkSession ${sArt.code} tasks finished`));
       expect(artNotice?.kind === 'notice' ? artNotice.body : '').toContain(
         'Artifacts: docs/lnv-cleanup.md, scripts/clean.sh',
       );
-      expect(app.planner.getTask(tArt.id).verificationSummary).not.toContain('ARTIFACTS:');
+      expect(app.workSessions.getWorkSession(sArt.id).verificationSummary).not.toContain('ARTIFACTS:');
 
-      // 2. DAG task with 1 subtask only mounts the subtask AssistantFeedItem (no extra empty direct item)
-      const tDag = app.planner.createTask({
-        title: 'DAG 任务',
-        problem: 'Run single subtask',
-        tier: 'simple',
+      // 2. DAG work session with 1 executable task only mounts the task AssistantFeedItem (no extra empty direct item)
+      const sDag = app.workSessions.createWorkSession({
+        title: 'DAG 工作会话',
+        goal: 'Run single task',
+        style: 'orchestrator',
       });
-      app.orchestrator.addSubtask(tDag.code, {
-        key: 'S1',
+      app.sessionTasks.addExecutableTask(sDag.code, {
+        key: 'T1',
         title: 'Only step',
-        objective: 'Do S1',
+        objective: 'Do T1',
       });
-      await ctrl.handleSubmit(`$task run ${tDag.code}`);
+      await ctrl.handleSubmit(`$session run ${sDag.code}`);
       const dagAssistants = ctrl.feed
         .getItems()
         .filter((i): i is AssistantFeedItem => i.kind === 'assistant');
       expect(dagAssistants).toHaveLength(1);
-      expect(dagAssistants[0]!.agentLabel).toContain('[S1]');
+      expect(dagAssistants[0]!.agentLabel).toContain('[T1]');
 
-      // 3. Aborted direct task transitions AssistantFeedItem to 'cancelled' (never stuck streaming)
-      const tAbort = app.planner.createTask({
-        title: '可取消直跑任务',
-        problem: 'ABORT_ME',
-        tier: 'simple',
+      // 3. Aborted direct work session transitions AssistantFeedItem to 'cancelled' (never stuck streaming)
+      const sAbort = app.workSessions.createWorkSession({
+        title: '可取消直跑会话',
+        goal: 'ABORT_ME',
+        style: 'sage',
       });
-      const abortRun = ctrl.handleSubmit(`$task run ${tAbort.code}`);
+      const abortRun = ctrl.handleSubmit(`$session run ${sAbort.code}`);
       await waitTick(30);
       expect(abortableReject).toBeDefined();
       term.sendInput('\x1b'); // Esc cancels active foreground run

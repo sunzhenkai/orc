@@ -34,7 +34,13 @@ import {
   type PermissionHandler,
   type PermissionRequest,
 } from 'harnix';
-import type { AgentBinding, PermissionMode, ProviderConfig, ReasoningEffort } from '../../domain/types.js';
+import type {
+  AgentBinding,
+  PermissionMode,
+  PluginToolTier,
+  ProviderConfig,
+  ReasoningEffort,
+} from '../../domain/types.js';
 import {
   ConcurrencySemaphore,
   assessDangerousAction,
@@ -46,8 +52,7 @@ import {
 import {
   isReadOnlyOrcPluginInvocation,
   isReadOnlyOrcSlashCommand,
-} from '../../plugins/orc-control-plugin.js';
-import type { PluginToolTier } from '../../plugins/types.js';
+} from '../../domain/orc-command.js';
 import {
   ORC_NON_INTERACTIVE_ENV_DEFAULTS,
   formatAgentErrorMessage,
@@ -66,6 +71,15 @@ export type InteractivePermissionPrompt = (
   inferredKind: string,
 ) => Promise<'allow_once' | 'allow_kind' | 'deny'>;
 
+export interface MainReadonlyGuard {
+  /**
+   * Invoked synchronously BEFORE any workspace-mutating tool executes on the single-active
+   * Main session so MainSessionRunner can atomically offload the turn into a worktree-backed
+   * background WorkSession and abort Main.
+   */
+  readonly onWriteAttempt: (request: PermissionRequest, reason: string) => void;
+}
+
 export interface ExecuteAgentRequest {
   readonly sessionId: string;
   readonly acpSessionId?: string;
@@ -80,6 +94,12 @@ export interface ExecuteAgentRequest {
   readonly extraTools?: readonly HarnessTool[];
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
   /**
+   * Pre-execution read-only workspace guard for the single-active Main session.
+   * Intercepts any workspace write/edit/delete or non-readonly shell command BEFORE
+   * execution (even under `permissionMode: 'auto'`) and triggers automatic offload.
+   */
+  readonly mainReadonlyGuard?: MainReadonlyGuard;
+  /**
    * Dynamic per-tool-call phase gate check. When true (and mode !== 'readonly'), workspace
    * write/edit/delete/exec tools and `side_effect` plugins are denied while `readonly`,
    * `tracking`, and `orchestrator_plan` tools remain allowed so agents can explore, save
@@ -92,13 +112,6 @@ export interface ExecuteAgentRequest {
    * when no interactive `onAskPermission` handler is available.
    */
   readonly dangerGuard?: boolean;
-  /**
-   * Dynamic per-tool-call escalation check for `auto` mode (e.g. Sage tasks still in
-   * `exploring` or `draft` status): escalates workspace writes/execs and `side_effect`
-   * plugins to interactive approval while keeping read-only shell and readonly/tracking/plan
-   * plugins auto-allowed.
-   */
-  readonly requireWriteApproval?: () => boolean;
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
@@ -267,17 +280,20 @@ export function buildPermissionHandler(options: {
   readonly mode: PermissionMode;
   readonly acpEntry?: AcpAgentEntry;
   readonly acpReadonlyOnly?: boolean;
+  readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly isWorkspaceReadOnly?: () => boolean;
   readonly dangerGuard?: boolean;
-  readonly requireWriteApproval?: () => boolean;
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
   readonly onAsk?: InteractivePermissionPrompt;
 }): PermissionHandler {
   const dangerGuardEnabled = options.dangerGuard !== false;
 
+  const MAIN_ALLOWED_CONTROL_PLUGINS = new Set(['orc_update_config', 'orc_init_workspace']);
+
   type ResolvedPluginDecision = {
     readonly decision: 'allow' | 'deny' | 'prompt';
     readonly tier: PluginToolTier;
+    readonly toolName: string;
     readonly isReadOnlyOrcCmd: boolean;
   };
 
@@ -290,29 +306,96 @@ export function buildPermissionHandler(options: {
     const tier = options.toolTierResolver?.(resolved.toolName);
     if (!tier) return undefined;
 
+    const lowerTool = resolved.toolName.toLowerCase();
     const isReadOnlyOrcCmd =
-      (resolved.toolName.toLowerCase().endsWith('orc_exec_command') &&
+      (lowerTool.endsWith('orc_exec_command') &&
         typeof resolved.inputArgs?.['command'] === 'string' &&
         isReadOnlyOrcSlashCommand(resolved.inputArgs['command'])) ||
       isReadOnlyOrcPluginInvocation(resolved.toolName, resolved.inputArgs);
 
     if (tier === 'readonly' || tier === 'tracking' || isReadOnlyOrcCmd) {
-      return { decision: 'allow', tier, isReadOnlyOrcCmd };
+      return { decision: 'allow', tier, toolName: lowerTool, isReadOnlyOrcCmd };
     }
     if (options.mode === 'readonly') {
-      return { decision: 'deny', tier, isReadOnlyOrcCmd };
+      return { decision: 'deny', tier, toolName: lowerTool, isReadOnlyOrcCmd };
     }
     if (tier === 'orchestrator_plan') {
-      return { decision: 'allow', tier, isReadOnlyOrcCmd };
+      return { decision: 'allow', tier, toolName: lowerTool, isReadOnlyOrcCmd };
     }
     // tier === 'side_effect'
     if (workspaceReadOnly) {
-      return { decision: 'deny', tier, isReadOnlyOrcCmd };
+      return { decision: 'deny', tier, toolName: lowerTool, isReadOnlyOrcCmd };
     }
     return {
       decision: options.mode === 'auto' ? 'allow' : 'prompt',
       tier,
+      toolName: lowerTool,
       isReadOnlyOrcCmd,
+    };
+  };
+
+  const evaluateMainReadonlyGuard = async (
+    request: PermissionRequest,
+    signal: AbortSignal,
+    pluginInfo: ResolvedPluginDecision | undefined,
+  ): Promise<PermissionDecision | undefined> => {
+    const guard = options.mainReadonlyGuard;
+    if (!guard) return undefined;
+
+    if (pluginInfo) {
+      const baseName = pluginInfo.toolName.replace(/^.*__/u, '');
+      if (
+        pluginInfo.tier === 'readonly' ||
+        pluginInfo.tier === 'tracking' ||
+        pluginInfo.tier === 'orchestrator_plan' ||
+        pluginInfo.isReadOnlyOrcCmd ||
+        MAIN_ALLOWED_CONTROL_PLUGINS.has(baseName)
+      ) {
+        return undefined;
+      }
+      guard.onWriteAttempt(request, `plugin:${baseName}`);
+      const optionId = matchOptionId(request, 'reject_once');
+      return {
+        outcome: 'deny',
+        ...(optionId ? { optionId } : {}),
+        reason: 'main_session_offload_triggered',
+      };
+    }
+
+    const kind = inferToolKind(request.toolName, request.toolKind);
+    if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
+      return undefined;
+    }
+    if (kind === 'execute') {
+      const rawCmd = extractShellCommandFromRequest(request);
+      if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
+        const allowOptionId = matchOptionId(request, 'allow_once');
+        return {
+          outcome: 'allow',
+          ...(allowOptionId ? { optionId: allowOptionId } : {}),
+          reason: 'main_readonly_shell_allowed',
+        };
+      }
+      guard.onWriteAttempt(request, rawCmd ? `shell:${rawCmd.slice(0, 120)}` : `shell:${request.toolName}`);
+      const optionId = matchOptionId(request, 'reject_once');
+      return {
+        outcome: 'deny',
+        ...(optionId ? { optionId } : {}),
+        reason: 'main_session_offload_triggered',
+      };
+    }
+
+    // Double-check against readonly policy for any remaining unknown/write tool
+    const roDecision = await getWorkspaceReadonlyBase()(request, signal);
+    if (roDecision.outcome === 'allow') {
+      return undefined;
+    }
+    guard.onWriteAttempt(request, `write:${request.toolName}`);
+    const optionId = roDecision.optionId ?? matchOptionId(request, 'reject_once');
+    return {
+      outcome: 'deny',
+      ...(optionId ? { optionId } : {}),
+      reason: 'main_session_offload_triggered',
     };
   };
 
@@ -459,10 +542,13 @@ export function buildPermissionHandler(options: {
             readonlyOnly: true,
           })
         : createPermissionHandlerForMode('allow_all');
-    const writeApprovalAllowedKinds = new Set<string>();
     return async (request, signal) => {
       const workspaceReadOnly = Boolean(options.isWorkspaceReadOnly?.());
       const pluginInfo = resolvePluginDecision(request, workspaceReadOnly);
+      const mainGuardDecision = await evaluateMainReadonlyGuard(request, signal, pluginInfo);
+      if (mainGuardDecision) {
+        return mainGuardDecision;
+      }
       if (workspaceReadOnly) {
         return evaluateWorkspacePhaseGate(request, signal, pluginInfo);
       }
@@ -474,112 +560,6 @@ export function buildPermissionHandler(options: {
       const danger = detectDangerousAction(request, pluginInfo);
       if (danger) {
         return promptDangerousAction(request, danger);
-      }
-
-      const needsWriteApproval = Boolean(options.requireWriteApproval?.());
-      if (needsWriteApproval) {
-        if (pluginInfo) {
-          if (pluginInfo.tier !== 'side_effect' || pluginInfo.isReadOnlyOrcCmd) {
-            const optionId = matchOptionId(request, 'allow_once');
-            return {
-              outcome: 'allow',
-              ...(optionId ? { optionId } : {}),
-              reason: 'plugin_auto_allowed',
-            };
-          }
-          // side_effect plugin during Sage exploring/draft escalates to approval
-          if (writeApprovalAllowedKinds.has('orc_control')) {
-            const optionId = matchOptionId(request, 'allow_always');
-            return {
-              outcome: 'allow',
-              ...(optionId ? { optionId } : {}),
-              reason: 'session_allowed_kind:orc_control',
-            };
-          }
-          if (!options.onAsk) {
-            const optionId = matchOptionId(request, 'reject_once');
-            return {
-              outcome: 'deny',
-              ...(optionId ? { optionId } : {}),
-              reason: 'sage_exploring_write_requires_confirmation',
-            };
-          }
-          const answer = await options.onAsk(request, 'orc_control');
-          if (answer === 'allow_kind') {
-            writeApprovalAllowedKinds.add('orc_control');
-            const optionId = matchOptionId(request, 'allow_always');
-            return {
-              outcome: 'allow',
-              ...(optionId ? { optionId } : {}),
-              reason: 'user_allowed_kind:orc_control',
-            };
-          }
-          if (answer === 'allow_once') {
-            const optionId = matchOptionId(request, 'allow_once');
-            return {
-              outcome: 'allow',
-              ...(optionId ? { optionId } : {}),
-              reason: 'user_allowed_once',
-            };
-          }
-          const optionId = matchOptionId(request, 'reject_once');
-          return {
-            outcome: 'deny',
-            ...(optionId ? { optionId } : {}),
-            reason: 'user_denied',
-          };
-        }
-
-        const kind = inferToolKind(request.toolName, request.toolKind);
-        if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
-          return base(request, signal);
-        }
-        if (kind === 'execute') {
-          const rawCmd = extractShellCommandFromRequest(request);
-          if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
-            return base(request, signal);
-          }
-        }
-        if (writeApprovalAllowedKinds.has(kind)) {
-          const optionId = matchOptionId(request, 'allow_always');
-          return {
-            outcome: 'allow',
-            ...(optionId ? { optionId } : {}),
-            reason: `session_allowed_kind:${kind}`,
-          };
-        }
-        if (!options.onAsk) {
-          const optionId = matchOptionId(request, 'reject_once');
-          return {
-            outcome: 'deny',
-            ...(optionId ? { optionId } : {}),
-            reason: 'sage_exploring_write_requires_confirmation',
-          };
-        }
-        const answer = await options.onAsk(request, kind);
-        if (answer === 'allow_kind') {
-          writeApprovalAllowedKinds.add(kind);
-          const optionId = matchOptionId(request, 'allow_always');
-          return {
-            outcome: 'allow',
-            ...(optionId ? { optionId } : {}),
-            reason: `user_allowed_kind:${kind}`,
-          };
-        }
-        if (answer === 'allow_once') {
-          const optionId = matchOptionId(request, 'allow_once');
-          return {
-            outcome: 'allow',
-            ...(optionId ? { optionId } : {}),
-            reason: 'user_allowed_once',
-          };
-        }
-        const optionId = matchOptionId(request, 'reject_once');
-        return {
-          outcome: 'deny',
-          ...(optionId ? { optionId } : {}),
-          reason: 'user_denied',
-        };
       }
 
       if (pluginInfo?.decision === 'allow') {
@@ -603,6 +583,10 @@ export function buildPermissionHandler(options: {
   ): Promise<PermissionDecision> => {
     const workspaceReadOnly = Boolean(options.isWorkspaceReadOnly?.());
     const pluginInfo = resolvePluginDecision(request, workspaceReadOnly);
+    const mainGuardDecision = await evaluateMainReadonlyGuard(request, signal, pluginInfo);
+    if (mainGuardDecision) {
+      return mainGuardDecision;
+    }
     if (workspaceReadOnly) {
       return evaluateWorkspacePhaseGate(request, signal, pluginInfo);
     }
@@ -1069,11 +1053,9 @@ export class HarnixBridge implements AgentExecutionPort {
 
       const onPermission = buildPermissionHandler({
         mode: permissionMode,
+        ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
         ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
         ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
-        ...(request.requireWriteApproval
-          ? { requireWriteApproval: request.requireWriteApproval }
-          : {}),
         ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
@@ -1129,11 +1111,9 @@ export class HarnixBridge implements AgentExecutionPort {
         mode: permissionMode,
         acpEntry: entry,
         acpReadonlyOnly: permissionMode === 'readonly',
+        ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
         ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
         ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
-        ...(request.requireWriteApproval
-          ? { requireWriteApproval: request.requireWriteApproval }
-          : {}),
         ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });

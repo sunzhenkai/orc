@@ -1,14 +1,14 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { visibleWidth, type Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
-import { SqliteStore } from '../src/adapters/storage/sqlite-store.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { buildCli } from '../src/cli/bin.js';
 import { startChatRepl } from '../src/cli/repl.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
@@ -117,34 +117,129 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   app.agents.setDefaultHarnessKind('native');
 }
 
-describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inbox & Main-Session Disposition', () => {
-  it('migrates SQLite v5 -> v6 cleanly, deduplicates pending handoffs per task via superseded, and cascades on task deletion', async () => {
+function seedSyntheticV5Database(dbPath: string, cwd: string): { domainId: string; taskId: string } {
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(`
+    CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+    INSERT INTO schema_migrations VALUES
+      (1,'2026-01-01'),(2,'2026-01-01'),(3,'2026-01-01'),(4,'2026-01-01'),(5,'2026-01-01');
+
+    CREATE TABLE domains (
+      id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '', default_cwd TEXT, system_prompt TEXT,
+      default_binding_json TEXT, allowed_providers_json TEXT, env_passthrough_json TEXT,
+      is_active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO domains VALUES ('dom_p','personal','Personal','',NULL,NULL,NULL,NULL,NULL,1,'2026-01-01','2026-01-01');
+
+    CREATE TABLE providers (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, base_url TEXT NOT NULL,
+      api_key_env TEXT, secret_ref TEXT, default_model TEXT NOT NULL, models_json TEXT NOT NULL DEFAULT '[]',
+      enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('chat', 'orchestrator', 'task_orchestrator', 'subtask')),
+      task_id TEXT, subtask_id TEXT, title TEXT NOT NULL, binding_json TEXT, acp_session_id TEXT,
+      cwd TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO sessions VALUES ('ses_v5_1','dom_p','task_orchestrator','tsk_v5_1',NULL,'[P-1] Legacy v5 task',NULL,NULL,'${cwd}','2026-01-01','2026-01-01');
+
+    CREATE TABLE messages (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      role TEXT NOT NULL, content TEXT NOT NULL, thinking TEXT, tool_calls_json TEXT, usage_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      code TEXT NOT NULL UNIQUE, title TEXT NOT NULL, problem TEXT NOT NULL, status TEXT NOT NULL,
+      tier TEXT NOT NULL DEFAULT 'simple', policy_json TEXT NOT NULL, auto_created INTEGER NOT NULL DEFAULT 0,
+      route_reason TEXT, verification_summary TEXT, cwd TEXT NOT NULL, origin_session_id TEXT,
+      orchestrator_session_id TEXT NOT NULL, active_plan_version INTEGER,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, permission_mode TEXT
+    );
+    INSERT INTO tasks VALUES (
+      'tsk_v5_1','dom_p','P-1','Legacy v5 task','Check migration','draft','simple',
+      '{"planMode":"none","executionMode":"direct","verificationMode":"quick"}',0,
+      NULL,NULL,'${cwd}',NULL,'ses_v5_1',NULL,'2026-01-01','2026-01-01',NULL
+    );
+
+    CREATE TABLE task_plans (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL, markdown TEXT NOT NULL, sections_json TEXT NOT NULL,
+      status TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, version)
+    );
+    CREATE TABLE subtasks (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      key TEXT NOT NULL, title TEXT NOT NULL, objective TEXT NOT NULL, acceptance TEXT NOT NULL DEFAULT '',
+      depends_on_json TEXT NOT NULL DEFAULT '[]', binding_json TEXT, status TEXT NOT NULL,
+      session_id TEXT NOT NULL, summary TEXT, artifacts_json TEXT NOT NULL DEFAULT '[]', error TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0, started_at TEXT, finished_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, role_id TEXT, UNIQUE(task_id, key)
+    );
+    CREATE TABLE task_todos (
+      id TEXT PRIMARY KEY, scope_type TEXT NOT NULL, scope_id TEXT NOT NULL,
+      parent_id TEXT REFERENCES task_todos(id) ON DELETE CASCADE, position INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL, status TEXT NOT NULL, note TEXT, owner_subtask_key TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE task_checkpoints (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL, stage TEXT NOT NULL, confirmed_intent TEXT, criterion TEXT,
+      decisions_json TEXT NOT NULL DEFAULT '[]', blockers_json TEXT NOT NULL DEFAULT '[]',
+      next_action TEXT NOT NULL DEFAULT '', context_summary TEXT NOT NULL DEFAULT '',
+      active_subtask_keys_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, UNIQUE(task_id, version)
+    );
+    CREATE TABLE task_transitions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      from_status TEXT NOT NULL, to_status TEXT NOT NULL, from_tier TEXT NOT NULL, to_tier TEXT NOT NULL,
+      reason TEXT, actor TEXT NOT NULL DEFAULT 'system', created_at TEXT NOT NULL
+    );
+    CREATE TABLE runs (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      task_id TEXT, subtask_id TEXT, harness_kind TEXT NOT NULL, agent_ref TEXT NOT NULL,
+      model TEXT, status TEXT NOT NULL, usage_json TEXT, error TEXT, started_at TEXT NOT NULL, finished_at TEXT
+    );
+    CREATE TABLE run_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+      type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE TABLE role_delegations (
+      id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+      parent_session_id TEXT, task_id TEXT, role_id TEXT NOT NULL, mode TEXT NOT NULL,
+      prompt TEXT NOT NULL, binding_label TEXT NOT NULL, status TEXT NOT NULL,
+      result_summary TEXT, result_content TEXT, council_payload_json TEXT, error TEXT,
+      duration_ms INTEGER, started_at TEXT NOT NULL, finished_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+  `);
+  db.close();
+  return { domainId: 'dom_p', taskId: 'tsk_v5_1' };
+}
+
+describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interruptive Inbox & Main-Session Disposition', () => {
+  it('migrates SQLite v5 -> v12 cleanly, deduplicates pending handoffs per work session via superseded, and cascades on work session deletion', async () => {
     const dir = await makeTempDir('orc-s27-migration-');
     const dbPath = path.join(dir, 'orc.db');
 
-    // Seed a genuine DB then simulate pre-v6 state by dropping task_handoffs & v6 migration record
-    const store1 = new SqliteStore({ dbPath });
-    const domain = store1.getActiveDomain()!;
-    const t = store1.createTask({
-      domainId: domain.id,
-      domainSlug: domain.slug,
-      title: 'Legacy v5 task',
-      problem: 'Check migration',
-      cwd: dir,
-      tier: 'simple',
-    });
-    store1.db.exec('DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version >= 6;');
-    store1.close();
+    // Seed a genuine legacy pre-v6 DB (no task_handoffs / session_handoffs table yet)
+    const { domainId, taskId } = seedSyntheticV5Database(dbPath, dir);
 
-    // Reopen -> migration v6 creates task_handoffs with clean FK integrity
+    // Reopen -> migrations v6..v12 create session_handoffs & migrate legacy task to work_sessions with clean FK integrity
     const app = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
       expect(app.store.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      const migratedWs = app.workSessions.getWorkSession(taskId);
+      expect(migratedWs.code).toBe('P-1');
 
-      const h1 = app.store.createTaskHandoff({
-        domainId: domain.id,
-        taskId: t.id,
-        taskStatus: 'verifying',
+      const h1 = app.store.createSessionHandoff({
+        domainId,
+        workSessionId: migratedWs.id,
+        workSessionStatus: 'waiting',
         outcome: 'awaiting_action',
         headline: '第一轮结论',
         summaryMarkdown: '**结论**：第一轮结论',
@@ -152,31 +247,31 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       });
       expect(app.handoffs.listPending('personal').map((h) => h.id)).toEqual([h1.id]);
 
-      // Second pending handoff for the same task automatically supersedes the first
-      const h2 = app.store.createTaskHandoff({
-        domainId: domain.id,
-        taskId: t.id,
-        taskStatus: 'verifying',
+      // Second pending handoff for the same work session automatically supersedes the first
+      const h2 = app.store.createSessionHandoff({
+        domainId,
+        workSessionId: migratedWs.id,
+        workSessionStatus: 'waiting',
         outcome: 'awaiting_action',
         headline: '第二轮结论',
         summaryMarkdown: '**结论**：第二轮结论',
         summarySource: 'heuristic',
       });
       expect(app.handoffs.listPending('personal').map((h) => h.id)).toEqual([h2.id]);
-      expect(app.store.getTaskHandoffById(h1.id)?.deliveryState).toBe('superseded');
+      expect(app.store.getSessionHandoffById(h1.id)?.deliveryState).toBe('superseded');
 
-      // Deleting the task (after archiving) cascades cleanly with zero orphan handoffs
-      app.backgroundTasks.archiveTask(t.id);
-      app.backgroundTasks.abortTask(t.id);
+      // Deleting the work session (after archiving) cascades cleanly with zero orphan handoffs
+      app.workSessionRunner.archiveSession(migratedWs.id);
+      app.workSessionRunner.abortSession(migratedWs.id);
       expect(app.handoffs.listPending('personal')).toHaveLength(0);
-      expect(app.store.getTaskHandoffById(h2.id)).toBeUndefined();
+      expect(app.store.getSessionHandoffById(h2.id)).toBeUndefined();
       expect(app.store.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {
       await app.close();
     }
   });
 
-  it('distills rich outputs via lightweight LLM with guaranteed timeout/error fallback, keeps single turns in verifying unless explicitly completed, and records failures cleanly', async () => {
+  it('distills rich outputs via lightweight LLM with guaranteed timeout/error fallback, keeps single turns in waiting unless explicitly completed, and records failures cleanly', async () => {
     const dir = await makeTempDir('orc-s27-distill-');
     let distillCalls = 0;
 
@@ -198,7 +293,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
             headline: '已定位 3 处缓存热点并给出清理顺序',
             conclusion: '分析完 lnv 磁盘占用，/var/lib/docker 与旧构建缓存合计可释放 38GB。',
             outputs: ['推荐清理命令清单（可释放 38GB）', '保留运行中容器卷不影响业务'],
-            nextStep: '本轮仅产出清理方案（任务尚未完结），请确认是否执行清理或直接验收完成。',
+            nextStep: '本轮仅产出清理方案（工作会话尚未完结），请确认是否执行清理或直接验收完成。',
           }),
         };
       }
@@ -231,13 +326,13 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         };
       }
       if (req.input.includes('EXPLICIT_COMPLETE')) {
-        const tool = (req.extraTools ?? []).find((t) => t.name === 'orch_complete_task');
+        const tool = (req.extraTools ?? []).find((t) => t.name === 'session_complete');
         expect(tool).toBeDefined();
         await tool!.execute(
           { verificationSummary: '单测全部通过，改动已确认完成' },
           { runId: 'r_done', sessionId: req.sessionId, signal: new AbortController().signal },
         );
-        return { text: '已显式完成该任务。' };
+        return { text: '已显式完成该工作会话。' };
       }
       if (req.input.includes('FAIL_TASK')) {
         throw new Error('SSH connection refused on port 22');
@@ -254,16 +349,17 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     try {
       seedProvider(app);
 
-      // 1. Short plain reply -> fast-path heuristic (0 LLM distill calls), lands in 'verifying' (NOT 'completed')
-      const hShort = app.backgroundTasks.dispatchTaskTurn({
+      // 1. Short plain reply -> fast-path heuristic (0 LLM distill calls), lands in 'waiting' (NOT 'done')
+      const hShort = app.workSessionRunner.dispatchTurn({
         title: '短回复检查',
+        goal: 'SHORT_TURN',
         input: 'SHORT_TURN',
-        tier: 'simple',
+        style: 'sage',
       });
       await hShort.promise;
       expect(distillCalls).toBe(0);
-      expect(app.planner.getTask(hShort.task.id).status).toBe('verifying');
-      const shortHof = app.handoffs.getLatestForTask(hShort.task.id)!;
+      expect(app.workSessions.getWorkSession(hShort.session.id).status).toBe('waiting');
+      const shortHof = app.handoffs.getLatestForSession(hShort.session.id)!;
       expect(shortHof.summarySource).toBe('heuristic');
       expect(shortHof.outcome).toBe('awaiting_action');
       expect(shortHof.deliveryState).toBe('pending');
@@ -271,15 +367,16 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       expect(shortHof.summaryMarkdown).toContain('nginx 配置');
 
       // 2. Verbose/code reply -> lightweight LLM distillation produces clean 3-section human summary
-      const hRich = app.backgroundTasks.dispatchTaskTurn({
+      const hRich = app.workSessionRunner.dispatchTurn({
         title: 'LNV 磁盘清理方案',
+        goal: 'VERBOSE_LLM',
         input: 'VERBOSE_LLM',
-        tier: 'simple',
+        style: 'sage',
       });
       await hRich.promise;
       expect(distillCalls).toBe(1);
-      expect(app.planner.getTask(hRich.task.id).status).toBe('verifying');
-      const richHof = app.handoffs.getLatestForTask(hRich.task.id)!;
+      expect(app.workSessions.getWorkSession(hRich.session.id).status).toBe('waiting');
+      const richHof = app.handoffs.getLatestForSession(hRich.session.id)!;
       expect(richHof.summarySource).toBe('llm');
       expect(richHof.headline).toContain('缓存热点');
       expect(richHof.summaryMarkdown).toContain('**结论**：');
@@ -287,50 +384,54 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       expect(richHof.summaryMarkdown).toContain('**需关注与下一步**：');
       expect(richHof.artifacts).toContain('docs/lnv-cleanup.md');
 
-      // 3. Distillation timeout -> gracefully falls back to heuristic without hanging or failing task
-      const hTimeout = app.backgroundTasks.dispatchTaskTurn({
+      // 3. Distillation timeout -> gracefully falls back to heuristic without hanging or failing session
+      const hTimeout = app.workSessionRunner.dispatchTurn({
         title: '超时降级验证',
+        goal: 'VERBOSE_TIMEOUT',
         input: 'VERBOSE_TIMEOUT',
-        tier: 'simple',
+        style: 'sage',
       });
       await hTimeout.promise;
-      expect(app.planner.getTask(hTimeout.task.id).status).toBe('verifying');
-      const timeoutHof = app.handoffs.getLatestForTask(hTimeout.task.id)!;
+      expect(app.workSessions.getWorkSession(hTimeout.session.id).status).toBe('waiting');
+      const timeoutHof = app.handoffs.getLatestForSession(hTimeout.session.id)!;
       expect(timeoutHof.summarySource).toBe('heuristic');
       expect(timeoutHof.summaryMarkdown).toContain('2 个大日志文件');
       expect(timeoutHof.artifacts).toContain('report/disk.log');
 
       // 4. Distillation LLM error -> gracefully falls back to heuristic
-      const hLlmErr = app.backgroundTasks.dispatchTaskTurn({
+      const hLlmErr = app.workSessionRunner.dispatchTurn({
         title: '蒸馏报错降级',
+        goal: 'VERBOSE_ERR',
         input: 'VERBOSE_ERR',
-        tier: 'simple',
+        style: 'sage',
       });
       await hLlmErr.promise;
-      const llmErrHof = app.handoffs.getLatestForTask(hLlmErr.task.id)!;
+      const llmErrHof = app.handoffs.getLatestForSession(hLlmErr.session.id)!;
       expect(llmErrHof.summarySource).toBe('heuristic');
       expect(llmErrHof.summaryMarkdown).toContain('分析完成');
 
-      // 5. Explicit orch_complete_task inside turn -> stays 'completed' with outcome 'completed'
-      const hDone = app.backgroundTasks.dispatchTaskTurn({
-        title: '显式完结任务',
+      // 5. Explicit session_complete inside turn -> stays 'done' with outcome 'done'
+      const hDone = app.workSessionRunner.dispatchTurn({
+        title: '显式完结工作会话',
+        goal: 'EXPLICIT_COMPLETE',
         input: 'EXPLICIT_COMPLETE',
-        tier: 'medium',
+        style: 'orchestrator',
       });
       await hDone.promise;
-      expect(app.planner.getTask(hDone.task.id).status).toBe('completed');
-      const doneHof = app.handoffs.getLatestForTask(hDone.task.id)!;
-      expect(doneHof.outcome).toBe('completed');
+      expect(app.workSessions.getWorkSession(hDone.session.id).status).toBe('done');
+      const doneHof = app.handoffs.getLatestForSession(hDone.session.id)!;
+      expect(doneHof.outcome).toBe('done');
 
-      // 6. Task execution error -> records failed handoff with actionable hint
-      const hFail = app.backgroundTasks.dispatchTaskTurn({
-        title: '失败任务验证',
+      // 6. Session execution error -> records failed handoff with actionable hint
+      const hFail = app.workSessionRunner.dispatchTurn({
+        title: '失败工作会话验证',
+        goal: 'FAIL_TASK',
         input: 'FAIL_TASK',
-        tier: 'simple',
+        style: 'sage',
       });
       await hFail.promise;
-      expect(app.planner.getTask(hFail.task.id).status).toBe('failed');
-      const failHof = app.handoffs.getLatestForTask(hFail.task.id)!;
+      expect(app.workSessions.getWorkSession(hFail.session.id).status).toBe('failed');
+      const failHof = app.handoffs.getLatestForSession(hFail.session.id)!;
       expect(failHof.outcome).toBe('failed');
       expect(failHof.summaryMarkdown).toContain('SSH connection refused');
     } finally {
@@ -340,21 +441,21 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
 
   it('prevents cross-session feed pollution, supports Ctrl+N Inbox in-place disposition (reply/complete/dismiss), and returns to Main Session via Ctrl+X', async () => {
     const dir = await makeTempDir('orc-s27-tui-inbox-');
-    const p1Turn1Gate = new Deferred<string>();
-    const p1Turn2Gate = new Deferred<string>();
-    const p2Gate = new Deferred<string>();
-    let p1Calls = 0;
+    const s1Turn1Gate = new Deferred<string>();
+    const s1Turn2Gate = new Deferred<string>();
+    const s2Gate = new Deferred<string>();
+    let s1Calls = 0;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('梳理 lnv') || req.input.includes('按方案清理 docker')) {
-        p1Calls += 1;
-        if (p1Calls === 1) {
-          return { text: await p1Turn1Gate.promise };
+        s1Calls += 1;
+        if (s1Calls === 1) {
+          return { text: await s1Turn1Gate.promise };
         }
-        return { text: await p1Turn2Gate.promise };
+        return { text: await s1Turn2Gate.promise };
       }
       if (req.input.includes('梳理 mbp')) {
-        return { text: await p2Gate.promise };
+        return { text: await s2Gate.promise };
       }
       return { text: `reply: ${req.input}` };
     });
@@ -362,46 +463,43 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       try {
         void ctrl.run();
 
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
-        await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
+        await ctrl.handleSubmit('$bg 梳理 lnv 磁盘清理方案');
+        await ctrl.handleSubmit('$bg 梳理 mbp 机器磁盘清理方案');
 
-        // Switch user focus into P-2 while P-1 finishes -> P-1 must NOT pollute P-2's feed!
-        await ctrl.handleSubmit('$task use P-2');
-        expect(ctrl.getActiveTask()?.code).toBe('P-2');
+        // Switch user focus into S-2 while S-1 finishes -> S-1 must NOT pollute S-2's feed!
+        await ctrl.handleSubmit('$session use S-2');
+        expect(ctrl.getActiveWorkSession()?.code).toBe('S-2');
 
-        p1Turn1Gate.resolve('LNV 初步梳理完成：docker cache 32GB，是否执行清理？');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        s1Turn1Gate.resolve('LNV 初步梳理完成：docker cache 32GB，是否执行清理？');
+        await app.workSessionRunner.waitForSessions(['S-1']);
 
-        const p2FeedPlain = stripAnsi(ctrl.feed.render(100).join('\n'));
-        expect(p2FeedPlain).not.toContain('LNV 初步梳理完成');
-        expect(p2FeedPlain).not.toContain('Background task P-1');
+        const s2FeedPlain = stripAnsi(ctrl.feed.render(100).join('\n'));
+        expect(s2FeedPlain).not.toContain('LNV 初步梳理完成');
+        expect(s2FeedPlain).not.toContain('Background session S-1');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-        // StatusLine inside P-2 shows BOTH `Ctrl+N inbox(1)` AND `Ctrl+X main`!
-        const screenInP2 = stripAnsi(ctrl.tui.render(130).join('\n'));
-        expect(screenInP2).toContain('Ctrl+X main');
-        expect(screenInP2).toContain('Ctrl+N inbox(1)');
-        expect(screenInP2).toContain('✦ 1 ready');
-        expect(screenInP2).toContain(t('tui.composer.pendingBadge', { count: 1 }));
+        // StatusLine inside S-2 shows BOTH `Ctrl+X main` AND `Ctrl+N inbox(1)`!
+        const screenInS2 = stripAnsi(ctrl.tui.render(130).join('\n'));
+        expect(screenInS2).toContain(`Ctrl+X ${t('tui.status.main')}`);
+        expect(screenInS2).toContain(`Ctrl+N ${t('tui.status.inboxCount', { count: 1 })}`);
+        expect(screenInS2).toContain(t('tui.status.ready', { count: 1 }));
+        expect(screenInS2).toContain(t('tui.composer.pendingBadge', { count: 1 }));
 
-        // One-key Ctrl+X returns immediately to Orchestrator Main Session!
+        // One-key Ctrl+X returns immediately to single-active Main Session!
         term.sendInput('\x18'); // Ctrl+X
-        expect(ctrl.getActiveTask()).toBeUndefined();
-        expect(ctrl.getConversationMode()).toBe('orchestrator');
+        expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
-        // Finish P-2 as well -> now 2 pending handoffs in Inbox
-        p2Gate.resolve('MBP 清理建议：清理 Xcode DerivedData 可释放 45GB。');
-        await app.backgroundTasks.waitForTasks(['P-2']);
+        // Finish S-2 as well -> now 2 pending handoffs in Inbox
+        s2Gate.resolve('MBP 清理建议：清理 Xcode DerivedData 可释放 45GB。');
+        await app.workSessionRunner.waitForSessions(['S-2']);
         expect(ctrl.getPendingHandoffCount()).toBe(2);
 
-        // Press Ctrl+N to open interactive TaskInboxOverlay -> width-safe at 110 & 72 cols
+        // Press Ctrl+N to open interactive Session Inbox overlay -> width-safe at 110 & 72 cols
         term.sendInput('\x0e'); // Ctrl+N
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const inboxOverlay = ctrl.getInboxOverlay()!;
@@ -419,46 +517,46 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
           }
         }
         const inboxPlain = stripAnsi(inboxOverlay.render(108).join('\n'));
-        expect(inboxPlain).toContain('Task Inbox');
-        expect(inboxPlain).toContain('P-2');
-        expect(inboxPlain).toContain('P-1');
+        expect(inboxPlain).toContain('Session Inbox');
+        expect(inboxPlain).toContain('S-2');
+        expect(inboxPlain).toContain('S-1');
         expect(inboxPlain).toContain(t('task.outcome.awaiting'));
         // Composer Inbox strip keeps action hints visible alongside previews
         const deckPlain = stripAnsi(ctrl.tui.render(130).join('\n'));
         expect(deckPlain).toContain(t('tui.composer.pendingHint'));
 
-        // Shift+Tab -> Quick Action Bar -> press 'd' on first selected item (P-2, newest) -> completes P-2 in-place!
+        // Shift+Tab -> Quick Action Bar -> press 'd' on first selected item (S-2, newest) -> completes S-2 in-place!
         term.sendInput('\x1b[Z'); // Shift+Tab to Quick Action Bar
         term.sendInput('d');
-        expect(app.planner.getTask('P-2').status).toBe('completed');
+        expect(app.workSessions.getWorkSession('S-2').status).toBe('done');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
-        expect(ctrl.getActiveTask()).toBeUndefined();
-        expect(ctrl.isInboxOverlayOpen()).toBe(true); // P-1 still pending in overlay
+        expect(ctrl.getActiveWorkSession()).toBeUndefined();
+        expect(ctrl.isInboxOverlayOpen()).toBe(true); // S-1 still pending in overlay
 
-        // Shift+Tab back to always-on Composer on P-1 -> type reply directly & press Enter (no `f` needed)!
+        // Shift+Tab back to always-on Composer on S-1 -> type reply directly & press Enter (no `f` needed)!
         term.sendInput('\x1b[Z'); // Shift+Tab back to Composer
         term.sendInput('按方案清理 docker');
         term.sendInput('\r'); // Enter sends reply in background!
 
-        await waitFor(() => ctrl.getRunningBackgroundTaskCount() === 1);
-        expect(ctrl.getActiveTask()).toBeUndefined(); // Still on Main Session!
+        await waitFor(() => ctrl.getRunningWorkSessionCount() === 1);
+        expect(ctrl.getActiveWorkSession()).toBeUndefined(); // Still on Main Session!
         expect(ctrl.isInboxOverlayOpen()).toBe(false); // Auto-closed when 0 pending left!
         expect(ctrl.getPendingHandoffCount()).toBe(0);
 
-        p1Turn2Gate.resolve('已执行清理，成功释放 32GB 空间。');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        s1Turn2Gate.resolve('已执行清理，成功释放 32GB 空间。');
+        await app.workSessionRunner.waitForSessions(['S-1']);
         expect(ctrl.getPendingHandoffCount()).toBe(1);
-        expect(app.handoffs.getLatestForTask('P-1')!.summaryMarkdown).toContain('释放 32GB');
+        expect(app.handoffs.getLatestForSession('S-1')!.summaryMarkdown).toContain('释放 32GB');
 
-        // Press Ctrl+N then Shift+Tab + 'v' to inspect P-1 full transcript, then Ctrl+X to jump right back to Main
+        // Press Ctrl+N then Shift+Tab + 'v' to inspect S-1 full transcript, then Ctrl+X to jump right back to Main
         term.sendInput('\x0e');
         term.sendInput('\x1b[Z');
         term.sendInput('v');
-        expect(ctrl.getActiveTask()?.code).toBe('P-1');
+        expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
         expect(stripAnsi(ctrl.feed.render(100).join('\n'))).toContain('成功释放 32GB');
 
         term.sendInput('\x18'); // Ctrl+X back to Main Session!
-        expect(ctrl.getActiveTask()).toBeUndefined();
+        expect(ctrl.getActiveWorkSession()).toBeUndefined();
       } finally {
         ctrl.stop();
       }
@@ -467,15 +565,15 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     }
   });
 
-  it('supports batch $digest into Main Session history without spurious auto-task creation, queues $digest when Main is busy, and injects pending summaries on next Main turn without swallowing on new bg dispatch', async () => {
+  it('supports batch $digest into Main Session history without spurious auto-session creation, queues $digest when Main is busy, and injects pending summaries on next Main turn without swallowing on new bg dispatch', async () => {
     const dir = await makeTempDir('orc-s27-digest-busy-');
     const busyMainGate = new Deferred<string>();
-    const p1Gate = new Deferred<string>();
-    const p2Gate = new Deferred<string>();
+    const s1Gate = new Deferred<string>();
+    const s2Gate = new Deferred<string>();
     const mainTurnInputs: Array<{ input: string; systemPrompt?: string }> = [];
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
-      if (req.input.includes('以下是后台任务传回主会话的结构化人话简报')) {
+      if (req.input.includes('以下是后台工作会话传回主会话的结构化人话简报')) {
         mainTurnInputs.push({
           input: req.input,
           ...(req.systemPrompt ? { systemPrompt: req.systemPrompt } : {}),
@@ -487,10 +585,10 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         return { text: reply };
       }
       if (req.input.includes('梳理 lnv')) {
-        return { text: await p1Gate.promise };
+        return { text: await s1Gate.promise };
       }
       if (req.input.includes('梳理 mbp')) {
-        return { text: await p2Gate.promise };
+        return { text: await s2Gate.promise };
       }
       if (req.input.includes('梳理 nas')) {
         return { text: 'NAS 建议：清理旧快照释放 120GB。' };
@@ -508,75 +606,70 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       try {
         void ctrl.run();
 
-        await ctrl.handleSubmit('$switch orchestrator');
-        await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
-        await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
+        await ctrl.handleSubmit('$bg 梳理 lnv 磁盘清理方案');
+        await ctrl.handleSubmit('$bg 梳理 mbp 机器磁盘清理方案');
 
-        // 1. Main Session starts an ongoing foreground turn BEFORE P-1 & P-2 finish
+        // 1. Main Session starts an ongoing turn BEFORE S-1 & S-2 finish
         const busyTurnPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
 
-        // Now P-1 & P-2 finish WHILE Main Session is actively busy -> zero interruption!
-        p1Gate.resolve('LNV 建议：清理 docker 缓存释放 32GB。');
-        p2Gate.resolve('MBP 建议：清理 DerivedData 释放 48GB。');
-        await app.backgroundTasks.waitForTasks(['P-1', 'P-2']);
+        // Now S-1 & S-2 finish WHILE Main Session is actively running -> zero interruption!
+        s1Gate.resolve('LNV 建议：清理 docker 缓存释放 32GB。');
+        s2Gate.resolve('MBP 建议：清理 DerivedData 释放 48GB。');
+        await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
         expect(ctrl.isBusy()).toBe(true);
         expect(ctrl.getPendingHandoffCount()).toBe(2);
 
         // Pressing Ctrl+N while busy MUST NOT be blocked or interrupt the foreground turn
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
-        // Submitting `$digest all` from the always-on Inbox composer while busy closes overlay & queues `$digest all`!
+        // Submitting `$digest all` from the always-on Inbox composer while busy closes overlay & queues digest!
         term.sendInput('$digest all');
         term.sendInput('\r');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
         expect(ctrl.isBusy()).toBe(true);
         expect(ctrl.getQueuedInputs()).toHaveLength(1);
-        expect(ctrl.getQueuedInputs()[0]).toContain('P-1');
-        expect(ctrl.getQueuedInputs()[0]).toContain('P-2');
+        expect(ctrl.getQueuedInputs()[0]).toContain('S-1');
+        expect(ctrl.getQueuedInputs()[0]).toContain('S-2');
 
-        // Release foreground turn -> queued `$digest all` drains automatically!
+        // Release foreground turn -> queued digest drains automatically!
         busyMainGate.resolve('主会话当前讨论已回复。');
         await busyTurnPromise;
         await waitFor(() => !ctrl.isBusy() && ctrl.getPendingHandoffCount() === 0);
 
-        // Verify digest ran in Main Orchestrator session, persisted in SQLite, did NOT create spurious P-3,
-        // and preserved P-1 / P-2 task sessions read-only!
-        expect(app.planner.listTasks('personal').map((t) => t.code).sort()).toEqual(['P-1', 'P-2']);
-        const mainOrchSes = app.chat.getOrCreateOrchestratorSession(
-          app.domains.resolve('personal'),
-          dir,
-        );
-        const mainMessages = app.chat.listMessages(mainOrchSes.id);
-        expect(mainMessages.some((m) => m.content.includes('合并消化 2 条后台任务汇报'))).toBe(true);
+        // Verify digest ran in Main session, persisted in SQLite, did NOT create spurious S-3,
+        // and preserved S-1 / S-2 session transcripts read-only!
+        expect(app.workSessions.listWorkSessions('personal').map((s) => s.code).sort()).toEqual(['S-1', 'S-2']);
+        const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
+        const mainMessages = app.chat.listMessages(mainSes.id);
+        expect(mainMessages.some((m) => m.content.includes('合并消化 2 条后台会话汇报'))).toBe(true);
         expect(mainMessages.some((m) => m.content.includes('主会话已综合消化'))).toBe(true);
-        expect(app.handoffs.getLatestForTask('P-1')?.deliveryState).toBe('digested');
-        expect(app.handoffs.getLatestForTask('P-2')?.deliveryState).toBe('digested');
-        expect(app.chat.listMessages(app.planner.getTask('P-1').orchestratorSessionId).length).toBeGreaterThanOrEqual(2);
+        expect(app.handoffs.getLatestForSession('S-1')?.deliveryState).toBe('digested');
+        expect(app.handoffs.getLatestForSession('S-2')?.deliveryState).toBe('digested');
+        expect(app.chat.listMessages(app.workSessions.getWorkSession('S-1').transcriptSessionId).length).toBeGreaterThanOrEqual(2);
 
-        // 2. Ambient next-turn awareness: finish P-3 -> dispatch new P-4 (must NOT swallow P-3) -> then chat inline in Main
-        await ctrl.handleSubmit('梳理 nas 磁盘清理方案');
-        await app.backgroundTasks.waitForTasks(['P-3']);
+        // 2. Ambient next-turn awareness: finish S-3 -> dispatch new S-4 (must NOT swallow S-3) -> then chat inline in Main
+        await ctrl.handleSubmit('$bg 梳理 nas 磁盘清理方案');
+        await app.workSessionRunner.waitForSessions(['S-3']);
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-        // Dispatching a new background task P-4 does NOT swallow P-3's pending report
-        await ctrl.handleSubmit('梳理 router 日志清理方案');
-        await app.backgroundTasks.waitForTasks(['P-4']);
+        // Dispatching a new background session S-4 does NOT swallow S-3's pending report
+        await ctrl.handleSubmit('$bg 梳理 router 日志清理方案');
+        await app.workSessionRunner.waitForSessions(['S-4']);
         expect(ctrl.getPendingHandoffCount()).toBe(2);
 
-        // Now send a plain inline question in Main Session -> auto-injects P-3 & P-4 summaries into systemPrompt and marks digested!
+        // Now send a plain inline question in Main Session -> auto-injects S-3 & S-4 summaries into systemPrompt and marks digested!
         mainTurnInputs.length = 0;
         await ctrl.handleSubmit('解释一下刚才两台机器该先清哪台？');
         expect(mainTurnInputs).toHaveLength(1);
-        expect(mainTurnInputs[0]!.systemPrompt).toContain('Pending Background Task Reports');
-        expect(mainTurnInputs[0]!.systemPrompt).toContain('P-3');
-        expect(mainTurnInputs[0]!.systemPrompt).toContain('P-4');
+        expect(mainTurnInputs[0]!.systemPrompt).toContain('Pending Background Work Session Reports');
+        expect(mainTurnInputs[0]!.systemPrompt).toContain('S-3');
+        expect(mainTurnInputs[0]!.systemPrompt).toContain('S-4');
         expect(ctrl.getPendingHandoffCount()).toBe(0);
       } finally {
         ctrl.stop();
@@ -586,7 +679,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     }
   });
 
-  it('exposes Orchestrator plugin tools (orch_list_handoffs, orch_get_task_result, orch_ack_handoff), CLI (inbox/ack/reply/complete), and REPL ($inbox/$digest/$task reply|ack|complete)', async () => {
+  it('exposes work-sessions plugin tools (session_list_inbox, session_get_result, session_ack_handoff), CLI (inbox/ack/reply/complete), and REPL ($inbox/$digest/$session complete)', async () => {
     const dir = await makeTempDir('orc-s27-plugin-cli-repl-');
     const dbPath = path.join(dir, 'orc.db');
     const makeBridge = () =>
@@ -594,14 +687,14 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         if (req.input.includes('INSPECT_HANDOFF_TOOLS')) {
           const tools = new Map((req.extraTools ?? []).map((t) => [t.name, t]));
           const ctx = { runId: 'r_tools', sessionId: req.sessionId, signal: new AbortController().signal };
-          const listRes = await tools.get('orch_list_handoffs')!.execute({}, ctx);
+          const listRes = await tools.get('session_list_inbox')!.execute({}, ctx);
           expect(listRes.isError).toBe(false);
-          const listJson = JSON.parse(listRes.content) as { pendingCount: number; handoffs: Array<{ taskCode: string }> };
-          expect(listJson.pendingCount).toBe(1);
-          expect(listJson.handoffs[0]!.taskCode).toBe('P-1');
+          const listJson = JSON.parse(listRes.content) as Array<{ sessionCode: string }>;
+          expect(listJson).toHaveLength(1);
+          expect(listJson[0]!.sessionCode).toBe('S-1');
 
-          const resultRes = await tools.get('orch_get_task_result')!.execute(
-            { taskRef: 'P-1', includeTranscript: true, maxMessages: 4 },
+          const resultRes = await tools.get('session_get_result')!.execute(
+            { sessionRef: 'S-1', includeTranscript: true, maxMessages: 4 },
             ctx,
           );
           expect(resultRes.isError).toBe(false);
@@ -612,12 +705,12 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
           expect(resultJson.transcript.length).toBeGreaterThanOrEqual(2);
           expect(resultJson.latestHandoff.summaryMarkdown).toContain('巡检结果');
 
-          const ackRes = await tools.get('orch_ack_handoff')!.execute(
-            { refs: ['P-1'], state: 'digested' },
+          const ackRes = await tools.get('session_ack_handoff')!.execute(
+            { refs: ['S-1'] },
             ctx,
           );
           expect(ackRes.isError).toBe(false);
-          expect((JSON.parse(ackRes.content) as { updatedCount: number }).updatedCount).toBe(1);
+          expect((JSON.parse(ackRes.content) as { dismissed: number }).dismissed).toBe(1);
           return { text: 'Plugin tools verified.' };
         }
         return { text: `巡检结果：${req.input.slice(0, 60)}` };
@@ -627,30 +720,27 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     const app1 = createOrcApp({ dbPath, homeDir: dir, bridge: makeBridge() });
     try {
       seedProvider(app1);
-      const h1 = app1.backgroundTasks.dispatchTaskTurn({
-        title: '巡检任务',
+      const h1 = app1.workSessionRunner.dispatchTurn({
+        title: '巡检工作会话',
+        goal: '梳理服务巡检方案',
         input: '梳理服务巡检方案',
-        tier: 'medium',
+        style: 'orchestrator',
       });
       await h1.promise;
       expect(app1.handoffs.listPending('personal')).toHaveLength(1);
 
-      const orchSes = app1.chat.getOrCreateOrchestratorSession(
-        app1.domains.resolve('personal'),
-        dir,
-      );
+      const mainSes = app1.chat.getOrCreateMainSession(app1.domains.resolve('personal'), dir);
       await app1.chat.sendMessage({
-        sessionId: orchSes.id,
-        agentMode: 'orchestrator',
+        sessionId: mainSes.id,
+        agentMode: 'main',
         input: 'INSPECT_HANDOFF_TOOLS',
-        disableAutoTaskCreate: true,
       });
       expect(app1.handoffs.listPending('personal')).toHaveLength(0);
     } finally {
       await app1.close();
     }
 
-    // 2. CLI parity (`orc task reply`, `orc task inbox --json`, `orc task ack --json`, `orc task complete`)
+    // 2. CLI parity (`orc session reply`, `orc session inbox --json`, `orc session ack --json`, `orc session complete`)
     const stdoutChunks: string[] = [];
     const origWrite = process.stdout.write.bind(process.stdout);
     process.stdout.write = ((chunk: string | Uint8Array) => {
@@ -663,41 +753,42 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       cli.exitOverride();
 
       stdoutChunks.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'reply', 'P-1', '补充核对内存水位', '--json']);
+      await cli.parseAsync(['node', 'orc', 'session', 'reply', 'S-1', '补充核对内存水位', '--json']);
       const replyJson = JSON.parse(stdoutChunks.join('')) as {
-        task: { status: string };
+        session: { status: string };
         handoff: { deliveryState: string };
       };
-      expect(replyJson.task.status).toBe('verifying');
+      expect(replyJson.session.status).toBe('waiting');
       expect(replyJson.handoff.deliveryState).toBe('pending');
 
       stdoutChunks.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'inbox', '--json']);
+      await cli.parseAsync(['node', 'orc', 'session', 'inbox', '--json']);
       const inboxJson = JSON.parse(stdoutChunks.join('')) as { count: number };
       expect(inboxJson.count).toBe(1);
 
       stdoutChunks.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'ack', 'P-1', '--json']);
+      await cli.parseAsync(['node', 'orc', 'session', 'ack', 'S-1', '--json']);
       const ackJson = JSON.parse(stdoutChunks.join('')) as { updatedCount: number };
       expect(ackJson.updatedCount).toBe(1);
 
-      // Strict medium task completes cleanly via `orc task complete P-1` using handoff headline!
+      // Strict session completes cleanly via `orc session complete S-1` using handoff headline!
       stdoutChunks.length = 0;
-      await cli.parseAsync(['node', 'orc', 'task', 'complete', 'P-1', '--json']);
+      await cli.parseAsync(['node', 'orc', 'session', 'complete', 'S-1', '--json']);
       const compJson = JSON.parse(stdoutChunks.join('')) as { status: string; verificationSummary: string };
-      expect(compJson.status).toBe('completed');
+      expect(compJson.status).toBe('done');
       expect(compJson.verificationSummary.length).toBeGreaterThan(0);
     } finally {
       process.stdout.write = origWrite;
     }
 
-    // 3. Plain REPL parity (`$task reply`, `$inbox`, `$digest`, `$task complete`)
+    // 3. Plain REPL parity (`$inbox`, `$digest`, `$session complete`)
     const app2 = createOrcApp({ dbPath, homeDir: dir, bridge: makeBridge() });
     try {
-      const h2 = app2.backgroundTasks.dispatchTaskTurn({
-        title: 'REPL 待处置任务',
+      const h2 = app2.workSessionRunner.dispatchTurn({
+        title: 'REPL 待处置会话',
+        goal: '检查 REPL 汇报',
         input: '检查 REPL 汇报',
-        tier: 'simple',
+        style: 'sage',
       });
       await h2.promise;
 
@@ -717,7 +808,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         await new Promise((r) => setTimeout(r, 40));
         input.write('$digest all\n');
         await new Promise((r) => setTimeout(r, 80));
-        input.write('$task complete P-2\n');
+        input.write('$session complete S-2\n');
         await new Promise((r) => setTimeout(r, 40));
         input.write('$exit\n');
         await replPromise;
@@ -726,17 +817,17 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       }
 
       const plain = stripAnsi(replOut.join(''));
-      expect(plain).toContain('P-2');
-      expect(plain).toContain('Digested 1 handoff(s): P-2');
-      expect(plain).toContain('Completed task P-2');
-      expect(app2.planner.getTask('P-2').status).toBe('completed');
+      expect(plain).toContain('S-2');
+      expect(plain).toContain('Digested 1 handoff(s): S-2');
+      expect(plain).toContain('Completed session S-2');
+      expect(app2.workSessions.getWorkSession('S-2').status).toBe('done');
       expect(app2.handoffs.listPending('personal')).toHaveLength(0);
     } finally {
       await app2.close();
     }
   });
 
-  it('preserves Main Orchestrator and Chat feed content across task inspection and Ctrl+X return, avoids task session overwrite, and keeps $clear intact', async () => {
+  it('preserves single-active Main feed content across work session inspection and Ctrl+X return, avoids main session overwrite on $tpl, and keeps $clear intact', async () => {
     const dir = await makeTempDir('orc-s27-ctrlx-preserve-');
     await fs.mkdir(path.join(dir, '.orc', 'prompts'), { recursive: true });
     await fs.writeFile(
@@ -745,7 +836,7 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       'utf8',
     );
 
-    const p3LiveGate = new Deferred<string>();
+    const s3LiveGate = new Deferred<string>();
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('梳理 lnv')) {
         return { text: 'LNV 方案：清理 docker 缓存。' };
@@ -754,13 +845,13 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
         return { text: 'MBP 方案：清理 Xcode 缓存。' };
       }
       if (req.input.includes('梳理 nas')) {
-        return { text: await p3LiveGate.promise };
+        return { text: await s3LiveGate.promise };
       }
       if (req.input.includes('继续补充 lnv')) {
         return { text: 'LNV 补充：再清理 journald 日志。' };
       }
-      if (req.input.includes('Check status for P-1')) {
-        return { text: 'Template check completed for P-1.' };
+      if (req.input.includes('Check status for S-1')) {
+        return { text: 'Template check completed for S-1.' };
       }
       return { text: `reply: ${req.input}` };
     });
@@ -768,7 +859,6 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      app.updateUiPreferences({ autoTrackOrchestratorTasks: true });
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, {
         cwd: dir,
@@ -778,98 +868,95 @@ describe('Slice 27: Post-Turn Human-Readable Task Handoffs, Non-Interruptive Inb
       try {
         void ctrl.run();
 
-        // 1. Orchestrator main session: bg dispatches + Q&A + local shell + $task list -> enter task -> Ctrl+X
-        await ctrl.handleSubmit('$switch orchestrator');
+        // 1. Main session: Q&A + bg dispatches + local shell + $session list -> enter session -> Ctrl+X
         await ctrl.handleSubmit('你好');
-        await ctrl.handleSubmit('梳理 lnv 磁盘清理方案');
-        await ctrl.handleSubmit('梳理 mbp 机器磁盘清理方案');
+        await ctrl.handleSubmit('$bg 梳理 lnv 磁盘清理方案');
+        await ctrl.handleSubmit('$bg 梳理 mbp 机器磁盘清理方案');
         await ctrl.handleSubmit('!echo main_shell_marker');
-        await ctrl.handleSubmit('$task list');
-        await app.backgroundTasks.waitForTasks(['P-1', 'P-2']);
+        await ctrl.handleSubmit('$session list');
+        await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
 
-        await ctrl.handleSubmit('$task use P-1');
-        expect(ctrl.getActiveTask()?.code).toBe('P-1');
-        const p1Feed = stripAnsi(ctrl.feed.render(110).join('\n'));
-        expect(p1Feed).toContain('LNV 方案：清理 docker 缓存');
+        await ctrl.handleSubmit('$session use S-1');
+        expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
+        const s1Feed = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(s1Feed).toContain('LNV 方案：清理 docker 缓存');
 
-        // Running $tpl inside P-1 invokes sendChatTurn on task_orchestrator session; must NOT overwrite main orchestratorSession!
-        await ctrl.handleSubmit('$tpl:check P-1');
+        // Running $tpl inside S-1 must execute in S-1's work session and NOT overwrite Main session!
+        await ctrl.handleSubmit('$tpl:check S-1');
+        await app.workSessionRunner.waitForSessions(['S-1']);
         expect(stripAnsi(ctrl.feed.render(110).join('\n'))).toContain(
-          'Template check completed for P-1.',
+          'Template check completed for S-1.',
         );
 
-        term.sendInput('\x18'); // Ctrl+X back to Orchestrator Main Session
-        expect(ctrl.getActiveTask()).toBeUndefined();
-        expect(ctrl.getConversationMode()).toBe('orchestrator');
+        term.sendInput('\x18'); // Ctrl+X back to Main Session
+        expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
         const restoredMainFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
         expect(restoredMainFeed).toContain('你好');
         expect(restoredMainFeed).toContain('reply: 你好');
         expect(restoredMainFeed).toContain('梳理 lnv 磁盘清理方案');
-        expect(restoredMainFeed).toContain('Auto-tracked task P-1');
+        expect(restoredMainFeed).toContain('Dispatched background session S-1');
         expect(restoredMainFeed).toContain('梳理 mbp 机器磁盘清理方案');
-        expect(restoredMainFeed).toContain('Auto-tracked task P-2');
+        expect(restoredMainFeed).toContain('Dispatched background session S-2');
         expect(restoredMainFeed).toContain('main_shell_marker');
-        expect(restoredMainFeed).toContain("Tasks in 'personal'");
-        expect(restoredMainFeed).toContain('Returned to Orchestrator main session (Ctrl+X).');
-        expect(restoredMainFeed).not.toContain('Template check completed for P-1.');
+        expect(restoredMainFeed).toContain("WorkSessions in 'personal'");
+        expect(restoredMainFeed).toContain('Returned to Main session (Ctrl+X).');
+        expect(restoredMainFeed).not.toContain('Template check completed for S-1.');
 
-        // Background follow-up while in Main -> re-entering P-1 appends new turn without duplicating earlier turn
-        await ctrl.handleSubmit('$task reply P-1 继续补充 lnv 日志');
+        // Background follow-up while in Main -> re-entering S-1 appends new turn without duplicating earlier turn
+        await ctrl.handleSubmit('$session reply S-1 继续补充 lnv 日志');
         await waitFor(() =>
           app.chat
-            .listMessages(app.planner.getTask('P-1').orchestratorSessionId)
+            .listMessages(app.workSessions.getWorkSession('S-1').transcriptSessionId)
             .some((m) => m.content.includes('LNV 补充：再清理 journald 日志')),
         );
-        await app.backgroundTasks.waitForTasks(['P-1']);
-        await ctrl.handleSubmit('$task use P-1');
-        const p1UpdatedFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
-        expect(p1UpdatedFeed).toContain('LNV 方案：清理 docker 缓存');
-        expect(p1UpdatedFeed).toContain('LNV 补充：再清理 journald 日志');
-        expect(p1UpdatedFeed.match(/LNV 方案：清理 docker 缓存/gu)).toHaveLength(1);
+        await app.workSessionRunner.waitForSessions(['S-1']);
+        await ctrl.handleSubmit('$session use S-1');
+        const s1UpdatedFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(s1UpdatedFeed).toContain('LNV 方案：清理 docker 缓存');
+        expect(s1UpdatedFeed).toContain('LNV 补充：再清理 journald 日志');
+        expect(s1UpdatedFeed.match(/LNV 方案：清理 docker 缓存/gu)).toHaveLength(1);
 
-        // Live-streaming task viewed -> Ctrl+X -> finishes in background -> re-enter has no duplicate reply
+        // Live-streaming session viewed -> Ctrl+X -> finishes in background -> re-enter has no duplicate reply
         term.sendInput('\x18');
-        await ctrl.handleSubmit('梳理 nas 磁盘清理方案');
-        await ctrl.handleSubmit('$task use P-3');
-        expect(ctrl.getActiveTask()?.code).toBe('P-3');
-        term.sendInput('\x18'); // Ctrl+X while P-3 is still running
-        expect(ctrl.getActiveTask()).toBeUndefined();
-        p3LiveGate.resolve('NAS 方案：删除过期快照。');
-        await app.backgroundTasks.waitForTasks(['P-3']);
-        await ctrl.handleSubmit('$task use P-3');
-        const p3AfterFinish = stripAnsi(ctrl.feed.render(110).join('\n'));
-        expect(p3AfterFinish).toContain('NAS 方案：删除过期快照。');
-        expect(p3AfterFinish.match(/NAS 方案：删除过期快照。/gu)).toHaveLength(1);
+        await ctrl.handleSubmit('$bg 梳理 nas 磁盘清理方案');
+        await ctrl.handleSubmit('$session use S-3');
+        expect(ctrl.getActiveWorkSession()?.code).toBe('S-3');
+        term.sendInput('\x18'); // Ctrl+X while S-3 is still running
+        expect(ctrl.getActiveWorkSession()).toBeUndefined();
+        s3LiveGate.resolve('NAS 方案：删除过期快照。');
+        await app.workSessionRunner.waitForSessions(['S-3']);
+        await ctrl.handleSubmit('$session use S-3');
+        const s3AfterFinish = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(s3AfterFinish).toContain('NAS 方案：删除过期快照。');
+        expect(s3AfterFinish.match(/NAS 方案：删除过期快照。/gu)).toHaveLength(1);
         term.sendInput('\x18');
         expect(stripAnsi(ctrl.feed.render(110).join('\n'))).toContain('梳理 nas 磁盘清理方案');
 
-        // Return to Main, run $clear, visit P-2, then Ctrl+X -> $clear stays cleared
+        // Return to Main, run $clear, visit S-2, then Ctrl+X -> $clear stays cleared
         await ctrl.handleSubmit('$clear');
-        await ctrl.handleSubmit('$task use P-2');
+        await ctrl.handleSubmit('$session use S-2');
         term.sendInput('\x18');
         const clearedMainFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
         expect(clearedMainFeed).not.toContain('main_shell_marker');
         expect(clearedMainFeed).not.toContain('reply: 你好');
-        expect(clearedMainFeed).toContain('Returned to Orchestrator main session (Ctrl+X).');
+        expect(clearedMainFeed).toContain('Returned to Main session (Ctrl+X).');
 
-        // 2. Chat main session -> enter P-1 -> jump to P-2 -> Ctrl+X returns directly to Chat with original content
-        await ctrl.handleSubmit('$switch chat');
-        await ctrl.handleSubmit('聊天主会话里的重要上下文');
-        expect(stripAnsi(ctrl.feed.render(110).join('\n'))).toContain('聊天主会话里的重要上下文');
+        // 2. Main conversation -> enter S-1 -> jump to S-2 -> Ctrl+X returns directly to Main with original content
+        await ctrl.handleSubmit('主会话里的重要上下文');
+        expect(stripAnsi(ctrl.feed.render(110).join('\n'))).toContain('主会话里的重要上下文');
 
-        await ctrl.handleSubmit('$task use P-1');
-        expect(ctrl.getActiveTask()?.code).toBe('P-1');
-        await ctrl.handleSubmit('$task use P-2');
-        expect(ctrl.getActiveTask()?.code).toBe('P-2');
+        await ctrl.handleSubmit('$session use S-1');
+        expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
+        await ctrl.handleSubmit('$session use S-2');
+        expect(ctrl.getActiveWorkSession()?.code).toBe('S-2');
 
-        term.sendInput('\x18'); // Ctrl+X returns to Chat (not Orchestrator!)
-        expect(ctrl.getActiveTask()).toBeUndefined();
-        expect(ctrl.getConversationMode()).toBe('chat');
-        const restoredChatFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
-        expect(restoredChatFeed).toContain('聊天主会话里的重要上下文');
-        expect(restoredChatFeed).toContain('reply: 聊天主会话里的重要上下文');
-        expect(restoredChatFeed).toContain('Returned to Chat main session (Ctrl+X).');
+        term.sendInput('\x18'); // Ctrl+X returns to Main!
+        expect(ctrl.getActiveWorkSession()).toBeUndefined();
+        const restoredMainAfterJump = stripAnsi(ctrl.feed.render(110).join('\n'));
+        expect(restoredMainAfterJump).toContain('主会话里的重要上下文');
+        expect(restoredMainAfterJump).toContain('reply: 主会话里的重要上下文');
+        expect(restoredMainAfterJump).toContain('Returned to Main session (Ctrl+X).');
       } finally {
         ctrl.stop();
       }

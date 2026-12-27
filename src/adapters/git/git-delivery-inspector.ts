@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { RunEventRecord, TaskQuickAction } from '../../domain/types.js';
+import type { RunEventRecord, SessionQuickAction } from '../../domain/types.js';
 import { findEnclosingGitRoot, formatDisplayPath } from '../workspace/workspace-inspector.js';
 
 const execFileAsync = promisify(execFile);
@@ -485,7 +485,7 @@ export async function inspectGitDeliveryState(options: {
  */
 export function buildGitDeliveryQuickActions(
   snapshot: GitDeliverySnapshot | undefined,
-): TaskQuickAction[] {
+): SessionQuickAction[] {
   if (!snapshot?.hasPendingDelivery) return [];
   const pending = snapshot.repos.filter((r) => r.pendingItems.length > 0);
   if (pending.length === 0) return [];
@@ -504,7 +504,7 @@ export function buildGitDeliveryQuickActions(
   const hasRemote = pending.some((r) => r.hasRemote);
   const defaultBranchLabel = primary.defaultBranch ?? '主分支';
 
-  const actions: TaskQuickAction[] = [];
+  const actions: SessionQuickAction[] = [];
 
   if (hasUncommitted) {
     if (hasWorktreeOrUnmerged) {

@@ -93,12 +93,52 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   app.agents.setDefaultHarnessKind('native');
 }
 
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, '')
+    .replace(/\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)/gu, '');
+}
+
+/**
+ * Returns the 1-indexed terminal screen row where `sessionCode` is visually rendered
+ * inside the right Sessions Sidebar.
+ */
+function findSidebarSessionRow(ctrl: OrcTuiController, columns: number, sessionCode: string): number {
+  const geom = computeSplitWidths(columns, true);
+  const frame = ctrl.tui.render(columns);
+  const idx = frame.findIndex((line) => {
+    const plain = stripAnsi(line);
+    const rightSlice = plain.slice(geom.mainWidth);
+    return rightSlice.includes(sessionCode);
+  });
+  return idx >= 0 ? idx + 1 : -1;
+}
+
+/**
+ * Returns the session code visually rendered on the given 1-indexed terminal screen row
+ * inside the right Sessions Sidebar.
+ */
+function getSidebarSessionCodeAtRow(
+  ctrl: OrcTuiController,
+  columns: number,
+  row1: number,
+): string | undefined {
+  const geom = computeSplitWidths(columns, true);
+  const line = ctrl.tui.render(columns)[row1 - 1];
+  if (!line) return undefined;
+  const rightSlice = stripAnsi(line).slice(geom.mainWidth);
+  const match = /\b(S-\d+)\b/u.exec(rightSlice);
+  return match?.[1];
+}
+
 function sendSgrLeftClick(term: SpyTerminal, col: number, row: number): void {
   term.sendInput(`\x1b[<0;${col};${row}M`);
   term.sendInput(`\x1b[<0;${col};${row}m`);
 }
 
-describe('Slice 43: Task Sidebar double-click to enter task context', () => {
+describe('Slice 43: Sessions Sidebar double-click to enter WorkSession context', () => {
   it('detects unmodified left mouse presses across SGR 1006 and X10 sequences', () => {
     expect(isLeftMousePress(parseMouseInput('\x1b[<0;110;4M')!)).toBe(true);
     expect(isLeftMousePress(parseMouseInput('\x1b[<0;110;4m')!)).toBe(false); // release
@@ -114,14 +154,14 @@ describe('Slice 43: Task Sidebar double-click to enter task context', () => {
     expect(isLeftMousePress(parseMouseInput('\x1b[M#!!')!)).toBe(false);
   });
 
-  it('enters task context on double-click while single-click only previews without stealing composer focus', async () => {
+  it('enters work session context on double-click while single-click only previews without stealing composer focus', async () => {
     const dir = await makeTempDir('orc-s43-dblclick-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      const t1 = app.planner.createTask({ title: 'First task', problem: 'p1', tier: 'simple' });
-      const t2 = app.planner.createTask({ title: 'Second task', problem: 'p2', tier: 'medium' });
+      const s1 = app.workSessions.createWorkSession({ title: 'First session', goal: 'p1', preset: 'ship' });
+      const s2 = app.workSessions.createWorkSession({ title: 'Second session', goal: 'p2', preset: 'shape' });
 
       const term = new SpyTerminal(130, 26);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
@@ -130,43 +170,43 @@ describe('Slice 43: Task Sidebar double-click to enter task context', () => {
 
       const geom = computeSplitWidths(130, true);
       const sidebarCol = geom.mainWidth + geom.gapWidth + 4;
-      const ordered = ctrl.taskSidebar.getOrderedTasks();
+      const ordered = ctrl.taskSidebar.getOrderedSessions();
       expect(ordered).toHaveLength(2);
-      const firstRowTask = ordered[0]!.task;
-      const secondRowTask = ordered[1]!.task;
-      expect(new Set([firstRowTask.code, secondRowTask.code])).toEqual(new Set([t1.code, t2.code]));
+      const firstRowSession = ordered[0]!.session;
+      const secondRowSession = ordered[1]!.session;
+      expect(new Set([firstRowSession.code, secondRowSession.code])).toEqual(new Set([s1.code, s2.code]));
 
-      // Row 4 is first visible task, row 5 is second visible task
-      expect(ctrl.taskSidebar.getTaskAtRow(4)?.row.task.code).toBe(firstRowTask.code);
-      expect(ctrl.taskSidebar.getTaskAtRow(5)?.row.task.code).toBe(secondRowTask.code);
+      const rowFirst = findSidebarSessionRow(ctrl, 130, firstRowSession.code);
+      const rowSecond = findSidebarSessionRow(ctrl, 130, secondRowSession.code);
+      expect(rowFirst).toBeGreaterThan(4);
+      expect(rowSecond).toBe(rowFirst + 1);
 
-      // Single click on row 5 previews secondRowTask without entering task context or stealing composer focus
-      sendSgrLeftClick(term, sidebarCol, 5);
+      // Single click on second session row previews secondRowSession without entering session context or stealing composer focus
+      sendSgrLeftClick(term, sidebarCol, rowSecond);
       flushRender(ctrl);
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
       expect(ctrl.taskSidebar.focused).toBe(false);
-      expect(ctrl.taskSidebar.getSelectedTask()?.task.code).toBe(secondRowTask.code);
+      expect(ctrl.taskSidebar.getSelectedSession()?.session.code).toBe(secondRowSession.code);
 
-      // Second click on row 5 (even with slight horizontal jitter) enters secondRowTask context
-      sendSgrLeftClick(term, sidebarCol + 3, 5);
+      // Second click on second session row (even with slight horizontal jitter) enters secondRowSession context
+      sendSgrLeftClick(term, sidebarCol + 3, rowSecond);
       flushRender(ctrl);
-      expect(ctrl.getActiveTask()?.code).toBe(secondRowTask.code);
-      expect(ctrl.getConversationMode()).toBe('orchestrator');
+      expect(ctrl.getActiveWorkSession()?.code).toBe(secondRowSession.code);
       expect(ctrl.taskSidebar.focused).toBe(false);
       expect(ctrl.composer.editor.getText()).toBe('');
 
-      // Double-clicking row 4 switches cleanly to firstRowTask context
-      sendSgrLeftClick(term, sidebarCol, 4);
-      sendSgrLeftClick(term, sidebarCol, 4);
+      // Double-clicking first session row switches cleanly to firstRowSession context
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
       flushRender(ctrl);
-      expect(ctrl.getActiveTask()?.code).toBe(firstRowTask.code);
+      expect(ctrl.getActiveWorkSession()?.code).toBe(firstRowSession.code);
     } finally {
       ctrl?.stop();
       await app.close();
     }
   });
 
-  it('ignores expired double-clicks, mismatched rows, non-task rows, overlays, and folded sidebars', async () => {
+  it('ignores expired double-clicks, mismatched rows, non-session rows, overlays, and folded sidebars', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-25T10:00:00.000Z'));
 
@@ -175,8 +215,8 @@ describe('Slice 43: Task Sidebar double-click to enter task context', () => {
     let ctrl: OrcTuiController | undefined;
     try {
       seedProvider(app);
-      const t1 = app.planner.createTask({ title: 'Task One', problem: 'p1', tier: 'simple' });
-      const t2 = app.planner.createTask({ title: 'Task Two', problem: 'p2', tier: 'simple' });
+      const s1 = app.workSessions.createWorkSession({ title: 'Session One', goal: 'p1', preset: 'ship' });
+      const s2 = app.workSessions.createWorkSession({ title: 'Session Two', goal: 'p2', preset: 'ship' });
 
       const term = new SpyTerminal(130, 26);
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
@@ -185,68 +225,78 @@ describe('Slice 43: Task Sidebar double-click to enter task context', () => {
 
       const geom = computeSplitWidths(130, true);
       const sidebarCol = geom.mainWidth + geom.gapWidth + 4;
+      const ordered = ctrl.taskSidebar.getOrderedSessions();
+      const firstRowCode = ordered[0]!.session.code;
+      const secondRowCode = ordered[1]!.session.code;
+      const rowFirst = findSidebarSessionRow(ctrl, 130, firstRowCode);
+      const rowSecond = findSidebarSessionRow(ctrl, 130, secondRowCode);
+      expect(rowFirst).toBeGreaterThan(4);
+      expect(rowSecond).toBe(rowFirst + 1);
 
-      // Two clicks spaced longer than MOUSE_DOUBLE_CLICK_MS do NOT enter task context
-      sendSgrLeftClick(term, sidebarCol, 4);
+      // Two clicks spaced longer than MOUSE_DOUBLE_CLICK_MS do NOT enter session context
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
       vi.advanceTimersByTime(MOUSE_DOUBLE_CLICK_MS + 50);
-      sendSgrLeftClick(term, sidebarCol, 4);
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
       // Wait past threshold before testing mismatched-row clicks
       vi.advanceTimersByTime(MOUSE_DOUBLE_CLICK_MS + 50);
 
-      // Clicking two different task rows quickly does NOT enter task context
-      sendSgrLeftClick(term, sidebarCol, 4);
+      // Clicking two different session rows quickly does NOT enter session context
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
       vi.advanceTimersByTime(100);
-      sendSgrLeftClick(term, sidebarCol, 5);
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      sendSgrLeftClick(term, sidebarCol, rowSecond);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
-      // Clicking header / border / main pane / empty padding does NOT enter task context
+      // Clicking header / border / divider / main pane / empty padding does NOT enter session context
       sendSgrLeftClick(term, sidebarCol, 1);
       sendSgrLeftClick(term, sidebarCol, 1);
       sendSgrLeftClick(term, sidebarCol, 2);
       sendSgrLeftClick(term, sidebarCol, 2);
-      sendSgrLeftClick(term, 10, 4);
-      sendSgrLeftClick(term, 10, 4);
+      sendSgrLeftClick(term, sidebarCol, 3);
+      sendSgrLeftClick(term, sidebarCol, 3);
+      sendSgrLeftClick(term, sidebarCol, 5);
+      sendSgrLeftClick(term, sidebarCol, 5);
+      sendSgrLeftClick(term, 10, rowFirst);
+      sendSgrLeftClick(term, 10, rowFirst);
       sendSgrLeftClick(term, sidebarCol, 20);
       sendSgrLeftClick(term, sidebarCol, 20);
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
       // Clicking main pane in between cancels a pending double-click
-      sendSgrLeftClick(term, sidebarCol, 4);
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
       vi.advanceTimersByTime(50);
-      sendSgrLeftClick(term, 15, 4);
+      sendSgrLeftClick(term, 15, rowFirst);
       vi.advanceTimersByTime(50);
-      sendSgrLeftClick(term, sidebarCol, 4);
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
       // Hidden sidebar ignores clicks in the former sidebar column
       await ctrl.handleSubmit('$sidebar hide');
       flushRender(ctrl);
-      sendSgrLeftClick(term, sidebarCol, 4);
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
       vi.advanceTimersByTime(50);
-      sendSgrLeftClick(term, sidebarCol, 4);
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
       // Re-show sidebar, open an overlay (Board via Ctrl+B) -> clicks do not leak to sidebar
       await ctrl.handleSubmit('$sidebar show');
       flushRender(ctrl);
       term.sendInput('\x02'); // Ctrl+B opens Board overlay
       expect(ctrl.tui.hasOverlay()).toBe(true);
-      sendSgrLeftClick(term, sidebarCol, 4);
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
       vi.advanceTimersByTime(50);
-      sendSgrLeftClick(term, sidebarCol, 4);
-      expect(ctrl.getActiveTask()).toBeUndefined();
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
+      expect(ctrl.getActiveWorkSession()).toBeUndefined();
       term.sendInput('\x1b'); // Esc closes overlay
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
-      // Finally verify rapid double-click within threshold works cleanly on t1/t2
-      const row4Code = ctrl.taskSidebar.getTaskAtRow(4)?.row.task.code;
-      expect([t1.code, t2.code]).toContain(row4Code);
-      sendSgrLeftClick(term, sidebarCol, 4);
+      // Finally verify rapid double-click within threshold works cleanly on s1/s2
+      expect([s1.code, s2.code]).toContain(firstRowCode);
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
       vi.advanceTimersByTime(120);
-      sendSgrLeftClick(term, sidebarCol, 4);
-      expect(ctrl.getActiveTask()?.code).toBe(row4Code);
+      sendSgrLeftClick(term, sidebarCol, rowFirst);
+      expect(ctrl.getActiveWorkSession()?.code).toBe(firstRowCode);
     } finally {
       ctrl?.stop();
       await app.close();
@@ -260,7 +310,7 @@ describe('Slice 43: Task Sidebar double-click to enter task context', () => {
     try {
       seedProvider(app);
       for (let i = 1; i <= 26; i += 1) {
-        app.planner.createTask({ title: `Item ${i}`, problem: `p${i}`, tier: 'simple' });
+        app.workSessions.createWorkSession({ title: `Item ${i}`, goal: `p${i}`, preset: 'ship' });
       }
 
       const term = new SpyTerminal(130, 22);
@@ -281,32 +331,33 @@ describe('Slice 43: Task Sidebar double-click to enter task context', () => {
       expect(startBeforeClick).toBeGreaterThan(0);
 
       // Target a lower visible row (row 14) so naive re-centering on click 1 would have jumped the list
-      const targetBefore = ctrl.taskSidebar.getTaskAtRow(14);
-      expect(targetBefore).toBeDefined();
+      const targetCodeBefore = getSidebarSessionCodeAtRow(ctrl, 130, 14);
+      expect(targetCodeBefore).toBeDefined();
 
       // Click 1 + full render MUST NOT shift the row under the cursor
       sendSgrLeftClick(term, sidebarCol, 14);
       flushRender(ctrl);
       expect(ctrl.taskSidebar.getWindowStart()).toBe(startBeforeClick);
-      expect(ctrl.taskSidebar.getTaskAtRow(14)?.row.task.id).toBe(targetBefore!.row.task.id);
+      expect(getSidebarSessionCodeAtRow(ctrl, 130, 14)).toBe(targetCodeBefore);
 
-      // Click 2 on the same row enters that exact task
+      // Click 2 on the same row enters that exact work session
       sendSgrLeftClick(term, sidebarCol, 14);
       flushRender(ctrl);
-      expect(ctrl.getActiveTask()?.code).toBe(targetBefore!.row.task.code);
+      expect(ctrl.getActiveWorkSession()?.code).toBe(targetCodeBefore);
 
-      // Also verify double-click while sidebar is focused (Ctrl+R) enters task & returns focus to composer
-      term.sendInput('\x12'); // Ctrl+R focuses Task Sidebar
+      // Also verify double-click while sidebar is focused (Ctrl+R) enters session & returns focus to composer
+      term.sendInput('\x12'); // Ctrl+R focuses Sessions Sidebar
       flushRender(ctrl);
       expect(ctrl.taskSidebar.focused).toBe(true);
-      const focusedTarget = ctrl.taskSidebar.getTaskAtRow(4);
-      expect(focusedTarget).toBeDefined();
+      const focusedRow = 6;
+      const focusedTargetCode = getSidebarSessionCodeAtRow(ctrl, 130, focusedRow);
+      expect(focusedTargetCode).toBeDefined();
 
-      sendSgrLeftClick(term, sidebarCol, 4);
+      sendSgrLeftClick(term, sidebarCol, focusedRow);
       flushRender(ctrl);
-      sendSgrLeftClick(term, sidebarCol, 4);
+      sendSgrLeftClick(term, sidebarCol, focusedRow);
       flushRender(ctrl);
-      expect(ctrl.getActiveTask()?.code).toBe(focusedTarget!.row.task.code);
+      expect(ctrl.getActiveWorkSession()?.code).toBe(focusedTargetCode);
       expect(ctrl.taskSidebar.focused).toBe(false);
     } finally {
       ctrl?.stop();

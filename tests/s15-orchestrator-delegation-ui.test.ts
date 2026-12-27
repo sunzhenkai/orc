@@ -92,8 +92,8 @@ function seedRolesAndProviders(app: ReturnType<typeof createOrcApp>) {
   app.roles.setCouncilSeat('beta', parseBindingSpec('native:anthropic@claude-sonnet-4'));
 }
 
-describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @council/@role UX & CLI --json', () => {
-  it('exposes Orchestrator role/council/background tools with correct permission tiers and role:<id> subtask execution', async () => {
+describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @council/@role UX & CLI --json', () => {
+  it('exposes WorkSession role/council/background tools with correct permission tiers, gates side_effect delegation off Main, and executes role:<id> session tasks', async () => {
     const dir = await makeTempDir('orc-orch-roles-');
     const bridge = new FakeBridge(async (req) => ({
       text: `Reply[${req.binding.providerId}@${req.binding.model}|${req.binding.permissionMode}]: ${req.input.slice(0, 60)}`,
@@ -103,12 +103,34 @@ describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @counc
     try {
       seedRolesAndProviders(app);
       const domain = app.domains.getActive();
-      const orchSession = app.chat.createOrchestratorSession({ domainSlug: 'personal', cwd: dir });
-      const bundle = app.plugins.resolve({
-        mode: 'orchestrator',
+      const mainSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      const mainBundle = app.plugins.resolve({
+        mode: 'main',
         domainId: domain.id,
         domainSlug: domain.slug,
-        sessionId: orchSession.id,
+        sessionId: mainSession.id,
+        cwd: dir,
+        permissionMode: 'ask',
+      });
+      // Main exposes read-only role/council tools and gates write-capable orch_delegate_role off Main
+      expect(mainBundle.toolTierByName.get('orch_list_roles')).toBe('readonly');
+      expect(mainBundle.toolTierByName.get('orch_consult_role')).toBe('readonly');
+      expect(mainBundle.toolTierByName.get('orch_run_council')).toBe('readonly');
+      expect(mainBundle.toolTierByName.has('orch_delegate_role')).toBe(false);
+
+      const ws = app.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: 'Role Task Demo',
+        goal: 'Verify role-tagged DAG execution',
+        cwd: dir,
+      });
+      const bundle = app.plugins.resolve({
+        mode: 'work_session',
+        domainId: domain.id,
+        domainSlug: domain.slug,
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
         cwd: dir,
         permissionMode: 'ask',
       });
@@ -116,14 +138,16 @@ describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @counc
       // Verify permission tiers match ADR 0003
       expect(bundle.toolTierByName.get('orch_list_roles')).toBe('readonly');
       expect(bundle.toolTierByName.get('orch_consult_role')).toBe('readonly');
-      expect(bundle.toolTierByName.get('orch_convene_council')).toBe('readonly');
-      expect(bundle.toolTierByName.get('orch_check_delegations')).toBe('readonly');
+      expect(bundle.toolTierByName.get('orch_run_council')).toBe('readonly');
+      expect(bundle.toolTierByName.get('orch_list_delegations')).toBe('readonly');
       expect(bundle.toolTierByName.get('orch_delegate_role')).toBe('side_effect');
-      expect(bundle.systemPrompt).toContain('Explorer');
-      expect(bundle.systemPrompt).toContain('Council');
 
       const byName = new Map(bundle.tools.map((t) => [t.name, t]));
-      const toolCtx = { signal: new AbortController().signal, cwd: dir };
+      const toolCtx = {
+        runId: 'r_roles',
+        sessionId: ws.transcriptSessionId,
+        signal: new AbortController().signal,
+      };
 
       // 1. orch_list_roles
       const listRes = await byName.get('orch_list_roles')!.execute({}, toolCtx);
@@ -131,59 +155,71 @@ describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @counc
       const listPayload = JSON.parse(listRes.content);
       expect(listPayload.roles).toHaveLength(6);
 
-      // 2. Parallel background dispatch via orch_consult_role + orch_convene_council + orch_check_delegations(wait)
-      const bgExp = await byName
+      // 2. Consult role + convene council + background delegation + orch_list_delegations
+      const expRes = await byName
         .get('orch_consult_role')!
-        .execute({ role: 'explorer', prompt: 'locate plugins', background: true }, toolCtx);
-      const bgCouncil = await byName
-        .get('orch_convene_council')!
-        .execute({ prompt: 'pick caching strategy', background: true }, toolCtx);
-      const bgExpId = JSON.parse(bgExp.content).delegationId as string;
-      const bgCouncilId = JSON.parse(bgCouncil.content).delegationId as string;
+        .execute({ roleId: 'explorer', prompt: 'locate plugins' }, toolCtx);
+      expect(expRes.isError).toBe(false);
+      expect(expRes.content).toContain('gpt-5-mini|readonly');
 
-      const waitRes = await byName
-        .get('orch_check_delegations')!
-        .execute({ delegationIds: [bgExpId, bgCouncilId], wait: true }, toolCtx);
-      const waited = JSON.parse(waitRes.content);
-      expect(waited.delegations).toHaveLength(2);
-      expect(waited.delegations.every((d: { status: string }) => d.status === 'completed')).toBe(true);
+      const councilRes = await byName
+        .get('orch_run_council')!
+        .execute({ prompt: 'pick caching strategy' }, toolCtx);
+      expect(councilRes.isError).toBe(false);
+      expect(councilRes.content).toContain('claude-opus-4');
 
-      // 3. Create task + role-tagged subtasks via orch_set_subtasks & orch_assign_worker
-      const task = app.planner.createTask({
-        domainSlug: 'personal',
-        title: 'Role Subtask Demo',
-        problem: 'Verify role-tagged DAG execution',
-        cwd: dir,
-      });
-      await byName.get('orch_set_subtasks')!.execute(
+      const bgFixer = await byName
+        .get('orch_delegate_role')!
+        .execute({ roleId: 'fixer', prompt: 'apply small fix', background: true }, toolCtx);
+      expect(bgFixer.isError).toBe(false);
+      const bgFixerId = JSON.parse(bgFixer.content).id as string;
+      const waited = await app.delegations.waitDelegations([bgFixerId]);
+      expect(waited).toHaveLength(1);
+      expect(waited[0]?.status).toBe('completed');
+
+      const listedDelegations = await byName.get('orch_list_delegations')!.execute({}, toolCtx);
+      expect(listedDelegations.isError).toBe(false);
+      const delegationsArr = JSON.parse(listedDelegations.content) as Array<{ status: string }>;
+      expect(delegationsArr.length).toBeGreaterThanOrEqual(3);
+      expect(delegationsArr.every((d) => d.status === 'completed')).toBe(true);
+
+      // 3. Split & assign role-tagged SessionTasks via session_split_tasks & task_assign_worker
+      const splitRes = await byName.get('session_split_tasks')!.execute(
         {
-          taskRef: task.code,
-          subtasks: [
-            { key: 'S1', title: 'Scout', objective: 'Find entry', roleId: 'explorer' },
-            { key: 'S2', title: 'Fix', objective: 'Apply patch', dependsOn: ['S1'], agentSpec: 'role:fixer' },
+          sessionRef: ws.code,
+          tasks: [
+            { key: 'T1', title: 'Scout', objective: 'Find entry', roleId: 'explorer' },
+            { key: 'T2', title: 'Fix', objective: 'Apply patch', dependsOn: ['T1'] },
           ],
         },
         toolCtx,
       );
+      expect(splitRes.isError).toBe(false);
 
-      const s1Res = await app.orchestrator.runSubtask(task.code, 'S1', { permissionMode: 'auto' });
-      expect(s1Res.subtask.roleId).toBe('explorer');
-      // Explorer subtask was forced readonly despite permissionMode='auto' and used explorer's gpt-5-mini!
-      const s1Call = bridge.calls.find((c) => c.input.includes('Your Subtask (S1: Scout)'));
-      expect(s1Call?.binding.model).toBe('gpt-5-mini');
-      expect(s1Call?.binding.permissionMode).toBe('readonly');
-      expect(s1Call?.systemPrompt).toContain('Explorer');
+      const assignRes = await byName.get('task_assign_worker')!.execute(
+        { sessionRef: ws.code, taskRef: 'T2', spec: 'role:fixer' },
+        toolCtx,
+      );
+      expect(assignRes.isError).toBe(false);
 
-      // Workers view converges subtasks + delegations cleanly
-      const workers = app.orchestrator.listWorkers({ domainSlug: 'personal' });
-      expect(workers.some((w) => w.role === 'subtask' && w.specialistRole === 'explorer')).toBe(true);
+      const t1Res = await app.sessionTasks.runTask(ws.code, 'T1', { permissionMode: 'auto' });
+      expect(t1Res.task.roleId).toBe('explorer');
+      // Explorer task worker was forced readonly despite permissionMode='auto' and used explorer's gpt-5-mini!
+      const t1Call = bridge.calls.find((c) => c.input.includes(`Task Execution Brief: ${ws.code} · T1 — Scout`));
+      expect(t1Call?.binding.model).toBe('gpt-5-mini');
+      expect(t1Call?.binding.permissionMode).toBe('readonly');
+      expect(t1Call?.systemPrompt).toContain('Explorer');
+
+      // Workers view converges executable SessionTasks + delegations cleanly
+      const workers = app.sessionTasks.listWorkers({ domainSlug: 'personal' });
+      expect(workers.some((w) => w.role === 'task' && w.specialistRole === 'explorer')).toBe(true);
       expect(workers.some((w) => w.role === 'delegation' && w.specialistRole === 'council')).toBe(true);
     } finally {
       await app.close();
     }
   });
 
-  it('supports TUI @role/@council direct invocation, autocomplete merging with @path, @role highlight, /role picker & Board Workers delegations', async () => {
+  it('supports TUI @role/@council direct invocation, autocomplete merging with @path, @role highlight, $role picker & Board Tasks/Workers delegations', async () => {
     const dir = await makeTempDir('orc-tui-roles-');
     await fs.writeFile(path.join(dir, 'sample.ts'), 'export const x = 1;\n', 'utf8');
 
@@ -209,7 +245,7 @@ describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @counc
       // 1. Autocomplete merges @role items with @path
       const ac = new OrcAutocompleteProvider({
         cwd: dir,
-        activeMode: 'chat',
+        activeMode: 'main',
         promptTemplates: [],
         acpCommands: [],
         roleCompletions: app.roles.listRoles(app.domains.getActive()).map((r) => ({
@@ -217,8 +253,8 @@ describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @counc
           bindingSummary: r.effectiveLabel,
         })),
         domainSlugs: ['personal'],
-        taskCodes: [],
-        subtaskKeys: [],
+        sessionCodes: [],
+        taskKeys: [],
         providerIds: ['openai', 'anthropic'],
       });
       const sug = await ac.getSuggestions(['@co'], 0, 3, { signal: new AbortController().signal });
@@ -272,8 +308,8 @@ describe('Slice 3–4: Orchestrator role tools, role-tagged subtasks, TUI @counc
       expect(pickerText).toContain('@explorer');
       ctrl.tui.hideOverlay();
 
-      // 6. /board workers displays recorded @council and @explorer delegations
-      await ctrl.handleSubmit('$board workers');
+      // 6. $board tasks displays recorded @council and @explorer delegations
+      await ctrl.handleSubmit('$board tasks');
       expect(capturedOverlay).toBeInstanceOf(BoardOverlayComponent);
       const boardText = stripAnsi((capturedOverlay as BoardOverlayComponent).render(108).join('\n'));
       expect(boardText).toContain('@council');

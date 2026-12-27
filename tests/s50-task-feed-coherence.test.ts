@@ -8,15 +8,14 @@ import type {
   ExecuteAgentRequest,
   ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
-import type { BackgroundTaskLiveView } from '../src/app/background-task-service.js';
 import { createOrcApp } from '../src/app/orc-app.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/task-handoff-service.js';
+import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
+import type { WorkSessionLiveView } from '../src/app/work-session-runner.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { MissionStripComponent } from '../src/cli/tui/components/mission-strip.js';
 import { setActiveLocale } from '../src/domain/i18n.js';
-import { assessOrchestratorInput } from '../src/domain/task-intake.js';
-import type { Task } from '../src/domain/types.js';
+import { extractSuggestedSessionTitle, type WorkSession } from '../src/domain/types.js';
 
 const tempDirs: string[] = [];
 
@@ -133,17 +132,18 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
   });
 }
 
-function makeLiveView(userInput: string, taskCode = 'P-28'): BackgroundTaskLiveView {
+function makeLiveView(userInput: string, sessionCode = 'S-28'): WorkSessionLiveView {
   return {
-    taskId: 'tsk_test',
-    taskCode,
-    sessionId: 'ses_test',
+    workSessionId: 'ws_test',
+    sessionCode,
+    sessionTitle: 'Test Session',
+    transcriptSessionId: 'ses_test',
     mode: 'turn',
     userInput,
     startedAt: Date.now(),
     lastActivityAt: Date.now(),
     waitingApproval: false,
-    waitingSlot: false,
+    distilling: false,
     suspectedStuck: false,
     queuedFollowUps: [],
     stream: {
@@ -240,24 +240,24 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
     expect(feed4.getItems().filter((i) => i.kind === 'user')).toHaveLength(2);
   });
 
-  it('isolates cross-task $ship dispatches inside a task window, prunes Entered task on new turn, and keeps Turn 2 You bubble paired with its live stream', async () => {
+  it('isolates cross-session $ship dispatches inside a WorkSession window, prunes Entered session on new turn, and keeps Turn 2 You bubble paired with its live stream', async () => {
     const dir = await makeTempDir('orc-s50-p28-p30-');
     const turn2Gate = new Deferred<string>();
-    const p2Gate = new Deferred<string>();
-    let p1TurnCount = 0;
-    let p1Turn2Started = false;
+    const s2Gate = new Deferred<string>();
+    let s1TurnCount = 0;
+    let s1Turn2Started = false;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('有哪些不合理的地方')) {
-        p1TurnCount += 1;
+        s1TurnCount += 1;
         return { text: '核心问题是 3 处。需要我直接按这 3 点在 orc 里做一版收敛修改吗？' };
       }
-      if (req.input.trim() === '修复这三点' && p1TurnCount === 1 && !p1Turn2Started) {
-        // Check if this is P-2 ($ship) vs P-1 Turn 2 via systemPrompt preset marker
-        if (req.systemPrompt?.includes('Task Launch Preset: $ship')) {
-          return { text: await p2Gate.promise };
+      if (req.input.trim() === '修复这三点' && s1TurnCount === 1 && !s1Turn2Started) {
+        // Check if this is S-2 ($ship) vs S-1 Turn 2 via systemPrompt preset marker
+        if (req.systemPrompt?.includes('Work Session Preset: $ship')) {
+          return { text: await s2Gate.promise };
         }
-        p1Turn2Started = true;
+        s1Turn2Started = true;
         req.onEvent?.({
           type: 'thought.delta',
           text: 'Initial assessment of the multi-file fix request',
@@ -278,75 +278,79 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
+        await ctrl.handleSubmit('$main style orchestrator');
 
-        // 1. Launch P-1 via `$task bg <multiline pasted prompt>` -> clean single-line title & not complex
-        await ctrl.handleSubmit(`$task bg ${RAW_P28_QUOTED_PROMPT}`);
-        await app.backgroundTasks.waitForTasks(['P-1']);
-        const p1 = app.planner.getTask('P-1');
-        expect(p1.title).not.toContain('\n');
-        expect(p1.title.length).toBeLessThanOrEqual(60);
-        expect(p1.tier).toBe('simple');
+        // 1. Launch S-1 via `$bg <multiline pasted prompt>` -> clean single-line title & not plan-gated
+        await ctrl.handleSubmit(`$bg ${RAW_P28_QUOTED_PROMPT}`);
+        await app.workSessionRunner.waitForSessions(['S-1']);
+        const s1 = app.workSessions.getWorkSession('S-1');
+        expect(s1.title).not.toContain('\n');
+        expect(s1.title.length).toBeLessThanOrEqual(64);
+        expect(s1.policy.phaseGate).toBe('none');
 
-        // 2. Enter P-1 and confirm Turn 1 reply + Entered task notice
-        await ctrl.handleSubmit('$task use P-1');
+        // 2. Enter S-1 and confirm Turn 1 reply + Entered session notice
+        await ctrl.handleSubmit('$session use S-1');
         const enteredPlain = feedText(ctrl);
         expect(enteredPlain).toContain('核心问题是 3 处');
-        expect(enteredPlain).toContain('Entered task P-1:');
+        expect(enteredPlain).toContain('Entered session S-1:');
 
-        // 3. Inside P-1, run `$ship 修复这三点` (spawns P-2)
+        // 3. Inside S-1, run `$ship 修复这三点` (spawns S-2)
         await ctrl.handleSubmit('$ship 修复这三点');
-        const p1AfterShip = feedText(ctrl);
-        // Must NOT stamp a permanent foreign `You [P-2 · 修复这三点]` bubble into P-1's conversation
-        expect(p1AfterShip).not.toContain('You [P-2');
-        // Must show transient receipt with raw command & accurate staying-in-P-1 context
-        expect(p1AfterShip).toContain('Dispatched $ship task P-2');
-        expect(p1AfterShip).toContain('Command: $ship 修复这三点');
-        expect(p1AfterShip).toContain('staying in P-1');
-        expect(p1AfterShip).not.toContain('main window stays ready');
+        const s1AfterShip = feedText(ctrl);
+        // Must NOT stamp a permanent foreign `You [S-2 · 修复这三点]` bubble into S-1's conversation
+        expect(s1AfterShip).not.toContain('You [S-2');
+        // Must show transient receipt with raw command & accurate staying-in-S-1 context
+        expect(s1AfterShip).toContain('Dispatched $ship session S-2');
+        expect(s1AfterShip).toContain('Command: $ship 修复这三点');
+        expect(s1AfterShip).toContain('staying in S-1');
+        expect(s1AfterShip).not.toContain('Main stays ready');
 
-        // 4. Switch to Main Session (Ctrl+X) -> Main Session HAS the mirrored P-2 dispatch record
+        // 4. Switch to Main Session (Ctrl+X) -> Main Session HAS the mirrored S-2 dispatch record
         term.sendInput('\x18');
         const mainPlain = feedText(ctrl);
-        expect(mainPlain).toContain('You [P-2 · 修复这三点]');
-        expect(mainPlain).toContain('Dispatched $ship task P-2');
+        expect(mainPlain).toContain('You [S-2 · 修复这三点]');
+        expect(mainPlain).toContain('Dispatched $ship session S-2');
 
-        // 5. Cancel & archive P-2, then re-enter P-1 -> P-1 feed is completely free of P-2 pollution!
-        app.backgroundTasks.pauseOrCancelTask(app.planner.getTask('P-2').id, 'Cancelled via Esc');
-        p2Gate.resolve('cancelled');
-        await app.backgroundTasks.waitForTasks(['P-2']);
-        app.planner.archiveTask('P-2');
+        // 5. Cancel & archive S-2, then re-enter S-1 -> S-1 feed is completely free of S-2 pollution!
+        app.workSessionRunner.pauseOrCancelSession(
+          app.workSessions.getWorkSession('S-2').id,
+          'cancel',
+          'Cancelled via Esc',
+        );
+        s2Gate.resolve('cancelled');
+        await app.workSessionRunner.waitForSessions(['S-2']);
+        app.workSessions.archiveWorkSession('S-2');
 
-        await ctrl.handleSubmit('$task use P-1');
-        const p1Reentered = feedText(ctrl);
-        expect(p1Reentered).not.toContain('Dispatched $ship task P-2');
-        expect(p1Reentered).not.toContain('You [P-2');
-        expect(p1Reentered).not.toContain('修复这三点');
-        expect(p1Reentered).toContain('Entered task P-1:');
+        await ctrl.handleSubmit('$session use S-1');
+        const s1Reentered = feedText(ctrl);
+        expect(s1Reentered).not.toContain('Dispatched $ship session S-2');
+        expect(s1Reentered).not.toContain('You [S-2');
+        expect(s1Reentered).not.toContain('修复这三点');
+        expect(s1Reentered).toContain('Entered session S-1:');
 
-        // 6. Send plain follow-up `修复这三点` inside P-1
+        // 6. Send plain follow-up `修复这三点` inside S-1
         await ctrl.handleSubmit('修复这三点');
-        await waitFor(() => p1Turn2Started);
+        await waitFor(() => s1Turn2Started);
 
-        const p1LivePlain = feedText(ctrl);
-        // Stale Entered task banner must be pruned once conversation continues
-        expect(p1LivePlain).not.toContain('Entered task P-1:');
+        const s1LivePlain = feedText(ctrl);
+        // Stale Entered session banner must be pruned once conversation continues
+        expect(s1LivePlain).not.toContain('Entered session S-1:');
         // Turn 2's You bubble MUST sit cleanly between Turn 1 assistant output and Turn 2 live stream
-        const turn1Idx = p1LivePlain.indexOf('核心问题是 3 处');
-        const user2Idx = p1LivePlain.indexOf('┃ 修复这三点');
-        const stream2Idx = p1LivePlain.indexOf('Initial assessment of the multi-file fix request');
+        const turn1Idx = s1LivePlain.indexOf('核心问题是 3 处');
+        const user2Idx = s1LivePlain.indexOf('┃ 修复这三点');
+        const stream2Idx = s1LivePlain.indexOf('Initial assessment of the multi-file fix request');
         expect(turn1Idx).toBeGreaterThan(-1);
         expect(user2Idx).toBeGreaterThan(turn1Idx);
         expect(stream2Idx).toBeGreaterThan(user2Idx);
 
-        // 7. While P-1 is live running, MissionStrip shows live running hint (NOT Formal plan required)
+        // 7. While S-1 is live running, MissionStrip shows live running hint (NOT Exploring for plan)
         const liveStrip = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
         expect(liveStrip).toContain('Running (bg');
         expect(liveStrip).toContain('Esc pause');
-        expect(liveStrip).not.toContain('Formal plan required');
+        expect(liveStrip).not.toContain('Exploring for plan');
 
         turn2Gate.resolve('已修复这三点。');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
       } finally {
         ctrl.stop();
       }
@@ -357,21 +361,23 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
 
   it('sanitizes multiline long titles in MissionStrip, preserves the stage rail, and switches between live running hint and idle policy hint in en-US and zh-CN', () => {
     const now = new Date().toISOString();
-    const dirtyComplexTask: Task = {
-      id: 'tsk_dirty',
+    const dirtyEpicSession: WorkSession = {
+      id: 'ws_dirty',
       domainId: 'dom_personal',
-      code: 'P-28',
+      code: 'S-28',
       title: RAW_P28_QUOTED_PROMPT,
-      problem: RAW_P28_QUOTED_PROMPT,
-      status: 'exploring',
-      tier: 'complex',
+      goal: RAW_P28_QUOTED_PROMPT,
+      status: 'active',
       policy: {
-        planMode: 'formal',
-        executionMode: 'dag',
+        style: 'orchestrator',
+        preset: 'epic',
+        phaseGate: 'plan_approval',
         verificationMode: 'strict',
-        requireExplore: true,
       },
-      orchestratorSessionId: 'ses_dirty',
+      cwd: '/tmp/orc',
+      transcriptSessionId: 'ses_dirty',
+      activePlanVersion: null,
+      autoCreated: false,
       createdAt: now,
       updatedAt: now,
     };
@@ -379,16 +385,15 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
     // Running state (en-US): stage rail stays visible on 120 cols, hint shows live running state
     setActiveLocale('en-US');
     const runningStrip = new MissionStripComponent({
-      task: dirtyComplexTask,
-      subtasks: [],
-      runningSinceBySubtaskKey: new Map(),
-      activeToolBySubtaskKey: new Map(),
+      session: dirtyEpicSession,
+      tasks: [],
+      runningSinceByTaskKey: new Map(),
+      activeToolByTaskKey: new Map(),
       liveMeta: {
         startedAt: Date.now() - 4_000,
         activeToolName: 'read_file',
         waitingApproval: false,
         queuedCount: 0,
-        source: 'background',
       },
     });
     for (const width of [84, 120]) {
@@ -399,91 +404,108 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
       }
     }
     const runningPlain120 = stripAnsi(runningStrip.render(120).join('\n'));
-    expect(runningPlain120).toContain('● Explore');
+    expect(runningPlain120).toContain('● plan');
     expect(runningPlain120).toContain('Running (bg');
     expect(runningPlain120).toContain('read_file');
-    expect(runningPlain120).not.toContain('Formal plan required');
+    expect(runningPlain120).not.toContain('Exploring for plan');
 
     // Running state (zh-CN)
     setActiveLocale('zh-CN');
     const runningZh = stripAnsi(runningStrip.render(120).join('\n'));
     expect(runningZh).toContain('运行中 (bg');
-    expect(runningZh).not.toContain('需先产出正式方案');
+    expect(runningZh).not.toContain('方案探查中');
 
-    // Idle state (en-US): restores Formal plan required hint
+    // Idle state (en-US): restores plan-approval gate hint
     setActiveLocale('en-US');
     const idleStrip = new MissionStripComponent({
-      task: dirtyComplexTask,
-      subtasks: [],
-      runningSinceBySubtaskKey: new Map(),
-      activeToolBySubtaskKey: new Map(),
+      session: dirtyEpicSession,
+      tasks: [],
+      runningSinceByTaskKey: new Map(),
+      activeToolByTaskKey: new Map(),
     });
     const idlePlain = stripAnsi(idleStrip.render(120).join('\n'));
-    expect(idlePlain).toContain('Formal plan required');
+    expect(idlePlain).toContain('Exploring for plan');
   });
 
-  it('prevents quoted pasted transcripts from inflating outer critique questions into complex tasks while keeping genuine specs intact', () => {
-    // 1. Exact P-28 critique prompt with long quoted P-26 UI text -> pure conversation / simple
-    const p28 = assessOrchestratorInput(RAW_P28_QUOTED_PROMPT);
-    expect(p28.classification).toBe('conversation');
-    expect(p28.shouldDispatchBackground).toBe(false);
-    expect(p28.recommendedTier).toBe('simple');
-    expect(p28.suggestedTitle).not.toContain('\n');
+  it('sanitizes quoted multiline transcripts cleanly and keeps readonly critique turns inside Main without inflating policy or spawning spurious WorkSessions', async () => {
+    // 1. Multiline quoted P-28 prompt produces a clean single-line title <= 64 chars
+    const p28Title = extractSuggestedSessionTitle(RAW_P28_QUOTED_PROMPT);
+    expect(p28Title).not.toContain('\n');
+    expect(p28Title.length).toBeLessThanOrEqual(64);
+    expect(p28Title).toContain('看下这个问题');
 
-    // 2. Analyze + fix with a long pasted session transcript -> medium (NOT complex DAG)
-    const analyzeAndFix = assessOrchestratorInput(
-      `先分析这个case的问题，然后修复：“${RAW_P28_QUOTED_PROMPT}\n\n1. 状态机迁移与全链路架构设计\n2. 多模块重构与部署” 我的感受：太乱了`,
-    );
-    expect(analyzeAndFix.shouldDispatchBackground).toBe(true);
-    expect(analyzeAndFix.recommendedTier).toBe('medium');
+    // 2. Strips polite prefixes, fenced code blocks, and /tmp/ paths cleanly
+    const prefixedTitle = extractSuggestedSessionTitle('请帮我修复按钮文案为“保存”\n```ts\nconst x = 1;\n```');
+    expect(prefixedTitle).toBe('修复按钮文案为“保存”');
 
-    // 3. Pure quoted engineering spec with NO outer framing -> still scores full content as complex
-    const pureQuotedSpec = assessOrchestratorInput(
-      '“1. 实现新的任务状态机和 SQLite 迁移\n2. 接入 TUI 看板和 CLI 验收测试”',
-    );
-    expect(pureQuotedSpec.shouldDispatchBackground).toBe(true);
-    expect(pureQuotedSpec.recommendedTier).toBe('complex');
+    // 3. Running the P-28 critique turn in Main handles it directly without auto-offloading a WorkSession
+    const dir = await makeTempDir('orc-s50-p28-main-');
+    const bridge = new FakeBridge(async () => ({
+      text: '这三个点确实不够直观，建议精简摘要结构。',
+    }));
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const mainSession = app.chat.getOrCreateMainSession('personal', dir);
+      const handle = app.mainRunner.dispatchTurn({
+        domainSlug: 'personal',
+        sessionId: mainSession.id,
+        input: RAW_P28_QUOTED_PROMPT,
+      });
+      const res = await handle.promise;
+      expect(res.outcome).toBe('completed');
+      expect(res.offloadedWorkSession).toBeUndefined();
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
 
-    // 4. Short inline quote in delivery prompt stays intact
-    const shortQuotedFix = assessOrchestratorInput('修复按钮文案为“保存”');
-    expect(shortQuotedFix.shouldDispatchBackground).toBe(true);
-    expect(shortQuotedFix.recommendedTier).toBe('simple');
+      // Creating a standard WorkSession from the prompt never inflates phaseGate or verificationMode
+      const ws = app.workSessions.createWorkSession({
+        goal: RAW_P28_QUOTED_PROMPT,
+        cwd: dir,
+      });
+      expect(ws.title).not.toContain('\n');
+      expect(ws.title.length).toBeLessThanOrEqual(64);
+      expect(ws.policy.phaseGate).toBe('none');
+      expect(ws.policy.verificationMode).toBe('quick');
+    } finally {
+      await app.close();
+    }
   });
 
   it('upgrades a persisted finished (user, assistant) pair in-place when attaching a non-streaming liveView without duplicating turns, while never overwriting prior turns during streaming', () => {
     const feed = new MessageFeedComponent();
-    feed.addNotice('ok', '已选择处置 [1] 把 259c5ac 也推到 main → P-32');
+    feed.addNotice('ok', '已选择处置 [1] 把 259c5ac 也推到 main → S-32');
     feed.appendHistoryMessages(
       [
         {
           id: 'm_u1',
-          sessionId: 'ses_p32',
+          sessionId: 'ses_s32',
           role: 'user',
           content: '把 259c5ac 也推送到 origin/main',
           createdAt: new Date().toISOString(),
         },
         {
           id: 'm_a1',
-          sessionId: 'ses_p32',
+          sessionId: 'ses_s32',
           role: 'assistant',
-          content: '已核对并同步：259c5ac 已在 origin/main 上，任务 P-32 已完结。',
+          content: '已核对并同步：259c5ac 已在 origin/main 上，会话 S-32 已完结。',
           thinking: 'Target commit is already present upstream',
           createdAt: new Date().toISOString(),
         },
       ],
       'task',
     );
-    feed.addNotice('ok', 'Entered task P-32: demo', undefined, {
-      dedupKey: 'nav:enter-task',
+    feed.addNotice('ok', 'Entered session S-32: demo', undefined, {
+      dedupKey: 'nav:enter-session',
       transient: true,
     });
 
-    const finishedLive: BackgroundTaskLiveView = {
-      ...makeLiveView('把 259c5ac 也推送到 origin/main', 'P-32'),
+    const finishedLive: WorkSessionLiveView = {
+      ...makeLiveView('把 259c5ac 也推送到 origin/main', 'S-32'),
+      distilling: true,
       stream: {
         agentLabel: 'acp:antigravity@gemini-4-neon',
         thinking: 'Target commit is already present upstream',
-        text: '已核对并同步：259c5ac 已在 origin/main 上，任务 P-32 已完结。',
+        text: '已核对并同步：259c5ac 已在 origin/main 上，会话 S-32 已完结。',
         tools: [
           {
             id: 'tc_1',
@@ -533,23 +555,23 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
       ],
       'task',
     );
-    const streamingTurn2 = makeLiveView('继续', 'P-33');
+    const streamingTurn2 = makeLiveView('继续', 'S-33');
     streamingTurn2.stream.text = '好的，第一步已完成。';
     feed2.attachBackgroundLiveView(streamingTurn2, 'task');
     expect(feed2.getItems().filter((i) => i.kind === 'user')).toHaveLength(2);
     expect(feed2.getItems().filter((i) => i.kind === 'assistant')).toHaveLength(2);
   });
 
-  it('never duplicates a finished turn or shows misleading Esc-pause banner when entering a task during post-turn handoff distillation (P-32 regression)', async () => {
+  it('never duplicates a finished turn or shows misleading Esc-pause banner when entering a session during post-turn handoff distillation (P-32 regression)', async () => {
     const dir = await makeTempDir('orc-s50-p32-post-turn-');
     const distillGate = new Deferred<string>();
     let distillStarted = false;
 
-    // Make reply > 260 chars so TaskHandoffService triggers LLM distillation in finally
+    // Make reply > 260 chars so SessionHandoffService triggers LLM distillation
     const turn2Reply = [
       '已核对并同步：259c5ac（Merge branch task/orc-task-feed-coherence）已在 origin/main 上（git push origin 259c5ac:refs/heads/main 返回 Everything up-to-date）。',
-      '当前 orc 主仓的 main 与 origin/main 完全同步且工作区干净，所有验证（typecheck、全量单测与构建）与清理步骤均已闭环完成，无剩余未提交或未推送改动，任务 P-1 已完结。',
-      '补充核对：本地临时分支 fix/delivery-gate-git-handoff 与对应 worktree 目录均已安全清理完毕，无残留未跟踪文件，可直接放手结束本任务。',
+      '当前 orc 主仓的 main 与 origin/main 完全同步且工作区干净，所有验证（typecheck、全量单测与构建）与清理步骤均已闭环完成，无剩余未提交或未推送改动，会话 S-1 已完结。',
+      '补充核对：本地临时分支 fix/delivery-gate-git-handoff 与对应 worktree 目录均已安全清理完毕，无残留未跟踪文件，可直接放手结束本会话。',
     ].join('\n');
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
@@ -560,7 +582,7 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
       if (req.input.includes('259c5ac')) {
         req.onEvent?.({
           type: 'tool.started',
-          runId: 'run_p32',
+          runId: 'run_s32',
           sessionId: req.sessionId,
           sequence: 1,
           timestamp: new Date().toISOString(),
@@ -570,7 +592,7 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
         });
         req.onEvent?.({
           type: 'tool.completed',
-          runId: 'run_p32',
+          runId: 'run_s32',
           sessionId: req.sessionId,
           sequence: 2,
           timestamp: new Date().toISOString(),
@@ -598,32 +620,32 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$switch orchestrator');
+        await ctrl.handleSubmit('$main style orchestrator');
 
-        // 1. Launch P-1 in background from Main Session and let Turn 1 complete
+        // 1. Launch S-1 in background from Main Session and let Turn 1 complete
         await ctrl.handleSubmit('$ship 修复交付门禁');
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
 
-        // 2. Visit P-1 once so feedCacheBySessionId holds Turn 1, then return to Main Session
-        await ctrl.handleSubmit('$task use P-1');
+        // 2. Visit S-1 once so feedCacheBySessionId holds Turn 1, then return to Main Session
+        await ctrl.handleSubmit('$session use S-1');
         term.sendInput('\x18');
 
         // 3. Dispatch follow-up from Main Session; Turn 2 persists to SQLite, then pauses inside LLM distillation
-        await ctrl.handleSubmit('$task reply P-1 把 259c5ac 也推送到 origin/main');
+        await ctrl.handleSubmit('$session reply S-1 把 259c5ac 也推送到 origin/main');
         await waitFor(() => distillStarted);
 
-        const p1 = app.planner.getTask('P-1');
-        // Verify SQLite already has the Turn 2 assistant reply while activeJobs STILL holds the finished job
-        const storedMsgs = app.chat.listMessages(p1.orchestratorSessionId);
+        const s1 = app.workSessions.getWorkSession('S-1');
+        // Verify SQLite already has the Turn 2 assistant reply while activeRuns STILL holds the finished run
+        const storedMsgs = app.chat.listMessages(s1.transcriptSessionId);
         expect(storedMsgs.some((m) => m.role === 'assistant' && m.content.includes('已核对并同步'))).toBe(
           true,
         );
-        const liveView = app.backgroundTasks.getLiveView(p1.id);
+        const liveView = app.workSessionRunner.getLiveView(s1.id);
         expect(liveView).toBeDefined();
         expect(liveView!.stream.status).toBe('done');
 
-        // 4. Enter P-1 right inside the post-turn distillation window (the exact P-32 case!)
-        await ctrl.handleSubmit('$task use P-1');
+        // 4. Enter S-1 right inside the post-turn distillation window (the exact P-32 case!)
+        await ctrl.handleSubmit('$session use S-1');
         const enteredPlain = feedText(ctrl);
 
         // User prompt and assistant reply must each appear ONCE — never duplicated!
@@ -641,16 +663,16 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
         // 5. Complete distillation, round-trip to Main Session and back -> still single copy
         distillGate.resolve(
           JSON.stringify({
-            headline: '259c5ac 已在远端同步，P-1 已完结',
-            conclusion: '远端已同步，任务完结。',
+            headline: '259c5ac 已在远端同步，S-1 已完结',
+            conclusion: '远端已同步，会话完结。',
             outputs: [],
             nextStep: '',
             quickActions: [],
           }),
         );
-        await app.backgroundTasks.waitForTasks(['P-1']);
+        await app.workSessionRunner.waitForSessions(['S-1']);
         term.sendInput('\x18');
-        await ctrl.handleSubmit('$task use P-1');
+        await ctrl.handleSubmit('$session use S-1');
         const reenteredPlain = feedText(ctrl);
         expect(reenteredPlain.match(/把 259c5ac 也推送到 origin\/main/gu) ?? []).toHaveLength(1);
         expect(reenteredPlain.match(/已核对并同步：259c5ac/gu) ?? []).toHaveLength(1);

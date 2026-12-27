@@ -82,16 +82,16 @@ rl.on('line', (line) => {
 });
 `;
 
-describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission tiering & live IPC/MCP bridge', () => {
-  it('injects orc-control & multi-level todos plugin tools into ChatService and enforces D-5 permission tiers', async () => {
-    let executedCommands: string[] = [];
-    let todoChangedCount = 0;
-    let workMode: 'chat' | 'orchestrator' = 'chat';
+describe('Slice 2: AgentPluginRegistry, orc-control & session-tasks plugins, permission tiering & live IPC/MCP bridge', () => {
+  it('injects orc-control & multi-level session-tasks plugin tools into ChatService and enforces D-5 permission tiers', async () => {
+    const executedCommands: string[] = [];
+    let tasksChangedCount = 0;
+    let defaultSessionStyle: 'sage' | 'orchestrator' = 'sage';
 
     const bridge = new FakeBridge(async (req) => {
       // Simulate a native agent executing plugin tools directly in-process
       const tools = req.extraTools ?? [];
-      const setTree = tools.find((t) => t.name === 'todo_set_tree');
+      const setTree = tools.find((t) => t.name === 'task_set_tree');
       const getState = tools.find((t) => t.name === 'orc_get_state');
       const execCmd = tools.find((t) => t.name === 'orc_exec_command');
       expect(setTree).toBeDefined();
@@ -103,31 +103,32 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
 
       const stateRes = await getState!.execute({}, ctx);
       expect(stateRes.isError).toBe(false);
-      expect(stateRes.content).toContain('"workMode": "chat"');
+      expect(stateRes.content).toContain('"activeView": "main"');
+      expect(stateRes.content).toContain('"defaultSessionStyle": "sage"');
 
       const treeRes = await setTree!.execute(
         {
-          nodes: [
+          tasks: [
             {
-              id: 's1',
+              id: 't1',
               title: 'Inspect codebase',
-              status: 'completed',
-              children: [{ id: 's1.1', title: 'Read entrypoints', status: 'completed' }],
+              status: 'done',
+              children: [{ id: 't1.1', title: 'Read entrypoints', status: 'done' }],
             },
-            { id: 's2', title: 'Apply fix', status: 'in_progress' },
+            { id: 't2', title: 'Apply fix', status: 'in_progress' },
           ],
         },
         ctx,
       );
       expect(treeRes.isError).toBe(false);
 
-      const cmdRes = await execCmd!.execute({ command: '$switch orchestrator' }, ctx);
+      const cmdRes = await execCmd!.execute({ command: '$main style orchestrator' }, ctx);
       expect(cmdRes.isError).toBe(false);
 
       const blockedExit = await execCmd!.execute({ command: '$exit' }, ctx);
       expect(blockedExit.isError).toBe(true);
 
-      return { text: 'Updated todos and switched mode.' };
+      return { text: 'Updated tasks and switched default session style.' };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', bridge });
@@ -142,13 +143,13 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       });
       app.agents.setDefaultHarnessKind('native');
       const domain = app.domains.resolve('personal');
-      const session = app.chat.createChatSession({ domainSlug: 'personal', title: 'Plugin test' });
+      const session = app.chat.createMainSession({ domainSlug: 'personal', title: 'Plugin test' });
 
       const processControl: OrcProcessControlPort = {
         getState(): LiveOrcStateSnapshot {
           return {
-            workMode,
-            conversationMode: workMode,
+            activeView: 'main',
+            defaultSessionStyle,
             domain: { id: domain.id, slug: domain.slug, name: domain.name, cwd: session.cwd },
             domains: [{ slug: domain.slug, name: domain.name, isActive: true }],
             sessionId: session.id,
@@ -156,35 +157,42 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
             activeAgentLabel: 'native:openai@gpt-4o',
             permissionMode: 'ask',
             reasoningEffort: 'medium',
-            todosSummary: { scopeType: 'session', scopeId: session.id, total: 0, completed: 0, inProgress: 0 },
+            mainReasoningEffort: 'low',
+            tasksSummary: {
+              scopeType: 'main',
+              scopeId: session.id,
+              total: 0,
+              completed: 0,
+              inProgress: 0,
+            },
           };
         },
         async executeCommand(command) {
           executedCommands.push(command);
-          if (command === '$switch orchestrator') workMode = 'orchestrator';
+          if (command === '$main style orchestrator') defaultSessionStyle = 'orchestrator';
           return { ok: true, output: `Executed ${command}`, stateChanged: true };
         },
-        onTodosChanged() {
-          todoChangedCount += 1;
+        onTasksChanged() {
+          tasksChangedCount += 1;
         },
       };
 
       await app.chat.sendMessage({
         sessionId: session.id,
-        input: 'Track steps and switch to orchestrator',
+        input: 'Track steps and switch default session style to orchestrator',
         processControl,
       });
 
-      expect(executedCommands).toEqual(['$switch orchestrator']);
-      expect(workMode).toBe('orchestrator');
-      expect(todoChangedCount).toBe(1);
-      const snap = app.todos.getTree('session', session.id);
+      expect(executedCommands).toEqual(['$main style orchestrator']);
+      expect(defaultSessionStyle).toBe('orchestrator');
+      expect(tasksChangedCount).toBe(1);
+      const snap = app.sessionTasks.getTree('main', session.id);
       expect(snap.summary.total).toBe(3);
       expect(snap.roots[0]!.children[0]!.title).toBe('Read entrypoints');
 
       // Verify D-5 permission handler across bare and MCP-prefixed tool names
       const tierMap = app.plugins.resolve({
-        mode: 'chat',
+        mode: 'main',
         domainId: domain.id,
         domainSlug: domain.slug,
         sessionId: session.id,
@@ -206,7 +214,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       const signal = new AbortController().signal;
       // readonly & tracking auto-allow without prompting (including MCP prefixed and ACP call_mcp_tool wrapper)
       expect((await askHandler({ requestId: '1', toolName: 'orc_get_state' }, signal)).outcome).toBe('allow');
-      expect((await askHandler({ requestId: '2', toolName: 'mcp__orc__todo_set_tree' }, signal)).outcome).toBe('allow');
+      expect((await askHandler({ requestId: '2', toolName: 'mcp__orc__task_set_tree' }, signal)).outcome).toBe('allow');
       expect(
         (
           await askHandler(
@@ -251,7 +259,11 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       expect(
         (
           await askHandler(
-            { requestId: '4', toolName: 'orc_exec_command', input: { command: '$switch orchestrator' } },
+            {
+              requestId: '4',
+              toolName: 'orc_exec_command',
+              input: { command: '$main style orchestrator' },
+            },
             signal,
           )
         ).outcome,
@@ -266,7 +278,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
               input: {
                 ServerName: 'orc',
                 ToolName: 'orc_exec_command',
-                Arguments: { command: '$switch orchestrator' },
+                Arguments: { command: '$main style orchestrator' },
               },
             },
             signal,
@@ -280,7 +292,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
         mode: 'readonly',
         toolTierResolver: (name) => resolveToolTierFromMap(name, tierMap),
       });
-      expect((await roHandler({ requestId: '5', toolName: 'todo_upsert' }, signal)).outcome).toBe('allow');
+      expect((await roHandler({ requestId: '5', toolName: 'task_upsert' }, signal)).outcome).toBe('allow');
       expect(
         (
           await roHandler(
@@ -308,7 +320,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       expect(
         (
           await roHandler(
-            { requestId: '5d', toolName: 'mcp__github__todo_upsert' },
+            { requestId: '5d', toolName: 'mcp__github__task_upsert' },
             signal,
           )
         ).outcome,
@@ -321,7 +333,11 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       expect(
         (
           await roHandler(
-            { requestId: '6', toolName: 'orc_exec_command', input: { command: '$switch orchestrator' } },
+            {
+              requestId: '6',
+              toolName: 'orc_exec_command',
+              input: { command: '$main style orchestrator' },
+            },
             signal,
           )
         ).outcome,
@@ -335,7 +351,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
               input: {
                 ServerName: 'orc',
                 ToolName: 'orc_exec_command',
-                Arguments: { command: '$switch orchestrator' },
+                Arguments: { command: '$main style orchestrator' },
               },
             },
             signal,
@@ -350,16 +366,16 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
   it('exposes live plugins over authenticated loopback IPC, stdio MCP bridge & orc ctl fallback', async () => {
     const app = createOrcApp({ dbPath: ':memory:', bridge: new FakeBridge() });
     const domain = app.domains.resolve('personal');
-    const session = app.chat.createChatSession({ domainSlug: 'personal', title: 'IPC session' });
+    const session = app.chat.createMainSession({ domainSlug: 'personal', title: 'IPC session' });
 
-    let mode: 'chat' | 'orchestrator' = 'chat';
-    let todosChanged = 0;
+    let defaultSessionStyle: 'sage' | 'orchestrator' = 'sage';
+    let tasksChanged = 0;
     const promptedTools: string[] = [];
 
     const processControl: OrcProcessControlPort = {
       getState: () => ({
-        workMode: mode,
-        conversationMode: mode,
+        activeView: 'main',
+        defaultSessionStyle,
         domain: { id: domain.id, slug: domain.slug, name: domain.name, cwd: session.cwd },
         domains: [{ slug: domain.slug, name: domain.name, isActive: true }],
         sessionId: session.id,
@@ -367,21 +383,28 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
         activeAgentLabel: 'acp:opencode',
         permissionMode: 'ask',
         reasoningEffort: 'medium',
-        todosSummary: { scopeType: 'session', scopeId: session.id, total: 0, completed: 0, inProgress: 0 },
+        mainReasoningEffort: 'low',
+        tasksSummary: {
+          scopeType: 'main',
+          scopeId: session.id,
+          total: 0,
+          completed: 0,
+          inProgress: 0,
+        },
       }),
       async executeCommand(command) {
-        if (command === '$switch orchestrator') mode = 'orchestrator';
+        if (command === '$main style orchestrator') defaultSessionStyle = 'orchestrator';
         return { ok: true, output: `OK:${command}`, stateChanged: true };
       },
-      onTodosChanged: () => {
-        todosChanged += 1;
+      onTasksChanged: () => {
+        tasksChanged += 1;
       },
     };
 
     const ipc = new OrcIpcServer({
       registry: app.plugins,
       getContext: (): AgentPluginContext => ({
-        mode,
+        mode: 'main',
         domainId: domain.id,
         domainSlug: domain.slug,
         sessionId: session.id,
@@ -402,7 +425,7 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       const unauth = await fetch(`${url}/health`);
       expect(unauth.status).toBe(401);
 
-      // 2. MCP JSON-RPC initialize -> tools/list -> tools/call (todo_set_tree + orc_exec_command)
+      // 2. MCP JSON-RPC initialize -> tools/list -> tools/call (task_set_tree + orc_exec_command)
       const initResp = await handleMcpJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'initialize' }, url, ipc.token);
       expect((initResp?.['result'] as Record<string, unknown>)?.['capabilities']).toEqual({ tools: {} });
 
@@ -410,26 +433,26 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
       const listedTools = ((listResp?.['result'] as { tools: Array<{ name: string }> }).tools ?? []).map((t) => t.name);
       expect(listedTools).toContain('orc_get_state');
       expect(listedTools).toContain('orc_exec_command');
-      expect(listedTools).toContain('todo_set_tree');
+      expect(listedTools).toContain('task_set_tree');
 
-      // Tracking tier (todo_set_tree) executes without prompting in ask mode
-      const todoResp = await handleMcpJsonRpcMessage(
+      // Tracking tier (task_set_tree) executes without prompting in ask mode
+      const taskResp = await handleMcpJsonRpcMessage(
         {
           jsonrpc: '2.0',
           id: 3,
           method: 'tools/call',
           params: {
-            name: 'todo_set_tree',
+            name: 'task_set_tree',
             arguments: {
-              nodes: [{ title: 'Step 1', status: 'in_progress', children: [{ title: 'Sub 1.1' }] }],
+              tasks: [{ title: 'Step 1', status: 'in_progress', children: [{ title: 'Sub 1.1' }] }],
             },
           },
         },
         url,
         ipc.token,
       );
-      expect((todoResp?.['result'] as { isError: boolean }).isError).toBe(false);
-      expect(todosChanged).toBe(1);
+      expect((taskResp?.['result'] as { isError: boolean }).isError).toBe(false);
+      expect(tasksChanged).toBe(1);
       expect(promptedTools).toEqual([]);
 
       // Side-effect tier (orc_exec_command mutating) prompts in ask mode and mutates live process state
@@ -438,14 +461,14 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
           jsonrpc: '2.0',
           id: 4,
           method: 'tools/call',
-          params: { name: 'orc_exec_command', arguments: { command: '$switch orchestrator' } },
+          params: { name: 'orc_exec_command', arguments: { command: '$main style orchestrator' } },
         },
         url,
         ipc.token,
       );
       expect((cmdResp?.['result'] as { isError: boolean }).isError).toBe(false);
       expect(promptedTools).toEqual(['orc_exec_command']);
-      expect(mode).toBe('orchestrator');
+      expect(defaultSessionStyle).toBe('orchestrator');
 
       // 3. Stdio stream loop (`runOrcMcpBridge`) handles newline-delimited JSON-RPC
       const inStream = new PassThrough();
@@ -514,11 +537,11 @@ describe('Slice 2: AgentPluginRegistry, orc-control & todos plugins, permission 
         },
       });
 
-      const session = app.chat.createChatSession({ domainSlug: 'personal', cwd: dir });
+      const session = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
       const ipc = new OrcIpcServer({
         registry: app.plugins,
         getContext: () => ({
-          mode: 'chat',
+          mode: 'main',
           domainId: session.domainId,
           domainSlug: 'personal',
           sessionId: session.id,
