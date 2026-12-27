@@ -3392,6 +3392,9 @@ export class OrcTuiController {
         this.selectEntity({ kind: 'work_session', id: action.sessionCode });
         this.openPlanViewer();
         return;
+      case 'view_task':
+        this.showTaskDetailInUi(action.taskId, action.sessionCode);
+        return;
     }
   }
 
@@ -6416,6 +6419,35 @@ export class OrcTuiController {
         : []),
     ];
     this.feed.addNotice('info', `${ov.session.code}: ${ov.session.title}`, lines.join('\n'));
+  }
+
+  private showTaskDetailInUi(taskId: string, sessionCode: string): void {
+    const task = this.app.store.getSessionTaskById(taskId);
+    if (!task) {
+      this.feed.addNotice('warn', `Task not found in ${sessionCode}`, taskId);
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+    const lines = [
+      `Status: ${task.status}  |  Attempts: ${task.attempts}${task.roleId ? `  |  Role: @${task.roleId}` : ''}`,
+      `Session: ${sessionCode}${task.workerSessionId ? `  |  Worker session: ${task.workerSessionId}` : ''}`,
+      `Binding: ${formatBinding(task.binding)}`,
+      ...(task.dependsOn.length > 0 ? [`Depends on: ${task.dependsOn.join(', ')}`] : []),
+      `Objective: ${task.objective || '(none)'}`,
+      ...(task.acceptance ? [`Acceptance: ${task.acceptance}`] : []),
+      ...(task.summary ? [`Summary: ${task.summary}`] : []),
+      ...(task.error ? [`Error: ${task.error}`] : []),
+      ...(task.note ? [`Note: ${task.note}`] : []),
+      ...(task.artifacts.length > 0 ? [`Artifacts: ${task.artifacts.join(', ')}`] : []),
+      `Updated: ${task.updatedAt}${task.startedAt ? `  |  Started: ${task.startedAt}` : ''}${task.finishedAt ? `  |  Finished: ${task.finishedAt}` : ''}`,
+    ];
+    this.feed.addNotice(
+      'info',
+      `${sessionCode} · ${task.key ?? task.id}: ${task.title}`,
+      lines.join('\n'),
+      { dedupKey: `task-detail:${task.id}` },
+    );
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }
 
   private selectEntity(target: { kind: 'domain' | 'work_session' | 'task'; id: string }): void {

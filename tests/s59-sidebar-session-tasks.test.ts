@@ -479,7 +479,10 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
 
     // Space toggles fold on selected session without opening it
     sidebar.handleInput('j');
+    expect(sidebar.getSelectedTask()?.key).toBe('R1');
+    sidebar.handleInput('j');
     expect(sidebar.getSelectedSession()?.session.id).toBe(sDone.id);
+    expect(sidebar.getSelectedTask()).toBeUndefined();
     sidebar.handleInput(' ');
     expect(sidebar.isSessionCollapsed(sDone.id)).toBe(false);
     plain = sidebar.render(42, 20).map(stripAnsi).join('\n');
@@ -511,7 +514,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     expect(sidebar.isSessionCollapsed(sRun.id)).toBe(false);
   });
 
-  it('selects and enters the parent session when clicking/double-clicking an indented task row without viewport jump', async () => {
+  it('selects a task row via keyboard and click, and views task detail on Enter or double-click without switching session', async () => {
     const cwd = makeTempDir('orc-s59-click-');
     const app = createTestApp(new FakeBridge(async () => makeOkResponse('ok')), cwd);
 
@@ -528,37 +531,81 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
       cwd,
     });
     app.sessionTasks.setTree('work_session', s1.id, [
-      { key: 'A1', title: 'Alpha child task', status: 'in_progress' },
+      { key: 'A1', title: 'Alpha child task', status: 'in_progress', objective: 'Inspect alpha module' },
     ]);
     app.sessionTasks.setTree('work_session', s2.id, [
-      { key: 'B1', title: 'Beta child task', status: 'pending' },
+      { key: 'B1', title: 'Beta child task', status: 'pending', objective: 'Inspect beta module' },
     ]);
+    const s1TaskId = app.sessionTasks.listTasks(s1.id)[0]!.id;
+    const s2TaskId = app.sessionTasks.listTasks(s2.id)[0]!.id;
 
-    const term = new MemoryTerminal(136, 26);
+    const term = new MemoryTerminal(136, 30);
     const ctrl = new OrcTuiController(app, { cwd, terminal: term, autoSummaryOnFinish: false });
     openControllers.push(ctrl);
     ctrl.tui.start();
     flushRender(ctrl);
 
+    // Keyboard: Ctrl+R focuses sidebar on s1 (active session if selected, else navigate from MAIN)
+    ctrl.taskSidebar.focused = true;
+    ctrl.taskSidebar.handleInput('u');
+    for (let i = 0; i < 10 && ctrl.taskSidebar.getSelectedTask()?.key !== 'A1'; i += 1) {
+      ctrl.taskSidebar.handleInput('j');
+    }
+    expect(ctrl.taskSidebar.getSelectedTask()?.key).toBe('A1');
+    expect(ctrl.taskSidebar.getSelectedSession()?.session.code).toBe(s1.code);
+
+    const selectedFrame = ctrl.taskSidebar.render(42, 24).map(stripAnsi).join('\n');
+    expect(selectedFrame).toMatch(/▸ [^\n]*A1 Alpha child task/u);
+
+    ctrl.taskSidebar.handleInput('\r'); // Enter views A1 detail
+    expect(ctrl.taskSidebar.getSelectedTask()?.id).toBe(s1TaskId);
+    let detailNotices = ctrl.feed
+      .getItems()
+      .filter((i) => i.kind === 'notice' && i.title.includes('A1: Alpha child task'));
+    expect(detailNotices).toHaveLength(1);
+    expect(detailNotices[0]!.body).toContain('Inspect alpha module');
+    expect(ctrl.getActiveWorkSession()).toBeUndefined();
+
+    // Repeated Enter refreshes the same detail notice instead of stacking duplicates
+    ctrl.taskSidebar.handleInput('\r');
+    detailNotices = ctrl.feed
+      .getItems()
+      .filter((i) => i.kind === 'notice' && i.title.includes('A1: Alpha child task'));
+    expect(detailNotices).toHaveLength(1);
+
+    // Reset to MAIN and navigate down across session rows and task rows to reach B1
+    ctrl.taskSidebar.handleInput('u');
+    for (let i = 0; i < 10 && ctrl.taskSidebar.getSelectedTask()?.key !== 'B1'; i += 1) {
+      ctrl.taskSidebar.handleInput('j');
+    }
+    expect(ctrl.taskSidebar.getSelectedTask()?.key).toBe('B1');
+    expect(ctrl.taskSidebar.getSelectedTask()?.id).toBe(s2TaskId);
+    expect(ctrl.taskSidebar.getSelectedSession()?.session.code).toBe(s2.code);
+
+    // Clicking another task row selects that task (not its parent session) without moving scroll
+    const startBefore = ctrl.taskSidebar.getWindowStart();
+    flushRender(ctrl);
     const geom = computeSplitWidths(136, true);
     const sidebarCol = geom.mainWidth + geom.gapWidth + 4;
     const frame = ctrl.tui.render(136).map(stripAnsi);
-    const b1RowIdx = frame.findIndex((line) => line.slice(geom.mainWidth).includes('Beta child task'));
-    expect(b1RowIdx).toBeGreaterThan(4);
-    const b1ScreenRow = b1RowIdx + 1;
+    const a1RowIdx = frame.findIndex((line) => line.slice(geom.mainWidth).includes('Alpha child task'));
+    expect(a1RowIdx).toBeGreaterThan(4);
+    const a1ScreenRow = a1RowIdx + 1;
 
-    // Single click on indented task B1 selects parent session s2 without entering or shifting scroll
-    const startBefore = ctrl.taskSidebar.getWindowStart();
-    sendSgrLeftClick(term, sidebarCol, b1ScreenRow);
+    sendSgrLeftClick(term, sidebarCol, a1ScreenRow);
     flushRender(ctrl);
     expect(ctrl.getActiveWorkSession()).toBeUndefined();
-    expect(ctrl.taskSidebar.getSelectedSession()?.session.code).toBe(s2.code);
+    expect(ctrl.taskSidebar.getSelectedTask()?.key).toBe('A1');
     expect(ctrl.taskSidebar.getWindowStart()).toBe(startBefore);
 
-    // Double-click on indented task B1 enters parent session s2
-    sendSgrLeftClick(term, sidebarCol, b1ScreenRow);
+    // Double-click on indented task A1 views task detail rather than entering parent session s1
+    sendSgrLeftClick(term, sidebarCol, a1ScreenRow);
     flushRender(ctrl);
-    expect(ctrl.getActiveWorkSession()?.code).toBe(s2.code);
+    expect(ctrl.getActiveWorkSession()).toBeUndefined();
+    detailNotices = ctrl.feed
+      .getItems()
+      .filter((i) => i.kind === 'notice' && i.title.includes('A1: Alpha child task'));
+    expect(detailNotices).toHaveLength(1);
   });
 
   it('live-updates indented task statuses in the sidebar for $task commands, Main tasks, and background DAG runs', async () => {
