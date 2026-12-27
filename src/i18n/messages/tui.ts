@@ -156,6 +156,8 @@ export const TUI_EN = {
   'tui.sidebar.pendingAlign': '✦ {label} · c digest · Ctrl+N',
   'tui.sidebar.pendingAlignDefault': 'align',
   'tui.sidebar.pendingDispose': '✦ awaiting ({label}) · c digest · y done',
+  'tui.sidebar.taskPending': 'todo',
+  'tui.sidebar.moreTasks': '… +{count} more',
 
   // SplitWorkspace
   'tui.split.moreBelowFull': '▼ {count} more lines below',
@@ -632,6 +634,8 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.sidebar.pendingAlign': '✦ {label} · c 消化 · Ctrl+N',
   'tui.sidebar.pendingAlignDefault': '待对齐',
   'tui.sidebar.pendingDispose': '✦ 待处置({label}) · c 消化 · y 完结',
+  'tui.sidebar.taskPending': '待办',
+  'tui.sidebar.moreTasks': '… 另有 {count} 项',
 
   // SplitWorkspace
   'tui.split.moreBelowFull': '▼ 下方还有 {count} 行',

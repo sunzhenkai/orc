@@ -9,11 +9,14 @@ import {
   formatWorkSessionPresetBadge,
   type PermissionMode,
   type SessionHandoffView,
+  type SessionTaskStatus,
+  type SessionTaskTreeNode,
   type WorkSession,
 } from '../../../domain/types.js';
 import { t } from '../../../i18n/index.js';
 import { MOUSE_DOUBLE_CLICK_MS } from '../mouse.js';
 import {
+  formatSessionTaskStatusIcon,
   formatWorkSessionStatusIcon,
   getSpinnerFrame,
   resolveWorkSessionVisualState,
@@ -39,6 +42,7 @@ export interface MainSidebarMeta {
   readonly readonlyToolCount?: number;
   readonly maxReadonlySteps?: number;
   readonly queuedCount?: number;
+  readonly taskTree?: readonly SessionTaskTreeNode[];
   readonly isActive: boolean;
 }
 
@@ -47,6 +51,7 @@ export interface TaskSidebarState {
   readonly main?: MainSidebarMeta;
   readonly sessions: readonly BoardSessionRow[];
   readonly activeWorkSessionId?: string;
+  readonly attachedTaskKey?: string;
   readonly totalPendingNoticeCount?: number;
   readonly currentPermissionMode: PermissionMode;
   readonly busy: boolean;
@@ -97,8 +102,122 @@ function compactStyleTag(style: WorkSession['policy']['style']): string {
   return style === 'sage' ? palette.sage('SG') : palette.task('OR');
 }
 
+interface SidebarFlatTaskItem {
+  readonly node: SessionTaskTreeNode;
+  readonly prefix: string;
+  readonly connector: string;
+}
+
+type SidebarDisplayRow =
+  | {
+      readonly kind: 'session';
+      readonly sessionIndex: number;
+      readonly row: BoardSessionRow;
+      readonly hasTasks: boolean;
+      readonly isCollapsed: boolean;
+    }
+  | {
+      readonly kind: 'task';
+      readonly sessionIndex: number;
+      readonly row: BoardSessionRow;
+      readonly item: SidebarFlatTaskItem;
+    };
+
+function flattenSidebarTaskNodes(roots: readonly SessionTaskTreeNode[]): SidebarFlatTaskItem[] {
+  const out: SidebarFlatTaskItem[] = [];
+  const visit = (nodes: readonly SessionTaskTreeNode[], prefix: string): void => {
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i]!;
+      const isLast = i === nodes.length - 1;
+      const connector = isLast ? '└─ ' : '├─ ';
+      out.push({ node, prefix, connector });
+      if (node.children.length > 0) {
+        const nextPrefix = `${prefix}${isLast ? '   ' : '│  '}`;
+        visit(node.children, nextPrefix);
+      }
+    }
+  };
+  visit(roots, '  ');
+  return out;
+}
+
+function formatCompactTaskStatusLabel(status: SessionTaskStatus): string {
+  switch (status) {
+    case 'in_progress':
+      return palette.running(t('tui.worker.run'));
+    case 'waiting_approval':
+      return palette.bold(palette.stuck(t('tui.worker.approval')));
+    case 'blocked':
+      return palette.bold(palette.stuck(t('tui.worker.blocked')));
+    case 'done':
+      return palette.ok(t('tui.worker.done'));
+    case 'failed':
+      return palette.err(t('tui.worker.fail'));
+    case 'skipped':
+      return palette.subtle(t('tui.worker.skip'));
+    case 'cancelled':
+      return palette.subtle(t('tui.worker.stop'));
+    default:
+      return palette.subtle(t('tui.sidebar.taskPending'));
+  }
+}
+
+function styleSidebarTaskTitle(status: SessionTaskStatus, title: string): string {
+  switch (status) {
+    case 'done':
+    case 'skipped':
+    case 'cancelled':
+      return palette.muted(title);
+    case 'in_progress':
+      return palette.bold(palette.ink(title));
+    case 'waiting_approval':
+    case 'blocked':
+      return palette.stuck(title);
+    case 'failed':
+      return palette.err(title);
+    default:
+      return palette.ink(title);
+  }
+}
+
+function renderSidebarTaskRow(
+  item: SidebarFlatTaskItem,
+  innerWidth: number,
+  spinnerTick: number,
+  isAttached: boolean,
+): string {
+  const { node, prefix, connector } = item;
+  const treeLead = palette.faint(`${prefix}${connector}`);
+  const icon = formatSessionTaskStatusIcon(node.status, spinnerTick);
+  const keyPart = node.key
+    ? isAttached
+      ? `${palette.emeraldPill(` ${node.key} `)} `
+      : `${palette.subtask(node.key)} `
+    : '';
+  const leftCore = `${treeLead}${icon} ${keyPart}`;
+  const statusTail = ` ${formatCompactTaskStatusLabel(node.status)}`;
+  const leftWidth = visibleWidth(leftCore);
+  const statusWidth = visibleWidth(statusTail);
+  const includeStatusTail = innerWidth - leftWidth - statusWidth >= 8;
+  const titleBudget = Math.max(
+    4,
+    innerWidth - leftWidth - (includeStatusTail ? statusWidth : 0),
+  );
+  const cleanTitle = sanitizeInlineText(node.title);
+  const clippedTitle =
+    visibleWidth(cleanTitle) > titleBudget
+      ? truncateToWidth(cleanTitle, titleBudget, '…', false)
+      : cleanTitle;
+  const styledTitle = styleSidebarTaskTitle(node.status, clippedTitle);
+  return fitWidth(
+    `${leftCore}${styledTitle}${includeStatusTail ? statusTail : ''}`,
+    innerWidth,
+  );
+}
+
 /**
- * Unified right-hand **Sessions** sidebar (Layer 1 Main pinned indicator + Layer 2 WorkSessions).
+ * Unified right-hand **Sessions** sidebar (Layer 1 Main pinned indicator + Layer 2 WorkSessions
+ * with indented Layer 3 SessionTasks and live task status).
  * Eliminates the legacy split between non-task Sessions and Tasks.
  */
 export class TaskSidebarComponent implements Component, Focusable {
@@ -110,7 +229,9 @@ export class TaskSidebarComponent implements Component, Focusable {
   private lastWindowStart = 0;
   private manualWindowStart: number | undefined;
   private lastViewportCapacity = 0;
+  private lastDisplayRowCount = 0;
   private localSpinnerTick = 0;
+  private readonly collapsedSessionIds = new Set<string>();
   private renderedRowTargets = new Map<number, { readonly kind: 'main' } | { readonly kind: 'session'; readonly index: number; readonly id: string }>();
   private lastClick: { readonly key: string; readonly at: number } | undefined;
   private transientHint: string | undefined;
@@ -151,6 +272,35 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
   }
 
+  private buildDisplayRows(): readonly SidebarDisplayRow[] {
+    const out: SidebarDisplayRow[] = [];
+    for (let idx = 0; idx < this.orderedSessions.length; idx += 1) {
+      const row = this.orderedSessions[idx]!;
+      const taskRoots = row.taskTree ?? [];
+      const hasTasks = taskRoots.length > 0;
+      const isCollapsed = hasTasks && this.collapsedSessionIds.has(row.session.id);
+      out.push({
+        kind: 'session',
+        sessionIndex: idx,
+        row,
+        hasTasks,
+        isCollapsed,
+      });
+      if (hasTasks && !isCollapsed) {
+        const flatTasks = flattenSidebarTaskNodes(taskRoots);
+        for (const item of flatTasks) {
+          out.push({
+            kind: 'task',
+            sessionIndex: idx,
+            row,
+            item,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
   getOrderedSessions(): readonly BoardSessionRow[] {
     return this.orderedSessions;
   }
@@ -161,6 +311,10 @@ export class TaskSidebarComponent implements Component, Focusable {
 
   getWindowStart(): number {
     return this.lastWindowStart;
+  }
+
+  isSessionCollapsed(sessionId: string): boolean {
+    return this.collapsedSessionIds.has(sessionId);
   }
 
   clearClickState(): void {
@@ -186,7 +340,8 @@ export class TaskSidebarComponent implements Component, Focusable {
     const targetIndex = hit.kind === 'main' ? -1 : hit.index;
     const changed = this.selectedIndex !== targetIndex;
     this.selectedIndex = targetIndex;
-    this.manualWindowStart = undefined;
+    // Pin current scroll offset on click so the clicked row never shifts between click 1 and click 2
+    this.manualWindowStart = this.lastWindowStart;
 
     if (isDouble) {
       this.lastClick = undefined;
@@ -206,8 +361,9 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   scrollBy(delta: number): boolean {
-    if (this.orderedSessions.length === 0 || this.lastViewportCapacity <= 0) return false;
-    const maxStart = Math.max(0, this.orderedSessions.length - this.lastViewportCapacity);
+    const totalRows = this.lastDisplayRowCount > 0 ? this.lastDisplayRowCount : this.orderedSessions.length;
+    if (totalRows === 0 || this.lastViewportCapacity <= 0) return false;
+    const maxStart = Math.max(0, totalRows - this.lastViewportCapacity);
     const current = this.manualWindowStart ?? this.lastWindowStart;
     const next = Math.max(0, Math.min(maxStart, current + delta));
     if (next === current) return false;
@@ -223,6 +379,13 @@ export class TaskSidebarComponent implements Component, Focusable {
     const prevActiveId = this.state.activeWorkSessionId;
     this.state = next;
     this.orderedSessions = orderSidebarSessions(next.sessions);
+
+    if (this.collapsedSessionIds.size > 0) {
+      const activeIds = new Set(this.orderedSessions.map((r) => r.session.id));
+      for (const id of this.collapsedSessionIds) {
+        if (!activeIds.has(id)) this.collapsedSessionIds.delete(id);
+      }
+    }
 
     if (next.activeWorkSessionId !== prevActiveId) {
       this.syncInitialSelection();
@@ -282,12 +445,57 @@ export class TaskSidebarComponent implements Component, Focusable {
       this.onAction({ type: 'select_main' });
       return;
     }
+    if (data === 'Z') {
+      const sessionsWithTasks = this.orderedSessions.filter(
+        (r) => (r.taskTree?.length ?? 0) > 0,
+      );
+      if (sessionsWithTasks.length > 0) {
+        const anyExpanded = sessionsWithTasks.some(
+          (r) => !this.collapsedSessionIds.has(r.session.id),
+        );
+        this.collapsedSessionIds.clear();
+        if (anyExpanded) {
+          for (const r of sessionsWithTasks) this.collapsedSessionIds.add(r.session.id);
+        }
+        this.manualWindowStart = undefined;
+        this.onChange();
+      }
+      return;
+    }
 
     const row = this.getSelectedSession();
     if (!row) {
       if (data === 'b' && this.state.main?.running) {
         this.onAction({ type: 'offload_main' });
       }
+      return;
+    }
+
+    const hasTasks = (row.taskTree?.length ?? 0) > 0;
+    if (hasTasks && (matchesKey(data, 'left') || data === 'h')) {
+      if (!this.collapsedSessionIds.has(row.session.id)) {
+        this.collapsedSessionIds.add(row.session.id);
+        this.manualWindowStart = undefined;
+        this.onChange();
+      }
+      return;
+    }
+    if (hasTasks && (matchesKey(data, 'right') || data === 'l')) {
+      if (this.collapsedSessionIds.has(row.session.id)) {
+        this.collapsedSessionIds.delete(row.session.id);
+        this.manualWindowStart = undefined;
+        this.onChange();
+      }
+      return;
+    }
+    if (hasTasks && data === 'z') {
+      if (this.collapsedSessionIds.has(row.session.id)) {
+        this.collapsedSessionIds.delete(row.session.id);
+      } else {
+        this.collapsedSessionIds.add(row.session.id);
+      }
+      this.manualWindowStart = undefined;
+      this.onChange();
       return;
     }
 
@@ -365,7 +573,7 @@ export class TaskSidebarComponent implements Component, Focusable {
     );
     lines.push(palette.border('─'.repeat(innerWidth)));
 
-    // Pinned Layer 1 Main row
+    // Pinned Layer 1 Main row (plus indented Main tasks if any exist)
     const main = this.state.main;
     const mainFocusedRow = this.focused && this.selectedIndex === -1;
     const mainIcon = main?.running
@@ -386,86 +594,157 @@ export class TaskSidebarComponent implements Component, Focusable {
     const panelRowForMain = 2 + lines.length; // 1-indexed screen row (+1 top border +1 1-indexed)
     this.renderedRowTargets.set(panelRowForMain, { kind: 'main' });
     lines.push(mainFocusedRow ? palette.selectedRow(mainLine) : mainLine);
+
+    if (main?.taskTree && main.taskTree.length > 0) {
+      const flatMainTasks = flattenSidebarTaskNodes(main.taskTree);
+      const maxMainTaskRows =
+        maxHeight !== undefined ? Math.max(0, Math.min(4, maxHeight - 11)) : 6;
+      if (maxMainTaskRows > 0) {
+        const overflow = flatMainTasks.length > maxMainTaskRows;
+        const visibleCount = overflow ? Math.max(1, maxMainTaskRows - 1) : flatMainTasks.length;
+        for (let i = 0; i < visibleCount; i += 1) {
+          const panelRowForMainTask = 2 + lines.length;
+          this.renderedRowTargets.set(panelRowForMainTask, { kind: 'main' });
+          lines.push(renderSidebarTaskRow(flatMainTasks[i]!, innerWidth, spinnerTick, false));
+        }
+        if (overflow) {
+          const panelRowForMore = 2 + lines.length;
+          this.renderedRowTargets.set(panelRowForMore, { kind: 'main' });
+          const remaining = flatMainTasks.length - visibleCount;
+          lines.push(
+            fitWidth(
+              `  ${palette.faint('└─ ')}${palette.subtle(t('tui.sidebar.moreTasks', { count: remaining }))}`,
+              innerWidth,
+            ),
+          );
+        }
+      }
+    }
+
     lines.push(palette.border('─'.repeat(innerWidth)));
 
-    // Layer 2 Unified WorkSessions list
+    // Layer 2 Unified WorkSessions list + indented Layer 3 SessionTasks
+    const displayRows = this.buildDisplayRows();
+    this.lastDisplayRowCount = displayRows.length;
+
     const extraNoticeRows = this.transientHint ? 1 : 0;
     const stuckDetailRows = stuckCount > 0 ? 1 : 0;
     const chromeHeight = 2 + lines.length + 1 + extraNoticeRows + stuckDetailRows;
     const listCapacity =
       maxHeight !== undefined
         ? Math.max(3, maxHeight - chromeHeight)
-        : Math.max(4, Math.min(20, this.orderedSessions.length));
+        : Math.max(4, Math.min(24, displayRows.length));
     this.lastViewportCapacity = listCapacity;
 
     if (this.orderedSessions.length === 0) {
       lines.push(fitWidth(palette.subtle('  (No work sessions yet)'), innerWidth));
       lines.push(fitWidth(palette.faint('  $ship / $fix / $bg to start'), innerWidth));
     } else {
+      const sessionStartLineByIndex = new Map<number, number>();
+      const sessionEndLineByIndex = new Map<number, number>();
+      for (let i = 0; i < displayRows.length; i += 1) {
+        const drow = displayRows[i]!;
+        if (!sessionStartLineByIndex.has(drow.sessionIndex)) {
+          sessionStartLineByIndex.set(drow.sessionIndex, i);
+        }
+        sessionEndLineByIndex.set(drow.sessionIndex, i);
+      }
+
       let start = this.manualWindowStart ?? this.lastWindowStart;
       if (this.manualWindowStart === undefined && this.selectedIndex >= 0) {
-        if (this.selectedIndex < start) start = this.selectedIndex;
-        else if (this.selectedIndex >= start + listCapacity) {
-          start = this.selectedIndex - listCapacity + 1;
+        const selStart = sessionStartLineByIndex.get(this.selectedIndex);
+        const selEnd = sessionEndLineByIndex.get(this.selectedIndex);
+        if (selStart !== undefined) {
+          if (selStart < start) {
+            start = selStart;
+          } else if (selEnd !== undefined && selEnd >= start + listCapacity) {
+            start = Math.min(selStart, selEnd - listCapacity + 1);
+          } else if (selStart >= start + listCapacity) {
+            start = selStart - listCapacity + 1;
+          }
         }
       }
-      const maxStart = Math.max(0, this.orderedSessions.length - listCapacity);
+      const maxStart = Math.max(0, displayRows.length - listCapacity);
       start = Math.max(0, Math.min(maxStart, start));
       this.lastWindowStart = start;
 
-      const slice = this.orderedSessions.slice(start, start + listCapacity);
-      for (let i = 0; i < slice.length; i += 1) {
-        const idx = start + i;
-        const row = slice[i]!;
-        const ws = row.session;
-        const live = this.state.liveByWorkSessionId?.get(ws.id);
-        const handoff = this.state.pendingHandoffByWorkSessionId?.get(ws.id);
-        const visual = resolveWorkSessionVisualState(
-          ws.status,
-          live,
-          row.hasWaitingApprovalTask,
-        );
-        const isSelected = this.focused && this.selectedIndex === idx;
-        const isActive = row.isActive;
-        const isStuck = visual === 'suspected_stuck';
+      const slice = displayRows.slice(start, start + listCapacity);
+      for (const drow of slice) {
+        if (drow.kind === 'session') {
+          const idx = drow.sessionIndex;
+          const row = drow.row;
+          const ws = row.session;
+          const live = this.state.liveByWorkSessionId?.get(ws.id);
+          const handoff = this.state.pendingHandoffByWorkSessionId?.get(ws.id);
+          const visual = resolveWorkSessionVisualState(
+            ws.status,
+            live,
+            row.hasWaitingApprovalTask,
+          );
+          const isSelected = this.focused && this.selectedIndex === idx;
+          const isActive = row.isActive;
+          const isStuck = visual === 'suspected_stuck';
 
-        const cursor = isSelected ? palette.task('▸') : isActive ? palette.task('┃') : ' ';
-        const icon = formatWorkSessionStatusIcon(visual, spinnerTick);
-        const codeText = isStuck
-          ? palette.bold(palette.stuck(ws.code))
-          : isActive
-            ? palette.bold(palette.task(ws.code))
-            : palette.bold(palette.ink(ws.code));
-        const styleTag = compactStyleTag(ws.policy.style);
-        const unreadMark = handoff
-          ? handoff.outcome === 'failed' || handoff.outcome === 'blocked'
-            ? ` ${palette.bold(palette.stuck('✦'))}`
-            : ` ${palette.bold(palette.task('✦'))}`
-          : '';
-        const presetLabel = formatWorkSessionPresetBadge(ws.policy, ws.status);
-        const metaTail = live
-          ? ` ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}`
-          : row.totalTasks > 0
-            ? ` ${palette.subtle(`${row.completedTasks}/${row.totalTasks}`)}`
-            : presetLabel
-              ? ` ${palette.subtle(presetLabel)}`
+          const cursor = isSelected ? palette.task('▸') : isActive ? palette.task('┃') : ' ';
+          const icon = formatWorkSessionStatusIcon(visual, spinnerTick);
+          const codeText = isStuck
+            ? palette.bold(palette.stuck(ws.code))
+            : isActive
+              ? palette.bold(palette.task(ws.code))
+              : palette.bold(palette.ink(ws.code));
+          const styleTag = compactStyleTag(ws.policy.style);
+          const unreadMark = handoff
+            ? handoff.outcome === 'failed' || handoff.outcome === 'blocked'
+              ? ` ${palette.bold(palette.stuck('✦'))}`
+              : ` ${palette.bold(palette.task('✦'))}`
+            : '';
+          const presetLabel = formatWorkSessionPresetBadge(ws.policy, ws.status);
+          const taskProgressBadge =
+            row.totalTasks > 0
+              ? `${drow.isCollapsed ? '▸' : ''}${row.completedTasks}/${row.totalTasks}`
               : '';
-        const leftCore = `${cursor} ${icon} ${codeText} ${styleTag}${unreadMark} `;
-        const titleBudget = Math.max(6, innerWidth - visibleWidth(leftCore) - visibleWidth(metaTail));
-        const cleanTitle = sanitizeInlineText(ws.title);
-        const clippedTitle =
-          visibleWidth(cleanTitle) > titleBudget
-            ? truncateToWidth(cleanTitle, titleBudget, '…', false)
-            : cleanTitle;
-        const titleStyled = isStuck
-          ? palette.stuck(clippedTitle)
-          : isClosedSession(ws.status)
-            ? palette.muted(clippedTitle)
-            : palette.ink(clippedTitle);
-        const rowText = fitWidth(`${leftCore}${titleStyled}${metaTail}`, innerWidth);
-        const panelRow = 2 + lines.length;
-        this.renderedRowTargets.set(panelRow, { kind: 'session', index: idx, id: ws.id });
-        lines.push(isSelected ? palette.selectedRow(rowText) : rowText);
+          const metaTail = live
+            ? ` ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}${drow.isCollapsed && row.totalTasks > 0 ? ` ${palette.subtle(taskProgressBadge)}` : ''}`
+            : row.totalTasks > 0
+              ? ` ${palette.subtle(taskProgressBadge)}`
+              : presetLabel
+                ? ` ${palette.subtle(presetLabel)}`
+                : '';
+          const leftCore = `${cursor} ${icon} ${codeText} ${styleTag}${unreadMark} `;
+          const titleBudget = Math.max(
+            6,
+            innerWidth - visibleWidth(leftCore) - visibleWidth(metaTail),
+          );
+          const cleanTitle = sanitizeInlineText(ws.title);
+          const clippedTitle =
+            visibleWidth(cleanTitle) > titleBudget
+              ? truncateToWidth(cleanTitle, titleBudget, '…', false)
+              : cleanTitle;
+          const titleStyled = isStuck
+            ? palette.stuck(clippedTitle)
+            : isClosedSession(ws.status)
+              ? palette.muted(clippedTitle)
+              : palette.ink(clippedTitle);
+          const rowText = fitWidth(`${leftCore}${titleStyled}${metaTail}`, innerWidth);
+          const panelRow = 2 + lines.length;
+          this.renderedRowTargets.set(panelRow, { kind: 'session', index: idx, id: ws.id });
+          lines.push(isSelected ? palette.selectedRow(rowText) : rowText);
+        } else {
+          const isAttached = Boolean(
+            drow.row.isActive &&
+              this.state.attachedTaskKey &&
+              drow.item.node.key &&
+              drow.item.node.key === this.state.attachedTaskKey,
+          );
+          const taskText = renderSidebarTaskRow(drow.item, innerWidth, spinnerTick, isAttached);
+          const panelRow = 2 + lines.length;
+          this.renderedRowTargets.set(panelRow, {
+            kind: 'session',
+            index: drow.sessionIndex,
+            id: drow.row.session.id,
+          });
+          lines.push(taskText);
+        }
       }
     }
 
@@ -500,7 +779,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         ? palette.subtle('Ctrl+R')
         : undefined;
     const leftFooter = this.focused
-      ? `${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')} ${palette.subtle('act')} ${palette.muted('u')} ${palette.subtle('Main')}`
+      ? `${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')} ${palette.subtle('act')} ${palette.muted('z')} ${palette.subtle('fold')} ${palette.muted('u')} ${palette.subtle('Main')}`
       : `${palette.muted('Ctrl+T')} ${palette.subtle(t('tui.status.hideCompact'))} · ${palette.muted('Ctrl+N')} ${palette.subtle('inbox')}`;
 
     const rendered = renderPanel({

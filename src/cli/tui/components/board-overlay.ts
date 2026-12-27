@@ -30,6 +30,7 @@ export interface BoardSessionRow {
   readonly session: WorkSession;
   readonly completedTasks: number;
   readonly totalTasks: number;
+  readonly taskTree?: readonly SessionTaskTreeNode[];
   readonly latestCheckpoint?: SessionCheckpoint;
   readonly hasWaitingApprovalTask?: boolean;
   readonly isActive: boolean;
