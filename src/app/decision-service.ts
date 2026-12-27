@@ -192,7 +192,7 @@ const BUG_OR_FIX_CUE_RE =
   /(?:\bbug\b|\bcrash(?:ed|ing)?\b|\bexception\b|\bregression\b|\bfix\b|\b(?:test|tests|build|ci|lint|script|api|server|check)\s+fail(?:ed|ing|s)?\b|\bfailing\s+(?:test|tests|build|ci|check)\b|\berror\b|报错|失败|异常|崩溃|卡住|故障|修复|修一下|排查.*(?:原因|问题|失败|报错))/iu;
 
 const SHAPE_OR_DESIGN_CUE_RE =
-  /(?:先对齐|一起讨论|方案设计|架构设计|我想添加|我想做|梳理.*优化|帮我规划|design\s+(?:a|the)|architect|proposal|rfc\b|tradeoff|brainstorm)/iu;
+  /(?:先对齐|一起讨论|方案设计|架构设计|方案确认|意图.*确认|(?:缺少|缺乏|补齐|引入|建立|完善).{0,14}(?:流程|机制|确认|方案|能力|功能)|怎么设计|如何设计|设计一下|探讨|梳理.*(?:优化|方案|流程)|帮我规划|我想(?:添加|加|做|实现|改|优化)|想要(?:一个|支持)|(?:新增|增加|添加|支持|实现).{0,16}(?:功能|模块|流程|机制|审批|工作流|系统|平台|能力|对话框|弹窗|面板|架构|存储)|design\s+(?:a|the)|architect|proposal|rfc\b|tradeoff|brainstorm|confirm(?:ation)?\s+flow|\bworkflow\b)/iu;
 
 const PURE_RESEARCH_AUDIT_CUE_RE =
   /(?:^|\s)(?:audit|search|inspect|explain|analyze|explore|survey|compare|research|盘点|梳理|调研|搜索|查证|分析|对比|摸底|定位)(?:$|\s|一下|下|所有|全量|代码|仓库|文件)/iu;
@@ -1296,17 +1296,20 @@ export class DecisionService {
           '{"action":"direct"|"dispatch_new"|"dispatch_existing","preset":"ship"|"fix"|"shape"|"epic"|"research","requireWorktree":true|false,"targetSessionCode":"S-n","suggestedTitle":"不超过36字标题","confidence":"high"|"medium"|"low","rationale":"不超过60字依据","signals":["关键信号"]}',
           '路由原则：',
           '1. direct：概念问答、短咨询、查看当前状态/git status/单文件速查、或在没有明确代码任务时拿不准的情况（宁保守不误派）。',
-          '2. dispatch_new：明确需要写/改代码、修 bug、跑测试/构建、重构、多文件深调研、或复杂方案设计的任务：',
-          '   - ship：需求清晰、范围有限的直接开发/改动（requireWorktree=true）',
+          '2. dispatch_new：明确需要写/改代码、修 bug、跑测试/构建、重构、多文件深调研、或新功能/流程设计的任务：',
+          '   - ship：需求、改动范围与实现方式均已完全明确的轻量小改（如单点文案/参数/小按钮/明确单文件改动/发版操作，requireWorktree=true）',
           '   - fix：报错排查、Bug 修复、测试失败回归（requireWorktree=true）',
-          '   - shape：需求开放/架构未定、含"我想添加…并梳理/优化"类需先对齐方案的目标（requireWorktree=true）',
+          '   - shape：需求模糊/开放、新功能开发、交互/流程改动、跨组件设计或有多种方案待取舍的任务——优先先对齐意图与方案要点再动手（requireWorktree=true）；拿不准选 ship 还是 shape 时，对新功能/流程类需求优先选 shape',
           '   - epic：大型跨模块重构、明确要求先出 4 段正式方案审批再拆分并行子任务（requireWorktree=true）',
           '   - research：明确只要只读调研/全仓审计/对比评估、不改代码（requireWorktree=false）',
           '3. dispatch_existing：用户明确点名或明显承接某个活跃/待确认的 WorkSession（targetSessionCode 必须严格匹配输入列表中的 code）。',
           '参考边界示例：',
           '- "解释一下 WAL 模式" -> {"action":"direct","requireWorktree":false,"confidence":"high","rationale":"纯概念问答"}',
+          '- "把保存按钮文案改为提交并补测" -> {"action":"dispatch_new","preset":"ship","requireWorktree":true,"suggestedTitle":"调整保存按钮文案并补测","confidence":"high","rationale":"范围和改法完全明确的轻量小改"}',
           '- "修复 login.ts 里的空指针并补单测" -> {"action":"dispatch_new","preset":"fix","requireWorktree":true,"suggestedTitle":"修复 login.ts 空指针并补单测","confidence":"high","rationale":"明确缺陷修复与测试"}',
           '- "我想加一个决策模块，先梳理下需要做决策的地方" -> {"action":"dispatch_new","preset":"shape","requireWorktree":true,"suggestedTitle":"设计与梳理决策模块","confidence":"high","rationale":"开放性需求需先对齐方案"}',
+          '- "使用中发现缺少意图、方案确认流程，怎么补齐？" -> {"action":"dispatch_new","preset":"shape","requireWorktree":true,"suggestedTitle":"补齐意图与方案确认流程","confidence":"high","rationale":"流程与交互设计有多种取舍，优先先对齐"}',
+          '- "给产品新增用户权限管理与审批功能" -> {"action":"dispatch_new","preset":"shape","requireWorktree":true,"suggestedTitle":"新增用户权限管理与审批功能","confidence":"high","rationale":"新功能范围和交互待确认，优先先对齐"}',
           '- "只读盘点全仓所有 SQLite 查询性能，不要改代码" -> {"action":"dispatch_new","preset":"research","requireWorktree":false,"suggestedTitle":"全仓 SQLite 查询性能只读盘点","confidence":"high","rationale":"明确要求只读深调研"}',
           '- "把 S-12 的测试也顺便跑一下"（且 S-12 在会话列表中）-> {"action":"dispatch_existing","targetSessionCode":"S-12","requireWorktree":false,"confidence":"high","rationale":"明确追问已有会话 S-12"}',
         ].join('\n');
@@ -1513,7 +1516,8 @@ export class DecisionService {
           '只输出一个 JSON 对象：',
           '{"preset":"ship"|"fix"|"shape"|"epic"|"research"|null,"requireWorktree":true|false,"suggestedTitle":"不超过36字标题","confidence":"high"|"medium"|"low","rationale":"不超过60字依据","signals":["信号"]}',
           '原则：',
-          '- 若原始意图明确需要改代码/修 bug/写测试：选 ship|fix|shape|epic 且 requireWorktree=true；',
+          '- 若原始意图属于新功能、流程/交互设计或范围尚有歧义：优先选 shape 且 requireWorktree=true（首轮先对齐意图与方案要点）；',
+          '- 若原始意图为范围完全明确的轻量小改：选 ship 且 requireWorktree=true；Bug 排查修复选 fix 且 requireWorktree=true；大型跨模块重规划选 epic 且 requireWorktree=true；',
           '- 若原始意图仅是只读搜索/排查/分析/架构评估：requireWorktree=false（拿不准后续是否会改代码时 preset 置 null，避免锁死 readonly_only）。',
         ].join('\n');
       },

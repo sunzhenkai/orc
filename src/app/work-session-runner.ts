@@ -26,6 +26,7 @@ import {
   type PermissionMode,
   type ReasoningEffort,
   type SessionHandoffView,
+  type SessionPlan,
   type SessionStyle,
   type WorkSession,
   type WorkSessionPolicyPatch,
@@ -92,7 +93,9 @@ function buildPermissionDenialRecoveryPrompt(
   const planHint =
     session.policy.phaseGate === 'plan_approval'
       ? '当前处于方案审批前只读阶段，探查完成后请直接调用 `session_save_plan` 保存完整 4 段方案（## 问题分析 / ## 实施步骤 / ## 风险与应对 / ## 验收标准），并向用户汇总取舍。'
-      : '请直接复用已查证信息完成当前只读阶段目标并给出完整回复。';
+      : session.policy.preset === 'shape'
+        ? '当前处于 $shape 首轮意图与方案对齐只读护栏（禁写工作区），请勿修改文件，直接基于已读上下文输出结构化对齐简报（意图理解 + 方案要点 + 编号选项 - [1] (推荐) ... / - [2] ...）并结束本轮等待用户确认。'
+        : '请直接复用已查证信息完成当前只读阶段目标并给出完整回复。';
   return [
     '[自动续跑提示 · 阶段权限门禁拦截恢复]',
     `上一轮因工作区只读阶段门禁拦截了以下工具调用，导致回合提前空回复结束：${deniedList}`,
@@ -258,6 +261,22 @@ export interface DispatchWorkSessionResumeOptions {
   readonly userNote?: string;
   readonly resetFailed?: boolean;
   readonly concurrency?: number;
+  readonly originSessionId?: string;
+  readonly overrideBinding?: AgentBinding;
+  readonly agentLabel?: string;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly outputMode?: OutputMode;
+  readonly processControl?: OrcProcessControlPort;
+  readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
+  readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
+  readonly emitHandoff?: boolean;
+}
+
+export interface ApprovePlanAndContinueOptions {
+  readonly sessionRef: string;
+  readonly version?: number;
+  readonly userNote?: string;
   readonly originSessionId?: string;
   readonly overrideBinding?: AgentBinding;
   readonly agentLabel?: string;
@@ -1583,6 +1602,54 @@ export class WorkSessionRunner {
       void this.worktrees.autoCleanUntouchedWorktreeInfo(wt).catch(() => {});
     }
     return { session: ws, hadRunningJob };
+  }
+
+  /**
+   * Approves the active (or specified) plan on a WorkSession, clears its pending handoff,
+   * unlocks the `plan_approval` write gate, and immediately dispatches a background turn
+   * so implementation starts automatically without a manual second step.
+   */
+  approvePlanAndContinue(options: ApprovePlanAndContinueOptions): {
+    readonly session: WorkSession;
+    readonly plan: SessionPlan;
+    readonly handle: WorkSessionHandle;
+  } {
+    const approved = this.workSessions.approvePlan(options.sessionRef, options.version);
+    this.handoffs.dismissForSession(approved.session.id);
+
+    const note = options.userNote?.trim();
+    const displayInput = note
+      ? `批准方案 v${approved.plan.version} 并继续实施：${note}`
+      : `批准方案 v${approved.plan.version} 并继续实施`;
+    const promptLines: string[] = [
+      `用户已批准方案 v${approved.plan.version}（plan_approval 写门禁已解锁）。`,
+      '请直接按已批准方案开始实施并验证（必要时可用 `task_set_tree` / `task_assign_worker` / `task_run` 组织推进），完成后按交付收尾流程汇报。',
+    ];
+    if (note) {
+      promptLines.push('', `补充约束/说明：${note}`);
+    }
+
+    const handle = this.dispatchTurn({
+      sessionRef: approved.session.id,
+      input: promptLines.join('\n'),
+      displayInput,
+      ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
+      ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+      ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
+      ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+      ...(options.processControl ? { processControl: options.processControl } : {}),
+      ...(options.buildMcpBridge ? { buildMcpBridge: options.buildMcpBridge } : {}),
+      ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+      ...(options.emitHandoff !== undefined ? { emitHandoff: options.emitHandoff } : {}),
+    });
+
+    return {
+      session: handle.session,
+      plan: approved.plan,
+      handle,
+    };
   }
 
   cancelSession(sessionRef: string, reason?: string): WorkSession {

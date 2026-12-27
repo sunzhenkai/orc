@@ -551,7 +551,8 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       expect(handoff!.sessionPolicy?.phaseGate).toBe('plan_approval');
       const actions = resolveEffectiveQuickActions(handoff!);
       expect(actions.some((a) => a.kind === 'complete')).toBe(false);
-      expect(actions.find((a) => a.id === 'open')?.recommended).toBe(true);
+      expect(actions.find((a) => a.id === 'approve')?.kind).toBe('approve_plan');
+      expect(actions.find((a) => a.id === 'approve')?.recommended).toBe(true);
     } finally {
       await app.close();
     }

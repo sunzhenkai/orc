@@ -225,21 +225,34 @@ export function parsePresetLaunchArgs(rawArg: string): ParsedPresetLaunchArgs | 
 export function formatWorkSessionPresetBadge(
   policy?: Partial<WorkSessionPolicy>,
   status?: WorkSessionStatus,
-  ctx?: { readonly hasApprovedPlan?: boolean },
+  ctx?: {
+    readonly hasApprovedPlan?: boolean;
+    readonly hasPendingDraftPlan?: boolean;
+    readonly isShapeAlignmentPending?: boolean;
+  },
 ): string | undefined {
   const preset = policy?.preset;
   const gate = policy?.phaseGate;
+  const closed = status === 'done' || status === 'cancelled';
   if (!preset) {
-    if (gate === 'plan_approval' && !ctx?.hasApprovedPlan && status !== 'done') {
-      return t('task.preset.badge.epicReview');
+    if ((gate === 'plan_approval' || ctx?.hasPendingDraftPlan) && !ctx?.hasApprovedPlan && !closed) {
+      return ctx?.hasPendingDraftPlan && gate !== 'plan_approval'
+        ? t('task.preset.badge.planReview')
+        : t('task.preset.badge.epicReview');
     }
     if (gate === 'readonly_only') {
       return t('task.preset.badge.researchRo');
     }
     return policy?.style === 'orchestrator' ? 'orch' : undefined;
   }
-  if (preset === 'epic' && gate === 'plan_approval' && !ctx?.hasApprovedPlan && status !== 'done') {
+  if (preset === 'epic' && gate === 'plan_approval' && !ctx?.hasApprovedPlan && !closed) {
     return t('task.preset.badge.epicReview');
+  }
+  if (ctx?.hasPendingDraftPlan && !ctx?.hasApprovedPlan && !closed) {
+    return t('task.preset.badge.planReview');
+  }
+  if (preset === 'shape' && ctx?.isShapeAlignmentPending && !closed) {
+    return t('task.preset.badge.shapeAlign');
   }
   if (preset === 'research' && gate === 'readonly_only') {
     return t('task.preset.badge.researchRo');
@@ -298,15 +311,19 @@ export function buildWorkSessionPresetSystemDirective(
     case 'shape':
       if (ctx?.isFirstTurn) {
         return [
-          `## Work Session Preset: $shape (先对齐 · ${session.code})`,
-          '- Launched because **intent or solution is not yet clear**.',
-          '- Step 1 (alignment turn): Inspect existing code/context read-only and do **NOT** edit repository files yet. Deliver a concise alignment brief with 1–3 sentence understanding, key unknowns, and 2–3 numbered options (`- [1] (推荐) ...` / `- [2] ...`), defaulting to isolated worktree implementation.',
+          `## Work Session Preset: $shape (先对齐 · ${session.code} · 首轮只读护栏)`,
+          '- Launched because **intent, scope, or implementation approach needs alignment first**.',
+          '- **First-turn workspace writes/edits and mutating shell commands are mechanically locked** (read-only reconnaissance only; unlocks automatically as soon as the user confirms on Turn 2 — no `$policy gate=none` or heavy `$epic` 4-section plan required).',
+          '- Step 1 (alignment turn): Inspect existing code/context read-only and deliver a concise **structured alignment brief** covering:',
+          '  1. **意图理解**：1–2 句复述目标、范围与边界；',
+          '  2. **方案要点**：关键改动点、涉及文件/模块及主要取舍或待确认项（保持轻量，无需套用 `$epic` 四段重模板）；',
+          '  3. **确认选项**：2–3 个具体编号选项（`- [1] (推荐) ...` / `- [2] ...`），默认独立 worktree 实施。',
           '- End this alignment turn cleanly (`waiting`) so the user can confirm via `$do` or `Ctrl+N` Inbox.',
         ].join('\n');
       }
       return [
         `## Work Session Preset: $shape (${session.code} · 意图已对齐)`,
-        '- Proceed with implementation and verification according to the confirmed option, then close via the single-round **Delivery Wrap-up Protocol**.',
+        '- First-turn alignment guardrail is unlocked. Proceed with implementation and verification according to the confirmed option, then close via the single-round **Delivery Wrap-up Protocol**.',
       ].join('\n');
 
     case 'fix':
@@ -343,6 +360,13 @@ export function buildWorkSessionPresetSystemDirective(
         '- Read-only lock was explicitly lifted (`phaseGate=none`). Proceed according to the updated session policy.',
       ].join('\n');
   }
+}
+
+export function buildAcpShapeGuardrailUnlockedDirective(): string {
+  return [
+    '[Session Shape Guardrail Unlocked: first_turn_readonly -> unlocked]',
+    t('prompt.gate.unlocked'),
+  ].join('\n');
 }
 
 export function buildAcpTurnPhaseGateDirective(

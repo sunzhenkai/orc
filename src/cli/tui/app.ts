@@ -158,6 +158,7 @@ import {
   type SessionArchiveFilter,
   type SessionHandoffView,
   type SessionKind,
+  type SessionPlan,
   type SessionQuickAction,
   type SessionStyle,
   type SessionTask,
@@ -1407,6 +1408,27 @@ export class OrcTuiController {
     };
   }
 
+  private computeShapeAlignmentFlags(ws: WorkSession): {
+    readonly isShapeFirstTurn: boolean;
+    readonly isShapeAwaitingConfirm: boolean;
+  } {
+    if (ws.policy.preset !== 'shape' || ws.status === 'done' || ws.status === 'cancelled') {
+      return { isShapeFirstTurn: false, isShapeAwaitingConfirm: false };
+    }
+    const msgs = this.app.store.listMessages(ws.transcriptSessionId);
+    const assistantCount = msgs.filter(
+      (m) => m.role === 'assistant' && m.content.trim().length > 0,
+    ).length;
+    if (assistantCount === 0) {
+      return { isShapeFirstTurn: true, isShapeAwaitingConfirm: false };
+    }
+    const userCount = msgs.filter((m) => m.role === 'user').length;
+    return {
+      isShapeFirstTurn: false,
+      isShapeAwaitingConfirm: ws.status === 'waiting' && userCount <= 1,
+    };
+  }
+
   private buildMissionStripState(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
     options?: { readonly cachedOnly?: boolean },
@@ -1445,10 +1467,13 @@ export class OrcTuiController {
     this.activeWorkSession = ov.session;
     const latestCheckpoint = this.app.checkpoints.getLatest(ov.session.id);
     const liveMeta = liveByWorkSessionId.get(ov.session.id);
+    const shapeFlags = this.computeShapeAlignmentFlags(ov.session);
     return {
       session: ov.session,
       ...(ov.activePlan ? { plan: ov.activePlan } : {}),
       ...(latestCheckpoint ? { latestCheckpoint } : {}),
+      isShapeFirstTurn: shapeFlags.isShapeFirstTurn,
+      isShapeAwaitingConfirm: shapeFlags.isShapeAwaitingConfirm,
       tasks: ov.tasks,
       ...(this.attachedTask?.key ? { attachedTaskKey: this.attachedTask.key } : {}),
       runningSinceByTaskKey: this.runningSinceByTaskKey,
@@ -1751,6 +1776,15 @@ export class OrcTuiController {
       ).length;
       const hasWaitingApprovalTask = tasks.some((t) => t.status === 'waiting_approval');
       const latestCheckpoint = this.app.checkpoints.getLatest(session.id);
+      const plan =
+        session.activePlanVersion !== null
+          ? this.app.store.getSessionPlan(session.id, session.activePlanVersion)
+          : undefined;
+      const hasApprovedPlan = plan?.status === 'approved';
+      const hasPendingDraftPlan = plan?.status === 'draft';
+      const shapeFlags = this.computeShapeAlignmentFlags(session);
+      const isShapeAlignmentPending =
+        shapeFlags.isShapeFirstTurn || shapeFlags.isShapeAwaitingConfirm;
       return {
         session,
         completedTasks,
@@ -1758,6 +1792,9 @@ export class OrcTuiController {
         ...(taskTree.roots.length > 0 ? { taskTree: taskTree.roots } : {}),
         ...(latestCheckpoint ? { latestCheckpoint } : {}),
         ...(hasWaitingApprovalTask ? { hasWaitingApprovalTask: true } : {}),
+        ...(hasApprovedPlan ? { hasApprovedPlan: true } : {}),
+        ...(hasPendingDraftPlan ? { hasPendingDraftPlan: true } : {}),
+        ...(isShapeAlignmentPending ? { isShapeAlignmentPending: true } : {}),
         isActive: this.activeWorkSession?.id === session.id,
       };
     });
@@ -5007,6 +5044,26 @@ export class OrcTuiController {
         void this.digestHandoffsInMainSession('all');
         return;
 
+      case 'approve_plan': {
+        const overlay = this.activeInboxOverlay;
+        const res = this.approvePlanAndContinueInUi(action.sessionCode, {
+          ...(action.note ? { note: action.note } : {}),
+          source: 'inbox',
+        });
+        this.refreshOrCloseInboxOverlay();
+        if (this.activeInboxOverlay === overlay) {
+          overlay?.setFeedback(
+            res.ok
+              ? {
+                  level: 'ok',
+                  message: `已批准方案 v${res.plan.version} 并自动启动后台实施 → ${res.session.code}`,
+                }
+              : { level: 'err', message: res.error },
+          );
+        }
+        return;
+      }
+
       case 'complete_session': {
         const overlay = this.activeInboxOverlay;
         const res = this.completeSessionInUi(action.sessionCode, action.summary, { keepFocus: true });
@@ -5169,6 +5226,12 @@ export class OrcTuiController {
         });
         return;
       }
+      case 'approve_plan':
+        this.approvePlanAndContinueInUi(handoff.sessionCode, {
+          ...(options?.summaryOverride ? { note: options.summaryOverride } : {}),
+          source: 'do',
+        });
+        return;
       case 'complete':
         this.completeSessionInUi(handoff.sessionCode, options?.summaryOverride, { keepFocus: true });
         return;
@@ -5364,6 +5427,67 @@ export class OrcTuiController {
       `示例：$do ${pending[0]!.sessionCode} ${resolveEffectiveQuickActions(pending[0]!)[0]?.id ?? 'done'}，或直接输入 $do 打开快捷选择器。`,
     );
     this.refreshUi();
+  }
+
+  private approvePlanAndContinueInUi(
+    sessionRef: string,
+    options?: {
+      readonly version?: number;
+      readonly note?: string;
+      readonly noRun?: boolean;
+      readonly source?: 'inbox' | 'do' | 'reply';
+    },
+  ):
+    | { readonly ok: true; readonly session: WorkSession; readonly plan: SessionPlan }
+    | { readonly ok: false; readonly error: string } {
+    try {
+      const approved = this.app.workSessions.approvePlan(sessionRef, options?.version);
+      this.app.handoffs.dismissForSession(approved.session.id);
+      if (this.activeWorkSession?.id === approved.session.id) {
+        this.activeWorkSession = approved.session;
+      }
+
+      if (options?.noRun) {
+        this.recordSessionDispositionNotice(
+          approved.session,
+          'ok',
+          `Approved Plan v${approved.plan.version} for ${approved.session.code}`,
+          'plan_approval 门禁已解锁（--no-run：未自动续跑）。可手动执行 $split 或继续对话实施。',
+        );
+        this.refreshUi();
+        return { ok: true, session: approved.session, plan: approved.plan };
+      }
+
+      const note = options?.note?.trim();
+      const displayInput = note
+        ? `批准方案 v${approved.plan.version} 并继续实施：${note}`
+        : `批准方案 v${approved.plan.version} 并继续实施`;
+      const promptLines: string[] = [
+        `用户已批准方案 v${approved.plan.version}（plan_approval 写门禁已解锁）。`,
+        '请直接按已批准方案开始实施并验证（必要时可用 `task_set_tree` / `task_assign_worker` / `task_run` 组织推进），完成后按交付收尾流程汇报。',
+      ];
+      if (note) {
+        promptLines.push('', `补充约束/说明：${note}`);
+      }
+
+      void this.dispatchWorkSessionInBackground(promptLines.join('\n'), {
+        sessionRef: approved.session.id,
+        displayInput,
+        autoCreated: false,
+        disposition: {
+          actionId: 'approve',
+          actionLabel: `批准方案 v${approved.plan.version} 并执行`,
+          source: options?.source ?? 'do',
+        },
+      });
+      this.refreshUi();
+      return { ok: true, session: approved.session, plan: approved.plan };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.feed.addNotice('err', message);
+      this.refreshUi();
+      return { ok: false, error: message };
+    }
   }
 
   private completeSessionInUi(
@@ -5659,8 +5783,10 @@ export class OrcTuiController {
       liveSession.id,
       liveSession.activePlanVersion ?? undefined,
     );
+    const shapeFlags = this.computeShapeAlignmentFlags(liveSession);
     return isWorkSessionWorkspaceWriteGated(liveSession, {
       hasApprovedPlan: plan?.status === 'approved',
+      isShapeFirstTurn: shapeFlags.isShapeFirstTurn,
     });
   }
 
@@ -8402,18 +8528,7 @@ export class OrcTuiController {
       (action) => {
         this.closeOverlay();
         if (action === 'approve' && this.activeWorkSession) {
-          try {
-            const res = this.app.workSessions.approvePlan(this.activeWorkSession.id);
-            this.activeWorkSession = res.session;
-            this.feed.addNotice(
-              'ok',
-              `Approved Plan v${res.plan.version} for ${this.activeWorkSession.code}`,
-              'Next: run $split to decompose into heterogeneous session tasks.',
-            );
-          } catch (err) {
-            this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
-          }
-          this.refreshUi();
+          this.approvePlanAndContinueInUi(this.activeWorkSession.id, { source: 'reply' });
         } else if (action === 'revise') {
           this.composer.editor.setText('$revise ');
           this.tui.requestRender();
@@ -12415,14 +12530,13 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
-          const res = this.app.workSessions.approvePlan(this.activeWorkSession.id);
-          this.activeWorkSession = res.session;
-          this.feed.addNotice(
-            'ok',
-            `Approved Plan v${res.plan.version} for ${this.activeWorkSession.code}`,
-            'Next: run $split to decompose into DAG tasks.',
-          );
-          this.refreshUi();
+          const noRun = /(?:^|\s)--no-run(?:\s|$)/u.test(rest);
+          const note = rest.replace(/(?:^|\s)--no-run(?=\s|$)/gu, ' ').trim();
+          this.approvePlanAndContinueInUi(this.activeWorkSession.id, {
+            ...(note ? { note } : {}),
+            ...(noRun ? { noRun: true } : {}),
+            source: 'reply',
+          });
           return;
         }
 

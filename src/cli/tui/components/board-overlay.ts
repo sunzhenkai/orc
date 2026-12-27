@@ -33,6 +33,9 @@ export interface BoardSessionRow {
   readonly taskTree?: readonly SessionTaskTreeNode[];
   readonly latestCheckpoint?: SessionCheckpoint;
   readonly hasWaitingApprovalTask?: boolean;
+  readonly hasApprovedPlan?: boolean;
+  readonly hasPendingDraftPlan?: boolean;
+  readonly isShapeAlignmentPending?: boolean;
   readonly isActive: boolean;
 }
 

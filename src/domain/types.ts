@@ -63,6 +63,7 @@ export {
   parseWorkSessionStatusStrict,
   parseWorkSessionVerificationModeStrict,
   resolveEffectivePhaseGate,
+  resolveWorkSessionConfirmationStage,
   resolveWorkSessionPolicy,
   SESSION_STYLES,
   VALID_WORK_SESSION_TRANSITIONS,
@@ -73,6 +74,8 @@ export {
   type DynamicStageNode,
   type EmptyOrInterruptedTurnInput,
   type SessionStyle,
+  type WorkSessionConfirmationStage,
+  type WorkSessionGateContext,
   type WorkSessionPhaseGate,
   type WorkSessionPolicy,
   type WorkSessionPolicyPatch,
@@ -85,6 +88,7 @@ export {
   type WorkSessionVerificationMode,
 } from './work-session-state-machine.js';
 export {
+  buildAcpShapeGuardrailUnlockedDirective,
   buildAcpTurnPhaseGateDirective,
   buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
@@ -701,6 +705,7 @@ export type SessionHandoffDeliveryState = (typeof SESSION_HANDOFF_DELIVERY_STATE
 
 export const SESSION_QUICK_ACTION_KINDS = [
   'reply',
+  'approve_plan',
   'complete',
   'archive',
   'resume',
@@ -748,6 +753,10 @@ export interface SessionHandoffView extends SessionHandoff {
   readonly sessionTitle: string;
   readonly currentSessionStatus: WorkSessionStatus;
   readonly sessionPolicy?: WorkSessionPolicy;
+  readonly activePlanVersion?: number;
+  readonly activePlanStatus?: SessionPlanStatus;
+  readonly userTurnCount?: number;
+  readonly assistantTurnCount?: number;
 }
 
 export const WRAPUP_FOLLOWUP_CATEGORIES = ['gap', 'followup', 'debt', 'risk'] as const;

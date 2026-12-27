@@ -404,8 +404,8 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       expect(captured[0]!.gatedBefore).toBe(false);
       expect(captured[0]!.req.systemPrompt).toContain('Work Session Preset: $ship');
 
-      // 2. $shape starts in active without mechanical write gate, produces awaiting_action handoff with [1]/[2] choices,
-      // and flows directly into implementation on Turn 2 when user confirms option 1 without $policy gate=none ceremony
+      // 2. $shape starts in active WITH first-turn read-only alignment guardrail, produces awaiting_action handoff with [1]/[2] choices,
+      // and unlocks automatically on Turn 2 when user confirms option 1 without $policy gate=none ceremony
       const shapeHandle = app.workSessionRunner.dispatchTurn({
         preset: 'shape',
         title: '实现灰度开关',
@@ -417,7 +417,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       expect(shapeHandle.session.policy.phaseGate).toBe('none');
       const shapeAfterT1 = await shapeHandle.promise;
       expect(shapeAfterT1.session.status).toBe('waiting');
-      expect(captured[1]!.gatedBefore).toBe(false);
+      expect(captured[1]!.gatedBefore).toBe(true);
       expect(captured[1]!.req.systemPrompt).toContain('Work Session Preset: $shape');
 
       const shapeHandoff = app.handoffs.getLatestForSession(shapeAfterT1.session.id);
@@ -672,13 +672,14 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       expect(shapeSession!.status).toBe('waiting');
       expect(shapeSession!.policy.phaseGate).toBe('none');
 
-      // Focus shapeSession and verify MissionStrip & TaskSidebar render compact preset badge without $policy gate=none ceremony
+      // Focus shapeSession and verify MissionStrip & TaskSidebar render intent-alignment badge without $policy gate=none ceremony
       await handleSlash(`$session use ${shapeSession!.code}`);
       const shapeStripText = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
-      expect(shapeStripText).toContain('[shape]');
+      expect(shapeStripText).toContain(`[${t('task.preset.badge.shapeAlign')}]`);
+      expect(shapeStripText).toContain('align');
       expect(shapeStripText).not.toContain('$policy gate=none');
       const shapeSidebarText = stripAnsi(ctrl.taskSidebar.render(34).join('\n'));
-      expect(shapeSidebarText).toContain('shape');
+      expect(shapeSidebarText).toContain(t('task.preset.badge.shapeAlign'));
 
       // $bg --preset fix and $session new --preset epic
       await handleSlash('$bg --preset fix 排查内存泄漏');

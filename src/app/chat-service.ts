@@ -13,6 +13,7 @@ import {
   type OutputMode,
 } from '../domain/output-mode.js';
 import {
+  buildAcpShapeGuardrailUnlockedDirective,
   buildAcpTurnPhaseGateDirective,
   DEFAULT_UI_PREFERENCES,
   isWorkSessionWorkspaceWriteGated,
@@ -127,6 +128,7 @@ export function storedMessagesToHistory(messages: readonly StoredMessage[]): Har
 export class ChatService {
   private readonly lastAppliedOutputModeBySession = new Map<string, OutputMode>();
   private readonly lastAppliedPhaseGateBySession = new Map<string, WorkSessionPhaseGate>();
+  private readonly lastAppliedShapeFirstTurnBySession = new Map<string, boolean>();
 
   constructor(
     private readonly store: SqliteStore,
@@ -420,6 +422,15 @@ export class ChatService {
       (priorMessages.length > 0 || Boolean(session.acpSessionId));
     const previousAcpOutputMode = this.lastAppliedOutputModeBySession.get(session.id);
 
+    const isShapeFirstTurnActive = (wsId: string): boolean => {
+      const liveWs = this.store.getWorkSessionById(wsId);
+      if (!liveWs || liveWs.policy.preset !== 'shape') return false;
+      if (liveWs.status === 'done' || liveWs.status === 'cancelled') return false;
+      return !this.store
+        .listMessages(liveWs.transcriptSessionId)
+        .some((m) => m.role === 'assistant' && m.content.trim().length > 0);
+    };
+
     const resolveLivePhaseGate = (): WorkSessionPhaseGate => {
       if (!resolvedWorkSessionId) return 'none';
       const liveWs = this.store.getWorkSessionById(resolvedWorkSessionId);
@@ -439,6 +450,7 @@ export class ChatService {
             );
             return isWorkSessionWorkspaceWriteGated(liveWs, {
               hasApprovedPlan: plan?.status === 'approved',
+              isShapeFirstTurn: isShapeFirstTurnActive(liveWs.id),
             });
           }
         : undefined;
@@ -446,9 +458,17 @@ export class ChatService {
     const effectiveDangerGuard = options.dangerGuard ?? this.resolveDangerGuard();
     const currentPhaseGate = resolveLivePhaseGate();
     const previousAcpPhaseGate = this.lastAppliedPhaseGateBySession.get(session.id);
+    const currentShapeFirstTurn =
+      effectiveAgentMode === 'work_session' && resolvedWorkSessionId
+        ? isShapeFirstTurnActive(resolvedWorkSessionId)
+        : false;
+    const previousAcpShapeFirstTurn = this.lastAppliedShapeFirstTurnBySession.get(session.id);
     const acpPhaseGateDirective =
       isContinuingAcpSession && effectiveAgentMode === 'work_session'
-        ? buildAcpTurnPhaseGateDirective(currentPhaseGate, previousAcpPhaseGate)
+        ? buildAcpTurnPhaseGateDirective(currentPhaseGate, previousAcpPhaseGate) ??
+          (previousAcpShapeFirstTurn && !currentShapeFirstTurn
+            ? buildAcpShapeGuardrailUnlockedDirective()
+            : undefined)
         : undefined;
 
     let effectiveModelInput = isContinuingAcpSession
@@ -597,6 +617,9 @@ export class ChatService {
       if (resolved.binding.harnessKind === 'acp') {
         this.lastAppliedOutputModeBySession.set(session.id, effectiveOutputMode);
         this.lastAppliedPhaseGateBySession.set(session.id, resolveLivePhaseGate());
+        if (effectiveAgentMode === 'work_session') {
+          this.lastAppliedShapeFirstTurnBySession.set(session.id, currentShapeFirstTurn);
+        }
         if (resolved.binding.acpAgentId && response.acpModels) {
           this.agents.recordLiveAcpModels(resolved.binding.acpAgentId, response.acpModels);
         }

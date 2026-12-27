@@ -805,7 +805,15 @@ export class TaskSidebarComponent implements Component, Focusable {
               ? ` ${palette.bold(palette.stuck('✦'))}`
               : ` ${palette.bold(palette.task('✦'))}`
             : '';
-          const presetLabel = formatWorkSessionPresetBadge(ws.policy, ws.status);
+          const presetLabel = formatWorkSessionPresetBadge(ws.policy, ws.status, {
+            ...(row.hasApprovedPlan !== undefined ? { hasApprovedPlan: row.hasApprovedPlan } : {}),
+            ...(row.hasPendingDraftPlan !== undefined
+              ? { hasPendingDraftPlan: row.hasPendingDraftPlan }
+              : {}),
+            ...(row.isShapeAlignmentPending !== undefined
+              ? { isShapeAlignmentPending: row.isShapeAlignmentPending }
+              : {}),
+          });
           const taskProgressBadge =
             row.totalTasks > 0
               ? `${drow.isCollapsed ? '▸' : ''}${row.completedTasks}/${row.totalTasks}`

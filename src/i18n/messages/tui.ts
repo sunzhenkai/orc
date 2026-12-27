@@ -97,11 +97,15 @@ export const TUI_EN = {
   'tui.mission.blockedWithReason': 'Blocked: {reason}',
   'tui.mission.blockedHint': 'Task blocked · resolve blocker then $task status running',
   'tui.mission.gateIntentConfirm':
-    'Intent & plan alignment pending · reply directly to confirm & proceed · Ctrl+X main',
+    'Intent & plan alignment pending · reply or use $do / Ctrl+N to confirm & proceed · Ctrl+X main',
+  'tui.mission.gateShapeFirstTurn':
+    'Aligning intent & approach (Turn 1 read-only guard active) · edits unlock automatically after confirmation',
   'tui.mission.gateReadonly':
     'Read-only research (workspace readonly) · $complete when done · $policy gate=none to edit',
   'tui.mission.gatePlanApproval':
     'Exploring for plan (workspace locked until approved) · Ctrl+P to approve 4-section plan',
+  'tui.mission.reviewPlanHint':
+    'Plan awaiting approval · Ctrl+P review · $approve approve & run · Ctrl+N inbox quick approve',
   'tui.mission.verifyingHint':
     'Turn finished · awaiting disposition · reply to continue · $task complete · $digest · Ctrl+X main',
   'tui.mission.completedWithSummary': 'Completed · {summary} · Ctrl+X main',
@@ -109,7 +113,6 @@ export const TUI_EN = {
   'tui.mission.checkpointHint': 'Checkpoint v{version} ({stage}): {nextAction}',
   'tui.mission.formalPlanRequired':
     'Formal plan required · ask Orchestrator or run $plan · $task policy to adjust',
-  'tui.mission.reviewPlanHint': 'Ctrl+P review plan · $revise · $approve',
   'tui.mission.dagSplitHint': 'DAG mode · ask Orchestrator to split & assign, or run $split',
   'tui.mission.subtaskFailedHint': 'Next: $retry <key> · $attach <key> · Ctrl+B workers',
   'tui.mission.subtaskAllDoneHint': 'All subtasks done · $task exit to clear focus',
@@ -577,18 +580,21 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.mission.blockedWithReason': '已阻塞：{reason}',
   'tui.mission.blockedHint': '任务已阻塞 · 解除阻塞后执行 $task status running',
   'tui.mission.gateIntentConfirm':
-    '意图与方案待对齐 · 直接回复拍板后继续实施 · Ctrl+X 回主会话',
+    '待确认意图 · 直接回复确认（或 $do / Ctrl+N 选选项）后自动解锁实施 · Ctrl+X 回主会话',
+  'tui.mission.gateShapeFirstTurn':
+    '首轮对齐中（只读护栏已锁定写操作）· 确认方案后自动解锁实施',
   'tui.mission.gateReadonly':
     '只读调研中（工作区只读）· 完成后可 $complete · $policy gate=none 可转实施',
   'tui.mission.gatePlanApproval':
     '方案探查中（审批前工作区已锁定）· 等待 4 段方案就绪后 Ctrl+P 审批',
+  'tui.mission.reviewPlanHint':
+    '待审方案 · Ctrl+P 审阅 · $revise 修订 · $approve 批准并自动执行（或 Ctrl+N / $do 一键批准）',
   'tui.mission.verifyingHint':
     '本轮结束·待处置 · 直接追问 · $task complete 完结 · $digest 交主会话 · Ctrl+X 回主会话',
   'tui.mission.completedWithSummary': '已完成 · {summary} · Ctrl+X 回主会话',
   'tui.mission.completedHint': '任务已完成 · Ctrl+X 回主会话',
   'tui.mission.checkpointHint': '断点 v{version} ({stage})：{nextAction}',
   'tui.mission.formalPlanRequired': '需先产出正式方案 · 请让编排者规划或执行 $plan · $task policy 可调整',
-  'tui.mission.reviewPlanHint': 'Ctrl+P 审阅方案 · $revise 修订 · $approve 批准',
   'tui.mission.dagSplitHint': 'DAG 模式 · 请让编排者拆分子任务并分配，或执行 $split',
   'tui.mission.subtaskFailedHint': '下一步：$retry <key> · $attach <key> · Ctrl+B 查看 Workers',
   'tui.mission.subtaskAllDoneHint': '全部子任务已完成 · $task exit 退出聚焦',

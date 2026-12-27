@@ -3,6 +3,7 @@ export const TASKS_EN = {
   'task.preset.badge.shapeAlign': 'shape·align',
   'task.preset.badge.sageAlign': 'sage·align',
   'task.preset.badge.sageReview': 'sage·review',
+  'task.preset.badge.planReview': 'plan·review',
   'task.preset.badge.epicReview': 'epic·review',
   'task.preset.badge.researchRo': 'research·ro',
   'task.preset.desc.ship':
@@ -50,6 +51,7 @@ export const TASKS_ZH: Record<TasksMessageKey, string> = {
   'task.preset.badge.shapeAlign': 'shape·待对齐',
   'task.preset.badge.sageAlign': '智者·待对齐',
   'task.preset.badge.sageReview': '智者·待审',
+  'task.preset.badge.planReview': '待审方案',
   'task.preset.badge.epicReview': 'epic·待审',
   'task.preset.badge.researchRo': 'research·只读',
   'task.preset.desc.ship': '快交付（明确轻量任务）：跳过繁琐仪式，直接实施、最小验证并收口',

@@ -241,6 +241,17 @@ export function normalizeStoredWorkSessionPolicy(raw: unknown): WorkSessionPolic
   };
 }
 
+export type WorkSessionConfirmationStage = 'none' | 'intent_align' | 'plan_approval';
+
+export interface WorkSessionGateContext {
+  readonly hasApprovedPlan?: boolean;
+  readonly hasPendingDraftPlan?: boolean;
+  /** True while `$shape` is still in its Turn 1 alignment phase (mechanical first-turn readonly guardrail). */
+  readonly isShapeFirstTurn?: boolean;
+  /** True while `$shape` has completed Turn 1 alignment and is awaiting user confirmation before Turn 2. */
+  readonly isShapeAwaitingConfirm?: boolean;
+}
+
 export function resolveEffectivePhaseGate(
   session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
   ctx?: { readonly hasApprovedPlan?: boolean },
@@ -254,11 +265,39 @@ export function resolveEffectivePhaseGate(
   return 'plan_approval';
 }
 
+export function resolveWorkSessionConfirmationStage(
+  session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
+  ctx?: WorkSessionGateContext,
+): WorkSessionConfirmationStage {
+  if (isClosedWorkSessionStatus(session.status)) return 'none';
+  if (session.policy.phaseGate === 'plan_approval' && !ctx?.hasApprovedPlan) {
+    return 'plan_approval';
+  }
+  if (ctx?.hasPendingDraftPlan && !ctx?.hasApprovedPlan) {
+    return 'plan_approval';
+  }
+  if (
+    session.policy.preset === 'shape' &&
+    (ctx?.isShapeFirstTurn || ctx?.isShapeAwaitingConfirm)
+  ) {
+    return 'intent_align';
+  }
+  return 'none';
+}
+
 export function isWorkSessionWorkspaceWriteGated(
   session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
-  ctx?: { readonly hasApprovedPlan?: boolean },
+  ctx?: WorkSessionGateContext,
 ): boolean {
-  return resolveEffectivePhaseGate(session, ctx) !== 'none';
+  if (resolveEffectivePhaseGate(session, ctx) !== 'none') return true;
+  if (
+    session.policy.preset === 'shape' &&
+    Boolean(ctx?.isShapeFirstTurn) &&
+    !isClosedWorkSessionStatus(session.status)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function formatWorkSessionPolicyCompact(policy: WorkSessionPolicy): string {
@@ -351,13 +390,21 @@ export interface DynamicStageNode {
 
 export function buildDynamicStageRail(
   session: { readonly status: WorkSessionStatus; readonly policy: WorkSessionPolicy },
-  ctx?: { readonly hasApprovedPlan?: boolean; readonly isLiveRunning?: boolean },
+  ctx?: WorkSessionGateContext & { readonly isLiveRunning?: boolean },
 ): DynamicStageNode[] {
-  const needsPlanGate = session.policy.phaseGate === 'plan_approval';
+  const needsPlanGate =
+    session.policy.phaseGate === 'plan_approval' ||
+    Boolean(ctx?.hasPendingDraftPlan && !ctx?.hasApprovedPlan);
   const approved = Boolean(ctx?.hasApprovedPlan);
+  const hasShapeContext =
+    session.policy.preset === 'shape' &&
+    (ctx?.isShapeFirstTurn !== undefined || ctx?.isShapeAwaitingConfirm !== undefined);
+  const needsAlignStage = !needsPlanGate && hasShapeContext;
+  const shapeAlignPending = Boolean(ctx?.isShapeFirstTurn || ctx?.isShapeAwaitingConfirm);
 
   const stages: Array<{ id: string; label: string }> = [
     ...(needsPlanGate ? [{ id: 'plan', label: 'plan' }] : []),
+    ...(needsAlignStage ? [{ id: 'align', label: 'align' }] : []),
     { id: 'active', label: 'active' },
     { id: 'waiting', label: 'review' },
     { id: 'done', label: 'done' },
@@ -366,6 +413,7 @@ export function buildDynamicStageRail(
   const activeIdx = (() => {
     if (session.status === 'done') return stages.length - 1;
     if (needsPlanGate && !approved) return 0;
+    if (needsAlignStage && shapeAlignPending) return 0;
     if (session.status === 'waiting') {
       return stages.findIndex((s) => s.id === 'waiting');
     }

@@ -14,6 +14,7 @@ import {
   type SessionHandoffOutcome,
   type SessionHandoffSummarySource,
   type SessionHandoffView,
+  type SessionPlanStatus,
   type SessionQuickAction,
   type SessionTask,
   type WorkSession,
@@ -556,6 +557,44 @@ function mergeGitDeliveryQuickActions(
 }
 
 /**
+ * Returns true when a handoff represents a WorkSession with a draft plan awaiting approval
+ * (eligible for direct one-click plan approval & auto-continue).
+ */
+export function isHandoffDraftPlanPending(handoff: SessionHandoffView): boolean {
+  return (
+    handoff.currentSessionStatus === 'waiting' &&
+    handoff.activePlanStatus === 'draft'
+  );
+}
+
+/**
+ * Returns true when a handoff is in the plan-approval stage (either a draft plan is ready
+ * to approve, or `$epic` / `plan_approval` gate is still awaiting plan creation/approval).
+ */
+export function isHandoffPlanApprovalPending(handoff: SessionHandoffView): boolean {
+  if (handoff.currentSessionStatus !== 'waiting') return false;
+  if (handoff.activePlanStatus === 'draft') return true;
+  return (
+    handoff.sessionPolicy?.phaseGate === 'plan_approval' &&
+    handoff.activePlanStatus !== 'approved'
+  );
+}
+
+/**
+ * Returns true when a handoff is a `$shape` session waiting for user confirmation right after
+ * its Turn 1 alignment brief (distinct from `待审方案` and post-implementation review).
+ */
+export function isHandoffShapeAwaitingConfirm(handoff: SessionHandoffView): boolean {
+  if (handoff.currentSessionStatus !== 'waiting') return false;
+  if (isHandoffPlanApprovalPending(handoff)) return false;
+  if (handoff.sessionPolicy?.preset !== 'shape') return false;
+  if (handoff.userTurnCount === undefined || handoff.assistantTurnCount === undefined) {
+    return false;
+  }
+  return handoff.userTurnCount <= 1 && handoff.assistantTurnCount >= 1;
+}
+
+/**
  * Builds the unified, state-adaptive quick disposition list shared by Main Session `$do`,
  * auto-summary digest packets, and `Ctrl+N` Task Inbox.
  */
@@ -563,6 +602,9 @@ export function buildQuickActionsForHandoff(args: {
   readonly workSessionStatus: WorkSessionStatus;
   readonly outcome: SessionHandoffOutcome;
   readonly phaseGate?: WorkSessionPhaseGate;
+  readonly hasPendingDraftPlan?: boolean;
+  readonly hasApprovedPlan?: boolean;
+  readonly isShapeAwaitingConfirm?: boolean;
   readonly contextualReplies?: readonly SessionQuickAction[];
   readonly includeDonePostCompletionActions?: boolean;
 }): SessionQuickAction[] {
@@ -696,12 +738,30 @@ export function buildQuickActionsForHandoff(args: {
   }
 
   const hasRecReply = contextual.some((r) => r.recommended);
+  const canDirectApprovePlan =
+    args.workSessionStatus === 'waiting' &&
+    Boolean(args.hasPendingDraftPlan) &&
+    !args.hasApprovedPlan;
   const isPlanApprovalPending =
-    args.workSessionStatus === 'waiting' && args.phaseGate === 'plan_approval';
+    canDirectApprovePlan ||
+    (args.workSessionStatus === 'waiting' &&
+      args.phaseGate === 'plan_approval' &&
+      !args.hasApprovedPlan);
   const omitCompleteAction =
     !canTransitionWorkSession(args.workSessionStatus, 'done') || isPlanApprovalPending;
 
   return [
+    ...(canDirectApprovePlan
+      ? [
+          {
+            id: 'approve',
+            label: '批准方案并执行',
+            kind: 'approve_plan' as const,
+            description: '批准当前方案、解锁写权限并自动派发后台继续实施',
+            recommended: true,
+          },
+        ]
+      : []),
     ...contextual,
     ...(!omitCompleteAction
       ? [
@@ -710,7 +770,9 @@ export function buildQuickActionsForHandoff(args: {
             label: '验收完成',
             kind: 'complete' as const,
             description: '确认验收并将工作会话标为 done',
-            ...(!hasRecReply && contextual.length === 0 ? { recommended: true } : {}),
+            ...(!hasRecReply && contextual.length === 0 && !args.isShapeAwaitingConfirm
+              ? { recommended: true }
+              : {}),
           },
         ]
       : []),
@@ -718,10 +780,12 @@ export function buildQuickActionsForHandoff(args: {
       id: 'open',
       label: '进会话',
       kind: 'inspect',
-      description: isPlanApprovalPending
-        ? '切入工作会话审批 4 段方案（Ctrl+P / $approve）'
-        : '切入工作会话查看全貌',
-      ...(!hasRecReply && contextual.length === 0 && isPlanApprovalPending
+      description: canDirectApprovePlan
+        ? '切入工作会话查看或修订方案（Ctrl+P / $revise）'
+        : isPlanApprovalPending
+          ? '切入工作会话审批 4 段方案（Ctrl+P / $approve）'
+          : '切入工作会话查看全貌',
+      ...(!canDirectApprovePlan && !hasRecReply && contextual.length === 0 && isPlanApprovalPending
         ? { recommended: true }
         : {}),
     },
@@ -767,6 +831,21 @@ export function resolveEffectiveQuickActions(
     return extractReplyQuickActionsFromText(handoff.summaryMarkdown);
   };
 
+  const hasPendingDraftPlan = isHandoffDraftPlanPending(handoff);
+  const hasApprovedPlan = handoff.activePlanStatus === 'approved';
+  const isShapeAwaitingConfirm = isHandoffShapeAwaitingConfirm(handoff);
+  const buildLiveActions = (replies: readonly SessionQuickAction[]): SessionQuickAction[] =>
+    buildQuickActionsForHandoff({
+      workSessionStatus: handoff.currentSessionStatus,
+      outcome: handoff.outcome,
+      ...(handoff.sessionPolicy?.phaseGate ? { phaseGate: handoff.sessionPolicy.phaseGate } : {}),
+      hasPendingDraftPlan,
+      hasApprovedPlan,
+      isShapeAwaitingConfirm,
+      contextualReplies: replies,
+      includeDonePostCompletionActions: includeDonePost,
+    });
+
   if (handoff.quickActions && handoff.quickActions.length > 0) {
     const existingReplies = handoff.quickActions.filter((a) => a.kind === 'reply');
     const filteredReplies = sanitizeContextualReplyActions(
@@ -783,79 +862,36 @@ export function resolveEffectiveQuickActions(
     if (filteredReplies.length === 0 && isDone) {
       const recoveredReplies = recoverFromSummary(true);
       if (recoveredReplies.length > 0) {
-        return buildQuickActionsForHandoff({
-          workSessionStatus: handoff.currentSessionStatus,
-          outcome: handoff.outcome,
-          ...(handoff.sessionPolicy?.phaseGate
-            ? { phaseGate: handoff.sessionPolicy.phaseGate }
-            : {}),
-          contextualReplies: recoveredReplies,
-          includeDonePostCompletionActions: includeDonePost,
-        });
+        return buildLiveActions(recoveredReplies);
       }
     }
     const hasPostActions = handoff.quickActions.some(
       (a) => a.kind === 'wrap' || a.kind === 'memory' || a.kind === 'better',
     );
     if (isDone && hasPostActions !== includeDonePost) {
-      return buildQuickActionsForHandoff({
-        workSessionStatus: handoff.currentSessionStatus,
-        outcome: handoff.outcome,
-        ...(handoff.sessionPolicy?.phaseGate
-          ? { phaseGate: handoff.sessionPolicy.phaseGate }
-          : {}),
-        contextualReplies: filteredReplies,
-        includeDonePostCompletionActions: includeDonePost,
-      });
+      return buildLiveActions(filteredReplies);
     }
     const hasArchiveAction = handoff.quickActions.some((a) => a.kind === 'archive');
     if (isEndedHandoffState(handoff) && !hasArchiveAction) {
-      return buildQuickActionsForHandoff({
-        workSessionStatus: handoff.currentSessionStatus,
-        outcome: handoff.outcome,
-        ...(handoff.sessionPolicy?.phaseGate
-          ? { phaseGate: handoff.sessionPolicy.phaseGate }
-          : {}),
-        contextualReplies: filteredReplies,
-        includeDonePostCompletionActions: includeDonePost,
-      });
+      return buildLiveActions(filteredReplies);
+    }
+    const hasApproveAction = handoff.quickActions.some((a) => a.kind === 'approve_plan');
+    if (hasPendingDraftPlan !== hasApproveAction) {
+      return buildLiveActions(filteredReplies);
     }
     const disallowComplete =
       !canTransitionWorkSession(handoff.currentSessionStatus, 'done') ||
-      (handoff.currentSessionStatus === 'waiting' &&
-        handoff.sessionPolicy?.phaseGate === 'plan_approval');
+      isHandoffPlanApprovalPending(handoff);
     if (disallowComplete && handoff.quickActions.some((a) => a.kind === 'complete')) {
-      return buildQuickActionsForHandoff({
-        workSessionStatus: handoff.currentSessionStatus,
-        outcome: handoff.outcome,
-        ...(handoff.sessionPolicy?.phaseGate
-          ? { phaseGate: handoff.sessionPolicy.phaseGate }
-          : {}),
-        contextualReplies: filteredReplies,
-        includeDonePostCompletionActions: includeDonePost,
-      });
+      return buildLiveActions(filteredReplies);
     }
     if (repliesChanged) {
-      return buildQuickActionsForHandoff({
-        workSessionStatus: handoff.currentSessionStatus,
-        outcome: handoff.outcome,
-        ...(handoff.sessionPolicy?.phaseGate
-          ? { phaseGate: handoff.sessionPolicy.phaseGate }
-          : {}),
-        contextualReplies: filteredReplies,
-        includeDonePostCompletionActions: includeDonePost,
-      });
+      return buildLiveActions(filteredReplies);
     }
     return handoff.quickActions;
   }
 
-  return buildQuickActionsForHandoff({
-    workSessionStatus: handoff.currentSessionStatus,
-    outcome: handoff.outcome,
-    ...(handoff.sessionPolicy?.phaseGate ? { phaseGate: handoff.sessionPolicy.phaseGate } : {}),
-    contextualReplies: recoverFromSummary(false),
-    includeDonePostCompletionActions: includeDonePost,
-  });
+  return buildLiveActions(recoverFromSummary(false));
 }
 
 export function resolveQuickActionToken(
@@ -868,6 +904,9 @@ export function resolveQuickActionToken(
   const exact = actions.find((a) => a.id.toLowerCase() === tok);
   if (exact) return exact;
   if (options?.allowAliases === false) return undefined;
+  if (tok === 'approve' || tok === 'p' || tok === '批准') {
+    return actions.find((a) => a.kind === 'approve_plan');
+  }
   if (tok === 'complete' || tok === 'd') return actions.find((a) => a.kind === 'complete');
   if (tok === 'archive' || tok === 'a') return actions.find((a) => a.kind === 'archive');
   if (tok === 'resume' || tok === 'r') return actions.find((a) => a.kind === 'resume');
@@ -1343,7 +1382,14 @@ export function isGenericFollowUpBoilerplate(text?: string): boolean {
   return GENERIC_FOLLOWUP_BOILERPLATE_RE.test(trimmed);
 }
 
-function defaultFollowUpHint(session: WorkSession, outcome: SessionHandoffOutcome): string {
+function defaultFollowUpHint(
+  session: WorkSession,
+  outcome: SessionHandoffOutcome,
+  ctx?: {
+    readonly activePlanStatus?: SessionPlanStatus;
+    readonly isShapeAwaitingConfirm?: boolean;
+  },
+): string {
   if (outcome === 'failed') {
     return '执行失败：可在主会话用 $do 重试续跑，或按 Ctrl+N 直接对话/查看会话上下文。';
   }
@@ -1353,8 +1399,18 @@ function defaultFollowUpHint(session: WorkSession, outcome: SessionHandoffOutcom
   if (outcome === 'done') {
     return '会话已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。';
   }
-  if (session.status === 'waiting' && session.policy.phaseGate === 'plan_approval') {
+  if (session.status === 'waiting' && ctx?.activePlanStatus === 'draft') {
+    return '方案待审（审批前工作区已锁定）：可在主会话用 $do approve（或 Ctrl+N 按 p）一键批准并自动开始实施，也可切入会话 Ctrl+P 审阅/修订。';
+  }
+  if (
+    session.status === 'waiting' &&
+    session.policy.phaseGate === 'plan_approval' &&
+    ctx?.activePlanStatus !== 'approved'
+  ) {
     return '方案待审批（审批前工作区已锁定）：可在主会话用 $do 进会话审批，或按 Ctrl+N 补充约束。';
+  }
+  if (session.status === 'waiting' && ctx?.isShapeAwaitingConfirm) {
+    return '意图与方案待对齐（首轮只读护栏）：可在主会话用 $do 选编号选项（如 $do 1）或按 Ctrl+N 直接回复确认，确认后将自动解锁写权限并开始实施。';
   }
   return '本轮对话已结束（等待确认或继续）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。';
 }
@@ -1363,6 +1419,10 @@ export function formatOutcomeLabel(
   outcome: SessionHandoffOutcome,
   sessionStatus: WorkSessionStatus,
   policy?: Partial<WorkSessionPolicy>,
+  ctx?: {
+    readonly activePlanStatus?: SessionPlanStatus;
+    readonly isShapeAwaitingConfirm?: boolean;
+  },
 ): string {
   switch (outcome) {
     case 'done':
@@ -1372,8 +1432,18 @@ export function formatOutcomeLabel(
     case 'blocked':
       return t('task.outcome.blocked');
     default:
-      if (sessionStatus === 'waiting' && policy?.phaseGate === 'plan_approval') {
+      if (sessionStatus === 'waiting' && ctx?.activePlanStatus === 'draft') {
+        return t('task.outcome.planReady');
+      }
+      if (
+        sessionStatus === 'waiting' &&
+        policy?.phaseGate === 'plan_approval' &&
+        ctx?.activePlanStatus !== 'approved'
+      ) {
         return t('task.outcome.planApproval');
+      }
+      if (sessionStatus === 'waiting' && ctx?.isShapeAwaitingConfirm) {
+        return t('task.outcome.intentConfirm');
       }
       if (sessionStatus === 'paused') return t('task.outcome.paused');
       if (sessionStatus === 'cancelled') return t('task.outcome.cancelled');
@@ -1385,8 +1455,19 @@ export function formatOutcomeLabelZh(
   outcome: SessionHandoffOutcome,
   sessionStatus: WorkSessionStatus,
   policy?: Partial<WorkSessionPolicy>,
+  ctx?: {
+    readonly activePlanStatus?: SessionPlanStatus;
+    readonly isShapeAwaitingConfirm?: boolean;
+  },
 ): string {
-  return formatOutcomeLabel(outcome, sessionStatus, policy);
+  return formatOutcomeLabel(outcome, sessionStatus, policy, ctx);
+}
+
+export function formatHandoffOutcomeLabel(handoff: SessionHandoffView): string {
+  return formatOutcomeLabel(handoff.outcome, handoff.currentSessionStatus, handoff.sessionPolicy, {
+    ...(handoff.activePlanStatus ? { activePlanStatus: handoff.activePlanStatus } : {}),
+    isShapeAwaitingConfirm: isHandoffShapeAwaitingConfirm(handoff),
+  });
 }
 
 export interface HandoffDispositionItem {
@@ -1690,6 +1771,36 @@ export class SessionHandoffService {
     }
   }
 
+  private inspectSessionConfirmationContext(session: WorkSession): {
+    readonly activePlanStatus?: SessionPlanStatus;
+    readonly hasPendingDraftPlan: boolean;
+    readonly hasApprovedPlan: boolean;
+    readonly isShapeAwaitingConfirm: boolean;
+  } {
+    const plan = this.store.getSessionPlan(session.id, session.activePlanVersion ?? undefined);
+    const activePlanStatus = plan?.status;
+    const hasPendingDraftPlan = activePlanStatus === 'draft';
+    const hasApprovedPlan = activePlanStatus === 'approved';
+    const planGatePending =
+      hasPendingDraftPlan ||
+      (session.policy.phaseGate === 'plan_approval' && !hasApprovedPlan);
+    let isShapeAwaitingConfirm = false;
+    if (session.policy.preset === 'shape' && session.status === 'waiting' && !planGatePending) {
+      const msgs = this.store.listMessages(session.transcriptSessionId);
+      const userCount = msgs.filter((m) => m.role === 'user').length;
+      const assistantCount = msgs.filter(
+        (m) => m.role === 'assistant' && m.content.trim().length > 0,
+      ).length;
+      isShapeAwaitingConfirm = userCount <= 1 && assistantCount >= 1;
+    }
+    return {
+      ...(activePlanStatus ? { activePlanStatus } : {}),
+      hasPendingDraftPlan,
+      hasApprovedPlan,
+      isShapeAwaitingConfirm,
+    };
+  }
+
   private buildHeuristicSummary(
     session: WorkSession,
     outcome: SessionHandoffOutcome,
@@ -1697,6 +1808,7 @@ export class SessionHandoffService {
     tasks: readonly SessionTask[],
     checkpoint: SessionCheckpoint | undefined,
   ): StructuredSummaryResult {
+    const confirmCtx = this.inspectSessionConfirmationContext(session);
     const keyedTasks = tasks.filter((t) => Boolean(t.key));
     const artifacts = new Set<string>([
       ...(input.directArtifacts ?? []),
@@ -1709,7 +1821,7 @@ export class SessionHandoffService {
       }
     }
     const artifactList = [...artifacts].slice(0, 12);
-    const followUpHint = defaultFollowUpHint(session, outcome);
+    const followUpHint = defaultFollowUpHint(session, outcome, confirmCtx);
     const extractedReplies = extractReplyQuickActionsFromText(
       input.replyText ?? input.directSummary,
     );
@@ -1718,6 +1830,9 @@ export class SessionHandoffService {
       workSessionStatus: session.status,
       outcome,
       ...(session.policy.phaseGate ? { phaseGate: session.policy.phaseGate } : {}),
+      hasPendingDraftPlan: confirmCtx.hasPendingDraftPlan,
+      hasApprovedPlan: confirmCtx.hasApprovedPlan,
+      isShapeAwaitingConfirm: confirmCtx.isShapeAwaitingConfirm,
       contextualReplies,
       includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(),
     });
@@ -1938,10 +2053,11 @@ export class SessionHandoffService {
     heuristic: StructuredSummaryResult,
     priorAssistantContext?: string,
   ): Promise<StructuredSummaryResult | null> {
+    const confirmCtx = this.inspectSessionConfirmationContext(session);
     const sourceBlocks: string[] = [
       `工作会话：${session.code} — ${session.title}`,
       `原始目标：${clipText(session.goal, 400)}`,
-      `当前状态：${session.status}（结局分类：${formatOutcomeLabelZh(outcome, session.status, session.policy)}）`,
+      `当前状态：${session.status}（结局分类：${formatOutcomeLabelZh(outcome, session.status, session.policy, confirmCtx)}）`,
     ];
     if (input.error?.trim()) {
       sourceBlocks.push(`报错信息：${clipText(input.error.trim(), 500)}`);
@@ -2130,6 +2246,9 @@ export class SessionHandoffService {
       workSessionStatus: session.status,
       outcome,
       ...(session.policy.phaseGate ? { phaseGate: session.policy.phaseGate } : {}),
+      hasPendingDraftPlan: confirmCtx.hasPendingDraftPlan,
+      hasApprovedPlan: confirmCtx.hasApprovedPlan,
+      isShapeAwaitingConfirm: confirmCtx.isShapeAwaitingConfirm,
       contextualReplies,
       includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(),
     });
@@ -2406,7 +2525,7 @@ export class SessionHandoffService {
       : displayBase;
 
     const blocks = handoffs.map((h) => {
-      const outcomeZh = formatOutcomeLabelZh(h.outcome, h.currentSessionStatus, h.sessionPolicy);
+      const outcomeZh = formatHandoffOutcomeLabel(h);
       const actions = resolveEffectiveQuickActions(h);
       const lines = [
         `### ${h.sessionCode}: ${h.sessionTitle}`,
@@ -2462,7 +2581,7 @@ export class SessionHandoffService {
       const actions = resolveEffectiveQuickActions(h);
       lines.push(
         '',
-        `- **${h.sessionCode}** (${h.sessionTitle}) [${h.currentSessionStatus} · ${formatOutcomeLabelZh(h.outcome, h.currentSessionStatus, h.sessionPolicy)}]`,
+        `- **${h.sessionCode}** (${h.sessionTitle}) [${h.currentSessionStatus} · ${formatHandoffOutcomeLabel(h)}]`,
         `  ${h.summaryMarkdown.replace(/\n/gu, '\n  ')}`,
         ...(actions.length > 0 ? [`  可用快捷处置：${formatQuickActionsCompact(actions)}`] : []),
       );

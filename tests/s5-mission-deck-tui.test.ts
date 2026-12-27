@@ -251,13 +251,16 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       // Open PlanViewer via Ctrl+P
       term.sendInput('\x10');
       expect(ctrl.tui.hasOverlay()).toBe(true);
-      // Approve plan inside viewer with 'a'
+      // Approve plan inside viewer with 'a' -> approves immediately and auto-dispatches background continuation
       term.sendInput('a');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
       const sessions = app.workSessions.listWorkSessions('personal');
       expect(sessions[0]?.status).toBe('active');
       expect(app.workSessions.getActivePlan(sessions[0]!.code)?.status).toBe('approved');
+      // Wait for auto-dispatched implementation turn to settle before continuing synchronous checks
+      await new Promise((r) => setTimeout(r, 40));
+      await app.workSessionRunner.waitForSessions([sessions[0]!.id]);
 
       // 6. Add executable session task & attach to T1 -> verify Mission Strip & task worker track
       app.sessionTasks.addExecutableTask(sessions[0]!.code, {

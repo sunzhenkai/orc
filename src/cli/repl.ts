@@ -511,7 +511,17 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     const liveWs = app.store.getWorkSessionById(activeWorkSession.id);
     if (!liveWs) return false;
     const plan = app.store.getSessionPlan(liveWs.id, liveWs.activePlanVersion ?? undefined);
-    return isWorkSessionWorkspaceWriteGated(liveWs, { hasApprovedPlan: plan?.status === 'approved' });
+    const isShapeFirstTurn =
+      liveWs.policy.preset === 'shape' &&
+      liveWs.status !== 'done' &&
+      liveWs.status !== 'cancelled' &&
+      !app.store
+        .listMessages(liveWs.transcriptSessionId)
+        .some((m) => m.role === 'assistant' && m.content.trim().length > 0);
+    return isWorkSessionWorkspaceWriteGated(liveWs, {
+      hasApprovedPlan: plan?.status === 'approved',
+      isShapeFirstTurn,
+    });
   };
 
   const onAskPermission = createTerminalPermissionPrompt(rl, herdr);
@@ -2763,7 +2773,25 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const target = app.workSessions.resolveWorkSessionOrThrow(targetCode, {
                 domainSlug: domain.slug,
               });
-              if (actionLower === 'complete' || actionLower === 'done') {
+              if (actionLower === 'approve' || actionLower === 'p' || actionLower === '批准') {
+                const approved = app.workSessionRunner.approvePlanAndContinue({
+                  sessionRef: target.id,
+                  originSessionId: mainSession.id,
+                  permissionMode,
+                  reasoningEffort,
+                  outputMode,
+                  processControl: buildReplProcessControl(),
+                  ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                  onAskPermission: () => onAskPermission,
+                });
+                process.stdout.write(
+                  `${fmt.green(`Approved Plan v${approved.plan.version} for ${approved.session.code} — running implementation…`)}\n`,
+                );
+                const finished = await waitWorkSessionHandleWithStream(approved.handle);
+                process.stdout.write(
+                  `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                );
+              } else if (actionLower === 'complete' || actionLower === 'done') {
                 const completed = app.handoffs.completeSessionFromMain(target.id, {
                   actor: 'user',
                 });
@@ -2911,10 +2939,35 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 process.stdout.write(`${fmt.yellow('Select a work session first.')}\n\n`);
                 continue;
               }
-              const res = app.workSessions.approvePlan(activeWorkSession.id);
-              activeWorkSession = res.session;
+              const noRun = /(?:^|\s)--no-run(?:\s|$)/u.test(rest);
+              const note = rest.replace(/(?:^|\s)--no-run(?=\s|$)/gu, ' ').trim();
+              if (noRun) {
+                const res = app.workSessions.approvePlan(activeWorkSession.id);
+                activeWorkSession = res.session;
+                process.stdout.write(
+                  `${fmt.green(`Approved Plan v${res.plan.version} for ${activeWorkSession.code}`)} — next: $split\n\n`,
+                );
+                continue;
+              }
+              const approved = app.workSessionRunner.approvePlanAndContinue({
+                sessionRef: activeWorkSession.id,
+                ...(note ? { userNote: note } : {}),
+                originSessionId: mainSession.id,
+                permissionMode,
+                reasoningEffort,
+                outputMode,
+                processControl: buildReplProcessControl(),
+                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                onAskPermission: () => onAskPermission,
+              });
+              activeWorkSession = approved.session;
               process.stdout.write(
-                `${fmt.green(`Approved Plan v${res.plan.version} for ${activeWorkSession.code}`)} — next: $split\n\n`,
+                `${fmt.green(`Approved Plan v${approved.plan.version} for ${activeWorkSession.code} — running implementation…`)}\n`,
+              );
+              const finished = await waitWorkSessionHandleWithStream(approved.handle);
+              activeWorkSession = finished.session;
+              process.stdout.write(
+                `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
               );
               continue;
             }

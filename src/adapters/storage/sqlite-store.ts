@@ -3513,6 +3513,17 @@ export class SqliteStore {
     const digestedSessionId = asOptString(row['digested_session_id']);
     const digestedMessageId = asOptString(row['digested_message_id']);
     const quickActions = this.parseQuickActions(row['quick_actions_json']);
+    const activePlanVersion =
+      typeof row['active_plan_version'] === 'number' ? row['active_plan_version'] : undefined;
+    const rawPlanStatus = asOptString(row['active_plan_status']);
+    const activePlanStatus =
+      rawPlanStatus === 'draft' || rawPlanStatus === 'approved' || rawPlanStatus === 'superseded'
+        ? rawPlanStatus
+        : undefined;
+    const userTurnCount =
+      typeof row['user_turn_count'] === 'number' ? row['user_turn_count'] : undefined;
+    const assistantTurnCount =
+      typeof row['assistant_turn_count'] === 'number' ? row['assistant_turn_count'] : undefined;
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
@@ -3538,6 +3549,10 @@ export class SqliteStore {
       ...(typeof row['session_policy_json'] === 'string' && row['session_policy_json'].trim()
         ? { sessionPolicy: normalizeStoredWorkSessionPolicy(parseJson(row['session_policy_json'])) }
         : {}),
+      ...(activePlanVersion !== undefined ? { activePlanVersion } : {}),
+      ...(activePlanStatus !== undefined ? { activePlanStatus } : {}),
+      ...(userTurnCount !== undefined ? { userTurnCount } : {}),
+      ...(assistantTurnCount !== undefined ? { assistantTurnCount } : {}),
     };
   }
 
@@ -3605,9 +3620,14 @@ export class SqliteStore {
   getSessionHandoffById(id: string): SessionHandoffView | undefined {
     const row = this.db
       .prepare(`
-        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status, w.policy_json AS session_policy_json
+        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status,
+               w.policy_json AS session_policy_json, w.active_plan_version AS active_plan_version,
+               p.status AS active_plan_status,
+               (SELECT COUNT(*) FROM messages m WHERE m.session_id = w.transcript_session_id AND m.role = 'user') AS user_turn_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.session_id = w.transcript_session_id AND m.role = 'assistant' AND TRIM(m.content) != '') AS assistant_turn_count
         FROM session_handoffs h
         INNER JOIN work_sessions w ON w.id = h.work_session_id
+        LEFT JOIN session_plans p ON p.work_session_id = w.id AND p.version = w.active_plan_version
         WHERE h.id = ?
       `)
       .get(id) as Record<string, unknown> | undefined;
@@ -3617,9 +3637,14 @@ export class SqliteStore {
   getLatestSessionHandoff(workSessionId: string): SessionHandoffView | undefined {
     const row = this.db
       .prepare(`
-        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status, w.policy_json AS session_policy_json
+        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status,
+               w.policy_json AS session_policy_json, w.active_plan_version AS active_plan_version,
+               p.status AS active_plan_status,
+               (SELECT COUNT(*) FROM messages m WHERE m.session_id = w.transcript_session_id AND m.role = 'user') AS user_turn_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.session_id = w.transcript_session_id AND m.role = 'assistant' AND TRIM(m.content) != '') AS assistant_turn_count
         FROM session_handoffs h
         INNER JOIN work_sessions w ON w.id = h.work_session_id
+        LEFT JOIN session_plans p ON p.work_session_id = w.id AND p.version = w.active_plan_version
         WHERE h.work_session_id = ?
         ORDER BY h.created_at DESC, h.rowid DESC
         LIMIT 1
@@ -3652,9 +3677,14 @@ export class SqliteStore {
     const limit = filter?.limit ?? 50;
     const rows = this.db
       .prepare(`
-        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status, w.policy_json AS session_policy_json
+        SELECT h.*, w.code AS session_code, w.title AS session_title, w.status AS current_session_status,
+               w.policy_json AS session_policy_json, w.active_plan_version AS active_plan_version,
+               p.status AS active_plan_status,
+               (SELECT COUNT(*) FROM messages m WHERE m.session_id = w.transcript_session_id AND m.role = 'user') AS user_turn_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.session_id = w.transcript_session_id AND m.role = 'assistant' AND TRIM(m.content) != '') AS assistant_turn_count
         FROM session_handoffs h
         INNER JOIN work_sessions w ON w.id = h.work_session_id
+        LEFT JOIN session_plans p ON p.work_session_id = w.id AND p.version = w.active_plan_version
         ${where}
         ORDER BY h.created_at DESC, h.rowid DESC
         LIMIT ?

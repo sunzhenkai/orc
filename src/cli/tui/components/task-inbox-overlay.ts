@@ -13,8 +13,10 @@ import {
 } from '@mariozechner/pi-tui';
 import {
   composeQuickReplySubmission,
-  formatOutcomeLabelZh,
+  formatHandoffOutcomeLabel,
   isGenericFollowUpBoilerplate,
+  isHandoffPlanApprovalPending,
+  isHandoffShapeAwaitingConfirm,
   parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
 } from '../../../app/session-handoff-service.js';
@@ -90,6 +92,12 @@ export type TaskInboxAction =
   | { readonly type: 'digest_one'; readonly handoffId: string; readonly sessionCode: string }
   | { readonly type: 'digest_all' }
   | {
+      readonly type: 'approve_plan';
+      readonly handoffId: string;
+      readonly sessionCode: string;
+      readonly note?: string;
+    }
+  | {
       readonly type: 'complete_session';
       readonly handoffId: string;
       readonly sessionCode: string;
@@ -149,13 +157,14 @@ function outcomeIcon(h: SessionHandoffView): string {
     case 'blocked':
       return palette.bold(palette.stuck('!'));
     default:
-      if (h.sessionPolicy?.phaseGate === 'plan_approval') return palette.warn('◆');
+      if (isHandoffPlanApprovalPending(h)) return palette.warn('◆');
+      if (isHandoffShapeAwaitingConfirm(h)) return palette.info('◇');
       return palette.chat('◎');
   }
 }
 
 function outcomeTag(h: SessionHandoffView): string {
-  const label = formatOutcomeLabelZh(h.outcome, h.currentSessionStatus, h.sessionPolicy);
+  const label = formatHandoffOutcomeLabel(h);
   switch (h.outcome) {
     case 'done':
       return palette.ok(label);
@@ -164,6 +173,8 @@ function outcomeTag(h: SessionHandoffView): string {
     case 'blocked':
       return palette.bold(palette.stuck(label));
     default:
+      if (isHandoffPlanApprovalPending(h)) return palette.warn(label);
+      if (isHandoffShapeAwaitingConfirm(h)) return palette.info(label);
       return palette.chat(label);
   }
 }
@@ -219,6 +230,8 @@ function actionIcon(action: SessionQuickAction): string {
   switch (action.kind) {
     case 'reply':
       return action.recommended ? '★' : '▸';
+    case 'approve_plan':
+      return '✔';
     case 'complete':
       return '✓';
     case 'archive':
@@ -244,6 +257,8 @@ function actionKeyHint(action: SessionQuickAction): string {
   switch (action.kind) {
     case 'reply':
       return action.id;
+    case 'approve_plan':
+      return 'p';
     case 'complete':
       return 'd';
     case 'archive':
@@ -287,6 +302,9 @@ function formatActionChip(
   }
   if (action.kind === 'cancel') {
     return palette.subtle(`[`) + palette.err(text) + palette.subtle(`]`);
+  }
+  if (action.kind === 'approve_plan') {
+    return palette.subtle(`[`) + palette.bold(palette.ok(text)) + palette.subtle(`]`);
   }
   if (action.kind === 'complete') {
     return palette.subtle(`[`) + palette.ok(text) + palette.subtle(`]`);
@@ -834,6 +852,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         });
         return;
       }
+      case 'approve_plan':
+        this.onAction({
+          type: 'approve_plan',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          ...(extraNote?.trim() ? { note: extraNote.trim() } : {}),
+        });
+        return;
       case 'complete':
         this.onAction({
           type: 'complete_session',
@@ -985,6 +1011,16 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
 
+      if (cmd === 'approve' || cmd === '批准') {
+        const note = stripOptionalLeadingSeparator(rest);
+        this.onAction({
+          type: 'approve_plan',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          ...(note ? { note } : {}),
+        });
+        return;
+      }
       if (cmd === 'done' || cmd === 'complete') {
         const summary = stripOptionalLeadingSeparator(rest);
         this.onAction({
@@ -1356,6 +1392,13 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           } else {
             this.executeQuickAction(selected, matched);
           }
+        }
+        return;
+      }
+      if (data === 'p' || data === 'P') {
+        const approveAction = actions.find((act) => act.kind === 'approve_plan');
+        if (approveAction) {
+          this.executeQuickAction(selected, approveAction);
         }
         return;
       }

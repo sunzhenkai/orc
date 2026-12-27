@@ -26,6 +26,8 @@ export interface MissionStripState {
   readonly session?: WorkSession;
   readonly plan?: SessionPlan;
   readonly latestCheckpoint?: SessionCheckpoint;
+  readonly isShapeFirstTurn?: boolean;
+  readonly isShapeAwaitingConfirm?: boolean;
   readonly tasks: readonly SessionTask[];
   readonly attachedTaskKey?: string;
   readonly runningSinceByTaskKey: ReadonlyMap<string, number>;
@@ -41,8 +43,22 @@ function styledTaskIcon(status: SessionTaskStatus, spinnerTick = 0): string {
   return formatSessionTaskStatusIcon(status, spinnerTick);
 }
 
-function renderStageRail(session: WorkSession, plan: SessionPlan | undefined): string {
-  const nodes = buildDynamicStageRail(session, { hasApprovedPlan: plan?.status === 'approved' });
+function renderStageRail(
+  session: WorkSession,
+  plan: SessionPlan | undefined,
+  ctx?: {
+    readonly isShapeFirstTurn?: boolean;
+    readonly isShapeAwaitingConfirm?: boolean;
+  },
+): string {
+  const nodes = buildDynamicStageRail(session, {
+    hasApprovedPlan: plan?.status === 'approved',
+    hasPendingDraftPlan: plan?.status === 'draft',
+    ...(ctx?.isShapeFirstTurn !== undefined ? { isShapeFirstTurn: ctx.isShapeFirstTurn } : {}),
+    ...(ctx?.isShapeAwaitingConfirm !== undefined
+      ? { isShapeAwaitingConfirm: ctx.isShapeAwaitingConfirm }
+      : {}),
+  });
   return nodes
     .map((node) => {
       if (node.state === 'done') return palette.ok(`✓ ${node.label}`);
@@ -60,6 +76,10 @@ function nextActionHint(
   tasks: readonly SessionTask[],
   attachedKey?: string,
   checkpoint?: SessionCheckpoint,
+  ctx?: {
+    readonly isShapeFirstTurn?: boolean;
+    readonly isShapeAwaitingConfirm?: boolean;
+  },
 ): string {
   if (attachedKey) return t('tui.mission.attachedHint');
   if (session.status === 'blocked') {
@@ -70,8 +90,17 @@ function nextActionHint(
   if (session.policy.phaseGate === 'readonly_only') {
     return t('tui.mission.gateReadonly');
   }
+  if (plan?.status === 'draft') {
+    return t('tui.mission.reviewPlanHint');
+  }
   if (session.policy.phaseGate === 'plan_approval' && plan?.status !== 'approved') {
-    return plan ? t('tui.mission.reviewPlanHint') : t('tui.mission.gatePlanApproval');
+    return t('tui.mission.gatePlanApproval');
+  }
+  if (session.policy.preset === 'shape' && ctx?.isShapeAwaitingConfirm) {
+    return t('tui.mission.gateIntentConfirm');
+  }
+  if (session.policy.preset === 'shape' && ctx?.isShapeFirstTurn) {
+    return t('tui.mission.gateShapeFirstTurn');
   }
   if (session.status === 'waiting') {
     return t('tui.mission.verifyingHint');
@@ -192,6 +221,8 @@ export class MissionStripComponent implements Component {
       session,
       plan,
       latestCheckpoint,
+      isShapeFirstTurn,
+      isShapeAwaitingConfirm,
       tasks,
       attachedTaskKey,
       runningSinceByTaskKey,
@@ -224,12 +255,20 @@ export class MissionStripComponent implements Component {
     const lines: string[] = [];
 
     if (session && visualState) {
-      const rail = renderStageRail(session, plan);
+      const shapeCtx = {
+        ...(isShapeFirstTurn !== undefined ? { isShapeFirstTurn } : {}),
+        ...(isShapeAwaitingConfirm !== undefined ? { isShapeAwaitingConfirm } : {}),
+      };
+      const rail = renderStageRail(session, plan, shapeCtx);
       const icon = formatWorkSessionStatusIcon(visualState, spinnerTick);
       const styleBadge =
         session.policy.style === 'sage' ? palette.sage('[SG]') : palette.task('[OR]');
       const autoTag = session.autoCreated ? ` ${palette.subtle('auto')}` : '';
-      const presetLabel = formatWorkSessionPresetBadge(session.policy, session.status);
+      const presetLabel = formatWorkSessionPresetBadge(session.policy, session.status, {
+        hasApprovedPlan: plan?.status === 'approved',
+        hasPendingDraftPlan: plan?.status === 'draft',
+        isShapeAlignmentPending: Boolean(isShapeFirstTurn || isShapeAwaitingConfirm),
+      });
       const presetTag = presetLabel ? ` ${palette.info(`[${presetLabel}]`)}` : '';
       const wtLabel = formatWorktreeShortBadge(session.worktree);
       const wtTag = wtLabel ? ` ${palette.subtle(`[${wtLabel}]`)}` : '';
@@ -302,7 +341,10 @@ export class MissionStripComponent implements Component {
         const runningHint = t('tui.mission.runningHint', { prefix: 'bg', dur: liveDur, detail });
         lines.push(fitWidth(`${bar} ${palette.running('→')} ${palette.muted(runningHint)}`, safeWidth));
       } else {
-        const hint = nextActionHint(session, plan, tasks, attachedTaskKey, latestCheckpoint);
+        const hint = nextActionHint(session, plan, tasks, attachedTaskKey, latestCheckpoint, {
+          ...(isShapeFirstTurn !== undefined ? { isShapeFirstTurn } : {}),
+          ...(isShapeAwaitingConfirm !== undefined ? { isShapeAwaitingConfirm } : {}),
+        });
         lines.push(fitWidth(`${bar} ${palette.subtle('→')} ${palette.muted(hint)}`, safeWidth));
       }
     }
