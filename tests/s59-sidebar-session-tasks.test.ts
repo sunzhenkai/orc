@@ -401,6 +401,116 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     expect(tightAfter).toContain(s2.code);
   });
 
+  it('defaults closed sessions to folded, open sessions to expanded, and toggles fold with Space', () => {
+    const cwd = makeTempDir('orc-s59-space-fold-');
+    const app = createTestApp(new FakeBridge(async () => makeOkResponse('ok')), cwd);
+
+    const sRun = app.workSessions.createWorkSession({
+      domainSlug: 'personal',
+      title: 'Running session',
+      goal: 'Running',
+      cwd,
+    });
+    const sDone = app.workSessions.transitionWorkSession(
+      app.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: 'Done session',
+        goal: 'Done',
+        cwd,
+      }).id,
+      'done',
+      { actor: 'user', reason: 'finished' },
+    ).session;
+
+    app.sessionTasks.setTree('work_session', sRun.id, [
+      { key: 'R1', title: 'Running task', status: 'in_progress' },
+    ]);
+    app.sessionTasks.setTree('work_session', sDone.id, [
+      { key: 'D1', title: 'Completed task', status: 'done' },
+    ]);
+    const runTree = app.sessionTasks.getTree('work_session', sRun.id);
+    const doneTree = app.sessionTasks.getTree('work_session', sDone.id);
+
+    const actions: string[] = [];
+    const makeState = (
+      runSession = sRun,
+      doneSession = sDone,
+    ) => ({
+      domainSlug: 'personal',
+      main: { running: false, isActive: true },
+      sessions: [
+        {
+          session: runSession,
+          completedTasks: 0,
+          totalTasks: 1,
+          taskTree: runTree.roots,
+          isActive: true,
+        },
+        {
+          session: doneSession,
+          completedTasks: 1,
+          totalTasks: 1,
+          taskTree: doneTree.roots,
+          isActive: false,
+        },
+      ],
+      activeWorkSessionId: runSession.id,
+      currentPermissionMode: 'auto' as const,
+      busy: false,
+    });
+
+    const sidebar = new TaskSidebarComponent(
+      makeState(),
+      (action) => {
+        if (action.type === 'select_session') actions.push(`open:${action.sessionCode}`);
+        if (action.type === 'select_main') actions.push('open:main');
+      },
+      () => {},
+    );
+    sidebar.focused = true;
+
+    // Closed session folded by default, running session expanded by default
+    expect(sidebar.isSessionCollapsed(sRun.id)).toBe(false);
+    expect(sidebar.isSessionCollapsed(sDone.id)).toBe(true);
+    let plain = sidebar.render(42, 20).map(stripAnsi).join('\n');
+    expect(plain).toContain('Running task');
+    expect(plain).not.toContain('Completed task');
+    expect(plain).toContain('▸1/1');
+
+    // Space toggles fold on selected session without opening it
+    sidebar.handleInput('j');
+    expect(sidebar.getSelectedSession()?.session.id).toBe(sDone.id);
+    sidebar.handleInput(' ');
+    expect(sidebar.isSessionCollapsed(sDone.id)).toBe(false);
+    plain = sidebar.render(42, 20).map(stripAnsi).join('\n');
+    expect(plain).toContain('Completed task');
+    expect(actions).toEqual([]);
+
+    // Space on collapsed session folds it again; Enter still opens the session
+    sidebar.handleInput(' ');
+    expect(sidebar.isSessionCollapsed(sDone.id)).toBe(true);
+    sidebar.handleInput('\r');
+    expect(actions).toEqual([`open:${sDone.code}`]);
+
+    // Space on MAIN row keeps select_main behavior
+    sidebar.handleInput('u');
+    const beforeMainSpace = actions.length;
+    sidebar.handleInput(' ');
+    expect(actions.slice(beforeMainSpace)).toEqual(['open:main']);
+
+    // Untouched running session auto-folds when it transitions to done
+    const sRunDone = { ...sRun, status: 'done' as const };
+    sidebar.update(makeState(sRunDone, sDone));
+    expect(sidebar.isSessionCollapsed(sRun.id)).toBe(true);
+
+    // Explicit user override survives update and status transitions
+    sidebar.handleInput('j');
+    sidebar.handleInput(' ');
+    expect(sidebar.isSessionCollapsed(sRun.id)).toBe(false);
+    sidebar.update(makeState(sRunDone, sDone));
+    expect(sidebar.isSessionCollapsed(sRun.id)).toBe(false);
+  });
+
   it('selects and enters the parent session when clicking/double-clicking an indented task row without viewport jump', async () => {
     const cwd = makeTempDir('orc-s59-click-');
     const app = createTestApp(new FakeBridge(async () => makeOkResponse('ok')), cwd);
@@ -517,11 +627,18 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
 
     releaseTask.resolve();
     await handle.promise;
-    await waitFor(() => {
-      const rendered = ctrl.taskSidebar.render(42, 24).map(stripAnsi).join('\n');
-      return rendered.includes('✓ T1 Build sidebar');
-    });
+    await waitFor(() => ctrl.taskSidebar.isSessionCollapsed(ws.id));
 
+    // Session defaults to folded once done; Space unfolds to inspect ✓ tasks
+    ctrl.taskSidebar.focused = true;
+    const foldedSidebar = ctrl.taskSidebar.render(42, 24).map(stripAnsi).join('\n');
+    expect(foldedSidebar).not.toContain('T1 Build sidebar');
+    expect(foldedSidebar).toContain('▸2/2');
+
+    ctrl.taskSidebar.handleInput('u');
+    ctrl.taskSidebar.handleInput('j');
+    ctrl.taskSidebar.handleInput(' ');
+    expect(ctrl.taskSidebar.isSessionCollapsed(ws.id)).toBe(false);
     wsSidebar = ctrl.taskSidebar.render(42, 24).map(stripAnsi).join('\n');
     expect(wsSidebar).toContain('✓ T1 Build sidebar');
   });
