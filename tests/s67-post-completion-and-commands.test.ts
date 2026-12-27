@@ -11,8 +11,10 @@ import {
 } from '../src/app/session-handoff-service.js';
 import {
   executeKbSlashCommand,
+  formatDonePostCompletionHint,
   parsePostCompletionCommand,
 } from '../src/cli/kb-wrap-commands.js';
+import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
 import {
   TaskInboxOverlayComponent,
   type TaskInboxAction,
@@ -55,49 +57,123 @@ class FakeBridge implements AgentExecutionPort {
   async closeAll(): Promise<void> {}
 }
 
-describe('Post-Completion Workflows ($wrap / $memory / $better) & Done Shortcuts', () => {
-  it('registers $wrap, $memory, $better, $retro, and $kb in command parity & readonly allowlist', () => {
-    for (const cmd of ['wrap', 'memory', 'better', 'retro', 'kb']) {
-      expect(isKnownDollarCommand(cmd)).toBe(true);
+describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
+  it('registers only $wrap and $kb as top-level commands (no redundant $memory/$better/$retro)', () => {
+    expect(isKnownDollarCommand('wrap')).toBe(true);
+    expect(isKnownDollarCommand('kb')).toBe(true);
+    for (const removed of ['memory', 'better', 'retro']) {
+      expect(isKnownDollarCommand(removed)).toBe(false);
     }
     expect(isReadOnlyOrcSlashCommand('$kb list')).toBe(true);
     expect(isReadOnlyOrcSlashCommand('$kb probe')).toBe(true);
     expect(isReadOnlyOrcSlashCommand('$kb search tls')).toBe(true);
     expect(isReadOnlyOrcSlashCommand('$kb add foo --kind local-markdown --dir .')).toBe(false);
     expect(isReadOnlyOrcSlashCommand('$wrap config')).toBe(true);
+    expect(formatDonePostCompletionHint('S-9')).toBe(
+      '可选收尾：$wrap S-9（收尾核验） | $wrap memory S-9（沉淀知识） | $wrap better S-9（复盘提效）',
+    );
   });
 
-  it('parses $wrap / $memory / $better / $retro command forms and local hook settings cleanly', () => {
-    expect(parsePostCompletionCommand('wrap', '')).toEqual({ kind: 'dispatch', action: 'wrap' });
-    expect(parsePostCompletionCommand('wrap', 'S-12 :: check docs')).toEqual({
+  it('parses $wrap subcommands and local hook settings cleanly', () => {
+    expect(parsePostCompletionCommand('')).toEqual({ kind: 'dispatch', action: 'wrap' });
+    expect(parsePostCompletionCommand('S-12 :: check docs')).toEqual({
       kind: 'dispatch',
       action: 'wrap',
       sessionQuery: 'S-12',
       userNote: 'check docs',
     });
-    expect(parsePostCompletionCommand('wrap', 'memory S-12')).toEqual({
+    expect(parsePostCompletionCommand('check S-12')).toEqual({
+      kind: 'dispatch',
+      action: 'wrap',
+      sessionQuery: 'S-12',
+    });
+    expect(parsePostCompletionCommand('memory S-12')).toEqual({
       kind: 'dispatch',
       action: 'memory',
       sessionQuery: 'S-12',
     });
-    expect(parsePostCompletionCommand('retro', 'S-12 focus on slow tests')).toEqual({
+    expect(parsePostCompletionCommand('better S-12 focus on slow tests')).toEqual({
       kind: 'dispatch',
       action: 'better',
       sessionQuery: 'S-12',
       userNote: 'focus on slow tests',
     });
-    expect(parsePostCompletionCommand('wrap', 'quick off')).toEqual({
+    expect(parsePostCompletionCommand('quick off')).toEqual({
       kind: 'toggle_quick_actions',
       enabled: false,
     });
     expect(
-      parsePostCompletionCommand('wrap', 'hook memory --skill my-local-memory --extra "Check local rules"'),
+      parsePostCompletionCommand('hook memory --skill my-local-memory --extra "Check local rules"'),
     ).toEqual({
       kind: 'set_hook',
       action: 'memory',
       skillName: 'my-local-memory',
       extraInstructions: 'Check local rules',
     });
+  });
+
+  it('provides $wrap subcommand, session, quick, and hook argument completions without exposing top-level $memory/$better', async () => {
+    const provider = new OrcAutocompleteProvider({
+      cwd: process.cwd(),
+      promptTemplates: [],
+      acpCommands: [],
+      domainSlugs: ['personal'],
+      sessionCodes: ['S-8', 'S-9'],
+      workSessions: [
+        { code: 'S-8', title: 'Draft feature', status: 'waiting' },
+        { code: 'S-9', title: 'Ship feature X', status: 'done' },
+      ],
+      taskKeys: [],
+      providerIds: [],
+    });
+    const signal = new AbortController().signal;
+
+    // Top-level `$` commands exclude removed aliases
+    const cmdNames = provider.getCommandNames();
+    expect(cmdNames.has('wrap')).toBe(true);
+    expect(cmdNames.has('kb')).toBe(true);
+    expect(cmdNames.has('memory')).toBe(false);
+    expect(cmdNames.has('better')).toBe(false);
+    expect(cmdNames.has('retro')).toBe(false);
+
+    // `$wrap ` lists canonical subcommands
+    const subSuggestions = await provider.getSuggestions(['$wrap '], 0, 6, { signal });
+    expect(subSuggestions?.items.map((i) => i.label)).toEqual([
+      'check',
+      'memory',
+      'better',
+      'config',
+      'quick on',
+      'quick off',
+      'hook',
+    ]);
+
+    // `$wrap memory ` suggests sessions with done sessions prioritized first
+    const memSessions = await provider.getSuggestions(['$wrap memory '], 0, 13, { signal });
+    expect(memSessions?.items.map((i) => i.value)).toEqual(['memory S-9', 'memory S-8']);
+
+    // `$wrap quick ` suggests quick on/off
+    const quickOpts = await provider.getSuggestions(['$wrap quick '], 0, 12, { signal });
+    expect(quickOpts?.items.map((i) => i.value)).toEqual(['quick on', 'quick off']);
+
+    // `$wrap hook ` suggests actions, and `$wrap hook memory ` suggests --skill / --extra
+    const hookActions = await provider.getSuggestions(['$wrap hook '], 0, 11, { signal });
+    expect(hookActions?.items.map((i) => i.label)).toEqual([
+      'hook wrap',
+      'hook memory',
+      'hook better',
+    ]);
+    const hookFlags = await provider.getSuggestions(['$wrap hook memory '], 0, 18, { signal });
+    expect(hookFlags?.items.map((i) => i.label)).toEqual([
+      '--skill <name>',
+      '--skill none',
+      '--extra "<text>"',
+      '--extra none',
+    ]);
+
+    // `$wrap S-9` completes session directly for shorthand closeout check
+    const directSession = await provider.getSuggestions(['$wrap S-9'], 0, 9, { signal });
+    expect(directSession?.items.map((i) => i.value)).toEqual(['S-9']);
   });
 
   it('surfaces optional w/s/b post-completion shortcuts on done Inbox items without colliding with vim k scroll', () => {
@@ -167,6 +243,29 @@ describe('Post-Completion Workflows ($wrap / $memory / $better) & Done Shortcuts
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'wrap' },
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'memory' },
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'better' },
+    ]);
+
+    // Switch back to composer (Tab) and test `$wrap memory :: focus` and `$wrap config`
+    triggered.length = 0;
+    overlay.setFocusArea('composer');
+    overlay.handleInput('$wrap memory :: focus on API');
+    overlay.handleInput('\r');
+    overlay.handleInput('$wrap config');
+    overlay.handleInput('\r');
+    expect(triggered).toEqual([
+      {
+        type: 'post_completion',
+        handoffId: 'hof_done_1',
+        sessionCode: 'S-9',
+        action: 'memory',
+        userNote: 'focus on API',
+      },
+      {
+        type: 'run_command',
+        handoffId: 'hof_done_1',
+        sessionCode: 'S-9',
+        rawInput: '$wrap config',
+      },
     ]);
   });
 

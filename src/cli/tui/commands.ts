@@ -541,9 +541,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'decision', group: 'Agent', argumentHint: '[show|on|off|agent <spec|preset|inherit|auto>|think <level>|timeout <ms>|confidence <level>|scenario <name> <on|off>|stats|history|test <sc> <input>]', description: 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
-  { name: 'wrap', group: 'Task', argumentHint: '[check|memory|better|config|quick <on|off>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run optional 2-round closeout audit (session-wrap) or configure post-completion workflows' },
-  { name: 'memory', group: 'Task', argumentHint: '[<sessionCode>] [:: <note>]', description: 'Distill session pitfalls, practices, decisions & corrections into wrapup and configured KB' },
-  { name: 'better', group: 'Task', argumentHint: '[<sessionCode>] [:: <note>]', description: 'Run 4-dimension friction retro & L1–L6 ROI improvement proposal (alias: $retro)' },
+  { name: 'wrap', group: 'Task', argumentHint: '[check|memory|better|config|quick <on|off>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run optional 2-round post-completion workflows (check / memory / better) or configure done shortcuts' },
   { name: 'kb', group: 'Workspace', argumentHint: '[list|add <id> --kind llmwiki|local-markdown ...|remove|enable|disable|default|probe|spaces|search <q>]', description: 'Manage external/local knowledge bases (LLMWiki, local Markdown, etc.) with domain isolation' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort' },
@@ -777,8 +775,6 @@ const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
   'sidebar',
   'digest',
   'wrap',
-  'memory',
-  'better',
   'kb',
   'permission',
   'think',
@@ -1600,6 +1596,120 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         })),
       ];
       return filterItems(items);
+    }
+    if (cmdName === 'wrap') {
+      const activeEntries: readonly WorkSessionCompletionMeta[] =
+        sources.workSessions && sources.workSessions.length > 0
+          ? sources.workSessions
+          : sources.sessionCodes.map((code) => ({ code, title: '', status: '' }));
+      const allEntries: readonly WorkSessionCompletionMeta[] = [
+        ...activeEntries,
+        ...(sources.archivedWorkSessions ?? []),
+      ];
+
+      const formatSessionTargets = (
+        prefixToken: string,
+        query: string,
+      ): OrcAutocompleteItem[] => {
+        if (allEntries.length === 0) return [];
+        const matches = searchWorkSessionCandidates(allEntries, query);
+        const ordered = !query.trim()
+          ? [
+              ...matches.filter((m) => m.item.status === 'done'),
+              ...matches.filter((m) => m.item.status !== 'done'),
+            ]
+          : matches;
+        return ordered.map(({ item: s }) => {
+          const cleanTitle = s.title.replace(/\s+/gu, ' ').trim();
+          const metaBadge = s.status ? `[${s.status}]` : '';
+          const value = prefixToken ? `${prefixToken} ${s.code}` : s.code;
+          const label = cleanTitle ? `${value}  ${cleanTitle}` : value;
+          return {
+            value,
+            label,
+            description: metaBadge || `WorkSession ${s.code}`,
+          };
+        });
+      };
+
+      const quickMatch = /^quick\s+(.*)$/iu.exec(argPrefix);
+      if (quickMatch) {
+        return filterItems([
+          {
+            value: 'quick on',
+            label: 'quick on',
+            description: 'Show optional w/s/b post-completion shortcuts on done handoffs',
+            autoSubmitOnConfirm: true,
+          } as OrcAutocompleteItem,
+          {
+            value: 'quick off',
+            label: 'quick off',
+            description: 'Hide optional w/s/b post-completion shortcuts on done handoffs',
+            autoSubmitOnConfirm: true,
+          } as OrcAutocompleteItem,
+        ]);
+      }
+
+      const hookActionMatch = /^hook\s+(wrap|memory|better)\s+(.*)$/iu.exec(argPrefix);
+      if (hookActionMatch?.[1]) {
+        const hookAct = hookActionMatch[1].toLowerCase();
+        const restFlags = hookActionMatch[2] ?? '';
+        const lastSpace = restFlags.lastIndexOf(' ');
+        const leading = lastSpace >= 0 ? restFlags.slice(0, lastSpace + 1) : '';
+        const tokenQuery = (lastSpace >= 0 ? restFlags.slice(lastSpace + 1) : restFlags).toLowerCase();
+        const base = `hook ${hookAct} ${leading}`;
+        const flagItems: OrcAutocompleteItem[] = [
+          { value: `${base}--skill `, label: '--skill <name>', description: 'Attach a local skill to this workflow' },
+          { value: `${base}--skill none`, label: '--skill none', description: 'Clear attached local skill', autoSubmitOnConfirm: true },
+          { value: `${base}--extra `, label: '--extra "<text>"', description: 'Attach local extra instructions' },
+          { value: `${base}--extra none`, label: '--extra none', description: 'Clear local extra instructions', autoSubmitOnConfirm: true },
+        ];
+        const matched = flagItems.filter(
+          (i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery),
+        );
+        return matched.length > 0 ? matched : null;
+      }
+
+      const hookSubMatch = /^hook\s+(.*)$/iu.exec(argPrefix);
+      if (hookSubMatch) {
+        return filterItems([
+          { value: 'hook wrap ', label: 'hook wrap', description: 'Configure local skill / extra hook for $wrap check' },
+          { value: 'hook memory ', label: 'hook memory', description: 'Configure local skill / extra hook for $wrap memory' },
+          { value: 'hook better ', label: 'hook better', description: 'Configure local skill / extra hook for $wrap better' },
+        ]);
+      }
+
+      const actionSessionMatch = /^(check|wrap|memory|mem|better|retro)\s+(.*)$/iu.exec(argPrefix);
+      if (actionSessionMatch?.[1]) {
+        const rawSub = actionSessionMatch[1].toLowerCase();
+        const canonicalSub =
+          rawSub === 'mem'
+            ? 'memory'
+            : rawSub === 'retro'
+              ? 'better'
+              : rawSub === 'wrap'
+                ? 'check'
+                : rawSub;
+        const query = actionSessionMatch[2] ?? '';
+        if (query.includes('::')) return null;
+        const targets = formatSessionTargets(canonicalSub, query);
+        return targets.length > 0 ? targets : null;
+      }
+
+      const subItems: OrcAutocompleteItem[] = [
+        { value: 'check', label: 'check', description: '收尾核验：完成度、验收时效、Git/worktree 交付与放手结论' },
+        { value: 'memory', label: 'memory', description: '沉淀知识：提炼踩坑、套路、决策与纠偏，查重后入 wrapup/KB' },
+        { value: 'better', label: 'better', description: '复盘提效：四维摩擦根因诊断 + L1–L6 ROI 改进方案' },
+        { value: 'config', label: 'config', description: 'Show post-completion workflow configuration & local hooks', autoSubmitOnConfirm: true },
+        { value: 'quick on', label: 'quick on', description: 'Show optional w/s/b shortcuts on done handoffs', autoSubmitOnConfirm: true },
+        { value: 'quick off', label: 'quick off', description: 'Hide optional w/s/b shortcuts on done handoffs', autoSubmitOnConfirm: true },
+        { value: 'hook ', label: 'hook', description: 'Configure local skill / extra instructions (<wrap|memory|better> --skill ... --extra ...)' },
+      ];
+      const matchedSubs = filterItems(subItems);
+      if (matchedSubs) return matchedSubs;
+
+      const directSessions = formatSessionTargets('', argPrefix);
+      return directSessions.length > 0 ? directSessions : null;
     }
     if (cmdName === 'review') {
       const lastSpace = argPrefix.lastIndexOf(' ');

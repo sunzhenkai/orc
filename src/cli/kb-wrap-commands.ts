@@ -419,86 +419,75 @@ export type ParsedPostCompletionCommand =
       readonly userNote?: string;
     };
 
-export function parsePostCompletionCommand(
-  commandName: string,
-  rawRest: string,
-): ParsedPostCompletionCommand {
-  const cmd = commandName.trim().toLowerCase();
+export function parsePostCompletionCommand(rawRest: string): ParsedPostCompletionCommand {
   const trimmed = rawRest.trim();
-
-  if (cmd === 'wrap') {
-    const tokens = tokenizeCommandArgs(trimmed);
-    const head = (tokens[0] ?? '').toLowerCase();
-    if (head === 'config' || head === 'status') {
-      return { kind: 'config_show' };
+  const tokens = tokenizeCommandArgs(trimmed);
+  const head = (tokens[0] ?? '').toLowerCase();
+  if (head === 'config' || head === 'status') {
+    return { kind: 'config_show' };
+  }
+  if (head === 'quick') {
+    const flag = (tokens[1] ?? '').toLowerCase();
+    if (flag === 'on' || flag === 'true' || flag === '1') {
+      return { kind: 'toggle_quick_actions', enabled: true };
     }
-    if (head === 'quick') {
-      const flag = (tokens[1] ?? '').toLowerCase();
-      if (flag === 'on' || flag === 'true' || flag === '1') {
-        return { kind: 'toggle_quick_actions', enabled: true };
-      }
-      if (flag === 'off' || flag === 'false' || flag === '0') {
-        return { kind: 'toggle_quick_actions', enabled: false };
-      }
-      throw new Error('Usage: $wrap quick <on|off>');
+    if (flag === 'off' || flag === 'false' || flag === '0') {
+      return { kind: 'toggle_quick_actions', enabled: false };
     }
-    if (head === 'hook') {
-      const actionRaw = tokens[1];
-      if (!actionRaw) {
-        throw new Error(
-          'Usage: $wrap hook <wrap|memory|better> [--skill <localSkillName|none>] [--extra <instructions|none>]',
-        );
-      }
-      const action = parsePostCompletionActionStrict(actionRaw);
-      let skillName: string | null | undefined;
-      let extraInstructions: string | null | undefined;
-      for (let i = 2; i < tokens.length; i += 1) {
-        const tok = tokens[i]!;
-        if (tok === '--skill' && tokens[i + 1] !== undefined) {
-          const val = tokens[++i]!.trim();
-          skillName = val === 'none' || val === 'clear' || val === '-' ? null : val;
-        } else if (tok === '--extra' && tokens[i + 1] !== undefined) {
-          const val = tokens[++i]!.trim();
-          extraInstructions = val === 'none' || val === 'clear' || val === '-' ? null : val;
-        } else {
-          throw new Error(`Unknown option '${tok}' for $wrap hook.`);
-        }
-      }
-      if (skillName === undefined && extraInstructions === undefined) {
-        throw new Error(
-          'Provide --skill <name|none> and/or --extra <instructions|none>.',
-        );
-      }
-      return {
-        kind: 'set_hook',
-        action,
-        ...(skillName !== undefined ? { skillName } : {}),
-        ...(extraInstructions !== undefined ? { extraInstructions } : {}),
-      };
+    throw new Error('Usage: $wrap quick <on|off>');
+  }
+  if (head === 'hook') {
+    const actionRaw = tokens[1];
+    if (!actionRaw) {
+      throw new Error(
+        'Usage: $wrap hook <wrap|memory|better> [--skill <localSkillName|none>] [--extra <instructions|none>]',
+      );
     }
-
-    // `$wrap [check|memory|better] [sessionQuery] [:: <note>]`
-    let action: PostCompletionActionKind = 'wrap';
-    let remaining = trimmed;
-    const maybeSubAction = parsePostCompletionAction(head);
-    if (
-      maybeSubAction &&
-      (head === 'check' ||
-        head === 'wrap' ||
-        head === 'memory' ||
-        head === 'mem' ||
-        head === 'better' ||
-        head === 'retro')
-    ) {
-      action = maybeSubAction;
-      remaining = trimmed.slice(tokens[0]!.length).trim();
+    const action = parsePostCompletionActionStrict(actionRaw);
+    let skillName: string | null | undefined;
+    let extraInstructions: string | null | undefined;
+    for (let i = 2; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok === '--skill' && tokens[i + 1] !== undefined) {
+        const val = tokens[++i]!.trim();
+        skillName = val === 'none' || val === 'clear' || val === '-' ? null : val;
+      } else if (tok === '--extra' && tokens[i + 1] !== undefined) {
+        const val = tokens[++i]!.trim();
+        extraInstructions = val === 'none' || val === 'clear' || val === '-' ? null : val;
+      } else {
+        throw new Error(`Unknown option '${tok}' for $wrap hook.`);
+      }
     }
-    return parseSessionAndNote(action, remaining);
+    if (skillName === undefined && extraInstructions === undefined) {
+      throw new Error(
+        'Provide --skill <name|none> and/or --extra <instructions|none>.',
+      );
+    }
+    return {
+      kind: 'set_hook',
+      action,
+      ...(skillName !== undefined ? { skillName } : {}),
+      ...(extraInstructions !== undefined ? { extraInstructions } : {}),
+    };
   }
 
-  const action: PostCompletionActionKind =
-    cmd === 'memory' ? 'memory' : 'better';
-  return parseSessionAndNote(action, trimmed);
+  // `$wrap [check|memory|better] [sessionQuery] [:: <note>]`
+  let action: PostCompletionActionKind = 'wrap';
+  let remaining = trimmed;
+  const maybeSubAction = parsePostCompletionAction(head);
+  if (
+    maybeSubAction &&
+    (head === 'check' ||
+      head === 'wrap' ||
+      head === 'memory' ||
+      head === 'mem' ||
+      head === 'better' ||
+      head === 'retro')
+  ) {
+    action = maybeSubAction;
+    remaining = trimmed.slice(tokens[0]!.length).trim();
+  }
+  return parseSessionAndNote(action, remaining);
 }
 
 function parseSessionAndNote(
@@ -555,5 +544,5 @@ export function formatPostCompletionConfigSummary(config: PostCompletionConfig):
 }
 
 export function formatDonePostCompletionHint(sessionCode: string): string {
-  return `可选收尾：$wrap ${sessionCode}（收尾核验） | $memory ${sessionCode}（沉淀知识） | $better ${sessionCode}（复盘提效）`;
+  return `可选收尾：$wrap ${sessionCode}（收尾核验） | $wrap memory ${sessionCode}（沉淀知识） | $wrap better ${sessionCode}（复盘提效）`;
 }

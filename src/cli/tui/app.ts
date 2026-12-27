@@ -647,9 +647,6 @@ export function classifyBusySubmission(
 
     case 'kb':
     case 'wrap':
-    case 'memory':
-    case 'better':
-    case 'retro':
       return { kind: 'immediate', affectsNextTurn: false };
 
     case 'prompt':
@@ -5437,7 +5434,7 @@ export class OrcTuiController {
         displayInput: built.displayInput,
         autoCreated: false,
         disposition: {
-          actionId: spec.command,
+          actionId: action,
           actionLabel: spec.labelZh,
           source: options?.source ?? 'reply',
         },
@@ -5463,16 +5460,13 @@ export class OrcTuiController {
     }
   }
 
-  private async handlePostCompletionCommandInUi(
-    cmdName: string,
-    rest: string,
-  ): Promise<void> {
+  private async handlePostCompletionCommandInUi(rest: string): Promise<void> {
     try {
-      const parsed = parsePostCompletionCommand(cmdName, rest);
+      const parsed = parsePostCompletionCommand(rest);
       if (parsed.kind === 'config_show') {
         this.feed.addNotice(
           'info',
-          'Post-Completion Workflows ($wrap / $memory / $better)',
+          'Post-Completion Workflows ($wrap)',
           formatPostCompletionConfigSummary(this.app.postCompletion.getConfig()),
         );
         this.refreshUi();
@@ -5499,18 +5493,20 @@ export class OrcTuiController {
               : {}),
           },
         });
+        const spec = POST_COMPLETION_ACTION_SPECS[parsed.action];
         this.feed.addNotice(
           'ok',
-          `Updated local hook for $${parsed.action}`,
+          `Updated local hook for $${spec.command}`,
           formatPostCompletionConfigSummary(next),
         );
         this.refreshUi();
         return;
       }
 
+      const spec = POST_COMPLETION_ACTION_SPECS[parsed.action];
       if (parsed.sessionQuery) {
         this.resolveWorkSessionForTuiAction(parsed.sessionQuery, {
-          pickerTitle: `Select Session for $${parsed.action} (${this.domain.slug})`,
+          pickerTitle: `Select Session for $${spec.command} (${this.domain.slug})`,
           archived: 'all',
           onResolved: (s) => {
             void this.triggerPostCompletionInUi(s.code, parsed.action, {
@@ -5536,7 +5532,7 @@ export class OrcTuiController {
       if (!candidate) {
         this.feed.addNotice(
           'warn',
-          `当前域暂无可收尾的工作会话。用法：$${parsed.action} <sessionCode> [:: <备注>]`,
+          `当前域暂无可收尾的工作会话。用法：$${spec.command} <sessionCode> [:: <备注>]`,
         );
         this.refreshUi();
         return;
@@ -10704,11 +10700,8 @@ export class OrcTuiController {
           return;
         }
 
-        case 'wrap':
-        case 'memory':
-        case 'better':
-        case 'retro': {
-          await this.handlePostCompletionCommandInUi(cmdName, rest);
+        case 'wrap': {
+          await this.handlePostCompletionCommandInUi(rest);
           return;
         }
 

@@ -71,7 +71,6 @@ export const COMMAND_ALIASES: Readonly<Record<string, string>> = {
   roles: 'role',
   senv: 'provider',
   bug: 'issue',
-  retro: 'better',
 };
 
 /**

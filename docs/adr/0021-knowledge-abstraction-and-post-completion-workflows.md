@@ -22,12 +22,12 @@
 - Register adapters through `KnowledgeService` (`src/app/knowledge-service.ts`), storing all source configs in user-local `~/.orc/orc.db` and credentials exclusively via `SecretStore` (`apiKeyEnv`, local `0600` `~/.orc/secrets.json`, or external refs such as `senv:env:<group>/<key>`).
 - Expose backend-agnostic internal MCP tools via `src/plugins/knowledge-plugin.ts` (`kb_list_sources`, `kb_search`, `kb_read`, `kb_write`), manage sources via `$kb` / `orc kb`, and inject active domain sources into Sage context briefs.
 
-### 2. Optional Post-Completion Workflows (`$wrap`, `$memory`, `$better` / `$retro`)
+### 2. Optional Post-Completion Workflows (`$wrap [check|memory|better]`)
 
-- Implement three optional, 2-round (read-only audit/distillation/diagnosis first → user confirmation → execution) workflows in `src/domain/post-completion.ts` and `src/app/post-completion-service.ts`:
-  - **`$wrap`** (`w:收尾核验`): completion & verification freshness check, Git/worktree delivery audit, workspace hygiene, open follow-up routing, and explicit closeout verdict.
-  - **`$memory`** (`s:沉淀知识`): full-session distillation of pitfalls, practices, decisions, and stale-knowledge corrections, requiring `kb_search` deduplication before persisting to `session_record_wrapup` and `kb_write`.
-  - **`$better` / `$retro`** (`b:复盘提效`): 4-dimension friction diagnosis and L1–L6 leverage-ladder improvement proposals with next-time verification signals.
+- Implement three optional, 2-round (read-only audit/distillation/diagnosis first → user confirmation → execution) workflows in `src/domain/post-completion.ts` and `src/app/post-completion-service.ts`, unified under the single top-level `$wrap` command:
+  - **`$wrap` / `$wrap check`** (`w:收尾核验`): completion & verification freshness check, Git/worktree delivery audit, workspace hygiene, open follow-up routing, and explicit closeout verdict.
+  - **`$wrap memory`** (`s:沉淀知识`): full-session distillation of pitfalls, practices, decisions, and stale-knowledge corrections, requiring `kb_search` deduplication before persisting to `session_record_wrapup` and `kb_write`.
+  - **`$wrap better`** (`b:复盘提效`): 4-dimension friction diagnosis and L1–L6 leverage-ladder improvement proposals with next-time verification signals.
 - Surface `w`, `s`, `b` as optional quick actions on `done` handoffs in `Ctrl+N` Session Inbox and `$do` (keeping `m:标已读` as the default recommended action, toggleable via `$wrap quick on|off`), without auto-triggering LLM calls on session completion.
 
 ### 3. Open-Source & Private Isolation Guardrails
@@ -39,4 +39,4 @@
 ## Consequences
 
 - Adding future knowledge backends (Obsidian, Notion, Outline, Confluence, custom HTTP) only requires implementing `KnowledgeAdapter` and registering it in `KnowledgeService`.
-- Existing `done` flows stay non-intrusive: pressing Enter in Inbox still defaults to `标已读`, while power users can trigger `$wrap`, `$memory`, or `$better` in one keystroke or command.
+- Existing `done` flows stay non-intrusive: pressing Enter in Inbox still defaults to `标已读`, while power users can trigger `$wrap`, `$wrap memory`, or `$wrap better` in one keystroke (`w`/`s`/`b`) or command.

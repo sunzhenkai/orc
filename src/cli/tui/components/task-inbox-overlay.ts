@@ -28,6 +28,7 @@ import {
   parseSessionContextResumeArgs,
   stripOptionalLeadingSeparator,
 } from '../commands.js';
+import { parsePostCompletionCommand } from '../../kb-wrap-commands.js';
 import {
   buildInboxMarkdownTheme,
   renderInboxSummaryLines,
@@ -769,6 +770,47 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.onChange();
   }
 
+  private handleWrapComposerCommand(
+    selected: SessionHandoffView,
+    rawInput: string,
+    rest: string,
+  ): void {
+    let parsed: ReturnType<typeof parsePostCompletionCommand> | undefined;
+    try {
+      parsed = parsePostCompletionCommand(rest);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed && parsed.kind === 'dispatch') {
+      const explicitOtherSession =
+        parsed.sessionQuery &&
+        /^[SP]-\d+$/iu.test(parsed.sessionQuery) &&
+        parsed.sessionQuery.toLowerCase() !== selected.sessionCode.toLowerCase();
+      if (!explicitOtherSession) {
+        const note =
+          parsed.userNote ??
+          (parsed.sessionQuery &&
+          parsed.sessionQuery.toLowerCase() !== selected.sessionCode.toLowerCase()
+            ? parsed.sessionQuery
+            : undefined);
+        this.onAction({
+          type: 'post_completion',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          action: parsed.action,
+          ...(note ? { userNote: note } : {}),
+        });
+        return;
+      }
+    }
+    this.onAction({
+      type: 'run_command',
+      handoffId: selected.id,
+      sessionCode: selected.sessionCode,
+      rawInput,
+    });
+  }
+
   private executeQuickAction(
     selected: SessionHandoffView,
     action: SessionQuickAction,
@@ -935,6 +977,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           });
           return;
         }
+        if (matchedQuick.kind === 'wrap' && quickRest) {
+          this.handleWrapComposerCommand(selected, trimmed, quickRest);
+          return;
+        }
         this.executeQuickAction(selected, matchedQuick, quickRest || undefined);
         return;
       }
@@ -1025,15 +1071,20 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         });
         return;
       }
-      if (cmd === 'wrap' || cmd === 'memory' || cmd === 'better' || cmd === 'retro') {
-        const postKind: PostCompletionActionKind =
-          cmd === 'retro' ? 'better' : cmd;
+      if (cmd === 'wrap') {
+        this.handleWrapComposerCommand(selected, trimmed, rest);
+        return;
+      }
+      if (
+        (cmd === 'memory' || cmd === 'better') &&
+        (selected.outcome === 'done' || selected.currentSessionStatus === 'done')
+      ) {
         const note = stripOptionalLeadingSeparator(rest);
         this.onAction({
           type: 'post_completion',
           handoffId: selected.id,
           sessionCode: selected.sessionCode,
-          action: postKind,
+          action: cmd,
           ...(note ? { userNote: note } : {}),
         });
         return;

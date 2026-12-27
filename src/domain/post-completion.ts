@@ -59,7 +59,7 @@ export const POST_COMPLETION_ACTION_SPECS: Readonly<
   },
   memory: {
     kind: 'memory',
-    command: 'memory',
+    command: 'wrap memory',
     aliases: ['mem', 'kb', 'distill', 'save', 'k'],
     keyHint: 's',
     labelZh: '沉淀知识',
@@ -70,7 +70,7 @@ export const POST_COMPLETION_ACTION_SPECS: Readonly<
   },
   better: {
     kind: 'better',
-    command: 'better',
+    command: 'wrap better',
     aliases: ['retro', 'improve', 'way2better'],
     keyHint: 'b',
     labelZh: '复盘提效',
@@ -214,8 +214,9 @@ function formatHookExtensionLines(hook?: PostCompletionHookConfig): string[] {
  * inspired by session-wrap, memory-wrap, and way2better.
  */
 export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput): string {
+  const spec = POST_COMPLETION_ACTION_SPECS[input.action];
   const headerLines = [
-    `[orc Post-Completion Workflow: $${input.action} · ${input.sessionCode}]`,
+    `[orc Post-Completion Workflow: $${spec.command} · ${input.sessionCode}]`,
     `Target WorkSession: \`${input.sessionCode}\` (${input.sessionTitle}, status=\`${input.sessionStatus}\`, domain=\`${input.domainSlug}\`, cwd=\`${input.cwd}\`)`,
     ...(input.worktreeSummary ? [`Worktree: ${input.worktreeSummary}`] : []),
     ...(input.existingWrapupSummary

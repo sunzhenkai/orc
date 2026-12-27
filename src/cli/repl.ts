@@ -87,6 +87,7 @@ import {
   parseSessionStyleStrict,
   parseWorkSessionStatusStrict,
   PERMISSION_MODES,
+  POST_COMPLETION_ACTION_SPECS,
   REASONING_EFFORT_OPTIONS,
   stripBindingPermission,
   type AgentBinding,
@@ -3499,14 +3500,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               continue;
             }
 
-            case 'wrap':
-            case 'memory':
-            case 'better':
-            case 'retro': {
-              const parsed = parsePostCompletionCommand(cmdName, rest);
+            case 'wrap': {
+              const parsed = parsePostCompletionCommand(rest);
               if (parsed.kind === 'config_show') {
                 process.stdout.write(
-                  `${fmt.bold('Post-Completion Workflows')}\n${formatPostCompletionConfigSummary(app.postCompletion.getConfig())}\n\n`,
+                  `${fmt.bold('Post-Completion Workflows ($wrap)')}\n${formatPostCompletionConfigSummary(app.postCompletion.getConfig())}\n\n`,
                 );
                 continue;
               }
@@ -3529,12 +3527,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                       : {}),
                   },
                 });
+                const spec = POST_COMPLETION_ACTION_SPECS[parsed.action];
                 process.stdout.write(
-                  `${fmt.green(`Updated local hook for $${parsed.action}`)}\n${formatPostCompletionConfigSummary(next)}\n\n`,
+                  `${fmt.green(`Updated local hook for $${spec.command}`)}\n${formatPostCompletionConfigSummary(next)}\n\n`,
                 );
                 continue;
               }
 
+              const spec = POST_COMPLETION_ACTION_SPECS[parsed.action];
               const targetRef =
                 parsed.sessionQuery ??
                 activeWorkSession?.code ??
@@ -3545,7 +3545,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   ?.code;
               if (!targetRef) {
                 process.stdout.write(
-                  `${fmt.yellow(`No work session found. Usage: $${parsed.action} <sessionCode> [:: <note>]`)}\n\n`,
+                  `${fmt.yellow(`No work session found. Usage: $${spec.command} <sessionCode> [:: <note>]`)}\n\n`,
                 );
                 continue;
               }
