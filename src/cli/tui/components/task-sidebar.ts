@@ -231,7 +231,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   private lastViewportCapacity = 0;
   private lastDisplayRowCount = 0;
   private localSpinnerTick = 0;
-  private readonly collapsedSessionIds = new Set<string>();
+  private readonly foldOverrides = new Map<string, boolean>();
   private renderedRowTargets = new Map<number, { readonly kind: 'main' } | { readonly kind: 'session'; readonly index: number; readonly id: string }>();
   private lastClick: { readonly key: string; readonly at: number } | undefined;
   private transientHint: string | undefined;
@@ -272,13 +272,17 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
   }
 
+  private resolveCollapsed(row: BoardSessionRow): boolean {
+    return this.foldOverrides.get(row.session.id) ?? isClosedSession(row.session.status);
+  }
+
   private buildDisplayRows(): readonly SidebarDisplayRow[] {
     const out: SidebarDisplayRow[] = [];
     for (let idx = 0; idx < this.orderedSessions.length; idx += 1) {
       const row = this.orderedSessions[idx]!;
       const taskRoots = row.taskTree ?? [];
       const hasTasks = taskRoots.length > 0;
-      const isCollapsed = hasTasks && this.collapsedSessionIds.has(row.session.id);
+      const isCollapsed = hasTasks && this.resolveCollapsed(row);
       out.push({
         kind: 'session',
         sessionIndex: idx,
@@ -314,7 +318,9 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   isSessionCollapsed(sessionId: string): boolean {
-    return this.collapsedSessionIds.has(sessionId);
+    const row = this.orderedSessions.find((r) => r.session.id === sessionId);
+    if (row) return this.resolveCollapsed(row);
+    return this.foldOverrides.get(sessionId) ?? false;
   }
 
   clearClickState(): void {
@@ -380,10 +386,10 @@ export class TaskSidebarComponent implements Component, Focusable {
     this.state = next;
     this.orderedSessions = orderSidebarSessions(next.sessions);
 
-    if (this.collapsedSessionIds.size > 0) {
+    if (this.foldOverrides.size > 0) {
       const activeIds = new Set(this.orderedSessions.map((r) => r.session.id));
-      for (const id of this.collapsedSessionIds) {
-        if (!activeIds.has(id)) this.collapsedSessionIds.delete(id);
+      for (const id of this.foldOverrides.keys()) {
+        if (!activeIds.has(id)) this.foldOverrides.delete(id);
       }
     }
 
@@ -431,7 +437,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
       return;
     }
-    if (matchesKey(data, 'enter') || data === ' ') {
+    if (matchesKey(data, 'enter')) {
       if (this.selectedIndex === -1) {
         this.onAction({ type: 'select_main' });
       } else {
@@ -450,12 +456,9 @@ export class TaskSidebarComponent implements Component, Focusable {
         (r) => (r.taskTree?.length ?? 0) > 0,
       );
       if (sessionsWithTasks.length > 0) {
-        const anyExpanded = sessionsWithTasks.some(
-          (r) => !this.collapsedSessionIds.has(r.session.id),
-        );
-        this.collapsedSessionIds.clear();
-        if (anyExpanded) {
-          for (const r of sessionsWithTasks) this.collapsedSessionIds.add(r.session.id);
+        const anyExpanded = sessionsWithTasks.some((r) => !this.resolveCollapsed(r));
+        for (const r of sessionsWithTasks) {
+          this.foldOverrides.set(r.session.id, anyExpanded);
         }
         this.manualWindowStart = undefined;
         this.onChange();
@@ -465,37 +468,35 @@ export class TaskSidebarComponent implements Component, Focusable {
 
     const row = this.getSelectedSession();
     if (!row) {
-      if (data === 'b' && this.state.main?.running) {
+      if (data === ' ' && this.selectedIndex === -1) {
+        this.onAction({ type: 'select_main' });
+      } else if (data === 'b' && this.state.main?.running) {
         this.onAction({ type: 'offload_main' });
       }
       return;
     }
 
     const hasTasks = (row.taskTree?.length ?? 0) > 0;
+    if (hasTasks && (data === ' ' || data === 'z')) {
+      this.foldOverrides.set(row.session.id, !this.resolveCollapsed(row));
+      this.manualWindowStart = undefined;
+      this.onChange();
+      return;
+    }
     if (hasTasks && (matchesKey(data, 'left') || data === 'h')) {
-      if (!this.collapsedSessionIds.has(row.session.id)) {
-        this.collapsedSessionIds.add(row.session.id);
+      if (!this.resolveCollapsed(row)) {
+        this.foldOverrides.set(row.session.id, true);
         this.manualWindowStart = undefined;
         this.onChange();
       }
       return;
     }
     if (hasTasks && (matchesKey(data, 'right') || data === 'l')) {
-      if (this.collapsedSessionIds.has(row.session.id)) {
-        this.collapsedSessionIds.delete(row.session.id);
+      if (this.resolveCollapsed(row)) {
+        this.foldOverrides.set(row.session.id, false);
         this.manualWindowStart = undefined;
         this.onChange();
       }
-      return;
-    }
-    if (hasTasks && data === 'z') {
-      if (this.collapsedSessionIds.has(row.session.id)) {
-        this.collapsedSessionIds.delete(row.session.id);
-      } else {
-        this.collapsedSessionIds.add(row.session.id);
-      }
-      this.manualWindowStart = undefined;
-      this.onChange();
       return;
     }
 
@@ -779,7 +780,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         ? palette.subtle('Ctrl+R')
         : undefined;
     const leftFooter = this.focused
-      ? `${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')} ${palette.subtle('act')} ${palette.muted('z')} ${palette.subtle('fold')} ${palette.muted('u')} ${palette.subtle('Main')}`
+      ? `${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('space')} ${palette.subtle('fold')} ${palette.muted('r/p/a/d')} ${palette.subtle('act')} ${palette.muted('u')} ${palette.subtle('Main')}`
       : `${palette.muted('Ctrl+T')} ${palette.subtle(t('tui.status.hideCompact'))} · ${palette.muted('Ctrl+N')} ${palette.subtle('inbox')}`;
 
     const rendered = renderPanel({
