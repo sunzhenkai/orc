@@ -70,6 +70,7 @@ export type TaskSidebarAction =
   | { readonly type: 'digest_session'; readonly sessionCode: string }
   | { readonly type: 'complete_session'; readonly sessionCode: string }
   | { readonly type: 'view_plan'; readonly sessionCode: string }
+  | { readonly type: 'view_task'; readonly sessionCode: string; readonly taskId: string }
   | { readonly type: 'unfocus' }
   | { readonly type: 'hide' };
 
@@ -185,9 +186,13 @@ function renderSidebarTaskRow(
   innerWidth: number,
   spinnerTick: number,
   isAttached: boolean,
+  isSelected = false,
 ): string {
   const { node, prefix, connector } = item;
-  const treeLead = palette.faint(`${prefix}${connector}`);
+  const cursorPrefix = isSelected ? `▸${prefix.slice(1)}` : prefix;
+  const treeLead = isSelected
+    ? palette.task(`${cursorPrefix}${connector}`)
+    : palette.faint(`${cursorPrefix}${connector}`);
   const icon = formatSessionTaskStatusIcon(node.status, spinnerTick);
   const keyPart = node.key
     ? isAttached
@@ -224,15 +229,26 @@ export class TaskSidebarComponent implements Component, Focusable {
   focused = false;
   private state: TaskSidebarState;
   private orderedSessions: readonly BoardSessionRow[] = [];
-  /** -1 = pinned Main row, 0..N-1 = WorkSession index */
+  /** -1 = pinned Main row, 0..N-1 = WorkSession index (or parent session when selectedTaskId is set) */
   private selectedIndex = -1;
+  private selectedTaskId: string | undefined;
   private lastWindowStart = 0;
   private manualWindowStart: number | undefined;
   private lastViewportCapacity = 0;
   private lastDisplayRowCount = 0;
   private localSpinnerTick = 0;
   private readonly foldOverrides = new Map<string, boolean>();
-  private renderedRowTargets = new Map<number, { readonly kind: 'main' } | { readonly kind: 'session'; readonly index: number; readonly id: string }>();
+  private renderedRowTargets = new Map<
+    number,
+    | { readonly kind: 'main' }
+    | { readonly kind: 'session'; readonly index: number; readonly id: string }
+    | {
+        readonly kind: 'task';
+        readonly sessionIndex: number;
+        readonly id: string;
+        readonly taskId: string;
+      }
+  >();
   private lastClick: { readonly key: string; readonly at: number } | undefined;
   private transientHint: string | undefined;
 
@@ -247,6 +263,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   private syncInitialSelection(): void {
+    this.selectedTaskId = undefined;
     if (this.state.activeWorkSessionId) {
       const idx = this.orderedSessions.findIndex(
         (r) => r.session.id === this.state.activeWorkSessionId,
@@ -260,6 +277,16 @@ export class TaskSidebarComponent implements Component, Focusable {
   }
 
   private clampSelection(): void {
+    if (this.selectedTaskId) {
+      const match = this.buildDisplayRows().find(
+        (drow) => drow.kind === 'task' && drow.item.node.id === this.selectedTaskId,
+      );
+      if (match) {
+        this.selectedIndex = match.sessionIndex;
+        return;
+      }
+      this.selectedTaskId = undefined;
+    }
     if (this.orderedSessions.length === 0) {
       this.selectedIndex = -1;
       return;
@@ -313,6 +340,45 @@ export class TaskSidebarComponent implements Component, Focusable {
     return this.selectedIndex >= 0 ? this.orderedSessions[this.selectedIndex] : undefined;
   }
 
+  getSelectedTask(): SessionTaskTreeNode | undefined {
+    if (!this.selectedTaskId) return undefined;
+    for (const drow of this.buildDisplayRows()) {
+      if (drow.kind === 'task' && drow.item.node.id === this.selectedTaskId) {
+        return drow.item.node;
+      }
+    }
+    return undefined;
+  }
+
+  /** Position 0 = pinned MAIN, 1..N = flattened visible session/task display rows. */
+  private currentFlatPosition(): number {
+    if (this.selectedIndex === -1 && !this.selectedTaskId) return 0;
+    const displayRows = this.buildDisplayRows();
+    const idx = displayRows.findIndex((drow) => {
+      if (this.selectedTaskId) {
+        return drow.kind === 'task' && drow.item.node.id === this.selectedTaskId;
+      }
+      return drow.kind === 'session' && drow.sessionIndex === this.selectedIndex;
+    });
+    return idx >= 0 ? idx + 1 : 0;
+  }
+
+  private applyFlatPosition(pos: number): void {
+    if (pos <= 0) {
+      this.selectedIndex = -1;
+      this.selectedTaskId = undefined;
+      return;
+    }
+    const drow = this.buildDisplayRows()[pos - 1];
+    if (!drow) {
+      this.selectedIndex = -1;
+      this.selectedTaskId = undefined;
+      return;
+    }
+    this.selectedIndex = drow.sessionIndex;
+    this.selectedTaskId = drow.kind === 'task' ? drow.item.node.id : undefined;
+  }
+
   getWindowStart(): number {
     return this.lastWindowStart;
   }
@@ -335,7 +401,8 @@ export class TaskSidebarComponent implements Component, Focusable {
     const hit = this.renderedRowTargets.get(panelRow);
     if (!hit) return 'none';
 
-    const key = hit.kind === 'main' ? '__main__' : hit.id;
+    const key =
+      hit.kind === 'main' ? '__main__' : hit.kind === 'task' ? `task:${hit.taskId}` : hit.id;
     const prev = this.lastClick;
     const isDouble =
       prev !== undefined &&
@@ -343,9 +410,12 @@ export class TaskSidebarComponent implements Component, Focusable {
       now - prev.at >= 0 &&
       now - prev.at <= doubleClickMs;
 
-    const targetIndex = hit.kind === 'main' ? -1 : hit.index;
-    const changed = this.selectedIndex !== targetIndex;
+    const targetIndex =
+      hit.kind === 'main' ? -1 : hit.kind === 'task' ? hit.sessionIndex : hit.index;
+    const targetTaskId = hit.kind === 'task' ? hit.taskId : undefined;
+    const changed = this.selectedIndex !== targetIndex || this.selectedTaskId !== targetTaskId;
     this.selectedIndex = targetIndex;
+    this.selectedTaskId = targetTaskId;
     // Pin current scroll offset on click so the clicked row never shifts between click 1 and click 2
     this.manualWindowStart = this.lastWindowStart;
 
@@ -353,6 +423,11 @@ export class TaskSidebarComponent implements Component, Focusable {
       this.lastClick = undefined;
       if (hit.kind === 'main') {
         this.onAction({ type: 'select_main' });
+      } else if (hit.kind === 'task') {
+        const row = this.orderedSessions[hit.sessionIndex];
+        if (row) {
+          this.onAction({ type: 'view_task', sessionCode: row.session.code, taskId: hit.taskId });
+        }
       } else {
         const row = this.orderedSessions[hit.index];
         if (row) this.onAction({ type: 'select_session', sessionCode: row.session.code });
@@ -382,6 +457,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   update(next: TaskSidebarState): void {
     const prevSelectedId =
       this.selectedIndex >= 0 ? this.orderedSessions[this.selectedIndex]?.session.id : undefined;
+    const prevSelectedTaskId = this.selectedTaskId;
     const prevActiveId = this.state.activeWorkSessionId;
     this.state = next;
     this.orderedSessions = orderSidebarSessions(next.sessions);
@@ -395,6 +471,9 @@ export class TaskSidebarComponent implements Component, Focusable {
 
     if (next.activeWorkSessionId !== prevActiveId) {
       this.syncInitialSelection();
+    } else if (prevSelectedTaskId) {
+      this.selectedTaskId = prevSelectedTaskId;
+      this.clampSelection();
     } else if (prevSelectedId) {
       const keptIdx = this.orderedSessions.findIndex((r) => r.session.id === prevSelectedId);
       if (keptIdx >= 0) this.selectedIndex = keptIdx;
@@ -422,23 +501,38 @@ export class TaskSidebarComponent implements Component, Focusable {
       return;
     }
     if (matchesKey(data, 'down') || data === 'j') {
-      if (this.selectedIndex < this.orderedSessions.length - 1) {
-        this.selectedIndex += 1;
+      const maxPos = this.buildDisplayRows().length;
+      const curPos = this.currentFlatPosition();
+      const nextPos = Math.min(maxPos, curPos + 1);
+      if (nextPos !== curPos) {
+        this.applyFlatPosition(nextPos);
         this.manualWindowStart = undefined;
         this.onChange();
       }
       return;
     }
     if (matchesKey(data, 'up') || data === 'k') {
-      if (this.selectedIndex > -1) {
-        this.selectedIndex -= 1;
+      const curPos = this.currentFlatPosition();
+      const nextPos = Math.max(0, curPos - 1);
+      if (nextPos !== curPos) {
+        this.applyFlatPosition(nextPos);
         this.manualWindowStart = undefined;
         this.onChange();
       }
       return;
     }
     if (matchesKey(data, 'enter')) {
-      if (this.selectedIndex === -1) {
+      if (this.selectedTaskId) {
+        const task = this.getSelectedTask();
+        const row = this.getSelectedSession();
+        if (task && row) {
+          this.onAction({
+            type: 'view_task',
+            sessionCode: row.session.code,
+            taskId: task.id,
+          });
+        }
+      } else if (this.selectedIndex === -1) {
         this.onAction({ type: 'select_main' });
       } else {
         const row = this.orderedSessions[this.selectedIndex];
@@ -448,6 +542,7 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
     if (data === 'u' || data === '0') {
       this.selectedIndex = -1;
+      this.selectedTaskId = undefined;
       this.onAction({ type: 'select_main' });
       return;
     }
@@ -460,6 +555,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         for (const r of sessionsWithTasks) {
           this.foldOverrides.set(r.session.id, anyExpanded);
         }
+        this.clampSelection();
         this.manualWindowStart = undefined;
         this.onChange();
       }
@@ -479,6 +575,7 @@ export class TaskSidebarComponent implements Component, Focusable {
     const hasTasks = (row.taskTree?.length ?? 0) > 0;
     if (hasTasks && (data === ' ' || data === 'z')) {
       this.foldOverrides.set(row.session.id, !this.resolveCollapsed(row));
+      this.clampSelection();
       this.manualWindowStart = undefined;
       this.onChange();
       return;
@@ -486,6 +583,7 @@ export class TaskSidebarComponent implements Component, Focusable {
     if (hasTasks && (matchesKey(data, 'left') || data === 'h')) {
       if (!this.resolveCollapsed(row)) {
         this.foldOverrides.set(row.session.id, true);
+        this.clampSelection();
         this.manualWindowStart = undefined;
         this.onChange();
       }
@@ -576,7 +674,7 @@ export class TaskSidebarComponent implements Component, Focusable {
 
     // Pinned Layer 1 Main row (plus indented Main tasks if any exist)
     const main = this.state.main;
-    const mainFocusedRow = this.focused && this.selectedIndex === -1;
+    const mainFocusedRow = this.focused && this.selectedIndex === -1 && !this.selectedTaskId;
     const mainIcon = main?.running
       ? palette.running(getSpinnerFrame(spinnerTick))
       : main?.isActive
@@ -652,7 +750,15 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
 
       let start = this.manualWindowStart ?? this.lastWindowStart;
-      if (this.manualWindowStart === undefined && this.selectedIndex >= 0) {
+      if (this.manualWindowStart === undefined && this.selectedTaskId) {
+        const taskRowIdx = displayRows.findIndex(
+          (drow) => drow.kind === 'task' && drow.item.node.id === this.selectedTaskId,
+        );
+        if (taskRowIdx >= 0) {
+          if (taskRowIdx < start) start = taskRowIdx;
+          else if (taskRowIdx >= start + listCapacity) start = taskRowIdx - listCapacity + 1;
+        }
+      } else if (this.manualWindowStart === undefined && this.selectedIndex >= 0) {
         const selStart = sessionStartLineByIndex.get(this.selectedIndex);
         const selEnd = sessionEndLineByIndex.get(this.selectedIndex);
         if (selStart !== undefined) {
@@ -682,7 +788,7 @@ export class TaskSidebarComponent implements Component, Focusable {
             live,
             row.hasWaitingApprovalTask,
           );
-          const isSelected = this.focused && this.selectedIndex === idx;
+          const isSelected = this.focused && this.selectedIndex === idx && !this.selectedTaskId;
           const isActive = row.isActive;
           const isStuck = visual === 'suspected_stuck';
 
@@ -737,14 +843,22 @@ export class TaskSidebarComponent implements Component, Focusable {
               drow.item.node.key &&
               drow.item.node.key === this.state.attachedTaskKey,
           );
-          const taskText = renderSidebarTaskRow(drow.item, innerWidth, spinnerTick, isAttached);
+          const isTaskSelected = this.selectedTaskId === drow.item.node.id;
+          const taskText = renderSidebarTaskRow(
+            drow.item,
+            innerWidth,
+            spinnerTick,
+            isAttached,
+            isTaskSelected,
+          );
           const panelRow = 2 + lines.length;
           this.renderedRowTargets.set(panelRow, {
-            kind: 'session',
-            index: drow.sessionIndex,
+            kind: 'task',
+            sessionIndex: drow.sessionIndex,
             id: drow.row.session.id,
+            taskId: drow.item.node.id,
           });
-          lines.push(taskText);
+          lines.push(isTaskSelected ? palette.selectedRow(taskText) : taskText);
         }
       }
     }
@@ -780,7 +894,9 @@ export class TaskSidebarComponent implements Component, Focusable {
         ? palette.subtle('Ctrl+R')
         : undefined;
     const leftFooter = this.focused
-      ? `${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('space')} ${palette.subtle('fold')} ${palette.muted('r/p/a/d')} ${palette.subtle('act')} ${palette.muted('u')} ${palette.subtle('Main')}`
+      ? this.selectedTaskId
+        ? `${palette.muted('↵')} ${palette.subtle('view')} ${palette.muted('space')} ${palette.subtle('fold')} ${palette.muted('u')} ${palette.subtle('Main')}`
+        : `${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('space')} ${palette.subtle('fold')} ${palette.muted('r/p/a/d')} ${palette.subtle('act')} ${palette.muted('u')} ${palette.subtle('Main')}`
       : `${palette.muted('Ctrl+T')} ${palette.subtle(t('tui.status.hideCompact'))} · ${palette.muted('Ctrl+N')} ${palette.subtle('inbox')}`;
 
     const rendered = renderPanel({
