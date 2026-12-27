@@ -55,6 +55,7 @@ import type {
   SessionMcpBridgePayload,
   WorkSessionRunnerEvent,
 } from '../../app/work-session-runner.js';
+import type { WorkSessionServiceEvent } from '../../app/work-session-service.js';
 import {
   formatDomainWorktreesReport,
   formatSessionWorktreeLine,
@@ -122,6 +123,7 @@ import {
   formatWorkSessionPolicyCompact,
   formatWorkSessionPresetBadge,
   getWorkSessionLaunchPreset,
+  hasExplicitPresetLaunchTitle,
   isMainReasoningEffort,
   isWorkSessionWorkspaceWriteGated,
   normalizeSessionStyle,
@@ -892,6 +894,7 @@ export class OrcTuiController {
   private approvalSeq = 0;
   private mainRunnerUnsubscribe: (() => void) | undefined;
   private workSessionRunnerUnsubscribe: (() => void) | undefined;
+  private workSessionServiceUnsubscribe: (() => void) | undefined;
   private handoffUnsubscribe: (() => void) | undefined;
   private notificationUnsubscribe: (() => void) | undefined;
   private activeOverlay: OverlayHandle | undefined;
@@ -1036,6 +1039,9 @@ export class OrcTuiController {
     });
     this.workSessionRunnerUnsubscribe = this.app.workSessionRunner.subscribe((ev) => {
       this.handleWorkSessionRunnerEvent(ev);
+    });
+    this.workSessionServiceUnsubscribe = this.app.workSessions.subscribe((ev) => {
+      this.handleWorkSessionServiceEvent(ev);
     });
     this.handoffUnsubscribe = this.app.handoffs.subscribe(() => {
       if (!this.closed) {
@@ -3868,6 +3874,54 @@ export class OrcTuiController {
       } else {
         this.scheduleAutoSummary();
       }
+    }
+  }
+
+  private handleWorkSessionServiceEvent(ev: WorkSessionServiceEvent): void {
+    if (this.closed) return;
+    if (ev.kind === 'title_updated') {
+      if (this.activeWorkSession?.id === ev.session.id) {
+        this.activeWorkSession = ev.session;
+      }
+      this.feed.updateWorkSessionTitle(ev.session.code, ev.previousTitle, ev.session.title);
+      const codeKey = ev.session.code.trim().toLowerCase();
+      const cleanPrev = sanitizeInlineText(ev.previousTitle).trim();
+      const cleanNext = sanitizeInlineText(ev.session.title).trim();
+      for (const [sid, cached] of this.feedCacheBySessionId.entries()) {
+        let changed = false;
+        const nextItems = cached.items.map((item) => {
+          if (item.kind === 'user' && item.tasks && item.tasks.length > 0) {
+            let tChanged = false;
+            const nextTasks = item.tasks.map((ref) => {
+              if (ref.code.trim().toLowerCase() === codeKey && ref.title !== cleanNext) {
+                tChanged = true;
+                return { ...ref, title: cleanNext };
+              }
+              return ref;
+            });
+            if (tChanged) {
+              changed = true;
+              return { ...item, tasks: nextTasks };
+            }
+          } else if (
+            item.kind === 'notice' &&
+            cleanPrev &&
+            item.title.includes(ev.session.code) &&
+            item.title.includes(cleanPrev)
+          ) {
+            changed = true;
+            return { ...item, title: item.title.replace(cleanPrev, cleanNext) };
+          }
+          return item;
+        });
+        if (changed) {
+          this.feedCacheBySessionId.set(sid, { ...cached, items: nextItems });
+        }
+      }
+      this.sessionsDirty = true;
+      this.inboxDirty = true;
+      this.completionsDirty = true;
+      this.refreshUi({ dirtySessions: true, dirtyInbox: true, dirtyCompletions: true });
     }
   }
 
@@ -8468,6 +8522,7 @@ export class OrcTuiController {
       readonly requireWorktree?: boolean;
       readonly baseRef?: string;
       readonly title?: string;
+      readonly autoTitle?: boolean;
       readonly goal?: string;
       readonly preset?: WorkSessionPreset;
       readonly style?: SessionStyle;
@@ -8536,6 +8591,7 @@ export class OrcTuiController {
       ...(opts.sessionRef ? { sessionRef: opts.sessionRef } : {}),
       domainSlug: this.domain.slug,
       ...(opts.title ? { title: opts.title } : {}),
+      ...(opts.autoTitle !== undefined ? { autoTitle: opts.autoTitle } : {}),
       ...(opts.goal ? { goal: opts.goal } : { goal: userInput }),
       cwd: effectiveCwd,
       ...(opts.useWorktree !== undefined ? { useWorktree: opts.useWorktree } : {}),
@@ -10147,14 +10203,11 @@ export class OrcTuiController {
           }
           const sepIdx = body.indexOf('::');
           const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
-          const title =
-            sepIdx >= 0
-              ? sanitizeInlineText(rawTitle).slice(0, 80).trim() ||
-                extractSuggestedSessionTitle(body)
-              : extractSuggestedSessionTitle(rawTitle);
+          const explicitTitle =
+            sepIdx >= 0 ? sanitizeInlineText(rawTitle).slice(0, 80).trim() : '';
           const goal = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
           await this.dispatchWorkSessionInBackground(goal, {
-            title,
+            ...(explicitTitle ? { title: explicitTitle, autoTitle: false } : { autoTitle: true }),
             goal,
             commandText: trimmed,
             ...(preset ? { preset } : {}),
@@ -10217,9 +10270,12 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
+          const explicitPresetTitle = hasExplicitPresetLaunchTitle(rest);
           await this.dispatchWorkSessionInBackground(parsed.prompt, {
             preset,
-            title: parsed.title,
+            ...(explicitPresetTitle
+              ? { title: parsed.title, autoTitle: false }
+              : { autoTitle: true }),
             goal: parsed.goal,
             ...(parsed.useWorktree !== undefined ? { useWorktree: parsed.useWorktree } : {}),
             commandText: trimmed,
@@ -11893,15 +11949,14 @@ export class OrcTuiController {
             }
             const sepIdx = body.indexOf('::');
             const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
-            const title =
-              sepIdx >= 0
-                ? sanitizeInlineText(rawTitle).slice(0, 80).trim() ||
-                  extractSuggestedSessionTitle(body)
-                : extractSuggestedSessionTitle(rawTitle);
+            const explicitTitle =
+              sepIdx >= 0 ? sanitizeInlineText(rawTitle).slice(0, 80).trim() : '';
             const goal = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
             this.activeWorkSession = this.app.workSessions.createWorkSession({
               domainSlug: this.domain.slug,
-              title,
+              ...(explicitTitle
+                ? { title: explicitTitle, autoTitle: false }
+                : { autoTitle: true }),
               goal,
               ...(preset ? { preset } : {}),
               style: style ?? this.defaultSessionStyle,
@@ -12702,6 +12757,8 @@ export class OrcTuiController {
     this.mainRunnerUnsubscribe = undefined;
     this.workSessionRunnerUnsubscribe?.();
     this.workSessionRunnerUnsubscribe = undefined;
+    this.workSessionServiceUnsubscribe?.();
+    this.workSessionServiceUnsubscribe = undefined;
     this.handoffUnsubscribe?.();
     this.handoffUnsubscribe = undefined;
     this.notificationUnsubscribe?.();

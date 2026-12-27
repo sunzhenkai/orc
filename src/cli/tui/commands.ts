@@ -1221,9 +1221,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'scenario handoff_distill', label: 'scenario handoff_distill', description: 'Toggle Handoff summary distillation (on|off)' },
         { value: 'scenario task_health', label: 'scenario task_health', description: 'Toggle Task health observer (on|off)' },
         { value: 'scenario danger_guard', label: 'scenario danger_guard', description: 'Toggle DangerGuard grey-zone audit (on|off)' },
+        { value: 'scenario session_title', label: 'scenario session_title', description: 'Toggle async WorkSession intent title generation (on|off)' },
         { value: 'stats', label: 'stats', description: 'Show Decision audit & accuracy statistics' },
         { value: 'history', label: 'history', description: 'Show recent Decision audit logs' },
         { value: 'test main_route ', label: 'test main_route <input>', description: 'Dry-run Main routing decision' },
+        { value: 'test session_title ', label: 'test session_title <input>', description: 'Dry-run WorkSession title generation' },
       ]);
     }
     if (cmdName === 'context') {

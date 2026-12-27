@@ -322,12 +322,13 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 typeof args['style'] === 'string'
                   ? parseSessionStyleStrict(args['style'])
                   : undefined;
+              const explicitTitle =
+                typeof args['title'] === 'string' && args['title'].trim()
+                  ? args['title'].trim()
+                  : undefined;
               const created = app.workSessions.createWorkSession({
                 domainSlug: ctx.domainSlug,
-                title:
-                  typeof args['title'] === 'string' && args['title'].trim()
-                    ? args['title'].trim()
-                    : extractSuggestedSessionTitle(goal),
+                ...(explicitTitle ? { title: explicitTitle } : {}),
                 goal,
                 cwd: ctx.cwd,
                 originSessionId: ctx.sessionId,

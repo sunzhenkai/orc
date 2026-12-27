@@ -1253,6 +1253,46 @@ const MIGRATIONS: readonly {
       CREATE INDEX IF NOT EXISTS idx_role_delegations_owner_token ON role_delegations(owner_token);
     `,
   },
+  {
+    version: 15,
+    disableForeignKeys: true,
+    sql: `
+      CREATE TABLE decision_logs_v15 (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT REFERENCES domains(id) ON DELETE CASCADE,
+        work_session_id TEXT REFERENCES work_sessions(id) ON DELETE SET NULL,
+        session_id TEXT,
+        scenario TEXT NOT NULL CHECK (scenario IN ('main_route', 'main_offload', 'handoff_distill', 'task_health', 'danger_guard', 'session_title')),
+        source TEXT NOT NULL CHECK (source IN ('fast_path', 'decision_llm', 'inherited_agent', 'fallback')),
+        binding_label TEXT,
+        model TEXT,
+        confidence TEXT NOT NULL CHECK (confidence IN ('low', 'medium', 'high')),
+        decision_json TEXT NOT NULL,
+        rationale TEXT NOT NULL DEFAULT '',
+        signals_json TEXT NOT NULL DEFAULT '[]',
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        fallback_reason TEXT,
+        feedback TEXT CHECK (feedback IS NULL OR feedback IN ('confirmed', 'overridden', 'false_positive', 'false_negative')),
+        feedback_note TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO decision_logs_v15 (
+        id, domain_id, work_session_id, session_id, scenario, source, binding_label, model,
+        confidence, decision_json, rationale, signals_json, latency_ms, fallback_reason,
+        feedback, feedback_note, created_at
+      )
+      SELECT
+        id, domain_id, work_session_id, session_id, scenario, source, binding_label, model,
+        confidence, decision_json, rationale, signals_json, latency_ms, fallback_reason,
+        feedback, feedback_note, created_at
+      FROM decision_logs;
+      DROP TABLE decision_logs;
+      ALTER TABLE decision_logs_v15 RENAME TO decision_logs;
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_created ON decision_logs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_domain_scenario ON decision_logs(domain_id, scenario, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_session ON decision_logs(session_id, created_at DESC);
+    `,
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

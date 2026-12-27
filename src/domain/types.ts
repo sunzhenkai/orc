@@ -94,6 +94,7 @@ export {
   getLocalizedWorkSessionPresetDescription,
   getLocalizedWorkSessionPresetRouteReason,
   getWorkSessionLaunchPreset,
+  hasExplicitPresetLaunchTitle,
   isWorkSessionLaunchPresetCommand,
   parsePresetLaunchArgs,
   resolvePresetLaunchConfig,
@@ -154,6 +155,7 @@ export {
   type MainOffloadDecision,
   type MainRouteAction,
   type MainRouteDecision,
+  type SessionTitleDecision,
   type TaskHealthDecision,
 } from './decision.js';
 export {

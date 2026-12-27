@@ -467,7 +467,8 @@ export class MainSessionRunner {
         offloadLatch = (async () => {
           let chosenPreset = undefined as WorkSession['policy']['preset'] | undefined;
           let chosenRequireWorktree = Boolean(extra?.requireWorktree);
-          let chosenTitle = extractSuggestedSessionTitle(options.displayInput ?? options.input);
+          let chosenTitle: string | undefined;
+          let llmGeneratedTitle = false;
 
           if (this.decisions && reason !== 'decision_routed') {
             const offloadOutcome = await this.decisions
@@ -496,8 +497,13 @@ export class MainSessionRunner {
               if (offloadOutcome.result.requireWorktree) {
                 chosenRequireWorktree = true;
               }
-              if (offloadOutcome.result.suggestedTitle?.trim()) {
+              if (
+                (offloadOutcome.source === 'decision_llm' ||
+                  offloadOutcome.source === 'inherited_agent') &&
+                offloadOutcome.result.suggestedTitle?.trim()
+              ) {
                 chosenTitle = offloadOutcome.result.suggestedTitle.trim();
+                llmGeneratedTitle = true;
               }
             }
           }
@@ -511,7 +517,8 @@ export class MainSessionRunner {
           });
           const handle = this.workSessionRunner.dispatchTurn({
             domainSlug,
-            title: chosenTitle,
+            ...(chosenTitle ? { title: chosenTitle } : {}),
+            autoTitle: !llmGeneratedTitle,
             goal: options.displayInput ?? options.input,
             cwd: session.cwd,
             input: brief,
@@ -672,14 +679,19 @@ export class MainSessionRunner {
           const isExisting =
             routeOutcome.result.action === 'dispatch_existing' &&
             Boolean(routeOutcome.result.targetSessionCode);
+          const llmRouteTitle =
+            (routeOutcome.source === 'decision_llm' ||
+              routeOutcome.source === 'inherited_agent') &&
+            routeOutcome.result.suggestedTitle?.trim()
+              ? routeOutcome.result.suggestedTitle.trim()
+              : undefined;
           const handle = this.workSessionRunner.dispatchTurn({
             ...(isExisting
               ? { sessionRef: routeOutcome.result.targetSessionCode! }
               : {
                   domainSlug,
-                  title:
-                    routeOutcome.result.suggestedTitle?.trim() ||
-                    extractSuggestedSessionTitle(options.displayInput ?? options.input),
+                  ...(llmRouteTitle ? { title: llmRouteTitle } : {}),
+                  autoTitle: !llmRouteTitle,
                   goal: options.displayInput ?? options.input,
                   cwd: session.cwd,
                   autoCreated: true,

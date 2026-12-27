@@ -15,6 +15,7 @@ import { OrcTuiController } from '../src/cli/tui/app.js';
 import { ApprovalCardComponent } from '../src/cli/tui/components/approval-card.js';
 import {
   ConcurrencySemaphore,
+  ORC_DECISION_MARKER,
   parseBindingSpec,
   parsePresetLaunchArgs,
   resolvePresetLaunchConfig,
@@ -183,6 +184,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
     const startedByPrompt = new Map<string, string>(); // prompt -> sessionId
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_DECISION_MARKER)) return { text: '' };
       if (req.input.includes('host-a 磁盘清理方案')) {
         startedByPrompt.set('host-a', req.sessionId);
         const text = await hostAGate.promise;
@@ -302,6 +304,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
     let s1LiveEmitted = false;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_DECISION_MARKER)) return { text: '' };
       if (req.input.includes('梳理 host-a')) {
         await req.onEvent?.({
           type: 'tool.started',
@@ -770,6 +773,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
     let fgApprovalAsked = false;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_DECISION_MARKER)) return { text: '' };
       if (req.input.includes('梳理 host-a')) {
         await req.onEvent?.({
           type: 'tool.started',

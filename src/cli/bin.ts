@@ -1436,7 +1436,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   decisionCmd
     .command('scenario <name> <state>')
-    .description('Toggle a Decision scenario (main_route|main_offload|handoff_distill|task_health|danger_guard) on or off')
+    .description(
+      'Toggle a Decision scenario (main_route|main_offload|handoff_distill|task_health|danger_guard|session_title) on or off',
+    )
     .option('--json', 'Output JSON')
     .action(async (nameRaw: string, stateRaw: string, opts) => {
       await withApp(async (app) => {
@@ -1507,7 +1509,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   decisionCmd
     .command('test <scenario> <input...>')
-    .description('Dry-run a Decision scenario (main_route | main_offload | danger_guard)')
+    .description('Dry-run a Decision scenario (main_route | main_offload | danger_guard | session_title)')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--json', 'Output JSON')
     .action(async (scenarioRaw: string, inputParts: string[], opts) => {
@@ -1556,9 +1558,14 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             },
             { domainId: domain.id, cwd, skipAudit: true },
           );
+        } else if (scenario === 'session_title') {
+          outcome = await app.decisions.decideSessionTitle(
+            { goal: input, cwd },
+            { domainId: domain.id, cwd, skipAudit: true },
+          );
         } else {
           throw new Error(
-            `Dry-run CLI test supports main_route, main_offload, or danger_guard (got '${scenario}').`,
+            `Dry-run CLI test supports main_route, main_offload, danger_guard, or session_title (got '${scenario}').`,
           );
         }
         printJson(outcome);

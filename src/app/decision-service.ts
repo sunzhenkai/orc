@@ -6,6 +6,7 @@ import {
   assessDangerousAction,
   clampDecisionTimeoutMs,
   DANGEROUS_ACTION_CATEGORIES,
+  DECISION_SCENARIOS,
   DEFAULT_ACP_DECISION_TIMEOUT_MS,
   DEFAULT_DECISION_CONFIG,
   DEFAULT_DECISION_TIMEOUT_MS,
@@ -37,6 +38,7 @@ import {
   type HandoffDistillDecision,
   type MainOffloadDecision,
   type MainRouteDecision,
+  type SessionTitleDecision,
   type TaskHealthDecision,
   type WorkSessionPreset,
 } from '../domain/types.js';
@@ -132,6 +134,13 @@ export interface HandoffDistillDecisionInput {
   readonly systemMarker: string;
   readonly systemPrompt: string;
   readonly parseFallbackProse?: (rawText: string) => HandoffDistillDecision | null;
+}
+
+export interface SessionTitleDecisionInput {
+  readonly goal: string;
+  readonly preset?: WorkSessionPreset;
+  readonly cwd?: string;
+  readonly fallbackTitle?: string;
 }
 
 interface DecisionSpec<TInput, TOutput> {
@@ -304,6 +313,47 @@ const DangerGuardSchema: z.ZodType<DangerGuardDecision, z.ZodTypeDef, unknown> =
     ...(v.category ? { category: v.category } : {}),
     reason: v.reason,
     confidence: v.confidence,
+    ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
+  }));
+
+export function sanitizeGeneratedSessionTitle(raw: string, maxLen = 48): string | undefined {
+  let text = raw
+    .replace(/^```(?:json|text|markdown)?\s*/iu, '')
+    .replace(/\s*```$/u, '')
+    .replace(/\r?\n/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (!text) return undefined;
+  text = text.replace(/^(?:标题|任务标题|title|session\s*title)\s*[:：]\s*/iu, '').trim();
+  while (
+    (text.startsWith('"') && text.endsWith('"')) ||
+    (text.startsWith("'") && text.endsWith("'")) ||
+    (text.startsWith('“') && text.endsWith('”')) ||
+    (text.startsWith('《') && text.endsWith('》')) ||
+    (text.startsWith('`') && text.endsWith('`'))
+  ) {
+    text = text.slice(1, -1).trim();
+  }
+  text = text.replace(/[。！!；;，,]+$/u, '').trim();
+  if (!text || NULLISH_PLACEHOLDER_RE.test(text)) return undefined;
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+const SessionTitleSchema: z.ZodType<SessionTitleDecision, z.ZodTypeDef, unknown> = z
+  .object({
+    title: z.preprocess(
+      (val) => (typeof val === 'string' ? (sanitizeGeneratedSessionTitle(val) ?? '') : ''),
+      z.string().min(1).max(48),
+    ),
+    confidence: ConfidenceSchema.default('high'),
+    rationale: optionalNormalizedString(160),
+    signals: optionalSignalsSchema,
+  })
+  .transform((v): SessionTitleDecision => ({
+    title: v.title,
+    confidence: v.confidence,
+    rationale: v.rationale || '基于任务目标提炼简洁标题',
     ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
   }));
 
@@ -1792,6 +1842,121 @@ export class DecisionService {
 
     return this.runDecision(spec, input, ctx);
   }
+
+  // ---- Scenario 6 (P1): WorkSession Intent-Driven Title Generation ----
+
+  async decideSessionTitle(
+    input: SessionTitleDecisionInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<SessionTitleDecision>> {
+    const fallbackTitle = (inp: SessionTitleDecisionInput): string =>
+      inp.fallbackTitle?.trim() || extractSuggestedSessionTitle(inp.goal);
+
+    const spec: DecisionSpec<SessionTitleDecisionInput, SessionTitleDecision> = {
+      scenario: 'session_title',
+      fastPath(inp) {
+        const trimmed = inp.goal.trim();
+        if (!trimmed) {
+          return {
+            result: {
+              title: fallbackTitle(inp),
+              confidence: 'high',
+              rationale: '目标为空，保留默认标题',
+              signals: ['empty_goal'],
+            },
+            confidence: 'high',
+            rationale: '目标为空，保留默认标题',
+            signals: ['empty_goal'],
+          };
+        }
+        return null;
+      },
+      systemPrompt() {
+        return [
+          ORC_DECISION_MARKER,
+          '[orc:decision:session_title]',
+          '你是 orc 的后台任务（WorkSession）标题提炼器。职责：理解用户的任务目标与真实意图，生成一个适合在侧边栏任务列表展示的简短、清晰标题。',
+          '只输出一个 JSON 对象，不要包含任何多余文字或解释：',
+          '{"title":"简洁任务标题","confidence":"high"|"medium"|"low","rationale":"不超过40字提炼依据"}',
+          '标题要求：',
+          '1. 语言与用户主要输入一致（中文输入用中文，英文输入用英文，专有名词/代码标识保留原文）；',
+          '2. 中文尽量 8–22 字、英文 3–8 词，总长度不超过 36 字符，避免长句照抄；',
+          '3. 提炼核心动作 + 目标对象/模块（如“修复 / 新增 / 梳理 / 重构 + 具体主题”），去掉寒暄、冗余前缀（“帮我/请/我想/麻烦”）、临时文件路径与大段代码噪音；',
+          '4. 不要加引号、书名号、“标题：”前缀或句末标点。',
+          '示例：',
+          '- "orc : 任务创建后，先基于 agent 理解意图、生成 title ，任务列表显示这个 title" -> {"title":"orc 任务自动生成意图标题","confidence":"high","rationale":"提炼核心产品与自动标题生成目标"}',
+          '- "帮我排查一下登录接口在 token 过期后报 500 的问题，并补上单元测试" -> {"title":"排查登录 token 过期 500 并补单测","confidence":"high","rationale":"概括排障对象与测试要求"}',
+          '- "Compare SQLite WAL checkpoint performance across our worker pool and summarize findings" -> {"title":"Compare SQLite WAL checkpoint performance","confidence":"high","rationale":"Concise action-target summary"}',
+        ].join('\n');
+      },
+      userPrompt(inp) {
+        const lines: string[] = [
+          `任务目标：\n${inp.goal.trim().slice(0, 1500)}`,
+        ];
+        if (inp.preset) {
+          lines.push(`任务预设：$${inp.preset}`);
+        }
+        if (inp.cwd) {
+          lines.push(`工作目录：${inp.cwd}`);
+        }
+        return lines.join('\n\n');
+      },
+      schema: SessionTitleSchema,
+      fallback(inp, reason) {
+        return {
+          result: {
+            title: fallbackTitle(inp),
+            confidence: 'low',
+            rationale: `保留规则截取标题 (${reason})`,
+            signals: ['heuristic_title_fallback'],
+          },
+          confidence: 'low',
+          rationale: `保留规则截取标题 (${reason})`,
+          signals: ['heuristic_title_fallback'],
+        };
+      },
+      postProcess(parsed, inp, minConfidence) {
+        const cleaned = sanitizeGeneratedSessionTitle(parsed.title, 48);
+        if (!cleaned) {
+          return {
+            result: {
+              title: fallbackTitle(inp),
+              confidence: 'low',
+              rationale: '生成标题为空，保留规则标题',
+              signals: ['empty_generated_title'],
+            },
+            confidence: 'low',
+            rationale: '生成标题为空，保留规则标题',
+            downgradedReason: 'empty_generated_title',
+          };
+        }
+        if (!meetsMinConfidence(parsed.confidence, minConfidence)) {
+          return {
+            result: {
+              title: fallbackTitle(inp),
+              confidence: parsed.confidence,
+              rationale: `标题置信度(${parsed.confidence})低于门槛(${minConfidence})，保留规则标题`,
+              signals: [...(parsed.signals ?? []), 'below_min_confidence'],
+            },
+            confidence: parsed.confidence,
+            rationale: `标题置信度(${parsed.confidence})低于门槛(${minConfidence})，保留规则标题`,
+            downgradedReason: `below_min_confidence:${parsed.confidence}<${minConfidence}`,
+          };
+        }
+        return {
+          result: {
+            ...parsed,
+            title: cleaned,
+          },
+          confidence: parsed.confidence,
+          rationale: parsed.rationale,
+          ...(parsed.signals ? { signals: parsed.signals } : {}),
+        };
+      },
+    };
+
+    return this.runDecision(spec, input, ctx);
+  }
 }
 
 export function formatDecisionStatusReport(
@@ -1846,7 +2011,7 @@ export interface DecisionSlashCommandResult {
 }
 
 export const DECISION_SLASH_USAGE =
-  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|low|medium|high> | timeout <ms> | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard> <input>]';
+  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|low|medium|high> | timeout <ms> | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard|session_title> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard|session_title> <input>]';
 
 /**
  * Unified `$decision` slash-command handler shared by TUI and Plain REPL.
@@ -1948,13 +2113,7 @@ export async function executeDecisionSlashCommand(
   if (sub === 'scenario' || sub === 'scenarios') {
     const scRaw = (tokens[1] ?? '').trim().toLowerCase().replace(/-/gu, '_');
     const flagRaw = (tokens[2] ?? '').trim().toLowerCase();
-    const validScenarios: readonly DecisionScenario[] = [
-      'main_route',
-      'main_offload',
-      'handoff_distill',
-      'task_health',
-      'danger_guard',
-    ];
+    const validScenarios: readonly DecisionScenario[] = DECISION_SCENARIOS;
     if (
       !validScenarios.includes(scRaw as DecisionScenario) ||
       (flagRaw !== 'on' && flagRaw !== 'off' && flagRaw !== 'true' && flagRaw !== 'false')
@@ -1975,13 +2134,7 @@ export async function executeDecisionSlashCommand(
 
   if (sub === 'stats') {
     const scRaw = arg ? arg.toLowerCase().replace(/-/gu, '_') : undefined;
-    const validScenarios: readonly DecisionScenario[] = [
-      'main_route',
-      'main_offload',
-      'handoff_distill',
-      'task_health',
-      'danger_guard',
-    ];
+    const validScenarios: readonly DecisionScenario[] = DECISION_SCENARIOS;
     if (scRaw && !validScenarios.includes(scRaw as DecisionScenario)) {
       return { ok: false, title: `Unknown scenario '${arg}'. Expected: ${validScenarios.join(', ')}` };
     }
@@ -2027,7 +2180,7 @@ export async function executeDecisionSlashCommand(
     if (!sampleInput) {
       return {
         ok: false,
-        title: 'Usage: $decision test <main_route|main_offload|danger_guard> <input>',
+        title: 'Usage: $decision test <main_route|main_offload|danger_guard|session_title> <input>',
       };
     }
     if (scRaw === 'main_route') {
@@ -2087,9 +2240,20 @@ export async function executeDecisionSlashCommand(
         body: JSON.stringify(out, null, 2),
       };
     }
+    if (scRaw === 'session_title') {
+      const out = await decisions.decideSessionTitle(
+        { goal: sampleInput, cwd: ctx.cwd },
+        { domainId: ctx.domainId, cwd: ctx.cwd, skipAudit: true },
+      );
+      return {
+        ok: true,
+        title: `Decision Dry-Run [session_title] → "${out.result.title}" (${out.source}, conf=${out.confidence}, ${out.latencyMs}ms)`,
+        body: JSON.stringify(out, null, 2),
+      };
+    }
     return {
       ok: false,
-      title: `Unsupported test scenario '${scRaw}'. Supported: main_route, main_offload, danger_guard.`,
+      title: `Unsupported test scenario '${scRaw}'. Supported: main_route, main_offload, danger_guard, session_title.`,
     };
   }
 

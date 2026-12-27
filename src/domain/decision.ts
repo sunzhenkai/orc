@@ -10,6 +10,7 @@ export const DECISION_SCENARIOS = [
   'handoff_distill',
   'task_health',
   'danger_guard',
+  'session_title',
 ] as const;
 
 export type DecisionScenario = (typeof DECISION_SCENARIOS)[number];
@@ -71,6 +72,7 @@ export const DEFAULT_DECISION_SCENARIOS: DecisionScenarioToggles = {
   handoff_distill: true,
   task_health: true,
   danger_guard: true,
+  session_title: true,
 };
 
 export const DEFAULT_DECISION_CONFIG: DecisionConfig = {
@@ -89,6 +91,7 @@ export const DECISION_SCENARIO_DESCRIPTIONS: Readonly<Record<DecisionScenario, s
   handoff_distill: '后台会话汇报提炼：生成人话结论、处置项与可执行快捷动作',
   task_health: '静默任务健康观察：判定 working / waiting_input / stuck',
   danger_guard: '高危命令灰区判定：确定性底线之上对脚本/解释器等灰区做只增严风险升级',
+  session_title: '任务标题生成：创建后台 WorkSession 后基于意图提炼简洁标题',
 };
 
 export function isDecisionScenario(value: unknown): value is DecisionScenario {
@@ -379,6 +382,13 @@ export interface HandoffDistillDecision {
   readonly nextStep?: string;
   readonly quickActions?: readonly HandoffDistillQuickAction[];
   readonly confidence: DecisionConfidence;
+}
+
+export interface SessionTitleDecision {
+  readonly title: string;
+  readonly confidence: DecisionConfidence;
+  readonly rationale: string;
+  readonly signals?: readonly string[];
 }
 
 // ---- Audit trail & stats ----

@@ -209,6 +209,7 @@ export interface DispatchWorkSessionTurnOptions {
   readonly sessionRef?: string;
   readonly domainSlug?: string;
   readonly title?: string;
+  readonly autoTitle?: boolean;
   readonly goal?: string;
   readonly cwd?: string;
   readonly useWorktree?: boolean;
@@ -306,6 +307,7 @@ export class WorkSessionRunner {
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly settlingPromises = new Set<Promise<unknown>>();
   private readonly listeners = new Set<(event: WorkSessionRunnerEvent) => void>();
+  private workSessionServiceUnsubscribe: (() => void) | undefined;
   private closed = false;
   private readonly healthInspectCooldownMs: number;
   private readonly instanceToken: string;
@@ -334,6 +336,18 @@ export class WorkSessionRunner {
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     this.worktrees = options.worktrees;
     this.issueLog = options.issueLog;
+    this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
+      if (this.closed || ev.kind !== 'title_updated') return;
+      const run = this.activeRuns.get(ev.session.id);
+      if (!run) return;
+      (run.view as { sessionTitle: string }).sessionTitle = ev.session.title;
+      this.emit({
+        kind: 'updated',
+        workSessionId: ev.session.id,
+        sessionCode: ev.session.code,
+        view: this.snapshotView(run),
+      });
+    });
   }
 
   subscribe(listener: (event: WorkSessionRunnerEvent) => void): () => void {
@@ -672,9 +686,11 @@ export class WorkSessionRunner {
         });
       }
     } else {
+      const explicitTitle = options.title?.trim();
       session = this.workSessions.createWorkSession({
         ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
-        title: options.title?.trim() || extractSuggestedSessionTitle(options.goal ?? options.input),
+        ...(explicitTitle ? { title: explicitTitle } : {}),
+        ...(options.autoTitle !== undefined ? { autoTitle: options.autoTitle } : {}),
         goal: options.goal?.trim() || options.input.trim(),
         ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(options.useWorktree !== undefined ? { useWorktree: options.useWorktree } : {}),
@@ -1653,6 +1669,8 @@ export class WorkSessionRunner {
 
   async cancelAll(): Promise<void> {
     this.closed = true;
+    this.workSessionServiceUnsubscribe?.();
+    this.workSessionServiceUnsubscribe = undefined;
     const runs = [...this.activeRuns.values()];
     this.activeRuns.clear();
     for (const run of runs) {

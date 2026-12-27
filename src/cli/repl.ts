@@ -69,6 +69,7 @@ import {
   formatWorkSessionPresetBadge,
   getNextAgentPreset,
   getWorkSessionLaunchPreset,
+  hasExplicitPresetLaunchTitle,
   isMainReasoningEffort,
   isWorkSessionLaunchPresetCommand,
   isWorkSessionWorkspaceWriteGated,
@@ -874,11 +875,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               process.stdout.write(`${fmt.yellow(spec.usage)}\n${fmt.dim(spec.description)}\n\n`);
               continue;
             }
+            const explicitPresetTitle = hasExplicitPresetLaunchTitle(rest);
             const handle = app.workSessionRunner.dispatchTurn({
               domainSlug: domain.slug,
               preset,
               style: defaultSessionStyle,
-              title: parsed.title,
+              ...(explicitPresetTitle
+                ? { title: parsed.title, autoTitle: false }
+                : { autoTitle: true }),
               goal: parsed.goal,
               input: parsed.prompt,
               displayInput: parsed.prompt,
@@ -1202,7 +1206,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               }
               const handle = app.workSessionRunner.dispatchTurn({
                 domainSlug: domain.slug,
-                title: extractSuggestedSessionTitle(bgBody),
+                autoTitle: true,
                 goal: bgBody,
                 input: bgBody,
                 displayInput: bgBody,
@@ -1643,7 +1647,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 } else {
                   const handle = app.workSessionRunner.dispatchTurn({
                     domainSlug: domain.slug,
-                    title: extractSuggestedSessionTitle(bgBody),
+                    autoTitle: true,
                     goal: bgBody,
                     input: bgBody,
                     displayInput: bgBody,
@@ -2034,15 +2038,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 }
                 const sepIdx = body.indexOf('::');
                 const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
-                const title =
-                  sepIdx >= 0
-                    ? rawTitle.replace(/\s+/gu, ' ').trim().slice(0, 80).trim() ||
-                      extractSuggestedSessionTitle(body)
-                    : extractSuggestedSessionTitle(rawTitle);
+                const explicitTitle =
+                  sepIdx >= 0 ? rawTitle.replace(/\s+/gu, ' ').trim().slice(0, 80).trim() : '';
                 const goal = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
                 activeWorkSession = app.workSessions.createWorkSession({
                   domainSlug: domain.slug,
-                  title,
+                  ...(explicitTitle
+                    ? { title: explicitTitle, autoTitle: false }
+                    : { autoTitle: true }),
                   goal,
                   style: style ?? defaultSessionStyle,
                   ...(useWorktree !== undefined ? { useWorktree } : {}),

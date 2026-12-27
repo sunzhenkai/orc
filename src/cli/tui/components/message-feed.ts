@@ -601,6 +601,40 @@ export class MessageFeedComponent implements Component {
     }
   }
 
+  updateWorkSessionTitle(sessionCode: string, previousTitle: string, nextTitle: string): boolean {
+    const codeKey = sessionCode.trim().toLowerCase();
+    const cleanPrev = sanitizeInlineText(previousTitle).trim();
+    const cleanNext = sanitizeInlineText(nextTitle).trim();
+    if (!codeKey || !cleanNext || cleanPrev === cleanNext) return false;
+    let changed = false;
+    for (let i = 0; i < this.items.length; i += 1) {
+      const item = this.items[i]!;
+      if (item.kind === 'user' && item.tasks && item.tasks.length > 0) {
+        let tasksChanged = false;
+        const nextTasks = item.tasks.map((ref) => {
+          if (ref.code.trim().toLowerCase() === codeKey && ref.title !== cleanNext) {
+            tasksChanged = true;
+            return { ...ref, title: cleanNext };
+          }
+          return ref;
+        });
+        if (tasksChanged) {
+          this.items[i] = { ...item, tasks: nextTasks };
+          changed = true;
+        }
+      } else if (
+        item.kind === 'notice' &&
+        cleanPrev &&
+        item.title.includes(sessionCode) &&
+        item.title.includes(cleanPrev)
+      ) {
+        this.items[i] = { ...item, title: item.title.replace(cleanPrev, cleanNext) };
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   private appendStoredMessage(
     msg: StoredMessage,
     mode: TrackMode,

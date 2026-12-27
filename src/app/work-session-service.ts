@@ -40,6 +40,7 @@ import {
   type WorkSessionTransitionRecord,
 } from '../domain/types.js';
 import type { ChatService } from './chat-service.js';
+import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
@@ -66,6 +67,13 @@ Do not skip any of the 4 sections. Keep the plan crisp, concrete, and ready for 
 export interface CreateWorkSessionOptions {
   readonly domainSlug?: string;
   readonly title?: string;
+  /**
+   * Controls async intent-driven title generation after creation:
+   * - `true`: generate title asynchronously via DecisionService (`session_title`)
+   * - `false`: keep initial title as-is
+   * - `undefined` (default): auto-generate when `title` was omitted/blank, skip when explicit `title` was given
+   */
+  readonly autoTitle?: boolean;
   readonly goal: string;
   readonly cwd?: string;
   readonly useWorktree?: boolean;
@@ -78,6 +86,13 @@ export interface CreateWorkSessionOptions {
   readonly originSessionId?: string;
   readonly binding?: AgentBinding;
 }
+
+export type WorkSessionServiceEvent = {
+  readonly kind: 'title_updated';
+  readonly session: WorkSession;
+  readonly previousTitle: string;
+  readonly source: 'auto' | 'manual';
+};
 
 export interface TransitionWorkSessionOptions {
   readonly reason?: string;
@@ -111,12 +126,137 @@ export interface GenerateSessionPlanOptions {
  * archiving, and Main-to-WorkSession promotion.
  */
 export class WorkSessionService {
+  private readonly listeners = new Set<(event: WorkSessionServiceEvent) => void>();
+  private readonly titleControllers = new Map<string, AbortController>();
+  private readonly titlePromises = new Map<string, Promise<void>>();
+  private closed = false;
+
   constructor(
     private readonly store: SqliteStore,
     private readonly domains: DomainService,
     private readonly chat: ChatService,
     _bridge?: AgentExecutionPort,
+    private readonly decisions?: DecisionService,
   ) {}
+
+  subscribe(listener: (event: WorkSessionServiceEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: WorkSessionServiceEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  private abortPendingTitle(workSessionId: string): void {
+    const controller = this.titleControllers.get(workSessionId);
+    if (!controller) return;
+    this.titleControllers.delete(workSessionId);
+    controller.abort(new Error('WorkSession title generation superseded'));
+  }
+
+  async waitForPendingTitles(): Promise<void> {
+    if (this.titlePromises.size === 0) return;
+    await Promise.allSettled([...this.titlePromises.values()]);
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const controller of this.titleControllers.values()) {
+      controller.abort(new Error('WorkSessionService closed'));
+    }
+    this.titleControllers.clear();
+    this.titlePromises.clear();
+  }
+
+  private scheduleAsyncTitleGeneration(
+    session: WorkSession,
+    sessionBinding?: AgentBinding,
+  ): void {
+    if (this.closed || !this.decisions) return;
+    const goal = session.goal.trim();
+    if (!goal) return;
+
+    const initialTitle = session.title;
+    const controller = new AbortController();
+    this.abortPendingTitle(session.id);
+    this.titleControllers.set(session.id, controller);
+
+    const task = (async () => {
+      try {
+        const outcome = await this.decisions!.decideSessionTitle(
+          {
+            goal,
+            ...(session.policy.preset ? { preset: session.policy.preset } : {}),
+            cwd: session.cwd,
+            fallbackTitle: initialTitle,
+          },
+          {
+            domainId: session.domainId,
+            workSessionId: session.id,
+            sessionId: session.transcriptSessionId,
+            cwd: session.cwd,
+            ...(sessionBinding ? { sessionBinding } : {}),
+            signal: controller.signal,
+          },
+        );
+        if (this.closed || controller.signal.aborted) return;
+        if (outcome.source !== 'decision_llm' && outcome.source !== 'inherited_agent') return;
+
+        const nextTitle = outcome.result.title.trim();
+        if (!nextTitle || nextTitle === initialTitle) return;
+
+        const latest = this.store.getWorkSessionById(session.id);
+        if (!latest || latest.title !== initialTitle) return;
+
+        this.applyWorkSessionTitleUpdate(latest, nextTitle, 'auto');
+      } catch {
+        // Silent fallback: preserve initial rule-based title on timeout/error/shutdown
+      } finally {
+        if (this.titleControllers.get(session.id) === controller) {
+          this.titleControllers.delete(session.id);
+        }
+      }
+    })();
+
+    this.titlePromises.set(session.id, task);
+    void task.finally(() => {
+      if (this.titlePromises.get(session.id) === task) {
+        this.titlePromises.delete(session.id);
+      }
+    });
+  }
+
+  private applyWorkSessionTitleUpdate(
+    ws: WorkSession,
+    cleanTitle: string,
+    source: 'auto' | 'manual',
+  ): WorkSession {
+    const previousTitle = ws.title;
+    const updated = this.store.updateWorkSession(ws.id, { title: cleanTitle });
+    if (this.store.getSession(ws.transcriptSessionId)) {
+      this.store.updateSession(ws.transcriptSessionId, {
+        title: `[${updated.code}] ${cleanTitle}`,
+      });
+    }
+    if (updated.title !== previousTitle) {
+      this.emit({
+        kind: 'title_updated',
+        session: updated,
+        previousTitle,
+        source,
+      });
+    }
+    return updated;
+  }
 
   private resolveDefaultPermissionMode(): PermissionMode {
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
@@ -163,14 +303,15 @@ export class WorkSessionService {
     const finalPolicy: WorkSessionPolicy =
       options.useWorktree === false ? { ...basePolicy, noWorktree: true } : basePolicy;
 
-    const title =
-      options.title?.replace(/\s+/gu, ' ').trim() ||
-      extractSuggestedSessionTitle(options.goal);
+    const explicitTitle = options.title?.replace(/\s+/gu, ' ').trim();
+    const title = explicitTitle || extractSuggestedSessionTitle(options.goal);
+    const shouldAutoTitle =
+      options.autoTitle !== undefined ? options.autoTitle : !explicitTitle;
     const routeReason = presetResolved?.routeReason ?? options.routeReason;
     const permissionMode =
       options.permissionMode ?? options.binding?.permissionMode ?? this.resolveDefaultPermissionMode();
 
-    return this.store.createWorkSession({
+    const created = this.store.createWorkSession({
       domainId: domain.id,
       title,
       goal: options.goal.trim(),
@@ -183,6 +324,12 @@ export class WorkSessionService {
       ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
       ...(options.binding ? { binding: options.binding } : {}),
     });
+
+    if (shouldAutoTitle) {
+      this.scheduleAsyncTitleGeneration(created, options.binding);
+    }
+
+    return created;
   }
 
   promoteMainToWorkSession(
@@ -206,12 +353,11 @@ export class WorkSessionService {
 
     const transcript = this.chat.buildPromotionGoalSummary(session.id);
     const goal = options?.goal?.trim() || transcript || session.title;
-    const title =
-      options?.title?.trim() || extractSuggestedSessionTitle(goal) || 'Promoted Session';
+    const explicitTitle = options?.title?.trim();
 
     return this.createWorkSession({
       domainSlug: domain.slug,
-      title,
+      ...(explicitTitle ? { title: explicitTitle } : {}),
       goal,
       cwd: options?.cwd ?? session.cwd,
       ...(options?.preset ? { preset: options.preset } : {}),
@@ -462,13 +608,8 @@ export class WorkSessionService {
     const clean = newTitle.trim();
     if (!clean) throw new Error('New session title cannot be empty.');
     const ws = this.getWorkSession(sessionRef);
-    const updated = this.store.updateWorkSession(ws.id, { title: clean });
-    if (this.store.getSession(ws.transcriptSessionId)) {
-      this.store.updateSession(ws.transcriptSessionId, {
-        title: `[${updated.code}] ${clean}`,
-      });
-    }
-    return updated;
+    this.abortPendingTitle(ws.id);
+    return this.applyWorkSessionTitleUpdate(ws, clean, 'manual');
   }
 
   cancelWorkSession(
@@ -498,6 +639,7 @@ export class WorkSessionService {
         `Cannot delete unarchived session '${ws.code}'. Archive it first (e.g. '$session archive ${ws.code}' or 'orc session archive ${ws.code}'), then delete it from the Archive tab.`,
       );
     }
+    this.abortPendingTitle(ws.id);
     const res = this.store.deleteWorkSession(ws.id);
     if (!res.deleted) throw new Error(`Work session '${sessionRef}' not found`);
     return {

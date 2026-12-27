@@ -9,6 +9,7 @@ import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
+import { ORC_DECISION_MARKER } from '../src/domain/types.js';
 import { buildCli } from '../src/cli/bin.js';
 import { startChatRepl } from '../src/cli/repl.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
@@ -447,6 +448,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
     let s1Calls = 0;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_DECISION_MARKER)) return { text: '' };
       if (req.input.includes('梳理 host-a') || req.input.includes('按方案清理 docker')) {
         s1Calls += 1;
         if (s1Calls === 1) {
@@ -573,6 +575,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
     const mainTurnInputs: Array<{ input: string; systemPrompt?: string }> = [];
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_DECISION_MARKER)) return { text: '' };
       if (req.input.includes('以下是后台工作会话传回主会话的结构化人话简报')) {
         mainTurnInputs.push({
           input: req.input,
@@ -838,6 +841,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
 
     const s3LiveGate = new Deferred<string>();
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_DECISION_MARKER)) return { text: '' };
       if (req.input.includes('梳理 host-a')) {
         return { text: 'HOST-A 方案：清理 docker 缓存。' };
       }

@@ -170,7 +170,13 @@ export class OrcApp {
       this.decisions,
       this.issueLog,
     );
-    this.workSessions = new WorkSessionService(this.store, this.domains, this.chat, this.bridge);
+    this.workSessions = new WorkSessionService(
+      this.store,
+      this.domains,
+      this.chat,
+      this.bridge,
+      this.decisions,
+    );
     this.worktrees = new WorktreeService(
       this.store,
       this.domains,
@@ -461,6 +467,7 @@ export class OrcApp {
   async close(): Promise<void> {
     this.closed = true;
     this.userMessageSummarizer.close();
+    this.workSessions.close();
     this.notifications.close();
     this.turnHooks.clearAll();
     await this.mainRunner.cancelAll();

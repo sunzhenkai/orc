@@ -174,6 +174,19 @@ export interface ParsedPresetLaunchArgs {
   readonly useWorktree?: boolean;
 }
 
+export function hasExplicitPresetLaunchTitle(rawArg: string): boolean {
+  let trimmed = rawArg.trim();
+  if (!trimmed) return false;
+  while (trimmed.startsWith('--')) {
+    const m = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(trimmed);
+    if (!m?.[1]) break;
+    trimmed = trimmed.slice(m[0].length).trim();
+  }
+  const sepIdx = trimmed.indexOf('::');
+  if (sepIdx < 0) return false;
+  return trimmed.slice(0, sepIdx).trim().length > 0;
+}
+
 export function parsePresetLaunchArgs(rawArg: string): ParsedPresetLaunchArgs | null {
   let trimmed = rawArg.trim();
   if (!trimmed) return null;

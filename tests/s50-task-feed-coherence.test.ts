@@ -16,7 +16,7 @@ import { OrcTuiController } from '../src/cli/tui/app.js';
 import { MessageFeedComponent } from '../src/cli/tui/components/message-feed.js';
 import { MissionStripComponent } from '../src/cli/tui/components/mission-strip.js';
 import { setActiveLocale } from '../src/domain/i18n.js';
-import { extractSuggestedSessionTitle, type WorkSession } from '../src/domain/types.js';
+import { extractSuggestedSessionTitle, ORC_DECISION_MARKER, type WorkSession } from '../src/domain/types.js';
 
 const tempDirs: string[] = [];
 
@@ -249,6 +249,7 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
     let s1Turn2Started = false;
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_DECISION_MARKER)) return { text: '' };
       if (req.systemPrompt?.includes(ORC_USER_MESSAGE_SUMMARIZER_MARKER)) {
         return { text: JSON.stringify({ summary: '分析 orc 交互输出中的不合理点并给出收敛建议。' }) };
       }
