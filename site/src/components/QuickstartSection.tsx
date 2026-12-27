@@ -57,7 +57,7 @@ export default function QuickstartSection({ t }: { t: Translate }) {
               'Ask two agents the same question and let a chair combine their answers.',
             )}
           </p>
-          <small>Linux / macOS · Node.js ≥ 22.5 · pnpm ≥ 10</small>
+          <small>Linux / macOS · Node.js ≥ 22.13 · pnpm ≥ 10</small>
         </div>
         <ol>
           <li>

@@ -40,6 +40,8 @@ class HeadlessTerminal implements Terminal {
 function makeProvider(cwd: string): OrcAutocompleteProvider {
   return new OrcAutocompleteProvider({
     cwd,
+    // Force the Node fallback path so tests do not depend on a host `fd` binary.
+    fdPath: null,
     activeMode: 'main',
     promptTemplates: [],
     acpCommands: [],
@@ -204,6 +206,20 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     });
     expect(atScoped?.prefix).toBe('@src/');
     expect(atScoped?.items.some((i) => i.value.includes('commands.ts'))).toBe(true);
+
+    const atWithoutFd = await new OrcAutocompleteProvider({
+      cwd: dir,
+      fdPath: null,
+      activeMode: 'main',
+      promptTemplates: [],
+      acpCommands: [],
+      skills: [],
+      domainSlugs: ['personal'],
+      sessionCodes: [],
+      taskKeys: [],
+      providerIds: [],
+    }).getSuggestions(['@README'], 0, '@README'.length, { signal, force: false });
+    expect(atWithoutFd?.items.some((i) => i.value === '@README.md')).toBe(true);
 
     // `@` merges roles and files
     const atAll = await ac.getSuggestions(['@'], 0, 1, { signal, force: false });
