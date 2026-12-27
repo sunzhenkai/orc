@@ -110,9 +110,13 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
   it('supports dedicated Decision LLM, inherit default agent (with ACP cleanup), and auto fallback cleanly', async () => {
     const cwd = makeTempDir('orc-s58-modes-');
     const closedSessions: string[] = [];
+    const seenSessionIds: string[] = [];
+    const seenInputs: string[] = [];
     const seenBindings: Array<{ harnessKind: string; providerId?: string; acpAgentId?: string; model?: string; permissionMode?: string }> = [];
 
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      seenSessionIds.push(req.sessionId);
+      seenInputs.push(req.input);
       seenBindings.push({
         harnessKind: req.binding.harnessKind,
         ...(req.binding.providerId ? { providerId: req.binding.providerId } : {}),
@@ -180,10 +184,12 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       permissionMode: 'readonly',
     });
 
-    // 3. Switch to `inherit` -> inherits default ACP agent (`acp:fake-acp`) and cleans up ephemeral session
+    // 3. Switch to `inherit` -> inherits default ACP agent (`acp:fake-acp`), keeps warm session
+    // alive across consecutive turns (reusing sessionId + embedding stateless rubric on Turn 2),
+    // and closes cleanly on app.decisions.close()
     app.decisions.setAgentBinding('inherit');
     expect(app.decisions.getConfig().mode).toBe('inherit');
-    const inhRes = await app.decisions.decideMainRoute(
+    const inhRes1 = await app.decisions.decideMainRoute(
       {
         userInput: '修复订单状态同步 bug',
         activeSessions: [],
@@ -192,23 +198,41 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       },
       { domainSlug: 'personal', cwd },
     );
-    expect(inhRes.source).toBe('inherited_agent');
+    expect(inhRes1.source).toBe('inherited_agent');
     expect(seenBindings[2]).toMatchObject({
       harnessKind: 'acp',
       acpAgentId: 'fake-acp',
       permissionMode: 'readonly',
     });
-    expect(closedSessions.length).toBe(1);
-    expect(closedSessions[0]).toMatch(/^dec_main_route_/u);
+    expect(closedSessions.length).toBe(0);
+
+    const inhRes2 = await app.decisions.decideMainRoute(
+      {
+        userInput: '修复退款重试 bug',
+        activeSessions: [],
+        pendingHandoffs: [],
+        cwd,
+      },
+      { domainSlug: 'personal', cwd },
+    );
+    expect(inhRes2.source).toBe('inherited_agent');
+    // Same warm ACP sessionId reused -> zero cold-start respawn!
+    expect(seenSessionIds[3]).toBe(seenSessionIds[2]);
+    expect(seenSessionIds[2]).toMatch(/^dec_acp_fake-acp_/u);
+    expect(seenInputs[3]).toContain('[Stateless Decision Request');
+    expect(seenInputs[3]).toContain('[orc:decision:main_route]');
+
+    await app.decisions.close();
+    expect(closedSessions).toEqual([seenSessionIds[2]]);
 
     // 4. Audit logs & stats persisted in SQLite v13
     expect(LATEST_MIGRATION_VERSION).toBe(13);
     const logs = app.decisions.listLogs({ domainSlug: 'personal' });
-    expect(logs).toHaveLength(3);
+    expect(logs).toHaveLength(4);
     const stats = app.decisions.getStats({ domainSlug: 'personal' });
-    expect(stats.total).toBe(3);
+    expect(stats.total).toBe(4);
     expect(stats.bySource.decision_llm).toBe(2);
-    expect(stats.bySource.inherited_agent).toBe(1);
+    expect(stats.bySource.inherited_agent).toBe(2);
   });
 
   it('pre-routes Main turns to new or existing WorkSessions via Decision, enforces confidence gate, and logs false_negative feedback on write offload', async () => {
@@ -679,6 +703,64 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       expect(extractJsonObjectFromText('not json at all')).toBeNull();
     });
 
+    it('normalizes empty-string and placeholder optional fields from lightweight LLMs instead of failing schema validation', async () => {
+      const cwd = makeTempDir('orc-s58-eval-norm-');
+      const bridge = new FakeBridge(async (req) => {
+        if (req.systemPrompt?.includes('[orc:decision:main_route]')) {
+          return {
+            text: JSON.stringify({
+              action: 'dispatch_new',
+              preset: 'research',
+              requireWorktree: false,
+              targetSessionCode: '',
+              suggestedTitle: '全仓 SQLite 调研',
+              confidence: 'high',
+              rationale: '明确要求只读深调研',
+              signals: ['', 'research'],
+            }),
+          };
+        }
+        return {
+          text: JSON.stringify({
+            dangerous: false,
+            category: '',
+            reason: '只读查询无副作用',
+            confidence: 'high',
+            signals: [''],
+          }),
+        };
+      });
+      const app = createSeededApp(bridge, cwd);
+
+      const routeRes = await app.decisions.decideMainRoute(
+        {
+          userInput: '全仓只读调研 SQLite 锁竞争，不要修改任何代码',
+          activeSessions: [],
+          pendingHandoffs: [],
+          cwd,
+        },
+        { domainSlug: 'personal', cwd, skipAudit: true },
+      );
+      expect(routeRes.source).toBe('decision_llm');
+      expect(routeRes.result.action).toBe('dispatch_new');
+      expect(routeRes.result.preset).toBe('research');
+      expect(routeRes.result.targetSessionCode).toBeUndefined();
+
+      const dangerRes = await app.decisions.decideDangerGuard(
+        {
+          request: {
+            toolName: 'run_command',
+            toolKind: 'execute',
+            input: { command: 'psql "$DATABASE_URL" -c "SELECT 1;"' },
+          },
+        },
+        { domainSlug: 'personal', cwd, skipAudit: true },
+      );
+      expect(dangerRes.source).toBe('decision_llm');
+      expect(dangerRes.result.dangerous).toBe(false);
+      expect(dangerRes.result.category).toBeUndefined();
+    });
+
     it('achieves 100% precision on main_route golden fast-path vs LLM-escalation boundary cases', async () => {
       const cwd = makeTempDir('orc-s58-eval-route-');
       let llmCalls = 0;
@@ -724,6 +806,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       const mustEscalateToLlm: readonly string[] = [
         '修复 auth.ts 里的 token 过期 bug 并补单测',
         '我想添加 Decision 功能，梳理需要做决策的地方并优化准确度',
+        '给 orc decision stats 命令增加 --since 7d 时间过滤参数并加单元测试',
         '重构 payment-service 并运行测试套件',
         '全仓盘点所有 SQLite 查询性能，不要改代码',
         '把 S-12 的回归测试也跑一下',

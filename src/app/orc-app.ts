@@ -433,6 +433,7 @@ export class OrcApp {
     await this.mainRunner.cancelAll();
     await this.workSessionRunner.cancelAll();
     await this.delegations.cancelAll();
+    await this.decisions.close();
     await this.bridge.closeAll();
     this.store.close();
   }

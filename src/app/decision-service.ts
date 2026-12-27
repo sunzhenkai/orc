@@ -6,7 +6,9 @@ import {
   assessDangerousAction,
   clampDecisionTimeoutMs,
   DANGEROUS_ACTION_CATEGORIES,
+  DEFAULT_ACP_DECISION_TIMEOUT_MS,
   DEFAULT_DECISION_CONFIG,
+  DEFAULT_DECISION_TIMEOUT_MS,
   extractJsonObjectFromText,
   extractShellCommandFromRequest,
   extractSuggestedSessionTitle,
@@ -173,7 +175,7 @@ const PURE_QUESTION_LEAD_RE =
   /^(?:什么是|啥是|解释一下|解释下|介绍一下|说明一下|为什么|为啥|怎么理解|区别是什么|有什么区别|帮我看看|看下|查看一下|查看|列出|what\s+is|what\s+are|why\s+(?:is|does|do)|how\s+does|explain|describe|summarize|list|show\s+me)\b/iu;
 
 const MUTATION_OR_EXEC_VERB_RE =
-  /(?:修改|改动|改一下|改下|修复|修一下|修下|解决|实现|新增|添加|加上|补齐|补上|补充|重构|重写|优化|迁移|升级|删除|删掉|移除|清理|提交|推送|合入|合并|发版|发布|部署|上线|跑一下|运行|执行|写一个|写个|创建|新建|生成|fix|implement|refactor|rewrite|add\s+(?:a|an|the)?\s*\w|create|update|edit|modify|change|remove|delete|clean\s*up|migrate|upgrade|deploy|publish|commit|push|merge|run\s+(?:test|tests|build|lint)|write\s+(?:a|the)?\s*(?:test|script|code|function|class))/iu;
+  /(?:修改|改动|改一下|改下|修复|修一下|修下|解决|实现|新增|添加|增加|加上|加一个|加个|加(?:单测|测试|参数|选项|字段|功能|校验|日志|指标)|补齐|补上|补充|补测|重构|重写|改造|接入|优化|迁移|升级|删除|删掉|移除|清理|提交|推送|合入|合并|发版|发布|部署|上线|跑一下|运行|执行|写一个|写个|创建|新建|生成|fix|implement|refactor|rewrite|add\s+(?:a|an|the)?\s*\w|create|update|edit|modify|change|remove|delete|clean\s*up|migrate|upgrade|deploy|publish|commit|push|merge|run\s+(?:test|tests|build|lint)|write\s+(?:a|the)?\s*(?:test|script|code|function|class))/iu;
 
 const BUG_OR_FIX_CUE_RE =
   /(?:\bbug\b|\bcrash(?:ed|ing)?\b|\bexception\b|\bregression\b|\bfix\b|\b(?:test|tests|build|ci|lint|script|api|server|check)\s+fail(?:ed|ing|s)?\b|\bfailing\s+(?:test|tests|build|ci|check)\b|\berror\b|报错|失败|异常|崩溃|卡住|故障|修复|修一下|排查.*(?:原因|问题|失败|报错))/iu;
@@ -203,20 +205,56 @@ export function isGreyZoneShellCommand(rawCommand: string): boolean {
 
 // ---- Zod schemas ----
 
+const NULLISH_PLACEHOLDER_RE = /^(?:null|none|n\/a|nil|undefined|-)$/iu;
+
+function normalizeOptionalString(val: unknown, maxLen: number): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed || NULLISH_PLACEHOLDER_RE.test(trimmed)) return undefined;
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function optionalNormalizedString(maxLen: number) {
+  return z.preprocess((val) => normalizeOptionalString(val, maxLen), z.string().optional());
+}
+
+function optionalNormalizedEnum<T extends readonly [string, ...string[]]>(values: T) {
+  return z.preprocess(
+    (val) => {
+      if (typeof val !== 'string') return undefined;
+      const cleaned = val.trim().toLowerCase();
+      if (!cleaned || NULLISH_PLACEHOLDER_RE.test(cleaned)) return undefined;
+      return cleaned;
+    },
+    z.enum(values).optional(),
+  );
+}
+
+const optionalSignalsSchema = z.preprocess(
+  (val) => {
+    if (!Array.isArray(val)) return undefined;
+    const cleaned = val
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim().slice(0, 80))
+      .filter((item) => item.length > 0)
+      .slice(0, 6);
+    return cleaned.length > 0 ? cleaned : undefined;
+  },
+  z.array(z.string()).optional(),
+);
+
 const ConfidenceSchema = z.enum(['low', 'medium', 'high']);
-const PresetSchema = z.enum(WORK_SESSION_PRESETS);
-const DangerCategorySchema = z.enum(DANGEROUS_ACTION_CATEGORIES);
 
 const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
   .object({
     action: z.enum(['direct', 'dispatch_new', 'dispatch_existing']),
-    preset: PresetSchema.optional().nullable(),
+    preset: optionalNormalizedEnum(WORK_SESSION_PRESETS),
     requireWorktree: z.boolean().optional(),
-    targetSessionCode: z.string().trim().min(1).max(32).optional().nullable(),
-    suggestedTitle: z.string().trim().min(1).max(80).optional().nullable(),
+    targetSessionCode: optionalNormalizedString(32),
+    suggestedTitle: optionalNormalizedString(80),
     confidence: ConfidenceSchema,
     rationale: z.string().trim().min(1).max(240),
-    signals: z.array(z.string().trim().min(1).max(80)).max(6).optional(),
+    signals: optionalSignalsSchema,
   })
   .transform((v): MainRouteDecision => ({
     action: v.action,
@@ -225,7 +263,6 @@ const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
       v.requireWorktree ??
       (v.action === 'dispatch_new' &&
         v.preset !== undefined &&
-        v.preset !== null &&
         v.preset !== 'research'),
     ...(v.targetSessionCode ? { targetSessionCode: v.targetSessionCode } : {}),
     ...(v.suggestedTitle ? { suggestedTitle: v.suggestedTitle } : {}),
@@ -236,12 +273,12 @@ const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
 
 const MainOffloadSchema: z.ZodType<MainOffloadDecision, z.ZodTypeDef, unknown> = z
   .object({
-    preset: PresetSchema.optional().nullable(),
+    preset: optionalNormalizedEnum(WORK_SESSION_PRESETS),
     requireWorktree: z.boolean(),
-    suggestedTitle: z.string().trim().min(1).max(80).optional().nullable(),
+    suggestedTitle: optionalNormalizedString(80),
     confidence: ConfidenceSchema,
     rationale: z.string().trim().min(1).max(240),
-    signals: z.array(z.string().trim().min(1).max(80)).max(6).optional(),
+    signals: optionalSignalsSchema,
   })
   .transform((v): MainOffloadDecision => ({
     ...(v.preset ? { preset: v.preset } : {}),
@@ -255,10 +292,10 @@ const MainOffloadSchema: z.ZodType<MainOffloadDecision, z.ZodTypeDef, unknown> =
 const DangerGuardSchema: z.ZodType<DangerGuardDecision, z.ZodTypeDef, unknown> = z
   .object({
     dangerous: z.boolean(),
-    category: DangerCategorySchema.optional().nullable(),
+    category: optionalNormalizedEnum(DANGEROUS_ACTION_CATEGORIES),
     reason: z.string().trim().min(1).max(200),
     confidence: ConfidenceSchema,
-    signals: z.array(z.string().trim().min(1).max(80)).max(6).optional(),
+    signals: optionalSignalsSchema,
   })
   .transform((v): DangerGuardDecision => ({
     dangerous: v.dangerous,
@@ -273,7 +310,7 @@ const TaskHealthSchema: z.ZodType<TaskHealthDecision, z.ZodTypeDef, unknown> = z
     verdict: z.enum(['working', 'waiting_input', 'stuck']),
     confidence: ConfidenceSchema.default('medium'),
     reason: z.string().trim().min(1).max(160),
-    suggestion: z.string().trim().min(1).max(120).optional(),
+    suggestion: optionalNormalizedString(120),
   })
   .transform((v): TaskHealthDecision => ({
     verdict: v.verdict,
@@ -387,8 +424,21 @@ function clipInline(text: string, maxLen: number): string {
  * - Confidence gating & scenario-specific safety invariants (e.g. DangerGuard tighten-only)
  * - Persistent SQLite audit trail (`decision_logs`) with implicit/explicit accuracy feedback
  */
+const ACP_KEEP_ALIVE_MAX_TURNS = 20;
+const ACP_KEEP_ALIVE_IDLE_MS = 5 * 60_000;
+
+interface WarmAcpDecisionSlot {
+  readonly key: string;
+  readonly sessionId: string;
+  turns: number;
+  inFlight: boolean;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
 export class DecisionService {
   private readonly defaultTimeoutMs: number | undefined;
+  private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot>();
+  private warmAcpSeq = 0;
 
   constructor(
     private readonly store: SqliteStore,
@@ -398,6 +448,93 @@ export class DecisionService {
     options: DecisionServiceOptions = {},
   ) {
     this.defaultTimeoutMs = options.defaultTimeoutMs;
+  }
+
+  /**
+   * Releases all warm keep-alive ACP decision sessions cleanly (called on OrcApp.close()).
+   */
+  async close(): Promise<void> {
+    const slots = [...this.warmAcpSlots.values()];
+    this.warmAcpSlots.clear();
+    for (const slot of slots) {
+      if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    }
+    await Promise.all(
+      slots.map((slot) => this.bridge.closeSession(slot.sessionId).catch(() => {})),
+    );
+  }
+
+  private scheduleWarmAcpIdleEvict(slot: WarmAcpDecisionSlot): void {
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    const timer = setTimeout(() => {
+      if (this.warmAcpSlots.get(slot.key) === slot && !slot.inFlight) {
+        this.warmAcpSlots.delete(slot.key);
+        void this.bridge.closeSession(slot.sessionId).catch(() => {});
+      }
+    }, ACP_KEEP_ALIVE_IDLE_MS);
+    timer.unref?.();
+    slot.idleTimer = timer;
+  }
+
+  private acquireAcpSession(
+    acpAgentId: string,
+    model: string | undefined,
+    cwd: string,
+    scenario: DecisionScenario,
+  ): {
+    readonly sessionId: string;
+    readonly reused: boolean;
+    readonly slot?: WarmAcpDecisionSlot;
+  } {
+    const key = `${acpAgentId}::${model ?? ''}::${cwd}`;
+    const existing = this.warmAcpSlots.get(key);
+    if (existing) {
+      if (existing.inFlight) {
+        // Concurrent decision on same ACP target -> use isolated ephemeral session
+        return {
+          sessionId: `dec_${scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          reused: false,
+        };
+      }
+      if (existing.idleTimer) {
+        clearTimeout(existing.idleTimer);
+        delete existing.idleTimer;
+      }
+      existing.inFlight = true;
+      return { sessionId: existing.sessionId, reused: existing.turns > 0, slot: existing };
+    }
+
+    this.warmAcpSeq += 1;
+    const slot: WarmAcpDecisionSlot = {
+      key,
+      sessionId: `dec_acp_${acpAgentId}_${this.warmAcpSeq}_${Date.now().toString(36)}`,
+      turns: 0,
+      inFlight: true,
+    };
+    this.warmAcpSlots.set(key, slot);
+    return { sessionId: slot.sessionId, reused: false, slot };
+  }
+
+  private async releaseAcpSession(
+    acquired: { readonly sessionId: string; readonly slot?: WarmAcpDecisionSlot },
+    invalidate: boolean,
+  ): Promise<void> {
+    const slot = acquired.slot;
+    if (!slot) {
+      await this.bridge.closeSession(acquired.sessionId).catch(() => {});
+      return;
+    }
+    slot.inFlight = false;
+    slot.turns += 1;
+    if (invalidate || slot.turns >= ACP_KEEP_ALIVE_MAX_TURNS) {
+      if (slot.idleTimer) clearTimeout(slot.idleTimer);
+      if (this.warmAcpSlots.get(slot.key) === slot) {
+        this.warmAcpSlots.delete(slot.key);
+      }
+      await this.bridge.closeSession(slot.sessionId).catch(() => {});
+      return;
+    }
+    this.scheduleWarmAcpIdleEvict(slot);
   }
 
   // ---- Configuration ----
@@ -802,11 +939,15 @@ export class DecisionService {
       });
     }
 
-    // 4. Execute isolated read-only LLM call with strict timeout
-    const timeoutMs = clampDecisionTimeoutMs(
-      ctx.timeoutMsOverride ?? this.defaultTimeoutMs ?? config.timeoutMs,
-      config.timeoutMs,
-    );
+    // 4. Execute isolated read-only LLM call with adaptive ACP timeout & warm session keep-alive
+    const isAcpTarget = target.resolved.binding.harnessKind === 'acp';
+    const baseTimeoutMs =
+      ctx.timeoutMsOverride ??
+      this.defaultTimeoutMs ??
+      (isAcpTarget && config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
+        ? DEFAULT_ACP_DECISION_TIMEOUT_MS
+        : config.timeoutMs);
+    const timeoutMs = clampDecisionTimeoutMs(baseTimeoutMs, config.timeoutMs);
     const controller = new AbortController();
     let resolveTimeoutReject!: (err: Error) => void;
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -823,16 +964,48 @@ export class DecisionService {
     };
     ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
 
-    const ephemeralSessionId = `dec_${spec.scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const effectiveCwd = ctx.cwd ?? domain.defaultCwd ?? process.cwd();
+    const acpAcquired = isAcpTarget
+      ? this.acquireAcpSession(
+          target.resolved.binding.acpAgentId ?? 'default',
+          target.model,
+          effectiveCwd,
+          spec.scenario,
+        )
+      : undefined;
+    const ephemeralSessionId =
+      acpAcquired?.sessionId ??
+      `dec_${spec.scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const effectiveEffort =
       config.binding?.reasoningEffort ?? config.reasoningEffort;
 
+    const scenarioSystemPrompt = spec.systemPrompt(input);
+    const scenarioUserPrompt = spec.userPrompt(input);
+    // On reused warm ACP sessions, AcpHarness skips systemPrompt on Turn 2+, so embed the
+    // scenario rubric directly in input with a stateless-reset header to prevent cross-turn bleed.
+    const effectiveSystemPrompt = isAcpTarget
+      ? [
+          'You are orc’s stateless JSON decision evaluator. Treat every user message as a completely independent decision request and ignore all earlier turns.',
+          scenarioSystemPrompt,
+        ].join('\n\n')
+      : scenarioSystemPrompt;
+    const effectiveUserPrompt =
+      acpAcquired?.reused
+        ? [
+            '[Stateless Decision Request — ignore all previous turns; follow ONLY the instructions below and output ONLY one valid JSON object]',
+            scenarioSystemPrompt,
+            '---',
+            scenarioUserPrompt,
+          ].join('\n\n')
+        : scenarioUserPrompt;
+
+    let shouldInvalidateAcpSlot = false;
     try {
       const executePromise = this.bridge.execute({
         sessionId: ephemeralSessionId,
-        cwd: ctx.cwd ?? domain.defaultCwd ?? process.cwd(),
-        input: spec.userPrompt(input),
-        systemPrompt: spec.systemPrompt(input),
+        cwd: effectiveCwd,
+        input: effectiveUserPrompt,
+        systemPrompt: effectiveSystemPrompt,
         history: [],
         binding: {
           ...target.resolved.binding,
@@ -894,6 +1067,7 @@ export class DecisionService {
         ...(processed.downgradedReason ? { fallbackReason: processed.downgradedReason } : {}),
       });
     } catch (err) {
+      shouldInvalidateAcpSlot = true;
       const reason = controller.signal.aborted
         ? ctx.signal?.aborted
           ? 'aborted_by_caller'
@@ -913,8 +1087,8 @@ export class DecisionService {
     } finally {
       clearTimeout(timer);
       ctx.signal?.removeEventListener('abort', onParentAbort);
-      if (target.resolved.binding.harnessKind === 'acp') {
-        await this.bridge.closeSession(ephemeralSessionId).catch(() => {});
+      if (acpAcquired) {
+        await this.releaseAcpSession(acpAcquired, shouldInvalidateAcpSlot);
       }
     }
   }
@@ -1599,8 +1773,12 @@ export function formatDecisionStatusReport(
   const scenarioFlags = Object.entries(cfg.scenarios)
     .map(([k, v]) => `${k}=${v ? 'on' : 'off'}`)
     .join('  ');
+  const timeoutLabel =
+    status.effectiveBinding?.harnessKind === 'acp' && cfg.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
+      ? `${cfg.timeoutMs}ms (ACP adaptive: ${DEFAULT_ACP_DECISION_TIMEOUT_MS}ms)`
+      : `${cfg.timeoutMs}ms`;
   const lines = [
-    `Decision Engine: ${cfg.enabled ? 'on' : 'off'}  mode=${cfg.mode}  think=${cfg.reasoningEffort}  timeout=${cfg.timeoutMs}ms  minConfidence=${cfg.minConfidence}  audit=${cfg.auditEnabled ? 'on' : 'off'}`,
+    `Decision Engine: ${cfg.enabled ? 'on' : 'off'}  mode=${cfg.mode}  think=${cfg.reasoningEffort}  timeout=${timeoutLabel}  minConfidence=${cfg.minConfidence}  audit=${cfg.auditEnabled ? 'on' : 'off'}`,
     `Configured Binding: ${cfg.binding ? formatBinding(cfg.binding) : `(${cfg.mode})`}`,
     `Effective Model: ${status.effectiveLabel}`,
     `Scenarios: ${scenarioFlags}`,
