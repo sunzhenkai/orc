@@ -318,7 +318,8 @@ function isPrintableChar(data: string): boolean {
  *   supporting `/skills`, `$` commands (with pinned task quick dispositions), `@role`/`@file`,
  *   `!shell`, multiline `Shift+Enter`, paste, and input history.
  * - Adaptive Quick Action Bar directly above the composer driven by `TaskHandoff.quickActions`
- *   (reachable via `Shift+Tab` / empty-composer `Tab` or `$<id>` with zero typing conflict).
+ *   (reachable via `Shift+Tab` / empty-composer `Tab` or `$<id>` with zero typing conflict;
+ *   `Tab` cycles through actions and returns to the composer after the last action).
  * - Scrollable 3-view task context pane (`简报` / `完整回复` / `任务上下文`, cycled via `Ctrl+O`
  *   and scrolled via `PgUp`/`PgDn` or `Shift+↑/↓` without leaving the composer).
  */
@@ -491,7 +492,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this._focused && this.focusArea === 'composer' && this.data.handoffs.length > 0;
   }
 
-  private setFocusArea(next: TaskInboxFocusArea): void {
+  private setFocusArea(
+    next: TaskInboxFocusArea,
+    options?: { readonly initialActionIndex?: number },
+  ): void {
     if (this.focusArea === next) return;
     if (next === 'actions' && this.editor.isShowingAutocomplete()) {
       const internal = this.editor as unknown as { cancelAutocomplete?: () => void };
@@ -499,7 +503,15 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
     this.focusArea = next;
     if (next === 'actions') {
-      this.resetSelectedActionToRecommended();
+      if (options?.initialActionIndex !== undefined) {
+        const actions = this.getSelectedQuickActions();
+        this.selectedActionIdx =
+          actions.length > 0
+            ? Math.max(0, Math.min(options.initialActionIndex, actions.length - 1))
+            : 0;
+      } else {
+        this.resetSelectedActionToRecommended();
+      }
     }
     this.syncEditorFocus();
     this.onChange();
@@ -1155,13 +1167,23 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         this.onAction({ type: 'close' });
         return;
       }
-      if (matchesKey(data, 'tab') || data === 'i' || data === 'I') {
+      if (data === 'i' || data === 'I') {
         this.setFocusArea('composer');
         return;
       }
 
       const actions = resolveEffectiveQuickActions(selected);
       this.pruneSelectedReplies(actions);
+      if (matchesKey(data, 'tab')) {
+        if (actions.length === 0 || this.selectedActionIdx >= actions.length - 1) {
+          this.selectedReplyIds.clear();
+          this.setFocusArea('composer');
+        } else {
+          this.selectedActionIdx += 1;
+          this.onChange();
+        }
+        return;
+      }
       if (matchesKey(data, 'left') || data === 'h') {
         if (actions.length > 0) {
           this.selectedActionIdx = (this.selectedActionIdx - 1 + actions.length) % actions.length;
@@ -1303,7 +1325,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const isEmpty = this.editor.getText().length === 0;
     if (!acOpen && isEmpty) {
       if (matchesKey(data, 'tab')) {
-        this.setFocusArea('actions');
+        const actions = resolveEffectiveQuickActions(selected);
+        if (actions.length > 0) {
+          this.setFocusArea('actions', { initialActionIndex: 0 });
+        }
         return;
       }
       if (matchesKey(data, 'left')) {

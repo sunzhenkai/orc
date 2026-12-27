@@ -737,4 +737,112 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       await app.close();
     }
   });
+
+  it('cycles quick dispositions on Tab and cancels quick disposition mode back to composer after the last action', () => {
+    const actions: TaskInboxAction[] = [];
+    const handoff = makeHandoffFixture({
+      workSessionStatus: 'waiting',
+      currentSessionStatus: 'waiting',
+      outcome: 'awaiting_action',
+      quickActions: [
+        { id: '1', label: '先看 diff', kind: 'reply', prompt: '选 1：先看 diff' },
+        { id: '2', label: '提交并推送', kind: 'reply', prompt: '选 2：提交并推送', recommended: true },
+        { id: 'done', label: '验收完成', kind: 'complete' },
+        { id: 'open', label: '进会话', kind: 'inspect' },
+        { id: 'ack', label: '标已读', kind: 'dismiss' },
+        { id: 'cancel', label: '取消', kind: 'cancel' },
+      ],
+    });
+
+    const overlay = new TaskInboxOverlayComponent(
+      {
+        domainSlug: 'personal',
+        handoffs: [handoff],
+        busy: false,
+      },
+      (action) => {
+        actions.push(action);
+      },
+      () => {},
+    );
+    overlay.focused = true;
+
+    const quickActions = overlay.getSelectedQuickActions();
+    expect(quickActions.map((a) => a.id)).toEqual(['1', '2', 'done', 'open', 'ack', 'cancel']);
+    expect(overlay.getFocusArea()).toBe('composer');
+
+    // 1. Empty composer Tab enters Quick Action Bar at index 0 (even though index 1 is recommended)
+    //    and subsequent Tabs walk through every disposition in order.
+    overlay.handleInput('\t');
+    expect(overlay.getFocusArea()).toBe('actions');
+    expect(overlay.getSelectedActionIndex()).toBe(0);
+    expect(overlay.getComposerEditor().focused).toBe(false);
+
+    // Check option 1 via Space, then Tab all the way to the last disposition
+    overlay.handleInput(' ');
+    expect(overlay.getSelectedReplyIds()).toEqual(['1']);
+
+    for (let idx = 1; idx < quickActions.length; idx += 1) {
+      overlay.handleInput('\t');
+      expect(overlay.getFocusArea()).toBe('actions');
+      expect(overlay.getSelectedActionIndex()).toBe(idx);
+    }
+
+    // 2. Pressing Tab on the last disposition cancels quick disposition mode & returns to composer
+    overlay.handleInput('\t');
+    expect(overlay.getFocusArea()).toBe('composer');
+    expect(overlay.getSelectedReplyIds()).toEqual([]);
+    expect(overlay.getComposerEditor().focused).toBe(true);
+    expect(actions).toEqual([]);
+
+    // 3. Pressing Tab again re-enters at index 0; one more Tab + Enter executes action 2
+    overlay.handleInput('\t');
+    expect(overlay.getFocusArea()).toBe('actions');
+    expect(overlay.getSelectedActionIndex()).toBe(0);
+    overlay.handleInput('\t');
+    expect(overlay.getSelectedActionIndex()).toBe(1);
+    overlay.handleInput('\r');
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({
+      type: 'reply_session',
+      actionId: '2',
+      prompt: '选 2：提交并推送',
+    });
+
+    // 4. With composer draft text: Shift+Tab still lands on recommended (index 1),
+    //    Tab rotates to last action and exits back to composer preserving draft text.
+    overlay.handleInput('\x1b[Z'); // back to composer if still in actions
+    if (overlay.getFocusArea() !== 'composer') {
+      overlay.handleInput('\x1b[Z');
+    }
+    overlay.handleInput('保留草稿');
+    expect(overlay.getComposerEditor().getText()).toBe('保留草稿');
+    overlay.handleInput('\t'); // non-empty composer does NOT enter actions
+    expect(overlay.getFocusArea()).toBe('composer');
+
+    overlay.handleInput('\x1b[Z'); // Shift+Tab -> recommended index 1
+    expect(overlay.getFocusArea()).toBe('actions');
+    expect(overlay.getSelectedActionIndex()).toBe(1);
+    for (let idx = 2; idx < quickActions.length; idx += 1) {
+      overlay.handleInput('\t');
+      expect(overlay.getSelectedActionIndex()).toBe(idx);
+    }
+    overlay.handleInput('\t'); // past last -> back to composer with draft intact
+    expect(overlay.getFocusArea()).toBe('composer');
+    expect(overlay.getComposerEditor().getText()).toBe('保留草稿');
+
+    // 5. Render hint shows Tab/←→ safely within narrow & wide widths
+    overlay.handleInput('\x1b[Z');
+    for (const width of [66, 120]) {
+      overlay.setMaxHeightProvider(() => 24);
+      const lines = overlay.render(width);
+      expect(lines.length).toBeLessThanOrEqual(24);
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+      if (width === 120) {
+        expect(lines.map(stripAnsi).join('\n')).toContain('Tab/←→');
+      }
+    }
+  });
 });
