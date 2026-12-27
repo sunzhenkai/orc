@@ -421,6 +421,7 @@ const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unkn
     conclusion: z.string().trim().min(1),
     dispositions: z.array(z.unknown()).optional(),
     outputs: z.union([z.array(z.string()), z.string()]).optional(),
+    usage: z.union([z.array(z.string()), z.string()]).optional(),
     nextStep: z.string().optional(),
     quickActions: z.array(z.unknown()).optional(),
     confidence: ConfidenceSchema.optional(),
@@ -443,6 +444,17 @@ const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unkn
       .filter(Boolean)
       .slice(0, 10);
 
+    const usage = (
+      Array.isArray(v.usage)
+        ? v.usage
+        : typeof v.usage === 'string' && v.usage.trim()
+          ? [v.usage]
+          : []
+    )
+      .map((u) => u.trim())
+      .filter((u) => u.length > 0 && !NULLISH_PLACEHOLDER_RE.test(u))
+      .slice(0, 6);
+
     const quickActions = (v.quickActions ?? [])
       .map((item) => HandoffQuickActionSchema.safeParse(item))
       .filter((r) => r.success)
@@ -455,6 +467,7 @@ const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unkn
       conclusion: v.conclusion.slice(0, 800),
       ...(dispositions.length > 0 ? { dispositions } : {}),
       ...(outputs.length > 0 ? { outputs } : {}),
+      ...(usage.length > 0 ? { usage } : {}),
       ...(nextStep ? { nextStep } : {}),
       ...(quickActions.length > 0 ? { quickActions } : {}),
       confidence: v.confidence ?? 'high',

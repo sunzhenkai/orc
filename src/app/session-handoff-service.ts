@@ -1191,6 +1191,149 @@ function classifyHandoffOutcome(
   return 'awaiting_action';
 }
 
+const PLACEHOLDER_SUMMARY_LINE_RE =
+  /^(?:无|暂无|没有|无变更|无新增|无新增用法|无新用法|无新功能|无待确认(?:项|事项)?|无后续(?:步骤|操作|事项)?|无需(?:操作|处理|处置|确认|额外操作|进一步操作|后续操作|用户操作)?|不适用|略|none|\(none\)|n\/a|na|null|nil|nothing(?:\s+to\s+do)?|no\s+(?:action|further\s+action|changes?|usage|output|outputs|artifacts?|pending\s+confirmations?)(?:\s+(?:needed|required))?|not\s+applicable|-+|—+|–+)$/iu;
+
+function isSingleLinePlaceholderSummary(line: string): boolean {
+  const cleaned = line
+    .trim()
+    .replace(/^\s*[-*•]\s+/u, '')
+    .replace(/^\*\*(.+)\*\*$/u, '$1')
+    .replace(/^`(.+)`$/u, '$1')
+    .trim()
+    .replace(/[。.!！;；\s]+$/u, '')
+    .trim();
+  if (!cleaned) return true;
+  return PLACEHOLDER_SUMMARY_LINE_RE.test(cleaned);
+}
+
+/**
+ * Returns true when a summary section value is blank or contains only no-op placeholder
+ * text (e.g. `无`, `暂无`, `无需操作`, `None`, `N/A`, `-`) so the section can be omitted.
+ */
+export function isPlaceholderSummaryText(text?: string): boolean {
+  if (!text) return true;
+  const nonEmptyLines = text
+    .replace(/\r\n/gu, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) return true;
+  return nonEmptyLines.every(isSingleLinePlaceholderSummary);
+}
+
+const USAGE_BLOCK_HEADER_RE =
+  /^\s*(?:\*\*(?:Usage|使用方式|使用方法|使用说明|用法)\*\*\s*[:：]?|#{1,4}\s+(?:Usage|使用方式|使用方法|使用说明|用法)\s*[:：]?|(?:Usage|使用方式|使用方法|使用说明|用法)\s*[:：])\s*(.*)$/iu;
+
+const OTHER_SECTION_BOUNDARY_RE =
+  /^\s*(?:\*\*(?:结论|处置方案|关键产出|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]?|#{1,4}\s+\S)/iu;
+
+/**
+ * Extracts an explicit `Usage` / `使用方式` section from raw assistant text so heuristic
+ * `done` summaries can render it in the dedicated `Usage` block without duplicating it.
+ */
+export function extractUsageSectionFromText(text?: string): {
+  readonly items: readonly string[];
+  readonly textWithoutUsage: string;
+} {
+  if (!text || !text.trim()) {
+    return { items: [], textWithoutUsage: text ?? '' };
+  }
+  const lines = text.replace(/\r\n/gu, '\n').split('\n');
+  const keptLines: string[] = [];
+  const usageLines: string[] = [];
+  let inUsage = false;
+  let activeFenceChar: '`' | '~' | null = null;
+  let activeFenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const char = marker[0] as '`' | '~';
+      if (!activeFenceChar) {
+        activeFenceChar = char;
+        activeFenceLen = marker.length;
+      } else if (
+        activeFenceChar === char &&
+        marker.length >= activeFenceLen &&
+        /^\s{0,3}(?:`{3,}|~{3,})\s*$/u.test(line)
+      ) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      if (inUsage) usageLines.push(line);
+      else keptLines.push(line);
+      continue;
+    }
+
+    if (!activeFenceChar) {
+      const usageMatch = USAGE_BLOCK_HEADER_RE.exec(line);
+      if (usageMatch) {
+        inUsage = true;
+        const inlineRest = (usageMatch[1] ?? '').trim();
+        if (inlineRest) usageLines.push(inlineRest);
+        continue;
+      }
+      if (inUsage && OTHER_SECTION_BOUNDARY_RE.test(line)) {
+        inUsage = false;
+      }
+    }
+
+    if (inUsage) {
+      usageLines.push(line);
+    } else {
+      keptLines.push(line);
+    }
+  }
+
+  if (usageLines.length === 0) {
+    return { items: [], textWithoutUsage: text };
+  }
+
+  const rawBody = usageLines.join('\n').trim();
+  if (isPlaceholderSummaryText(rawBody)) {
+    return { items: [], textWithoutUsage: keptLines.join('\n').trim() };
+  }
+
+  // Keep fenced code blocks intact as a single block; otherwise split clean bullets
+  if (/```/u.test(rawBody)) {
+    return { items: [rawBody], textWithoutUsage: keptLines.join('\n').trim() };
+  }
+
+  const items: string[] = [];
+  for (const rawLine of usageLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const bullet = /^\s*[-*•]\s+(.+)$/u.exec(rawLine);
+    if (bullet?.[1]) {
+      const content = bullet[1].trim();
+      if (!isPlaceholderSummaryText(content)) items.push(content);
+    } else if (items.length > 0 && /^\s{2,}/u.test(rawLine)) {
+      items[items.length - 1] = `${items[items.length - 1]!} ${trimmed}`;
+    } else if (!isPlaceholderSummaryText(trimmed)) {
+      items.push(trimmed);
+    }
+  }
+
+  return {
+    items: items.slice(0, 6),
+    textWithoutUsage: keptLines.join('\n').trim(),
+  };
+}
+
+function isArtifactAlreadyMentioned(text: string, artifact: string): boolean {
+  const clean = artifact.trim();
+  if (!clean) return true;
+  if (text.includes(clean)) return true;
+  const normalized = clean.replace(/\\/gu, '/');
+  const base = normalized.split('/').pop() ?? '';
+  if (base.length >= 4 && base.includes('.') && text.includes(base)) {
+    return true;
+  }
+  return false;
+}
+
 const GENERIC_FOLLOWUP_BOILERPLATE_RE =
   /^(?:执行失败|会话受阻待拍板|任务受阻待拍板|会话已完成|任务已完成|方案已就绪|方案待审批|意图与方案待确认|本轮对话已结束)(?:（[^）]*）)?[:：][\s\S]*(?:\$do|Ctrl\+N)/u;
 
@@ -1270,13 +1413,19 @@ function formatStructuredMarkdown(parts: {
   readonly conclusion: string;
   readonly dispositions?: readonly HandoffDispositionItem[];
   readonly outputs?: readonly string[];
+  readonly usage?: readonly string[];
   readonly nextStep?: string;
 }): string {
   const conclusion = parts.conclusion.trim();
-  const blocks: string[] = [
-    conclusion.includes('\n') ? `**结论**：\n\n${conclusion}` : `**结论**：${conclusion}`,
-  ];
-  const dispositions = (parts.dispositions ?? []).filter((d) => d.action.trim().length > 0);
+  const blocks: string[] = [];
+  if (conclusion && !isPlaceholderSummaryText(conclusion)) {
+    blocks.push(
+      conclusion.includes('\n') ? `**结论**：\n\n${conclusion}` : `**结论**：${conclusion}`,
+    );
+  }
+  const dispositions = (parts.dispositions ?? []).filter(
+    (d) => d.action.trim().length > 0 && !isPlaceholderSummaryText(d.action),
+  );
   if (dispositions.length > 0) {
     blocks.push(
       ['**处置方案**：', ...dispositions.slice(0, 10).map((d) => formatDispositionBullet(d))].join(
@@ -1284,7 +1433,21 @@ function formatStructuredMarkdown(parts: {
       ),
     );
   }
-  const outputs = (parts.outputs ?? []).map((o) => o.trim()).filter(Boolean);
+  const usage = (parts.usage ?? [])
+    .map((u) => u.trim())
+    .filter((u) => u.length > 0 && !isPlaceholderSummaryText(u));
+  if (usage.length > 0) {
+    if (usage.length === 1 && !usage[0]!.includes('\n')) {
+      blocks.push(`**Usage**：${usage[0]}`);
+    } else if (usage.length === 1 && usage[0]!.includes('\n')) {
+      blocks.push(`**Usage**：\n\n${usage[0]}`);
+    } else {
+      blocks.push(['**Usage**：', ...usage.slice(0, 6).map((u) => `- ${u}`)].join('\n'));
+    }
+  }
+  const outputs = (parts.outputs ?? [])
+    .map((o) => o.trim())
+    .filter((o) => o.length > 0 && !isPlaceholderSummaryText(o));
   if (outputs.length > 0) {
     if (outputs.length === 1) {
       blocks.push(`**关键产出**：${outputs[0]}`);
@@ -1292,8 +1455,9 @@ function formatStructuredMarkdown(parts: {
       blocks.push(['**关键产出**：', ...outputs.slice(0, 10).map((o) => `- ${o}`)].join('\n'));
     }
   }
-  if (parts.nextStep?.trim()) {
-    blocks.push(`**需关注与下一步**：${parts.nextStep.trim()}`);
+  const nextStep = parts.nextStep?.trim();
+  if (nextStep && !isPlaceholderSummaryText(nextStep)) {
+    blocks.push(`**需关注与下一步**：${nextStep}`);
   }
   return blocks.join('\n\n');
 }
@@ -1302,10 +1466,12 @@ function shouldUseLlmDistillation(
   outcome: SessionHandoffOutcome,
   rawText: string,
   tasks: readonly SessionTask[],
+  hasPriorAssistantTurn = false,
 ): boolean {
   if (tasks.filter((t) => Boolean(t.key)).length >= 2) return true;
   const trimmed = rawText.trim();
   if (!trimmed) return false;
+  if (outcome === 'done' && hasPriorAssistantTurn) return true;
   if (outcome === 'failed' && trimmed.length <= SHORT_PLAIN_REPLY_LIMIT) return false;
   if (trimmed.length > SHORT_PLAIN_REPLY_LIMIT) return true;
   if (/```/u.test(trimmed)) return true;
@@ -1334,6 +1500,7 @@ function parseLlmDistillationResponse(
   readonly conclusion: string;
   readonly dispositions?: readonly HandoffDispositionItem[];
   readonly outputs?: readonly string[];
+  readonly usage?: readonly string[];
   readonly nextStep?: string;
   readonly quickActions?: readonly {
     readonly label: string;
@@ -1395,11 +1562,26 @@ function parseLlmDistillationResponse(
         ? parsed['outputs']
             .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
             .map((item) => item.trim())
-        : typeof parsed['outputs'] === 'string' && parsed['outputs'].trim()
+            .filter((item) => !isPlaceholderSummaryText(item))
+        : typeof parsed['outputs'] === 'string' &&
+            parsed['outputs'].trim() &&
+            !isPlaceholderSummaryText(parsed['outputs'])
           ? [parsed['outputs'].trim()]
           : [];
+      const usage = Array.isArray(parsed['usage'])
+        ? parsed['usage']
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim())
+            .filter((item) => !isPlaceholderSummaryText(item))
+        : typeof parsed['usage'] === 'string' &&
+            parsed['usage'].trim() &&
+            !isPlaceholderSummaryText(parsed['usage'])
+          ? [parsed['usage'].trim()]
+          : [];
       const nextStep =
-        typeof parsed['nextStep'] === 'string' && parsed['nextStep'].trim()
+        typeof parsed['nextStep'] === 'string' &&
+        parsed['nextStep'].trim() &&
+        !isPlaceholderSummaryText(parsed['nextStep'])
           ? parsed['nextStep'].trim()
           : undefined;
       const rawQuickActions = Array.isArray(parsed['quickActions'])
@@ -1430,6 +1612,7 @@ function parseLlmDistillationResponse(
           conclusion: clipText(conclusion, 800),
           ...(rawDispositions.length > 0 ? { dispositions: rawDispositions.slice(0, 10) } : {}),
           ...(outputs.length > 0 ? { outputs: outputs.slice(0, 10) } : {}),
+          ...(usage.length > 0 ? { usage: usage.slice(0, 6) } : {}),
           ...(nextStep ? { nextStep: clipText(nextStep, 500) } : {}),
           ...(rawQuickActions.length > 0 ? { quickActions: rawQuickActions.slice(0, MAX_RAW_LLM_QUICK_ACTIONS) } : {}),
         };
@@ -1622,6 +1805,10 @@ export class SessionHandoffService {
         input.directSummary?.trim() ||
         session.verificationSummary?.trim() ||
         `已完成 ${doneCount}/${keyedTasks.length} 个子任务（当前状态：${session.status}）。`;
+      const extractedUsage =
+        outcome === 'done'
+          ? extractUsageSectionFromText(input.replyText ?? input.directSummary).items
+          : [];
       const cleanConclusion = prepareStructuredMarkdownBody(conclusion, 1200);
       const nextStep = input.gitDelivery?.hasPendingDelivery
         ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
@@ -1632,6 +1819,7 @@ export class SessionHandoffService {
         headline: clipText(stripMarkdownNoise(conclusion), 110),
         summaryMarkdown: formatStructuredMarkdown({
           conclusion: cleanConclusion,
+          ...(extractedUsage.length > 0 ? { usage: extractedUsage } : {}),
           outputs,
           ...(nextStep ? { nextStep } : {}),
         }),
@@ -1648,7 +1836,7 @@ export class SessionHandoffService {
         ? checkpoint.contextSummary.trim()
         : undefined;
 
-    const rawSource =
+    const rawSourceFull =
       input.interruptedReason?.trim() ||
       extractSummarySection(input.replyText) ||
       input.directSummary?.trim() ||
@@ -1657,13 +1845,27 @@ export class SessionHandoffService {
       usableCheckpointSummary ||
       `${session.code} 本轮执行已结束（当前状态：${session.status}）。`;
 
+    const extractedUsageInfo =
+      outcome === 'done'
+        ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? rawSourceFull)
+        : { items: [] as readonly string[], textWithoutUsage: rawSourceFull };
+    const rawSource =
+      outcome === 'done' &&
+      extractedUsageInfo.items.length > 0 &&
+      extractUsageSectionFromText(rawSourceFull).textWithoutUsage.trim()
+        ? extractUsageSectionFromText(rawSourceFull).textWithoutUsage
+        : rawSourceFull;
+
     const structuredConclusion = prepareStructuredMarkdownBody(rawSource, HEURISTIC_MARKDOWN_MAX_CHARS);
     const headlineBase = stripMarkdownNoise(rawSource) || `${session.code} 本轮执行已完成。`;
     if (input.gitDelivery?.hasPendingDelivery && input.gitDelivery.summaryLine) {
       outputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
     }
-    if (artifactList.length > 0) {
-      outputs.push(`涉及文件/产物：${artifactList.slice(0, 10).join(', ')}`);
+    const unmentionedArtifacts = artifactList.filter(
+      (a) => !isArtifactAlreadyMentioned(rawSource, a),
+    );
+    if (unmentionedArtifacts.length > 0 && outputs.length > 0) {
+      outputs.push(`涉及文件/产物：${unmentionedArtifacts.slice(0, 10).join(', ')}`);
     }
     const deliveryNextStep = input.gitDelivery?.hasPendingDelivery
       ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
@@ -1673,6 +1875,7 @@ export class SessionHandoffService {
       headline: clipText(headlineBase, 110),
       summaryMarkdown: formatStructuredMarkdown({
         conclusion: structuredConclusion,
+        ...(extractedUsageInfo.items.length > 0 ? { usage: extractedUsageInfo.items } : {}),
         ...(outputs.length > 0 ? { outputs } : {}),
         ...(deliveryNextStep ? { nextStep: deliveryNextStep } : {}),
       }),
@@ -1709,6 +1912,23 @@ export class SessionHandoffService {
     return `已执行 ${started} 次工具（完成 ${completed} 次${tail}）`;
   }
 
+  private getPriorAssistantContextForDone(
+    session: WorkSession,
+    latestReply: string | undefined,
+  ): string | undefined {
+    const messages = this.store.listMessages(session.transcriptSessionId);
+    const normalizedLatest = latestReply?.trim() ?? '';
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]!;
+      if (m.role !== 'assistant') continue;
+      const body = m.content.trim();
+      if (!body) continue;
+      if (normalizedLatest && body === normalizedLatest) continue;
+      return body.slice(0, 1800);
+    }
+    return undefined;
+  }
+
   private async tryDistillWithLlm(
     session: WorkSession,
     outcome: SessionHandoffOutcome,
@@ -1716,6 +1936,7 @@ export class SessionHandoffService {
     tasks: readonly SessionTask[],
     checkpoint: SessionCheckpoint | undefined,
     heuristic: StructuredSummaryResult,
+    priorAssistantContext?: string,
   ): Promise<StructuredSummaryResult | null> {
     const sourceBlocks: string[] = [
       `工作会话：${session.code} — ${session.title}`,
@@ -1743,6 +1964,11 @@ export class SessionHandoffService {
     if (rawReply) {
       sourceBlocks.push(`原始输出节选：\n${rawReply.slice(0, 4500)}`);
     }
+    if (outcome === 'done' && priorAssistantContext) {
+      sourceBlocks.push(
+        `前期实现与说明节选（仅用于在最终完成时提炼 Usage，勿把已完成交付步骤当成待确认项）：\n${priorAssistantContext}`,
+      );
+    }
     if (checkpoint?.blockers.length) {
       sourceBlocks.push(`阻塞项：${checkpoint.blockers.join('；')}`);
     }
@@ -1762,8 +1988,12 @@ export class SessionHandoffService {
       ORC_HANDOFF_SUMMARIZER_MARKER,
       '你是 orc 工作会话结果的人话简报提炼器。将后台工作会话的原始输出整理成面向主会话用户、一眼能看出结论与处置方案的简体中文汇报。',
       '严格要求：',
-      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"outputs":["未被 dispositions 覆盖的补充事实、改动明细或文件路径，无则空数组"],"nextStep":"只写需要用户拍板/确认的点或建议下一步（1-2句），无则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台会话的明确指令","recommended":true}]}。',
-      '2. 只要原文包含针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户二选一的方案，务必放入 dispositions；确无处置动作时 dispositions 为空数组 []。',
+      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"usage":["仅在最终完成(done)且新增/变更了用户可用的功能、命令、快捷键、配置项或接入步骤时填写，每条给出具体命令/键名/用法（1-5条）；未完结或无新用法时必须为空数组 []"],"outputs":["未被 conclusion/dispositions/usage 覆盖的实质补充事实、改动明细或验证结果，无展示必要则空数组 []"],"nextStep":"只写仍需用户拍板/确认的点（1-2句），无展示必要则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台会话的明确指令","recommended":true}]}。',
+      '2. 极简隐藏原则（无展示必要一律置空，禁止凑数）：',
+      '   - dispositions：仅在存在针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户选择的方案时填写；若会话已最终完成（done）且无待选处置，或新增功能/配置的使用/接入步骤，严禁放入 dispositions（使用/接入步骤放 usage，确无处置时输出 []）。',
+      '   - usage：仅当当前状态为最终完成（done）且本次新增/修改了功能、命令、快捷键、配置、CLI 参数或接入方式时填写，简明说明怎么使用或生效；非 done 状态（waiting/paused/blocked/failed）或纯修 bug/重构/运维/调研无新用法时必须输出 []。',
+      '   - outputs：仅保留有价值的补充细节；若 conclusion 已覆盖或仅为无意义占位，输出 []。',
+      '   - nextStep：仅写明确待用户确认/拍板的事项；若会话已 done 且无待确认项，必须输出 ""（严禁把“重启生效/如何使用”或“可标已读/归档”写进 nextStep）。',
       '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（验收完成/标已读/归档/取消）重复的项。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true。',
       '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，必须在 conclusion 或 nextStep 中写清仓库/分支与状态，并给出可执行 quickActions。',
       '5. 并发会话隔离约束：如检测到与本会话改动无关的未推送提交，提醒可能是其他并发会话合入的无关提交，建议核对后再决定是否推送，切勿擅自推走无关改动。',
@@ -1856,15 +2086,18 @@ export class SessionHandoffService {
 
     if (!parsed) return null;
 
-    const baseOutputs =
-      parsed.outputs && parsed.outputs.length > 0
-        ? [...parsed.outputs]
-        : heuristic.artifacts.length > 0
-          ? [`涉及文件/产物：${heuristic.artifacts.slice(0, 8).join(', ')}`]
-          : [];
+    const baseOutputs = (parsed.outputs ?? []).filter((o) => !isPlaceholderSummaryText(o));
+    const effectiveUsage =
+      outcome === 'done'
+        ? (parsed.usage ?? []).filter((u) => !isPlaceholderSummaryText(u))
+        : [];
+    const cleanDispositions = (parsed.dispositions ?? []).filter(
+      (d) => d.action.trim().length > 0 && !isPlaceholderSummaryText(d.action),
+    );
     const distilledBlob = [
       parsed.headline,
       parsed.conclusion,
+      ...effectiveUsage,
       ...baseOutputs,
       parsed.nextStep ?? '',
     ].join('\n');
@@ -1876,13 +2109,6 @@ export class SessionHandoffService {
       baseOutputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
     }
     const outputs = baseOutputs.length > 0 ? baseOutputs : undefined;
-    const nextStep =
-      parsed.nextStep ||
-      (input.gitDelivery?.hasPendingDelivery
-        ? '目标仓库仍有未提交/未合入/未推送改动，请确认是否提交、合入或推送。'
-        : outcome === 'failed' || outcome === 'blocked'
-          ? heuristic.followUpHint
-          : undefined);
 
     const llmReplies = parsed.quickActions
       ? normalizeContextualReplyActions(parsed.quickActions)
@@ -1908,11 +2134,28 @@ export class SessionHandoffService {
       includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(),
     });
 
+    const parsedNextStep =
+      parsed.nextStep &&
+      !isPlaceholderSummaryText(parsed.nextStep) &&
+      !isGenericFollowUpBoilerplate(parsed.nextStep)
+        ? parsed.nextStep
+        : undefined;
+    const nextStep =
+      outcome === 'done' && contextualReplies.length === 0
+        ? undefined
+        : parsedNextStep ||
+          (input.gitDelivery?.hasPendingDelivery
+            ? '目标仓库仍有未提交/未合入/未推送改动，请确认是否提交、合入或推送。'
+            : outcome === 'failed' || outcome === 'blocked'
+              ? heuristic.followUpHint
+              : undefined);
+
     return {
       headline: parsed.headline,
       summaryMarkdown: formatStructuredMarkdown({
         conclusion: parsed.conclusion,
-        ...(parsed.dispositions ? { dispositions: parsed.dispositions } : {}),
+        ...(cleanDispositions.length > 0 ? { dispositions: cleanDispositions } : {}),
+        ...(effectiveUsage.length > 0 ? { usage: effectiveUsage } : {}),
         ...(outputs ? { outputs } : {}),
         ...(nextStep ? { nextStep } : {}),
       }),
@@ -1935,8 +2178,10 @@ export class SessionHandoffService {
     const heuristic = this.buildHeuristicSummary(session, outcome, input, tasks, checkpoint);
 
     const rawText = input.replyText?.trim() || input.directSummary?.trim() || '';
+    const priorAssistantContext =
+      outcome === 'done' ? this.getPriorAssistantContextForDone(session, rawText) : undefined;
     let chosen = heuristic;
-    if (shouldUseLlmDistillation(outcome, rawText, tasks)) {
+    if (shouldUseLlmDistillation(outcome, rawText, tasks, Boolean(priorAssistantContext))) {
       input.onDistillingStart?.();
       const distilled = await this.tryDistillWithLlm(
         session,
@@ -1945,6 +2190,7 @@ export class SessionHandoffService {
         tasks,
         checkpoint,
         heuristic,
+        priorAssistantContext,
       );
       if (distilled) chosen = distilled;
     }

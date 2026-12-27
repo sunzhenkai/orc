@@ -1,11 +1,24 @@
 import { Markdown, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@mariozechner/pi-tui';
-import { isGenericFollowUpBoilerplate } from '../../app/session-handoff-service.js';
-import type { SessionQuickAction } from '../../domain/types.js';
+import {
+  isGenericFollowUpBoilerplate,
+  isPlaceholderSummaryText,
+} from '../../app/session-handoff-service.js';
+import type {
+  SessionHandoffOutcome,
+  SessionQuickAction,
+  WorkSessionStatus,
+} from '../../domain/types.js';
 import { normalizeMarkdownForTerminal } from './markdown-utils.js';
 import { t } from '../../i18n/index.js';
 import { buildMarkdownTheme, palette } from './theme.js';
 
-type SummarySectionKind = 'conclusion' | 'dispositions' | 'outputs' | 'nextStep' | 'artifacts';
+type SummarySectionKind =
+  | 'conclusion'
+  | 'dispositions'
+  | 'outputs'
+  | 'usage'
+  | 'nextStep'
+  | 'artifacts';
 
 interface ParsedSection {
   readonly kind: SummarySectionKind;
@@ -21,7 +34,7 @@ export interface ParsedDispositionCard {
 }
 
 const SECTION_HEADER_RE =
-  /^\s*(?:\*\*(结论|处置方案|关键产出|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]?|#{1,4}\s+(结论|处置方案|关键产出|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：]?|(结论|处置方案|关键产出|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：])\s*(.*)$/iu;
+  /^\s*(?:\*\*(结论|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]?|#{1,4}\s+(结论|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：]?|(结论|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：])\s*(.*)$/iu;
 
 const BULLET_LINE_RE = /^\s*[-*•]\s+(.+)$/u;
 
@@ -45,6 +58,15 @@ function mapSectionName(name: string): SummarySectionKind {
   const lower = name.trim().toLowerCase();
   if (lower === '结论' || lower === 'conclusion') return 'conclusion';
   if (lower === '处置方案' || lower.startsWith('disposition')) return 'dispositions';
+  if (
+    lower === 'usage' ||
+    lower === '使用方式' ||
+    lower === '使用方法' ||
+    lower === '使用说明' ||
+    lower === '用法'
+  ) {
+    return 'usage';
+  }
   if (lower === '关键产出' || lower.startsWith('key output')) return 'outputs';
   if (lower === '需关注与下一步' || lower.startsWith('next') || lower.startsWith('pending')) {
     return 'nextStep';
@@ -486,9 +508,54 @@ function renderContextualQuickActionsSection(
   return out;
 }
 
+function stripPlaceholderSectionLines(lines: readonly string[]): string {
+  const kept: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s{0,3}(?:`{3,}|~{3,})/u.test(line)) {
+      inFence = !inFence;
+      kept.push(line);
+      continue;
+    }
+    if (!inFence && line.trim() && isPlaceholderSummaryText(line)) {
+      continue;
+    }
+    kept.push(line);
+  }
+  const joined = kept.join('\n').trim();
+  return isPlaceholderSummaryText(joined) ? '' : joined;
+}
+
+function normalizeForDuplicateCheck(text: string): string {
+  return text
+    .replace(/\r\n/gu, '\n')
+    .replace(/^\s*[-*•]\s+/gmu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function filterUnmentionedArtifacts(
+  artifacts: readonly string[] | undefined,
+  summaryMarkdown: string,
+): string[] {
+  if (!artifacts || artifacts.length === 0) return [];
+  const out: string[] = [];
+  for (const raw of artifacts) {
+    const clean = raw.trim();
+    if (!clean || isPlaceholderSummaryText(clean)) continue;
+    if (summaryMarkdown.includes(clean)) continue;
+    const base = clean.replace(/\\/gu, '/').split('/').pop() ?? '';
+    if (base.length >= 4 && base.includes('.') && summaryMarkdown.includes(base)) continue;
+    out.push(clean);
+  }
+  return out;
+}
+
 /**
  * Renders a Task Inbox handoff summary into visually structured, scannable terminal lines:
- * - Distinct semantic section headers (`▌ 结论`, `▌ 处置方案`, `▌ 快捷处置`, `▌ 待确认 / 下一步`, `▌ 关键产出`)
+ * - Distinct semantic section headers (`▌ 结论`, `▌ 处置方案`, `▌ Usage`, `▌ 快捷处置`, `▌ 待确认 / 下一步`, `▌ 关键产出`, `▌ 产物`)
+ * - Automatically hides any section that has no necessary display content (empty, placeholder,
+ *   boilerplate, duplicate of conclusion, or `Usage` before final completion)
  * - Action-first ordering so disposition plans & pending user decisions sit above long factual lists
  * - Automatic extraction & highlighting for BOTH new `**处置方案**：` summaries and legacy persisted
  *   summaries whose `关键产出` bullets embed inline `；方案：...` / `；方案二选一：...` / `；建议：...`
@@ -498,12 +565,21 @@ export function renderInboxSummaryLines(options: {
   readonly summaryMarkdown: string;
   readonly artifacts?: readonly string[];
   readonly quickActions?: readonly SessionQuickAction[];
+  readonly outcome?: SessionHandoffOutcome;
+  readonly workSessionStatus?: WorkSessionStatus;
   readonly width: number;
   readonly markdownTheme?: MarkdownTheme;
 }): string[] {
   const width = Math.max(24, options.width);
   const mdTheme = options.markdownTheme ?? buildInboxMarkdownTheme();
   const replyActions = (options.quickActions ?? []).filter((a) => a.kind === 'reply');
+  const isExplicitlyDone = options.outcome === 'done' || options.workSessionStatus === 'done';
+  const isExplicitlyNotDone =
+    (options.outcome !== undefined && options.outcome !== 'done') ||
+    (options.outcome === undefined &&
+      options.workSessionStatus !== undefined &&
+      options.workSessionStatus !== 'done');
+  const allowUsage = !isExplicitlyNotDone;
 
   const { preamble, sections } = parseSummarySections(options.summaryMarkdown);
 
@@ -514,12 +590,12 @@ export function renderInboxSummaryLines(options: {
       if (lines.length > 0) lines.push('');
       lines.push(...renderContextualQuickActionsSection(replyActions, width));
     }
-    if (
-      options.artifacts &&
-      options.artifacts.length > 0 &&
-      !options.summaryMarkdown.includes(options.artifacts[0]!)
-    ) {
-      const artifactLinks = options.artifacts
+    const unmentionedArtifacts = filterUnmentionedArtifacts(
+      options.artifacts,
+      options.summaryMarkdown,
+    );
+    if (unmentionedArtifacts.length > 0) {
+      const artifactLinks = unmentionedArtifacts
         .slice(0, 8)
         .map((a) => `\`${a}\``)
         .join(', ');
@@ -544,9 +620,16 @@ export function renderInboxSummaryLines(options: {
   if (rawDispositions && rawDispositions.length > 0) {
     const { bullets, nonBullets } = collectBulletItems(rawDispositions);
     for (const b of bullets) {
-      dispositionCards.push(parseStructuredDispositionBullet(b));
+      const card = parseStructuredDispositionBullet(b);
+      if (!isPlaceholderSummaryText(card.action)) {
+        dispositionCards.push(card);
+      }
     }
-    dispositionFallbackLines.push(...nonBullets);
+    for (const line of nonBullets) {
+      if (!isPlaceholderSummaryText(line)) {
+        dispositionFallbackLines.push(line);
+      }
+    }
   }
 
   // Promote legacy `关键产出` bullets that carry inline `；方案：...` / `；方案二选一：...` / `；建议：...`
@@ -557,8 +640,9 @@ export function renderInboxSummaryLines(options: {
     if (dispositionCards.length === 0 && bullets.length > 0) {
       const unmatchedBullets: string[] = [];
       for (const b of bullets) {
+        if (isPlaceholderSummaryText(b)) continue;
         const promoted = tryExtractLegacyDispositionBullet(b);
-        if (promoted) {
+        if (promoted && !isPlaceholderSummaryText(promoted.action)) {
           dispositionCards.push(promoted);
         } else {
           unmatchedBullets.push(b);
@@ -579,12 +663,13 @@ export function renderInboxSummaryLines(options: {
 
   const blocks: string[][] = [];
 
-  const preambleText = preamble.join('\n').trim();
+  const preambleText = stripPlaceholderSectionLines(preamble);
   if (preambleText) {
     blocks.push(renderMarkdownBlock(preambleText, width, 0, mdTheme));
   }
 
-  const conclusionText = (byKind.get('conclusion') ?? []).join('\n').trim();
+  const conclusionText = stripPlaceholderSectionLines(byKind.get('conclusion') ?? []);
+  const normConclusion = normalizeForDuplicateCheck(conclusionText);
   if (conclusionText) {
     blocks.push([
       renderSectionHeader(t('tui.inboxFmt.secConclusion'), palette.chat),
@@ -605,19 +690,38 @@ export function renderInboxSummaryLines(options: {
     for (const card of dispositionCards) {
       dispBlock.push(...renderDispositionCardLines(card, width));
     }
-    const fallbackText = dispositionFallbackLines.join('\n').trim();
+    const fallbackText = stripPlaceholderSectionLines(dispositionFallbackLines);
     if (fallbackText) {
       dispBlock.push(...renderMarkdownBlock(fallbackText, width, 2, mdTheme));
     }
-    blocks.push(dispBlock);
+    if (dispBlock.length > 1) {
+      blocks.push(dispBlock);
+    }
   }
 
   if (replyActions.length > 0) {
     blocks.push(renderContextualQuickActionsSection(replyActions, width));
   }
 
-  const nextStepText = (byKind.get('nextStep') ?? []).join('\n').trim();
-  if (nextStepText && !isGenericFollowUpBoilerplate(nextStepText)) {
+  const usageText = allowUsage ? stripPlaceholderSectionLines(byKind.get('usage') ?? []) : '';
+  if (usageText) {
+    blocks.push([
+      renderSectionHeader(t('tui.inboxFmt.secUsage'), palette.ok),
+      ...renderMarkdownBlock(usageText, width, 2, mdTheme),
+    ]);
+  }
+
+  const nextStepText = stripPlaceholderSectionLines(byKind.get('nextStep') ?? []);
+  const normNextStep = normalizeForDuplicateCheck(nextStepText);
+  const hideNextStepForDone = isExplicitlyDone && replyActions.length === 0;
+  const isDuplicateNextStep =
+    Boolean(normNextStep) && Boolean(normConclusion) && normConclusion.includes(normNextStep);
+  if (
+    nextStepText &&
+    !hideNextStepForDone &&
+    !isGenericFollowUpBoilerplate(nextStepText) &&
+    !isDuplicateNextStep
+  ) {
     const hasBlockMd = /(?:^|\n)\s*(?:[-*•]|\d+[.)]|```)/u.test(nextStepText);
     const bodyLines = hasBlockMd
       ? renderMarkdownBlock(nextStepText, width, 2, mdTheme)
@@ -630,33 +734,38 @@ export function renderInboxSummaryLines(options: {
     blocks.push([renderSectionHeader(t('tui.inboxFmt.secNextStep'), palette.stuck), ...bodyLines]);
   }
 
-  const outputText = remainingOutputLines.join('\n').trim();
-  if (outputText) {
+  const outputText = stripPlaceholderSectionLines(remainingOutputLines);
+  const normOutputs = normalizeForDuplicateCheck(outputText);
+  const isDuplicateOutputs =
+    Boolean(normOutputs) && Boolean(normConclusion) && normConclusion.includes(normOutputs);
+  if (outputText && !isDuplicateOutputs) {
     blocks.push([
       renderSectionHeader(t('tui.inboxFmt.secOutputs'), palette.info),
       ...renderMarkdownBlock(outputText, width, 2, mdTheme),
     ]);
   }
 
-  const artifactsText = (byKind.get('artifacts') ?? []).join('\n').trim();
+  const artifactsText = stripPlaceholderSectionLines(byKind.get('artifacts') ?? []);
   if (artifactsText) {
     blocks.push([
       renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted),
       ...renderMarkdownBlock(artifactsText, width, 2, mdTheme),
     ]);
-  } else if (
-    options.artifacts &&
-    options.artifacts.length > 0 &&
-    !options.summaryMarkdown.includes(options.artifacts[0]!)
-  ) {
-    const artifactLinks = options.artifacts
-      .slice(0, 8)
-      .map((a) => `\`${a}\``)
-      .join(', ');
-    blocks.push([
-      renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted),
-      ...renderMarkdownBlock(artifactLinks, width, 2, mdTheme),
-    ]);
+  } else {
+    const unmentionedArtifacts = filterUnmentionedArtifacts(
+      options.artifacts,
+      options.summaryMarkdown,
+    );
+    if (unmentionedArtifacts.length > 0) {
+      const artifactLinks = unmentionedArtifacts
+        .slice(0, 8)
+        .map((a) => `\`${a}\``)
+        .join(', ');
+      blocks.push([
+        renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted),
+        ...renderMarkdownBlock(artifactLinks, width, 2, mdTheme),
+      ]);
+    }
   }
 
   const out: string[] = [];

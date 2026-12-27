@@ -1737,13 +1737,15 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     // Render scrollable detail lines (structured semantic summary view vs Markdown full/context view)
     let renderedDetailLines: string[];
     if (detail.activeMode === 'summary') {
-      const quickActions = resolveEffectiveQuickActions(selected);
+      const quickActions = resolveEffectiveQuickActions(selected, {
+        includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+      });
       const replyKey = quickActions
         .filter((a) => a.kind === 'reply')
         .map((a) => `${a.id}:${a.label}:${a.description ?? ''}:${a.recommended ? '1' : '0'}`)
         .join('|');
       const noColorKey = Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb' ? '1' : '0';
-      const summaryCacheKey = `${selected.id}:${innerWidth}:${noColorKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
+      const summaryCacheKey = `${selected.id}:${selected.outcome}:${selected.currentSessionStatus}:${innerWidth}:${noColorKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
       if (this.summaryLinesCache && this.summaryLinesCache.key === summaryCacheKey) {
         renderedDetailLines = [...this.summaryLinesCache.lines];
       } else {
@@ -1751,6 +1753,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           summaryMarkdown: selected.summaryMarkdown,
           artifacts: selected.artifacts,
           quickActions,
+          outcome: selected.outcome,
+          workSessionStatus: selected.currentSessionStatus,
           width: innerWidth,
           markdownTheme: mdTheme,
         });

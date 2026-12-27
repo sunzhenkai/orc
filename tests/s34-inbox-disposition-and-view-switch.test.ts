@@ -845,4 +845,267 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       }
     }
   });
+
+  it('hides unnecessary Inbox sections (placeholders, duplicates, covered artifacts, done-state nextStep) and gates Usage to final completion', () => {
+    // 1. Placeholder / empty / duplicate / already-mentioned sections are all hidden
+    const noisySummary = [
+      '**结论**：已完成 `src/cli/tui/inbox-summary-formatter.ts` 重构并通过测试。',
+      '',
+      '**处置方案**：',
+      '- 无',
+      '',
+      '**关键产出**：已完成 `src/cli/tui/inbox-summary-formatter.ts` 重构并通过测试。',
+      '',
+      '**Usage**：无',
+      '',
+      '**需关注与下一步**：暂无',
+      '',
+      '**产物**：None',
+    ].join('\n');
+
+    const cleanedPlain = renderInboxSummaryLines({
+      summaryMarkdown: noisySummary,
+      artifacts: ['src/cli/tui/inbox-summary-formatter.ts'],
+      outcome: 'done',
+      workSessionStatus: 'done',
+      width: 110,
+    })
+      .map(stripAnsi)
+      .join('\n');
+
+    expect(cleanedPlain).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
+    expect(cleanedPlain).not.toContain(`▌ ${t('tui.inboxFmt.secDispositions')}`);
+    expect(cleanedPlain).not.toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
+    expect(cleanedPlain).not.toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+    expect(cleanedPlain).not.toContain(`▌ ${t('tui.inboxFmt.secOutputs')}`);
+    expect(cleanedPlain).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
+    expect(cleanedPlain).not.toContain(`▌ ${t('tui.inboxFmt.secArtifacts')}`);
+
+    // 2. Usage is strictly hidden while waiting/awaiting_action, and shown only on final done
+    const featureSummaryWithUsage = [
+      '**结论**：已新增 `$kb` 知识库命令与 `kb.yaml` 配置支持。',
+      '',
+      '**Usage**：',
+      '- 运行 `orc kb add notes --kind local-markdown --dir ./notes` 添加本地知识库',
+      '- 在交互界面输入 `$kb search <关键词>` 检索文档',
+      '',
+      '**需关注与下一步**：重启 `orc` 即可体验新功能。',
+    ].join('\n');
+
+    const waitingOverlay = new TaskInboxOverlayComponent(
+      {
+        domainSlug: 'personal',
+        handoffs: [
+          makeHandoffFixture({
+            id: 'hof_waiting_usage',
+            workSessionStatus: 'waiting',
+            currentSessionStatus: 'waiting',
+            outcome: 'awaiting_action',
+            summaryMarkdown: featureSummaryWithUsage,
+            quickActions: [
+              { id: '1', label: '提交并推送', kind: 'reply', prompt: '提交并推送', recommended: true },
+              { id: 'done', label: '验收完成', kind: 'complete' },
+              { id: 'ack', label: '标已读', kind: 'dismiss' },
+            ],
+          }),
+        ],
+        busy: false,
+      },
+      () => {},
+      () => {},
+    );
+    waitingOverlay.setMaxHeightProvider(() => 30);
+    const waitingPlain = waitingOverlay.render(118).map(stripAnsi).join('\n');
+    expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
+    expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
+    expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
+    expect(waitingPlain).not.toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+    expect(waitingPlain).not.toContain('orc kb add notes');
+
+    // Final done hides redundant nextStep (no pending reply actions) and shows Usage right under Conclusion
+    const doneOverlay = new TaskInboxOverlayComponent(
+      {
+        domainSlug: 'personal',
+        handoffs: [
+          makeHandoffFixture({
+            id: 'hof_done_usage',
+            workSessionStatus: 'done',
+            currentSessionStatus: 'done',
+            outcome: 'done',
+            summaryMarkdown: featureSummaryWithUsage,
+            quickActions: [
+              { id: 'ack', label: '标已读', kind: 'dismiss', recommended: true },
+              { id: 'archive', label: '归档', kind: 'archive' },
+              { id: 'open', label: '进会话', kind: 'inspect' },
+            ],
+          }),
+        ],
+        busy: false,
+      },
+      () => {},
+      () => {},
+    );
+    doneOverlay.setMaxHeightProvider(() => 30);
+    const donePlain = doneOverlay.render(118).map(stripAnsi).join('\n');
+    expect(donePlain).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
+    expect(donePlain).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+    expect(donePlain).toContain('orc kb add notes --kind local-markdown --dir ./notes');
+    expect(donePlain).toContain('$kb search <关键词>');
+    expect(donePlain).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
+    expect(donePlain).not.toContain(`▌ ${t('tui.inboxFmt.secDispositions')}`);
+    expect(donePlain).not.toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
+  });
+
+  it('distills Usage only on final completion (done), strips Usage on non-done turns, and preserves heuristic Usage on done', async () => {
+    const dir = await makeTempDir('orc-s71-usage-distill-');
+    const distillInputs: string[] = [];
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        distillInputs.push(req.input);
+        if (req.input.includes('WAITING_WITH_USAGE')) {
+          return {
+            text: JSON.stringify({
+              headline: '已完成功能开发，等待确认提交',
+              conclusion: '已新增 `$export` 导出命令并在 worktree 通过单测。',
+              dispositions: [],
+              usage: ['运行 `$export json` 导出当前会话'],
+              outputs: ['无'],
+              nextStep: '请确认是否提交并推送。',
+              quickActions: [{ label: '提交推送', prompt: '提交并推送', recommended: true }],
+            }),
+          };
+        }
+        if (req.input.includes('FINAL_DONE_WITH_USAGE')) {
+          return {
+            text: JSON.stringify({
+              headline: '已合入并发布 `$export` 导出命令',
+              conclusion: '已提交合入 `main` 并重建本机 `orc`，全部测试通过。',
+              dispositions: [],
+              usage: [
+                '在 `orc` 对话框输入 `$export json` 导出当前会话',
+                '通过 `orc config set export.dir ~/exports` 自定义导出目录',
+              ],
+              outputs: [],
+              nextStep: '重启 orc 即可生效。',
+              quickActions: [],
+            }),
+          };
+        }
+        throw new Error('Force heuristic fallback');
+      }
+
+      if (req.input.includes('WAITING_WITH_USAGE')) {
+        return { text: `## 开发完成\n${'已实现 $export 导出命令与配置项。'.repeat(20)}` };
+      }
+      if (req.input.includes('FINAL_DONE_WITH_USAGE')) {
+        return { text: '已合入并推送完成。' };
+      }
+      if (req.input.includes('HEURISTIC_DONE_USAGE')) {
+        return {
+          text: [
+            '已新增主题配色配置并完成构建。',
+            '',
+            '**Usage**：',
+            '- 在 `~/.orc/config.json` 设置 `theme: "compact"`',
+            '- 重启 `orc` 生效',
+          ].join('\n'),
+        };
+      }
+      return { text: 'ok' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+
+      // 1. Non-done turn: even if LLM returned `usage`, service drops it (Usage only shown on final done)
+      const hWaiting = app.workSessionRunner.dispatchTurn({
+        title: '新增导出命令',
+        goal: 'WAITING_WITH_USAGE',
+        input: 'WAITING_WITH_USAGE',
+        style: 'sage',
+      });
+      await hWaiting.promise;
+      const waitingHof = app.handoffs.getLatestForSession(hWaiting.session.id)!;
+      expect(waitingHof.outcome).toBe('awaiting_action');
+      expect(waitingHof.summarySource).toBe('llm');
+      expect(waitingHof.summaryMarkdown).not.toContain('**Usage**');
+      expect(waitingHof.summaryMarkdown).not.toContain('**关键产出**');
+      expect(waitingHof.summaryMarkdown).toContain('**需关注与下一步**：请确认是否提交并推送。');
+
+      // 2. Multi-turn final completion: short closing reply still triggers distillation with prior turn context & emits Usage without noisy nextStep
+      const wsDone = app.workSessions.createWorkSession({
+        title: '新增导出命令',
+        goal: 'FINAL_DONE_WITH_USAGE',
+        cwd: dir,
+      });
+      app.store.appendMessage({
+        sessionId: wsDone.transcriptSessionId,
+        role: 'assistant',
+        content: '已完成 `$export json` 与 `export.dir` 配置开发，请确认交付。',
+      });
+      app.workSessions.completeWorkSession(wsDone.id, {
+        verificationSummary: 'Tests passed and pushed',
+        actor: 'agent',
+      });
+      const doneHof = await app.handoffs.recordFromBackgroundFinish({
+        workSessionId: wsDone.id,
+        turnOutcome: 'completed',
+        replyText: 'FINAL_DONE_WITH_USAGE: 已合入并推送完成。',
+        durationMs: 2500,
+      });
+      expect(doneHof).toBeDefined();
+      expect(doneHof!.outcome).toBe('done');
+      expect(doneHof!.summarySource).toBe('llm');
+      expect(doneHof!.summaryMarkdown).toContain('**Usage**：');
+      expect(doneHof!.summaryMarkdown).toContain('$export json');
+      expect(doneHof!.summaryMarkdown).toContain('orc config set export.dir ~/exports');
+      expect(doneHof!.summaryMarkdown).not.toContain('**需关注与下一步**');
+      expect(doneHof!.summaryMarkdown).not.toContain('**关键产出**');
+      // Prior turn context was supplied to distillation for Usage synthesis
+      expect(distillInputs.some((inp) => inp.includes('前期实现与说明节选'))).toBe(true);
+
+      // 3. Heuristic fallback on done preserves explicit Usage section cleanly
+      const wsHeuristic = app.workSessions.createWorkSession({
+        title: '主题配置',
+        goal: 'HEURISTIC_DONE_USAGE',
+        cwd: dir,
+      });
+      app.workSessions.completeWorkSession(wsHeuristic.id, {
+        verificationSummary: 'Build ok',
+        actor: 'agent',
+      });
+      const heuristicHof = await app.handoffs.recordFromBackgroundFinish({
+        workSessionId: wsHeuristic.id,
+        turnOutcome: 'completed',
+        replyText: [
+          '已新增主题配色配置并完成构建。',
+          '',
+          '**Usage**：',
+          '- 在 `~/.orc/config.json` 设置 `theme: "compact"`',
+          '- 重启 `orc` 生效',
+        ].join('\n'),
+        durationMs: 1200,
+      });
+      expect(heuristicHof).toBeDefined();
+      expect(heuristicHof!.summarySource).toBe('heuristic');
+      expect(heuristicHof!.summaryMarkdown).toContain('**Usage**：');
+      expect(heuristicHof!.summaryMarkdown).toContain('theme: "compact"');
+      const renderedHeuristic = renderInboxSummaryLines({
+        summaryMarkdown: heuristicHof!.summaryMarkdown,
+        outcome: heuristicHof!.outcome,
+        workSessionStatus: heuristicHof!.currentSessionStatus,
+        width: 110,
+      })
+        .map(stripAnsi)
+        .join('\n');
+      expect(renderedHeuristic).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
+      expect(renderedHeuristic).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+      expect(renderedHeuristic).toContain('theme: "compact"');
+      expect(renderedHeuristic).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
+    } finally {
+      await app.close();
+    }
+  });
 });

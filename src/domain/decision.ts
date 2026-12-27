@@ -379,6 +379,7 @@ export interface HandoffDistillDecision {
   readonly conclusion: string;
   readonly dispositions?: readonly HandoffDistillDisposition[];
   readonly outputs?: readonly string[];
+  readonly usage?: readonly string[];
   readonly nextStep?: string;
   readonly quickActions?: readonly HandoffDistillQuickAction[];
   readonly confidence: DecisionConfidence;
