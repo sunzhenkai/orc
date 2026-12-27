@@ -150,8 +150,14 @@ function stripAnsi(text: string): string {
     .replace(/\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)/gu, '');
 }
 
-function waitTick(ms = 20): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 function seedProvider(app: ReturnType<typeof createOrcApp>): void {
@@ -419,6 +425,10 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
       const input = new PassThrough();
       const output = new PassThrough();
       const replOut: string[] = [];
+      const promptOut: string[] = [];
+      output.on('data', (chunk: string | Buffer) => {
+        promptOut.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+      });
       const origStdout = process.stdout.write.bind(process.stdout);
       process.stdout.write = ((chunk: string | Uint8Array) => {
         replOut.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
@@ -431,9 +441,11 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
           input,
           output,
         });
-        await waitTick();
+        await waitFor(() => stripAnsi(promptOut.join('')).includes('>'));
         input.write('$run\n');
-        await waitTick(80);
+        await waitFor(() =>
+          stripAnsi(replOut.join('')).includes(`Session ${sRepl.code} finished with status: done`),
+        );
         input.write('$exit\n');
         await replPromise;
       } finally {
@@ -517,6 +529,10 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
   it('keeps DAG foreground $run free of spurious direct feed items, surfaces real direct artifacts cleanly, and marks cancelled direct runs cancelled', async () => {
     const dir = await makeTempDir('orc-s28-edge-cases-');
     let abortableReject: ((err: Error) => void) | undefined;
+    let notifyAbortableReady: (() => void) | undefined;
+    const abortableReady = new Promise<void>((resolve) => {
+      notifyAbortableReady = resolve;
+    });
 
     const bridge = new FakeBridge(async (req) => {
       if (req.input.includes('ABORT_ME')) {
@@ -527,6 +543,7 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
             () => reject(new Error('Prompt aborted by user')),
             { once: true },
           );
+          notifyAbortableReady?.();
         });
       }
       if (req.input.includes('WITH_ARTIFACTS')) {
@@ -594,7 +611,7 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
         style: 'sage',
       });
       const abortRun = ctrl.handleSubmit(`$session run ${sAbort.code}`);
-      await waitTick(30);
+      await abortableReady;
       expect(abortableReject).toBeDefined();
       term.sendInput('\x1b'); // Esc cancels active foreground run
       await abortRun;
