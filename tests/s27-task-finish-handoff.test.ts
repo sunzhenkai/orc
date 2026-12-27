@@ -900,7 +900,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         expect(restoredMainFeed).toContain('Dispatched background session S-2');
         expect(restoredMainFeed).toContain('main_shell_marker');
         expect(restoredMainFeed).toContain("WorkSessions in 'personal'");
-        expect(restoredMainFeed).toContain('Returned to Main session (Ctrl+X).');
+        expect(restoredMainFeed).not.toContain('Returned to Main session (Ctrl+X).');
         expect(restoredMainFeed).not.toContain('Template check completed for S-1.');
 
         // Background follow-up while in Main -> re-entering S-1 appends new turn without duplicating earlier turn
@@ -940,7 +940,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         const clearedMainFeed = stripAnsi(ctrl.feed.render(110).join('\n'));
         expect(clearedMainFeed).not.toContain('main_shell_marker');
         expect(clearedMainFeed).not.toContain('reply: 你好');
-        expect(clearedMainFeed).toContain('Returned to Main session (Ctrl+X).');
+        expect(clearedMainFeed).not.toContain('Returned to Main session (Ctrl+X).');
 
         // 2. Main conversation -> enter S-1 -> jump to S-2 -> Ctrl+X returns directly to Main with original content
         await ctrl.handleSubmit('主会话里的重要上下文');
@@ -956,7 +956,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         const restoredMainAfterJump = stripAnsi(ctrl.feed.render(110).join('\n'));
         expect(restoredMainAfterJump).toContain('主会话里的重要上下文');
         expect(restoredMainAfterJump).toContain('reply: 主会话里的重要上下文');
-        expect(restoredMainAfterJump).toContain('Returned to Main session (Ctrl+X).');
+        expect(restoredMainAfterJump).not.toContain('Returned to Main session (Ctrl+X).');
       } finally {
         ctrl.stop();
       }

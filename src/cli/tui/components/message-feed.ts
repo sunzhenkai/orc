@@ -21,8 +21,10 @@ import {
   buildMarkdownTheme,
   fitWidth,
   formatDurationMs,
+  formatHumanToolAction,
   formatTokenCount,
   getTrackStyle,
+  humanizeLivenessNote,
   palette,
   renderPanel,
   sanitizeInlineText,
@@ -1060,14 +1062,19 @@ export class MessageFeedComponent implements Component {
       }
       const hiddenTools = item.tools.filter((t) => !t.id.startsWith('seat:'));
       if (hiddenTools.length > 0) {
-        const runningCount = hiddenTools.filter((t) => t.status === 'running').length;
+        const runningTools = hiddenTools.filter((t) => t.status === 'running');
+        const runningCount = runningTools.length;
         const errCount = hiddenTools.filter((t) => t.status === 'error').length;
         const doneCount = hiddenTools.length - runningCount;
         const icon =
           runningCount > 0 ? palette.warn('▸') : errCount > 0 ? palette.err('▲') : palette.ok('✓');
+        const activeTool = runningTools[runningTools.length - 1];
+        const activeAction = activeTool
+          ? formatHumanToolAction(activeTool.name, activeTool.title)
+          : undefined;
         const summaryText =
           runningCount > 0
-            ? `处理中 · 已完成 ${doneCount}/${hiddenTools.length} 步`
+            ? `处理中 · 已完成 ${doneCount}/${hiddenTools.length} 步${activeAction ? `（${activeAction}）` : ''}`
             : errCount > 0
               ? `已执行 ${hiddenTools.length} 步（${errCount} 项异常）`
               : `已完成 ${hiddenTools.length} 步操作`;
@@ -1118,7 +1125,11 @@ export class MessageFeedComponent implements Component {
     // 5. Live liveness status (shown only while streaming and silent)
     const msgWidth = Math.max(20, width - 6);
     if (item.status === 'streaming' && (item.livenessNote || item.suspectedStuck)) {
-      const noteText = sanitizeInlineText(item.livenessNote ?? t('tui.feed.stuckDefaultNote'));
+      const rawNote = item.livenessNote ?? t('tui.feed.stuckDefaultNote');
+      const noteText =
+        this.hideToolLogs && !this.expandDetails
+          ? humanizeLivenessNote(rawNote)
+          : sanitizeInlineText(rawNote);
       const formatted = item.suspectedStuck
         ? palette.bold(palette.stuck(t('tui.feed.stuckActionHint', { note: noteText })))
         : palette.muted(t('tui.feed.livenessWaitHint', { note: noteText }));

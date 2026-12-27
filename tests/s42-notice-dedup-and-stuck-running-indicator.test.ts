@@ -159,7 +159,7 @@ function makeFakeWorkSession(overrides: Partial<WorkSession>): WorkSession {
 }
 
 describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicators', () => {
-  it('never stacks duplicate Entered session / Returned to Main notices across repeated session↔main round-trips, and keeps Entered session above live background stream', async () => {
+  it('suppresses noisy navigation notices (Entered session / Returned to Main / Attached to running) across repeated session↔main round-trips while keeping live background stream attached', async () => {
     const dir = await makeTempDir('orc-s42-nav-dedup-');
     const bgGate = new Deferred<string>();
     let bgStarted = false;
@@ -205,18 +205,12 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
         // Bounce between S-1 and Main Session 4 times (plus re-selecting S-1 while already inside S-1)
         for (let round = 0; round < 4; round += 1) {
           await ctrl.handleSubmit('$session use S-1');
-          // Re-selecting the same active work session must be a no-op for notices
+          // Re-selecting the same active work session must stay silent as well
           await ctrl.handleSubmit('$session use S-1');
 
           const sessionPlain = feedText(ctrl);
-          const enteredMatches = sessionPlain.match(/Entered session S-1:/gu) ?? [];
-          expect(enteredMatches, `round ${round} session feed:\n${sessionPlain}`).toHaveLength(1);
-
-          // Entered session banner must stay ABOVE the attached live stream, never below it
-          const enteredIdx = sessionPlain.indexOf('Entered session S-1:');
-          const streamIdx = sessionPlain.indexOf('已触发 L1 stage helm tag');
-          expect(enteredIdx).toBeGreaterThan(-1);
-          expect(streamIdx).toBeGreaterThan(enteredIdx);
+          expect(sessionPlain).not.toContain('Entered session S-1:');
+          expect(sessionPlain).toContain('已触发 L1 stage helm tag');
 
           if (round === 0) {
             // Live suspected_stuck session must keep an animated spinner across real 120ms ticks
@@ -239,30 +233,32 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
             }, 1500);
           }
 
-          // Press Ctrl+X back to Main Session
+          // Press Ctrl+X back to Main Session — no noisy Returned to Main notice
           term.sendInput('\x18');
           expect(ctrl.getActiveWorkSession()).toBeUndefined();
           const mainPlain = feedText(ctrl);
-          const returnedMatches =
-            mainPlain.match(/Returned to Main session \(Ctrl\+X\)\./gu) ?? [];
-          expect(returnedMatches, `round ${round} main feed:\n${mainPlain}`).toHaveLength(1);
+          expect(mainPlain).not.toContain('Returned to Main session (Ctrl+X).');
         }
 
-        // Calling `$session resume S-1` repeatedly while already running must not pile up notices
+        // Calling `$session resume S-1` while already running attaches silently to the live stream
         await ctrl.handleSubmit('$session resume S-1');
         await ctrl.handleSubmit('$session resume S-1');
         const afterResumePlain = feedText(ctrl);
-        expect(afterResumePlain.match(/Attached to running S-1:/gu) ?? []).toHaveLength(1);
-        expect(afterResumePlain.match(/Entered session S-1:/gu) ?? []).toHaveLength(0);
-        expect(afterResumePlain.indexOf('Attached to running S-1:')).toBeLessThan(
-          afterResumePlain.indexOf('已触发 L1 stage helm tag'),
-        );
+        expect(afterResumePlain).not.toContain('Attached to running S-1:');
+        expect(afterResumePlain).not.toContain('Entered session S-1:');
+        expect(afterResumePlain).toContain('已触发 L1 stage helm tag');
 
-        // Return to Main: main feed still has single Returned notice (no attach-only spam mirrored)
+        // Return to Main: main feed stays free of navigation notices
         term.sendInput('\x18');
         const finalMain = feedText(ctrl);
-        expect(finalMain.match(/Returned to Main session \(Ctrl\+X\)\./gu) ?? []).toHaveLength(1);
+        expect(finalMain).not.toContain('Returned to Main session (Ctrl+X).');
         expect(finalMain).not.toContain('Attached to running S-1:');
+
+        // Switching domain emits no navigation notices
+        await ctrl.handleSubmit('$domain use work');
+        expect(feedText(ctrl)).not.toContain("Switched to domain 'work'");
+        await ctrl.handleSubmit('$domain use personal');
+        expect(feedText(ctrl)).not.toContain("Switched to domain 'personal'");
 
         bgGate.resolve('部署完成');
         await app.workSessionRunner.waitForSessions(['S-1']);

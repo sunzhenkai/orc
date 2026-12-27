@@ -490,4 +490,83 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     expect(wsQueries, `listWorkSessions called ${wsQueries} times during streaming`).toBeLessThanOrEqual(2);
     expect(msgQueries, `listMessages called ${msgQueries} times during streaming`).toBeLessThanOrEqual(2);
   });
+
+  it('hides raw run_command/read_file names in Main feed & composer status and suppresses attach/back nav notices', async () => {
+    const cwd = makeTempDir('orc-s57-main-human-');
+    const toolRunning = new Deferred<void>();
+    const finishTurn = new Deferred<void>();
+
+    const bridge = new FakeBridge(async (req) => {
+      req.onEvent?.({
+        type: 'tool.started',
+        toolCallId: 'tc_rg',
+        toolName: 'run_command',
+        title: 'rg -n "sage" src/',
+        input: { command: 'rg -n "sage" src/' },
+      });
+      toolRunning.resolve();
+      await finishTurn.promise;
+      req.onEvent?.({
+        type: 'tool.completed',
+        toolCallId: 'tc_rg',
+        toolName: 'run_command',
+        content: 'matched 3 lines',
+        isError: false,
+      });
+      req.onEvent?.({ type: 'text.delta', text: '已查清用法：直接输入即可。' });
+      return makeOkResponse('已查清用法：直接输入即可。');
+    });
+
+    const app = createTestApp(bridge, cwd);
+    const controller = new OrcTuiController(app, { cwd, terminal: new MemoryTerminal(128, 36) });
+    openControllers.push(controller);
+    void controller.run();
+
+    const submitPromise = controller.handleSubmit('sage 模式怎么用？');
+    await toolRunning.promise;
+    await new Promise((r) => setTimeout(r, 80));
+
+    // While running in Main: neither feed nor composer leaks raw `run_command` or `rg -n`
+    const liveFeed = stripAnsi(controller.feed.render(120).join('\n'));
+    const liveComposer = stripAnsi(controller.composer.render(120).join('\n'));
+    expect(liveFeed).toContain('处理中 · 已完成 0/1 步（正在检索工作区）');
+    expect(liveFeed).not.toContain('run_command');
+    expect(liveFeed).not.toContain('rg -n');
+    expect(liveComposer).toContain('正在检索工作区');
+    expect(liveComposer).not.toContain('run_command');
+    expect(liveComposer).not.toContain('rg -n');
+
+    finishTurn.resolve();
+    await submitPromise;
+    await waitFor(() => !controller.isMainRunning());
+
+    const doneFeed = stripAnsi(controller.feed.render(120).join('\n'));
+    expect(doneFeed).toContain('已完成 1 步操作');
+    expect(doneFeed).toContain('已查清用法：直接输入即可。');
+    expect(doneFeed).not.toContain('run_command');
+
+    // Attach / back inside a WorkSession also emit no navigation notices
+    const ws = app.workSessions.createWorkSession({
+      domainSlug: 'personal',
+      title: 'Nav Silence Check',
+      goal: 'Verify attach/back silence',
+      cwd,
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T1',
+      title: 'Check task',
+    });
+    await controller.handleSubmit(`$session use ${ws.code}`);
+    expect(stripAnsi(controller.feed.render(120).join('\n'))).not.toContain('Entered session');
+    await controller.handleSubmit('$attach T1');
+    expect(stripAnsi(controller.feed.render(120).join('\n'))).not.toContain('Attached to');
+    await controller.handleSubmit('$back');
+    expect(stripAnsi(controller.feed.render(120).join('\n'))).not.toContain(
+      'Returned to work session',
+    );
+    await controller.handleSubmit('$back');
+    expect(stripAnsi(controller.feed.render(120).join('\n'))).not.toContain(
+      'Returned to Main session',
+    );
+  });
 });

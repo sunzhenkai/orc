@@ -292,11 +292,11 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
         expect(s1.title.length).toBeLessThanOrEqual(64);
         expect(s1.policy.phaseGate).toBe('none');
 
-        // 2. Enter S-1 and confirm Turn 1 reply + Entered session notice
+        // 2. Enter S-1 and confirm Turn 1 reply without noisy Entered session notice
         await ctrl.handleSubmit('$session use S-1');
         const enteredPlain = feedText(ctrl);
         expect(enteredPlain).toContain('核心问题是 3 处');
-        expect(enteredPlain).toContain('Entered session S-1:');
+        expect(enteredPlain).not.toContain('Entered session S-1:');
 
         // 3. Inside S-1, run `$ship 修复这三点` (spawns S-2)
         await ctrl.handleSubmit('$ship 修复这三点');
@@ -330,7 +330,7 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
         expect(s1Reentered).not.toContain('Dispatched $ship session S-2');
         expect(s1Reentered).not.toContain('You [S-2');
         expect(s1Reentered).not.toContain('修复这三点');
-        expect(s1Reentered).toContain('Entered session S-1:');
+        expect(s1Reentered).not.toContain('Entered session S-1:');
 
         // 6. Send plain follow-up `修复这三点` inside S-1
         await ctrl.handleSubmit('修复这三点');
@@ -660,9 +660,11 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
         // Upgraded in-place with richer live stream metadata (tool + real agent label, not plain assistant)
         expect(enteredPlain).toContain('run_command');
         expect(enteredPlain).toContain('native:openai@gpt-4o');
-        // Notice must NOT claim an active streaming Esc-pausable stream below
+        // Feed must NOT claim an active streaming Esc-pausable stream below; MissionStrip shows distillation note
         expect(enteredPlain).not.toContain('Live background stream attached below (Esc pauses');
-        expect(enteredPlain).toContain('整理人话汇报中…');
+        expect(enteredPlain).not.toContain('Entered session S-1:');
+        const stripDuringDistill = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
+        expect(stripDuringDistill).toContain('整理人话汇报中…');
 
         // 5. Complete distillation, round-trip to Main Session and back -> still single copy
         distillGate.resolve(
