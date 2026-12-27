@@ -343,8 +343,8 @@ export const TUI_EN = {
   'tui.inbox.quickBarIdle': 'Quick ',
   'tui.inbox.quickBarSelectedActive': '▸ Selected {count} ',
   'tui.inbox.quickBarSelectedIdle': 'Selected {count} ',
-  'tui.inbox.quickBarHint': '  ←→/↵ · e view · {keys} · Shift+Tab composer',
-  'tui.inbox.quickBarHintMulti': '  ←→/↵ · Space multi · {keys} · Shift+Tab composer',
+  'tui.inbox.quickBarHint': '  Tab/←→/↵ · e view · {keys} · Shift+Tab composer',
+  'tui.inbox.quickBarHintMulti': '  Tab/←→/↵ · Space multi · {keys} · Shift+Tab composer',
   'tui.inbox.quickBarHintSelected': '  Space/num toggle · ↵ submit · Esc clear',
   'tui.inbox.quickBarHintSelectedIdle': '  (Shift+Tab ↵submit)',
   'tui.inbox.chatTitle': '◆ Chat {code}',
@@ -379,9 +379,9 @@ export const TUI_EN = {
   'tui.inbox.rightMulti': 'Ctrl+↑↓ task · Ctrl+O view · PgUp/Dn · Esc',
   'tui.inbox.rightSingle': 'PgUp/Dn scroll · Ctrl+O view · Esc close',
   'tui.inbox.footerActions':
-    'Quick focus ({code}) · ←→/Enter or {keys} · e/Ctrl+O view · Shift+Tab composer',
+    'Quick focus ({code}) · Tab/←→/Enter or {keys} · e/Ctrl+O view · Shift+Tab composer',
   'tui.inbox.footerActionsMulti':
-    'Quick focus ({code}) · ←→/Enter run · Space multi · {keys} · Shift+Tab composer',
+    'Quick focus ({code}) · Tab/←→/Enter run · Space multi · {keys} · Shift+Tab composer',
   'tui.inbox.footerActionsSelected':
     'Selected {count} quick actions ({code}) · Space/num toggle · Enter submit · Esc clear',
   'tui.inbox.footerComposer':
@@ -815,8 +815,8 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.quickBarIdle': '快捷处置 ',
   'tui.inbox.quickBarSelectedActive': '▸ 已选 {count} 项 ',
   'tui.inbox.quickBarSelectedIdle': '已选 {count} 项 ',
-  'tui.inbox.quickBarHint': '  ←→/↵ · e 切视图 · {keys} · Shift+Tab 回输入',
-  'tui.inbox.quickBarHintMulti': '  ←→/↵ · Space 多选 · {keys} · Shift+Tab 回输入',
+  'tui.inbox.quickBarHint': '  Tab/←→/↵ · e 切视图 · {keys} · Shift+Tab 回输入',
+  'tui.inbox.quickBarHintMulti': '  Tab/←→/↵ · Space 多选 · {keys} · Shift+Tab 回输入',
   'tui.inbox.quickBarHintSelected': '  Space/数字 勾选 · ↵ 合并提交 · Esc 清空',
   'tui.inbox.quickBarHintSelectedIdle': '  (Shift+Tab ↵提交)',
   'tui.inbox.chatTitle': '◆ 对话 {code}',
@@ -849,9 +849,9 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.rightMulti': 'Ctrl+↑↓ 切任务 · Ctrl+O 切视图 · PgUp/Dn · Esc',
   'tui.inbox.rightSingle': 'PgUp/Dn 滚屏 · Ctrl+O 切视图 · Esc 关闭',
   'tui.inbox.footerActions':
-    '快捷处置焦点 ({code}) · ←→/Enter 或 {keys} · e/Ctrl+O 切视图 · Shift+Tab 回输入框',
+    '快捷处置焦点 ({code}) · Tab/←→/Enter 或 {keys} · e/Ctrl+O 切视图 · Shift+Tab 回输入框',
   'tui.inbox.footerActionsMulti':
-    '快捷处置焦点 ({code}) · ←→/Enter 执行 · Space 多选 · {keys} · Shift+Tab 回输入',
+    '快捷处置焦点 ({code}) · Tab/←→/Enter 执行 · Space 多选 · {keys} · Shift+Tab 回输入',
   'tui.inbox.footerActionsSelected':
     '已选 {count} 项快捷处置 ({code}) · Space/数字 增减 · Enter 合并提交 · Esc 清空',
   'tui.inbox.footerComposer':
