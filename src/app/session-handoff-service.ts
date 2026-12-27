@@ -24,6 +24,7 @@ import {
 import type { AgentService } from './agent-service.js';
 import type { DeniedPermissionRecord } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
+import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type { WorkSessionService } from './work-session-service.js';
 import { t } from '../i18n/index.js';
@@ -53,6 +54,7 @@ const HEURISTIC_MARKDOWN_MAX_CHARS = 2400;
 
 export interface SessionHandoffServiceOptions {
   readonly distillTimeoutMs?: number;
+  readonly decisions?: DecisionService;
 }
 
 export type SessionHandoffEvent =
@@ -1254,6 +1256,18 @@ function shouldUseLlmDistillation(
   if (/\n\|[^\n]+\|/u.test(trimmed)) return true;
   const headings = trimmed.match(/^#{1,4}\s+/gmu);
   if (headings && headings.length >= 2) return true;
+  // Short replies containing explicit multi-alternative user choices where regex found 0 options
+  const multiAltChoiceRe =
+    /(?:二选一|三选一|选哪个|选哪种|哪一个|which\s+one|还是|或者|\bor\b)/iu;
+  if (
+    outcome === 'awaiting_action' &&
+    trimmed.length >= 24 &&
+    /[?？]|请选择|请决定|请拍板/u.test(trimmed) &&
+    multiAltChoiceRe.test(trimmed) &&
+    extractReplyQuickActionsFromText(trimmed).length === 0
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -1394,6 +1408,7 @@ function parseLlmDistillationResponse(
 export class SessionHandoffService {
   private readonly listeners = new Set<(event: SessionHandoffEvent) => void>();
   private readonly distillTimeoutMs: number;
+  private readonly decisions: DecisionService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -1405,6 +1420,7 @@ export class SessionHandoffService {
     options: SessionHandoffServiceOptions = {},
   ) {
     this.distillTimeoutMs = options.distillTimeoutMs ?? DEFAULT_DISTILL_TIMEOUT_MS;
+    this.decisions = options.decisions;
   }
 
   subscribe(listener: (event: SessionHandoffEvent) => void): () => void {
@@ -1633,35 +1649,6 @@ export class SessionHandoffService {
     checkpoint: SessionCheckpoint | undefined,
     heuristic: StructuredSummaryResult,
   ): Promise<StructuredSummaryResult | null> {
-    const domain = this.store.getDomainById(session.domainId) ?? this.domains.resolve();
-    const activeProvider = this.agents.getActiveProvider();
-
-    let resolved: ReturnType<AgentService['resolveBinding']>;
-    try {
-      if (activeProvider && activeProvider.enabled) {
-        resolved = this.agents.resolveBinding({
-          domain,
-          overrideBinding: {
-            harnessKind: 'native',
-            providerId: activeProvider.id,
-            model: activeProvider.defaultModel,
-            permissionMode: 'readonly',
-          },
-          permissionModeOverride: 'readonly',
-        });
-      } else {
-        const transcript = this.store.getSession(session.transcriptSessionId);
-        resolved = this.agents.resolveBinding({
-          domain,
-          ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
-          permissionModeOverride: 'readonly',
-        });
-      }
-    } catch {
-      return null;
-    }
-
-    const ephemeralSessionId = `handoff_sum_${session.id}_${Date.now()}`;
     const sourceBlocks: string[] = [
       `工作会话：${session.code} — ${session.title}`,
       `原始目标：${clipText(session.goal, 400)}`,
@@ -1714,102 +1701,157 @@ export class SessionHandoffService {
       '5. 并发会话隔离约束：如检测到与本会话改动无关的未推送提交，提醒可能是其他并发会话合入的无关提交，建议核对后再决定是否推送，切勿擅自推走无关改动。',
     ].join('\n');
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(200, this.distillTimeoutMs));
-    timer.unref?.();
+    let parsed: ReturnType<typeof parseLlmDistillationResponse> = null;
 
-    try {
-      const response = await this.bridge.execute({
-        sessionId: ephemeralSessionId,
-        cwd: session.cwd,
-        input: sourceBlocks.join('\n\n'),
-        systemPrompt,
-        history: [],
-        binding: {
-          ...resolved.binding,
-          permissionMode: 'readonly',
+    if (this.decisions) {
+      const transcript = this.store.getSession(session.transcriptSessionId);
+      const decisionOutcome = await this.decisions.decideHandoffDistill(
+        {
+          promptBody: sourceBlocks.join('\n\n'),
+          systemMarker: ORC_HANDOFF_SUMMARIZER_MARKER,
+          systemPrompt,
+          parseFallbackProse: (rawText) => {
+            const p = parseLlmDistillationResponse(rawText);
+            return p ? { ...p, confidence: 'medium' } : null;
+          },
         },
-        settings: resolved.settings,
-        ...(resolved.provider ? { provider: resolved.provider } : {}),
-        reasoningEffort: 'low',
-        signal: controller.signal,
-      });
-
-      const parsed = parseLlmDistillationResponse(response.result.text);
-      if (!parsed) return null;
-
-      const baseOutputs =
-        parsed.outputs && parsed.outputs.length > 0
-          ? [...parsed.outputs]
-          : heuristic.artifacts.length > 0
-            ? [`涉及文件/产物：${heuristic.artifacts.slice(0, 8).join(', ')}`]
-            : [];
-      const distilledBlob = [
-        parsed.headline,
-        parsed.conclusion,
-        ...baseOutputs,
-        parsed.nextStep ?? '',
-      ].join('\n');
-      if (
-        input.gitDelivery?.hasPendingDelivery &&
-        input.gitDelivery.summaryLine &&
-        !mentionsPendingGitDelivery(distilledBlob)
-      ) {
-        baseOutputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
-      }
-      const outputs = baseOutputs.length > 0 ? baseOutputs : undefined;
-      const nextStep =
-        parsed.nextStep ||
-        (input.gitDelivery?.hasPendingDelivery
-          ? '目标仓库仍有未提交/未合入/未推送改动，请确认是否提交、合入或推送。'
-          : outcome === 'failed' || outcome === 'blocked'
-            ? heuristic.followUpHint
-            : undefined);
-
-      const llmReplies = parsed.quickActions
-        ? normalizeContextualReplyActions(parsed.quickActions)
-        : [];
-      const rawContextualReplies =
-        llmReplies.length > 0
-          ? llmReplies
-          : (() => {
-              const fromNextStep = extractReplyQuickActionsFromText(parsed.nextStep);
-              return fromNextStep.length > 0
-                ? fromNextStep
-                : extractReplyQuickActionsFromText(rawReply);
-            })();
-      const contextualReplies = mergeGitDeliveryQuickActions(
-        rawContextualReplies,
-        input.gitDelivery,
+        {
+          domainId: session.domainId,
+          workSessionId: session.id,
+          sessionId: session.transcriptSessionId,
+          ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
+          cwd: session.cwd,
+          timeoutMsOverride: this.distillTimeoutMs,
+        },
       );
-      const quickActions = buildQuickActionsForHandoff({
-        workSessionStatus: session.status,
-        outcome,
-        ...(session.policy.phaseGate ? { phaseGate: session.policy.phaseGate } : {}),
-        contextualReplies,
-      });
+      parsed = decisionOutcome.result;
+    } else {
+      const domain = this.store.getDomainById(session.domainId) ?? this.domains.resolve();
+      const activeProvider = this.agents.getActiveProvider();
 
-      return {
-        headline: parsed.headline,
-        summaryMarkdown: formatStructuredMarkdown({
-          conclusion: parsed.conclusion,
-          ...(parsed.dispositions ? { dispositions: parsed.dispositions } : {}),
-          ...(outputs ? { outputs } : {}),
-          ...(nextStep ? { nextStep } : {}),
-        }),
-        artifacts: heuristic.artifacts,
-        followUpHint: nextStep ?? heuristic.followUpHint,
-        quickActions,
-        summarySource: 'llm',
-      };
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-      if (resolved.binding.harnessKind === 'acp') {
-        await this.bridge.closeSession(ephemeralSessionId).catch(() => {});
+      let resolved: ReturnType<AgentService['resolveBinding']>;
+      try {
+        if (activeProvider && activeProvider.enabled) {
+          resolved = this.agents.resolveBinding({
+            domain,
+            overrideBinding: {
+              harnessKind: 'native',
+              providerId: activeProvider.id,
+              model: activeProvider.defaultModel,
+              permissionMode: 'readonly',
+            },
+            permissionModeOverride: 'readonly',
+          });
+        } else {
+          const transcript = this.store.getSession(session.transcriptSessionId);
+          resolved = this.agents.resolveBinding({
+            domain,
+            ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
+            permissionModeOverride: 'readonly',
+          });
+        }
+      } catch {
+        return null;
+      }
+
+      const ephemeralSessionId = `handoff_sum_${session.id}_${Date.now()}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(200, this.distillTimeoutMs));
+      timer.unref?.();
+
+      try {
+        const response = await this.bridge.execute({
+          sessionId: ephemeralSessionId,
+          cwd: session.cwd,
+          input: sourceBlocks.join('\n\n'),
+          systemPrompt,
+          history: [],
+          binding: {
+            ...resolved.binding,
+            permissionMode: 'readonly',
+          },
+          settings: resolved.settings,
+          ...(resolved.provider ? { provider: resolved.provider } : {}),
+          reasoningEffort: 'low',
+          signal: controller.signal,
+        });
+        parsed = parseLlmDistillationResponse(response.result.text);
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+        if (resolved.binding.harnessKind === 'acp') {
+          await this.bridge.closeSession(ephemeralSessionId).catch(() => {});
+        }
       }
     }
+
+    if (!parsed) return null;
+
+    const baseOutputs =
+      parsed.outputs && parsed.outputs.length > 0
+        ? [...parsed.outputs]
+        : heuristic.artifacts.length > 0
+          ? [`涉及文件/产物：${heuristic.artifacts.slice(0, 8).join(', ')}`]
+          : [];
+    const distilledBlob = [
+      parsed.headline,
+      parsed.conclusion,
+      ...baseOutputs,
+      parsed.nextStep ?? '',
+    ].join('\n');
+    if (
+      input.gitDelivery?.hasPendingDelivery &&
+      input.gitDelivery.summaryLine &&
+      !mentionsPendingGitDelivery(distilledBlob)
+    ) {
+      baseOutputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
+    }
+    const outputs = baseOutputs.length > 0 ? baseOutputs : undefined;
+    const nextStep =
+      parsed.nextStep ||
+      (input.gitDelivery?.hasPendingDelivery
+        ? '目标仓库仍有未提交/未合入/未推送改动，请确认是否提交、合入或推送。'
+        : outcome === 'failed' || outcome === 'blocked'
+          ? heuristic.followUpHint
+          : undefined);
+
+    const llmReplies = parsed.quickActions
+      ? normalizeContextualReplyActions(parsed.quickActions)
+      : [];
+    const rawContextualReplies =
+      llmReplies.length > 0
+        ? llmReplies
+        : (() => {
+            const fromNextStep = extractReplyQuickActionsFromText(parsed.nextStep);
+            return fromNextStep.length > 0
+              ? fromNextStep
+              : extractReplyQuickActionsFromText(rawReply);
+          })();
+    const contextualReplies = mergeGitDeliveryQuickActions(
+      rawContextualReplies,
+      input.gitDelivery,
+    );
+    const quickActions = buildQuickActionsForHandoff({
+      workSessionStatus: session.status,
+      outcome,
+      ...(session.policy.phaseGate ? { phaseGate: session.policy.phaseGate } : {}),
+      contextualReplies,
+    });
+
+    return {
+      headline: parsed.headline,
+      summaryMarkdown: formatStructuredMarkdown({
+        conclusion: parsed.conclusion,
+        ...(parsed.dispositions ? { dispositions: parsed.dispositions } : {}),
+        ...(outputs ? { outputs } : {}),
+        ...(nextStep ? { nextStep } : {}),
+      }),
+      artifacts: heuristic.artifacts,
+      followUpHint: nextStep ?? heuristic.followUpHint,
+      quickActions,
+      summarySource: 'llm',
+    };
   }
 
   async recordFromBackgroundFinish(

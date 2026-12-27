@@ -32,6 +32,7 @@ import { ActiveTurnHookRegistry } from './active-turn-hooks.js';
 import { AgentService } from './agent-service.js';
 import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
+import { DecisionService } from './decision-service.js';
 import { DelegationService } from './delegation-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
@@ -63,6 +64,7 @@ export interface CreateOrcAppOptions {
   readonly userMessageSummaryTimeoutMs?: number;
   readonly healthInspectTimeoutMs?: number;
   readonly healthInspectCooldownMs?: number;
+  readonly decisionTimeoutMs?: number;
   readonly recoverOnStart?: boolean;
   readonly staleLeaseTtlMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -78,6 +80,7 @@ export class OrcApp {
   readonly domains: DomainService;
   readonly agents: AgentService;
   readonly roles: RoleService;
+  readonly decisions: DecisionService;
   readonly delegations: DelegationService;
   readonly chat: ChatService;
   readonly workSessions: WorkSessionService;
@@ -125,6 +128,15 @@ export class OrcApp {
       options.homeDir ? { homeDir: options.homeDir } : undefined,
     );
     this.roles = new RoleService(this.store, this.agents);
+    this.decisions = new DecisionService(
+      this.store,
+      this.domains,
+      this.agents,
+      this.bridge,
+      ...(options.decisionTimeoutMs !== undefined
+        ? [{ defaultTimeoutMs: options.decisionTimeoutMs }]
+        : []),
+    );
     this.delegations = new DelegationService(
       this.store,
       this.domains,
@@ -143,6 +155,7 @@ export class OrcApp {
       this.plugins,
       this.roles,
       this.turnHooks,
+      this.decisions,
     );
     this.workSessions = new WorkSessionService(this.store, this.domains, this.chat, this.bridge);
     this.worktrees = new WorktreeService(
@@ -183,9 +196,12 @@ export class OrcApp {
       this.bridge,
       this.workSessions,
       this.checkpoints,
-      ...(options.handoffDistillTimeoutMs !== undefined
-        ? [{ distillTimeoutMs: options.handoffDistillTimeoutMs }]
-        : []),
+      {
+        decisions: this.decisions,
+        ...(options.handoffDistillTimeoutMs !== undefined
+          ? { distillTimeoutMs: options.handoffDistillTimeoutMs }
+          : {}),
+      },
     );
     this.userMessageSummarizer = new UserMessageSummarizer(
       this.store,
@@ -202,9 +218,12 @@ export class OrcApp {
       this.domains,
       this.agents,
       this.bridge,
-      ...(options.healthInspectTimeoutMs !== undefined
-        ? [{ inspectTimeoutMs: options.healthInspectTimeoutMs }]
-        : []),
+      {
+        decisions: this.decisions,
+        ...(options.healthInspectTimeoutMs !== undefined
+          ? { inspectTimeoutMs: options.healthInspectTimeoutMs }
+          : {}),
+      },
     );
     this.workSessionRunner = new WorkSessionRunner(
       this.store,
@@ -233,6 +252,7 @@ export class OrcApp {
       this.agents,
       this.chat,
       this.workSessionRunner,
+      this.decisions,
     );
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets);
 

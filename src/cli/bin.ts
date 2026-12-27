@@ -9,6 +9,10 @@ import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
+import {
+  formatDecisionLogsReport,
+  formatDecisionStatusReport,
+} from '../app/decision-service.js';
 import type { DiagnosticsReport } from '../app/diagnostics-service.js';
 import {
   formatSessionWorktreeLine,
@@ -45,6 +49,8 @@ import {
   formatBinding,
   formatWorkSessionPolicyCompact,
   parseBindingSpec,
+  parseDecisionConfidenceStrict,
+  parseDecisionScenarioStrict,
   parseMainReasoningEffortStrict,
   parsePermissionModeStrict,
   parseReasoningEffortStrict,
@@ -1287,6 +1293,257 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         process.stdout.write(
           `${fmt.green(`Main agent set to ${formatBinding(updated.mainBinding)}`)}\n`,
         );
+      });
+    });
+
+  // ---- decision (Unified Decision LLM / Inherited Agent Engine) ----
+  const decisionCmd = program.command('decision').description(t('cli.cmd.decision'));
+
+  decisionCmd
+    .command('show')
+    .description('Show Decision engine configuration, effective model, and audit summary')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const status = app.decisions.getEffectiveStatus(domain.slug);
+        const stats = app.decisions.getStats({ domainSlug: domain.slug });
+        if (opts.json) {
+          printJson({ domain: domain.slug, ...status, stats });
+          return;
+        }
+        process.stdout.write(`${formatDecisionStatusReport(status, stats)}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('on')
+    .description('Enable Decision engine')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const config = app.decisions.updateConfig({ enabled: true });
+        if (opts.json) {
+          printJson(config);
+          return;
+        }
+        process.stdout.write(`${fmt.green('Decision engine enabled')}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('off')
+    .description('Disable Decision LLM calls (fast-path & heuristic fallback only)')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const config = app.decisions.updateConfig({ enabled: false });
+        if (opts.json) {
+          printJson(config);
+          return;
+        }
+        process.stdout.write(`${fmt.yellow('Decision engine disabled (fast-path & heuristic only)')}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('agent <spec>')
+    .description('Bind dedicated Decision LLM (<preset|kind:id[@model]>), "inherit", or "auto"')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--json', 'Output JSON')
+    .action(async (spec: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const config = app.decisions.setAgentBinding(spec, { domain });
+        const status = app.decisions.getEffectiveStatus(domain.slug);
+        if (opts.json) {
+          printJson({ config, effective: status });
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Decision agent set to ${status.effectiveLabel}`)}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('think <level>')
+    .description('Set Decision reasoning effort (off | low | medium | high)')
+    .option('--json', 'Output JSON')
+    .action(async (level: string, opts) => {
+      await withApp(async (app) => {
+        const reasoningEffort = parseReasoningEffortStrict(level);
+        const config = app.decisions.updateConfig({ reasoningEffort });
+        if (opts.json) {
+          printJson(config);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Decision reasoning effort set to ${config.reasoningEffort}`)}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('timeout <ms>')
+    .description('Set Decision timeout in milliseconds (500..60000)')
+    .option('--json', 'Output JSON')
+    .action(async (msRaw: string, opts) => {
+      await withApp(async (app) => {
+        const ms = Number.parseInt(msRaw, 10);
+        if (!Number.isFinite(ms) || ms <= 0) {
+          throw new Error(`Invalid timeout '${msRaw}'. Expected a positive integer in ms.`);
+        }
+        const config = app.decisions.updateConfig({ timeoutMs: ms });
+        if (opts.json) {
+          printJson(config);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Decision timeout set to ${config.timeoutMs}ms`)}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('confidence <level>')
+    .description('Set minimum Decision confidence threshold (low | medium | high)')
+    .option('--json', 'Output JSON')
+    .action(async (level: string, opts) => {
+      await withApp(async (app) => {
+        const minConfidence = parseDecisionConfidenceStrict(level);
+        const config = app.decisions.updateConfig({ minConfidence });
+        if (opts.json) {
+          printJson(config);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Decision minConfidence set to ${config.minConfidence}`)}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('scenario <name> <state>')
+    .description('Toggle a Decision scenario (main_route|main_offload|handoff_distill|task_health|danger_guard) on or off')
+    .option('--json', 'Output JSON')
+    .action(async (nameRaw: string, stateRaw: string, opts) => {
+      await withApp(async (app) => {
+        const scenario = parseDecisionScenarioStrict(nameRaw);
+        const cleaned = stateRaw.trim().toLowerCase();
+        if (cleaned !== 'on' && cleaned !== 'off' && cleaned !== 'true' && cleaned !== 'false') {
+          throw new Error(`Invalid state '${stateRaw}'. Expected 'on' or 'off'.`);
+        }
+        const enabled = cleaned === 'on' || cleaned === 'true';
+        const config = app.decisions.setScenarioEnabled(scenario, enabled);
+        if (opts.json) {
+          printJson(config);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Decision scenario '${scenario}' set to ${enabled ? 'on' : 'off'}`)}\n`,
+        );
+      });
+    });
+
+  decisionCmd
+    .command('stats')
+    .description('Show Decision audit statistics and accuracy feedback')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-s, --scenario <name>', 'Filter by scenario')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const scenario = opts.scenario ? parseDecisionScenarioStrict(opts.scenario) : undefined;
+        const stats = app.decisions.getStats({
+          domainSlug: domain.slug,
+          ...(scenario ? { scenario } : {}),
+        });
+        if (opts.json) {
+          printJson(stats);
+          return;
+        }
+        const status = app.decisions.getEffectiveStatus(domain.slug);
+        process.stdout.write(`${formatDecisionStatusReport(status, stats)}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('history')
+    .description('List recent Decision audit log entries')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-s, --scenario <name>', 'Filter by scenario')
+    .option('-n, --limit <count>', 'Max records to show', '20')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const scenario = opts.scenario ? parseDecisionScenarioStrict(opts.scenario) : undefined;
+        const limit = Number.parseInt(String(opts.limit ?? '20'), 10);
+        const logs = app.decisions.listLogs({
+          domainSlug: domain.slug,
+          ...(scenario ? { scenario } : {}),
+          limit: Number.isFinite(limit) && limit > 0 ? limit : 20,
+        });
+        if (opts.json) {
+          printJson(logs);
+          return;
+        }
+        process.stdout.write(`${formatDecisionLogsReport(logs)}\n`);
+      });
+    });
+
+  decisionCmd
+    .command('test <scenario> <input...>')
+    .description('Dry-run a Decision scenario (main_route | main_offload | danger_guard)')
+    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('--json', 'Output JSON')
+    .action(async (scenarioRaw: string, inputParts: string[], opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const scenario = parseDecisionScenarioStrict(scenarioRaw);
+        const input = inputParts.join(' ').trim();
+        const cwd = app.domains.resolveCwd(domain);
+        let outcome: unknown;
+        if (scenario === 'main_route') {
+          const activeSessions = app.store
+            .listWorkSessions(domain.id, { archived: 'exclude' })
+            .slice(0, 8)
+            .map((s) => ({
+              code: s.code,
+              title: s.title,
+              status: s.status,
+              ...(s.policy.preset ? { preset: s.policy.preset } : {}),
+            }));
+          const pendingHandoffs = app.store
+            .listSessionHandoffs({ domainId: domain.id, deliveryState: 'pending', limit: 5 })
+            .map((h) => ({
+              sessionCode: h.sessionCode,
+              sessionTitle: h.sessionTitle,
+              outcome: h.outcome,
+              headline: h.headline,
+            }));
+          outcome = await app.decisions.decideMainRoute(
+            { userInput: input, activeSessions, pendingHandoffs, cwd },
+            { domainId: domain.id, cwd, skipAudit: true },
+          );
+        } else if (scenario === 'main_offload') {
+          outcome = await app.decisions.decideMainOffload(
+            { originalInput: input, reason: 'manual_offload', toolNotes: [] },
+            { domainId: domain.id, cwd, skipAudit: true },
+          );
+        } else if (scenario === 'danger_guard') {
+          outcome = await app.decisions.decideDangerGuard(
+            {
+              request: {
+                toolName: 'run_command',
+                toolKind: 'execute',
+                input: { command: input },
+              },
+              commandText: input,
+            },
+            { domainId: domain.id, cwd, skipAudit: true },
+          );
+        } else {
+          throw new Error(
+            `Dry-run CLI test supports main_route, main_offload, or danger_guard (got '${scenario}').`,
+          );
+        }
+        printJson(outcome);
       });
     });
 

@@ -164,7 +164,16 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   ];
 
   if (ws) {
-    const presetDirective = buildWorkSessionPresetSystemDirective(ws, { hasApprovedPlan });
+    const priorRuns = app.store.listRuns({ workSessionId: ws.id, limit: 2 });
+    const priorMessages = app.store.listMessages(ws.transcriptSessionId);
+    const hasAssistantReply = priorMessages.some(
+      (m) => m.role === 'assistant' && m.content.trim().length > 0,
+    );
+    const isFirstTurn = !hasAssistantReply && priorRuns.length <= 1;
+    const presetDirective = buildWorkSessionPresetSystemDirective(ws, {
+      hasApprovedPlan,
+      isFirstTurn,
+    });
     if (presetDirective) {
       lines.push('', presetDirective);
     } else if (ws.policy.style === 'sage') {

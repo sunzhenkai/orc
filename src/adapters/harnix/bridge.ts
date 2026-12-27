@@ -112,6 +112,16 @@ export interface ExecuteAgentRequest {
    * when no interactive `onAskPermission` handler is available.
    */
   readonly dangerGuard?: boolean;
+  /**
+   * Optional tighten-only grey-zone safety auditor (powered by DecisionService).
+   * Invoked ONLY when deterministic danger rules did NOT trigger and the command is not
+   * proven safe read-only; can upgrade an ambiguous command to require confirmation,
+   * never downgrade a deterministically dangerous command.
+   */
+  readonly assessGreyZoneDanger?: (
+    request: PermissionRequest,
+    signal: AbortSignal,
+  ) => Promise<DangerousActionAssessment | undefined>;
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
@@ -283,6 +293,10 @@ export function buildPermissionHandler(options: {
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly isWorkspaceReadOnly?: () => boolean;
   readonly dangerGuard?: boolean;
+  readonly assessGreyZoneDanger?: (
+    request: PermissionRequest,
+    signal: AbortSignal,
+  ) => Promise<DangerousActionAssessment | undefined>;
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
   readonly onAsk?: InteractivePermissionPrompt;
 }): PermissionHandler {
@@ -430,10 +444,11 @@ export function buildPermissionHandler(options: {
     };
   };
 
-  const detectDangerousAction = (
+  const detectDangerousAction = async (
     request: PermissionRequest,
+    signal: AbortSignal,
     pluginInfo: ResolvedPluginDecision | undefined,
-  ): DangerousActionAssessment | undefined => {
+  ): Promise<DangerousActionAssessment | undefined> => {
     if (!dangerGuardEnabled) return undefined;
     if (
       pluginInfo &&
@@ -444,7 +459,16 @@ export function buildPermissionHandler(options: {
     ) {
       return undefined;
     }
-    return assessDangerousAction(request);
+    const deterministic = assessDangerousAction(request);
+    if (deterministic) return deterministic;
+    if (options.assessGreyZoneDanger) {
+      try {
+        return await options.assessGreyZoneDanger(request, signal);
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
   };
 
   let cachedWorkspaceReadonlyBase: PermissionHandler | undefined;
@@ -557,7 +581,7 @@ export function buildPermissionHandler(options: {
         return base(request, signal);
       }
 
-      const danger = detectDangerousAction(request, pluginInfo);
+      const danger = await detectDangerousAction(request, signal, pluginInfo);
       if (danger) {
         return promptDangerousAction(request, danger);
       }
@@ -624,7 +648,7 @@ export function buildPermissionHandler(options: {
       };
     }
 
-    const danger = detectDangerousAction(request, pluginInfo);
+    const danger = await detectDangerousAction(request, signal, pluginInfo);
     if (danger) {
       return promptDangerousAction(request, danger);
     }
@@ -1056,6 +1080,9 @@ export class HarnixBridge implements AgentExecutionPort {
         ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
         ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
         ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
+        ...(request.assessGreyZoneDanger
+          ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
+          : {}),
         ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
@@ -1114,6 +1141,9 @@ export class HarnixBridge implements AgentExecutionPort {
         ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
         ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
         ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
+        ...(request.assessGreyZoneDanger
+          ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
+          : {}),
         ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });

@@ -56,6 +56,7 @@ export const COMMON_EN = {
   'danger.reason.sudo': 'executes command with elevated privileges',
   'danger.reason.orcAutoPermission': 'elevates orc permission mode toward auto',
   'danger.reason.disableDangerGuard': 'disables orc dangerous-action confirmation guard',
+  'danger.reason.decisionGreyZone': 'flagged as high-risk by Decision grey-zone safety audit',
 } as const;
 
 export type CommonMessageKey = keyof typeof COMMON_EN;
@@ -118,4 +119,5 @@ export const COMMON_ZH: Record<CommonMessageKey, string> = {
   'danger.reason.sudo': '以提权身份执行命令',
   'danger.reason.orcAutoPermission': '将 orc 权限提升为自动放行',
   'danger.reason.disableDangerGuard': '关闭 orc 高危操作确认护栏',
+  'danger.reason.decisionGreyZone': 'Decision 灰区安全审计判定为高危操作',
 };

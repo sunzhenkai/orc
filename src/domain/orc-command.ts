@@ -10,6 +10,7 @@ export const ORC_CONFIG_SECTIONS = [
   'providers',
   'presets',
   'roles',
+  'decision',
   'domains',
   'review',
   'workspace',
@@ -215,6 +216,21 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
     return true;
   }
   if (normalized.startsWith('$main ')) return false;
+  if (
+    normalized === '$decision' ||
+    normalized === '$decision show' ||
+    normalized === '$decision status' ||
+    normalized === '$decision stats' ||
+    normalized.startsWith('$decision stats ') ||
+    normalized === '$decision history' ||
+    normalized.startsWith('$decision history ') ||
+    normalized === '$decision logs' ||
+    normalized.startsWith('$decision logs ') ||
+    normalized.startsWith('$decision test ')
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$decision ')) return false;
   if (
     normalized === '$worktree' ||
     normalized === '$worktree status' ||

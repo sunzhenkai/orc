@@ -14,15 +14,22 @@ import {
 import { requireOutputMode } from '../domain/output-mode.js';
 import { parseReviewEngineStrict } from '../domain/review.js';
 import {
+  clampDecisionTimeoutMs,
   clampMainOffloadElapsedMs,
   clampMainOffloadSteps,
+  DECISION_SCENARIOS,
   formatAgentPresetSpec,
   formatBinding,
   isMainReasoningEffort,
   parseBindingSpec,
+  parseDecisionConfidenceStrict,
+  parseDecisionModeStrict,
+  parseDecisionScenarioStrict,
   parsePermissionModeStrict,
   parseReasoningEffortStrict,
   parseSessionStyleStrict,
+  type DecisionConfigPatch,
+  type DecisionScenario,
   type UiPreferences,
 } from '../domain/types.js';
 import type { AgentPlugin, RegisteredPluginTool } from './types.js';
@@ -127,6 +134,26 @@ export async function buildOrcConfigSnapshot(
     };
   }
 
+  if (include('decision')) {
+    const domain = app.domains.getActive();
+    const status = app.decisions.getEffectiveStatus(domain.slug);
+    out['decision'] = {
+      enabled: status.config.enabled,
+      mode: status.config.mode,
+      configuredBinding: status.config.binding ? formatBinding(status.config.binding) : null,
+      effectiveSource: status.effectiveSource,
+      effectiveLabel: status.effectiveLabel,
+      effectiveModel: status.effectiveModel ?? null,
+      reasoningEffort: status.config.reasoningEffort,
+      timeoutMs: status.config.timeoutMs,
+      minConfidence: status.config.minConfidence,
+      auditEnabled: status.config.auditEnabled,
+      scenarios: status.config.scenarios,
+      stats: app.decisions.getStats({ domainSlug: domain.slug }),
+      recentLogs: app.decisions.listLogs({ domainSlug: domain.slug, limit: 10 }),
+    };
+  }
+
   if (include('domains')) {
     out['domains'] = app.domains.list().map((d) => ({
       slug: d.slug,
@@ -167,6 +194,7 @@ export async function formatOrcConfigSummary(
   const providers = app.agents.listProviders();
   const presets = app.agents.getAgentPresetsConfig();
   const roles = app.roles.listRoles(activeDomain);
+  const decisionStatus = app.decisions.getEffectiveStatus(activeDomain.slug);
   const reviewPrefs = app.review.getPreferences();
   const ws = await app.workspace.inspectWorkspaceInit(cwd);
 
@@ -188,6 +216,7 @@ export async function formatOrcConfigSummary(
     `Providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
     `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
     `Roles: ${roles.map((r) => `${r.id}=${r.effectiveLabel}`).join(' | ')}`,
+    `Decision: ${decisionStatus.config.enabled ? 'on' : 'off'}  mode=${decisionStatus.config.mode}  effective=${decisionStatus.effectiveLabel}  think=${decisionStatus.config.reasoningEffort}  minConf=${decisionStatus.config.minConfidence}`,
     `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd})`,
     `Review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
     `Workspace (${ws.cwd}): ${dirStatus}  ${gitSummary}`,
@@ -226,8 +255,8 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
       }
       if (app) {
         lines.push(
-          '- Call `orc_get_config` to read sanitized orc configuration (preferences, agents, providers, presets, roles, domains, review, workspace).',
-          '- Call `orc_update_config` to update orc preferences (including `mainReasoningEffort`, `defaultSessionStyle`, `mainOffloadMaxReadonlySteps`, `mainOffloadMaxElapsedMs`), default harness, providers, presets, roles, domains, ACP timeouts, or review preferences.',
+          '- Call `orc_get_config` to read sanitized orc configuration (preferences, agents, providers, presets, roles, decision, domains, review, workspace).',
+          '- Call `orc_update_config` to update orc preferences (including `mainReasoningEffort`, `defaultSessionStyle`, `mainOffloadMaxReadonlySteps`, `mainOffloadMaxElapsedMs`), default harness, providers, presets, roles, decision engine (`decision`: dedicated Decision LLM or `inherit` default agent, scenarios, timeout, minConfidence), domains, ACP timeouts, or review preferences.',
           '- Call `orc_init_workspace` to initialize `.tmp/` and `.worktrees/` in a workspace and optionally add them to `.gitignore` (default: true in git repos).',
         );
       }
@@ -376,6 +405,11 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 type: 'object',
                 description:
                   'Manage specialist roles: { action: "set"|"reset"|"reset_all", roleId?, spec?: string|null, systemPromptOverride?: string|null }',
+              },
+              decision: {
+                type: 'object',
+                description:
+                  'Configure Decision engine: { enabled?, mode?: "auto"|"dedicated"|"inherit", agentSpec?: string|null ("inherit"|"auto"|<preset|harness:id[@model]>), reasoningEffort?: "off"|"low"|"medium"|"high", timeoutMs?: number, minConfidence?: "low"|"medium"|"high", auditEnabled?: boolean, scenarios?: { main_route?, main_offload?, handoff_distill?, task_health?, danger_guard? } }',
               },
             },
           },
@@ -721,10 +755,81 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 }
               }
 
+              const decisionArg = asPlainObject(args['decision']);
+              if (decisionArg) {
+                const activeDomain = app.domains.getActive();
+                if (decisionArg['agentSpec'] !== undefined) {
+                  const rawSpec = decisionArg['agentSpec'];
+                  if (rawSpec === null || String(rawSpec).trim() === '') {
+                    app.decisions.updateConfig({ mode: 'auto', binding: null });
+                    applied.push('decision.agent(auto)');
+                  } else {
+                    const updated = app.decisions.setAgentBinding(String(rawSpec), {
+                      domain: activeDomain,
+                    });
+                    applied.push(
+                      `decision.agent(${updated.binding ? formatBinding(updated.binding) : updated.mode})`,
+                    );
+                  }
+                }
+                const dPatch: DecisionConfigPatch = {};
+                if (typeof decisionArg['enabled'] === 'boolean') {
+                  (dPatch as Record<string, unknown>)['enabled'] = decisionArg['enabled'];
+                }
+                if (typeof decisionArg['mode'] === 'string' && decisionArg['mode'].trim()) {
+                  (dPatch as Record<string, unknown>)['mode'] = parseDecisionModeStrict(
+                    decisionArg['mode'],
+                  );
+                }
+                if (
+                  typeof decisionArg['reasoningEffort'] === 'string' &&
+                  decisionArg['reasoningEffort'].trim()
+                ) {
+                  (dPatch as Record<string, unknown>)['reasoningEffort'] =
+                    parseReasoningEffortStrict(decisionArg['reasoningEffort']);
+                }
+                if (typeof decisionArg['timeoutMs'] === 'number') {
+                  (dPatch as Record<string, unknown>)['timeoutMs'] = clampDecisionTimeoutMs(
+                    decisionArg['timeoutMs'],
+                  );
+                }
+                if (
+                  typeof decisionArg['minConfidence'] === 'string' &&
+                  decisionArg['minConfidence'].trim()
+                ) {
+                  (dPatch as Record<string, unknown>)['minConfidence'] =
+                    parseDecisionConfidenceStrict(decisionArg['minConfidence']);
+                }
+                if (typeof decisionArg['auditEnabled'] === 'boolean') {
+                  (dPatch as Record<string, unknown>)['auditEnabled'] = decisionArg['auditEnabled'];
+                }
+                const scArg = asPlainObject(decisionArg['scenarios']);
+                if (scArg) {
+                  const scPatch: Partial<Record<DecisionScenario, boolean>> = {};
+                  for (const [k, v] of Object.entries(scArg)) {
+                    const sc = parseDecisionScenarioStrict(k);
+                    if (typeof v !== 'boolean') {
+                      throw new Error(
+                        `Invalid boolean for decision.scenarios.${sc}. Expected true or false.`,
+                      );
+                    }
+                    scPatch[sc] = v;
+                  }
+                  if (Object.keys(scPatch).length > 0) {
+                    (dPatch as Record<string, unknown>)['scenarios'] = scPatch;
+                  }
+                }
+                if (Object.keys(dPatch).length > 0) {
+                  app.decisions.updateConfig(dPatch);
+                  applied.push(`decision(${Object.keys(dPatch).join(',')})`);
+                }
+                void DECISION_SCENARIOS;
+              }
+
               if (applied.length === 0) {
                 return {
                   content:
-                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role.',
+                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role, decision.',
                   isError: true,
                 };
               }

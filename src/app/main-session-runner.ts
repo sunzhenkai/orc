@@ -26,6 +26,7 @@ import type { OrcProcessControlPort } from '../plugins/types.js';
 import type { ActiveTurnHooks } from './active-turn-hooks.js';
 import type { AgentService } from './agent-service.js';
 import type { ChatService } from './chat-service.js';
+import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type {
   SessionMcpBridgePayload,
@@ -41,7 +42,8 @@ export type MainOffloadReason =
   | 'workspace_write_attempt'
   | 'readonly_step_budget'
   | 'readonly_time_budget'
-  | 'manual_offload';
+  | 'manual_offload'
+  | 'decision_routed';
 
 export interface MainLiveView {
   readonly domainId: string;
@@ -148,6 +150,7 @@ interface ActiveMainRun {
   readonly toolById: Map<string, WorkSessionLiveTool>;
   readonly toolNotes: string[];
   readonly startedAt: number;
+  toolLoopStartedAt?: number;
   readonly maxSteps: number;
   readonly maxElapsedMs: number;
   readonly timeBudgetTimer?: ReturnType<typeof setTimeout>;
@@ -155,6 +158,9 @@ interface ActiveMainRun {
     reason: MainOffloadReason,
     extra?: { readonly requireWorktree?: boolean; readonly detail?: string },
   ) => Promise<WorkSession | undefined>;
+  readonly awaitOffload: () => Promise<WorkSession | undefined>;
+  routeDecisionLogId?: string;
+  routeDecisionAction?: 'direct' | 'dispatch_new' | 'dispatch_existing';
   streamedTextChars: number;
   readonlyToolCount: number;
   totalToolCallsStarted: number;
@@ -184,6 +190,8 @@ function formatOffloadReasonLabel(reason: MainOffloadReason): string {
       return '只读排查超过时间预算';
     case 'manual_offload':
       return '手动脱手到后台';
+    case 'decision_routed':
+      return '智能路由至后台工作会话';
   }
 }
 
@@ -240,6 +248,7 @@ export class MainSessionRunner {
     private readonly agents: AgentService,
     private readonly chat: ChatService,
     private readonly workSessionRunner: WorkSessionRunner,
+    private readonly decisions?: DecisionService,
   ) {}
 
   subscribe(listener: (event: MainRunnerEvent) => void): () => void {
@@ -436,80 +445,122 @@ export class MainSessionRunner {
         run.offloadTriggered = true;
         run.offloadReason = reason;
 
-        const brief = buildOffloadContextBrief({
-          originalInput: options.input,
-          reason,
-          ...(extra?.detail ? { detail: extra.detail } : {}),
-          toolNotes: run.toolNotes,
-          partialText: run.view.stream.text,
-        });
-        const handle = this.workSessionRunner.dispatchTurn({
-          domainSlug,
-          title: extractSuggestedSessionTitle(options.displayInput ?? options.input),
-          goal: options.displayInput ?? options.input,
-          cwd: session.cwd,
-          input: brief,
-          displayInput: options.displayInput ?? options.input,
-          originSessionId: session.id,
-          autoCreated: true,
-          routeReason: `main:${reason}`,
-          ...(extra?.requireWorktree ? { requireWorktree: true } : {}),
-          ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-          reasoningEffort: prefs.fullReasoningEffort,
-          ...(options.outputMode ? { outputMode: options.outputMode } : {}),
-          ...(options.processControl ? { processControl: options.processControl } : {}),
-          ...(options.buildWorkSessionMcpBridge
-            ? { buildMcpBridge: options.buildWorkSessionMcpBridge }
-            : {}),
-          ...(options.onWorkSessionAskPermission
-            ? { onAskPermission: options.onWorkSessionAskPermission }
-            : {}),
-        });
+        // Implicit accuracy feedback: main_route chose 'direct' yet turn needed offload
+        if (
+          this.decisions &&
+          run.routeDecisionLogId &&
+          run.routeDecisionAction === 'direct' &&
+          (reason === 'workspace_write_attempt' || reason === 'readonly_step_budget')
+        ) {
+          this.decisions.recordFeedback(
+            run.routeDecisionLogId,
+            'false_negative',
+            `offloaded_via:${reason}`,
+          );
+        }
 
-        const ws = handle.session;
-        run.offloadedWorkSession = ws;
-        const reasonLabel = formatOffloadReasonLabel(reason);
-        const wtNote =
-          ws.worktree?.status === 'active' ? ` · worktree \`${ws.worktree.branch}\`` : '';
-        const receiptText = `已转入后台工作会话 **${ws.code}**（${ws.title}）· ${reasonLabel}${wtNote}，主会话保持空闲。`;
-        const receipt = this.store.appendMessage({
-          sessionId: session.id,
-          role: 'assistant',
-          content: receiptText,
-        });
-        run.offloadReceipt = receipt;
+        // Abort Main turn synchronously BEFORE awaiting classification so zero race occurs
+        controller.abort(new Error(`MAIN_OFFLOADED:${reason}`));
 
-        // Abort Main turn synchronously AFTER WorkSession is dispatched and receipt persisted
-        controller.abort(new Error(`MAIN_OFFLOADED:${ws.code}`));
-        this.emit({
-          kind: 'offloaded',
-          domainId,
-          sessionId: session.id,
-          workSession: ws,
-          reason,
-          receiptMessage: receipt,
-        });
+        offloadLatch = (async () => {
+          let chosenPreset = undefined as WorkSession['policy']['preset'] | undefined;
+          let chosenRequireWorktree = Boolean(extra?.requireWorktree);
+          let chosenTitle = extractSuggestedSessionTitle(options.displayInput ?? options.input);
 
-        offloadLatch = Promise.resolve(ws);
+          if (this.decisions && reason !== 'decision_routed') {
+            const offloadOutcome = await this.decisions
+              .decideMainOffload(
+                {
+                  originalInput: options.displayInput ?? options.input,
+                  reason,
+                  ...(extra?.detail ? { detail: extra.detail } : {}),
+                  toolNotes: run.toolNotes,
+                  ...(run.view.stream.text ? { partialText: run.view.stream.text } : {}),
+                },
+                {
+                  domainId,
+                  sessionId: session.id,
+                  cwd: session.cwd,
+                  ...(effectiveBinding ? { sessionBinding: effectiveBinding } : {}),
+                  timeoutMsOverride: 2500,
+                },
+              )
+              .catch(() => undefined);
+
+            if (offloadOutcome) {
+              if (offloadOutcome.result.preset) {
+                chosenPreset = offloadOutcome.result.preset;
+              }
+              if (offloadOutcome.result.requireWorktree) {
+                chosenRequireWorktree = true;
+              }
+              if (offloadOutcome.result.suggestedTitle?.trim()) {
+                chosenTitle = offloadOutcome.result.suggestedTitle.trim();
+              }
+            }
+          }
+
+          const brief = buildOffloadContextBrief({
+            originalInput: options.input,
+            reason,
+            ...(extra?.detail ? { detail: extra.detail } : {}),
+            toolNotes: run.toolNotes,
+            partialText: run.view.stream.text,
+          });
+          const handle = this.workSessionRunner.dispatchTurn({
+            domainSlug,
+            title: chosenTitle,
+            goal: options.displayInput ?? options.input,
+            cwd: session.cwd,
+            input: brief,
+            displayInput: options.displayInput ?? options.input,
+            originSessionId: session.id,
+            autoCreated: true,
+            routeReason: `main:${reason}`,
+            ...(chosenPreset ? { preset: chosenPreset } : {}),
+            ...(chosenRequireWorktree ? { requireWorktree: true } : {}),
+            ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+            reasoningEffort: prefs.fullReasoningEffort,
+            ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+            ...(options.processControl ? { processControl: options.processControl } : {}),
+            ...(options.buildWorkSessionMcpBridge
+              ? { buildMcpBridge: options.buildWorkSessionMcpBridge }
+              : {}),
+            ...(options.onWorkSessionAskPermission
+              ? { onAskPermission: options.onWorkSessionAskPermission }
+              : {}),
+          });
+
+          const ws = handle.session;
+          run.offloadedWorkSession = ws;
+          const reasonLabel = formatOffloadReasonLabel(reason);
+          const presetNote = ws.policy.preset ? ` · $${ws.policy.preset}` : '';
+          const wtNote =
+            ws.worktree?.status === 'active' ? ` · worktree \`${ws.worktree.branch}\`` : '';
+          const receiptText = `已转入后台工作会话 **${ws.code}**（${ws.title}）· ${reasonLabel}${presetNote}${wtNote}，主会话保持空闲。`;
+          const receipt = this.store.appendMessage({
+            sessionId: session.id,
+            role: 'assistant',
+            content: receiptText,
+          });
+          run.offloadReceipt = receipt;
+
+          this.emit({
+            kind: 'offloaded',
+            domainId,
+            sessionId: session.id,
+            workSession: ws,
+            reason,
+            receiptMessage: receipt,
+          });
+
+          return ws;
+        })();
+
         return offloadLatch;
       },
+      awaitOffload: () => offloadLatch ?? Promise.resolve(run.offloadedWorkSession),
     };
-
-    if (!options.disableAutoOffload) {
-      const timer = setTimeout(() => {
-        delete (run as { timeBudgetTimer?: ReturnType<typeof setTimeout> }).timeBudgetTimer;
-        if (this.activeByDomain.get(domainId) !== run) return;
-        if (run.offloadTriggered || run.cooperativeDispatchedWorkSessionId) return;
-        if (
-          run.totalToolCallsStarted > 0 &&
-          run.streamedTextChars < STREAMING_TEXT_SAFE_THRESHOLD_CHARS
-        ) {
-          void run.triggerOffload('readonly_time_budget', { requireWorktree: false });
-        }
-      }, run.maxElapsedMs);
-      timer.unref?.();
-      (run as { timeBudgetTimer?: ReturnType<typeof setTimeout> }).timeBudgetTimer = timer;
-    }
 
     this.activeByDomain.set(domainId, run);
     this.emit({ kind: 'started', view: this.snapshotView(run) });
@@ -562,44 +613,165 @@ export class MainSessionRunner {
     let error: string | undefined;
 
     try {
-      const res = await this.chat.sendMessage({
-        sessionId: session.id,
-        agentMode: 'main',
-        input: options.input,
-        ...(options.displayInput ? { displayInput: options.displayInput } : {}),
-        ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
-        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-        ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
-        ...(options.outputMode ? { outputMode: options.outputMode } : {}),
-        ...(options.injectWorkspaceContext !== undefined
-          ? { injectWorkspaceContext: options.injectWorkspaceContext }
-          : {}),
-        ...(options.systemPromptOverride
-          ? { systemPromptOverride: options.systemPromptOverride }
-          : {}),
-        ...(mainReadonlyGuard ? { mainReadonlyGuard } : {}),
-        turnHooks,
-        ...(options.processControl ? { processControl: options.processControl } : {}),
-        ...(mcp?.mcpServers ? { mcpServers: mcp.mcpServers } : {}),
-        ...(mcp?.extraEnvOverrides ? { extraEnvOverrides: mcp.extraEnvOverrides } : {}),
-        ...(options.skipUserMessagePersist !== undefined
-          ? { skipUserMessagePersist: options.skipUserMessagePersist }
-          : {}),
-        suppressAbortPartialPersist: true,
-        signal: run.controller.signal,
-        onEvent: (ev) => this.handleMainEvent(run, ev),
-        ...(onAskPermission ? { onAskPermission } : {}),
-      });
+      // Layer 0: Pre-turn Decision routing (direct vs immediate background WorkSession dispatch)
+      if (this.decisions && !options.disableAutoOffload) {
+        const activeSessions = this.store
+          .listWorkSessions(domainId, { archived: 'exclude' })
+          .slice(0, 8)
+          .map((s) => ({
+            code: s.code,
+            title: s.title,
+            status: s.status,
+            ...(s.policy.preset ? { preset: s.policy.preset } : {}),
+          }));
+        const pendingHandoffs = this.store
+          .listSessionHandoffs({ domainId, deliveryState: 'pending', limit: 5 })
+          .map((h) => ({
+            sessionCode: h.sessionCode,
+            sessionTitle: h.sessionTitle,
+            outcome: h.outcome,
+            headline: h.headline,
+          }));
+        const routeOutcome = await this.decisions.decideMainRoute(
+          {
+            userInput: options.displayInput ?? options.input,
+            activeSessions,
+            pendingHandoffs,
+            cwd: session.cwd,
+          },
+          {
+            domainId,
+            sessionId: session.id,
+            cwd: session.cwd,
+            ...(effectiveBinding ? { sessionBinding: effectiveBinding } : {}),
+            signal: run.controller.signal,
+          },
+        );
+        if (routeOutcome.logId) {
+          run.routeDecisionLogId = routeOutcome.logId;
+        }
+        run.routeDecisionAction = routeOutcome.result.action;
 
-      if (run.offloadTriggered) {
-        outcome = 'offloaded';
-        reply = run.offloadReceipt;
-      } else {
-        outcome = 'completed';
-        reply = res.reply;
+        if (
+          !run.controller.signal.aborted &&
+          (routeOutcome.result.action === 'dispatch_new' ||
+            (routeOutcome.result.action === 'dispatch_existing' &&
+              routeOutcome.result.targetSessionCode))
+        ) {
+          const prefs = this.readMainPrefs();
+          if (!options.skipUserMessagePersist) {
+            this.store.appendMessage({
+              sessionId: session.id,
+              role: 'user',
+              content: options.displayInput ?? options.input,
+            });
+          }
+
+          const isExisting =
+            routeOutcome.result.action === 'dispatch_existing' &&
+            Boolean(routeOutcome.result.targetSessionCode);
+          const handle = this.workSessionRunner.dispatchTurn({
+            ...(isExisting
+              ? { sessionRef: routeOutcome.result.targetSessionCode! }
+              : {
+                  domainSlug,
+                  title:
+                    routeOutcome.result.suggestedTitle?.trim() ||
+                    extractSuggestedSessionTitle(options.displayInput ?? options.input),
+                  goal: options.displayInput ?? options.input,
+                  cwd: session.cwd,
+                  autoCreated: true,
+                  routeReason: `decision:main_route (${routeOutcome.result.rationale})`,
+                  ...(routeOutcome.result.preset ? { preset: routeOutcome.result.preset } : {}),
+                  ...(routeOutcome.result.requireWorktree ? { requireWorktree: true } : {}),
+                }),
+            input: options.input,
+            displayInput: options.displayInput ?? options.input,
+            originSessionId: session.id,
+            ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+            reasoningEffort: prefs.fullReasoningEffort,
+            ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+            ...(options.processControl ? { processControl: options.processControl } : {}),
+            ...(options.buildWorkSessionMcpBridge
+              ? { buildMcpBridge: options.buildWorkSessionMcpBridge }
+              : {}),
+            ...(options.onWorkSessionAskPermission
+              ? { onAskPermission: options.onWorkSessionAskPermission }
+              : {}),
+          });
+
+          const ws = handle.session;
+          run.offloadTriggered = true;
+          run.offloadReason = 'decision_routed';
+          run.offloadedWorkSession = ws;
+          const presetNote = ws.policy.preset ? ` · $${ws.policy.preset}` : '';
+          const wtNote =
+            ws.worktree?.status === 'active' ? ` · worktree \`${ws.worktree.branch}\`` : '';
+          const receiptText = isExisting
+            ? `已智能路由追问至已有工作会话 **${ws.code}**（${ws.title}），主会话保持空闲。`
+            : `已智能路由至后台工作会话 **${ws.code}**（${ws.title}）${presetNote}${wtNote} · ${routeOutcome.result.rationale}，主会话保持空闲。`;
+          const receipt = this.store.appendMessage({
+            sessionId: session.id,
+            role: 'assistant',
+            content: receiptText,
+          });
+          run.offloadReceipt = receipt;
+          this.emit({
+            kind: 'offloaded',
+            domainId,
+            sessionId: session.id,
+            workSession: ws,
+            reason: 'decision_routed',
+            receiptMessage: receipt,
+          });
+
+          outcome = 'offloaded';
+          reply = receipt;
+        }
+      }
+
+      if (!run.offloadTriggered) {
+        const res = await this.chat.sendMessage({
+          sessionId: session.id,
+          agentMode: 'main',
+          input: options.input,
+          ...(options.displayInput ? { displayInput: options.displayInput } : {}),
+          ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
+          ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+          ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+          ...(options.injectWorkspaceContext !== undefined
+            ? { injectWorkspaceContext: options.injectWorkspaceContext }
+            : {}),
+          ...(options.systemPromptOverride
+            ? { systemPromptOverride: options.systemPromptOverride }
+            : {}),
+          ...(mainReadonlyGuard ? { mainReadonlyGuard } : {}),
+          turnHooks,
+          ...(options.processControl ? { processControl: options.processControl } : {}),
+          ...(mcp?.mcpServers ? { mcpServers: mcp.mcpServers } : {}),
+          ...(mcp?.extraEnvOverrides ? { extraEnvOverrides: mcp.extraEnvOverrides } : {}),
+          ...(options.skipUserMessagePersist !== undefined
+            ? { skipUserMessagePersist: options.skipUserMessagePersist }
+            : {}),
+          suppressAbortPartialPersist: true,
+          signal: run.controller.signal,
+          onEvent: (ev) => this.handleMainEvent(run, ev),
+          ...(onAskPermission ? { onAskPermission } : {}),
+        });
+
+        if (run.offloadTriggered) {
+          await run.awaitOffload();
+          outcome = 'offloaded';
+          reply = run.offloadReceipt;
+        } else {
+          outcome = 'completed';
+          reply = res.reply;
+        }
       }
     } catch (err) {
       if (run.offloadTriggered) {
+        await run.awaitOffload();
         outcome = 'offloaded';
         reply = run.offloadReceipt;
       } else if (isAbortError(err, run.controller.signal)) {
@@ -704,6 +876,9 @@ export class MainSessionRunner {
       if (!isInternalControlTool(event.toolName)) {
         run.totalToolCallsStarted += 1;
         run.readonlyToolCount += 1;
+        if (run.toolLoopStartedAt === undefined) {
+          run.toolLoopStartedAt = Date.now();
+        }
         run.toolNotes.push(label);
         if (run.toolNotes.length > 10) run.toolNotes.shift();
 
@@ -718,12 +893,15 @@ export class MainSessionRunner {
               detail: `${run.readonlyToolCount}/${run.maxSteps} steps`,
             });
           } else if (
-            Date.now() - run.startedAt >= run.maxElapsedMs &&
+            Date.now() - run.toolLoopStartedAt >= run.maxElapsedMs &&
             run.streamedTextChars < STREAMING_TEXT_SAFE_THRESHOLD_CHARS
           ) {
             void run.triggerOffload('readonly_time_budget', { requireWorktree: false });
           } else if (!run.timeBudgetTimer) {
-            const remainingMs = Math.max(10, run.maxElapsedMs - (Date.now() - run.startedAt));
+            const remainingMs = Math.max(
+              10,
+              run.maxElapsedMs - (Date.now() - run.toolLoopStartedAt),
+            );
             const followTimer = setTimeout(() => {
               delete (run as { timeBudgetTimer?: ReturnType<typeof setTimeout> }).timeBudgetTimer;
               if (this.activeByDomain.get(run.domainId) !== run) return;

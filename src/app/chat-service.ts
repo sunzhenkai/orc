@@ -34,6 +34,7 @@ import {
 import type { AgentMode, OrcProcessControlPort } from '../plugins/types.js';
 import type { ActiveTurnHookRegistry, ActiveTurnHooks } from './active-turn-hooks.js';
 import type { AgentService } from './agent-service.js';
+import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
@@ -135,6 +136,7 @@ export class ChatService {
     private readonly plugins?: AgentPluginRegistry,
     private readonly roles?: RoleService,
     private readonly turnHookRegistry?: ActiveTurnHookRegistry,
+    private readonly decisions?: DecisionService,
   ) {}
 
   createMainSession(options?: {
@@ -492,6 +494,31 @@ export class ChatService {
         ...(options.mainReadonlyGuard ? { mainReadonlyGuard: options.mainReadonlyGuard } : {}),
         ...(isWorkspaceReadOnly ? { isWorkspaceReadOnly } : {}),
         dangerGuard: effectiveDangerGuard,
+        ...(effectiveDangerGuard && this.decisions
+          ? {
+              assessGreyZoneDanger: async (permReq, permSignal) => {
+                const outcome = await this.decisions!.decideDangerGuard(
+                  { request: permReq },
+                  {
+                    domainId: domain.id,
+                    ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+                    sessionId: session.id,
+                    cwd: effectiveCwd,
+                    ...(session.binding ? { sessionBinding: session.binding } : {}),
+                    signal: permSignal,
+                  },
+                );
+                if (outcome.result.dangerous && outcome.result.category) {
+                  return {
+                    category: outcome.result.category,
+                    reasonKey: 'danger.reason.decisionGreyZone',
+                    matched: outcome.result.reason,
+                  };
+                }
+                return undefined;
+              },
+            }
+          : {}),
         ...(options.mcpServers && options.mcpServers.length > 0
           ? { mcpServers: options.mcpServers }
           : {}),

@@ -538,6 +538,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent (Ctrl+L)' },
   { name: 'preset', group: 'Agent', argumentHint: '[list|use <id>|save <id>|add <id> <spec> [--effort <level>]|remove <id>|move <id> <pos>|next]', description: 'Manage or cycle agent+model+effort presets (Shift+Tab)' },
   { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 6 specialist roles & Council seats (presets or harness+model)' },
+  { name: 'decision', group: 'Agent', argumentHint: '[show|on|off|agent <spec|preset|inherit|auto>|think <level>|timeout <ms>|confidence <level>|scenario <name> <on|off>|stats|history|test <sc> <input>]', description: 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
@@ -1203,6 +1204,25 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'prune', label: 'prune', description: t('cmd.arg.wtPrune') },
         { value: 'on', label: 'on', description: t('cmd.arg.wtOn') },
         { value: 'off', label: 'off', description: t('cmd.arg.wtOff') },
+      ]);
+    }
+    if (cmdName === 'decision') {
+      return filterItems([
+        { value: 'show', label: 'show', description: 'Show Decision engine config, effective model & stats' },
+        { value: 'on', label: 'on', description: 'Enable Decision LLM/agent engine' },
+        { value: 'off', label: 'off', description: 'Disable Decision LLM calls (fast-path & heuristic only)' },
+        { value: 'agent inherit', label: 'agent inherit', description: 'Inherit domain/session default agent for decisions' },
+        { value: 'agent auto', label: 'agent auto', description: 'Auto-select active fast LLM provider or inherit default agent' },
+        { value: 'think low', label: 'think low', description: 'Set Decision reasoning effort (off|low|medium|high)' },
+        { value: 'confidence medium', label: 'confidence medium', description: 'Set minimum confidence threshold (low|medium|high)' },
+        { value: 'scenario main_route', label: 'scenario main_route', description: 'Toggle Main pre-turn routing (on|off)' },
+        { value: 'scenario main_offload', label: 'scenario main_offload', description: 'Toggle Main offload classification (on|off)' },
+        { value: 'scenario handoff_distill', label: 'scenario handoff_distill', description: 'Toggle Handoff summary distillation (on|off)' },
+        { value: 'scenario task_health', label: 'scenario task_health', description: 'Toggle Task health observer (on|off)' },
+        { value: 'scenario danger_guard', label: 'scenario danger_guard', description: 'Toggle DangerGuard grey-zone audit (on|off)' },
+        { value: 'stats', label: 'stats', description: 'Show Decision audit & accuracy statistics' },
+        { value: 'history', label: 'history', description: 'Show recent Decision audit logs' },
+        { value: 'test main_route ', label: 'test main_route <input>', description: 'Dry-run Main routing decision' },
       ]);
     }
     if (cmdName === 'context') {
