@@ -6,6 +6,7 @@ import {
   isKeyRepeat,
   matchesKey,
   visibleWidth,
+  wrapTextWithAnsi,
   type AutocompleteProvider,
   type Component,
   type Focusable,
@@ -67,6 +68,14 @@ export interface TaskInboxFeedback {
   readonly message: string;
 }
 
+export interface InboxPendingArchiveConfirm {
+  readonly sessionCode: string;
+  readonly sessionTitle: string;
+  readonly reason?: string;
+  readonly isRunning: boolean;
+  readonly runningDetail?: string;
+}
+
 export type TaskInboxDetailView = 'summary' | 'full' | 'context';
 export type TaskInboxFocusArea = 'composer' | 'actions';
 
@@ -111,6 +120,11 @@ export type TaskInboxAction =
   | {
       readonly type: 'archive_session';
       readonly handoffId: string;
+      readonly sessionCode: string;
+      readonly reason?: string;
+    }
+  | {
+      readonly type: 'confirm_archive_session';
       readonly sessionCode: string;
       readonly reason?: string;
     }
@@ -401,6 +415,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private commandNames?: Set<string>;
   private autocompleteProvider: AutocompleteProvider | undefined;
   private feedback: TaskInboxFeedback | undefined;
+  private pendingArchiveConfirm: InboxPendingArchiveConfirm | undefined;
   private readonly draftByWorkSessionId = new Map<string, string>();
   private readonly editor: Editor;
   private readonly onSelectionChanged:
@@ -505,6 +520,18 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   getFeedback(): TaskInboxFeedback | undefined {
     return this.feedback;
+  }
+
+  setPendingArchiveConfirm(pending: InboxPendingArchiveConfirm | undefined): void {
+    this.pendingArchiveConfirm = pending;
+    if (pending) {
+      this.feedback = undefined;
+    }
+    this.onChange();
+  }
+
+  getPendingArchiveConfirm(): InboxPendingArchiveConfirm | undefined {
+    return this.pendingArchiveConfirm;
   }
 
   getComposerEditor(): Editor {
@@ -1296,6 +1323,29 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       return;
     }
 
+    if (this.pendingArchiveConfirm) {
+      if (isKeyRepeat(data) || matchesKey(data, 'ctrl+c')) return;
+      const pending = this.pendingArchiveConfirm;
+      const confirmed = pending.isRunning
+        ? data === 'y' || data === 'Y'
+        : data === 'y' || data === 'Y' || matchesKey(data, 'enter');
+      this.pendingArchiveConfirm = undefined;
+      if (confirmed) {
+        this.onAction({
+          type: 'confirm_archive_session',
+          sessionCode: pending.sessionCode,
+          ...(pending.reason ? { reason: pending.reason } : {}),
+        });
+      } else {
+        this.feedback = {
+          level: 'info',
+          message: t('tui.inbox.archiveCancelled', { code: pending.sessionCode }),
+        };
+      }
+      this.onChange();
+      return;
+    }
+
     if (matchesKey(data, 'ctrl+n')) {
       if (isKeyRepeat(data)) return;
       this.onAction({ type: 'close' });
@@ -1893,7 +1943,33 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       lines.push(palette.border('─'.repeat(innerWidth)));
     }
 
-    if (this.feedback) {
+    if (this.pendingArchiveConfirm) {
+      const pending = this.pendingArchiveConfirm;
+      const cleanTitle = sanitizeInlineText(pending.sessionTitle);
+      if (pending.isRunning) {
+        const detail = pending.runningDetail ? ` (${sanitizeInlineText(pending.runningDetail)})` : '';
+        const warnText = t('tui.inbox.archiveConfirmRunning', {
+          code: pending.sessionCode,
+          title: cleanTitle,
+          detail,
+        });
+        const keyHint = t('tui.inbox.archiveConfirmRunningKeys');
+        for (const line of wrapTextWithAnsi(palette.bold(palette.err(warnText)), innerWidth)) {
+          lines.push(fitWidth(line, innerWidth));
+        }
+        lines.push(fitWidth(palette.warn(keyHint), innerWidth));
+      } else {
+        const reasonTag = pending.reason ? ` · ${sanitizeInlineText(pending.reason)}` : '';
+        const confirmText = t('tui.inbox.archiveConfirm', {
+          code: pending.sessionCode,
+          title: cleanTitle,
+          reason: reasonTag,
+        });
+        for (const line of wrapTextWithAnsi(palette.bold(palette.warn(confirmText)), innerWidth)) {
+          lines.push(fitWidth(line, innerWidth));
+        }
+      }
+    } else if (this.feedback) {
       lines.push(fitWidth(formatFeedbackLine(this.feedback), innerWidth));
     }
 

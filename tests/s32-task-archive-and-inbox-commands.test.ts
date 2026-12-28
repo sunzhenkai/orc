@@ -690,10 +690,13 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       expect(app.store.getWorkSessionByRef(firstCode)).toBeDefined();
 
       // 4. Review Focus #5: `$session archive` (even with autocomplete open!) submits on single Enter,
-      //    archives ONLY the currently selected session, and keeps remaining pending handoffs open!
+      //    arms inline archive confirmation for ONLY the currently selected session, and confirming archives it!
       for (const ch of '$session archive') term.sendInput(ch);
       await waitFor(() => inbox.getComposerEditor().isShowingAutocomplete());
       term.sendInput('\r');
+      await waitFor(() => inbox.getPendingArchiveConfirm()?.sessionCode === firstCode);
+      expect(app.store.getWorkSessionByRef(firstCode)?.archivedAt).toBeUndefined();
+      term.sendInput('y');
       await waitFor(() => Boolean(app.store.getWorkSessionByRef(firstCode)?.archivedAt));
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       expect(app.handoffs.listPending('personal')).toHaveLength(2);
@@ -703,13 +706,15 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
         t('tui.app.archivedTask', { code: firstCode, title: '' }).trim(),
       );
 
-      // 5. Explicit `$session archive <otherCode>` archives the other session without touching currently selected session
+      // 5. Explicit `$session archive <otherCode>` confirms and archives the other session without touching currently selected session
       const currentCode = inbox.getSelectedHandoff()!.sessionCode;
       const otherCode = app.handoffs
         .listPending('personal')
         .find((h) => h.sessionCode !== currentCode)!.sessionCode;
       for (const ch of `$session archive ${otherCode}`) term.sendInput(ch);
       term.sendInput('\r');
+      await waitFor(() => inbox.getPendingArchiveConfirm()?.sessionCode === otherCode);
+      term.sendInput('y');
       await waitFor(() => Boolean(app.store.getWorkSessionByRef(otherCode)?.archivedAt));
       expect(app.store.getWorkSessionByRef(currentCode)?.archivedAt).toBeUndefined();
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
@@ -730,12 +735,14 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       expect(archivePlain).toContain(firstCode);
       expect(archivePlain).toContain(otherCode);
 
-      // 7. Re-open Inbox (1 remaining session) and run `$archive` shorthand -> archives last session and closes Inbox cleanly
+      // 7. Re-open Inbox (1 remaining session) and run `$archive` shorthand -> confirms, archives last session and closes Inbox cleanly
       capturedBoard!.handleInput('\x1b');
       term.sendInput('\x0e');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       for (const ch of '$archive') term.sendInput(ch);
       term.sendInput('\r');
+      await waitFor(() => ctrl.getInboxOverlay()?.getPendingArchiveConfirm()?.sessionCode === currentCode);
+      term.sendInput('y');
       await waitFor(() => !ctrl.isInboxOverlayOpen());
       expect(app.store.getWorkSessionByRef(currentCode)?.archivedAt).toBeDefined();
       expect(app.handoffs.listPending('personal')).toHaveLength(0);

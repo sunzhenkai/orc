@@ -473,6 +473,13 @@ export class WorkSessionRunner {
     return this.activeSingleTasks.has(taskId);
   }
 
+  hasRunningSingleTaskForWorkSession(workSessionId: string): boolean {
+    for (const run of this.activeSingleTasks.values()) {
+      if (run.workSessionId === workSessionId) return true;
+    }
+    return false;
+  }
+
   cancelSingleTasksForWorkSession(workSessionId: string, reason = 'Work session interrupted'): number {
     let cancelled = 0;
     for (const [taskId, run] of [...this.activeSingleTasks.entries()]) {
@@ -1930,7 +1937,7 @@ export class WorkSessionRunner {
     options?: { readonly reason?: string },
   ): WorkSession {
     const ws = this.workSessions.getWorkSession(sessionRef);
-    if (this.activeRuns.has(ws.id)) {
+    if (this.activeRuns.has(ws.id) || this.hasRunningSingleTaskForWorkSession(ws.id)) {
       this.pauseOrCancelSession(ws.id, 'pause', 'Paused before archiving');
     } else {
       void this.bridge.closeSession(ws.transcriptSessionId).catch(() => {});

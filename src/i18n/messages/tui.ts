@@ -310,6 +310,10 @@ export const TUI_EN = {
   'tui.board.archiveEmpty2':
     '  Press a in 1.Tasks / Sidebar, or run $task archive from Main Session or Inbox.',
   'tui.board.deleteConfirm': 'Delete {code}{title}?',
+  'tui.board.archiveConfirm':
+    'Archive session {code} ({title})? Press y/Enter to confirm, any other key to cancel.',
+  'tui.board.archiveConfirmRunning':
+    '⚠ WARNING: {code} ({title}) is RUNNING{detail}! Archiving will interrupt & pause active work. Press y to confirm, any other key to cancel.',
   'tui.board.confirm': 'confirm',
   'tui.board.cancel': 'cancel',
   'tui.board.todosEmptyScope': '  No active todo scope.',
@@ -479,6 +483,44 @@ export const TUI_EN = {
   'tui.app.deleteArchiveOnly':
     'Safe guard: deletion is only allowed in Archive tab; run $task archive first, then delete in $board archive.',
   'tui.app.promptLabel': 'Instruction: {prompt}',
+  'tui.app.archiveCancelled': 'Archive cancelled for {code}.',
+
+  // Archive Confirmation Dialog & Running Warnings
+  'tui.archiveConfirm.title': 'Confirm Archive WorkSession',
+  'tui.archiveConfirm.titleRunning': '⚠ Archive Running WorkSession',
+  'tui.archiveConfirm.runningBanner':
+    '⚠ WARNING: {code} is currently RUNNING! Archiving will immediately interrupt and pause active work.',
+  'tui.archiveConfirm.sessionLine': 'Session: {code} · {title}',
+  'tui.archiveConfirm.statusLine': 'Status: {status}',
+  'tui.archiveConfirm.runningDetailLine': 'Active work: {detail}',
+  'tui.archiveConfirm.reasonLine': 'Reason: {reason}',
+  'tui.archiveConfirm.noteIdle':
+    'History is preserved and can be restored anytime in 3.Archive ($board archive).',
+  'tui.archiveConfirm.noteRunning':
+    'Running turns, workers, and pending approvals will be interrupted & paused before archiving.',
+  'tui.archiveConfirm.optConfirm': 'Archive session',
+  'tui.archiveConfirm.optConfirmDesc': 'Move to 3.Archive (reversible)',
+  'tui.archiveConfirm.optConfirmRunning': 'Interrupt & archive',
+  'tui.archiveConfirm.optConfirmRunningDesc': 'Pause running work now and move to 3.Archive',
+  'tui.archiveConfirm.optCancel': 'Cancel',
+  'tui.archiveConfirm.optCancelDesc': 'Keep session as-is',
+  'tui.archiveConfirm.optCancelRunningDesc': 'Keep session running',
+  'tui.archiveConfirm.footer': '↑↓ choose · y confirm · n/Esc cancel',
+  'tui.archiveConfirm.detailActiveTurn': 'active turn',
+  'tui.archiveConfirm.detailTool': 'tool: {tool}',
+  'tui.archiveConfirm.detailWaitingApproval': 'waiting approval',
+  'tui.archiveConfirm.detailSuspectedStuck': 'suspected stuck',
+  'tui.archiveConfirm.detailQueued': '{count} queued',
+  'tui.archiveConfirm.detailTasks': '{count} running task(s)',
+  'tui.archiveConfirm.detailDelegations': '{count} active delegation(s)',
+  'tui.archiveConfirm.detailReviews': '{count} active review(s)',
+  'tui.archiveConfirm.detailOtherProcess': 'active in another orc process (PID {pid})',
+  'tui.inbox.archiveConfirm':
+    'Archive {code} ({title}){reason}? Press y/Enter to confirm, Esc/n to cancel.',
+  'tui.inbox.archiveConfirmRunning':
+    '⚠ WARNING: {code} ({title}) is RUNNING{detail}! Archiving will interrupt & pause active work.',
+  'tui.inbox.archiveConfirmRunningKeys': 'Press y to confirm archive, or Esc/n to cancel.',
+  'tui.inbox.archiveCancelled': 'Archive cancelled ({code})',
 
   // Mode Switcher ($switch / Ctrl+K)
   'tui.switch.chatDesc': 'Lightweight chat · live orc process commands & multi-level Todos',
@@ -810,6 +852,9 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.board.archiveEmpty2':
     '  在 1.Tasks / 侧栏按 a、或在处置页/主会话执行 $task archive 即可归档任务。',
   'tui.board.deleteConfirm': '确认删除 {code}{title}？',
+  'tui.board.archiveConfirm': '确认归档工作会话 {code}（{title}）？按 y/Enter 确认，按其他键取消。',
+  'tui.board.archiveConfirmRunning':
+    '⚠ 警示：{code}（{title}）正在运行{detail}！归档将立即中断并暂停当前执行。按 y 确认归档，按其他键取消。',
   'tui.board.confirm': '确认',
   'tui.board.cancel': '取消',
   'tui.board.todosEmptyScope': '  暂无活跃待办作用域。',
@@ -976,6 +1021,41 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.app.deleteArchiveOnly':
     '为防误删，仅支持在任务归档页面删除；请先执行 $task archive 归档，再通过 $board archive 在归档页删除。',
   'tui.app.promptLabel': '指示：{prompt}',
+  'tui.app.archiveCancelled': '已取消归档 {code}。',
+
+  // Archive Confirmation Dialog & Running Warnings
+  'tui.archiveConfirm.title': '确认归档工作会话',
+  'tui.archiveConfirm.titleRunning': '⚠ 归档运行中的工作会话',
+  'tui.archiveConfirm.runningBanner':
+    '⚠ 警示：{code} 正在运行中！归档将立即中断并暂停正在执行的任务。',
+  'tui.archiveConfirm.sessionLine': '会话：{code} · {title}',
+  'tui.archiveConfirm.statusLine': '状态：{status}',
+  'tui.archiveConfirm.runningDetailLine': '运行状态：{detail}',
+  'tui.archiveConfirm.reasonLine': '归档备注：{reason}',
+  'tui.archiveConfirm.noteIdle': '会话历史将完整保留，可随时在 3.Archive（$board archive）恢复。',
+  'tui.archiveConfirm.noteRunning': '正在执行的轮次、子任务与待审批操作将被中断并暂停后归档。',
+  'tui.archiveConfirm.optConfirm': '确认归档',
+  'tui.archiveConfirm.optConfirmDesc': '移入 3.Archive 归档列表（可恢复）',
+  'tui.archiveConfirm.optConfirmRunning': '中断并归档',
+  'tui.archiveConfirm.optConfirmRunningDesc': '立即暂停运行中的任务并归档',
+  'tui.archiveConfirm.optCancel': '取消',
+  'tui.archiveConfirm.optCancelDesc': '保持原状',
+  'tui.archiveConfirm.optCancelRunningDesc': '保持会话继续运行',
+  'tui.archiveConfirm.footer': '↑↓ 选择 · y 确认 · n/Esc 取消',
+  'tui.archiveConfirm.detailActiveTurn': '正在执行轮次',
+  'tui.archiveConfirm.detailTool': '工具：{tool}',
+  'tui.archiveConfirm.detailWaitingApproval': '等待审批',
+  'tui.archiveConfirm.detailSuspectedStuck': '疑似卡住',
+  'tui.archiveConfirm.detailQueued': '{count} 条排队消息',
+  'tui.archiveConfirm.detailTasks': '{count} 个运行中子任务',
+  'tui.archiveConfirm.detailDelegations': '{count} 个运行中专家委派',
+  'tui.archiveConfirm.detailReviews': '{count} 个运行中代码审查',
+  'tui.archiveConfirm.detailOtherProcess': '另一 orc 进程正在运行（PID {pid}）',
+  'tui.inbox.archiveConfirm': '确认归档 {code}（{title}）{reason}？按 y/Enter 确认，Esc/n 取消。',
+  'tui.inbox.archiveConfirmRunning':
+    '⚠ 警示：{code}（{title}）正在运行{detail}！归档将中断并暂停当前执行。',
+  'tui.inbox.archiveConfirmRunningKeys': '按 y 确认归档，按 Esc/n 取消。',
+  'tui.inbox.archiveCancelled': '已取消归档（{code}）',
 
   // Mode Switcher ($switch / Ctrl+K)
   'tui.switch.chatDesc': '轻量对话 · 支持实时 orc 进程控制与多级待办树',

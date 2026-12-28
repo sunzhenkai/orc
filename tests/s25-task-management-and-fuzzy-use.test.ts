@@ -243,8 +243,12 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       const blockedNotice = stripAnsi(ctrl.feed.render(120).join('\n'));
       expect(blockedNotice).toContain('为防误删');
 
-      // `$session archive host-b` archives S-2 safely and clears active focus while preserving DB record
+      // `$session archive host-b` opens confirmation dialog, then confirming archives S-2 safely and clears active focus
       await ctrl.handleSubmit('$session archive host-b');
+      expect(ctrl.isArchiveConfirmOpen()).toBe(true);
+      expect(app.store.getWorkSessionByRef('S-2')?.archivedAt).toBeUndefined();
+      term.sendInput('y');
+      expect(ctrl.isArchiveConfirmOpen()).toBe(false);
       expect(app.store.getWorkSessionByRef('S-2')?.archivedAt).toBeDefined();
       expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).not.toContain('S-2');
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
@@ -327,9 +331,13 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       // First approval card belongs to [S-1]
       expect(stripAnsi(activeCard!.render(96).join('\n'))).toContain('[S-1]');
 
-      // Archive running S-1 (stops background run, evicts approval, saves paused checkpoint),
-      // then delete it from 3.Archive to verify deep cascade cleanup with 0 FK violations!
+      // Archive running S-1 -> opens danger warning confirmation dialog, then confirming stops background run,
+      // evicts approval, saves paused checkpoint, and lets us delete from 3.Archive cleanly
       await ctrl.handleSubmit('$session archive host-a');
+      expect(ctrl.isArchiveConfirmOpen()).toBe(true);
+      expect(ctrl.getArchiveConfirmDialog()?.isDanger()).toBe(true);
+      expect(app.workSessionRunner.isRunning(s1.id)).toBe(true);
+      term.sendInput('y');
       expect(app.store.getWorkSessionByRef('S-1')?.archivedAt).toBeDefined();
       expect(app.workSessionRunner.isRunning(s1.id)).toBe(false);
 
@@ -408,11 +416,14 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       expect(app.store.getWorkSessionByRef(firstSelected)).toBeDefined();
       expect(app.store.getWorkSessionByRef(firstSelected)?.archivedAt).toBeUndefined();
 
-      // Press 'a' -> archives selected session safely (moves out of sidebar, preserved in Archive)
+      // Press 'a' -> opens archive confirmation dialog; pressing 'y' archives selected session safely
       term.sendInput('a');
+      expect(ctrl.isArchiveConfirmOpen()).toBe(true);
+      expect(app.store.getWorkSessionByRef(firstSelected)?.archivedAt).toBeUndefined();
+      term.sendInput('y');
+      expect(ctrl.isArchiveConfirmOpen()).toBe(false);
       expect(app.store.getWorkSessionByRef(firstSelected)?.archivedAt).toBeDefined();
       expect(ctrl.taskSidebar.getOrderedSessions().some((r) => r.session.code === firstSelected)).toBe(false);
-      term.sendInput('\x1b'); // unfocus sidebar
       expect(ctrl.isTaskSidebarFocused()).toBe(false);
 
       // Check full frame width safety across 130 & 84 cols
@@ -434,6 +445,9 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       expect(app.store.getWorkSessionByRef(boardTopCode)).toBeDefined();
 
       capturedBoard!.handleInput('a');
+      expect(capturedBoard!.getConfirmArchiveCode()).toBe(boardTopCode);
+      expect(app.store.getWorkSessionByRef(boardTopCode)?.archivedAt).toBeUndefined();
+      capturedBoard!.handleInput('y');
       expect(app.store.getWorkSessionByRef(boardTopCode)?.archivedAt).toBeDefined();
 
       // Switch to 3.Archive tab -> move to first archived session row -> 'x' arms confirmation, 'n' cancels, 'x'+'y' deletes!
@@ -635,6 +649,8 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
         input.write('$session use 模糊切换\n');
         await waitTick();
         input.write('$session archive\n');
+        await waitTick();
+        input.write('y\n');
         await waitTick();
         input.write(`$session rm ${replTarget.code}\n`);
         await waitTick();

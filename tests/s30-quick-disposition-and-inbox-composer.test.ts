@@ -1375,24 +1375,30 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         term.sendInput('\x1b');
         term.sendInput('\x03');
 
-        // Shift+Tab -> Action Bar -> press `a` archives S-1 directly, keeps Inbox open on remaining sessions, and shows inline ok feedback!
+        // Shift+Tab -> Action Bar -> press `a` arms inline archive confirmation; press `y` to archive S-1, keep Inbox open & show ok feedback!
         term.sendInput('\x1b[Z');
         expect(inbox.getFocusArea()).toBe('actions');
         expect(stripAnsi(inbox.render(120).join('\n'))).toContain('m/a/v');
         term.sendInput('a');
+        expect(inbox.getPendingArchiveConfirm()?.sessionCode).toBe(s1.code);
+        expect(app.store.getWorkSessionById(s1.id)?.archivedAt).toBeUndefined();
+        term.sendInput('y');
         expect(app.store.getWorkSessionById(s1.id)?.archivedAt).toBeDefined();
         expect(app.workSessions.getWorkSession(s1.id).status).toBe('done');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         expect(inbox.getFeedback()?.level).toBe('ok');
-        expect(inbox.getFeedback()?.message).toContain(`已归档 ${s1.code}`);
+        expect(inbox.getFeedback()?.message).toContain(s1.code);
 
-        // Close Inbox and verify Main Session `$do S-2 a` archives failed S-2 with ZERO Main LLM calls even while busy!
+        // Close Inbox and verify Main Session `$do S-2 a` opens confirm dialog and archives failed S-2 with ZERO Main LLM calls even while busy!
         term.sendInput('\x1b');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
         const callsBefore = mainTurnCalls.length;
         const busyPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
         await ctrl.handleSubmit(`$do ${s2.code} a 暂时搁置`);
+        expect(ctrl.isArchiveConfirmOpen()).toBe(true);
+        expect(app.store.getWorkSessionById(s2.id)?.archivedAt).toBeUndefined();
+        term.sendInput('y');
         expect(mainTurnCalls.length).toBe(callsBefore);
         expect(app.store.getWorkSessionById(s2.id)?.archivedAt).toBeDefined();
         expect(app.workSessions.getWorkSession(s2.id).status).toBe('failed');

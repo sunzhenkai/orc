@@ -1,4 +1,4 @@
-import { isKeyRepeat, matchesKey, type Component } from '@mariozechner/pi-tui';
+import { isKeyRepeat, matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
 import type {
   BoardTab,
@@ -232,6 +232,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   private readonly collapsedArchiveDates = new Set<string>();
   private data: BoardData;
   private maxHeightProvider: (() => number) | undefined;
+  private confirmArchiveCode: string | undefined;
   private confirmDeleteArchivedCode: string | undefined;
   private deleteBlockedHintText: string | undefined;
 
@@ -263,6 +264,12 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
   updateData(next: BoardData): void {
     this.data = next;
+    if (
+      this.confirmArchiveCode &&
+      !this.data.sessions.some((r) => r.session.code === this.confirmArchiveCode)
+    ) {
+      this.confirmArchiveCode = undefined;
+    }
     const archivedList = this.data.archivedSessions ?? [];
     if (
       this.confirmDeleteArchivedCode &&
@@ -274,6 +281,54 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       this.taskScopeIdx = Math.max(0, this.data.taskScopes.length - 1);
     }
     this.clampSelection();
+  }
+
+  getConfirmArchiveCode(): string | undefined {
+    return this.confirmArchiveCode;
+  }
+
+  private isSessionRowRunning(row: BoardSessionRow): boolean {
+    const live = this.data.liveByWorkSessionId?.get(row.session.id);
+    if (live || row.hasWaitingApprovalTask) return true;
+    const hasRunningTask = (nodes: readonly SessionTaskTreeNode[] | undefined): boolean => {
+      if (!nodes) return false;
+      for (const n of nodes) {
+        if (n.status === 'in_progress' || n.status === 'waiting_approval') return true;
+        if (n.children.length > 0 && hasRunningTask(n.children)) return true;
+      }
+      return false;
+    };
+    return hasRunningTask(row.taskTree);
+  }
+
+  private formatSessionRowRunningDetail(row: BoardSessionRow): string {
+    const live = this.data.liveByWorkSessionId?.get(row.session.id);
+    const parts: string[] = [];
+    if (live) {
+      if (live.startedAt) {
+        parts.push(formatDurationMs(Math.max(0, Date.now() - live.startedAt)));
+      }
+      if (live.activeToolName) {
+        parts.push(t('tui.archiveConfirm.detailTool', { tool: live.activeToolName }));
+      }
+      if (live.waitingApproval) {
+        parts.push(t('tui.archiveConfirm.detailWaitingApproval'));
+      }
+      if (live.suspectedStuck) {
+        parts.push(t('tui.archiveConfirm.detailSuspectedStuck'));
+      }
+      if (live.activeRoles && live.activeRoles.length > 0) {
+        parts.push(
+          live.activeRoles
+            .slice(0, 2)
+            .map((r) => r.label ?? `@${r.roleId}`)
+            .join(', '),
+        );
+      }
+    } else if (row.hasWaitingApprovalTask) {
+      parts.push(t('tui.archiveConfirm.detailWaitingApproval'));
+    }
+    return parts.length > 0 ? ` (${parts.join(' · ')})` : '';
   }
 
   invalidate(): void {
@@ -319,6 +374,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
 
   private switchTab(tab: BoardTab): void {
     if (this.activeTab === tab) return;
+    this.confirmArchiveCode = undefined;
     this.confirmDeleteArchivedCode = undefined;
     this.deleteBlockedHintText = undefined;
     this.activeTab = tab;
@@ -328,6 +384,22 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   }
 
   handleInput(data: string): void {
+    if (this.activeTab === 'sessions' && this.confirmArchiveCode) {
+      if (isKeyRepeat(data) || matchesKey(data, 'ctrl+c')) return;
+      const code = this.confirmArchiveCode;
+      const targetRow = this.data.sessions.find((r) => r.session.code === code);
+      const isRunning = targetRow ? this.isSessionRowRunning(targetRow) : false;
+      const confirmed = isRunning
+        ? data === 'y' || data === 'Y'
+        : data === 'y' || data === 'Y' || matchesKey(data, 'enter');
+      this.confirmArchiveCode = undefined;
+      if (confirmed) {
+        this.onAction({ type: 'archive_session', sessionCode: code });
+      }
+      this.onChange();
+      return;
+    }
+
     if (this.activeTab === 'archive' && this.confirmDeleteArchivedCode) {
       if (data === 'y' || data === 'Y' || matchesKey(data, 'enter')) {
         const code = this.confirmDeleteArchivedCode;
@@ -393,7 +465,8 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       } else if (data === 'p' || data === 'P') {
         this.onAction({ type: 'pause_session', sessionCode: code });
       } else if (data === 'a' || data === 'A') {
-        this.onAction({ type: 'archive_session', sessionCode: code });
+        this.confirmArchiveCode = code;
+        this.onChange();
       } else if (data === 'v' || data === 'V') {
         this.onAction({ type: 'view_plan', sessionCode: code });
       }
@@ -539,14 +612,42 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     const sel = this.selectedByTab[this.activeTab];
 
     if (this.activeTab === 'sessions') {
-      if (this.deleteBlockedHintText) {
+      if (this.confirmArchiveCode) {
+        const targetRow = this.data.sessions.find(
+          (r) => r.session.code === this.confirmArchiveCode,
+        );
+        if (targetRow) {
+          const isRunning = this.isSessionRowRunning(targetRow);
+          const cleanTitle = sanitizeInlineText(targetRow.session.title);
+          const promptText = isRunning
+            ? t('tui.board.archiveConfirmRunning', {
+                code: targetRow.session.code,
+                title: cleanTitle,
+                detail: this.formatSessionRowRunningDetail(targetRow),
+              })
+            : t('tui.board.archiveConfirm', {
+                code: targetRow.session.code,
+                title: cleanTitle,
+              });
+          const styled = isRunning
+            ? palette.bold(palette.err(promptText))
+            : palette.bold(palette.warn(promptText));
+          for (const line of wrapTextWithAnsi(styled, innerWidth)) {
+            bodyLines.push(fitWidth(line, innerWidth));
+          }
+        }
+      } else if (this.deleteBlockedHintText) {
         bodyLines.push(fitWidth(palette.warn(this.deleteBlockedHintText), innerWidth));
       }
       if (this.data.sessions.length === 0) {
         bodyLines.push(palette.subtle('  (No active work sessions in this domain)'));
       } else {
-        const start = Math.max(0, Math.min(sel - Math.floor(bodyBudget / 2), Math.max(0, this.data.sessions.length - bodyBudget)));
-        const slice = this.data.sessions.slice(start, start + bodyBudget);
+        const avail = Math.max(3, bodyBudget - bodyLines.length);
+        const start = Math.max(
+          0,
+          Math.min(sel - Math.floor(avail / 2), Math.max(0, this.data.sessions.length - avail)),
+        );
+        const slice = this.data.sessions.slice(start, start + avail);
         slice.forEach((row, i) => {
           const idx = start + i;
           const ws = row.session;

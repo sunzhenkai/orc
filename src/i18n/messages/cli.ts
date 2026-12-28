@@ -81,6 +81,13 @@ export const CLI_EN = {
     '  $help | $exit                                 Help / Quit',
   'repl.outputUsage': 'Usage: $output [standard | minimal]',
   'repl.outputUpdated': 'Output mode -> {desc}',
+  'cli.archive.confirmPrompt': 'Archive session {code} ({title})? [y/N]: ',
+  'cli.archive.runningWarning':
+    '⚠ WARNING: Session {code} ({title}) is currently RUNNING{detail}! Archiving will interrupt & pause active work.',
+  'cli.archive.confirmRunningPrompt': 'Interrupt and archive running session {code}? [y/N]: ',
+  'cli.archive.cancelled': 'Archive cancelled.',
+  'cli.archive.runningRequiresYes':
+    "Session '{code}' is currently running{detail}. Pass '--yes' to confirm interrupting and archiving it.",
 } as const;
 
 export type CliMessageKey = keyof typeof CLI_EN;
@@ -159,4 +166,11 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'repl.help.helpExitLine': '  $help | $exit                                 帮助 / 退出',
   'repl.outputUsage': '用法：$output [standard | minimal]',
   'repl.outputUpdated': '输出模式 -> {desc}',
+  'cli.archive.confirmPrompt': '确认归档工作会话 {code}（{title}）？[y/N]: ',
+  'cli.archive.runningWarning':
+    '⚠ 警示：工作会话 {code}（{title}）正在运行中{detail}！归档将立即中断并暂停当前执行。',
+  'cli.archive.confirmRunningPrompt': '确认中断并归档运行中的会话 {code}？[y/N]: ',
+  'cli.archive.cancelled': '已取消归档。',
+  'cli.archive.runningRequiresYes':
+    "工作会话 '{code}' 正在运行中{detail}；非交互或 JSON 模式下请传 '--yes' 确认中断并归档。",
 };

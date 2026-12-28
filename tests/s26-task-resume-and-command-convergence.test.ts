@@ -499,6 +499,8 @@ describe('Slice 26: WorkSession resume auto-run, use/resume separation, rm conve
         await waitTick(80);
         input.write('$session archive Alpha\n');
         await waitTick(40);
+        input.write('y\n');
+        await waitTick(40);
         input.write('$session rm S-2\n');
         await waitTick(40);
         input.write('$exit\n');

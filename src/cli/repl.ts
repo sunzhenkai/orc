@@ -18,6 +18,10 @@ import {
   installProcessErrorHooks,
   parseIssueCommandArgs,
 } from '../app/issue-log-service.js';
+import {
+  formatWorkSessionRunningSummary,
+  inspectWorkSessionRunningState,
+} from '../app/archive-guard.js';
 import type { OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -218,6 +222,44 @@ export function createTerminalPermissionPrompt(
       releaseBlocked?.();
     }
   };
+}
+
+async function confirmArchiveSessionInRepl(
+  rl: readline.Interface,
+  app: OrcApp,
+  target: WorkSession,
+): Promise<boolean> {
+  if (target.archivedAt) return true;
+  const running = inspectWorkSessionRunningState(app, target);
+  if (running.isRunning) {
+    const summary = formatWorkSessionRunningSummary(running);
+    const detail = summary ? ` (${summary})` : '';
+    process.stdout.write(
+      `${fmt.red(fmt.bold(t('cli.archive.runningWarning', { code: target.code, title: target.title, detail })))}\n`,
+    );
+    const answer = (
+      await rl.question(fmt.red(t('cli.archive.confirmRunningPrompt', { code: target.code })))
+    )
+      .trim()
+      .toLowerCase();
+    if (answer !== 'y' && answer !== 'yes') {
+      process.stdout.write(`${fmt.dim(t('cli.archive.cancelled'))}\n\n`);
+      return false;
+    }
+    return true;
+  }
+  const answer = (
+    await rl.question(
+      fmt.yellow(t('cli.archive.confirmPrompt', { code: target.code, title: target.title })),
+    )
+  )
+    .trim()
+    .toLowerCase();
+  if (answer !== 'y' && answer !== 'yes') {
+    process.stdout.write(`${fmt.dim(t('cli.archive.cancelled'))}\n\n`);
+    return false;
+  }
+  return true;
 }
 
 function renderSessionTaskTable(tasks: readonly SessionTask[]): string {
@@ -964,6 +1006,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               continue;
             }
             if (cmdName === 'archive') {
+              if (!(await confirmArchiveSessionInRepl(rl, app, activeWorkSession))) {
+                continue;
+              }
               const archived = app.workSessionRunner.archiveSession(
                 activeWorkSession.id,
                 rest ? { reason: rest } : undefined,
@@ -1368,7 +1413,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   process.stdout.write(
                     `${fmt.yellow('No active session. Usage: $session archive [code|query] [reason]')}\n\n`,
                   );
-                } else {
+                } else if (await confirmArchiveSessionInRepl(rl, app, target)) {
                   const archived = app.workSessionRunner.archiveSession(
                     target.id,
                     reason ? { reason } : undefined,

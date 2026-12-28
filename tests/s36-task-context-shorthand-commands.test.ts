@@ -371,8 +371,11 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain("Unknown command '$list'");
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain("Unknown command '$rm'");
 
-      // $archive archives S-1 and clears focus back to Main Session
+      // $archive opens confirmation dialog, then confirming archives S-1 and clears focus back to Main Session
       await ctrl.handleSubmit('$archive 收尾归档');
+      expect(ctrl.isArchiveConfirmOpen()).toBe(true);
+      expect(app.workSessions.getWorkSession(s1.code).archivedAt).toBeUndefined();
+      term.sendInput('y');
       expect(app.workSessions.getWorkSession(s1.code).archivedAt).toBeDefined();
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
@@ -502,9 +505,11 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       await waitFor(() => app.workSessions.getWorkSession(firstCode).status === 'paused');
       expect(app.workSessions.getWorkSession(siblingCode).status).toBe('active');
 
-      // $archive archives ONLY selected session even when reason starts with siblingCode
+      // $archive confirms and archives ONLY selected session even when reason starts with siblingCode
       for (const ch of `$archive ${siblingCode} 已转交`) term.sendInput(ch);
       term.sendInput('\r');
+      await waitFor(() => inbox.getPendingArchiveConfirm()?.sessionCode === firstCode);
+      term.sendInput('y');
       await waitFor(() => Boolean(app.store.getWorkSessionByRef(firstCode)?.archivedAt));
       expect(app.store.getWorkSessionByRef(siblingCode)?.archivedAt).toBeUndefined();
 
@@ -583,6 +588,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
         await sendLine('$ack');
         await sendLine('$complete :: 完成验收');
         await sendLine('$archive 归档');
+        await sendLine('y');
         await sendLine(`$session use ${s2.code}`);
         await sendLine('$cancel 取消旁任务');
         await sendLine('$exit');

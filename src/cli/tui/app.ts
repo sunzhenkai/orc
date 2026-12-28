@@ -53,6 +53,11 @@ import {
 } from '../../app/issue-log-service.js';
 import type { MainRunnerEvent } from '../../app/main-session-runner.js';
 import { executeDecisionSlashCommand } from '../../app/decision-service.js';
+import {
+  formatWorkSessionRunningSummary,
+  inspectWorkSessionRunningState,
+  type WorkSessionRunningSnapshot,
+} from '../../app/archive-guard.js';
 import type { OrcApp } from '../../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -215,6 +220,7 @@ import {
   type SessionContextShorthandName,
 } from './commands.js';
 import { ApprovalCardComponent, type ApprovalOutcome } from './components/approval-card.js';
+import { ConfirmDialogComponent } from './components/confirm-dialog.js';
 import {
   BoardOverlayComponent,
   type BoardAction,
@@ -883,6 +889,7 @@ export class OrcTuiController {
   private ipcClosePromise: Promise<void> | undefined;
   private activeBoardOverlay: BoardOverlayComponent | undefined;
   private activeInboxOverlay: TaskInboxOverlayComponent | undefined;
+  private activeArchiveConfirmDialog: ConfirmDialogComponent | undefined;
 
   // Dirty-flag snapshot caches: prevents SQLite storms on 120ms spinner ticks & streaming deltas
   private sessionsDirty = true;
@@ -1123,6 +1130,14 @@ export class OrcTuiController {
 
   getInboxOverlay(): TaskInboxOverlayComponent | undefined {
     return this.activeInboxOverlay;
+  }
+
+  isArchiveConfirmOpen(): boolean {
+    return Boolean(this.activeArchiveConfirmDialog);
+  }
+
+  getArchiveConfirmDialog(): ConfirmDialogComponent | undefined {
+    return this.activeArchiveConfirmDialog;
   }
 
   getPendingApprovalCount(): number {
@@ -3820,17 +3835,9 @@ export class OrcTuiController {
         this.pauseSessionInUi(action.sessionCode);
         return;
       case 'archive_session':
-        if (this.busy) {
-          this.feed.addNotice(
-            'warn',
-            'Cannot archive session while a turn is running',
-            'Wait for completion or press Esc to cancel.',
-            { dedupKey: 'hint:busy-blocked', transient: true },
-          );
-          this.refreshUi();
-          return;
-        }
-        this.archiveSessionInUi(action.sessionCode);
+        this.requestArchiveSessionInUi(action.sessionCode, {
+          restoreSidebarFocusOnCancel: true,
+        });
         return;
       case 'digest_session':
         this.setSidebarFocused(false);
@@ -3974,6 +3981,7 @@ export class OrcTuiController {
     this.clearSelection();
     this.activeBoardOverlay = undefined;
     this.activeInboxOverlay = undefined;
+    this.activeArchiveConfirmDialog = undefined;
     if (this.activeOverlay) {
       this.activeOverlay.hide();
       this.activeOverlay = undefined;
@@ -4070,6 +4078,17 @@ export class OrcTuiController {
     );
     this.openOverlay(card, '76%');
     this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+  }
+
+  private restoreHiddenApprovalOverlayIfNeeded(): void {
+    if (!this.activeApprovalEntry || this.activeOverlay || this.closed) return;
+    const entry = this.activeApprovalEntry;
+    this.activeApprovalEntry = undefined;
+    const release = this.activeApprovalReleaseBlocked;
+    this.activeApprovalReleaseBlocked = undefined;
+    release?.();
+    this.approvalQueue.unshift(entry);
+    this.pumpApprovalQueue();
   }
 
   private cancelPendingApprovalsForWorkSession(workSessionId: string): void {
@@ -4863,14 +4882,7 @@ export class OrcTuiController {
     try {
       switch (cmdName) {
         case 'archive': {
-          const archived = this.archiveSessionInUi(target.code, rest || undefined);
-          this.refreshOrCloseInboxOverlay();
-          if (archived && this.activeInboxOverlay === overlay) {
-            overlay?.setFeedback({
-              level: 'ok',
-              message: t('tui.app.archivedTask', { code: archived.code, title: archived.title }),
-            });
-          }
+          this.requestArchiveSessionInInbox(target, rest || undefined, overlay);
           return;
         }
 
@@ -5109,14 +5121,7 @@ export class OrcTuiController {
           }
         }
         if (!target) return;
-        const archived = this.archiveSessionInUi(target.code, reason);
-        this.refreshOrCloseInboxOverlay();
-        if (archived && this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({
-            level: 'ok',
-            message: t('tui.app.archivedTask', { code: archived.code, title: archived.title }),
-          });
-        }
+        this.requestArchiveSessionInInbox(target, reason, overlay);
         return;
       }
 
@@ -5523,12 +5528,26 @@ export class OrcTuiController {
 
       case 'archive_session': {
         const overlay = this.activeInboxOverlay;
+        const target = this.app.store.getWorkSessionByRef(action.sessionCode);
+        if (!target) {
+          overlay?.setFeedback({
+            level: 'warn',
+            message: t('tui.app.taskNotFoundCode', { code: action.sessionCode }),
+          });
+          return;
+        }
+        this.requestArchiveSessionInInbox(target, action.reason, overlay);
+        return;
+      }
+
+      case 'confirm_archive_session': {
+        const overlay = this.activeInboxOverlay;
         const archived = this.archiveSessionInUi(action.sessionCode, action.reason);
         this.refreshOrCloseInboxOverlay();
         if (archived && this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
             level: 'ok',
-            message: `已归档 ${archived.code}: ${archived.title}`,
+            message: t('tui.app.archivedTask', { code: archived.code, title: archived.title }),
           });
         }
         return;
@@ -5681,7 +5700,9 @@ export class OrcTuiController {
         this.completeSessionInUi(handoff.sessionCode, options?.summaryOverride, { keepFocus: true });
         return;
       case 'archive':
-        this.archiveSessionInUi(handoff.sessionCode, options?.summaryOverride);
+        this.requestArchiveSessionInUi(handoff.sessionCode, {
+          ...(options?.summaryOverride ? { reason: options.summaryOverride } : {}),
+        });
         return;
       case 'resume':
         this.resumeSessionInUi(handoff.sessionCode, { keepFocus: true });
@@ -7397,6 +7418,132 @@ export class OrcTuiController {
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
     }
+  }
+
+  private inspectWorkSessionRunningInUi(ws: WorkSession): WorkSessionRunningSnapshot {
+    const isForegroundBusy = Boolean(this.busy && this.activeWorkSession?.id === ws.id);
+    const hasPendingApproval =
+      this.activeApprovalEntry?.workSessionId === ws.id ||
+      this.approvalQueue.some((e) => e.workSessionId === ws.id) ||
+      (isForegroundBusy && this.activeApprovalEntry !== undefined && !this.activeApprovalEntry.workSessionId);
+    return inspectWorkSessionRunningState(this.app, ws, {
+      isForegroundBusy,
+      waitingApproval: hasPendingApproval,
+      ...(isForegroundBusy && this.busyLabel ? { activeToolName: this.busyLabel } : {}),
+      ...(isForegroundBusy && this.busyStartedAt !== undefined ? { busyStartedAt: this.busyStartedAt } : {}),
+      ...(isForegroundBusy ? { queuedInputsCount: this.queuedInputs.length } : {}),
+    });
+  }
+
+  private requestArchiveSessionInInbox(
+    target: WorkSession,
+    reason: string | undefined,
+    overlay: TaskInboxOverlayComponent | undefined,
+  ): void {
+    if (target.archivedAt) {
+      const archived = this.archiveSessionInUi(target.code, reason);
+      this.refreshOrCloseInboxOverlay();
+      if (archived && this.activeInboxOverlay === overlay) {
+        overlay?.setFeedback({
+          level: 'ok',
+          message: t('tui.app.archivedTask', { code: archived.code, title: archived.title }),
+        });
+      }
+      return;
+    }
+    if (!overlay || this.activeInboxOverlay !== overlay) {
+      this.requestArchiveSessionInUi(target.code, { ...(reason ? { reason } : {}) });
+      return;
+    }
+    const running = this.inspectWorkSessionRunningInUi(target);
+    const runningDetail = running.isRunning ? formatWorkSessionRunningSummary(running) : undefined;
+    overlay.setPendingArchiveConfirm({
+      sessionCode: target.code,
+      sessionTitle: target.title,
+      ...(reason ? { reason } : {}),
+      isRunning: running.isRunning,
+      ...(runningDetail ? { runningDetail } : {}),
+    });
+  }
+
+  private requestArchiveSessionInUi(
+    sessionRef: string,
+    options?: { readonly reason?: string; readonly restoreSidebarFocusOnCancel?: boolean },
+  ): void {
+    let target: WorkSession;
+    try {
+      target = this.app.workSessions.getWorkSession(sessionRef);
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+      return;
+    }
+
+    if (target.archivedAt) {
+      this.archiveSessionInUi(target.code, options?.reason);
+      return;
+    }
+
+    const running = this.inspectWorkSessionRunningInUi(target);
+    const runningDetail = running.isRunning ? formatWorkSessionRunningSummary(running) : undefined;
+    const details: string[] = [
+      t('tui.archiveConfirm.sessionLine', { code: target.code, title: target.title }),
+      t('tui.archiveConfirm.statusLine', { status: target.status }),
+    ];
+    if (running.isRunning && runningDetail) {
+      details.push(t('tui.archiveConfirm.runningDetailLine', { detail: runningDetail }));
+    }
+    if (options?.reason?.trim()) {
+      details.push(t('tui.archiveConfirm.reasonLine', { reason: options.reason.trim() }));
+    }
+
+    const dialog = new ConfirmDialogComponent({
+      title: running.isRunning
+        ? t('tui.archiveConfirm.titleRunning')
+        : t('tui.archiveConfirm.title'),
+      subtitle: target.code,
+      danger: running.isRunning,
+      ...(running.isRunning
+        ? { warningBanner: t('tui.archiveConfirm.runningBanner', { code: target.code }) }
+        : {}),
+      details,
+      note: running.isRunning
+        ? t('tui.archiveConfirm.noteRunning')
+        : t('tui.archiveConfirm.noteIdle'),
+      confirmLabel: running.isRunning
+        ? t('tui.archiveConfirm.optConfirmRunning')
+        : t('tui.archiveConfirm.optConfirm'),
+      confirmDesc: running.isRunning
+        ? t('tui.archiveConfirm.optConfirmRunningDesc')
+        : t('tui.archiveConfirm.optConfirmDesc'),
+      cancelLabel: t('tui.archiveConfirm.optCancel'),
+      cancelDesc: running.isRunning
+        ? t('tui.archiveConfirm.optCancelRunningDesc')
+        : t('tui.archiveConfirm.optCancelDesc'),
+      onConfirm: () => {
+        this.closeOverlay();
+        this.archiveSessionInUi(target.code, options?.reason);
+        this.restoreHiddenApprovalOverlayIfNeeded();
+      },
+      onCancel: () => {
+        this.closeOverlay();
+        if (options?.restoreSidebarFocusOnCancel && this.showTaskSidebar) {
+          this.setSidebarFocused(true);
+        }
+        this.feed.addNotice('info', t('tui.app.archiveCancelled', { code: target.code }), undefined, {
+          dedupKey: `hint:archive-cancel:${target.code}`,
+          transient: true,
+        });
+        this.refreshUi();
+        this.restoreHiddenApprovalOverlayIfNeeded();
+      },
+      onChange: () => {
+        this.tui.requestRender();
+      },
+    });
+
+    this.openOverlay(dialog, '74%', { maxHeightPct: 60, minWidth: 50 });
+    this.activeArchiveConfirmDialog = dialog;
   }
 
   private archiveSessionInUi(sessionRef: string, reason?: string): WorkSession | undefined {
@@ -12586,11 +12733,11 @@ export class OrcTuiController {
             const arg = rest.slice(7).trim();
             if (!arg) {
               if (this.activeWorkSession) {
-                this.archiveSessionInUi(this.activeWorkSession.code);
+                this.requestArchiveSessionInUi(this.activeWorkSession.code);
               } else {
                 this.openWorkSessionQuickPicker({
                   title: `Archive WorkSession (${this.domain.slug})`,
-                  onSelect: (code) => this.archiveSessionInUi(code),
+                  onSelect: (code) => this.requestArchiveSessionInUi(code),
                 });
               }
               return;
@@ -12604,12 +12751,14 @@ export class OrcTuiController {
             const tail = sp >= 0 ? arg.slice(sp + 1).trim() : undefined;
             const exactTarget = this.app.store.getWorkSessionByRef(firstTok);
             if (exactTarget) {
-              this.archiveSessionInUi(exactTarget.code, tail || undefined);
+              this.requestArchiveSessionInUi(exactTarget.code, {
+                ...(tail ? { reason: tail } : {}),
+              });
               return;
             }
             this.resolveWorkSessionForTuiAction(arg, {
               pickerTitle: `Archive WorkSession (${this.domain.slug})`,
-              onResolved: (s) => this.archiveSessionInUi(s.code),
+              onResolved: (s) => this.requestArchiveSessionInUi(s.code),
             });
             return;
           } else if (rest === 'unarchive' || rest.startsWith('unarchive ')) {
@@ -13805,7 +13954,7 @@ export class OrcTuiController {
 
     switch (cmdName) {
       case 'archive': {
-        this.archiveSessionInUi(ws.code, rest || undefined);
+        this.requestArchiveSessionInUi(ws.code, { ...(rest ? { reason: rest } : {}) });
         return;
       }
 

@@ -32,6 +32,10 @@ import {
 import {
   formatSessionWorktreeLine,
 } from '../app/worktree-service.js';
+import {
+  formatWorkSessionRunningSummary,
+  inspectWorkSessionRunningState,
+} from '../app/archive-guard.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -2211,12 +2215,53 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Archive a work session (stops running work, preserves history, moves out of active list)')
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('-r, --reason <text>', 'Archive reason')
+    .option('-y, --yes', 'Confirm archiving without interactive prompt')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
         const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
         });
+        if (!resolved.archivedAt && !opts.yes) {
+          const running = inspectWorkSessionRunningState(app, resolved, {
+            includePersistedLease: true,
+          });
+          const summary = running.isRunning ? formatWorkSessionRunningSummary(running) : '';
+          const detail = summary ? ` (${summary})` : '';
+          if (process.stdin.isTTY && process.stdout.isTTY && !opts.json) {
+            const rl = readline.createInterface({
+              input: process.stdin,
+              output: process.stdout,
+              terminal: true,
+            });
+            try {
+              if (running.isRunning) {
+                process.stdout.write(
+                  `${fmt.red(fmt.bold(t('cli.archive.runningWarning', { code: resolved.code, title: resolved.title, detail })))}\n`,
+                );
+              }
+              const prompt = running.isRunning
+                ? fmt.red(t('cli.archive.confirmRunningPrompt', { code: resolved.code }))
+                : fmt.yellow(
+                    t('cli.archive.confirmPrompt', {
+                      code: resolved.code,
+                      title: resolved.title,
+                    }),
+                  );
+              const answer = (await rl.question(prompt)).trim().toLowerCase();
+              if (answer !== 'y' && answer !== 'yes') {
+                process.stdout.write(`${fmt.dim(t('cli.archive.cancelled'))}\n`);
+                return;
+              }
+            } finally {
+              rl.close();
+            }
+          } else if (running.isRunning) {
+            throw new Error(
+              t('cli.archive.runningRequiresYes', { code: resolved.code, detail }),
+            );
+          }
+        }
         const archived = app.workSessionRunner.archiveSession(
           resolved.id,
           opts.reason ? { reason: String(opts.reason) } : undefined,
