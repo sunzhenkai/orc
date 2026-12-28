@@ -226,6 +226,7 @@ export {
   type WorkSessionSearchMatch,
 } from './work-session-search.js';
 export {
+  buildDynamicEffortOptions,
   DEFAULT_AGENT_PRESETS_CONFIG,
   doesBindingMatchPreset,
   findMatchingAgentPreset,
@@ -245,6 +246,8 @@ export {
   type ActiveAgentStateForPresetMatch,
   type AgentPreset,
   type AgentPresetsConfig,
+  type DynamicEffortChoice,
+  type ReasoningEffortOption,
 } from './agent-presets.js';
 export {
   DEFAULT_KNOWLEDGE_REGISTRY_CONFIG,
@@ -349,16 +352,19 @@ export function parsePermissionModeStrict(raw: string): PermissionMode {
   return normalized;
 }
 
-export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
+export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type MainReasoningEffort = ReasoningEffort | 'inherit';
 
 export function isMainReasoningEffort(value: unknown): value is MainReasoningEffort {
   return (
     value === 'inherit' ||
     value === 'off' ||
+    value === 'minimal' ||
     value === 'low' ||
     value === 'medium' ||
-    value === 'high'
+    value === 'high' ||
+    value === 'xhigh' ||
+    value === 'max'
   );
 }
 
@@ -366,7 +372,7 @@ export function parseMainReasoningEffortStrict(raw: string): MainReasoningEffort
   const cleaned = raw.trim().toLowerCase();
   if (!isMainReasoningEffort(cleaned)) {
     throw new Error(
-      `Invalid main reasoning effort '${raw}'. Expected one of: off, low, medium, high, inherit.`,
+      `Invalid main reasoning effort '${raw}'. Expected one of: off, minimal, low, medium, high, xhigh, max, inherit.`,
     );
   }
   return cleaned;
@@ -391,6 +397,7 @@ export interface ModelMetadataSummary {
   readonly contextWindow?: number;
   readonly outputLimit?: number;
   readonly reasoning?: boolean;
+  readonly reasoningEfforts?: readonly string[];
 }
 
 export const MAIN_OFFLOAD_STEP_MIN = 1;

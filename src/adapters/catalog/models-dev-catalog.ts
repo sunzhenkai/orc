@@ -15,6 +15,8 @@ export interface CatalogModelEntry {
   readonly contextWindow?: number;
   readonly outputLimit?: number;
   readonly reasoning: boolean;
+  /** Optional model-advertised reasoning effort levels (e.g. ['low','medium','high','xhigh','max']). */
+  readonly reasoningEfforts?: readonly string[];
   readonly inputModalities: readonly string[];
   readonly costInput?: number;
   readonly costOutput?: number;
@@ -215,6 +217,28 @@ function resolveDefaultBaseUrl(id: string, kind: ProviderKind, raw: RawModelsDev
   return '';
 }
 
+function extractReasoningEfforts(
+  options?: Array<{ type?: string; values?: string[]; default?: string }>,
+): readonly string[] | undefined {
+  if (!Array.isArray(options) || options.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const opt of options) {
+    if (!opt || typeof opt !== 'object') continue;
+    if (opt.type && opt.type.toLowerCase() !== 'effort') continue;
+    if (!Array.isArray(opt.values)) continue;
+    for (const raw of opt.values) {
+      if (typeof raw !== 'string') continue;
+      const cleaned = raw.trim().toLowerCase();
+      const mapped = cleaned === 'none' ? 'off' : cleaned;
+      if (!mapped || seen.has(mapped)) continue;
+      seen.add(mapped);
+      out.push(mapped);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function normalizeProvider(id: string, raw: RawModelsDevProvider): CatalogProviderEntry | undefined {
   const rawModels = raw.models;
   if (!rawModels || typeof rawModels !== 'object') return undefined;
@@ -227,6 +251,7 @@ function normalizeProvider(id: string, raw: RawModelsDevProvider): CatalogProvid
     const hasReasoning = Boolean(
       m.reasoning || (Array.isArray(m.reasoning_options) && m.reasoning_options.length > 0),
     );
+    const reasoningEfforts = extractReasoningEfforts(m.reasoning_options);
     const ctx = typeof m.limit?.context === 'number' && m.limit.context > 0 ? m.limit.context : undefined;
     const out = typeof m.limit?.output === 'number' && m.limit.output > 0 ? m.limit.output : undefined;
     const costIn = typeof m.cost?.input === 'number' ? m.cost.input : undefined;
@@ -237,6 +262,7 @@ function normalizeProvider(id: string, raw: RawModelsDevProvider): CatalogProvid
       ...(ctx !== undefined ? { contextWindow: ctx } : {}),
       ...(out !== undefined ? { outputLimit: out } : {}),
       reasoning: hasReasoning,
+      ...(reasoningEfforts ? { reasoningEfforts } : {}),
       inputModalities: Array.isArray(m.modalities?.input) ? m.modalities.input : ['text'],
       ...(costIn !== undefined ? { costInput: costIn } : {}),
       ...(costOut !== undefined ? { costOutput: costOut } : {}),

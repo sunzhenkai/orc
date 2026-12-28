@@ -341,7 +341,13 @@ function sanitizeBinding(raw: unknown): AgentBinding | undefined {
     perm === 'readonly' || perm === 'ask' || perm === 'auto' ? perm : undefined;
   const effort = raw['reasoningEffort'];
   const reasoningEffort: ReasoningEffort | undefined =
-    effort === 'off' || effort === 'low' || effort === 'medium' || effort === 'high'
+    effort === 'off' ||
+    effort === 'minimal' ||
+    effort === 'low' ||
+    effort === 'medium' ||
+    effort === 'high' ||
+    effort === 'xhigh' ||
+    effort === 'max'
       ? effort
       : undefined;
 

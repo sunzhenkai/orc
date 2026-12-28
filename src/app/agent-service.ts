@@ -372,6 +372,7 @@ export class AgentService {
       ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
       ...(entry.outputLimit !== undefined ? { outputLimit: entry.outputLimit } : {}),
       reasoning: entry.reasoning,
+      ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
     };
   }
 
@@ -726,24 +727,32 @@ export class AgentService {
     // Fast authoritative path (< 2ms): use agent's own local config/cache unless live probe forced
     if (!options?.forceLiveProbe) {
       const cached = this.acpModelCache.get(acpAgentId);
+      const cachedAsLive = cached
+        ? {
+            ...(cached.currentModelId ? { currentModelId: cached.currentModelId } : {}),
+            availableModels: cached.availableModels,
+            source: 'config_option' as const,
+            ...(cached.configId ? { configId: cached.configId } : {}),
+            ...(cached.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
+            ...(cached.modelThoughtLevels ? { modelThoughtLevels: cached.modelThoughtLevels } : {}),
+          }
+        : undefined;
       if (local && local.availableModels.length > 0) {
-        if (local.isCompleteCatalog || !cached || cached.availableModels.length === 0) {
-          return local;
+        if (local.isCompleteCatalog || !cachedAsLive || cachedAsLive.availableModels.length === 0) {
+          return cachedAsLive
+            ? {
+                ...local,
+                ...(cachedAsLive.thoughtLevel ? { thoughtLevel: cachedAsLive.thoughtLevel } : {}),
+                ...(cachedAsLive.modelThoughtLevels
+                  ? { modelThoughtLevels: cachedAsLive.modelThoughtLevels }
+                  : {}),
+              }
+            : local;
         }
-        return mergeLocalAndLiveAcpModels(local, {
-          ...(cached.currentModelId ? { currentModelId: cached.currentModelId } : {}),
-          availableModels: cached.availableModels,
-          source: 'config_option',
-          ...(cached.configId ? { configId: cached.configId } : {}),
-        });
+        return mergeLocalAndLiveAcpModels(local, cachedAsLive);
       }
-      if (cached && (cached.availableModels.length > 0 || cached.currentModelId)) {
-        return local ? mergeLocalAndLiveAcpModels(local, {
-          ...(cached.currentModelId ? { currentModelId: cached.currentModelId } : {}),
-          availableModels: cached.availableModels,
-          source: 'config_option',
-          ...(cached.configId ? { configId: cached.configId } : {}),
-        }) : cached;
+      if (cached && cachedAsLive && (cached.availableModels.length > 0 || cached.currentModelId)) {
+        return local ? mergeLocalAndLiveAcpModels(local, cachedAsLive) : cached;
       }
     }
 

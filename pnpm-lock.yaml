@@ -302,23 +302,23 @@ packages:
         optional: true
 
   '@harnix/acp@file:vendor/harnix/harnix-acp.tgz':
-    resolution: {integrity: sha512-DYAj/ReU2D1fKW6SdlxJ21GRzmZDqhxhBOccouauK4scYuFlZYYkAhnGXy3/njAkEgZrl9qE8eLST4Wibo8lyw==, tarball: file:vendor/harnix/harnix-acp.tgz}
+    resolution: {integrity: sha512-bvCjoIOsVuNWp9hJT27soTyeB/Yhk8FPJmAJpuf11XDnAq6PtFjlEaUL8gA05lTNgHqJ5Ur2yP0RWZ8DysqeVw==, tarball: file:vendor/harnix/harnix-acp.tgz}
     version: 0.1.0
 
   '@harnix/core@file:vendor/harnix/harnix-core.tgz':
-    resolution: {integrity: sha512-4YsAVQHkgzb5tbdm+TDTctzOzQgU88gCkczxia7K3SwD/pSS24RgFwiQo5swEsO0r9EXAqDxWL0xykjELPShmw==, tarball: file:vendor/harnix/harnix-core.tgz}
+    resolution: {integrity: sha512-uzBPcDp2akxHT6UrWMOpsuniiQ2kI2kILGnhh0H4YaTp75cf5KL2ATB9hchRdoWNhseI39xiFUNd8POIsJwOYw==, tarball: file:vendor/harnix/harnix-core.tgz}
     version: 0.1.0
 
   '@harnix/native@file:vendor/harnix/harnix-native.tgz':
-    resolution: {integrity: sha512-s68xMhz2Q7Cr+NKCJb4M+r+EwZUvRl7bV6sNO9Cx5ilJWko2bkRNilOUZ3B1ENLmNU3NyZ2tZ17wt0g//zfXtQ==, tarball: file:vendor/harnix/harnix-native.tgz}
+    resolution: {integrity: sha512-2Iky1lbUJIYQmpQrd5rUo3wj6t9mNmtmG7UifPDZ5y4T1Md77dBH2D+N9oqw1IEwnWb5b28QnfZEaaKyo2iu/g==, tarball: file:vendor/harnix/harnix-native.tgz}
     version: 0.1.0
 
   '@harnix/pi@file:vendor/harnix/harnix-pi.tgz':
-    resolution: {integrity: sha512-6bWaTdTV3YGaNYTXQzKxgZSQy65WCvM8WebUakIxYq0SKcZc08FQhDo5lu3wvyiPOCEwDd6kaCWhpsHVi3Mxlg==, tarball: file:vendor/harnix/harnix-pi.tgz}
+    resolution: {integrity: sha512-zLFy3fxry2m4WJuZWYILd8lsP+/K0StmYX+G9Y4EIfw6RlDNmNa6aVqCFsl88H2+qVgoFKA/e+hRrj73NOARaw==, tarball: file:vendor/harnix/harnix-pi.tgz}
     version: 0.1.0
 
   '@harnix/tools-web@file:vendor/harnix/harnix-tools-web.tgz':
-    resolution: {integrity: sha512-2zMufH75xLInf3k4MLN4Mew/vcAwFsn6gOOqMiDBSC4/rd7P8HaCRfpcBDu1QzmWumuA17a8q4/e9COnnkq6bg==, tarball: file:vendor/harnix/harnix-tools-web.tgz}
+    resolution: {integrity: sha512-Gr2wbi4oK0VExTR/trXvLaQP8xYKgjS9Jb0IS8AuK7AOv6ZkraWLE1SvAdEfYmvX/PeTu37/nh15ZWJ7hkNlPw==, tarball: file:vendor/harnix/harnix-tools-web.tgz}
     version: 0.1.0
 
   '@jridgewell/sourcemap-codec@1.6.0':
@@ -764,7 +764,7 @@ packages:
     engines: {node: '>=14'}
 
   harnix@file:vendor/harnix/harnix.tgz:
-    resolution: {integrity: sha512-R5P7N0sZumzYyZA3Xeqi2GMP7yT8Qh6gzzwAVRJvMXz+QO1uvKw/5W8YgWTj+5rSy/IH9/EoD+MDficDrRIN9w==, tarball: file:vendor/harnix/harnix.tgz}
+    resolution: {integrity: sha512-9r7FUnRZx7Z/z/p7Jx6eq/p76i8pYukIwuG/yU8D+MSUv7ye6EbLz3y7urA/vUANHqavAsa2UY2E9jxNgtXtlA==, tarball: file:vendor/harnix/harnix.tgz}
     version: 0.1.0
 
   http-proxy-agent@7.0.2:

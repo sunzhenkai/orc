@@ -435,7 +435,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               decision: {
                 type: 'object',
                 description:
-                  'Configure Decision engine: { enabled?, mode?: "auto"|"dedicated"|"inherit", agentSpec?: string|null ("inherit"|"auto"|<preset|harness:id[@model]>), reasoningEffort?: "off"|"low"|"medium"|"high", timeoutMs?: number, minConfidence?: "low"|"medium"|"high", auditEnabled?: boolean, scenarios?: { main_route?, main_offload?, handoff_distill?, task_health?, danger_guard?, session_title? } }',
+                  'Configure Decision engine: { enabled?, mode?: "auto"|"dedicated"|"inherit", agentSpec?: string|null ("inherit"|"auto"|<preset|harness:id[@model]>), reasoningEffort?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max", timeoutMs?: number, minConfidence?: "low"|"medium"|"high", auditEnabled?: boolean, scenarios?: { main_route?, main_offload?, handoff_distill?, task_health?, danger_guard?, session_title? } }',
               },
               knowledge: {
                 type: 'object',

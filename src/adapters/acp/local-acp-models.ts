@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AcpModelOption, AcpSessionModelsState } from 'harnix';
+import type {
+  AcpModelOption,
+  AcpSessionModelsState,
+  AcpSessionThoughtLevelState,
+} from 'harnix';
 import { resolveOrcHome } from '../secrets/secret-store.js';
 
 export type ResolvedAcpModelSource =
@@ -21,6 +25,10 @@ export interface ResolvedAcpModelsState {
   readonly cachedAt?: string;
   /** True when local config holds a full catalog (codex/opencode/kimi) rather than only defaults/preferences. */
   readonly isCompleteCatalog?: boolean;
+  /** Live or cached ACP thought_level configOption (e.g. antigravity low/medium/high/xhigh). */
+  readonly thoughtLevel?: AcpSessionThoughtLevelState;
+  /** Optional per-model supported thought levels inferred from ACP legacy model variants & configOptions. */
+  readonly modelThoughtLevels?: Readonly<Record<string, readonly string[]>>;
 }
 
 const ACP_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -464,6 +472,8 @@ export class AcpModelDiskCache {
       availableModels: entry.state.availableModels,
       source: 'disk_cache',
       ...(entry.state.configId ? { configId: entry.state.configId } : {}),
+      ...(entry.state.thoughtLevel ? { thoughtLevel: entry.state.thoughtLevel } : {}),
+      ...(entry.state.modelThoughtLevels ? { modelThoughtLevels: entry.state.modelThoughtLevels } : {}),
       cachedAt: entry.fetchedAt,
       detail: '~/.orc/cache/acp-models.json',
     };
@@ -497,6 +507,8 @@ export function mergeLocalAndLiveAcpModels(
       availableModels: live.availableModels,
       source: live.source,
       ...(live.configId ? { configId: live.configId } : {}),
+      ...(live.thoughtLevel ? { thoughtLevel: live.thoughtLevel } : {}),
+      ...(live.modelThoughtLevels ? { modelThoughtLevels: live.modelThoughtLevels } : {}),
     };
   }
 
@@ -506,11 +518,15 @@ export function mergeLocalAndLiveAcpModels(
   for (const m of live.availableModels) pushUnique(seen, merged, m);
 
   const currentModelId = local.currentModelId ?? live.currentModelId;
+  const thoughtLevel = live.thoughtLevel ?? local.thoughtLevel;
+  const modelThoughtLevels = live.modelThoughtLevels ?? local.modelThoughtLevels;
   return {
     ...(currentModelId ? { currentModelId } : {}),
     availableModels: merged,
     source: local.source,
     ...(local.detail ? { detail: `${local.detail} + live ACP` } : {}),
     ...(live.configId ? { configId: live.configId } : {}),
+    ...(thoughtLevel ? { thoughtLevel } : {}),
+    ...(modelThoughtLevels ? { modelThoughtLevels } : {}),
   };
 }

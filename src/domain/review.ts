@@ -1051,10 +1051,20 @@ function requireNextToken(tokens: readonly string[], idx: number, flag: string):
 
 function parseEffortLoose(raw: string): ReasoningEffort {
   const cleaned = raw.trim().toLowerCase();
-  if (cleaned === 'off' || cleaned === 'low' || cleaned === 'medium' || cleaned === 'high') {
+  if (
+    cleaned === 'off' ||
+    cleaned === 'minimal' ||
+    cleaned === 'low' ||
+    cleaned === 'medium' ||
+    cleaned === 'high' ||
+    cleaned === 'xhigh' ||
+    cleaned === 'max'
+  ) {
     return cleaned;
   }
-  throw new Error(`Invalid reasoning effort '${raw}'. Expected: off, low, medium, high.`);
+  throw new Error(
+    `Invalid reasoning effort '${raw}'. Expected: off, minimal, low, medium, high, xhigh, max.`,
+  );
 }
 
 export function parseReviewCommandArgs(raw: string): ParsedReviewCommand {

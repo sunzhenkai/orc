@@ -1298,7 +1298,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         if (config.presets.length === 0) {
           process.stdout.write(
-            `${fmt.dim('(No presets configured — add one via `orc preset add <id> <spec> --effort <off|low|medium|high>`)')}\n`,
+            `${fmt.dim('(No presets configured — add one via `orc preset add <id> <spec> --effort <off|minimal|low|medium|high|xhigh|max>`)')}\n`,
           );
           return;
         }
@@ -1321,7 +1321,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('add <id> <spec>')
     .description('Add or update an agent+model+effort preset (`<native|pi|acp>:<id>[@model]`)')
     .option('-m, --model <model>', 'Model id override')
-    .option('-e, --effort <level>', 'Reasoning effort: off | low | medium | high', 'medium')
+    .option('-e, --effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max', 'medium')
     .option('--label <text>', 'Optional display label')
     .option('--desc <text>', 'Optional description')
     .option('-d, --domain <slug>', 'Domain context for validation')
@@ -1458,7 +1458,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   mainCmd
     .command('think <level>')
-    .description('Set Main session reasoning effort (off | low | medium | high | inherit)')
+    .description('Set Main session reasoning effort (off | minimal | low | medium | high | xhigh | max | inherit)')
     .option('--json', 'Output JSON')
     .action(async (level: string, opts) => {
       await withApp(async (app) => {
@@ -1593,7 +1593,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   decisionCmd
     .command('think <level>')
-    .description('Set Decision reasoning effort (off | low | medium | high)')
+    .description('Set Decision reasoning effort (off | minimal | low | medium | high | xhigh | max)')
     .option('--json', 'Output JSON')
     .action(async (level: string, opts) => {
       await withApp(async (app) => {
@@ -2828,7 +2828,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Bind a preset, agent + model, or specialist role (`role:<id>`) to a task (or "inherit" to reset)')
     .option('-m, --model <model>', 'Model id override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
-    .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
+    .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, taskKey: string, agentSpec: string, opts) => {
       await withApp(async (app) => {
@@ -3082,7 +3082,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Bind a role to a saved preset (`<preset>` / `preset:<id>`), `<native|pi|acp>:<id>[@model]`, or `inherit`')
     .option('-m, --model <model>', 'Model id override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
-    .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
+    .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
     .option('--prompt <text>', 'Optional custom role guidance')
     .option('-d, --domain <slug>', 'Domain context for validation')
     .option('--json', 'Output JSON')
@@ -3142,7 +3142,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--cwd <dir>', 'Working directory override')
     .option('-p, --permission <mode>', 'Caller permission mode override: readonly | ask | auto')
-    .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
+    .option('--effort <level>', 'Reasoning effort override: off | minimal | low | medium | high | xhigh | max')
     .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--thinking', 'Stream thinking tokens')
     .option('--json', 'Output structured JSON')
@@ -3231,7 +3231,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('master <spec>')
     .description('Set Council synthesis Master binding (preset, `<native|pi|acp>:<id>[@model]`, or `inherit`)')
     .option('-m, --model <model>', 'Model override')
-    .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
+    .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
     .option('-d, --domain <slug>', 'Domain context')
     .option('--json', 'Output JSON')
     .action(async (spec: string, opts) => {
@@ -3260,7 +3260,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('add-seat <name> <spec>')
     .description('Add or update a councillor seat (preset or `<native|pi|acp>:<id>[@model]`)')
     .option('-m, --model <model>', 'Model override')
-    .option('--effort <level>', 'Reasoning effort: off | low | medium | high')
+    .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
     .option('--focus <text>', 'Optional councillor focus perspective')
     .option('--preset <name>', 'Target preset name (defaults to active preset)')
     .option('-d, --domain <slug>', 'Domain context')
@@ -3363,7 +3363,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--preset <name>', 'Council preset name')
     .option('--seats <specs>', 'Comma-separated inline seat specs (e.g. native:openai@gpt-5,acp:opencode)')
     .option('--master <spec>', 'Override Council Master binding')
-    .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
+    .option('--effort <level>', 'Reasoning effort override: off | minimal | low | medium | high | xhigh | max')
     .option('--output-mode <mode>', 'Reply output mode: standard | minimal')
     .option('--thinking', 'Stream master thinking tokens')
     .option('--json', 'Output structured JSON including per-seat responses and master synthesis')
@@ -3443,7 +3443,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-e, --engine <engine>', 'Review engine: builtin | acp')
     .option('-a, --agent <spec>', 'Override reviewer binding (<preset|native:id|pi:id|acp:id[@model]|role:id>)')
     .option('-m, --model <model>', 'Override model id')
-    .option('--effort <level>', 'Reasoning effort override: off | low | medium | high')
+    .option('--effort <level>', 'Reasoning effort override: off | minimal | low | medium | high | xhigh | max')
     .option('-u, --uncommitted', 'Review uncommitted working tree changes (including untracked)')
     .option('--branch', 'Review commits ahead of default branch')
     .option('--default-branch', 'Alias for --branch')

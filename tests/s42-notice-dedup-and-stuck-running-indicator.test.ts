@@ -324,7 +324,7 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
           afterHints.match(/No agent\+model\+effort presets configured yet\./gu) ?? [],
         ).toHaveLength(1);
         expect(
-          afterHints.match(/Usage: \$think \[off \| low \| medium \| high\]/gu) ?? [],
+          afterHints.match(/Usage: \$think \[off \| minimal \| low \| medium \| high \| xhigh \| max\]/gu) ?? [],
         ).toHaveLength(1);
       } finally {
         ctrl.stop();

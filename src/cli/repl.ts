@@ -700,7 +700,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  $review [uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]',
         '  @explorer / @oracle / @reviewer / @designer / @fixer <q>  Invoke a bound specialist role directly',
-        '  $think [off|low|medium|high]                  Set or cycle reasoning effort',
+        '  $think [off|minimal|low|medium|high|xhigh|max] Set or cycle reasoning effort',
         '  $permission [readonly|ask|auto|guard [on|off]] Switch tool permission mode or danger guard (default: on)',
         t('repl.help.outputLine'),
         t('repl.help.langLine'),
@@ -1151,7 +1151,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               if (sub === 'think') {
                 if (!arg || !isMainReasoningEffort(arg.toLowerCase())) {
                   process.stdout.write(
-                    `${fmt.yellow('Usage: $main think <off|low|medium|high|inherit>')}\n\n`,
+                    `${fmt.yellow('Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit>')}\n\n`,
                   );
                   continue;
                 }
@@ -1194,7 +1194,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 continue;
               }
               process.stdout.write(
-                `${fmt.yellow('Usage: $main [show | think <off|low|medium|high|inherit> | style <sage|orchestrator> | agent <spec|inherit>]')}\n\n`,
+                `${fmt.yellow('Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>]')}\n\n`,
               );
               continue;
             }

@@ -518,7 +518,7 @@ export function extractCommandArgumentContext(
  */
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Layer 1 Main & Boards
-  { name: 'main', group: 'Mode', argumentHint: '[show|think <off|low|medium|high|inherit>|style <sage|orchestrator>|agent <spec|inherit>]', description: 'Inspect or configure single-active Main session (think / default session style / dedicated agent)' },
+  { name: 'main', group: 'Mode', argumentHint: '[show|think <off|minimal|low|medium|high|xhigh|max|inherit>|style <sage|orchestrator>|agent <spec|inherit>]', description: 'Inspect or configure single-active Main session (think / default session style / dedicated agent)' },
   { name: 'board', group: 'Mode', argumentHint: '[sessions|tasks|archive]', description: 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)' },
   { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus|search|clear]', description: 'Show, hide, focus, or search the right Sessions Sidebar (Ctrl+T / Ctrl+R / /)' },
 
@@ -544,7 +544,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'wrap', group: 'Task', argumentHint: '[check|memory|better|config|quick <on|off>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run optional 2-round post-completion workflows (check / memory / better) or configure done shortcuts' },
   { name: 'kb', group: 'Workspace', argumentHint: '[list|add <id> --kind llmwiki|local-markdown ...|remove|enable|disable|default|probe|spaces|search <q>]', description: 'Manage external/local knowledge bases (LLMWiki, local Markdown, etc.) with domain isolation' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
-  { name: 'think', group: 'Agent', argumentHint: '[off|low|medium|high]', description: 'Set or cycle reasoning effort' },
+  { name: 'think', group: 'Agent', argumentHint: '[off|minimal|low|medium|high|xhigh|max]', description: 'Set or cycle reasoning effort' },
   { name: 'permission', group: 'Agent', argumentHint: '[readonly|ask|auto|guard [on|off]]', description: 'Switch tool execution permission mode or dangerous-action guard' },
   { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
   { name: 'lang', group: 'System', argumentHint: '[auto|zh|en|toggle]', description: 'Switch UI language: auto, zh-CN (zh), or en-US (en)' },
@@ -1142,8 +1142,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'show', label: 'show', description: 'Show single-active Main configuration', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
         { value: 'think low', label: 'think low', description: 'Fast minimal reasoning for Main (default)' },
         { value: 'think off', label: 'think off', description: 'Disable extended reasoning in Main' },
+        { value: 'think minimal', label: 'think minimal', description: 'Minimal reasoning overhead in Main' },
         { value: 'think medium', label: 'think medium', description: 'Balanced reasoning in Main' },
         { value: 'think high', label: 'think high', description: 'Deep reasoning in Main' },
+        { value: 'think xhigh', label: 'think xhigh', description: 'Extra-high reasoning in Main' },
+        { value: 'think max', label: 'think max', description: 'Maximum reasoning in Main' },
         { value: 'think inherit', label: 'think inherit', description: 'Inherit domain reasoning effort in Main' },
         { value: 'style sage', label: 'style sage', description: t('cmd.arg.switchSage') },
         { value: 'style orchestrator', label: 'style orchestrator', description: t('cmd.arg.switchOrchestrator') },
@@ -1175,9 +1178,12 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     if (cmdName === 'think') {
       return filterItems([
         { value: 'off', label: 'off', description: t('cmd.arg.thinkOff') },
+        { value: 'minimal', label: 'minimal', description: t('cmd.arg.thinkMinimal') },
         { value: 'low', label: 'low', description: t('cmd.arg.thinkLow') },
         { value: 'medium', label: 'medium', description: t('cmd.arg.thinkMedium') },
         { value: 'high', label: 'high', description: t('cmd.arg.thinkHigh') },
+        { value: 'xhigh', label: 'xhigh', description: t('cmd.arg.thinkXhigh') },
+        { value: 'max', label: 'max', description: t('cmd.arg.thinkMax') },
       ]);
     }
     if (cmdName === 'permission' || cmdName === 'perm') {
@@ -1250,7 +1256,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'off', label: 'off', description: 'Disable Decision LLM calls (fast-path & heuristic only)' },
         { value: 'agent inherit', label: 'agent inherit', description: 'Inherit domain/session default agent for decisions' },
         { value: 'agent auto', label: 'agent auto', description: 'Auto-select active fast LLM provider or inherit default agent' },
-        { value: 'think low', label: 'think low', description: 'Set Decision reasoning effort (off|low|medium|high)' },
+        { value: 'think low', label: 'think low', description: 'Set Decision reasoning effort (off|minimal|low|medium|high|xhigh|max)' },
         { value: 'confidence medium', label: 'confidence medium', description: 'Set minimum confidence threshold (low|medium|high)' },
         { value: 'scenario main_route', label: 'scenario main_route', description: 'Toggle Main pre-turn routing (on|off)' },
         { value: 'scenario main_offload', label: 'scenario main_offload', description: 'Toggle Main offload classification (on|off)' },

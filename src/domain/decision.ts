@@ -193,7 +193,13 @@ function normalizeBindingObject(raw: unknown): AgentBinding | undefined {
     typeof rec['model'] === 'string' && rec['model'].trim() ? rec['model'].trim() : undefined;
   const effortRaw = rec['reasoningEffort'];
   const reasoningEffort: ReasoningEffort | undefined =
-    effortRaw === 'off' || effortRaw === 'low' || effortRaw === 'medium' || effortRaw === 'high'
+    effortRaw === 'off' ||
+    effortRaw === 'minimal' ||
+    effortRaw === 'low' ||
+    effortRaw === 'medium' ||
+    effortRaw === 'high' ||
+    effortRaw === 'xhigh' ||
+    effortRaw === 'max'
       ? effortRaw
       : undefined;
   return {
@@ -218,7 +224,13 @@ export function normalizeDecisionConfig(raw: unknown): DecisionConfig {
   const mode: DecisionMode = rawMode === 'dedicated' && !binding ? 'auto' : rawMode;
   const effortRaw = obj['reasoningEffort'];
   const reasoningEffort: ReasoningEffort =
-    effortRaw === 'off' || effortRaw === 'low' || effortRaw === 'medium' || effortRaw === 'high'
+    effortRaw === 'off' ||
+    effortRaw === 'minimal' ||
+    effortRaw === 'low' ||
+    effortRaw === 'medium' ||
+    effortRaw === 'high' ||
+    effortRaw === 'xhigh' ||
+    effortRaw === 'max'
       ? effortRaw
       : DEFAULT_DECISION_CONFIG.reasoningEffort;
 

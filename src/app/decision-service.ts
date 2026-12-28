@@ -2039,7 +2039,7 @@ export interface DecisionSlashCommandResult {
 }
 
 export const DECISION_SLASH_USAGE =
-  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|low|medium|high> | timeout <ms> | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard|session_title> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard|session_title> <input>]';
+  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|minimal|low|medium|high|xhigh|max> | timeout <ms> | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard|session_title> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard|session_title> <input>]';
 
 /**
  * Unified `$decision` slash-command handler shared by TUI and Plain REPL.
@@ -2103,8 +2103,16 @@ export async function executeDecisionSlashCommand(
 
   if (sub === 'think' || sub === 'effort') {
     const cleaned = arg.toLowerCase();
-    if (cleaned !== 'off' && cleaned !== 'low' && cleaned !== 'medium' && cleaned !== 'high') {
-      return { ok: false, title: 'Usage: $decision think <off|low|medium|high>' };
+    if (
+      cleaned !== 'off' &&
+      cleaned !== 'minimal' &&
+      cleaned !== 'low' &&
+      cleaned !== 'medium' &&
+      cleaned !== 'high' &&
+      cleaned !== 'xhigh' &&
+      cleaned !== 'max'
+    ) {
+      return { ok: false, title: 'Usage: $decision think <off|minimal|low|medium|high|xhigh|max>' };
     }
     decisions.updateConfig({ reasoningEffort: cleaned });
     return { ok: true, title: `Decision reasoning effort → ${cleaned}`, mutated: true };

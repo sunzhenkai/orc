@@ -1,18 +1,83 @@
 import type { HarnessKind } from 'harnix';
 import type { AgentBinding, PermissionMode, ReasoningEffort } from './types.js';
 
-export const REASONING_EFFORTS = ['off', 'low', 'medium', 'high'] as const;
+export const REASONING_EFFORTS = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
 
-export const REASONING_EFFORT_OPTIONS: readonly {
+export interface ReasoningEffortOption {
   readonly value: ReasoningEffort;
   readonly label: string;
   readonly description: string;
-}[] = [
+}
+
+export const REASONING_EFFORT_OPTIONS: readonly ReasoningEffortOption[] = [
   { value: 'off', label: 'off', description: 'Disable extended reasoning' },
+  { value: 'minimal', label: 'minimal', description: 'Minimal reasoning overhead' },
   { value: 'low', label: 'low', description: 'Fast minimal reasoning' },
   { value: 'medium', label: 'medium', description: 'Balanced reasoning' },
   { value: 'high', label: 'high', description: 'Deep reasoning effort' },
+  { value: 'xhigh', label: 'xhigh', description: 'Extra-high reasoning effort' },
+  { value: 'max', label: 'max', description: 'Maximum reasoning effort' },
 ];
+
+export interface DynamicEffortChoice {
+  readonly value: string;
+  readonly label: string;
+  readonly description: string;
+}
+
+/**
+ * Builds effort picker choices from model/ACP-advertised options when available,
+ * falling back to the full standard 7-level list when no dynamic metadata exists.
+ * Always keeps `off` available and preserves any future agent-advertised level (e.g. `max`, `ultra`).
+ */
+export function buildDynamicEffortOptions(
+  advertised?: readonly {
+    readonly value: string;
+    readonly name?: string;
+    readonly description?: string;
+  }[],
+): readonly DynamicEffortChoice[] {
+  if (!advertised || advertised.length === 0) {
+    return REASONING_EFFORT_OPTIONS;
+  }
+
+  const byStd = new Map<string, ReasoningEffortOption>(
+    REASONING_EFFORT_OPTIONS.map((o) => [o.value, o]),
+  );
+  const out: DynamicEffortChoice[] = [];
+  const seen = new Set<string>();
+
+  const pushChoice = (rawValue: string, name?: string, description?: string): void => {
+    const cleaned = rawValue.trim().toLowerCase();
+    const mapped = cleaned === 'none' ? 'off' : cleaned;
+    if (!mapped || seen.has(mapped)) return;
+    seen.add(mapped);
+    const std = byStd.get(mapped);
+    out.push({
+      value: mapped,
+      label: std?.label ?? mapped,
+      description:
+        description?.trim() ||
+        (name && name.trim().toLowerCase() !== mapped ? `${name.trim()} reasoning effort` : undefined) ||
+        std?.description ||
+        'Agent-advertised reasoning effort',
+    });
+  };
+
+  pushChoice('off');
+  for (const item of advertised) {
+    pushChoice(item.value, item.name, item.description);
+  }
+  return out.length > 1 ? out : REASONING_EFFORT_OPTIONS;
+}
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return typeof value === 'string' && (REASONING_EFFORTS as readonly string[]).includes(value);

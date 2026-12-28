@@ -122,8 +122,10 @@ import {
   DEFAULT_UI_PREFERENCES,
   POST_COMPLETION_ACTION_SPECS,
   REASONING_EFFORT_OPTIONS,
+  REASONING_EFFORTS,
   type PostCompletionActionKind,
   assessDangerousAction,
+  buildDynamicEffortOptions,
   doesBindingMatchPreset,
   findMatchingAgentPreset,
   formatAgentPresetSpec,
@@ -296,7 +298,7 @@ export interface TuiOptions {
   readonly autoSummaryDebounceMs?: number;
 }
 
-const EFFORT_CYCLE: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
+const EFFORT_CYCLE: readonly ReasoningEffort[] = REASONING_EFFORTS;
 const PERM_CYCLE: readonly PermissionMode[] = ['readonly', 'ask', 'auto'];
 const STREAM_REDRAW_THROTTLE_MS = 50;
 
@@ -3111,7 +3113,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'info',
         'No agent+model+effort presets configured yet.',
-        'Save current config with $preset save <name>, or add one via $preset add <name> <harness:id[@model]> --effort <off|low|medium|high>.',
+        'Save current config with $preset save <name>, or add one via $preset add <name> <harness:id[@model]> --effort <off|minimal|low|medium|high|xhigh|max>.',
         { dedupKey: 'hint:preset-cycle', transient: true },
       );
       this.refreshUi();
@@ -7334,16 +7336,22 @@ export class OrcTuiController {
     readonly title: string;
     readonly subtitle: string;
     readonly currentEffort: ReasoningEffort;
+    readonly availableEfforts?: readonly {
+      readonly value: string;
+      readonly name?: string;
+      readonly description?: string;
+    }[];
     readonly onSelect: (effort: ReasoningEffort) => void;
     readonly onCancel: () => void;
   }): void {
-    const items: PickerItem<ReasoningEffort>[] = REASONING_EFFORT_OPTIONS.map((opt) => ({
+    const choices = buildDynamicEffortOptions(options.availableEfforts);
+    const items: PickerItem<ReasoningEffort>[] = choices.map((opt) => ({
       id: opt.value,
       group: 'EFFORT',
       label: opt.label,
       description: opt.description,
       ...(opt.value === options.currentEffort ? { badge: 'active' } : {}),
-      value: opt.value,
+      value: opt.value as ReasoningEffort,
     }));
 
     const modal = new FuzzyPickerModal(
@@ -7439,7 +7447,7 @@ export class OrcTuiController {
         this.feed.addNotice(
           'info',
           'Agent + Model + Effort Presets (0)',
-          'No presets saved yet.\n  $preset save <name> [--label "..."]\n  $preset add <name> <native|pi|acp>:<id>[@model] --effort <off|low|medium|high>',
+          'No presets saved yet.\n  $preset save <name> [--label "..."]\n  $preset add <name> <native|pi|acp>:<id>[@model] --effort <off|minimal|low|medium|high|xhigh|max>',
         );
       } else {
         const lines = presets.map((p, idx) => {
@@ -7540,7 +7548,7 @@ export class OrcTuiController {
       if (!id || !spec) {
         this.feed.addNotice(
           'warn',
-          'Usage: $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|low|medium|high>] [--label "..."] [--desc "..."]',
+          'Usage: $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|minimal|low|medium|high|xhigh|max>] [--label "..."] [--desc "..."]',
         );
         this.refreshUi();
         return;
@@ -7714,10 +7722,27 @@ export class OrcTuiController {
           };
           const modelDisplay = selectedModel ? `acp:${acpId}@${selectedModel}` : `acp:${acpId} default`;
           const keptEffort = this.reasoningEffort;
+          const effectiveModelKey = selectedModel ?? state.currentModelId;
+          const perModelLevels = effectiveModelKey
+            ? state.modelThoughtLevels?.[effectiveModelKey]
+            : undefined;
+          const advertisedEfforts =
+            perModelLevels && perModelLevels.length > 0
+              ? perModelLevels.map((value) => {
+                  const matched = state.thoughtLevel?.availableValues.find(
+                    (o) => o.value.toLowerCase() === value.toLowerCase(),
+                  );
+                  return matched ?? { value };
+                })
+              : state.thoughtLevel?.availableValues &&
+                  (!selectedModel || selectedModel === state.currentModelId)
+                ? state.thoughtLevel.availableValues
+                : undefined;
           this.openEffortPicker({
             title: `Select Effort (${modelDisplay})`,
             subtitle: `Step 2/2 · Esc keeps think:${keptEffort}`,
             currentEffort: keptEffort,
+            ...(advertisedEfforts ? { availableEfforts: advertisedEfforts } : {}),
             onSelect: (effort) => {
               this.reasoningEffort = effort;
               this.app.updateUiPreferences({ reasoningEffort: effort });
@@ -7901,12 +7926,21 @@ export class OrcTuiController {
           };
 
           const label = `${parsed.providerId ?? parsed.harnessKind}@${parsed.model ?? 'default'}`;
+          const modelMeta =
+            parsed.providerId && parsed.model
+              ? this.app.agents.getModelMetadata(parsed.providerId, parsed.model)
+              : undefined;
+          const advertisedEfforts =
+            modelMeta?.reasoningEfforts && modelMeta.reasoningEfforts.length > 0
+              ? modelMeta.reasoningEfforts.map((value) => ({ value }))
+              : undefined;
           this.openEffortPicker({
             title: targetSubtaskKey
               ? `Select Effort for ${targetSubtaskKey} (${label})`
               : `Select Effort (${label})`,
             subtitle: `Step 2/2 · Esc keeps think:${keptEffort}`,
             currentEffort: keptEffort,
+            ...(advertisedEfforts ? { availableEfforts: advertisedEfforts } : {}),
             onSelect: (effort) => applyModelAndEffort(effort),
             onCancel: () => applyModelAndEffort(undefined),
           });
@@ -8470,7 +8504,7 @@ export class OrcTuiController {
       if (!roleArg || !specArg) {
         this.feed.addNotice(
           'warn',
-          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer> <preset|harness:id[@model]|inherit> [--effort <off|low|medium|high>]',
+          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer> <preset|harness:id[@model]|inherit> [--effort <off|minimal|low|medium|high|xhigh|max>]',
         );
         this.refreshUi();
         return;
@@ -10539,7 +10573,7 @@ export class OrcTuiController {
           const arg = tokens.slice(1).join(' ').trim();
           if (sub === 'think' || sub === 'effort') {
             if (!arg || !isMainReasoningEffort(arg.toLowerCase())) {
-              this.feed.addNotice('warn', 'Usage: $main think <off|low|medium|high|inherit>');
+              this.feed.addNotice('warn', 'Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit>');
               this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
               return;
             }
@@ -10581,7 +10615,7 @@ export class OrcTuiController {
           }
           this.feed.addNotice(
             'warn',
-            'Usage: $main [show | think <off|low|medium|high|inherit> | style <sage|orchestrator> | agent <spec|inherit>]',
+            'Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>]',
           );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
@@ -10951,7 +10985,7 @@ export class OrcTuiController {
             return;
           }
           if (!EFFORT_CYCLE.includes(rest as ReasoningEffort)) {
-            this.feed.addNotice('warn', 'Usage: $think [off | low | medium | high]');
+            this.feed.addNotice('warn', 'Usage: $think [off | minimal | low | medium | high | xhigh | max]');
             this.refreshUi();
             return;
           }

@@ -719,4 +719,66 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       await replApp.close();
     }
   });
+
+  it('supports 7-level standard efforts (minimal/xhigh/max) and dynamic model-advertised effort choices', async () => {
+    const dir = await makeTempDir('orc-xhigh-effort-');
+    const dbPath = path.join(dir, 'orc.db');
+    const bridge = new FakeBridge(async (req) => ({
+      text: `ACK effort=${req.reasoningEffort ?? 'none'}`,
+    }));
+
+    const { buildDynamicEffortOptions } = await import('../src/domain/types.js');
+    // Standard fallback includes all 7 levels
+    expect(buildDynamicEffortOptions().map((o) => o.value)).toEqual([
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    // Dynamic ACP options preserve model-specific levels + future unknown levels like `ultra`
+    expect(
+      buildDynamicEffortOptions([
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra' },
+        { value: 'ultra', name: 'Ultra' },
+      ]).map((o) => o.value),
+    ).toEqual(['off', 'low', 'high', 'xhigh', 'ultra']);
+
+    const app = createOrcApp({ dbPath, homeDir: dir, bridge });
+    try {
+      seedProvidersAndAcp(app);
+      app.updateUiPreferences({ defaultSessionStyle: 'sage', mainReasoningEffort: 'inherit' });
+
+      const term = new MemoryTerminal(132, 36);
+      const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
+      const runPromise = ctrl.run();
+
+      await ctrl.handleSubmit('$think xhigh');
+      expect(app.getUiPreferences().reasoningEffort).toBe('xhigh');
+      expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('think:xhigh');
+
+      await ctrl.handleSubmit('$think max');
+      expect(app.getUiPreferences().reasoningEffort).toBe('max');
+      expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('think:max');
+
+      await ctrl.handleSubmit('$think minimal');
+      expect(app.getUiPreferences().reasoningEffort).toBe('minimal');
+      expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('think:min');
+
+      await ctrl.handleSubmit('$preset add neon-xhigh acp:codex@o3 --effort xhigh');
+      expect(app.agents.getAgentPreset('neon-xhigh')?.reasoningEffort).toBe('xhigh');
+
+      await ctrl.handleSubmit('$orc test minimal');
+      expect(bridge.calls[bridge.calls.length - 1]?.reasoningEffort).toBe('minimal');
+
+      ctrl.stop();
+      await runPromise;
+    } finally {
+      await app.close();
+    }
+  });
 });

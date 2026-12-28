@@ -466,12 +466,18 @@ export interface ComposerStatus {
 
 function formatEffort(effort: ReasoningEffort): string {
   switch (effort) {
+    case 'max':
+      return palette.thought('think:max');
+    case 'xhigh':
+      return palette.thought('think:xhigh');
     case 'high':
       return palette.thought('think:high');
     case 'medium':
       return palette.info('think:med');
     case 'low':
       return palette.muted('think:low');
+    case 'minimal':
+      return palette.muted('think:min');
     default:
       return palette.subtle('think:off');
   }
