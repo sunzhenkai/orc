@@ -526,7 +526,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'domain', group: 'Workspace', argumentHint: '[list|use <slug>|new <slug> <name>]', description: 'Switch or create isolated domains' },
   { name: 'session', group: 'Workspace', argumentHint: '[list|show|wrapup [query]|use [query]|exit|new|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, inspect wrapups, or cancel work sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh single-active Main conversation history' },
-  { name: 'task', group: 'Workspace', argumentHint: '[list|add <title>|done <key>|assign <key> <spec>|run [concurrency]|retry <key>|attach <key>|rm <key>]', description: 'Manage hierarchical tasks & DAG workers inside the active work session' },
+  { name: 'task', group: 'Workspace', argumentHint: '[list|add|new|start [--bg] <title> [:: <objective>]|run [<key>] [--bg]|insert|skip|wave|done <key>|assign <key> <spec>|retry <key>|attach <key>|rm <key>]', description: 'Manage hierarchical tasks & executable DAG subtasks inside the active work session' },
   { name: 'worktree', group: 'Workspace', argumentHint: '[status [session]|list|create [session] [--base <ref>]|clean [session] [--force]|prune|on|off]', description: 'Inspect, create, clean, prune, or toggle default Git worktree isolation for work sessions' },
   { name: 'do', group: 'Workspace', argumentHint: '[<sessionCode>] [<actionId|1,2|prompt>]', description: 'Quickly dispose of a pending work session report from Main (supports multi-select 1,2 & picker)' },
   { name: 'inbox', group: 'Workspace', description: 'Open Session Inbox to review structured summaries & dispose of finished background sessions (Ctrl+N)' },
@@ -560,12 +560,13 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   ),
 
   // Contextual WorkSession / TaskWorker overrides
+  { name: 'subtask', group: 'Task', argumentHint: '[--bg|--no-run] [--role <r>|--agent <spec>] [--after <keys>] [--parent <key>] <title> [:: <objective>]', description: 'Manually create an executable subtask in the active work session and run it immediately', contextualModes: ['work_session'] },
   { name: 'plan', group: 'Task', argumentHint: '[show]', description: 'Generate or review 4-section plan (Ctrl+P)', contextualModes: ['work_session'] },
   { name: 'revise', group: 'Task', argumentHint: '<feedback>', description: 'Revise current plan into next version', contextualModes: ['work_session'] },
   { name: 'approve', group: 'Task', description: 'Approve active plan version', contextualModes: ['work_session'] },
   { name: 'split', group: 'Task', description: 'Split approved plan into a validated session task DAG', contextualModes: ['work_session'] },
   { name: 'assign', group: 'Task', argumentHint: '[<key> <kind:id[@model]|role:<r>|inherit>]', description: 'Bind distinct Agent + Model Worker to a session task', contextualModes: ['work_session'] },
-  { name: 'run', group: 'Task', argumentHint: '[--bg] [concurrency]', description: 'Execute remaining runnable session task DAG or work session', contextualModes: ['work_session'] },
+  { name: 'run', group: 'Task', argumentHint: '[<key>] [--bg] [concurrency]', description: 'Execute a specific subtask or remaining runnable subtask DAG (--bg for background)', contextualModes: ['work_session'] },
   { name: 'attach', group: 'Task', argumentHint: '[<key>]', description: 'Take over a session task worker directly', contextualModes: ['work_session', 'task_worker'] },
   { name: 'done', group: 'Task', argumentHint: '[summary]', description: 'Mark attached session task completed and return', contextualModes: ['task_worker'] },
   { name: 'retry', group: 'Task', argumentHint: '<key> [kind:id[@model]]', description: 'Retry a failed session task (optionally switching Worker)', contextualModes: ['work_session'] },
@@ -1545,24 +1546,137 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       const fuzzyUse = formatTargetItems('use', argPrefix, { autoSubmit: true });
       return fuzzyUse.length > 0 ? fuzzyUse : null;
     }
+    if (cmdName === 'subtask') {
+      const lastSpace = argPrefix.lastIndexOf(' ');
+      const leading = lastSpace >= 0 ? argPrefix.slice(0, lastSpace + 1) : '';
+      const tokenQuery = (lastSpace >= 0 ? argPrefix.slice(lastSpace + 1) : argPrefix).toLowerCase();
+      const prevTokens = leading.trim().split(/\s+/u).filter(Boolean);
+      const prevTok = prevTokens[prevTokens.length - 1]?.toLowerCase();
+      if (prevTok === '--role' || prevTok === '-r') {
+        const items: OrcAutocompleteItem[] = SPECIALIST_ROLE_IDS.map((r) => ({
+          value: `${leading}${r} `,
+          label: r,
+          description: `${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh})`,
+        }));
+        const matched = items.filter((i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery));
+        return matched.length > 0 ? matched : null;
+      }
+      if (prevTok === '--after' || prevTok === '--depends' || prevTok === '--parent' || prevTok === '-p') {
+        const items: OrcAutocompleteItem[] = sources.taskKeys.map((k) => ({
+          value: `${leading}${k} `,
+          label: k,
+          description: `Session task ${k}`,
+        }));
+        const matched = items.filter((i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery));
+        return matched.length > 0 ? matched : null;
+      }
+      if (!tokenQuery || tokenQuery.startsWith('-')) {
+        const flags: OrcAutocompleteItem[] = [
+          { value: `${leading}--bg `, label: '--bg', description: 'Create and run subtask in background (non-blocking)' },
+          { value: `${leading}--no-run `, label: '--no-run', description: 'Create executable subtask without running immediately' },
+          { value: `${leading}--role `, label: '--role <role>', description: 'Bind specialist role (fixer/explorer/reviewer/...)' },
+          { value: `${leading}--agent `, label: '--agent <spec>', description: 'Bind custom preset or agent+model' },
+          { value: `${leading}--after `, label: '--after <keys>', description: 'Depend on upstream task key(s), e.g. T1,T2' },
+          { value: `${leading}--parent `, label: '--parent <key>', description: 'Nest under an existing parent task' },
+          { value: `${leading}--key `, label: '--key <key>', description: 'Assign explicit task key (default auto T1/T2...)' },
+        ];
+        const matched = flags.filter((i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery));
+        return matched.length > 0 ? matched : null;
+      }
+      return null;
+    }
     if (cmdName === 'task') {
+      const inWorkSession = Boolean(sources.activeWorkSession);
       const subItems: OrcAutocompleteItem[] = [
         { value: 'list', label: 'list', description: 'List hierarchical tasks & DAG workers in current session', autoSubmitOnConfirm: true },
-        { value: 'add ', label: 'add', description: 'Add a checklist task (<title>)' },
+        {
+          value: 'add ',
+          label: 'add',
+          description: inWorkSession
+            ? 'Add an executable subtask ([--run|--bg] [--role <r>] [--after <keys>] <title> [:: <objective>])'
+            : 'Add a checklist task (<title>)',
+        },
+        ...(inWorkSession
+          ? [
+              { value: 'start ', label: 'start', description: 'Create an executable subtask and run it immediately ([--bg] <title> [:: <objective>])' },
+              { value: 'new ', label: 'new', description: 'Alias of add: create an executable subtask in current work session' },
+            ]
+          : []),
+        { value: 'run', label: 'run', description: 'Run a specific subtask (<key> [--bg]) or all runnable DAG tasks ([--bg] [concurrency])' },
         { value: 'done ', label: 'done', description: 'Mark a task done (<key> [summary])' },
         { value: 'assign ', label: 'assign', description: 'Upgrade/assign a task to a worker (<key> <spec|role:r|inherit>)' },
-        { value: 'run', label: 'run', description: 'Run runnable worker tasks in DAG order ([concurrency])' },
+        ...(inWorkSession
+          ? [
+              { value: 'insert ', label: 'insert', description: 'Splice a dynamic subtask ([--after T1] [--before T2] <title>)' },
+              { value: 'skip ', label: 'skip', description: 'Skip an unneeded task (<key> [reason])' },
+              { value: 'wave', label: 'wave', description: 'Run the next runnable wave of subtasks', autoSubmitOnConfirm: true },
+            ]
+          : []),
         { value: 'retry ', label: 'retry', description: 'Retry a failed worker task (<key> [spec])' },
         { value: 'attach ', label: 'attach', description: 'Take over a task worker session (<key>)' },
         { value: 'rm ', label: 'rm', description: 'Remove a task (<key>)' },
       ];
-      const keySub = /^(done|assign|retry|attach|rm)\s+(.*)$/iu.exec(argPrefix);
+      const createSub = /^(add|new|start)\s+(.*)$/iu.exec(argPrefix);
+      if (createSub?.[1] && inWorkSession) {
+        const sub = createSub[1].toLowerCase();
+        const tail = createSub[2] ?? '';
+        const lastSpace = tail.lastIndexOf(' ');
+        const leading = `${sub} ${lastSpace >= 0 ? tail.slice(0, lastSpace + 1) : ''}`;
+        const tokenQuery = (lastSpace >= 0 ? tail.slice(lastSpace + 1) : tail).toLowerCase();
+        const prevTokens = tail.slice(0, lastSpace >= 0 ? lastSpace : 0).trim().split(/\s+/u).filter(Boolean);
+        const prevTok = prevTokens[prevTokens.length - 1]?.toLowerCase();
+        if (prevTok === '--role' || prevTok === '-r') {
+          const items: OrcAutocompleteItem[] = SPECIALIST_ROLE_IDS.map((r) => ({
+            value: `${leading}${r} `,
+            label: r,
+            description: `${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh})`,
+          }));
+          const matched = items.filter((i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery));
+          return matched.length > 0 ? matched : null;
+        }
+        if (prevTok === '--after' || prevTok === '--depends' || prevTok === '--parent' || prevTok === '-p') {
+          const items: OrcAutocompleteItem[] = sources.taskKeys.map((k) => ({
+            value: `${leading}${k} `,
+            label: k,
+            description: `Session task ${k}`,
+          }));
+          const matched = items.filter((i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery));
+          return matched.length > 0 ? matched : null;
+        }
+        if (tokenQuery.startsWith('-')) {
+          const flags: OrcAutocompleteItem[] = [
+            ...(sub !== 'start'
+              ? [{ value: `${leading}--run `, label: '--run', description: 'Create and run subtask immediately' }]
+              : []),
+            { value: `${leading}--bg `, label: '--bg', description: 'Create and run subtask in background' },
+            { value: `${leading}--role `, label: '--role <role>', description: 'Bind specialist role' },
+            { value: `${leading}--agent `, label: '--agent <spec>', description: 'Bind custom preset or agent+model' },
+            { value: `${leading}--after `, label: '--after <keys>', description: 'Depend on upstream task key(s)' },
+            { value: `${leading}--parent `, label: '--parent <key>', description: 'Nest under an existing task' },
+            { value: `${leading}--key `, label: '--key <key>', description: 'Assign explicit task key' },
+            ...(sub !== 'start'
+              ? [{ value: `${leading}--checklist `, label: '--checklist', description: 'Create lightweight non-executable checklist item' }]
+              : []),
+          ];
+          const matched = flags.filter((i) => i.label.toLowerCase().includes(tokenQuery));
+          return matched.length > 0 ? matched : null;
+        }
+        return null;
+      }
+      const keySub = /^(run|done|skip|assign|retry|attach|rm)\s+(.*)$/iu.exec(argPrefix);
       if (keySub?.[1]) {
         const sub = keySub[1].toLowerCase();
         const q = (keySub[2] ?? '').toLowerCase();
-        const matchedKeys = sources.taskKeys
+        const matchedKeys: OrcAutocompleteItem[] = sources.taskKeys
           .filter((k) => !q || k.toLowerCase().includes(q))
           .map((k) => ({ value: `${sub} ${k}`, label: `${sub} ${k}`, description: `Session task ${k}` }));
+        if (sub === 'run' && (!q || '--bg'.includes(q))) {
+          matchedKeys.push({
+            value: 'run --bg',
+            label: 'run --bg',
+            description: 'Run runnable tasks in background',
+          });
+        }
         return matchedKeys.length > 0 ? matchedKeys : null;
       }
       return filterItems(subItems);
@@ -1828,6 +1942,16 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: '--category bug ', label: '--category bug', description: 'Record an issue categorized as bug' },
         { value: '--category unexpected ', label: '--category unexpected', description: 'Record unexpected behavior' },
         { value: '--severity high ', label: '--severity high', description: 'Record a high-severity issue' },
+      ]);
+    }
+    if (cmdName === 'run') {
+      return filterItems([
+        ...sources.taskKeys.map((k) => ({
+          value: k,
+          label: k,
+          description: `Run single subtask ${k}`,
+        })),
+        { value: '--bg', label: '--bg', description: 'Run runnable tasks in background' },
       ]);
     }
     if (cmdName === 'attach' || cmdName === 'retry' || cmdName === 'logs') {

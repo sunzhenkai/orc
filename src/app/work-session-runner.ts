@@ -28,6 +28,7 @@ import {
   type SessionHandoffView,
   type SessionPlan,
   type SessionStyle,
+  type SessionTask,
   type TaskComplexity,
   type WorkSession,
   type WorkSessionPolicyPatch,
@@ -177,6 +178,16 @@ export interface WorkSessionFinishedEvent {
   readonly durationMs: number;
 }
 
+export interface SingleTaskFinishedEvent {
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly task: SessionTask;
+  readonly outcome: 'completed' | 'cancelled' | 'failed';
+  readonly warnings: readonly string[];
+  readonly error?: string;
+  readonly durationMs: number;
+}
+
 export type WorkSessionRunnerEvent =
   | { readonly kind: 'started'; readonly session: WorkSession; readonly view: WorkSessionLiveView }
   | {
@@ -196,6 +207,7 @@ export type WorkSessionRunnerEvent =
       readonly workSessionId: string;
       readonly sessionCode: string;
     }
+  | { readonly kind: 'task_finished'; readonly event: SingleTaskFinishedEvent }
   | { readonly kind: 'cancelled'; readonly workSessionId: string; readonly sessionCode: string }
   | {
       readonly kind: 'commands_updated';
@@ -256,6 +268,22 @@ export interface DispatchWorkSessionRunTasksOptions {
   readonly originSessionId?: string;
   readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
   readonly emitHandoff?: boolean;
+}
+
+export interface DispatchSingleTaskOptions {
+  readonly sessionRef: string;
+  readonly taskRef: string;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
+  readonly callbacks?: TaskRunCallbacks;
+}
+
+export interface SingleTaskHandle {
+  readonly session: WorkSession;
+  readonly task: SessionTask;
+  readonly alreadyRunning: boolean;
+  readonly promise: Promise<SingleTaskFinishedEvent>;
 }
 
 export interface DispatchWorkSessionResumeOptions {
@@ -324,8 +352,17 @@ interface ActiveRun {
  * Replaces both legacy `BackgroundTaskService` and `SessionRunnerService`.
  * Concurrency limiting for ACP agents is delegated exclusively to `HarnixBridge`.
  */
+interface ActiveSingleTaskRun {
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly taskId: string;
+  readonly controller: AbortController;
+  readonly promise: Promise<SingleTaskFinishedEvent>;
+}
+
 export class WorkSessionRunner {
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly activeSingleTasks = new Map<string, ActiveSingleTaskRun>();
   private readonly settlingPromises = new Set<Promise<unknown>>();
   private readonly listeners = new Set<(event: WorkSessionRunnerEvent) => void>();
   private workSessionServiceUnsubscribe: (() => void) | undefined;
@@ -426,6 +463,25 @@ export class WorkSessionRunner {
 
   getRunningCount(): number {
     return this.activeRuns.size;
+  }
+
+  getRunningSingleTaskCount(): number {
+    return this.activeSingleTasks.size;
+  }
+
+  isSingleTaskRunning(taskId: string): boolean {
+    return this.activeSingleTasks.has(taskId);
+  }
+
+  cancelSingleTasksForWorkSession(workSessionId: string, reason = 'Work session interrupted'): number {
+    let cancelled = 0;
+    for (const [taskId, run] of [...this.activeSingleTasks.entries()]) {
+      if (run.workSessionId !== workSessionId) continue;
+      this.activeSingleTasks.delete(taskId);
+      run.controller.abort(new Error(reason));
+      cancelled += 1;
+    }
+    return cancelled;
   }
 
   getLiveView(workSessionId: string): WorkSessionLiveView | undefined {
@@ -1505,6 +1561,155 @@ export class WorkSessionRunner {
     return { session, queued: false, promise };
   }
 
+  /**
+   * Executes a single Layer 3 SessionTask in the background without taking the parent
+   * WorkSession's exclusive lease or auto-completing the parent WorkSession.
+   */
+  dispatchRunSingleTask(options: DispatchSingleTaskOptions): SingleTaskHandle {
+    const session = this.workSessions.getWorkSession(options.sessionRef);
+    const task = this.sessionTasks
+      .listTasks(session.id)
+      .find(
+        (t) =>
+          t.id === options.taskRef ||
+          t.key?.toLowerCase() === options.taskRef.trim().toLowerCase(),
+      );
+    if (!task) {
+      throw new Error(`Task '${options.taskRef}' not found in session '${session.code}'.`);
+    }
+
+    const existing = this.activeSingleTasks.get(task.id);
+    if (existing) {
+      return { session, task, alreadyRunning: true, promise: existing.promise };
+    }
+
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    let resolvePromise!: (ev: SingleTaskFinishedEvent) => void;
+    const promise = new Promise<SingleTaskFinishedEvent>((resolve) => {
+      resolvePromise = resolve;
+    });
+
+    const entry: ActiveSingleTaskRun = {
+      workSessionId: session.id,
+      sessionCode: session.code,
+      taskId: task.id,
+      controller,
+      promise,
+    };
+    this.activeSingleTasks.set(task.id, entry);
+
+    void (async () => {
+      let outcome: 'completed' | 'cancelled' | 'failed' = 'completed';
+      let warnings: readonly string[] = [];
+      let error: string | undefined;
+      let latestTask: SessionTask = task;
+
+      try {
+        const onAskPermission =
+          options.onAskPermission?.(session) ?? this.defaultAskPermissionProvider?.(session);
+        const res = await this.sessionTasks.runTask(session.id, task.id, {
+          ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          signal: controller.signal,
+          callbacks: {
+            onTaskStart: (startedTask, agentRef, model) => {
+              latestTask = startedTask;
+              options.callbacks?.onTaskStart?.(startedTask, agentRef, model);
+              this.emit({
+                kind: 'tasks_updated',
+                workSessionId: session.id,
+                sessionCode: session.code,
+              });
+            },
+            ...(options.callbacks?.onTaskEvent
+              ? { onTaskEvent: options.callbacks.onTaskEvent }
+              : {}),
+            onTaskFinish: (doneTask, taskWarnings) => {
+              latestTask = doneTask;
+              options.callbacks?.onTaskFinish?.(doneTask, taskWarnings);
+              this.emit({
+                kind: 'tasks_updated',
+                workSessionId: session.id,
+                sessionCode: session.code,
+              });
+            },
+            onTaskError: (failedTask, errMsg) => {
+              latestTask = failedTask;
+              options.callbacks?.onTaskError?.(failedTask, errMsg);
+              this.emit({
+                kind: 'tasks_updated',
+                workSessionId: session.id,
+                sessionCode: session.code,
+              });
+            },
+            ...(onAskPermission
+              ? {
+                  onAskPermission: async (req, kind) => {
+                    this.emit({
+                      kind: 'tasks_updated',
+                      workSessionId: session.id,
+                      sessionCode: session.code,
+                    });
+                    try {
+                      return await onAskPermission(req, kind);
+                    } finally {
+                      this.emit({
+                        kind: 'tasks_updated',
+                        workSessionId: session.id,
+                        sessionCode: session.code,
+                      });
+                    }
+                  },
+                }
+              : {}),
+          },
+        });
+        latestTask = res.task;
+        warnings = res.warnings;
+      } catch (err) {
+        if (isAbortError(err, controller.signal)) {
+          outcome = 'cancelled';
+        } else {
+          outcome = 'failed';
+          error = err instanceof Error ? err.message : String(err);
+          this.issueLog?.recordRuntimeError({
+            source: 'session_task',
+            message: error || `Task '${task.key ?? task.id}' failed`,
+            workSessionId: session.id,
+            workSessionCode: session.code,
+            sessionId: task.workerSessionId ?? session.transcriptSessionId,
+          });
+        }
+        latestTask = this.store.getSessionTaskById(task.id) ?? latestTask;
+      } finally {
+        if (this.activeSingleTasks.get(task.id) === entry) {
+          this.activeSingleTasks.delete(task.id);
+        }
+      }
+
+      const event: SingleTaskFinishedEvent = {
+        workSessionId: session.id,
+        sessionCode: session.code,
+        task: latestTask,
+        outcome,
+        warnings,
+        ...(error ? { error } : {}),
+        durationMs: Date.now() - startedAt,
+      };
+      this.emit({
+        kind: 'tasks_updated',
+        workSessionId: session.id,
+        sessionCode: session.code,
+      });
+      this.emit({ kind: 'task_finished', event });
+      resolvePromise(event);
+    })();
+
+    this.trackSettlingPromise(promise);
+    return { session, task, alreadyRunning: false, promise };
+  }
+
   dispatchResume(options: DispatchWorkSessionResumeOptions): {
     readonly snapshot: SessionResumeSnapshot;
     readonly handle: WorkSessionHandle;
@@ -1595,7 +1800,11 @@ export class WorkSessionRunner {
   ): { readonly session: WorkSession; readonly hadRunningJob: boolean } {
     const ws = this.workSessions.getWorkSession(sessionRef);
     const run = this.activeRuns.get(ws.id);
-    const hadRunningJob = Boolean(run);
+    const cancelledSingleTasks = this.cancelSingleTasksForWorkSession(
+      ws.id,
+      `Work session ${mode}d by user`,
+    );
+    const hadRunningJob = Boolean(run) || cancelledSingleTasks > 0;
     if (run) {
       if (mode === 'cancel') {
         run.suppressedByCancel = true;
@@ -1637,7 +1846,11 @@ export class WorkSessionRunner {
       );
     }
     const run = this.activeRuns.get(ws.id);
-    const hadRunningJob = Boolean(run);
+    const cancelledSingleTasks = this.cancelSingleTasksForWorkSession(
+      ws.id,
+      'Work session aborted by user',
+    );
+    const hadRunningJob = Boolean(run) || cancelledSingleTasks > 0;
     if (run) {
       run.suppressedByAbort = true;
       this.activeRuns.delete(ws.id);
@@ -1801,7 +2014,18 @@ export class WorkSessionRunner {
       run.controller.abort(new Error('Process shutting down'));
       this.releaseLease(run);
     }
-    const pending = [...new Set<Promise<unknown>>([...runs.map((r) => r.promise), ...this.settlingPromises])];
+    const singleRuns = [...this.activeSingleTasks.values()];
+    this.activeSingleTasks.clear();
+    for (const sr of singleRuns) {
+      sr.controller.abort(new Error('Process shutting down'));
+    }
+    const pending = [
+      ...new Set<Promise<unknown>>([
+        ...runs.map((r) => r.promise),
+        ...singleRuns.map((r) => r.promise),
+        ...this.settlingPromises,
+      ]),
+    ];
     if (pending.length === 0) return;
     await Promise.race([
       Promise.allSettled(pending),

@@ -53,6 +53,11 @@ import {
   type LanguagePreference,
 } from '../domain/i18n.js';
 import {
+  hasExecutableTaskCreateOptions,
+  parseManualTaskCreateArgs,
+  parseTaskRunArgs,
+} from '../domain/task-command.js';
+import {
   formatOutputModeDescription,
   parseOutputMode,
   toggleOutputMode,
@@ -2010,6 +2015,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               continue;
             }
 
+            case 'subtask':
             case 'tasks':
             case 'task': {
               const scope = currentTaskScope();
@@ -2017,8 +2023,93 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const sub =
                 cmdName === 'tasks'
                   ? 'list'
-                  : (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
-              const subRest = cmdName === 'tasks' ? '' : sp >= 0 ? rest.slice(sp + 1).trim() : '';
+                  : cmdName === 'subtask'
+                    ? 'start'
+                    : (sp >= 0 ? rest.slice(0, sp) : rest).toLowerCase();
+              const subRest =
+                cmdName === 'tasks'
+                  ? ''
+                  : cmdName === 'subtask'
+                    ? rest.trim()
+                    : sp >= 0
+                      ? rest.slice(sp + 1).trim()
+                      : '';
+
+              const runSingleTaskInRepl = async (taskRef: string, bg: boolean): Promise<void> => {
+                if (!activeWorkSession) {
+                  process.stdout.write(
+                    `${fmt.yellow('Select a work session first (non-Main session required).')}\n\n`,
+                  );
+                  return;
+                }
+                const target = app.sessionTasks
+                  .listTasks(activeWorkSession.id)
+                  .find(
+                    (t) =>
+                      t.id === taskRef || t.key?.toLowerCase() === taskRef.trim().toLowerCase(),
+                  );
+                if (!target) {
+                  process.stdout.write(
+                    `${fmt.red(`Task '${taskRef}' not found in ${activeWorkSession.code}`)}\n\n`,
+                  );
+                  return;
+                }
+                if (bg) {
+                  const handle = app.workSessionRunner.dispatchRunSingleTask({
+                    sessionRef: activeWorkSession.id,
+                    taskRef: target.id,
+                    permissionMode,
+                    reasoningEffort,
+                    onAskPermission: () => onAskPermission,
+                  });
+                  process.stdout.write(
+                    `${fmt.green(
+                      handle.alreadyRunning
+                        ? `Subtask [${target.key ?? target.id.slice(0, 8)}] is already running in background.`
+                        : `Started subtask [${target.key ?? target.id.slice(0, 8)}] in background: ${target.title}`,
+                    )}\n\n`,
+                  );
+                  return;
+                }
+                const renderer = createStreamRenderer({
+                  ...(options.showThinking ? { showThinking: true } : {}),
+                });
+                const res = await withWorking((signal) =>
+                  app.sessionTasks.runTask(activeWorkSession!.id, target.id, {
+                    permissionMode,
+                    reasoningEffort,
+                    signal,
+                    callbacks: {
+                      onTaskStart: (task, agentRef, model) => {
+                        process.stdout.write(
+                          `\n${fmt.bold(`==> [${task.key ?? task.id.slice(0, 8)}] ${task.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                        );
+                      },
+                      onTaskEvent: (_task, ev) => renderer.onEvent(ev),
+                      onTaskFinish: (task, warnings) => {
+                        renderer.flush();
+                        for (const w of warnings)
+                          process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                        process.stdout.write(
+                          `${fmt.green(`✓ [${task.key ?? task.id.slice(0, 8)}] completed`)}\n`,
+                        );
+                      },
+                      onTaskError: (task, err) => {
+                        renderer.flush();
+                        process.stdout.write(
+                          `${fmt.red(`✗ [${task.key ?? task.id.slice(0, 8)}] failed: ${err}`)}\n`,
+                        );
+                      },
+                      onAskPermission,
+                    },
+                  }),
+                );
+                renderer.flush();
+                if (res.task.summary) {
+                  process.stdout.write(`${res.task.summary}\n`);
+                }
+                process.stdout.write('\n');
+              };
 
               if (!sub || sub === 'list' || sub === 'ls') {
                 const snap = app.sessionTasks.getTree(scope.scopeType, scope.scopeId);
@@ -2029,13 +2120,135 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     `${fmt.bold(`Tasks (${scope.label})`)}\n${formatTaskTreeLines(snap.roots).join('\n')}\n\n`,
                   );
                 }
-              } else if (sub === 'add' && subRest) {
-                const created = app.sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
-                  title: subRest,
-                });
-                process.stdout.write(
-                  `${fmt.green(`Added task ${created.key ?? created.id.slice(0, 8)}`)}: ${created.title}\n\n`,
-                );
+              } else if (sub === 'add' || sub === 'new' || sub === 'start') {
+                if (!subRest) {
+                  process.stdout.write(
+                    `${fmt.yellow(`Usage: ${cmdName === 'subtask' ? '$subtask' : `$task ${sub}`} [--run|--bg|--no-run] [--role <r>|--agent <spec>] [--after <keys>] [--parent <key>] <title> [:: <objective>]`)}\n\n`,
+                  );
+                } else {
+                  const defaultRun = sub === 'start';
+                  const parsed = parseManualTaskCreateArgs(subRest, { defaultRun });
+                  if (!activeWorkSession) {
+                    if (defaultRun || hasExecutableTaskCreateOptions(parsed)) {
+                      process.stdout.write(
+                        `${fmt.yellow('Manual executable subtasks require an active work session (non-Main). Use $session use or $session new first.')}\n\n`,
+                      );
+                    } else {
+                      const created = app.sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
+                        title: parsed.title,
+                      });
+                      process.stdout.write(
+                        `${fmt.green(`Added task ${created.key ?? created.id.slice(0, 8)}`)}: ${created.title}\n\n`,
+                      );
+                    }
+                  } else if (parsed.checklist) {
+                    const created = app.sessionTasks.upsertTask(
+                      'work_session',
+                      activeWorkSession.id,
+                      { title: parsed.title },
+                    );
+                    process.stdout.write(
+                      `${fmt.green(`Added checklist item ${created.id.slice(0, 8)}`)}: ${created.title}\n\n`,
+                    );
+                  } else {
+                    const binding = parsed.agentSpec
+                      ? app.agents.resolveBindingOrPresetSpec(parsed.agentSpec).binding
+                      : undefined;
+                    const created = app.sessionTasks.addExecutableTask(activeWorkSession.id, {
+                      title: parsed.title,
+                      objective: parsed.objective ?? parsed.title,
+                      ...(parsed.key ? { key: parsed.key } : {}),
+                      ...(parsed.parentRef ? { parentId: parsed.parentRef } : {}),
+                      ...(parsed.dependsOn.length > 0 ? { dependsOn: parsed.dependsOn } : {}),
+                      ...(parsed.roleId ? { roleId: parsed.roleId } : {}),
+                      ...(binding ? { binding } : {}),
+                      origin: 'dynamic',
+                    });
+                    const key = created.key ?? created.id.slice(0, 8);
+                    process.stdout.write(
+                      `${fmt.green(`Created subtask [${key}]`)}: ${created.title}\n`,
+                    );
+                    if (parsed.run) {
+                      await runSingleTaskInRepl(created.id, parsed.bg);
+                    } else {
+                      process.stdout.write(
+                        `${fmt.dim(`Run with: $task run ${key} (or $task run ${key} --bg)`)}\n\n`,
+                      );
+                    }
+                  }
+                }
+              } else if (sub === 'insert') {
+                if (!activeWorkSession || !subRest) {
+                  process.stdout.write(
+                    `${fmt.yellow('Usage (inside WorkSession): $task insert [--after T1] [--before T2] <title>')}\n\n`,
+                  );
+                } else {
+                  const tokens = subRest.split(/\s+/u);
+                  const afterKeys: string[] = [];
+                  const beforeKeys: string[] = [];
+                  const titleParts: string[] = [];
+                  for (let i = 0; i < tokens.length; i += 1) {
+                    const tok = tokens[i]!;
+                    if (tok === '--after' && tokens[i + 1]) {
+                      afterKeys.push(
+                        ...tokens[++i]!
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      );
+                    } else if (tok === '--before' && tokens[i + 1]) {
+                      beforeKeys.push(
+                        ...tokens[++i]!
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      );
+                    } else {
+                      titleParts.push(tok);
+                    }
+                  }
+                  const title = titleParts.join(' ').trim();
+                  if (!title) {
+                    process.stdout.write(`${fmt.yellow('Missing task title for $task insert.')}\n\n`);
+                  } else {
+                    const inserted = app.sessionTasks.insertDynamicTask(activeWorkSession.id, {
+                      title,
+                      ...(afterKeys.length > 0 ? { afterTaskKeys: afterKeys } : {}),
+                      ...(beforeKeys.length > 0 ? { beforeTaskKeys: beforeKeys } : {}),
+                    });
+                    process.stdout.write(
+                      `${fmt.green(`Inserted dynamic task [${inserted.task.key}]`)}: ${inserted.task.title}\n\n`,
+                    );
+                  }
+                }
+              } else if (sub === 'skip' && subRest) {
+                if (!activeWorkSession) {
+                  process.stdout.write(`${fmt.yellow('Select a work session first.')}\n\n`);
+                } else {
+                  const parts = subRest.split(/\s+/u);
+                  const key = parts[0]!;
+                  const reason = parts.slice(1).join(' ').trim() || undefined;
+                  const skipped = app.sessionTasks.skipTask(activeWorkSession.id, key, reason);
+                  process.stdout.write(
+                    `${fmt.green(`Skipped task ${skipped.task.key ?? skipped.task.id.slice(0, 8)}`)}\n\n`,
+                  );
+                }
+              } else if (sub === 'wave') {
+                if (!activeWorkSession) {
+                  process.stdout.write(`${fmt.yellow('Select a work session first.')}\n\n`);
+                } else {
+                  const wave = await withWorking((signal) =>
+                    app.sessionTasks.runTaskWave(activeWorkSession!.id, {
+                      mode: 'next_wave',
+                      permissionMode,
+                      reasoningEffort,
+                      signal,
+                    }),
+                  );
+                  process.stdout.write(
+                    `${fmt.green(`Wave finished (${wave.executed.length} run, ${wave.remainingCount} remaining)`)}\n\n`,
+                  );
+                }
               } else if (sub === 'done' && subRest) {
                 if (activeWorkSession) {
                   const doneTask = app.sessionTasks.completeTask(activeWorkSession.id, subRest);
@@ -2125,49 +2338,64 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 if (!activeWorkSession) {
                   process.stdout.write(`${fmt.yellow('Select a work session first.')}\n\n`);
                 } else {
-                  const conc = Number.parseInt(subRest.split(/\s+/u)[0] ?? '1', 10);
-                  const concurrency = Number.isNaN(conc) || conc < 1 ? 1 : conc;
-                  const renderer = createStreamRenderer({
-                    ...(options.showThinking ? { showThinking: true } : {}),
-                  });
-                  const res = await withWorking((signal) =>
-                    app.sessionTasks.runSessionTasks(activeWorkSession!.id, {
-                      concurrency,
+                  const parsedRun = parseTaskRunArgs(subRest);
+                  if (parsedRun.taskRef) {
+                    await runSingleTaskInRepl(parsedRun.taskRef, parsedRun.bg);
+                  } else if (parsedRun.bg) {
+                    const handle = app.workSessionRunner.dispatchRunTasks({
+                      sessionRef: activeWorkSession.id,
+                      concurrency: parsedRun.concurrency,
                       permissionMode,
                       reasoningEffort,
-                      signal,
-                      onAskPermission,
-                      onDirectEvent: (_ws, ev) => renderer.onEvent(ev),
-                      onTaskStart: (task, agentRef, model) => {
-                        process.stdout.write(
-                          `\n${fmt.bold(`==> [${task.key ?? task.id.slice(0, 8)}] ${task.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
-                        );
-                      },
-                      onTaskEvent: (_task, ev) => renderer.onEvent(ev),
-                      onTaskFinish: (task, warnings) => {
-                        renderer.flush();
-                        for (const w of warnings)
-                          process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
-                        process.stdout.write(
-                          `${fmt.green(`✓ [${task.key ?? task.id.slice(0, 8)}] completed`)}\n`,
-                        );
-                      },
-                      onTaskError: (task, err) => {
-                        renderer.flush();
-                        process.stdout.write(
-                          `${fmt.red(`✗ [${task.key ?? task.id.slice(0, 8)}] failed: ${err}`)}\n`,
-                        );
-                      },
-                    }),
-                  );
-                  renderer.flush();
-                  if (!renderer.hasWrittenText() && res.directReply) {
-                    process.stdout.write(`${res.directReply.trimEnd()}\n`);
+                      onAskPermission: () => onAskPermission,
+                    });
+                    activeWorkSession = handle.session;
+                    process.stdout.write(
+                      `${fmt.green(`Started ${activeWorkSession.code} tasks in background (c=${parsedRun.concurrency})`)}\n\n`,
+                    );
+                  } else {
+                    const renderer = createStreamRenderer({
+                      ...(options.showThinking ? { showThinking: true } : {}),
+                    });
+                    const res = await withWorking((signal) =>
+                      app.sessionTasks.runSessionTasks(activeWorkSession!.id, {
+                        concurrency: parsedRun.concurrency,
+                        permissionMode,
+                        reasoningEffort,
+                        signal,
+                        onAskPermission,
+                        onDirectEvent: (_ws, ev) => renderer.onEvent(ev),
+                        onTaskStart: (task, agentRef, model) => {
+                          process.stdout.write(
+                            `\n${fmt.bold(`==> [${task.key ?? task.id.slice(0, 8)}] ${task.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                          );
+                        },
+                        onTaskEvent: (_task, ev) => renderer.onEvent(ev),
+                        onTaskFinish: (task, warnings) => {
+                          renderer.flush();
+                          for (const w of warnings)
+                            process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                          process.stdout.write(
+                            `${fmt.green(`✓ [${task.key ?? task.id.slice(0, 8)}] completed`)}\n`,
+                          );
+                        },
+                        onTaskError: (task, err) => {
+                          renderer.flush();
+                          process.stdout.write(
+                            `${fmt.red(`✗ [${task.key ?? task.id.slice(0, 8)}] failed: ${err}`)}\n`,
+                          );
+                        },
+                      }),
+                    );
+                    renderer.flush();
+                    if (!renderer.hasWrittenText() && res.directReply) {
+                      process.stdout.write(`${res.directReply.trimEnd()}\n`);
+                    }
+                    activeWorkSession = res.session;
+                    process.stdout.write(
+                      `\n${fmt.bold(`Session ${activeWorkSession.code} -> ${activeWorkSession.status}`)}\n${renderSessionTaskTable(res.tasks)}\n\n`,
+                    );
                   }
-                  activeWorkSession = res.session;
-                  process.stdout.write(
-                    `\n${fmt.bold(`Session ${activeWorkSession.code} -> ${activeWorkSession.status}`)}\n${renderSessionTaskTable(res.tasks)}\n\n`,
-                  );
                 }
               } else if (sub === 'retry' && subRest) {
                 if (!activeWorkSession) {
@@ -2198,7 +2426,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 }
               } else {
                 process.stdout.write(
-                  `${fmt.yellow('Usage: $task [list | add <title> | done <key> | assign <key> <spec> | run [concurrency] | retry <key> [spec] | attach <key> | rm <key>]')}\n\n`,
+                  `${fmt.yellow('Usage: $task [list | add [--run|--bg] [--role <r>] [--after <keys>] <title> [:: <objective>] | start [--bg] <title> | run [<key>] [--bg] [concurrency] | insert | skip | wave | done <key> | assign <key> <spec> | retry <key> [spec] | attach <key> | rm <key>]')}\n\n`,
                 );
               }
               continue;

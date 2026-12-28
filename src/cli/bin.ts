@@ -62,7 +62,12 @@ import {
   type ReviewEngine,
   type ReviewScopeMode,
 } from '../domain/review.js';
-import { parseRoleAssignReference, type CouncilSeat } from '../domain/roles.js';
+import {
+  isSpecialistRoleId,
+  parseRoleAssignReference,
+  type CouncilSeat,
+  type SpecialistRoleId,
+} from '../domain/roles.js';
 import {
   formatAgentPresetSpec,
   formatBinding,
@@ -2716,23 +2721,41 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   taskCmd
     .command('add <sessionRef> <title>')
-    .description('Add a checklist or executable worker task to a work session')
-    .option('-k, --key <key>', 'Optional stable task key (e.g. T1)')
-    .option('-o, --objective <text>', 'Executable objective (upgrades task for DAG worker execution)')
+    .description('Add an executable subtask (or --checklist item) to a work session')
+    .option('-k, --key <key>', 'Optional stable task key (default auto T1/T2...)')
+    .option('-o, --objective <text>', 'Detailed execution objective (defaults to title)')
     .option('--acceptance <text>', 'Acceptance criteria', '')
     .option('--depends <keys>', 'Comma-separated upstream task keys')
-    .option('-a, --agent <spec>', 'Worker agent binding (<native|pi|acp>:<id>[@model])')
+    .option('--parent <key>', 'Parent task key or id for nested subtasks')
+    .option('-r, --role <role>', 'Bind specialist role (fixer/explorer/reviewer/...)')
+    .option('-a, --agent <spec>', 'Worker agent binding or preset (<native|pi|acp>:<id>[@model]|<preset>)')
     .option('-m, --model <model>', 'Model override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
+    .option('--checklist', 'Create lightweight non-executable checklist item instead')
+    .option('--run', 'Immediately run the newly created subtask')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, title: string, opts) => {
       await withApp(async (app) => {
         const ws = app.workSessions.getWorkSession(sessionRef);
+        if (opts.checklist && opts.run) {
+          throw new Error('Cannot combine --checklist with --run.');
+        }
+        const permissionMode = opts.permission
+          ? parsePermissionModeStrict(String(opts.permission))
+          : undefined;
+        let roleId: SpecialistRoleId | undefined;
+        if (opts.role) {
+          const rawRole = String(opts.role).trim().replace(/^@/u, '').replace(/^role:/iu, '').toLowerCase();
+          if (!isSpecialistRoleId(rawRole)) {
+            throw new Error(`Unknown specialist role '${rawRole}'.`);
+          }
+          roleId = rawRole;
+        }
         const binding = opts.agent
-          ? parseBindingSpec(opts.agent, {
-              ...(opts.model ? { model: opts.model } : {}),
-              ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
-            })
+          ? app.agents.resolveBindingOrPresetSpec(String(opts.agent), {
+              ...(opts.model ? { model: String(opts.model) } : {}),
+              ...(permissionMode ? { permissionMode } : {}),
+            }).binding
           : undefined;
         const dependsOn = opts.depends
           ? String(opts.depends)
@@ -2740,23 +2763,47 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               .map((s) => s.trim())
               .filter(Boolean)
           : [];
-        const created =
-          opts.objective || opts.key || binding || dependsOn.length > 0
-            ? app.sessionTasks.addExecutableTask(ws.id, {
-                key: opts.key ? String(opts.key) : `T${app.sessionTasks.listTasks(ws.id).length + 1}`,
-                title,
-                objective: opts.objective ? String(opts.objective) : title,
-                acceptance: opts.acceptance ? String(opts.acceptance) : '',
-                dependsOn,
-                ...(binding ? { binding } : {}),
-              })
-            : app.sessionTasks.upsertTask('work_session', ws.id, { title });
+        const created = opts.checklist
+          ? app.sessionTasks.upsertTask('work_session', ws.id, { title })
+          : app.sessionTasks.addExecutableTask(ws.id, {
+              ...(opts.key ? { key: String(opts.key) } : {}),
+              ...(opts.parent ? { parentId: String(opts.parent) } : {}),
+              title,
+              objective: opts.objective ? String(opts.objective) : title,
+              acceptance: opts.acceptance ? String(opts.acceptance) : '',
+              dependsOn,
+              ...(roleId ? { roleId } : {}),
+              ...(binding ? { binding } : {}),
+              origin: 'dynamic',
+            });
+        if (!opts.run) {
+          if (opts.json) {
+            printJson(created);
+            return;
+          }
+          process.stdout.write(
+            `${fmt.green(`Added subtask ${created.key ?? created.id.slice(0, 8)}`)}: ${created.title}\n`,
+          );
+          return;
+        }
+        const renderer = opts.json ? undefined : createStreamRenderer();
+        const runRes = await app.sessionTasks.runTask(ws.id, created.id, {
+          ...(permissionMode ? { permissionMode } : {}),
+          ...(renderer
+            ? {
+                callbacks: {
+                  onTaskEvent: (_t, ev) => renderer.onEvent(ev),
+                },
+              }
+            : {}),
+        });
+        renderer?.flush();
         if (opts.json) {
-          printJson(created);
+          printJson(runRes);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Added task ${created.key ?? created.id.slice(0, 8)}`)}: ${created.title}\n`,
+          `${fmt.green(`✓ [${runRes.task.key ?? runRes.task.id.slice(0, 8)}] completed`)}\n`,
         );
       });
     });

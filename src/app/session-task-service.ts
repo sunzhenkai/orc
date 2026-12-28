@@ -1145,12 +1145,33 @@ export class SessionTaskService {
   addExecutableTask(sessionRef: string, input: ExecutableSessionTaskInput): SessionTask {
     const session = this.workSessions.getWorkSession(sessionRef);
     const existing = this.store.listSessionTasks('work_session', session.id);
+    const byId = new Map(existing.map((t) => [t.id, t]));
     const key = (input.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
     const dependsOn = (input.dependsOn ?? []).map((d) => d.trim().toUpperCase()).filter(Boolean);
 
+    let resolvedParentId: string | undefined;
+    if (input.parentId?.trim()) {
+      const parent = this.resolveScopedTask('work_session', session.id, input.parentId.trim());
+      if (!parent) {
+        throw new Error(
+          `Parent task '${input.parentId.trim()}' not found in session '${session.code}'.`,
+        );
+      }
+      let cursor: SessionTask | undefined = parent;
+      let depth = 1;
+      while (cursor?.parentId) {
+        cursor = byId.get(cursor.parentId);
+        depth += 1;
+        if (depth > MAX_TASK_DEPTH) {
+          throw new Error(`Task tree exceeds maximum nesting depth of ${MAX_TASK_DEPTH}.`);
+        }
+      }
+      resolvedParentId = parent.id;
+    }
+
     const candidate = [
       ...existing
-        .filter((t) => Boolean(t.key))
+        .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal')
         .map((t) => ({ key: t.key!, dependsOn: t.dependsOn })),
       { key, dependsOn },
     ];
@@ -1159,12 +1180,17 @@ export class SessionTaskService {
       throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
     }
 
+    const activeStepId = input.stepId?.trim() || getActiveWorkflowStep(session.workflowSteps)?.id;
     const created = this.store.createSessionTask({
       scopeType: 'work_session',
       scopeId: session.id,
       key,
-      ...(input.parentId ? { parentId: input.parentId } : {}),
+      ...(resolvedParentId ? { parentId: resolvedParentId } : {}),
       position: existing.length,
+      ...(activeStepId ? { stepId: activeStepId } : {}),
+      ...(input.origin ? { origin: input.origin } : {}),
+      taskKind: input.taskKind ?? (resolvedParentId ? 'subtask' : 'task'),
+      ...(input.priority !== undefined ? { priority: input.priority } : {}),
       title: input.title.trim(),
       objective: (input.objective ?? input.title).trim(),
       acceptance: (input.acceptance ?? '').trim(),
@@ -1427,7 +1453,13 @@ export class SessionTaskService {
       readonly callbacks?: TaskRunCallbacks;
     } = {},
   ): Promise<{ readonly task: SessionTask; readonly warnings: readonly string[] }> {
-    const session = this.workSessions.getWorkSession(sessionRef);
+    let session = this.workSessions.getWorkSession(sessionRef);
+    if (this.worktrees && !session.worktree) {
+      const wtRes = await this.worktrees
+        .ensureSessionWorktree(session.id)
+        .catch(() => undefined);
+      if (wtRes?.session) session = wtRes.session;
+    }
     const domain = this.store.getDomainById(session.domainId);
     if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
 

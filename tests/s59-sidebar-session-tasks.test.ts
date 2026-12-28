@@ -641,7 +641,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
       cwd,
     });
     await ctrl.handleSubmit(`$session use ${ws.code}`);
-    await ctrl.handleSubmit('$task add Verify checklist step');
+    await ctrl.handleSubmit('$task add --checklist Verify checklist step');
     let wsSidebar = ctrl.taskSidebar.render(42, 24).map(stripAnsi).join('\n');
     expect(wsSidebar).toContain('└─ ○ Verify checklist step');
 

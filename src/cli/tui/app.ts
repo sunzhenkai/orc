@@ -84,6 +84,11 @@ import {
   formatSessionWrapupDetail,
 } from '../../app/sage-context.js';
 import {
+  hasExecutableTaskCreateOptions,
+  parseManualTaskCreateArgs,
+  parseTaskRunArgs,
+} from '../../domain/task-command.js';
+import {
   formatOutputModeDescription,
   parseOutputMode,
   toggleOutputMode,
@@ -741,6 +746,7 @@ export function classifyBusySubmission(
     case 'back':
     case 'attach':
     case 'done':
+    case 'subtask':
     case 'plan':
     case 'revise':
     case 'approve':
@@ -1090,6 +1096,7 @@ export class OrcTuiController {
   getTotalRunningCount(): number {
     return (
       this.app.workSessionRunner.getRunningCount() +
+      this.app.workSessionRunner.getRunningSingleTaskCount() +
       (this.app.mainRunner.isRunning(this.domain.id) ? 1 : 0)
     );
   }
@@ -3553,6 +3560,18 @@ export class OrcTuiController {
       case 'view_task':
         this.showTaskDetailInUi(action.taskId, action.sessionCode);
         return;
+      case 'run_task': {
+        const ws = this.app.store.getWorkSessionByRef(action.sessionCode);
+        const task = this.app.store.getSessionTaskById(action.taskId);
+        if (!ws || !task) {
+          this.feed.addNotice('warn', `Task not found in ${action.sessionCode}`, action.taskId);
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        this.setSidebarFocused(false);
+        void this.runSingleTaskInUi(ws, task, { bg: true });
+        return;
+      }
     }
   }
 
@@ -4098,7 +4117,36 @@ export class OrcTuiController {
       return;
     }
     if (ev.kind === 'tasks_updated') {
+      this.syncWorkingIndicators();
       this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+    if (ev.kind === 'task_finished') {
+      const { task, outcome, error, warnings, sessionCode, workSessionId } = ev.event;
+      const key = task.key ?? task.id;
+      this.runningSinceByTaskKey.delete(key);
+      this.activeToolByTaskKey.delete(key);
+      const ws = this.app.store.getWorkSessionById(workSessionId);
+      const title =
+        outcome === 'completed'
+          ? `✓ [${key}] ${task.title}`
+          : outcome === 'cancelled'
+            ? `⊘ [${key}] ${task.title} cancelled`
+            : `✗ [${key}] ${task.title} failed`;
+      const detailParts: string[] = [];
+      if (task.summary) detailParts.push(task.summary);
+      if (error && outcome === 'failed') detailParts.push(`Error: ${error}`);
+      if (task.artifacts.length > 0) detailParts.push(`Artifacts: ${task.artifacts.join(', ')}`);
+      if (warnings.length > 0) detailParts.push(`Warnings: ${warnings.join('; ')}`);
+      const body = detailParts.length > 0 ? detailParts.join('\n') : undefined;
+      const tone = outcome === 'completed' ? 'ok' : outcome === 'cancelled' ? 'warn' : 'err';
+      if (ws) {
+        this.appendToSessionFeed(ws.transcriptSessionId, (feed) => {
+          feed.addNotice(tone, `${sessionCode} · ${title}`, body);
+        });
+      }
+      this.syncWorkingIndicators();
+      this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: true });
       return;
     }
     if (ev.kind === 'cancelled') {
@@ -6757,6 +6805,217 @@ export class OrcTuiController {
     }
   }
 
+  private async runSingleTaskInUi(
+    target: WorkSession,
+    task: SessionTask,
+    options: { readonly bg: boolean },
+  ): Promise<void> {
+    const key = task.key ?? task.id;
+
+    if (options.bg) {
+      try {
+        const handle = this.app.workSessionRunner.dispatchRunSingleTask({
+          sessionRef: target.id,
+          taskRef: task.id,
+          permissionMode: this.permissionMode,
+          reasoningEffort: this.reasoningEffort,
+          onAskPermission: (ws) =>
+            this.createPermissionPrompt({
+              workSessionId: ws.id,
+              sessionCode: ws.code,
+              sessionTitle: ws.title,
+            }),
+          callbacks: {
+            onTaskStart: (startedTask) => {
+              const k = startedTask.key ?? startedTask.id;
+              this.runningSinceByTaskKey.set(k, Date.now());
+            },
+            onTaskEvent: (startedTask, ev) => {
+              const k = startedTask.key ?? startedTask.id;
+              if (ev.type === 'tool.started') {
+                this.activeToolByTaskKey.set(k, ev.toolName);
+              } else if (ev.type === 'tool.completed') {
+                this.activeToolByTaskKey.delete(k);
+              }
+            },
+          },
+        });
+        if (handle.alreadyRunning) {
+          this.feed.addNotice('info', `Subtask [${key}] is already running in background.`);
+        } else {
+          this.runningSinceByTaskKey.set(key, Date.now());
+          this.feed.addNotice(
+            'ok',
+            `Started subtask [${key}] in background: ${task.title}`,
+            `Non-blocking — track progress in sidebar or inspect with $task list / $attach ${key}.`,
+          );
+        }
+        this.syncWorkingIndicators();
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: true });
+      } catch (err) {
+        this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        this.refreshUi();
+      }
+      return;
+    }
+
+    const ac = new AbortController();
+    this.activeAbort = ac;
+    const startedAt = Date.now();
+    let busyOutcome: BusyOutcome = 'completed';
+    this.setBusy(true, `Running subtask [${key}]`);
+    this.runningSinceByTaskKey.set(key, startedAt);
+    this.feed.addNotice('divider', `Subtask ${key}: ${task.title}`);
+    let feedItem: AssistantFeedItem | undefined;
+
+    try {
+      const res = await this.app.sessionTasks.runTask(target.id, task.id, {
+        permissionMode: this.permissionMode,
+        reasoningEffort: this.reasoningEffort,
+        signal: ac.signal,
+        callbacks: {
+          onTaskStart: (_t, agentRef, model) => {
+            feedItem = this.feed.startAssistantMessage(
+              `[${key}] ${agentRef}${model ? `@${model}` : ''}`,
+            );
+            this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+          },
+          onTaskEvent: (_t, ev) => {
+            if (feedItem) {
+              this.attachStreamToFeedItem(feedItem, key)(ev);
+            }
+          },
+          onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
+        },
+      });
+      if (feedItem) {
+        feedItem.durationMs = Date.now() - startedAt;
+        feedItem.warnings.push(...res.warnings);
+        feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
+      }
+      if (ac.signal.aborted) {
+        busyOutcome = 'cancelled';
+      }
+      const detailParts: string[] = [];
+      if (res.task.summary) detailParts.push(res.task.summary);
+      if (res.task.artifacts.length > 0) {
+        detailParts.push(`Artifacts: ${res.task.artifacts.join(', ')}`);
+      }
+      this.feed.addNotice(
+        'ok',
+        `✓ [${res.task.key ?? res.task.id}] ${res.task.title}`,
+        detailParts.length > 0 ? detailParts.join('\n') : undefined,
+      );
+    } catch (err) {
+      busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (feedItem) {
+        feedItem.durationMs = Date.now() - startedAt;
+        feedItem.status = ac.signal.aborted ? 'cancelled' : 'error';
+        if (!ac.signal.aborted) {
+          feedItem.errorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (!ac.signal.aborted) {
+        this.feed.addNotice(
+          'err',
+          `✗ [${key}] failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } finally {
+      this.runningSinceByTaskKey.delete(key);
+      this.activeToolByTaskKey.delete(key);
+      this.setBusy(false, '', busyOutcome);
+    }
+  }
+
+  private async handleManualSubtaskCreateInUi(
+    rawArg: string,
+    options?: { readonly defaultRun?: boolean; readonly commandLabel?: string },
+  ): Promise<void> {
+    const label = options?.commandLabel ?? '$task add';
+    if (!rawArg.trim()) {
+      this.feed.addNotice(
+        'warn',
+        `Usage: ${label} [--run|--bg|--no-run] [--role <r>|--agent <spec>] [--after <keys>] [--parent <key>] <title> [:: <objective>]`,
+      );
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+
+    const parsed = parseManualTaskCreateArgs(rawArg, {
+      ...(options?.defaultRun !== undefined ? { defaultRun: options.defaultRun } : {}),
+    });
+
+    if (!this.activeWorkSession) {
+      if (options?.defaultRun || hasExecutableTaskCreateOptions(parsed)) {
+        this.feed.addNotice(
+          'warn',
+          '手动创建并运行可执行子任务仅支持在非主会话（WorkSession）中使用',
+          '请先进入或创建一个工作会话（Ctrl+R / $session use / $session new），或在主会话中直接输入需求启动后台工作会话。',
+        );
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        return;
+      }
+      const created = this.app.sessionTasks.upsertTask('main', this.mainSession.id, {
+        title: parsed.title,
+        status: 'pending',
+      });
+      this.feed.addNotice('ok', `Added task ${created.key ?? created.id}: ${created.title}`);
+      this.refreshUi();
+      return;
+    }
+
+    if (parsed.checklist) {
+      const created = this.app.sessionTasks.upsertTask(
+        'work_session',
+        this.activeWorkSession.id,
+        {
+          title: parsed.title,
+          status: 'pending',
+        },
+      );
+      this.feed.addNotice('ok', `Added checklist item ${created.id}: ${created.title}`);
+      this.refreshUi();
+      return;
+    }
+
+    const binding = parsed.agentSpec
+      ? this.app.agents.resolveBindingOrPresetSpec(parsed.agentSpec).binding
+      : undefined;
+
+    const created = this.app.sessionTasks.addExecutableTask(this.activeWorkSession.id, {
+      title: parsed.title,
+      objective: parsed.objective ?? parsed.title,
+      ...(parsed.key ? { key: parsed.key } : {}),
+      ...(parsed.parentRef ? { parentId: parsed.parentRef } : {}),
+      ...(parsed.dependsOn.length > 0 ? { dependsOn: parsed.dependsOn } : {}),
+      ...(parsed.roleId ? { roleId: parsed.roleId } : {}),
+      ...(binding ? { binding } : {}),
+      origin: 'dynamic',
+    });
+
+    const key = created.key ?? created.id;
+    const metaTags = [
+      ...(created.roleId ? [`@${created.roleId}`] : []),
+      ...(created.binding ? [formatBinding(created.binding)] : []),
+      ...(created.dependsOn.length > 0 ? [`←${created.dependsOn.join(',')}`] : []),
+    ];
+    const metaSuffix = metaTags.length > 0 ? ` (${metaTags.join(' · ')})` : '';
+
+    if (parsed.run) {
+      this.feed.addNotice('ok', `Created subtask [${key}]: ${created.title}${metaSuffix}`);
+      await this.runSingleTaskInUi(this.activeWorkSession, created, { bg: parsed.bg });
+      return;
+    }
+
+    this.feed.addNotice(
+      'ok',
+      `Created subtask [${key}]: ${created.title}${metaSuffix}`,
+      `Run now: $task run ${key} (or $task run ${key} --bg) · Assign: $assign ${key} <spec>`,
+    );
+    this.refreshUi();
+  }
+
   private pauseSessionInUi(sessionRef: string, reason?: string): void {
     try {
       const res = this.app.workSessionRunner.pauseOrCancelSession(sessionRef, 'pause', reason);
@@ -6945,6 +7204,9 @@ export class OrcTuiController {
       ...(task.error ? [`Error: ${task.error}`] : []),
       ...(task.note ? [`Note: ${task.note}`] : []),
       ...(task.artifacts.length > 0 ? [`Artifacts: ${task.artifacts.join(', ')}`] : []),
+      ...(task.key
+        ? [`Actions: $task run ${task.key} [--bg]  ·  $attach ${task.key}  ·  $assign ${task.key} <spec>`]
+        : []),
       `Updated: ${task.updatedAt}${task.startedAt ? `  |  Started: ${task.startedAt}` : ''}${task.finishedAt ? `  |  Finished: ${task.finishedAt}` : ''}`,
     ];
     this.feed.addNotice(
@@ -12508,21 +12770,19 @@ export class OrcTuiController {
             return;
           }
 
-          if (sub === 'add') {
-            if (!arg) {
-              this.feed.addNotice('warn', 'Usage: $task add <title>');
-              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
-              return;
-            }
-            const created = this.app.sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
-              title: arg,
-              status: 'pending',
+          if (sub === 'add' || sub === 'new') {
+            await this.handleManualSubtaskCreateInUi(arg, {
+              defaultRun: false,
+              commandLabel: `$task ${sub}`,
             });
-            this.feed.addNotice(
-              'ok',
-              `Added task ${created.key ?? created.id}: ${created.title}`,
-            );
-            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'start') {
+            await this.handleManualSubtaskCreateInUi(arg, {
+              defaultRun: true,
+              commandLabel: '$task start',
+            });
             return;
           }
 
@@ -12658,7 +12918,39 @@ export class OrcTuiController {
           }
 
           if (sub === 'run') {
-            await this.handleSlashCommand(arg ? `$run ${arg}` : '$run');
+            if (!this.activeWorkSession) {
+              this.feed.addNotice(
+                'warn',
+                '运行子任务仅支持在非主会话（WorkSession）中使用',
+                '请先进入一个工作会话（$session use / Ctrl+R）。',
+              );
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            const parsedRun = parseTaskRunArgs(arg);
+            if (parsedRun.taskRef) {
+              const found = this.app.sessionTasks
+                .listTasks(this.activeWorkSession.id)
+                .find(
+                  (t) =>
+                    t.id === parsedRun.taskRef ||
+                    t.key?.toLowerCase() === parsedRun.taskRef!.toLowerCase(),
+                );
+              if (!found) {
+                this.feed.addNotice(
+                  'err',
+                  `Task '${parsedRun.taskRef}' not found in ${this.activeWorkSession.code}`,
+                );
+                this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+                return;
+              }
+              await this.runSingleTaskInUi(this.activeWorkSession, found, { bg: parsedRun.bg });
+              return;
+            }
+            await this.runSessionTasksInUi(this.activeWorkSession, {
+              bg: parsedRun.bg,
+              concurrency: parsedRun.concurrency,
+            });
             return;
           }
 
@@ -12674,9 +12966,17 @@ export class OrcTuiController {
 
           this.feed.addNotice(
             'warn',
-            'Usage: $task [list | add <title> | done <key> [summary] | assign <key> <spec> | run [concurrency] | retry <key> | attach <key> | rm <key>]',
+            'Usage: $task [list | add [--run|--bg] [--role <r>] [--after <keys>] <title> [:: <objective>] | start [--bg] <title> | run [<key>] [--bg] [concurrency] | insert | skip | wave | done <key> [summary] | assign <key> <spec> | retry <key> | attach <key> | rm <key>]',
           );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+
+        case 'subtask': {
+          await this.handleManualSubtaskCreateInUi(rest, {
+            defaultRun: true,
+            commandLabel: '$subtask',
+          });
           return;
         }
 
@@ -12889,12 +13189,30 @@ export class OrcTuiController {
             this.refreshUi();
             return;
           }
-          const runTokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
-          const runInBg = runTokens.includes('--bg') || runTokens.includes('--background');
-          const concToken = runTokens.find((t) => !t.startsWith('--'));
-          const concArg = Number.parseInt(concToken || '1', 10);
-          const concurrency = Number.isNaN(concArg) || concArg < 1 ? 1 : concArg;
-          await this.runSessionTasksInUi(this.activeWorkSession, { bg: runInBg, concurrency });
+          const parsedRun = parseTaskRunArgs(rest);
+          if (parsedRun.taskRef) {
+            const found = this.app.sessionTasks
+              .listTasks(this.activeWorkSession.id)
+              .find(
+                (t) =>
+                  t.id === parsedRun.taskRef ||
+                  t.key?.toLowerCase() === parsedRun.taskRef!.toLowerCase(),
+              );
+            if (!found) {
+              this.feed.addNotice(
+                'err',
+                `Task '${parsedRun.taskRef}' not found in ${this.activeWorkSession.code}`,
+              );
+              this.refreshUi();
+              return;
+            }
+            await this.runSingleTaskInUi(this.activeWorkSession, found, { bg: parsedRun.bg });
+            return;
+          }
+          await this.runSessionTasksInUi(this.activeWorkSession, {
+            bg: parsedRun.bg,
+            concurrency: parsedRun.concurrency,
+          });
           return;
         }
 

@@ -74,6 +74,7 @@ export type TaskSidebarAction =
   | { readonly type: 'complete_session'; readonly sessionCode: string }
   | { readonly type: 'view_plan'; readonly sessionCode: string }
   | { readonly type: 'view_task'; readonly sessionCode: string; readonly taskId: string }
+  | { readonly type: 'run_task'; readonly sessionCode: string; readonly taskId: string }
   | { readonly type: 'focus_search' }
   | { readonly type: 'search_state_changed' }
   | { readonly type: 'unfocus' }
@@ -892,6 +893,13 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
     this.transientHint = undefined;
     if (data === 'r' || data === 'R') {
+      if (this.selectedTaskId) {
+        const selectedTask = this.getSelectedTask();
+        if (selectedTask) {
+          this.onAction({ type: 'run_task', sessionCode: code, taskId: selectedTask.id });
+          return;
+        }
+      }
       this.onAction({ type: 'resume_session', sessionCode: code });
     } else if (data === 'p' || data === 'P') {
       this.onAction({ type: 'pause_session', sessionCode: code });
