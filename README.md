@@ -41,7 +41,14 @@ One-line install (Linux / macOS):
 curl -fsSL https://raw.githubusercontent.com/sunzhenkai/orc/main/scripts/install.sh | bash
 ```
 
-Installs the `orc` executable to `~/.local/bin/orc` (with app files in `~/.local/share/orc`). Re-run the same command anytime to update.
+Installs the `orc` executable to `~/.local/bin/orc` (with app files in `~/.local/share/orc`). Run `orc update` (or re-run the install script) anytime to update.
+
+```bash
+# Check for updates or update in place
+orc update --check
+orc update
+orc update --ref v0.2.0
+```
 
 Custom install options:
 
@@ -146,8 +153,10 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 Every subcommand supports `--json` for automation and piping:
 
 ```bash
-# Diagnostics & health checks
+# Diagnostics, health checks & self-update
 orc doctor --json
+orc update --check --json
+orc update
 
 # Layer 1: Main command deck configuration
 orc main show

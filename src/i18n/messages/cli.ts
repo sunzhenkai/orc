@@ -26,6 +26,7 @@ export const CLI_EN = {
     'Manage the 7 specialist roles (orchestrator/explorer/oracle/reviewer/council/designer/fixer) & harness+model bindings',
   'cli.cmd.decision': 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests',
   'cli.cmd.review': 'Run read-only code review (builtin way2cr engine or ACP native review)',
+  'cli.cmd.update': 'Update orc to the latest version (or a specific branch, tag, or commit)',
   'cli.cmd.ctl': 'Invoke a command on the currently running parent orc process via local IPC',
 
   // Common table headers
@@ -110,6 +111,7 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.cmd.role': '管理 7 位专家角色（orchestrator/explorer/oracle/reviewer/council/designer/fixer）与绑定',
   'cli.cmd.decision': '配置 Decision 决策引擎（专用 Decision LLM / 继承默认代理、场景开关、审计与测试）',
   'cli.cmd.review': '运行只读代码审查（内置 way2cr 或 ACP 原生审查）',
+  'cli.cmd.update': '更新 orc 到最新版本（或指定分支、标签、提交）',
   'cli.cmd.ctl': '通过本地 IPC 向当前运行的父 orc 进程发送内置命令',
 
   // Common table headers

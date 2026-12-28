@@ -26,6 +26,10 @@ import {
   parseIssueSeverityStrict,
 } from '../app/issue-log-service.js';
 import {
+  formatUpdateResult,
+  runOrcUpdate,
+} from '../app/update-service.js';
+import {
   formatSessionWorktreeLine,
 } from '../app/worktree-service.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
@@ -4299,6 +4303,47 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         process.stdout.write(`${fmt.green(formatWorkspaceInitReport(result))}\n`);
       });
+    });
+
+  // ---- update ----
+  program
+    .command('update')
+    .description(t('cli.cmd.update'))
+    .option('--check', 'Check whether an update is available without applying changes')
+    .option('--ref <ref>', 'Target git branch, tag, or commit SHA (latest resolves to main)')
+    .option('--repo <repo>', 'Override source repository (owner/name or full git URL)')
+    .option('-f, --force', 'Force reinstall and rebuild even if already up to date')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts) => {
+      const isJson = Boolean(opts.json);
+      const result = await runOrcUpdate({
+        ...(opts.check ? { check: true } : {}),
+        ...(opts.ref ? { ref: String(opts.ref) } : {}),
+        ...(opts.repo ? { repo: String(opts.repo) } : {}),
+        ...(opts.force ? { force: true } : {}),
+        ...(!isJson
+          ? {
+              onProgress: (msg) => {
+                process.stdout.write(`${fmt.dim(msg)}\n`);
+              },
+            }
+          : {}),
+      });
+      if (!result.ok) {
+        process.exitCode = 1;
+      }
+      if (isJson) {
+        printJson(result);
+        return;
+      }
+      const rendered = formatUpdateResult(result);
+      if (!result.ok) {
+        process.stderr.write(`${fmt.red(rendered)}\n`);
+      } else if (result.status === 'update-available' || result.status === 'check-only') {
+        process.stdout.write(`${fmt.yellow(rendered)}\n`);
+      } else {
+        process.stdout.write(`${fmt.green(rendered)}\n`);
+      }
     });
 
   // ---- Internal MCP bridge & live process ctl fallback ----
