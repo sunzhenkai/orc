@@ -123,7 +123,7 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       this.onDecision(this.activeOptions[this.selectedIndex]!.outcome);
       return;
     }
-    if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
+    if (matchesKey(data, 'escape')) {
       this.onDecision('deny');
       return;
     }

@@ -123,8 +123,18 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
   }
 
   handleInput(data: string): void {
-    if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
+    if (matchesKey(data, 'escape')) {
       this.onCancel();
+      return;
+    }
+    if (matchesKey(data, 'ctrl+c')) {
+      if (this.query.length > 0) {
+        this.query = '';
+        this.selectedIndex = 0;
+        this.multiSelectNotice = undefined;
+        this.refilter();
+        this.onChange();
+      }
       return;
     }
     if (this.multiSelect && matchesKey(data, 'tab')) {

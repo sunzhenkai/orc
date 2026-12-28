@@ -336,7 +336,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
 
     const streamingOut = stripAnsi(feed.render(100).join('\n'));
     expect(streamingOut).toContain('Waiting on run_command (silent 2m0s · 3 child procs)');
-    expect(streamingOut).toContain('Ctrl+C to cancel');
+    expect(streamingOut).toContain('Esc to cancel');
 
     item.status = 'done';
     const doneOut = stripAnsi(feed.render(100).join('\n'));

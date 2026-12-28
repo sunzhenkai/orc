@@ -1304,7 +1304,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
     const count = this.data.handoffs.length;
     if (count === 0) {
-      if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c') || data === 'q' || data === 'Q') {
+      if (matchesKey(data, 'escape') || data === 'q' || data === 'Q') {
         if (isKeyRepeat(data)) return;
         this.onAction({ type: 'close' });
       }
@@ -1393,8 +1393,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (matchesKey(data, 'ctrl+c')) {
-        if (isKeyRepeat(data)) return;
-        this.onAction({ type: 'close' });
         return;
       }
       if (data === 'i' || data === 'I') {
@@ -1575,22 +1573,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     if (matchesKey(data, 'ctrl+c')) {
-      if (acOpen) {
-        handleOrcEditorInput(this.editor, data, {
-          skillNames: this.skillNames,
-          ...(this.autocompleteProvider ? { autocompleteProvider: this.autocompleteProvider } : {}),
-        });
-        this.onChange();
-        return;
-      }
-      if (this.editor.getText().length > 0) {
+      if (isKeyRepeat(data)) return;
+      if (this.editor.getText().length > 0 || acOpen) {
         this.editor.setText('');
         this.draftByWorkSessionId.delete(selected.workSessionId);
         this.onChange();
-        return;
       }
-      if (isKeyRepeat(data)) return;
-      this.onAction({ type: 'close' });
       return;
     }
 

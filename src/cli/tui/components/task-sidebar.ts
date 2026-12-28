@@ -502,6 +502,11 @@ export class TaskSidebarComponent implements Component, Focusable {
     this.onChange();
   }
 
+  clearSearchQuery(): void {
+    if (this.searchQuery.length === 0) return;
+    this.applySearchQueryChange('');
+  }
+
   clearSearch(): void {
     if (!this.searchActive && this.searchQuery.length === 0) return;
     const prevSelectedId =
@@ -801,6 +806,15 @@ export class TaskSidebarComponent implements Component, Focusable {
     if (this.searchActive) {
       if (matchesKey(data, 'escape')) {
         this.clearSearch();
+        this.onAction({ type: 'search_state_changed' });
+        return;
+      }
+      if (matchesKey(data, 'ctrl+c')) {
+        if (this.searchQuery.length > 0) {
+          this.applySearchQueryChange('');
+        } else {
+          this.clearSearch();
+        }
         this.onAction({ type: 'search_state_changed' });
         return;
       }

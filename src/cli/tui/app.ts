@@ -2977,6 +2977,7 @@ export class OrcTuiController {
       // Re-copy & clear committed text selection on Ctrl+C so muscle memory never cancels/quits.
       if (matchesKey(data, 'ctrl+c') && this.selection.hasCommittedSelection()) {
         if (!isKeyRepeat(data)) {
+          this.lastCtrlCAt = 0;
           const selectedText = this.selection.getCommittedText();
           if (selectedText) {
             this.copySelectedText(selectedText);
@@ -3042,16 +3043,12 @@ export class OrcTuiController {
 
       if (matchesKey(data, 'ctrl+c')) {
         if (repeated) return { consume: true };
-        if (this.busy && this.activeAbort) {
-          this.cancelActiveRun();
-          return { consume: true };
-        }
-        if (!this.activeWorkSession && !this.attachedTask && this.app.mainRunner.isRunning(this.domain.id)) {
-          this.cancelMainTurnInUi();
-          return { consume: true };
-        }
         if (this.sidebarFocused) {
-          if (this.taskSidebar.isSearchActive() || this.taskSidebar.hasSearchQuery()) {
+          this.lastCtrlCAt = 0;
+          if (this.taskSidebar.isSearchActive() && this.taskSidebar.hasSearchQuery()) {
+            this.taskSidebar.clearSearchQuery();
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          } else if (this.taskSidebar.isSearchActive() || this.taskSidebar.hasSearchQuery()) {
             this.taskSidebar.clearSearch();
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           } else {
@@ -3059,18 +3056,20 @@ export class OrcTuiController {
           }
           return { consume: true };
         }
-        if (this.composer.editor.getText().trim().length > 0) {
+        if (this.composer.editor.getText().length > 0 || this.composer.editor.isShowingAutocomplete()) {
+          this.lastCtrlCAt = 0;
           this.composer.editor.setText('');
           this.tui.requestRender();
           return { consume: true };
         }
         const now = Date.now();
         if (now - this.lastCtrlCAt < 1500) {
+          this.lastCtrlCAt = 0;
           this.requestGracefulExit('ctrl-c');
           return { consume: true };
         }
         this.lastCtrlCAt = now;
-        this.feed.addNotice('info', t('tui.app.pressCtrlCAgain'), undefined, {
+        this.feed.addNotice('info', t('tui.app.pressCtrlCAgain'), this.resolveRunningEscHint(), {
           dedupKey: 'hint:ctrl-c',
           transient: true,
         });
@@ -13964,13 +13963,33 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
+  private resolveRunningEscHint(): string | undefined {
+    if (
+      (this.busy && this.activeAbort) ||
+      (!this.activeWorkSession && !this.attachedTask && this.app.mainRunner.isRunning(this.domain.id))
+    ) {
+      return t('tui.app.ctrlCRunningCancelHint');
+    }
+    if (this.activeWorkSession && this.app.workSessionRunner.isRunning(this.activeWorkSession.id)) {
+      return t('tui.app.ctrlCRunningPauseHint');
+    }
+    return undefined;
+  }
+
   private requestGracefulExit(trigger: 'exit' | 'ctrl-c', force = false): void {
     const runningSessionViews = this.app.workSessionRunner.listRunningViews();
     const mainLive = this.app.mainRunner.getLiveView(this.domain.id);
+    const hasActiveForegroundTurn = this.busy && Boolean(this.activeAbort);
     const queuedFollowUps =
       runningSessionViews.reduce((sum, v) => sum + v.queuedFollowUps.length, 0) +
-      (mainLive?.queuedInputs.length ?? 0);
-    if (runningSessionViews.length === 0 && !mainLive && queuedFollowUps === 0) {
+      (mainLive?.queuedInputs.length ?? 0) +
+      this.queuedInputs.length;
+    if (
+      runningSessionViews.length === 0 &&
+      !mainLive &&
+      !hasActiveForegroundTurn &&
+      queuedFollowUps === 0
+    ) {
       this.stop();
       return;
     }
@@ -13985,6 +14004,13 @@ export class OrcTuiController {
       }
       if (mainLive) {
         parts.push('Main session');
+      }
+      if (hasActiveForegroundTurn) {
+        parts.push(
+          this.activeWorkSession
+            ? `Active turn (${this.activeWorkSession.code})`
+            : 'Active foreground turn',
+        );
       }
       const followUpDetail =
         queuedFollowUps > 0 ? ` with ${queuedFollowUps} queued follow-up(s)` : '';
@@ -14032,6 +14058,13 @@ export class OrcTuiController {
         this.app.mainRunner.cancelDomain(this.domain.id);
       } catch {
         // Best-effort cancel
+      }
+    }
+    if (this.activeAbort) {
+      try {
+        this.activeAbort.abort();
+      } catch {
+        // Best-effort abort
       }
     }
     this.stop();
