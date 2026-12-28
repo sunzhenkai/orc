@@ -502,6 +502,44 @@ function compactAgentLabel(label: string): string {
   return label.replace(/^(?:acp|native|pi):/u, '');
 }
 
+export interface ComposerFrameColors {
+  readonly accent: (s: string) => string;
+  readonly border: (s: string) => string;
+  readonly context: (s: string) => string;
+}
+
+/**
+ * Resolves composer frame colors so Main sessions stay in their cool track palette
+ * (sage violet / chat cyan) while non-Main WorkSessions always use the unmistakable
+ * Task Inbox signal amber (`palette.task`, #f59e0b) — and attached subtask workers
+ * keep distinct emerald (`palette.subtask`, #34d399) — preventing accidental input
+ * into a non-Main session while believing you are in Main.
+ */
+export function resolveComposerFrameColors(
+  status: Pick<ComposerStatus, 'mode' | 'hasActiveWorkSession'>,
+): ComposerFrameColors {
+  if (status.hasActiveWorkSession) {
+    if (status.mode === 'subtask') {
+      return {
+        accent: palette.subtask,
+        border: palette.subtask,
+        context: (s) => palette.bold(palette.subtask(s)),
+      };
+    }
+    return {
+      accent: palette.task,
+      border: palette.task,
+      context: (s) => palette.bold(palette.task(s)),
+    };
+  }
+  const track = getTrackStyle(status.mode);
+  return {
+    accent: track.accent,
+    border: track.border,
+    context: track.accent,
+  };
+}
+
 /**
  * Framed Mission Composer Dock: embeds mode/agent/effort/permission into the
  * rounded top border and cwd/git/token/telemetry into the bottom border,
@@ -610,13 +648,13 @@ export class ComposerDockComponent implements Component, Focusable {
     const safeWidth = Math.max(12, width);
     const innerWidth = Math.max(6, safeWidth - 4); // '│ ' + body + ' │'
     const contentAvail = Math.max(4, innerWidth - 2); // reserve 2 cols for '› '
-    const track = getTrackStyle(this.status.mode);
+    const frameColors = resolveComposerFrameColors(this.status);
 
     const rawLines = this.editor.render(contentAvail);
     const { bodyLines, autocompleteLines } = splitEditorRenderLines(rawLines, BORDER_SENTINEL);
 
     // Top embedded header: mode pill + domain/task context | agent + effort + permission
-    const leftTop = `${track.accent('◆')} ${palette.bold(palette.ink(this.status.domainSlug))} ${palette.subtle('·')} ${track.accent(this.status.contextLabel)}`;
+    const leftTop = `${frameColors.accent('◆')} ${palette.bold(palette.ink(this.status.domainSlug))} ${palette.subtle('·')} ${frameColors.context(this.status.contextLabel)}`;
     // Border overhead: '╭─' (2) + ' left ' (+2) + '─' (1) + ' right ' (+2) + '╮' (1) = 8 cols
     const rightTopBudget = Math.max(12, safeWidth - 8 - visibleWidth(leftTop));
     const spinnerFrame = getSpinnerFrame(this.spinnerTick);
@@ -783,16 +821,16 @@ export class ComposerDockComponent implements Component, Focusable {
         rightCorner: '╮',
         leftLabel: leftTop,
         rightLabel: rightTop,
-        borderFn: track.border,
+        borderFn: frameColors.border,
       }),
     );
 
     const isEmpty = this.editor.getText().length === 0;
-    const promptPrefix = track.accent('› ');
+    const promptPrefix = frameColors.accent('› ');
     const contPrefix = palette.faint('· ');
 
     if (bodyLines.length === 0) {
-      out.push(`${track.border('│')} ${promptPrefix}${fitWidth('', contentAvail)} ${track.border('│')}`);
+      out.push(`${frameColors.border('│')} ${promptPrefix}${fitWidth('', contentAvail)} ${frameColors.border('│')}`);
     } else {
       for (let i = 0; i < bodyLines.length; i += 1) {
         const prefix = i === 0 ? promptPrefix : contPrefix;
@@ -821,7 +859,7 @@ export class ComposerDockComponent implements Component, Focusable {
           });
           content = fitWidth(content, contentAvail);
         }
-        out.push(`${track.border('│')} ${prefix}${content} ${track.border('│')}`);
+        out.push(`${frameColors.border('│')} ${prefix}${content} ${frameColors.border('│')}`);
       }
     }
 
@@ -854,7 +892,7 @@ export class ComposerDockComponent implements Component, Focusable {
         rightCorner: '╯',
         leftLabel: leftBottom,
         rightLabel: rightBottom,
-        borderFn: track.border,
+        borderFn: frameColors.border,
       }),
     );
 
