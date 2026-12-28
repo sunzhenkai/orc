@@ -25,6 +25,8 @@ import {
   type WorkSessionSearchCandidate,
 } from '../../domain/work-session-search.js';
 import {
+  formatPostCompletionActionsCommand,
+  parsePostCompletionActions,
   parseSessionStyleStrict,
   parseTaskComplexityStrict,
   parseWorkSessionPhaseGateStrict,
@@ -541,7 +543,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'decision', group: 'Agent', argumentHint: '[show|on|off|agent <spec|preset|inherit|auto>|think <level>|timeout <ms>|confidence <level>|scenario <name> <on|off>|stats|history|test <sc> <input>]', description: 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
-  { name: 'wrap', group: 'Task', argumentHint: '[check|memory|better|config|quick <on|off>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run optional 2-round post-completion workflows (check / memory / better) or configure done shortcuts' },
+  { name: 'wrap', group: 'Task', argumentHint: '[check|memory|better|mb|memory+better|config|quick <on|off>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run optional 2-round post-completion workflows (check / memory / better / mb) or configure done shortcuts' },
   { name: 'kb', group: 'Workspace', argumentHint: '[list|add <id> --kind llmwiki|local-markdown ...|remove|enable|disable|default|probe|spaces|search <q>]', description: 'Manage external/local knowledge bases (LLMWiki, local Markdown, etc.) with domain isolation' },
   { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|minimal|low|medium|high|xhigh|max]', description: 'Set or cycle reasoning effort' },
@@ -1805,27 +1807,43 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         ]);
       }
 
-      const actionSessionMatch = /^(check|wrap|memory|mem|better|retro)\s+(.*)$/iu.exec(argPrefix);
+      const actionSessionMatch = /^([^\s]+)\s+(.*)$/iu.exec(argPrefix);
       if (actionSessionMatch?.[1]) {
         const rawSub = actionSessionMatch[1].toLowerCase();
-        const canonicalSub =
-          rawSub === 'mem'
-            ? 'memory'
-            : rawSub === 'retro'
-              ? 'better'
-              : rawSub === 'wrap'
+        const isKnownWrapAction =
+          rawSub === 'check' ||
+          rawSub === 'wrap' ||
+          rawSub === 'memory' ||
+          rawSub === 'mem' ||
+          rawSub === 'better' ||
+          rawSub === 'retro' ||
+          rawSub === 'mb' ||
+          rawSub === 'bm' ||
+          rawSub === 'all' ||
+          rawSub === 'wmb' ||
+          rawSub === 'wm' ||
+          rawSub === 'wb' ||
+          /[,+、，&]/u.test(rawSub);
+        const parsedActions = isKnownWrapAction ? parsePostCompletionActions(rawSub) : undefined;
+        if (parsedActions) {
+          const canonicalSub =
+            parsedActions.length === 1
+              ? parsedActions[0] === 'wrap'
                 ? 'check'
-                : rawSub;
-        const query = actionSessionMatch[2] ?? '';
-        if (query.includes('::')) return null;
-        const targets = formatSessionTargets(canonicalSub, query);
-        return targets.length > 0 ? targets : null;
+                : parsedActions[0]!
+              : formatPostCompletionActionsCommand(parsedActions).replace(/^wrap\s+/u, '');
+          const query = actionSessionMatch[2] ?? '';
+          if (query.includes('::')) return null;
+          const targets = formatSessionTargets(canonicalSub, query);
+          return targets.length > 0 ? targets : null;
+        }
       }
 
       const subItems: OrcAutocompleteItem[] = [
         { value: 'check', label: 'check', description: '收尾核验：完成度、验收时效、Git/worktree 交付与放手结论' },
         { value: 'memory', label: 'memory', description: '沉淀知识：提炼踩坑、套路、决策与纠偏，查重后入 wrapup/KB' },
         { value: 'better', label: 'better', description: '复盘提效：四维摩擦根因诊断 + L1–L6 ROI 改进方案' },
+        { value: 'mb', label: 'mb', description: '沉淀+提效（memory+better）：单次 2 轮同时沉淀知识并复盘提效' },
         { value: 'config', label: 'config', description: 'Show post-completion workflow configuration & local hooks', autoSubmitOnConfirm: true },
         { value: 'quick on', label: 'quick on', description: 'Show optional w/s/b shortcuts on done handoffs', autoSubmitOnConfirm: true },
         { value: 'quick off', label: 'quick off', description: 'Hide optional w/s/b shortcuts on done handoffs', autoSubmitOnConfirm: true },

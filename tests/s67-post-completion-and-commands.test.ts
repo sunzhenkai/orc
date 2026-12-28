@@ -6,6 +6,7 @@ import type { AgentExecutionPort, ExecuteAgentRequest, ExecuteAgentResult } from
 import { createOrcApp } from '../src/app/orc-app.js';
 import {
   buildQuickActionsForHandoff,
+  parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
   resolveQuickActionToken,
 } from '../src/app/session-handoff-service.js';
@@ -98,6 +99,37 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
       sessionQuery: 'S-12',
       userNote: 'focus on slow tests',
     });
+    expect(parsePostCompletionCommand('mb S-12 :: focus both')).toEqual({
+      kind: 'dispatch',
+      action: 'memory',
+      actions: ['memory', 'better'],
+      sessionQuery: 'S-12',
+      userNote: 'focus both',
+    });
+    expect(parsePostCompletionCommand('memory+better S-12')).toEqual({
+      kind: 'dispatch',
+      action: 'memory',
+      actions: ['memory', 'better'],
+      sessionQuery: 'S-12',
+    });
+    expect(parsePostCompletionCommand('better, memory S-12 :: canonical order')).toEqual({
+      kind: 'dispatch',
+      action: 'memory',
+      actions: ['memory', 'better'],
+      sessionQuery: 'S-12',
+      userNote: 'canonical order',
+    });
+    expect(parsePostCompletionCommand('all S-12')).toEqual({
+      kind: 'dispatch',
+      action: 'wrap',
+      actions: ['wrap', 'memory', 'better'],
+      sessionQuery: 'S-12',
+    });
+    expect(parsePostCompletionCommand('memory+memory S-12')).toEqual({
+      kind: 'dispatch',
+      action: 'memory',
+      sessionQuery: 'S-12',
+    });
     expect(parsePostCompletionCommand('quick off')).toEqual({
       kind: 'toggle_quick_actions',
       enabled: false,
@@ -136,21 +168,29 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     expect(cmdNames.has('better')).toBe(false);
     expect(cmdNames.has('retro')).toBe(false);
 
-    // `$wrap ` lists canonical subcommands
+    // `$wrap ` lists canonical subcommands including combined `mb`
     const subSuggestions = await provider.getSuggestions(['$wrap '], 0, 6, { signal });
     expect(subSuggestions?.items.map((i) => i.label)).toEqual([
       'check',
       'memory',
       'better',
+      'mb',
       'config',
       'quick on',
       'quick off',
       'hook',
     ]);
 
-    // `$wrap memory ` suggests sessions with done sessions prioritized first
+    // `$wrap memory `, `$wrap mb `, and `$wrap memory+better ` suggest sessions with done prioritized first
     const memSessions = await provider.getSuggestions(['$wrap memory '], 0, 13, { signal });
     expect(memSessions?.items.map((i) => i.value)).toEqual(['memory S-9', 'memory S-8']);
+    const mbSessions = await provider.getSuggestions(['$wrap mb '], 0, 9, { signal });
+    expect(mbSessions?.items.map((i) => i.value)).toEqual(['memory+better S-9', 'memory+better S-8']);
+    const comboSessions = await provider.getSuggestions(['$wrap memory+better '], 0, 20, { signal });
+    expect(comboSessions?.items.map((i) => i.value)).toEqual([
+      'memory+better S-9',
+      'memory+better S-8',
+    ]);
 
     // `$wrap quick ` suggests quick on/off
     const quickOpts = await provider.getSuggestions(['$wrap quick '], 0, 12, { signal });
@@ -245,10 +285,16 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'better' },
     ]);
 
-    // Switch back to composer (Tab) and test `$wrap memory :: focus` and `$wrap config`
+    // Switch back to composer (Tab) and test `$wrap memory :: focus`, `$wrap mb`, `$wrap memory+better`, `$s,b`, and `$wrap config`
     triggered.length = 0;
     overlay.setFocusArea('composer');
     overlay.handleInput('$wrap memory :: focus on API');
+    overlay.handleInput('\r');
+    overlay.handleInput('$wrap mb :: focus both');
+    overlay.handleInput('\r');
+    overlay.handleInput('$wrap memory+better :: check hooks');
+    overlay.handleInput('\r');
+    overlay.handleInput('$s,b 聚焦接口契约');
     overlay.handleInput('\r');
     overlay.handleInput('$wrap config');
     overlay.handleInput('\r');
@@ -261,12 +307,177 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
         userNote: 'focus on API',
       },
       {
+        type: 'post_completion',
+        handoffId: 'hof_done_1',
+        sessionCode: 'S-9',
+        action: 'memory',
+        actions: ['memory', 'better'],
+        userNote: 'focus both',
+      },
+      {
+        type: 'post_completion',
+        handoffId: 'hof_done_1',
+        sessionCode: 'S-9',
+        action: 'memory',
+        actions: ['memory', 'better'],
+        userNote: 'check hooks',
+      },
+      {
+        type: 'post_completion',
+        handoffId: 'hof_done_1',
+        sessionCode: 'S-9',
+        action: 'memory',
+        actions: ['memory', 'better'],
+        userNote: '聚焦接口契约',
+      },
+      {
         type: 'run_command',
         handoffId: 'hof_done_1',
         sessionCode: 'S-9',
         rawInput: '$wrap config',
       },
     ]);
+
+    // Action Bar Space multi-select on w/s/b -> Enter submits combined post_completion
+    triggered.length = 0;
+    overlay.setFocusArea('actions', { initialActionIndex: 4 }); // `memory` (`s`)
+    overlay.handleInput(' '); // check `memory`
+    expect(overlay.getSelectedReplyIds()).toEqual(['memory']);
+    overlay.handleInput('b'); // while multi-selecting, `b` toggles `better` instead of immediate dispatch
+    expect(overlay.getSelectedReplyIds()).toEqual(['memory', 'better']);
+    expect(triggered).toHaveLength(0);
+    const renderedWithChecks = overlay.render(120).join('\n');
+    expect(renderedWithChecks).toContain('☑ s:沉淀知识');
+    expect(renderedWithChecks).toContain('☑ b:复盘提效');
+    overlay.handleInput('\r');
+    expect(overlay.getSelectedReplyIds()).toEqual([]);
+    expect(triggered).toEqual([
+      {
+        type: 'post_completion',
+        handoffId: 'hof_done_1',
+        sessionCode: 'S-9',
+        action: 'memory',
+        actions: ['memory', 'better'],
+      },
+    ]);
+  });
+
+  it('parses $do multi-select post-completion specs (s,b / s+b / s b / memory+better / mb / w,s,b) and blocks invalid mixes', () => {
+    const actions = buildQuickActionsForHandoff({
+      workSessionStatus: 'done',
+      outcome: 'done',
+    });
+
+    for (const expr of ['s,b', 's+b', 's、b', 's b', 'b,s', 'memory+better', 'mb']) {
+      const parsed = parseQuickActionSelectionSpec(actions, expr);
+      expect(parsed.kind, expr).toBe('multi_post_completion');
+      if (parsed.kind === 'multi_post_completion') {
+        expect(parsed.actions).toEqual(['memory', 'better']);
+        expect(parsed.extraNote).toBe('');
+      }
+    }
+
+    const withNote = parseQuickActionSelectionSpec(actions, 's,b 重点看测试耗时');
+    expect(withNote.kind).toBe('multi_post_completion');
+    if (withNote.kind === 'multi_post_completion') {
+      expect(withNote.actions).toEqual(['memory', 'better']);
+      expect(withNote.extraNote).toBe('重点看测试耗时');
+    }
+
+    const allThree = parseQuickActionSelectionSpec(actions, 'w,s,b');
+    expect(allThree.kind).toBe('multi_post_completion');
+    if (allThree.kind === 'multi_post_completion') {
+      expect(allThree.actions).toEqual(['wrap', 'memory', 'better']);
+    }
+
+    const mixSystem = parseQuickActionSelectionSpec(actions, 's,ack');
+    expect(mixSystem.kind).toBe('error');
+
+    const withReplies = buildQuickActionsForHandoff({
+      workSessionStatus: 'done',
+      outcome: 'done',
+      contextualReplies: [{ id: '1', label: '继续', kind: 'reply', prompt: '继续' }],
+    });
+    const mixGroups = parseQuickActionSelectionSpec(withReplies, '1,s');
+    expect(mixGroups.kind).toBe('error');
+  });
+
+  it('dispatches combined memory+better workflow in a single 2-round prompt with both local hooks and cross-track deduplication', async () => {
+    const dir = await makeTempDir('orc-post-comp-combo-');
+    const kbDir = path.join(dir, 'kb');
+    await fs.mkdir(kbDir, { recursive: true });
+    const bridge = new FakeBridge(async () => ({
+      text: 'Combined Round 1 complete.\n- [1] (推荐) 沉淀并落地改进\n- [2] 仅沉淀知识',
+    }));
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'mock',
+        name: 'Mock',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'mock-model',
+        apiKey: 'mock-key-for-test',
+      });
+      app.agents.setDefaultHarnessKind('native');
+      app.agents.useProvider('mock');
+
+      await executeKbSlashCommand(app, {
+        domainSlug: 'personal',
+        cwd: dir,
+        rest: `add notes --kind local-markdown --dir ${JSON.stringify(kbDir)} --visibility private`,
+      });
+      app.postCompletion.updateConfig({
+        hook: {
+          action: 'memory',
+          skillName: 'local-memory-skill',
+          extraInstructions: 'Memory extra rule.',
+        },
+      });
+      app.postCompletion.updateConfig({
+        hook: {
+          action: 'better',
+          skillName: 'local-better-skill',
+          extraInstructions: 'Better extra rule.',
+        },
+      });
+
+      const ws = app.workSessions.createWorkSession({
+        title: 'Ship combined workflow',
+        goal: 'Ship combined workflow',
+        cwd: dir,
+      });
+      app.workSessions.completeWorkSession(ws.id, {
+        verificationSummary: 'Verified',
+        actor: 'user',
+      });
+
+      const dispatched = app.postCompletion.dispatch({
+        sessionRef: ws.code,
+        actions: ['better', 'memory'],
+        domainSlug: 'personal',
+        userNote: 'focus on latency',
+      });
+      await dispatched.handle.promise;
+
+      expect(dispatched.actions).toEqual(['memory', 'better']);
+      expect(dispatched.displayInput).toBe(`$wrap memory+better ${ws.code}: focus on latency`);
+      expect(bridge.calls).toHaveLength(1);
+      const sentPrompt = bridge.calls[0]!.input;
+      expect(sentPrompt).toContain('$wrap memory+better');
+      expect(sentPrompt).toContain('Combined Post-Completion Workflow');
+      expect(sentPrompt).toContain('Knowledge & Asset Distillation');
+      expect(sentPrompt).toContain('Compound Friction Retro & Process Improvement');
+      expect(sentPrompt).toContain('Cross-Track Deduplication');
+      expect(sentPrompt).toContain('/local-memory-skill');
+      expect(sentPrompt).toContain('Memory extra rule.');
+      expect(sentPrompt).toContain('/local-better-skill');
+      expect(sentPrompt).toContain('Better extra rule.');
+      expect(sentPrompt).toContain('focus on latency');
+    } finally {
+      await app.close();
+    }
   });
 
   it('builds open-source 2-round prompts with KB context, local hook isolation, and reopens done sessions cleanly', async () => {

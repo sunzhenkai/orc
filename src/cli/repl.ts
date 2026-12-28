@@ -28,6 +28,7 @@ import {
   formatDonePostCompletionHint,
   formatPostCompletionConfigSummary,
   parsePostCompletionCommand,
+  resolveParsedPostCompletionActions,
 } from './kb-wrap-commands.js';
 import {
   formatDomainWrapupsList,
@@ -76,6 +77,7 @@ import {
   extractSuggestedSessionTitle,
   formatAgentPresetSpec,
   formatBinding,
+  formatPostCompletionActionsCommand,
   formatWorkSessionPolicyCompact,
   formatWorkSessionPresetBadge,
   getNextAgentPreset,
@@ -87,6 +89,7 @@ import {
   parseBindingSpec,
   parseDangerousCategoryFromKind,
   parsePermissionModeStrict,
+  parsePostCompletionActions,
   parsePresetLaunchArgs,
   parseReasoningEffortStrict,
   parseSessionStyleStrict,
@@ -2953,57 +2956,52 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 process.stdout.write(`${fmt.green(`Cancelled session ${cancelled.code}`)}\n\n`);
               } else if (actionLower === 'digest') {
                 await runDigestCommand(target.code);
-              } else if (
-                actionLower === 'w' ||
-                actionLower === 'wrap' ||
-                actionLower === 's' ||
-                actionLower === 'k' ||
-                actionLower === 'memory' ||
-                actionLower === 'mem' ||
-                actionLower === 'b' ||
-                actionLower === 'better' ||
-                actionLower === 'retro'
-              ) {
-                const postKind =
-                  actionLower === 'w' || actionLower === 'wrap'
-                    ? 'wrap'
-                    : actionLower === 's' || actionLower === 'k' || actionLower === 'memory' || actionLower === 'mem'
-                      ? 'memory'
-                      : 'better';
-                const dispatched = app.postCompletion.dispatch({
-                  sessionRef: target.id,
-                  action: postKind,
-                  domainSlug: domain.slug,
-                  originSessionId: mainSession.id,
-                  permissionMode,
-                  reasoningEffort,
-                  outputMode,
-                  processControl: buildReplProcessControl(),
-                  ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-                  onAskPermission: () => onAskPermission,
-                });
-                const finished = await waitWorkSessionHandleWithStream(dispatched.handle);
-                process.stdout.write(
-                  `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
-                );
               } else {
-                const handle = app.workSessionRunner.dispatchTurn({
-                  sessionRef: target.id,
-                  domainSlug: domain.slug,
-                  input: actionRest,
-                  displayInput: actionRest,
-                  originSessionId: mainSession.id,
-                  permissionMode,
-                  reasoningEffort,
-                  outputMode,
-                  processControl: buildReplProcessControl(),
-                  ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-                  onAskPermission: () => onAskPermission,
-                });
-                const finished = await waitWorkSessionHandleWithStream(handle);
-                process.stdout.write(
-                  `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
-                );
+                const postMatch =
+                  /^([^\s,+、，&]+(?:\s*[,+、，&]\s*[^\s,+、，&]+)*)(?:\s+([\s\S]*))?$/u.exec(
+                    actionRest,
+                  );
+                const parsedPostActions = postMatch?.[1]
+                  ? parsePostCompletionActions(postMatch[1])
+                  : undefined;
+                if (parsedPostActions) {
+                  const note = (postMatch?.[2] ?? '').trim();
+                  const dispatched = app.postCompletion.dispatch({
+                    sessionRef: target.id,
+                    actions: parsedPostActions,
+                    domainSlug: domain.slug,
+                    ...(note ? { userNote: note } : {}),
+                    originSessionId: mainSession.id,
+                    permissionMode,
+                    reasoningEffort,
+                    outputMode,
+                    processControl: buildReplProcessControl(),
+                    ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                    onAskPermission: () => onAskPermission,
+                  });
+                  const finished = await waitWorkSessionHandleWithStream(dispatched.handle);
+                  process.stdout.write(
+                    `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                  );
+                } else {
+                  const handle = app.workSessionRunner.dispatchTurn({
+                    sessionRef: target.id,
+                    domainSlug: domain.slug,
+                    input: actionRest,
+                    displayInput: actionRest,
+                    originSessionId: mainSession.id,
+                    permissionMode,
+                    reasoningEffort,
+                    outputMode,
+                    processControl: buildReplProcessControl(),
+                    ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                    onAskPermission: () => onAskPermission,
+                  });
+                  const finished = await waitWorkSessionHandleWithStream(handle);
+                  process.stdout.write(
+                    `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                  );
+                }
               }
               continue;
             }
@@ -3729,7 +3727,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 continue;
               }
 
-              const spec = POST_COMPLETION_ACTION_SPECS[parsed.action];
+              const actions = resolveParsedPostCompletionActions(parsed);
+              const cmdText = formatPostCompletionActionsCommand(actions);
               const targetRef =
                 parsed.sessionQuery ??
                 activeWorkSession?.code ??
@@ -3740,13 +3739,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   ?.code;
               if (!targetRef) {
                 process.stdout.write(
-                  `${fmt.yellow(`No work session found. Usage: $${spec.command} <sessionCode> [:: <note>]`)}\n\n`,
+                  `${fmt.yellow(`No work session found. Usage: $${cmdText} <sessionCode> [:: <note>]`)}\n\n`,
                 );
                 continue;
               }
               const dispatched = app.postCompletion.dispatch({
                 sessionRef: targetRef,
-                action: parsed.action,
+                actions,
                 domainSlug: domain.slug,
                 ...(parsed.userNote ? { userNote: parsed.userNote } : {}),
                 originSessionId: mainSession.id,
@@ -3759,7 +3758,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               });
               const finished = await waitWorkSessionHandleWithStream(dispatched.handle);
               process.stdout.write(
-                `${fmt.green(`Finished $${parsed.action} on ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                `${fmt.green(`Finished $${cmdText} on ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
               );
               continue;
             }

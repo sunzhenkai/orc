@@ -17,20 +17,25 @@ import {
   isGenericFollowUpBoilerplate,
   isHandoffPlanApprovalPending,
   isHandoffShapeAwaitingConfirm,
+  isPostCompletionQuickAction,
   parseQuickActionSelectionSpec,
   resolveEffectiveQuickActions,
 } from '../../../app/session-handoff-service.js';
-import type {
-  PostCompletionActionKind,
-  SessionHandoffView,
-  SessionQuickAction,
+import {
+  normalizePostCompletionActions,
+  type PostCompletionActionKind,
+  type SessionHandoffView,
+  type SessionQuickAction,
 } from '../../../domain/types.js';
 import {
   COMMAND_INVOKE_PREFIX,
   parseSessionContextResumeArgs,
   stripOptionalLeadingSeparator,
 } from '../commands.js';
-import { parsePostCompletionCommand } from '../../kb-wrap-commands.js';
+import {
+  parsePostCompletionCommand,
+  resolveParsedPostCompletionActions,
+} from '../../kb-wrap-commands.js';
 import {
   buildInboxMarkdownTheme,
   renderInboxSummaryLines,
@@ -137,6 +142,7 @@ export type TaskInboxAction =
       readonly handoffId: string;
       readonly sessionCode: string;
       readonly action: PostCompletionActionKind;
+      readonly actions?: readonly PostCompletionActionKind[];
       readonly userNote?: string;
     }
   | {
@@ -280,6 +286,14 @@ function actionKeyHint(action: SessionQuickAction): string {
   }
 }
 
+function getMultiSelectGroup(
+  action: SessionQuickAction,
+): 'reply' | 'post_completion' | undefined {
+  if (action.kind === 'reply') return 'reply';
+  if (isPostCompletionQuickAction(action)) return 'post_completion';
+  return undefined;
+}
+
 function formatActionChip(
   action: SessionQuickAction,
   selected: boolean,
@@ -287,7 +301,8 @@ function formatActionChip(
   checked = false,
 ): string {
   const key = actionKeyHint(action);
-  const icon = checked && action.kind === 'reply' ? '☑' : actionIcon(action);
+  const canMultiSelect = Boolean(getMultiSelectGroup(action));
+  const icon = checked && canMultiSelect ? '☑' : actionIcon(action);
   const rawLabel = sanitizeInlineText(action.label);
   const compactLabel =
     action.kind === 'reply' && visibleWidth(rawLabel) > 18
@@ -297,7 +312,7 @@ function formatActionChip(
   if (barFocused && selected) {
     return palette.amberPill(` ${text} `);
   }
-  if (checked && action.kind === 'reply') {
+  if (checked && canMultiSelect) {
     return palette.subtle(`[`) + palette.bold(palette.ok(text)) + palette.subtle(`]`);
   }
   if (action.kind === 'cancel') {
@@ -581,25 +596,46 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   private pruneSelectedReplies(actions: readonly SessionQuickAction[]): void {
     if (this.selectedReplyIds.size === 0) return;
-    const validReplyIds = new Set(actions.filter((a) => a.kind === 'reply').map((a) => a.id));
+    const validIds = new Set(
+      actions.filter((a) => getMultiSelectGroup(a) !== undefined).map((a) => a.id),
+    );
     for (const id of [...this.selectedReplyIds]) {
-      if (!validReplyIds.has(id)) {
+      if (!validIds.has(id)) {
         this.selectedReplyIds.delete(id);
       }
     }
   }
 
-  private toggleReplySelection(action: SessionQuickAction): void {
-    if (action.kind !== 'reply') {
+  private toggleReplySelection(
+    action: SessionQuickAction,
+    actions?: readonly SessionQuickAction[],
+  ): void {
+    const group = getMultiSelectGroup(action);
+    if (!group) {
       this.feedback = {
         level: 'info',
         message:
           this.selectedReplyIds.size > 0
-            ? `多选仅支持数字业务回复选项，按 Enter 合并提交已选 ${this.selectedReplyIds.size} 项或按 Esc 清空。`
+            ? `多选仅支持业务回复选项或收尾动作（w/s/b），按 Enter 合并提交已选 ${this.selectedReplyIds.size} 项或按 Esc 清空。`
             : `系统动作「${action.label}」不支持多选，按 Enter 可直接执行。`,
       };
       this.onChange();
       return;
+    }
+    if (this.selectedReplyIds.size > 0 && !this.selectedReplyIds.has(action.id)) {
+      const currentActions = actions ?? this.getSelectedQuickActions();
+      const existingGroup = currentActions
+        .filter((a) => this.selectedReplyIds.has(a.id))
+        .map(getMultiSelectGroup)
+        .find((g) => g !== undefined);
+      if (existingGroup && existingGroup !== group) {
+        this.feedback = {
+          level: 'info',
+          message: '不可混选业务回复与收尾动作（w/s/b），请先按 Enter 提交或 Esc 清空当前选择。',
+        };
+        this.onChange();
+        return;
+      }
     }
     if (this.selectedReplyIds.has(action.id)) {
       this.selectedReplyIds.delete(action.id);
@@ -615,24 +651,49 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     actions: readonly SessionQuickAction[],
     extraNote?: string,
   ): boolean {
-    const picked = actions.filter(
+    const pickedReplies = actions.filter(
       (a) => a.kind === 'reply' && this.selectedReplyIds.has(a.id),
     );
-    const composed = composeQuickReplySubmission(picked, extraNote);
-    if (!composed) return false;
-    this.selectedReplyIds.clear();
-    this.feedback = undefined;
-    this.draftByWorkSessionId.delete(selected.workSessionId);
-    this.editor.setText('');
-    this.onAction({
-      type: 'reply_session',
-      handoffId: selected.id,
-      sessionCode: selected.sessionCode,
-      prompt: composed.prompt,
-      actionId: composed.actionId,
-      actionLabel: composed.actionLabel,
-    });
-    return true;
+    if (pickedReplies.length > 0) {
+      const composed = composeQuickReplySubmission(pickedReplies, extraNote);
+      if (!composed) return false;
+      this.selectedReplyIds.clear();
+      this.feedback = undefined;
+      this.draftByWorkSessionId.delete(selected.workSessionId);
+      this.editor.setText('');
+      this.onAction({
+        type: 'reply_session',
+        handoffId: selected.id,
+        sessionCode: selected.sessionCode,
+        prompt: composed.prompt,
+        actionId: composed.actionId,
+        actionLabel: composed.actionLabel,
+      });
+      return true;
+    }
+
+    const pickedPost = actions.filter(
+      (a): a is SessionQuickAction & { readonly kind: PostCompletionActionKind } =>
+        isPostCompletionQuickAction(a) && this.selectedReplyIds.has(a.id),
+    );
+    if (pickedPost.length > 0) {
+      const normalized = normalizePostCompletionActions(pickedPost.map((a) => a.kind));
+      const note = extraNote?.trim();
+      this.selectedReplyIds.clear();
+      this.feedback = undefined;
+      this.draftByWorkSessionId.delete(selected.workSessionId);
+      this.editor.setText('');
+      this.onAction({
+        type: 'post_completion',
+        handoffId: selected.id,
+        sessionCode: selected.sessionCode,
+        action: normalized[0]!,
+        ...(normalized.length > 1 ? { actions: normalized } : {}),
+        ...(note ? { userNote: note } : {}),
+      });
+      return true;
+    }
+    return false;
   }
 
   updateData(next: TaskInboxData): void {
@@ -805,6 +866,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         /^[SP]-\d+$/iu.test(parsed.sessionQuery) &&
         parsed.sessionQuery.toLowerCase() !== selected.sessionCode.toLowerCase();
       if (!explicitOtherSession) {
+        const actions = resolveParsedPostCompletionActions(parsed);
         const note =
           parsed.userNote ??
           (parsed.sessionQuery &&
@@ -815,7 +877,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           type: 'post_completion',
           handoffId: selected.id,
           sessionCode: selected.sessionCode,
-          action: parsed.action,
+          action: actions[0]!,
+          ...(actions.length > 1 ? { actions } : {}),
           ...(note ? { userNote: note } : {}),
         });
         return;
@@ -932,6 +995,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const cmd = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
       const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
 
+      if (cmd === 'wrap') {
+        this.handleWrapComposerCommand(selected, trimmed, rest);
+        return;
+      }
+
       const actions = resolveEffectiveQuickActions(selected, {
         includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
       });
@@ -959,6 +1027,22 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             actionLabel: composed.actionLabel,
           });
         }
+        return;
+      }
+      if (parsedQuick.kind === 'multi_post_completion') {
+        const note = parsedQuick.extraNote.trim();
+        this.selectedReplyIds.clear();
+        this.feedback = undefined;
+        this.draftByWorkSessionId.delete(selected.workSessionId);
+        this.editor.setText('');
+        this.onAction({
+          type: 'post_completion',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          action: parsedQuick.actions[0]!,
+          actions: parsedQuick.actions,
+          ...(note ? { userNote: note } : {}),
+        });
         return;
       }
       if (parsedQuick.kind === 'single') {
@@ -1349,7 +1433,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (data === ' ') {
         const picked = actions[this.selectedActionIdx];
         if (picked) {
-          this.toggleReplySelection(picked);
+          this.toggleReplySelection(picked, actions);
         }
         return;
       }
@@ -1388,7 +1472,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         const matched = actions.find((a) => a.kind === 'reply' && a.id === data);
         if (matched) {
           if (this.selectedReplyIds.size > 0) {
-            this.toggleReplySelection(matched);
+            this.toggleReplySelection(matched, actions);
           } else {
             this.executeQuickAction(selected, matched);
           }
@@ -1442,21 +1526,33 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (data === 'w' || data === 'W') {
         const wrapAction = actions.find((act) => act.kind === 'wrap');
         if (wrapAction) {
-          this.executeQuickAction(selected, wrapAction);
+          if (this.selectedReplyIds.size > 0) {
+            this.toggleReplySelection(wrapAction, actions);
+          } else {
+            this.executeQuickAction(selected, wrapAction);
+          }
         }
         return;
       }
       if (data === 's' || data === 'S') {
         const memoryAction = actions.find((act) => act.kind === 'memory');
         if (memoryAction) {
-          this.executeQuickAction(selected, memoryAction);
+          if (this.selectedReplyIds.size > 0) {
+            this.toggleReplySelection(memoryAction, actions);
+          } else {
+            this.executeQuickAction(selected, memoryAction);
+          }
         }
         return;
       }
       if (data === 'b' || data === 'B') {
         const betterAction = actions.find((act) => act.kind === 'better');
         if (betterAction) {
-          this.executeQuickAction(selected, betterAction);
+          if (this.selectedReplyIds.size > 0) {
+            this.toggleReplySelection(betterAction, actions);
+          } else {
+            this.executeQuickAction(selected, betterAction);
+          }
         }
         return;
       }
@@ -1550,11 +1646,15 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     selected: SessionHandoffView,
     innerWidth: number,
   ): string {
-    const actions = resolveEffectiveQuickActions(selected);
+    const actions = resolveEffectiveQuickActions(selected, {
+      includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+    });
     this.pruneSelectedReplies(actions);
     const barFocused = this.focusArea === 'actions';
     const checkedCount = this.selectedReplyIds.size;
     const replyCount = actions.filter((a) => a.kind === 'reply').length;
+    const postCount = actions.filter(isPostCompletionQuickAction).length;
+    const hasMultiSelectable = replyCount >= 2 || postCount >= 2;
     const prefix =
       checkedCount > 0
         ? barFocused
@@ -1570,7 +1670,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           ? palette.subtle(t('tui.inbox.quickBarHintSelected'))
           : palette.subtle(t('tui.inbox.quickBarHintSelectedIdle'))
         : barFocused
-          ? replyCount >= 2
+          ? hasMultiSelectable
             ? palette.subtle(t('tui.inbox.quickBarHintMulti', { keys: actionKeys }))
             : palette.subtle(t('tui.inbox.quickBarHint', { keys: actionKeys }))
           : palette.subtle('  (Shift+Tab)');
@@ -1580,7 +1680,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         action,
         idx === this.selectedActionIdx,
         barFocused,
-        action.kind === 'reply' && this.selectedReplyIds.has(action.id),
+        getMultiSelectGroup(action) !== undefined && this.selectedReplyIds.has(action.id),
       ),
     );
 
@@ -2025,10 +2125,13 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         : count > 1
           ? palette.muted(t('tui.inbox.rightMulti'))
           : palette.muted(t('tui.inbox.rightSingle'));
-    const selectedActions = resolveEffectiveQuickActions(selected);
+    const selectedActions = resolveEffectiveQuickActions(selected, {
+      includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+    });
     const footerActionKeys = selectedActions.map(actionKeyHint).join('/');
     const hasMultiReplyChoices =
-      selectedActions.filter((a) => a.kind === 'reply').length >= 2;
+      selectedActions.filter((a) => a.kind === 'reply').length >= 2 ||
+      selectedActions.filter(isPostCompletionQuickAction).length >= 2;
     const leftFooter =
       this.focusArea === 'actions'
         ? this.selectedReplyIds.size > 0

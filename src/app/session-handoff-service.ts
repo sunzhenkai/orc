@@ -8,7 +8,10 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   canTransitionWorkSession,
   formatWorkSessionPolicyCompact,
+  normalizePostCompletionActions,
+  parsePostCompletionActions,
   POST_COMPLETION_ACTION_SPECS,
+  type PostCompletionActionKind,
   type SessionCheckpoint,
   type SessionHandoffDeliveryState,
   type SessionHandoffOutcome,
@@ -929,6 +932,12 @@ export function resolveQuickActionToken(
   return undefined;
 }
 
+export function isPostCompletionQuickAction(
+  action: SessionQuickAction,
+): action is SessionQuickAction & { readonly kind: PostCompletionActionKind } {
+  return action.kind === 'wrap' || action.kind === 'memory' || action.kind === 'better';
+}
+
 export type QuickActionSelectionParseResult =
   | { readonly kind: 'none' }
   | { readonly kind: 'single'; readonly action: SessionQuickAction; readonly rest: string }
@@ -937,17 +946,29 @@ export type QuickActionSelectionParseResult =
       readonly actions: readonly SessionQuickAction[];
       readonly extraNote: string;
     }
+  | {
+      readonly kind: 'multi_post_completion';
+      readonly actions: readonly PostCompletionActionKind[];
+      readonly quickActions: readonly SessionQuickAction[];
+      readonly extraNote: string;
+    }
   | { readonly kind: 'error'; readonly message: string };
 
 const MULTI_ACTION_DELIM_LEAD_RE =
   /^([^\s,+、，&]+(?:\s*[,+、，&]\s*[^\s,+、，&]+)+)(?:\s+([\s\S]*))?$/u;
 const BARE_DIGIT_TOKEN_RE = /^\d+$/u;
+const SPACE_JOINED_POST_TOKENS: Readonly<Record<string, PostCompletionActionKind>> = {
+  w: 'wrap',
+  s: 'memory',
+  b: 'better',
+};
 
 /**
  * Parses a quick-disposition selector expression into either:
  * - a single matched action (`1`, `done`, `1 补充说明`, `done 验收结论`),
  * - multiple deduplicated `reply` actions (`1,2`, `1+2`, `1、2`, `1, 2`, `1 2`, `1,2 补充说明`),
- * - an explicit validation error (e.g. mixing system actions `1,done` or unknown reply ID `1,9`),
+ * - multiple deduplicated post-completion actions (`s,b`, `s+b`, `s b`, `memory+better`, `mb`, `w,s,b`),
+ * - an explicit validation error (e.g. mixing system actions `1,done`, mixing `1,s`, or unknown reply ID `1,9`),
  * - or `none` when the input is freeform text / non-action command.
  */
 export function parseQuickActionSelectionSpec(
@@ -962,12 +983,14 @@ export function parseQuickActionSelectionSpec(
   const replyActions = actions.filter((a) => a.kind === 'reply');
   const replyById = new Map(replyActions.map((a) => [a.id.toLowerCase(), a]));
   const availableReplyIds = replyActions.map((a) => a.id).join('/');
+  const postActions = actions.filter(isPostCompletionQuickAction);
+  const postByKind = new Map(postActions.map((a) => [a.kind, a]));
 
   const isActionLikeSegment = (seg: string): boolean =>
     Boolean(resolveQuickActionToken(actions, seg, { allowAliases: true })) ||
     BARE_DIGIT_TOKEN_RE.test(seg);
 
-  // 1. Delimiter-joined multi-select expressions (`1,2`, `1+2`, `1、2`, `1, 2 补充说明`, `1,done`, `1,9`)
+  // 1. Delimiter-joined multi-select expressions (`1,2`, `1+2`, `s,b`, `memory+better`, `1,done`, `1,9`)
   const delimMatch = MULTI_ACTION_DELIM_LEAD_RE.exec(trimmed);
   if (delimMatch?.[1]) {
     const rawChain = delimMatch[1];
@@ -980,21 +1003,29 @@ export function parseQuickActionSelectionSpec(
     if (segments.length >= 2 && isActionLikeSegment(segments[0]!)) {
       // Distinguish `1，先只改本地` (single reply + Chinese comma + freeform note) from true multi-select
       if (isActionLikeSegment(segments[1]!)) {
-        const picked: SessionQuickAction[] = [];
+        const pickedReplies: SessionQuickAction[] = [];
+        const pickedPost: Array<SessionQuickAction & { readonly kind: PostCompletionActionKind }> = [];
         const seen = new Set<string>();
         const invalidIds: string[] = [];
-        const nonReplyTokens: string[] = [];
+        const nonMultiTokens: string[] = [];
         let noteParts: string[] = [];
 
         for (let i = 0; i < segments.length; i += 1) {
           const seg = segments[i]!;
           const resolved = resolveQuickActionToken(actions, seg, { allowAliases: true });
           if (resolved) {
-            if (resolved.kind !== 'reply') {
-              nonReplyTokens.push(resolved.id);
-            } else if (!seen.has(resolved.id)) {
-              seen.add(resolved.id);
-              picked.push(resolved);
+            if (resolved.kind === 'reply') {
+              if (!seen.has(resolved.id)) {
+                seen.add(resolved.id);
+                pickedReplies.push(resolved);
+              }
+            } else if (isPostCompletionQuickAction(resolved)) {
+              if (!seen.has(resolved.id)) {
+                seen.add(resolved.id);
+                pickedPost.push(resolved);
+              }
+            } else {
+              nonMultiTokens.push(resolved.id);
             }
           } else if (BARE_DIGIT_TOKEN_RE.test(seg)) {
             invalidIds.push(seg);
@@ -1005,12 +1036,22 @@ export function parseQuickActionSelectionSpec(
           }
         }
 
-        if (nonReplyTokens.length > 0) {
+        if (nonMultiTokens.length > 0) {
           const example =
-            replyActions.length >= 2 ? `${replyActions[0]!.id},${replyActions[1]!.id}` : '1,2';
+            replyActions.length >= 2
+              ? `${replyActions[0]!.id},${replyActions[1]!.id}`
+              : postActions.length >= 2
+                ? 's,b'
+                : '1,2';
           return {
             kind: 'error',
-            message: `多选仅支持业务回复选项（如 ${example}），系统动作 [${nonReplyTokens.join('/')}] 请单独执行。`,
+            message: `多选仅支持业务回复选项或收尾动作（如 ${example}），系统动作 [${nonMultiTokens.join('/')}] 请单独执行。`,
+          };
+        }
+        if (pickedReplies.length > 0 && pickedPost.length > 0) {
+          return {
+            kind: 'error',
+            message: '多选仅支持同类快捷选项（业务回复选项之间，或收尾动作 w/s/b 之间），不可混选。',
           };
         }
         if (invalidIds.length > 0) {
@@ -1021,11 +1062,26 @@ export function parseQuickActionSelectionSpec(
           };
         }
         const extraNote = [...noteParts, trailingAfterChain].filter(Boolean).join(' ').trim();
-        if (picked.length >= 2) {
-          return { kind: 'multi_reply', actions: picked, extraNote };
+        if (pickedReplies.length >= 2) {
+          return { kind: 'multi_reply', actions: pickedReplies, extraNote };
         }
-        if (picked.length === 1) {
-          return { kind: 'single', action: picked[0]!, rest: extraNote };
+        if (pickedPost.length >= 2) {
+          const orderedKinds = normalizePostCompletionActions(pickedPost.map((a) => a.kind));
+          const orderedQuickActions = orderedKinds
+            .map((k) => postByKind.get(k))
+            .filter((a): a is SessionQuickAction & { readonly kind: PostCompletionActionKind } => Boolean(a));
+          return {
+            kind: 'multi_post_completion',
+            actions: orderedKinds,
+            quickActions: orderedQuickActions,
+            extraNote,
+          };
+        }
+        if (pickedReplies.length === 1) {
+          return { kind: 'single', action: pickedReplies[0]!, rest: extraNote };
+        }
+        if (pickedPost.length === 1) {
+          return { kind: 'single', action: pickedPost[0]!, rest: extraNote };
         }
       } else {
         const firstResolved = resolveQuickActionToken(actions, segments[0]!, { allowAliases });
@@ -1040,13 +1096,61 @@ export function parseQuickActionSelectionSpec(
     }
   }
 
-  // 2. Single token or whitespace-separated leading reply IDs (`1`, `1 2`, `1 2 补充说明`, `done 摘要`)
+  // 2. Single token, combo shorthand (`mb`, `all`), or whitespace-separated leading IDs (`1 2`, `s b`)
   const firstSpace = trimmed.search(/\s/u);
   const firstTok = firstSpace >= 0 ? trimmed.slice(0, firstSpace) : trimmed;
   const firstRest = firstSpace >= 0 ? trimmed.slice(firstSpace).trim() : '';
+
+  if (allowAliases && postActions.length >= 2) {
+    const comboKinds = parsePostCompletionActions(firstTok);
+    if (
+      comboKinds &&
+      comboKinds.length >= 2 &&
+      comboKinds.every((k) => postByKind.has(k))
+    ) {
+      const orderedQuickActions = comboKinds.map((k) => postByKind.get(k)!);
+      return {
+        kind: 'multi_post_completion',
+        actions: comboKinds,
+        quickActions: orderedQuickActions,
+        extraNote: firstRest,
+      };
+    }
+  }
+
   const firstAction = resolveQuickActionToken(actions, firstTok, { allowAliases });
   if (!firstAction) {
     return { kind: 'none' };
+  }
+  if (
+    isPostCompletionQuickAction(firstAction) &&
+    SPACE_JOINED_POST_TOKENS[firstTok.toLowerCase()] !== undefined &&
+    firstRest
+  ) {
+    const pickedKinds: PostCompletionActionKind[] = [firstAction.kind];
+    const seenKinds = new Set<PostCompletionActionKind>([firstAction.kind]);
+    let cursor = firstRest;
+    while (cursor.length > 0) {
+      const nextSpace = cursor.search(/\s/u);
+      const tok = nextSpace >= 0 ? cursor.slice(0, nextSpace) : cursor;
+      const mappedKind = SPACE_JOINED_POST_TOKENS[tok.toLowerCase()];
+      if (!mappedKind || !postByKind.has(mappedKind)) break;
+      if (!seenKinds.has(mappedKind)) {
+        seenKinds.add(mappedKind);
+        pickedKinds.push(mappedKind);
+      }
+      cursor = nextSpace >= 0 ? cursor.slice(nextSpace).trim() : '';
+    }
+    if (pickedKinds.length >= 2) {
+      const orderedKinds = normalizePostCompletionActions(pickedKinds);
+      return {
+        kind: 'multi_post_completion',
+        actions: orderedKinds,
+        quickActions: orderedKinds.map((k) => postByKind.get(k)!),
+        extraNote: cursor,
+      };
+    }
+    return { kind: 'single', action: firstAction, rest: firstRest };
   }
   if (firstAction.kind !== 'reply' || !firstRest) {
     return { kind: 'single', action: firstAction, rest: firstRest };

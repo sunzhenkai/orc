@@ -3,8 +3,11 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   buildPostCompletionPrompt,
   DEFAULT_POST_COMPLETION_CONFIG,
+  formatPostCompletionActionsCommand,
+  formatPostCompletionActionsId,
+  formatPostCompletionActionsLabelZh,
+  normalizePostCompletionActions,
   normalizePostCompletionConfig,
-  POST_COMPLETION_ACTION_SPECS,
   type PostCompletionActionKind,
   type PostCompletionConfig,
   type PostCompletionConfigPatch,
@@ -33,7 +36,8 @@ const POST_COMPLETION_CONFIG_KEY = 'post_completion_config';
 
 export interface DispatchPostCompletionOptions {
   readonly sessionRef: string;
-  readonly action: PostCompletionActionKind;
+  readonly action?: PostCompletionActionKind;
+  readonly actions?: readonly PostCompletionActionKind[];
   readonly domainSlug?: string;
   readonly userNote?: string;
   readonly originSessionId?: string;
@@ -118,9 +122,18 @@ export class PostCompletionService {
 
   buildPromptForSession(
     ws: WorkSession,
-    action: PostCompletionActionKind,
+    actionOrActions: PostCompletionActionKind | readonly PostCompletionActionKind[],
     options?: { readonly userNote?: string },
-  ): { readonly prompt: string; readonly displayInput: string; readonly effectiveCwd: string } {
+  ): {
+    readonly prompt: string;
+    readonly displayInput: string;
+    readonly effectiveCwd: string;
+    readonly actions: readonly PostCompletionActionKind[];
+    readonly command: string;
+    readonly actionId: string;
+    readonly labelZh: string;
+  } {
+    const actions = normalizePostCompletionActions(actionOrActions);
     const domain = this.store.getDomainById(ws.domainId) ?? this.domains.getActive();
     const effectiveCwd = this.resolveEffectiveCwd(ws);
     const config = this.getConfig();
@@ -134,8 +147,16 @@ export class PostCompletionService {
       ? `+${existingWrapup.knowledgeAdded.length} knowledge, ~${existingWrapup.knowledgeCorrected.length} corrections, ${existingWrapup.lessonsLearned.length} lessons, ${existingWrapup.followUps.filter((f) => f.status === 'open').length} open follow-up(s)`
       : undefined;
 
+    const selectedHooks: Partial<Record<PostCompletionActionKind, PostCompletionHookConfig>> = {};
+    for (const act of actions) {
+      if (config.hooks[act]) {
+        selectedHooks[act] = config.hooks[act];
+      }
+    }
+
     const prompt = buildPostCompletionPrompt({
-      action,
+      action: actions[0]!,
+      actions,
       sessionCode: ws.code,
       sessionTitle: ws.title,
       sessionStatus: ws.status,
@@ -144,30 +165,43 @@ export class PostCompletionService {
       ...(worktreeSummary ? { worktreeSummary } : {}),
       ...(existingWrapupSummary ? { existingWrapupSummary } : {}),
       knowledgeSources,
-      ...(config.hooks[action] ? { hook: config.hooks[action] } : {}),
+      ...(actions.length === 1 && selectedHooks[actions[0]!]
+        ? { hook: selectedHooks[actions[0]!] }
+        : {}),
+      ...(Object.keys(selectedHooks).length > 0 ? { hooks: selectedHooks } : {}),
       ...(options?.userNote?.trim() ? { userNote: options.userNote.trim() } : {}),
     });
 
-    const spec = POST_COMPLETION_ACTION_SPECS[action];
+    const command = formatPostCompletionActionsCommand(actions);
+    const labelZh = formatPostCompletionActionsLabelZh(actions);
+    const actionId = formatPostCompletionActionsId(actions);
     const displayInput = options?.userNote?.trim()
-      ? `$${spec.command} ${ws.code}: ${options.userNote.trim()}`
-      : `$${spec.command} ${ws.code} (${spec.labelZh})`;
+      ? `$${command} ${ws.code}: ${options.userNote.trim()}`
+      : `$${command} ${ws.code} (${labelZh})`;
 
-    return { prompt, displayInput, effectiveCwd };
+    return { prompt, displayInput, effectiveCwd, actions, command, actionId, labelZh };
   }
 
   dispatch(options: DispatchPostCompletionOptions): {
     readonly handle: WorkSessionHandle;
     readonly action: PostCompletionActionKind;
+    readonly actions: readonly PostCompletionActionKind[];
     readonly session: WorkSession;
     readonly displayInput: string;
   } {
+    const actions = normalizePostCompletionActions(
+      options.actions && options.actions.length > 0
+        ? options.actions
+        : options.action
+          ? [options.action]
+          : [],
+    );
     const ws = this.workSessions.resolveWorkSessionOrThrow(options.sessionRef, {
       ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
       archived: 'all',
     });
 
-    const built = this.buildPromptForSession(ws, options.action, {
+    const built = this.buildPromptForSession(ws, actions, {
       ...(options.userNote ? { userNote: options.userNote } : {}),
     });
 
@@ -199,7 +233,8 @@ export class PostCompletionService {
 
     return {
       handle,
-      action: options.action,
+      action: actions[0]!,
+      actions,
       session: handle.session,
       displayInput: built.displayInput,
     };

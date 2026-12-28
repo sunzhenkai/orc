@@ -9,7 +9,9 @@ import {
   type KnowledgeSearchMode,
 } from '../domain/knowledge.js';
 import {
+  normalizePostCompletionActions,
   parsePostCompletionAction,
+  parsePostCompletionActions,
   parsePostCompletionActionStrict,
   POST_COMPLETION_ACTION_SPECS,
   type PostCompletionActionKind,
@@ -415,9 +417,16 @@ export type ParsedPostCompletionCommand =
   | {
       readonly kind: 'dispatch';
       readonly action: PostCompletionActionKind;
+      readonly actions?: readonly PostCompletionActionKind[];
       readonly sessionQuery?: string;
       readonly userNote?: string;
     };
+
+export function resolveParsedPostCompletionActions(
+  parsed: Extract<ParsedPostCompletionCommand, { readonly kind: 'dispatch' }>,
+): readonly PostCompletionActionKind[] {
+  return normalizePostCompletionActions(parsed.actions ?? parsed.action);
+}
 
 export function parsePostCompletionCommand(rawRest: string): ParsedPostCompletionCommand {
   const trimmed = rawRest.trim();
@@ -471,58 +480,91 @@ export function parsePostCompletionCommand(rawRest: string): ParsedPostCompletio
     };
   }
 
-  // `$wrap [check|memory|better] [sessionQuery] [:: <note>]`
-  let action: PostCompletionActionKind = 'wrap';
-  let remaining = trimmed;
-  const maybeSubAction = parsePostCompletionAction(head);
-  if (
-    maybeSubAction &&
-    (head === 'check' ||
-      head === 'wrap' ||
-      head === 'memory' ||
-      head === 'mem' ||
-      head === 'better' ||
-      head === 'retro')
-  ) {
-    action = maybeSubAction;
-    remaining = trimmed.slice(tokens[0]!.length).trim();
+  // `$wrap [check|memory|better|mb|memory+better|...] [sessionQuery] [:: <note>]`
+  const comboChainMatch =
+    /^([^\s,+、，&]+(?:\s*[,+、，&]\s*[^\s,+、，&]+)+)(?:\s+([\s\S]*))?$/u.exec(trimmed);
+  if (comboChainMatch?.[1]) {
+    const parsedChain = parsePostCompletionActions(comboChainMatch[1]);
+    if (parsedChain && parsedChain.length >= 1) {
+      return parseSessionAndNote(parsedChain, (comboChainMatch[2] ?? '').trim());
+    }
   }
-  return parseSessionAndNote(action, remaining);
+
+  let actions: readonly PostCompletionActionKind[] = ['wrap'];
+  let remaining = trimmed;
+  if (
+    head === 'mb' ||
+    head === 'bm' ||
+    head === 'sb' ||
+    head === 'bs' ||
+    head === 'all' ||
+    head === 'wmb' ||
+    head === 'wsb' ||
+    head === 'wm' ||
+    head === 'ws' ||
+    head === 'wb' ||
+    head === 'memory-better' ||
+    head === 'memory_better'
+  ) {
+    const parsedCombo = parsePostCompletionActions(head);
+    if (parsedCombo) {
+      actions = parsedCombo;
+      remaining = trimmed.slice(tokens[0]!.length).trim();
+    }
+  } else {
+    const maybeSubAction = parsePostCompletionAction(head);
+    if (
+      maybeSubAction &&
+      (head === 'check' ||
+        head === 'wrap' ||
+        head === 'memory' ||
+        head === 'mem' ||
+        head === 'better' ||
+        head === 'retro')
+    ) {
+      actions = [maybeSubAction];
+      remaining = trimmed.slice(tokens[0]!.length).trim();
+    }
+  }
+  return parseSessionAndNote(actions, remaining);
 }
 
 function parseSessionAndNote(
-  action: PostCompletionActionKind,
+  actions: readonly PostCompletionActionKind[],
   raw: string,
 ): ParsedPostCompletionCommand {
+  const normalized = normalizePostCompletionActions(actions);
+  const base =
+    normalized.length > 1
+      ? ({ kind: 'dispatch', action: normalized[0]!, actions: normalized } as const)
+      : ({ kind: 'dispatch', action: normalized[0]! } as const);
   if (!raw) {
-    return { kind: 'dispatch', action };
+    return base;
   }
   const sepIdx = raw.indexOf('::');
   if (sepIdx >= 0) {
     const head = raw.slice(0, sepIdx).trim();
     const note = raw.slice(sepIdx + 2).trim();
     return {
-      kind: 'dispatch',
-      action,
+      ...base,
       ...(head ? { sessionQuery: head } : {}),
       ...(note ? { userNote: note } : {}),
     };
   }
   const spaceIdx = raw.search(/\s/u);
   if (spaceIdx === -1) {
-    return { kind: 'dispatch', action, sessionQuery: raw };
+    return { ...base, sessionQuery: raw };
   }
   const first = raw.slice(0, spaceIdx).trim();
   const rest = raw.slice(spaceIdx).trim();
   if (/^[SP]-\d+$/iu.test(first)) {
     return {
-      kind: 'dispatch',
-      action,
+      ...base,
       sessionQuery: first,
       ...(rest ? { userNote: rest } : {}),
     };
   }
-  return { kind: 'dispatch', action, sessionQuery: raw };
+  return { ...base, sessionQuery: raw };
 }
 
 export function formatPostCompletionConfigSummary(config: PostCompletionConfig): string {
@@ -537,6 +579,7 @@ export function formatPostCompletionConfigSummary(config: PostCompletionConfig):
         : '';
       return `  - $${spec.command} (${spec.keyHint}:${spec.labelZh}) — ${spec.descriptionZh}${hookDesc}`;
     }),
+    '  - $wrap mb / $wrap memory+better (s+b) — 合并单次 2 轮同时沉淀知识与复盘提效（Inbox 支持 Space 多选 w/s/b）',
     '',
     'Configure: $wrap quick on|off  |  $wrap hook <wrap|memory|better> --skill <name|none> --extra <text|none>',
   ];
