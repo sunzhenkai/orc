@@ -666,7 +666,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
       const ipc = new OrcIpcServer({
         registry: app.plugins,
         getContext: (): AgentPluginContext => ({
-          mode: 'main',
+          mode: 'work_session',
           domainId: domain.id,
           domainSlug: domain.slug,
           sessionId: session.id,

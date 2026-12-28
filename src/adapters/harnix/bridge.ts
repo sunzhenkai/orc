@@ -50,6 +50,7 @@ import {
   type DangerousActionAssessment,
 } from '../../domain/types.js';
 import {
+  MAIN_ALLOWED_CONTROL_PLUGINS,
   isReadOnlyOrcPluginInvocation,
   isReadOnlyOrcSlashCommand,
 } from '../../domain/orc-command.js';
@@ -301,8 +302,6 @@ export function buildPermissionHandler(options: {
   readonly onAsk?: InteractivePermissionPrompt;
 }): PermissionHandler {
   const dangerGuardEnabled = options.dangerGuard !== false;
-
-  const MAIN_ALLOWED_CONTROL_PLUGINS = new Set(['orc_update_config', 'orc_init_workspace']);
 
   type ResolvedPluginDecision = {
     readonly decision: 'allow' | 'deny' | 'prompt';

@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { HarnessToolResult, PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
 import {
+  MAIN_ALLOWED_CONTROL_PLUGINS,
   isReadOnlyOrcPluginInvocation,
   isReadOnlyOrcSlashCommand,
 } from '../../domain/orc-command.js';
@@ -37,8 +38,6 @@ export interface OrcIpcServerOptions {
   readonly isWorkspaceReadOnly?: (scope?: IpcContextScope) => boolean;
   readonly getDangerGuard?: () => boolean;
 }
-
-const MAIN_ALLOWED_CONTROL_PLUGINS = new Set(['orc_update_config', 'orc_init_workspace']);
 
 function readHeader(req: http.IncomingMessage, name: string): string | undefined {
   const raw = req.headers[name];
@@ -282,7 +281,11 @@ export class OrcIpcServer {
       };
     }
 
-    if (tool.tier === 'side_effect' && this.options.isWorkspaceReadOnly?.(scope)) {
+    if (
+      tool.tier === 'side_effect' &&
+      !(ctx.mode === 'main' && MAIN_ALLOWED_CONTROL_PLUGINS.has(tool.name)) &&
+      this.options.isWorkspaceReadOnly?.(scope)
+    ) {
       return {
         allowed: false,
         reason: `Tool '${tool.name}' is blocked by the work session read-only phase gate.`,

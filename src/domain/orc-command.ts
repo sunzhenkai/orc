@@ -297,6 +297,14 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   );
 }
 
+export const MAIN_ALLOWED_CONTROL_PLUGINS: ReadonlySet<string> = new Set([
+  'orc_update_config',
+  'orc_init_workspace',
+  'orc_exec_command',
+  'orc_record_issue',
+  'orc_doctor_evolve',
+]);
+
 export function isReadOnlyOrcPluginInvocation(
   toolName: string,
   args?: Record<string, unknown>,

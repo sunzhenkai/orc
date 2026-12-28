@@ -38,8 +38,10 @@ import {
   parsePostCompletionActionStrict,
   parseReasoningEffortStrict,
   parseSessionStyleStrict,
+  type AgentBinding,
   type DecisionConfigPatch,
   type DecisionScenario,
+  type ReasoningEffort,
   type UiPreferences,
 } from '../domain/types.js';
 import type { AgentPlugin, RegisteredPluginTool } from './types.js';
@@ -138,6 +140,7 @@ export async function buildOrcConfigSnapshot(
         inherited: r.inherited,
         effectiveLabel: r.effectiveLabel,
         configuredBinding: r.configuredBinding ? formatBinding(r.configuredBinding) : null,
+        reasoningEffort: r.configuredBinding?.reasoningEffort ?? null,
         systemPromptOverride: r.systemPromptOverride ?? null,
       })),
       council: app.roles.getCouncilConfig(),
@@ -430,7 +433,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               role: {
                 type: 'object',
                 description:
-                  'Manage specialist roles: { action: "set"|"reset"|"reset_all", roleId?, spec?: string|null, systemPromptOverride?: string|null }',
+                  'Manage specialist roles: { action: "set"|"reset"|"reset_all", roleId?, spec?: string|null, reasoningEffort?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null, systemPromptOverride?: string|null }',
               },
               decision: {
                 type: 'object',
@@ -764,20 +767,82 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   const roleId =
                     typeof roleArg['roleId'] === 'string' ? roleArg['roleId'].trim() : '';
                   if (!roleId) throw new Error('role.set requires roleId.');
+
+                  let reasoningEffort: ReasoningEffort | null | undefined;
+                  if (roleArg['reasoningEffort'] !== undefined) {
+                    const rawEffort = roleArg['reasoningEffort'];
+                    if (
+                      rawEffort === null ||
+                      (typeof rawEffort === 'string' && rawEffort.trim() === '')
+                    ) {
+                      reasoningEffort = null;
+                    } else if (typeof rawEffort === 'string') {
+                      reasoningEffort = parseReasoningEffortStrict(rawEffort);
+                    } else {
+                      throw new Error(
+                        'Invalid role.reasoningEffort. Expected one of off|minimal|low|medium|high|xhigh|max or null.',
+                      );
+                    }
+                  }
+
                   const rawSpec = roleArg['spec'];
-                  const binding =
-                    rawSpec === null || rawSpec === 'inherit' || rawSpec === ''
-                      ? null
-                      : typeof rawSpec === 'string'
-                        ? app.agents.resolveBindingOrPresetSpec(rawSpec).binding
-                        : undefined;
+                  const trimmedSpec = typeof rawSpec === 'string' ? rawSpec.trim() : undefined;
+                  let binding: AgentBinding | null;
+                  if (
+                    rawSpec === null ||
+                    trimmedSpec === '' ||
+                    trimmedSpec?.toLowerCase() === 'inherit'
+                  ) {
+                    if (reasoningEffort !== undefined && reasoningEffort !== null) {
+                      throw new Error(
+                        `Cannot set reasoningEffort='${reasoningEffort}' while resetting role '${roleId}' to inherit.`,
+                      );
+                    }
+                    binding = null;
+                  } else if (trimmedSpec !== undefined) {
+                    const resolved = app.agents.resolveBindingOrPresetSpec(trimmedSpec, {
+                      ...(reasoningEffort ? { reasoningEffort } : {}),
+                    }).binding;
+                    if (reasoningEffort === null) {
+                      const { reasoningEffort: _cleared, ...withoutEffort } = resolved;
+                      binding = withoutEffort;
+                    } else {
+                      binding = resolved;
+                    }
+                  } else if (rawSpec === undefined) {
+                    const existing = app.roles.getRoleView(
+                      app.roles.requireRoleId(roleId),
+                      activeDomain,
+                    ).configuredBinding;
+                    if (existing) {
+                      if (reasoningEffort === null) {
+                        const { reasoningEffort: _cleared, ...withoutEffort } = existing;
+                        binding = withoutEffort;
+                      } else if (reasoningEffort) {
+                        binding = { ...existing, reasoningEffort };
+                      } else {
+                        binding = existing;
+                      }
+                    } else if (reasoningEffort !== undefined && reasoningEffort !== null) {
+                      throw new Error(
+                        `Role '${roleId}' currently inherits the default binding; provide 'spec' alongside 'reasoningEffort'.`,
+                      );
+                    } else {
+                      binding = null;
+                    }
+                  } else {
+                    throw new Error(
+                      "Invalid role.spec. Expected a binding/preset string, 'inherit', or null.",
+                    );
+                  }
+
                   const promptOverride =
                     roleArg['systemPromptOverride'] === null
                       ? null
                       : typeof roleArg['systemPromptOverride'] === 'string'
                         ? roleArg['systemPromptOverride']
                         : undefined;
-                  app.roles.setRoleBinding(roleId, binding ?? null, {
+                  app.roles.setRoleBinding(roleId, binding, {
                     domain: activeDomain,
                     ...(promptOverride !== undefined
                       ? { systemPromptOverride: promptOverride }
