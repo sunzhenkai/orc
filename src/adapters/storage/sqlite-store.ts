@@ -3493,6 +3493,7 @@ export class SqliteStore {
     readonly domainId?: string;
     readonly workSessionId?: string;
     readonly roleId?: RoleId;
+    readonly status?: RoleDelegationStatus;
     readonly limit?: number;
   }): RoleDelegationRecord[] {
     const clauses: string[] = [];
@@ -3508,6 +3509,10 @@ export class SqliteStore {
     if (filter?.roleId) {
       clauses.push('role_id = ?');
       params.push(filter.roleId);
+    }
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = filter?.limit ?? 30;

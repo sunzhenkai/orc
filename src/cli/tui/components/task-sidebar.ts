@@ -32,6 +32,7 @@ import { fitPrioritySegments, type StatusSegment } from './status-line.js';
 export interface SessionSidebarLiveMeta {
   readonly startedAt: number;
   readonly activeToolName?: string;
+  readonly activeRoleLabel?: string;
   readonly waitingApproval: boolean;
   readonly suspectedStuck?: boolean;
   readonly stuckReason?: string;
@@ -239,13 +240,21 @@ function renderSidebarTaskRow(
   const dynBadge =
     node.taskKind !== 'proposal' && node.origin === 'dynamic' ? `${palette.subtle('+')} ` : '';
   const leftCore = `${treeLead}${icon} ${keyPart}${dynBadge}`;
+  const roleTail = node.roleId ? ` ${palette.info(`@${node.roleId}`)}` : '';
   const statusTail = ` ${formatCompactTaskStatusLabel(node.status)}`;
   const leftWidth = visibleWidth(leftCore);
+  const roleWidth = visibleWidth(roleTail);
   const statusWidth = visibleWidth(statusTail);
   const includeStatusTail = innerWidth - leftWidth - statusWidth >= 8;
+  const includeRoleTail =
+    Boolean(roleTail) &&
+    innerWidth - leftWidth - (includeStatusTail ? statusWidth : 0) - roleWidth >= 10;
   const titleBudget = Math.max(
     4,
-    innerWidth - leftWidth - (includeStatusTail ? statusWidth : 0),
+    innerWidth -
+      leftWidth -
+      (includeStatusTail ? statusWidth : 0) -
+      (includeRoleTail ? roleWidth : 0),
   );
   const cleanTitle = sanitizeInlineText(node.title);
   const clippedTitle =
@@ -254,7 +263,7 @@ function renderSidebarTaskRow(
       : cleanTitle;
   const styledTitle = styleSidebarTaskTitle(node.status, clippedTitle);
   return fitWidth(
-    `${leftCore}${styledTitle}${includeStatusTail ? statusTail : ''}`,
+    `${leftCore}${styledTitle}${includeRoleTail ? roleTail : ''}${includeStatusTail ? statusTail : ''}`,
     innerWidth,
   );
 }
@@ -1156,8 +1165,11 @@ export class TaskSidebarComponent implements Component, Focusable {
             row.totalTasks > 0
               ? `${drow.isCollapsed ? '▸' : ''}${row.completedTasks}/${row.totalTasks}`
               : '';
+          const roleLivePart = live?.activeRoleLabel
+            ? ` ${palette.info(sanitizeInlineText(live.activeRoleLabel))}`
+            : '';
           const metaTail = live
-            ? ` ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}${drow.isCollapsed && row.totalTasks > 0 ? ` ${palette.subtle(taskProgressBadge)}` : ''}`
+            ? `${roleLivePart} ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}${drow.isCollapsed && row.totalTasks > 0 ? ` ${palette.subtle(taskProgressBadge)}` : ''}`
             : row.totalTasks > 0
               ? ` ${palette.subtle(taskProgressBadge)}`
               : presetLabel

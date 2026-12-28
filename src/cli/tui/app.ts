@@ -115,6 +115,7 @@ import {
   BUILT_IN_ROLE_SPECS,
   isSingleBindingRoleId,
   parseRoleAssignReference,
+  type RoleDelegationRecord,
   type RoleId,
   type SingleBindingRoleId,
 } from '../../domain/roles.js';
@@ -172,6 +173,7 @@ import {
   type SessionTaskScopeType,
   type SessionTaskTreeNode,
   type StoredMessage,
+  type TaskComplexity,
   type WorkSession,
   type WorkSessionPreset,
 } from '../../domain/types.js';
@@ -225,7 +227,11 @@ import {
   type NoticeFeedItem,
   type UserFeedItem,
 } from './components/message-feed.js';
-import { MissionStripComponent } from './components/mission-strip.js';
+import {
+  MissionStripComponent,
+  type MissionActiveDelegation,
+  type MissionRoleCount,
+} from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
 import { PlanViewerComponent } from './components/plan-viewer.js';
 import {
@@ -1479,6 +1485,51 @@ export class OrcTuiController {
     };
   }
 
+  private summarizeDelegations(delegations: readonly RoleDelegationRecord[]): {
+    readonly activeDelegations: readonly MissionActiveDelegation[];
+    readonly roleSummary: readonly MissionRoleCount[];
+  } {
+    const activeDelegations: MissionActiveDelegation[] = [];
+    const counts = new Map<string, number>();
+    for (const d of delegations) {
+      counts.set(d.roleId, (counts.get(d.roleId) ?? 0) + 1);
+      if (d.status === 'running') {
+        const parsed = d.startedAt ? Date.parse(d.startedAt) : Number.NaN;
+        activeDelegations.push({
+          roleId: d.roleId,
+          ...(d.bindingLabel ? { bindingLabel: d.bindingLabel } : {}),
+          startedAt: Number.isFinite(parsed) ? parsed : Date.now(),
+        });
+      }
+    }
+    const roleSummary: MissionRoleCount[] = [...counts.entries()].map(([roleId, count]) => ({
+      roleId,
+      count,
+    }));
+    return { activeDelegations, roleSummary };
+  }
+
+  private buildWorkSessionCollaborationSummary(workSessionId: string): string | undefined {
+    const ov = this.app.sessionTasks.getOverview(workSessionId);
+    const parts: string[] = [];
+    if (ov.session.policy.preset) {
+      parts.push(`规划: $${ov.session.policy.preset}`);
+    } else if (ov.session.routeReason?.trim()) {
+      parts.push(`规划: ${sanitizeInlineText(ov.session.routeReason.trim()).slice(0, 48)}`);
+    }
+    const { roleSummary } = this.summarizeDelegations(ov.delegations);
+    if (roleSummary.length > 0) {
+      parts.push(`角色: ${roleSummary.map((r) => `@${r.roleId}×${r.count}`).join(' ')}`);
+    }
+    if (ov.tree.summary.total > 0) {
+      parts.push(`Tasks: ${ov.tree.summary.done}/${ov.tree.summary.total}`);
+    }
+    if (roleSummary.length === 0 && ov.tree.summary.total === 0 && !ov.session.routeReason?.trim().startsWith('智能规划')) {
+      return undefined;
+    }
+    return parts.length > 0 ? parts.join(' · ') : undefined;
+  }
+
   private buildMissionStripState(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
     options?: { readonly cachedOnly?: boolean },
@@ -1518,6 +1569,7 @@ export class OrcTuiController {
     const latestCheckpoint = this.app.checkpoints.getLatest(ov.session.id);
     const liveMeta = liveByWorkSessionId.get(ov.session.id);
     const shapeFlags = this.computeShapeAlignmentFlags(ov.session);
+    const { activeDelegations, roleSummary } = this.summarizeDelegations(ov.delegations);
     return {
       session: ov.session,
       ...(ov.activePlan ? { plan: ov.activePlan } : {}),
@@ -1528,6 +1580,8 @@ export class OrcTuiController {
       ...(this.attachedTask?.key ? { attachedTaskKey: this.attachedTask.key } : {}),
       runningSinceByTaskKey: this.runningSinceByTaskKey,
       activeToolByTaskKey: this.activeToolByTaskKey,
+      ...(activeDelegations.length > 0 ? { activeDelegations } : {}),
+      ...(roleSummary.length > 0 ? { roleSummary } : {}),
       taskTree,
       taskScopeLabel: scope.label,
       expandDetails: this.expandDetails,
@@ -1913,6 +1967,39 @@ export class OrcTuiController {
         liveBySessionId.set(wsId, {
           startedAt: Date.now(),
           waitingApproval: true,
+          queuedCount: 0,
+        });
+      }
+    }
+
+    // Annotate sessions that have active specialist role delegations (SQL-filtered by status='running', zero N+1)
+    const activeDelegationsByWs = new Map<string, RoleDelegationRecord[]>();
+    for (const dlg of this.app.delegations.listDelegations({
+      domainSlug: this.domain.slug,
+      status: 'running',
+      limit: 80,
+    })) {
+      if (!dlg.workSessionId) continue;
+      const list = activeDelegationsByWs.get(dlg.workSessionId) ?? [];
+      list.push(dlg);
+      activeDelegationsByWs.set(dlg.workSessionId, list);
+    }
+    for (const [wsId, dlgs] of activeDelegationsByWs.entries()) {
+      const primary = dlgs[0]!;
+      const roleLabel =
+        dlgs.length > 1 ? `@${primary.roleId}+${dlgs.length - 1}` : `@${primary.roleId}`;
+      const existing = liveBySessionId.get(wsId);
+      if (existing) {
+        liveBySessionId.set(wsId, {
+          ...existing,
+          activeRoleLabel: roleLabel,
+        });
+      } else {
+        const parsed = primary.startedAt ? Date.parse(primary.startedAt) : Number.NaN;
+        liveBySessionId.set(wsId, {
+          startedAt: Number.isFinite(parsed) ? parsed : Date.now(),
+          activeRoleLabel: roleLabel,
+          waitingApproval: pendingApprovalSessionIds.has(wsId) || taskApprovalSessionIds.has(wsId),
           queuedCount: 0,
         });
       }
@@ -2509,7 +2596,14 @@ export class OrcTuiController {
           : this.activeWorkSession
             ? this.activeWorkSession.code
             : this.mainSession.title;
-      this.feed.loadHistory(messages, trackMode, label, { resolveUserTasks });
+      const collaborationSummary =
+        this.activeWorkSession && !this.attachedTask
+          ? this.buildWorkSessionCollaborationSummary(this.activeWorkSession.id)
+          : undefined;
+      this.feed.loadHistory(messages, trackMode, label, {
+        resolveUserTasks,
+        ...(collaborationSummary ? { collaborationSummary } : {}),
+      });
     } else {
       this.feed.clear();
     }
@@ -6229,6 +6323,39 @@ export class OrcTuiController {
       onStateChanged: () => {
         this.syncRuntimeStateFromApp();
       },
+      onTaskStart: (task) => {
+        const key = task.id;
+        this.runningSinceByTaskKey.set(key, Date.now());
+        this.activeToolByTaskKey.delete(key);
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      },
+      onTaskEvent: (task, event) => {
+        const key = task.id;
+        if (event.type === 'tool.started') {
+          this.activeToolByTaskKey.set(key, event.toolName);
+          this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
+          this.renderLiveTick();
+        } else if (event.type === 'tool.completed') {
+          this.activeToolByTaskKey.delete(key);
+          this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
+          this.renderLiveTick();
+        }
+      },
+      onTaskFinish: (task) => {
+        const key = task.id;
+        this.runningSinceByTaskKey.delete(key);
+        this.activeToolByTaskKey.delete(key);
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      },
+      onTaskError: (task) => {
+        const key = task.id;
+        this.runningSinceByTaskKey.delete(key);
+        this.activeToolByTaskKey.delete(key);
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      },
+      onDelegationStateChanged: () => {
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      },
     };
   }
 
@@ -9226,11 +9353,44 @@ export class OrcTuiController {
       return;
     }
 
-    // Default Main input dispatches directly to a non-blocking background WorkSession (zero routing latency).
+    // Snapshot submission context before async classification so domain switching mid-flight
+    // never routes the request into a different workspace.
+    const submittedDomain = this.domain;
+    const submittedMainSession = this.mainSession;
+
+    // Default Main input dispatches directly to a non-blocking background WorkSession
+    // with lightweight zero-blocking smart planning classification (fast-path + optional fast native LLM).
+    const launchPlan = await this.app.decisions
+      .classifyDefaultWorkSessionLaunch(
+        {
+          userInput: trimmed,
+          cwd: submittedMainSession.cwd,
+        },
+        {
+          domainId: submittedDomain.id,
+          domainSlug: submittedDomain.slug,
+          sessionId: submittedMainSession.id,
+          cwd: submittedMainSession.cwd,
+        },
+      )
+      .catch(() => undefined);
+    const plannedPreset = launchPlan?.result.preset;
+    const plannedComplexity = launchPlan?.result.complexity;
+    const plannedRouteReason = plannedPreset
+      ? `智能规划($${plannedPreset}): ${launchPlan.result.rationale}`
+      : undefined;
+
     await this.dispatchWorkSessionInBackground(trimmed, {
+      domainSlug: submittedDomain.slug,
+      cwd: submittedMainSession.cwd,
+      originSessionId: submittedMainSession.id,
       autoTitle: true,
       goal: trimmed,
       autoCreated: false,
+      ...(plannedPreset ? { preset: plannedPreset } : {}),
+      ...(plannedComplexity ? { complexity: plannedComplexity } : {}),
+      ...(plannedPreset && launchPlan?.result.requireWorktree ? { requireWorktree: true } : {}),
+      ...(plannedRouteReason ? { routeReason: plannedRouteReason } : {}),
     });
   }
 
@@ -9238,6 +9398,8 @@ export class OrcTuiController {
     userInput: string,
     opts: {
       readonly sessionRef?: string;
+      readonly domainSlug?: string;
+      readonly originSessionId?: string;
       readonly cwd?: string;
       readonly useWorktree?: boolean;
       readonly requireWorktree?: boolean;
@@ -9246,6 +9408,8 @@ export class OrcTuiController {
       readonly autoTitle?: boolean;
       readonly goal?: string;
       readonly preset?: WorkSessionPreset;
+      readonly complexity?: TaskComplexity;
+      readonly routeReason?: string;
       readonly style?: SessionStyle;
       readonly autoCreated?: boolean;
       readonly skipMainUserMessage?: boolean;
@@ -9311,7 +9475,7 @@ export class OrcTuiController {
 
     const handle = this.app.workSessionRunner.dispatchTurn({
       ...(opts.sessionRef ? { sessionRef: opts.sessionRef } : {}),
-      domainSlug: this.domain.slug,
+      domainSlug: opts.domainSlug ?? this.domain.slug,
       ...(opts.title ? { title: opts.title } : {}),
       ...(opts.autoTitle !== undefined ? { autoTitle: opts.autoTitle } : {}),
       ...(opts.goal ? { goal: opts.goal } : { goal: userInput }),
@@ -9320,9 +9484,11 @@ export class OrcTuiController {
       ...(opts.requireWorktree !== undefined ? { requireWorktree: opts.requireWorktree } : {}),
       ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
       ...(opts.preset ? { preset: opts.preset } : {}),
+      ...(opts.complexity ? { complexity: opts.complexity } : {}),
+      ...(opts.routeReason ? { routeReason: opts.routeReason } : {}),
       style: opts.style ?? this.defaultSessionStyle,
       autoCreated: opts.autoCreated ?? false,
-      originSessionId: this.mainSession.id,
+      originSessionId: opts.originSessionId ?? this.mainSession.id,
       input: finalInput,
       displayInput: opts.displayInput ?? userInput,
       attachedFiles,

@@ -23,6 +23,17 @@ import {
 import { fitWidth, formatDurationMs, getTrackStyle, palette, sanitizeInlineText } from '../theme.js';
 import type { SessionSidebarLiveMeta } from './task-sidebar.js';
 
+export interface MissionActiveDelegation {
+  readonly roleId: string;
+  readonly bindingLabel?: string;
+  readonly startedAt: number;
+}
+
+export interface MissionRoleCount {
+  readonly roleId: string;
+  readonly count: number;
+}
+
 export interface MissionStripState {
   readonly session?: WorkSession;
   readonly plan?: SessionPlan;
@@ -33,11 +44,23 @@ export interface MissionStripState {
   readonly attachedTaskKey?: string;
   readonly runningSinceByTaskKey: ReadonlyMap<string, number>;
   readonly activeToolByTaskKey: ReadonlyMap<string, string>;
+  readonly activeDelegations?: readonly MissionActiveDelegation[];
+  readonly roleSummary?: readonly MissionRoleCount[];
   readonly taskTree?: SessionTaskTreeSnapshot;
   readonly taskScopeLabel?: string;
   readonly expandDetails?: boolean;
   readonly liveMeta?: SessionSidebarLiveMeta;
   readonly spinnerTick?: number;
+}
+
+function compactBindingModel(bindingLabel?: string): string | undefined {
+  if (!bindingLabel) return undefined;
+  const cleaned = bindingLabel
+    .replace(/\s*\[[^\]]+\]\s*$/u, '')
+    .replace(/\s*·\s*think:\S+/u, '')
+    .replace(/^acp:/u, '')
+    .trim();
+  return cleaned || undefined;
 }
 
 function styledTaskIcon(status: SessionTaskStatus, spinnerTick = 0): string {
@@ -128,6 +151,9 @@ function nextActionHint(
     }
     return t('tui.mission.subtaskDefaultHint');
   }
+  if (session.routeReason?.trim().startsWith('智能规划')) {
+    return sanitizeInlineText(session.routeReason.trim());
+  }
   return t('tui.mission.policyHint', { policy: formatWorkSessionPolicyCompact(session.policy) });
 }
 
@@ -173,8 +199,12 @@ function renderTaskTreeRows(
               : '';
         const roleTag = node.roleId ? palette.info(` @${node.roleId}`) : '';
         const bindTag = node.binding ? palette.muted(` (${formatBinding(node.binding)})`) : '';
-        const startedMs = node.key ? runningSinceByTaskKey.get(node.key) : undefined;
-        const liveTool = node.key ? activeToolByTaskKey.get(node.key) : undefined;
+        const startedMs =
+          runningSinceByTaskKey.get(node.id) ??
+          (node.key ? runningSinceByTaskKey.get(node.key) : undefined);
+        const liveTool =
+          activeToolByTaskKey.get(node.id) ??
+          (node.key ? activeToolByTaskKey.get(node.key) : undefined);
         const runtime =
           node.status === 'waiting_approval'
             ? palette.bold(palette.stuck(t('tui.mission.waitingApproval')))
@@ -236,6 +266,8 @@ export class MissionStripComponent implements Component {
       attachedTaskKey,
       runningSinceByTaskKey,
       activeToolByTaskKey,
+      activeDelegations,
+      roleSummary,
       taskTree,
       taskScopeLabel,
       expandDetails,
@@ -328,6 +360,13 @@ export class MissionStripComponent implements Component {
       }
     }
 
+    if (session && roleSummary && roleSummary.length > 0) {
+      const rolesText = roleSummary
+        .map((r) => `${palette.info(`@${r.roleId}`)}${palette.subtle(`×${r.count}`)}`)
+        .join(' ');
+      lines.push(fitWidth(`${bar} ${palette.subtle('roles')} ${rolesText}`, safeWidth));
+    }
+
     if (session) {
       if (isSuspectedStuck && liveMeta) {
         const liveDur = formatDurationMs(Date.now() - liveMeta.startedAt);
@@ -338,6 +377,16 @@ export class MissionStripComponent implements Component {
             : '';
         const stuckHint = t('tui.mission.stuckHint', { prefix: 'bg', dur: liveDur, reason });
         lines.push(fitWidth(`${bar} ${palette.stuck('→')} ${palette.bold(palette.stuck(stuckHint))}`, safeWidth));
+      } else if (activeDelegations && activeDelegations.length > 0 && !attachedTaskKey) {
+        const primary = activeDelegations[0]!;
+        const modelTag = compactBindingModel(primary.bindingLabel);
+        const dur = formatDurationMs(Math.max(0, Date.now() - primary.startedAt));
+        const extra =
+          activeDelegations.length > 1
+            ? palette.subtle(` +${activeDelegations.length - 1}`)
+            : '';
+        const roleRunText = `${palette.info(`@${primary.roleId}`)}${modelTag ? palette.muted(` (${sanitizeInlineText(modelTag)})`) : ''}${extra} ${palette.running(`· ${dur}`)}`;
+        lines.push(fitWidth(`${bar} ${palette.running('→')} ${roleRunText}`, safeWidth));
       } else if (liveMeta && !attachedTaskKey) {
         const liveDur = formatDurationMs(Math.max(0, Date.now() - liveMeta.startedAt));
         const detail = liveMeta.waitingApproval

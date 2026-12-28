@@ -83,6 +83,21 @@ export interface EffectiveDecisionStatus {
   readonly effectiveBinding?: AgentBinding;
   readonly effectiveModel?: string;
   readonly unavailableReason?: string;
+  readonly performanceHint?: string;
+}
+
+export interface DefaultWorkSessionLaunchInput {
+  readonly userInput: string;
+  readonly cwd: string;
+}
+
+export interface DefaultWorkSessionLaunchDecision {
+  readonly preset?: WorkSessionPreset;
+  readonly complexity?: TaskComplexity;
+  readonly requireWorktree: boolean;
+  readonly confidence: DecisionConfidence;
+  readonly rationale: string;
+  readonly signals?: readonly string[];
 }
 
 export interface MainRouteSessionSummary {
@@ -203,6 +218,21 @@ const PURE_RESEARCH_AUDIT_CUE_RE =
 const DEEP_RESEARCH_CUE_RE =
   /(?:全仓|整个仓库|所有文件|全面调研|深度调研|系统梳理|逐个对比|对比评估|只读调研|deep\s+dive|codebase\s+audit|audit\s+(?:every|all)\s+file|across\s+(?:the\s+)?(?:repo|monorepo|codebase)|research\s+(?:and\s+)?compare)/iu;
 
+const EPIC_OR_REFACTOR_CUE_RE =
+  /(?:重编排|跨模块(?:重构|改造|升级)|架构(?:改造|重构|重设计)|全量重构|前后端.*(?:性能优化|优化|重构)|多(?:模块|子系统).*(?:改造|重构|实现)|从零(?:构建|搭建|实现).*(?:系统|平台|框架)|refactor\s+across|architecture\s+redesign|cross-module\s+refactor)/iu;
+
+const STRICT_NO_EDIT_CUE_RE =
+  /(?:不要改代码|别改代码|不要修改|别修改|不改代码|仅分析不修改|仅调研不改|do\s+not\s+(?:edit|modify)\s+(?:code|files))/iu;
+
+const EXPLICIT_READONLY_RESEARCH_CUE_RE =
+  /(?:只读(?:调研|盘点|分析|排查|评估|摸底)|read-?only\s+(?:audit|research|analysis|survey))/iu;
+
+const FOLLOWUP_MUTATION_AFTER_READONLY_RE =
+  /(?:然后|接着|之后|再|并)(?:去|直接)?(?:修改|重构|修复|实现|改写|删除|提交)/iu;
+
+const EXPLICIT_SHAPE_FASTPATH_RE =
+  /(?:先对齐|一起讨论|方案设计|架构设计|方案确认|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|我想(?:添加|加|做|实现|改|优化)|(?:新增|增加|添加|支持|实现).{0,16}(?:功能|模块|流程|机制|审批|工作流|系统|平台|能力|对话框|弹窗|面板|架构|存储)|(?:缺少|缺乏|补齐|引入|建立|完善).{0,14}(?:流程|机制|确认|能力|功能)|design\s+(?:a|the)|architect|proposal|rfc\b|confirm(?:ation)?\s+flow)/iu;
+
 const SESSION_FOLLOWUP_CUE_RE =
   /(?:刚才|刚刚|上一个|那个会话|那个任务|继续刚才|顺便把|接着做|补上测试|follow\s*up|continue\s+that|that\s+session|that\s+task)/iu;
 
@@ -282,6 +312,29 @@ const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
         v.preset !== 'research'),
     ...(v.targetSessionCode ? { targetSessionCode: v.targetSessionCode } : {}),
     ...(v.suggestedTitle ? { suggestedTitle: v.suggestedTitle } : {}),
+    confidence: v.confidence,
+    rationale: v.rationale,
+    ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
+  }));
+
+const DefaultWorkSessionLaunchSchema: z.ZodType<
+  DefaultWorkSessionLaunchDecision,
+  z.ZodTypeDef,
+  unknown
+> = z
+  .object({
+    preset: optionalNormalizedEnum(WORK_SESSION_PRESETS),
+    complexity: optionalNormalizedEnum(TASK_COMPLEXITIES),
+    requireWorktree: z.boolean().optional(),
+    confidence: ConfidenceSchema,
+    rationale: z.string().trim().min(1).max(240),
+    signals: optionalSignalsSchema,
+  })
+  .transform((v): DefaultWorkSessionLaunchDecision => ({
+    ...(v.preset ? { preset: v.preset } : {}),
+    ...(v.complexity ? { complexity: v.complexity } : {}),
+    requireWorktree:
+      v.requireWorktree ?? (v.preset !== undefined && v.preset !== 'research'),
     confidence: v.confidence,
     rationale: v.rationale,
     ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
@@ -821,12 +874,20 @@ export class DecisionService {
         : config.mode === 'inherit'
           ? 'inherited default agent'
           : 'auto · inherited default agent';
+    const activeProvider = this.agents.getActiveProvider();
+    const performanceHint =
+      target.resolved.binding.harnessKind === 'acp' &&
+      config.mode === 'inherit' &&
+      activeProvider?.enabled
+        ? `当前继承慢速 ACP 模型作决策易超时，建议运行 \`$decision agent auto\` 切换至快速 provider（${activeProvider.name}/${activeProvider.defaultModel}）。`
+        : undefined;
     return {
       config,
       effectiveSource: target.source,
       effectiveLabel: `${target.bindingLabel} (${sourceTag})`,
       effectiveBinding: target.resolved.binding,
       ...(target.model ? { effectiveModel: target.model } : {}),
+      ...(performanceHint ? { performanceHint } : {}),
     };
   }
 
@@ -1464,6 +1525,223 @@ export class DecisionService {
     return this.runDecision(spec, input, ctx);
   }
 
+  // ---- Scenario 1B: Default Main -> Background WorkSession Lightweight Smart Planning ----
+
+  async classifyDefaultWorkSessionLaunch(
+    input: DefaultWorkSessionLaunchInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<DefaultWorkSessionLaunchDecision>> {
+    const trimmed = input.userInput.trim();
+    const config = this.getConfig();
+    const domain =
+      (ctx.domainId ? this.store.getDomainById(ctx.domainId) : undefined) ??
+      this.domains.resolve(ctx.domainSlug);
+
+    const buildFastResult = (
+      result: DefaultWorkSessionLaunchDecision,
+    ): DecisionOutcome<DefaultWorkSessionLaunchDecision> => {
+      const logId = this.persistAudit(config, ctx, {
+        scenario: 'main_route',
+        source: 'fast_path',
+        confidence: result.confidence,
+        result,
+        rationale: result.rationale,
+        ...(result.signals ? { signals: result.signals } : {}),
+        latencyMs: 0,
+      });
+      return {
+        ...(logId ? { logId } : {}),
+        scenario: 'main_route',
+        result,
+        source: 'fast_path',
+        confidence: result.confidence,
+        rationale: result.rationale,
+        latencyMs: 0,
+      };
+    };
+
+    const buildZeroLatencySkip = (
+      reason: string,
+      rationale: string,
+      recordAudit = false,
+    ): DecisionOutcome<DefaultWorkSessionLaunchDecision> => {
+      const result: DefaultWorkSessionLaunchDecision = {
+        requireWorktree: false,
+        confidence: 'low',
+        rationale,
+        signals: [reason],
+      };
+      const logId = recordAudit
+        ? this.persistAudit(config, ctx, {
+            scenario: 'main_route',
+            source: 'fallback',
+            confidence: 'low',
+            result,
+            rationale,
+            signals: [reason],
+            latencyMs: 0,
+            fallbackReason: reason,
+          })
+        : undefined;
+      return {
+        ...(logId ? { logId } : {}),
+        scenario: 'main_route',
+        result,
+        source: 'fallback',
+        confidence: 'low',
+        rationale,
+        latencyMs: 0,
+        fallbackReason: reason,
+      };
+    };
+
+    // 1. Zero-latency deterministic fast-path (high-precision cues only; protect explicit read-only first)
+    if (!trimmed || trimmed.startsWith('$') || trimmed.startsWith('/') || PURE_GREETING_RE.test(trimmed)) {
+      return buildZeroLatencySkip('no_planning_signal', '无需自动预设分流');
+    }
+
+    if (
+      STRICT_NO_EDIT_CUE_RE.test(trimmed) ||
+      (EXPLICIT_READONLY_RESEARCH_CUE_RE.test(trimmed) &&
+        !FOLLOWUP_MUTATION_AFTER_READONLY_RE.test(trimmed))
+    ) {
+      return buildFastResult({
+        preset: 'research',
+        complexity: 'simple',
+        requireWorktree: false,
+        confidence: 'high',
+        rationale: '明确要求只读调研/盘点，自动启用 $research 保护工作区',
+        signals: ['explicit_readonly_research'],
+      });
+    }
+
+    if (EPIC_OR_REFACTOR_CUE_RE.test(trimmed)) {
+      return buildFastResult({
+        preset: 'epic',
+        complexity: 'complex',
+        requireWorktree: true,
+        confidence: 'high',
+        rationale: '识别为跨模块/系统级改造，自动启用 $epic（只读探查→4段审批→分波执行）',
+        signals: ['epic_or_refactor_cue'],
+      });
+    }
+
+    if (BUG_OR_FIX_CUE_RE.test(trimmed) && !EXPLICIT_READONLY_RESEARCH_CUE_RE.test(trimmed)) {
+      return buildFastResult({
+        preset: 'fix',
+        complexity: 'medium',
+        requireWorktree: true,
+        confidence: 'high',
+        rationale: '识别为缺陷排查/修复，自动启用 $fix（复现→定位→最小修复→回归验收）',
+        signals: ['bug_or_fix_cue'],
+      });
+    }
+
+    if (EXPLICIT_SHAPE_FASTPATH_RE.test(trimmed)) {
+      return buildFastResult({
+        preset: 'shape',
+        complexity: 'medium',
+        requireWorktree: true,
+        confidence: 'high',
+        rationale: '识别为新功能/方案设计，自动启用 $shape（首轮只读对齐→细化→实施→严格验收）',
+        signals: ['shape_or_design_cue'],
+      });
+    }
+
+    // 2. Ambiguous input: ONLY invoke LLM if a fast non-ACP decision_llm target is active;
+    //    never block plain Main dispatch on slow ACP cold starts.
+    if (!config.enabled || !config.scenarios.main_route) {
+      return buildZeroLatencySkip('decision_disabled', '决策路由未启用，按默认轻量后台会话启动');
+    }
+
+    const hasCandidateCue =
+      MUTATION_OR_EXEC_VERB_RE.test(trimmed) || DEEP_RESEARCH_CUE_RE.test(trimmed);
+    if (!hasCandidateCue) {
+      return buildZeroLatencySkip('no_planning_signal', '未命中规划信号，按默认轻量后台会话启动');
+    }
+
+    const { target } = this.resolveExecutionTarget(domain, ctx.sessionBinding, config);
+    if (!target || target.source !== 'decision_llm' || target.resolved.binding.harnessKind === 'acp') {
+      return buildZeroLatencySkip(
+        'skip_slow_acp_launch_classify',
+        '当前决策引擎为慢速 ACP 或无快速 provider，跳过阻塞分类以保持零延迟派发',
+        true,
+      );
+    }
+
+    const shortTimeoutMs = Math.min(1500, ctx.timeoutMsOverride ?? 1500);
+    const spec: DecisionSpec<DefaultWorkSessionLaunchInput, DefaultWorkSessionLaunchDecision> = {
+      scenario: 'main_route',
+      systemPrompt() {
+        return [
+          ORC_DECISION_MARKER,
+          '[orc:decision:default_work_session_launch]',
+          '你是 orc 后台工作会话的轻量智能规划定性器。根据用户输入判断最合适的 preset、complexity 与是否需要独立 worktree。',
+          '只输出一个 JSON 对象：',
+          '{"preset":"ship"|"fix"|"shape"|"epic"|"research"|null,"complexity":"simple"|"medium"|"complex"|null,"requireWorktree":true|false,"confidence":"high"|"medium"|"low","rationale":"不超过60字依据","signals":["信号"]}',
+          '原则：',
+          '- 明确小范围改动：ship (simple, requireWorktree=true)；Bug/排障：fix (medium, requireWorktree=true)；新功能/流程/有歧义：shape (medium, requireWorktree=true)；大型跨模块重构/多子系统改造：epic (complex, requireWorktree=true)；纯只读深调研：research (simple, requireWorktree=false)；拿不准时 preset 置 null。',
+        ].join('\n');
+      },
+      userPrompt(inp) {
+        return `用户输入：\n${inp.userInput.trim().slice(0, 1200)}\n\n工作目录：${inp.cwd}`;
+      },
+      schema: DefaultWorkSessionLaunchSchema,
+      fallback(_inp, reason) {
+        return {
+          result: {
+            requireWorktree: false,
+            confidence: 'low',
+            rationale: `按默认轻量后台会话启动 (${reason})`,
+            signals: ['default_launch_fallback'],
+          },
+          confidence: 'low',
+          rationale: `按默认轻量后台会话启动 (${reason})`,
+          signals: ['default_launch_fallback'],
+        };
+      },
+      postProcess(parsed, _inp, minConfidence) {
+        if (!parsed.preset || !meetsMinConfidence(parsed.confidence, minConfidence)) {
+          return {
+            result: {
+              requireWorktree: false,
+              confidence: parsed.confidence,
+              rationale: !parsed.preset
+                ? parsed.rationale
+                : `规划定性置信度(${parsed.confidence})低于门槛(${minConfidence})，按默认会话启动`,
+              signals: [...(parsed.signals ?? []), 'default_launch_unclassified'],
+            },
+            confidence: parsed.confidence,
+            rationale: parsed.rationale,
+            ...(!parsed.preset
+              ? {}
+              : { downgradedReason: `below_min_confidence:${parsed.confidence}<${minConfidence}` }),
+          };
+        }
+        const complexity = parsed.complexity ?? inferDefaultComplexityForPreset(parsed.preset);
+        const requireWorktree = parsed.preset === 'research' ? false : parsed.requireWorktree;
+        return {
+          result: {
+            preset: parsed.preset,
+            complexity,
+            requireWorktree,
+            confidence: parsed.confidence,
+            rationale: parsed.rationale,
+            ...(parsed.signals ? { signals: parsed.signals } : {}),
+          },
+          confidence: parsed.confidence,
+          rationale: parsed.rationale,
+          ...(parsed.signals ? { signals: parsed.signals } : {}),
+        };
+      },
+    };
+
+    return this.runDecision(spec, input, {
+      ...ctx,
+      timeoutMsOverride: shortTimeoutMs,
+    });
+  }
+
   // ---- Scenario 2 (P1): Main Auto-Offload Classification ----
 
   async decideMainOffload(
@@ -2004,6 +2282,7 @@ export function formatDecisionStatusReport(
     `Configured Binding: ${cfg.binding ? formatBinding(cfg.binding) : `(${cfg.mode})`}`,
     `Effective Model: ${status.effectiveLabel}`,
     `Scenarios: ${scenarioFlags}`,
+    ...(status.performanceHint ? [`Hint: ${status.performanceHint}`] : []),
   ];
   if (stats && stats.total > 0) {
     const accStr =

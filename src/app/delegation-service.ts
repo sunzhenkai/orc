@@ -16,6 +16,7 @@ import {
   type CouncilSeatResult,
   type RoleDelegationMode,
   type RoleDelegationRecord,
+  type RoleDelegationStatus,
   type RoleId,
 } from '../domain/roles.js';
 import {
@@ -1082,6 +1083,7 @@ export class DelegationService {
     readonly domainSlug?: string;
     readonly workSessionId?: string;
     readonly roleId?: RoleId;
+    readonly status?: RoleDelegationStatus;
     readonly limit?: number;
   }): RoleDelegationRecord[] {
     const domainId = filter?.domainSlug ? this.domains.resolve(filter.domainSlug).id : undefined;
@@ -1089,6 +1091,7 @@ export class DelegationService {
       ...(domainId ? { domainId } : {}),
       ...(filter?.workSessionId ? { workSessionId: filter.workSessionId } : {}),
       ...(filter?.roleId ? { roleId: filter.roleId } : {}),
+      ...(filter?.status ? { status: filter.status } : {}),
       ...(filter?.limit !== undefined ? { limit: filter.limit } : {}),
     });
   }

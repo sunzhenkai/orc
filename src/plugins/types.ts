@@ -1,4 +1,4 @@
-import type { HarnessTool } from 'harnix';
+import type { HarnessEvent, HarnessTool } from 'harnix';
 import type {
   InteractivePermissionPrompt,
   MainReadonlyGuard,
@@ -13,6 +13,7 @@ import type {
   PluginToolTier,
   ReasoningEffort,
   SessionStyle,
+  SessionTask,
   SessionTaskScopeType,
   WorkSession,
   WorkSessionPolicy,
@@ -84,6 +85,11 @@ export interface OrcProcessControlPort {
   openBoard?(boardTab?: BoardTab): void;
   onTasksChanged?(scopeType: SessionTaskScopeType, scopeId: string): void;
   onStateChanged?(): void;
+  onTaskStart?(task: SessionTask, agentRef: string, model?: string): void;
+  onTaskEvent?(task: SessionTask, event: HarnessEvent): void;
+  onTaskFinish?(task: SessionTask, warnings: readonly string[]): void;
+  onTaskError?(task: SessionTask, error: string): void;
+  onDelegationStateChanged?(): void;
 }
 
 export interface AgentPluginContext {

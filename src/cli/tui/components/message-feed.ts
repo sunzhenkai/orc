@@ -211,6 +211,112 @@ function formatCompactJson(value: unknown, maxLen = 120): string {
   }
 }
 
+function clipPreviewText(raw: unknown, maxLen = 56): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const single = sanitizeInlineText(raw).replace(/\s+/gu, ' ').trim();
+  if (!single) return undefined;
+  return single.length > maxLen ? `${single.slice(0, maxLen - 1)}…` : single;
+}
+
+function formatSemanticToolCard(
+  tool: ToolCallItem,
+): { readonly label: string; readonly preview?: string } | undefined {
+  const baseName = tool.name
+    .trim()
+    .toLowerCase()
+    .replace(/^mcp__[^_]+__/u, '')
+    .replace(/^[a-z0-9_-]+[:./]/u, '');
+  const rec =
+    tool.input && typeof tool.input === 'object' && !Array.isArray(tool.input)
+      ? (tool.input as Record<string, unknown>)
+      : undefined;
+
+  if (baseName === 'orch_consult_role' || baseName === 'orch_delegate_role') {
+    const roleId = typeof rec?.['roleId'] === 'string' ? rec['roleId'].trim() : '';
+    const bg = rec?.['background'] === true ? ' [bg]' : '';
+    const promptPreview = clipPreviewText(rec?.['prompt'], 56);
+    if (roleId) {
+      return {
+        label: `@${roleId}${bg}`,
+        ...(promptPreview ? { preview: promptPreview } : {}),
+      };
+    }
+    return {
+      label: baseName === 'orch_consult_role' ? '@role · consult' : '@role · delegate',
+      ...(promptPreview ? { preview: promptPreview } : {}),
+    };
+  }
+
+  if (baseName === 'orch_run_council') {
+    const preset = typeof rec?.['preset'] === 'string' ? rec['preset'].trim() : '';
+    const promptPreview = clipPreviewText(rec?.['prompt'], 56);
+    return {
+      label: preset ? `@council:${preset}` : '@council',
+      ...(promptPreview ? { preview: promptPreview } : {}),
+    };
+  }
+
+  if (baseName === 'orch_run_review') {
+    const agentSpec = typeof rec?.['agentSpec'] === 'string' ? rec['agentSpec'].trim() : '';
+    const mode = typeof rec?.['mode'] === 'string' ? rec['mode'].trim() : '';
+    return {
+      label: agentSpec ? `review (${agentSpec})` : '@reviewer · review',
+      ...(mode ? { preview: `mode=${mode}` } : {}),
+    };
+  }
+
+  if (baseName === 'task_run') {
+    const taskRef = typeof rec?.['taskRef'] === 'string' ? rec['taskRef'].trim() : '';
+    const taskKeys = Array.isArray(rec?.['taskKeys'])
+      ? rec['taskKeys'].filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+      : [];
+    const mode = typeof rec?.['mode'] === 'string' ? rec['mode'].trim() : '';
+    const preview = taskRef
+      ? taskRef
+      : taskKeys.length > 0
+        ? `[${taskKeys.join(', ')}]`
+        : mode
+          ? `mode=${mode}`
+          : undefined;
+    return {
+      label: 'task_run',
+      ...(preview ? { preview } : {}),
+    };
+  }
+
+  if (baseName === 'task_set_tree') {
+    const tasks = Array.isArray(rec?.['tasks']) ? rec['tasks'] : undefined;
+    return {
+      label: 'task_set_tree',
+      ...(tasks ? { preview: `${tasks.length} tasks` } : {}),
+    };
+  }
+
+  if (baseName === 'task_assign_worker') {
+    const taskRef = typeof rec?.['taskRef'] === 'string' ? rec['taskRef'].trim() : '';
+    const spec = typeof rec?.['spec'] === 'string' ? rec['spec'].trim() : '';
+    if (taskRef || spec) {
+      return {
+        label: 'task_assign',
+        preview: [taskRef, spec].filter(Boolean).join(' → '),
+      };
+    }
+  }
+
+  if (baseName === 'session_advance_step') {
+    const stepId = typeof rec?.['stepId'] === 'string' ? rec['stepId'].trim() : '';
+    const status = typeof rec?.['status'] === 'string' ? rec['status'].trim() : 'done';
+    if (stepId) {
+      return {
+        label: 'step',
+        preview: `${stepId} → ${status}`,
+      };
+    }
+  }
+
+  return undefined;
+}
+
 export class MessageFeedComponent implements Component {
   private items: FeedItem[] = [];
   private expandDetails = false;
@@ -728,6 +834,7 @@ export class MessageFeedComponent implements Component {
     label?: string,
     options?: {
       readonly resolveUserTasks?: (msg: StoredMessage) => readonly FeedTaskRef[] | undefined;
+      readonly collaborationSummary?: string;
     },
   ): void {
     this.clear();
@@ -751,6 +858,12 @@ export class MessageFeedComponent implements Component {
           label: label ? ` · ${label}` : '',
         }),
       );
+    }
+
+    if (options?.collaborationSummary?.trim()) {
+      this.addNotice('info', options.collaborationSummary.trim(), undefined, {
+        dedupKey: 'hist:collab',
+      });
     }
 
     for (const msg of recent) {
@@ -1039,8 +1152,13 @@ export class MessageFeedComponent implements Component {
             ? palette.ok('✓')
             : palette.err('✗');
       const arrow = this.expandDetails ? palette.subtle('▾') : palette.subtle('▸');
-      const safeToolName = sanitizeInlineText(tool.name);
-      const argPreview = tool.title ? sanitizeInlineText(tool.title) : formatCompactJson(tool.input, 56);
+      const semantic = formatSemanticToolCard(tool);
+      const safeToolName = semantic ? sanitizeInlineText(semantic.label) : sanitizeInlineText(tool.name);
+      const argPreview = semantic
+        ? semantic.preview ?? ''
+        : tool.title
+          ? sanitizeInlineText(tool.title)
+          : formatCompactJson(tool.input, 56);
       const dur =
         tool.durationMs !== undefined
           ? palette.subtle(` · ${formatDurationMs(tool.durationMs)}`)

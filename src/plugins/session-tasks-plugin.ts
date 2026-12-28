@@ -13,6 +13,7 @@ import {
   formatSessionTaskTreeLines,
   type SessionTaskService,
   type SplitDynamicSubTaskInput,
+  type TaskRunCallbacks,
 } from '../app/session-task-service.js';
 import type { WorkSessionService } from '../app/work-session-service.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
@@ -85,6 +86,31 @@ function parseTreeNodes(raw: unknown): SessionTaskTreeInput[] {
       ...(Array.isArray(rec['children']) ? { children: parseTreeNodes(rec['children']) } : {}),
     };
   });
+}
+
+function buildTaskRunCallbacks(
+  scope: { readonly scopeType: SessionTaskScopeType; readonly scopeId: string },
+  ctx: AgentPluginContext,
+  notify: (scopeType: SessionTaskScopeType, scopeId: string) => void,
+): TaskRunCallbacks {
+  return {
+    onTaskStart(task, agentRef, model) {
+      ctx.processControl?.onTaskStart?.(task, agentRef, model);
+      notify(scope.scopeType, scope.scopeId);
+    },
+    onTaskEvent(task, event) {
+      ctx.processControl?.onTaskEvent?.(task, event);
+    },
+    onTaskFinish(task, warnings) {
+      ctx.processControl?.onTaskFinish?.(task, warnings);
+      notify(scope.scopeType, scope.scopeId);
+    },
+    onTaskError(task, error) {
+      ctx.processControl?.onTaskError?.(task, error);
+      notify(scope.scopeType, scope.scopeId);
+    },
+    ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+  };
 }
 
 /**
@@ -846,6 +872,7 @@ export function createSessionTasksPlugin(
                   typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : undefined;
                 const concurrency =
                   typeof args['concurrency'] === 'number' ? args['concurrency'] : 2;
+                const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
 
                 if (rawMode === 'next_wave' || rawMode === 'batch' || (taskKeys && taskKeys.length > 0)) {
                   const effectiveMode =
@@ -858,9 +885,7 @@ export function createSessionTasksPlugin(
                     concurrency,
                     permissionMode: ctx.permissionMode,
                     signal: execCtx.signal,
-                    ...(ctx.onAskPermission
-                      ? { callbacks: { onAskPermission: ctx.onAskPermission } }
-                      : {}),
+                    callbacks,
                   });
                   notify(scope.scopeType, scope.scopeId);
                   return {
@@ -876,9 +901,7 @@ export function createSessionTasksPlugin(
                   const res = await sessionTasks.runTask(scope.scopeId, taskRef, {
                     permissionMode: ctx.permissionMode,
                     signal: execCtx.signal,
-                    ...(ctx.onAskPermission
-                      ? { callbacks: { onAskPermission: ctx.onAskPermission } }
-                      : {}),
+                    callbacks,
                   });
                   notify(scope.scopeType, scope.scopeId);
                   return { content: JSON.stringify(res.task, null, 2), isError: false };
@@ -890,7 +913,7 @@ export function createSessionTasksPlugin(
                   enterWaiting: true,
                   ...(ctx.leaseToken ? { leaseToken: ctx.leaseToken } : {}),
                   signal: execCtx.signal,
-                  ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+                  ...callbacks,
                 });
                 notify(scope.scopeType, scope.scopeId);
                 const executed = res.tasks
@@ -956,12 +979,11 @@ export function createSessionTasksPlugin(
                 }
                 const taskRef = String(args['taskRef'] ?? '').trim();
                 if (!taskRef) return { content: 'Missing taskRef.', isError: true };
+                const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
                 const res = await sessionTasks.retryTask(scope.scopeId, taskRef, {
                   permissionMode: ctx.permissionMode,
                   signal: execCtx.signal,
-                  ...(ctx.onAskPermission
-                    ? { callbacks: { onAskPermission: ctx.onAskPermission } }
-                    : {}),
+                  callbacks,
                 });
                 notify(scope.scopeType, scope.scopeId);
                 return { content: JSON.stringify(res.task, null, 2), isError: false };

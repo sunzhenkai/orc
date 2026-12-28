@@ -469,6 +469,37 @@ export function formatHumanToolAction(rawToolName: string, title?: string): stri
     .replace(/^mcp__[^_]+__/u, '')
     .replace(/^[a-z0-9_-]+[:./]/u, '');
 
+  if (normalized === 'orch_consult_role') {
+    return '正在咨询专家角色';
+  }
+  if (normalized === 'orch_delegate_role') {
+    return '正在委派专家角色';
+  }
+  if (normalized === 'orch_run_council') {
+    return '正在召开多模型会审';
+  }
+  if (normalized === 'orch_run_review') {
+    return '正在执行独立评审';
+  }
+  if (normalized === 'task_run' || normalized === 'task_retry') {
+    return '正在运行子任务波次';
+  }
+  if (
+    normalized === 'task_set_tree' ||
+    normalized === 'task_upsert' ||
+    normalized === 'task_insert' ||
+    normalized === 'task_split' ||
+    normalized === 'task_assign_worker' ||
+    normalized === 'task_adopt_proposal'
+  ) {
+    return '正在规划子任务';
+  }
+  if (normalized === 'session_advance_step') {
+    return '正在推进阶段步骤';
+  }
+  if (normalized === 'session_save_plan') {
+    return '正在保存方案';
+  }
   if (
     normalized.startsWith('orc_') ||
     normalized.startsWith('session_') ||

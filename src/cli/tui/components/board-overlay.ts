@@ -608,7 +608,9 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           } else {
             const w = row.worker;
             const badge = formatWorkerStatusBadge(w.status, spinnerTick);
-            const started = w.taskKey ? this.data.runningSinceByTaskKey.get(w.taskKey) : undefined;
+            const started =
+              (w.taskId ? this.data.runningSinceByTaskKey.get(w.taskId) : undefined) ??
+              (w.taskKey ? this.data.runningSinceByTaskKey.get(w.taskKey) : undefined);
             const dur = started ? palette.running(` ${formatDurationMs(Date.now() - started)}`) : '';
             const key = w.taskKey ? `:${w.taskKey}` : w.specialistRole ? ` @${w.specialistRole}` : '';
             const line = fitWidth(

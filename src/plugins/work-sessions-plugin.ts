@@ -269,6 +269,10 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
         ctx.onStateChanged?.();
         ctx.processControl?.onStateChanged?.();
       };
+      const notifyDelegation = (): void => {
+        notifyState();
+        ctx.processControl?.onDelegationStateChanged?.();
+      };
 
       const tools: RegisteredPluginTool[] = [
         // ---- 24 session_* tools ----
@@ -1504,7 +1508,9 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 permissionMode: 'readonly',
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 signal: execCtx.signal,
+                onStateChanged: notifyDelegation,
               });
+              notifyDelegation();
               return { content: res.content, isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1537,7 +1543,12 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 ...(typeof args['preset'] === 'string' ? { preset: args['preset'] } : {}),
                 signal: execCtx.signal,
+                onStateChanged: notifyDelegation,
+                onSeatStart: () => notifyDelegation(),
+                onSeatFinish: () => notifyDelegation(),
+                onMasterStart: () => notifyDelegation(),
               });
+              notifyDelegation();
               return { content: res.content, isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1822,8 +1833,9 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
                   permissionMode: ctx.permissionMode,
                   ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
+                  onStateChanged: notifyDelegation,
                 });
-                notifyState();
+                notifyDelegation();
                 return { content: JSON.stringify(bg, null, 2), isError: false };
               }
               const res = await app.delegations.runSpecialist(roleRaw, prompt, {
@@ -1835,8 +1847,9 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 signal: execCtx.signal,
                 ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+                onStateChanged: notifyDelegation,
               });
-              notifyState();
+              notifyDelegation();
               return { content: res.content, isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
