@@ -39,8 +39,13 @@ import {
   type ReviewSavedFiles,
   type ReviewScopeMode,
 } from '../domain/review.js';
-import { parseRoleAssignReference } from '../domain/roles.js';
-import type { AgentBinding, Domain, ReasoningEffort } from '../domain/types.js';
+import { parseRoleAssignReference, type RoleId } from '../domain/roles.js';
+import {
+  formatBinding,
+  type AgentBinding,
+  type Domain,
+  type ReasoningEffort,
+} from '../domain/types.js';
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
 import type { RoleService } from './role-service.js';
@@ -84,9 +89,21 @@ export interface AcpReviewCapabilityEntry {
   readonly error?: string;
 }
 
+export interface ActiveReviewEntry {
+  readonly id: string;
+  readonly domainId: string;
+  readonly workSessionId?: string;
+  readonly parentSessionId?: string;
+  readonly roleId: RoleId;
+  readonly bindingLabel?: string;
+  readonly startedAt: number;
+}
+
 export interface RunReviewOptions {
   readonly domainSlug?: string;
   readonly cwd?: string;
+  readonly workSessionId?: string;
+  readonly parentSessionId?: string;
   readonly mode?: ReviewScopeMode;
   readonly commit?: string;
   readonly fromRef?: string;
@@ -105,6 +122,7 @@ export interface RunReviewOptions {
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onProgress?: (stage: string) => void;
+  readonly onStateChanged?: () => void;
 }
 
 export interface ReviewServiceOptions {
@@ -137,6 +155,7 @@ function slugifyRepoDirName(repoName: string): string {
 
 export class ReviewService {
   private readonly orcHome: string | undefined;
+  private readonly activeReviews = new Map<string, ActiveReviewEntry>();
 
   constructor(
     private readonly store: SqliteStore,
@@ -147,6 +166,23 @@ export class ReviewService {
     options?: ReviewServiceOptions,
   ) {
     this.orcHome = options?.orcHome;
+  }
+
+  listActiveReviews(filter?: {
+    readonly domainId?: string;
+    readonly workSessionId?: string;
+  }): readonly ActiveReviewEntry[] {
+    const out: ActiveReviewEntry[] = [];
+    for (const entry of this.activeReviews.values()) {
+      if (filter?.domainId && entry.domainId !== filter.domainId) continue;
+      if (filter?.workSessionId && entry.workSessionId !== filter.workSessionId) continue;
+      out.push(entry);
+    }
+    return out;
+  }
+
+  getActiveReviewCount(): number {
+    return this.activeReviews.size;
   }
 
   getPreferences(): ReviewPreferences {
@@ -489,7 +525,20 @@ export class ReviewService {
     const startedAt = Date.now();
     const domain = this.domains.resolve(options.domainSlug);
     const cwd = this.domains.resolveCwd(domain, options.cwd);
+    const activeReviewId = `rev_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const reviewRoleId: RoleId =
+      (options.agentSpec ? parseRoleAssignReference(options.agentSpec) : undefined) ?? 'reviewer';
+    this.activeReviews.set(activeReviewId, {
+      id: activeReviewId,
+      domainId: domain.id,
+      ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+      ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+      roleId: reviewRoleId,
+      startedAt,
+    });
+    options.onStateChanged?.();
 
+    try {
     options.onProgress?.('Inspecting git repository…');
     const inspection = await inspectGitRepo(cwd, options.signal);
 
@@ -539,6 +588,14 @@ export class ReviewService {
     const prefs = this.getPreferences();
     const engine: ReviewEngine = options.engine ?? prefs.defaultEngine ?? 'builtin';
     const { resolved, effectiveReasoningEffort } = this.resolveTargetExecution(domain, options);
+    const curActiveReview = this.activeReviews.get(activeReviewId);
+    if (curActiveReview) {
+      this.activeReviews.set(activeReviewId, {
+        ...curActiveReview,
+        bindingLabel: formatBinding(resolved.binding),
+      });
+      options.onStateChanged?.();
+    }
     const date = isoDateLocal();
     const changeName = buildReviewChangeName({
       repoName: preview.repoName,
@@ -772,5 +829,9 @@ export class ReviewService {
     }
 
     return report;
+    } finally {
+      this.activeReviews.delete(activeReviewId);
+      options.onStateChanged?.();
+    }
   }
 }

@@ -1500,11 +1500,12 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               }
               const prompt = String(args['prompt'] ?? '').trim();
               if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
+              const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
               const res = await app.delegations.runSpecialist(roleRaw, prompt, {
                 domainSlug: ctx.domainSlug,
                 cwd: ctx.cwd,
                 parentSessionId: ctx.sessionId,
-                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                ...(activeWsId ? { workSessionId: activeWsId } : {}),
                 permissionMode: 'readonly',
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 signal: execCtx.signal,
@@ -1535,11 +1536,12 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             try {
               const prompt = String(args['prompt'] ?? '').trim();
               if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
+              const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
               const res = await app.delegations.runCouncil(prompt, {
                 domainSlug: ctx.domainSlug,
                 cwd: ctx.cwd,
                 parentSessionId: ctx.sessionId,
-                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                ...(activeWsId ? { workSessionId: activeWsId } : {}),
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 ...(typeof args['preset'] === 'string' ? { preset: args['preset'] } : {}),
                 signal: execCtx.signal,
@@ -1686,9 +1688,12 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   : typeof args['focus'] === 'string' && args['focus'].trim()
                     ? args['focus'].trim()
                     : undefined;
+              const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
               const res = await app.review.runReview({
                 domainSlug: ctx.domainSlug,
                 cwd: targetCwd,
+                ...(activeWsId ? { workSessionId: activeWsId } : {}),
+                parentSessionId: ctx.sessionId,
                 ...(args['mode'] === 'uncommitted' ||
                 args['mode'] === 'default-branch' ||
                 args['mode'] === 'commit' ||
@@ -1707,6 +1712,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   : {}),
                 ...(typeof args['save'] === 'boolean' ? { save: args['save'] } : {}),
                 signal: execCtx.signal,
+                onStateChanged: notifyDelegation,
               });
               return {
                 content: JSON.stringify(
@@ -1825,12 +1831,13 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               }
               const prompt = String(args['prompt'] ?? '').trim();
               if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
+              const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
               if (args['background'] === true) {
                 const bg = app.delegations.dispatchBackground(roleRaw, prompt, {
                   domainSlug: ctx.domainSlug,
                   cwd: ctx.cwd,
                   parentSessionId: ctx.sessionId,
-                  ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                  ...(activeWsId ? { workSessionId: activeWsId } : {}),
                   permissionMode: ctx.permissionMode,
                   ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                   onStateChanged: notifyDelegation,
@@ -1842,7 +1849,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 domainSlug: ctx.domainSlug,
                 cwd: ctx.cwd,
                 parentSessionId: ctx.sessionId,
-                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                ...(activeWsId ? { workSessionId: activeWsId } : {}),
                 permissionMode: ctx.permissionMode,
                 ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
                 signal: execCtx.signal,

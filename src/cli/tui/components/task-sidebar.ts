@@ -29,10 +29,19 @@ import { fitWidth, formatDurationMs, palette, renderPanel, sanitizeInlineText } 
 import type { BoardSessionRow } from './board-overlay.js';
 import { fitPrioritySegments, type StatusSegment } from './status-line.js';
 
+export interface SidebarActiveRoleEntry {
+  readonly roleId: string;
+  readonly label?: string;
+  readonly detail?: string;
+  readonly startedAt?: number;
+  readonly source?: 'delegation' | 'review' | 'task' | 'tool';
+}
+
 export interface SessionSidebarLiveMeta {
   readonly startedAt: number;
   readonly activeToolName?: string;
   readonly activeRoleLabel?: string;
+  readonly activeRoles?: readonly SidebarActiveRoleEntry[];
   readonly waitingApproval: boolean;
   readonly suspectedStuck?: boolean;
   readonly stuckReason?: string;
@@ -46,6 +55,8 @@ export interface MainSidebarMeta {
   readonly readonlyToolCount?: number;
   readonly maxReadonlySteps?: number;
   readonly queuedCount?: number;
+  readonly activeRoleLabel?: string;
+  readonly activeRoles?: readonly SidebarActiveRoleEntry[];
   readonly taskTree?: readonly SessionTaskTreeNode[];
   readonly isActive: boolean;
 }
@@ -154,11 +165,73 @@ type SidebarDisplayRow =
       readonly isCollapsed: boolean;
     }
   | {
+      readonly kind: 'active_role';
+      readonly sessionIndex: number;
+      readonly row: BoardSessionRow;
+      readonly entry: SidebarActiveRoleEntry;
+      readonly connector: string;
+    }
+  | {
       readonly kind: 'task';
       readonly sessionIndex: number;
       readonly row: BoardSessionRow;
       readonly item: SidebarFlatTaskItem;
     };
+
+function resolveSidebarActiveRoles(source?: {
+  readonly activeRoles?: readonly SidebarActiveRoleEntry[];
+  readonly activeRoleLabel?: string;
+  readonly startedAt?: number;
+}): readonly SidebarActiveRoleEntry[] {
+  if (!source) return [];
+  if (source.activeRoles && source.activeRoles.length > 0) {
+    return source.activeRoles;
+  }
+  const rawLabel = source.activeRoleLabel?.trim();
+  if (!rawLabel) return [];
+  const roleId = rawLabel.replace(/^@/u, '').split(/[:+\s]/u)[0] || rawLabel;
+  return [
+    {
+      roleId,
+      label: rawLabel.startsWith('@') ? rawLabel : `@${rawLabel}`,
+      ...(source.startedAt !== undefined ? { startedAt: source.startedAt } : {}),
+      source: 'delegation',
+    },
+  ];
+}
+
+function renderSidebarActiveRoleRow(
+  entry: SidebarActiveRoleEntry,
+  connector: string,
+  innerWidth: number,
+  spinnerTick: number,
+  isStuck = false,
+): string {
+  const treeLead = palette.faint(`  ${connector}`);
+  const spinner = (isStuck ? palette.stuck : palette.running)(getSpinnerFrame(spinnerTick));
+  const rawRole = sanitizeInlineText(entry.label?.trim() || `@${entry.roleId}`);
+  const roleLabel = rawRole.startsWith('@') ? rawRole : `@${rawRole}`;
+  const roleStyled = isStuck ? palette.bold(palette.stuck(roleLabel)) : palette.roleToken(roleLabel);
+  const durTail =
+    entry.startedAt !== undefined
+      ? ` ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Math.max(0, Date.now() - entry.startedAt)))}`
+      : '';
+  const core = `${treeLead}${spinner} ${roleStyled}`;
+  const cleanDetail = entry.detail ? sanitizeInlineText(entry.detail).trim() : '';
+  const durWidth = visibleWidth(durTail);
+  const includeDur = Boolean(durTail) && visibleWidth(core) + durWidth <= innerWidth;
+  const remainingForDetail = innerWidth - visibleWidth(core) - (includeDur ? durWidth : 0);
+  let detailPart = '';
+  if (cleanDetail && remainingForDetail >= 5) {
+    const budget = remainingForDetail - 3; // ' · '
+    const clippedDetail =
+      visibleWidth(cleanDetail) > budget
+        ? truncateToWidth(cleanDetail, budget, '…', false)
+        : cleanDetail;
+    detailPart = ` ${palette.subtle('·')} ${palette.muted(clippedDetail)}`;
+  }
+  return fitWidth(`${core}${detailPart}${includeDur ? durTail : ''}`, innerWidth);
+}
 
 function flattenSidebarTaskNodes(roots: readonly SessionTaskTreeNode[]): SidebarFlatTaskItem[] {
   const out: SidebarFlatTaskItem[] = [];
@@ -240,15 +313,27 @@ function renderSidebarTaskRow(
   const dynBadge =
     node.taskKind !== 'proposal' && node.origin === 'dynamic' ? `${palette.subtle('+')} ` : '';
   const leftCore = `${treeLead}${icon} ${keyPart}${dynBadge}`;
-  const roleTail = node.roleId ? ` ${palette.info(`@${node.roleId}`)}` : '';
+  const isActiveTask = node.status === 'in_progress' || node.status === 'waiting_approval';
+  const roleTail = node.roleId
+    ? ` ${(isActiveTask ? palette.roleToken : palette.info)(`@${node.roleId}`)}`
+    : '';
   const statusTail = ` ${formatCompactTaskStatusLabel(node.status)}`;
   const leftWidth = visibleWidth(leftCore);
   const roleWidth = visibleWidth(roleTail);
   const statusWidth = visibleWidth(statusTail);
-  const includeStatusTail = innerWidth - leftWidth - statusWidth >= 8;
-  const includeRoleTail =
-    Boolean(roleTail) &&
-    innerWidth - leftWidth - (includeStatusTail ? statusWidth : 0) - roleWidth >= 10;
+  let includeRoleTail = false;
+  let includeStatusTail = false;
+  if (isActiveTask && roleTail) {
+    // Active task rows already convey state via animated spinner / ▲ icon; prioritize @role over redundant status text
+    includeRoleTail = innerWidth - leftWidth - roleWidth >= 6;
+    includeStatusTail =
+      innerWidth - leftWidth - (includeRoleTail ? roleWidth : 0) - statusWidth >= 8;
+  } else {
+    includeStatusTail = innerWidth - leftWidth - statusWidth >= 8;
+    includeRoleTail =
+      Boolean(roleTail) &&
+      innerWidth - leftWidth - (includeStatusTail ? statusWidth : 0) - roleWidth >= 8;
+  }
   const titleBudget = Math.max(
     4,
     innerWidth -
@@ -488,6 +573,14 @@ export class TaskSidebarComponent implements Component, Focusable {
       const taskRoots = row.taskTree ?? [];
       const hasTasks = taskRoots.length > 0;
       const isCollapsed = hasTasks && this.resolveCollapsed(row);
+      const showExpandedTasks = hasTasks && !isCollapsed;
+      const live = this.state.liveByWorkSessionId?.get(row.session.id);
+      const allActiveRoles = resolveSidebarActiveRoles(live);
+      // When tasks are expanded, running task workers already display @role on their task row;
+      // show non-task active roles (delegations/reviews/council/tools) always, and show task roles when collapsed.
+      const visibleActiveRoles = showExpandedTasks
+        ? allActiveRoles.filter((entry) => entry.source !== 'task')
+        : allActiveRoles;
       out.push({
         kind: 'session',
         sessionIndex: idx,
@@ -495,7 +588,18 @@ export class TaskSidebarComponent implements Component, Focusable {
         hasTasks,
         isCollapsed,
       });
-      if (hasTasks && !isCollapsed) {
+      for (let rIdx = 0; rIdx < visibleActiveRoles.length; rIdx += 1) {
+        const entry = visibleActiveRoles[rIdx]!;
+        const isLastChild = rIdx === visibleActiveRoles.length - 1 && !showExpandedTasks;
+        out.push({
+          kind: 'active_role',
+          sessionIndex: idx,
+          row,
+          entry,
+          connector: isLastChild ? '└─ ' : '├─ ',
+        });
+      }
+      if (showExpandedTasks) {
         const flatTasks = flattenSidebarTaskNodes(taskRoots);
         for (const item of flatTasks) {
           out.push({
@@ -508,6 +612,16 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
     }
     return out;
+  }
+
+  private buildFocusableDisplayRows(): readonly Exclude<
+    SidebarDisplayRow,
+    { readonly kind: 'active_role' }
+  >[] {
+    return this.buildDisplayRows().filter(
+      (drow): drow is Exclude<SidebarDisplayRow, { readonly kind: 'active_role' }> =>
+        drow.kind !== 'active_role',
+    );
   }
 
   getOrderedSessions(): readonly BoardSessionRow[] {
@@ -528,11 +642,11 @@ export class TaskSidebarComponent implements Component, Focusable {
     return undefined;
   }
 
-  /** Position 0 = pinned MAIN, 1..N = flattened visible session/task display rows. */
+  /** Position 0 = pinned MAIN, 1..N = flattened focusable session/task display rows. */
   private currentFlatPosition(): number {
     if (this.selectedIndex === -1 && !this.selectedTaskId) return 0;
-    const displayRows = this.buildDisplayRows();
-    const idx = displayRows.findIndex((drow) => {
+    const focusableRows = this.buildFocusableDisplayRows();
+    const idx = focusableRows.findIndex((drow) => {
       if (this.selectedTaskId) {
         return drow.kind === 'task' && drow.item.node.id === this.selectedTaskId;
       }
@@ -547,7 +661,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       this.selectedTaskId = undefined;
       return;
     }
-    const drow = this.buildDisplayRows()[pos - 1];
+    const drow = this.buildFocusableDisplayRows()[pos - 1];
     if (!drow) {
       this.selectedIndex = -1;
       this.selectedTaskId = undefined;
@@ -701,7 +815,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         return;
       }
       if (matchesKey(data, 'down')) {
-        const maxPos = this.buildDisplayRows().length;
+        const maxPos = this.buildFocusableDisplayRows().length;
         const curPos = this.currentFlatPosition();
         const nextPos = Math.min(maxPos, curPos + 1);
         if (nextPos !== curPos) {
@@ -797,7 +911,7 @@ export class TaskSidebarComponent implements Component, Focusable {
       return;
     }
     if (matchesKey(data, 'down') || data === 'j') {
-      const maxPos = this.buildDisplayRows().length;
+      const maxPos = this.buildFocusableDisplayRows().length;
       const curPos = this.currentFlatPosition();
       const nextPos = Math.min(maxPos, curPos + 1);
       if (nextPos !== curPos) {
@@ -975,18 +1089,22 @@ export class TaskSidebarComponent implements Component, Focusable {
     );
     lines.push(palette.border('─'.repeat(innerWidth)));
 
-    // Pinned Layer 1 Main row (plus indented Main tasks if any exist)
+    // Pinned Layer 1 Main row (plus active roles & indented Main tasks if any exist)
     const main = this.state.main;
+    const mainActiveRoles = resolveSidebarActiveRoles(main);
+    const mainEffectiveRunning = Boolean(main?.running || mainActiveRoles.length > 0);
+    const mainEffectiveStartedAt =
+      main?.startedAt ?? mainActiveRoles[0]?.startedAt;
     const mainFocusedRow = this.focused && this.selectedIndex === -1 && !this.selectedTaskId;
-    const mainIcon = main?.running
+    const mainIcon = mainEffectiveRunning
       ? palette.running(getSpinnerFrame(spinnerTick))
       : main?.isActive
         ? palette.chat('●')
         : palette.subtle('○');
     const mainTag = palette.bold(palette.chat('MAIN'));
-    const mainRight = main?.running
+    const mainRight = mainEffectiveRunning
       ? palette.running(
-          `${main.startedAt ? formatDurationMs(Date.now() - main.startedAt) : 'run'}${main.readonlyToolCount ? ` · ${main.readonlyToolCount}/${main.maxReadonlySteps ?? 5}` : ''}`,
+          `${mainEffectiveStartedAt ? formatDurationMs(Math.max(0, Date.now() - mainEffectiveStartedAt)) : 'run'}${main?.readonlyToolCount ? ` · ${main.readonlyToolCount}/${main.maxReadonlySteps ?? 5}` : ''}`,
         )
       : main?.queuedCount
         ? palette.info(`q:${main.queuedCount}`)
@@ -997,29 +1115,49 @@ export class TaskSidebarComponent implements Component, Focusable {
     this.renderedRowTargets.set(panelRowForMain, { kind: 'main' });
     lines.push(mainFocusedRow ? palette.selectedRow(mainLine) : mainLine);
 
-    if (main?.taskTree && main.taskTree.length > 0) {
+    const hasMainTasks = Boolean(main?.taskTree && main.taskTree.length > 0);
+    const maxMainChildRows =
+      maxHeight !== undefined ? Math.max(0, Math.min(4, maxHeight - 11)) : 6;
+    let remainingMainChildRows = maxMainChildRows;
+    if (mainActiveRoles.length > 0 && remainingMainChildRows > 0) {
+      const visibleRoleCount = Math.min(mainActiveRoles.length, remainingMainChildRows);
+      for (let i = 0; i < visibleRoleCount; i += 1) {
+        const panelRowForMainRole = 2 + lines.length;
+        this.renderedRowTargets.set(panelRowForMainRole, { kind: 'main' });
+        const isLastMainChild =
+          i === visibleRoleCount - 1 && (!hasMainTasks || remainingMainChildRows - visibleRoleCount <= 0);
+        lines.push(
+          renderSidebarActiveRoleRow(
+            mainActiveRoles[i]!,
+            isLastMainChild ? '└─ ' : '├─ ',
+            innerWidth,
+            spinnerTick,
+            false,
+          ),
+        );
+      }
+      remainingMainChildRows -= visibleRoleCount;
+    }
+
+    if (main?.taskTree && main.taskTree.length > 0 && remainingMainChildRows > 0) {
       const flatMainTasks = flattenSidebarTaskNodes(main.taskTree);
-      const maxMainTaskRows =
-        maxHeight !== undefined ? Math.max(0, Math.min(4, maxHeight - 11)) : 6;
-      if (maxMainTaskRows > 0) {
-        const overflow = flatMainTasks.length > maxMainTaskRows;
-        const visibleCount = overflow ? Math.max(1, maxMainTaskRows - 1) : flatMainTasks.length;
-        for (let i = 0; i < visibleCount; i += 1) {
-          const panelRowForMainTask = 2 + lines.length;
-          this.renderedRowTargets.set(panelRowForMainTask, { kind: 'main' });
-          lines.push(renderSidebarTaskRow(flatMainTasks[i]!, innerWidth, spinnerTick, false));
-        }
-        if (overflow) {
-          const panelRowForMore = 2 + lines.length;
-          this.renderedRowTargets.set(panelRowForMore, { kind: 'main' });
-          const remaining = flatMainTasks.length - visibleCount;
-          lines.push(
-            fitWidth(
-              `  ${palette.faint('└─ ')}${palette.subtle(t('tui.sidebar.moreTasks', { count: remaining }))}`,
-              innerWidth,
-            ),
-          );
-        }
+      const overflow = flatMainTasks.length > remainingMainChildRows;
+      const visibleCount = overflow ? Math.max(1, remainingMainChildRows - 1) : flatMainTasks.length;
+      for (let i = 0; i < visibleCount; i += 1) {
+        const panelRowForMainTask = 2 + lines.length;
+        this.renderedRowTargets.set(panelRowForMainTask, { kind: 'main' });
+        lines.push(renderSidebarTaskRow(flatMainTasks[i]!, innerWidth, spinnerTick, false));
+      }
+      if (overflow) {
+        const panelRowForMore = 2 + lines.length;
+        this.renderedRowTargets.set(panelRowForMore, { kind: 'main' });
+        const remaining = flatMainTasks.length - visibleCount;
+        lines.push(
+          fitWidth(
+            `  ${palette.faint('└─ ')}${palette.subtle(t('tui.sidebar.moreTasks', { count: remaining }))}`,
+            innerWidth,
+          ),
+        );
       }
     }
 
@@ -1165,11 +1303,8 @@ export class TaskSidebarComponent implements Component, Focusable {
             row.totalTasks > 0
               ? `${drow.isCollapsed ? '▸' : ''}${row.completedTasks}/${row.totalTasks}`
               : '';
-          const roleLivePart = live?.activeRoleLabel
-            ? ` ${palette.info(sanitizeInlineText(live.activeRoleLabel))}`
-            : '';
           const metaTail = live
-            ? `${roleLivePart} ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}${drow.isCollapsed && row.totalTasks > 0 ? ` ${palette.subtle(taskProgressBadge)}` : ''}`
+            ? ` ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}${drow.isCollapsed && row.totalTasks > 0 ? ` ${palette.subtle(taskProgressBadge)}` : ''}`
             : row.totalTasks > 0
               ? ` ${palette.subtle(taskProgressBadge)}`
               : presetLabel
@@ -1177,7 +1312,7 @@ export class TaskSidebarComponent implements Component, Focusable {
                 : '';
           const leftCore = `${cursor} ${icon} ${codeText} ${styleTag}${unreadMark} `;
           const titleBudget = Math.max(
-            6,
+            3,
             innerWidth - visibleWidth(leftCore) - visibleWidth(metaTail),
           );
           const cleanTitle = sanitizeInlineText(ws.title);
@@ -1194,6 +1329,23 @@ export class TaskSidebarComponent implements Component, Focusable {
           const panelRow = 2 + lines.length;
           this.renderedRowTargets.set(panelRow, { kind: 'session', index: idx, id: ws.id });
           lines.push(isSelected ? palette.selectedRow(rowText) : rowText);
+        } else if (drow.kind === 'active_role') {
+          const live = this.state.liveByWorkSessionId?.get(drow.row.session.id);
+          const isStuck = Boolean(live?.suspectedStuck);
+          const roleRowText = renderSidebarActiveRoleRow(
+            drow.entry,
+            drow.connector,
+            innerWidth,
+            spinnerTick,
+            isStuck,
+          );
+          const panelRow = 2 + lines.length;
+          this.renderedRowTargets.set(panelRow, {
+            kind: 'session',
+            index: drow.sessionIndex,
+            id: drow.row.session.id,
+          });
+          lines.push(roleRowText);
         } else {
           const isAttached = Boolean(
             drow.row.isActive &&
