@@ -1,6 +1,6 @@
 import type { DangerousActionCategory } from './dangerous-actions.js';
 import type { AgentBinding, ReasoningEffort } from './types.js';
-import type { WorkSessionPreset } from './work-session-state-machine.js';
+import type { TaskComplexity, WorkSessionPreset } from './work-session-state-machine.js';
 
 export const ORC_DECISION_MARKER = '[orc:decision]';
 
@@ -328,6 +328,7 @@ export type MainRouteAction = 'direct' | 'dispatch_new' | 'dispatch_existing';
 export interface MainRouteDecision {
   readonly action: MainRouteAction;
   readonly preset?: WorkSessionPreset;
+  readonly complexity?: TaskComplexity;
   readonly requireWorktree: boolean;
   readonly targetSessionCode?: string;
   readonly suggestedTitle?: string;
@@ -338,6 +339,7 @@ export interface MainRouteDecision {
 
 export interface MainOffloadDecision {
   readonly preset?: WorkSessionPreset;
+  readonly complexity?: TaskComplexity;
   readonly requireWorktree: boolean;
   readonly suggestedTitle?: string;
   readonly confidence: DecisionConfidence;

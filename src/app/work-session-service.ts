@@ -6,15 +6,19 @@ import type {
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
+  buildInitialWorkflowSteps,
   canTransitionWorkSession,
   DEFAULT_UI_PREFERENCES,
   DEFAULT_WORK_SESSION_POLICY,
   evaluateWorkSessionTransition,
   extractSuggestedSessionTitle,
   formatWorkSessionPolicyCompact,
+  getActiveWorkflowStep,
   getAllowedNextWorkSessionStatuses,
   getWorkSessionLaunchPreset,
+  inferDefaultComplexityForPreset,
   isAbortError,
+  mergeWorkflowStepsForPolicyChange,
   normalizePermissionMode,
   normalizeSessionStyle,
   resolvePresetLaunchConfig,
@@ -27,7 +31,10 @@ import {
   type SessionArchiveFilter,
   type SessionPlan,
   type SessionStyle,
+  type TaskComplexity,
   type UiPreferences,
+  type WorkflowStep,
+  type WorkflowStepStatus,
   type WorkSession,
   type WorkSessionPolicy,
   type WorkSessionPolicyPatch,
@@ -78,6 +85,7 @@ export interface CreateWorkSessionOptions {
   readonly cwd?: string;
   readonly useWorktree?: boolean;
   readonly preset?: WorkSessionPreset;
+  readonly complexity?: TaskComplexity;
   readonly style?: SessionStyle;
   readonly policy?: WorkSessionPolicyPatch;
   readonly permissionMode?: PermissionMode;
@@ -285,23 +293,40 @@ export class WorkSessionService {
     const cwd = this.domains.resolveCwd(domain, options.cwd);
     const defaultStyle = options.style ?? this.resolveDefaultSessionStyle();
 
+    const mergedPolicyPatch: WorkSessionPolicyPatch | undefined =
+      options.complexity !== undefined || options.policy
+        ? {
+            ...(options.policy ?? {}),
+            ...(options.complexity !== undefined ? { complexity: options.complexity } : {}),
+          }
+        : undefined;
+
     const presetResolved = options.preset
       ? resolvePresetLaunchConfig(options.preset, {
           style: defaultStyle,
-          ...(options.policy ? { policy: options.policy } : {}),
+          ...(mergedPolicyPatch ? { policy: mergedPolicyPatch } : {}),
           ...(options.routeReason ? { routeReason: options.routeReason } : {}),
         })
       : undefined;
 
-    const basePolicy: WorkSessionPolicy = presetResolved
+    const rawPolicy: WorkSessionPolicy = presetResolved
       ? resolveWorkSessionPolicy({ style: defaultStyle }, presetResolved.policy)
       : resolveWorkSessionPolicy(
           { ...DEFAULT_WORK_SESSION_POLICY, style: defaultStyle },
-          options.policy,
+          mergedPolicyPatch,
         );
 
+    // Strip redundant complexity that exactly matches the preset default so compact policy stays clean
+    const inferredDefault = inferDefaultComplexityForPreset(rawPolicy.preset);
+    const cleanedPolicy: WorkSessionPolicy =
+      rawPolicy.complexity && rawPolicy.preset && rawPolicy.complexity === inferredDefault
+        ? resolveWorkSessionPolicy(rawPolicy, { complexity: null })
+        : rawPolicy;
+
     const finalPolicy: WorkSessionPolicy =
-      options.useWorktree === false ? { ...basePolicy, noWorktree: true } : basePolicy;
+      options.useWorktree === false ? { ...cleanedPolicy, noWorktree: true } : cleanedPolicy;
+
+    const initialSteps = buildInitialWorkflowSteps(finalPolicy);
 
     const explicitTitle = options.title?.replace(/\s+/gu, ' ').trim();
     const title = explicitTitle || extractSuggestedSessionTitle(options.goal);
@@ -318,6 +343,7 @@ export class WorkSessionService {
       cwd,
       status: 'active',
       policy: finalPolicy,
+      ...(initialSteps ? { workflowSteps: initialSteps } : {}),
       permissionMode,
       ...(options.autoCreated !== undefined ? { autoCreated: options.autoCreated } : {}),
       ...(routeReason ? { routeReason } : {}),
@@ -454,8 +480,15 @@ export class WorkSessionService {
     const basePolicy = presetSpec ? { ...ws.policy, ...presetSpec.policy } : ws.policy;
     const nextPolicy = resolveWorkSessionPolicy(basePolicy, patch);
 
+    const shouldSyncSteps =
+      patch.preset !== undefined || patch.complexity !== undefined;
+    const nextWorkflowSteps = shouldSyncSteps
+      ? mergeWorkflowStepsForPolicyChange(ws.workflowSteps, nextPolicy)
+      : undefined;
+
     const updated = this.store.updateWorkSession(ws.id, {
       policy: nextPolicy,
+      ...(shouldSyncSteps ? { workflowSteps: nextWorkflowSteps ?? null } : {}),
       ...(options.reason?.trim() ? { routeReason: options.reason.trim() } : {}),
     });
 
@@ -470,6 +503,201 @@ export class WorkSessionService {
     });
 
     return updated;
+  }
+
+  advanceWorkflowStep(
+    sessionRef: string,
+    input: {
+      readonly stepId?: string;
+      readonly status?: WorkflowStepStatus;
+      readonly summary?: string;
+      readonly evidence?: string;
+      readonly actor?: WorkSessionTransitionActor;
+    } = {},
+  ): {
+    readonly session: WorkSession;
+    readonly updatedStep: WorkflowStep;
+    readonly nextStep?: WorkflowStep;
+  } {
+    const ws = this.getWorkSession(sessionRef);
+    const currentSteps = ws.workflowSteps ?? buildInitialWorkflowSteps(ws.policy);
+    if (!currentSteps || currentSteps.length === 0) {
+      throw new Error(
+        `Work session '${ws.code}' has no workflow steps configured (simple/unstructured session).`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const targetStep = input.stepId?.trim()
+      ? currentSteps.find((s) => s.id.toLowerCase() === input.stepId!.trim().toLowerCase())
+      : getActiveWorkflowStep(currentSteps);
+    if (!targetStep) {
+      const ids = currentSteps.map((s) => s.id).join(', ');
+      throw new Error(
+        input.stepId
+          ? `Workflow step '${input.stepId}' not found in session '${ws.code}'. Available steps: ${ids}.`
+          : `All workflow steps in session '${ws.code}' are already completed.`,
+      );
+    }
+
+    const targetStatus: WorkflowStepStatus = input.status ?? 'done';
+    const nextSteps: WorkflowStep[] = currentSteps.map((s) => {
+      if (s.id !== targetStep.id) return s;
+      const isTerminal = targetStatus === 'done' || targetStatus === 'skipped';
+      return {
+        ...s,
+        status: targetStatus,
+        ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
+        ...(input.evidence?.trim() ? { evidence: input.evidence.trim() } : {}),
+        startedAt: s.startedAt ?? now,
+        ...(isTerminal ? { finishedAt: now } : {}),
+      };
+    });
+
+    let activatedNext: WorkflowStep | undefined;
+    if (targetStatus === 'done' || targetStatus === 'skipped') {
+      const targetIdx = nextSteps.findIndex((s) => s.id === targetStep.id);
+      const hasOtherActive = nextSteps.some(
+        (s) => s.status === 'in_progress' || s.status === 'waiting',
+      );
+      if (!hasOtherActive) {
+        const nextIdx = nextSteps.findIndex(
+          (s, idx) => idx > targetIdx && s.status === 'pending',
+        );
+        const fallbackIdx =
+          nextIdx >= 0 ? nextIdx : nextSteps.findIndex((s) => s.status === 'pending');
+        if (fallbackIdx >= 0) {
+          activatedNext = {
+            ...nextSteps[fallbackIdx]!,
+            status: 'in_progress',
+            startedAt: nextSteps[fallbackIdx]!.startedAt ?? now,
+          };
+          nextSteps[fallbackIdx] = activatedNext;
+        }
+      }
+    }
+
+    const updated = this.store.updateWorkSession(ws.id, { workflowSteps: nextSteps });
+    const updatedStep = updated.workflowSteps!.find((s) => s.id === targetStep.id)!;
+    this.store.recordWorkSessionTransition({
+      workSessionId: ws.id,
+      fromStatus: ws.status,
+      toStatus: updated.status,
+      reason: `Workflow step '${targetStep.id}' -> ${targetStatus}${input.summary?.trim() ? `: ${input.summary.trim().slice(0, 120)}` : ''}`,
+      actor: input.actor ?? 'agent',
+    });
+    return {
+      session: updated,
+      updatedStep,
+      ...(activatedNext ? { nextStep: activatedNext } : {}),
+    };
+  }
+
+  syncWorkflowStepsOnPlanSaved(workSessionId: string, planVersion: number): WorkSession | undefined {
+    const ws = this.store.getWorkSessionById(workSessionId);
+    if (!ws?.workflowSteps || ws.workflowSteps.length === 0) return ws;
+    const planIdx = ws.workflowSteps.findIndex(
+      (s) => s.id === 'plan' || s.gate === 'plan_approval',
+    );
+    if (planIdx < 0) return ws;
+    const now = new Date().toISOString();
+    const nextSteps = ws.workflowSteps.map((s, idx) => {
+      if (idx < planIdx && s.status !== 'done' && s.status !== 'skipped') {
+        return {
+          ...s,
+          status: 'done' as const,
+          startedAt: s.startedAt ?? now,
+          finishedAt: now,
+          summary: s.summary ?? `Completed prior to saving Plan v${planVersion}`,
+        };
+      }
+      if (idx === planIdx) {
+        return {
+          ...s,
+          status: 'waiting' as const,
+          startedAt: s.startedAt ?? now,
+          summary: `Plan v${planVersion} saved and awaiting approval`,
+        };
+      }
+      return s;
+    });
+    return this.store.updateWorkSession(ws.id, { workflowSteps: nextSteps });
+  }
+
+  syncWorkflowStepsOnPlanApproved(workSessionId: string, planVersion: number): WorkSession | undefined {
+    const ws = this.store.getWorkSessionById(workSessionId);
+    if (!ws?.workflowSteps || ws.workflowSteps.length === 0) return ws;
+    const planIdx = ws.workflowSteps.findIndex(
+      (s) => s.id === 'plan' || s.gate === 'plan_approval',
+    );
+    if (planIdx < 0) return ws;
+    const now = new Date().toISOString();
+    let activatedNext = false;
+    const nextSteps = ws.workflowSteps.map((s, idx) => {
+      if (idx < planIdx && s.status !== 'done' && s.status !== 'skipped') {
+        return {
+          ...s,
+          status: 'done' as const,
+          startedAt: s.startedAt ?? now,
+          finishedAt: now,
+        };
+      }
+      if (idx === planIdx) {
+        return {
+          ...s,
+          status: 'done' as const,
+          startedAt: s.startedAt ?? now,
+          finishedAt: now,
+          summary: `Plan v${planVersion} approved`,
+        };
+      }
+      if (idx > planIdx && !activatedNext && s.status === 'pending') {
+        activatedNext = true;
+        return {
+          ...s,
+          status: 'in_progress' as const,
+          startedAt: s.startedAt ?? now,
+        };
+      }
+      return s;
+    });
+    return this.store.updateWorkSession(ws.id, { workflowSteps: nextSteps });
+  }
+
+  syncWorkflowStepsOnShapeAligned(workSessionId: string): WorkSession | undefined {
+    const ws = this.store.getWorkSessionById(workSessionId);
+    if (!ws?.workflowSteps || ws.workflowSteps.length === 0) return ws;
+    const alignIdx = ws.workflowSteps.findIndex((s) => s.id === 'align');
+    if (alignIdx < 0) return ws;
+    const alignStep = ws.workflowSteps[alignIdx]!;
+    if (alignStep.status === 'done' || alignStep.status === 'skipped') return ws;
+    return this.advanceWorkflowStep(ws.id, {
+      stepId: 'align',
+      status: 'done',
+      summary: 'User confirmed alignment option',
+      actor: 'user',
+    }).session;
+  }
+
+  markRemainingWorkflowStepsDone(
+    workSessionId: string,
+    summary?: string,
+  ): WorkSession | undefined {
+    const ws = this.store.getWorkSessionById(workSessionId);
+    if (!ws?.workflowSteps || ws.workflowSteps.length === 0) return ws;
+    const now = new Date().toISOString();
+    const nextSteps = ws.workflowSteps.map((s) =>
+      s.status === 'done' || s.status === 'skipped'
+        ? s
+        : {
+            ...s,
+            status: 'done' as const,
+            startedAt: s.startedAt ?? now,
+            finishedAt: now,
+            ...(summary?.trim() && !s.evidence ? { evidence: summary.trim().slice(0, 300) } : {}),
+          },
+    );
+    return this.store.updateWorkSession(ws.id, { workflowSteps: nextSteps });
   }
 
   completeWorkSession(sessionRef: string, options: CompleteWorkSessionOptions = {}): WorkSession {
@@ -820,6 +1048,7 @@ export class WorkSessionService {
         sections: parsed.sections,
       });
       this.store.updateWorkSession(ws.id, { activePlanVersion: plan.version });
+      this.syncWorkflowStepsOnPlanSaved(ws.id, plan.version);
       const updated = this.transitionWorkSession(ws.id, 'waiting', {
         reason: `Plan v${plan.version} ready for review`,
         actor: 'agent',
@@ -856,6 +1085,7 @@ export class WorkSessionService {
     }
     const prevStatus = ws.status;
     const plan = this.store.approveSessionPlan(ws.id, targetVersion);
+    this.syncWorkflowStepsOnPlanApproved(ws.id, plan.version);
     let updated = this.getWorkSession(ws.id);
     if (prevStatus !== 'active' && canTransitionWorkSession(prevStatus, 'active')) {
       updated = this.store.updateWorkSession(ws.id, { status: 'active' });

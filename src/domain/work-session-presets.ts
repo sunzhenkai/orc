@@ -1,10 +1,15 @@
 import { t } from '../i18n/index.js';
+import type { SpecialistRoleId } from './roles.js';
 import {
   DEFAULT_SESSION_STYLE,
   isWorkSessionPreset,
+  resolveEffectiveComplexity,
   resolveEffectivePhaseGate,
   resolveWorkSessionPolicy,
   type SessionStyle,
+  type TaskComplexity,
+  type WorkflowStep,
+  type WorkflowStepGate,
   type WorkSessionPhaseGate,
   type WorkSessionPolicy,
   type WorkSessionPolicyPatch,
@@ -12,6 +17,318 @@ import {
   type WorkSessionStatus,
 } from './work-session-state-machine.js';
 import { extractSuggestedSessionTitle } from './work-session-search.js';
+
+export interface WorkflowStepTemplate {
+  readonly id: string;
+  readonly title: string;
+  readonly kind: string;
+  readonly gate: WorkflowStepGate;
+  readonly required: boolean;
+  readonly allowDirectExecution: boolean;
+  readonly recommendedRoles?: readonly SpecialistRoleId[];
+}
+
+export const WORKFLOW_STEP_PRESET_TEMPLATES: Readonly<
+  Record<WorkSessionPreset, readonly WorkflowStepTemplate[]>
+> = {
+  ship: [
+    {
+      id: 'execute_and_verify',
+      title: '直接实施与最小验证',
+      kind: 'execute',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['fixer'],
+    },
+  ],
+  fix: [
+    {
+      id: 'reproduce',
+      title: '复现取证',
+      kind: 'reproduce',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['explorer'],
+    },
+    {
+      id: 'diagnose',
+      title: '根因定位',
+      kind: 'diagnose',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['explorer', 'oracle'],
+    },
+    {
+      id: 'fix',
+      title: '最小修复',
+      kind: 'implement',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['fixer'],
+    },
+    {
+      id: 'verify',
+      title: '回归验收',
+      kind: 'verify',
+      gate: 'verify_evidence',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['reviewer'],
+    },
+  ],
+  shape: [
+    {
+      id: 'align',
+      title: '意图与方案对齐',
+      kind: 'align',
+      gate: 'user_confirm',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['explorer', 'oracle'],
+    },
+    {
+      id: 'plan_tasks',
+      title: '细化步骤与任务',
+      kind: 'plan',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+    },
+    {
+      id: 'execute',
+      title: '实施推进',
+      kind: 'implement',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['fixer', 'designer'],
+    },
+    {
+      id: 'verify',
+      title: '严格验收',
+      kind: 'verify',
+      gate: 'verify_evidence',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['reviewer'],
+    },
+  ],
+  epic: [
+    {
+      id: 'explore',
+      title: '只读架构探查',
+      kind: 'explore',
+      gate: 'readonly',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['explorer', 'oracle'],
+    },
+    {
+      id: 'plan',
+      title: '4 段方案审批',
+      kind: 'plan',
+      gate: 'plan_approval',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['oracle', 'reviewer'],
+    },
+    {
+      id: 'execute_tasks',
+      title: '拆解 Task 与波次监督执行',
+      kind: 'execute_tasks',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: false,
+      recommendedRoles: ['fixer', 'designer'],
+    },
+    {
+      id: 'review_verify',
+      title: '独立评审与严格验收',
+      kind: 'verify',
+      gate: 'verify_evidence',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['reviewer'],
+    },
+    {
+      id: 'wrapup',
+      title: '收尾沉淀',
+      kind: 'wrapup',
+      gate: 'none',
+      required: false,
+      allowDirectExecution: true,
+    },
+  ],
+  research: [
+    {
+      id: 'explore',
+      title: '一手只读取证',
+      kind: 'explore',
+      gate: 'readonly',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['explorer'],
+    },
+    {
+      id: 'synthesize',
+      title: '结构化结论简报',
+      kind: 'synthesize',
+      gate: 'readonly',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['oracle'],
+    },
+  ],
+};
+
+export const GENERIC_COMPLEXITY_STEP_TEMPLATES: Readonly<
+  Record<Exclude<TaskComplexity, 'simple'>, readonly WorkflowStepTemplate[]>
+> = {
+  medium: [
+    {
+      id: 'analyze',
+      title: '摸底与拆分要点',
+      kind: 'explore',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['explorer', 'oracle'],
+    },
+    {
+      id: 'execute',
+      title: '实施与按需委派 Task',
+      kind: 'implement',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['fixer', 'designer'],
+    },
+    {
+      id: 'verify',
+      title: '验证与收尾',
+      kind: 'verify',
+      gate: 'verify_evidence',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['reviewer'],
+    },
+  ],
+  complex: WORKFLOW_STEP_PRESET_TEMPLATES.epic,
+};
+
+export function getWorkflowStepTemplates(
+  policy: WorkSessionPolicy,
+): readonly WorkflowStepTemplate[] | undefined {
+  const effectiveComplexity = resolveEffectiveComplexity(policy);
+  if (policy.preset) {
+    if (policy.preset === 'ship' && effectiveComplexity !== 'simple') {
+      return GENERIC_COMPLEXITY_STEP_TEMPLATES[effectiveComplexity];
+    }
+    return WORKFLOW_STEP_PRESET_TEMPLATES[policy.preset];
+  }
+  if (effectiveComplexity === 'medium' || effectiveComplexity === 'complex') {
+    return GENERIC_COMPLEXITY_STEP_TEMPLATES[effectiveComplexity];
+  }
+  return undefined;
+}
+
+export function buildInitialWorkflowSteps(
+  policy: WorkSessionPolicy,
+  nowIsoStr = new Date().toISOString(),
+): WorkflowStep[] | undefined {
+  const templates = getWorkflowStepTemplates(policy);
+  if (!templates || templates.length === 0) return undefined;
+  return templates.map((tpl, idx) => ({
+    id: tpl.id,
+    title: tpl.title,
+    kind: tpl.kind,
+    gate: tpl.gate,
+    required: tpl.required,
+    allowDirectExecution: tpl.allowDirectExecution,
+    ...(tpl.recommendedRoles && tpl.recommendedRoles.length > 0
+      ? { recommendedRoles: [...tpl.recommendedRoles] }
+      : {}),
+    status: idx === 0 ? 'in_progress' : 'pending',
+    ...(idx === 0 ? { startedAt: nowIsoStr } : {}),
+  }));
+}
+
+export function mergeWorkflowStepsForPolicyChange(
+  existing: readonly WorkflowStep[] | undefined,
+  nextPolicy: WorkSessionPolicy,
+  nowIsoStr = new Date().toISOString(),
+): WorkflowStep[] | undefined {
+  const templates = getWorkflowStepTemplates(nextPolicy);
+  if (!templates || templates.length === 0) {
+    return existing ? [...existing] : undefined;
+  }
+  const byId = new Map((existing ?? []).map((s) => [s.id, s]));
+  let hasActive = false;
+  const merged: WorkflowStep[] = templates.map((tpl) => {
+    const prev = byId.get(tpl.id);
+    if (prev) {
+      if (prev.status === 'in_progress' || prev.status === 'waiting') {
+        hasActive = true;
+      }
+      return {
+        ...prev,
+        title: tpl.title,
+        kind: tpl.kind,
+        gate: tpl.gate,
+        required: tpl.required,
+        allowDirectExecution: tpl.allowDirectExecution,
+        ...(tpl.recommendedRoles && tpl.recommendedRoles.length > 0
+          ? { recommendedRoles: [...tpl.recommendedRoles] }
+          : {}),
+      };
+    }
+    return {
+      id: tpl.id,
+      title: tpl.title,
+      kind: tpl.kind,
+      gate: tpl.gate,
+      required: tpl.required,
+      allowDirectExecution: tpl.allowDirectExecution,
+      ...(tpl.recommendedRoles && tpl.recommendedRoles.length > 0
+        ? { recommendedRoles: [...tpl.recommendedRoles] }
+        : {}),
+      status: 'pending',
+    };
+  });
+
+  if (!hasActive) {
+    const firstPendingIdx = merged.findIndex((s) => s.status === 'pending');
+    if (firstPendingIdx >= 0) {
+      merged[firstPendingIdx] = {
+        ...merged[firstPendingIdx]!,
+        status: 'in_progress',
+        startedAt: merged[firstPendingIdx]!.startedAt ?? nowIsoStr,
+      };
+    }
+  }
+  return merged;
+}
+
+export function getActiveWorkflowStep(
+  steps?: readonly WorkflowStep[],
+): WorkflowStep | undefined {
+  if (!steps || steps.length === 0) return undefined;
+  return (
+    steps.find((s) => s.status === 'in_progress' || s.status === 'waiting') ??
+    steps.find((s) => s.status === 'pending')
+  );
+}
+
+export function listIncompleteRequiredWorkflowSteps(
+  steps?: readonly WorkflowStep[],
+): WorkflowStep[] {
+  if (!steps || steps.length === 0) return [];
+  return steps.filter((s) => s.required && s.status !== 'done' && s.status !== 'skipped');
+}
 
 export interface WorkSessionLaunchPresetSpec {
   readonly id: WorkSessionPreset;
@@ -344,7 +661,7 @@ export function buildWorkSessionPresetSystemDirective(
       }
       return [
         `## Work Session Preset: $epic (${session.code} · 方案已批准)`,
-        '- Plan approval gate is cleared. Manage work via session tasks (`task_set_tree` / `task_assign_worker` / `task_run`), verify end-to-end, and close via the single-round **Delivery Wrap-up Protocol**.',
+        '- Plan approval gate is cleared. Act as the **Task Sage / Supervisor**: decompose work into DAG tasks (`task_set_tree` / `task_insert` / `task_split`), execute wave-by-wave via `task_run(mode="next_wave")`, review worker results & proposals (`task_adopt_proposal` / `task_message`), advance preset workflow steps (`session_advance_step`), verify end-to-end, and close via the single-round **Delivery Wrap-up Protocol**.',
       ].join('\n');
 
     case 'research':
@@ -360,6 +677,74 @@ export function buildWorkSessionPresetSystemDirective(
         '- Read-only lock was explicitly lifted (`phaseGate=none`). Proceed according to the updated session policy.',
       ].join('\n');
   }
+}
+
+export function buildWorkflowStepsPromptLines(
+  session: {
+    readonly code: string;
+    readonly policy: WorkSessionPolicy;
+    readonly workflowSteps?: readonly WorkflowStep[];
+  },
+): readonly string[] {
+  const complexity = resolveEffectiveComplexity(session.policy);
+  const steps = session.workflowSteps;
+  const lines: string[] = [];
+
+  if (complexity === 'simple') {
+    lines.push(
+      `### Execution Complexity: \`simple\` (Direct Completion Allowed)`,
+      '- This is a **simple, well-scoped task**: execute directly inside this WorkSession without forced task splitting or multi-step ceremony. Run targeted verification and close cleanly.',
+      '- If you discover hidden cross-module complexity mid-way, escalate via `session_update_policy(complexity="medium"|"complex")` to activate structured workflow steps.',
+    );
+  } else if (complexity === 'medium') {
+    lines.push(
+      `### Execution Complexity: \`medium\` (Preset Workflow Steps + On-Demand Task Delegation)`,
+      '- Follow the **preset workflow steps** below in order and call `session_advance_step` after completing each step with concrete `summary`/`evidence` (`session_complete` will gate incomplete required steps).',
+      '- Within each step, act as the **Task Sage**: handle focused steps directly, or decompose into dynamic tasks (`task_set_tree` / `task_insert` / `task_split` + `task_run(mode="next_wave")`) when sub-modules or specialist roles (`@explorer`, `@fixer`, `@designer`, `@reviewer`) add leverage.',
+    );
+  } else {
+    lines.push(
+      `### Execution Complexity: \`complex\` (Strict Preset Steps + Task Sage Supervision)`,
+      '- You are the **Task Sage / Supervisor (Layer 2)** orchestrating **Layer 3 Task Workers** across the preset workflow steps below.',
+      '- Advance each preset step explicitly via `session_advance_step` (`session_complete` blocks skipped required steps or unfinished active tasks).',
+      '- In implementation steps (`execute_tasks`), prefer decomposing into a keyed Task DAG (`task_set_tree` / `task_insert` / `task_split`), dispatching wave-by-wave via `task_run(mode="next_wave")`, reviewing every wave’s summaries/artifacts and worker proposals (`task_adopt_proposal`), guiding workers via `task_message` when needed, and dynamically mutating the DAG as new facts emerge.',
+    );
+  }
+
+  if (steps && steps.length > 0 && complexity !== 'simple') {
+    const active = getActiveWorkflowStep(steps);
+    lines.push(
+      '',
+      `#### Preset Workflow Steps (${session.code})`,
+      ...steps.map((s, idx) => {
+        const icon =
+          s.status === 'done'
+            ? '✓'
+            : s.status === 'skipped'
+              ? '⊘'
+              : s.status === 'in_progress'
+                ? '▶'
+                : s.status === 'waiting'
+                  ? '◷'
+                  : '○';
+        const reqTag = s.required ? 'required' : 'optional';
+        const gateTag = s.gate !== 'none' ? ` · gate:${s.gate}` : '';
+        const roleTag =
+          s.recommendedRoles && s.recommendedRoles.length > 0
+            ? ` · roles:${s.recommendedRoles.map((r) => `@${r}`).join(',')}`
+            : '';
+        const sumTag = s.summary ? ` — ${s.summary}` : '';
+        return `${idx + 1}. ${icon} \`${s.id}\` ${s.title} [${s.status} · ${reqTag}${gateTag}${roleTag}]${sumTag}`;
+      }),
+    );
+    if (active) {
+      lines.push(
+        `- **Current Active Step**: \`${active.id}\` (${active.title})${active.allowDirectExecution ? '' : ' — delegate implementation via Session Tasks (`task_set_tree` / `task_run`)'}. Advance with \`session_advance_step({ stepId: "${active.id}", status: "done", summary: "..." })\` once verified.`,
+      );
+    }
+  }
+
+  return lines;
 }
 
 export function buildAcpShapeGuardrailUnlockedDirective(): string {

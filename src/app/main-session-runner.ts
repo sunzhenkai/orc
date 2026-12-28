@@ -466,6 +466,7 @@ export class MainSessionRunner {
 
         offloadLatch = (async () => {
           let chosenPreset = undefined as WorkSession['policy']['preset'] | undefined;
+          let chosenComplexity = undefined as WorkSession['policy']['complexity'] | undefined;
           let chosenRequireWorktree = Boolean(extra?.requireWorktree);
           let chosenTitle: string | undefined;
           let llmGeneratedTitle = false;
@@ -493,6 +494,9 @@ export class MainSessionRunner {
             if (offloadOutcome) {
               if (offloadOutcome.result.preset) {
                 chosenPreset = offloadOutcome.result.preset;
+              }
+              if (offloadOutcome.result.complexity) {
+                chosenComplexity = offloadOutcome.result.complexity;
               }
               if (offloadOutcome.result.requireWorktree) {
                 chosenRequireWorktree = true;
@@ -527,6 +531,7 @@ export class MainSessionRunner {
             autoCreated: true,
             routeReason: `main:${reason}`,
             ...(chosenPreset ? { preset: chosenPreset } : {}),
+            ...(chosenComplexity ? { policy: { complexity: chosenComplexity } } : {}),
             ...(chosenRequireWorktree ? { requireWorktree: true } : {}),
             ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
             reasoningEffort: prefs.fullReasoningEffort,
@@ -697,6 +702,9 @@ export class MainSessionRunner {
                   autoCreated: true,
                   routeReason: `decision:main_route (${routeOutcome.result.rationale})`,
                   ...(routeOutcome.result.preset ? { preset: routeOutcome.result.preset } : {}),
+                  ...(routeOutcome.result.complexity
+                    ? { policy: { complexity: routeOutcome.result.complexity } }
+                    : {}),
                   ...(routeOutcome.result.requireWorktree ? { requireWorktree: true } : {}),
                 }),
             input: options.input,

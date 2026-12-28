@@ -232,8 +232,12 @@ function renderSidebarTaskRow(
     ? isAttached
       ? `${palette.emeraldPill(` ${node.key} `)} `
       : `${palette.subtask(node.key)} `
-    : '';
-  const leftCore = `${treeLead}${icon} ${keyPart}`;
+    : node.taskKind === 'proposal'
+      ? `${palette.warn('?prop')} `
+      : '';
+  const dynBadge =
+    node.taskKind !== 'proposal' && node.origin === 'dynamic' ? `${palette.subtle('+')} ` : '';
+  const leftCore = `${treeLead}${icon} ${keyPart}${dynBadge}`;
   const statusTail = ` ${formatCompactTaskStatusLabel(node.status)}`;
   const leftWidth = visibleWidth(leftCore);
   const statusWidth = visibleWidth(statusTail);

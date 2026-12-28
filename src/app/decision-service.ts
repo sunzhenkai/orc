@@ -15,11 +15,13 @@ import {
   extractSuggestedSessionTitle,
   findReferencedSessionCodes,
   formatBinding,
+  inferDefaultComplexityForPreset,
   isSafeReadOnlyShellCommand,
   meetsMinConfidence,
   normalizeDecisionConfig,
   ORC_DECISION_MARKER,
   stripBindingPermission,
+  TASK_COMPLEXITIES,
   WORK_SESSION_PRESETS,
   type AgentBinding,
   type DangerGuardDecision,
@@ -39,6 +41,7 @@ import {
   type MainOffloadDecision,
   type MainRouteDecision,
   type SessionTitleDecision,
+  type TaskComplexity,
   type TaskHealthDecision,
   type WorkSessionPreset,
 } from '../domain/types.js';
@@ -260,6 +263,7 @@ const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
   .object({
     action: z.enum(['direct', 'dispatch_new', 'dispatch_existing']),
     preset: optionalNormalizedEnum(WORK_SESSION_PRESETS),
+    complexity: optionalNormalizedEnum(TASK_COMPLEXITIES),
     requireWorktree: z.boolean().optional(),
     targetSessionCode: optionalNormalizedString(32),
     suggestedTitle: optionalNormalizedString(80),
@@ -270,6 +274,7 @@ const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
   .transform((v): MainRouteDecision => ({
     action: v.action,
     ...(v.preset ? { preset: v.preset } : {}),
+    ...(v.complexity ? { complexity: v.complexity } : {}),
     requireWorktree:
       v.requireWorktree ??
       (v.action === 'dispatch_new' &&
@@ -285,6 +290,7 @@ const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
 const MainOffloadSchema: z.ZodType<MainOffloadDecision, z.ZodTypeDef, unknown> = z
   .object({
     preset: optionalNormalizedEnum(WORK_SESSION_PRESETS),
+    complexity: optionalNormalizedEnum(TASK_COMPLEXITIES),
     requireWorktree: z.boolean(),
     suggestedTitle: optionalNormalizedString(80),
     confidence: ConfidenceSchema,
@@ -293,6 +299,7 @@ const MainOffloadSchema: z.ZodType<MainOffloadDecision, z.ZodTypeDef, unknown> =
   })
   .transform((v): MainOffloadDecision => ({
     ...(v.preset ? { preset: v.preset } : {}),
+    ...(v.complexity ? { complexity: v.complexity } : {}),
     requireWorktree: v.requireWorktree,
     ...(v.suggestedTitle ? { suggestedTitle: v.suggestedTitle } : {}),
     confidence: v.confidence,
@@ -1291,17 +1298,15 @@ export class DecisionService {
         return [
           ORC_DECISION_MARKER,
           '[orc:decision:main_route]',
-          '你是 orc 主会话（Main）的轻量路由决策器。职责：在执行前判断用户消息应该由 Main 快速直答、还是立即派发到后台 WorkSession（新建或追问已有会话），并选择最合适的预设（preset）与是否隔离 worktree。',
+          '你是 orc 主会话（Main，对 WorkSession 的智者）的轻量路由决策器。职责：在执行前判断用户消息应该由 Main 快速直答、还是立即派发到后台 WorkSession（新建或追问已有会话），并评估任务复杂度（simple/medium/complex）、选择最合适的预设（preset）与是否隔离 worktree。',
           '只输出一个 JSON 对象，不要包含额外说明：',
-          '{"action":"direct"|"dispatch_new"|"dispatch_existing","preset":"ship"|"fix"|"shape"|"epic"|"research","requireWorktree":true|false,"targetSessionCode":"S-n","suggestedTitle":"不超过36字标题","confidence":"high"|"medium"|"low","rationale":"不超过60字依据","signals":["关键信号"]}',
-          '路由原则：',
+          '{"action":"direct"|"dispatch_new"|"dispatch_existing","preset":"ship"|"fix"|"shape"|"epic"|"research","complexity":"simple"|"medium"|"complex","requireWorktree":true|false,"targetSessionCode":"S-n","suggestedTitle":"不超过36字标题","confidence":"high"|"medium"|"low","rationale":"不超过60字依据","signals":["关键信号"]}',
+          '路由与复杂度原则：',
           '1. direct：概念问答、短咨询、查看当前状态/git status/单文件速查、或在没有明确代码任务时拿不准的情况（宁保守不误派）。',
           '2. dispatch_new：明确需要写/改代码、修 bug、跑测试/构建、重构、多文件深调研、或新功能/流程设计的任务：',
-          '   - ship：需求、改动范围与实现方式均已完全明确的轻量小改（如单点文案/参数/小按钮/明确单文件改动/发版操作，requireWorktree=true）',
-          '   - fix：报错排查、Bug 修复、测试失败回归（requireWorktree=true）',
-          '   - shape：需求模糊/开放、新功能开发、交互/流程改动、跨组件设计或有多种方案待取舍的任务——优先先对齐意图与方案要点再动手（requireWorktree=true）；拿不准选 ship 还是 shape 时，对新功能/流程类需求优先选 shape',
-          '   - epic：大型跨模块重构、明确要求先出 4 段正式方案审批再拆分并行子任务（requireWorktree=true）',
-          '   - research：明确只要只读调研/全仓审计/对比评估、不改代码（requireWorktree=false）',
+          '   - simple（简单，WorkSession 内直接完成）：ship（范围与实现方式均明确的轻量小改，requireWorktree=true）或 research（单主题只读调研，requireWorktree=false）',
+          '   - medium（中等，按预设步骤推进，步骤内按需拆 Task）：fix（复现→定位→修复→回归，requireWorktree=true）或 shape（首轮对齐→细化步骤→实施→严格验收，requireWorktree=true）；拿不准选 ship 还是 shape 时，对新功能/流程类需求优先选 shape（complexity=medium）',
+          '   - complex（复杂，按预设步骤+4段方案审批+拆 DAG 波次监督 Task）：epic（大型跨模块重构、多子系统架构改造、需正式方案审批与并行子任务编排，requireWorktree=true）',
           '3. dispatch_existing：用户明确点名或明显承接某个活跃/待确认的 WorkSession（targetSessionCode 必须严格匹配输入列表中的 code）。',
           '参考边界示例：',
           '- "解释一下 WAL 模式" -> {"action":"direct","requireWorktree":false,"confidence":"high","rationale":"纯概念问答"}',
@@ -1434,6 +1439,7 @@ export class DecisionService {
 
         // dispatch_new
         const preset: WorkSessionPreset = parsed.preset ?? 'ship';
+        const complexity: TaskComplexity = parsed.complexity ?? inferDefaultComplexityForPreset(preset);
         const requireWorktree = preset === 'research' ? false : true;
         const suggestedTitle =
           parsed.suggestedTitle?.trim() || extractSuggestedSessionTitle(inp.userInput);
@@ -1441,6 +1447,7 @@ export class DecisionService {
           result: {
             action: 'dispatch_new',
             preset,
+            complexity,
             requireWorktree,
             suggestedTitle,
             confidence: parsed.confidence,
@@ -1476,6 +1483,7 @@ export class DecisionService {
           return {
             result: {
               preset,
+              complexity: inferDefaultComplexityForPreset(preset),
               requireWorktree: true,
               suggestedTitle: title,
               confidence: 'high',
@@ -1569,6 +1577,8 @@ export class DecisionService {
           };
         }
         const preset = parsed.preset === 'research' && forceWt ? 'ship' : parsed.preset;
+        const complexity =
+          parsed.complexity ?? (preset ? inferDefaultComplexityForPreset(preset) : undefined);
         const requireWorktree = forceWt
           ? true
           : preset === 'research'
@@ -1577,6 +1587,7 @@ export class DecisionService {
         return {
           result: {
             ...(preset ? { preset } : {}),
+            ...(complexity ? { complexity } : {}),
             requireWorktree,
             suggestedTitle:
               parsed.suggestedTitle?.trim() || extractSuggestedSessionTitle(inp.originalInput),

@@ -1,5 +1,43 @@
+import type { SpecialistRoleId } from './roles.js';
+
 export const SESSION_STYLES = ['sage', 'orchestrator'] as const;
 export type SessionStyle = (typeof SESSION_STYLES)[number];
+
+export const TASK_COMPLEXITIES = ['simple', 'medium', 'complex'] as const;
+export type TaskComplexity = (typeof TASK_COMPLEXITIES)[number];
+
+export const WORKFLOW_STEP_STATUSES = [
+  'pending',
+  'in_progress',
+  'waiting',
+  'done',
+  'skipped',
+] as const;
+export type WorkflowStepStatus = (typeof WORKFLOW_STEP_STATUSES)[number];
+
+export const WORKFLOW_STEP_GATES = [
+  'none',
+  'readonly',
+  'user_confirm',
+  'plan_approval',
+  'verify_evidence',
+] as const;
+export type WorkflowStepGate = (typeof WORKFLOW_STEP_GATES)[number];
+
+export interface WorkflowStep {
+  readonly id: string;
+  readonly title: string;
+  readonly kind: string;
+  readonly gate: WorkflowStepGate;
+  readonly required: boolean;
+  readonly allowDirectExecution: boolean;
+  readonly recommendedRoles?: readonly SpecialistRoleId[];
+  readonly status: WorkflowStepStatus;
+  readonly summary?: string;
+  readonly evidence?: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+}
 
 export const WORK_SESSION_PRESETS = ['ship', 'shape', 'fix', 'epic', 'research'] as const;
 export type WorkSessionPreset = (typeof WORK_SESSION_PRESETS)[number];
@@ -26,6 +64,7 @@ export type WorkSessionTransitionActor = 'user' | 'agent' | 'main_guard' | 'syst
 export interface WorkSessionPolicy {
   readonly style: SessionStyle;
   readonly preset?: WorkSessionPreset;
+  readonly complexity?: TaskComplexity;
   readonly phaseGate: WorkSessionPhaseGate;
   readonly verificationMode: WorkSessionVerificationMode;
   readonly noWorktree?: boolean;
@@ -34,6 +73,7 @@ export interface WorkSessionPolicy {
 export interface WorkSessionPolicyPatch {
   readonly style?: SessionStyle;
   readonly preset?: WorkSessionPreset | null;
+  readonly complexity?: TaskComplexity | null;
   readonly phaseGate?: WorkSessionPhaseGate;
   readonly verificationMode?: WorkSessionVerificationMode;
   readonly noWorktree?: boolean;
@@ -77,6 +117,114 @@ export function parseSessionStyleStrict(raw: string): SessionStyle {
     );
   }
   return normalized;
+}
+
+export function isTaskComplexity(value: unknown): value is TaskComplexity {
+  return (
+    typeof value === 'string' && (TASK_COMPLEXITIES as readonly string[]).includes(value)
+  );
+}
+
+export function normalizeTaskComplexity(raw: unknown): TaskComplexity | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === '简单' || cleaned === 'low' || cleaned === 'light') return 'simple';
+  if (cleaned === '中等' || cleaned === 'mid' || cleaned === 'normal') return 'medium';
+  if (cleaned === '复杂' || cleaned === 'high' || cleaned === 'heavy') return 'complex';
+  return isTaskComplexity(cleaned) ? cleaned : undefined;
+}
+
+export function parseTaskComplexityStrict(raw: string): TaskComplexity {
+  const normalized = normalizeTaskComplexity(raw);
+  if (!normalized) {
+    throw new Error(
+      `Invalid task complexity '${raw}'. Expected one of: ${TASK_COMPLEXITIES.join(', ')}.`,
+    );
+  }
+  return normalized;
+}
+
+export function inferDefaultComplexityForPreset(
+  preset?: WorkSessionPreset,
+): TaskComplexity {
+  switch (preset) {
+    case 'epic':
+      return 'complex';
+    case 'fix':
+    case 'shape':
+      return 'medium';
+    case 'ship':
+    case 'research':
+    default:
+      return 'simple';
+  }
+}
+
+export function resolveEffectiveComplexity(
+  policy?: Partial<WorkSessionPolicy>,
+): TaskComplexity {
+  if (policy?.complexity && isTaskComplexity(policy.complexity)) {
+    return policy.complexity;
+  }
+  return inferDefaultComplexityForPreset(policy?.preset);
+}
+
+export function isWorkflowStepStatus(value: unknown): value is WorkflowStepStatus {
+  return (
+    typeof value === 'string' && (WORKFLOW_STEP_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isWorkflowStepGate(value: unknown): value is WorkflowStepGate {
+  return (
+    typeof value === 'string' && (WORKFLOW_STEP_GATES as readonly string[]).includes(value)
+  );
+}
+
+export function normalizeStoredWorkflowSteps(raw: unknown): WorkflowStep[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const steps: WorkflowStep[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+    const title = typeof rec['title'] === 'string' ? rec['title'].trim() : '';
+    if (!id || !title) continue;
+    const kind =
+      typeof rec['kind'] === 'string' && rec['kind'].trim() ? rec['kind'].trim() : id;
+    const gate: WorkflowStepGate = isWorkflowStepGate(rec['gate']) ? rec['gate'] : 'none';
+    const status: WorkflowStepStatus = isWorkflowStepStatus(rec['status'])
+      ? rec['status']
+      : 'pending';
+    const recommendedRoles = Array.isArray(rec['recommendedRoles'])
+      ? (rec['recommendedRoles'].filter(
+          (r): r is SpecialistRoleId => typeof r === 'string' && r.trim().length > 0,
+        ) as SpecialistRoleId[])
+      : undefined;
+    steps.push({
+      id,
+      title,
+      kind,
+      gate,
+      required: rec['required'] !== false,
+      allowDirectExecution: rec['allowDirectExecution'] !== false,
+      ...(recommendedRoles && recommendedRoles.length > 0 ? { recommendedRoles } : {}),
+      status,
+      ...(typeof rec['summary'] === 'string' && rec['summary'].trim()
+        ? { summary: rec['summary'].trim() }
+        : {}),
+      ...(typeof rec['evidence'] === 'string' && rec['evidence'].trim()
+        ? { evidence: rec['evidence'].trim() }
+        : {}),
+      ...(typeof rec['startedAt'] === 'string' && rec['startedAt'].trim()
+        ? { startedAt: rec['startedAt'].trim() }
+        : {}),
+      ...(typeof rec['finishedAt'] === 'string' && rec['finishedAt'].trim()
+        ? { finishedAt: rec['finishedAt'].trim() }
+        : {}),
+    });
+  }
+  return steps.length > 0 ? steps : undefined;
 }
 
 export function isWorkSessionPreset(value: unknown): value is WorkSessionPreset {
@@ -184,6 +332,8 @@ export function resolveWorkSessionPolicy(
   const style: SessionStyle = patch?.style ?? base.style ?? DEFAULT_SESSION_STYLE;
   const preset: WorkSessionPreset | undefined =
     patch?.preset === null ? undefined : (patch?.preset ?? base.preset);
+  const complexity: TaskComplexity | undefined =
+    patch?.complexity === null ? undefined : (patch?.complexity ?? base.complexity);
   const phaseGate: WorkSessionPhaseGate = patch?.phaseGate ?? base.phaseGate ?? 'none';
   const verificationMode: WorkSessionVerificationMode =
     patch?.verificationMode ?? base.verificationMode ?? 'quick';
@@ -193,6 +343,7 @@ export function resolveWorkSessionPolicy(
   return {
     style,
     ...(preset ? { preset } : {}),
+    ...(complexity ? { complexity } : {}),
     phaseGate,
     verificationMode,
     ...(noWorktree ? { noWorktree: true } : {}),
@@ -213,6 +364,7 @@ export function normalizeStoredWorkSessionPolicy(raw: unknown): WorkSessionPolic
     normalizeSessionStyle(obj['workflowMode']) ??
     DEFAULT_SESSION_STYLE;
   const preset = isWorkSessionPreset(obj['preset']) ? obj['preset'] : undefined;
+  const complexity = normalizeTaskComplexity(obj['complexity']);
   const legacyPlanGate = typeof obj['planGate'] === 'string' ? obj['planGate'].toLowerCase() : '';
   const phaseGate: WorkSessionPhaseGate = isWorkSessionPhaseGate(obj['phaseGate'])
     ? obj['phaseGate']
@@ -235,6 +387,7 @@ export function normalizeStoredWorkSessionPolicy(raw: unknown): WorkSessionPolic
   return {
     style,
     ...(preset ? { preset } : {}),
+    ...(complexity ? { complexity } : {}),
     phaseGate,
     verificationMode,
     ...(noWorktree ? { noWorktree: true } : {}),
@@ -303,6 +456,10 @@ export function isWorkSessionWorkspaceWriteGated(
 export function formatWorkSessionPolicyCompact(policy: WorkSessionPolicy): string {
   const parts: string[] = [policy.style];
   if (policy.preset) parts.push(`$${policy.preset}`);
+  const inferred = inferDefaultComplexityForPreset(policy.preset);
+  if (policy.complexity && policy.complexity !== inferred) {
+    parts.push(policy.complexity);
+  }
   if (policy.verificationMode === 'strict') parts.push('strict');
   if (policy.phaseGate === 'plan_approval') parts.push('plan-gate');
   if (policy.phaseGate === 'readonly_only') parts.push('ro-gate');
@@ -386,6 +543,43 @@ export interface DynamicStageNode {
   readonly id: string;
   readonly label: string;
   readonly state: 'done' | 'current' | 'upcoming' | 'warn' | 'error';
+}
+
+export function buildWorkflowStepRail(
+  session: {
+    readonly status: WorkSessionStatus;
+    readonly workflowSteps?: readonly WorkflowStep[];
+  },
+): DynamicStageNode[] | undefined {
+  const steps = session.workflowSteps;
+  if (!steps || steps.length <= 1) return undefined;
+  const isWarnStatus = session.status === 'paused' || session.status === 'blocked';
+  const isErrorStatus = session.status === 'failed' || session.status === 'cancelled';
+
+  let currentFound = false;
+  return steps.map((step) => {
+    if (session.status === 'done' || step.status === 'done' || step.status === 'skipped') {
+      return { id: step.id, label: step.id, state: 'done' as const };
+    }
+    if (step.status === 'in_progress' || step.status === 'waiting' || !currentFound) {
+      currentFound = true;
+      return {
+        id: step.id,
+        label:
+          isWarnStatus || isErrorStatus
+            ? `${step.id}(${session.status})`
+            : step.status === 'waiting'
+              ? `${step.id}(wait)`
+              : step.id,
+        state: isErrorStatus
+          ? ('error' as const)
+          : isWarnStatus || step.status === 'waiting'
+            ? ('warn' as const)
+            : ('current' as const),
+      };
+    }
+    return { id: step.id, label: step.id, state: 'upcoming' as const };
+  });
 }
 
 export function buildDynamicStageRail(

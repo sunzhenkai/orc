@@ -26,6 +26,7 @@ import {
 } from '../../domain/work-session-search.js';
 import {
   parseSessionStyleStrict,
+  parseTaskComplexityStrict,
   parseWorkSessionPhaseGateStrict,
   parseWorkSessionPresetStrict,
   parseWorkSessionVerificationModeStrict,
@@ -695,6 +696,10 @@ export function parseWorkSessionPolicyArguments(rawArg: string): {
     } else if (tok.startsWith('preset=')) {
       const val = tok.slice(7).trim().toLowerCase();
       patch['preset'] = val === 'none' || val === 'clear' ? null : parseWorkSessionPresetStrict(val);
+    } else if (tok.startsWith('complexity=')) {
+      const val = tok.slice(11).trim().toLowerCase();
+      patch['complexity'] =
+        val === 'none' || val === 'clear' ? null : parseTaskComplexityStrict(val);
     } else if (tok.startsWith('gate=')) {
       patch['phaseGate'] = parseWorkSessionPhaseGateStrict(tok.slice(5));
     } else if (tok.startsWith('verify=')) {

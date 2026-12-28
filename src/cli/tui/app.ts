@@ -3801,6 +3801,24 @@ export class OrcTuiController {
     };
   }
 
+  private buildTaskWorkerMcpBridgeSync(
+    ipc: OrcIpcServer | undefined,
+  ): (ws: WorkSession, task: SessionTask) => SessionMcpBridgePayload | undefined {
+    return (ws: WorkSession, task: SessionTask) => {
+      if (!ipc?.url) return undefined;
+      const scope: IpcContextScope = {
+        ...(task.workerSessionId ? { sessionId: task.workerSessionId } : {}),
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        taskKey: task.key ?? task.id,
+      };
+      return {
+        mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        extraEnvOverrides: ipc.buildEnvOverrides(scope),
+      };
+    };
+  }
+
   private buildWorkSessionMcpBridgeSync(ipc: OrcIpcServer | undefined): (ws: WorkSession) => SessionMcpBridgePayload | undefined {
     return (ws: WorkSession) => {
       if (!ipc?.url) return undefined;
@@ -5960,6 +5978,22 @@ export class OrcTuiController {
       const server = this.ipcServer;
       if (!server.url) {
         await server.start();
+      }
+      if (!this.closed) {
+        this.app.workSessionRunner.setDefaultRuntimeProviders({
+          buildMcpBridge: this.buildWorkSessionMcpBridgeSync(server),
+          onAskPermission: (ws) =>
+            this.createPermissionPrompt({
+              workSessionId: ws.id,
+              sessionCode: ws.code,
+              sessionTitle: ws.title,
+              sessionId: ws.transcriptSessionId,
+              sessionKind: 'work',
+            }),
+        });
+        this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(
+          this.buildTaskWorkerMcpBridgeSync(server),
+        );
       }
       if (this.closed) {
         this.ipcClosePromise = server.close().catch(() => {});
@@ -12464,6 +12498,89 @@ export class OrcTuiController {
             return;
           }
 
+          if (sub === 'insert') {
+            if (!this.activeWorkSession || !arg) {
+              this.feed.addNotice(
+                'warn',
+                'Usage (inside WorkSession): $task insert [--after T1] [--before T2] <title>',
+              );
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            const tokens = arg.split(/\s+/u);
+            const afterKeys: string[] = [];
+            const beforeKeys: string[] = [];
+            const titleParts: string[] = [];
+            for (let i = 0; i < tokens.length; i += 1) {
+              const tok = tokens[i]!;
+              if (tok === '--after' && tokens[i + 1]) {
+                afterKeys.push(...tokens[++i]!.split(',').map((s) => s.trim()).filter(Boolean));
+              } else if (tok === '--before' && tokens[i + 1]) {
+                beforeKeys.push(...tokens[++i]!.split(',').map((s) => s.trim()).filter(Boolean));
+              } else {
+                titleParts.push(tok);
+              }
+            }
+            const title = titleParts.join(' ').trim();
+            if (!title) {
+              this.feed.addNotice('warn', 'Missing task title for $task insert.');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            const inserted = this.app.sessionTasks.insertDynamicTask(this.activeWorkSession.id, {
+              title,
+              ...(afterKeys.length > 0 ? { afterTaskKeys: afterKeys } : {}),
+              ...(beforeKeys.length > 0 ? { beforeTaskKeys: beforeKeys } : {}),
+            });
+            this.feed.addNotice(
+              'ok',
+              `Inserted dynamic task [${inserted.task.key}]: ${inserted.task.title}${inserted.rewiredTasks.length > 0 ? ` (rewired: ${inserted.rewiredTasks.map((r) => r.key).join(', ')})` : ''}`,
+            );
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'skip') {
+            const key = parts[1];
+            const reason = parts.slice(2).join(' ').trim() || undefined;
+            if (!this.activeWorkSession || !key) {
+              this.feed.addNotice('warn', 'Usage (inside WorkSession): $task skip <key> [reason]');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            const res = this.app.sessionTasks.skipTask(this.activeWorkSession.id, key, reason);
+            this.feed.addNotice('ok', `Skipped task ${res.task.key ?? res.task.id}.`);
+            this.refreshUi();
+            return;
+          }
+
+          if (sub === 'wave') {
+            if (!this.activeWorkSession) {
+              this.feed.addNotice('warn', 'Enter a WorkSession first to run a task wave.');
+              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+              return;
+            }
+            const wave = await this.app.sessionTasks.runTaskWave(this.activeWorkSession.id, {
+              mode: 'next_wave',
+              permissionMode: this.permissionMode,
+              reasoningEffort: this.reasoningEffort,
+            });
+            const lines =
+              wave.executed.length > 0
+                ? wave.executed.map(
+                    (e) =>
+                      `- [${e.key ?? e.id}] ${e.status}: ${e.summary ?? e.error ?? e.title}`,
+                  )
+                : ['(No runnable tasks in current wave)'];
+            this.feed.addNotice(
+              wave.failedKeys.length > 0 ? 'warn' : 'ok',
+              `Wave finished (${wave.executed.length} run, ${wave.remainingCount} remaining)`,
+              lines.join('\n'),
+            );
+            this.refreshUi();
+            return;
+          }
+
           if (sub === 'assign') {
             await this.handleSlashCommand(arg ? `$assign ${arg}` : '$assign');
             return;
@@ -13164,6 +13281,8 @@ export class OrcTuiController {
       const srv = this.ipcServer;
       this.ipcServer = undefined;
       this.ipcServerStartPromise = undefined;
+      this.app.workSessionRunner.setDefaultRuntimeProviders({});
+      this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(undefined);
       this.ipcClosePromise = srv.close().catch(() => {});
     }
     this.setMouseTrackingEnabled(false);

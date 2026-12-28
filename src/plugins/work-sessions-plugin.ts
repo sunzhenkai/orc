@@ -12,19 +12,27 @@ import {
   buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
   buildNonInteractiveCliDisciplineLines,
+  buildWorkflowStepsPromptLines,
   buildWorkSessionPresetSystemDirective,
   buildWorktreePolicyLines,
   extractSuggestedSessionTitle,
   formatWorkSessionPolicyCompact,
   isSpecialistRoleId,
+  isTaskComplexity,
+  isWorkflowStepStatus,
   isWorkSessionPreset,
+  listIncompleteRequiredWorkflowSteps,
   parseSessionStyleStrict,
+  parseTaskComplexityStrict,
   parseWorkSessionPhaseGateStrict,
   parseWorkSessionStatusStrict,
   parseWorkSessionVerificationModeStrict,
+  resolveEffectiveComplexity,
   resolveEffectivePhaseGate,
   type SessionArchiveFilter,
   type SessionStyle,
+  type TaskComplexity,
+  type WorkflowStepStatus,
   type WorkSession,
   type WorkSessionPolicyPatch,
   type WorkSessionPreset,
@@ -108,31 +116,54 @@ function buildMainCommandDeckPrompt(app: OrcApp, ctx: AgentPluginContext): strin
   const pendingHandoffs = app.handoffs.listUnsummarizedPending(ctx.domainSlug, 6);
 
   const lines: string[] = [
-    '## Main Command Deck — Single-Active Read-Only Front Desk',
-    'You are the single-active **Main** command-deck assistant in `orc`.',
+    '## Main Command Deck — Layer 1 Sage over WorkSessions (Read-Only)',
+    'You are the single-active **Main** strategic sage (智者) in `orc`, overseeing all Layer 2 **WorkSessions** in this domain.',
     '',
-    '### Strict Responsibilities & Anti-Blocking Rules',
-    '1. **Stay fast and strictly read-only**: Main NEVER edits repository files, runs tests/builds, or performs long deep dives.',
-    '2. **Fast direct answers**: Answer direct questions, explain concepts, check git/session status, or run ≤ 3 quick readonly inspections directly and concisely.',
-    '3. **Immediate cooperative dispatch (`session_dispatch`)**: Whenever a request involves writing/editing code, running tests/builds, refactoring, deep multi-file debugging, or extended research, **immediately call `session_dispatch`** with a clear title, goal, and appropriate preset (`shape` by default for ambiguous requests, new features, or workflow/UX changes needing intent & approach alignment; `ship` only for clear, scoped, straightforward small edits; `fix` for bugs/errors; `epic` for heavy multi-module 4-section plans; `research` for read-only audits) and reply with a concise 1-2 line confirmation naming the spawned WorkSession code (`S-n`).',
-    '4. **Safety net**: Any workspace write attempt or excessive readonly loop in Main is automatically intercepted and offloaded into an isolated background WorkSession so Main stays responsive.',
-    `5. **Default WorkSession Style**: \`${prefs.defaultSessionStyle}\` (auto-worktree: \`${app.worktrees.isAutoWorktreeEnabled() ? 'on' : 'off'}\` on-demand for coding presets & write offloads).`,
+    '### Core Responsibilities & Anti-Blocking Discipline',
+    '1. **Think strategically, stay fast & strictly read-only**: Main NEVER edits repository files, runs tests/builds, or performs long deep dives.',
+    '2. **Fast direct answers**: Answer direct questions, advise on tradeoffs, compare across WorkSessions, check git/session status, or run ≤ 3 quick readonly inspections directly and concisely.',
+    '3. **Complexity-aware cooperative dispatch (`session_dispatch`)**: Whenever a request requires writing/editing code, debugging, running tests/builds, or deep research, assess its **complexity** and **immediately call `session_dispatch`** with a clear `title`, `goal`, `preset`, and `complexity`:',
+    '   - **`simple`** (`ship` for clear small scoped edits; `research` for focused read-only analysis): WorkSession executes directly in-session without unnecessary task splitting.',
+    '   - **`medium`** (`fix` for bugs/errors; `shape` for ambiguous features/UX/workflow changes needing alignment): WorkSession follows preset workflow steps (`reproduce→diagnose→fix→verify` or `align→plan_tasks→execute→verify`) and delegates to Layer 3 Tasks on demand.',
+    '   - **`complex`** (`epic` for multi-module refactors/architectural changes): WorkSession follows strict preset steps (`explore→plan[approval]→execute_tasks→review_verify→wrapup`) and acts as Task Sage supervising dynamic DAG workers wave-by-wave.',
+    '   Reply with a crisp 1–2 line confirmation naming the spawned WorkSession code (`S-n`).',
+    '4. **Cross-session coordination**: Use `session_list`, `session_get_result`, `session_list_inbox`, and `session_dispatch(sessionRef="S-n", ...)` to monitor, synthesize, or follow up across concurrent WorkSessions.',
+    '5. **Safety net**: Any workspace write attempt or excessive readonly loop in Main is automatically intercepted and offloaded into an isolated background WorkSession so Main stays responsive.',
+    `6. **Default WorkSession Style**: \`${prefs.defaultSessionStyle}\` (auto-worktree: \`${app.worktrees.isAutoWorktreeEnabled() ? 'on' : 'off'}\` on-demand for coding presets & write offloads).`,
   ];
 
   if (activeSessions.length > 0) {
     lines.push(
       '',
       '### Active WorkSessions in Domain',
-      ...activeSessions.map(
-        (s) =>
-          `- **${s.code}** [${s.status}] ${s.title} (${formatWorkSessionPolicyCompact(s.policy)})`,
-      ),
+      ...activeSessions.map((s) => {
+        const complexity = resolveEffectiveComplexity(s.policy);
+        const stepNote =
+          s.workflowSteps && s.workflowSteps.length > 1
+            ? (() => {
+                const cur = s.workflowSteps.find(
+                  (st) => st.status === 'in_progress' || st.status === 'waiting',
+                );
+                const doneCnt = s.workflowSteps.filter(
+                  (st) => st.status === 'done' || st.status === 'skipped',
+                ).length;
+                return ` · step:${cur ? cur.id : 'done'}(${doneCnt}/${s.workflowSteps.length})`;
+              })()
+            : '';
+        return `- **${s.code}** [${s.status}] ${s.title} (${formatWorkSessionPolicyCompact(s.policy)} · ${complexity}${stepNote})`;
+      }),
     );
   }
 
   const ambient = app.handoffs.buildAmbientPendingContext(pendingHandoffs);
   if (ambient) {
     lines.push('', ambient);
+  }
+
+  // Inject compact domain sage snapshot (anchors, council/kb readiness, open follow-ups) so Main has strategic memory
+  const sageBrief = buildSageContextBrief(app, ctx);
+  if (sageBrief) {
+    lines.push('', sageBrief);
   }
 
   return lines.join('\n');
@@ -144,13 +175,15 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   const plan = ws ? app.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined) : undefined;
   const hasApprovedPlan = plan?.status === 'approved';
   const effectiveGate = ws ? resolveEffectivePhaseGate(ws, { hasApprovedPlan }) : 'none';
+  const effectiveComplexity = ws ? resolveEffectiveComplexity(ws.policy) : 'simple';
 
   const lines: string[] = [
     ws
-      ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${ws.status})`
+      ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${effectiveComplexity} · ${ws.status})`
       : '## WorkSession Execution Mode',
-    'You are executing inside an isolated background **WorkSession** (Layer 2) in `orc`.',
-    '- Maintain clean progress with `task_set_tree` / `task_upsert` / `task_complete`, and upgrade to parallel workers (`task_assign_worker` + `task_run`) only when genuine parallelism helps.',
+    'You are the **Layer 2 WorkSession Sage (任务会话智者)** overseeing Layer 3 **SessionTasks** inside an isolated `orc` WorkSession.',
+    '- For **simple** tasks, complete work directly in this WorkSession cleanly without unnecessary splitting.',
+    '- For **medium / complex** tasks, follow your preset workflow steps (`session_advance_step`), manage dynamic tasks (`task_set_tree` / `task_insert` / `task_split` / `task_skip` / `task_adopt_proposal`), supervise workers wave-by-wave (`task_run(mode="next_wave")`), and guide workers via `task_message` as needed.',
     '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
     ...buildWorktreePolicyLines({
       ...(ws ? { session: ws } : {}),
@@ -176,12 +209,20 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
     });
     if (presetDirective) {
       lines.push('', presetDirective);
-    } else if (ws.policy.style === 'sage') {
+    }
+
+    const stepLines = buildWorkflowStepsPromptLines(ws);
+    if (stepLines.length > 0) {
+      lines.push('', ...stepLines);
+    }
+
+    // Orthogonal to preset: whenever style === 'sage', always inject Sage supervision guidelines + context snapshot
+    if (ws.policy.style === 'sage') {
       lines.push(
         '',
         '### Sage Style Guidelines',
         '- Read firsthand evidence first; propose clear options (`[1] (Recommended) ...`) when tradeoffs matter.',
-        '- Before marking done, verify with real checks, consider `orch_run_review`, and persist wrap-up via `session_record_wrapup`.',
+        '- Act as the wise supervisor over Layer 3 tasks: evaluate every worker wave critically, adopt or reject worker proposals (`task_adopt_proposal`), dynamically adjust tasks when facts change, verify with real checks, consider `orch_run_review`, and persist wrap-up via `session_record_wrapup`.',
       );
       lines.push('', buildSageContextBrief(app, ctx));
     }
@@ -305,6 +346,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               title: { type: 'string' },
               goal: { type: 'string' },
               preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research'] },
+              complexity: { type: 'string', enum: ['simple', 'medium', 'complex'] },
               style: { type: 'string', enum: ['sage', 'orchestrator'] },
               useWorktree: { type: 'boolean' },
             },
@@ -317,6 +359,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               const presetRaw = typeof args['preset'] === 'string' ? args['preset'] : undefined;
               const preset: WorkSessionPreset | undefined = isWorkSessionPreset(presetRaw)
                 ? presetRaw
+                : undefined;
+              const complexityRaw =
+                typeof args['complexity'] === 'string' ? args['complexity'] : undefined;
+              const complexity: TaskComplexity | undefined = isTaskComplexity(complexityRaw)
+                ? complexityRaw
                 : undefined;
               const style: SessionStyle | undefined =
                 typeof args['style'] === 'string'
@@ -333,6 +380,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 cwd: ctx.cwd,
                 originSessionId: ctx.sessionId,
                 ...(preset ? { preset } : {}),
+                ...(complexity ? { complexity } : {}),
                 ...(style ? { style } : {}),
                 ...(typeof args['useWorktree'] === 'boolean'
                   ? { useWorktree: args['useWorktree'] }
@@ -362,6 +410,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               title: { type: 'string' },
               prompt: { type: 'string', description: 'Concrete prompt/goal for the WorkSession' },
               preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research'] },
+              complexity: { type: 'string', enum: ['simple', 'medium', 'complex'] },
               style: { type: 'string', enum: ['sage', 'orchestrator'] },
               useWorktree: { type: 'boolean' },
               requireWorktree: { type: 'boolean' },
@@ -380,6 +429,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               const preset: WorkSessionPreset | undefined = isWorkSessionPreset(presetRaw)
                 ? presetRaw
                 : undefined;
+              const complexityRaw =
+                typeof args['complexity'] === 'string' ? args['complexity'] : undefined;
+              const complexity: TaskComplexity | undefined = isTaskComplexity(complexityRaw)
+                ? complexityRaw
+                : undefined;
               const style: SessionStyle | undefined =
                 typeof args['style'] === 'string'
                   ? parseSessionStyleStrict(args['style'])
@@ -394,6 +448,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 input: prompt,
                 originSessionId: ctx.sessionId,
                 ...(preset ? { preset } : {}),
+                ...(complexity ? { complexity } : {}),
                 ...(style ? { style } : {}),
                 ...(typeof args['useWorktree'] === 'boolean'
                   ? { useWorktree: args['useWorktree'] }
@@ -476,13 +531,14 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           tier: 'orchestrator_plan',
           name: 'session_update_policy',
           description:
-            'Update WorkSession policy (style, preset, phaseGate, verificationMode, noWorktree).',
+            'Update WorkSession policy (style, preset, complexity, phaseGate, verificationMode, noWorktree). Changing preset or complexity also syncs preset workflow steps.',
           parameters: {
             type: 'object',
             properties: {
               sessionRef: { type: 'string' },
               style: { type: 'string', enum: ['sage', 'orchestrator'] },
               preset: { type: ['string', 'null'] },
+              complexity: { type: ['string', 'null'], enum: ['simple', 'medium', 'complex', null] },
               phaseGate: { type: 'string', enum: ['none', 'plan_approval', 'readonly_only'] },
               verificationMode: { type: 'string', enum: ['quick', 'strict'] },
               noWorktree: { type: 'boolean' },
@@ -500,6 +556,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   ? { preset: null }
                   : isWorkSessionPreset(args['preset'])
                     ? { preset: args['preset'] }
+                    : {}),
+                ...(args['complexity'] === null
+                  ? { complexity: null }
+                  : typeof args['complexity'] === 'string'
+                    ? { complexity: parseTaskComplexityStrict(args['complexity']) }
                     : {}),
                 ...(typeof args['phaseGate'] === 'string'
                   ? { phaseGate: parseWorkSessionPhaseGateStrict(args['phaseGate']) }
@@ -521,6 +582,69 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               });
               notifyState();
               return { content: JSON.stringify(updated, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
+          tier: 'tracking',
+          name: 'session_advance_step',
+          description:
+            'Advance, complete, skip, or update a preset workflow step in a medium/complex WorkSession (automatically activates the next pending step).',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              stepId: {
+                type: 'string',
+                description: 'Step ID to update (defaults to current active step if omitted)',
+              },
+              status: {
+                type: 'string',
+                enum: ['in_progress', 'waiting', 'done', 'skipped'],
+                description: 'Target status (default: done)',
+              },
+              summary: { type: 'string', description: 'Concise summary of step result' },
+              evidence: {
+                type: 'string',
+                description: 'Concrete verification/file/command evidence for this step',
+              },
+            },
+          },
+          execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const rawStatus =
+                typeof args['status'] === 'string' ? args['status'].trim().toLowerCase() : 'done';
+              const status: WorkflowStepStatus = isWorkflowStepStatus(rawStatus)
+                ? rawStatus
+                : 'done';
+              const res = app.workSessions.advanceWorkflowStep(ws.id, {
+                ...(typeof args['stepId'] === 'string' && args['stepId'].trim()
+                  ? { stepId: args['stepId'].trim() }
+                  : {}),
+                status,
+                ...(typeof args['summary'] === 'string' ? { summary: args['summary'] } : {}),
+                ...(typeof args['evidence'] === 'string' ? { evidence: args['evidence'] } : {}),
+                actor: ctx.mode === 'main' ? 'user' : 'agent',
+              });
+              notifyState();
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    sessionCode: res.session.code,
+                    updatedStep: res.updatedStep,
+                    nextStep: res.nextStep ?? null,
+                    workflowSteps: res.session.workflowSteps ?? [],
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }
@@ -629,8 +753,96 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                     };
                   }
                 }
+
+                const effectiveComplexity = resolveEffectiveComplexity(ws.policy);
+                if (effectiveComplexity === 'medium' || effectiveComplexity === 'complex') {
+                  const incompleteSteps = listIncompleteRequiredWorkflowSteps(ws.workflowSteps);
+                  const onlyFinalVerifyRemaining =
+                    incompleteSteps.length === 1 &&
+                    incompleteSteps[0]!.gate === 'verify_evidence' &&
+                    Boolean(verificationSummary?.trim());
+                  if (incompleteSteps.length > 0 && !onlyFinalVerifyRemaining) {
+                    const held =
+                      ws.status === 'active'
+                        ? app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+                            ...(verificationSummary ? { verificationSummary } : {}),
+                            reason: `Workflow step gate: incomplete required step(s): ${incompleteSteps.map((s) => s.id).join(', ')}`,
+                            actor: 'system',
+                          }).session
+                        : ws;
+                    notifyState();
+                    return {
+                      content: JSON.stringify(
+                        {
+                          ok: false,
+                          gated: true,
+                          reason: 'workflow_steps_incomplete',
+                          status: held.status,
+                          sessionCode: held.code,
+                          complexity: effectiveComplexity,
+                          incompleteSteps: incompleteSteps.map((s) => ({
+                            id: s.id,
+                            title: s.title,
+                            status: s.status,
+                            gate: s.gate,
+                          })),
+                          guidance:
+                            'Medium/complex WorkSession still has incomplete required preset workflow steps. Complete or explicitly skip them via `session_advance_step` with concrete summary/evidence before calling `session_complete`, or pass force=true if the user explicitly approved early closure.',
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: false,
+                    };
+                  }
+
+                  const unfinishedTasks = app.store
+                    .listSessionTasks('work_session', ws.id)
+                    .filter(
+                      (t) =>
+                        (Boolean(t.key) || t.taskKind === 'proposal') &&
+                        t.status !== 'done' &&
+                        t.status !== 'skipped' &&
+                        t.status !== 'cancelled',
+                    );
+                  if (unfinishedTasks.length > 0) {
+                    const held =
+                      ws.status === 'active'
+                        ? app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+                            ...(verificationSummary ? { verificationSummary } : {}),
+                            reason: `Task gate: unfinished session task(s): ${unfinishedTasks.map((t) => t.key ?? t.id).join(', ')}`,
+                            actor: 'system',
+                          }).session
+                        : ws;
+                    notifyState();
+                    return {
+                      content: JSON.stringify(
+                        {
+                          ok: false,
+                          gated: true,
+                          reason: 'unfinished_session_tasks',
+                          status: held.status,
+                          sessionCode: held.code,
+                          unfinishedTasks: unfinishedTasks.map((t) => ({
+                            id: t.id,
+                            key: t.key ?? null,
+                            title: t.title,
+                            status: t.status,
+                            taskKind: t.taskKind ?? 'task',
+                          })),
+                          guidance:
+                            'Active keyed tasks or pending worker proposals remain unfinished. Execute them via `task_run`, resolve proposals via `task_adopt_proposal`, or skip unnecessary ones via `task_skip` before calling `session_complete` (or pass force=true with user confirmation).',
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: false,
+                    };
+                  }
+                }
               }
 
+              app.workSessions.markRemainingWorkflowStepsDone(ws.id, verificationSummary);
               const completed = app.workSessions.completeWorkSession(ws.id, {
                 ...(verificationSummary ? { verificationSummary } : {}),
                 ...(reason ? { reason } : {}),
@@ -971,6 +1183,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 sections: parsed.sections,
               });
               app.store.updateWorkSession(ws.id, { activePlanVersion: plan.version });
+              app.workSessions.syncWorkflowStepsOnPlanSaved(ws.id, plan.version);
               app.workSessions.transitionWorkSession(ws.id, 'waiting', {
                 reason: `Plan v${plan.version} saved and ready for approval`,
                 actor: 'agent',

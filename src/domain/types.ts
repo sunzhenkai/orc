@@ -4,6 +4,8 @@ import type { OutputMode } from './output-mode.js';
 import type { RoleDelegationMode, RoleDelegationStatus, RoleId, SpecialistRoleId } from './roles.js';
 import type {
   SessionStyle,
+  TaskComplexity,
+  WorkflowStep,
   WorkSessionPolicy,
   WorkSessionStatus,
 } from './work-session-state-machine.js';
@@ -39,6 +41,7 @@ export {
 export { ConcurrencySemaphore } from './concurrency.js';
 export {
   buildDynamicStageRail,
+  buildWorkflowStepRail,
   canTransitionWorkSession,
   DEFAULT_SESSION_STYLE,
   DEFAULT_WORK_SESSION_POLICY,
@@ -46,9 +49,13 @@ export {
   evaluateWorkSessionTransition,
   formatWorkSessionPolicyCompact,
   getAllowedNextWorkSessionStatuses,
+  inferDefaultComplexityForPreset,
   isAbortError,
   isClosedWorkSessionStatus,
   isSessionStyle,
+  isTaskComplexity,
+  isWorkflowStepGate,
+  isWorkflowStepStatus,
   isWorkSessionPhaseGate,
   isWorkSessionPreset,
   isWorkSessionStatus,
@@ -56,17 +63,24 @@ export {
   isWorkSessionWorkspaceWriteGated,
   mapLegacyTaskStatusToWorkSessionStatus,
   normalizeSessionStyle,
+  normalizeStoredWorkflowSteps,
   normalizeStoredWorkSessionPolicy,
+  normalizeTaskComplexity,
   parseSessionStyleStrict,
+  parseTaskComplexityStrict,
   parseWorkSessionPhaseGateStrict,
   parseWorkSessionPresetStrict,
   parseWorkSessionStatusStrict,
   parseWorkSessionVerificationModeStrict,
+  resolveEffectiveComplexity,
   resolveEffectivePhaseGate,
   resolveWorkSessionConfirmationStage,
   resolveWorkSessionPolicy,
   SESSION_STYLES,
+  TASK_COMPLEXITIES,
   VALID_WORK_SESSION_TRANSITIONS,
+  WORKFLOW_STEP_GATES,
+  WORKFLOW_STEP_STATUSES,
   WORK_SESSION_PHASE_GATES,
   WORK_SESSION_PRESETS,
   WORK_SESSION_STATUSES,
@@ -74,6 +88,10 @@ export {
   type DynamicStageNode,
   type EmptyOrInterruptedTurnInput,
   type SessionStyle,
+  type TaskComplexity,
+  type WorkflowStep,
+  type WorkflowStepGate,
+  type WorkflowStepStatus,
   type WorkSessionConfirmationStage,
   type WorkSessionGateContext,
   type WorkSessionPhaseGate,
@@ -92,20 +110,29 @@ export {
   buildAcpTurnPhaseGateDirective,
   buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
+  buildInitialWorkflowSteps,
   buildNonInteractiveCliDisciplineLines,
+  buildWorkflowStepsPromptLines,
   buildWorkSessionPresetSystemDirective,
   formatWorkSessionPresetBadge,
+  GENERIC_COMPLEXITY_STEP_TEMPLATES,
+  getActiveWorkflowStep,
   getLocalizedWorkSessionPresetDescription,
   getLocalizedWorkSessionPresetRouteReason,
+  getWorkflowStepTemplates,
   getWorkSessionLaunchPreset,
   hasExplicitPresetLaunchTitle,
   isWorkSessionLaunchPresetCommand,
+  listIncompleteRequiredWorkflowSteps,
+  mergeWorkflowStepsForPolicyChange,
   parsePresetLaunchArgs,
   resolvePresetLaunchConfig,
+  WORKFLOW_STEP_PRESET_TEMPLATES,
   WORK_SESSION_LAUNCH_PRESET_MAP,
   WORK_SESSION_LAUNCH_PRESETS,
   type ParsedPresetLaunchArgs,
   type ResolvedPresetLaunchConfig,
+  type WorkflowStepTemplate,
   type WorkSessionLaunchPresetSpec,
 } from './work-session-presets.js';
 export {
@@ -546,6 +573,7 @@ export interface WorkSession {
   readonly goal: string;
   readonly status: WorkSessionStatus;
   readonly policy: WorkSessionPolicy;
+  readonly workflowSteps?: readonly WorkflowStep[];
   readonly permissionMode?: PermissionMode;
   readonly autoCreated: boolean;
   readonly routeReason?: string;
@@ -565,6 +593,45 @@ export interface WorkSession {
  * DAG-scheduled executable worker task).
  */
 export type SessionTaskScopeType = 'work_session' | 'main';
+
+export const SESSION_TASK_ORIGINS = [
+  'preset',
+  'planned',
+  'dynamic',
+  'worker_proposed',
+] as const;
+export type SessionTaskOrigin = (typeof SESSION_TASK_ORIGINS)[number];
+
+export function isSessionTaskOrigin(value: unknown): value is SessionTaskOrigin {
+  return (
+    typeof value === 'string' && (SESSION_TASK_ORIGINS as readonly string[]).includes(value)
+  );
+}
+
+export function normalizeSessionTaskOrigin(raw: unknown): SessionTaskOrigin | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  return isSessionTaskOrigin(cleaned) ? cleaned : undefined;
+}
+
+export const SESSION_TASK_KINDS = [
+  'task',
+  'subtask',
+  'remediation',
+  'verification',
+  'proposal',
+] as const;
+export type SessionTaskKind = (typeof SESSION_TASK_KINDS)[number];
+
+export function isSessionTaskKind(value: unknown): value is SessionTaskKind {
+  return typeof value === 'string' && (SESSION_TASK_KINDS as readonly string[]).includes(value);
+}
+
+export function normalizeSessionTaskKind(raw: unknown): SessionTaskKind | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  return isSessionTaskKind(cleaned) ? cleaned : undefined;
+}
 
 export const SESSION_TASK_STATUSES = [
   'pending',
@@ -601,6 +668,11 @@ export interface SessionTask {
   readonly key?: string;
   readonly parentId?: string;
   readonly position: number;
+  readonly stepId?: string;
+  readonly origin?: SessionTaskOrigin;
+  readonly taskKind?: SessionTaskKind;
+  readonly priority?: number;
+  readonly proposedByTaskId?: string;
   readonly title: string;
   readonly objective: string;
   readonly acceptance: string;
@@ -628,6 +700,11 @@ export interface SessionTaskTreeNode extends SessionTask {
 export interface SessionTaskTreeInput {
   readonly id?: string;
   readonly key?: string;
+  readonly stepId?: string;
+  readonly origin?: SessionTaskOrigin;
+  readonly taskKind?: SessionTaskKind;
+  readonly priority?: number;
+  readonly proposedByTaskId?: string;
   readonly title: string;
   readonly objective?: string;
   readonly acceptance?: string;

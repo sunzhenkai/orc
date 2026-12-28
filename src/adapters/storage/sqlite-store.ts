@@ -16,7 +16,10 @@ import {
   mapLegacyTaskStatusToWorkSessionStatus,
   normalizePermissionMode,
   normalizeSessionStyle,
+  normalizeSessionTaskKind,
+  normalizeSessionTaskOrigin,
   normalizeSessionTaskStatus,
+  normalizeStoredWorkflowSteps,
   normalizeStoredWorkSessionPolicy,
   normalizeStoredWorktree,
   resolveWorkSessionPolicy,
@@ -60,6 +63,8 @@ import {
   type SessionQuickAction,
   type SessionQuickActionKind,
   type SessionTask,
+  type SessionTaskKind,
+  type SessionTaskOrigin,
   type SessionTaskScopeType,
   type SessionTaskStatus,
   type SessionWrapupFollowUp,
@@ -69,6 +74,7 @@ import {
   type UiPreferences,
   type UpdateDomainInput,
   type UpsertSessionWrapupInput,
+  type WorkflowStep,
   type WorkSession,
   type WorkSessionPolicy,
   type WorkSessionPolicyPatch,
@@ -1293,6 +1299,32 @@ const MIGRATIONS: readonly {
       CREATE INDEX IF NOT EXISTS idx_decision_logs_session ON decision_logs(session_id, created_at DESC);
     `,
   },
+  {
+    version: 16,
+    ensureColumns: [
+      { table: 'work_sessions', column: 'workflow_steps_json', definition: 'TEXT' },
+      { table: 'session_tasks', column: 'step_id', definition: 'TEXT' },
+      {
+        table: 'session_tasks',
+        column: 'origin',
+        definition: "TEXT NOT NULL DEFAULT 'planned'",
+      },
+      {
+        table: 'session_tasks',
+        column: 'task_kind',
+        definition: "TEXT NOT NULL DEFAULT 'task'",
+      },
+      {
+        table: 'session_tasks',
+        column: 'priority',
+        definition: 'INTEGER NOT NULL DEFAULT 0',
+      },
+      { table: 'session_tasks', column: 'proposed_by_task_id', definition: 'TEXT' },
+    ],
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_session_tasks_step ON session_tasks(scope_type, scope_id, step_id);
+    `,
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
@@ -1966,6 +1998,7 @@ export class SqliteStore {
         ? null
         : asNumber(row['active_plan_version']);
     const policy = normalizeStoredWorkSessionPolicy(parseJson(row['policy_json']));
+    const workflowSteps = normalizeStoredWorkflowSteps(parseJson(row['workflow_steps_json']));
     const worktree = normalizeStoredWorktree(parseJson(row['worktree_json']));
 
     return {
@@ -1976,6 +2009,7 @@ export class SqliteStore {
       goal: asString(row['goal']),
       status: mapLegacyTaskStatusToWorkSessionStatus(row['status']),
       policy,
+      ...(workflowSteps !== undefined ? { workflowSteps } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       autoCreated: asNumber(row['auto_created']) === 1,
       ...(routeReason !== undefined ? { routeReason } : {}),
@@ -2018,6 +2052,7 @@ export class SqliteStore {
     readonly status?: WorkSessionStatus;
     readonly worktree?: WorktreeInfo;
     readonly policy?: WorkSessionPolicyPatch;
+    readonly workflowSteps?: readonly WorkflowStep[];
     readonly permissionMode?: PermissionMode;
     readonly autoCreated?: boolean;
     readonly routeReason?: string;
@@ -2043,11 +2078,11 @@ export class SqliteStore {
     this.db
       .prepare(`
         INSERT INTO work_sessions (
-          id, domain_id, code, title, goal, status, policy_json, permission_mode,
+          id, domain_id, code, title, goal, status, policy_json, workflow_steps_json, permission_mode,
           auto_created, route_reason, verification_summary,
           cwd, worktree_json, origin_session_id, transcript_session_id, active_plan_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
       `)
       .run(
         id,
@@ -2057,6 +2092,9 @@ export class SqliteStore {
         input.goal,
         status,
         JSON.stringify(policy),
+        input.workflowSteps && input.workflowSteps.length > 0
+          ? JSON.stringify(input.workflowSteps)
+          : null,
         permissionMode,
         input.autoCreated ? 1 : 0,
         input.routeReason?.trim() || null,
@@ -2131,6 +2169,7 @@ export class SqliteStore {
       readonly goal?: string;
       readonly status?: WorkSessionStatus;
       readonly policy?: WorkSessionPolicy;
+      readonly workflowSteps?: readonly WorkflowStep[] | null;
       readonly permissionMode?: PermissionMode | null;
       readonly routeReason?: string | null;
       readonly verificationSummary?: string | null;
@@ -2146,6 +2185,16 @@ export class SqliteStore {
     const nextPlanVer =
       patch.activePlanVersion === undefined ? existing.activePlanVersion : patch.activePlanVersion;
     const nextPolicy = patch.policy ?? existing.policy;
+    const nextWorkflowStepsJson =
+      patch.workflowSteps === null
+        ? null
+        : patch.workflowSteps !== undefined
+          ? patch.workflowSteps.length > 0
+            ? JSON.stringify(patch.workflowSteps)
+            : null
+          : existing.workflowSteps && existing.workflowSteps.length > 0
+            ? JSON.stringify(existing.workflowSteps)
+            : null;
     const nextPermissionMode =
       patch.permissionMode === null
         ? null
@@ -2182,7 +2231,7 @@ export class SqliteStore {
     this.db
       .prepare(`
         UPDATE work_sessions
-        SET title = ?, goal = ?, status = ?, policy_json = ?, permission_mode = ?,
+        SET title = ?, goal = ?, status = ?, policy_json = ?, workflow_steps_json = ?, permission_mode = ?,
             route_reason = ?, verification_summary = ?, cwd = ?, worktree_json = ?,
             active_plan_version = ?, archived_at = ?, updated_at = ?
         WHERE id = ?
@@ -2192,6 +2241,7 @@ export class SqliteStore {
         patch.goal ?? existing.goal,
         patch.status ?? existing.status,
         JSON.stringify(nextPolicy),
+        nextWorkflowStepsJson,
         nextPermissionMode,
         nextRouteReason,
         nextVerification,
@@ -2466,6 +2516,11 @@ export class SqliteStore {
   private mapSessionTask(row: Record<string, unknown>): SessionTask {
     const key = asOptString(row['key']);
     const parentId = asOptString(row['parent_id']);
+    const stepId = asOptString(row['step_id']);
+    const origin = normalizeSessionTaskOrigin(row['origin']);
+    const taskKind = normalizeSessionTaskKind(row['task_kind']);
+    const priority = row['priority'] !== null && row['priority'] !== undefined ? asNumber(row['priority']) : 0;
+    const proposedByTaskId = asOptString(row['proposed_by_task_id']);
     const roleId = asOptString(row['role_id']) as SpecialistRoleId | undefined;
     const binding = parseJson<AgentBinding>(row['binding_json']);
     const workerSessionId = asOptString(row['worker_session_id']);
@@ -2482,6 +2537,11 @@ export class SqliteStore {
       ...(key !== undefined ? { key } : {}),
       ...(parentId !== undefined ? { parentId } : {}),
       position: asNumber(row['position']),
+      ...(stepId !== undefined ? { stepId } : {}),
+      ...(origin !== undefined ? { origin } : {}),
+      ...(taskKind !== undefined ? { taskKind } : {}),
+      ...(priority !== 0 ? { priority } : {}),
+      ...(proposedByTaskId !== undefined ? { proposedByTaskId } : {}),
       title: asString(row['title']),
       objective: asString(row['objective']),
       acceptance: asString(row['acceptance']),
@@ -2538,6 +2598,11 @@ export class SqliteStore {
     readonly key?: string;
     readonly parentId?: string;
     readonly position?: number;
+    readonly stepId?: string;
+    readonly origin?: SessionTaskOrigin;
+    readonly taskKind?: SessionTaskKind;
+    readonly priority?: number;
+    readonly proposedByTaskId?: string;
     readonly title: string;
     readonly objective?: string;
     readonly acceptance?: string;
@@ -2589,10 +2654,12 @@ export class SqliteStore {
     this.db
       .prepare(`
         INSERT INTO session_tasks (
-          id, scope_type, scope_id, key, parent_id, position, title, objective, acceptance,
+          id, scope_type, scope_id, key, parent_id, position,
+          step_id, origin, task_kind, priority, proposed_by_task_id,
+          title, objective, acceptance,
           depends_on_json, role_id, binding_json, status, worker_session_id, note,
           artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
       `)
       .run(
         id,
@@ -2601,6 +2668,11 @@ export class SqliteStore {
         input.key?.trim() || null,
         input.parentId ?? null,
         position,
+        input.stepId?.trim() || null,
+        input.origin ?? 'planned',
+        input.taskKind ?? 'task',
+        input.priority ?? 0,
+        input.proposedByTaskId?.trim() || null,
         input.title,
         input.objective ?? '',
         input.acceptance ?? '',
@@ -2643,6 +2715,11 @@ export class SqliteStore {
       readonly key?: string | null;
       readonly parentId?: string | null;
       readonly position?: number;
+      readonly stepId?: string | null;
+      readonly origin?: SessionTaskOrigin;
+      readonly taskKind?: SessionTaskKind;
+      readonly priority?: number;
+      readonly proposedByTaskId?: string | null;
       readonly title?: string;
       readonly objective?: string;
       readonly acceptance?: string;
@@ -2671,6 +2748,21 @@ export class SqliteStore {
         : patch.parentId !== undefined
           ? patch.parentId
           : (existing.parentId ?? null);
+    const nextStepId =
+      patch.stepId === null
+        ? null
+        : patch.stepId !== undefined
+          ? patch.stepId.trim() || null
+          : (existing.stepId ?? null);
+    const nextOrigin = patch.origin ?? existing.origin ?? 'planned';
+    const nextTaskKind = patch.taskKind ?? existing.taskKind ?? 'task';
+    const nextPriority = patch.priority ?? existing.priority ?? 0;
+    const nextProposedByTaskId =
+      patch.proposedByTaskId === null
+        ? null
+        : patch.proposedByTaskId !== undefined
+          ? patch.proposedByTaskId.trim() || null
+          : (existing.proposedByTaskId ?? null);
     const nextRoleId =
       patch.roleId === null ? null : patch.roleId !== undefined ? patch.roleId : (existing.roleId ?? null);
     const nextBinding =
@@ -2713,7 +2805,8 @@ export class SqliteStore {
     this.db
       .prepare(`
         UPDATE session_tasks
-        SET key = ?, parent_id = ?, position = ?, title = ?, objective = ?, acceptance = ?,
+        SET key = ?, parent_id = ?, position = ?, step_id = ?, origin = ?, task_kind = ?, priority = ?, proposed_by_task_id = ?,
+            title = ?, objective = ?, acceptance = ?,
             depends_on_json = ?, role_id = ?, binding_json = ?, status = ?, worker_session_id = ?,
             note = ?, summary = ?, artifacts_json = ?, error = ?, attempts = ?,
             started_at = ?, finished_at = ?, updated_at = ?
@@ -2723,6 +2816,11 @@ export class SqliteStore {
         nextKey,
         nextParentId,
         patch.position ?? existing.position,
+        nextStepId,
+        nextOrigin,
+        nextTaskKind,
+        nextPriority,
+        nextProposedByTaskId,
         patch.title ?? existing.title,
         patch.objective ?? existing.objective,
         patch.acceptance ?? existing.acceptance,
@@ -2811,6 +2909,11 @@ export class SqliteStore {
       readonly key?: string;
       readonly parentId?: string;
       readonly position: number;
+      readonly stepId?: string;
+      readonly origin?: SessionTaskOrigin;
+      readonly taskKind?: SessionTaskKind;
+      readonly priority?: number;
+      readonly proposedByTaskId?: string;
       readonly title: string;
       readonly objective?: string;
       readonly acceptance?: string;
@@ -2838,9 +2941,11 @@ export class SqliteStore {
       }
       const insert = this.db.prepare(`
         INSERT INTO session_tasks (
-          id, scope_type, scope_id, key, parent_id, position, title, objective, acceptance,
+          id, scope_type, scope_id, key, parent_id, position,
+          step_id, origin, task_kind, priority, proposed_by_task_id,
+          title, objective, acceptance,
           depends_on_json, role_id, binding_json, status, note, artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
       `);
       for (const item of items) {
         insert.run(
@@ -2850,6 +2955,11 @@ export class SqliteStore {
           item.key?.trim() || null,
           item.parentId ?? null,
           item.position,
+          item.stepId?.trim() || null,
+          item.origin ?? 'planned',
+          item.taskKind ?? 'task',
+          item.priority ?? 0,
+          item.proposedByTaskId?.trim() || null,
           item.title,
           item.objective ?? '',
           item.acceptance ?? '',

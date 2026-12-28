@@ -74,6 +74,7 @@ import {
   parsePermissionModeStrict,
   parseReasoningEffortStrict,
   parseSessionStyleStrict,
+  parseTaskComplexityStrict,
   parseWorkSessionPhaseGateStrict,
   parseWorkSessionPresetStrict,
   parseWorkSessionStatusStrict,
@@ -1838,6 +1839,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('-g, --goal <text>', 'Detailed goal statement (defaults to title)')
     .option('--preset <preset>', 'Launch preset: ship | shape | fix | epic | research')
+    .option('--complexity <level>', 'Task complexity: simple | medium | complex')
     .option('--style <style>', 'WorkSession style: sage | orchestrator')
     .option('--verify-mode <mode>', 'Verification mode: quick | strict')
     .option('--require-plan', 'Require formal 4-section plan approval')
@@ -1859,6 +1861,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
         const preset = opts.preset ? parseWorkSessionPresetStrict(String(opts.preset)) : undefined;
+        const complexity = opts.complexity
+          ? parseTaskComplexityStrict(String(opts.complexity))
+          : undefined;
         const style = opts.style ? parseSessionStyleStrict(String(opts.style)) : undefined;
         const wtSource = cmd.getOptionValueSource?.('worktree');
         const useWorktree: boolean | undefined =
@@ -1866,6 +1871,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const baseRef = typeof opts.base === 'string' && opts.base.trim() ? opts.base.trim() : undefined;
         const policyPatch: WorkSessionPolicyPatch = {
           ...(style ? { style } : {}),
+          ...(complexity ? { complexity } : {}),
           ...(opts.verifyMode
             ? { verificationMode: parseWorkSessionVerificationModeStrict(String(opts.verifyMode)) }
             : {}),
@@ -2018,6 +2024,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('policy <sessionRef>')
     .description('Dynamically adjust a WorkSession style or policy dimensions mid-flight')
     .option('--preset <preset>', 'Launch preset: ship | shape | fix | epic | research')
+    .option('--complexity <level>', 'Task complexity: simple | medium | complex')
     .option('--style <style>', 'Style: sage | orchestrator')
     .option('--verify-mode <mode>', 'Verification mode: quick | strict')
     .option('--require-plan', 'Require formal plan approval')
@@ -2029,6 +2036,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       await withApp(async (app) => {
         const patch: WorkSessionPolicyPatch = {
           ...(opts.preset ? { preset: parseWorkSessionPresetStrict(String(opts.preset)) } : {}),
+          ...(opts.complexity
+            ? { complexity: parseTaskComplexityStrict(String(opts.complexity)) }
+            : {}),
           ...(opts.style ? { style: parseSessionStyleStrict(String(opts.style)) } : {}),
           ...(opts.verifyMode
             ? { verificationMode: parseWorkSessionVerificationModeStrict(String(opts.verifyMode)) }
@@ -2747,6 +2757,68 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
         process.stdout.write(
           `${fmt.green(`Added task ${created.key ?? created.id.slice(0, 8)}`)}: ${created.title}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('insert <sessionRef> <title>')
+    .description('Dynamically insert a task into a work session DAG with automatic dependency rewiring')
+    .option('-k, --key <key>', 'Optional explicit task key')
+    .option('-o, --objective <text>', 'Detailed execution objective')
+    .option('--after <keys>', 'Comma-separated upstream task keys')
+    .option('--before <keys>', 'Comma-separated downstream task keys to rewire')
+    .option('--step <stepId>', 'Preset workflow step id')
+    .option('--priority <n>', 'Execution priority within a wave', '0')
+    .option('--json', 'Output JSON')
+    .action(async (sessionRef: string, title: string, opts) => {
+      await withApp(async (app) => {
+        const afterTaskKeys = opts.after
+          ? String(opts.after).split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+        const beforeTaskKeys = opts.before
+          ? String(opts.before).split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+        const priority = Number.parseInt(String(opts.priority ?? '0'), 10);
+        const res = app.sessionTasks.insertDynamicTask(sessionRef, {
+          ...(opts.key ? { key: String(opts.key) } : {}),
+          title,
+          ...(opts.objective ? { objective: String(opts.objective) } : {}),
+          ...(afterTaskKeys ? { afterTaskKeys } : {}),
+          ...(beforeTaskKeys ? { beforeTaskKeys } : {}),
+          ...(opts.step ? { stepId: String(opts.step) } : {}),
+          ...(Number.isFinite(priority) ? { priority } : {}),
+        });
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Inserted dynamic task ${res.task.key}`)}: ${res.task.title}${res.rewiredTasks.length > 0 ? ` (rewired: ${res.rewiredTasks.map((t) => t.key).join(', ')})` : ''}\n`,
+        );
+      });
+    });
+
+  taskCmd
+    .command('skip <sessionRef> <taskRef>')
+    .description('Dynamically skip an unneeded task in a work session DAG')
+    .option('-r, --reason <text>', 'Reason for skipping')
+    .option('--cascade', 'Also skip transitive downstream dependent tasks')
+    .option('--json', 'Output JSON')
+    .action(async (sessionRef: string, taskRef: string, opts) => {
+      await withApp(async (app) => {
+        const res = app.sessionTasks.skipTask(
+          sessionRef,
+          taskRef,
+          opts.reason ? String(opts.reason) : undefined,
+          { cascade: Boolean(opts.cascade) },
+        );
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Skipped task ${res.task.key ?? res.task.id}`)}${res.cascadedKeys.length > 0 ? ` (cascaded: ${res.cascadedKeys.join(', ')})` : ''}\n`,
         );
       });
     });

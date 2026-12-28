@@ -428,6 +428,32 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         getContext: (scope) => {
           const scopedSessionId = scope?.sessionId ?? currentSessionId();
           const hook = app.turnHooks.get(scopedSessionId);
+          if (scope?.workSessionId || scope?.sessionCode) {
+            const scopedWs = scope.workSessionId
+              ? app.store.getWorkSessionById(scope.workSessionId)
+              : app.store.getWorkSessionByRef(scope.sessionCode!);
+            if (scopedWs) {
+              const scopedDomain = app.store.getDomainById(scopedWs.domainId) ?? domain;
+              return {
+                mode: scope.taskKey ? 'task_worker' : 'work_session',
+                domainId: scopedDomain.id,
+                domainSlug: scopedDomain.slug,
+                sessionId: scope.sessionId ?? scopedWs.transcriptSessionId,
+                workSessionId: scopedWs.id,
+                sessionCode: scopedWs.code,
+                ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
+                cwd: scopedWs.cwd,
+                permissionMode: scopedWs.permissionMode ?? permissionMode,
+                outputMode,
+                processControl: buildReplProcessControl(),
+                ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
+                ...(hook?.onWorkSessionDispatched
+                  ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
+                  : {}),
+                onAskPermission,
+              };
+            }
+          }
           return {
             mode: currentAgentMode(),
             domainId: domain.id,
@@ -455,6 +481,35 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     if (!replIpcServer.url) {
       await replIpcServer.start();
     }
+    const ipcRef = replIpcServer;
+    app.workSessionRunner.setDefaultRuntimeProviders({
+      buildMcpBridge: (ws) => {
+        if (!ipcRef.url) return undefined;
+        const scope = {
+          sessionId: ws.transcriptSessionId,
+          workSessionId: ws.id,
+          sessionCode: ws.code,
+        };
+        return {
+          mcpServers: [ipcRef.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+          extraEnvOverrides: ipcRef.buildEnvOverrides(scope),
+        };
+      },
+      onAskPermission: () => onAskPermission,
+    });
+    app.sessionTasks.setDefaultTaskMcpBridgeProvider((ws, task) => {
+      if (!ipcRef.url) return undefined;
+      const scope = {
+        ...(task.workerSessionId ? { sessionId: task.workerSessionId } : {}),
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        taskKey: task.key ?? task.id,
+      };
+      return {
+        mcpServers: [ipcRef.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        extraEnvOverrides: ipcRef.buildEnvOverrides(scope),
+      };
+    });
     return replIpcServer;
   };
 

@@ -28,6 +28,7 @@ import {
   type SessionHandoffView,
   type SessionPlan,
   type SessionStyle,
+  type TaskComplexity,
   type WorkSession,
   type WorkSessionPolicyPatch,
   type WorkSessionPreset,
@@ -220,6 +221,7 @@ export interface DispatchWorkSessionTurnOptions {
   readonly requireWorktree?: boolean;
   readonly baseRef?: string;
   readonly preset?: WorkSessionPreset;
+  readonly complexity?: TaskComplexity;
   readonly style?: SessionStyle;
   readonly policy?: WorkSessionPolicyPatch;
   readonly autoCreated?: boolean;
@@ -327,6 +329,12 @@ export class WorkSessionRunner {
   private readonly settlingPromises = new Set<Promise<unknown>>();
   private readonly listeners = new Set<(event: WorkSessionRunnerEvent) => void>();
   private workSessionServiceUnsubscribe: (() => void) | undefined;
+  private defaultMcpBridgeProvider:
+    | ((session: WorkSession) => SessionMcpBridgePayload | undefined)
+    | undefined;
+  private defaultAskPermissionProvider:
+    | ((session: WorkSession) => InteractivePermissionPrompt | undefined)
+    | undefined;
   private closed = false;
   private readonly healthInspectCooldownMs: number;
   private readonly instanceToken: string;
@@ -374,6 +382,19 @@ export class WorkSessionRunner {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  /**
+   * Registers process-level fallback MCP bridge & permission prompt providers (set by TUI/REPL
+   * once OrcIpcServer starts) so sessions dispatched via MCP tools like `session_dispatch`
+   * automatically inherit scoped MCP access and interactive approvals.
+   */
+  setDefaultRuntimeProviders(providers: {
+    readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
+    readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
+  }): void {
+    this.defaultMcpBridgeProvider = providers.buildMcpBridge;
+    this.defaultAskPermissionProvider = providers.onAskPermission;
   }
 
   private emit(event: WorkSessionRunnerEvent): void {
@@ -714,6 +735,7 @@ export class WorkSessionRunner {
         ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(options.useWorktree !== undefined ? { useWorktree: options.useWorktree } : {}),
         ...(options.preset ? { preset: options.preset } : {}),
+        ...(options.complexity ? { complexity: options.complexity } : {}),
         ...(options.style ? { style: options.style } : {}),
         ...(options.policy ? { policy: options.policy } : {}),
         ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
@@ -858,6 +880,18 @@ export class WorkSessionRunner {
         }
         currentSession = fresh;
 
+        // Auto-complete $shape's 'align' preset step when Turn 2+ begins after user confirmation
+        if (currentSession.policy.preset === 'shape') {
+          const priorAssistant = this.store
+            .listMessages(currentSession.transcriptSessionId)
+            .some((m) => m.role === 'assistant' && m.content.trim().length > 0);
+          if (priorAssistant) {
+            currentSession =
+              this.workSessions.syncWorkflowStepsOnShapeAligned(currentSession.id) ??
+              currentSession;
+          }
+        }
+
         if (currentSession.status !== 'active' && canTransitionWorkSession(currentSession.status, 'active')) {
           currentSession = this.workSessions.transitionWorkSession(currentSession.id, 'active', {
             reason: 'Work session turn started',
@@ -865,8 +899,12 @@ export class WorkSessionRunner {
           }).session;
         }
 
-        const mcp = currentOptions.buildMcpBridge?.(currentSession);
-        const onAskBase = currentOptions.onAskPermission?.(currentSession);
+        const mcp =
+          currentOptions.buildMcpBridge?.(currentSession) ??
+          this.defaultMcpBridgeProvider?.(currentSession);
+        const onAskBase =
+          currentOptions.onAskPermission?.(currentSession) ??
+          this.defaultAskPermissionProvider?.(currentSession);
         const onAskPermission: InteractivePermissionPrompt | undefined = onAskBase
           ? (req, kind) => {
               this.setWaitingApproval(currentSession.id, true);
@@ -1279,7 +1317,8 @@ export class WorkSessionRunner {
       let error: string | undefined;
       let directReply: string | undefined;
       try {
-        const onAskBase = options.onAskPermission?.(session);
+        const onAskBase =
+          options.onAskPermission?.(session) ?? this.defaultAskPermissionProvider?.(session);
         const callbacks: TaskRunCallbacks = {
           onDirectEvent: (_s, ev) => this.applyHarnessEvent(run, ev),
           onTaskStart: () => {

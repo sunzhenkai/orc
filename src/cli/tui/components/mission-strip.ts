@@ -2,6 +2,7 @@ import { truncateToWidth, visibleWidth, type Component } from '@mariozechner/pi-
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
 import {
   buildDynamicStageRail,
+  buildWorkflowStepRail,
   formatBinding,
   formatWorkSessionPolicyCompact,
   formatWorkSessionPresetBadge,
@@ -51,14 +52,16 @@ function renderStageRail(
     readonly isShapeAwaitingConfirm?: boolean;
   },
 ): string {
-  const nodes = buildDynamicStageRail(session, {
-    hasApprovedPlan: plan?.status === 'approved',
-    hasPendingDraftPlan: plan?.status === 'draft',
-    ...(ctx?.isShapeFirstTurn !== undefined ? { isShapeFirstTurn: ctx.isShapeFirstTurn } : {}),
-    ...(ctx?.isShapeAwaitingConfirm !== undefined
-      ? { isShapeAwaitingConfirm: ctx.isShapeAwaitingConfirm }
-      : {}),
-  });
+  const nodes =
+    buildWorkflowStepRail(session) ??
+    buildDynamicStageRail(session, {
+      hasApprovedPlan: plan?.status === 'approved',
+      hasPendingDraftPlan: plan?.status === 'draft',
+      ...(ctx?.isShapeFirstTurn !== undefined ? { isShapeFirstTurn: ctx.isShapeFirstTurn } : {}),
+      ...(ctx?.isShapeAwaitingConfirm !== undefined
+        ? { isShapeAwaitingConfirm: ctx.isShapeAwaitingConfirm }
+        : {}),
+    });
   return nodes
     .map((node) => {
       if (node.state === 'done') return palette.ok(`✓ ${node.label}`);
@@ -162,6 +165,12 @@ function renderTaskTreeRows(
               ? palette.bold(palette.ink(node.title))
               : palette.ink(node.title);
         const deps = node.dependsOn.length > 0 ? palette.subtle(` ←${node.dependsOn.join(',')}`) : '';
+        const originTag =
+          node.taskKind === 'proposal'
+            ? palette.warn(' ?prop')
+            : node.origin === 'dynamic'
+              ? palette.subtle(' +dyn')
+              : '';
         const roleTag = node.roleId ? palette.info(` @${node.roleId}`) : '';
         const bindTag = node.binding ? palette.muted(` (${formatBinding(node.binding)})`) : '';
         const startedMs = node.key ? runningSinceByTaskKey.get(node.key) : undefined;
@@ -180,7 +189,7 @@ function renderTaskTreeRows(
                   : '';
         lines.push(
           fitWidth(
-            `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(node.status, spinnerTick)} ${keyStr}${title}${deps}${roleTag}${bindTag}${runtime}`,
+            `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(node.status, spinnerTick)} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
             safeWidth,
           ),
         );

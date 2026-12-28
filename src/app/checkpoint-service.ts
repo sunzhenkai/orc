@@ -1,8 +1,10 @@
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
+  buildWorkflowStepsPromptLines,
   buildWorkSessionPresetSystemDirective,
   formatBinding,
   formatWorkSessionPolicyCompact,
+  resolveEffectiveComplexity,
   resolveEffectivePhaseGate,
   type SessionCheckpoint,
   type SessionPlan,
@@ -98,13 +100,14 @@ export class CheckpointService {
     const hasApprovedPlan = plan?.status === 'approved';
     const effectiveGate = resolveEffectivePhaseGate(session, { hasApprovedPlan });
     const presetTag = session.policy.preset ? ` | Preset: $${session.policy.preset}` : '';
+    const complexityTag = ` | Complexity: ${resolveEffectiveComplexity(session.policy)}`;
     const styleTag = ` | Style: ${session.policy.style}`;
     const gateTag =
       effectiveGate !== 'none' ? ` | Phase Gate: ${effectiveGate} (workspace read-only)` : '';
 
     const lines: string[] = [
       `# Breakpoint Resume Snapshot: ${session.code} — ${session.title}`,
-      `Status: ${session.status}${styleTag}${presetTag}${gateTag} | Policy: ${formatWorkSessionPolicyCompact(session.policy)}${session.autoCreated ? ' | Auto-offloaded' : ''} | CWD: ${session.cwd}`,
+      `Status: ${session.status}${styleTag}${presetTag}${complexityTag}${gateTag} | Policy: ${formatWorkSessionPolicyCompact(session.policy)}${session.autoCreated ? ' | Auto-offloaded' : ''} | CWD: ${session.cwd}`,
       ...(session.worktree
         ? [
             `Worktree: ${session.worktree.branch} (${session.worktree.worktreePath}, base=${session.worktree.baseBranch}${session.worktree.baseCommit ? `@${session.worktree.baseCommit.slice(0, 7)}` : ''}, main=${session.worktree.repoRoot}, status=${session.worktree.status})`,
@@ -116,12 +119,17 @@ export class CheckpointService {
     const presetDirective = buildWorkSessionPresetSystemDirective(session, { hasApprovedPlan });
     if (presetDirective) {
       lines.push('', presetDirective);
-    } else if (session.policy.style === 'sage') {
+    }
+    const stepLines = buildWorkflowStepsPromptLines(session);
+    if (stepLines.length > 0) {
+      lines.push('', ...stepLines);
+    }
+    if (session.policy.style === 'sage') {
       lines.push(
         '',
         `## Sage Work Session Discipline (${session.code})`,
-        '- Gather firsthand facts before editing; use `task_set_tree` / `task_upsert` to keep progress visible and upgrade to `task_assign_worker` / `task_run` when parallel work helps.',
-        '- Before finishing: run real verification checks, inspect `orch_get_review_prefs` / run `orch_run_review` when warranted, record structured learnings via `session_record_wrapup`, and complete cleanly via `session_complete` (or `session_transition` → `waiting` when user sign-off is needed).',
+        '- Act as the Task Sage: gather firsthand facts before editing; keep progress visible via `task_set_tree` / `task_upsert` / `task_insert` / `task_split` and supervise workers wave-by-wave via `task_run(mode="next_wave")` on medium/complex work.',
+        '- Before finishing: advance all required workflow steps, run real verification checks, consider `orch_run_review`, record structured learnings via `session_record_wrapup`, and complete cleanly via `session_complete` (or `session_transition` → `waiting` when user sign-off is needed).',
       );
     }
 

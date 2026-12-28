@@ -9,6 +9,8 @@ import {
   type SqliteStore,
 } from '../adapters/storage/sqlite-store.js';
 import {
+  computeInsertTaskDependencyUpdates,
+  computeSplitTaskDependencyUpdates,
   getRunnableSessionTasks,
   isSessionTaskBlockedByFailure,
   validateSessionTaskDag,
@@ -17,6 +19,7 @@ import {
   detectEmptyOrInterruptedTurn,
   evaluateWorkSessionTransition,
   formatBinding,
+  getActiveWorkflowStep,
   isAbortError,
   isSpecialistRoleId,
   normalizeSessionTaskStatus,
@@ -29,6 +32,8 @@ import {
   type RunRecord,
   type SessionPlan,
   type SessionTask,
+  type SessionTaskKind,
+  type SessionTaskOrigin,
   type SessionTaskScopeType,
   type SessionTaskStatus,
   type SessionTaskSummary,
@@ -48,6 +53,17 @@ import type { WorkSessionService } from './work-session-service.js';
 import type { WorktreeService } from './worktree-service.js';
 
 const MAX_TASK_DEPTH = 8;
+const MAX_PENDING_PROPOSALS_PER_WORKER = 5;
+
+export interface TaskMcpBridgePayload {
+  readonly mcpServers?: readonly unknown[];
+  readonly extraEnvOverrides?: Readonly<Record<string, string>>;
+}
+
+export type TaskMcpBridgeProvider = (
+  session: WorkSession,
+  task: SessionTask,
+) => TaskMcpBridgePayload | undefined;
 
 const SplitTaskItemSchema = z.object({
   key: z.string().min(1),
@@ -74,6 +90,11 @@ export interface UpsertSessionTaskInput {
   readonly key?: string;
   readonly parentId?: string | null;
   readonly position?: number;
+  readonly stepId?: string | null;
+  readonly origin?: SessionTaskOrigin;
+  readonly taskKind?: SessionTaskKind;
+  readonly priority?: number;
+  readonly proposedByTaskId?: string | null;
   readonly title?: string;
   readonly objective?: string;
   readonly acceptance?: string;
@@ -86,6 +107,10 @@ export interface UpsertSessionTaskInput {
 
 export interface ExecutableSessionTaskInput {
   readonly key?: string;
+  readonly stepId?: string;
+  readonly origin?: SessionTaskOrigin;
+  readonly taskKind?: SessionTaskKind;
+  readonly priority?: number;
   readonly title: string;
   readonly objective?: string;
   readonly acceptance?: string;
@@ -94,6 +119,69 @@ export interface ExecutableSessionTaskInput {
   readonly binding?: AgentBinding;
   readonly parentId?: string;
   readonly note?: string;
+}
+
+export interface InsertDynamicTaskInput {
+  readonly key?: string;
+  readonly title: string;
+  readonly objective?: string;
+  readonly acceptance?: string;
+  readonly afterTaskKeys?: readonly string[];
+  readonly beforeTaskKeys?: readonly string[];
+  readonly stepId?: string;
+  readonly origin?: SessionTaskOrigin;
+  readonly taskKind?: SessionTaskKind;
+  readonly priority?: number;
+  readonly roleId?: SpecialistRoleId;
+  readonly binding?: AgentBinding;
+  readonly parentId?: string;
+  readonly note?: string;
+}
+
+export interface SplitDynamicSubTaskInput {
+  readonly key?: string;
+  readonly title: string;
+  readonly objective?: string;
+  readonly acceptance?: string;
+  readonly dependsOn?: readonly string[];
+  readonly stepId?: string;
+  readonly priority?: number;
+  readonly roleId?: SpecialistRoleId;
+  readonly binding?: AgentBinding;
+  readonly note?: string;
+}
+
+export interface TaskWaveTaskReport {
+  readonly id: string;
+  readonly key?: string;
+  readonly title: string;
+  readonly status: SessionTaskStatus;
+  readonly stepId?: string;
+  readonly origin?: SessionTaskOrigin;
+  readonly roleId?: SpecialistRoleId;
+  readonly summary?: string;
+  readonly artifacts: readonly string[];
+  readonly error?: string;
+  readonly durationMs?: number;
+}
+
+export interface TaskWaveProposalSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly objective: string;
+  readonly stepId?: string;
+  readonly proposedByTaskId?: string;
+  readonly note?: string;
+}
+
+export interface TaskWaveResult {
+  readonly mode: 'next_wave' | 'single' | 'batch';
+  readonly executed: readonly TaskWaveTaskReport[];
+  readonly failedKeys: readonly string[];
+  readonly pendingProposals: readonly TaskWaveProposalSummary[];
+  readonly nextRunnableKeys: readonly string[];
+  readonly remainingCount: number;
+  readonly allDone: boolean;
 }
 
 export interface TaskRunCallbacks {
@@ -357,6 +445,7 @@ export class SessionTaskService {
   private readonly staleLeaseTtlMs: number;
   private readonly worktrees: WorktreeService | undefined;
   private checkpoints: CheckpointService | undefined;
+  private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -375,6 +464,10 @@ export class SessionTaskService {
 
   setCheckpoints(checkpoints: CheckpointService): void {
     this.checkpoints = checkpoints;
+  }
+
+  setDefaultTaskMcpBridgeProvider(provider?: TaskMcpBridgeProvider): void {
+    this.defaultTaskMcpBridgeProvider = provider;
   }
 
   // ---- Lightweight Hierarchical Tree API ----
@@ -444,6 +537,11 @@ export class SessionTaskService {
       readonly key?: string;
       readonly parentId?: string;
       readonly position: number;
+      readonly stepId?: string;
+      readonly origin?: SessionTaskOrigin;
+      readonly taskKind?: SessionTaskKind;
+      readonly priority?: number;
+      readonly proposedByTaskId?: string;
       readonly title: string;
       readonly objective?: string;
       readonly acceptance?: string;
@@ -473,10 +571,19 @@ export class SessionTaskService {
           ...(node.key?.trim() ? { key: node.key.trim().toUpperCase() } : {}),
           ...(parentId ? { parentId } : {}),
           position: idx,
+          ...(node.stepId?.trim() ? { stepId: node.stepId.trim() } : {}),
+          ...(node.origin ? { origin: node.origin } : {}),
+          ...(node.taskKind ? { taskKind: node.taskKind } : {}),
+          ...(node.priority !== undefined ? { priority: node.priority } : {}),
+          ...(node.proposedByTaskId?.trim()
+            ? { proposedByTaskId: node.proposedByTaskId.trim() }
+            : {}),
           title,
           ...(node.objective?.trim() ? { objective: node.objective.trim() } : {}),
           ...(node.acceptance?.trim() ? { acceptance: node.acceptance.trim() } : {}),
-          ...(node.dependsOn && node.dependsOn.length > 0 ? { dependsOn: node.dependsOn } : {}),
+          ...(node.dependsOn && node.dependsOn.length > 0
+            ? { dependsOn: node.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean) }
+            : {}),
           ...(node.roleId ? { roleId: node.roleId } : {}),
           ...(node.binding ? { binding: node.binding } : {}),
           status,
@@ -489,6 +596,15 @@ export class SessionTaskService {
     };
 
     walk(nodes, undefined, 0);
+    const keyed = flattened.filter((f) => Boolean(f.key) && f.taskKind !== 'proposal');
+    if (keyed.length > 0) {
+      const check = validateSessionTaskDag(
+        keyed.map((k) => ({ key: k.key!, dependsOn: k.dependsOn ?? [] })),
+      );
+      if (!check.valid) {
+        throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
+      }
+    }
     this.store.replaceSessionTasksForScope(scopeType, scopeId, flattened);
     return this.getTree(scopeType, scopeId);
   }
@@ -534,18 +650,53 @@ export class SessionTaskService {
 
     const status =
       input.status !== undefined ? normalizeSessionTaskStatus(input.status) : undefined;
+    const normalizedDependsOn =
+      input.dependsOn !== undefined
+        ? input.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean)
+        : undefined;
+    const nextKey =
+      input.key !== undefined ? input.key.trim().toUpperCase() || undefined : existing?.key;
+    const nextTaskKind = input.taskKind ?? existing?.taskKind ?? 'task';
+
+    // Real-time DAG validation for keyed work_session tasks whenever key or dependsOn is specified
+    if (
+      scopeType === 'work_session' &&
+      nextKey &&
+      nextTaskKind !== 'proposal' &&
+      (input.key !== undefined || input.dependsOn !== undefined || !existing)
+    ) {
+      const candidateDeps = normalizedDependsOn ?? existing?.dependsOn ?? [];
+      const dagNodes = [
+        ...allInScope
+          .filter(
+            (t) =>
+              t.id !== existing?.id && Boolean(t.key) && t.taskKind !== 'proposal',
+          )
+          .map((t) => ({ key: t.key!.toUpperCase(), dependsOn: t.dependsOn })),
+        { key: nextKey, dependsOn: candidateDeps },
+      ];
+      const check = validateSessionTaskDag(dagNodes);
+      if (!check.valid) {
+        throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
+      }
+    }
 
     if (existing) {
       return this.store.updateSessionTask(existing.id, {
         ...(input.key !== undefined ? { key: input.key.trim().toUpperCase() || null } : {}),
         ...(resolvedParentId !== undefined ? { parentId: resolvedParentId } : {}),
         ...(input.position !== undefined ? { position: input.position } : {}),
+        ...(input.stepId !== undefined ? { stepId: input.stepId } : {}),
+        ...(input.origin !== undefined ? { origin: input.origin } : {}),
+        ...(input.taskKind !== undefined ? { taskKind: input.taskKind } : {}),
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        ...(input.proposedByTaskId !== undefined
+          ? { proposedByTaskId: input.proposedByTaskId }
+          : {}),
         ...(input.title !== undefined ? { title: input.title.trim() || existing.title } : {}),
         ...(input.objective !== undefined ? { objective: input.objective.trim() } : {}),
         ...(input.acceptance !== undefined ? { acceptance: input.acceptance.trim() } : {}),
-        ...(input.dependsOn !== undefined
-          ? { dependsOn: input.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean) }
-          : {}),
+        ...(normalizedDependsOn !== undefined ? { dependsOn: normalizedDependsOn } : {}),
         ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
         ...(input.binding !== undefined ? { binding: input.binding } : {}),
         ...(status !== undefined ? { status } : {}),
@@ -560,14 +711,23 @@ export class SessionTaskService {
       id,
       scopeType,
       scopeId,
-      ...(input.key?.trim() ? { key: input.key.trim().toUpperCase() } : {}),
+      ...(nextKey ? { key: nextKey } : {}),
       ...(typeof resolvedParentId === 'string' ? { parentId: resolvedParentId } : {}),
       ...(input.position !== undefined ? { position: input.position } : {}),
+      ...(typeof input.stepId === 'string' && input.stepId.trim()
+        ? { stepId: input.stepId.trim() }
+        : {}),
+      ...(input.origin ? { origin: input.origin } : {}),
+      ...(input.taskKind ? { taskKind: input.taskKind } : {}),
+      ...(input.priority !== undefined ? { priority: input.priority } : {}),
+      ...(typeof input.proposedByTaskId === 'string' && input.proposedByTaskId.trim()
+        ? { proposedByTaskId: input.proposedByTaskId.trim() }
+        : {}),
       title,
       ...(input.objective?.trim() ? { objective: input.objective.trim() } : {}),
       ...(input.acceptance?.trim() ? { acceptance: input.acceptance.trim() } : {}),
-      ...(input.dependsOn && input.dependsOn.length > 0
-        ? { dependsOn: input.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean) }
+      ...(normalizedDependsOn && normalizedDependsOn.length > 0
+        ? { dependsOn: normalizedDependsOn }
         : {}),
       ...(input.roleId ? { roleId: input.roleId } : {}),
       ...(input.binding ? { binding: input.binding } : {}),
@@ -655,6 +815,331 @@ export class SessionTaskService {
       }
     }
     return `T${maxNum + 1}`;
+  }
+
+  insertDynamicTask(
+    sessionRef: string,
+    input: InsertDynamicTaskInput,
+  ): { readonly task: SessionTask; readonly rewiredTasks: readonly SessionTask[] } {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const existing = this.store.listSessionTasks('work_session', session.id);
+    const key = (input.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
+    const dagPlan = computeInsertTaskDependencyUpdates({
+      existing: existing.filter((t) => t.taskKind !== 'proposal'),
+      newKey: key,
+      ...(input.afterTaskKeys ? { afterTaskKeys: input.afterTaskKeys } : {}),
+      ...(input.beforeTaskKeys ? { beforeTaskKeys: input.beforeTaskKeys } : {}),
+    });
+    const activeStepId = input.stepId?.trim() || getActiveWorkflowStep(session.workflowSteps)?.id;
+
+    const created = this.store.createSessionTask({
+      scopeType: 'work_session',
+      scopeId: session.id,
+      key,
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      position: existing.length,
+      ...(activeStepId ? { stepId: activeStepId } : {}),
+      origin: input.origin ?? 'dynamic',
+      taskKind: input.taskKind ?? 'task',
+      ...(input.priority !== undefined ? { priority: input.priority } : {}),
+      title: input.title.trim(),
+      objective: (input.objective ?? input.title).trim(),
+      acceptance: (input.acceptance ?? '').trim(),
+      dependsOn: dagPlan.dependsOn,
+      ...(input.roleId ? { roleId: input.roleId } : {}),
+      ...(input.binding ? { binding: input.binding } : {}),
+      ...(input.note ? { note: input.note.trim() } : {}),
+      status: 'pending',
+    });
+
+    const rewiredTasks: SessionTask[] = [];
+    for (const upd of dagPlan.downstreamUpdates) {
+      rewiredTasks.push(
+        this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
+      );
+    }
+
+    return { task: created, rewiredTasks };
+  }
+
+  splitDynamicTask(
+    sessionRef: string,
+    targetTaskRef: string,
+    subTasks: readonly SplitDynamicSubTaskInput[],
+    options?: { readonly chain?: boolean },
+  ): {
+    readonly originalTask: SessionTask;
+    readonly subTasks: readonly SessionTask[];
+    readonly rewiredTasks: readonly SessionTask[];
+  } {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const existing = this.store.listSessionTasks('work_session', session.id);
+    const target = this.resolveScopedTask('work_session', session.id, targetTaskRef);
+    if (!target) {
+      throw new Error(`Task '${targetTaskRef}' not found in session '${session.code}'.`);
+    }
+    if (!target.key) {
+      throw new Error(`Task '${targetTaskRef}' must have a key before splitting.`);
+    }
+
+    const usedKeys = new Set(existing.map((t) => t.key?.toUpperCase()).filter(Boolean) as string[]);
+    const normalizedSubs = subTasks.map((sub, idx) => {
+      let key = sub.key?.trim().toUpperCase();
+      if (!key) {
+        let suffixCode = 65 + idx; // A, B, C...
+        let candidate = `${target.key!.toUpperCase()}${String.fromCharCode(suffixCode)}`;
+        while (usedKeys.has(candidate)) {
+          suffixCode += 1;
+          candidate = `${target.key!.toUpperCase()}${suffixCode - 64}`;
+        }
+        key = candidate;
+      }
+      usedKeys.add(key);
+      return { ...sub, key };
+    });
+
+    const dagPlan = computeSplitTaskDependencyUpdates({
+      existing: existing.filter((t) => t.taskKind !== 'proposal'),
+      targetTask: target,
+      subTasks: normalizedSubs.map((s) => ({
+        key: s.key,
+        ...(s.dependsOn ? { dependsOn: s.dependsOn } : {}),
+      })),
+      ...(options?.chain !== undefined ? { chain: options.chain } : {}),
+    });
+
+    const now = new Date().toISOString();
+    const originalUpdated = this.store.updateSessionTask(target.id, {
+      status: 'skipped',
+      note: `Split into: ${normalizedSubs.map((s) => s.key).join(', ')}`,
+      finishedAt: now,
+    });
+
+    const createdSubs: SessionTask[] = [];
+    normalizedSubs.forEach((sub, idx) => {
+      const planEntry = dagPlan.subTasks[idx]!;
+      createdSubs.push(
+        this.store.createSessionTask({
+          scopeType: 'work_session',
+          scopeId: session.id,
+          key: sub.key,
+          parentId: target.id,
+          position: idx,
+          ...(sub.stepId?.trim() || target.stepId
+            ? { stepId: sub.stepId?.trim() || target.stepId! }
+            : {}),
+          origin: 'dynamic',
+          taskKind: 'subtask',
+          ...(sub.priority !== undefined
+            ? { priority: sub.priority }
+            : target.priority
+              ? { priority: target.priority }
+              : {}),
+          title: sub.title.trim(),
+          objective: (sub.objective ?? sub.title).trim(),
+          acceptance: (sub.acceptance ?? target.acceptance ?? '').trim(),
+          dependsOn: planEntry.dependsOn,
+          ...(sub.roleId ?? target.roleId ? { roleId: (sub.roleId ?? target.roleId)! } : {}),
+          ...(sub.binding ?? target.binding ? { binding: (sub.binding ?? target.binding)! } : {}),
+          ...(sub.note ? { note: sub.note.trim() } : {}),
+          status: 'pending',
+        }),
+      );
+    });
+
+    const rewiredTasks: SessionTask[] = [];
+    for (const upd of dagPlan.downstreamUpdates) {
+      rewiredTasks.push(
+        this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
+      );
+    }
+
+    return {
+      originalTask: originalUpdated,
+      subTasks: createdSubs,
+      rewiredTasks,
+    };
+  }
+
+  skipTask(
+    sessionRef: string,
+    taskRef: string,
+    reason?: string,
+    options?: { readonly cascade?: boolean },
+  ): { readonly task: SessionTask; readonly cascadedKeys: readonly string[] } {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const task = this.resolveScopedTask('work_session', session.id, taskRef);
+    if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
+    const now = new Date().toISOString();
+    const skipped = this.store.updateSessionTask(task.id, {
+      status: 'skipped',
+      note: reason?.trim() || task.note || 'Skipped dynamically',
+      finishedAt: now,
+    });
+
+    const cascadedKeys: string[] = [];
+    if (options?.cascade && skipped.key) {
+      const all = this.store.listSessionTasks('work_session', session.id);
+      const skippedKeys = new Set<string>([skipped.key.toUpperCase()]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const item of all) {
+          if (
+            !item.key ||
+            skippedKeys.has(item.key.toUpperCase()) ||
+            item.status === 'done' ||
+            item.status === 'skipped'
+          ) {
+            continue;
+          }
+          if (item.dependsOn.some((d) => skippedKeys.has(d.toUpperCase()))) {
+            this.store.updateSessionTask(item.id, {
+              status: 'skipped',
+              note: `Cascaded skip from ${skipped.key}`,
+              finishedAt: now,
+            });
+            skippedKeys.add(item.key.toUpperCase());
+            cascadedKeys.push(item.key);
+            changed = true;
+          }
+        }
+      }
+    } else if (skipped.key && skipped.dependsOn.length > 0) {
+      // Preserve transitive upstream prerequisites when splicing out a skipped middle node
+      const skippedUpper = skipped.key.toUpperCase();
+      const all = this.store.listSessionTasks('work_session', session.id);
+      for (const item of all) {
+        if (item.id === skipped.id || !item.key) continue;
+        const upperDeps = item.dependsOn.map((d) => d.trim().toUpperCase());
+        if (!upperDeps.includes(skippedUpper)) continue;
+        const nextDeps = [
+          ...new Set(
+            upperDeps.flatMap((d) =>
+              d === skippedUpper ? skipped.dependsOn.map((u) => u.trim().toUpperCase()) : [d],
+            ),
+          ),
+        ].filter((d) => d && d !== item.key!.toUpperCase());
+        this.store.updateSessionTask(item.id, { dependsOn: nextDeps });
+      }
+    }
+
+    return { task: skipped, cascadedKeys };
+  }
+
+  proposeDynamicTask(
+    sessionRef: string,
+    input: {
+      readonly title: string;
+      readonly objective?: string;
+      readonly acceptance?: string;
+      readonly rationale?: string;
+      readonly roleId?: SpecialistRoleId;
+      readonly priority?: number;
+      readonly proposedByTaskRef?: string;
+    },
+  ): SessionTask {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const title = input.title.trim();
+    if (!title) throw new Error('Proposed task requires a non-empty title.');
+    const existing = this.store.listSessionTasks('work_session', session.id);
+    const proposer = input.proposedByTaskRef
+      ? this.resolveScopedTask('work_session', session.id, input.proposedByTaskRef)
+      : undefined;
+    const proposerKey = proposer?.key ?? proposer?.id ?? input.proposedByTaskRef;
+
+    if (proposerKey) {
+      const pendingByWorker = existing.filter(
+        (t) =>
+          t.taskKind === 'proposal' &&
+          t.status === 'waiting_approval' &&
+          t.proposedByTaskId === proposerKey,
+      );
+      if (pendingByWorker.length >= MAX_PENDING_PROPOSALS_PER_WORKER) {
+        throw new Error(
+          `Worker '${proposerKey}' reached the limit of ${MAX_PENDING_PROPOSALS_PER_WORKER} pending task proposals. Wait for the WorkSession Sage to review existing proposals.`,
+        );
+      }
+    }
+
+    const stepId = proposer?.stepId ?? getActiveWorkflowStep(session.workflowSteps)?.id;
+    return this.store.createSessionTask({
+      scopeType: 'work_session',
+      scopeId: session.id,
+      ...(proposer ? { parentId: proposer.id } : {}),
+      ...(stepId ? { stepId } : {}),
+      origin: 'worker_proposed',
+      taskKind: 'proposal',
+      ...(input.priority !== undefined ? { priority: input.priority } : {}),
+      ...(proposerKey ? { proposedByTaskId: proposerKey } : {}),
+      title,
+      objective: (input.objective ?? title).trim(),
+      acceptance: (input.acceptance ?? '').trim(),
+      ...(input.roleId ? { roleId: input.roleId } : {}),
+      status: 'waiting_approval',
+      ...(input.rationale?.trim() ? { note: input.rationale.trim() } : {}),
+    });
+  }
+
+  adoptTaskProposal(
+    sessionRef: string,
+    proposalRef: string,
+    decision: {
+      readonly action: 'adopt' | 'reject';
+      readonly key?: string;
+      readonly afterTaskKeys?: readonly string[];
+      readonly beforeTaskKeys?: readonly string[];
+      readonly roleId?: SpecialistRoleId;
+      readonly priority?: number;
+      readonly note?: string;
+    },
+  ): { readonly task: SessionTask; readonly rewiredTasks: readonly SessionTask[] } {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const proposal = this.resolveScopedTask('work_session', session.id, proposalRef);
+    if (!proposal) {
+      throw new Error(`Proposal '${proposalRef}' not found in session '${session.code}'.`);
+    }
+    if (proposal.taskKind !== 'proposal' && proposal.status !== 'waiting_approval') {
+      throw new Error(
+        `Task '${proposalRef}' is not a pending proposal (kind=${proposal.taskKind ?? 'task'}, status=${proposal.status}).`,
+      );
+    }
+
+    if (decision.action === 'reject') {
+      const rejected = this.store.updateSessionTask(proposal.id, {
+        status: 'cancelled',
+        note: decision.note?.trim() || 'Rejected by WorkSession Sage',
+        finishedAt: new Date().toISOString(),
+      });
+      return { task: rejected, rewiredTasks: [] };
+    }
+
+    const existing = this.store.listSessionTasks('work_session', session.id);
+    const key = (decision.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
+    const dagPlan = computeInsertTaskDependencyUpdates({
+      existing: existing.filter((t) => t.id !== proposal.id && t.taskKind !== 'proposal'),
+      newKey: key,
+      ...(decision.afterTaskKeys ? { afterTaskKeys: decision.afterTaskKeys } : {}),
+      ...(decision.beforeTaskKeys ? { beforeTaskKeys: decision.beforeTaskKeys } : {}),
+    });
+
+    const adopted = this.store.updateSessionTask(proposal.id, {
+      key,
+      taskKind: 'task',
+      status: 'pending',
+      dependsOn: dagPlan.dependsOn,
+      ...(decision.roleId !== undefined ? { roleId: decision.roleId } : {}),
+      ...(decision.priority !== undefined ? { priority: decision.priority } : {}),
+      ...(decision.note?.trim() ? { note: decision.note.trim() } : {}),
+    });
+
+    const rewiredTasks: SessionTask[] = [];
+    for (const upd of dagPlan.downstreamUpdates) {
+      rewiredTasks.push(
+        this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
+      );
+    }
+    return { task: adopted, rewiredTasks };
   }
 
   addExecutableTask(sessionRef: string, input: ExecutableSessionTaskInput): SessionTask {
@@ -918,6 +1403,10 @@ export class SessionTaskService {
     }
     lines.push(
       '',
+      '## Dynamic Discovery & Scope Discipline',
+      '- Stay strictly focused on your assigned objective and acceptance criteria.',
+      '- If you uncover out-of-scope bugs, missing prerequisites, or extra callers requiring separate work, call `task_propose` (if available) to propose a follow-up task for the parent WorkSession Sage to review instead of silently expanding scope.',
+      '',
       '## Output Format',
       'End your response with:',
       '## Summary',
@@ -981,6 +1470,7 @@ export class SessionTaskService {
 
     options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
     const brief = this.buildWorkerBrief(session, plan, started, allTasks);
+    const taskMcp = this.defaultTaskMcpBridgeProvider?.(session, started);
 
     try {
       const result = await this.chat.sendMessage({
@@ -992,6 +1482,8 @@ export class SessionTaskService {
         input: brief,
         overrideBinding: resolved.binding,
         disableOutputMode: true,
+        ...(taskMcp?.mcpServers ? { mcpServers: taskMcp.mcpServers } : {}),
+        ...(taskMcp?.extraEnvOverrides ? { extraEnvOverrides: taskMcp.extraEnvOverrides } : {}),
         ...(resolved.binding.permissionMode
           ? { permissionMode: resolved.binding.permissionMode }
           : {}),
@@ -1243,6 +1735,148 @@ export class SessionTaskService {
     }
   }
 
+  /**
+   * Executes a single supervised wave (or explicit single/batch subset) of Layer 3 tasks
+   * and returns structured per-task reports + worker proposals directly to the Layer 2
+   * WorkSession Sage WITHOUT mutating the parent WorkSession status.
+   */
+  async runTaskWave(
+    sessionRef: string,
+    options: {
+      readonly mode: 'next_wave' | 'single' | 'batch';
+      readonly taskRef?: string;
+      readonly taskKeys?: readonly string[];
+      readonly concurrency?: number;
+      readonly permissionMode?: PermissionMode;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly signal?: AbortSignal;
+      readonly callbacks?: TaskRunCallbacks;
+    },
+  ): Promise<TaskWaveResult> {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const effectivePermissionMode = this.workSessions.resolvePermissionMode(
+      session.id,
+      options.permissionMode,
+    );
+    const allTasks = this.store.listSessionTasks('work_session', session.id);
+    const nonProposalKeyed = allTasks.filter(
+      (t) => Boolean(t.key) && t.taskKind !== 'proposal',
+    );
+    if (nonProposalKeyed.length > 0) {
+      const check = validateSessionTaskDag(
+        nonProposalKeyed.map((t) => ({ key: t.key!, dependsOn: t.dependsOn })),
+      );
+      if (!check.valid) {
+        throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
+      }
+    }
+
+    let targets: SessionTask[] = [];
+    const concurrency = Math.max(1, options.concurrency ?? 2);
+
+    if (options.mode === 'single') {
+      if (!options.taskRef) throw new Error('mode="single" requires taskRef.');
+      const found = this.resolveScopedTask('work_session', session.id, options.taskRef);
+      if (!found) throw new Error(`Task '${options.taskRef}' not found in session '${session.code}'.`);
+      if (found.taskKind === 'proposal' && found.status === 'waiting_approval') {
+        throw new Error(
+          `Task '${options.taskRef}' is an unapproved proposal. Call task_adopt_proposal first.`,
+        );
+      }
+      targets = [found];
+    } else if (options.mode === 'batch') {
+      const refs = (options.taskKeys ?? []).map((k) => k.trim()).filter(Boolean);
+      if (refs.length === 0) throw new Error('mode="batch" requires non-empty taskKeys.');
+      for (const ref of refs) {
+        const found = this.resolveScopedTask('work_session', session.id, ref);
+        if (!found) throw new Error(`Task '${ref}' not found in session '${session.code}'.`);
+        if (found.taskKind === 'proposal' && found.status === 'waiting_approval') {
+          throw new Error(`Task '${ref}' is an unapproved proposal. Adopt it first.`);
+        }
+        targets.push(found);
+      }
+    } else {
+      const runnable = getRunnableSessionTasks(nonProposalKeyed).filter(
+        (t) => !isSessionTaskBlockedByFailure(t, nonProposalKeyed),
+      );
+      targets = runnable.slice(0, concurrency);
+    }
+
+    const executed: TaskWaveTaskReport[] = [];
+    const failedKeys: string[] = [];
+
+    if (targets.length > 0) {
+      // Execute in chunks of `concurrency`
+      for (let i = 0; i < targets.length; i += concurrency) {
+        const chunk = targets.slice(i, i + concurrency);
+        const chunkStartedAt = Date.now();
+        const settled = await Promise.allSettled(
+          chunk.map((t) =>
+            this.runTask(session.id, t.key ?? t.id, {
+              permissionMode: effectivePermissionMode,
+              ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+              ...(options.signal ? { signal: options.signal } : {}),
+              ...(options.callbacks ? { callbacks: options.callbacks } : {}),
+            }),
+          ),
+        );
+        settled.forEach((res, idx) => {
+          const orig = chunk[idx]!;
+          const fresh = this.store.getSessionTaskById(orig.id) ?? orig;
+          const durationMs =
+            fresh.startedAt && fresh.finishedAt
+              ? Math.max(0, Date.parse(fresh.finishedAt) - Date.parse(fresh.startedAt))
+              : Date.now() - chunkStartedAt;
+          if (res.status === 'rejected' && !isAbortError(res.reason, options.signal)) {
+            failedKeys.push(fresh.key ?? fresh.id);
+          }
+          executed.push({
+            id: fresh.id,
+            ...(fresh.key ? { key: fresh.key } : {}),
+            title: fresh.title,
+            status: fresh.status,
+            ...(fresh.stepId ? { stepId: fresh.stepId } : {}),
+            ...(fresh.origin ? { origin: fresh.origin } : {}),
+            ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
+            ...(fresh.summary ? { summary: fresh.summary } : {}),
+            artifacts: fresh.artifacts,
+            ...(fresh.error ? { error: fresh.error } : {}),
+            durationMs,
+          });
+        });
+      }
+    }
+
+    const latestAll = this.store.listSessionTasks('work_session', session.id);
+    const latestKeyed = latestAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+    const nextRunnableKeys = getRunnableSessionTasks(latestKeyed)
+      .filter((t) => !isSessionTaskBlockedByFailure(t, latestKeyed))
+      .map((t) => t.key!);
+    const pendingProposals: TaskWaveProposalSummary[] = latestAll
+      .filter((t) => t.taskKind === 'proposal' && t.status === 'waiting_approval')
+      .map((p) => ({
+        id: p.id,
+        title: p.title,
+        objective: p.objective,
+        ...(p.stepId ? { stepId: p.stepId } : {}),
+        ...(p.proposedByTaskId ? { proposedByTaskId: p.proposedByTaskId } : {}),
+        ...(p.note ? { note: p.note } : {}),
+      }));
+    const remainingCount = latestKeyed.filter(
+      (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
+    ).length;
+
+    return {
+      mode: options.mode,
+      executed,
+      failedKeys,
+      pendingProposals,
+      nextRunnableKeys,
+      remainingCount,
+      allDone: latestKeyed.length > 0 && remainingCount === 0 && pendingProposals.length === 0,
+    };
+  }
+
   async runSessionTasks(
     sessionRef: string,
     options: RunSessionTasksOptions = {},
@@ -1278,7 +1912,9 @@ export class SessionTaskService {
 
       const allTasks = this.store.listSessionTasks('work_session', currentSession.id);
       const executableTasks = allTasks.filter(
-        (t) => Boolean(t.key || t.objective.trim() || t.roleId || t.binding),
+        (t) =>
+          t.taskKind !== 'proposal' &&
+          Boolean(t.key || t.objective.trim() || t.roleId || t.binding),
       );
       if (executableTasks.length === 0) {
         return this.runDirectSession(currentSession, effectiveOptions);
@@ -1328,7 +1964,7 @@ export class SessionTaskService {
 
         const current = this.store
           .listSessionTasks('work_session', currentSession.id)
-          .filter((t) => Boolean(t.key));
+          .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
         const runnable = getRunnableSessionTasks(current).filter(
           (t) => !isSessionTaskBlockedByFailure(t, current),
         );
@@ -1365,7 +2001,7 @@ export class SessionTaskService {
 
       const finalTasks = this.store
         .listSessionTasks('work_session', currentSession.id)
-        .filter((t) => Boolean(t.key));
+        .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
       const allDone = finalTasks.every((t) => t.status === 'done' || t.status === 'skipped');
       const anyFailed = finalTasks.some((t) => t.status === 'failed');
       const doneCount = finalTasks.filter(
@@ -1522,6 +2158,7 @@ export class SessionTaskService {
     const found = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!found) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
     const task = this.ensureWorkerSession(session, found);
+    const taskMcp = this.defaultTaskMcpBridgeProvider?.(session, task);
     const res = await this.chat.sendMessage({
       sessionId: task.workerSessionId!,
       workSessionId: session.id,
@@ -1530,6 +2167,8 @@ export class SessionTaskService {
       agentMode: 'task_worker',
       input,
       ...(task.binding ? { overrideBinding: task.binding } : {}),
+      ...(taskMcp?.mcpServers ? { mcpServers: taskMcp.mcpServers } : {}),
+      ...(taskMcp?.extraEnvOverrides ? { extraEnvOverrides: taskMcp.extraEnvOverrides } : {}),
       ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
       ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),

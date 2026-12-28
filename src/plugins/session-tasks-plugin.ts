@@ -1,5 +1,7 @@
 import {
   isSpecialistRoleId,
+  normalizeSessionTaskKind,
+  normalizeSessionTaskOrigin,
   normalizeSessionTaskStatus,
   parseBindingSpec,
   parseRoleAssignReference,
@@ -10,6 +12,7 @@ import {
 import {
   formatSessionTaskTreeLines,
   type SessionTaskService,
+  type SplitDynamicSubTaskInput,
 } from '../app/session-task-service.js';
 import type { WorkSessionService } from '../app/work-session-service.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
@@ -47,9 +50,19 @@ function parseTreeNodes(raw: unknown): SessionTaskTreeInput[] {
     if (!title) throw new Error('Each task node requires a non-empty "title".');
     const roleRaw = typeof rec['roleId'] === 'string' ? rec['roleId'].trim().toLowerCase() : '';
     const roleId: SpecialistRoleId | undefined = isSpecialistRoleId(roleRaw) ? roleRaw : undefined;
+    const origin = normalizeSessionTaskOrigin(rec['origin']);
+    const taskKind = normalizeSessionTaskKind(rec['taskKind']);
     return {
       ...(typeof rec['id'] === 'string' && rec['id'].trim() ? { id: rec['id'].trim() } : {}),
       ...(typeof rec['key'] === 'string' && rec['key'].trim() ? { key: rec['key'].trim() } : {}),
+      ...(typeof rec['stepId'] === 'string' && rec['stepId'].trim()
+        ? { stepId: rec['stepId'].trim() }
+        : {}),
+      ...(origin ? { origin } : {}),
+      ...(taskKind ? { taskKind } : {}),
+      ...(typeof rec['priority'] === 'number' && Number.isFinite(rec['priority'])
+        ? { priority: Math.floor(rec['priority']) }
+        : {}),
       title,
       ...(typeof rec['objective'] === 'string' && rec['objective'].trim()
         ? { objective: rec['objective'].trim() }
@@ -96,10 +109,19 @@ export function createSessionTasksPlugin(
           '- Use `task_list`, `task_upsert`, `task_set_tree`, `task_complete`, `task_remove` to view or record lightweight progress items. Worker execution (`task_run`) runs inside a WorkSession, never inside Main.',
         ].join('\n');
       }
+      if (ctx.mode === 'task_worker') {
+        return [
+          '## Layer 3 Task Worker Protocol',
+          '- You are an isolated **Task Worker** executing one scoped task under a Layer 2 WorkSession Sage.',
+          '- Use `task_list` to inspect sibling context. Do NOT rewrite the session DAG or expand scope silently.',
+          '- If you uncover out-of-scope defects, missing prerequisites, or extra work needed, call `task_propose` so the parent WorkSession Sage can review and decide whether to adopt it into the DAG.',
+        ].join('\n');
+      }
       return [
-        '## Session Tasks & Progressive Worker Delegation',
-        '- Start lightweight: use `task_set_tree` / `task_upsert` / `task_complete` to keep multi-step progress visible in the UI.',
-        '- Upgrade on demand: assign a specialist role or model via `task_assign_worker` (or supply `key`/`objective`/`dependsOn`), then run parallel/DAG workers via `task_run` or recover failures via `task_retry`.',
+        '## Session Tasks & Dynamic Supervision (Layer 2 Sage → Layer 3 Workers)',
+        '- **Simple tasks**: complete directly in-session without forced task splitting.',
+        '- **Medium/complex tasks**: organize progress with `task_set_tree` / `task_upsert` (supports `stepId`, `priority`, `dependsOn`), assign specialist roles via `task_assign_worker`, and supervise execution wave-by-wave via `task_run({ mode: "next_wave" })` so you receive structured summaries, artifacts, and worker proposals after each wave.',
+        '- **Dynamic DAG adaptation**: dynamically splice follow-up/remediation tasks via `task_insert(afterTaskKeys/beforeTaskKeys)`, break down complex pending tasks via `task_split` (preserving completed tasks), prune unneeded tasks via `task_skip`, guide specific workers via `task_message`, and review worker discoveries via `task_adopt_proposal`.',
       ].join('\n');
     },
 
@@ -201,6 +223,16 @@ export function createSessionTasksPlugin(
               key: { type: 'string', description: 'Optional short DAG key like T1, T2' },
               parentId: { type: ['string', 'null'] },
               position: { type: 'number' },
+              stepId: { type: ['string', 'null'], description: 'Optional preset workflow step ID' },
+              origin: {
+                type: 'string',
+                enum: ['preset', 'planned', 'dynamic', 'worker_proposed'],
+              },
+              taskKind: {
+                type: 'string',
+                enum: ['task', 'subtask', 'remediation', 'verification', 'proposal'],
+              },
+              priority: { type: 'number', description: 'Higher priority runs first in a wave' },
               title: { type: 'string' },
               objective: { type: 'string' },
               acceptance: { type: 'string' },
@@ -237,6 +269,8 @@ export function createSessionTasksPlugin(
                   : roleRaw && isSpecialistRoleId(roleRaw)
                     ? roleRaw
                     : undefined;
+              const origin = normalizeSessionTaskOrigin(args['origin']);
+              const taskKind = normalizeSessionTaskKind(args['taskKind']);
               const item = sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
                 ...(typeof args['id'] === 'string' ? { id: args['id'] } : {}),
                 ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
@@ -244,6 +278,14 @@ export function createSessionTasksPlugin(
                   ? { parentId: args['parentId'] as string | null }
                   : {}),
                 ...(typeof args['position'] === 'number' ? { position: args['position'] } : {}),
+                ...(args['stepId'] === null || typeof args['stepId'] === 'string'
+                  ? { stepId: args['stepId'] as string | null }
+                  : {}),
+                ...(origin ? { origin } : {}),
+                ...(taskKind ? { taskKind } : {}),
+                ...(typeof args['priority'] === 'number' && Number.isFinite(args['priority'])
+                  ? { priority: Math.floor(args['priority']) }
+                  : {}),
                 ...(typeof args['title'] === 'string' ? { title: args['title'] } : {}),
                 ...(typeof args['objective'] === 'string' ? { objective: args['objective'] } : {}),
                 ...(typeof args['acceptance'] === 'string'
@@ -388,19 +430,402 @@ export function createSessionTasksPlugin(
         },
       ];
 
+      if (ctx.mode === 'task_worker') {
+        tools.push({
+          pluginId: 'session-tasks',
+          tier: 'tracking',
+          name: 'task_propose',
+          description:
+            'Propose a dynamic follow-up, prerequisite, or remediation task to the parent WorkSession Sage for review and DAG adoption.',
+          parameters: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Short imperative title for the proposed task' },
+              objective: { type: 'string', description: 'Concrete execution objective' },
+              acceptance: { type: 'string', description: 'Checkable acceptance criteria' },
+              rationale: {
+                type: 'string',
+                description: 'Why this newly discovered work is needed',
+              },
+              roleId: {
+                type: 'string',
+                enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+              },
+              priority: { type: 'number' },
+            },
+            required: ['title'],
+          },
+          execute(args) {
+            try {
+              const scope = resolveScope(ctx, workSessions, args);
+              if (scope.scopeType !== 'work_session') {
+                return { content: 'task_propose requires a WorkSession scope.', isError: true };
+              }
+              const roleRaw =
+                typeof args['roleId'] === 'string' ? args['roleId'].trim().toLowerCase() : '';
+              const roleId: SpecialistRoleId | undefined = isSpecialistRoleId(roleRaw)
+                ? roleRaw
+                : undefined;
+              const proposal = sessionTasks.proposeDynamicTask(scope.scopeId, {
+                title: String(args['title'] ?? ''),
+                ...(typeof args['objective'] === 'string' ? { objective: args['objective'] } : {}),
+                ...(typeof args['acceptance'] === 'string'
+                  ? { acceptance: args['acceptance'] }
+                  : {}),
+                ...(typeof args['rationale'] === 'string' ? { rationale: args['rationale'] } : {}),
+                ...(roleId ? { roleId } : {}),
+                ...(typeof args['priority'] === 'number' && Number.isFinite(args['priority'])
+                  ? { priority: Math.floor(args['priority']) }
+                  : {}),
+                ...(ctx.taskKey ? { proposedByTaskRef: ctx.taskKey } : {}),
+              });
+              notify(scope.scopeType, scope.scopeId);
+              return { content: JSON.stringify(proposal, null, 2), isError: false };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        });
+      }
+
       if (ctx.mode === 'work_session') {
         tools.push(
+          {
+            pluginId: 'session-tasks',
+            tier: 'tracking',
+            name: 'task_insert',
+            description:
+              'Dynamically insert a new task into the WorkSession DAG, automatically rewiring dependencies between afterTaskKeys and beforeTaskKeys without disturbing completed tasks.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                key: { type: 'string', description: 'Optional explicit DAG key (auto-allocated if omitted)' },
+                title: { type: 'string' },
+                objective: { type: 'string' },
+                acceptance: { type: 'string' },
+                afterTaskKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Upstream task keys this new task depends on',
+                },
+                beforeTaskKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Downstream task keys that should now wait on this new task',
+                },
+                stepId: { type: 'string' },
+                taskKind: {
+                  type: 'string',
+                  enum: ['task', 'subtask', 'remediation', 'verification'],
+                },
+                priority: { type: 'number' },
+                roleId: {
+                  type: 'string',
+                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+                },
+                note: { type: 'string' },
+              },
+              required: ['title'],
+            },
+            execute(args) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return { content: 'task_insert requires a WorkSession scope.', isError: true };
+                }
+                const roleRaw =
+                  typeof args['roleId'] === 'string' ? args['roleId'].trim().toLowerCase() : '';
+                const roleId: SpecialistRoleId | undefined = isSpecialistRoleId(roleRaw)
+                  ? roleRaw
+                  : undefined;
+                const taskKind = normalizeSessionTaskKind(args['taskKind']);
+                const res = sessionTasks.insertDynamicTask(scope.scopeId, {
+                  ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
+                  title: String(args['title'] ?? ''),
+                  ...(typeof args['objective'] === 'string'
+                    ? { objective: args['objective'] }
+                    : {}),
+                  ...(typeof args['acceptance'] === 'string'
+                    ? { acceptance: args['acceptance'] }
+                    : {}),
+                  ...(Array.isArray(args['afterTaskKeys'])
+                    ? {
+                        afterTaskKeys: args['afterTaskKeys'].filter(
+                          (k): k is string => typeof k === 'string',
+                        ),
+                      }
+                    : {}),
+                  ...(Array.isArray(args['beforeTaskKeys'])
+                    ? {
+                        beforeTaskKeys: args['beforeTaskKeys'].filter(
+                          (k): k is string => typeof k === 'string',
+                        ),
+                      }
+                    : {}),
+                  ...(typeof args['stepId'] === 'string' ? { stepId: args['stepId'] } : {}),
+                  ...(taskKind && taskKind !== 'proposal' ? { taskKind } : {}),
+                  ...(typeof args['priority'] === 'number' && Number.isFinite(args['priority'])
+                    ? { priority: Math.floor(args['priority']) }
+                    : {}),
+                  ...(roleId ? { roleId } : {}),
+                  ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
+                });
+                notify(scope.scopeType, scope.scopeId);
+                return { content: JSON.stringify(res, null, 2), isError: false };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+          {
+            pluginId: 'session-tasks',
+            tier: 'tracking',
+            name: 'task_split',
+            description:
+              'Dynamically split one unfinished keyed task into 2+ sub-tasks (chained or parallel), automatically rewiring downstream dependencies while preserving all completed tasks.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                taskRef: { type: 'string', description: 'Target unfinished task key or id to split' },
+                chain: {
+                  type: 'boolean',
+                  description: 'Chain sub-tasks sequentially by default (false for parallel)',
+                },
+                subTasks: {
+                  type: 'array',
+                  description:
+                    'Array of 2+ { key?, title, objective?, acceptance?, dependsOn?, roleId?, priority?, note? }',
+                },
+              },
+              required: ['taskRef', 'subTasks'],
+            },
+            execute(args) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return { content: 'task_split requires a WorkSession scope.', isError: true };
+                }
+                const taskRef = String(args['taskRef'] ?? '').trim();
+                if (!taskRef) return { content: 'Missing taskRef.', isError: true };
+                if (!Array.isArray(args['subTasks'])) {
+                  return { content: 'subTasks must be an array of at least 2 tasks.', isError: true };
+                }
+                const subTasks: SplitDynamicSubTaskInput[] = args['subTasks'].map((entry) => {
+                  const rec = (entry ?? {}) as Record<string, unknown>;
+                  const roleRaw =
+                    typeof rec['roleId'] === 'string' ? rec['roleId'].trim().toLowerCase() : '';
+                  const roleId = isSpecialistRoleId(roleRaw) ? roleRaw : undefined;
+                  return {
+                    ...(typeof rec['key'] === 'string' ? { key: rec['key'] } : {}),
+                    title: String(rec['title'] ?? ''),
+                    ...(typeof rec['objective'] === 'string' ? { objective: rec['objective'] } : {}),
+                    ...(typeof rec['acceptance'] === 'string'
+                      ? { acceptance: rec['acceptance'] }
+                      : {}),
+                    ...(Array.isArray(rec['dependsOn'])
+                      ? {
+                          dependsOn: rec['dependsOn'].filter(
+                            (d): d is string => typeof d === 'string',
+                          ),
+                        }
+                      : {}),
+                    ...(roleId ? { roleId } : {}),
+                    ...(typeof rec['priority'] === 'number' && Number.isFinite(rec['priority'])
+                      ? { priority: Math.floor(rec['priority']) }
+                      : {}),
+                    ...(typeof rec['note'] === 'string' ? { note: rec['note'] } : {}),
+                  };
+                });
+                const res = sessionTasks.splitDynamicTask(scope.scopeId, taskRef, subTasks, {
+                  ...(typeof args['chain'] === 'boolean' ? { chain: args['chain'] } : {}),
+                });
+                notify(scope.scopeType, scope.scopeId);
+                return { content: JSON.stringify(res, null, 2), isError: false };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+          {
+            pluginId: 'session-tasks',
+            tier: 'tracking',
+            name: 'task_skip',
+            description:
+              'Dynamically skip an unneeded task (unblocking downstream dependents by default, or cascading skip when cascade=true).',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                taskRef: { type: 'string' },
+                reason: { type: 'string' },
+                cascade: { type: 'boolean' },
+              },
+              required: ['taskRef'],
+            },
+            execute(args) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return { content: 'task_skip requires a WorkSession scope.', isError: true };
+                }
+                const taskRef = String(args['taskRef'] ?? '').trim();
+                if (!taskRef) return { content: 'Missing taskRef.', isError: true };
+                const res = sessionTasks.skipTask(
+                  scope.scopeId,
+                  taskRef,
+                  typeof args['reason'] === 'string' ? args['reason'] : undefined,
+                  { ...(typeof args['cascade'] === 'boolean' ? { cascade: args['cascade'] } : {}) },
+                );
+                notify(scope.scopeType, scope.scopeId);
+                return { content: JSON.stringify(res, null, 2), isError: false };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+          {
+            pluginId: 'session-tasks',
+            tier: 'orchestrator_plan',
+            name: 'task_adopt_proposal',
+            description:
+              'Review a task worker’s proposed task (task_propose): adopt it into the active DAG (with optional key/dependencies/role) or reject it.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                proposalRef: { type: 'string', description: 'Proposal task id' },
+                action: { type: 'string', enum: ['adopt', 'reject'] },
+                key: { type: 'string' },
+                afterTaskKeys: { type: 'array', items: { type: 'string' } },
+                beforeTaskKeys: { type: 'array', items: { type: 'string' } },
+                roleId: {
+                  type: 'string',
+                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+                },
+                priority: { type: 'number' },
+                note: { type: 'string' },
+              },
+              required: ['proposalRef', 'action'],
+            },
+            execute(args) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return {
+                    content: 'task_adopt_proposal requires a WorkSession scope.',
+                    isError: true,
+                  };
+                }
+                const proposalRef = String(args['proposalRef'] ?? '').trim();
+                const action = args['action'] === 'reject' ? 'reject' : 'adopt';
+                if (!proposalRef) return { content: 'Missing proposalRef.', isError: true };
+                const roleRaw =
+                  typeof args['roleId'] === 'string' ? args['roleId'].trim().toLowerCase() : '';
+                const roleId = isSpecialistRoleId(roleRaw) ? roleRaw : undefined;
+                const res = sessionTasks.adoptTaskProposal(scope.scopeId, proposalRef, {
+                  action,
+                  ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
+                  ...(Array.isArray(args['afterTaskKeys'])
+                    ? {
+                        afterTaskKeys: args['afterTaskKeys'].filter(
+                          (k): k is string => typeof k === 'string',
+                        ),
+                      }
+                    : {}),
+                  ...(Array.isArray(args['beforeTaskKeys'])
+                    ? {
+                        beforeTaskKeys: args['beforeTaskKeys'].filter(
+                          (k): k is string => typeof k === 'string',
+                        ),
+                      }
+                    : {}),
+                  ...(roleId ? { roleId } : {}),
+                  ...(typeof args['priority'] === 'number' && Number.isFinite(args['priority'])
+                    ? { priority: Math.floor(args['priority']) }
+                    : {}),
+                  ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
+                });
+                notify(scope.scopeType, scope.scopeId);
+                return { content: JSON.stringify(res, null, 2), isError: false };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+          {
+            pluginId: 'session-tasks',
+            tier: 'side_effect',
+            name: 'task_message',
+            description:
+              'Send a focused follow-up instruction or correction directly to a specific task worker session without resetting or re-running the whole DAG.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                taskRef: { type: 'string', description: 'Task key or id' },
+                message: { type: 'string', description: 'Guidance or correction for the worker' },
+              },
+              required: ['taskRef', 'message'],
+            },
+            async execute(args, execCtx) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return { content: 'task_message requires a WorkSession scope.', isError: true };
+                }
+                const taskRef = String(args['taskRef'] ?? '').trim();
+                const message = String(args['message'] ?? '').trim();
+                if (!taskRef || !message) {
+                  return { content: 'taskRef and message are required.', isError: true };
+                }
+                const res = await sessionTasks.chatWithTaskWorker(scope.scopeId, taskRef, message, {
+                  permissionMode: ctx.permissionMode,
+                  signal: execCtx.signal,
+                  ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
+                });
+                notify(scope.scopeType, scope.scopeId);
+                return {
+                  content: JSON.stringify(
+                    {
+                      taskKey: res.task.key ?? res.task.id,
+                      status: res.task.status,
+                      reply: res.reply.content,
+                      warnings: res.warnings,
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
           {
             pluginId: 'session-tasks',
             tier: 'side_effect',
             name: 'task_run',
             description:
-              'Execute a specific task worker (by taskRef) or run all executable tasks in DAG order for this WorkSession.',
+              'Execute task worker(s). Prefer mode="next_wave" for WorkSession Sage wave-by-wave supervision (returns structured per-task summaries, artifacts, errors, and worker proposals without mutating session status), or pass taskRef / taskKeys / mode="all".',
             parameters: {
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
+                mode: {
+                  type: 'string',
+                  enum: ['next_wave', 'all', 'single', 'batch'],
+                  description:
+                    '"next_wave" runs one ready wave and returns full results to the WorkSession Sage; "single" runs taskRef; "batch" runs taskKeys; "all" runs full DAG to completion',
+                },
                 taskRef: { type: 'string', description: 'Optional single task key/id to run' },
+                taskKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Optional list of task keys/ids to run in parallel (mode="batch")',
+                },
                 concurrency: { type: 'number', description: 'Parallel worker concurrency (default 2)' },
               },
             },
@@ -414,7 +839,40 @@ export function createSessionTasksPlugin(
                   typeof args['taskRef'] === 'string' && args['taskRef'].trim()
                     ? args['taskRef'].trim()
                     : undefined;
-                if (taskRef) {
+                const taskKeys = Array.isArray(args['taskKeys'])
+                  ? args['taskKeys'].filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+                  : undefined;
+                const rawMode =
+                  typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : undefined;
+                const concurrency =
+                  typeof args['concurrency'] === 'number' ? args['concurrency'] : 2;
+
+                if (rawMode === 'next_wave' || rawMode === 'batch' || (taskKeys && taskKeys.length > 0)) {
+                  const effectiveMode =
+                    rawMode === 'batch' || (taskKeys && taskKeys.length > 0)
+                      ? 'batch'
+                      : 'next_wave';
+                  const wave = await sessionTasks.runTaskWave(scope.scopeId, {
+                    mode: effectiveMode,
+                    ...(taskKeys ? { taskKeys } : {}),
+                    concurrency,
+                    permissionMode: ctx.permissionMode,
+                    signal: execCtx.signal,
+                    ...(ctx.onAskPermission
+                      ? { callbacks: { onAskPermission: ctx.onAskPermission } }
+                      : {}),
+                  });
+                  notify(scope.scopeType, scope.scopeId);
+                  return {
+                    content: JSON.stringify(wave, null, 2),
+                    isError: wave.failedKeys.length > 0,
+                  };
+                }
+
+                if (taskRef || rawMode === 'single') {
+                  if (!taskRef) {
+                    return { content: 'mode="single" requires taskRef.', isError: true };
+                  }
                   const res = await sessionTasks.runTask(scope.scopeId, taskRef, {
                     permissionMode: ctx.permissionMode,
                     signal: execCtx.signal,
@@ -425,9 +883,9 @@ export function createSessionTasksPlugin(
                   notify(scope.scopeType, scope.scopeId);
                   return { content: JSON.stringify(res.task, null, 2), isError: false };
                 }
+
                 const res = await sessionTasks.runSessionTasks(scope.scopeId, {
-                  concurrency:
-                    typeof args['concurrency'] === 'number' ? args['concurrency'] : 2,
+                  concurrency,
                   permissionMode: ctx.permissionMode,
                   enterWaiting: true,
                   ...(ctx.leaseToken ? { leaseToken: ctx.leaseToken } : {}),
@@ -435,12 +893,34 @@ export function createSessionTasksPlugin(
                   ...(ctx.onAskPermission ? { onAskPermission: ctx.onAskPermission } : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
+                const executed = res.tasks
+                  .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal')
+                  .map((t) => ({
+                    id: t.id,
+                    key: t.key,
+                    title: t.title,
+                    status: t.status,
+                    ...(t.summary ? { summary: t.summary } : {}),
+                    artifacts: t.artifacts,
+                    ...(t.error ? { error: t.error } : {}),
+                  }));
+                const pendingProposals = res.tasks
+                  .filter((t) => t.taskKind === 'proposal' && t.status === 'waiting_approval')
+                  .map((p) => ({
+                    id: p.id,
+                    title: p.title,
+                    objective: p.objective,
+                    ...(p.proposedByTaskId ? { proposedByTaskId: p.proposedByTaskId } : {}),
+                    ...(p.note ? { note: p.note } : {}),
+                  }));
                 return {
                   content: JSON.stringify(
                     {
                       sessionStatus: res.session.status,
                       failedKeys: res.failedKeys,
                       taskCount: res.tasks.length,
+                      ...(executed.length > 0 ? { executed } : {}),
+                      ...(pendingProposals.length > 0 ? { pendingProposals } : {}),
                       ...(res.directReply ? { directReply: res.directReply } : {}),
                       ...(res.directSummary ? { directSummary: res.directSummary } : {}),
                       ...(res.directArtifacts ? { directArtifacts: res.directArtifacts } : {}),
