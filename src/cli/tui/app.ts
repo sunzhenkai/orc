@@ -60,6 +60,7 @@ import {
 } from '../../app/review-service.js';
 import type {
   SessionMcpBridgePayload,
+  WorkSessionLiveView,
   WorkSessionRunnerEvent,
 } from '../../app/work-session-runner.js';
 import type { WorkSessionServiceEvent } from '../../app/work-session-service.js';
@@ -191,6 +192,7 @@ import {
   wrapOrcPromptForTurn,
 } from '../../domain/orc-command.js';
 import { formatOrcConfigSummary } from '../../plugins/orc-control-plugin.js';
+import { normalizePluginToolName } from '../../plugins/registry.js';
 import type {
   AgentMode,
   LiveOrcStateSnapshot,
@@ -281,6 +283,76 @@ import {
   sanitizeInlineText,
   type TrackMode,
 } from './theme.js';
+
+const GENERIC_MCP_WRAPPER_TOOLS = new Set(['call_mcp_tool', 'mcp_call', 'use_mcp_tool']);
+
+function asPlainRecordOrJson(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function extractSidebarRoleFromToolCall(
+  toolName: string,
+  input: unknown,
+): { readonly roleId: string; readonly label: string } | undefined {
+  const rawName = toolName.trim();
+  if (!rawName) return undefined;
+  let effectiveName = rawName;
+  let rec = asPlainRecordOrJson(input);
+
+  if (GENERIC_MCP_WRAPPER_TOOLS.has(rawName.toLowerCase())) {
+    if (!rec) return undefined;
+    const serverRaw =
+      rec['ServerName'] ?? rec['serverName'] ?? rec['server_name'] ?? rec['server'];
+    if (
+      typeof serverRaw === 'string' &&
+      serverRaw.trim().length > 0 &&
+      serverRaw.trim().toLowerCase() !== 'orc'
+    ) {
+      return undefined;
+    }
+    const innerRaw = rec['ToolName'] ?? rec['toolName'] ?? rec['tool_name'];
+    if (typeof innerRaw !== 'string' || !innerRaw.trim()) return undefined;
+    effectiveName = innerRaw.trim();
+    rec =
+      asPlainRecordOrJson(rec['Arguments']) ??
+      asPlainRecordOrJson(rec['arguments']) ??
+      asPlainRecordOrJson(rec['args']);
+  }
+
+  const normalized = normalizePluginToolName(effectiveName);
+  if (normalized === 'orch_consult_role' || normalized === 'orch_delegate_role') {
+    const raw = typeof rec?.['roleId'] === 'string' ? rec['roleId'].trim().toLowerCase() : '';
+    if (raw) return { roleId: raw, label: `@${raw}` };
+  } else if (normalized === 'orch_run_council') {
+    const preset = typeof rec?.['preset'] === 'string' ? rec['preset'].trim() : '';
+    return {
+      roleId: 'council',
+      label: preset && preset !== 'default' ? `@council:${preset}` : '@council',
+    };
+  } else if (normalized === 'orch_run_review') {
+    const agentSpec = typeof rec?.['agentSpec'] === 'string' ? rec['agentSpec'] : '';
+    const parsedRole = agentSpec ? parseRoleAssignReference(agentSpec) : undefined;
+    const roleId = parsedRole ?? 'reviewer';
+    return { roleId, label: `@${roleId}` };
+  }
+  return undefined;
+}
 
 export function resolveOrcBinPath(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1948,7 +2020,9 @@ export class OrcTuiController {
     }
 
     const liveBySessionId = new Map<string, SessionSidebarLiveMeta>();
+    const runningViewByWsId = new Map<string, WorkSessionLiveView>();
     for (const view of this.app.workSessionRunner.listRunningViews()) {
+      runningViewByWsId.set(view.workSessionId, view);
       const stuckReason = view.suspectedStuck
         ? (view.healthAssessment?.reason ?? view.lastLiveness?.message ?? view.stream.livenessNote)
         : undefined;
@@ -1966,7 +2040,9 @@ export class OrcTuiController {
       });
     }
 
+    let fgRunningWsId: string | undefined;
     if (this.busy && this.activeWorkSession && !liveBySessionId.has(this.activeWorkSession.id)) {
+      fgRunningWsId = this.activeWorkSession.id;
       const fgWaitingApproval =
         pendingApprovalSessionIds.has(this.activeWorkSession.id) ||
         (this.activeApprovalEntry !== undefined && !this.activeApprovalEntry.workSessionId) ||
@@ -2004,7 +2080,8 @@ export class OrcTuiController {
     // (1) running specialist/council delegations (SQL-filtered by status='running', zero N+1)
     // (2) active code reviews (in-memory ReviewService tracker)
     // (3) running/waiting Layer 3 SessionTask workers with roleId
-    // (4) in-flight orch_* role tool calls in live stream (zero-latency fallback)
+    // (4) in-flight orch_* role tool calls in live stream (zero-latency fallback, incl. call_mcp_tool)
+    // (5) Layer 2 primary WorkSession role (@sage / @orchestrator) when actively running without a sub-role
     const activeRolesByWs = new Map<string, SidebarActiveRoleEntry[]>();
     const appendRoleEntry = (wsId: string, entry: SidebarActiveRoleEntry): void => {
       const list = activeRolesByWs.get(wsId) ?? [];
@@ -2068,33 +2145,6 @@ export class OrcTuiController {
     }
 
     // Zero-latency fallback from live stream tool calls (covers brief window before DB/review entry)
-    const extractRoleFromTool = (
-      toolName: string,
-      input: unknown,
-    ): { readonly roleId: string; readonly label: string } | undefined => {
-      const normalized = toolName.replace(/^mcp__[^_]+__/u, '');
-      const rec =
-        input && typeof input === 'object' && !Array.isArray(input)
-          ? (input as Record<string, unknown>)
-          : undefined;
-      if (normalized === 'orch_consult_role' || normalized === 'orch_delegate_role') {
-        const raw = typeof rec?.['roleId'] === 'string' ? rec['roleId'].trim().toLowerCase() : '';
-        if (raw) return { roleId: raw, label: `@${raw}` };
-      } else if (normalized === 'orch_run_council') {
-        const preset = typeof rec?.['preset'] === 'string' ? rec['preset'].trim() : '';
-        return {
-          roleId: 'council',
-          label: preset && preset !== 'default' ? `@council:${preset}` : '@council',
-        };
-      } else if (normalized === 'orch_run_review') {
-        const agentSpec = typeof rec?.['agentSpec'] === 'string' ? rec['agentSpec'] : '';
-        const parsedRole = agentSpec ? parseRoleAssignReference(agentSpec) : undefined;
-        const roleId = parsedRole ?? 'reviewer';
-        return { roleId, label: `@${roleId}` };
-      }
-      return undefined;
-    };
-
     const appendToolFallbackRoles = (
       wsId: string,
       tools: readonly {
@@ -2104,11 +2154,11 @@ export class OrcTuiController {
         readonly startedAt: number;
       }[],
     ): void => {
-      const existingEntries = activeRolesByWs.get(wsId) ?? [];
       for (const tool of tools) {
         if (tool.status !== 'running') continue;
-        const inferred = extractRoleFromTool(tool.name, tool.input);
+        const inferred = extractSidebarRoleFromToolCall(tool.name, tool.input);
         if (!inferred) continue;
+        const existingEntries = activeRolesByWs.get(wsId) ?? [];
         if (
           existingEntries.some(
             (e) =>
@@ -2127,7 +2177,7 @@ export class OrcTuiController {
       }
     };
 
-    for (const view of this.app.workSessionRunner.listRunningViews()) {
+    for (const view of runningViewByWsId.values()) {
       appendToolFallbackRoles(view.workSessionId, view.stream.tools);
     }
     if (this.busy && this.activeWorkSession) {
@@ -2140,6 +2190,47 @@ export class OrcTuiController {
       if (fgStreamingItem) {
         appendToolFallbackRoles(this.activeWorkSession.id, fgStreamingItem.tools);
       }
+    }
+
+    // Layer 2 primary WorkSession role fallback when actively running without an active Layer 3 sub-role
+    const sessionById = new Map<string, WorkSession>();
+    for (const row of effectiveRows) {
+      sessionById.set(row.session.id, row.session);
+    }
+    if (this.activeWorkSession && !sessionById.has(this.activeWorkSession.id)) {
+      sessionById.set(this.activeWorkSession.id, this.activeWorkSession);
+    }
+    const appendPrimarySessionRoleFallback = (wsId: string, rawAgentLabel?: string): void => {
+      if ((activeRolesByWs.get(wsId)?.length ?? 0) > 0) return;
+      const ws = sessionById.get(wsId);
+      const roleId = ws?.policy.style === 'orchestrator' ? 'orchestrator' : 'sage';
+      const usableAgentLabel =
+        rawAgentLabel && rawAgentLabel.trim().length > 0 && rawAgentLabel.trim() !== 'workers'
+          ? rawAgentLabel
+          : undefined;
+      const { label, detail: modelDetail } = this.compactSidebarRoleDetail(
+        roleId,
+        usableAgentLabel,
+      );
+      const activeStepId = ws?.workflowSteps
+        ?.find((step) => step.status === 'in_progress')
+        ?.id.trim();
+      const detailParts = [activeStepId, modelDetail].filter(
+        (part): part is string => Boolean(part && part.length > 0),
+      );
+      const detail = detailParts.length > 0 ? detailParts.join(' · ') : undefined;
+      appendRoleEntry(wsId, {
+        roleId,
+        label,
+        ...(detail ? { detail } : {}),
+        source: 'session',
+      });
+    };
+    for (const [wsId, view] of runningViewByWsId.entries()) {
+      appendPrimarySessionRoleFallback(wsId, view.stream.agentLabel);
+    }
+    if (fgRunningWsId) {
+      appendPrimarySessionRoleFallback(fgRunningWsId, this.resolveActiveAgentLabel());
     }
 
     for (const [wsId, entries] of activeRolesByWs.entries()) {
@@ -2202,6 +2293,28 @@ export class OrcTuiController {
         startedAt: rev.startedAt,
         source: 'review',
       });
+    }
+    if (live) {
+      for (const tool of live.stream.tools) {
+        if (tool.status !== 'running') continue;
+        const inferred = extractSidebarRoleFromToolCall(tool.name, tool.input);
+        if (!inferred) continue;
+        if (
+          mainActiveRoles.some(
+            (e) =>
+              e.roleId === inferred.roleId &&
+              (e.source === 'delegation' || e.source === 'review' || e.source === 'tool'),
+          )
+        ) {
+          continue;
+        }
+        mainActiveRoles.push({
+          roleId: inferred.roleId,
+          label: inferred.label,
+          startedAt: tool.startedAt,
+          source: 'tool',
+        });
+      }
     }
     const mainActiveRoleLabel =
       mainActiveRoles.length > 0
