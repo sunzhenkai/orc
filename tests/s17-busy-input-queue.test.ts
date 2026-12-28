@@ -713,4 +713,268 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       await app.close();
     }
   });
+
+  it('recalls queued messages in Main window with Up arrow (LIFO) without cancelling active turn, and merges non-destructively when editor has a draft', async () => {
+    const projectDir = await makeTempDir('orc-tui-up-recall-main-');
+    const calls: { input: string; signal: AbortSignal | undefined; gate: Deferred<string> }[] = [];
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      const gate = createDeferred<string>();
+      req.signal?.addEventListener('abort', () => {
+        gate.reject(new Error('aborted'));
+      });
+      calls.push({ input: req.input, signal: req.signal, gate });
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      const turn1 = ctrl.handleSubmit('$orc keep running');
+      await waitFor(() => calls.length === 1);
+      await ctrl.handleSubmit('$orc queued first');
+      await ctrl.handleSubmit('$orc queued second');
+      expect(ctrl.getQueuedInputs()).toEqual(['$orc queued first', '$orc queued second']);
+
+      const rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
+      expect(rendered).toContain('↑ edit queued');
+      expect(rendered).not.toContain('Esc cancels & restores');
+
+      // 1. Up arrow on empty editor recalls the latest queued message without cancelling active turn
+      term.sendInput('\x1b[A');
+      expect(calls[0]!.signal?.aborted).toBe(false);
+      expect(ctrl.composer.editor.getText()).toBe('$orc queued second');
+      expect(ctrl.getQueuedInputs()).toEqual(['$orc queued first']);
+
+      // 2. Up arrow again on single-line editor merges earlier queued item above current text with cursor at recalled end
+      term.sendInput('\x1b[A');
+      expect(calls[0]!.signal?.aborted).toBe(false);
+      expect(ctrl.composer.editor.getText()).toBe('$orc queued first\n$orc queued second');
+      expect(ctrl.composer.editor.getCursor()).toEqual({
+        line: 0,
+        col: '$orc queued first'.length,
+      });
+      expect(ctrl.getQueuedInputs()).toEqual([]);
+
+      // 3. Multiline draft: Up arrow moves cursor up first, and only recalls queue once cursor is on first visual line
+      await ctrl.handleSubmit('$orc queued with draft');
+      expect(ctrl.getQueuedInputs()).toEqual(['$orc queued with draft']);
+      ctrl.composer.editor.setText('draft line 1\ndraft line 2');
+      expect(ctrl.composer.editor.getCursor().line).toBe(1);
+
+      // First Up moves cursor from line 1 -> line 0 without touching queue
+      term.sendInput('\x1b[A');
+      expect(ctrl.composer.editor.getCursor().line).toBe(0);
+      expect(ctrl.composer.editor.getText()).toBe('draft line 1\ndraft line 2');
+      expect(ctrl.getQueuedInputs()).toEqual(['$orc queued with draft']);
+
+      // Second Up (now on first visual line) recalls queue above the draft without losing draft
+      term.sendInput('\x1b[A');
+      expect(calls[0]!.signal?.aborted).toBe(false);
+      expect(ctrl.composer.editor.getText()).toBe('$orc queued with draft\ndraft line 1\ndraft line 2');
+      expect(ctrl.composer.editor.getCursor()).toEqual({
+        line: 0,
+        col: '$orc queued with draft'.length,
+      });
+      expect(ctrl.getQueuedInputs()).toEqual([]);
+
+      // Active Main turn completes normally with no unintended auto-send
+      calls[0]!.gate.resolve('main turn finished cleanly');
+      await turn1;
+      await new Promise((r) => setTimeout(r, 30));
+      expect(calls).toHaveLength(1);
+      expect(stripAnsi(ctrl.tui.render(120).join('\n'))).toContain('main turn finished cleanly');
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('recalls queued follow-ups in WorkSession window with Up arrow without pausing the running session, and preserves existing draft', async () => {
+    const projectDir = await makeTempDir('orc-tui-up-recall-ws-');
+    const calls: { input: string; signal: AbortSignal | undefined; gate: Deferred<string> }[] = [];
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      const gate = createDeferred<string>();
+      req.signal?.addEventListener('abort', () => {
+        gate.reject(new Error('aborted'));
+      });
+      calls.push({ input: req.input, signal: req.signal, gate });
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(120, 36);
+      const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
+      void ctrl.run();
+
+      // Create a WorkSession, switch into it, and start a running turn inside the WorkSession window
+      const ws = app.workSessions.createWorkSession({
+        domainSlug: app.domains.getActive().slug,
+        title: 'Feature Alpha',
+        goal: 'implement feature alpha',
+        cwd: projectDir,
+      });
+      await ctrl.handleSubmit(`$session use ${ws.code}`);
+      expect(ctrl.getActiveWorkSession()?.id).toBe(ws.id);
+
+      await ctrl.handleSubmit('implement feature alpha');
+      await waitFor(() => calls.length === 1);
+      expect(app.workSessionRunner.isRunning(ws.id)).toBe(true);
+      const wsId = ws.id;
+
+      // Queue two follow-up messages inside the running WorkSession window
+      await ctrl.handleSubmit('follow-up one');
+      await ctrl.handleSubmit('follow-up two');
+      expect(ctrl.getQueuedInputs()).toEqual(['follow-up one', 'follow-up two']);
+
+      // Sidebar focus must still consume Up arrow for sidebar navigation, not recall queue
+      ctrl.setSidebarFocused(true);
+      term.sendInput('\x1b[A');
+      expect(ctrl.getQueuedInputs()).toEqual(['follow-up one', 'follow-up two']);
+      expect(ctrl.composer.editor.getText()).toBe('');
+      ctrl.setSidebarFocused(false);
+
+      // Up arrow recalls latest follow-up without pausing/aborting the running WorkSession
+      term.sendInput('\x1b[A');
+      expect(calls[0]!.signal?.aborted).toBe(false);
+      expect(app.workSessionRunner.isRunning(wsId)).toBe(true);
+      expect(ctrl.composer.editor.getText()).toBe('follow-up two');
+      expect(ctrl.getQueuedInputs()).toEqual(['follow-up one']);
+
+      // Edit recalled follow-up and re-queue it
+      ctrl.composer.editor.setText('follow-up two edited');
+      term.sendInput('\r');
+      await waitFor(() => ctrl.getQueuedInputs().length === 2);
+      expect(ctrl.getQueuedInputs()).toEqual(['follow-up one', 'follow-up two edited']);
+
+      // With an existing draft in editor, Up arrow prepends recalled follow-up above the draft
+      ctrl.composer.editor.setText('existing work draft');
+      term.sendInput('\x1b[A');
+      expect(calls[0]!.signal?.aborted).toBe(false);
+      expect(app.workSessionRunner.isRunning(wsId)).toBe(true);
+      expect(ctrl.composer.editor.getText()).toBe('follow-up two edited\nexisting work draft');
+      expect(ctrl.composer.editor.getCursor()).toEqual({
+        line: 0,
+        col: 'follow-up two edited'.length,
+      });
+      expect(ctrl.getQueuedInputs()).toEqual(['follow-up one']);
+
+      // Finish turn 1 -> only the remaining 'follow-up one' executes as turn 2
+      calls[0]!.gate.resolve('ws turn 1 done');
+      await waitFor(() => calls.length === 2);
+      expect(calls[1]!.input).toContain('follow-up one');
+
+      calls[1]!.gate.resolve('ws turn 2 done');
+      await waitFor(() => !app.workSessionRunner.isRunning(wsId));
+      expect(calls).toHaveLength(2);
+      expect(ctrl.getQueuedInputs()).toEqual([]);
+
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('pops queued inputs directly from MainSessionRunner without aborting active turn', async () => {
+    const projectDir = await makeTempDir('orc-main-runner-pop-');
+    const calls: { input: string; signal: AbortSignal | undefined; gate: Deferred<string> }[] = [];
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      const gate = createDeferred<string>();
+      req.signal?.addEventListener('abort', () => {
+        gate.reject(new Error('aborted'));
+      });
+      calls.push({ input: req.input, signal: req.signal, gate });
+      const text = await gate.promise;
+      return { text };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: projectDir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const domain = app.domains.getActive();
+      const h1 = app.mainRunner.dispatchTurn({
+        domainSlug: domain.slug,
+        cwd: projectDir,
+        input: 'active main turn',
+      });
+      await waitFor(() => calls.length === 1);
+
+      const h2 = app.mainRunner.dispatchTurn({
+        domainSlug: domain.slug,
+        cwd: projectDir,
+        input: 'queued main 1',
+      });
+      const h3 = app.mainRunner.dispatchTurn({
+        domainSlug: domain.slug,
+        cwd: projectDir,
+        input: 'queued main 2',
+      });
+      expect(h2.queued).toBe(true);
+      expect(h3.queued).toBe(true);
+      expect(app.mainRunner.getLiveView(domain.id)?.queuedInputs).toEqual([
+        'queued main 1',
+        'queued main 2',
+      ]);
+
+      // Pop latest queued input via mainRunner without cancelling active turn
+      const popped = app.mainRunner.popQueuedInput(domain.id);
+      expect(popped).toBe('queued main 2');
+      expect(calls[0]!.signal?.aborted).toBe(false);
+      expect(app.mainRunner.isRunning(domain.id)).toBe(true);
+      expect(app.mainRunner.getLiveView(domain.id)?.queuedInputs).toEqual(['queued main 1']);
+      const h3Res = await h3.promise;
+      expect(h3Res.outcome).toBe('cancelled');
+
+      // Active turn completes -> only remaining 'queued main 1' drains and completes
+      calls[0]!.gate.resolve('main 1 ok');
+      const h1Res = await h1.promise;
+      expect(h1Res.outcome).toBe('completed');
+
+      await waitFor(() => calls.length === 2);
+      expect(calls[1]!.input).toContain('queued main 1');
+      calls[1]!.gate.resolve('main 2 ok');
+      const h2Res = await h2.promise;
+      expect(h2Res.outcome).toBe('completed');
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -73,6 +73,9 @@ interface PiEditorInternalAccess {
   autocompleteList?: { getSelectedItem?: () => AutocompleteItem | null };
   tryTriggerAutocomplete?: (explicitTab?: boolean) => void;
   cancelAutocomplete?: () => void;
+  isOnFirstVisualLine?: () => boolean;
+  state?: { lines: string[]; cursorLine: number; cursorCol: number };
+  setCursorCol?: (col: number) => void;
 }
 
 interface ParsedRenderSegment {
@@ -552,6 +555,44 @@ export class ComposerDockComponent implements Component, Focusable {
     this.editor.invalidate();
   }
 
+  isCursorOnFirstVisualLine(): boolean {
+    const internal = this.editor as unknown as PiEditorInternalAccess;
+    if (typeof internal.isOnFirstVisualLine === 'function') {
+      return internal.isOnFirstVisualLine();
+    }
+    return this.editor.getCursor().line === 0;
+  }
+
+  /**
+   * Restores a recalled queued message into the composer editor without losing any in-progress draft.
+   * When the editor is empty (or whitespace-only), replaces it directly with cursor at end.
+   * When the editor already has a draft, prepends the recalled message above the draft
+   * (`${recalled}\n${draft}`) and positions the cursor at the end of the recalled block so the
+   * user can edit it immediately (and press ↑ again to recall earlier queued items).
+   */
+  restoreRecalledQueuedMessage(recalled: string): { readonly mergedWithDraft: boolean } {
+    const current = this.editor.getText();
+    if (current.trim().length === 0) {
+      this.editor.setText(recalled);
+      return { mergedWithDraft: false };
+    }
+
+    const combined = `${recalled}\n${current}`;
+    this.editor.setText(combined);
+
+    const normalizedRecalled = recalled.replace(/\r\n/gu, '\n').replace(/\r/gu, '\n');
+    const recalledLineCount = normalizedRecalled.split('\n').length;
+    const lines = this.editor.getLines();
+    const targetLine = Math.max(0, Math.min(recalledLineCount - 1, lines.length - 1));
+    const targetCol = lines[targetLine]?.length ?? 0;
+    const internal = this.editor as unknown as PiEditorInternalAccess;
+    if (internal.state && typeof internal.setCursorCol === 'function') {
+      internal.state.cursorLine = targetLine;
+      internal.setCursorCol(targetCol);
+    }
+    return { mergedWithDraft: true };
+  }
+
   handleInput(data: string): void {
     handleOrcEditorInput(this.editor, data, {
       skillNames: this.skillNames,
@@ -701,7 +742,7 @@ export class ComposerDockComponent implements Component, Focusable {
           leftCorner: '╭',
           rightCorner: '╮',
           leftLabel: `${palette.info('⇢')} ${palette.bold(palette.ink(t('tui.composer.queuedHeader', { count: queued.length })))} ${palette.subtle(t('tui.composer.queuedSub'))}`,
-          rightLabel: palette.subtle(t('tui.composer.queuedEsc')),
+          rightLabel: palette.subtle(t('tui.composer.queuedRecall')),
           borderFn: palette.border,
         }),
       );

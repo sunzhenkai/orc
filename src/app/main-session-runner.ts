@@ -321,6 +321,33 @@ export class MainSessionRunner {
     return this.queueByDomain.get(domainId)?.length ?? 0;
   }
 
+  /**
+   * Pops the most recently queued Main-session input (LIFO) without cancelling the active turn.
+   */
+  popQueuedInput(domainId: string): string | undefined {
+    const queue = this.queueByDomain.get(domainId);
+    if (!queue || queue.length === 0) return undefined;
+    const item = queue.pop()!;
+    if (queue.length === 0) {
+      this.queueByDomain.delete(domainId);
+    }
+    item.resolve({
+      domainId,
+      sessionId: item.options.sessionId ?? '',
+      outcome: 'cancelled',
+      durationMs: 0,
+    });
+    const active = this.activeByDomain.get(domainId);
+    if (active) {
+      this.emit({
+        kind: 'updated',
+        domainId,
+        view: this.snapshotView(active),
+      });
+    }
+    return item.options.displayInput ?? item.options.input;
+  }
+
   setWaitingApproval(domainId: string, waiting: boolean): void {
     const run = this.activeByDomain.get(domainId);
     if (!run || run.view.waitingApproval === waiting) return;

@@ -1148,23 +1148,60 @@ export class OrcTuiController {
     return this.sidebarFocused;
   }
 
-  getQueuedInputs(): readonly string[] {
-    if (this.queuedInputs.length > 0) {
-      return [...this.queuedInputs];
+  private getVisibleQueuedMessages(): string[] {
+    if (this.activeWorkSession && !this.attachedTask) {
+      const live = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
+      const sessionQueued = live ? [...live.queuedFollowUps] : [];
+      return this.busy && this.queuedInputs.length > 0
+        ? [...sessionQueued, ...this.queuedInputs]
+        : sessionQueued;
     }
     if (!this.activeWorkSession && !this.attachedTask) {
       const live = this.app.mainRunner.getLiveView(this.domain.id);
-      if (live && live.queuedInputs.length > 0) {
-        return [...live.queuedInputs];
-      }
+      const mainQueued = live ? [...live.queuedInputs] : [];
+      return this.queuedInputs.length > 0 ? [...mainQueued, ...this.queuedInputs] : mainQueued;
     }
+    return [...this.queuedInputs];
+  }
+
+  private popLatestVisibleQueuedInput(): string | undefined {
     if (this.activeWorkSession && !this.attachedTask) {
-      const live = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
-      if (live && live.queuedFollowUps.length > 0) {
-        return [...live.queuedFollowUps];
+      if (this.busy && this.queuedInputs.length > 0) {
+        return this.queuedInputs.pop();
       }
+      return this.app.workSessionRunner.popQueuedFollowUp(this.activeWorkSession.id);
     }
-    return [];
+    if (!this.activeWorkSession && !this.attachedTask) {
+      if (this.queuedInputs.length > 0) {
+        return this.queuedInputs.pop();
+      }
+      return this.app.mainRunner.popQueuedInput(this.domain.id);
+    }
+    return this.queuedInputs.pop();
+  }
+
+  private recallLatestQueuedInput(): boolean {
+    const recalled = this.popLatestVisibleQueuedInput();
+    if (recalled === undefined) return false;
+    const { mergedWithDraft } = this.composer.restoreRecalledQueuedMessage(recalled);
+    const remaining = this.getVisibleQueuedMessages().length;
+    const noticeText = mergedWithDraft
+      ? remaining > 0
+        ? t('tui.app.queueRecalledMergedMore', { remaining })
+        : t('tui.app.queueRecalledMerged')
+      : remaining > 0
+        ? t('tui.app.queueRecalledMore', { remaining })
+        : t('tui.app.queueRecalled');
+    this.feed.addNotice('info', noticeText, undefined, {
+      dedupKey: 'hint:queue-recall',
+      transient: true,
+    });
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+    return true;
+  }
+
+  getQueuedInputs(): readonly string[] {
+    return this.getVisibleQueuedMessages();
   }
 
   private currentCwd(): string {
@@ -1562,12 +1599,7 @@ export class OrcTuiController {
       outcome: h.outcome,
       headline: h.headline,
     }));
-    const visibleQueued =
-      activeLive && activeLive.queuedFollowUps.length > 0
-        ? [...activeLive.queuedFollowUps]
-        : mainLive && mainLive.queuedInputs.length > 0
-          ? [...mainLive.queuedInputs]
-          : [...this.queuedInputs];
+    const visibleQueued = this.getVisibleQueuedMessages();
 
     const activePreset = this.resolveActivePreset();
     const effectiveEffort: ReasoningEffort =
@@ -1882,12 +1914,15 @@ export class OrcTuiController {
 
   private buildMainSidebarMeta(): MainSidebarMeta {
     const live = this.app.mainRunner.getLiveView(this.domain.id);
+    const mainQueuedCount =
+      (live?.queuedInputs.length ?? 0) +
+      (!this.activeWorkSession && !this.attachedTask ? this.queuedInputs.length : 0);
     return {
       running: Boolean(live),
       ...(live ? { startedAt: live.startedAt } : {}),
       ...(live ? { readonlyToolCount: live.readonlyToolCount } : {}),
       ...(live ? { maxReadonlySteps: live.maxReadonlySteps } : {}),
-      ...(live && live.queuedInputs.length > 0 ? { queuedCount: live.queuedInputs.length } : {}),
+      ...(mainQueuedCount > 0 ? { queuedCount: mainQueuedCount } : {}),
       ...(this.cachedMainTaskTree.length > 0 ? { taskTree: this.cachedMainTaskTree } : {}),
       isActive: !this.activeWorkSession && !this.attachedTask,
     };
@@ -2690,6 +2725,19 @@ export class OrcTuiController {
       }
 
       const repeated = isKeyRepeat(data);
+
+      if (
+        !this.sidebarFocused &&
+        !this.composer.editor.isShowingAutocomplete() &&
+        matchesKey(data, 'up') &&
+        this.getVisibleQueuedMessages().length > 0 &&
+        this.composer.isCursorOnFirstVisualLine()
+      ) {
+        if (!repeated) {
+          this.recallLatestQueuedInput();
+        }
+        return { consume: true };
+      }
 
       if (matchesKey(data, 'ctrl+c')) {
         if (repeated) return { consume: true };
@@ -4130,7 +4178,7 @@ export class OrcTuiController {
         this.activeWorkSession?.id === finished.session.id &&
         !this.composer.editor.getText().trim()
       ) {
-        this.composer.editor.setText(finished.droppedFollowUps[0]!);
+        this.composer.editor.setText(finished.droppedFollowUps.join('\n'));
       }
     }
     this.sessionsDirty = true;
@@ -9011,7 +9059,7 @@ export class OrcTuiController {
         this.feed.addNotice(
           'info',
           `Queued follow-up for ${handle.session.code}`,
-          'Will run automatically once the current background turn finishes (Ctrl+R to switch sessions).',
+          'Will run automatically once the current background turn finishes (↑ recalls to edit · Ctrl+R to switch sessions).',
         );
       } else {
         const liveView = this.app.workSessionRunner.getLiveView(handle.session.id);

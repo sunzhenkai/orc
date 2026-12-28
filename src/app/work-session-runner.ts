@@ -437,6 +437,23 @@ export class WorkSessionRunner {
     return [...this.activeRuns.values()].map((r) => this.snapshotView(r));
   }
 
+  /**
+   * Pops the most recently queued follow-up message (LIFO) for a running work session
+   * without interrupting or pausing the active run.
+   */
+  popQueuedFollowUp(workSessionId: string): string | undefined {
+    const run = this.activeRuns.get(workSessionId);
+    if (!run || run.followUpQueue.length === 0) return undefined;
+    const item = run.followUpQueue.pop()!;
+    this.emit({
+      kind: 'updated',
+      workSessionId: run.workSessionId,
+      sessionCode: run.view.sessionCode,
+      view: this.snapshotView(run),
+    });
+    return item.displayInput ?? item.input;
+  }
+
   setWaitingApproval(workSessionId: string, waiting: boolean): void {
     const run = this.activeRuns.get(workSessionId);
     if (!run || run.view.waitingApproval === waiting) return;

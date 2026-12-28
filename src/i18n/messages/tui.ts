@@ -191,7 +191,7 @@ export const TUI_EN = {
   'tui.composer.pendingHint': 'Ctrl+N inbox · $do quick',
   'tui.composer.queuedHeader': 'Queued ({count})',
   'tui.composer.queuedSub': '· sends after current turn',
-  'tui.composer.queuedEsc': 'Esc cancels & restores',
+  'tui.composer.queuedRecall': '↑ edit queued',
   'tui.composer.queuedMore': '  … +{count} more queued',
   'tui.composer.placeholderBusy': 'Queue next message or run $inbox / $digest / $permission / $think…',
   'tui.composer.placeholderMainRunning':
@@ -429,6 +429,11 @@ export const TUI_EN = {
   'tui.app.copiedChars': '✓ Copied {chars} chars',
   'tui.app.pressCtrlCAgain': 'Press Ctrl+C again or run $exit to quit.',
   'tui.app.cancelRequested': 'Cancellation requested (Esc)…',
+  'tui.app.queueRecalled': 'Recalled queued message to editor.',
+  'tui.app.queueRecalledMore': 'Recalled latest queued message to editor ({remaining} still queued).',
+  'tui.app.queueRecalledMerged': 'Recalled queued message above current draft.',
+  'tui.app.queueRecalledMergedMore':
+    'Recalled latest queued message above current draft ({remaining} still queued).',
   'tui.app.dismissedBody': 'Disposition selected: dismissed (removed from pending inbox)',
   'tui.app.stuckWaitingInput': 'suspected waiting for interactive prompt',
   'tui.app.stuckDefault': 'suspected stuck',
@@ -684,7 +689,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.composer.pendingHint': 'Ctrl+N 处置 · $do 快处',
   'tui.composer.queuedHeader': '待发送队列 ({count})',
   'tui.composer.queuedSub': '· 当前轮结束后自动发送',
-  'tui.composer.queuedEsc': 'Esc 取消并恢复输入',
+  'tui.composer.queuedRecall': '↑ 撤回编辑',
   'tui.composer.queuedMore': '  … 另有 {count} 条排队中',
   'tui.composer.placeholderBusy': '可排队发送下一条，或运行 $inbox / $digest / $permission / $think…',
   'tui.composer.placeholderMainRunning':
@@ -919,6 +924,11 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.app.copiedChars': '✓ 已复制 {chars} 字',
   'tui.app.pressCtrlCAgain': '再按一次 Ctrl+C 或输入 $exit 退出。',
   'tui.app.cancelRequested': '已请求取消（Esc）…',
+  'tui.app.queueRecalled': '已将排队消息撤回至编辑框。',
+  'tui.app.queueRecalledMore': '已将最近一条排队消息撤回至编辑框（队列剩余 {remaining} 条）。',
+  'tui.app.queueRecalledMerged': '已将排队消息撤回并置于当前草稿上方。',
+  'tui.app.queueRecalledMergedMore':
+    '已将最近一条排队消息撤回并置于当前草稿上方（队列剩余 {remaining} 条）。',
   'tui.app.dismissedBody': '已选择处置：已读（已移出待处置列表）',
   'tui.app.stuckWaitingInput': '疑似卡在交互提示',
   'tui.app.stuckDefault': '疑似卡死',
