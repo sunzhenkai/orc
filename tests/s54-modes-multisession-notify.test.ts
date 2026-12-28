@@ -383,10 +383,10 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       ctrl = new OrcTuiController(app, { cwd: dir, terminal: term, autoSummaryOnFinish: false });
       ctrl.tui.start();
 
-      // Main readonly Q&A does NOT create spurious WorkSessions regardless of defaultSessionStyle
+      // Main direct Q&A via $orc does NOT create spurious WorkSessions regardless of defaultSessionStyle
       await ctrl.handleSubmit('$main style orchestrator');
       expect(ctrl.getDefaultSessionStyle()).toBe('orchestrator');
-      await ctrl.handleSubmit('1. 梳理整个支付链路；2. 说明超时重试的核心原理');
+      await ctrl.handleSubmit('$orc 1. 梳理整个支付链路；2. 说明超时重试的核心原理');
       await waitFor(() => !ctrl!.isMainRunning());
       expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
 
@@ -449,7 +449,7 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
 
       // Create S-1 (running bg) and S-2 (idle sibling session)
       await ctrl.handleSubmit('$main style orchestrator');
-      await ctrl.handleSubmit('$bg S1巡检 :: 执行 S1 巡检');
+      await ctrl.handleSubmit('$ship S1巡检 :: 执行 S1 巡检');
       const s2 = app.workSessions.createWorkSession({
         domainSlug: 'personal',
         title: 'Sibling Session S2',
@@ -484,7 +484,8 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       expect(inMainScreen).toContain('✦ 1 ready');
 
       // Position 4: Launch Sage WorkSession S-3 in bg, switch to S-2, let S-3 finish while in S-2!
-      await ctrl.handleSubmit('$bg --style sage S3分析 :: 后台分析 S3');
+      await ctrl.handleSubmit('$main style sage');
+      await ctrl.handleSubmit('$ship S3分析 :: 后台分析 S3');
       const s3 = app.workSessions.getWorkSession('S-3');
       await waitFor(() => app.workSessionRunner.isRunning(s3.id));
 
@@ -581,11 +582,11 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
 
       // Launch WorkSession 1 (Sage) & WorkSession 2 (Sage) concurrently
       await ctrl.handleSubmit('$main style sage');
-      await ctrl.handleSubmit('$bg --style sage 会话一 :: session-one-run');
+      await ctrl.handleSubmit('$ship 会话一 :: session-one-run');
       const ws1 = app.workSessions.getWorkSession('S-1');
       await waitFor(() => app.workSessionRunner.isRunning(ws1.id));
 
-      await ctrl.handleSubmit('$bg --style sage 会话二 :: session-two-run');
+      await ctrl.handleSubmit('$ship 会话二 :: session-two-run');
       const ws2 = app.workSessions.getWorkSession('S-2');
       await waitFor(() => app.workSessionRunner.isRunning(ws2.id));
       expect(app.workSessionRunner.getRunningCount()).toBe(2);

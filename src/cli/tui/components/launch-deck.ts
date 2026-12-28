@@ -128,7 +128,7 @@ export class LaunchDeckComponent implements Component {
     if (openSessions.length === 0) {
       colSessions.push(palette.subtle(t('tui.deck.noActiveTasks')));
       colSessions.push(
-        `${palette.muted('$ship / $fix / $bg')} ${palette.subtle(t('tui.deck.or'))} ${palette.muted('$session new')}`,
+        `${palette.muted('$orc <prompt>')} ${palette.subtle(t('tui.deck.or'))} ${palette.muted('$ship / $fix')}`,
       );
       colSessions.push(palette.subtle(t('tui.deck.enterPlanDag')));
     } else {

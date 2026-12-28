@@ -148,18 +148,28 @@ export function buildOrcAssistantDirective(options: {
   readonly domainSlug: string;
 }): string {
   return [
-    '## `$orc` Internal Management Mode',
-    `You were invoked explicitly via \`$orc\` to manage **orc itself** (workspace initialization, configuration, preferences, agents/models/providers/presets/roles/domains, or live runtime commands) for cwd \`${options.cwd}\` in domain \`${options.domainSlug}\`.`,
-    'Rules for this turn:',
-    '- Use orc\'s built-in internal MCP / plugin tools directly instead of editing unrelated project code or creating business sessions:',
+    '## `$orc` Main Session Direct Mode',
+    `You were invoked explicitly via \`$orc\` to converse directly in the **Main** session (cwd \`${options.cwd}\`, domain \`${options.domainSlug}\`) without automatic offloading.`,
+    'Guidelines for this turn:',
+    '- Answer general questions, discuss architecture/ideas, summarize or coordinate background WorkSessions, or inspect workspace/knowledge directly in Main.',
+    '- When the user asks to inspect or manage **orc itself** (workspace initialization, configuration, preferences, agents/models/providers/presets/roles/domains, or live runtime commands), use orc\'s built-in internal MCP / plugin tools directly:',
     '  1. `orc_get_state` — inspect live view, domain, main/work session, active tasks, agent/model, permission/effort/output mode.',
     '  2. `orc_get_config` — read sanitized orc configuration (`preferences`, `agents`, `providers`, `presets`, `roles`, `domains`, `review`, `workspace`, or `all`).',
     '  3. `orc_update_config` — update orc configuration cleanly (preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role).',
     '  4. `orc_init_workspace` — initialize a workspace by creating `.tmp/` (temporary files) and `.worktrees/` (git worktrees); inside a git repo, `addToGitignore` defaults to `true` (pass `dryRun: true` first only if the user explicitly asked to preview or be prompted before touching `.gitignore`).',
     '  5. `orc_exec_command` — execute any orc `$` built-in command in the live process (e.g. `$main`, `$domain`, `$agent`, `$model`, `$preset`, `$role`, `$provider`, `$think`, `$permission`, `$output`, `$doctor`).',
     '- Never expose plaintext API keys or secrets.',
-    '- Keep your reply concise and report concrete tool results and updated configuration values.',
+    '- Keep your reply concise and report concrete results when tools are called.',
   ].join('\n');
+}
+
+export function extractRawOrcPrompt(input: string): string {
+  const marker = '[User $orc Request]\n';
+  const idx = input.indexOf(marker);
+  if (idx >= 0) {
+    return input.slice(idx + marker.length).trim();
+  }
+  return input.trim();
 }
 
 export function wrapOrcPromptForTurn(

@@ -599,7 +599,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$bg 使用 grepom 盘点 dirty 仓库并给出处理方案');
+        await ctrl.handleSubmit('使用 grepom 盘点 dirty 仓库并给出处理方案');
         await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 1);
 

@@ -632,7 +632,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
       expect(deckRender).toContain('SAGE');
 
       // Dispatch an explicit Sage WorkSession -> style='sage', awaits disposition after turn
-      await ctrl.handleSubmit('$bg --style sage 重构支付重试模块 :: 重构支付重试模块并补齐单测');
+      await ctrl.handleSubmit('$ship 重构支付重试模块 :: 重构支付重试模块并补齐单测');
       const sessions = app1.workSessions.listWorkSessions('personal');
       expect(sessions).toHaveLength(1);
       const sageWs = sessions[0]!;
@@ -779,10 +779,10 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
       });
       ctrl.tui.start();
 
-      // Main session hides raw tool logs by default (human-readable summary only)
+      // Main session ($orc) hides raw tool logs by default (human-readable summary only)
       await ctrl.handleSubmit('$main style sage');
       expect(ctrl.feed.getHideToolLogs()).toBe(true);
-      await ctrl.handleSubmit('解释一下当前目录里有什么文件？');
+      await ctrl.handleSubmit('$orc 解释一下当前目录里有什么文件？');
       await waitFor(() => !ctrl!.isMainRunning());
       const mainFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
       expect(mainFeed).toContain('已定位布局问题。');
@@ -800,8 +800,8 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
       expect(app.getUiPreferences().expandDetails).toBe(false);
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('run_command');
 
-      // Dispatch an explicit Sage WorkSession, enter it -> shows tool logs cleanly
-      await ctrl.handleSubmit('$bg --style sage 排查笔记宽度问题 :: 排查笔记宽度问题');
+      // Dispatch an explicit Sage WorkSession (default style is sage), enter it -> shows tool logs cleanly
+      await ctrl.handleSubmit('$ship 排查笔记宽度问题 :: 排查笔记宽度问题');
       const sageWs = app.workSessions.listWorkSessions('personal')[0]!;
       await app.workSessionRunner.waitForSessions([sageWs.id]);
 

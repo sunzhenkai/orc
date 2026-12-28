@@ -479,7 +479,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$bg 准备发布 orc 主分支变更');
+        await ctrl.handleSubmit('准备发布 orc 主分支变更');
 
         s1Gate.resolve(
           [
@@ -507,7 +507,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         // Natural language referencing already-summarized pending S-1 stays in Main (no spurious S-2!)
         // AND injects S-1's summary + quickActions into systemPrompt!
         mainTurnCalls.length = 0;
-        await ctrl.handleSubmit('帮我确认一下 S-1 选 1 有没有风险再推送');
+        await ctrl.handleSubmit('$orc 帮我确认一下 S-1 选 1 有没有风险再推送');
         expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toEqual(['S-1']);
         expect(mainTurnCalls).toHaveLength(1);
         expect(mainTurnCalls[0]!.systemPrompt ?? '').toContain('S-1');
@@ -516,7 +516,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
 
         // Unrelated chat still does NOT duplicate already-summarized S-1
         mainTurnCalls.length = 0;
-        await ctrl.handleSubmit('聊点别的：今天天气如何？');
+        await ctrl.handleSubmit('$orc 聊点别的：今天天气如何？');
         expect(mainTurnCalls).toHaveLength(1);
         expect(mainTurnCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Work Session Reports');
 
@@ -554,7 +554,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(s1FollowUpPrompts[0]).toContain('连带推送 main');
 
         // Now S-1 finished turn 2 -> test `$do S-1 done` while Main Session is BUSY!
-        const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
+        const busyPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
         await ctrl.handleSubmit('$do S-1 done 已核对推送记录');
         expect(app.workSessions.getWorkSession('S-1').status).toBe('done');
@@ -629,10 +629,10 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         await ctrl.refreshWorkspaceAndDiagnostics();
 
         // Dispatch S-1 (completes immediately) and S-2 (long output with distinct full reply)
-        await ctrl.handleSubmit('$bg 任务一检查发布状态');
+        await ctrl.handleSubmit('任务一检查发布状态');
         await app.workSessionRunner.waitForSessions(['S-1']);
 
-        await ctrl.handleSubmit('$bg 任务二检查磁盘与配置');
+        await ctrl.handleSubmit('任务二检查磁盘与配置');
         s2Gate.resolve(
           [
             '## 详细巡检报告',
@@ -805,7 +805,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
 
         // 10. Non-blocking multi-session: while Main Session is running, `$open` inside Inbox switches straight into the work session without interrupting the running session!
         term.sendInput('\x1b'); // Close overlay momentarily to start busy Main turn
-        const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
+        const busyPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
@@ -1157,7 +1157,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         void ctrl.run();
 
         // 1. Dispatch S-1 (completes itself as `done`, LLM returns structured quickActions)
-        await ctrl.handleSubmit('$bg 梳理 repos 代码仓库分支');
+        await ctrl.handleSubmit('梳理 repos 代码仓库分支');
         await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => mainSummaryCalls.length === 1 && !ctrl.isBusy());
 
@@ -1206,7 +1206,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         app.handoffs.dismissForSession(s1Session.id);
 
         // 2. Dispatch S-2 (completes itself as `done`, LLM returns quickActions: [] with inline nextStep choices)
-        await ctrl.handleSubmit('$bg 看下哪些 worktree 已经合入可删除了');
+        await ctrl.handleSubmit('看下哪些 worktree 已经合入可删除了');
         await app.workSessionRunner.waitForSessions(['S-2']);
         const s2Session = app.workSessions.getWorkSession('S-2');
         expect(s2Session.status).toBe('done');
@@ -1390,7 +1390,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         term.sendInput('\x1b');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
         const callsBefore = mainTurnCalls.length;
-        const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
+        const busyPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
         await ctrl.handleSubmit(`$do ${s2.code} a 暂时搁置`);
         expect(mainTurnCalls.length).toBe(callsBefore);

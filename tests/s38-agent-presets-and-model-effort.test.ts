@@ -313,8 +313,8 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(rendered).toContain('acp:codex@o3');
       expect(rendered).toContain('think:high');
 
-      // Send a turn -> verify bridge gets exact ACP model, effort, and preserved readonly permission
-      await ctrl.handleSubmit('ping codex preset');
+      // Send a direct Main turn via $orc -> verify bridge gets exact ACP model, effort, and preserved readonly permission
+      await ctrl.handleSubmit('$orc ping codex preset');
       const lastCall = bridge.calls[bridge.calls.length - 1]!;
       expect(lastCall.binding.harnessKind).toBe('acp');
       expect(lastCall.binding.acpAgentId).toBe('codex');
@@ -437,7 +437,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(ctrl.tui.hasOverlay()).toBe(false);
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
 
-      await ctrl.handleSubmit('check native model+effort');
+      await ctrl.handleSubmit('$orc check native model+effort');
       expect(bridge.calls[0]?.binding.model).toBe('gpt-5-mini');
       expect(bridge.calls[0]?.reasoningEffort).toBe('high');
 
@@ -450,7 +450,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(ctrl.tui.hasOverlay()).toBe(false);
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
 
-      await ctrl.handleSubmit('check kept effort');
+      await ctrl.handleSubmit('$orc check kept effort');
       expect(bridge.calls[1]?.binding.model).toBe('gpt-5');
       expect(bridge.calls[1]?.reasoningEffort).toBe('high');
 
@@ -472,7 +472,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(ctrl.tui.hasOverlay()).toBe(false);
       expect(app.getUiPreferences().reasoningEffort).toBe('low');
 
-      await ctrl.handleSubmit('check acp model+effort');
+      await ctrl.handleSubmit('$orc check acp model+effort');
       const acpCall = bridge.calls[2]!;
       expect(acpCall.binding.harnessKind).toBe('acp');
       expect(acpCall.binding.acpAgentId).toBe('codex');

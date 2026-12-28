@@ -308,7 +308,18 @@ describe('S33: You header work session id + title badge', () => {
         void ctrl.run();
 
         // 1. Dispatch background work session S-1 with title `/commit-push`
-        await ctrl.handleSubmit('$bg /commit-push :: 归档变更并提交');
+        await (
+          ctrl as unknown as {
+            dispatchWorkSessionInBackground(
+              input: string,
+              opts: Record<string, unknown>,
+            ): Promise<void>;
+          }
+        ).dispatchWorkSessionInBackground('归档变更并提交', {
+          title: '/commit-push',
+          autoTitle: false,
+          goal: '归档变更并提交',
+        });
         expect(app.workSessions.listWorkSessions('personal').map((s) => `${s.code}:${s.title}`)).toEqual([
           'S-1:/commit-push',
         ]);
@@ -336,9 +347,9 @@ describe('S33: You header work session id + title badge', () => {
         await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => digestCount === 2 && !ctrl.isBusy());
 
-        // 3. Explicit session reference chat + unrelated chat in Main Session
-        await ctrl.handleSubmit('帮我确认下 S-1 是否已推送');
-        await ctrl.handleSubmit('今天天气如何？');
+        // 3. Explicit session reference chat + unrelated chat in Main Session via $orc
+        await ctrl.handleSubmit('$orc 帮我确认下 S-1 是否已推送');
+        await ctrl.handleSubmit('$orc 今天天气如何？');
 
         const feedLines = ctrl.feed.render(130).map((l) => stripAnsi(l).trimEnd());
 
@@ -371,15 +382,15 @@ describe('S33: You header work session id + title badge', () => {
           body: '',
         });
         expect(feedLines.some((l) => l.includes('自动总结后台会话汇报：S-1'))).toBe(false);
-        // Explicit reference to S-1 in Main Session
+        // Explicit reference to S-1 in Main Session ($orc)
         expect(headerBodyPairs[4]).toEqual({
           header: `┃ ${you} [S-1 · /commit-push]`,
-          body: '┃ 帮我确认下 S-1 是否已推送',
+          body: '┃ $orc 帮我确认下 S-1 是否已推送',
         });
-        // Unrelated Main Session chat stays clean without any session badge
+        // Unrelated Main Session chat ($orc) stays clean without any session badge
         expect(headerBodyPairs[5]).toEqual({
           header: `┃ ${you}`,
-          body: '┃ 今天天气如何？',
+          body: '┃ $orc 今天天气如何？',
         });
 
         // 4. Inside S-1's own dedicated view -> does not redundantly stamp [S-1 · ...] on every self turn
@@ -408,11 +419,13 @@ describe('S33: You header work session id + title badge', () => {
           reloadedPairs.some(
             (p) =>
               p.header === `┃ ${you} [S-1 · /commit-push]` &&
-              p.body === '┃ 帮我确认下 S-1 是否已推送',
+              p.body === '┃ $orc 帮我确认下 S-1 是否已推送',
           ),
         ).toBe(true);
         expect(
-          reloadedPairs.some((p) => p.header === `┃ ${you}` && p.body === '┃ 今天天气如何？'),
+          reloadedPairs.some(
+            (p) => p.header === `┃ ${you}` && p.body === '┃ $orc 今天天气如何？',
+          ),
         ).toBe(true);
       } finally {
         ctrl.stop();

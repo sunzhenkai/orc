@@ -380,7 +380,7 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
       try {
         void ctrl.run();
         await ctrl.handleSubmit('$main style orchestrator');
-        await ctrl.handleSubmit('$bg orc 支持中英文 :: 评估中英文支持方案');
+        await ctrl.handleSubmit('$ship orc 支持中英文 :: 评估中英文支持方案');
         await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 1);
 
@@ -552,8 +552,8 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
       try {
         void ctrl.run();
         await ctrl.handleSubmit('$main style orchestrator');
-        await ctrl.handleSubmit('$bg 任务甲 :: 任务甲初始化');
-        await ctrl.handleSubmit('$bg 任务乙 :: 任务乙初始化');
+        await ctrl.handleSubmit('$ship 任务甲 :: 任务甲初始化');
+        await ctrl.handleSubmit('$ship 任务乙 :: 任务乙初始化');
         await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
         expect(p1Turns).toBe(1);
         expect(p2Turns).toBe(1);

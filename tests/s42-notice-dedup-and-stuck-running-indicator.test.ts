@@ -196,7 +196,7 @@ describe('Slice 42: TUI Notice Deduplication & Suspected-Stuck Running Indicator
       try {
         void ctrl.run();
         await ctrl.handleSubmit('$main style orchestrator');
-        await ctrl.handleSubmit('$bg 看下 adx-service !554 :: 检查 MR !554');
+        await ctrl.handleSubmit('检查 MR !554');
         await waitFor(() => bgStarted);
         await waitFor(
           () => app.workSessionRunner.getLiveView(app.workSessions.getWorkSession('S-1').id)?.suspectedStuck === true,

@@ -4,6 +4,7 @@ import type {
   MainReadonlyGuard,
 } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { extractRawOrcPrompt } from '../domain/orc-command.js';
 import {
   clampMainOffloadElapsedMs,
   clampMainOffloadSteps,
@@ -235,7 +236,7 @@ function buildOffloadContextBrief(args: {
  *   2. Readonly step budget (> mainOffloadMaxReadonlySteps, default 5) -> background WorkSession
  *   3. Readonly elapsed budget (>= mainOffloadMaxElapsedMs, default 25s, ONLY when tools started
  *      and streamedText < 80 chars so streaming answers are never cut off) -> background WorkSession
- *   4. Manual offload via `Ctrl+J` / `$bg` -> background WorkSession
+ *   4. Manual offload via `Ctrl+J` -> background WorkSession
  * Plus atomic idempotent latch guaranteeing at most 1 WorkSession per turn even under races.
  */
 export class MainSessionRunner {
@@ -332,7 +333,7 @@ export class MainSessionRunner {
   }
 
   /**
-   * Manually offloads the currently running Main turn into a background WorkSession (`Ctrl+J` / `$bg`).
+   * Manually offloads the currently running Main turn into a background WorkSession (`Ctrl+J`).
    */
   async offloadActiveMainTurn(
     domainId: string,
@@ -471,11 +472,17 @@ export class MainSessionRunner {
           let chosenTitle: string | undefined;
           let llmGeneratedTitle = false;
 
+          const rawOriginalInput = extractRawOrcPrompt(options.input);
+          const rawDisplayInput = (options.displayInput ?? rawOriginalInput).replace(
+            /^\$orc\s+/iu,
+            '',
+          ).trim() || rawOriginalInput;
+
           if (this.decisions && reason !== 'decision_routed') {
             const offloadOutcome = await this.decisions
               .decideMainOffload(
                 {
-                  originalInput: options.displayInput ?? options.input,
+                  originalInput: rawDisplayInput,
                   reason,
                   ...(extra?.detail ? { detail: extra.detail } : {}),
                   toolNotes: run.toolNotes,
@@ -513,7 +520,7 @@ export class MainSessionRunner {
           }
 
           const brief = buildOffloadContextBrief({
-            originalInput: options.input,
+            originalInput: rawOriginalInput,
             reason,
             ...(extra?.detail ? { detail: extra.detail } : {}),
             toolNotes: run.toolNotes,
@@ -523,10 +530,10 @@ export class MainSessionRunner {
             domainSlug,
             ...(chosenTitle ? { title: chosenTitle } : {}),
             autoTitle: !llmGeneratedTitle,
-            goal: options.displayInput ?? options.input,
+            goal: rawDisplayInput,
             cwd: session.cwd,
             input: brief,
-            displayInput: options.displayInput ?? options.input,
+            displayInput: rawDisplayInput,
             originSessionId: session.id,
             autoCreated: true,
             routeReason: `main:${reason}`,

@@ -717,7 +717,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
 
       // 6. While Main Session is running concurrently, `$board archive` inside Inbox switches straight to 3.Archive non-blockingly!
       term.sendInput('\x1b');
-      const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
+      const busyPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
       await waitFor(() => ctrl.isBusy());
       term.sendInput('\x0e');
       expect(ctrl.isInboxOverlayOpen()).toBe(true);

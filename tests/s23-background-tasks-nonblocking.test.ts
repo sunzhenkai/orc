@@ -218,14 +218,14 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
       // Dispatch session 1 via $bg -> immediately creates S-2 in background without blocking Main
-      await ctrl.handleSubmit('$bg --preset ship 梳理 host-a 磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 host-a 磁盘清理方案');
       expect(ctrl.isBusy()).toBe(false);
       expect(ctrl.getQueuedInputs()).toEqual([]);
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
       expect(ctrl.getRunningWorkSessionCount()).toBe(1);
 
       // Dispatch session 2 immediately while S-2 is STILL running -> creates S-3 concurrently!
-      await ctrl.handleSubmit('$bg --preset ship 梳理 host-b 机器磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 host-b 机器磁盘清理方案');
       expect(ctrl.isBusy()).toBe(false);
       expect(ctrl.getQueuedInputs()).toEqual([]);
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
@@ -259,8 +259,8 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       expect(widePlain).toContain('bg:2');
       expect(widePlain).not.toContain('Queued (1)');
 
-      // Main window stays usable for pure short Q&A without creating an S-4 session
-      await ctrl.handleSubmit('你好');
+      // Main window stays usable for direct Main Q&A via $orc without creating an S-4 session
+      await ctrl.handleSubmit('$orc 你好');
       expect(
         app.workSessions
           .listWorkSessions('personal')
@@ -350,8 +350,8 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       void ctrl.run();
 
-      await ctrl.handleSubmit('$bg --preset ship 梳理 host-a 磁盘清理方案');
-      await ctrl.handleSubmit('$bg --preset ship 梳理 host-b 机器磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 host-a 磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 host-b 机器磁盘清理方案');
       await waitFor(() => s1LiveEmitted);
 
       const selectSidebarCode = (code: string) => {
@@ -462,9 +462,9 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       }) as typeof ctrl.tui.showOverlay;
       void ctrl.run();
 
-      await ctrl.handleSubmit('$bg --preset ship 梳理 host-a 磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 host-a 磁盘清理方案');
       await waitFor(() => askedCount === 1 && ctrl.getPendingApprovalCount() === 1);
-      await ctrl.handleSubmit('$bg --preset ship 梳理 host-b 机器磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 host-b 机器磁盘清理方案');
 
       await waitFor(() => askedCount === 2 && ctrl.getPendingApprovalCount() === 2);
       expect(ctrl.tui.hasOverlay()).toBe(true);
@@ -500,9 +500,9 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
 
       // Sub-scenario B: pause session S-3 while its approval card is active -> S-4 immediately pops up!
       askedCount = 0;
-      await ctrl.handleSubmit('$bg --preset ship 梳理 cancel-me 磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 cancel-me 磁盘清理方案');
       await waitFor(() => askedCount === 1 && ctrl.getPendingApprovalCount() === 1);
-      await ctrl.handleSubmit('$bg --preset ship 梳理 keep-me 磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 keep-me 磁盘清理方案');
       await waitFor(() => askedCount === 2 && ctrl.getPendingApprovalCount() === 2);
 
       const s3BeforeCancel = stripAnsi(activeCard!.render(96).join('\n'));
@@ -694,7 +694,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
     }
   });
 
-  it('supports session_dispatch / $bg / waiting convergence and respects Main readonly boundaries', async () => {
+  it('supports session_dispatch / default bg / $orc direct Main / waiting convergence', async () => {
     const dir = await makeTempDir('orc-s23-tools-boundaries-');
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
       if (req.input.includes('FANOUT_TWO')) {
@@ -726,19 +726,19 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       ctrl.tui.start();
 
-      // 1. Plain Main Q&A stays inline without spawning background WorkSessions
-      await ctrl.handleSubmit('解释一下当前模块结构');
+      // 1. Direct Main Q&A via $orc stays inline without spawning background WorkSessions
+      await ctrl.handleSubmit('$orc 解释一下当前模块结构');
       expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
 
       // 2. Explicit $bg dispatches a background WorkSession non-blockingly and converges to 'waiting'
-      await ctrl.handleSubmit('$bg --preset ship 显式后台任务 :: 梳理显式清理方案');
+      await ctrl.handleSubmit('$ship 显式后台任务 :: 梳理显式清理方案');
       expect(ctrl.isBusy()).toBe(false);
       await app.workSessionRunner.waitForSessions(['S-1']);
       expect(app.workSessions.getWorkSession('S-1').status).toBe('waiting');
 
-      // 3. Readonly mode keeps plain prompts inline without creating unwanted WorkSessions
+      // 3. Direct Main Q&A via $orc in readonly mode also keeps turns inline without creating WorkSessions
       await ctrl.handleSubmit('$permission readonly');
-      await ctrl.handleSubmit('梳理 host-b 机器磁盘清理方案');
+      await ctrl.handleSubmit('$orc 梳理 host-b 机器磁盘清理方案');
       expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
       await ctrl.handleSubmit('$permission ask');
 
@@ -837,7 +837,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       void ctrl.run();
 
-      await ctrl.handleSubmit('$bg --preset ship 梳理 host-a 磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 host-a 磁盘清理方案');
       await waitFor(() => s1ToolStarted);
 
       // Focus running S-1 -> composer top-right shows spinner + S-1 · run_command + Esc pause
@@ -863,7 +863,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
 
       // Scenario 2: Start S-2, focus it while running, then clear session focus -> composer clears S-2 · run_command
       await ctrl.handleSubmit('$session exit');
-      await ctrl.handleSubmit('$bg --preset ship 梳理 host-b 机器磁盘清理方案');
+      await ctrl.handleSubmit('$ship 梳理 host-b 机器磁盘清理方案');
       await waitFor(() => s2ToolStarted);
       await ctrl.handleSubmit('$session use S-2');
       expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-2 · run_command');
@@ -889,7 +889,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
 
       // Scenario 4: Main waiting-approval badge clears after approval resolves while turn is still running
       await ctrl.handleSubmit('$session exit');
-      const fgTurn = ctrl.handleSubmit('ASK_FG_PERM');
+      const fgTurn = ctrl.handleSubmit('$orc ASK_FG_PERM');
       await waitFor(() => fgApprovalAsked && ctrl.tui.hasOverlay());
       const waitingComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
       expect(waitingComposer).toContain('▲');

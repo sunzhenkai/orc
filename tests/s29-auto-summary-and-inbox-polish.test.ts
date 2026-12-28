@@ -192,7 +192,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       });
       try {
         void ctrl.run();
-        await ctrl.handleSubmit('$bg 梳理 host-a 磁盘清理方案');
+        await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
         expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
 
         // Finish S-1 while Main is idle -> auto-summary runs automatically!
@@ -252,7 +252,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
 
         // Sending a regular Main message does NOT duplicate already-summarized S-1 into systemPrompt
         // and does NOT wipe S-1 out of Ctrl+N Inbox before user explicitly disposes it
-        await ctrl.handleSubmit('聊点别的：今天天气如何？');
+        await ctrl.handleSubmit('$orc 聊点别的：今天天气如何？');
         expect(regularMainCalls).toHaveLength(1);
         expect(regularMainCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Work Session Reports');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
@@ -313,8 +313,8 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         void ctrl.run();
 
         // 1. Two sessions finish back-to-back -> debounced into ONE batch Main summary
-        await ctrl.handleSubmit('$bg 梳理 host-a 磁盘清理方案');
-        await ctrl.handleSubmit('$bg 梳理 host-b 机器磁盘清理方案');
+        await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
+        await ctrl.handleSubmit('梳理 host-b 机器磁盘清理方案');
 
         s1Gate.resolve('HOST-A 清理建议：清理 docker 释放 28GB。');
         s2Gate.resolve('HOST-B 清理建议：清理 DerivedData 释放 42GB。');
@@ -326,7 +326,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         expect(ctrl.getPendingHandoffCount()).toBe(2);
 
         // 2. Sibling session view defers auto-summary until Ctrl+X
-        await ctrl.handleSubmit('$bg 梳理 nas 磁盘清理方案');
+        await ctrl.handleSubmit('梳理 nas 磁盘清理方案');
         await ctrl.handleSubmit('$session use S-1');
         expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
 

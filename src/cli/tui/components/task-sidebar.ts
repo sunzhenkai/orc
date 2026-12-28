@@ -1066,7 +1066,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         lines.push(fitWidth(`  ${palette.faint(t('tui.sidebar.searchClearHint'))}`, innerWidth));
       } else {
         lines.push(fitWidth(palette.subtle('  (No work sessions yet)'), innerWidth));
-        lines.push(fitWidth(palette.faint('  $ship / $fix / $bg to start'), innerWidth));
+        lines.push(fitWidth(palette.faint('  Type prompt or $ship / $fix'), innerWidth));
       }
     } else {
       const sessionStartLineByIndex = new Map<number, number>();

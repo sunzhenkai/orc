@@ -166,7 +166,6 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       '$quit',
       '$main',
       '$main show',
-      '$bg',
       '$ship quick patch',
       '$context',
       '$context list',
@@ -258,10 +257,26 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       expect(classifyBusySubmission(cmd, ctx).kind, cmd).toBe('blocked');
     }
 
-    // Unknown commands
+    // Unknown commands (including removed $bg)
     expect(classifyBusySubmission('$premission auto', ctx)).toEqual({
       kind: 'unknown',
       command: 'premission',
+    });
+    expect(classifyBusySubmission('$bg run tests', ctx)).toEqual({
+      kind: 'unknown',
+      command: 'bg',
+    });
+    // Plain text in Main while only Main ($orc) is running dispatches immediately to background WorkSession
+    expect(
+      classifyBusySubmission('dispatch bg task immediately', { ...ctx, mainOnlyRunning: true }),
+    ).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: false,
+    });
+    expect(
+      classifyBusySubmission('$orc queued main chat', { ...ctx, mainOnlyRunning: true }),
+    ).toEqual({
+      kind: 'queue',
     });
   });
 
@@ -296,8 +311,8 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       void ctrl.run();
 
-      // Start turn 1
-      const turn1Promise = ctrl.handleSubmit('first question');
+      // Start Main direct turn 1 via $orc
+      const turn1Promise = ctrl.handleSubmit('$orc first question');
       await waitFor(() => calls.length === 1);
       expect(calls[0]!.permissionMode).toBe('ask');
 
@@ -311,10 +326,10 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       expect(rendered).toContain('next turn');
       expect(calls).toHaveLength(1);
 
-      // While turn 1 is still active, type a follow-up message and hit Enter -> queued, visible, editor cleared
-      term.typeAndEnter('second follow up');
+      // While turn 1 is still active, type a $orc Main follow-up and hit Enter -> queued, visible, editor cleared
+      term.typeAndEnter('$orc second follow up');
       await waitFor(() => ctrl.getQueuedInputs().length === 1);
-      expect(ctrl.getQueuedInputs()).toEqual(['second follow up']);
+      expect(ctrl.getQueuedInputs()).toEqual(['$orc second follow up']);
       expect(ctrl.composer.editor.getText()).toBe('');
       expect(calls).toHaveLength(1);
 
@@ -387,7 +402,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       void ctrl.run();
 
-      const turn1 = ctrl.handleSubmit('turn 1');
+      const turn1 = ctrl.handleSubmit('$orc turn 1');
       await waitFor(() => calls.length === 1);
       expect(calls[0]!.model).toBe('gpt-4o');
       // Main defaults to lightweight reasoningEffort='low' (Layer 1 Main fast-response)
@@ -401,17 +416,17 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
       expect(app.getUiPreferences().outputMode).toBe('minimal');
 
-      // Queue 4 messages -> preview caps at 3 + "+1 more queued"
-      await ctrl.handleSubmit('queued one');
-      await ctrl.handleSubmit('queued two');
-      await ctrl.handleSubmit('queued three');
-      await ctrl.handleSubmit('queued four');
+      // Queue 4 $orc Main messages -> preview caps at 3 + "+1 more queued"
+      await ctrl.handleSubmit('$orc queued one');
+      await ctrl.handleSubmit('$orc queued two');
+      await ctrl.handleSubmit('$orc queued three');
+      await ctrl.handleSubmit('$orc queued four');
 
       expect(ctrl.getQueuedInputs()).toEqual([
-        'queued one',
-        'queued two',
-        'queued three',
-        'queued four',
+        '$orc queued one',
+        '$orc queued two',
+        '$orc queued three',
+        '$orc queued four',
       ]);
 
       for (const width of [84, 120]) {
@@ -422,8 +437,8 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       }
       const preview = stripAnsi(ctrl.tui.render(120).join('\n'));
       expect(preview).toContain('Queued (4)');
-      expect(preview).toContain('1. queued one');
-      expect(preview).toContain('3. queued three');
+      expect(preview).toContain('1. $orc queued one');
+      expect(preview).toContain('3. $orc queued three');
       expect(preview).toContain('+1 more queued');
 
       // Drain turn 1 -> turn 2 starts immediately with all updated configs
@@ -489,10 +504,10 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       void ctrl.run();
 
       // Case A: Esc cancel with empty editor -> restores queued messages into editor without auto-sending
-      const turn1 = ctrl.handleSubmit('cancel me');
+      const turn1 = ctrl.handleSubmit('$orc cancel me');
       await waitFor(() => calls.length === 1);
-      await ctrl.handleSubmit('do not auto send 1');
-      await ctrl.handleSubmit('do not auto send 2');
+      await ctrl.handleSubmit('$orc do not auto send 1');
+      await ctrl.handleSubmit('$orc do not auto send 2');
       expect(ctrl.getQueuedInputs()).toHaveLength(2);
 
       term.sendInput('\x1b'); // Esc
@@ -501,13 +516,13 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
 
       expect(calls).toHaveLength(1);
       expect(ctrl.getQueuedInputs()).toEqual([]);
-      expect(ctrl.composer.editor.getText()).toBe('do not auto send 1\ndo not auto send 2');
+      expect(ctrl.composer.editor.getText()).toBe('$orc do not auto send 1\n$orc do not auto send 2');
 
       // Case B: Esc cancel when user is already typing a draft -> preserves draft without overwriting
       ctrl.composer.editor.setText('');
-      const turn2 = ctrl.handleSubmit('cancel me too');
+      const turn2 = ctrl.handleSubmit('$orc cancel me too');
       await waitFor(() => calls.length === 2);
-      await ctrl.handleSubmit('queued while drafting');
+      await ctrl.handleSubmit('$orc queued while drafting');
       ctrl.composer.editor.setText('active draft in progress');
 
       term.sendInput('\x1b'); // Esc
@@ -551,10 +566,10 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       void ctrl.run();
 
-      const turn1 = ctrl.handleSubmit('failing turn');
+      const turn1 = ctrl.handleSubmit('$orc failing turn');
       await waitFor(() => calls.length === 1);
-      await ctrl.handleSubmit('follow up after failure');
-      expect(ctrl.getQueuedInputs()).toEqual(['follow up after failure']);
+      await ctrl.handleSubmit('$orc follow up after failure');
+      expect(ctrl.getQueuedInputs()).toEqual(['$orc follow up after failure']);
 
       calls[0]!.gate.reject(new Error('upstream 500'));
       await turn1;
@@ -562,7 +577,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
 
       expect(calls).toHaveLength(1);
       expect(ctrl.getQueuedInputs()).toEqual([]);
-      expect(ctrl.composer.editor.getText()).toBe('follow up after failure');
+      expect(ctrl.composer.editor.getText()).toBe('$orc follow up after failure');
       expect(stripAnsi(ctrl.tui.render(120).join('\n'))).toContain('after error');
 
       ctrl.stop();
@@ -598,7 +613,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       void ctrl.run();
 
-      const turn1 = ctrl.handleSubmit('initial turn');
+      const turn1 = ctrl.handleSubmit('$orc initial turn');
       await waitFor(() => calls.length === 1);
 
       // Unknown commands are rejected clearly without disrupting active turn or queuing
@@ -608,12 +623,12 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       expect(rendered).toContain("Unknown command '$premission'");
       expect(ctrl.getQueuedInputs()).toEqual([]);
 
-      // Queue !! shell followed by chat message -> shell runs first and injects into chat turn 2
+      // Queue !! shell followed by $orc Main chat message -> shell runs first and injects into chat turn 2
       await ctrl.handleSubmit('!! printf "QUEUED_SHELL_TOKEN"');
-      await ctrl.handleSubmit('read the shell output');
+      await ctrl.handleSubmit('$orc read the shell output');
       expect(ctrl.getQueuedInputs()).toEqual([
         '!! printf "QUEUED_SHELL_TOKEN"',
-        'read the shell output',
+        '$orc read the shell output',
       ]);
 
       calls[0]!.gate.resolve('initial done');
@@ -672,7 +687,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       void ctrl.run();
 
       // Draft text in composer before approval overlay opens, then start turn 1
-      const turn1 = ctrl.handleSubmit('clean cache');
+      const turn1 = ctrl.handleSubmit('$orc clean cache');
       await waitFor(() => ctrl.tui.hasOverlay());
 
       // Pressing Enter while ApprovalCard overlay is open approves the card (does not submit composer)
@@ -681,8 +696,8 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       expect(approvalResult).toBe('allow_once');
       expect(calls).toHaveLength(1);
 
-      // Now queue a follow-up message while turn 1 finishes
-      term.typeAndEnter('confirm cleaned');
+      // Now queue a follow-up $orc Main message while turn 1 finishes
+      term.typeAndEnter('$orc confirm cleaned');
       await waitFor(() => ctrl.getQueuedInputs().length === 1);
 
       calls[0]!.gate.resolve('cleaned');

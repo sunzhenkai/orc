@@ -191,7 +191,8 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       });
       const mainNames = (mainSuggestions?.items ?? []).map((i) => i.value);
       expect(mainNames).toContain('main');
-      expect(mainNames).toContain('bg');
+      expect(mainNames).toContain('orc');
+      expect(mainNames).not.toContain('bg');
       expect(mainNames).toContain('board');
       expect(mainNames).toContain('session');
       expect(mainNames).toContain('task');
@@ -372,8 +373,8 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
 
       ctrl.tui.start();
 
-      // 1. Main agent executes task_set_tree + orc_exec_command('$think high') -> live UI updates immediately
-      await ctrl.handleSubmit('Audit commands and set thinking high');
+      // 1. Main agent ($orc) executes task_set_tree + orc_exec_command('$think high') -> live UI updates immediately
+      await ctrl.handleSubmit('$orc Audit commands and set thinking high');
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
       const liveRender = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(liveRender).toContain('Todos');

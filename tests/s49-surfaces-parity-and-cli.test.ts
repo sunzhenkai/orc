@@ -556,15 +556,24 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
   });
 
   it('hardens TUI busy cross-session controls + shortcut hints, active-bg $exit confirmation + follow-up checkpointing, and $doctor error surfacing (B10/B14/$doctor)', async () => {
-    // 1. B14: classifyBusySubmission allows cross-session $bg / $session pause/cancel while blocking active session pause
+    // 1. B14: classifyBusySubmission allows cross-session $ship / $session pause/cancel while blocking active session pause
     expect(
-      classifyBusySubmission('$bg run tests', {
+      classifyBusySubmission('$ship run tests', {
         hasActiveWorkSession: true,
         activeSessionCode: 'S-1',
       }),
     ).toEqual({
       kind: 'immediate',
       affectsNextTurn: false,
+    });
+    expect(
+      classifyBusySubmission('$bg run tests', {
+        hasActiveWorkSession: true,
+        activeSessionCode: 'S-1',
+      }),
+    ).toEqual({
+      kind: 'unknown',
+      command: 'bg',
     });
     expect(
       classifyBusySubmission('$session pause S-2', {
@@ -630,8 +639,8 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       });
       const runPromise = ctrl.run();
 
-      // Non-blocking multi-session: pressing Ctrl+K while Main is running opens the style switcher without blocking!
-      const fgTurn = ctrl.handleSubmit('HOLD_FG');
+      // Non-blocking multi-session: pressing Ctrl+K while Main ($orc) is running opens the style switcher without blocking!
+      const fgTurn = ctrl.handleSubmit('$orc HOLD_FG');
       await fgStarted.promise;
       term.sendInput('\x0b'); // Ctrl+K opens style switcher overlay
       expect(ctrl.tui.hasOverlay()).toBe(true);

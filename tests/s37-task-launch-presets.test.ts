@@ -638,7 +638,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       });
     }
 
-    // 3. TUI controller executes $ship / $shape / bare warning / $bg --preset / $session new --preset / renders badges
+    // 3. TUI controller executes $ship / $shape / bare warning / $fix / $session new --preset / renders badges
     const bridge = new FakeBridge(async (req) => ({ text: `ok: ${req.input.slice(0, 30)}` }));
     const app = createOrcApp({ orcHome: dir, bridge });
     try {
@@ -681,8 +681,8 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       const shapeSidebarText = stripAnsi(ctrl.taskSidebar.render(34).join('\n'));
       expect(shapeSidebarText).toContain(t('task.preset.badge.shapeAlign'));
 
-      // $bg --preset fix and $session new --preset epic
-      await handleSlash('$bg --preset fix 排查内存泄漏');
+      // $fix and $session new --preset epic
+      await handleSlash('$fix 排查内存泄漏');
       await waitFor(() => app.workSessionRunner.getRunningCount() === 0);
       expect(
         app.workSessions

@@ -414,8 +414,8 @@ describe('Slice 24: Unified WorkSession & SessionTask Status Icons (Green Animat
         ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
         void ctrl.run();
 
-        await ctrl.handleSubmit('$bg --preset ship 梳理 host-a 同步环境方案');
-        await ctrl.handleSubmit('$bg --preset ship 梳理 host-b 磁盘清理方案');
+        await ctrl.handleSubmit('$ship 梳理 host-a 同步环境方案');
+        await ctrl.handleSubmit('$ship 梳理 host-b 磁盘清理方案');
         await waitFor(() => s1Running && s2Running);
 
         // Phase 1: Both S-1 and S-2 are actively running with green animated spinner frames

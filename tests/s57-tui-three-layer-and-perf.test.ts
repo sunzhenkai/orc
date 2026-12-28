@@ -343,7 +343,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     }
   });
 
-  it('offloads an in-flight Main turn via offloadActiveMainTurnInUi (Ctrl+J / $bg) into a background WorkSession', async () => {
+  it('offloads an in-flight $orc Main turn via offloadActiveMainTurnInUi (Ctrl+J) into a background WorkSession', async () => {
     const cwd = makeTempDir('orc-s57-offload-');
     const mainStarted = new Deferred<void>();
     const releaseBg = new Deferred<void>();
@@ -359,7 +359,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
           }),
         );
       }
-      if (req.mainReadonlyGuard) {
+      if (req.input.includes('$orc')) {
         mainStarted.resolve();
         // Wait until aborted by manual offload
         await new Promise<void>((_, reject) => {
@@ -379,12 +379,12 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     const controller = new OrcTuiController(app, { terminal: new MemoryTerminal() });
     openControllers.push(controller);
 
-    // Start a Main turn (non-blocking)
-    const submitPromise = controller.handleSubmit('Inspect all modules and summarize design');
+    // Start a direct Main turn via $orc (non-blocking)
+    const submitPromise = controller.handleSubmit('$orc Inspect all modules and summarize design');
     await mainStarted.promise;
     expect(controller.isMainRunning()).toBe(true);
 
-    // Trigger manual offload (same entry point as Ctrl+J and $bg)
+    // Trigger manual offload (same entry point as Ctrl+J)
     const offloaded = await controller.offloadActiveMainTurnInUi();
     expect(offloaded).toBeDefined();
     expect(offloaded!.code).toMatch(/^S-\d+$/u);
@@ -420,7 +420,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
       'tui.status.offloadBg',
       'tui.status.offloadCompact',
       'cmd.desc.main',
-      'cmd.desc.bg',
+      'cmd.desc.orc',
       'cli.cmd.main',
       'cli.cmd.session',
     ];
@@ -533,7 +533,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     openControllers.push(controller);
     void controller.run();
 
-    const submitPromise = controller.handleSubmit('sage 模式怎么用？');
+    const submitPromise = controller.handleSubmit('$orc sage 模式怎么用？');
     await toolRunning.promise;
     await new Promise((r) => setTimeout(r, 80));
 

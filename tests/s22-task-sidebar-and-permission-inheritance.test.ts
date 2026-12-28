@@ -509,7 +509,7 @@ describe('Slice 22: Right Sessions Sidebar, Adaptive Statusline & WorkSession Pe
 
       // Restore wide screen and test non-blocking switching while Main is running
       term2.resize(130, 32);
-      const busyTurn = ctrl2.handleSubmit('HOLD_BUSY');
+      const busyTurn = ctrl2.handleSubmit('$orc HOLD_BUSY');
       await waitFor(() => turnStarted);
 
       // Ctrl+T still toggles sidebar smoothly while Main is running
@@ -621,7 +621,7 @@ describe('Slice 22: Right Sessions Sidebar, Adaptive Statusline & WorkSession Pe
       expect(migratedLegacy.title).toBe('Legacy v4 task');
       expect(migratedLegacy.permissionMode).toBeUndefined();
 
-      // 2. In TUI, switch to $permission auto -> create sessions via $session new, promote & $bg
+      // 2. In TUI, switch to $permission auto -> create sessions via $session new, promote & $ship / plain default bg
       const term = new MemoryTerminal(130, 32);
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       await ctrl.handleSubmit('$permission auto');
@@ -640,10 +640,10 @@ describe('Slice 22: Right Sessions Sidebar, Adaptive Statusline & WorkSession Pe
       });
       expect(promotedSession.permissionMode).toBe('auto');
 
-      // Explicit $bg dispatches in background without hijacking focus and inherits 'auto'
+      // $ship dispatches in background without hijacking focus and inherits 'auto'
       await ctrl.handleSubmit('$session exit');
       await ctrl.handleSubmit(
-        '$bg --preset ship 订单结算重构 :: 请帮我分步骤重构整个订单结算模块并补齐回归测试',
+        '$ship 订单结算重构 :: 请帮我分步骤重构整个订单结算模块并补齐回归测试',
       );
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
       const bgSession = app.workSessions

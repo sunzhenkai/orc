@@ -174,9 +174,9 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         await ctrl.handleSubmit('$main style orchestrator');
 
         // 1. Dispatch S-1 (quick reply + complete), S-2 (dismiss/ack), S-3 (complete)
-        await ctrl.handleSubmit('$bg 发版确认 :: 准备发布');
-        await ctrl.handleSubmit('$bg 清理缓存 :: 清理本地临时目录');
-        await ctrl.handleSubmit('$bg 归档演练 :: 检查旧日志');
+        await ctrl.handleSubmit('$ship 发版确认 :: 准备发布');
+        await ctrl.handleSubmit('$ship 清理缓存 :: 清理本地临时目录');
+        await ctrl.handleSubmit('$ship 归档演练 :: 检查旧日志');
         await app.workSessionRunner.waitForSessions(['S-1', 'S-2', 'S-3']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 3);
 
@@ -316,8 +316,8 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         await ctrl.handleSubmit('$main style orchestrator');
 
         // Create S-1 and S-2
-        await ctrl.handleSubmit('$bg 线上告警 :: 排查告警');
-        await ctrl.handleSubmit('$bg 清理分支 :: 检查旧分支');
+        await ctrl.handleSubmit('$ship 线上告警 :: 排查告警');
+        await ctrl.handleSubmit('$ship 清理分支 :: 检查旧分支');
         await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 2);
 
@@ -347,7 +347,7 @@ describe('Disposition selection results visibility in Main Session and Task Wind
 
         // Case B: While Main Session is BUSY, `$do S-1 1` still prints the chosen disposition & prompt in Main Session!
         await waitFor(() => app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-1'));
-        const busyPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
+        const busyPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
 
         await ctrl.handleSubmit('$do S-1 1');

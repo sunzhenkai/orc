@@ -91,11 +91,12 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     const signal = new AbortController().signal;
 
     const suppressedCases = [
-      '$bg /taskrail ',
-      '$bg /way2ship /tmp/a/b.png orc : ',
-      '$bg /tmp/a/b.png',
-      '$bg ./src/',
-      '$bg "quoted',
+      '$ship /taskrail ',
+      '$ship /way2ship /tmp/a/b.png orc : ',
+      '$ship /tmp/a/b.png',
+      '$ship ./src/',
+      '$ship "quoted',
+      '$orc /taskrail ',
       '$session new my-session ',
       '$council ',
       '$help ',
@@ -114,7 +115,7 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     }
   });
 
-  it('closes popup instead of switching to cwd files when typing space after /skill or @role or $bg in ComposerDock', async () => {
+  it('closes popup instead of switching to cwd files when typing space after /skill or @role or $ship in ComposerDock', async () => {
     const dir = await makeWorkspaceFixture();
     const tui = new TUI(new HeadlessTerminal());
     const dock = new ComposerDockComponent(tui, {
@@ -142,8 +143,8 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
       await flushAutocomplete();
     };
 
-    // Screenshot 1 scenario: `$bg /taskrail `
-    await typeText('$bg /taskrail');
+    // Screenshot 1 scenario: `$ship /taskrail `
+    await typeText('$ship /taskrail');
     expect(dock.editor.isShowingAutocomplete()).toBe(true);
     await typeText(' ');
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
@@ -166,9 +167,9 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     await typeText(' ');
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
 
-    // Explicit `@src/` inside `$bg` opens file completion popup
+    // Explicit `@src/` inside `$ship` opens file completion popup
     dock.editor.setText('');
-    await typeText('$bg @src/');
+    await typeText('$ship @src/');
     expect(dock.editor.isShowingAutocomplete()).toBe(true);
     await typeText(' ');
     expect(dock.editor.isShowingAutocomplete()).toBe(false);
@@ -186,8 +187,8 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     });
     expect(sessionUse?.items.some((i) => i.value === 'use S-1')).toBe(true);
 
-    // Inline `/skill` inside `$bg /task` still works
-    const inlineSkill = await ac.getSuggestions(['$bg /task'], 0, '$bg /task'.length, {
+    // Inline `/skill` inside `$ship /task` still works
+    const inlineSkill = await ac.getSuggestions(['$ship /task'], 0, '$ship /task'.length, {
       signal,
       force: false,
     });
@@ -201,7 +202,7 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     expect(atFile?.prefix).toBe('@README');
     expect(atFile?.items.some((i) => i.value === '@README.md')).toBe(true);
 
-    const atScoped = await ac.getSuggestions(['$bg @src/'], 0, '$bg @src/'.length, {
+    const atScoped = await ac.getSuggestions(['$ship @src/'], 0, '$ship @src/'.length, {
       signal,
       force: false,
     });
@@ -253,8 +254,8 @@ describe('OrcAutocompleteProvider file completion triggers', () => {
     const suppressedForcedCases = [
       '',
       '   ',
-      '$bg /taskrail ',
-      '$bg /way2ship /tmp/a/b.png orc : ',
+      '$ship /taskrail ',
+      '$ship /way2ship /tmp/a/b.png orc : ',
       'open src/ ',
       'open "',
       'open "hello world',

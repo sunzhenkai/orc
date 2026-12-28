@@ -568,6 +568,9 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
 
     const captured: ExecuteAgentRequest[] = [];
     const bridge = new FakeBridge(async (req) => {
+      if (req.systemPrompt?.includes('[orc:')) {
+        return { text: '{}' };
+      }
       captured.push(req);
       return { text: 'Done with skills.' };
     });
@@ -774,8 +777,8 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(ctrl.composer.editor.isShowingAutocomplete()).toBe(false);
       ctrl.composer.editor.setText('');
 
-      // 6. Direct `/<skill-name> ...` invokes the skill directly via Main turn
-      await ctrl.handleSubmit('/code-audit 快速审查');
+      // 6. Direct `/<skill-name> ...` invokes the skill directly via Main ($orc) turn
+      await ctrl.handleSubmit('$orc /code-audit 快速审查');
       await waitFor(
         () =>
           captured.length >= 2 &&
@@ -977,8 +980,8 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       const runPromise = ctrl.run();
       await ctrl.refreshWorkspaceAndDiagnostics();
 
-      // Seed ACP commands via real agent.commands_updated event on turn 0
-      await ctrl.handleSubmit('hello');
+      // Seed ACP commands via real agent.commands_updated event on turn 0 ($orc direct Main turn)
+      await ctrl.handleSubmit('$orc hello');
       expect(captured).toHaveLength(1);
 
       // Typing `$task` lists built-in `task` but never leaks ACP-advertised `taskflow` or `project-ask`
@@ -1012,8 +1015,8 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(captured).toHaveLength(2);
       expect(captured[1]!.input).toBe('/compact now');
 
-      // Direct `/taskflow` still triggers the universal skill
-      await ctrl.handleSubmit('/taskflow execute');
+      // Direct `/taskflow` still triggers the universal skill (in Main via $orc or background WorkSession)
+      await ctrl.handleSubmit('$orc /taskflow execute');
       await waitFor(
         () =>
           captured.length >= 3 &&
@@ -1024,7 +1027,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(captured[2]!.input).toContain('TASKFLOW_BODY');
 
       // While busy: `$taskflow` is rejected as unknown (not queued), while `$compact` is queued and executed
-      const busyTurn = ctrl.handleSubmit('HOLD_BUSY_TURN');
+      const busyTurn = ctrl.handleSubmit('$orc HOLD_BUSY_TURN');
       await busyTurnEntered.promise;
       await ctrl.handleSubmit('$taskflow while busy');
       await ctrl.handleSubmit('$compact queued');

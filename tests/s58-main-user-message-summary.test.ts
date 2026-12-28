@@ -378,7 +378,7 @@ describe('S58: Main session long user message compaction & agent summarization',
 
     try {
       await (tui as unknown as { handleSubmit: (t: string) => Promise<void> }).handleSubmit(
-        `$bg --no-worktree ${SAMPLE_LONG_PROMPT}`,
+        `$ship --no-worktree ${SAMPLE_LONG_PROMPT}`,
       );
 
       // Immediately after dispatch, Main shows compact summarizing state instead of all 8 raw lines
@@ -454,7 +454,7 @@ describe('S58: Main session long user message compaction & agent summarization',
 
     try {
       await (tui as unknown as { handleSubmit: (t: string) => Promise<void> }).handleSubmit(
-        SAMPLE_LONG_PROMPT,
+        `$orc ${SAMPLE_LONG_PROMPT}`,
       );
 
       // Full original prompt reaches Main agent

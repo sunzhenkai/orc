@@ -667,19 +667,20 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       [
         fmt.bold(t('repl.help.secDomain')),
         '  $main [show|think <lvl|inherit>|style <sage|orchestrator>|agent <spec|inherit>]  Return to or configure Main',
-        '  $bg [--worktree|--no-worktree] [--base <ref>] <prompt>                           Launch a WorkSession in background',
+        '  $orc <prompt> | init [--no-gitignore] | config                                   Chat directly in Main, init workspace, or inspect config',
         '  $switch [sage|orchestrator]                                                      Switch default WorkSession style',
         '  $domain [list|use <slug>|new <slug> <name>]                                      Manage & switch domains',
         '  $new [title]                                                                     Start a fresh Main session',
         '  $promote [title]                                                                 Promote current Main thread to a WorkSession',
         '',
         fmt.bold(t('repl.help.secTask')),
+        '  (plain text in Main)                          Launch a background WorkSession directly (zero routing delay)',
         '  $ship <goal>                                  Quick launch: clear lightweight WorkSession (worktree)',
         '  $shape <idea>                                 Quick launch: clarify intent & options first (write-gated)',
         '  $fix <symptom>                                Quick launch: root-cause diagnosis before fix + strict verify',
         '  $epic <goal>                                  Quick launch: formal 4-section plan approval + DAG workers',
         '  $research <topic>                             Quick launch: read-only investigation & findings report',
-        '  $session [list|show|wrapup [q] [clear]|use|exit|new|bg|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rm|prune|rename|policy|status]',
+        '  $session [list|show|wrapup [q] [clear]|use|exit|new|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rm|prune|rename|policy|status]',
         '  $archive|$pause|$resume|$complete|$cancel|$rename|$show|$policy|$status|$ack  Current-session shorthands',
         '  $inbox                                        List pending human-readable WorkSession handoff reports',
         '  $do [<code> <action|prompt>]                  Quickly dispose of a pending session handoff report',
@@ -705,7 +706,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         t('repl.help.langLine'),
         '',
         fmt.bold('Workspace & System:'),
-        '  $orc <prompt> | init [--no-gitignore] | config  Init workspace (.tmp/.worktrees) or manage orc via internal MCP',
+        '  $orc <prompt> | init [--no-gitignore] | config  Chat directly in Main, init workspace (.tmp/.worktrees), or inspect config',
         '  $worktree [status|list|create|clean|prune|on|off]  Manage WorkSession Git worktrees & default isolation',
         '  $context [list|on|off]                        Inspect workspace context/skills or toggle auto-injection',
         '  $prompt [template] [args] | $tpl:<name>       List or expand custom prompt templates (.orc/prompts/)',
@@ -821,68 +822,31 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       return;
     }
 
-    // Layer 1: Main Session (strictly workspace-readonly, auto-offloads to WorkSession if write/long work)
-    let printedLen = 0;
-    const unsubMain = app.mainRunner.subscribe((ev) => {
-      if (ev.kind === 'stream_delta' && ev.domainId === domain.id) {
-        const next = ev.view.stream.text;
-        if (next.length > printedLen) {
-          out.write(next.slice(printedLen));
-          printedLen = next.length;
-        }
-      }
+    // Default Main input dispatches directly to a WorkSession (zero routing latency); use `$orc <prompt>` for direct Main chat.
+    const handle = app.workSessionRunner.dispatchTurn({
+      domainSlug: domain.slug,
+      autoTitle: true,
+      goal: promptText,
+      input: promptText,
+      displayInput: promptText,
+      style: defaultSessionStyle,
+      originSessionId: mainSession.id,
+      cwd: options.cwd ?? mainSession.cwd,
+      permissionMode,
+      reasoningEffort,
+      outputMode,
+      injectWorkspaceContext,
+      processControl: buildReplProcessControl(),
+      ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+      onAskPermission: () => onAskPermission,
     });
-    try {
-      const handle = app.mainRunner.dispatchTurn({
-        domainSlug: domain.slug,
-        sessionId: mainSession.id,
-        cwd: mainSession.cwd,
-        input: promptText,
-        displayInput: promptText,
-        ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-        permissionMode,
-        reasoningEffort: mainReasoningEffort === 'inherit' ? reasoningEffort : mainReasoningEffort,
-        outputMode,
-        injectWorkspaceContext,
-        processControl: buildReplProcessControl(),
-        onAskPermission,
-        onWorkSessionAskPermission: () => onAskPermission,
-      });
-      const finished = await withWorking((signal) => {
-        const onAbort = () => {
-          app.mainRunner.cancelDomain(domain.id);
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        return handle.promise.finally(() => signal.removeEventListener('abort', onAbort));
-      });
-      if (finished.outcome === 'offloaded' && finished.offloadedWorkSession) {
-        if (printedLen > 0) out.write('\n');
-        const ws = finished.offloadedWorkSession;
-        process.stdout.write(
-          `${fmt.cyan(`[offloaded → ${ws.code} (${finished.offloadReason ?? 'auto'}): ${ws.title}]`)}\n`,
-        );
-        // Wait for the offloaded WorkSession in plain REPL so the user receives its output synchronously
-        await app.workSessionRunner.waitForSessions([ws.id]);
-        const freshWs = app.store.getWorkSessionById(ws.id) ?? ws;
-        const handoff = app.handoffs.getLatestForSession(ws.id);
-        if (handoff?.summaryMarkdown) {
-          process.stdout.write(`${handoff.summaryMarkdown}\n`);
-        }
-        process.stdout.write(`${fmt.dim(`[${freshWs.code} -> ${freshWs.status}]`)}\n\n`);
-      } else {
-        if (printedLen === 0 && finished.reply?.content) {
-          out.write(`${finished.reply.content.trimEnd()}\n`);
-        } else if (printedLen > 0) {
-          out.write('\n');
-        }
-        if (finished.error) {
-          process.stdout.write(`${fmt.red(`Error: ${finished.error}`)}\n`);
-        }
-        process.stdout.write(`${fmt.dim(`[main | ${finished.durationMs}ms]`)}\n\n`);
-      }
-    } finally {
-      unsubMain();
-    }
+    process.stdout.write(
+      `${fmt.green(`Dispatched WorkSession ${handle.session.code}`)}: ${handle.session.title}\n`,
+    );
+    const finished = await waitWorkSessionHandleWithStream(handle);
+    process.stdout.write(
+      `${fmt.dim(`[${finished.session.code} -> ${finished.session.status} | ${finished.durationMs}ms]`)}\n\n`,
+    );
   };
 
   const onSignal = () => {
@@ -1251,60 +1215,6 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               continue;
             }
 
-            case 'bg': {
-              let bgBody = rest;
-              let bgUseWorktree: boolean | undefined;
-              let bgBaseRef: string | undefined;
-              while (bgBody.startsWith('--')) {
-                const wtFlag = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(bgBody);
-                if (wtFlag?.[1]) {
-                  bgUseWorktree = wtFlag[1] === '--worktree';
-                  bgBody = bgBody.slice(wtFlag[0].length).trim();
-                  continue;
-                }
-                const baseFlag = /^--base\s+(\S+)(?:\s+|$)/u.exec(bgBody);
-                if (baseFlag?.[1]) {
-                  bgBaseRef = baseFlag[1];
-                  bgBody = bgBody.slice(baseFlag[0].length).trim();
-                  continue;
-                }
-                break;
-              }
-              if (!bgBody) {
-                process.stdout.write(
-                  `${fmt.yellow('Usage: $bg [--worktree|--no-worktree] [--base <ref>] <prompt>')}\n\n`,
-                );
-                continue;
-              }
-              const handle = app.workSessionRunner.dispatchTurn({
-                domainSlug: domain.slug,
-                autoTitle: true,
-                goal: bgBody,
-                input: bgBody,
-                displayInput: bgBody,
-                style: defaultSessionStyle,
-                originSessionId: mainSession.id,
-                cwd: options.cwd ?? mainSession.cwd,
-                ...(bgUseWorktree !== undefined ? { useWorktree: bgUseWorktree } : {}),
-                ...(bgBaseRef ? { baseRef: bgBaseRef } : {}),
-                permissionMode,
-                reasoningEffort,
-                outputMode,
-                injectWorkspaceContext,
-                processControl: buildReplProcessControl(),
-                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-                onAskPermission: () => onAskPermission,
-              });
-              process.stdout.write(
-                `${fmt.green(`Dispatched WorkSession ${handle.session.code}`)}: ${handle.session.title}\n`,
-              );
-              const finished = await waitWorkSessionHandleWithStream(handle);
-              process.stdout.write(
-                `${fmt.dim(`Session ${finished.session.code} -> ${finished.session.status}`)}\n\n`,
-              );
-              continue;
-            }
-
             case 'domain': {
               const parts = rest ? rest.split(/\s+/u) : [];
               const sub = (parts[0] ?? 'list').toLowerCase();
@@ -1425,7 +1335,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                           s.title.slice(0, 44),
                         ]),
                       )}\n\n`
-                    : `${fmt.dim(archivedFilter === 'only' ? '(No archived work sessions in this domain)' : '(No work sessions in this domain — use $ship/$fix/$bg or $session new)')}\n\n`,
+                    : `${fmt.dim(archivedFilter === 'only' ? '(No archived work sessions in this domain)' : '(No work sessions in this domain — type a prompt directly or use $ship/$fix/$session new)')}\n\n`,
                 );
               } else if (sub === 'archive') {
                 let target: WorkSession | undefined;
@@ -1691,57 +1601,6 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   const finished = await waitWorkSessionHandleWithStream(handle);
                   process.stdout.write(
                     `${fmt.green(`Replied to ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
-                  );
-                }
-              } else if (sub === 'bg') {
-                let bgBody = subRest;
-                let bgUseWorktree: boolean | undefined;
-                let bgBaseRef: string | undefined;
-                while (bgBody.startsWith('--')) {
-                  const wtFlag = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(bgBody);
-                  if (wtFlag?.[1]) {
-                    bgUseWorktree = wtFlag[1] === '--worktree';
-                    bgBody = bgBody.slice(wtFlag[0].length).trim();
-                    continue;
-                  }
-                  const baseFlag = /^--base\s+(\S+)(?:\s+|$)/u.exec(bgBody);
-                  if (baseFlag?.[1]) {
-                    bgBaseRef = baseFlag[1];
-                    bgBody = bgBody.slice(baseFlag[0].length).trim();
-                    continue;
-                  }
-                  break;
-                }
-                if (!bgBody) {
-                  process.stdout.write(
-                    `${fmt.yellow('Usage: $session bg [--no-worktree|--worktree] [--base <ref>] <prompt>')}\n\n`,
-                  );
-                } else {
-                  const handle = app.workSessionRunner.dispatchTurn({
-                    domainSlug: domain.slug,
-                    autoTitle: true,
-                    goal: bgBody,
-                    input: bgBody,
-                    displayInput: bgBody,
-                    style: defaultSessionStyle,
-                    originSessionId: mainSession.id,
-                    cwd: options.cwd ?? mainSession.cwd,
-                    ...(bgUseWorktree !== undefined ? { useWorktree: bgUseWorktree } : {}),
-                    ...(bgBaseRef ? { baseRef: bgBaseRef } : {}),
-                    permissionMode,
-                    reasoningEffort,
-                    outputMode,
-                    injectWorkspaceContext,
-                    processControl: buildReplProcessControl(),
-                    ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
-                    onAskPermission: () => onAskPermission,
-                  });
-                  process.stdout.write(
-                    `${fmt.green(`Dispatched session ${handle.session.code}`)}: ${handle.session.title}\n`,
-                  );
-                  const finished = await waitWorkSessionHandleWithStream(handle);
-                  process.stdout.write(
-                    `${fmt.dim(`Session ${finished.session.code} -> ${finished.session.status}`)}\n\n`,
                   );
                 }
               } else if (sub === 'complete') {
@@ -2145,7 +2004,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 );
               } else {
                 process.stdout.write(
-                  `${fmt.yellow('Usage: $session [list | show [query] | use <code|query> | exit | new [--style ...] [--worktree] <title> [:: <goal>] | bg <prompt> | run [query] [c] | pause [query] [reason] | resume [query] [:: <note>] | reply <code|query> <prompt> | complete [code|query] [summary] | ack [code|all] | inbox | digest [code|all] | archive [query] | unarchive <query> | archives | cancel [query] | rm <exact-code> | prune [--all] | rename [code] <title> | policy <...> | status <next>]')}\n\n`,
+                  `${fmt.yellow('Usage: $session [list | show [query] | use <code|query> | exit | new [--style ...] [--worktree] <title> [:: <goal>] | run [query] [c] | pause [query] [reason] | resume [query] [:: <note>] | reply <code|query> <prompt> | complete [code|query] [summary] | ack [code|all] | inbox | digest [code|all] | archive [query] | unarchive <query> | archives | cancel [query] | rm <exact-code> | prune [--all] | rename [code] <title> | policy <...> | status <next>]')}\n\n`,
                 );
               }
               continue;
@@ -4001,9 +3860,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               if (parsedOrc.kind === 'menu') {
                 out.write(
                   `${fmt.bold('Usage:')}\n` +
+                    '  $orc <prompt>                                          Chat directly in Main session (general chat & orc MCP control)\n' +
                     '  $orc init [--gitignore | --no-gitignore | --dry-run]   Initialize workspace (.tmp/ & .worktrees/)\n' +
-                    '  $orc config [section]                                  Inspect current orc configuration\n' +
-                    '  $orc <prompt>                                          Manage orc config & workspace via internal MCP\n\n',
+                    '  $orc config [section]                                  Inspect current orc configuration\n\n',
                 );
                 continue;
               }
@@ -4056,7 +3915,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 }
               }
               const wrappedInput = wrapOrcPromptForTurn(parsedOrc.prompt, {
-                cwd: currentCwd(),
+                cwd: mainSession.cwd,
                 domainSlug: domain.slug,
               });
               const renderer = createStreamRenderer({
@@ -4064,18 +3923,17 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               });
               const result = await withWorking((signal) =>
                 app.chat.sendMessage({
-                  sessionId: activeWorkSession
-                    ? activeWorkSession.transcriptSessionId
-                    : mainSession.id,
+                  sessionId: mainSession.id,
                   input: wrappedInput,
                   displayInput: `$orc ${parsedOrc.prompt}`,
-                  agentMode: activeWorkSession ? 'work_session' : 'main',
+                  agentMode: 'main',
                   processControl: buildReplProcessControl(),
                   ...(acpMcpServers ? { mcpServers: acpMcpServers } : {}),
                   ...(acpEnvOverrides ? { extraEnvOverrides: acpEnvOverrides } : {}),
                   ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                   permissionMode,
-                  reasoningEffort,
+                  reasoningEffort:
+                    mainReasoningEffort === 'inherit' ? reasoningEffort : mainReasoningEffort,
                   outputMode,
                   injectWorkspaceContext,
                   signal,
@@ -4085,7 +3943,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               );
               renderer.flush();
               syncReplPrefsFromApp();
-              if (!activeWorkSession) mainSession = result.session;
+              mainSession = result.session;
               for (const w of result.warnings) {
                 out.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
               }

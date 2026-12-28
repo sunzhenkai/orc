@@ -290,20 +290,20 @@ describe('Slice 53: Main Session Isolation, Read-Only Shell Escalation Guard & B
 
       // 1. Dispatch Sage WorkSession 1 in background -> Main remains completely free
       await ctrl.handleSubmit(
-        '$bg --style sage 笔记布局 :: demo-app : 笔记目录展开/折叠自动调整显示内容区域宽度，现在展开目录有内容需要水平滚动',
+        '$ship 笔记布局 :: demo-app : 笔记目录展开/折叠自动调整显示内容区域宽度，现在展开目录有内容需要水平滚动',
       );
       const ws1 = app.workSessions.getWorkSession('S-1');
       await waitFor(() => app.workSessionRunner.isRunning(ws1.id));
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
       // 2. Non-blocking: dispatch a second concurrent Sage WorkSession while S-1 is still running!
-      await ctrl.handleSubmit('$bg --style sage 第二个会话 :: 并发第二个 Sage 会话');
+      await ctrl.handleSubmit('$ship 第二个会话 :: 并发第二个 Sage 会话');
       const ws2 = app.workSessions.getWorkSession('S-2');
       await waitFor(() => app.workSessionRunner.isRunning(ws2.id));
       expect(app.workSessionRunner.getRunningCount()).toBe(2);
 
-      // 3. Main Q&A still runs concurrently while both WorkSessions are active!
-      await ctrl.handleSubmit('快速问一下主会话是否阻塞？');
+      // 3. Direct Main Q&A via $orc still runs concurrently while both WorkSessions are active!
+      await ctrl.handleSubmit('$orc 快速问一下主会话是否阻塞？');
       await waitFor(() => !ctrl!.isMainRunning());
 
       // 4. Enter S-2 while S-1 finishes -> real SessionHandoff notification arrives without blocking!
@@ -384,7 +384,7 @@ describe('Slice 53: Main Session Isolation, Read-Only Shell Escalation Guard & B
       const mainSes = app.chat.getOrCreateMainSession('personal', dir);
       mainSessionIdBox.id = mainSes.id;
 
-      await ctrl.handleSubmit('probe_gamma_3');
+      await ctrl.handleSubmit('$orc probe_gamma_3');
       await waitFor(() => !ctrl!.isMainRunning());
       const wsC = app.workSessions
         .listWorkSessions('personal')

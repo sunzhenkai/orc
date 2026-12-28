@@ -219,8 +219,8 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       expect(rendered).toContain('SHELL_PROBE_OK');
       expect(rendered).toContain('exit 0');
 
-      // 3. Regular chat turn with @note.txt reference + injected shell output
-      await ctrl.handleSubmit('Inspect @note.txt please');
+      // 3. Direct Main chat turn via $orc with @note.txt reference + injected shell output
+      await ctrl.handleSubmit('$orc Inspect @note.txt please');
       expect(lastInput).toContain('token-bucket-spec-42');
       expect(lastInput).toContain('SHELL_PROBE_OK');
 

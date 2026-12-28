@@ -459,7 +459,11 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       if (req.input.includes('梳理 host-b')) {
         return { text: await s2Gate.promise };
       }
-      return { text: `reply: ${req.input}` };
+      const marker = '[User $orc Request]\n';
+      const raw = req.input.includes(marker)
+        ? req.input.slice(req.input.indexOf(marker) + marker.length).trim()
+        : req.input;
+      return { text: `reply: ${raw}` };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
@@ -470,8 +474,8 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       try {
         void ctrl.run();
 
-        await ctrl.handleSubmit('$bg 梳理 host-a 磁盘清理方案');
-        await ctrl.handleSubmit('$bg 梳理 host-b 机器磁盘清理方案');
+        await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
+        await ctrl.handleSubmit('梳理 host-b 机器磁盘清理方案');
 
         // Switch user focus into S-2 while S-1 finishes -> S-1 must NOT pollute S-2's feed!
         await ctrl.handleSubmit('$session use S-2');
@@ -614,11 +618,11 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       try {
         void ctrl.run();
 
-        await ctrl.handleSubmit('$bg 梳理 host-a 磁盘清理方案');
-        await ctrl.handleSubmit('$bg 梳理 host-b 机器磁盘清理方案');
+        await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
+        await ctrl.handleSubmit('梳理 host-b 机器磁盘清理方案');
 
-        // 1. Main Session starts an ongoing turn BEFORE S-1 & S-2 finish
-        const busyTurnPromise = ctrl.handleSubmit('HOLD_MAIN_BUSY');
+        // 1. Main Session starts an ongoing turn via $orc BEFORE S-1 & S-2 finish
+        const busyTurnPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
 
         // Now S-1 & S-2 finish WHILE Main Session is actively running -> zero interruption!
@@ -656,19 +660,19 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         expect(app.handoffs.getLatestForSession('S-2')?.deliveryState).toBe('digested');
         expect(app.chat.listMessages(app.workSessions.getWorkSession('S-1').transcriptSessionId).length).toBeGreaterThanOrEqual(2);
 
-        // 2. Ambient next-turn awareness: finish S-3 -> dispatch new S-4 (must NOT swallow S-3) -> then chat inline in Main
-        await ctrl.handleSubmit('$bg 梳理 nas 磁盘清理方案');
+        // 2. Ambient next-turn awareness: finish S-3 -> dispatch new S-4 (must NOT swallow S-3) -> then chat inline in Main via $orc
+        await ctrl.handleSubmit('梳理 nas 磁盘清理方案');
         await app.workSessionRunner.waitForSessions(['S-3']);
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
         // Dispatching a new background session S-4 does NOT swallow S-3's pending report
-        await ctrl.handleSubmit('$bg 梳理 router 日志清理方案');
+        await ctrl.handleSubmit('梳理 router 日志清理方案');
         await app.workSessionRunner.waitForSessions(['S-4']);
         expect(ctrl.getPendingHandoffCount()).toBe(2);
 
-        // Now send a plain inline question in Main Session -> auto-injects S-3 & S-4 summaries into systemPrompt and marks digested!
+        // Now send a direct inline question in Main Session via $orc -> auto-injects S-3 & S-4 summaries into systemPrompt and marks digested!
         mainTurnInputs.length = 0;
-        await ctrl.handleSubmit('解释一下刚才两台机器该先清哪台？');
+        await ctrl.handleSubmit('$orc 解释一下刚才两台机器该先清哪台？');
         expect(mainTurnInputs).toHaveLength(1);
         expect(mainTurnInputs[0]!.systemPrompt).toContain('Pending Background Work Session Reports');
         expect(mainTurnInputs[0]!.systemPrompt).toContain('S-3');
@@ -857,7 +861,11 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       if (req.input.includes('Check status for S-1')) {
         return { text: 'Template check completed for S-1.' };
       }
-      return { text: `reply: ${req.input}` };
+      const marker = '[User $orc Request]\n';
+      const raw = req.input.includes(marker)
+        ? req.input.slice(req.input.indexOf(marker) + marker.length).trim()
+        : req.input;
+      return { text: `reply: ${raw}` };
     });
 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
@@ -872,10 +880,10 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       try {
         void ctrl.run();
 
-        // 1. Main session: Q&A + bg dispatches + local shell + $session list -> enter session -> Ctrl+X
-        await ctrl.handleSubmit('你好');
-        await ctrl.handleSubmit('$bg 梳理 host-a 磁盘清理方案');
-        await ctrl.handleSubmit('$bg 梳理 host-b 机器磁盘清理方案');
+        // 1. Main session: direct $orc Q&A + default bg dispatches + local shell + $session list -> enter session -> Ctrl+X
+        await ctrl.handleSubmit('$orc 你好');
+        await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
+        await ctrl.handleSubmit('梳理 host-b 机器磁盘清理方案');
         await ctrl.handleSubmit('!echo main_shell_marker');
         await ctrl.handleSubmit('$session list');
         await app.workSessionRunner.waitForSessions(['S-1', 'S-2']);
@@ -923,7 +931,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
 
         // Live-streaming session viewed -> Ctrl+X -> finishes in background -> re-enter has no duplicate reply
         term.sendInput('\x18');
-        await ctrl.handleSubmit('$bg 梳理 nas 磁盘清理方案');
+        await ctrl.handleSubmit('梳理 nas 磁盘清理方案');
         await ctrl.handleSubmit('$session use S-3');
         expect(ctrl.getActiveWorkSession()?.code).toBe('S-3');
         term.sendInput('\x18'); // Ctrl+X while S-3 is still running
@@ -946,8 +954,8 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         expect(clearedMainFeed).not.toContain('reply: 你好');
         expect(clearedMainFeed).not.toContain('Returned to Main session (Ctrl+X).');
 
-        // 2. Main conversation -> enter S-1 -> jump to S-2 -> Ctrl+X returns directly to Main with original content
-        await ctrl.handleSubmit('主会话里的重要上下文');
+        // 2. Main conversation via $orc -> enter S-1 -> jump to S-2 -> Ctrl+X returns directly to Main with original content
+        await ctrl.handleSubmit('$orc 主会话里的重要上下文');
         expect(stripAnsi(ctrl.feed.render(110).join('\n'))).toContain('主会话里的重要上下文');
 
         await ctrl.handleSubmit('$session use S-1');

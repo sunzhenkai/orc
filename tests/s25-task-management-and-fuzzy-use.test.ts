@@ -301,9 +301,9 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       const mainSessionId = app.chat.listMainSessions('personal')[0]!.id;
 
       // Launch 2 concurrent background WorkSessions (S-1 host-a, S-2 host-b)
-      await ctrl.handleSubmit('$bg 梳理 host-a 磁盘清理方案');
+      await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
       await waitFor(() => askedCount === 1 && ctrl.getPendingApprovalCount() === 1);
-      await ctrl.handleSubmit('$bg 梳理 host-b 机器磁盘清理方案');
+      await ctrl.handleSubmit('梳理 host-b 机器磁盘清理方案');
       await waitFor(() => askedCount === 2 && ctrl.getPendingApprovalCount() === 2);
 
       const s1 = app.workSessions.getWorkSession('S-1');

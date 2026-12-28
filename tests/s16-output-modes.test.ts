@@ -447,8 +447,8 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
         expect(visibleWidth(line)).toBeLessThanOrEqual(80);
       }
 
-      // Send a chat turn in TUI -> minimal prompt injected & live orc-control reflects outputMode
-      await ctrl.handleSubmit('总结当前方案');
+      // Send a direct Main chat turn via $orc in TUI -> minimal prompt injected & live orc-control reflects outputMode
+      await ctrl.handleSubmit('$orc 总结当前方案');
       const lastCall = bridge.calls.at(-1)!;
       expect(lastCall.systemPrompt ?? '').toContain('Output Mode: Minimal');
       const getStateTool = lastCall.extraTools?.find((t) => t.name === 'orc_get_state');

@@ -488,7 +488,7 @@ describe('Slice 45: Interactive Prompt Stuck Detection, Diagnostic Preservation,
       try {
         void ctrl.run();
         await ctrl.handleSubmit('$main style orchestrator');
-        await ctrl.handleSubmit('$bg 发布校验 :: 后台同步发布');
+        await ctrl.handleSubmit('$ship 发布校验 :: 后台同步发布');
         await waitFor(() => Boolean(emitBgEvent));
 
         const blocked1 = {

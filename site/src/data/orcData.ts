@@ -382,10 +382,10 @@ export function siteData(t: Translate) {
           ),
         },
         {
-          key: '$bg [--preset ...] [--style ...] <prompt>',
+          key: '$orc [<prompt>|init|config]',
           desc: t(
-            '直接派发非阻塞后台 WorkSession，或无参数执行将当前主会话轮次转入后台',
-            'Dispatch a background WorkSession or offload the running Main turn',
+            '直接在主会话对话（禁用自动转后台，Ctrl+J 可手动转后台），或初始化工作区与查看配置',
+            'Chat directly in Main (no auto-offload; Ctrl+J offloads), init workspace, or view config',
           ),
         },
         {

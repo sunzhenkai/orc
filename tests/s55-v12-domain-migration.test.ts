@@ -266,7 +266,8 @@ describe('S55 Slice 1 — 3-Layer Domain Model, Main Guard & SQLite v11→v12 Mi
       expect(isReadOnlyOrcSlashCommand('$task list')).toBe(true);
       expect(isReadOnlyOrcSlashCommand('$main')).toBe(true);
       expect(isReadOnlyOrcSlashCommand('$main think low')).toBe(false);
-      expect(isReadOnlyOrcSlashCommand('$bg fix bug')).toBe(false);
+      expect(isReadOnlyOrcSlashCommand('$orc config')).toBe(true);
+      expect(isReadOnlyOrcSlashCommand('$orc fix bug')).toBe(false);
       expect(isReadOnlyOrcSlashCommand('$worktree status S-35')).toBe(true);
       expect(isReadOnlyOrcSlashCommand('$worktree clean S-35')).toBe(false);
     });

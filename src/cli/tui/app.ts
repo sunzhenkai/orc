@@ -309,6 +309,8 @@ export interface BusySubmissionContext {
   readonly presetIds?: ReadonlySet<string>;
   readonly hasActiveWorkSession?: boolean;
   readonly activeSessionCode?: string;
+  /** True when only MainSessionRunner is running (not a synchronous foreground busy op) and Main is focused. */
+  readonly mainOnlyRunning?: boolean;
 }
 
 function splitQuotedArgs(raw: string): string[] {
@@ -387,6 +389,9 @@ export function classifyBusySubmission(
         reason: 'Include a prompt after the role mention to queue a turn.',
       };
     }
+    if (!roleInvocation && ctx.mainOnlyRunning && !ctx.hasActiveWorkSession) {
+      return { kind: 'immediate', affectsNextTurn: false };
+    }
     return { kind: 'queue' };
   }
 
@@ -406,7 +411,6 @@ export function classifyBusySubmission(
     case 'sidebar':
     case 'inbox':
     case 'do':
-    case 'bg':
     case 'agents':
     case 'logs':
     case 'issue':
@@ -3222,7 +3226,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'info',
         'No work sessions in this domain yet.',
-        'Use $ship / $fix / $shape / $epic / $bg, or ask Main to start work.',
+        'Type any prompt in Main to launch a background session, or use $ship / $fix / $shape / $epic.',
       );
       this.refreshUi();
       return;
@@ -8865,7 +8869,12 @@ export class OrcTuiController {
       return;
     }
 
-    if (this.activeWorkSession && !this.attachedTask) {
+    if (this.attachedTask && this.activeWorkSession) {
+      await this.sendMainTurn(trimmed);
+      return;
+    }
+
+    if (this.activeWorkSession) {
       await this.dispatchWorkSessionInBackground(trimmed, {
         sessionRef: this.activeWorkSession.id,
         autoCreated: false,
@@ -8873,7 +8882,12 @@ export class OrcTuiController {
       return;
     }
 
-    await this.sendMainTurn(trimmed);
+    // Default Main input dispatches directly to a non-blocking background WorkSession (zero routing latency).
+    await this.dispatchWorkSessionInBackground(trimmed, {
+      autoTitle: true,
+      goal: trimmed,
+      autoCreated: false,
+    });
   }
 
   private async dispatchWorkSessionInBackground(
@@ -9166,12 +9180,18 @@ export class OrcTuiController {
     );
     const configuredAcpIds = new Set(Object.keys(this.app.agents.getHarnixSettings().acp.agents));
     const presetIds = new Set(this.app.agents.listAgentPresets().map((p) => p.id));
+    const mainOnlyRunning =
+      !this.busy &&
+      !this.activeWorkSession &&
+      !this.attachedTask &&
+      this.app.mainRunner.isRunning(this.domain.id);
     const decision = classifyBusySubmission(trimmed, {
       acpCommandNames,
       configuredAcpIds,
       presetIds,
       hasActiveWorkSession: Boolean(this.activeWorkSession),
       ...(this.activeWorkSession ? { activeSessionCode: this.activeWorkSession.code } : {}),
+      mainOnlyRunning,
     });
 
     if (!options?.fromQueue) {
@@ -9197,6 +9217,15 @@ export class OrcTuiController {
     if (decision.kind === 'blocked') {
       this.feed.addNotice('warn', `Cannot run '${decision.command}' while busy`, decision.reason);
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+
+    if (!trimmed.startsWith('!') && !trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
+      await this.dispatchWorkSessionInBackground(trimmed, {
+        autoTitle: true,
+        goal: trimmed,
+        autoCreated: false,
+      });
       return;
     }
 
@@ -9847,14 +9876,14 @@ export class OrcTuiController {
         },
         {
           id: 'orc:prompt',
-          group: 'MCP',
-          label: '$orc <prompt>  Manage orc via internal MCP assistant',
-          description: 'Prefill "$orc " to configure orc or initialize workspace with natural language',
+          group: 'MAIN',
+          label: '$orc <prompt>  Chat directly in Main session (general chat & orc control)',
+          description: 'Prefill "$orc " to talk directly in Main without auto-offloading (Ctrl+J to offload)',
           value: 'prompt',
         },
       ];
       const modal = new FuzzyPickerModal<OrcMenuAction>(
-        'orc Internal Control & Workspace',
+        'Main Direct Chat & orc Control',
         items,
         (picked) => {
           this.closeOverlay();
@@ -9894,8 +9923,12 @@ export class OrcTuiController {
       return;
     }
 
+    if (this.activeWorkSession || this.attachedTask) {
+      this.returnToMainSession({ silent: true });
+    }
+
     const wrappedInput = wrapOrcPromptForTurn(parsed.prompt, {
-      cwd: this.currentCwd(),
+      cwd: this.mainSession.cwd,
       domainSlug: this.domain.slug,
     });
     await this.sendMainTurn(wrappedInput, {
@@ -10399,8 +10432,14 @@ export class OrcTuiController {
             sessionRef: this.activeWorkSession.id,
             autoCreated: false,
           });
-        } else {
+        } else if (this.attachedTask && this.activeWorkSession) {
           await this.sendMainTurn(expanded.prompt);
+        } else {
+          await this.dispatchWorkSessionInBackground(expanded.prompt, {
+            autoTitle: true,
+            goal: expanded.prompt,
+            autoCreated: false,
+          });
         }
       } catch (err) {
         this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -10517,69 +10556,6 @@ export class OrcTuiController {
             res.body,
           );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
-          return;
-        }
-
-        case 'bg': {
-          if (!rest) {
-            await this.offloadActiveMainTurnInUi();
-            return;
-          }
-          let body = rest;
-          let preset: WorkSessionPreset | undefined;
-          let style: SessionStyle | undefined;
-          let useWorktree: boolean | undefined;
-          let baseRef: string | undefined;
-          while (true) {
-            const presetMatch = /^--preset\s+(\S+)\s+/u.exec(body);
-            if (presetMatch?.[1]) {
-              preset = parseWorkSessionPresetStrict(presetMatch[1]);
-              body = body.slice(presetMatch[0].length).trim();
-              continue;
-            }
-            const styleMatch = /^--style\s+(\S+)\s+/u.exec(body);
-            if (styleMatch?.[1]) {
-              style = parseSessionStyleStrict(styleMatch[1]);
-              body = body.slice(styleMatch[0].length).trim();
-              continue;
-            }
-            const wtMatch = /^(--no-worktree|--worktree)(?:\s+|$)/u.exec(body);
-            if (wtMatch?.[1]) {
-              useWorktree = wtMatch[1] === '--worktree';
-              body = body.slice(wtMatch[0].length).trim();
-              continue;
-            }
-            const baseMatch = /^--base\s+(\S+)\s+/u.exec(body);
-            if (baseMatch?.[1]) {
-              baseRef = baseMatch[1];
-              body = body.slice(baseMatch[0].length).trim();
-              continue;
-            }
-            break;
-          }
-          if (!body) {
-            this.feed.addNotice(
-              'warn',
-              'Usage: $bg [--preset ship|shape|fix|epic|research] [--style sage|orchestrator] [--worktree|--no-worktree] [--base <ref>] [title ::] <prompt>',
-            );
-            this.refreshUi();
-            return;
-          }
-          const sepIdx = body.indexOf('::');
-          const rawTitle = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
-          const explicitTitle =
-            sepIdx >= 0 ? sanitizeInlineText(rawTitle).slice(0, 80).trim() : '';
-          const goal = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
-          await this.dispatchWorkSessionInBackground(goal, {
-            ...(explicitTitle ? { title: explicitTitle, autoTitle: false } : { autoTitle: true }),
-            goal,
-            commandText: trimmed,
-            ...(preset ? { preset } : {}),
-            ...(style ? { style } : {}),
-            ...(useWorktree !== undefined ? { useWorktree } : {}),
-            ...(baseRef ? { baseRef } : {}),
-            autoCreated: false,
-          });
           return;
         }
 
@@ -11169,7 +11145,20 @@ export class OrcTuiController {
             args,
           );
           this.feed.addNotice('info', `Expanded prompt template '${expanded.template.name}'`);
-          await this.sendMainTurn(expanded.prompt);
+          if (this.activeWorkSession && !this.attachedTask) {
+            await this.dispatchWorkSessionInBackground(expanded.prompt, {
+              sessionRef: this.activeWorkSession.id,
+              autoCreated: false,
+            });
+          } else if (this.attachedTask && this.activeWorkSession) {
+            await this.sendMainTurn(expanded.prompt);
+          } else {
+            await this.dispatchWorkSessionInBackground(expanded.prompt, {
+              autoTitle: true,
+              goal: expanded.prompt,
+              autoCreated: false,
+            });
+          }
           return;
         }
 

@@ -198,8 +198,8 @@ export const TUI_EN = {
     'Ctrl+J offload to bg · type to queue · Ctrl+R sessions · Ctrl+N inbox',
   'tui.composer.placeholderTaskBg': 'Follow up on this session · Ctrl+X main · Ctrl+R switch session',
   'tui.composer.placeholderTask': 'Continue session · $complete · Ctrl+X main · Ctrl+N inbox',
-  'tui.composer.placeholderInbox': 'Ask Main · Ctrl+N inbox · $do · $bg · $ cmds · / skills',
-  'tui.composer.placeholderDefault': 'Ask Main · $bg/$ship/$fix · $ cmds · / skills · @ role/file · ! shell',
+  'tui.composer.placeholderInbox': 'Type to start bg session · $orc Main chat · Ctrl+N inbox · $do · $ cmds',
+  'tui.composer.placeholderDefault': 'Type to start bg session · $orc Main chat · $ship/$fix · $ cmds · / skills · @ role/file · ! shell',
   'tui.composer.completionsHeader': 'Completions  ↑↓ select · Tab/Enter apply · Esc close',
 
   // ApprovalCard
@@ -297,7 +297,7 @@ export const TUI_EN = {
   'tui.board.deleteBlockedHint':
     'Safe guard: deletion is only allowed in 3.Archive (press A to archive, 3 for Archive tab)',
   'tui.board.tasksEmpty1': '  No work sessions in this domain yet.',
-  'tui.board.tasksEmpty2': '  Use $ship / $fix / $shape / $epic / $bg, or ask Main to start work.',
+  'tui.board.tasksEmpty2': '  Type any prompt in Main to launch a background session, or use $ship / $fix / $shape / $epic.',
   'tui.board.activePill': ' ACTIVE ',
   'tui.board.sortDesc': '↓ Newest first',
   'tui.board.sortAsc': '↑ Oldest first',
@@ -691,8 +691,8 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
     'Ctrl+J 转后台工作会话 · 继续输入将排队 · Ctrl+R 切会话 · Ctrl+N 待办箱',
   'tui.composer.placeholderTaskBg': '继续追问此工作会话 · Ctrl+X 回主会话 · Ctrl+R 切换会话',
   'tui.composer.placeholderTask': '继续此工作会话 · $complete 完结 · Ctrl+X 回主会话 · Ctrl+N 待办箱',
-  'tui.composer.placeholderInbox': '直接向主会话提问 · Ctrl+N 待办箱 · $do 快处 · $bg · $ 命令',
-  'tui.composer.placeholderDefault': '向主会话提问 · $bg/$ship/$fix · $ 命令 · / 技能 · @ 角色/文件 · ! 终端',
+  'tui.composer.placeholderInbox': '直接输入启动后台会话 · $orc 主会话直聊 · Ctrl+N 待办箱 · $do 快处 · $ 命令',
+  'tui.composer.placeholderDefault': '直接输入启动后台会话 · $orc 主会话直聊 · $ship/$fix · $ 命令 · / 技能 · @ 角色/文件 · ! 终端',
   'tui.composer.completionsHeader': '补全列表  ↑↓ 选择 · Tab/Enter 应用 · Esc 关闭',
 
   // ApprovalCard
@@ -790,7 +790,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.board.deleteBlockedHint':
     '为防误删，仅支持在 3.Archive 归档页删除（按 A 归档，按 3 切至归档页）',
   'tui.board.tasksEmpty1': '  当前域暂无工作会话。',
-  'tui.board.tasksEmpty2': '  使用 $ship / $fix / $shape / $epic / $bg，或直接向主会话描述需求。',
+  'tui.board.tasksEmpty2': '  直接在主视图输入需求即可启动后台工作会话，或使用 $ship / $fix / $shape / $epic。',
   'tui.board.activePill': ' 当前 ',
   'tui.board.sortDesc': '↓ 最新优先',
   'tui.board.sortAsc': '↑ 最早优先',

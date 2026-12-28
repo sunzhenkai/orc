@@ -511,15 +511,14 @@ export function extractCommandArgumentContext(
 
 /**
  * Single-responsibility v0.2 built-in command catalog (triggered via `$` at line start):
- * - Layer 1 (Main): $main, $bg, $new, $back
- * - Layer 2 (Session): $session, $ship/$fix/$shape/$epic/$research, $inbox, $do, $digest, $worktree, $board, $sidebar
+ * - Layer 1 (Main): $orc <prompt> (direct Main chat), $main, $new, $back
+ * - Layer 2 (Session): plain input (default background WorkSession), $session, $ship/$fix/$shape/$epic/$research, $inbox, $do, $digest, $worktree, $board, $sidebar
  * - Layer 3 (Task): $task (checklist & DAG workers), plus contextual $plan/$revise/$approve/$split/$assign/$run/$attach/$done/$retry/$logs
  * - Agent & System: $agent, $model, $preset, $role, $council, $review, $provider, $think, $permission, $output, $lang, $orc, $context, $prompt, $doctor, $expand, $clear, $help, $exit
  */
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Layer 1 Main & Boards
   { name: 'main', group: 'Mode', argumentHint: '[show|think <off|low|medium|high|inherit>|style <sage|orchestrator>|agent <spec|inherit>]', description: 'Inspect or configure single-active Main session (think / default session style / dedicated agent)' },
-  { name: 'bg', group: 'Mode', argumentHint: '[[title ::] <prompt>]', description: 'Offload active Main turn or launch a new background WorkSession immediately (Ctrl+J)' },
   { name: 'board', group: 'Mode', argumentHint: '[sessions|tasks|archive]', description: 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)' },
   { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus|search|clear]', description: 'Show, hide, focus, or search the right Sessions Sidebar (Ctrl+T / Ctrl+R / /)' },
 
@@ -573,7 +572,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['work_session', 'task_worker'] },
 
   // Workspace & System
-  { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Init workspace (.tmp/.worktrees) or manage orc config & runtime via internal MCP' },
+  { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Chat directly in Main session, init workspace (.tmp/.worktrees), or inspect/manage orc config' },
   { name: 'context', group: 'System', argumentHint: '[list|on|off]', description: 'Inspect or toggle auto-loaded workspace context files & skills' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', argumentHint: '[evolve [--offline] [--out <file>] [focus] | history | show [1|id]]', description: 'Run static health diagnostics or context-based self-evolution exploration saved to file' },

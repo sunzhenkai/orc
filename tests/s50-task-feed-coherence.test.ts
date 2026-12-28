@@ -285,8 +285,8 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
         void ctrl.run();
         await ctrl.handleSubmit('$main style orchestrator');
 
-        // 1. Launch S-1 via `$bg <multiline pasted prompt>` -> clean single-line title & not plan-gated
-        await ctrl.handleSubmit(`$bg ${RAW_P28_QUOTED_PROMPT}`);
+        // 1. Launch S-1 via plain default background input (`<multiline pasted prompt>`) -> clean single-line title & not plan-gated
+        await ctrl.handleSubmit(RAW_P28_QUOTED_PROMPT);
         await app.workSessionRunner.waitForSessions(['S-1']);
         const s1 = app.workSessions.getWorkSession('S-1');
         expect(s1.title).not.toContain('\n');

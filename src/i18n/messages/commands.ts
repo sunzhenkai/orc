@@ -8,7 +8,6 @@ export const COMMANDS_EN = {
 
   // Built-in $ slash command descriptions
   'cmd.desc.main': 'Inspect or configure single-active Main session (think / style / agent)',
-  'cmd.desc.bg': 'Offload active Main turn or launch a new background WorkSession immediately (Ctrl+J)',
   'cmd.desc.switch': 'Switch default WorkSession style: Sage or Orchestrator (Ctrl+K)',
   'cmd.desc.board': 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)',
   'cmd.desc.sidebar': 'Show, hide, or focus the right Sessions Sidebar (Ctrl+T / Ctrl+R)',
@@ -21,7 +20,7 @@ export const COMMANDS_EN = {
   'cmd.desc.inbox': 'Open Session Inbox to review structured summaries & dispose of finished background sessions (Ctrl+N)',
   'cmd.desc.digest': 'Digest pending background work session report(s) into Main (queues if busy)',
   'cmd.desc.back': 'Exit task-worker takeover or return to single-active Main session (Ctrl+X)',
-  'cmd.desc.orc': 'Init workspace (.tmp/.worktrees) or manage orc config & runtime via internal MCP',
+  'cmd.desc.orc': 'Chat directly in Main session, init workspace (.tmp/.worktrees), or inspect/manage orc config',
   'cmd.desc.agent': 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)',
   'cmd.desc.model': 'Select model & reasoning effort for the active agent (Ctrl+L)',
   'cmd.desc.preset': 'Manage or cycle agent+model+effort presets (Shift+Tab)',
@@ -121,7 +120,6 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
 
   // Built-in $ slash command descriptions
   'cmd.desc.main': '查看或配置单活主会话（思考深度 / 默认会话风格 / 专属代理）',
-  'cmd.desc.bg': '立即将运行中的主会话转入后台，或直接新建后台工作会话（Ctrl+J）',
   'cmd.desc.switch': '切换新工作会话的默认风格：智者（Sage）或编排（Orchestrator）（Ctrl+K）',
   'cmd.desc.board': '打开交互式 Sessions / Tasks & Workers / Archive 三页签看板（Ctrl+B）',
   'cmd.desc.sidebar': '显示、隐藏或聚焦右侧工作会话栏（Ctrl+T / Ctrl+R）',
@@ -134,7 +132,7 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.desc.inbox': '打开会话待办箱查看简报并处置已结束的后台工作会话（Ctrl+N）',
   'cmd.desc.digest': '将待处置的后台工作会话简报汇入主会话（忙时自动排队）',
   'cmd.desc.back': '退出任务执行者接管或返回单活主会话（Ctrl+X）',
-  'cmd.desc.orc': '初始化工作区（.tmp/.worktrees）或通过内置 MCP 管理 orc 配置与运行态',
+  'cmd.desc.orc': '直接在主会话对话、初始化工作区（.tmp/.worktrees）或查看/管理 orc 配置',
   'cmd.desc.agent': '切换当前代理或预设、查看引擎、发现 ACP 或健康探测（Ctrl+G）',
   'cmd.desc.model': '为当前代理选择模型与思考强度（Ctrl+L）',
   'cmd.desc.preset': '管理或循环切换 Agent+Model+Effort 预设（Shift+Tab）',

@@ -161,7 +161,7 @@ describe('Slice 35: TUI Scrollback Stability (No Spurious fullRender / \\x1b[3J 
 
       // Fill conversation well past terminal height so LaunchDeck sits in scrollback
       populateLongFeed(ctrl, 16);
-      await ctrl.handleSubmit('$bg 梳理服务部署方案');
+      await ctrl.handleSubmit('梳理服务部署方案');
       await waitFor(() => bgStarted);
       flushRender(ctrl);
 
