@@ -190,7 +190,8 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
         signal: new AbortController().signal,
       });
       const mainNames = (mainSuggestions?.items ?? []).map((i) => i.value);
-      expect(mainNames).toContain('main');
+      expect(mainNames).toContain('setting');
+      expect(mainNames).not.toContain('main');
       expect(mainNames).toContain('orc');
       expect(mainNames).not.toContain('bg');
       expect(mainNames).toContain('board');

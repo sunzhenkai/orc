@@ -298,7 +298,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 |---|---|
 | *(plain text)* | In `Main`, immediately dispatch a non-blocking background `WorkSession` (zero routing delay); inside a focused `WorkSession` or attached `Task` worker, continue that session/worker |
 | `$orc [<prompt>\|init [--no-gitignore]\|config [section]\|status]` | Chat directly in `Main` (general chat & live `orc` MCP control, no auto-offload; `Ctrl+J` offloads to background), initialize workspace (`.tmp/` & `.worktrees/`), or inspect `orc` config |
-| `$main [show\|think <off\|minimal\|low\|medium\|high\|xhigh\|max\|inherit>\|style <sage\|orchestrator>\|agent <spec\|inherit>]` | Inspect or configure single-active `Main` settings (reasoning effort, default session style, dedicated Main agent binding) |
+| `$setting [show\|main\|role\|preset\|provider\|decision\|kb\|permission\|output\|lang\|context\|worktree\|review\|wrap]` · `$settings` | Open the interactive Settings Hub or run converged configuration subcommands (legacy top-level `$main`, `$role`, `$preset`, `$provider`, `$decision`, `$kb`, `$permission`, `$output`, `$lang`, `$context` remain callable as hidden compatibility aliases) |
 | `$ship` · `$shape` · `$fix` · `$epic` · `$research` · `$quick` | Launch presets dispatching non-blocking background `WorkSession`s: fast delivery (`$ship`), read-only intent alignment first (`$shape`, `user_confirm` gate), root-cause fix + strict regression (`$fix`), formal 4-section plan approval + DAG (`$epic`, `plan_approval` gate), read-only research (`$research`, `readonly_only` gate), and single-layer quick chores via `@helper` (`$quick`, no worktree by default) |
 | `$switch [sage\|orchestrator]` | Switch default `WorkSession` style (`Ctrl+K`) |
 | `$board [sessions\|tasks\|archive]` | Open interactive 3-tab Mission Board (`Ctrl+B`) |
@@ -310,15 +310,12 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$inbox` / `$do [<code> <action\|prompt>]` / `$digest [code\|all] [:: <note>]` | Inspect pending `WorkSession` handoff reports (`Ctrl+N`), dispose directly from Main, or digest summaries into Main |
 | `$agent [<preset>\|native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent or preset, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `$model [all\|refresh\|<id>]` | Select model & reasoning effort for the active agent (`Ctrl+L`) |
-| `$preset [list\|use <id>\|save <id>\|add <id> <spec> [--effort <level>]\|remove <id>\|move <id> <pos>\|next]` | Manage and switch saved `agent + model + effort` presets (`Shift+Tab`; respected across TUI, Plain REPL, and CLI) |
-| `$role [list\|set <role> <preset\|spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 8 specialist roles and Council seats/master |
+| `$think [off\|minimal\|low\|medium\|high\|xhigh\|max]` | Switch reasoning effort live across all 7 levels |
 | `$council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
 | `$review [uncommitted\|branch\|commit <sha>\|range <a..b>\|inspect\|probe\|prefs] [--engine builtin\|acp] [--agent <spec>] [--save [--save-dir <dir>]]` | Run read-only code review (builtin `way2cr`-style 7-dimension P0–P3 review or ACP native review; `--save` defaults to `~/.orc/reviews/<repo>/`) |
-| `$provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
-| `$think [off\|minimal\|low\|medium\|high\|xhigh\|max]` / `$permission [readonly\|ask\|auto\|guard [on\|off]]` / `$output [standard\|minimal]` | Switch reasoning effort, tool permission mode or dangerous-action guard (`guard` on by default), and reply output mode (`standard` vs `minimal`) live |
 | `$promote` · `$plan [show]` · `$revise` · `$approve` · `$split` · `$assign` · `$run` · `$attach` · `$done` · `$back` · `$retry` · `$logs` | Contextual WorkSession/DAG controls (promote Main into a WorkSession, review/approve 4-section plans, split/assign/run/attach DAG tasks) |
 | `$archive` · `$pause` · `$resume` · `$complete` · `$cancel` · `$rename` · `$show` · `$policy` · `$status` · `$ack` | Current-session shorthands (omits `$session`; auto-surfaced inside a `WorkSession` or `Ctrl+N` Session Inbox) |
-| `$context [list\|on\|off]` / `$prompt <name> [args]` / `$doctor` | Inspect workspace context/skills/prompts and run diagnostics (also in Plain REPL and `orc doctor [--json]`) |
+| `$prompt <name> [args]` / `$doctor` | Invoke workspace prompts and run diagnostics (also in Plain REPL and `orc doctor [--json]`) |
 | `$new [title]` / `$expand` / `$clear` / `$help` / `$exit` | Start fresh Main conversation, toggle expansion, clear feed, help, quit (asks confirmation if background `WorkSession`s are running) |
 
 ## Scriptable CLI Subcommands

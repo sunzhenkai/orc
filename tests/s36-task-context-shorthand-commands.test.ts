@@ -199,7 +199,8 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       expect(entry!.description).toContain('[Session S-1]');
     }
     // Session-context shorthands appear pinned at top before general commands
-    expect(insideNames.indexOf('archive')).toBeLessThan(insideNames.indexOf('main'));
+    expect(insideNames.indexOf('board')).toBeGreaterThan(0);
+    expect(insideNames.indexOf('archive')).toBeLessThan(insideNames.indexOf('board'));
     for (const excluded of EXCLUDED_SESSION_SUBCOMMANDS) {
       expect(insideNames).not.toContain(excluded);
     }
