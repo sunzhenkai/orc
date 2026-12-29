@@ -251,16 +251,16 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
         return { text: '' };
       }
 
+      if (req.input.includes('子任务 T-EXEC')) {
+        runTasksStarted = true;
+        return { text: await runTasksGate.promise };
+      }
       if (req.input.includes('首轮诊断请求')) {
         return { text: turn1Reply };
       }
       if (req.input.includes('第二轮只改文档')) {
         turn2RunStarted = true;
         return { text: await turn2RunGate.promise };
-      }
-      if (req.input.includes('子任务 T-EXEC')) {
-        runTasksStarted = true;
-        return { text: await runTasksGate.promise };
       }
       if (req.input.includes('MCP 第三轮追问')) {
         mcpDispatchStarted = true;

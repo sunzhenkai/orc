@@ -27,7 +27,9 @@ import {
   type HarnessSlashCommand,
   type HarnessTool,
   type LocalAgentPreset,
+  type PermissionDecision,
   type PermissionHandler,
+  type PermissionRequest,
 } from 'harnix';
 import type {
   AgentBinding,
@@ -142,6 +144,8 @@ export interface ExecuteAgentRequest {
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
+  /** Optional interactive approval wait timeout in ms (>0 fails closed with reason 'approval_wait_timeout'). */
+  readonly approvalWaitTimeoutMs?: number;
 }
 
 export interface ExecuteAgentResponse {
@@ -200,6 +204,8 @@ export interface HarnixBridgeOptions {
   readonly workerIdleTtlMs?: number;
   /** Global max live ACP connections per acpAgentId across all poolKeys. */
   readonly maxLiveConnectionsPerAgent?: number;
+  /** Optional default timeout in ms for interactive human approval waits (>0 fails closed). */
+  readonly approvalWaitTimeoutMs?: number;
   /** Optional harness factory for deterministic unit tests. */
   readonly createAcpHarness?: (params: Parameters<typeof createHarness>[0]) => AcpHarness;
 }
@@ -209,6 +215,100 @@ export const DEFAULT_ACP_WORKER_IDLE_TTL_MS = 60 * 1000;
 
 export function buildPermissionHandler(options: PermissionPolicyOptions): PermissionHandler {
   return createPermissionPolicyHandler(options);
+}
+
+class ApprovalWaitTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`Approval wait timed out after ${timeoutMs}ms.`);
+    this.name = 'ApprovalWaitTimeoutError';
+  }
+}
+
+async function runInteractiveAskWithTimeout(
+  ask: InteractivePermissionPrompt,
+  permReq: PermissionRequest,
+  inferredKind: string,
+  timeoutMs: number | undefined,
+  signal?: AbortSignal,
+): Promise<'allow_once' | 'allow_kind' | 'deny'> {
+  if (signal?.aborted) {
+    throw new Error('Operation cancelled while waiting for approval.');
+  }
+  const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+  if (!hasTimeout && !signal) {
+    return ask(permReq, inferredKind);
+  }
+  return new Promise<'allow_once' | 'allow_kind' | 'deny'>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Operation cancelled while waiting for approval.'));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (hasTimeout) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new ApprovalWaitTimeoutError(timeoutMs));
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    Promise.resolve()
+      .then(() => ask(permReq, inferredKind))
+      .then(
+        (answer) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(answer);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+  });
+}
+
+function wrapPermissionHandlerForApprovalTimeout(base: PermissionHandler): PermissionHandler {
+  return async (
+    permReq: PermissionRequest,
+    permSignal: AbortSignal,
+  ): Promise<PermissionDecision> => {
+    try {
+      return await base(permReq, permSignal);
+    } catch (err) {
+      if (err instanceof ApprovalWaitTimeoutError) {
+        const rejectOption =
+          permReq.options?.find((opt) => opt.kind === 'reject_once') ??
+          permReq.options?.find((opt) => opt.kind === 'reject_always');
+        return {
+          outcome: 'deny',
+          ...(rejectOption ? { optionId: rejectOption.optionId } : {}),
+          reason: 'approval_wait_timeout',
+        };
+      }
+      throw err;
+    }
+  };
 }
 
 const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = mergeLocalAgentPresets(
@@ -305,6 +405,7 @@ export class HarnixBridge implements AgentExecutionPort {
   private readonly defaultIdleTtlMs: number;
   private readonly workerIdleTtlMs: number;
   private readonly maxLiveConnectionsPerAgent: number | undefined;
+  private readonly approvalWaitTimeoutMs: number | undefined;
   private readonly createAcpHarnessFn: (
     params: Parameters<typeof createHarness>[0],
   ) => AcpHarness;
@@ -319,8 +420,29 @@ export class HarnixBridge implements AgentExecutionPort {
     this.defaultIdleTtlMs = options?.defaultIdleTtlMs ?? DEFAULT_ACP_IDLE_TTL_MS;
     this.workerIdleTtlMs = options?.workerIdleTtlMs ?? DEFAULT_ACP_WORKER_IDLE_TTL_MS;
     this.maxLiveConnectionsPerAgent = options?.maxLiveConnectionsPerAgent;
+    this.approvalWaitTimeoutMs = options?.approvalWaitTimeoutMs;
     this.createAcpHarnessFn =
       options?.createAcpHarness ?? ((params) => createHarness(params) as AcpHarness);
+  }
+
+  getAcpSemaphoreStats(
+    acpAgentId: string,
+    lane: ExecuteAgentRequest['concurrencyLane'] = 'default',
+  ): { readonly activeCount: number; readonly waitingCount: number } | undefined {
+    const key = lane === 'worker' ? `${acpAgentId}:worker` : acpAgentId;
+    const entry = this.acpSemaphores.get(key);
+    if (!entry) return undefined;
+    return {
+      activeCount: entry.sem.activeCount,
+      waitingCount: entry.sem.waitingCount,
+    };
+  }
+
+  private getGlobalAcpLimit(maxConcurrentSessions: number): number {
+    return Math.max(
+      1,
+      this.maxLiveConnectionsPerAgent ?? Math.max(maxConcurrentSessions * 2, 6),
+    );
   }
 
   getPoolStats(acpAgentId?: string): AcpPoolStats {
@@ -397,10 +519,7 @@ export class HarnixBridge implements AgentExecutionPort {
     maxConcurrentSessions: number,
   ): Promise<void> {
     await this.pruneEmptyAcpPoolEntries();
-    const globalLimit = Math.max(
-      1,
-      this.maxLiveConnectionsPerAgent ?? Math.max(maxConcurrentSessions * 2, 6),
-    );
+    const globalLimit = this.getGlobalAcpLimit(maxConcurrentSessions);
     const liveEntries: Array<{ readonly poolEntry: PooledAcpEntry; readonly sessionId: string }> = [];
     for (const poolEntry of this.acpPool.values()) {
       if (poolEntry.acpAgentId !== acpAgentId) continue;
@@ -667,10 +786,15 @@ export class HarnixBridge implements AgentExecutionPort {
       ...(entry.envOverrides ?? {}),
       ...(extraEnvOverrides ?? {}),
     };
+    const poolMaxConnections = Math.max(
+      settings.acp.maxConcurrentSessions,
+      this.getGlobalAcpLimit(settings.acp.maxConcurrentSessions),
+    );
     const effectiveSettings: HarnixSettings = {
       ...settings,
       acp: {
         ...settings.acp,
+        maxConcurrentSessions: poolMaxConnections,
         agents: {
           ...settings.acp.agents,
           [acpAgentId]: {
@@ -754,6 +878,9 @@ export class HarnixBridge implements AgentExecutionPort {
       request.reasoningEffort ?? request.binding.reasoningEffort;
     const warnings: string[] = [];
 
+    const effectiveApprovalWaitTimeoutMs =
+      request.approvalWaitTimeoutMs ?? this.approvalWaitTimeoutMs;
+
     if (kind === 'native' || kind === 'pi') {
       if (!request.provider) {
         throw new Error(
@@ -797,29 +924,46 @@ export class HarnixBridge implements AgentExecutionPort {
         defaultTools: tools,
       });
 
-      const onPermission = buildPermissionHandler({
-        mode: permissionMode,
-        ...(request.agentMode ? { agentMode: request.agentMode } : {}),
-        cwd: request.cwd,
-        ...(request.safeReadonlyScripts !== undefined
-          ? { safeReadonlyScripts: request.safeReadonlyScripts }
-          : {}),
-        ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
-        ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
-        ...(request.isOrchestrationOnly ? { isOrchestrationOnly: request.isOrchestrationOnly } : {}),
-        ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
-        ...(request.assessGreyZoneDanger
-          ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
-          : {}),
-        ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
-        ...(request.isReadOnlyPluginInvocation
-          ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
-          : {}),
-        ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
-        ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
-        ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
-        ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
-      });
+      const onPermission = wrapPermissionHandlerForApprovalTimeout(
+        buildPermissionHandler({
+          mode: permissionMode,
+          ...(request.agentMode ? { agentMode: request.agentMode } : {}),
+          cwd: request.cwd,
+          ...(request.safeReadonlyScripts !== undefined
+            ? { safeReadonlyScripts: request.safeReadonlyScripts }
+            : {}),
+          ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
+          ...(request.isWorkspaceReadOnly
+            ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly }
+            : {}),
+          ...(request.isOrchestrationOnly
+            ? { isOrchestrationOnly: request.isOrchestrationOnly }
+            : {}),
+          ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
+          ...(request.assessGreyZoneDanger
+            ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
+            : {}),
+          ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
+          ...(request.isReadOnlyPluginInvocation
+            ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
+            : {}),
+          ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
+          ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
+          ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
+          ...(request.onAskPermission
+            ? {
+                onAsk: (permReq, inferredKind) =>
+                  runInteractiveAskWithTimeout(
+                    request.onAskPermission!,
+                    permReq,
+                    inferredKind,
+                    effectiveApprovalWaitTimeoutMs,
+                    request.signal,
+                  ),
+              }
+            : {}),
+        }),
+      );
 
       const result = await harness.run(
         {
@@ -855,7 +999,7 @@ export class HarnixBridge implements AgentExecutionPort {
       request.concurrencyLane,
     );
     const lane = request.concurrencyLane === 'worker' ? 'worker' : 'default';
-    return sem.run(async () => {
+    return sem.run(async (permit) => {
       this.clearSessionIdleTimer(request.sessionId);
       await this.ensureGlobalAcpCapacity(
         acpAgentId,
@@ -880,31 +1024,52 @@ export class HarnixBridge implements AgentExecutionPort {
         );
       }
 
-      const onPermission = buildPermissionHandler({
-        mode: permissionMode,
-        ...(request.agentMode ? { agentMode: request.agentMode } : {}),
-        cwd: request.cwd,
-        ...(request.safeReadonlyScripts !== undefined
-          ? { safeReadonlyScripts: request.safeReadonlyScripts }
-          : {}),
-        acpEntry: entry,
-        acpReadonlyOnly: permissionMode === 'readonly',
-        ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
-        ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
-        ...(request.isOrchestrationOnly ? { isOrchestrationOnly: request.isOrchestrationOnly } : {}),
-        ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
-        ...(request.assessGreyZoneDanger
-          ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
-          : {}),
-        ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
-        ...(request.isReadOnlyPluginInvocation
-          ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
-          : {}),
-        ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
-        ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
-        ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
-        ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
-      });
+      const wrappedOnAsk: InteractivePermissionPrompt | undefined = request.onAskPermission
+        ? (permReq, inferredKind) =>
+            permit.yieldDuring(
+              () =>
+                runInteractiveAskWithTimeout(
+                  request.onAskPermission!,
+                  permReq,
+                  inferredKind,
+                  effectiveApprovalWaitTimeoutMs,
+                  request.signal,
+                ),
+              request.signal,
+            )
+        : undefined;
+
+      const onPermission = wrapPermissionHandlerForApprovalTimeout(
+        buildPermissionHandler({
+          mode: permissionMode,
+          ...(request.agentMode ? { agentMode: request.agentMode } : {}),
+          cwd: request.cwd,
+          ...(request.safeReadonlyScripts !== undefined
+            ? { safeReadonlyScripts: request.safeReadonlyScripts }
+            : {}),
+          acpEntry: entry,
+          acpReadonlyOnly: permissionMode === 'readonly',
+          ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
+          ...(request.isWorkspaceReadOnly
+            ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly }
+            : {}),
+          ...(request.isOrchestrationOnly
+            ? { isOrchestrationOnly: request.isOrchestrationOnly }
+            : {}),
+          ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
+          ...(request.assessGreyZoneDanger
+            ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
+            : {}),
+          ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
+          ...(request.isReadOnlyPluginInvocation
+            ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
+            : {}),
+          ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
+          ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
+          ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
+          ...(wrappedOnAsk ? { onAsk: wrappedOnAsk } : {}),
+        }),
+      );
 
       const metadata: Record<string, unknown> = {};
       if (request.acpSessionId) metadata['acpSessionId'] = request.acpSessionId;

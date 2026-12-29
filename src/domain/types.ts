@@ -961,6 +961,9 @@ export interface SessionCheckpoint {
 export const SESSION_HANDOFF_OUTCOMES = ['awaiting_action', 'done', 'failed', 'blocked'] as const;
 export type SessionHandoffOutcome = (typeof SESSION_HANDOFF_OUTCOMES)[number];
 
+export const HANDOFF_INTERRUPT_LEVELS = ['L0', 'L1', 'L2'] as const;
+export type HandoffInterruptLevel = (typeof HANDOFF_INTERRUPT_LEVELS)[number];
+
 export const SESSION_HANDOFF_SUMMARY_SOURCES = ['llm', 'heuristic'] as const;
 export type SessionHandoffSummarySource = (typeof SESSION_HANDOFF_SUMMARY_SOURCES)[number];
 

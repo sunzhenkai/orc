@@ -16,6 +16,11 @@ import {
   validateSessionTaskDag,
 } from '../domain/dag.js';
 import {
+  clipHeadTail,
+  detectTruncatedOutput,
+  runDeliveryPreflightCheck,
+} from '../domain/delivery-preflight.js';
+import {
   buildSessionTaskTree,
   isPendingWorkerProposal,
   isTaskActivelyExecuting,
@@ -84,6 +89,13 @@ const MAX_PENDING_PROPOSALS_PER_WORKER = 5;
 export const MAX_TASK_RETRIES = 2;
 export const MAX_TASK_ATTEMPTS = 1 + MAX_TASK_RETRIES;
 export const MAX_STICKY_WORKER_TASKS = 8;
+
+const WORKER_BRIEF_GOAL_MAX_CHARS = 1200;
+const STRICT_READONLY_PREFLIGHT_ROLES = new Set<SpecialistRoleId>([
+  'explorer',
+  'oracle',
+  'reviewer',
+]);
 
 function bindingFingerprint(b: AgentBinding): string {
   return `${b.harnessKind}:${b.acpAgentId ?? ''}:${b.providerId ?? ''}:${b.model ?? ''}`;
@@ -300,6 +312,7 @@ export interface TaskWaveTaskReport {
   readonly summary?: string;
   readonly outputExcerpt?: string;
   readonly artifacts: readonly string[];
+  readonly preflightWarnings?: readonly string[];
   readonly error?: string;
   readonly durationMs?: number;
   readonly tokenUsage?: TokenUsageStats;
@@ -2099,6 +2112,45 @@ export class SessionTaskService {
     if (task.note?.trim()) {
       lines.push('', '## Orchestrator Guidance', task.note.trim());
     }
+    const originalGoal = session.goal?.trim();
+    if (originalGoal) {
+      lines.push(
+        '',
+        '## User Original Request (Verbatim)',
+        clipHeadTail(originalGoal, WORKER_BRIEF_GOAL_MAX_CHARS),
+      );
+    }
+    const latestCheckpoint = this.store.getLatestSessionCheckpoint(session.id);
+    if (latestCheckpoint) {
+      const constraintLines: string[] = [];
+      if (latestCheckpoint.confirmedIntent?.trim()) {
+        constraintLines.push(
+          `- Confirmed Intent: ${clipHeadTail(latestCheckpoint.confirmedIntent.trim(), 400)}`,
+        );
+      }
+      if (latestCheckpoint.criterion?.trim()) {
+        constraintLines.push(
+          `- Acceptance Criterion: ${clipHeadTail(latestCheckpoint.criterion.trim(), 400)}`,
+        );
+      }
+      const decisions = latestCheckpoint.decisions.map((d) => d.trim()).filter(Boolean);
+      if (decisions.length > 0) {
+        constraintLines.push('- Confirmed Decisions:');
+        for (const decision of decisions.slice(-10)) {
+          constraintLines.push(`  - ${clipHeadTail(decision, 240)}`);
+        }
+      }
+      const blockers = latestCheckpoint.blockers.map((b) => b.trim()).filter(Boolean);
+      if (blockers.length > 0) {
+        constraintLines.push('- Known Blockers / Constraints:');
+        for (const blocker of blockers.slice(-6)) {
+          constraintLines.push(`  - ${clipHeadTail(blocker, 240)}`);
+        }
+      }
+      if (constraintLines.length > 0) {
+        lines.push('', '## Confirmed Constraints & Decisions', ...constraintLines);
+      }
+    }
     if (task.dependsOn.length > 0) {
       const upstreamLines: string[] = [];
       for (const depKey of task.dependsOn) {
@@ -2170,6 +2222,7 @@ export class SessionTaskService {
   ): Promise<{
     readonly task: SessionTask;
     readonly warnings: readonly string[];
+    readonly preflightWarnings?: readonly string[];
     readonly rawOutput?: string;
     readonly effectiveRoleId?: SpecialistRoleId;
     readonly agentRef: string;
@@ -2402,8 +2455,79 @@ export class SessionTaskService {
       }
 
       this.consecutiveFailuresBySession.set(session.id, 0);
-      const summary = extractSummaryFromOutput(result.reply.content);
-      const artifacts = extractArtifactsFromOutput(result.reply.content);
+
+      let finalOutput = result.reply.content;
+      let finalStopReason = result.stopReason;
+      const allWarnings: string[] = [...result.warnings];
+
+      // L0 silent continuation: if output was truncated (max_tokens / unclosed code fence),
+      // attempt at most 1 warm-cache continuation on the same workerSessionId.
+      const initialTruncation = detectTruncatedOutput(finalOutput, finalStopReason);
+      if (initialTruncation.truncated && !options.signal?.aborted) {
+        const continuationPrompt = [
+          'Your previous response appears truncated before completion.',
+          'Continue seamlessly from where you stopped without repeating already-emitted content.',
+          'Close any open code blocks and ensure you end with `## Summary` and `## Artifacts`.',
+        ].join('\n');
+        try {
+          const contResult = await this.chat.sendMessage({
+            ...workerOptions,
+            skipEmptyAssistantMessagePersist: true,
+            input: continuationPrompt,
+          });
+          if (options.signal?.aborted) {
+            const cur = this.store.getSessionTaskById(started.id);
+            if (cur) {
+              this.store.updateSessionTask(started.id, {
+                status: 'pending',
+                attempts: priorAttempts,
+                error: null,
+                finishedAt: null,
+              });
+              this.emitTasksChanged('work_session', session.id);
+            }
+            throw new Error('Task execution aborted by caller');
+          }
+          if (contResult.warnings.length > 0) {
+            allWarnings.push(...contResult.warnings);
+          }
+          const contText = contResult.reply.content.trim();
+          if (contText.length > 0) {
+            finalOutput = finalOutput.endsWith('\n')
+              ? `${finalOutput}${contText}`
+              : `${finalOutput}\n${contText}`;
+            finalStopReason = contResult.stopReason;
+          }
+        } catch (contErr) {
+          if (isAbortError(contErr, options.signal)) {
+            throw contErr;
+          }
+          // Non-fatal L0 continuation failure: retain original output and let preflight surface warnings.
+        }
+      }
+
+      let summary = extractSummaryFromOutput(finalOutput);
+      const artifacts = extractArtifactsFromOutput(finalOutput);
+      const checkFilesystem = !(
+        effectiveRoleId && STRICT_READONLY_PREFLIGHT_ROLES.has(effectiveRoleId)
+      );
+      const preflight = runDeliveryPreflightCheck({
+        cwd: session.cwd,
+        replyText: finalOutput,
+        declaredArtifacts: artifacts,
+        ...(finalStopReason ? { stopReason: finalStopReason } : {}),
+        checkFilesystem,
+      });
+      const preflightWarnings = preflight.warnings;
+      if (preflightWarnings.length > 0) {
+        const rawPreflightHint = `[preflight] ${preflightWarnings.join('; ')}`;
+        const compactHint =
+          rawPreflightHint.length <= 240
+            ? rawPreflightHint
+            : `${rawPreflightHint.slice(0, 237).trimEnd()}...`;
+        summary = summary ? `${summary}\n${compactHint}` : compactHint;
+      }
+
       const completed = this.store.updateSessionTask(started.id, {
         status: 'done',
         summary,
@@ -2425,11 +2549,12 @@ export class SessionTaskService {
         ...(effectiveRoleId ? { effectiveRoleId } : {}),
       });
       this.emitTasksChanged('work_session', session.id);
-      options.callbacks?.onTaskFinish?.(completed, result.warnings);
+      options.callbacks?.onTaskFinish?.(completed, allWarnings);
       return {
         task: completed,
-        warnings: result.warnings,
-        rawOutput: result.reply.content,
+        warnings: allWarnings,
+        ...(preflightWarnings.length > 0 ? { preflightWarnings } : {}),
+        rawOutput: finalOutput,
         ...(effectiveRoleId ? { effectiveRoleId } : {}),
         agentRef: resolved.agentRef,
         bindingLabel,
@@ -2818,12 +2943,17 @@ export class SessionTaskService {
               ? Math.max(0, Date.parse(fresh.finishedAt) - Date.parse(fresh.startedAt))
               : Date.now() - chunkStartedAt;
           let rawOutput: string | undefined;
+          let preflightWarnings: readonly string[] | undefined;
           let effectiveRoleId: SpecialistRoleId | undefined = fresh.roleId;
           let agentRef: string | undefined;
           let bindingLabel: string | undefined;
           let exhausted = false;
           if (res.status === 'fulfilled') {
             rawOutput = res.value.rawOutput?.trim();
+            preflightWarnings =
+              res.value.preflightWarnings && res.value.preflightWarnings.length > 0
+                ? res.value.preflightWarnings
+                : undefined;
             effectiveRoleId = res.value.effectiveRoleId ?? fresh.roleId;
             agentRef = res.value.agentRef;
             bindingLabel = res.value.bindingLabel;
@@ -2869,6 +2999,7 @@ export class SessionTaskService {
             ...(fresh.summary ? { summary: fresh.summary } : {}),
             ...(outputExcerpt ? { outputExcerpt } : {}),
             artifacts: fresh.artifacts,
+            ...(preflightWarnings ? { preflightWarnings } : {}),
             ...(fresh.error ? { error: fresh.error } : {}),
             durationMs,
             ...(taskTokenUsage.totalTokens > 0 ? { tokenUsage: taskTokenUsage } : {}),
@@ -2933,6 +3064,14 @@ export class SessionTaskService {
         .join(', ');
       guidanceParts.push(
         `Failed task(s): ${failedKeys.join(', ')}${budgetSummary ? ` [${budgetSummary}]` : ''}.${blockedKeys.length > 0 ? ` Blocked downstream: ${blockedKeys.join(', ')}.` : ''} Strictly keep each role's configured model — NEVER override with arbitrary providers/models. Diagnose the error and retry with task_retry (max ${MAX_TASK_RETRIES} retries total; exhausting retries will automatically pause the session), or use task_insert(taskKind="remediation") / task_replan / task_skip.`,
+      );
+    }
+    const preflightFlagged = executed
+      .filter((e) => e.preflightWarnings && e.preflightWarnings.length > 0)
+      .map((e) => e.key ?? e.id);
+    if (preflightFlagged.length > 0) {
+      guidanceParts.push(
+        `Delivery preflight flagged warning(s) on ${preflightFlagged.join(', ')}: inspect preflightWarnings and silently arrange rework if artifacts are missing or output is truncated.`,
       );
     }
     if (pendingProposals.length > 0) {

@@ -1,6 +1,9 @@
-import type { SessionHandoffView } from '../domain/types.js';
+import type { HandoffInterruptLevel, SessionHandoffView } from '../domain/types.js';
 import type { DomainService } from './domain-service.js';
-import type { SessionHandoffService } from './session-handoff-service.js';
+import {
+  classifyHandoffInterruptLevel,
+  type SessionHandoffService,
+} from './session-handoff-service.js';
 
 export type NotificationEvent = {
   readonly kind: 'updated';
@@ -67,5 +70,28 @@ export class NotificationService {
     return this.listAllPending({ ...(domainSlug ? { domainSlug } : {}) }).some(
       (h) => h.outcome === 'failed' || h.outcome === 'blocked',
     );
+  }
+
+  listByInterruptLevel(
+    level: HandoffInterruptLevel,
+    options?: {
+      readonly domainSlug?: string;
+      readonly limit?: number;
+    },
+  ): SessionHandoffView[] {
+    if (level === 'L0') return [];
+    const fetchLimit =
+      options?.limit !== undefined ? Math.max(options.limit * 2, 200) : 200;
+    const matched = this.listAllPending({
+      ...(options?.domainSlug ? { domainSlug: options.domainSlug } : {}),
+      limit: fetchLimit,
+    }).filter((h) => classifyHandoffInterruptLevel(h) === level);
+    return options?.limit !== undefined ? matched.slice(0, options.limit) : matched;
+  }
+
+  getInterruptCount(domainSlug?: string): number {
+    return this.listByInterruptLevel('L2', {
+      ...(domainSlug ? { domainSlug } : {}),
+    }).length;
   }
 }
