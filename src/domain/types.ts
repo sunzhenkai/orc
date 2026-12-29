@@ -136,8 +136,12 @@ export {
   type WorkSessionLaunchPresetSpec,
 } from './work-session-presets.js';
 export {
+  classifyReadOnlyShellCommand,
   extractShellCommandFromRequest,
   isSafeReadOnlyShellCommand,
+  isStrictReadOnlyShellCommand,
+  type ReadOnlyShellCheckResult,
+  type ReadOnlyShellRejectCode,
 } from './readonly-shell.js';
 export {
   clampDecisionTimeoutMs,

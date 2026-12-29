@@ -11,6 +11,11 @@ import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import { OrcIpcServer, type IpcContextScope } from '../adapters/ipc/orc-ipc-server.js';
 import {
+  isReadOnlyTaskRunInvocation,
+  isWorkSessionWriteGated,
+  resolveScopedWorkSessionPermissionMode,
+} from '../adapters/ipc/ipc-scope-policy.js';
+import {
   formatDecisionLogsReport,
   formatDecisionStatusReport,
 } from '../app/decision-service.js';
@@ -180,18 +185,8 @@ async function withCliIpcServer<T>(
   const fallbackDomain = app.domains.resolve(options.domainSlug);
   const defaultPermissionMode = options.permissionMode ?? app.getUiPreferences().permissionMode;
 
-  const isWorkSessionWriteGatedById = (workSessionId: string | undefined): boolean => {
-    if (!workSessionId) return false;
-    const liveSession = app.store.getWorkSessionById(workSessionId);
-    if (!liveSession) return false;
-    const plan = app.store.getSessionPlan(
-      liveSession.id,
-      liveSession.activePlanVersion ?? undefined,
-    );
-    return isWorkSessionWorkspaceWriteGated(liveSession, {
-      hasApprovedPlan: plan?.status === 'approved',
-    });
-  };
+  const isWorkSessionWriteGatedById = (workSessionId: string | undefined): boolean =>
+    isWorkSessionWriteGated(app, workSessionId);
 
   const ipc = new OrcIpcServer({
     registry: app.plugins,
@@ -216,7 +211,17 @@ async function withCliIpcServer<T>(
             sessionCode: scopedWs.code,
             ...(taskKey ? { taskKey } : {}),
             cwd: scopedWs.cwd,
-            permissionMode: options.permissionMode ?? scopedWs.permissionMode ?? defaultPermissionMode,
+            permissionMode: resolveScopedWorkSessionPermissionMode(
+              app,
+              scopedWs,
+              {
+                ...(scope ?? {}),
+                ...(taskKey ? { taskKey } : {}),
+                sessionId: scopedSessionId,
+              },
+              defaultPermissionMode,
+              options.permissionMode,
+            ),
             ...(options.outputMode ? { outputMode: options.outputMode } : {}),
             ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
             ...(hook?.onWorkSessionDispatched
@@ -248,8 +253,17 @@ async function withCliIpcServer<T>(
             ...(linkedWs ? { workSessionId: linkedWs.id, sessionCode: linkedWs.code } : {}),
             ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
             cwd: scopedSession.cwd,
-            permissionMode:
-              options.permissionMode ?? scopedSession.binding?.permissionMode ?? defaultPermissionMode,
+            permissionMode: linkedWs
+              ? resolveScopedWorkSessionPermissionMode(
+                  app,
+                  linkedWs,
+                  scope,
+                  scopedSession.binding?.permissionMode ?? defaultPermissionMode,
+                  options.permissionMode,
+                )
+              : options.permissionMode ??
+                scopedSession.binding?.permissionMode ??
+                defaultPermissionMode,
             ...(options.outputMode ? { outputMode: options.outputMode } : {}),
             ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
             ...(hook?.onWorkSessionDispatched
@@ -286,6 +300,16 @@ async function withCliIpcServer<T>(
         return isWorkSessionWriteGatedById(targetId);
       }
       return false;
+    },
+    isReadOnlyPluginInvocation: (toolName, args, scope) => {
+      const targetId =
+        scope?.workSessionId ??
+        (scope?.sessionCode ? app.store.getWorkSessionByRef(scope.sessionCode)?.id : undefined) ??
+        options.workSessionId ??
+        (options.sessionCode
+          ? app.store.getWorkSessionByRef(options.sessionCode)?.id
+          : undefined);
+      return isReadOnlyTaskRunInvocation(app, targetId, toolName, args);
     },
     getDangerGuard: () => app.getUiPreferences().dangerGuard,
   });

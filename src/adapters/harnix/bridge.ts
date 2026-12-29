@@ -97,6 +97,10 @@ export interface ExecuteAgentRequest {
   readonly tools?: readonly HarnessTool[];
   readonly extraTools?: readonly HarnessTool[];
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
+  readonly isReadOnlyPluginInvocation?: (
+    toolName: string,
+    inputArgs?: Record<string, unknown>,
+  ) => boolean;
   /**
    * Pre-execution read-only workspace guard for the single-active Main session.
    * Intercepts any workspace write/edit/delete or non-readonly shell command BEFORE
@@ -338,6 +342,10 @@ export function buildPermissionHandler(options: {
     signal: AbortSignal,
   ) => Promise<DangerousActionAssessment | undefined>;
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
+  readonly isReadOnlyPluginInvocation?: (
+    toolName: string,
+    inputArgs?: Record<string, unknown>,
+  ) => boolean;
   readonly onAsk?: InteractivePermissionPrompt;
 }): PermissionHandler {
   const dangerGuardEnabled = options.dangerGuard !== false;
@@ -363,7 +371,8 @@ export function buildPermissionHandler(options: {
       (lowerTool.endsWith('orc_exec_command') &&
         typeof resolved.inputArgs?.['command'] === 'string' &&
         isReadOnlyOrcSlashCommand(resolved.inputArgs['command'])) ||
-      isReadOnlyOrcPluginInvocation(resolved.toolName, resolved.inputArgs);
+      isReadOnlyOrcPluginInvocation(resolved.toolName, resolved.inputArgs) ||
+      Boolean(options.isReadOnlyPluginInvocation?.(resolved.toolName, resolved.inputArgs));
 
     if (tier === 'readonly' || tier === 'tracking' || isReadOnlyOrcCmd) {
       return { decision: 'allow', tier, toolName: lowerTool, isReadOnlyOrcCmd };
@@ -1158,7 +1167,8 @@ export class HarnixBridge implements AgentExecutionPort {
         request.tools ??
         createLocalWorkspaceTools({
           cwd: request.cwd,
-          allowWriteAndExec: permissionMode !== 'readonly',
+          allowWrite: permissionMode !== 'readonly',
+          shellMode: permissionMode === 'readonly' ? 'readonly' : 'full',
           ...(request.readonlyAllowedRoots && request.readonlyAllowedRoots.length > 0
             ? { readonlyAllowedRoots: request.readonlyAllowedRoots }
             : {}),
@@ -1199,6 +1209,9 @@ export class HarnixBridge implements AgentExecutionPort {
           ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
           : {}),
         ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
+        ...(request.isReadOnlyPluginInvocation
+          ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
+          : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
 
@@ -1266,6 +1279,9 @@ export class HarnixBridge implements AgentExecutionPort {
           ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
           : {}),
         ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
+        ...(request.isReadOnlyPluginInvocation
+          ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
+          : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
 

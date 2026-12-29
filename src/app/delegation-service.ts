@@ -34,6 +34,7 @@ import {
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 import type { DomainService } from './domain-service.js';
+import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
 
@@ -392,7 +393,7 @@ export class DelegationService {
         .join('\n\n');
 
       const execFn = async () =>
-        this.bridge.execute({
+        executeBridgeWithPermissionRecovery(this.bridge, {
           sessionId: ephemeralSessionId,
           cwd,
           input: prepared.modelInput,
@@ -608,7 +609,7 @@ export class DelegationService {
               .join('\n\n');
 
             const execSeat = async () =>
-              this.bridge.execute({
+              executeBridgeWithPermissionRecovery(this.bridge, {
                 sessionId: seatSessionId,
                 cwd,
                 input: skillRes?.augmentedInput ?? atRes.augmentedInput,
@@ -832,7 +833,7 @@ export class DelegationService {
           .join('\n\n');
 
         const execMaster = async () =>
-          this.bridge.execute({
+          executeBridgeWithPermissionRecovery(this.bridge, {
             sessionId: masterSessionId,
             cwd,
             input: synthesisPromptLines.join('\n'),

@@ -207,10 +207,14 @@ export function createSessionTasksPlugin(
             }
           },
         },
-        {
-          pluginId: 'session-tasks',
-          tier: 'tracking',
-          name: 'task_set_tree',
+      ];
+
+      if (ctx.mode !== 'task_worker') {
+        tools.push(
+          {
+            pluginId: 'session-tasks',
+            tier: 'tracking',
+            name: 'task_set_tree',
           description:
             'Initialize or replace the hierarchical task tree (up to 8 levels deep) for the current or specified WorkSession. Assign a specialist roleId ("explorer"|"oracle"|"reviewer"|"designer"|"fixer") to each executable task. To dynamically adjust remaining tasks after some tasks are already done, prefer `task_replan` / `task_insert` / `task_split` / `task_upsert` / `task_skip`.',
           parameters: {
@@ -540,7 +544,8 @@ export function createSessionTasksPlugin(
             }
           },
         },
-      ];
+        );
+      }
 
       if (ctx.mode === 'task_worker') {
         tools.push({

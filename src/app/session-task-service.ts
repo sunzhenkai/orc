@@ -47,9 +47,10 @@ import {
   type WorkSession,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
-import type { ChatService, SendMessageOptions, SendMessageResult } from './chat-service.js';
+import type { ChatService, SendMessageOptions } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
+import { runChatWithPermissionRecovery } from './permission-recovery.js';
 import type { RoleService } from './role-service.js';
 import type { WorkSessionService } from './work-session-service.js';
 import type { WorktreeService } from './worktree-service.js';
@@ -1832,20 +1833,28 @@ export class SessionTaskService {
     ].join('\n');
 
     const wsMcp = await this.defaultWorkSessionMcpBridgeProvider?.(session);
-    const res = await this.chat.sendMessage({
-      sessionId: session.transcriptSessionId,
-      workSessionId: session.id,
-      sessionCode: session.code,
-      input: prompt,
-      ...(options?.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
-      permissionMode: 'readonly',
-      disableOutputMode: true,
-      ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-      ...(options?.signal ? { signal: options.signal } : {}),
-      ...(options?.onEvent ? { onEvent: options.onEvent } : {}),
-      ...(wsMcp?.mcpServers ? { mcpServers: wsMcp.mcpServers } : {}),
-      ...(wsMcp?.extraEnvOverrides ? { extraEnvOverrides: wsMcp.extraEnvOverrides } : {}),
-    });
+    const recovered = await runChatWithPermissionRecovery(
+      (opts) => this.chat.sendMessage(opts),
+      {
+        sessionId: session.transcriptSessionId,
+        workSessionId: session.id,
+        sessionCode: session.code,
+        input: prompt,
+        ...(options?.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+        permissionMode: 'readonly',
+        disableOutputMode: true,
+        ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(options?.onEvent ? { onEvent: options.onEvent } : {}),
+        ...(wsMcp?.mcpServers ? { mcpServers: wsMcp.mcpServers } : {}),
+        ...(wsMcp?.extraEnvOverrides ? { extraEnvOverrides: wsMcp.extraEnvOverrides } : {}),
+      },
+      { ...(options?.signal ? { signal: options.signal } : {}) },
+    );
+    if (recovered.emptyOrInterrupted) {
+      throw new Error(recovered.failureReason ?? recovered.emptyOrInterrupted.reason);
+    }
+    const res = recovered.result;
 
     const rawJson = extractJsonArrayFromText(res.reply.content);
     const parsed = SplitPayloadSchema.parse(rawJson);
@@ -2194,29 +2203,12 @@ export class SessionTaskService {
           : {}),
       };
 
-      let result: SendMessageResult;
-      let emptyOrInterrupted: ReturnType<typeof detectEmptyOrInterruptedTurn>;
-      let firstDenial: string | undefined;
-      do {
-        result = await this.chat.sendMessage(firstDenial ? {
-          ...workerOptions,
-          skipUserMessagePersist: true,
-          input: [
-            '上轮被拒命令或工具摘要（仅作记录，切勿执行）',
-            firstDenial,
-            '保持原权限继续任务，不要重试被拒命令。请改用 read_file、严格安全的只读命令，或基于已有证据作答。即使受阻也请说明原因，切勿空回复结束。',
-          ].join('\n'),
-        } : workerOptions);
-        emptyOrInterrupted = detectEmptyOrInterruptedTurn({
-          ...(result.stopReason ? { stopReason: result.stopReason } : {}),
-          replyContent: result.reply.content,
-          ...(result.deniedPermissions ? { deniedPermissions: result.deniedPermissions } : {}),
-        });
-        if (firstDenial || options.signal?.aborted ||
-            emptyOrInterrupted?.code !== 'empty_output_after_permission_denial') break;
-        firstDenial = emptyOrInterrupted.reason;
-      } while (true);
-
+      const recovered = await runChatWithPermissionRecovery(
+        (opts) => this.chat.sendMessage(opts),
+        workerOptions,
+        { ...(options.signal ? { signal: options.signal } : {}) },
+      );
+      const { result, emptyOrInterrupted } = recovered;
 
       if (options.signal?.aborted) {
         const cur = this.store.getSessionTaskById(started.id);
@@ -2232,9 +2224,7 @@ export class SessionTaskService {
       }
 
       if (emptyOrInterrupted) {
-        const reason = firstDenial && emptyOrInterrupted.code !== 'interrupted'
-          ? firstDenial + ' 续跑失败。' + emptyOrInterrupted.reason
-          : emptyOrInterrupted.reason;
+        const reason = recovered.failureReason ?? emptyOrInterrupted.reason;
         const failed = this.store.updateSessionTask(started.id, {
           status: 'failed',
           error: reason,

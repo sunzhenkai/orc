@@ -99,12 +99,16 @@ describe('Slice 3: 3-layer plugin modes, full WorkSession lifecycle & cross-rest
       expect(workBundle.systemPrompt).toContain('orchestrator');
       expect(workBundle.systemPrompt).not.toContain('Sage Style Guidelines');
 
-      // TaskWorker is isolated: checklist tracking only, no session/process/recursive worker control
+      // TaskWorker is isolated: read-only task inspection + proposal submission only, no DAG mutation or session/process control
       expect(workerBundle.tools.some((t) => t.name === 'session_create')).toBe(false);
       expect(workerBundle.tools.some((t) => t.name === 'orc_exec_command')).toBe(false);
       expect(workerBundle.tools.some((t) => t.name === 'task_run')).toBe(false);
       expect(workerBundle.tools.some((t) => t.name === 'orch_delegate_role')).toBe(false);
-      expect(workerBundle.tools.some((t) => t.name === 'task_set_tree')).toBe(true);
+      expect(workerBundle.tools.some((t) => t.name === 'task_set_tree')).toBe(false);
+      expect(workerBundle.tools.some((t) => t.name === 'task_remove')).toBe(false);
+      expect(workerBundle.tools.some((t) => t.name === 'task_complete')).toBe(false);
+      expect(workerBundle.tools.some((t) => t.name === 'task_list')).toBe(true);
+      expect(workerBundle.tools.some((t) => t.name === 'task_propose')).toBe(true);
     } finally {
       await app.close();
     }

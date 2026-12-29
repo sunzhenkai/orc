@@ -1393,7 +1393,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
         tools.push(
           {
             pluginId: 'work-sessions',
-            tier: 'orchestrator_plan',
+            tier: 'side_effect',
             name: 'session_prepare_worktree',
             description:
               'Provision an isolated Git worktree on demand for the current WorkSession before making code edits.',
