@@ -13,6 +13,7 @@ import {
   clampMainOffloadElapsedMs,
   clampMainOffloadSteps,
   isMainReasoningEffort,
+  isSessionHandoffDispositionKind,
   mapLegacyTaskStatusToWorkSessionStatus,
   normalizePermissionMode,
   normalizeSessionStyle,
@@ -54,6 +55,8 @@ import {
   type SessionArchiveFilter,
   type SessionCheckpoint,
   type SessionHandoffDeliveryState,
+  type SessionHandoffDispositionInput,
+  type SessionHandoffDispositionKind,
   type SessionHandoffOutcome,
   type SessionHandoffSummarySource,
   type SessionHandoffView,
@@ -1327,6 +1330,16 @@ const MIGRATIONS: readonly {
     sql: `
       CREATE INDEX IF NOT EXISTS idx_session_tasks_step ON session_tasks(scope_type, scope_id, step_id);
     `,
+  },
+  {
+    version: 17,
+    ensureColumns: [
+      { table: 'session_handoffs', column: 'disposition_kind', definition: 'TEXT' },
+      { table: 'session_handoffs', column: 'disposition_label', definition: 'TEXT' },
+      { table: 'session_handoffs', column: 'disposition_detail', definition: 'TEXT' },
+      { table: 'session_handoffs', column: 'disposed_at', definition: 'TEXT' },
+    ],
+    sql: '',
   },
 ];
 
@@ -3685,11 +3698,44 @@ export class SqliteStore {
     return out;
   }
 
+  private normalizeDispositionInput(disposition?: SessionHandoffDispositionInput): {
+    readonly kind: SessionHandoffDispositionKind | null;
+    readonly label: string | null;
+    readonly detail: string | null;
+    readonly disposedAt: string | null;
+  } {
+    const kind =
+      disposition?.kind && isSessionHandoffDispositionKind(disposition.kind)
+        ? disposition.kind
+        : null;
+    const rawLabel = disposition?.label?.replace(/\s+/gu, ' ').trim();
+    const label = rawLabel
+      ? rawLabel.length > 160
+        ? `${rawLabel.slice(0, 159)}…`
+        : rawLabel
+      : null;
+    const rawDetail = disposition?.detail?.trim();
+    const detail = rawDetail
+      ? rawDetail.length > 1000
+        ? `${rawDetail.slice(0, 999)}…`
+        : rawDetail
+      : null;
+    const disposedAt = disposition?.disposedAt?.trim() || null;
+    return { kind, label, detail, disposedAt };
+  }
+
   private mapSessionHandoffView(row: Record<string, unknown>): SessionHandoffView {
     const originSessionId = asOptString(row['origin_session_id']);
     const followUpHint = asOptString(row['follow_up_hint']);
     const digestedSessionId = asOptString(row['digested_session_id']);
     const digestedMessageId = asOptString(row['digested_message_id']);
+    const rawDispositionKind = asOptString(row['disposition_kind']);
+    const dispositionKind = isSessionHandoffDispositionKind(rawDispositionKind)
+      ? rawDispositionKind
+      : undefined;
+    const dispositionLabel = asOptString(row['disposition_label']);
+    const dispositionDetail = asOptString(row['disposition_detail']);
+    const disposedAt = asOptString(row['disposed_at']);
     const quickActions = this.parseQuickActions(row['quick_actions_json']);
     const activePlanVersion =
       typeof row['active_plan_version'] === 'number' ? row['active_plan_version'] : undefined;
@@ -3718,6 +3764,10 @@ export class SqliteStore {
       deliveryState: asString(row['delivery_state']) as SessionHandoffDeliveryState,
       ...(digestedSessionId !== undefined ? { digestedSessionId } : {}),
       ...(digestedMessageId !== undefined ? { digestedMessageId } : {}),
+      ...(dispositionKind !== undefined ? { dispositionKind } : {}),
+      ...(dispositionLabel !== undefined ? { dispositionLabel } : {}),
+      ...(dispositionDetail !== undefined ? { dispositionDetail } : {}),
+      ...(disposedAt !== undefined ? { disposedAt } : {}),
       durationMs: asNumber(row['duration_ms']),
       createdAt: asString(row['created_at']),
       updatedAt: asString(row['updated_at']),
@@ -3757,9 +3807,9 @@ export class SqliteStore {
       if (deliveryState === 'pending') {
         this.db
           .prepare(
-            "UPDATE session_handoffs SET delivery_state = 'superseded', updated_at = ? WHERE work_session_id = ? AND delivery_state = 'pending'",
+            "UPDATE session_handoffs SET delivery_state = 'superseded', disposition_kind = COALESCE(disposition_kind, 'superseded'), disposed_at = COALESCE(disposed_at, ?), updated_at = ? WHERE work_session_id = ? AND delivery_state = 'pending'",
           )
-          .run(now, input.workSessionId);
+          .run(now, now, input.workSessionId);
       }
       this.db
         .prepare(`
@@ -3871,23 +3921,37 @@ export class SqliteStore {
     return rows.map((r) => this.mapSessionHandoffView(r));
   }
 
+  countSessionHandoffs(workSessionId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM session_handoffs WHERE work_session_id = ?')
+      .get(workSessionId) as { cnt?: number } | undefined;
+    return asNumber(row?.cnt);
+  }
+
   updateSessionHandoffState(
     ids: readonly string[],
     state: SessionHandoffDeliveryState,
     meta?: {
       readonly digestedSessionId?: string;
       readonly digestedMessageId?: string;
+      readonly disposition?: SessionHandoffDispositionInput;
     },
   ): number {
     const uniqueIds = [...new Set(ids.map((i) => i.trim()).filter(Boolean))];
     if (uniqueIds.length === 0) return 0;
     const now = nowIso();
+    const norm = this.normalizeDispositionInput(meta?.disposition);
+    const effectiveDisposedAt = state !== 'pending' ? (norm.disposedAt ?? now) : norm.disposedAt;
     let updated = 0;
     const stmt = this.db.prepare(`
       UPDATE session_handoffs
       SET delivery_state = ?,
           digested_session_id = COALESCE(?, digested_session_id),
           digested_message_id = COALESCE(?, digested_message_id),
+          disposition_kind = COALESCE(?, disposition_kind),
+          disposition_label = COALESCE(?, disposition_label),
+          disposition_detail = COALESCE(?, disposition_detail),
+          disposed_at = COALESCE(?, disposed_at),
           updated_at = ?
       WHERE id = ?
     `);
@@ -3898,6 +3962,10 @@ export class SqliteStore {
           state,
           meta?.digestedSessionId ?? null,
           meta?.digestedMessageId ?? null,
+          norm.kind,
+          norm.label,
+          norm.detail,
+          effectiveDisposedAt,
           now,
           id,
         );
@@ -3943,13 +4011,25 @@ export class SqliteStore {
     return updated;
   }
 
-  dismissPendingHandoffsForWorkSession(workSessionId: string): number {
+  dismissPendingHandoffsForWorkSession(
+    workSessionId: string,
+    disposition?: SessionHandoffDispositionInput,
+  ): number {
     const now = nowIso();
+    const norm = this.normalizeDispositionInput(disposition);
+    const effectiveDisposedAt = norm.disposedAt ?? now;
     const res = this.db
-      .prepare(
-        "UPDATE session_handoffs SET delivery_state = 'dismissed', updated_at = ? WHERE work_session_id = ? AND delivery_state = 'pending'",
-      )
-      .run(now, workSessionId);
+      .prepare(`
+        UPDATE session_handoffs
+        SET delivery_state = 'dismissed',
+            disposition_kind = COALESCE(?, disposition_kind),
+            disposition_label = COALESCE(?, disposition_label),
+            disposition_detail = COALESCE(?, disposition_detail),
+            disposed_at = COALESCE(?, disposed_at),
+            updated_at = ?
+        WHERE work_session_id = ? AND delivery_state = 'pending'
+      `)
+      .run(norm.kind, norm.label, norm.detail, effectiveDisposedAt, now, workSessionId);
     return Number(res.changes);
   }
 

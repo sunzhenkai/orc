@@ -19,6 +19,7 @@ import {
   type PostCompletionActionKind,
   type SessionCheckpoint,
   type SessionHandoffDeliveryState,
+  type SessionHandoffDispositionInput,
   type SessionHandoffOutcome,
   type SessionHandoffSummarySource,
   type SessionHandoffView,
@@ -2863,6 +2864,25 @@ export class SessionHandoffService {
     return this.store.getLatestSessionHandoff(ws.id);
   }
 
+  listForSession(sessionRef: string, limit = 50): SessionHandoffView[] {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    return this.store.listSessionHandoffs({
+      workSessionId: ws.id,
+      limit,
+    });
+  }
+
+  listForWorkSessionId(workSessionId: string, limit = 50): SessionHandoffView[] {
+    return this.store.listSessionHandoffs({
+      workSessionId,
+      limit,
+    });
+  }
+
+  countForWorkSessionId(workSessionId: string): number {
+    return this.store.countSessionHandoffs(workSessionId);
+  }
+
   resolveHandoffsForAction(
     domainSlug?: string,
     refs?: readonly string[],
@@ -2910,10 +2930,16 @@ export class SessionHandoffService {
     ids: readonly string[],
     meta: { readonly sessionId: string; readonly messageId?: string },
     domainSlug?: string,
+    disposition?: SessionHandoffDispositionInput,
   ): number {
+    const effectiveDisposition: SessionHandoffDispositionInput = {
+      ...disposition,
+      kind: disposition?.kind ?? 'digest',
+    };
     const updated = this.store.updateSessionHandoffState(ids, 'digested', {
       digestedSessionId: meta.sessionId,
       ...(meta.messageId ? { digestedMessageId: meta.messageId } : {}),
+      disposition: effectiveDisposition,
     });
     if (updated > 0) {
       const domain = this.domains.resolve(domainSlug);
@@ -2938,8 +2964,18 @@ export class SessionHandoffService {
     return updated;
   }
 
-  markDismissed(ids: readonly string[], domainSlug?: string): number {
-    const updated = this.store.updateSessionHandoffState(ids, 'dismissed');
+  markDismissed(
+    ids: readonly string[],
+    domainSlug?: string,
+    disposition?: SessionHandoffDispositionInput,
+  ): number {
+    const effectiveDisposition: SessionHandoffDispositionInput = {
+      ...disposition,
+      kind: disposition?.kind ?? 'dismiss',
+    };
+    const updated = this.store.updateSessionHandoffState(ids, 'dismissed', {
+      disposition: effectiveDisposition,
+    });
     if (updated > 0) {
       const domain = this.domains.resolve(domainSlug);
       this.emit({ kind: 'updated', domainId: domain.id, ids });
@@ -2947,9 +2983,12 @@ export class SessionHandoffService {
     return updated;
   }
 
-  dismissForSession(workSessionId: string): number {
+  dismissForSession(
+    workSessionId: string,
+    disposition?: SessionHandoffDispositionInput,
+  ): number {
     const ws = this.store.getWorkSessionById(workSessionId);
-    const updated = this.store.dismissPendingHandoffsForWorkSession(workSessionId);
+    const updated = this.store.dismissPendingHandoffsForWorkSession(workSessionId, disposition);
     if (updated > 0 && ws) {
       this.emit({ kind: 'updated', domainId: ws.domainId, ids: [] });
     }
@@ -2995,7 +3034,11 @@ export class SessionHandoffService {
       contextSummary: effectiveSummary,
     });
 
-    this.dismissForSession(completed.id);
+    this.dismissForSession(completed.id, {
+      kind: 'complete',
+      label: '验收完成',
+      ...(effectiveSummary ? { detail: effectiveSummary } : {}),
+    });
     return completed;
   }
 

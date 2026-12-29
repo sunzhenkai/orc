@@ -1607,11 +1607,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
       const poolForSub = (sub: string): readonly WorkSessionCompletionMeta[] => {
         if (sub === 'unarchive') return archivedEntries;
-        if (sub === 'resume' || sub === 'show' || sub === 'wrapup') return allEntries;
+        if (sub === 'resume' || sub === 'show' || sub === 'history' || sub === 'wrapup') return allEntries;
         return activeEntries;
       };
 
-      const targetSubMatch = /^(use|run|archive|unarchive|cancel|pause|resume|show|wrapup|rename|reply|complete|ack|digest)\s+(.*)$/iu.exec(
+      const targetSubMatch = /^(use|run|archive|unarchive|cancel|pause|resume|show|history|wrapup|rename|reply|complete|ack|digest)\s+(.*)$/iu.exec(
         argPrefix,
       );
       if (targetSubMatch?.[1]) {
@@ -1620,6 +1620,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         const autoSubmit =
           sub === 'use' ||
           sub === 'show' ||
+          sub === 'history' ||
           sub === 'wrapup' ||
           sub === 'resume' ||
           sub === 'pause' ||
@@ -1662,6 +1663,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'rename ', label: 'rename', description: 'Rename active or specified work session' },
         { value: 'list', label: 'list', description: 'List work sessions (--archived / --all)', autoSubmitOnConfirm: true },
         { value: 'show', label: 'show', description: 'Show active or specified work session overview & history', autoSubmitOnConfirm: true },
+        { value: 'history', label: 'history', description: 'Open disposition history overlay for active or specified work session', autoSubmitOnConfirm: true },
         { value: 'wrapup', label: 'wrapup', description: 'Inspect or clear wrap-up knowledge & follow-up notes (<query> [clear])', autoSubmitOnConfirm: true },
         { value: 'policy ', label: 'policy', description: 'Adjust style/preset/gate/verify policy mid-flight' },
         { value: 'status ', label: 'status', description: 'Transition active work session through 7-state machine' },
@@ -1687,6 +1689,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         trimmedLower === 'pause' ||
         trimmedLower === 'resume' ||
         trimmedLower === 'show' ||
+        trimmedLower === 'history' ||
         trimmedLower === 'wrapup' ||
         trimmedLower === 'complete' ||
         trimmedLower === 'reply' ||
@@ -1697,6 +1700,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           autoSubmit:
             trimmedLower === 'use' ||
             trimmedLower === 'show' ||
+            trimmedLower === 'history' ||
             trimmedLower === 'wrapup' ||
             trimmedLower === 'resume' ||
             trimmedLower === 'pause' ||

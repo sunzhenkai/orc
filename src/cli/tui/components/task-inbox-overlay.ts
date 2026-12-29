@@ -98,6 +98,8 @@ export interface TaskInboxOverlayOptions {
   readonly autocompleteProvider?: AutocompleteProvider;
   readonly skillNames?: Iterable<string>;
   readonly initialHistory?: readonly string[];
+  readonly initialHandoffId?: string;
+  readonly initialSessionCode?: string;
   readonly onSelectionChanged?: (handoff: SessionHandoffView | undefined) => void;
 }
 
@@ -483,6 +485,24 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.feedback = undefined;
       this.dispatchComposerSubmission(selected, trimmed);
     };
+
+    if (initial.handoffs.length > 0 && (options?.initialHandoffId || options?.initialSessionCode)) {
+      let matchedIdx = -1;
+      if (options.initialHandoffId) {
+        matchedIdx = initial.handoffs.findIndex((h) => h.id === options.initialHandoffId);
+      }
+      if (matchedIdx < 0 && options.initialSessionCode) {
+        const targetCode = options.initialSessionCode.trim().toLowerCase();
+        if (targetCode) {
+          matchedIdx = initial.handoffs.findIndex(
+            (h) => h.sessionCode.toLowerCase() === targetCode,
+          );
+        }
+      }
+      if (matchedIdx >= 0) {
+        this.selectedIdx = matchedIdx;
+      }
+    }
 
     this.resetSelectedActionToRecommended();
   }

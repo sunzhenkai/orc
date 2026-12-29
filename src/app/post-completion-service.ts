@@ -211,7 +211,12 @@ export class PostCompletionService {
       this.store.updateWorkSession(ws.id, { cwd: built.effectiveCwd });
     }
 
-    this.handoffs.dismissForSession(ws.id);
+    const note = options.userNote?.trim();
+    this.handoffs.dismissForSession(ws.id, {
+      kind: 'post_completion',
+      label: built.labelZh,
+      ...(note ? { detail: note } : {}),
+    });
 
     const handle = this.workSessionRunner.dispatchTurn({
       sessionRef: ws.id,

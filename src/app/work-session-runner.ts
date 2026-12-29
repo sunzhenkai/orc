@@ -854,7 +854,12 @@ export class WorkSessionRunner {
           actor: 'system',
         });
       }
-      this.handoffs.dismissForSession(session.id);
+      const turnDetail = (options.displayInput ?? options.input).trim();
+      this.handoffs.dismissForSession(session.id, {
+        kind: 'reply',
+        label: '回复续跑',
+        ...(turnDetail ? { detail: turnDetail } : {}),
+      });
     } else {
       const explicitTitle = options.title?.trim();
       session = this.workSessions.createWorkSession({
@@ -1408,7 +1413,10 @@ export class WorkSessionRunner {
 
   dispatchRunTasks(options: DispatchWorkSessionRunTasksOptions): WorkSessionHandle {
     const session = this.workSessions.getWorkSession(options.sessionRef);
-    this.handoffs.dismissForSession(session.id);
+    this.handoffs.dismissForSession(session.id, {
+      kind: 'resume',
+      label: '执行任务',
+    });
     const existing = this.activeRuns.get(session.id);
     if (existing) {
       return { session, queued: false, promise: existing.promise };
@@ -1824,6 +1832,13 @@ export class WorkSessionRunner {
       };
     }
 
+    const resumeNote = options.userNote?.trim();
+    this.handoffs.dismissForSession(ws.id, {
+      kind: 'resume',
+      label: '恢复执行',
+      ...(resumeNote ? { detail: resumeNote } : {}),
+    });
+
     const shouldResetFailed =
       options.resetFailed ??
       (ws.status === 'failed' || ws.status === 'paused' || ws.status === 'blocked');
@@ -1920,7 +1935,12 @@ export class WorkSessionRunner {
           })
         : this.sessionTasks.pauseSession(ws.id, reason ?? 'Paused by user');
     if (mode === 'cancel') {
-      this.handoffs.dismissForSession(ws.id);
+      const cancelDetail = reason?.trim();
+      this.handoffs.dismissForSession(ws.id, {
+        kind: 'cancel',
+        label: '取消会话',
+        ...(cancelDetail ? { detail: cancelDetail } : {}),
+      });
       if (this.worktrees && updated.worktree?.status === 'active') {
         void this.worktrees.autoCleanUntouchedWorktree(updated.id).catch(() => {});
       }
@@ -1977,9 +1997,13 @@ export class WorkSessionRunner {
     readonly handle: WorkSessionHandle;
   } {
     const approved = this.workSessions.approvePlan(options.sessionRef, options.version);
-    this.handoffs.dismissForSession(approved.session.id);
-
     const note = options.userNote?.trim();
+    this.handoffs.dismissForSession(approved.session.id, {
+      kind: 'approve_plan',
+      label: `批准方案 v${approved.plan.version}`,
+      ...(note ? { detail: note } : {}),
+    });
+
     const displayInput = note
       ? `批准方案 v${approved.plan.version} 并继续实施：${note}`
       : `批准方案 v${approved.plan.version} 并继续实施`;
@@ -2028,7 +2052,12 @@ export class WorkSessionRunner {
     } else {
       void this.bridge.closeSession(ws.transcriptSessionId).catch(() => {});
     }
-    this.handoffs.dismissForSession(ws.id);
+    const archiveDetail = options?.reason?.trim();
+    this.handoffs.dismissForSession(ws.id, {
+      kind: 'archive',
+      label: '归档会话',
+      ...(archiveDetail ? { detail: archiveDetail } : {}),
+    });
     const archived = this.workSessions.archiveWorkSession(ws.id, {
       ...(options?.reason ? { reason: options.reason } : {}),
       actor: 'user',
