@@ -142,6 +142,7 @@ export const TUI_EN = {
   'tui.mission.runningHint': 'Running ({prefix} {dur}){detail} · Esc pause · Ctrl+X main',
   'tui.mission.runningWaitingApproval': ' · waiting approval',
   'tui.mission.runningQueuedSlot': ' · queued for agent slot',
+  'tui.mission.totalDuration': 'total {dur}',
 
   // TaskSidebar
   'tui.sidebar.title': '◆ Sessions',
@@ -198,6 +199,7 @@ export const TUI_EN = {
   'tui.composer.escPause': '· Esc pause',
   'tui.composer.queued': 'Queued',
   'tui.composer.background': 'Background',
+  'tui.composer.totalDuration': 'total {dur}',
   'tui.composer.pendingBadge': '✦ {count} awaiting',
   'tui.composer.pendingHint': 'Ctrl+N inbox · $do quick',
   'tui.composer.queuedHeader': 'Queued ({count})',
@@ -428,6 +430,7 @@ export const TUI_EN = {
   'tui.app.helpTitle': 'orc Mission Deck Help',
   'tui.app.ctxHeadingOverview': '### Task Overview',
   'tui.app.ctxCodeStatus': '- **Code / Status**: `{code}` · `{status}` · {tier} ({policy})',
+  'tui.app.ctxDuration': '- **Total Duration**: {dur}',
   'tui.app.ctxDir': '- **Directory**: `{cwd}`',
   'tui.app.ctxGoal': '- **Goal**: {goal}',
   'tui.app.ctxCheckpoint': '- **Checkpoint v{version}** ({stage}): {nextAction}',
@@ -695,6 +698,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.mission.runningHint': '运行中 ({prefix} {dur}){detail} · Esc 暂停 · Ctrl+X 回主会话',
   'tui.mission.runningWaitingApproval': ' · 等待审批',
   'tui.mission.runningQueuedSlot': ' · 排队等待执行槽',
+  'tui.mission.totalDuration': '总耗时 {dur}',
 
   // TaskSidebar
   'tui.sidebar.title': '◆ 工作会话',
@@ -751,6 +755,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.composer.escPause': '· Esc 暂停',
   'tui.composer.queued': '排队中',
   'tui.composer.background': '后台运行',
+  'tui.composer.totalDuration': '总耗时 {dur}',
   'tui.composer.pendingBadge': '✦ {count} 待处置',
   'tui.composer.pendingHint': 'Ctrl+N 处置 · $do 快处',
   'tui.composer.queuedHeader': '待发送队列 ({count})',
@@ -977,6 +982,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.app.helpTitle': 'Mission Deck 快捷键与命令参考',
   'tui.app.ctxHeadingOverview': '### 任务概览',
   'tui.app.ctxCodeStatus': '- **编号 / 状态**：`{code}` · `{status}` · {tier}（{policy}）',
+  'tui.app.ctxDuration': '- **总耗时**：{dur}',
   'tui.app.ctxDir': '- **目录**：`{cwd}`',
   'tui.app.ctxGoal': '- **原始目标**：{goal}',
   'tui.app.ctxCheckpoint': '- **检查点 v{version}**（{stage}）：{nextAction}',

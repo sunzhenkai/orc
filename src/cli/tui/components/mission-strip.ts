@@ -52,6 +52,8 @@ export interface MissionStripState {
   readonly taskScopeLabel?: string;
   readonly expandDetails?: boolean;
   readonly liveMeta?: SessionSidebarLiveMeta;
+  readonly totalDurationMs?: number;
+  readonly isTotalDurationLive?: boolean;
   readonly spinnerTick?: number;
 }
 
@@ -658,6 +660,8 @@ export class MissionStripComponent implements Component {
       taskScopeLabel,
       expandDetails,
       liveMeta,
+      totalDurationMs,
+      isTotalDurationLive,
       spinnerTick = 0,
     } = this.state;
 
@@ -707,15 +711,47 @@ export class MissionStripComponent implements Component {
         : track.accent(session.code);
       const prefix = `${bar} ${icon} ${codeStyled} ${styleBadge}${presetTag}${wtTag}${stuckTag}${autoTag} `;
       const cleanTitle = sanitizeInlineText(session.title);
-      const availForTitleWithRail = safeWidth - visibleWidth(prefix) - visibleWidth(rail) - 2;
-      const shownTitle =
-        availForTitleWithRail >= 12 && visibleWidth(cleanTitle) > availForTitleWithRail
-          ? truncateToWidth(cleanTitle, availForTitleWithRail, '…', false)
-          : cleanTitle;
-      const titleStyled = isSuspectedStuck
-        ? palette.bold(palette.stuck(shownTitle))
-        : palette.bold(palette.ink(shownTitle));
-      lines.push(fitWidth(`${prefix}${titleStyled}  ${rail}`, safeWidth));
+      const styleTitle = (title: string): string =>
+        isSuspectedStuck ? palette.bold(palette.stuck(title)) : palette.bold(palette.ink(title));
+      const totalDurSuffix =
+        totalDurationMs !== undefined && totalDurationMs > 0
+          ? (() => {
+              const totalDurLabel = t('tui.mission.totalDuration', {
+                dur: formatDurationMs(totalDurationMs),
+              });
+              const isActivelyRunning =
+                isTotalDurationLive ??
+                (Boolean(liveMeta) || Boolean(activeDelegations && activeDelegations.length > 0));
+              const totalDurStyled = isSuspectedStuck
+                ? palette.stuck(totalDurLabel)
+                : isActivelyRunning
+                  ? palette.running(totalDurLabel)
+                  : palette.muted(totalDurLabel);
+              return ` ${palette.subtle('·')} ${totalDurStyled}`;
+            })()
+          : '';
+      const rightWithRail = totalDurSuffix ? `${rail}${totalDurSuffix}` : rail;
+      const availWithRail = safeWidth - visibleWidth(prefix) - visibleWidth(rightWithRail) - 2;
+      if (availWithRail >= 12) {
+        const shownTitle =
+          visibleWidth(cleanTitle) > availWithRail
+            ? truncateToWidth(cleanTitle, availWithRail, '…', false)
+            : cleanTitle;
+        lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}  ${rightWithRail}`, safeWidth));
+      } else if (totalDurSuffix) {
+        const availWithDur = safeWidth - visibleWidth(prefix) - visibleWidth(totalDurSuffix) - 1;
+        if (availWithDur >= 8) {
+          const shownTitle =
+            visibleWidth(cleanTitle) > availWithDur
+              ? truncateToWidth(cleanTitle, availWithDur, '…', false)
+              : cleanTitle;
+          lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}${totalDurSuffix}`, safeWidth));
+        } else {
+          lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rightWithRail}`, safeWidth));
+        }
+      } else {
+        lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rail}`, safeWidth));
+      }
     }
 
     if (taskTree && taskTree.flat.length > 0) {

@@ -6,6 +6,10 @@ import type {
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
+  computeWorkSessionTotalDurationMs,
+  type WorkSessionDurationSummary,
+} from '../domain/session-duration.js';
+import {
   buildInitialWorkflowSteps,
   canTransitionWorkSession,
   DEFAULT_UI_PREFERENCES,
@@ -1114,5 +1118,23 @@ export class WorkSessionService {
       actor: 'user',
     });
     return { session: updated, plan };
+  }
+
+  getWorkSessionDurationSummary(workSessionId: string): WorkSessionDurationSummary {
+    return this.store.getWorkSessionDurationSummary(workSessionId);
+  }
+
+  getWorkSessionTotalDurationMs(
+    workSessionId: string,
+    activeStartedAtMs?: readonly number[],
+    nowMs?: number,
+  ): number {
+    const summary = this.store.getWorkSessionDurationSummary(workSessionId);
+    return computeWorkSessionTotalDurationMs({
+      finishedIntervals: summary.finishedIntervals,
+      fallbackCompletedDurationMs: summary.fallbackCompletedDurationMs,
+      ...(activeStartedAtMs !== undefined ? { activeStartedAtMs } : {}),
+      ...(nowMs !== undefined ? { nowMs } : {}),
+    });
   }
 }
