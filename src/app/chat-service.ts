@@ -38,6 +38,7 @@ import {
   type SessionApprovalStore,
   type SessionUsageSummary,
   type StoredMessage,
+  type TurnDangerGrantStore,
   type UiPreferences,
   type WorkSessionPhaseGate,
 } from '../domain/types.js';
@@ -81,6 +82,7 @@ export interface SendMessageOptions {
   readonly taskKey?: string;
   readonly leaseToken?: string;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
+  readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly turnHooks?: ActiveTurnHooks;
   readonly processControl?: OrcProcessControlPort;
   readonly mcpServers?: readonly unknown[];
@@ -177,7 +179,12 @@ export class ChatService {
     private readonly decisions?: DecisionService,
     private readonly issueLog?: IssueLogService,
     private readonly approvalStore?: SessionApprovalStore,
+    private turnDangerGrants?: TurnDangerGrantStore,
   ) {}
+
+  setTurnDangerGrants(grants?: TurnDangerGrantStore): void {
+    this.turnDangerGrants = grants;
+  }
 
   createMainSession(options?: {
     readonly domainSlug?: string;
@@ -688,6 +695,8 @@ export class ChatService {
             options.reasoningEffort ??
             fallbackBindingEffort;
 
+    const effectiveTurnDangerGrants = options.turnDangerGrants ?? this.turnDangerGrants;
+
     try {
       const response = await this.bridge.execute({
         ...(options.taskKey ? { concurrencyLane: 'worker' as const } : {}),
@@ -756,6 +765,7 @@ export class ChatService {
           sessionId: session.id,
           ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
         },
+        ...(effectiveTurnDangerGrants ? { turnDangerGrants: effectiveTurnDangerGrants } : {}),
         ...(options.mcpServers && options.mcpServers.length > 0
           ? { mcpServers: options.mcpServers }
           : {}),

@@ -24,6 +24,7 @@ import {
 } from '../../../app/session-handoff-service.js';
 import {
   normalizePostCompletionActions,
+  parsePostCompletionActions,
   type PostCompletionActionKind,
   type SessionHandoffView,
   type SessionQuickAction,
@@ -137,6 +138,7 @@ export type TaskInboxAction =
       readonly prompt: string;
       readonly actionId?: string;
       readonly actionLabel?: string;
+      readonly actionPrompt?: string;
     }
   | {
       readonly type: 'resume_session';
@@ -715,6 +717,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         prompt: composed.prompt,
         actionId: composed.actionId,
         actionLabel: composed.actionLabel,
+        actionPrompt: composed.prompt,
       });
       return true;
     }
@@ -724,7 +727,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         isPostCompletionQuickAction(a) && this.selectedReplyIds.has(a.id),
     );
     if (pickedPost.length > 0) {
-      const normalized = normalizePostCompletionActions(pickedPost.map((a) => a.kind));
+      const normalized = normalizePostCompletionActions(
+        pickedPost.map((a) => (a.id === 'wrap' && pickedPost.length === 1 ? 'unified' : a.kind)),
+      );
       const note = extraNote?.trim();
       this.selectedReplyIds.clear();
       this.feedback = undefined;
@@ -969,6 +974,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           prompt: composed.prompt,
           actionId: composed.actionId,
           actionLabel: composed.actionLabel,
+          actionPrompt: action.prompt ?? composed.prompt,
         });
         return;
       }
@@ -1023,6 +1029,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         });
         return;
       case 'wrap':
+        this.onAction({
+          type: 'post_completion',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          action: 'unified',
+          ...(extraNote?.trim() ? { userNote: extraNote.trim() } : {}),
+        });
+        return;
       case 'memory':
       case 'better':
         this.onAction({
@@ -1082,6 +1096,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             prompt: composed.prompt,
             actionId: composed.actionId,
             actionLabel: composed.actionLabel,
+            actionPrompt: composed.prompt,
           });
         }
         return;
@@ -1253,18 +1268,29 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (
-        (cmd === 'memory' || cmd === 'better') &&
+        (cmd === 'memory' ||
+          cmd === 'better' ||
+          cmd === 's' ||
+          cmd === 'b' ||
+          cmd === 'mb' ||
+          cmd === 'check' ||
+          cmd === 'skill' ||
+          cmd === 'orc') &&
         (selected.outcome === 'done' || selected.currentSessionStatus === 'done')
       ) {
-        const note = stripOptionalLeadingSeparator(rest);
-        this.onAction({
-          type: 'post_completion',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          action: cmd,
-          ...(note ? { userNote: note } : {}),
-        });
-        return;
+        const mappedActions = parsePostCompletionActions(cmd);
+        if (mappedActions && mappedActions.length > 0) {
+          const note = stripOptionalLeadingSeparator(rest);
+          this.onAction({
+            type: 'post_completion',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            action: mappedActions[0]!,
+            ...(mappedActions.length > 1 ? { actions: mappedActions } : {}),
+            ...(note ? { userNote: note } : {}),
+          });
+          return;
+        }
       }
       if (cmd === 'digest') {
         if (rest.toLowerCase() === 'all') {
@@ -1620,6 +1646,17 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           } else {
             this.executeQuickAction(selected, memoryAction);
           }
+        } else if (
+          (selected.outcome === 'done' || selected.currentSessionStatus === 'done') &&
+          this.data.showDonePostCompletionActions !== false
+        ) {
+          this.selectedReplyIds.clear();
+          this.onAction({
+            type: 'post_completion',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            action: 'memory',
+          });
         }
         return;
       }
@@ -1631,6 +1668,17 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           } else {
             this.executeQuickAction(selected, betterAction);
           }
+        } else if (
+          (selected.outcome === 'done' || selected.currentSessionStatus === 'done') &&
+          this.data.showDonePostCompletionActions !== false
+        ) {
+          this.selectedReplyIds.clear();
+          this.onAction({
+            type: 'post_completion',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            action: 'better',
+          });
         }
         return;
       }

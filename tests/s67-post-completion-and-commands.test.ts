@@ -71,15 +71,15 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     expect(isReadOnlyOrcSlashCommand('$kb add foo --kind local-markdown --dir .')).toBe(false);
     expect(isReadOnlyOrcSlashCommand('$wrap config')).toBe(true);
     expect(formatDonePostCompletionHint('S-9')).toBe(
-      '可选收尾：$wrap S-9（收尾核验） | $wrap memory S-9（沉淀知识） | $wrap better S-9（复盘提效）',
+      '可选收尾：$wrap S-9（统一收尾：知识总结 + Skill 优化 + orc 优化） | 子项：$wrap check / memory / skill / orc / better S-9',
     );
   });
 
   it('parses $wrap subcommands and local hook settings cleanly', () => {
-    expect(parsePostCompletionCommand('')).toEqual({ kind: 'dispatch', action: 'wrap' });
+    expect(parsePostCompletionCommand('')).toEqual({ kind: 'dispatch', action: 'unified' });
     expect(parsePostCompletionCommand('S-12 :: check docs')).toEqual({
       kind: 'dispatch',
-      action: 'wrap',
+      action: 'unified',
       sessionQuery: 'S-12',
       userNote: 'check docs',
     });
@@ -168,16 +168,20 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     expect(cmdNames.has('better')).toBe(false);
     expect(cmdNames.has('retro')).toBe(false);
 
-    // `$wrap ` lists canonical subcommands including combined `mb`
+    // `$wrap ` lists canonical subcommands including unified, skill, orc, repo, and combined `mb`
     const subSuggestions = await provider.getSuggestions(['$wrap '], 0, 6, { signal });
     expect(subSuggestions?.items.map((i) => i.label)).toEqual([
+      'unified',
       'check',
       'memory',
+      'skill',
+      'orc',
       'better',
       'mb',
       'config',
       'quick on',
       'quick off',
+      'repo',
       'hook',
     ]);
 
@@ -196,12 +200,15 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     const quickOpts = await provider.getSuggestions(['$wrap quick '], 0, 12, { signal });
     expect(quickOpts?.items.map((i) => i.value)).toEqual(['quick on', 'quick off']);
 
-    // `$wrap hook ` suggests actions, and `$wrap hook memory ` suggests --skill / --extra
+    // `$wrap hook ` suggests all 6 hook targets, and `$wrap hook memory ` suggests --skill / --extra
     const hookActions = await provider.getSuggestions(['$wrap hook '], 0, 11, { signal });
-    expect(hookActions?.items.map((i) => i.label)).toEqual([
-      'hook wrap',
-      'hook memory',
+    expect(hookActions?.items.map((i) => i.label).sort()).toEqual([
       'hook better',
+      'hook memory',
+      'hook orc',
+      'hook skill',
+      'hook unified',
+      'hook wrap',
     ]);
     const hookFlags = await provider.getSuggestions(['$wrap hook memory '], 0, 18, { signal });
     expect(hookFlags?.items.map((i) => i.label)).toEqual([
@@ -216,17 +223,23 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     expect(directSession?.items.map((i) => i.value)).toEqual(['S-9']);
   });
 
-  it('surfaces optional w/s/b post-completion shortcuts on done Inbox items without colliding with vim k scroll', () => {
+  it('surfaces single unified wrap shortcut on done Inbox items and preserves multi-select & composer post-completion controls without colliding with vim k scroll', () => {
     const actions = buildQuickActionsForHandoff({
       workSessionStatus: 'done',
       outcome: 'done',
     });
-    expect(actions.map((a) => a.id)).toEqual(['ack', 'archive', 'open', 'wrap', 'memory', 'better']);
+    expect(actions.map((a) => a.id)).toEqual(['ack', 'archive', 'open', 'wrap']);
     expect(resolveQuickActionToken(actions, 'w')?.kind).toBe('wrap');
-    expect(resolveQuickActionToken(actions, 's')?.kind).toBe('memory');
-    expect(resolveQuickActionToken(actions, 'k')?.kind).toBe('memory');
-    expect(resolveQuickActionToken(actions, 'b')?.kind).toBe('better');
-    expect(resolveQuickActionToken(actions, 'retro')?.kind).toBe('better');
+
+    const legacyThreeTrackActions = [
+      ...actions,
+      { id: 'memory', label: '沉淀知识', kind: 'memory' as const },
+      { id: 'better', label: '复盘提效', kind: 'better' as const },
+    ];
+    expect(resolveQuickActionToken(legacyThreeTrackActions, 's')?.kind).toBe('memory');
+    expect(resolveQuickActionToken(legacyThreeTrackActions, 'k')?.kind).toBe('memory');
+    expect(resolveQuickActionToken(legacyThreeTrackActions, 'b')?.kind).toBe('better');
+    expect(resolveQuickActionToken(legacyThreeTrackActions, 'retro')?.kind).toBe('better');
 
     const doneHandoff: SessionHandoffView = {
       id: 'hof_done_1',
@@ -275,12 +288,12 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     overlay.handleInput('k');
     expect(triggered).toHaveLength(0);
 
-    // `w`, `s`, `b` trigger wrap, memory, better respectively
+    // `w`, `s`, `b` trigger unified wrap, memory, better respectively (done card keeps single unified wrap chip while preserving s/b shortcut compatibility)
     overlay.handleInput('w');
     overlay.handleInput('s');
     overlay.handleInput('b');
     expect(triggered).toEqual([
-      { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'wrap' },
+      { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'unified' },
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'memory' },
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'better' },
     ]);
@@ -338,17 +351,14 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
       },
     ]);
 
-    // Action Bar Space multi-select on w/s/b -> Enter submits combined post_completion
+    // Action Bar Space multi-select on unified `wrap` (`w`) -> Enter submits unified post_completion
     triggered.length = 0;
-    overlay.setFocusArea('actions', { initialActionIndex: 4 }); // `memory` (`s`)
-    overlay.handleInput(' '); // check `memory`
-    expect(overlay.getSelectedReplyIds()).toEqual(['memory']);
-    overlay.handleInput('b'); // while multi-selecting, `b` toggles `better` instead of immediate dispatch
-    expect(overlay.getSelectedReplyIds()).toEqual(['memory', 'better']);
+    overlay.setFocusArea('actions', { initialActionIndex: 3 }); // `wrap` (`w`)
+    overlay.handleInput(' '); // check `wrap`
+    expect(overlay.getSelectedReplyIds()).toEqual(['wrap']);
     expect(triggered).toHaveLength(0);
-    const renderedWithChecks = overlay.render(120).join('\n');
-    expect(renderedWithChecks).toContain('☑ s:沉淀知识');
-    expect(renderedWithChecks).toContain('☑ b:复盘提效');
+    const renderedWithCheck = overlay.render(120).join('\n');
+    expect(renderedWithCheck).toContain('☑ w:统一收尾');
     overlay.handleInput('\r');
     expect(overlay.getSelectedReplyIds()).toEqual([]);
     expect(triggered).toEqual([
@@ -356,10 +366,17 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
         type: 'post_completion',
         handoffId: 'hof_done_1',
         sessionCode: 'S-9',
-        action: 'memory',
-        actions: ['memory', 'better'],
+        action: 'unified',
       },
     ]);
+
+    // Legacy persisted done handoffs with split memory/better buttons automatically converge to single unified wrap button
+    expect(
+      resolveEffectiveQuickActions({
+        ...doneHandoff,
+        quickActions: legacyThreeTrackActions,
+      }).map((a) => a.id),
+    ).toEqual(['ack', 'archive', 'open', 'wrap']);
   });
 
   it('parses $do multi-select post-completion specs (s,b / s+b / s b / memory+better / mb / w,s,b) and blocks invalid mixes', () => {

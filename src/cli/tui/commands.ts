@@ -551,7 +551,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent (Ctrl+L)' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
-  { name: 'wrap', group: 'Task', argumentHint: '[check|memory|better|mb|memory+better|config|quick <on|off>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run optional 2-round post-completion workflows (check / memory / better / mb) or configure done shortcuts' },
+  { name: 'wrap', group: 'Task', argumentHint: '[check|memory|skill|orc|better|mb|all|config|quick <on|off>|repo <owner/repo|none>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run unified 3-in-1 closeout (knowledge + skill + orc GitHub issue), sub-tracks, or configure wrap settings' },
   { name: 'think', group: 'Agent', argumentHint: '[off|minimal|low|medium|high|xhigh|max]', description: 'Set or cycle reasoning effort' },
 
   // Quick WorkSession Launch Presets (all modes — non-blocking background dispatch)
@@ -578,7 +578,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['work_session', 'task_worker'] },
 
   // Workspace & System
-  { name: 'setting', group: 'System', argumentHint: '[show|main|role|preset|provider|decision|kb|permission|output|lang|context|worktree|review|wrap]', description: 'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, permissions, output, language & context' },
+  { name: 'setting', group: 'System', argumentHint: '[show|main|role|preset|provider|decision|kb|permission|delivery|output|lang|context|worktree|review|wrap]', description: 'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, permissions, delivery, output, language & context' },
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Chat directly in Main session, init workspace (.tmp/.worktrees), or inspect/manage orc config' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', argumentHint: '[evolve [--offline] [--out <file>] [focus] | history | show [1|id]]', description: 'Run static health diagnostics or context-based self-evolution exploration saved to file' },
@@ -1165,6 +1165,16 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           );
         }
 
+        if (typedSub === 'delivery') {
+          return filterItems(
+            [
+              { value: `${typedSub} auto_local_confirm_remote`, label: `${typedSub} auto_local_confirm_remote`, description: t('cmd.arg.deliveryAutoLocal'), autoSubmitOnConfirm: true },
+              { value: `${typedSub} confirm_all`, label: `${typedSub} confirm_all`, description: t('cmd.arg.deliveryConfirmAll'), autoSubmitOnConfirm: true },
+            ],
+            { query: tail, singleToken: true },
+          );
+        }
+
         if (typedSub === 'worktree') {
           return filterItems(
             [
@@ -1203,7 +1213,18 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
             );
           }
 
-          const hookTargetMatch = /^hook\s+(wrap|memory|better)\s+(.*)$/iu.exec(tail);
+          const repoMatch = /^repo\s+(.*)$/iu.exec(tail);
+          if (repoMatch) {
+            return filterItems(
+              [
+                { value: `${typedSub} repo sunzhenkai/orc`, label: `${typedSub} repo sunzhenkai/orc`, description: 'Submit orc improvement issues to sunzhenkai/orc' },
+                { value: `${typedSub} repo none`, label: `${typedSub} repo none`, description: 'Disable remote GitHub submission (local issue log only)' },
+              ],
+              { query: repoMatch[1] ?? '', searchDescription: true },
+            );
+          }
+
+          const hookTargetMatch = /^hook\s+(unified|wrap|memory|better|skill|orc)\s+(.*)$/iu.exec(tail);
           if (hookTargetMatch?.[1]) {
             const target = hookTargetMatch[1].toLowerCase();
             return filterItems(
@@ -1219,8 +1240,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           if (hookMatch) {
             return filterItems(
               [
+                { value: `${typedSub} hook unified `, label: `${typedSub} hook unified`, description: 'Configure local hook for unified 3-in-1 wrap workflow' },
                 { value: `${typedSub} hook wrap `, label: `${typedSub} hook wrap`, description: 'Configure local hook for session-wrap workflow' },
                 { value: `${typedSub} hook memory `, label: `${typedSub} hook memory`, description: 'Configure local hook for memory-wrap workflow' },
+                { value: `${typedSub} hook skill `, label: `${typedSub} hook skill`, description: 'Configure local hook for skill optimization workflow' },
+                { value: `${typedSub} hook orc `, label: `${typedSub} hook orc`, description: 'Configure local hook for orc improvement workflow' },
                 { value: `${typedSub} hook better `, label: `${typedSub} hook better`, description: 'Configure local hook for way2better workflow' },
               ],
               { query: hookMatch[1] ?? '', searchDescription: true },
@@ -1229,10 +1253,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
           return filterItems(
             [
-              { value: `${typedSub} config`, label: `${typedSub} config`, description: 'Inspect post-completion wrap shortcuts & local hooks' },
-              { value: `${typedSub} quick on`, label: `${typedSub} quick on`, description: 'Show post-completion wrap shortcuts in Done quick actions' },
-              { value: `${typedSub} quick off`, label: `${typedSub} quick off`, description: 'Hide post-completion wrap shortcuts from Done quick actions' },
-              { value: `${typedSub} hook `, label: `${typedSub} hook <wrap|memory|better>`, description: 'Configure local post-completion hooks' },
+              { value: `${typedSub} config`, label: `${typedSub} config`, description: 'Inspect post-completion wrap shortcuts, issue repo & local hooks' },
+              { value: `${typedSub} quick on`, label: `${typedSub} quick on`, description: 'Show unified wrap shortcut in Done quick actions' },
+              { value: `${typedSub} quick off`, label: `${typedSub} quick off`, description: 'Hide unified wrap shortcut from Done quick actions' },
+              { value: `${typedSub} repo `, label: `${typedSub} repo <owner/repo|none>`, description: 'Configure GitHub repository for orc improvement issues' },
+              { value: `${typedSub} hook `, label: `${typedSub} hook <unified|wrap|memory|better|skill|orc>`, description: 'Configure local post-completion hooks' },
             ],
             { query: tail, searchDescription: true },
           );
@@ -1948,7 +1973,25 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         ]);
       }
 
-      const hookActionMatch = /^hook\s+(wrap|memory|better)\s+(.*)$/iu.exec(argPrefix);
+      const repoMatch = /^repo\s+(.*)$/iu.exec(argPrefix);
+      if (repoMatch) {
+        return filterItems([
+          {
+            value: 'repo sunzhenkai/orc',
+            label: 'repo sunzhenkai/orc',
+            description: 'Set target GitHub repository for orc improvement issues',
+            autoSubmitOnConfirm: true,
+          } as OrcAutocompleteItem,
+          {
+            value: 'repo none',
+            label: 'repo none',
+            description: 'Disable remote GitHub issue submission (record locally only)',
+            autoSubmitOnConfirm: true,
+          } as OrcAutocompleteItem,
+        ]);
+      }
+
+      const hookActionMatch = /^hook\s+(unified|wrap|memory|better|skill|orc)\s+(.*)$/iu.exec(argPrefix);
       if (hookActionMatch?.[1]) {
         const hookAct = hookActionMatch[1].toLowerCase();
         const restFlags = hookActionMatch[2] ?? '';
@@ -1971,8 +2014,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       const hookSubMatch = /^hook\s+(.*)$/iu.exec(argPrefix);
       if (hookSubMatch) {
         return filterItems([
+          { value: 'hook unified ', label: 'hook unified', description: 'Configure local skill / extra hook for $wrap unified' },
           { value: 'hook wrap ', label: 'hook wrap', description: 'Configure local skill / extra hook for $wrap check' },
           { value: 'hook memory ', label: 'hook memory', description: 'Configure local skill / extra hook for $wrap memory' },
+          { value: 'hook skill ', label: 'hook skill', description: 'Configure local skill / extra hook for $wrap skill' },
+          { value: 'hook orc ', label: 'hook orc', description: 'Configure local skill / extra hook for $wrap orc' },
           { value: 'hook better ', label: 'hook better', description: 'Configure local skill / extra hook for $wrap better' },
         ]);
       }
@@ -1981,14 +2027,20 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       if (actionSessionMatch?.[1]) {
         const rawSub = actionSessionMatch[1].toLowerCase();
         const isKnownWrapAction =
+          rawSub === 'unified' ||
           rawSub === 'check' ||
           rawSub === 'wrap' ||
           rawSub === 'memory' ||
           rawSub === 'mem' ||
+          rawSub === 'skill' ||
+          rawSub === 'skills' ||
+          rawSub === 'orc' ||
+          rawSub === 'issue' ||
           rawSub === 'better' ||
           rawSub === 'retro' ||
           rawSub === 'mb' ||
           rawSub === 'bm' ||
+          rawSub === 'so' ||
           rawSub === 'all' ||
           rawSub === 'wmb' ||
           rawSub === 'wm' ||
@@ -2010,14 +2062,18 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       }
 
       const subItems: OrcAutocompleteItem[] = [
+        { value: 'unified', label: 'unified', description: '统一收尾（默认）：知识总结 + Skill 优化 + orc 优化（GitHub 提 Issue）' },
         { value: 'check', label: 'check', description: '收尾核验：完成度、验收时效、Git/worktree 交付与放手结论' },
         { value: 'memory', label: 'memory', description: '沉淀知识：提炼踩坑、套路、决策与纠偏，查重后入 wrapup/KB' },
+        { value: 'skill', label: 'skill', description: 'Skill 优化：聚焦本轮用到的 Skill / AGENTS.md / 规则摩擦与盲点' },
+        { value: 'orc', label: 'orc', description: 'orc 优化：汇总报错/回退/门禁摩擦，脱敏查重后提 GitHub Issue' },
         { value: 'better', label: 'better', description: '复盘提效：四维摩擦根因诊断 + L1–L6 ROI 改进方案' },
         { value: 'mb', label: 'mb', description: '沉淀+提效（memory+better）：单次 2 轮同时沉淀知识并复盘提效' },
-        { value: 'config', label: 'config', description: 'Show post-completion workflow configuration & local hooks', autoSubmitOnConfirm: true },
-        { value: 'quick on', label: 'quick on', description: 'Show optional w/s/b shortcuts on done handoffs', autoSubmitOnConfirm: true },
-        { value: 'quick off', label: 'quick off', description: 'Hide optional w/s/b shortcuts on done handoffs', autoSubmitOnConfirm: true },
-        { value: 'hook ', label: 'hook', description: 'Configure local skill / extra instructions (<wrap|memory|better> --skill ... --extra ...)' },
+        { value: 'config', label: 'config', description: 'Show post-completion workflow configuration, issueRepo & local hooks', autoSubmitOnConfirm: true },
+        { value: 'quick on', label: 'quick on', description: 'Show unified wrap shortcut on done handoffs', autoSubmitOnConfirm: true },
+        { value: 'quick off', label: 'quick off', description: 'Hide unified wrap shortcut on done handoffs', autoSubmitOnConfirm: true },
+        { value: 'repo ', label: 'repo', description: 'Configure target GitHub repository (<owner/repo|none>) for orc issues' },
+        { value: 'hook ', label: 'hook', description: 'Configure local skill / extra instructions (<unified|wrap|memory|better|skill|orc> --skill ... --extra ...)' },
       ];
       const matchedSubs = filterItems(subItems);
       if (matchedSubs) return matchedSubs;

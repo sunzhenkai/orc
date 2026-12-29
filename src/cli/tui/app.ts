@@ -174,11 +174,14 @@ import {
   formatWorkSessionPresetBadge,
   getWorkSessionLaunchPreset,
   hasExplicitPresetLaunchTitle,
+  isAutoWrapRequestedFromReply,
   isMainReasoningEffort,
   isWorkSessionWorkspaceWriteGated,
   normalizeSessionStyle,
   parseBindingSpec,
   parseDangerousCategoryFromKind,
+  parseDeliveryMode,
+  parsePostCompletionActions,
   parsePresetLaunchArgs,
   parsePresetReference,
   parseReasoningEffortStrict,
@@ -6612,6 +6615,7 @@ export class OrcTuiController {
         void this.replyToWorkSessionInBackground(action.sessionCode, action.prompt, {
           ...(action.actionId ? { actionId: action.actionId } : {}),
           ...(action.actionLabel ? { actionLabel: action.actionLabel } : {}),
+          ...(action.actionPrompt ? { actionPrompt: action.actionPrompt } : {}),
           source: 'inbox',
         });
         this.refreshOrCloseInboxOverlay();
@@ -6726,6 +6730,7 @@ export class OrcTuiController {
     void this.replyToWorkSessionInBackground(handoff.sessionCode, composed.prompt, {
       actionId: composed.actionId,
       actionLabel: composed.actionLabel,
+      actionPrompt: composed.prompt,
       source: 'do',
     });
   }
@@ -6742,6 +6747,7 @@ export class OrcTuiController {
         void this.replyToWorkSessionInBackground(handoff.sessionCode, composed.prompt, {
           actionId: composed.actionId,
           actionLabel: composed.actionLabel,
+          actionPrompt: action.prompt ?? composed.prompt,
           source: 'do',
         });
         return;
@@ -6782,6 +6788,11 @@ export class OrcTuiController {
         this.cancelSessionInUi(handoff.sessionCode, 'Cancelled via $do');
         return;
       case 'wrap':
+        void this.triggerPostCompletionInUi(handoff.sessionCode, 'unified', {
+          ...(options?.summaryOverride ? { userNote: options.summaryOverride } : {}),
+          source: 'do',
+        });
+        return;
       case 'memory':
       case 'better':
         void this.triggerPostCompletionInUi(handoff.sessionCode, action.kind, {
@@ -6890,6 +6901,24 @@ export class OrcTuiController {
       (h) => h.sessionCode.toLowerCase() === first.toLowerCase(),
     );
 
+    const tryParseDoPostCompletionFallback = (
+      expr: string,
+    ): { readonly actions: readonly PostCompletionActionKind[]; readonly note?: string } | undefined => {
+      const trimmedExpr = expr.trim();
+      if (!trimmedExpr) return undefined;
+      const postMatch =
+        /^([^\s,+、，&]+(?:\s*[,+、，&]\s*[^\s,+、，&]+)*)(?:\s+([\s\S]*))?$/u.exec(trimmedExpr);
+      const parsedPostActions = postMatch?.[1]
+        ? parsePostCompletionActions(postMatch[1])
+        : undefined;
+      if (!parsedPostActions || parsedPostActions.length === 0) return undefined;
+      const note = (postMatch?.[2] ?? '').trim();
+      return {
+        actions: parsedPostActions,
+        ...(note ? { note } : {}),
+      };
+    };
+
     if (matchedHandoff) {
       const actions = resolveEffectiveQuickActions(matchedHandoff, {
         includeDonePostCompletionActions: this.app.postCompletion.getConfig().showDoneQuickActions,
@@ -6923,6 +6952,14 @@ export class OrcTuiController {
           `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${matchedHandoff.sessionCode} <回复内容>`,
         );
         this.refreshUi();
+        return;
+      }
+      const postFallback = tryParseDoPostCompletionFallback(tail);
+      if (postFallback) {
+        void this.triggerPostCompletionInUi(matchedHandoff.sessionCode, postFallback.actions, {
+          ...(postFallback.note ? { userNote: postFallback.note } : {}),
+          source: 'do',
+        });
         return;
       }
       await this.replyToWorkSessionInBackground(matchedHandoff.sessionCode, tail, { source: 'do' });
@@ -6959,6 +6996,14 @@ export class OrcTuiController {
           `可用：${formatQuickActionsCompact(actions)}；或使用 $do ${only.sessionCode} <回复内容>`,
         );
         this.refreshUi();
+        return;
+      }
+      const postFallback = tryParseDoPostCompletionFallback(rest);
+      if (postFallback) {
+        void this.triggerPostCompletionInUi(only.sessionCode, postFallback.actions, {
+          ...(postFallback.note ? { userNote: postFallback.note } : {}),
+          source: 'do',
+        });
         return;
       }
       this.feed.addNotice(
@@ -7111,11 +7156,13 @@ export class OrcTuiController {
         label: built.labelZh,
         ...(trimmedUserNote ? { detail: trimmedUserNote } : {}),
       });
+      this.app.workSessionRunner.clearPendingAutoWrap(target.id);
       await this.dispatchWorkSessionInBackground(built.prompt, {
         sessionRef: target.id,
         cwd: built.effectiveCwd,
         displayInput: built.displayInput,
         autoCreated: false,
+        autoWrapAfterComplete: false,
         disposition: {
           actionId: built.actionId,
           actionLabel: built.labelZh,
@@ -7162,6 +7209,17 @@ export class OrcTuiController {
         this.feed.addNotice(
           'ok',
           `Done quick actions → ${next.showDoneQuickActions ? 'on' : 'off'}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (parsed.kind === 'set_issue_repo') {
+        const next = this.app.postCompletion.updateConfig({
+          issueRepo: parsed.issueRepo,
+        });
+        this.feed.addNotice(
+          'ok',
+          `orc GitHub Issue repo → ${next.issueRepo ?? 'off (local only)'}`,
         );
         this.refreshUi();
         return;
@@ -7236,6 +7294,7 @@ export class OrcTuiController {
     disposition?: {
       readonly actionId?: string;
       readonly actionLabel?: string;
+      readonly actionPrompt?: string;
       readonly source?: 'inbox' | 'do' | 'reply';
     },
   ): Promise<void> {
@@ -11123,9 +11182,11 @@ export class OrcTuiController {
       readonly skipMainUserMessage?: boolean;
       readonly commandText?: string;
       readonly displayInput?: string;
+      readonly autoWrapAfterComplete?: boolean;
       readonly disposition?: {
         readonly actionId?: string;
         readonly actionLabel?: string;
+        readonly actionPrompt?: string;
         readonly source?: 'inbox' | 'do' | 'reply';
       };
     } = {},
@@ -11187,6 +11248,39 @@ export class OrcTuiController {
       existingTarget?.id,
       isQuickTarget,
     );
+    const confirmationTextForAutoWrap = [
+      opts.disposition?.actionLabel,
+      opts.disposition?.actionPrompt,
+      opts.displayInput ?? userInput,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const autoWrapRequested =
+      opts.autoWrapAfterComplete === false
+        ? false
+        : opts.autoWrapAfterComplete === true ||
+          (Boolean(opts.disposition) &&
+            isAutoWrapRequestedFromReply(confirmationTextForAutoWrap));
+    const explicitConfirmationMeta =
+      opts.autoWrapAfterComplete === false ||
+      (opts.disposition &&
+        (opts.disposition.actionLabel ||
+          opts.disposition.actionPrompt ||
+          autoWrapRequested))
+        ? {
+            ...(opts.disposition?.actionLabel
+              ? { selectedActionLabel: opts.disposition.actionLabel }
+              : {}),
+            ...(opts.disposition?.actionPrompt
+              ? { selectedActionPrompt: opts.disposition.actionPrompt }
+              : {}),
+            ...(opts.autoWrapAfterComplete === false
+              ? { autoWrapAfterComplete: false }
+              : autoWrapRequested
+                ? { autoWrapAfterComplete: true }
+                : {}),
+          }
+        : undefined;
     const handle = this.app.workSessionRunner.dispatchTurn({
       ...(opts.sessionRef ? { sessionRef: opts.sessionRef } : {}),
       domainSlug: opts.domainSlug ?? this.domain.slug,
@@ -11219,6 +11313,7 @@ export class OrcTuiController {
       outputMode: this.outputMode,
       injectWorkspaceContext: this.injectWorkspaceContext,
       processControl,
+      ...(explicitConfirmationMeta ? { explicitConfirmationMeta } : {}),
       buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
       onAskPermission: (ws) =>
         this.createPermissionPrompt({
@@ -12224,6 +12319,7 @@ export class OrcTuiController {
       | 'output'
       | 'lang'
       | 'permission'
+      | 'delivery'
       | 'context'
       | 'worktree'
       | 'role'
@@ -12257,6 +12353,13 @@ export class OrcTuiController {
         label: 'permission',
         description: `Current: ${this.permissionMode} · DangerGuard: ${prefs.dangerGuard ? 'on' : 'off'}`,
         value: 'permission',
+      },
+      {
+        id: 'setting:delivery',
+        group: 'PREFERENCES',
+        label: 'delivery',
+        description: `Current: ${prefs.deliveryMode}`,
+        value: 'delivery',
       },
       {
         id: 'setting:context',
@@ -12325,7 +12428,7 @@ export class OrcTuiController {
         id: 'setting:wrap',
         group: 'WORKFLOWS & KB',
         label: 'wrap',
-        description: `quick=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}`,
+        description: `quick=${wrapCfg.showDoneQuickActions ? 'on' : 'off'} · repo=${wrapCfg.issueRepo ?? 'off'}`,
         value: 'wrap',
       },
       {
@@ -12444,6 +12547,40 @@ export class OrcTuiController {
               `Current: ${this.permissionMode} · DangerGuard: ${prefs.dangerGuard ? 'on' : 'off'}`,
             );
             this.openOverlay(subModal, '72%');
+            return;
+          }
+
+          case 'delivery': {
+            const deliveryItems: PickerItem<string>[] = [
+              {
+                id: 'delivery:auto_local_confirm_remote',
+                group: 'DELIVERY MODE',
+                label: 'auto_local_confirm_remote',
+                description: t('cmd.arg.deliveryAutoLocal'),
+                ...(prefs.deliveryMode === 'auto_local_confirm_remote' ? { badge: 'current' } : {}),
+                value: 'auto_local_confirm_remote',
+              },
+              {
+                id: 'delivery:confirm_all',
+                group: 'DELIVERY MODE',
+                label: 'confirm_all',
+                description: t('cmd.arg.deliveryConfirmAll'),
+                ...(prefs.deliveryMode === 'confirm_all' ? { badge: 'current' } : {}),
+                value: 'confirm_all',
+              },
+            ];
+            const subModal = new FuzzyPickerModal<string>(
+              'Delivery Mode ($setting delivery)',
+              deliveryItems,
+              (choice) => {
+                this.closeOverlay();
+                void this.handleSlashCommand(`$delivery ${choice.value}`);
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+              `Current: ${prefs.deliveryMode}`,
+            );
+            this.openOverlay(subModal, '74%');
             return;
           }
 
@@ -13545,6 +13682,38 @@ export class OrcTuiController {
 
         case 'wrap': {
           await this.handlePostCompletionCommandInUi(rest);
+          return;
+        }
+
+        case 'delivery': {
+          const currentDelivery = this.app.getUiPreferences().deliveryMode;
+          const rawArg = rest.trim().toLowerCase();
+          if (!rawArg || rawArg === 'show' || rawArg === 'status') {
+            this.feed.addNotice(
+              'info',
+              t('delivery.current', { mode: currentDelivery }),
+              t('delivery.usage'),
+              { dedupKey: 'pref:delivery' },
+            );
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            return;
+          }
+          const parsedMode = parseDeliveryMode(rawArg);
+          if (!parsedMode) {
+            this.feed.addNotice('warn', t('delivery.invalid', { raw: rest.trim() }), t('delivery.usage'));
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            return;
+          }
+          const updated = this.app.updateUiPreferences({ deliveryMode: parsedMode });
+          this.feed.addNotice(
+            'ok',
+            t('delivery.updated', { mode: updated.deliveryMode }),
+            updated.deliveryMode === 'auto_local_confirm_remote'
+              ? t('cmd.arg.deliveryAutoLocal')
+              : t('cmd.arg.deliveryConfirmAll'),
+            { dedupKey: 'pref:delivery' },
+          );
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
 

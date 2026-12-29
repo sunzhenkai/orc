@@ -41,6 +41,7 @@ import type {
   ProviderConfig,
   ReasoningEffort,
   SessionApprovalStore,
+  TurnDangerGrantStore,
 } from '../../domain/types.js';
 import {
   ConcurrencySemaphore,
@@ -131,6 +132,7 @@ export interface ExecuteAgentRequest {
    */
   readonly approvalStore?: SessionApprovalStore;
   readonly approvalScope?: ApprovalScope;
+  readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
@@ -815,6 +817,7 @@ export class HarnixBridge implements AgentExecutionPort {
           : {}),
         ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
         ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
+        ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
 
@@ -899,6 +902,7 @@ export class HarnixBridge implements AgentExecutionPort {
           : {}),
         ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
         ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
+        ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
 

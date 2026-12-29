@@ -52,6 +52,7 @@ import {
   type SpecialistRoleId,
   type StoredMessage,
   type TokenUsageStats,
+  type TurnDangerGrantStore,
   type WorkerEntry,
   type WorkSession,
   type WorkSessionTokenUsageSummary,
@@ -394,6 +395,7 @@ export interface SessionTaskServiceOptions {
   readonly staleLeaseTtlMs?: number;
   readonly worktrees?: WorktreeService;
   readonly bridge?: AgentExecutionPort;
+  readonly turnDangerGrants?: TurnDangerGrantStore;
 }
 
 export function sessionTaskStatusIcon(
@@ -524,6 +526,7 @@ export class SessionTaskService {
   private readonly staleLeaseTtlMs: number;
   private readonly worktrees: WorktreeService | undefined;
   private readonly bridge: AgentExecutionPort | undefined;
+  private readonly turnDangerGrants: TurnDangerGrantStore | undefined;
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
   private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
@@ -548,6 +551,7 @@ export class SessionTaskService {
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     this.worktrees = options.worktrees;
     this.bridge = options.bridge;
+    this.turnDangerGrants = options.turnDangerGrants;
   }
 
   subscribe(listener: (event: SessionTaskServiceEvent) => void): () => void {
@@ -2279,6 +2283,7 @@ export class SessionTaskService {
         sessionCode: session.code,
         ...(started.key ? { taskKey: started.key } : {}),
         agentMode: 'task_worker',
+        ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
         input: brief,
         overrideBinding: resolved.binding,
         disableOutputMode: true,
@@ -2569,6 +2574,7 @@ export class SessionTaskService {
         sessionId: active.transcriptSessionId,
         workSessionId: active.id,
         sessionCode: active.code,
+        ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
         input: briefLines.join('\n'),
         ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
         ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
@@ -3674,6 +3680,7 @@ export class SessionTaskService {
       sessionCode: session.code,
       ...(task.key ? { taskKey: task.key } : {}),
       agentMode: 'task_worker',
+      ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
       input,
       ...(task.binding ? { overrideBinding: task.binding } : {}),
       ...(taskMcp?.mcpServers ? { mcpServers: taskMcp.mcpServers } : {}),

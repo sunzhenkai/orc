@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from './internal-mcp.js';
 import { inferToolKind, type PermissionRequest } from 'harnix';
 import {
@@ -22,6 +24,16 @@ export interface DangerousActionAssessment {
   readonly category: DangerousActionCategory;
   readonly reasonKey: string;
   readonly matched: string;
+}
+
+export type TurnDangerGrantMatcherId = 'git_push' | 'grepom_push' | 'orc_github_issue_create';
+
+export interface DetailedDangerousActionAssessment extends DangerousActionAssessment {
+  readonly matcherId?: TurnDangerGrantMatcherId;
+}
+
+export interface AssessDangerousActionOptions {
+  readonly cwd?: string;
 }
 
 export function formatDangerousInferredKind(category: DangerousActionCategory): string {
@@ -139,12 +151,25 @@ function unwrapOrcControlInvocation(
 
 function assessOrcControlEscalation(
   request: Pick<PermissionRequest, 'toolName' | 'input'>,
-): DangerousActionAssessment | undefined {
+): DetailedDangerousActionAssessment | undefined {
   const unwrapped = unwrapOrcControlInvocation(request);
   if (!unwrapped) return undefined;
   const lowerTool = unwrapped.toolName.toLowerCase();
   const args = unwrapped.args;
   if (!args) return undefined;
+
+  if (lowerTool.endsWith('orc_github_issue')) {
+    const action = typeof args['action'] === 'string' ? args['action'].trim().toLowerCase() : '';
+    if (action === 'create' && args['dryRun'] !== true) {
+      return {
+        category: 'remote_publish',
+        reasonKey: 'danger.reason.remotePublish',
+        matched: 'orc_github_issue(action=create)',
+        matcherId: 'orc_github_issue_create',
+      };
+    }
+    return undefined;
+  }
 
   if (lowerTool.endsWith('orc_update_config')) {
     const prefs = asPlainObject(args['preferences']);
@@ -236,6 +261,250 @@ interface PatternRule {
   readonly category: DangerousActionCategory;
   readonly reasonKey: string;
   readonly pattern: RegExp;
+  readonly matcherId?: TurnDangerGrantMatcherId;
+}
+
+const MAX_TMP_RM_COMMAND_LENGTH = 2048;
+const ALLOWED_RM_SHORT_FLAG_RE = /^-[rRfvdiI]+$/u;
+const ALLOWED_RM_LONG_FLAGS = new Set([
+  '--recursive',
+  '--force',
+  '--verbose',
+  '--dir',
+  '--one-file-system',
+]);
+const FORBIDDEN_UNQUOTED_TMP_RM_METACHARS = new Set([
+  ';',
+  '|',
+  '&',
+  '>',
+  '<',
+  '$',
+  '`',
+  '(',
+  ')',
+  '{',
+  '}',
+  '#',
+  '~',
+  '\\',
+  '!',
+  '*',
+  '?',
+  '[',
+  ']',
+]);
+
+function tokenizeSimpleRmCommand(commandText: string): string[] | undefined {
+  const trimmed = commandText.trim();
+  if (!trimmed || trimmed.length > MAX_TMP_RM_COMMAND_LENGTH) return undefined;
+  // Reject NUL, CR, LF, and other control characters (allow ASCII space and horizontal tab)
+  if (/[\x00-\x08\x0a-\x1f\x7f]/u.test(trimmed)) return undefined;
+
+  const tokens: string[] = [];
+  let current = '';
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  const flush = (): void => {
+    if (hasToken) {
+      tokens.push(current);
+      current = '';
+      hasToken = false;
+    }
+  };
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+        continue;
+      }
+      // Reject expansion, command substitution, history expansion, and backslash escaping inside double quotes
+      if (ch === '$' || ch === '`' || ch === '!' || ch === '\\') {
+        return undefined;
+      }
+      current += ch;
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t') {
+      flush();
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      continue;
+    }
+    if (FORBIDDEN_UNQUOTED_TMP_RM_METACHARS.has(ch)) {
+      return undefined;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (inSingle || inDouble) return undefined;
+  flush();
+  return tokens.length >= 2 ? tokens : undefined;
+}
+
+function isStrictlyInsideDir(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  return rel.length > 0 && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Returns true ONLY when the entire command is a single standalone `rm` command
+ * (no pipes, semicolons, `&&`, `||`, redirections, command substitutions, globs, or wrappers)
+ * AND every target path is strictly contained inside `<cwd>/.tmp/...` or `<cwd>/tmp/...`:
+ * - Requires a valid non-root `cwd` (never allows without `cwd`).
+ * - Lexically forbids any `..` segment, tilde `~`, or backslash `\` separator.
+ * - Verifies normalized path prefix containment strictly inside `<cwd>/.tmp` or `<cwd>/tmp`
+ *   (cannot delete `<cwd>/.tmp` or `<cwd>/tmp` itself, nor `/tmp/...`, nor anything outside).
+ * - For any existing directory/file/symlink along the path (including `.tmp`/`tmp` itself,
+ *   parent directories, and the target), verifies via `lstatSync` + `realpathSync` that no
+ *   symlink or broken symlink can escape `<cwdReal>/.tmp` or `<cwdReal>/tmp`.
+ */
+export function isSafeWorkspaceTmpRemovalCommand(commandText: string, cwd?: string): boolean {
+  if (!cwd || !cwd.trim()) return false;
+  const cwdAbs = path.resolve(cwd.trim());
+  if (!cwdAbs || cwdAbs === path.parse(cwdAbs).root) return false;
+
+  const tokens = tokenizeSimpleRmCommand(commandText);
+  if (!tokens) return false;
+
+  const executable = tokens[0]!;
+  if (executable !== 'rm' && executable !== '/bin/rm' && executable !== '/usr/bin/rm') {
+    return false;
+  }
+
+  let endOfOptions = false;
+  const targets: string[] = [];
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!endOfOptions && tok === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (!endOfOptions && tok.startsWith('-')) {
+      if (ALLOWED_RM_SHORT_FLAG_RE.test(tok) || ALLOWED_RM_LONG_FLAGS.has(tok)) {
+        continue;
+      }
+      return false;
+    }
+    targets.push(tok);
+  }
+
+  if (targets.length === 0) return false;
+
+  let cwdReal: string;
+  try {
+    cwdReal = fs.realpathSync(cwdAbs);
+  } catch {
+    cwdReal = cwdAbs;
+  }
+  if (!cwdReal || cwdReal === path.parse(cwdReal).root) return false;
+
+  const rootCandidates: Array<{ readonly abs: string; readonly expectedReal: string }> = [
+    { abs: path.join(cwdAbs, '.tmp'), expectedReal: path.join(cwdReal, '.tmp') },
+    { abs: path.join(cwdAbs, 'tmp'), expectedReal: path.join(cwdReal, 'tmp') },
+  ];
+  if (cwdReal !== cwdAbs) {
+    rootCandidates.push(
+      { abs: path.join(cwdReal, '.tmp'), expectedReal: path.join(cwdReal, '.tmp') },
+      { abs: path.join(cwdReal, 'tmp'), expectedReal: path.join(cwdReal, 'tmp') },
+    );
+  }
+
+  for (const rawTarget of targets) {
+    if (
+      !rawTarget ||
+      rawTarget.includes('\0') ||
+      rawTarget.includes('\\') ||
+      rawTarget.startsWith('~')
+    ) {
+      return false;
+    }
+
+    // Strict lexical check: reject any `..` path segment before normalization
+    const rawSegments = rawTarget.split('/');
+    if (rawSegments.some((seg) => seg === '..')) {
+      return false;
+    }
+
+    const resolvedTarget = path.isAbsolute(rawTarget)
+      ? path.normalize(rawTarget)
+      : path.resolve(cwdAbs, rawTarget);
+
+    const matchedRoot = rootCandidates.find((root) => isStrictlyInsideDir(root.abs, resolvedTarget));
+    if (!matchedRoot) {
+      return false;
+    }
+
+    // Validate the base `.tmp` / `tmp` directory itself if present on disk
+    try {
+      const rootStat = fs.lstatSync(matchedRoot.abs);
+      if (rootStat.isSymbolicLink()) return false;
+      const actualRootReal = fs.realpathSync(matchedRoot.abs);
+      if (actualRootReal !== matchedRoot.expectedReal) return false;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        // Base directory does not exist yet on disk; lexical and normalized containment passed
+        continue;
+      }
+      return false;
+    }
+
+    // Walk every component from matchedRoot.abs down to resolvedTarget and enforce realpath containment
+    const relUnderRoot = path.relative(matchedRoot.abs, resolvedTarget);
+    const relSegments = relUnderRoot.split(path.sep).filter(Boolean);
+    if (relSegments.length === 0) return false;
+
+    let cursor = matchedRoot.abs;
+    for (const seg of relSegments) {
+      cursor = path.join(cursor, seg);
+      try {
+        fs.lstatSync(cursor);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') {
+          // Remaining tail does not exist on disk; all existing parents were already verified
+          break;
+        }
+        return false;
+      }
+
+      let cursorReal: string;
+      try {
+        cursorReal = fs.realpathSync(cursor);
+      } catch {
+        // Broken/dangling symlink or inaccessible path -> fail closed
+        return false;
+      }
+      if (!isStrictlyInsideDir(matchedRoot.expectedReal, cursorReal)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 const SHELL_PATTERN_RULES: readonly PatternRule[] = [
@@ -254,11 +523,13 @@ const SHELL_PATTERN_RULES: readonly PatternRule[] = [
     category: 'remote_publish',
     reasonKey: 'danger.reason.gitPush',
     pattern: new RegExp(String.raw`${GIT_PREFIX}\s+push${CMD_END}`, 'u'),
+    matcherId: 'git_push',
   },
   {
     category: 'remote_publish',
     reasonKey: 'danger.reason.remotePublish',
     pattern: new RegExp(String.raw`\bgrepom(?:\s+-\S+)*\s+push${CMD_END}`, 'u'),
+    matcherId: 'grepom_push',
   },
   {
     category: 'remote_publish',
@@ -526,20 +797,73 @@ function matchUnfilteredSqlDelete(commandText: string): DangerousActionAssessmen
   return undefined;
 }
 
+const WORKDIR_OVERRIDE_INPUT_KEYS = [
+  'cwd',
+  'Cwd',
+  'workdir',
+  'working_directory',
+  'workingDirectory',
+  'directory',
+  'dir_path',
+  'dir',
+] as const;
+
+function hasConflictingWorkdirOverride(
+  request: Pick<PermissionRequest, 'input'>,
+  expectedCwd?: string,
+): boolean {
+  const inputObj = asPlainObject(request.input);
+  if (!inputObj) return false;
+  let expectedAbs: string | undefined;
+  let expectedReal: string | undefined;
+  if (expectedCwd && expectedCwd.trim()) {
+    expectedAbs = path.resolve(expectedCwd.trim());
+    try {
+      expectedReal = fs.realpathSync(expectedAbs);
+    } catch {
+      expectedReal = expectedAbs;
+    }
+  }
+  for (const key of WORKDIR_OVERRIDE_INPUT_KEYS) {
+    if (!Object.hasOwn(inputObj, key)) continue;
+    const rawVal = inputObj[key];
+    if (typeof rawVal !== 'string' || !rawVal.trim()) {
+      return true;
+    }
+    if (!expectedAbs) return true;
+    const overrideAbs = path.resolve(expectedAbs, rawVal.trim());
+    let overrideReal: string;
+    try {
+      overrideReal = fs.realpathSync(overrideAbs);
+    } catch {
+      overrideReal = overrideAbs;
+    }
+    if (overrideAbs !== expectedAbs && overrideReal !== expectedReal) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Pure, stateless classifier detecting dangerous or irreversible actions from a PermissionRequest.
- * Only inspects orc control self-escalation calls and shell execution command text (never file-edit
- * contents), and skips commands provably classified as read-only by `isSafeReadOnlyShellCommand`.
+ * Evaluates all deterministic dangerous-action rules against a PermissionRequest.
+ * Used both by `assessDangerousAction` (returning the first match) and by `TurnDangerGrantStore`
+ * to ensure no secondary dangerous action piggybacks on an authorized `git push` / `grepom push`.
  */
-export function assessDangerousAction(
+export function assessAllDangerousActions(
   request: Pick<PermissionRequest, 'toolName' | 'toolKind' | 'title' | 'input'>,
-): DangerousActionAssessment | undefined {
+  options?: AssessDangerousActionOptions,
+): readonly DetailedDangerousActionAssessment[] {
+  const hits: DetailedDangerousActionAssessment[] = [];
   const orcEscalation = assessOrcControlEscalation(request);
-  if (orcEscalation) return orcEscalation;
+  if (orcEscalation) {
+    hits.push(orcEscalation);
+    return hits;
+  }
 
   const kind = inferToolKind(request.toolName, request.toolKind);
   if (NON_EXECUTE_TOOL_KINDS.has(kind)) {
-    return undefined;
+    return hits;
   }
 
   const commandText =
@@ -548,34 +872,67 @@ export function assessDangerousAction(
       ? request.title.trim()
       : undefined);
 
-  if (!commandText) return undefined;
-  if (isSafeReadOnlyShellCommand(commandText)) return undefined;
+  if (!commandText) return hits;
+  if (isSafeReadOnlyShellCommand(commandText)) return hits;
+
+  const strictCommandText = extractShellCommandFromRequest(request, true);
+  const canExemptWorkspaceTmpRm =
+    strictCommandText !== undefined &&
+    !hasConflictingWorkdirOverride(request, options?.cwd) &&
+    isSafeWorkspaceTmpRemovalCommand(strictCommandText, options?.cwd);
 
   for (const rule of SHELL_PATTERN_RULES) {
     const match = rule.pattern.exec(commandText);
     if (match?.[0]) {
-      return {
+      if (
+        rule.category === 'fs_destructive' &&
+        rule.reasonKey === 'danger.reason.rmRecursive' &&
+        canExemptWorkspaceTmpRm
+      ) {
+        continue;
+      }
+      hits.push({
         category: rule.category,
         reasonKey: rule.reasonKey,
         matched: trimMatchedSnippet(match[0]),
-      };
+        ...(rule.matcherId ? { matcherId: rule.matcherId } : {}),
+      });
     }
   }
 
   const restoreHit = matchDestructiveGitRestore(commandText);
-  if (restoreHit) return restoreHit;
+  if (restoreHit) hits.push(restoreHit);
 
   const deleteHit = matchUnfilteredSqlDelete(commandText);
-  if (deleteHit) return deleteHit;
+  if (deleteHit) hits.push(deleteHit);
 
   const sudoMatch = SUDO_RE.exec(commandText);
   if (sudoMatch?.[0]) {
-    return {
+    hits.push({
       category: 'privilege_escalation',
       reasonKey: 'danger.reason.sudo',
       matched: trimMatchedSnippet(commandText),
-    };
+    });
   }
 
-  return undefined;
+  return hits;
+}
+
+/**
+ * Pure, stateless classifier detecting dangerous or irreversible actions from a PermissionRequest.
+ * Only inspects orc control self-escalation calls and shell execution command text (never file-edit
+ * contents), skips commands provably classified as read-only by `isSafeReadOnlyShellCommand`, and
+ * exempts standalone `rm` strictly inside `<cwd>/.tmp/...` or `<cwd>/tmp/...` when `options.cwd` is given.
+ */
+export function assessDangerousAction(
+  request: Pick<PermissionRequest, 'toolName' | 'toolKind' | 'title' | 'input'>,
+  options?: AssessDangerousActionOptions,
+): DangerousActionAssessment | undefined {
+  const first = assessAllDangerousActions(request, options)[0];
+  if (!first) return undefined;
+  return {
+    category: first.category,
+    reasonKey: first.reasonKey,
+    matched: first.matched,
+  };
 }

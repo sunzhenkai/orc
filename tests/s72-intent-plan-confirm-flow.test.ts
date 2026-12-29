@@ -170,7 +170,8 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
     expect(workflowRoute.source).toBe('decision_llm');
     expect(workflowRoute.result.action).toBe('dispatch_new');
     expect(workflowRoute.result.preset).toBe('shape');
-    expect(llmRoutePrompts[0]).toContain('对新功能/流程类需求优先选 shape');
+    expect(llmRoutePrompts[0]).toContain('仅当存在明显方案取舍');
+    expect(llmRoutePrompts[0]).toContain('普通明确小改或明确清单不要选 shape');
 
     // 2. main_offload fast-path classifies new-feature / workflow write attempts as $shape,
     // while keeping tiny clear edits as $ship and bug fixes as $fix

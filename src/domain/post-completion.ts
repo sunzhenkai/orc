@@ -1,8 +1,18 @@
+import { isValidGithubRepoSlug } from '../adapters/github/github-issue-client.js';
 import type { KnowledgeSourceConfig } from './knowledge.js';
 import { formatKnowledgeKeySource, resolveEffectiveKnowledgeSpace } from './knowledge.js';
 
-export const POST_COMPLETION_ACTIONS = ['wrap', 'memory', 'better'] as const;
+export const POST_COMPLETION_ACTIONS = [
+  'unified',
+  'wrap',
+  'memory',
+  'better',
+  'skill',
+  'orc',
+] as const;
 export type PostCompletionActionKind = (typeof POST_COMPLETION_ACTIONS)[number];
+
+export const DEFAULT_POST_COMPLETION_ISSUE_REPO = 'sunzhenkai/orc';
 
 export interface PostCompletionHookConfig {
   /** Optional local skill name installed on the user's machine (never hardcoded in orc). */
@@ -12,14 +22,20 @@ export interface PostCompletionHookConfig {
 }
 
 export interface PostCompletionConfig {
-  /** When true (default), completed (`done`) WorkSession handoffs show optional wrap/memory/better quick shortcuts. */
+  /** When true (default), completed (`done`) WorkSession handoffs show the optional unified wrap shortcut. */
   readonly showDoneQuickActions: boolean;
+  /**
+   * Target GitHub repository (`owner/repo`) for orc improvement issues.
+   * Defaults to `'sunzhenkai/orc'`; set to `null` to disable remote GitHub submission and persist locally only.
+   */
+  readonly issueRepo?: string | null;
   /** Optional per-action local overrides/extensions kept strictly in user-local settings. */
   readonly hooks: Readonly<Partial<Record<PostCompletionActionKind, PostCompletionHookConfig>>>;
 }
 
 export interface PostCompletionConfigPatch {
   readonly showDoneQuickActions?: boolean;
+  readonly issueRepo?: string | null;
   readonly hook?: {
     readonly action: PostCompletionActionKind;
     readonly skillName?: string | null;
@@ -29,6 +45,7 @@ export interface PostCompletionConfigPatch {
 
 export const DEFAULT_POST_COMPLETION_CONFIG: PostCompletionConfig = {
   showDoneQuickActions: true,
+  issueRepo: DEFAULT_POST_COMPLETION_ISSUE_REPO,
   hooks: {},
 };
 
@@ -46,11 +63,22 @@ export interface PostCompletionActionSpec {
 export const POST_COMPLETION_ACTION_SPECS: Readonly<
   Record<PostCompletionActionKind, PostCompletionActionSpec>
 > = {
+  unified: {
+    kind: 'unified',
+    command: 'wrap',
+    aliases: ['all-in-one', 'u'],
+    keyHint: 'w',
+    labelZh: '统一收尾',
+    labelEn: 'Unified Wrap-up',
+    descriptionZh: '一键三合一收尾：知识总结 + Skill 优化 + orc 优化（GitHub 提 Issue）',
+    descriptionEn:
+      'All-in-one 2-round closeout: Knowledge Distillation + Skill Optimization + orc Improvement (GitHub Issue)',
+  },
   wrap: {
     kind: 'wrap',
-    command: 'wrap',
+    command: 'wrap check',
     aliases: ['check', 'ship-check', 'signoff'],
-    keyHint: 'w',
+    keyHint: 'c',
     labelZh: '收尾核验',
     labelEn: 'Wrap Check',
     descriptionZh: '两轮收工核验：完成度、验收时效、Git/worktree 交付、现场清理与放手结论',
@@ -71,13 +99,35 @@ export const POST_COMPLETION_ACTION_SPECS: Readonly<
   better: {
     kind: 'better',
     command: 'wrap better',
-    aliases: ['retro', 'improve', 'way2better'],
+    aliases: ['retro', 'improve'],
     keyHint: 'b',
     labelZh: '复盘提效',
     labelEn: 'Retro & Improve',
     descriptionZh: '两轮复盘提效：四维摩擦根因诊断 + L1–L6 杠杆 ROI 改进方案与下次验效标准',
     descriptionEn:
       'Two-round compound retro: 4-dimension friction diagnosis + L1–L6 leverage ladder & verification criteria',
+  },
+  skill: {
+    kind: 'skill',
+    command: 'wrap skill',
+    aliases: ['skills', 'rules', 'agents'],
+    keyHint: 'l',
+    labelZh: 'Skill 优化',
+    labelEn: 'Skill Optimization',
+    descriptionZh: '聚焦本轮用到的 Skill / AGENTS.md / 规则摩擦与盲点，输出可执行小改与 follow-up',
+    descriptionEn:
+      'Review Skill / AGENTS.md / rule friction hit in this session and propose targeted fixes or follow-ups',
+  },
+  orc: {
+    kind: 'orc',
+    command: 'wrap orc',
+    aliases: ['issue', 'issues', 'github', 'gh'],
+    keyHint: 'o',
+    labelZh: 'orc 优化',
+    labelEn: 'orc Improvement',
+    descriptionZh: '汇总本会话 orc 报错、决策回退与路由/门禁摩擦，脱敏查重后提 GitHub Issue（离线降级本地）',
+    descriptionEn:
+      'Collect orc runtime errors, decision fallbacks & routing/gate friction, redact, dedupe & file GitHub Issue (with local fallback)',
   },
 };
 
@@ -104,7 +154,7 @@ export function parsePostCompletionActionStrict(raw: string): PostCompletionActi
   const parsed = parsePostCompletionAction(raw);
   if (!parsed) {
     throw new Error(
-      `Invalid post-completion action '${raw}'. Expected one of: wrap (w), memory (s), better/retro (b).`,
+      `Invalid post-completion action '${raw}'. Expected one of: unified (w), wrap/check (c), memory (s), better/retro (b), skill (l), orc (o).`,
     );
   }
   return parsed;
@@ -123,6 +173,9 @@ const COMBO_POST_COMPLETION_ALIASES: Readonly<Record<string, readonly PostComple
   wm: ['wrap', 'memory'],
   ws: ['wrap', 'memory'],
   wb: ['wrap', 'better'],
+  so: ['skill', 'orc'],
+  'skill-orc': ['skill', 'orc'],
+  skill_orc: ['skill', 'orc'],
 };
 
 export function normalizePostCompletionActions(
@@ -171,6 +224,11 @@ export function parsePostCompletionActions(
       collected.push(...segCombo);
       continue;
     }
+    // Preserve backward compatibility for combo expressions like `w,s,b` where `w` meant closeout check
+    if (trimmedSeg === 'w') {
+      collected.push('wrap');
+      continue;
+    }
     const parsed = parsePostCompletionAction(trimmedSeg);
     if (!parsed) return undefined;
     collected.push(parsed);
@@ -210,6 +268,24 @@ export function formatPostCompletionActionsLabelEn(
     .join(' + ');
 }
 
+const AUTO_WRAP_NEGATION_RE =
+  /(?:(?:暂不|先不|先别|不|不用|不需要|无需|无须|不必|不要|别|跳过|略过|取消)\s*(?:自动|顺带|顺便|同时|一起|立即|马上|启动|开启|执行|运行|跑|做|触发)?\s*(?:统一)?(?:收尾|\$?wrap)|(?:no|without|skip|don'?t)\s+(?:auto[- ]?)?(?:unified\s+)?wrap|已(?:完成|做完|执行)(?:统一)?收尾)/iu;
+
+const AUTO_WRAP_REQUEST_RE =
+  /(?:(?:交付|提交|推送|合入|合并|完成|结束|收工|之后|完成后|同时|顺带|顺便|并|且|自动|立即|直接)\s*(?:并|且|后)?\s*(?:自动|顺带|顺便|同时|一起|立即|马上)?\s*(?:启动|开启|执行|运行|跑|触发|进行|做)?\s*(?:统一|自动)?收尾|(?:自动|顺带|顺便)(?:统一)?收尾|\b(?:auto[- ]?wrap|(?:deliver|push|commit|merge)\s+and\s+(?:auto[- ]?)?(?:unified\s+)?wrap|with\s+(?:auto[- ]?)?(?:unified\s+)?wrap)\b)/iu;
+
+/**
+ * Returns true when a user's delivery confirmation reply (or selected quick-action label/prompt)
+ * explicitly asks to also trigger unified post-completion wrap-up after delivery completes.
+ */
+export function isAutoWrapRequestedFromReply(text?: string): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (AUTO_WRAP_NEGATION_RE.test(trimmed)) return false;
+  return AUTO_WRAP_REQUEST_RE.test(trimmed);
+}
+
 function normalizeHook(raw: unknown): PostCompletionHookConfig | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
@@ -228,6 +304,17 @@ function normalizeHook(raw: unknown): PostCompletionHookConfig | undefined {
   };
 }
 
+function normalizeIssueRepo(raw: unknown): string | null {
+  if (raw === null) return null;
+  if (raw === undefined) return DEFAULT_POST_COMPLETION_ISSUE_REPO;
+  if (typeof raw !== 'string') return DEFAULT_POST_COMPLETION_ISSUE_REPO;
+  const trimmed = raw.trim();
+  if (!trimmed || /^(?:none|off|disable|disabled|-)$/iu.test(trimmed)) {
+    return null;
+  }
+  return isValidGithubRepoSlug(trimmed) ? trimmed : DEFAULT_POST_COMPLETION_ISSUE_REPO;
+}
+
 export function normalizePostCompletionConfig(raw: unknown): PostCompletionConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ...DEFAULT_POST_COMPLETION_CONFIG };
@@ -237,6 +324,8 @@ export function normalizePostCompletionConfig(raw: unknown): PostCompletionConfi
     typeof rec['showDoneQuickActions'] === 'boolean'
       ? rec['showDoneQuickActions']
       : DEFAULT_POST_COMPLETION_CONFIG.showDoneQuickActions;
+
+  const issueRepo = normalizeIssueRepo(rec['issueRepo']);
 
   const hooksRaw =
     rec['hooks'] && typeof rec['hooks'] === 'object' && !Array.isArray(rec['hooks'])
@@ -250,8 +339,18 @@ export function normalizePostCompletionConfig(raw: unknown): PostCompletionConfi
 
   return {
     showDoneQuickActions,
+    issueRepo,
     hooks,
   };
+}
+
+export interface PostCompletionDiagnosticSummary {
+  readonly runtimeErrorCount: number;
+  readonly recentRuntimeErrors?: readonly string[];
+  readonly decisionFallbackCount: number;
+  readonly recentDecisionFallbacks?: readonly string[];
+  readonly failedTaskCount: number;
+  readonly failedTaskHighlights?: readonly string[];
 }
 
 export interface BuildPostCompletionPromptInput {
@@ -265,6 +364,8 @@ export interface BuildPostCompletionPromptInput {
   readonly worktreeSummary?: string;
   readonly existingWrapupSummary?: string;
   readonly knowledgeSources: readonly KnowledgeSourceConfig[];
+  readonly issueRepo?: string | null;
+  readonly diagnosticsSummary?: PostCompletionDiagnosticSummary;
   readonly hook?: PostCompletionHookConfig;
   readonly hooks?: Readonly<Partial<Record<PostCompletionActionKind, PostCompletionHookConfig>>>;
   readonly userNote?: string;
@@ -295,6 +396,42 @@ function formatConfiguredSourcesSummary(
   ];
 }
 
+function formatIssueRepoSummaryLines(issueRepo?: string | null): string[] {
+  const effectiveRepo =
+    issueRepo === undefined ? DEFAULT_POST_COMPLETION_ISSUE_REPO : issueRepo;
+  if (!effectiveRepo) {
+    return [
+      '- orc GitHub Issue Target: **disabled (`null`)** — remote GitHub submission is off; record confirmed orc issues locally via `orc_record_issue`.',
+    ];
+  }
+  return [
+    `- orc GitHub Issue Target: \`${effectiveRepo}\` (Round 1 read-only dedupe via \`orc_github_issue(action='search')\`; Round 2 submit after confirmation via \`orc_github_issue(action='create')\`, auto-fallback to \`orc_record_issue\` if \`gh\` is unavailable).`,
+  ];
+}
+
+function formatDiagnosticsSummaryLines(summary?: PostCompletionDiagnosticSummary): string[] {
+  if (!summary) return [];
+  const lines: string[] = [
+    `- Session Diagnostics Snapshot: runtime_errors=${summary.runtimeErrorCount}, decision_fallbacks=${summary.decisionFallbackCount}, failed_tasks=${summary.failedTaskCount}`,
+  ];
+  if (summary.recentRuntimeErrors && summary.recentRuntimeErrors.length > 0) {
+    lines.push(
+      `  - Recent runtime errors: ${summary.recentRuntimeErrors.slice(0, 3).join(' | ')}`,
+    );
+  }
+  if (summary.recentDecisionFallbacks && summary.recentDecisionFallbacks.length > 0) {
+    lines.push(
+      `  - Recent decision fallbacks: ${summary.recentDecisionFallbacks.slice(0, 3).join(' | ')}`,
+    );
+  }
+  if (summary.failedTaskHighlights && summary.failedTaskHighlights.length > 0) {
+    lines.push(
+      `  - Failed/blocked tasks: ${summary.failedTaskHighlights.slice(0, 3).join(' | ')}`,
+    );
+  }
+  return lines;
+}
+
 function formatHookExtensionLines(
   hook?: PostCompletionHookConfig,
   scopeLabel?: string,
@@ -315,10 +452,67 @@ function formatHookExtensionLines(
   return lines;
 }
 
+function buildUnifiedWrapPrompt(
+  input: BuildPostCompletionPromptInput,
+  baseHeaderLines: readonly string[],
+): string {
+  const hookLines: string[] = [];
+  const hookOrder: ReadonlyArray<readonly [PostCompletionActionKind, string]> = [
+    ['unified', 'Unified'],
+    ['memory', 'Knowledge / memory'],
+    ['skill', 'Skill'],
+    ['orc', 'orc'],
+  ];
+  for (const [kind, label] of hookOrder) {
+    const h = input.hooks?.[kind] ?? (input.action === kind ? input.hook : undefined);
+    if (h) {
+      hookLines.push(...formatHookExtensionLines(h, label));
+    }
+  }
+
+  return [
+    ...baseHeaderLines,
+    ...hookLines,
+    ...formatConfiguredSourcesSummary(input.knowledgeSources, input.domainSlug),
+    ...formatIssueRepoSummaryLines(input.issueRepo),
+    ...formatDiagnosticsSummaryLines(input.diagnosticsSummary),
+    '',
+    '## Objective: Unified Post-Completion Wrap-up (Round 1 — Strictly Read-Only Full Scan)',
+    'Scan the full session context and the diagnostics snapshot above **once** (DO NOT edit files, git, KBs, skills, or create GitHub issues in Round 1). Omit empty modules/dimensions and low-signal noise, then output **one single grouped confirmation card** covering up to 3 modules:',
+    '',
+    '### Module 1: Knowledge Distillation (`Knowledge`)',
+    '- Extract high-signal, self-contained items (concrete paths, identifiers, verified root causes): pitfalls (symptom → evidence → shortest fix), reusable practices/SOPs, architecture decisions, and stale-doc corrections.',
+    '- **Mandatory Dedupe (Read-Only)**: Call `session_list_wrapups` and — if any KB source is configured above — call `kb_search` BEFORE proposing entries so existing docs are updated via `patch`/`append` rather than duplicated.',
+    '- Round 2 write target: `session_record_wrapup` and configured KB via `kb_write` (respect `visibility=public` redaction & domain isolation).',
+    '',
+    '### Module 2: Skill & Rule Optimization (`Skill`)',
+    '- Inspect friction, blind spots, or stale guidance encountered in any Skill, `AGENTS.md`, or workflow rules used during this session.',
+    '- Focus on **high-ROI small edits** with exact target file path + concrete diff/rule change; for complex refactors, record an actionable follow-up via `session_record_wrapup` instead of bloating Round 2.',
+    '',
+    '### Module 3: orc Improvement (`orc Issue → GitHub`)',
+    '- Summarize concrete `orc` friction observed in this session (runtime errors, `decision` fallbacks, permission/delivery gate or routing friction — facts only, skip one-off user typos).',
+    '- **Strict Redaction & Mandatory Dedupe**: Strip all secrets, tokens, keys, credentials, local home paths, and private internal hosts/IPs. If a target GitHub repo is enabled above, call `orc_github_issue(action=\'search\', query=...)` first to check existing open issues and avoid duplicates.',
+    '- Draft concise issue proposal(s): **Title**, **Labels**, **Duplicate check result**, and **Redacted Body** (repro/context/expected/actual).',
+    '- Round 2 write target: call `orc_github_issue(action=\'create\', ...)` ONLY after user confirmation (or fall back to `orc_record_issue` when GitHub CLI/remote repo is unavailable).',
+    '',
+    '### Round 1 Output Format & Single-Round Confirmation Gate',
+    '- Present one compact grouped confirmation list with item IDs (`K1`, `S1`, `O1`, ...); **omit any module that has no high-signal candidates**.',
+    '- If all 3 modules are empty, state that concisely and call `session_complete`.',
+    '- Otherwise end Round 1 in `waiting` with these exact top-level options so the user can approve in one click:',
+    '- [1] (推荐) 执行全部确认项',
+    '- [2] 仅沉淀知识',
+    '- [3] 按编号勾选（例如回复 K1,O1）',
+    '',
+    '### Round 2 (After User Confirmation)',
+    '- Execute ONLY the user-approved items (never create GitHub issues or edit Skill/rule files without explicit confirmation).',
+    '- Report traceable receipts (`wrapup`, `docId`/`path`, modified skill file, GitHub issue `#number`/`url` or local `issueId`), then call `session_complete`.',
+  ].join('\n');
+}
+
 /**
- * Builds a self-contained, vendor-neutral, open-source 2-round post-completion prompt
- * inspired by session-wrap, memory-wrap, and way2better.
- * Supports either a single action or multiple combined actions executed in one unified 2-round flow.
+ * Builds a self-contained, vendor-neutral, open-source 2-round post-completion prompt.
+ * Defaults to the unified 3-in-1 workflow (Knowledge + Skill + orc GitHub Issue) while
+ * retaining full compatibility with single and combined legacy/specialized tracks.
  */
 export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput): string {
   const normalized = normalizePostCompletionActions(
@@ -326,14 +520,14 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
       ? input.actions
       : input.action
         ? [input.action]
-        : [],
+        : ['unified'],
   );
 
   if (normalized.length === 1) {
     const only = normalized[0]!;
     const spec = POST_COMPLETION_ACTION_SPECS[only];
     const resolvedHook = input.hook ?? input.hooks?.[only];
-    const headerLines = [
+    const baseHeaderLines = [
       `[orc Post-Completion Workflow: $${spec.command} · ${input.sessionCode}]`,
       `Target WorkSession: \`${input.sessionCode}\` (${input.sessionTitle}, status=\`${input.sessionStatus}\`, domain=\`${input.domainSlug}\`, cwd=\`${input.cwd}\`)`,
       ...(input.worktreeSummary ? [`Worktree: ${input.worktreeSummary}`] : []),
@@ -341,6 +535,14 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
         ? [`Existing local wrap-up: ${input.existingWrapupSummary}`]
         : []),
       ...(input.userNote?.trim() ? [`User focus note: ${input.userNote.trim()}`] : []),
+    ];
+
+    if (only === 'unified') {
+      return buildUnifiedWrapPrompt(input, baseHeaderLines);
+    }
+
+    const headerLines = [
+      ...baseHeaderLines,
       ...formatHookExtensionLines(resolvedHook),
     ];
 
@@ -390,6 +592,46 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
         '  - **Rule Changes & Public/External Writes (per-item confirmation)**: editing repo/global instructions, skills, or writing to `visibility=public` sources.',
         '- End Round 1 in `waiting` with numbered options (`- [1] (推荐) ...`, `- [2] ...`). If nothing worth persisting exists, state that concisely and call `session_complete`.',
         '- In Round 2 (after user confirmation): execute ONLY approved writes via `session_record_wrapup` and `kb_write`, report traceable receipts (`docId` / `path` / `jobId` / `url`), then call `session_complete`.',
+      ].join('\n');
+    }
+
+    if (only === 'skill') {
+      return [
+        ...headerLines,
+        '',
+        '## Objective: Skill & Rule Optimization (Round 1 — Strictly Read-Only)',
+        'Review Skills, `AGENTS.md`, and workflow rules exercised during this session and identify focused, high-ROI improvements.',
+        '',
+        '### Step 1: Read-Only Friction & Blind-Spot Audit (DO NOT edit yet)',
+        '1. Identify concrete places where a Skill, `AGENTS.md`, or prompt/rule caused detours, missed guardrails, stale instructions, or unnecessary back-and-forth.',
+        '2. Separate **focused small fixes** (exact file path + minimal edit + verification signal) from **complex refactors** (record as follow-ups via `session_record_wrapup`).',
+        '3. Skip one-off flukes or speculative edits without firsthand session evidence.',
+        '',
+        '### Step 2: Present Proposal & Wait for Confirmation',
+        '- List each proposed edit with: **Target file → Friction observed → Exact small change → Scope/risk**.',
+        '- End Round 1 in `waiting` with numbered options (`- [1] (推荐) ...`, `- [2] ...`). If nothing actionable exists, state that concisely and call `session_complete`.',
+        '- In Round 2 (after confirmation): apply ONLY approved edits, verify cleanly, record follow-ups via `session_record_wrapup`, then call `session_complete`.',
+      ].join('\n');
+    }
+
+    if (only === 'orc') {
+      return [
+        ...headerLines,
+        ...formatIssueRepoSummaryLines(input.issueRepo),
+        ...formatDiagnosticsSummaryLines(input.diagnosticsSummary),
+        '',
+        '## Objective: orc Improvement & GitHub Issue Triage (Round 1 — Strictly Read-Only)',
+        'Collect concrete `orc` bugs, decision fallbacks, or routing/gate friction from this session and prepare redacted, deduplicated issue drafts.',
+        '',
+        '### Step 1: Collect Evidence, Redact & Deduplicate (DO NOT create issues yet)',
+        '1. Review the diagnostics snapshot and session transcript for concrete `orc` failures, fallbacks, UX/gate/routing friction, or missing capabilities.',
+        '2. **Zero-Secret & Privacy Discipline**: Strip all API keys, tokens, passwords, private keys, credential URLs, local user home paths, and private internal hosts/IPs.',
+        '3. **Mandatory Dedupe**: If a target GitHub repository is enabled above, call `orc_github_issue(action=\'search\', query=...)` to check existing open issues before drafting a new one.',
+        '',
+        '### Step 2: Present Draft Issue(s) & Wait for Confirmation',
+        '- For each candidate issue, show: **Title**, **Labels**, **Existing-issue dedupe result**, and **Redacted Body**.',
+        '- End Round 1 in `waiting` with numbered options (`- [1] (推荐) 提交 GitHub Issue（离线自动降级本地）`, `- [2] 仅记录本地 issue`). If no actionable `orc` issue exists, state that concisely and call `session_complete`.',
+        '- In Round 2 (after confirmation): submit approved issues via `orc_github_issue(action=\'create\', ...)` (or `orc_record_issue` if disabled/unavailable), report traceable `#number`/`url` or local `issueId`, then call `session_complete`.',
       ].join('\n');
     }
 
@@ -448,9 +690,12 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
     ...hookLines,
   ];
 
+  const hasUnified = normalized.includes('unified');
   const hasWrap = normalized.includes('wrap');
-  const hasMemory = normalized.includes('memory');
+  const hasMemory = hasUnified || normalized.includes('memory');
   const hasBetter = normalized.includes('better');
+  const hasSkill = hasUnified || normalized.includes('skill');
+  const hasOrc = hasUnified || normalized.includes('orc');
 
   const trackSections: string[] = [];
   let trackNo = 1;
@@ -476,6 +721,24 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
     );
   }
 
+  if (hasSkill) {
+    trackSections.push(
+      `### Track ${trackNo++}: Skill & Rule Optimization (\`$wrap skill\`)`,
+      '1. Review friction or blind spots in Skills / `AGENTS.md` / workflow rules used in this session.',
+      '2. Propose focused small edits with exact file path and change; log larger refactors as follow-ups via `session_record_wrapup`.',
+      '',
+    );
+  }
+
+  if (hasOrc) {
+    trackSections.push(
+      `### Track ${trackNo++}: orc Improvement & GitHub Issue (\`$wrap orc\`)`,
+      '1. Summarize concrete `orc` errors, decision fallbacks, or routing/gate friction from the session and diagnostics snapshot.',
+      '2. Strictly redact secrets/internal hosts, call `orc_github_issue(action=\'search\')` to deduplicate open issues, and draft issue(s) for confirmation (Round 2 uses `orc_github_issue(action=\'create\')`, falling back to `orc_record_issue`).',
+      '',
+    );
+  }
+
   if (hasBetter) {
     trackSections.push(
       `### Track ${trackNo++}: Compound Friction Retro & Process Improvement (\`$wrap better\`)`,
@@ -496,14 +759,19 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
   const round2Notes: string[] = [
     '- In Round 2 (after user confirmation): execute ONLY approved items across the included tracks.',
   ];
-  if (hasBetter) {
+  if (hasBetter || hasSkill) {
     round2Notes.push(
-      '  - Apply approved structural improvements, run verification checks, and report the next-time verification signal for each applied change.',
+      '  - Apply approved structural/skill improvements, run verification checks, and report traceable edits/verification signals.',
     );
   }
   if (hasMemory || hasBetter) {
     round2Notes.push(
       '  - Persist approved knowledge/wrap-up entries via `session_record_wrapup` and `kb_write` and report traceable receipts (`docId` / `path` / `jobId` / `url`).',
+    );
+  }
+  if (hasOrc) {
+    round2Notes.push(
+      '  - Submit approved `orc` issues via `orc_github_issue(action=\'create\')` (or `orc_record_issue` fallback) and report `#number`/`url` or local `issueId`.',
     );
   }
   if (hasWrap) {
@@ -518,6 +786,8 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
     ...(hasMemory || hasBetter
       ? formatConfiguredSourcesSummary(input.knowledgeSources, input.domainSlug)
       : []),
+    ...(hasOrc ? formatIssueRepoSummaryLines(input.issueRepo) : []),
+    ...(hasOrc ? formatDiagnosticsSummaryLines(input.diagnosticsSummary) : []),
     '',
     `## Objective: Combined Post-Completion Workflow (${combinedLabelEn}) (Round 1 — Strictly Read-Only)`,
     'Run all requested post-completion tracks in a **single shared read-only pass** so context is scanned once, findings are deduplicated across tracks, and the user can approve everything in one confirmation round.',
@@ -531,7 +801,7 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
     '### Final Step of Round 1: Present Unified Risk-Grouped Plan & Wait for Confirmation',
     '- Omit empty tracks/dimensions and low-value noise. Group proposals clearly by track and risk:',
     '  - **Routine / Batch-Confirmable**: local `session_record_wrapup`, private/shared KB `create`/`patch`/`ingest`, safe local reversible cleanup.',
-    '  - **Needs Explicit / Per-Item Confirmation**: code/test/script/skill/instruction edits, git/remote/external actions, or writes to `visibility=public` sources.',
+    '  - **Needs Explicit / Per-Item Confirmation**: code/test/script/skill/instruction edits, GitHub issue submission, git/remote/external actions, or writes to `visibility=public` sources.',
     '- End Round 1 in `waiting` with concrete numbered options (`- [1] (推荐) ...`, `- [2] ...`) so the user can approve all tracks together or pick a subset via `$do` or `Ctrl+N` Inbox.',
     '- If nothing actionable remains across all tracks, report concisely and call `session_complete`.',
     ...round2Notes,

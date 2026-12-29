@@ -17,6 +17,7 @@ import {
   isMainReasoningEffort,
   isSessionHandoffDispositionKind,
   mapLegacyTaskStatusToWorkSessionStatus,
+  normalizeDeliveryMode,
   normalizePermissionMode,
   normalizeSafeReadonlyScripts,
   normalizeSessionStyle,
@@ -1911,6 +1912,10 @@ export class SqliteStore {
     return {
       ...DEFAULT_UI_PREFERENCES,
       ...(raw ?? {}),
+      deliveryMode: normalizeDeliveryMode(
+        raw?.deliveryMode,
+        DEFAULT_UI_PREFERENCES.deliveryMode,
+      ),
       dangerGuard:
         typeof raw?.dangerGuard === 'boolean'
           ? raw.dangerGuard
@@ -1958,6 +1963,10 @@ export class SqliteStore {
     }
     const next: UiPreferences = {
       ...(merged as unknown as UiPreferences),
+      deliveryMode: normalizeDeliveryMode(
+        merged['deliveryMode'],
+        DEFAULT_UI_PREFERENCES.deliveryMode,
+      ),
       safeReadonlyScripts: normalizeSafeReadonlyScripts(merged['safeReadonlyScripts']),
       defaultSessionStyle:
         normalizeSessionStyle(merged['defaultSessionStyle']) ??

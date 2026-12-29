@@ -173,10 +173,20 @@ async function safeRealpath(targetPath: string): Promise<string> {
  * without spawning a subprocess.
  */
 export async function findEnclosingGitRoot(cwd: string): Promise<string | undefined> {
+  const tmpRoots = new Set<string>([
+    path.resolve(os.tmpdir()),
+    await safeRealpath(os.tmpdir()),
+  ]);
   let cursor = path.resolve(cwd);
   for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+    const gitPath = path.join(cursor, '.git');
     try {
-      await fs.stat(path.join(cursor, '.git'));
+      const stat = await fs.stat(gitPath);
+      if (tmpRoots.has(cursor) && stat.isDirectory()) {
+        // Guard against stray empty `.git/` directories in OS temp root (e.g. `/tmp/.git`)
+        // while still recognizing an actual initialized repository that has `.git/HEAD`.
+        await fs.stat(path.join(gitPath, 'HEAD'));
+      }
       return cursor;
     } catch {
       // keep walking up

@@ -16,7 +16,6 @@ import {
   formatWorkSessionPolicyCompact,
   normalizePostCompletionActions,
   parsePostCompletionActions,
-  POST_COMPLETION_ACTION_SPECS,
   type PostCompletionActionKind,
   type SessionCheckpoint,
   type SessionHandoffDeliveryState,
@@ -996,21 +995,9 @@ export function buildQuickActionsForHandoff(args: {
         ? [
             {
               id: 'wrap',
-              label: POST_COMPLETION_ACTION_SPECS.wrap.labelZh,
+              label: '统一收尾',
               kind: 'wrap',
-              description: POST_COMPLETION_ACTION_SPECS.wrap.descriptionZh,
-            },
-            {
-              id: 'memory',
-              label: POST_COMPLETION_ACTION_SPECS.memory.labelZh,
-              kind: 'memory',
-              description: POST_COMPLETION_ACTION_SPECS.memory.descriptionZh,
-            },
-            {
-              id: 'better',
-              label: POST_COMPLETION_ACTION_SPECS.better.labelZh,
-              kind: 'better',
-              description: POST_COMPLETION_ACTION_SPECS.better.descriptionZh,
+              description: '一键三合一收尾：知识总结 + Skill 优化 + orc 优化（GitHub 提 Issue）',
             },
           ]
         : [];
@@ -1254,10 +1241,14 @@ export function resolveEffectiveQuickActions(
         return buildLiveActions(recoveredReplies);
       }
     }
-    const hasPostActions = handoff.quickActions.some(
+    const postActions = handoff.quickActions.filter(
       (a) => a.kind === 'wrap' || a.kind === 'memory' || a.kind === 'better',
     );
-    if (isDone && hasPostActions !== includeDonePost) {
+    const hasPostActions = postActions.length > 0;
+    const hasLegacySplitPostActions =
+      includeDonePost &&
+      postActions.some((a) => a.kind === 'memory' || a.kind === 'better');
+    if (isDone && (hasPostActions !== includeDonePost || hasLegacySplitPostActions)) {
       return buildLiveActions(effectiveReplies);
     }
     const hasArchiveAction = handoff.quickActions.some((a) => a.kind === 'archive');
@@ -1310,7 +1301,7 @@ export function resolveQuickActionToken(
     return actions.find((a) => a.kind === 'dismiss');
   }
   if (tok === 'x') return actions.find((a) => a.kind === 'cancel');
-  if (tok === 'w' || tok === 'wrap' || tok === 'check') {
+  if (tok === 'w' || tok === 'wrap' || tok === 'unified') {
     return actions.find((a) => a.kind === 'wrap');
   }
   if (tok === 's' || tok === 'k' || tok === 'memory' || tok === 'mem' || tok === 'save') {
@@ -1374,10 +1365,31 @@ export function parseQuickActionSelectionSpec(
   const replyById = new Map(replyActions.map((a) => [a.id.toLowerCase(), a]));
   const availableReplyIds = replyActions.map((a) => a.id).join('/');
   const postActions = actions.filter(isPostCompletionQuickAction);
-  const postByKind = new Map(postActions.map((a) => [a.kind, a]));
+  const postByKind = new Map<
+    PostCompletionActionKind,
+    SessionQuickAction & { readonly kind: PostCompletionActionKind }
+  >(postActions.map((a) => [a.kind, a]));
+  const hasDonePostSupport = postActions.length > 0;
+
+  const resolvePostKindFromSegment = (seg: string): PostCompletionActionKind | undefined => {
+    const resolved = resolveQuickActionToken(actions, seg, { allowAliases: true });
+    if (resolved && isPostCompletionQuickAction(resolved)) {
+      return resolved.kind;
+    }
+    if (!hasDonePostSupport) return undefined;
+    const lower = seg.trim().toLowerCase();
+    if (lower === 's' || lower === 'k' || lower === 'memory' || lower === 'mem' || lower === 'save') {
+      return 'memory';
+    }
+    if (lower === 'b' || lower === 'better' || lower === 'retro' || lower === 'improve') {
+      return 'better';
+    }
+    return undefined;
+  };
 
   const isActionLikeSegment = (seg: string): boolean =>
     Boolean(resolveQuickActionToken(actions, seg, { allowAliases: true })) ||
+    Boolean(resolvePostKindFromSegment(seg)) ||
     BARE_DIGIT_TOKEN_RE.test(seg);
 
   // 1. Delimiter-joined multi-select expressions (`1,2`, `1+2`, `s,b`, `memory+better`, `1,done`, `1,9`)
@@ -1394,8 +1406,9 @@ export function parseQuickActionSelectionSpec(
       // Distinguish `1，先只改本地` (single reply + Chinese comma + freeform note) from true multi-select
       if (isActionLikeSegment(segments[1]!)) {
         const pickedReplies: SessionQuickAction[] = [];
-        const pickedPost: Array<SessionQuickAction & { readonly kind: PostCompletionActionKind }> = [];
-        const seen = new Set<string>();
+        const pickedPostKinds: PostCompletionActionKind[] = [];
+        const seenReplies = new Set<string>();
+        const seenPostKinds = new Set<PostCompletionActionKind>();
         const invalidIds: string[] = [];
         const nonMultiTokens: string[] = [];
         let noteParts: string[] = [];
@@ -1403,20 +1416,19 @@ export function parseQuickActionSelectionSpec(
         for (let i = 0; i < segments.length; i += 1) {
           const seg = segments[i]!;
           const resolved = resolveQuickActionToken(actions, seg, { allowAliases: true });
-          if (resolved) {
-            if (resolved.kind === 'reply') {
-              if (!seen.has(resolved.id)) {
-                seen.add(resolved.id);
-                pickedReplies.push(resolved);
-              }
-            } else if (isPostCompletionQuickAction(resolved)) {
-              if (!seen.has(resolved.id)) {
-                seen.add(resolved.id);
-                pickedPost.push(resolved);
-              }
-            } else {
-              nonMultiTokens.push(resolved.id);
+          const postKind = resolvePostKindFromSegment(seg);
+          if (resolved && resolved.kind === 'reply') {
+            if (!seenReplies.has(resolved.id)) {
+              seenReplies.add(resolved.id);
+              pickedReplies.push(resolved);
             }
+          } else if (postKind) {
+            if (!seenPostKinds.has(postKind)) {
+              seenPostKinds.add(postKind);
+              pickedPostKinds.push(postKind);
+            }
+          } else if (resolved) {
+            nonMultiTokens.push(resolved.id);
           } else if (BARE_DIGIT_TOKEN_RE.test(seg)) {
             invalidIds.push(seg);
           } else {
@@ -1430,7 +1442,7 @@ export function parseQuickActionSelectionSpec(
           const example =
             replyActions.length >= 2
               ? `${replyActions[0]!.id},${replyActions[1]!.id}`
-              : postActions.length >= 2
+              : hasDonePostSupport
                 ? 's,b'
                 : '1,2';
           return {
@@ -1438,7 +1450,7 @@ export function parseQuickActionSelectionSpec(
             message: `多选仅支持业务回复选项或收尾动作（如 ${example}），系统动作 [${nonMultiTokens.join('/')}] 请单独执行。`,
           };
         }
-        if (pickedReplies.length > 0 && pickedPost.length > 0) {
+        if (pickedReplies.length > 0 && pickedPostKinds.length > 0) {
           return {
             kind: 'error',
             message: '多选仅支持同类快捷选项（业务回复选项之间，或收尾动作 w/s/b 之间），不可混选。',
@@ -1455,8 +1467,8 @@ export function parseQuickActionSelectionSpec(
         if (pickedReplies.length >= 2) {
           return { kind: 'multi_reply', actions: pickedReplies, extraNote };
         }
-        if (pickedPost.length >= 2) {
-          const orderedKinds = normalizePostCompletionActions(pickedPost.map((a) => a.kind));
+        if (pickedPostKinds.length >= 2) {
+          const orderedKinds = normalizePostCompletionActions(pickedPostKinds);
           const orderedQuickActions = orderedKinds
             .map((k) => postByKind.get(k))
             .filter((a): a is SessionQuickAction & { readonly kind: PostCompletionActionKind } => Boolean(a));
@@ -1470,8 +1482,17 @@ export function parseQuickActionSelectionSpec(
         if (pickedReplies.length === 1) {
           return { kind: 'single', action: pickedReplies[0]!, rest: extraNote };
         }
-        if (pickedPost.length === 1) {
-          return { kind: 'single', action: pickedPost[0]!, rest: extraNote };
+        if (pickedPostKinds.length === 1) {
+          const existingQuick = postByKind.get(pickedPostKinds[0]!);
+          if (existingQuick) {
+            return { kind: 'single', action: existingQuick, rest: extraNote };
+          }
+          return {
+            kind: 'multi_post_completion',
+            actions: pickedPostKinds,
+            quickActions: [],
+            extraNote,
+          };
         }
       } else {
         const firstResolved = resolveQuickActionToken(actions, segments[0]!, { allowAliases });
@@ -1491,14 +1512,16 @@ export function parseQuickActionSelectionSpec(
   const firstTok = firstSpace >= 0 ? trimmed.slice(0, firstSpace) : trimmed;
   const firstRest = firstSpace >= 0 ? trimmed.slice(firstSpace).trim() : '';
 
-  if (allowAliases && postActions.length >= 2) {
+  if (allowAliases && hasDonePostSupport) {
     const comboKinds = parsePostCompletionActions(firstTok);
     if (
       comboKinds &&
       comboKinds.length >= 2 &&
-      comboKinds.every((k) => postByKind.has(k))
+      comboKinds.every((k) => postByKind.has(k) || k === 'memory' || k === 'better' || k === 'wrap')
     ) {
-      const orderedQuickActions = comboKinds.map((k) => postByKind.get(k)!);
+      const orderedQuickActions = comboKinds
+        .map((k) => postByKind.get(k))
+        .filter((a): a is SessionQuickAction & { readonly kind: PostCompletionActionKind } => Boolean(a));
       return {
         kind: 'multi_post_completion',
         actions: comboKinds,
@@ -1508,23 +1531,18 @@ export function parseQuickActionSelectionSpec(
     }
   }
 
-  const firstAction = resolveQuickActionToken(actions, firstTok, { allowAliases });
-  if (!firstAction) {
-    return { kind: 'none' };
-  }
-  if (
-    isPostCompletionQuickAction(firstAction) &&
-    SPACE_JOINED_POST_TOKENS[firstTok.toLowerCase()] !== undefined &&
-    firstRest
-  ) {
-    const pickedKinds: PostCompletionActionKind[] = [firstAction.kind];
-    const seenKinds = new Set<PostCompletionActionKind>([firstAction.kind]);
+  const firstPostSpaceKind = hasDonePostSupport
+    ? SPACE_JOINED_POST_TOKENS[firstTok.toLowerCase()]
+    : undefined;
+  if (firstPostSpaceKind && firstRest) {
+    const pickedKinds: PostCompletionActionKind[] = [firstPostSpaceKind];
+    const seenKinds = new Set<PostCompletionActionKind>([firstPostSpaceKind]);
     let cursor = firstRest;
     while (cursor.length > 0) {
       const nextSpace = cursor.search(/\s/u);
       const tok = nextSpace >= 0 ? cursor.slice(0, nextSpace) : cursor;
       const mappedKind = SPACE_JOINED_POST_TOKENS[tok.toLowerCase()];
-      if (!mappedKind || !postByKind.has(mappedKind)) break;
+      if (!mappedKind) break;
       if (!seenKinds.has(mappedKind)) {
         seenKinds.add(mappedKind);
         pickedKinds.push(mappedKind);
@@ -1533,14 +1551,21 @@ export function parseQuickActionSelectionSpec(
     }
     if (pickedKinds.length >= 2) {
       const orderedKinds = normalizePostCompletionActions(pickedKinds);
+      const orderedQuickActions = orderedKinds
+        .map((k) => postByKind.get(k))
+        .filter((a): a is SessionQuickAction & { readonly kind: PostCompletionActionKind } => Boolean(a));
       return {
         kind: 'multi_post_completion',
         actions: orderedKinds,
-        quickActions: orderedKinds.map((k) => postByKind.get(k)!),
+        quickActions: orderedQuickActions,
         extraNote: cursor,
       };
     }
-    return { kind: 'single', action: firstAction, rest: firstRest };
+  }
+
+  const firstAction = resolveQuickActionToken(actions, firstTok, { allowAliases });
+  if (!firstAction) {
+    return { kind: 'none' };
   }
   if (firstAction.kind !== 'reply' || !firstRest) {
     return { kind: 'single', action: firstAction, rest: firstRest };

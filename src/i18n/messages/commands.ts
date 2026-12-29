@@ -8,9 +8,9 @@ export const COMMANDS_EN = {
 
   // Built-in $ slash command descriptions
   'cmd.desc.setting':
-    'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, permissions, output, language & context',
+    'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, permissions, delivery, output, language & context',
   'cmd.help.settingCompatNote':
-    'Settings ($setting / $settings): show · output · lang · permission · context · worktree · main · decision · role · preset · provider · kb · review · wrap (legacy top-level forms like $role / $lang remain callable)',
+    'Settings ($setting / $settings): show · output · lang · permission · delivery · context · worktree · main · decision · role · preset · provider · kb · review · wrap (legacy top-level forms like $role / $lang remain callable)',
   'cmd.desc.main': 'Inspect or configure single-active Main session (think / style / agent)',
   'cmd.desc.switch': 'Switch default WorkSession style: Sage or Orchestrator (Ctrl+K)',
   'cmd.desc.board': 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)',
@@ -32,7 +32,8 @@ export const COMMANDS_EN = {
   'cmd.desc.decision': 'Configure Decision LLM / inherited agent, decision scenarios, audit logs & dry-run tests',
   'cmd.desc.council': 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)',
   'cmd.desc.review': 'Run read-only code review (builtin way2cr or ACP native review)',
-  'cmd.desc.wrap': 'Run optional 2-round post-completion workflows (check / memory / better) or configure done shortcuts',
+  'cmd.desc.wrap':
+    'Run unified 3-in-1 closeout (knowledge + skill + orc GitHub issue), sub-tracks (check/memory/skill/orc/better), or configure wrap/repo/hooks',
   'cmd.desc.kb': 'Manage external/local knowledge bases (LLMWiki, local Markdown, etc.) with domain isolation',
   'cmd.desc.provider': 'Manage LLM providers (models.dev catalog & senv import)',
   'cmd.desc.think': 'Set or cycle reasoning effort',
@@ -104,6 +105,8 @@ export const COMMANDS_EN = {
   'cmd.arg.permGuard': 'Toggle dangerous-action confirmation guard',
   'cmd.arg.permGuardOn': 'Require per-call confirmation for dangerous actions (default)',
   'cmd.arg.permGuardOff': 'Disable dangerous-action guard in auto/ask modes',
+  'cmd.arg.deliveryAutoLocal': 'Auto-complete clean local commit/merge; confirm once before remote push (default)',
+  'cmd.arg.deliveryConfirmAll': 'Confirm before every local commit/merge and remote push',
   'cmd.arg.ctxList': 'Show loaded context files, skills & templates',
   'cmd.arg.ctxOn': 'Auto-inject workspace context files',
   'cmd.arg.ctxOff': 'Disable auto context injection',
@@ -128,9 +131,9 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
 
   // Built-in $ slash command descriptions
   'cmd.desc.setting':
-    '打开设置中心或配置主会话、角色、预设、供应商、决策、知识库、权限、输出、语言与上下文',
+    '打开设置中心或配置主会话、角色、预设、供应商、决策、知识库、权限、交付、输出、语言与上下文',
   'cmd.help.settingCompatNote':
-    '设置项（$setting / $settings）：show · output · lang · permission · context · worktree · main · decision · role · preset · provider · kb · review · wrap（旧顶级命令如 $role / $lang 仍保留兼容可直接输入）',
+    '设置项（$setting / $settings）：show · output · lang · permission · delivery · context · worktree · main · decision · role · preset · provider · kb · review · wrap（旧顶级命令如 $role / $lang 仍保留兼容可直接输入）',
   'cmd.desc.main': '查看或配置单活主会话（思考深度 / 默认会话风格 / 专属代理）',
   'cmd.desc.switch': '切换新工作会话的默认风格：智者（Sage）或编排（Orchestrator）（Ctrl+K）',
   'cmd.desc.board': '打开交互式 Sessions / Tasks & Workers / Archive 三页签看板（Ctrl+B）',
@@ -152,7 +155,8 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.desc.decision': '配置 Decision 决策引擎（专用 Decision LLM / 继承默认代理、场景开关、审计与测试）',
   'cmd.desc.council': '并行询问全部 Council 席位并综合为统一结论（@council）',
   'cmd.desc.review': '运行只读代码审查（内置 way2cr 或 ACP 原生审查）',
-  'cmd.desc.wrap': '执行可选 2 轮收尾工作流（check 收尾核验 / memory 沉淀知识 / better 复盘提效）或配置完成态选项',
+  'cmd.desc.wrap':
+    '执行一键统一收尾（知识总结 + Skill 优化 + orc 优化提 Issue）、分项工作流或配置 issueRepo 与本地 hooks',
   'cmd.desc.kb': '管理外部/本地知识库抽象层（LLMWiki、local-markdown 等）与域隔离配置',
   'cmd.desc.provider': '管理模型供应商（models.dev 目录与 senv 导入）',
   'cmd.desc.think': '设置或切换思考深度（off/minimal/low/medium/high/xhigh/max）',
@@ -224,6 +228,8 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.arg.permGuard': '切换高危操作强制确认护栏',
   'cmd.arg.permGuardOn': '开启高危操作逐次确认护栏（默认）',
   'cmd.arg.permGuardOff': '关闭高危操作确认护栏',
+  'cmd.arg.deliveryAutoLocal': '验收通过后自动完成本地 commit/merge，仅远端推送前确认一次（默认）',
+  'cmd.arg.deliveryConfirmAll': '所有本地 commit/merge 与远端推送均需先确认',
   'cmd.arg.ctxList': '查看已加载的上下文文件、技能与模板',
   'cmd.arg.ctxOn': '开启工作区上下文文件自动注入',
   'cmd.arg.ctxOff': '关闭自动上下文注入',

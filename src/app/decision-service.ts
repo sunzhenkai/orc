@@ -219,8 +219,14 @@ const MUTATION_OR_EXEC_VERB_RE =
 const BUG_OR_FIX_CUE_RE =
   /(?:\bbug\b|\bcrash(?:ed|ing)?\b|\bexception\b|\bregression\b|\bfix\b|\b(?:test|tests|build|ci|lint|script|api|server|check)\s+fail(?:ed|ing|s)?\b|\bfailing\s+(?:test|tests|build|ci|check)\b|\berror\b|报错|失败|异常|崩溃|卡住|故障|修复|修一下|排查.*(?:原因|问题|失败|报错))/iu;
 
+const EXPLICIT_ALIGN_CUE_RE =
+  /(?:先对齐|先梳理|一起讨论|方案设计|架构设计|方案确认|方案取舍|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|探讨.*(?:方案|设计|取舍)|权衡.*(?:方案|设计)|design\s+(?:a|the)\s+(?:new\s+)?(?:system|architecture|workflow|flow|protocol|schema)|architect(?:ure)?\s+(?:design|proposal)|proposal|\brfc\b|trade-?off|brainstorm|confirm(?:ation)?\s+flow)/iu;
+
 const SHAPE_OR_DESIGN_CUE_RE =
-  /(?:先对齐|一起讨论|方案设计|架构设计|方案确认|意图.*确认|(?:缺少|缺乏|补齐|引入|建立|完善).{0,14}(?:流程|机制|确认|方案|能力|功能)|怎么设计|如何设计|设计一下|探讨|梳理.*(?:优化|方案|流程)|帮我规划|我想(?:添加|加|做|实现|改|优化)|想要(?:一个|支持)|(?:新增|增加|添加|支持|实现).{0,16}(?:功能|模块|流程|机制|审批|工作流|系统|平台|能力|对话框|弹窗|面板|架构|存储)|design\s+(?:a|the)|architect|proposal|rfc\b|tradeoff|brainstorm|confirm(?:ation)?\s+flow|\bworkflow\b)/iu;
+  /(?:先对齐|先梳理|一起讨论|方案设计|架构设计|方案确认|方案取舍|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|探讨|梳理.*(?:方案|流程|交互)|(?:缺少|缺乏|补齐|引入|建立).{0,14}(?:确认流程|审批流程|工作流|交互流程|流程|机制)|(?:新增|增加|添加|实现).{0,16}(?:审批(?:工作流|流程|功能)?|工作流|确认流程|权限管理|交互流程|系统|平台|架构)|design\s+(?:a|the)\s+(?:new\s+)?(?:system|architecture|workflow|flow|protocol|schema)|architect(?:ure)?\s+(?:design|proposal)|proposal|\brfc\b|trade-?off|brainstorm|confirm(?:ation)?\s+flow)/iu;
+
+const CONCRETE_SCOPED_EDIT_CUE_RE =
+  /(?:(?:^|[\s`'"])(?:src|tests|packages|apps|scripts|docs)\/[\w./-]+|\b[\w-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|json|ya?ml|md|sql|sh)\b|\b[a-z_][a-zA-Z0-9_]*\(\)|(?:^|\s)--[a-z][a-z0-9-]*\b|(?:^|\n)\s*1[.、)]\s*.+(?:\n|\s+；?\s*)2[.、)])/iu;
 
 const PURE_RESEARCH_AUDIT_CUE_RE =
   /(?:^|\s)(?:audit|search|inspect|explain|analyze|explore|survey|compare|research|盘点|梳理|调研|搜索|查证|分析|对比|摸底|定位)(?:$|\s|一下|下|所有|全量|代码|仓库|文件)/iu;
@@ -241,7 +247,13 @@ const FOLLOWUP_MUTATION_AFTER_READONLY_RE =
   /(?:然后|接着|之后|再|并)(?:去|直接)?(?:修改|重构|修复|实现|改写|删除|提交)/iu;
 
 const EXPLICIT_SHAPE_FASTPATH_RE =
-  /(?:先对齐|一起讨论|方案设计|架构设计|方案确认|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|我想(?:添加|加|做|实现|改|优化)|(?:新增|增加|添加|支持|实现).{0,16}(?:功能|模块|流程|机制|审批|工作流|系统|平台|能力|对话框|弹窗|面板|架构|存储)|(?:缺少|缺乏|补齐|引入|建立|完善).{0,14}(?:流程|机制|确认|能力|功能)|design\s+(?:a|the)|architect|proposal|rfc\b|confirm(?:ation)?\s+flow)/iu;
+  /(?:先对齐|先梳理|一起讨论|方案设计|架构设计|方案确认|方案取舍|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|(?:缺少|缺乏|补齐|引入|建立).{0,14}(?:确认流程|审批流程|工作流|交互流程|流程|机制)|(?:新增|增加|添加|实现).{0,16}(?:审批(?:工作流|流程|功能)?|工作流|确认流程|权限管理|交互流程|系统|平台|架构)|design\s+(?:a|the)\s+(?:new\s+)?(?:system|architecture|workflow|flow|protocol|schema)|architect(?:ure)?\s+(?:design|proposal)|proposal|\brfc\b|trade-?off|brainstorm|confirm(?:ation)?\s+flow)/iu;
+
+function shouldFastPathShape(text: string): boolean {
+  if (EXPLICIT_ALIGN_CUE_RE.test(text)) return true;
+  if (CONCRETE_SCOPED_EDIT_CUE_RE.test(text)) return false;
+  return EXPLICIT_SHAPE_FASTPATH_RE.test(text);
+}
 
 const SESSION_FOLLOWUP_CUE_RE =
   /(?:刚才|刚刚|上一个|那个会话|那个任务|继续刚才|顺便把|接着做|补上测试|follow\s*up|continue\s+that|that\s+session|that\s+task)/iu;
@@ -1669,13 +1681,14 @@ export class DecisionService {
           '路由与复杂度原则：',
           '1. direct：概念问答、短咨询、查看当前状态/git status/单文件速查、或在没有明确代码任务时拿不准的情况（宁保守不误派）。',
           '2. dispatch_new：明确需要写/改代码、修 bug、跑测试/构建、重构、多文件深调研、或新功能/流程设计的任务：',
-          '   - simple（简单，WorkSession 内直接完成）：ship（范围与实现方式均明确的轻量小改，requireWorktree=true）或 research（单主题只读调研，requireWorktree=false）',
-          '   - medium（中等，按预设步骤推进，步骤内按需拆 Task）：fix（复现→定位→修复→回归，requireWorktree=true）或 shape（首轮对齐→细化步骤→实施→严格验收，requireWorktree=true）；拿不准选 ship 还是 shape 时，对新功能/流程类需求优先选 shape（complexity=medium）',
+          '   - simple（简单，WorkSession 内直接完成）：ship（范围、目标或改动清单明确的轻量小改/单点优化，如已给出具体文件、函数、参数或步骤清单，直接选 ship，避免无谓的首轮对齐确认，requireWorktree=true）或 research（单主题只读调研，requireWorktree=false）',
+          '   - medium（中等，按预设步骤推进，步骤内按需拆 Task）：fix（复现→定位→修复→回归，requireWorktree=true）或 shape（首轮对齐→细化步骤→实施→严格验收，requireWorktree=true）；仅当存在明显方案取舍、开放式流程/交互/架构设计、范围模糊或用户显式要求先对齐时选 shape（complexity=medium），普通明确小改或明确清单不要选 shape',
           '   - complex（复杂，按预设步骤+4段方案审批+拆 DAG 波次监督 Task）：epic（大型跨模块重构、多子系统架构改造、需正式方案审批与并行子任务编排，requireWorktree=true）',
           '3. dispatch_existing：用户明确点名或明显承接某个活跃/待确认的 WorkSession（targetSessionCode 必须严格匹配输入列表中的 code）。',
           '参考边界示例：',
           '- "解释一下 WAL 模式" -> {"action":"direct","requireWorktree":false,"confidence":"high","rationale":"纯概念问答"}',
-          '- "把保存按钮文案改为提交并补测" -> {"action":"dispatch_new","preset":"ship","requireWorktree":true,"suggestedTitle":"调整保存按钮文案并补测","confidence":"high","rationale":"范围和改法完全明确的轻量小改"}',
+          '- "把保存按钮文案改为提交并补测" -> {"action":"dispatch_new","preset":"ship","complexity":"simple","requireWorktree":true,"suggestedTitle":"调整保存按钮文案并补测","confidence":"high","rationale":"范围和改法完全明确的轻量小改"}',
+          '- "我想在 src/domain/types.ts 给 UiPreferences 新增 deliveryMode 字段并设默认值" -> {"action":"dispatch_new","preset":"ship","complexity":"simple","requireWorktree":true,"suggestedTitle":"新增 deliveryMode 配置字段","confidence":"high","rationale":"已给出具体文件与字段的明确改动，直接实施无需先对齐"}',
           '- "修复 login.ts 里的空指针并补单测" -> {"action":"dispatch_new","preset":"fix","requireWorktree":true,"suggestedTitle":"修复 login.ts 空指针并补单测","confidence":"high","rationale":"明确缺陷修复与测试"}',
           '- "我想加一个决策模块，先梳理下需要做决策的地方" -> {"action":"dispatch_new","preset":"shape","requireWorktree":true,"suggestedTitle":"设计与梳理决策模块","confidence":"high","rationale":"开放性需求需先对齐方案"}',
           '- "使用中发现缺少意图、方案确认流程，怎么补齐？" -> {"action":"dispatch_new","preset":"shape","requireWorktree":true,"suggestedTitle":"补齐意图与方案确认流程","confidence":"high","rationale":"流程与交互设计有多种取舍，优先先对齐"}',
@@ -1941,13 +1954,13 @@ export class DecisionService {
       });
     }
 
-    if (EXPLICIT_SHAPE_FASTPATH_RE.test(trimmed)) {
+    if (shouldFastPathShape(trimmed)) {
       return buildFastResult({
         preset: 'shape',
         complexity: 'medium',
         requireWorktree: true,
         confidence: 'high',
-        rationale: '识别为新功能/方案设计，自动启用 $shape（首轮只读对齐→细化→实施→严格验收）',
+        rationale: '识别为需先对齐的方案/流程设计，自动启用 $shape（首轮只读对齐→细化→实施→严格验收）',
         signals: ['shape_or_design_cue'],
       });
     }
@@ -1993,7 +2006,7 @@ export class DecisionService {
           '只输出一个 JSON 对象：',
           '{"preset":"ship"|"fix"|"shape"|"epic"|"research"|null,"complexity":"simple"|"medium"|"complex"|null,"requireWorktree":true|false,"confidence":"high"|"medium"|"low","rationale":"不超过60字依据","signals":["信号"]}',
           '原则：',
-          '- 明确小范围改动：ship (simple, requireWorktree=true)；Bug/排障：fix (medium, requireWorktree=true)；新功能/流程/有歧义：shape (medium, requireWorktree=true)；大型跨模块重构/多子系统改造：epic (complex, requireWorktree=true)；纯只读深调研：research (simple, requireWorktree=false)；拿不准时 preset 置 null。',
+          '- 明确小范围改动/明确清单（给出具体文件、函数、参数或单点优化）：ship (simple, requireWorktree=true)；Bug/排障：fix (medium, requireWorktree=true)；仅当存在明显方案取舍、开放式流程/架构设计或显式要求先对齐时选 shape (medium, requireWorktree=true)；大型跨模块重构/多子系统改造：epic (complex, requireWorktree=true)；纯只读深调研：research (simple, requireWorktree=false)；拿不准时 preset 置 null。',
         ].join('\n');
       },
       userPrompt(inp) {
@@ -2071,7 +2084,7 @@ export class DecisionService {
         if (inp.reason === 'workspace_write_attempt') {
           const preset: WorkSessionPreset = BUG_OR_FIX_CUE_RE.test(inp.originalInput)
             ? 'fix'
-            : SHAPE_OR_DESIGN_CUE_RE.test(inp.originalInput)
+            : shouldFastPathShape(inp.originalInput)
               ? 'shape'
               : 'ship';
           return {
@@ -2219,7 +2232,10 @@ export class DecisionService {
       scenario: 'danger_guard',
       fastPath: (inp) => {
         // 1. Deterministic danger rules are NEVER bypassed or downgraded by LLM
-        const deterministic = assessDangerousAction(inp.request);
+        const deterministic = assessDangerousAction(
+          inp.request,
+          ctx.cwd ? { cwd: ctx.cwd } : undefined,
+        );
         if (deterministic) {
           return {
             result: {

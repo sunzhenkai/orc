@@ -9,10 +9,12 @@ import {
   type PermissionRequest,
 } from 'harnix';
 import {
+  assessAllDangerousActions,
   assessDangerousAction,
   formatDangerousInferredKind,
   isDangerousInferredKind,
   type DangerousActionAssessment,
+  type TurnDangerGrantMatcherId,
 } from './dangerous-actions.js';
 import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from './internal-mcp.js';
 import {
@@ -26,7 +28,744 @@ import {
   isStrictReadOnlyShellCommand,
   type ReadOnlyShellOptions,
 } from './readonly-shell.js';
-import type { PermissionMode, PluginToolTier } from './types.js';
+import type { PermissionMode, PluginToolTier, WorkSessionStatus } from './types.js';
+
+export const TURN_DANGER_GRANT_MATCHERS = [
+  'git_push',
+  'grepom_push',
+  'orc_github_issue_create',
+] as const;
+export type TurnDangerGrantMatcher = TurnDangerGrantMatcherId;
+
+export const DEFAULT_TURN_DANGER_GRANT_MAX_USES = 6;
+export const DEFAULT_TURN_DANGER_GRANT_TTL_MS = 15 * 60 * 1000;
+const MAX_TURN_DANGER_GRANT_USES = 32;
+const MAX_TURN_DANGER_GRANT_TTL_MS = 60 * 60 * 1000;
+
+export interface TurnDangerGrantSpec {
+  readonly category: 'remote_publish';
+  readonly allowedMatchers: readonly TurnDangerGrantMatcher[];
+  readonly maxUses?: number;
+  readonly ttlMs?: number;
+  readonly reason?: string;
+}
+
+export interface TurnDangerGrant {
+  readonly workSessionId: string;
+  readonly category: 'remote_publish';
+  readonly allowedMatchers: readonly TurnDangerGrantMatcher[];
+  readonly maxUses: number;
+  readonly usedCount: number;
+  readonly expiresAt: number;
+  readonly reason?: string;
+}
+
+export interface InferTurnDangerGrantInput {
+  readonly selectedActionLabel?: string;
+  readonly selectedActionPrompt?: string;
+  readonly userMessage: string;
+  readonly sessionStatus?: WorkSessionStatus;
+}
+
+const NON_EXECUTE_TOOL_KINDS_FOR_GRANT = new Set(['edit', 'read', 'search', 'fetch', 'think']);
+const FORBIDDEN_GRANT_WRAPPER_RE =
+  /(?:\b(?:bash|sh|zsh|dash)\b[^\n]*\s-c\b|\beval\b|\b(?:python3?|node|tsx|ts-node|ruby|perl|php)\b[^\n]*(?:\s-[ce]\b|\s--eval\b)|\bsudo\b|\bxargs\b)/iu;
+
+const SAFE_COMPANION_GIT_SUBCOMMANDS = new Set([
+  'status',
+  'add',
+  'commit',
+  'merge',
+  'fetch',
+  'pull',
+  'rev-parse',
+  'log',
+  'diff',
+  'show',
+  'symbolic-ref',
+]);
+
+const SAFE_GIT_PUSH_LONG_FLAGS = new Set([
+  '--set-upstream',
+  '--tags',
+  '--follow-tags',
+  '--verbose',
+  '--quiet',
+  '--progress',
+  '--porcelain',
+  '--atomic',
+  '--dry-run',
+  '--thin',
+  '--no-thin',
+  '--ipv4',
+  '--ipv6',
+]);
+const SAFE_GIT_PUSH_SHORT_FLAGS_RE = /^-[uvqn46]+$/u;
+const SAFE_NAMED_GIT_REMOTE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+const FORBIDDEN_GIT_PUSH_LONG_PREFIX_RE =
+  /^--(?:forc|del|mir|pru|rec|exec|repo|all|no-verify)/iu;
+const SAFE_GREPOM_PUSH_VALUE_FLAGS = new Set([
+  '-g',
+  '--group',
+  '-r',
+  '--repo',
+  '-j',
+  '--jobs',
+  '--concurrency',
+  '--timeout',
+]);
+const SAFE_GREPOM_PUSH_BOOL_FLAGS = new Set([
+  '-v',
+  '--verbose',
+  '-q',
+  '--quiet',
+  '-n',
+  '--dry-run',
+]);
+const FORBIDDEN_GREPOM_PUSH_FLAG_RE =
+  /^(?:--(?:forc|del|mir|pru|exec|config|all)|-[a-zA-Z]*[fd][a-zA-Z]*)/iu;
+
+function splitAndSegmentsRespectingQuotes(commandText: string): string[] | undefined {
+  const trimmed = commandText.trim();
+  if (!trimmed || /[\x00-\x08\x0a-\x1f\x7f]/u.test(trimmed)) return undefined;
+
+  const segments: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      current += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '$' || ch === '`') return undefined;
+      if (ch === '\\') {
+        if (i + 1 >= trimmed.length) return undefined;
+        current += ch + trimmed[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      current += ch;
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '$' || ch === '`' || ch === ';' || ch === '|' || ch === '(' || ch === ')') {
+      return undefined;
+    }
+    if (ch === '&') {
+      if (trimmed[i + 1] === '&') {
+        const seg = current.trim();
+        if (!seg) return undefined;
+        segments.push(seg);
+        current = '';
+        i += 1;
+        continue;
+      }
+      return undefined;
+    }
+    if (ch === '<') return undefined;
+    if (ch === '>') {
+      // Tolerate only harmless stderr redirections (`2>&1` / `2>/dev/null`)
+      const prevIsFd2 =
+        current.endsWith('2') &&
+        (current.length === 1 || /\s/u.test(current[current.length - 2]!));
+      if (prevIsFd2) {
+        const rest = trimmed.slice(i - 1);
+        const match2To1 = /^2>&1(?=$|\s|&&)/u.exec(rest);
+        if (match2To1) {
+          current = current.slice(0, -1);
+          i += match2To1[0].length - 2;
+          continue;
+        }
+        const match2ToNull = /^2>\s*\/dev\/null(?=$|\s|&&)/u.exec(rest);
+        if (match2ToNull) {
+          current = current.slice(0, -1);
+          i += match2ToNull[0].length - 2;
+          continue;
+        }
+      }
+      return undefined;
+    }
+    current += ch;
+  }
+
+  if (inSingle || inDouble) return undefined;
+  const tail = current.trim();
+  if (!tail) return undefined;
+  segments.push(tail);
+  return segments;
+}
+
+function tokenizeSegmentSimple(segment: string): string[] | undefined {
+  const tokens: string[] = [];
+  let current = '';
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  const flush = (): void => {
+    if (hasToken) {
+      tokens.push(current);
+      current = '';
+      hasToken = false;
+    }
+  };
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else current += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < segment.length) {
+        current += segment[i + 1]!;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      flush();
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (inSingle || inDouble) return undefined;
+  flush();
+  return tokens.length > 0 ? tokens : undefined;
+}
+
+function extractGitSubcommand(tokens: readonly string[]): {
+  readonly subcommand?: string;
+  readonly subArgs: readonly string[];
+} {
+  let i = 1;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    // Strictly reject `-c` and `--config-env` (can inject arbitrary hooks / sshCommand / credential helpers)
+    if (
+      tok === '-c' ||
+      tok.startsWith('-c') ||
+      tok === '--config-env' ||
+      tok.startsWith('--config-env=')
+    ) {
+      return { subArgs: [] };
+    }
+    if (
+      tok === '-C' ||
+      tok === '--git-dir' ||
+      tok === '--work-tree' ||
+      tok === '--namespace'
+    ) {
+      i += 2;
+      continue;
+    }
+    if (
+      tok.startsWith('-C') ||
+      tok.startsWith('--git-dir=') ||
+      tok.startsWith('--work-tree=') ||
+      tok.startsWith('--namespace=') ||
+      tok === '--no-pager' ||
+      tok === '--bare'
+    ) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-')) {
+      return { subArgs: [] };
+    }
+    return { subcommand: tok, subArgs: tokens.slice(i + 1) };
+  }
+  return { subArgs: [] };
+}
+
+function isSafeNonDestructiveGitPushArgs(subArgs: readonly string[]): boolean {
+  let endOfOptions = false;
+  const positionals: string[] = [];
+
+  for (const arg of subArgs) {
+    if (!endOfOptions && arg === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (!endOfOptions && arg.startsWith('-')) {
+      if (FORBIDDEN_GIT_PUSH_LONG_PREFIX_RE.test(arg)) return false;
+      if (SAFE_GIT_PUSH_LONG_FLAGS.has(arg)) continue;
+      if (SAFE_GIT_PUSH_SHORT_FLAGS_RE.test(arg)) continue;
+      return false;
+    }
+    positionals.push(arg);
+  }
+
+  if (positionals.length > 0) {
+    const repoArg = positionals[0]!;
+    if (
+      repoArg.includes('://') ||
+      repoArg.includes('@') ||
+      repoArg.includes('/') ||
+      repoArg.includes('\\') ||
+      repoArg.includes(':') ||
+      /^file:/iu.test(repoArg) ||
+      !SAFE_NAMED_GIT_REMOTE_RE.test(repoArg)
+    ) {
+      return false;
+    }
+  }
+
+  for (let i = 1; i < positionals.length; i += 1) {
+    const refspec = positionals[i]!;
+    if (
+      !refspec ||
+      refspec.startsWith(':') ||
+      refspec.startsWith('+') ||
+      refspec.includes('://') ||
+      refspec.includes('\\') ||
+      /^file:/iu.test(refspec)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function isSafeNonDestructiveGrepomPushArgs(tokens: readonly string[]): boolean {
+  let sawPush = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (FORBIDDEN_GREPOM_PUSH_FLAG_RE.test(tok)) return false;
+    if (!sawPush && tok === 'push') {
+      sawPush = true;
+      continue;
+    }
+    if (tok.startsWith('-')) {
+      if (SAFE_GREPOM_PUSH_BOOL_FLAGS.has(tok)) continue;
+      if (SAFE_GREPOM_PUSH_VALUE_FLAGS.has(tok)) {
+        if (i + 1 >= tokens.length) return false;
+        const val = tokens[i + 1]!;
+        if (!val || val.startsWith('-') || val.includes('://') || val.includes('@') || /^file:/iu.test(val)) {
+          return false;
+        }
+        i += 1;
+        continue;
+      }
+      const eqIdx = tok.indexOf('=');
+      if (eqIdx > 0) {
+        const flagName = tok.slice(0, eqIdx);
+        const flagVal = tok.slice(eqIdx + 1);
+        if (
+          SAFE_GREPOM_PUSH_VALUE_FLAGS.has(flagName) &&
+          flagVal.length > 0 &&
+          !flagVal.includes('://') &&
+          !flagVal.includes('@') &&
+          !/^file:/iu.test(flagVal)
+        ) {
+          continue;
+        }
+      }
+      return false;
+    }
+    if (
+      tok.startsWith(':') ||
+      tok.startsWith('+') ||
+      tok.includes('://') ||
+      tok.includes('@') ||
+      tok.includes('\\') ||
+      /^file:/iu.test(tok)
+    ) {
+      return false;
+    }
+  }
+  return sawPush;
+}
+
+function matchesTurnDangerGrantCommand(
+  request: Pick<PermissionRequest, 'toolName' | 'toolKind' | 'title' | 'input'>,
+  assessment: DangerousActionAssessment,
+  allowedMatchers: readonly TurnDangerGrantMatcher[],
+  cwd?: string,
+): boolean {
+  if (assessment.category !== 'remote_publish' || allowedMatchers.length === 0) {
+    return false;
+  }
+
+  // Every deterministic dangerous rule hit across the entire request MUST belong exclusively
+  // to the grant's allowed matchers (`git_push`, `grepom_push`, or isolated `orc_github_issue_create`).
+  const allHits = assessAllDangerousActions(request, cwd ? { cwd } : undefined);
+  if (allHits.length === 0) return false;
+  for (const hit of allHits) {
+    if (
+      hit.category !== 'remote_publish' ||
+      !hit.matcherId ||
+      !allowedMatchers.includes(hit.matcherId)
+    ) {
+      return false;
+    }
+  }
+
+  // Isolated internal MCP tool grant: `orc_github_issue_create` NEVER matches shell push commands
+  // and `git_push`/`grepom_push` NEVER matches `orc_github_issue_create`.
+  if (allHits.every((hit) => hit.matcherId === 'orc_github_issue_create')) {
+    return allowedMatchers.includes('orc_github_issue_create');
+  }
+
+  const kind = inferToolKind(request.toolName, request.toolKind);
+  if (NON_EXECUTE_TOOL_KINDS_FOR_GRANT.has(kind)) {
+    return false;
+  }
+
+  // Strictly extract shell command from executable input fields ONLY (NEVER fall back to display title).
+  const commandText = extractShellCommandFromRequest(request, true);
+  if (!commandText) return false;
+  if (FORBIDDEN_GRANT_WRAPPER_RE.test(commandText)) return false;
+
+  const segments = splitAndSegmentsRespectingQuotes(commandText);
+  if (!segments || segments.length === 0) return false;
+
+  let hasAuthorizedPushSegment = false;
+  for (const seg of segments) {
+    const tokens = tokenizeSegmentSimple(seg);
+    if (!tokens || tokens.length === 0) return false;
+    const head = tokens[0]!;
+
+    if (head === 'git' || head === '/usr/bin/git' || head === '/bin/git') {
+      const { subcommand, subArgs } = extractGitSubcommand(tokens);
+      if (!subcommand) return false;
+      if (subcommand === 'push') {
+        if (!allowedMatchers.includes('git_push')) return false;
+        if (!isSafeNonDestructiveGitPushArgs(subArgs)) return false;
+        hasAuthorizedPushSegment = true;
+        continue;
+      }
+      if (SAFE_COMPANION_GIT_SUBCOMMANDS.has(subcommand)) {
+        continue;
+      }
+      if (subcommand === 'checkout' || subcommand === 'switch') {
+        const hasDangerousFlag = subArgs.some(
+          (a) =>
+            a === '--' ||
+            a === '--force' ||
+            a.startsWith('--force=') ||
+            a === '--discard-changes' ||
+            a === '-f' ||
+            a === '-B' ||
+            (/^-[a-zA-Z]+$/u.test(a) && (a.includes('f') || a.includes('B'))),
+        );
+        if (!hasDangerousFlag) {
+          continue;
+        }
+        return false;
+      }
+      if (
+        subcommand === 'branch' &&
+        !subArgs.some((a) => /^-[a-zA-Z]*[Df][a-zA-Z]*$/u.test(a) || a === '--force')
+      ) {
+        continue;
+      }
+      if (
+        subcommand === 'worktree' &&
+        !subArgs.some((a) => /^-[a-zA-Z]*f[a-zA-Z]*$/u.test(a) || a === '--force')
+      ) {
+        continue;
+      }
+      return false;
+    }
+
+    if (head === 'grepom') {
+      const sub = tokens.slice(1).find((tok) => !tok.startsWith('-'));
+      if (sub === 'push') {
+        if (!allowedMatchers.includes('grepom_push')) return false;
+        if (!isSafeNonDestructiveGrepomPushArgs(tokens)) return false;
+        hasAuthorizedPushSegment = true;
+        continue;
+      }
+      if (sub === 'scan' || sub === 'status') {
+        continue;
+      }
+      return false;
+    }
+
+    if (head === 'cd' || head === 'pwd') {
+      continue;
+    }
+
+    return false;
+  }
+
+  return hasAuthorizedPushSegment;
+}
+
+interface MutableTurnDangerGrant {
+  readonly workSessionId: string;
+  readonly category: 'remote_publish';
+  readonly allowedMatchers: readonly TurnDangerGrantMatcher[];
+  readonly maxUses: number;
+  usedCount: number;
+  readonly expiresAt: number;
+  readonly reason?: string;
+}
+
+/**
+ * In-memory, turn-scoped temporary grant store bound to a `workSessionId`.
+ *
+ * Security invariants:
+ * - Lives strictly in memory and is NEVER persisted into `SessionApprovalStore` or SQLite.
+ * - Strictly restricted to `category: 'remote_publish'` and `allowedMatchers` in `['git_push', 'grepom_push']`.
+ * - Bounded by both `maxUses` (default 6 for multi-repo delivery) and `ttlMs` (default 15 minutes).
+ * - Immediately revoked when exhausted or when `clearWorkSessionGrants(workSessionId)` runs in turn `finally`.
+ * - NEVER grants `git_destructive`, `fs_destructive`, `data_destructive`, `infra_change`,
+ *   `privilege_escalation`, force-push/ref-delete, or `npm publish` / `docker push` / `gh release`.
+ */
+export class TurnDangerGrantStore {
+  private readonly grantsByWorkSession = new Map<string, MutableTurnDangerGrant[]>();
+
+  private pruneExpired(workSessionId: string, now: number): MutableTurnDangerGrant[] {
+    const existing = this.grantsByWorkSession.get(workSessionId);
+    if (!existing || existing.length === 0) return [];
+    const active = existing.filter((g) => g.usedCount < g.maxUses && now < g.expiresAt);
+    if (active.length === 0) {
+      this.grantsByWorkSession.delete(workSessionId);
+    } else if (active.length !== existing.length) {
+      this.grantsByWorkSession.set(workSessionId, active);
+    }
+    return active;
+  }
+
+  grantForTurn(
+    workSessionId: string,
+    specs: TurnDangerGrantSpec | readonly TurnDangerGrantSpec[],
+    now = Date.now(),
+  ): readonly TurnDangerGrant[] {
+    const trimmedId = workSessionId.trim();
+    if (!trimmedId) return [];
+    const specList: readonly TurnDangerGrantSpec[] = Array.isArray(specs)
+      ? specs
+      : [specs as TurnDangerGrantSpec];
+    const normalized: MutableTurnDangerGrant[] = [];
+
+    for (const spec of specList) {
+      if (!spec || spec.category !== 'remote_publish' || !Array.isArray(spec.allowedMatchers)) {
+        continue;
+      }
+      const matchers: TurnDangerGrantMatcher[] = [
+        ...new Set(
+          spec.allowedMatchers.filter((m: unknown): m is TurnDangerGrantMatcher =>
+            typeof m === 'string' &&
+            (TURN_DANGER_GRANT_MATCHERS as readonly string[]).includes(m),
+          ),
+        ),
+      ];
+      if (matchers.length === 0) continue;
+      const rawMaxUses =
+        typeof spec.maxUses === 'number' && Number.isFinite(spec.maxUses)
+          ? Math.floor(spec.maxUses)
+          : DEFAULT_TURN_DANGER_GRANT_MAX_USES;
+      const maxUses = Math.max(1, Math.min(MAX_TURN_DANGER_GRANT_USES, rawMaxUses));
+      const rawTtlMs =
+        typeof spec.ttlMs === 'number' && Number.isFinite(spec.ttlMs)
+          ? Math.floor(spec.ttlMs)
+          : DEFAULT_TURN_DANGER_GRANT_TTL_MS;
+      const ttlMs = Math.max(1_000, Math.min(MAX_TURN_DANGER_GRANT_TTL_MS, rawTtlMs));
+      normalized.push({
+        workSessionId: trimmedId,
+        category: 'remote_publish',
+        allowedMatchers: matchers,
+        maxUses,
+        usedCount: 0,
+        expiresAt: now + ttlMs,
+        ...(spec.reason?.trim() ? { reason: spec.reason.trim() } : {}),
+      });
+    }
+
+    if (normalized.length === 0) {
+      this.grantsByWorkSession.delete(trimmedId);
+      return [];
+    }
+
+    this.grantsByWorkSession.set(trimmedId, normalized);
+    return normalized.map((g) => ({ ...g }));
+  }
+
+  consumeMatchingGrant(input: {
+    readonly workSessionId?: string;
+    readonly request: Pick<PermissionRequest, 'toolName' | 'toolKind' | 'title' | 'input'>;
+    readonly assessment: DangerousActionAssessment;
+    readonly cwd?: string;
+    readonly now?: number;
+  }): TurnDangerGrant | undefined {
+    const trimmedId = input.workSessionId?.trim();
+    if (!trimmedId) return undefined;
+    if (input.assessment.category !== 'remote_publish') return undefined;
+
+    const now = input.now ?? Date.now();
+    const active = this.pruneExpired(trimmedId, now);
+    if (active.length === 0) return undefined;
+
+    for (let i = 0; i < active.length; i += 1) {
+      const grant = active[i]!;
+      if (
+        !matchesTurnDangerGrantCommand(
+          input.request,
+          input.assessment,
+          grant.allowedMatchers,
+          input.cwd,
+        )
+      ) {
+        continue;
+      }
+      grant.usedCount += 1;
+      const snapshot: TurnDangerGrant = { ...grant };
+      if (grant.usedCount >= grant.maxUses) {
+        active.splice(i, 1);
+        if (active.length === 0) {
+          this.grantsByWorkSession.delete(trimmedId);
+        }
+      }
+      return snapshot;
+    }
+
+    return undefined;
+  }
+
+  getActiveGrants(workSessionId: string, now = Date.now()): readonly TurnDangerGrant[] {
+    const trimmedId = workSessionId.trim();
+    if (!trimmedId) return [];
+    return this.pruneExpired(trimmedId, now).map((g) => ({ ...g }));
+  }
+
+  clearWorkSessionGrants(workSessionId?: string): void {
+    if (!workSessionId) {
+      this.grantsByWorkSession.clear();
+      return;
+    }
+    this.grantsByWorkSession.delete(workSessionId.trim());
+  }
+}
+
+const TURN_PUSH_EN_NEGATION_RE =
+  /\b(?:(?:without|no|never|not|avoid|cancel|forbid|defer|skip|hold\s+off(?:\s+on)?|manual(?:ly)?|don'?t|do\s+not)\s+(?:run(?:ning)?\s+)?(?:git\s+|grepom\s+|remote\s+)?push(?:ing)?|push(?:ing)?\s+manually|local[\s-]+only|commit[\s-]+only|only\s+commit)\b/iu;
+
+const TURN_PUSH_ZH_NEGATION_RE =
+  /(?:(?:禁止|严禁|切勿|拒绝|取消|推迟|暂缓|手动|自行|(?:暂)?不(?:要|用|必|需)?|别|勿|无需|免)[^，,。；;！？!?\n]{0,8}(?:推送|推远端|推到远端|推上去|推(?=$|[，,。；;！？!?\s、])|\b(?:git\s+|grepom\s+)?push\b)|(?:仅|只)[^，,。；;！？!?\n]{0,6}(?:本地|提交|合入|合并))/iu;
+
+const TURN_PUSH_POSITIVE_RE =
+  /(?:\b(?:git\s+push|grepom\s+push|push)\b|推送|推到远端|推远端|推上去|提交并推|合入并推)/iu;
+
+const TURN_ISSUE_NEGATION_RE =
+  /(?:仅沉淀知识|只沉淀知识|仅知识|只知识|仅记录本地|只记录本地|只记本地|仅记本地|仅本地|只本地|(?:禁止|严禁|切勿|拒绝|取消|推迟|暂缓|跳过|(?:暂)?不(?:要|用|必|需)?|别|勿)[^，,。；;！？!?\n]{0,8}(?:提(?:交)?|创建|发|上报|开)?\s*(?:github\s*|orc\s*)?issue|\b(?:skip|no|never|without|avoid|cancel|forbid|don'?t|do\s+not)\s+(?:(?:filing|creating|submitting|opening)\s+)?(?:github\s+|orc\s+)?issues?\b|\b(?:only\s+memory|memory[\s-]+only|local[\s-]+only)\b)/iu;
+
+const TURN_ISSUE_POSITIVE_RE =
+  /(?:(?:提交|创建|提|发|上报|开)\s*(?:github\s*|orc\s*)?issue|\b(?:submit|create|file|open)\s+(?:a\s+|the\s+)?(?:github\s+|orc\s+)?issues?\b|\borc_github_issue\b|(?:执行|落实|应用|提交|确认|批准)(?:全部|所有|上述|以上)?(?:确认项|三合一|三轨|统一收尾)|(?:execute|apply|submit|confirm)\s+(?:all\s+)?(?:confirmed|approved)\s+(?:items|wrap))/iu;
+
+const TURN_NON_GIT_PUBLISH_RE =
+  /\b(?:docker\s+push|npm\s+publish|pnpm\s+publish|yarn\s+publish|cargo\s+publish|twine\s+upload|gh\s+release)\b/iu;
+
+const TURN_NON_CONFIRM_QUESTION_RE =
+  /(?:^(?:为什么|为啥|什么是|啥是|如何|怎么|解释|分析|排查|检查|查看|帮我(?:看|查|分析|解释|重构|实现|修改|新增|优化)|why\b|what\b|how\b|explain\b|analyze\b)|[?？]\s*$)/iu;
+
+/**
+ * Pure helper that infers temporary single-turn `remote_publish` grants:
+ * - `['git_push', 'grepom_push']` ONLY when the user explicitly confirmed a delivery action/reply
+ *   requesting push with NO push-rejection phrases.
+ * - Isolated `['orc_github_issue_create']` ONLY when the user explicitly approved filing GitHub
+ *   Issue(s) / unified wrap-up confirmed items with NO issue-rejection / memory-only phrases.
+ * The two matcher groups are completely isolated and never cross-authorize each other.
+ */
+export function inferTurnDangerGrantsFromUserConfirmation(
+  input: InferTurnDangerGrantInput,
+): TurnDangerGrantSpec[] {
+  const label = input.selectedActionLabel?.trim() ?? '';
+  const prompt = input.selectedActionPrompt?.trim() ?? '';
+  const userMessage = input.userMessage.trim();
+  const hasExplicitSelection = Boolean(label || prompt);
+
+  const allTexts = [label, prompt, userMessage].filter(Boolean);
+  if (allTexts.length === 0) return [];
+
+  if (!hasExplicitSelection) {
+    if (input.sessionStatus !== undefined && input.sessionStatus !== 'waiting') {
+      return [];
+    }
+    if (TURN_NON_CONFIRM_QUESTION_RE.test(userMessage)) {
+      return [];
+    }
+  }
+
+  const combined = hasExplicitSelection ? `${label}\n${prompt}\n${userMessage}` : userMessage;
+  const specs: TurnDangerGrantSpec[] = [];
+
+  // 1. Git / grepom push grant (strictly blocked on any EN/ZH negation or non-git publish)
+  const hasPushNegation = allTexts.some(
+    (txt) => TURN_PUSH_EN_NEGATION_RE.test(txt) || TURN_PUSH_ZH_NEGATION_RE.test(txt),
+  );
+  if (!hasPushNegation) {
+    const withoutDockerPush = combined.replace(/\bdocker\s+push\b/giu, ' ');
+    const hasNonGitPublishOnly =
+      TURN_NON_GIT_PUBLISH_RE.test(combined) &&
+      !/\b(?:git\s+push|grepom\s+push)\b|推送|推到远端|推远端/iu.test(withoutDockerPush);
+    if (TURN_PUSH_POSITIVE_RE.test(withoutDockerPush) && !hasNonGitPublishOnly) {
+      specs.push({
+        category: 'remote_publish',
+        allowedMatchers: ['git_push', 'grepom_push'],
+        maxUses: DEFAULT_TURN_DANGER_GRANT_MAX_USES,
+        ttlMs: DEFAULT_TURN_DANGER_GRANT_TTL_MS,
+        reason: hasExplicitSelection
+          ? `user_confirmed_action:${label || 'delivery_push'}`
+          : 'user_confirmed_delivery_push',
+      });
+    }
+  }
+
+  // 2. Isolated orc_github_issue(action="create") grant for Round 2 confirmation
+  const hasIssueNegation = allTexts.some((txt) => TURN_ISSUE_NEGATION_RE.test(txt));
+  if (!hasIssueNegation && TURN_ISSUE_POSITIVE_RE.test(combined)) {
+    specs.push({
+      category: 'remote_publish',
+      allowedMatchers: ['orc_github_issue_create'],
+      maxUses: DEFAULT_TURN_DANGER_GRANT_MAX_USES,
+      ttlMs: DEFAULT_TURN_DANGER_GRANT_TTL_MS,
+      reason: hasExplicitSelection
+        ? `user_confirmed_action:${label || 'github_issue_create'}`
+        : 'user_confirmed_github_issue_create',
+    });
+  }
+
+  return specs;
+}
 
 export const MAX_SESSION_APPROVAL_ENTRIES = 1024;
 export const MAX_PERMISSION_SUMMARY_CHARS = 160;
@@ -321,6 +1060,7 @@ export interface PermissionPolicyOptions {
   ) => boolean;
   readonly approvalStore?: SessionApprovalStore;
   readonly approvalScope?: ApprovalScope;
+  readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly onAsk?: InteractivePermissionPrompt;
 }
 
@@ -539,6 +1279,27 @@ export function createPermissionPolicyHandler(
     };
   };
 
+  const evaluateDangerDecision = async (
+    request: PermissionRequest,
+    assessment: DangerousActionAssessment,
+  ): Promise<PermissionDecision> => {
+    const matchedGrant = options.turnDangerGrants?.consumeMatchingGrant({
+      ...(approvalScope?.workSessionId ? { workSessionId: approvalScope.workSessionId } : {}),
+      request,
+      assessment,
+      ...(options.cwd ? { cwd: options.cwd } : {}),
+    });
+    if (matchedGrant) {
+      const optionId = matchOptionId(request, 'allow_once');
+      return {
+        outcome: 'allow',
+        ...(optionId ? { optionId } : {}),
+        reason: `user_granted_turn_danger:${matchedGrant.category}`,
+      };
+    }
+    return promptDangerousAction(request, assessment);
+  };
+
   const detectDangerousAction = async (
     request: PermissionRequest,
     signal: AbortSignal,
@@ -554,7 +1315,10 @@ export function createPermissionPolicyHandler(
     ) {
       return undefined;
     }
-    const deterministic = assessDangerousAction(request);
+    const deterministic = assessDangerousAction(
+      request,
+      options.cwd ? { cwd: options.cwd } : undefined,
+    );
     if (deterministic) return deterministic;
     if (options.assessGreyZoneDanger && !signal.aborted) {
       try {
@@ -738,7 +1502,7 @@ export function createPermissionPolicyHandler(
 
       const danger = await detectDangerousAction(request, signal, pluginInfo);
       if (danger) {
-        return promptDangerousAction(request, danger);
+        return evaluateDangerDecision(request, danger);
       }
 
       if (pluginInfo?.decision === 'allow') {
@@ -811,7 +1575,7 @@ export function createPermissionPolicyHandler(
 
     const danger = await detectDangerousAction(request, signal, pluginInfo);
     if (danger) {
-      return promptDangerousAction(request, danger);
+      return evaluateDangerDecision(request, danger);
     }
 
     if (approvalStore.has(approvalScope, kind)) {
@@ -877,6 +1641,8 @@ export interface IpcPluginPermissionInput {
   ) => boolean;
   readonly approvalStore?: SessionApprovalStore;
   readonly approvalScope?: ApprovalScope;
+  readonly cwd?: string;
+  readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly onAsk?: InteractivePermissionPrompt;
 }
 
@@ -949,6 +1715,8 @@ export async function evaluateIpcPluginPermission(
       : {}),
     ...(input.approvalStore ? { approvalStore: input.approvalStore } : {}),
     ...(input.approvalScope ? { approvalScope: input.approvalScope } : {}),
+    ...(input.cwd ? { cwd: input.cwd } : {}),
+    ...(input.turnDangerGrants ? { turnDangerGrants: input.turnDangerGrants } : {}),
     ...(input.onAsk ? { onAsk: input.onAsk } : {}),
   });
 

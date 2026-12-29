@@ -32,6 +32,7 @@ import {
   parseDecisionConfidenceStrict,
   parseDecisionModeStrict,
   parseDecisionScenarioStrict,
+  parseDeliveryModeStrict,
   parseKnowledgeProviderKindStrict,
   parseKnowledgeVisibilityStrict,
   parseKnowledgeWriteModeStrict,
@@ -240,7 +241,7 @@ export async function formatOrcConfigSummary(
   const wtEffective = app.worktrees.isAutoWorktreeEnabled();
   const wtLabel = `${wtEffective ? 'on' : 'off'}${envWt !== undefined ? ' (env)' : ''}`;
   const lines: string[] = [
-    `Preferences: defaultStyle=${prefs.defaultSessionStyle}  mainEffort=${prefs.mainReasoningEffort}  mainOffload=${prefs.mainOffloadMaxReadonlySteps}steps/${Math.round(prefs.mainOffloadMaxElapsedMs / 1000)}s  permission=${prefs.permissionMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}  worktree=${wtLabel}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  sidebar=${prefs.showSessionSidebar ? 'on' : 'off'}`,
+    `Preferences: defaultStyle=${prefs.defaultSessionStyle}  mainEffort=${prefs.mainReasoningEffort}  mainOffload=${prefs.mainOffloadMaxReadonlySteps}steps/${Math.round(prefs.mainOffloadMaxElapsedMs / 1000)}s  permission=${prefs.permissionMode}  delivery=${prefs.deliveryMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}  worktree=${wtLabel}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  sidebar=${prefs.showSessionSidebar ? 'on' : 'off'}`,
     `Harness: default=${settings.defaultKind}  activeProvider=${app.agents.getActiveProviderId() ?? '-'}  acpDefault=${settings.acp.defaultAgentId ?? '-'}  acpReadonlyOnly=${settings.acp.defaults.readonlyOnly ? 'yes' : 'no'}`,
     `Providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
     `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
@@ -249,7 +250,7 @@ export async function formatOrcConfigSummary(
     `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd})`,
     `Review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
     `Knowledge (${kbCfg.sources.length}): default=${kbCfg.defaultSourceId ?? '-'}  [${kbCfg.sources.map((s) => `${s.id}:${s.kind}${s.enabled ? '' : '(off)'}`).join(', ') || 'none'}]`,
-    `Post-Completion: doneQuickActions=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}  hooks=[${Object.keys(wrapCfg.hooks).join(', ') || 'none'}]`,
+    `Post-Completion: doneQuickActions=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}  issueRepo=${wrapCfg.issueRepo ?? 'off'}  hooks=[${Object.keys(wrapCfg.hooks).join(', ') || 'none'}]`,
     `Workspace (${ws.cwd}): ${dirStatus}  ${gitSummary}`,
   ];
   return lines.join('\n');
@@ -296,6 +297,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               ]),
           '- Call `orc_init_workspace` to initialize `.tmp/` and `.worktrees/` in a workspace and optionally add them to `.gitignore` (default: true in git repos).',
           '- Call `orc_record_issue` whenever you encounter an orc bug, anomaly, or unexpected behavior to persist a redacted diagnostic snapshot to `~/.orc/logs/`.',
+          '- Call `orc_github_issue` to check GitHub CLI availability (`action="status"`), deduplicate open orc issues read-only (`action="search"`), preview (`dryRun: true`), or submit a redacted orc improvement issue (`action="create"`, auto-falling back to `orc_record_issue` when `gh` is unavailable or remote repo is disabled).',
           '- Call `orc_list_issues` to inspect recent recorded issues, runtime errors, and doctor self-evolution reports.',
           ...(ctx.mode === 'main'
             ? [
@@ -404,7 +406,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               preferences: {
                 type: 'object',
                 description:
-                  'UI & runtime preferences patch: { defaultSessionStyle, mainReasoningEffort, mainBindingSpec, mainOffloadMaxReadonlySteps, mainOffloadMaxElapsedMs, permissionMode, dangerGuard, useWorktree, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, showSessionSidebar, llmHarnessKind, safeReadonlyScripts }',
+                  'UI & runtime preferences patch: { defaultSessionStyle, mainReasoningEffort, mainBindingSpec, mainOffloadMaxReadonlySteps, mainOffloadMaxElapsedMs, permissionMode, deliveryMode, dangerGuard, useWorktree, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, showSessionSidebar, llmHarnessKind, safeReadonlyScripts }',
               },
               defaultHarness: {
                 type: 'string',
@@ -465,7 +467,12 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               postCompletion: {
                 type: 'object',
                 description:
-                  'Configure post-completion workflows (wrap/memory/better): { showDoneQuickActions?: boolean, hook?: { action: "wrap"|"memory"|"better", skillName?: string|null, extraInstructions?: string|null } }',
+                  'Configure post-completion workflows (unified/wrap/memory/better/skill/orc): { showDoneQuickActions?: boolean, issueRepo?: string|null, hook?: { action: "unified"|"wrap"|"memory"|"better"|"skill"|"orc", skillName?: string|null, extraInstructions?: string|null }, hooks?: Record<string, { skillName?: string|null, extraInstructions?: string|null }|null> }',
+              },
+              wrap: {
+                type: 'object',
+                description:
+                  'Alias for postCompletion config: { showDoneQuickActions?: boolean, issueRepo?: string|null, hook?: ..., hooks?: ... }',
               },
             },
           },
@@ -539,6 +546,10 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 if (prefsArg['permissionMode'] !== undefined) {
                   (patch as Record<string, unknown>)['permissionMode'] =
                     parsePermissionModeStrict(String(prefsArg['permissionMode']));
+                }
+                if (prefsArg['deliveryMode'] !== undefined) {
+                  (patch as Record<string, unknown>)['deliveryMode'] =
+                    parseDeliveryModeStrict(String(prefsArg['deliveryMode']));
                 }
                 if (typeof prefsArg['dangerGuard'] === 'boolean') {
                   (patch as Record<string, unknown>)['dangerGuard'] = prefsArg['dangerGuard'];
@@ -1144,31 +1155,75 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 }
               }
 
-              const postArg = asPlainObject(args['postCompletion']);
+              const postArg = asPlainObject(args['postCompletion']) ?? asPlainObject(args['wrap']);
               if (postArg) {
                 const hookObj = asPlainObject(postArg['hook']);
-                app.postCompletion.updateConfig({
-                  ...(typeof postArg['showDoneQuickActions'] === 'boolean'
-                    ? { showDoneQuickActions: postArg['showDoneQuickActions'] }
-                    : {}),
-                  ...(hookObj
-                    ? {
-                        hook: {
-                          action: parsePostCompletionActionStrict(String(hookObj['action'] ?? '')),
-                          ...(hookObj['skillName'] === null
-                            ? { skillName: null }
-                            : typeof hookObj['skillName'] === 'string'
-                              ? { skillName: hookObj['skillName'] }
-                              : {}),
-                          ...(hookObj['extraInstructions'] === null
-                            ? { extraInstructions: null }
-                            : typeof hookObj['extraInstructions'] === 'string'
-                              ? { extraInstructions: hookObj['extraInstructions'] }
-                              : {}),
-                        },
+                const hasIssueRepo = Object.prototype.hasOwnProperty.call(postArg, 'issueRepo');
+                const issueRepoVal =
+                  postArg['issueRepo'] === null
+                    ? null
+                    : typeof postArg['issueRepo'] === 'string'
+                      ? postArg['issueRepo']
+                      : undefined;
+                if (
+                  typeof postArg['showDoneQuickActions'] === 'boolean' ||
+                  hasIssueRepo ||
+                  hookObj
+                ) {
+                  app.postCompletion.updateConfig({
+                    ...(typeof postArg['showDoneQuickActions'] === 'boolean'
+                      ? { showDoneQuickActions: postArg['showDoneQuickActions'] }
+                      : {}),
+                    ...(hasIssueRepo ? { issueRepo: issueRepoVal ?? null } : {}),
+                    ...(hookObj
+                      ? {
+                          hook: {
+                            action: parsePostCompletionActionStrict(String(hookObj['action'] ?? '')),
+                            ...(hookObj['skillName'] === null
+                              ? { skillName: null }
+                              : typeof hookObj['skillName'] === 'string'
+                                ? { skillName: hookObj['skillName'] }
+                                : {}),
+                            ...(hookObj['extraInstructions'] === null
+                              ? { extraInstructions: null }
+                              : typeof hookObj['extraInstructions'] === 'string'
+                                ? { extraInstructions: hookObj['extraInstructions'] }
+                                : {}),
+                          },
+                        }
+                      : {}),
+                  });
+                }
+                const hooksMap = asPlainObject(postArg['hooks']);
+                if (hooksMap) {
+                  for (const [actionKey, rawHook] of Object.entries(hooksMap)) {
+                    const action = parsePostCompletionActionStrict(actionKey);
+                    if (rawHook === null) {
+                      app.postCompletion.updateConfig({
+                        hook: { action, skillName: null, extraInstructions: null },
+                      });
+                    } else {
+                      const entry = asPlainObject(rawHook);
+                      if (entry) {
+                        app.postCompletion.updateConfig({
+                          hook: {
+                            action,
+                            ...(entry['skillName'] === null
+                              ? { skillName: null }
+                              : typeof entry['skillName'] === 'string'
+                                ? { skillName: entry['skillName'] }
+                                : {}),
+                            ...(entry['extraInstructions'] === null
+                              ? { extraInstructions: null }
+                              : typeof entry['extraInstructions'] === 'string'
+                                ? { extraInstructions: entry['extraInstructions'] }
+                                : {}),
+                          },
+                        });
                       }
-                    : {}),
-                });
+                    }
+                  }
+                }
                 applied.push('postCompletion');
               }
 
@@ -1385,6 +1440,131 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
           },
         };
         tools.push(recordIssueTool);
+
+        const githubIssueTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'side_effect',
+          name: 'orc_github_issue',
+          description:
+            'Inspect GitHub CLI status (action="status"), deduplicate open orc issues read-only (action="search"), or submit a validated/redacted orc improvement issue (action="create", supports dryRun preview, blocks plaintext secrets, and automatically falls back to local orc_record_issue when gh is unavailable or remote issueRepo is disabled).',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: {
+                type: 'string',
+                enum: ['status', 'search', 'create'],
+                description: 'Operation: status | search | create',
+              },
+              query: {
+                type: 'string',
+                description: 'Search keywords for action="search"',
+              },
+              limit: {
+                type: 'number',
+                description: 'Maximum open issues returned for action="search" (default: 10)',
+              },
+              title: {
+                type: 'string',
+                description: 'Issue title for action="create"',
+              },
+              body: {
+                type: 'string',
+                description: 'Redacted issue body (Markdown) for action="create"',
+              },
+              labels: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional GitHub labels for action="create"',
+              },
+              dryRun: {
+                type: 'boolean',
+                description: 'When true with action="create", validate/redact and preview without submitting',
+              },
+              category: {
+                type: 'string',
+                enum: [...ISSUE_CATEGORIES],
+                description: 'Optional fallback category when recording locally',
+              },
+              severity: {
+                type: 'string',
+                enum: [...ISSUE_SEVERITIES],
+                description: 'Optional fallback severity when recording locally',
+              },
+            },
+            required: ['action'],
+          },
+          async execute(args) {
+            try {
+              const rawAction =
+                typeof args['action'] === 'string' ? args['action'].trim().toLowerCase() : '';
+              if (rawAction === 'status') {
+                const status = await app.postCompletion.inspectGithubIssueStatus();
+                return { content: JSON.stringify(status, null, 2), isError: false };
+              }
+              if (rawAction === 'search') {
+                const query = typeof args['query'] === 'string' ? args['query'] : undefined;
+                const limit =
+                  typeof args['limit'] === 'number' && Number.isFinite(args['limit'])
+                    ? args['limit']
+                    : undefined;
+                const res = await app.postCompletion.searchOrcGithubIssues({
+                  ...(query !== undefined ? { query } : {}),
+                  ...(limit !== undefined ? { limit } : {}),
+                });
+                return { content: JSON.stringify(res, null, 2), isError: false };
+              }
+              if (rawAction === 'create') {
+                const dryRun = args['dryRun'] === true;
+                if (!dryRun && ctx.permissionMode === 'readonly') {
+                  return {
+                    content:
+                      'Blocked orc_github_issue(action="create") in readonly permission mode (pass dryRun: true to preview).',
+                    isError: true,
+                  };
+                }
+                const title = typeof args['title'] === 'string' ? args['title'] : '';
+                const body = typeof args['body'] === 'string' ? args['body'] : '';
+                const labels = Array.isArray(args['labels'])
+                  ? args['labels'].filter((item): item is string => typeof item === 'string')
+                  : undefined;
+                const category =
+                  typeof args['category'] === 'string' && args['category'].trim()
+                    ? parseIssueCategoryStrict(args['category'])
+                    : undefined;
+                const severity =
+                  typeof args['severity'] === 'string' && args['severity'].trim()
+                    ? parseIssueSeverityStrict(args['severity'])
+                    : undefined;
+                const live = ctx.processControl?.getState();
+                const workSessionId =
+                  ctx.getActiveWorkSessionId?.() ??
+                  ctx.workSessionId ??
+                  live?.activeWorkSession?.id;
+                const result = await app.postCompletion.createOrcGithubIssue({
+                  title,
+                  body,
+                  ...(labels ? { labels } : {}),
+                  dryRun,
+                  ...(workSessionId ? { workSessionId } : {}),
+                  domainSlug: live?.domain.slug ?? ctx.domainSlug,
+                  ...(category ? { category } : {}),
+                  ...(severity ? { severity } : {}),
+                });
+                return {
+                  content: JSON.stringify(result, null, 2),
+                  isError: !result.ok,
+                };
+              }
+              return {
+                content: `Invalid action '${rawAction}'. Expected 'status', 'search', or 'create'.`,
+                isError: true,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(githubIssueTool);
 
         const listIssuesTool: RegisteredPluginTool = {
           pluginId: 'orc-control',

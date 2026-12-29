@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { AcpModelDiskCache } from '../adapters/acp/local-acp-models.js';
 import { ModelsDevCatalog } from '../adapters/catalog/models-dev-catalog.js';
+import { GithubIssueClient } from '../adapters/github/github-issue-client.js';
 import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
 import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
@@ -21,9 +22,11 @@ import {
   clampMainOffloadSteps,
   DEFAULT_UI_PREFERENCES,
   isMainReasoningEffort,
+  normalizeDeliveryMode,
   normalizeSafeReadonlyScripts,
   normalizeSessionStyle,
   SessionApprovalStore,
+  TurnDangerGrantStore,
   type AgentBinding,
   type UiPreferences,
 } from '../domain/types.js';
@@ -65,6 +68,7 @@ export interface CreateOrcAppOptions {
   readonly language?: LanguagePreference;
   readonly secrets?: SecretStore;
   readonly bridge?: AgentExecutionPort;
+  readonly githubIssueClient?: GithubIssueClient;
   readonly senvLoader?: SenvProviderLoader;
   readonly catalog?: ModelsDevCatalog;
   readonly handoffDistillTimeoutMs?: number;
@@ -84,6 +88,8 @@ export class OrcApp {
   readonly secrets: SecretStore;
   readonly bridge: AgentExecutionPort;
   readonly permissionApprovals: SessionApprovalStore;
+  readonly turnDangerGrants: TurnDangerGrantStore;
+  readonly githubIssueClient: GithubIssueClient;
   readonly turnHooks: ActiveTurnHookRegistry;
   readonly domains: DomainService;
   readonly agents: AgentService;
@@ -130,6 +136,8 @@ export class OrcApp {
       });
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
     this.permissionApprovals = new SessionApprovalStore();
+    this.turnDangerGrants = new TurnDangerGrantStore();
+    this.githubIssueClient = options.githubIssueClient ?? new GithubIssueClient();
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
     this.knowledge = new KnowledgeService(this.store, this.secrets);
@@ -185,6 +193,7 @@ export class OrcApp {
       this.decisions,
       this.issueLog,
       this.permissionApprovals,
+      this.turnDangerGrants,
     );
     this.workSessions = new WorkSessionService(
       this.store,
@@ -219,6 +228,7 @@ export class OrcApp {
         staleLeaseTtlMs: this.staleLeaseTtlMs,
         worktrees: this.worktrees,
         bridge: this.bridge,
+        turnDangerGrants: this.turnDangerGrants,
       },
     );
     this.checkpoints = new CheckpointService(this.store, this.workSessions, this.sessionTasks);
@@ -280,6 +290,7 @@ export class OrcApp {
         worktrees: this.worktrees,
         issueLog: this.issueLog,
         roles: this.roles,
+        turnDangerGrants: this.turnDangerGrants,
       },
     );
     this.mainRunner = new MainSessionRunner(
@@ -298,6 +309,10 @@ export class OrcApp {
       this.workSessionRunner,
       this.handoffs,
       this.knowledge,
+      {
+        githubIssueClient: this.githubIssueClient,
+        issueLog: this.issueLog,
+      },
     );
     this.handoffs.setShowDonePostCompletionActionsProvider(
       () => this.postCompletion.getConfig().showDoneQuickActions,
@@ -322,6 +337,27 @@ export class OrcApp {
         (ev.event.session.status === 'cancelled' || ev.event.session.status === 'paused')
       ) {
         this.sessionTasks.cancelActiveDispatches(ev.event.session.id);
+      } else if (
+        ev.kind === 'finished' &&
+        ev.event.outcome === 'completed' &&
+        ev.event.session.status === 'done' &&
+        this.workSessionRunner.consumePendingAutoWrap(ev.event.session.id)
+      ) {
+        const completedWs = ev.event.session;
+        queueMicrotask(() => {
+          if (this.closed) return;
+          try {
+            this.postCompletion.dispatch({
+              sessionRef: completedWs.id,
+              actions: ['unified'],
+              ...(completedWs.originSessionId
+                ? { originSessionId: completedWs.originSessionId }
+                : {}),
+            });
+          } catch {
+            // Auto unified wrap-up after confirmed delivery is best-effort
+          }
+        });
       }
     });
     this.syncActiveLocale(options.language);
@@ -414,6 +450,10 @@ export class OrcApp {
     return {
       ...DEFAULT_UI_PREFERENCES,
       ...(raw ?? {}),
+      deliveryMode: normalizeDeliveryMode(
+        raw?.deliveryMode,
+        DEFAULT_UI_PREFERENCES.deliveryMode,
+      ),
       dangerGuard:
         typeof raw?.dangerGuard === 'boolean'
           ? raw.dangerGuard
@@ -475,6 +515,10 @@ export class OrcApp {
     }
     const next: UiPreferences = {
       ...(merged as unknown as UiPreferences),
+      deliveryMode: normalizeDeliveryMode(
+        merged['deliveryMode'],
+        DEFAULT_UI_PREFERENCES.deliveryMode,
+      ),
       safeReadonlyScripts: normalizeSafeReadonlyScripts(merged['safeReadonlyScripts']),
       defaultSessionStyle:
         normalizeSessionStyle(merged['defaultSessionStyle']) ??

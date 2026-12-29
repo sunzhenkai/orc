@@ -44,7 +44,12 @@ import {
   formatDomainWrapupsList,
   formatSessionWrapupDetail,
 } from '../app/sage-context.js';
-import { resolveEffectiveQuickActions } from '../app/session-handoff-service.js';
+import {
+  composeQuickReplySubmission,
+  isPostCompletionQuickAction,
+  parseQuickActionSelectionSpec,
+  resolveEffectiveQuickActions,
+} from '../app/session-handoff-service.js';
 import {
   formatDomainWorktreesReport,
   formatSessionWorktreeLine,
@@ -100,9 +105,11 @@ import {
   getNextAgentPreset,
   getWorkSessionLaunchPreset,
   hasExplicitPresetLaunchTitle,
+  isAutoWrapRequestedFromReply,
   isMainReasoningEffort,
   isWorkSessionLaunchPresetCommand,
   isWorkSessionWorkspaceWriteGated,
+  parseDeliveryMode,
   parseBindingSpec,
   parseDangerousCategoryFromKind,
   parsePermissionModeStrict,
@@ -1351,6 +1358,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   `  output:     ${outputMode}`,
                   `  lang:       ${localeInfo.locale} (${localeInfo.preference})`,
                   `  permission: ${permissionMode} (dangerGuard=${curPrefs.dangerGuard ? 'on' : 'off'})`,
+                  `  delivery:   ${curPrefs.deliveryMode}`,
                   `  context:    ${injectWorkspaceContext ? 'on' : 'off'}`,
                   `  main:       think=${curPrefs.mainReasoningEffort}, style=${curPrefs.defaultSessionStyle}, agent=${mainAgentLabel}`,
                   `  worktree:   ${wtEnabled ? 'on' : 'off'}`,
@@ -1388,6 +1396,30 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             case 'help':
               printHelp();
               continue;
+
+            case 'delivery': {
+              const currentDelivery = app.getUiPreferences().deliveryMode;
+              const rawArg = rest.trim().toLowerCase();
+              if (!rawArg || rawArg === 'show' || rawArg === 'status') {
+                process.stdout.write(
+                  `${fmt.bold('Delivery Mode')}: ${fmt.cyan(currentDelivery)}\n` +
+                    `${fmt.dim('Usage: $setting delivery <confirm_all|auto_local_confirm_remote>')}\n\n`,
+                );
+                continue;
+              }
+              const parsedMode = parseDeliveryMode(rawArg);
+              if (!parsedMode) {
+                process.stdout.write(
+                  `${fmt.yellow(`Invalid delivery mode '${rest.trim()}'. Expected: confirm_all | auto_local_confirm_remote`)}\n\n`,
+                );
+                continue;
+              }
+              const updated = app.updateUiPreferences({ deliveryMode: parsedMode });
+              process.stdout.write(
+                `${fmt.green(`Delivery mode -> ${updated.deliveryMode}`)}\n\n`,
+              );
+              continue;
+            }
 
             case 'main': {
               const parts = rest ? rest.split(/\s+/u) : [];
@@ -3229,7 +3261,134 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const target = app.workSessions.resolveWorkSessionOrThrow(targetCode, {
                 domainSlug: domain.slug,
               });
-              if (actionLower === 'approve' || actionLower === 'p' || actionLower === '批准') {
+              const matchedPendingHandoff = pending.find(
+                (h) => h.sessionCode.toLowerCase() === target.code.toLowerCase(),
+              );
+              const targetQuickActions = matchedPendingHandoff
+                ? resolveEffectiveQuickActions(matchedPendingHandoff, {
+                    includeDonePostCompletionActions:
+                      app.postCompletion.getConfig().showDoneQuickActions,
+                  })
+                : [];
+              const parsedQuickSpec =
+                targetQuickActions.length > 0
+                  ? parseQuickActionSelectionSpec(targetQuickActions, actionRest)
+                  : ({ kind: 'none' } as const);
+
+              if (parsedQuickSpec.kind === 'multi_reply') {
+                const composed = composeQuickReplySubmission(
+                  parsedQuickSpec.actions,
+                  parsedQuickSpec.extraNote,
+                );
+                if (composed) {
+                  await ensureReplIpcServer().catch(() => undefined);
+                  const isQuickTarget = target.policy.preset === 'quick';
+                  const autoWrap = isAutoWrapRequestedFromReply(
+                    `${composed.actionLabel}\n${composed.prompt}`,
+                  );
+                  const handle = app.workSessionRunner.dispatchTurn({
+                    sessionRef: target.id,
+                    domainSlug: domain.slug,
+                    input: composed.prompt,
+                    displayInput: composed.prompt,
+                    originSessionId: mainSession.id,
+                    permissionMode,
+                    ...(!isQuickTarget ? { reasoningEffort } : {}),
+                    outputMode,
+                    processControl: buildReplProcessControl(),
+                    ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                    onAskPermission: () => onAskPermission,
+                    explicitConfirmationMeta: {
+                      selectedActionLabel: composed.actionLabel,
+                      selectedActionPrompt: composed.prompt,
+                      ...(autoWrap ? { autoWrapAfterComplete: true } : {}),
+                    },
+                  });
+                  const finished = await waitWorkSessionHandleWithStream(handle);
+                  process.stdout.write(
+                    `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                  );
+                }
+              } else if (parsedQuickSpec.kind === 'multi_post_completion') {
+                const dispatched = app.postCompletion.dispatch({
+                  sessionRef: target.id,
+                  actions: parsedQuickSpec.actions,
+                  domainSlug: domain.slug,
+                  ...(parsedQuickSpec.extraNote ? { userNote: parsedQuickSpec.extraNote } : {}),
+                  originSessionId: mainSession.id,
+                  permissionMode,
+                  reasoningEffort,
+                  outputMode,
+                  processControl: buildReplProcessControl(),
+                  ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                  onAskPermission: () => onAskPermission,
+                });
+                const finished = await waitWorkSessionHandleWithStream(dispatched.handle);
+                process.stdout.write(
+                  `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                );
+              } else if (
+                parsedQuickSpec.kind === 'single' &&
+                parsedQuickSpec.action.kind === 'reply'
+              ) {
+                const composed = composeQuickReplySubmission(
+                  [parsedQuickSpec.action],
+                  parsedQuickSpec.rest || undefined,
+                );
+                if (composed) {
+                  await ensureReplIpcServer().catch(() => undefined);
+                  const isQuickTarget = target.policy.preset === 'quick';
+                  const selectedPrompt = parsedQuickSpec.action.prompt ?? composed.prompt;
+                  const autoWrap = isAutoWrapRequestedFromReply(
+                    `${parsedQuickSpec.action.label}\n${selectedPrompt}\n${composed.prompt}`,
+                  );
+                  const handle = app.workSessionRunner.dispatchTurn({
+                    sessionRef: target.id,
+                    domainSlug: domain.slug,
+                    input: composed.prompt,
+                    displayInput: composed.prompt,
+                    originSessionId: mainSession.id,
+                    permissionMode,
+                    ...(!isQuickTarget ? { reasoningEffort } : {}),
+                    outputMode,
+                    processControl: buildReplProcessControl(),
+                    ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                    onAskPermission: () => onAskPermission,
+                    explicitConfirmationMeta: {
+                      selectedActionLabel: parsedQuickSpec.action.label,
+                      selectedActionPrompt: selectedPrompt,
+                      ...(autoWrap ? { autoWrapAfterComplete: true } : {}),
+                    },
+                  });
+                  const finished = await waitWorkSessionHandleWithStream(handle);
+                  process.stdout.write(
+                    `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                  );
+                }
+              } else if (
+                parsedQuickSpec.kind === 'single' &&
+                isPostCompletionQuickAction(parsedQuickSpec.action)
+              ) {
+                const mappedAction =
+                  parsedQuickSpec.action.kind === 'wrap' ? 'unified' : parsedQuickSpec.action.kind;
+                const dispatched = app.postCompletion.dispatch({
+                  sessionRef: target.id,
+                  actions: [mappedAction],
+                  domainSlug: domain.slug,
+                  ...(parsedQuickSpec.rest ? { userNote: parsedQuickSpec.rest } : {}),
+                  originSessionId: mainSession.id,
+                  permissionMode,
+                  reasoningEffort,
+                  outputMode,
+                  processControl: buildReplProcessControl(),
+                  ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                  onAskPermission: () => onAskPermission,
+                });
+                const finished = await waitWorkSessionHandleWithStream(dispatched.handle);
+                process.stdout.write(
+                  `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                );
+              } else if (actionLower === 'approve' || actionLower === 'p' || actionLower === '批准') {
                 const approved = app.workSessionRunner.approvePlanAndContinue({
                   sessionRef: target.id,
                   originSessionId: mainSession.id,
@@ -3297,6 +3456,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 } else {
                   await ensureReplIpcServer().catch(() => undefined);
                   const isQuickTarget = target.policy.preset === 'quick';
+                  const autoWrap = isAutoWrapRequestedFromReply(actionRest);
                   const handle = app.workSessionRunner.dispatchTurn({
                     sessionRef: target.id,
                     domainSlug: domain.slug,
@@ -3309,6 +3469,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     processControl: buildReplProcessControl(),
                     ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
                     onAskPermission: () => onAskPermission,
+                    ...(autoWrap ? { explicitConfirmationMeta: { autoWrapAfterComplete: true } } : {}),
                   });
                   const finished = await waitWorkSessionHandleWithStream(handle);
                   process.stdout.write(
@@ -4028,6 +4189,15 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 });
                 process.stdout.write(
                   `${fmt.green(`Done quick actions -> ${next.showDoneQuickActions ? 'on' : 'off'}`)}\n\n`,
+                );
+                continue;
+              }
+              if (parsed.kind === 'set_issue_repo') {
+                const next = app.postCompletion.updateConfig({
+                  issueRepo: parsed.issueRepo,
+                });
+                process.stdout.write(
+                  `${fmt.green(`orc GitHub Issue repo -> ${next.issueRepo ?? 'off (local only)'}`)}\n\n`,
                 );
                 continue;
               }

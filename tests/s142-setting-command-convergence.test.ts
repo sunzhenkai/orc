@@ -379,11 +379,12 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       expect(inboxNames).not.toContain(cmd);
     }
 
-    // $setting <empty> lists all 14 subcommands
+    // $setting <empty> lists all 15 subcommands (including delivery)
     const subSugg = await mainAc.getSuggestions(['$setting '], 0, 9, { signal });
     const subLabels = (subSugg?.items ?? []).map((i) => i.label);
     expect(subLabels).toEqual(SETTING_SUBCOMMANDS.map((s) => s.id));
-    expect(subLabels).toHaveLength(14);
+    expect(subLabels).toHaveLength(15);
+    expect(subLabels).toContain('delivery');
 
     // 2-level completions
     const showSugg = await mainAc.getSuggestions(['$setting show '], 0, 14, { signal });
@@ -433,6 +434,7 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       'wrap config',
       'wrap quick on',
       'wrap quick off',
+      'wrap repo ',
       'wrap hook ',
     ]);
 

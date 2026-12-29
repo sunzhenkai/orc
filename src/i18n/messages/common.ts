@@ -19,6 +19,15 @@ export const COMMON_EN = {
   'lang.cmd.argEn': 'Switch UI & prompts to English (en-US)',
   'lang.cmd.argToggle': 'Toggle between English and Simplified Chinese',
 
+  // Delivery mode & unified wrap
+  'delivery.current': 'Delivery mode: {mode}',
+  'delivery.updated': 'Delivery mode → {mode}',
+  'delivery.usage': 'Usage: $setting delivery <confirm_all | auto_local_confirm_remote>',
+  'delivery.invalid': "Invalid delivery mode '{raw}'. Expected confirm_all or auto_local_confirm_remote.",
+  'wrap.unified.label': 'Unified Wrap-up',
+  'wrap.repo.updated': 'orc GitHub Issue repo → {repo}',
+  'wrap.repo.disabled': 'off (local issue log only)',
+
   // Dangerous-action categories & reasons
   'danger.cat.remote_publish': 'Remote publish / push',
   'danger.cat.git_destructive': 'Destructive Git',
@@ -81,6 +90,15 @@ export const COMMON_ZH: Record<CommonMessageKey, string> = {
   'lang.cmd.argZh': '切换界面与提示词为简体中文（zh-CN）',
   'lang.cmd.argEn': '切换界面与提示词为英文（en-US）',
   'lang.cmd.argToggle': '在中英文之间快速切换',
+
+  // Delivery mode & unified wrap
+  'delivery.current': '当前交付模式：{mode}',
+  'delivery.updated': '交付模式已切换 → {mode}',
+  'delivery.usage': '用法：$setting delivery <confirm_all | auto_local_confirm_remote>',
+  'delivery.invalid': "无效的交付模式 '{raw}'，可选值：confirm_all 或 auto_local_confirm_remote。",
+  'wrap.unified.label': '统一收尾',
+  'wrap.repo.updated': 'orc GitHub Issue 目标仓库 → {repo}',
+  'wrap.repo.disabled': '已关闭（仅记录本地 issue）',
 
   // Dangerous-action categories & reasons
   'danger.cat.remote_publish': '推送 / 发布',

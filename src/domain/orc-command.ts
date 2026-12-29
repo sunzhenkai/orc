@@ -280,6 +280,22 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   }
   if (normalized === '$lang' || normalized === '$lang show') return true;
   if (normalized.startsWith('$lang ')) return false;
+  if (
+    normalized === '$delivery' ||
+    normalized === '$delivery show' ||
+    normalized === '$delivery status'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$delivery ')) return false;
+  if (
+    normalized === '$wrap repo' ||
+    normalized === '$wrap repo show' ||
+    normalized === '$wrap repo status'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$wrap repo ')) return false;
   if (normalized === '$main' || normalized === '$main show' || normalized === '$main status') {
     return true;
   }
@@ -366,6 +382,12 @@ export function isReadOnlyOrcPluginInvocation(
   }
   if (lower.endsWith('orc_init_workspace')) {
     return args?.['dryRun'] === true;
+  }
+  if (lower.endsWith('orc_github_issue')) {
+    const action = typeof args?.['action'] === 'string' ? args['action'].trim().toLowerCase() : '';
+    if (action === 'status' || action === 'search') return true;
+    if (action === 'create' && args?.['dryRun'] === true) return true;
+    return false;
   }
   return false;
 }

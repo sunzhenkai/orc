@@ -210,19 +210,27 @@ export {
   type TaskHealthDecision,
 } from './decision.js';
 export {
+  assessAllDangerousActions,
   assessDangerousAction,
   DANGEROUS_ACTION_CATEGORIES,
   DANGEROUS_INFERRED_KIND_PREFIX,
   formatDangerousInferredKind,
   isDangerousInferredKind,
+  isSafeWorkspaceTmpRemovalCommand,
   parseDangerousCategoryFromKind,
+  type AssessDangerousActionOptions,
   type DangerousActionAssessment,
   type DangerousActionCategory,
+  type DetailedDangerousActionAssessment,
+  type TurnDangerGrantMatcherId,
 } from './dangerous-actions.js';
 export {
   buildRedactedPermissionRequestedPayload,
   createPermissionPolicyHandler,
+  DEFAULT_TURN_DANGER_GRANT_MAX_USES,
+  DEFAULT_TURN_DANGER_GRANT_TTL_MS,
   evaluateIpcPluginPermission,
+  inferTurnDangerGrantsFromUserConfirmation,
   MAX_PERMISSION_INPUT_KEYS,
   MAX_PERMISSION_OPTION_KINDS,
   MAX_PERMISSION_SUMMARY_CHARS,
@@ -230,15 +238,21 @@ export {
   redactPermissionSummary,
   resolveEffectivePluginToolRequest,
   SessionApprovalStore,
+  TURN_DANGER_GRANT_MATCHERS,
+  TurnDangerGrantStore,
   type ApprovalScope,
   type EffectivePluginToolRequest,
   type GreyZoneDangerAssessor,
+  type InferTurnDangerGrantInput,
   type InteractivePermissionPrompt,
   type IpcPluginPermissionInput,
   type IpcPluginPermissionResult,
   type MainReadonlyGuard,
   type PermissionPolicyOptions,
   type RedactedPermissionRequestedPayload,
+  type TurnDangerGrant,
+  type TurnDangerGrantMatcher,
+  type TurnDangerGrantSpec,
 } from './permission-policy.js';
 export {
   buildSessionWorktreeNames,
@@ -334,10 +348,12 @@ export {
 export {
   buildPostCompletionPrompt,
   DEFAULT_POST_COMPLETION_CONFIG,
+  DEFAULT_POST_COMPLETION_ISSUE_REPO,
   formatPostCompletionActionsCommand,
   formatPostCompletionActionsId,
   formatPostCompletionActionsLabelEn,
   formatPostCompletionActionsLabelZh,
+  isAutoWrapRequestedFromReply,
   isPostCompletionActionKind,
   normalizePostCompletionActions,
   normalizePostCompletionConfig,
@@ -351,6 +367,7 @@ export {
   type PostCompletionActionSpec,
   type PostCompletionConfig,
   type PostCompletionConfigPatch,
+  type PostCompletionDiagnosticSummary,
   type PostCompletionHookConfig,
 } from './post-completion.js';
 export {
@@ -380,6 +397,40 @@ export {
 export const PERMISSION_MODES = ['readonly', 'ask', 'auto'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 export type ProviderKind = 'openai-compatible' | 'anthropic';
+
+export const DELIVERY_MODES = ['confirm_all', 'auto_local_confirm_remote'] as const;
+export type DeliveryMode = (typeof DELIVERY_MODES)[number];
+export const DEFAULT_DELIVERY_MODE: DeliveryMode = 'auto_local_confirm_remote';
+
+export function isDeliveryMode(value: unknown): value is DeliveryMode {
+  return typeof value === 'string' && (DELIVERY_MODES as readonly string[]).includes(value);
+}
+
+export function parseDeliveryMode(raw: unknown): DeliveryMode | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase().replace(/-/gu, '_');
+  if (isDeliveryMode(cleaned)) return cleaned;
+  if (cleaned === 'confirm') return 'confirm_all';
+  if (cleaned === 'auto_local') return 'auto_local_confirm_remote';
+  return undefined;
+}
+
+export function normalizeDeliveryMode(
+  raw: unknown,
+  fallback: DeliveryMode = DEFAULT_DELIVERY_MODE,
+): DeliveryMode {
+  return parseDeliveryMode(raw) ?? fallback;
+}
+
+export function parseDeliveryModeStrict(raw: string): DeliveryMode {
+  const parsed = parseDeliveryMode(raw);
+  if (!parsed) {
+    throw new Error(
+      `Invalid delivery mode '${raw}'. Expected one of: ${DELIVERY_MODES.join(', ')}.`,
+    );
+  }
+  return parsed;
+}
 
 export function isPermissionMode(value: unknown): value is PermissionMode {
   return typeof value === 'string' && (PERMISSION_MODES as readonly string[]).includes(value);
@@ -488,6 +539,7 @@ export interface UiPreferences {
   readonly mainOffloadMaxReadonlySteps: number;
   readonly mainOffloadMaxElapsedMs: number;
   readonly permissionMode: PermissionMode;
+  readonly deliveryMode: DeliveryMode;
   readonly dangerGuard: boolean;
   readonly safeReadonlyScripts?: readonly string[];
   readonly useWorktree: boolean;
@@ -508,6 +560,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   mainOffloadMaxReadonlySteps: 5,
   mainOffloadMaxElapsedMs: 25_000,
   permissionMode: 'ask',
+  deliveryMode: DEFAULT_DELIVERY_MODE,
   dangerGuard: true,
   safeReadonlyScripts: [],
   useWorktree: true,

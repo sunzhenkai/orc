@@ -1,3 +1,4 @@
+import { assertValidGithubRepoSlug } from '../adapters/github/github-issue-client.js';
 import type { OrcApp } from '../app/orc-app.js';
 import { formatKnowledgeSourcesList } from '../app/knowledge-service.js';
 import {
@@ -408,6 +409,7 @@ export async function executeKbSlashCommand(
 export type ParsedPostCompletionCommand =
   | { readonly kind: 'config_show' }
   | { readonly kind: 'toggle_quick_actions'; readonly enabled: boolean }
+  | { readonly kind: 'set_issue_repo'; readonly issueRepo: string | null }
   | {
       readonly kind: 'set_hook';
       readonly action: PostCompletionActionKind;
@@ -445,11 +447,21 @@ export function parsePostCompletionCommand(rawRest: string): ParsedPostCompletio
     }
     throw new Error('Usage: $wrap quick <on|off>');
   }
+  if (head === 'repo') {
+    const rawRepo = tokens[1]?.trim();
+    if (!rawRepo || rawRepo.toLowerCase() === 'show' || rawRepo.toLowerCase() === 'status') {
+      return { kind: 'config_show' };
+    }
+    if (/^(?:none|off|disable|disabled|clear|-)$/iu.test(rawRepo)) {
+      return { kind: 'set_issue_repo', issueRepo: null };
+    }
+    return { kind: 'set_issue_repo', issueRepo: assertValidGithubRepoSlug(rawRepo) };
+  }
   if (head === 'hook') {
     const actionRaw = tokens[1];
     if (!actionRaw) {
       throw new Error(
-        'Usage: $wrap hook <wrap|memory|better> [--skill <localSkillName|none>] [--extra <instructions|none>]',
+        'Usage: $wrap hook <unified|wrap|memory|better|skill|orc> [--skill <localSkillName|none>] [--extra <instructions|none>]',
       );
     }
     const action = parsePostCompletionActionStrict(actionRaw);
@@ -490,7 +502,7 @@ export function parsePostCompletionCommand(rawRest: string): ParsedPostCompletio
     }
   }
 
-  let actions: readonly PostCompletionActionKind[] = ['wrap'];
+  let actions: readonly PostCompletionActionKind[] = ['unified'];
   let remaining = trimmed;
   if (
     head === 'mb' ||
@@ -503,6 +515,9 @@ export function parsePostCompletionCommand(rawRest: string): ParsedPostCompletio
     head === 'wm' ||
     head === 'ws' ||
     head === 'wb' ||
+    head === 'so' ||
+    head === 'skill-orc' ||
+    head === 'skill_orc' ||
     head === 'memory-better' ||
     head === 'memory_better'
   ) {
@@ -515,12 +530,17 @@ export function parsePostCompletionCommand(rawRest: string): ParsedPostCompletio
     const maybeSubAction = parsePostCompletionAction(head);
     if (
       maybeSubAction &&
-      (head === 'check' ||
+      (head === 'unified' ||
+        head === 'check' ||
         head === 'wrap' ||
         head === 'memory' ||
         head === 'mem' ||
         head === 'better' ||
-        head === 'retro')
+        head === 'retro' ||
+        head === 'skill' ||
+        head === 'skills' ||
+        head === 'orc' ||
+        head === 'issue')
     ) {
       actions = [maybeSubAction];
       remaining = trimmed.slice(tokens[0]!.length).trim();
@@ -570,8 +590,9 @@ function parseSessionAndNote(
 export function formatPostCompletionConfigSummary(config: PostCompletionConfig): string {
   const lines: string[] = [
     `Done Quick Actions (Inbox / $do): ${config.showDoneQuickActions ? 'on' : 'off'}`,
+    `orc GitHub Issue Repo: ${config.issueRepo ?? 'off (local issue log only)'}`,
     'Available Workflows:',
-    ...(['wrap', 'memory', 'better'] as const).map((k) => {
+    ...(['unified', 'wrap', 'memory', 'skill', 'orc', 'better'] as const).map((k) => {
       const spec = POST_COMPLETION_ACTION_SPECS[k];
       const hook = config.hooks[k];
       const hookDesc = hook
@@ -579,13 +600,13 @@ export function formatPostCompletionConfigSummary(config: PostCompletionConfig):
         : '';
       return `  - $${spec.command} (${spec.keyHint}:${spec.labelZh}) — ${spec.descriptionZh}${hookDesc}`;
     }),
-    '  - $wrap mb / $wrap memory+better (s+b) — 合并单次 2 轮同时沉淀知识与复盘提效（Inbox 支持 Space 多选 w/s/b）',
+    '  - $wrap mb / $wrap all — 兼容历史多轨组合（memory+better / check+memory+better）',
     '',
-    'Configure: $wrap quick on|off  |  $wrap hook <wrap|memory|better> --skill <name|none> --extra <text|none>',
+    'Configure: $wrap quick on|off  |  $wrap repo <owner/repo|none>  |  $wrap hook <unified|wrap|memory|better|skill|orc> --skill <name|none> --extra <text|none>',
   ];
   return lines.join('\n');
 }
 
 export function formatDonePostCompletionHint(sessionCode: string): string {
-  return `可选收尾：$wrap ${sessionCode}（收尾核验） | $wrap memory ${sessionCode}（沉淀知识） | $wrap better ${sessionCode}（复盘提效）`;
+  return `可选收尾：$wrap ${sessionCode}（统一收尾：知识总结 + Skill 优化 + orc 优化） | 子项：$wrap check / memory / skill / orc / better ${sessionCode}`;
 }

@@ -62,6 +62,12 @@ const SETTING_SUBCOMMAND_ENTRIES = [
     description: 'Switch tool permission mode or DangerGuard',
   },
   {
+    id: 'delivery',
+    group: 'Preferences',
+    argumentHint: '[confirm_all|auto_local_confirm_remote]',
+    description: 'Configure Git delivery confirmation mode (confirm_all / auto_local_confirm_remote)',
+  },
+  {
     id: 'context',
     group: 'Preferences',
     argumentHint: '[list|on|off]',
@@ -121,8 +127,8 @@ const SETTING_SUBCOMMAND_ENTRIES = [
   {
     id: 'wrap',
     group: 'Workflows',
-    argumentHint: '[config|quick <on|off>|hook ...]',
-    description: 'Configure post-completion shortcuts & local hooks',
+    argumentHint: '[config|quick <on|off>|repo <owner/repo|none>|hook ...]',
+    description: 'Configure post-completion unified wrap-up, GitHub issue repo & local hooks',
   },
 ] as const;
 
@@ -264,6 +270,15 @@ export function resolveSettingCommand(rawRest: string): ParsedSettingCommand {
     };
   }
 
+  if (head === 'delivery') {
+    return {
+      kind: 'delegate',
+      subcommand: 'delivery',
+      targetCommand: 'delivery',
+      targetRest: tail,
+    };
+  }
+
   if (head === 'worktree') {
     if (!tail) {
       return {
@@ -353,7 +368,7 @@ export function resolveSettingCommand(rawRest: string): ParsedSettingCommand {
         targetRest: 'config',
       };
     }
-    if (t0 === 'config' || t0 === 'quick' || t0 === 'hook') {
+    if (t0 === 'config' || t0 === 'quick' || t0 === 'hook' || t0 === 'repo') {
       return {
         kind: 'delegate',
         subcommand: 'wrap',
@@ -365,7 +380,7 @@ export function resolveSettingCommand(rawRest: string): ParsedSettingCommand {
       kind: 'invalid',
       subcommand: 'wrap',
       message:
-        'Usage: $setting wrap [config | quick <on|off> | hook <wrap|memory|better> ...]',
+        'Usage: $setting wrap [config | quick <on|off> | repo <owner/repo|none> | hook <unified|wrap|memory|better|skill|orc> ...]',
     };
   }
 

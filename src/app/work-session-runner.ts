@@ -28,8 +28,10 @@ import {
   canTransitionWorkSession,
   detectEmptyOrInterruptedTurn,
   extractSuggestedSessionTitle,
+  inferTurnDangerGrantsFromUserConfirmation,
   isAbortError,
   mergeLiveHarnessUsage,
+  TurnDangerGrantStore,
   type AgentBinding,
   type OutputMode,
   type PermissionMode,
@@ -172,6 +174,33 @@ export interface WorkSessionRunnerOptions {
   readonly worktrees?: WorktreeService;
   readonly issueLog?: IssueLogService;
   readonly roles?: RoleService;
+  readonly turnDangerGrants?: TurnDangerGrantStore;
+}
+
+export interface ExplicitConfirmationMeta {
+  readonly selectedActionLabel?: string;
+  readonly selectedActionPrompt?: string;
+  readonly autoWrapAfterComplete?: boolean;
+}
+
+const AUTO_WRAP_NEGATION_RE =
+  /(?:不收尾|暂不收尾|跳过收尾|无需收尾|不用收尾|\bno\s+wrap\b|\bskip\s+wrap\b|\bwithout\s+wrap\b)/iu;
+
+const AUTO_WRAP_POSITIVE_RE =
+  /(?:(?:自动|顺带|一并|并)(?:启动|执行|跑|做)?统一收尾|交付并(?:自动)?(?:启动|执行)?(?:统一)?收尾|\bauto[\s_-]*wrap\b)/iu;
+
+function inferAutoWrapAfterComplete(
+  meta?: ExplicitConfirmationMeta,
+  userMessage?: string,
+): boolean {
+  if (meta?.autoWrapAfterComplete === true) return true;
+  if (meta?.autoWrapAfterComplete === false) return false;
+  const texts = [meta?.selectedActionLabel, meta?.selectedActionPrompt, userMessage]
+    .map((s) => s?.trim() ?? '')
+    .filter(Boolean);
+  if (texts.length === 0) return false;
+  if (texts.some((t) => AUTO_WRAP_NEGATION_RE.test(t))) return false;
+  return texts.some((t) => AUTO_WRAP_POSITIVE_RE.test(t));
 }
 
 export interface WorkSessionLiveTool {
@@ -281,6 +310,7 @@ export interface WorkSessionFinishedEvent {
   readonly handoff?: SessionHandoffView;
   readonly error?: string;
   readonly droppedFollowUps?: readonly string[];
+  readonly autoWrapRequested?: boolean;
   readonly durationMs: number;
 }
 
@@ -365,6 +395,7 @@ export interface DispatchWorkSessionTurnOptions {
   readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
   readonly emitHandoff?: boolean;
   readonly skipUserMessagePersist?: boolean;
+  readonly explicitConfirmationMeta?: ExplicitConfirmationMeta;
 }
 
 export interface DispatchWorkSessionRunTasksOptions {
@@ -498,6 +529,8 @@ export class WorkSessionRunner {
   private readonly worktrees: WorktreeService | undefined;
   private readonly issueLog: IssueLogService | undefined;
   private readonly roles: RoleService | undefined;
+  private readonly turnDangerGrants: TurnDangerGrantStore;
+  private readonly pendingAutoWrapSessionIds = new Set<string>();
 
   constructor(
     private readonly store: SqliteStore,
@@ -521,6 +554,7 @@ export class WorkSessionRunner {
     this.worktrees = options.worktrees;
     this.issueLog = options.issueLog;
     this.roles = options.roles;
+    this.turnDangerGrants = options.turnDangerGrants ?? new TurnDangerGrantStore();
     this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
       if (this.closed || ev.kind !== 'title_updated') return;
       const run = this.activeRuns.get(ev.session.id);
@@ -540,6 +574,26 @@ export class WorkSessionRunner {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  getTurnDangerGrants(): TurnDangerGrantStore {
+    return this.turnDangerGrants;
+  }
+
+  hasPendingAutoWrap(workSessionId: string): boolean {
+    return this.pendingAutoWrapSessionIds.has(workSessionId);
+  }
+
+  markPendingAutoWrap(workSessionId: string): void {
+    this.pendingAutoWrapSessionIds.add(workSessionId);
+  }
+
+  consumePendingAutoWrap(workSessionId: string): boolean {
+    return this.pendingAutoWrapSessionIds.delete(workSessionId);
+  }
+
+  clearPendingAutoWrap(workSessionId: string): void {
+    this.pendingAutoWrapSessionIds.delete(workSessionId);
   }
 
   /**
@@ -1178,6 +1232,35 @@ export class WorkSessionRunner {
           break;
         }
         currentSession = fresh;
+        const statusBeforeTurn = currentSession.status;
+
+        // Register single-turn temporary remote_publish grants strictly when user explicitly confirmed push
+        this.turnDangerGrants.clearWorkSessionGrants(currentSession.id);
+        const confirmMeta = currentOptions.explicitConfirmationMeta;
+        const confirmUserMessage = currentOptions.displayInput ?? currentOptions.input;
+        const inferredGrants = inferTurnDangerGrantsFromUserConfirmation({
+          ...(confirmMeta?.selectedActionLabel
+            ? { selectedActionLabel: confirmMeta.selectedActionLabel }
+            : {}),
+          ...(confirmMeta?.selectedActionPrompt
+            ? { selectedActionPrompt: confirmMeta.selectedActionPrompt }
+            : {}),
+          userMessage: confirmUserMessage,
+          sessionStatus: statusBeforeTurn,
+        });
+        if (inferredGrants.length > 0) {
+          this.turnDangerGrants.grantForTurn(currentSession.id, inferredGrants);
+        }
+        if (confirmMeta?.autoWrapAfterComplete === false) {
+          this.pendingAutoWrapSessionIds.delete(currentSession.id);
+        } else if (
+          confirmMeta?.autoWrapAfterComplete === true ||
+          ((statusBeforeTurn === 'waiting' ||
+            Boolean(confirmMeta?.selectedActionLabel || confirmMeta?.selectedActionPrompt)) &&
+            inferAutoWrapAfterComplete(confirmMeta, confirmUserMessage))
+        ) {
+          this.pendingAutoWrapSessionIds.add(currentSession.id);
+        }
 
         // Auto-complete $shape's 'align' preset step when Turn 2+ begins after user confirmation
         if (currentSession.policy.preset === 'shape') {
@@ -1235,137 +1318,142 @@ export class WorkSessionRunner {
           currentOptions,
         );
 
-        while (true) {
-          const res = await this.chat.sendMessage({
-            sessionId: currentSession.transcriptSessionId,
-            workSessionId: currentSession.id,
-            sessionCode: currentSession.code,
-            leaseToken: run.leaseToken,
-            agentMode: 'work_session',
-            input: turnInput,
-            ...(currentOptions.displayInput && recoveries === 0
-              ? { displayInput: currentOptions.displayInput }
-              : {}),
-            ...(currentOptions.overrideBinding
-              ? { overrideBinding: currentOptions.overrideBinding }
-              : {}),
-            permissionMode: this.workSessions.resolvePermissionMode(
-              currentSession.id,
-              currentOptions.permissionMode,
-            ),
-            ...(effectiveTurnEffort.reasoningEffort
-              ? { reasoningEffort: effectiveTurnEffort.reasoningEffort }
-              : {}),
-            ...(effectiveTurnEffort.explicitReasoningEffort
-              ? { explicitReasoningEffort: true }
-              : {}),
-            ...(currentOptions.outputMode ? { outputMode: currentOptions.outputMode } : {}),
-            ...(currentOptions.injectWorkspaceContext !== undefined
-              ? { injectWorkspaceContext: currentOptions.injectWorkspaceContext }
-              : {}),
-            ...(currentOptions.systemPromptOverride
-              ? { systemPromptOverride: currentOptions.systemPromptOverride }
-              : {}),
-            ...(currentOptions.processControl
-              ? { processControl: currentOptions.processControl }
-              : {}),
-            ...(mcp?.mcpServers ? { mcpServers: mcp.mcpServers } : {}),
-            ...(mcp?.extraEnvOverrides ? { extraEnvOverrides: mcp.extraEnvOverrides } : {}),
-            skipUserMessagePersist: skipUserPersist,
-            skipEmptyAssistantMessagePersist: true,
-            signal: run.controller.signal,
-            onEvent: (ev) => this.applyHarnessEvent(run, ev),
-            ...(onAskPermission ? { onAskPermission } : {}),
-          });
-
-          lastRunId = res.runId;
-          lastReplyText = res.reply.content;
-          if (!run.view.stream.text && res.reply.content) {
-            run.view.stream.text = res.reply.content;
-          }
-          if (!run.view.stream.thinking && res.reply.thinking) {
-            run.view.stream.thinking = res.reply.thinking;
-          }
-          if (res.deniedPermissions && res.deniedPermissions.length > 0) {
-            lastDenied = res.deniedPermissions;
-          }
-          const emptyDenialWarnings = res.warnings.filter((w) => isEmptyReplyAfterDenialWarning(w));
-          if (emptyDenialWarnings.length > 0) {
-            deferredEmptyDenialWarnings = emptyDenialWarnings;
-          }
-          appendUniqueWarnings(
-            run.view.stream.warnings,
-            res.warnings.filter((w) => !isEmptyReplyAfterDenialWarning(w)),
-          );
-          applyUsageToLiveStream(run.view.stream, res.usage);
-
-          const emptyAfterDenial =
-            res.reply.content.trim().length === 0 &&
-            (res.deniedPermissions?.length ?? 0) > 0 &&
-            recoveries < MAX_PERMISSION_DENIAL_AUTO_RECOVERIES &&
-            !run.controller.signal.aborted;
-
-          if (emptyAfterDenial) {
-            recoveries += 1;
-            turnInput = buildPermissionDenialRecoveryPrompt(currentSession, res.deniedPermissions!);
-            skipUserPersist = true;
-            delete run.view.stream.usage;
-            const notes = run.view.stream.transitionNotes ?? [];
-            notes.push({
-              afterToolCount: run.view.stream.tools.length,
-              message: buildPermissionDenialTransitionNote(res.deniedPermissions!),
+        try {
+          while (true) {
+            const res = await this.chat.sendMessage({
+              sessionId: currentSession.transcriptSessionId,
+              workSessionId: currentSession.id,
+              sessionCode: currentSession.code,
+              leaseToken: run.leaseToken,
+              agentMode: 'work_session',
+              turnDangerGrants: this.turnDangerGrants,
+              input: turnInput,
+              ...(currentOptions.displayInput && recoveries === 0
+                ? { displayInput: currentOptions.displayInput }
+                : {}),
+              ...(currentOptions.overrideBinding
+                ? { overrideBinding: currentOptions.overrideBinding }
+                : {}),
+              permissionMode: this.workSessions.resolvePermissionMode(
+                currentSession.id,
+                currentOptions.permissionMode,
+              ),
+              ...(effectiveTurnEffort.reasoningEffort
+                ? { reasoningEffort: effectiveTurnEffort.reasoningEffort }
+                : {}),
+              ...(effectiveTurnEffort.explicitReasoningEffort
+                ? { explicitReasoningEffort: true }
+                : {}),
+              ...(currentOptions.outputMode ? { outputMode: currentOptions.outputMode } : {}),
+              ...(currentOptions.injectWorkspaceContext !== undefined
+                ? { injectWorkspaceContext: currentOptions.injectWorkspaceContext }
+                : {}),
+              ...(currentOptions.systemPromptOverride
+                ? { systemPromptOverride: currentOptions.systemPromptOverride }
+                : {}),
+              ...(currentOptions.processControl
+                ? { processControl: currentOptions.processControl }
+                : {}),
+              ...(mcp?.mcpServers ? { mcpServers: mcp.mcpServers } : {}),
+              ...(mcp?.extraEnvOverrides ? { extraEnvOverrides: mcp.extraEnvOverrides } : {}),
+              skipUserMessagePersist: skipUserPersist,
+              skipEmptyAssistantMessagePersist: true,
+              signal: run.controller.signal,
+              onEvent: (ev) => this.applyHarnessEvent(run, ev),
+              ...(onAskPermission ? { onAskPermission } : {}),
             });
-            run.view.stream.transitionNotes = notes;
-            this.emit({
-              kind: 'updated',
-              workSessionId: run.workSessionId,
-              sessionCode: run.view.sessionCode,
-              view: this.snapshotView(run),
-            });
-            continue;
-          }
 
-          const emptyCheck = detectEmptyOrInterruptedTurn({
-            ...(res.stopReason ? { stopReason: res.stopReason } : {}),
-            replyContent: res.reply.content,
-            ...(res.deniedPermissions ? { deniedPermissions: res.deniedPermissions } : {}),
-          });
-          if (emptyCheck) {
-            const finalEmptyWarnings =
-              emptyDenialWarnings.length > 0
-                ? emptyDenialWarnings
-                : deferredEmptyDenialWarnings;
-            if (finalEmptyWarnings.length > 0) {
-              appendUniqueWarnings(run.view.stream.warnings, finalEmptyWarnings);
-            } else if ((res.deniedPermissions?.length ?? 0) > 0) {
-              appendUniqueWarnings(run.view.stream.warnings, [
-                `Empty reply after permission denial: ${emptyCheck.reason}`,
-              ]);
+            lastRunId = res.runId;
+            lastReplyText = res.reply.content;
+            if (!run.view.stream.text && res.reply.content) {
+              run.view.stream.text = res.reply.content;
             }
-            const effectiveDenied =
-              res.deniedPermissions && res.deniedPermissions.length > 0
-                ? res.deniedPermissions
-                : lastDenied;
-            const deniedSummary =
-              effectiveDenied && effectiveDenied.length > 0
-                ? formatDeniedSummary(effectiveDenied)
-                : undefined;
-            emptyBlockedReason =
-              recoveries > 0
-                ? `自动只读续跑 1 次后仍未产生回复（${deniedSummary ?? emptyCheck.reason}）`
-                : emptyCheck.reason;
-            emptyBlockedBlockers = [
-              emptyBlockedReason,
-              ...(effectiveDenied
-                ?.map((d) => d.reason)
-                .filter((r): r is string => Boolean(r)) ?? []),
-            ];
-            lastOutcome = 'failed';
-            lastError = emptyBlockedReason;
-          } else {
-            lastOutcome = 'completed';
+            if (!run.view.stream.thinking && res.reply.thinking) {
+              run.view.stream.thinking = res.reply.thinking;
+            }
+            if (res.deniedPermissions && res.deniedPermissions.length > 0) {
+              lastDenied = res.deniedPermissions;
+            }
+            const emptyDenialWarnings = res.warnings.filter((w) => isEmptyReplyAfterDenialWarning(w));
+            if (emptyDenialWarnings.length > 0) {
+              deferredEmptyDenialWarnings = emptyDenialWarnings;
+            }
+            appendUniqueWarnings(
+              run.view.stream.warnings,
+              res.warnings.filter((w) => !isEmptyReplyAfterDenialWarning(w)),
+            );
+            applyUsageToLiveStream(run.view.stream, res.usage);
+
+            const emptyAfterDenial =
+              res.reply.content.trim().length === 0 &&
+              (res.deniedPermissions?.length ?? 0) > 0 &&
+              recoveries < MAX_PERMISSION_DENIAL_AUTO_RECOVERIES &&
+              !run.controller.signal.aborted;
+
+            if (emptyAfterDenial) {
+              recoveries += 1;
+              turnInput = buildPermissionDenialRecoveryPrompt(currentSession, res.deniedPermissions!);
+              skipUserPersist = true;
+              delete run.view.stream.usage;
+              const notes = run.view.stream.transitionNotes ?? [];
+              notes.push({
+                afterToolCount: run.view.stream.tools.length,
+                message: buildPermissionDenialTransitionNote(res.deniedPermissions!),
+              });
+              run.view.stream.transitionNotes = notes;
+              this.emit({
+                kind: 'updated',
+                workSessionId: run.workSessionId,
+                sessionCode: run.view.sessionCode,
+                view: this.snapshotView(run),
+              });
+              continue;
+            }
+
+            const emptyCheck = detectEmptyOrInterruptedTurn({
+              ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+              replyContent: res.reply.content,
+              ...(res.deniedPermissions ? { deniedPermissions: res.deniedPermissions } : {}),
+            });
+            if (emptyCheck) {
+              const finalEmptyWarnings =
+                emptyDenialWarnings.length > 0
+                  ? emptyDenialWarnings
+                  : deferredEmptyDenialWarnings;
+              if (finalEmptyWarnings.length > 0) {
+                appendUniqueWarnings(run.view.stream.warnings, finalEmptyWarnings);
+              } else if ((res.deniedPermissions?.length ?? 0) > 0) {
+                appendUniqueWarnings(run.view.stream.warnings, [
+                  `Empty reply after permission denial: ${emptyCheck.reason}`,
+                ]);
+              }
+              const effectiveDenied =
+                res.deniedPermissions && res.deniedPermissions.length > 0
+                  ? res.deniedPermissions
+                  : lastDenied;
+              const deniedSummary =
+                effectiveDenied && effectiveDenied.length > 0
+                  ? formatDeniedSummary(effectiveDenied)
+                  : undefined;
+              emptyBlockedReason =
+                recoveries > 0
+                  ? `自动只读续跑 1 次后仍未产生回复（${deniedSummary ?? emptyCheck.reason}）`
+                  : emptyCheck.reason;
+              emptyBlockedBlockers = [
+                emptyBlockedReason,
+                ...(effectiveDenied
+                  ?.map((d) => d.reason)
+                  .filter((r): r is string => Boolean(r)) ?? []),
+              ];
+              lastOutcome = 'failed';
+              lastError = emptyBlockedReason;
+            } else {
+              lastOutcome = 'completed';
+            }
+            break;
           }
-          break;
+        } finally {
+          this.turnDangerGrants.clearWorkSessionGrants(currentSession.id);
         }
 
         if (emptyBlockedReason && this.store.getWorkSessionById(run.workSessionId)) {
@@ -1408,6 +1496,8 @@ export class WorkSessionRunner {
         lastOutcome = 'failed';
         lastError = err instanceof Error ? err.message : String(err);
       }
+    } finally {
+      this.turnDangerGrants.clearWorkSessionGrants(run.workSessionId);
     }
 
     const durationMs = Date.now() - run.view.startedAt;
@@ -1570,6 +1660,12 @@ export class WorkSessionRunner {
     ) {
       this.closeWorkSessionAcpConnections(settledSession);
     }
+    if (settledSession.status === 'failed' || settledSession.status === 'cancelled') {
+      this.pendingAutoWrapSessionIds.delete(settledSession.id);
+    }
+
+    const autoWrapRequested =
+      settledSession.status === 'done' && this.pendingAutoWrapSessionIds.has(settledSession.id);
 
     const finished: WorkSessionFinishedEvent = {
       session: settledSession,
@@ -1578,6 +1674,7 @@ export class WorkSessionRunner {
       ...(handoff ? { handoff } : {}),
       ...(lastError ? { error: lastError } : {}),
       ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {}),
+      ...(autoWrapRequested ? { autoWrapRequested: true } : {}),
       durationMs,
     };
     this.emit({ kind: 'finished', event: finished });
@@ -2149,7 +2246,9 @@ export class WorkSessionRunner {
             actor: 'user',
           })
         : this.sessionTasks.pauseSession(ws.id, reason ?? 'Paused by user');
+    this.turnDangerGrants.clearWorkSessionGrants(ws.id);
     if (mode === 'cancel') {
+      this.pendingAutoWrapSessionIds.delete(ws.id);
       const cancelDetail = reason?.trim();
       this.handoffs.dismissForSession(ws.id, {
         kind: 'cancel',
@@ -2193,6 +2292,8 @@ export class WorkSessionRunner {
       }
     }
     this.delegations.cancelDelegationsForWorkSession(ws.id);
+    this.turnDangerGrants.clearWorkSessionGrants(ws.id);
+    this.pendingAutoWrapSessionIds.delete(ws.id);
     const wt = ws.worktree;
     this.store.deleteWorkSession(ws.id);
     if (wt && this.worktrees) {
