@@ -517,6 +517,7 @@ export function classifyBusySubmission(
     case 'fix':
     case 'epic':
     case 'research':
+    case 'quick':
       return { kind: 'immediate', affectsNextTurn: false };
 
     case 'main':
@@ -7195,15 +7196,18 @@ export class OrcTuiController {
         this.refreshUi();
         return;
       }
+      const isQuickTarget = target.policy.preset === 'quick';
       const res = this.app.workSessionRunner.dispatchResume({
         sessionRef: target.id,
         ...(options?.prompt ? { userNote: options.prompt } : {}),
         ...(options?.resetFailed ? { resetFailed: true } : {}),
         originSessionId: this.mainSession.id,
-        ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
-        agentLabel: this.resolveActiveAgentLabel(),
+        ...(!isQuickTarget && this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+        agentLabel: isQuickTarget
+          ? this.app.roles.getRoleView('helper', this.domain).effectiveLabel
+          : this.resolveActiveAgentLabel(),
         permissionMode: this.permissionMode,
-        reasoningEffort: this.reasoningEffort,
+        ...(!isQuickTarget ? { reasoningEffort: this.reasoningEffort } : {}),
         outputMode: this.outputMode,
         processControl: this.buildProcessControlPort(),
         buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
@@ -9599,7 +9603,7 @@ export class OrcTuiController {
       }
       if (target === 'all') {
         this.app.roles.resetAllRoles(this.domain);
-        this.feed.addNotice('ok', 'Reset all 7 specialist roles and Council seats to defaults.');
+        this.feed.addNotice('ok', 'Reset all 8 specialist roles and Council seats to defaults.');
       } else {
         const updated = this.app.roles.resetRole(target, this.domain);
         this.feed.addNotice('ok', `Reset @${updated.id} → ${updated.effectiveLabel}`);
@@ -10154,6 +10158,7 @@ export class OrcTuiController {
       );
     }
 
+    const isQuickTarget = opts.preset === 'quick' || existingTarget?.policy.preset === 'quick';
     const handle = this.app.workSessionRunner.dispatchTurn({
       ...(opts.sessionRef ? { sessionRef: opts.sessionRef } : {}),
       domainSlug: opts.domainSlug ?? this.domain.slug,
@@ -10174,10 +10179,12 @@ export class OrcTuiController {
       displayInput: opts.displayInput ?? userInput,
       attachedFiles,
       activatedSkills: mentionedSkills,
-      ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
-      agentLabel: activeInfo.label,
+      ...(!isQuickTarget && this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+      agentLabel: isQuickTarget
+        ? this.app.roles.getRoleView('helper', this.domain).effectiveLabel
+        : activeInfo.label,
       permissionMode: this.permissionMode,
-      reasoningEffort: this.reasoningEffort,
+      ...(!isQuickTarget ? { reasoningEffort: this.reasoningEffort } : {}),
       outputMode: this.outputMode,
       injectWorkspaceContext: this.injectWorkspaceContext,
       processControl,
@@ -11832,7 +11839,8 @@ export class OrcTuiController {
         case 'shape':
         case 'fix':
         case 'epic':
-        case 'research': {
+        case 'research':
+        case 'quick': {
           const preset = cmdName as WorkSessionPreset;
           const spec = getWorkSessionLaunchPreset(preset);
           const parsed = parsePresetLaunchArgs(rest);

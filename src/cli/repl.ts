@@ -933,6 +933,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     }
 
     if (activeWorkSession) {
+      const isQuickTarget = activeWorkSession.policy.preset === 'quick';
       const handle = app.workSessionRunner.dispatchTurn({
         sessionRef: activeWorkSession.id,
         domainSlug: domain.slug,
@@ -940,9 +941,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         displayInput: promptText,
         cwd: activeWorkSession.cwd,
         originSessionId: mainSession.id,
-        ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+        ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
         permissionMode,
-        reasoningEffort,
+        ...(!isQuickTarget ? { reasoningEffort } : {}),
         outputMode,
         injectWorkspaceContext,
         processControl: buildReplProcessControl(),
@@ -1085,6 +1086,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             }
             const explicitPresetTitle = hasExplicitPresetLaunchTitle(rest);
             await ensureReplIpcServer().catch(() => undefined);
+            const isQuickTarget = preset === 'quick';
             const handle = app.workSessionRunner.dispatchTurn({
               domainSlug: domain.slug,
               preset,
@@ -1099,11 +1101,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               ...(options.cwd ? { cwd: options.cwd } : { cwd: mainSession.cwd }),
               ...(parsed.useWorktree !== undefined ? { useWorktree: parsed.useWorktree } : {}),
               permissionMode,
-              reasoningEffort,
+              ...(!isQuickTarget ? { reasoningEffort } : {}),
               outputMode,
               injectWorkspaceContext,
               processControl: buildReplProcessControl(),
-              ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+              ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
               onAskPermission: () => onAskPermission,
             });
             activeWorkSession = handle.session;
@@ -1162,15 +1164,16 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const parsed = parseSessionContextResumeArgs(rest);
               attachedTask = undefined;
               await ensureReplIpcServer().catch(() => undefined);
+              const isQuickTarget = activeWorkSession.policy.preset === 'quick';
               const resumed = app.workSessionRunner.dispatchResume({
                 sessionRef: activeWorkSession.id,
                 ...(parsed.prompt ? { userNote: parsed.prompt } : {}),
                 originSessionId: mainSession.id,
                 permissionMode,
-                reasoningEffort,
+                ...(!isQuickTarget ? { reasoningEffort } : {}),
                 outputMode,
                 processControl: buildReplProcessControl(),
-                ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
                 onAskPermission: () => onAskPermission,
               });
               const finished = await waitWorkSessionHandleWithStream(resumed.handle);
@@ -1763,6 +1766,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     domainSlug: domain.slug,
                   });
                   await ensureReplIpcServer().catch(() => undefined);
+                  const isQuickTarget = target.policy.preset === 'quick';
                   const handle = app.workSessionRunner.dispatchTurn({
                     sessionRef: target.id,
                     domainSlug: domain.slug,
@@ -1770,10 +1774,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     displayInput: followUpPrompt,
                     originSessionId: mainSession.id,
                     permissionMode,
-                    reasoningEffort,
+                    ...(!isQuickTarget ? { reasoningEffort } : {}),
                     outputMode,
                     processControl: buildReplProcessControl(),
-                    ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                    ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
                     onAskPermission: () => onAskPermission,
                   });
                   const finished = await waitWorkSessionHandleWithStream(handle);
@@ -1879,15 +1883,16 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   activeWorkSession = target;
                   attachedTask = undefined;
                   await ensureReplIpcServer().catch(() => undefined);
+                  const isQuickTarget = target.policy.preset === 'quick';
                   const resumed = app.workSessionRunner.dispatchResume({
                     sessionRef: target.id,
                     ...(resumePrompt ? { userNote: resumePrompt } : {}),
                     originSessionId: mainSession.id,
                     permissionMode,
-                    reasoningEffort,
+                    ...(!isQuickTarget ? { reasoningEffort } : {}),
                     outputMode,
                     processControl: buildReplProcessControl(),
-                    ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                    ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
                     onAskPermission: () => onAskPermission,
                   });
                   const finished = await waitWorkSessionHandleWithStream(resumed.handle);
@@ -3160,6 +3165,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   );
                 } else {
                   await ensureReplIpcServer().catch(() => undefined);
+                  const isQuickTarget = target.policy.preset === 'quick';
                   const handle = app.workSessionRunner.dispatchTurn({
                     sessionRef: target.id,
                     domainSlug: domain.slug,
@@ -3167,10 +3173,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     displayInput: actionRest,
                     originSessionId: mainSession.id,
                     permissionMode,
-                    reasoningEffort,
+                    ...(!isQuickTarget ? { reasoningEffort } : {}),
                     outputMode,
                     processControl: buildReplProcessControl(),
-                    ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                    ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
                     onAskPermission: () => onAskPermission,
                   });
                   const finished = await waitWorkSessionHandleWithStream(handle);

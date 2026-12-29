@@ -154,7 +154,7 @@ const CODING_PRESETS = new Set(['ship', 'fix', 'shape', 'epic']);
  * Decides whether a work session should automatically provision an isolated git worktree on start.
  * Follows the on-demand worktree policy (D-4):
  * - Explicit per-call override (`--worktree` / `--no-worktree`) always wins.
- * - `noWorktree`, `readonly_only`, or `$research` never auto-provision.
+ * - `noWorktree`, `readonly_only`, `$research`, or `$quick` never auto-provision.
  * - Coding presets (`$ship`, `$fix`, `$shape`, `$epic`) or `requireWorktree` (e.g. Main pre-write
  *   auto-offload) auto-provision when `defaultEnabled` is true.
  * - Generic/readonly-budget sessions stay worktree-free until coding starts (`session_prepare_worktree`).
@@ -176,7 +176,11 @@ export function shouldAutoProvisionWorktree(
   if (!options.defaultEnabled) {
     return false;
   }
-  if (policy?.phaseGate === 'readonly_only' || policy?.preset === 'research') {
+  if (
+    policy?.phaseGate === 'readonly_only' ||
+    policy?.preset === 'research' ||
+    policy?.preset === 'quick'
+  ) {
     return false;
   }
   if (options.requireWorktree) {
@@ -208,6 +212,12 @@ export function buildWorktreePolicyLines(options: WorktreeDirectiveOptions): rea
       `  - This work session is ALREADY isolated in a dedicated Git worktree: \`${activeWt.worktreeCwd}\` (worktree root \`${activeWt.worktreePath}\`, branch \`${activeWt.branch}\`, base \`${activeWt.baseBranch}\`${activeWt.baseCommit ? `@${activeWt.baseCommit.slice(0, 7)}` : ''}, main repo \`${activeWt.repoRoot}\`).`,
       '  - All reads, edits, builds, and tests run inside this worktree — completely isolated from the user’s main checkout. **NEVER** propose editing directly in the main `main`/`master` checkout unless the user explicitly opts out.',
       `  - During delivery wrap-up, commit inside this worktree on \`${activeWt.branch}\`, and after user confirmation merge into \`${activeWt.baseBranch}\` in \`${activeWt.repoRoot}\` and remove the clean worktree/branch via \`session_cleanup_worktree\`.`,
+    ];
+  }
+
+  if (session?.policy.preset === 'quick') {
+    return [
+      '- **Git Worktree Policy**: `$quick` sessions run directly in the current working directory without auto-creating a worktree. Pass `--worktree` at launch or call `session_prepare_worktree` when isolation is needed.',
     ];
   }
 

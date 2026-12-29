@@ -2052,7 +2052,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Create a new work session')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('-g, --goal <text>', 'Detailed goal statement (defaults to title)')
-    .option('--preset <preset>', 'Launch preset: ship | shape | fix | epic | research')
+    .option('--preset <preset>', 'Launch preset: ship | shape | fix | epic | research | quick')
     .option('--complexity <level>', 'Task complexity: simple | medium | complex')
     .option('--style <style>', 'WorkSession style: sage | orchestrator')
     .option('--verify-mode <mode>', 'Verification mode: quick | strict')
@@ -2107,7 +2107,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
           ...(binding ? { binding } : {}),
         });
-        if (useWorktree || (preset && preset !== 'research')) {
+        if (useWorktree || (preset && preset !== 'research' && preset !== 'quick')) {
           const wtRes = await app.worktrees
             .ensureSessionWorktree(session.id, {
               ...(useWorktree !== undefined ? { useWorktree } : {}),
@@ -2237,7 +2237,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   sessionCmd
     .command('policy <sessionRef>')
     .description('Dynamically adjust a WorkSession style or policy dimensions mid-flight')
-    .option('--preset <preset>', 'Launch preset: ship | shape | fix | epic | research')
+    .option('--preset <preset>', 'Launch preset: ship | shape | fix | epic | research | quick')
     .option('--complexity <level>', 'Task complexity: simple | medium | complex')
     .option('--style <style>', 'Style: sage | orchestrator')
     .option('--verify-mode <mode>', 'Verification mode: quick | strict')
@@ -3403,7 +3403,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   roleCmd
     .command('list')
-    .description('List all 7 specialist roles and their harness+model bindings')
+    .description('List all 8 specialist roles and their harness+model bindings')
     .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
@@ -3511,7 +3511,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             printJson({ roles });
             return;
           }
-          process.stdout.write(`${fmt.green('Reset all 7 specialist roles and Council seats.')}\n`);
+          process.stdout.write(`${fmt.green('Reset all 8 specialist roles and Council seats.')}\n`);
           return;
         }
         const updated = app.roles.resetRole(roleArg, domain);

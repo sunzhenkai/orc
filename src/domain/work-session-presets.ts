@@ -183,6 +183,17 @@ export const WORKFLOW_STEP_PRESET_TEMPLATES: Readonly<
       recommendedRoles: ['oracle'],
     },
   ],
+  quick: [
+    {
+      id: 'execute_quick',
+      title: '轻活快办',
+      kind: 'execute',
+      gate: 'none',
+      required: true,
+      allowDirectExecution: true,
+      recommendedRoles: ['helper'],
+    },
+  ],
 };
 
 export const GENERIC_COMPLEXITY_STEP_TEMPLATES: Readonly<
@@ -424,6 +435,22 @@ export const WORK_SESSION_LAUNCH_PRESETS: readonly WorkSessionLaunchPresetSpec[]
     initialNextAction:
       'Gather firsthand read-only evidence and deliver a structured findings report without modifying workspace.',
   },
+  {
+    id: 'quick',
+    command: 'quick',
+    titleZh: '快办',
+    argumentHint: '<轻活目标> [:: <补充说明>]',
+    description: '快办（简单短平快轻活）：由 @helper 角色低思考单层直执行，默认不建 worktree（支持 --worktree）',
+    usage: 'Usage: $quick <轻活目标> [:: <补充说明>]',
+    policy: {
+      preset: 'quick',
+      phaseGate: 'none',
+      verificationMode: 'quick',
+      noWorktree: true,
+    },
+    routeReason: '快办预设（$quick）：由 @helper 角色低思考单层直执行短平快轻活。',
+    initialNextAction: 'Handle the quick task directly with minimal overhead and complete cleanly.',
+  },
 ];
 
 export const WORK_SESSION_LAUNCH_PRESET_MAP: Readonly<
@@ -434,6 +461,7 @@ export const WORK_SESSION_LAUNCH_PRESET_MAP: Readonly<
   fix: WORK_SESSION_LAUNCH_PRESETS[2]!,
   epic: WORK_SESSION_LAUNCH_PRESETS[3]!,
   research: WORK_SESSION_LAUNCH_PRESETS[4]!,
+  quick: WORK_SESSION_LAUNCH_PRESETS[5]!,
 };
 
 export function getWorkSessionLaunchPreset(preset: WorkSessionPreset): WorkSessionLaunchPresetSpec {
@@ -676,6 +704,15 @@ export function buildWorkSessionPresetSystemDirective(
       return [
         `## Work Session Preset: $research (${session.code} · 已解锁执行)`,
         '- Read-only lock was explicitly lifted (`phaseGate=none`). Proceed according to the updated session policy.',
+      ].join('\n');
+
+    case 'quick':
+      return [
+        `## Work Session Preset: $quick (快办 · ${session.code})`,
+        '- Explicitly launched as a **simple, single-layer direct-execution quick chore** (`@helper` role posture, low overhead).',
+        '- Read, edit, or execute commands directly in this WorkSession and call `session_complete` once finished — do **NOT** decompose into Layer 3 Tasks (`task_set_tree` / `task_run`).',
+        '- If the task uncovers cross-module complexity, deep debugging, or architectural tradeoffs, stop early and recommend upgrading to `$ship`, `$fix`, or `$shape`.',
+        '- Follow the **Delivery Wrap-up Protocol** if repository changes remain uncommitted/unmerged/unpushed, and strictly obey the **Dangerous & Irreversible Action Guard**.',
       ].join('\n');
   }
 }

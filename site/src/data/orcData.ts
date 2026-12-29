@@ -13,7 +13,7 @@ export interface TaskStateNode {
 }
 
 export interface TaskPresetInfo {
-  readonly id: 'ship' | 'shape' | 'fix' | 'epic' | 'research';
+  readonly id: 'ship' | 'shape' | 'fix' | 'epic' | 'research' | 'quick';
   readonly cmd: string;
   readonly title: string;
   readonly style: 'sage' | 'orchestrator';
@@ -83,11 +83,11 @@ export function siteData(t: Translate) {
     },
     {
       code: '03',
-      tag: 'SEVEN ROLES & COUNCIL',
-      title: t('七角色强绑定与多模型合议', 'Seven specialist roles & Council'),
+      tag: 'EIGHT ROLES & COUNCIL',
+      title: t('八角色强绑定与多模型合议', 'Eight specialist roles & Council'),
       summary: t(
-        '7 角色模型强绑定，仅行首 @role / @council 触发；失败最多自动重试 2 次后暂停并支持 $resume 续跑；内置多席位 @council 与 7 维度 $review。',
-        'Strict per-role model binding across 7 specialists, triggered only at line start. Failed runs retry up to 2 times before auto-pausing for $resume, alongside multi-seat @council and 7-dimension $review.',
+        '8 角色模型强绑定（含低思考 @helper 联动 $quick），仅行首 @role / @council 触发；失败最多自动重试 2 次后暂停并支持 $resume 续跑；内置多席位 @council 与 7 维度 $review。',
+        'Strict per-role model binding across 8 specialists (including low-effort @helper for $quick), triggered only at line start. Failed runs retry up to 2 times before auto-pausing for $resume, alongside multi-seat @council and 7-dimension $review.',
       ),
     },
     {
@@ -250,6 +250,24 @@ export function siteData(t: Translate) {
       activeStates: ['active', 'waiting', 'done'],
       gatedStates: ['active'],
     },
+    {
+      id: 'quick',
+      cmd: '$quick',
+      title: t('快办', 'Quick'),
+      style: 'sage',
+      phaseGate: 'none',
+      verificationMode: 'quick',
+      gateLabel: t('@helper 低思考直执行 · 默认不建 Worktree', '@helper low-effort direct run · no worktree by default'),
+      summary: t(
+        '简单短平快的轻活与日常杂务：由 @helper 角色低思考单层直执行，不拆 Layer 3 Task，默认跳过 worktree（支持 --worktree）。',
+        'Simple, low-overhead chores executed directly in a single layer by @helper without Layer 3 tasks or worktree overhead (supports --worktree).',
+      ),
+      example: t(
+        '$quick 批量重命名 docs 下临时文件名并核对链接',
+        '$quick Rename temp docs files and verify links',
+      ),
+      activeStates: ['active', 'waiting', 'done'],
+    },
   ];
 
   const SPECIALIST_ROLES: readonly SpecialistRole[] = [
@@ -303,6 +321,17 @@ export function siteData(t: Translate) {
       access: t('工作区读写', 'Read and write'),
       summary: t('修复范围明确的问题并补齐测试。', 'Fix a specific issue and add tests.'),
       sampleBinding: 'native:openai@gpt-4o',
+    },
+    {
+      id: 'helper',
+      handle: '@helper',
+      name: t('打杂助手', 'Helper'),
+      access: t('工作区读写', 'Read and write'),
+      summary: t(
+        '简单短平快的轻活与日常杂务：快速查询、小改、命令执行与文案整理，默认联动 $quick（低思考）。',
+        'Simple, low-overhead chores: quick lookups, small edits, command runs, and copy cleanup; paired with $quick (low effort).',
+      ),
+      sampleBinding: 'native:openai@gpt-4o-mini',
     },
     {
       id: 'council',
@@ -404,10 +433,10 @@ export function siteData(t: Translate) {
           ),
         },
         {
-          key: '$ship · $shape · $fix · $epic · $research',
+          key: '$ship · $shape · $fix · $epic · $research · $quick',
           desc: t(
-            '五大启动预设：按需分配 Git worktree、user_confirm / 方案门禁或全程只读，非阻塞后台运行',
-            'Launch preset background WorkSessions with right-sized gates and worktrees',
+            '六大启动预设：按需分配 Git worktree、user_confirm / 方案门禁、全程只读或 @helper 单层快办，非阻塞后台运行',
+            'Six launch presets for background WorkSessions with right-sized gates, worktrees, or @helper single-layer quick chores',
           ),
         },
         {
@@ -441,8 +470,8 @@ export function siteData(t: Translate) {
         {
           key: '$role · $council · $review · $decision · $permission',
           desc: t(
-            '管理 7 专家角色（含 @reviewer）与 @council、运行 7 维度 $review、配置统一 Decision 引擎与权限策略',
-            'Configure 7 specialist roles (incl. @reviewer) & @council, run $review, Decision engine, and permission policy',
+            '管理 8 专家角色（含 @reviewer / @helper）与 @council、运行 7 维度 $review、配置统一 Decision 引擎与权限策略',
+            'Configure 8 specialist roles (incl. @reviewer & @helper) & @council, run $review, Decision engine, and permission policy',
           ),
         },
       ],
@@ -466,7 +495,7 @@ export function siteData(t: Translate) {
         },
         {
           key: 'orc role set <role> <spec> --effort <level>',
-          desc: t('为 7 大专家角色强绑定独立模型与推理强度（支持 role council）', 'Bind a model and effort level to any of the 7 roles'),
+          desc: t('为 8 大专家角色强绑定独立模型与推理强度（支持 role council）', 'Bind a model and effort level to any of the 8 roles'),
         },
         {
           key: 'orc session new "..." --preset epic / resume S-1',

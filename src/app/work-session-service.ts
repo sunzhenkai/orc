@@ -324,7 +324,11 @@ export class WorkSessionService {
         : rawPolicy;
 
     const finalPolicy: WorkSessionPolicy =
-      options.useWorktree === false ? { ...cleanedPolicy, noWorktree: true } : cleanedPolicy;
+      options.useWorktree === false
+        ? { ...cleanedPolicy, noWorktree: true }
+        : options.useWorktree === true && cleanedPolicy.noWorktree
+          ? resolveWorkSessionPolicy(cleanedPolicy, { noWorktree: false })
+          : cleanedPolicy;
 
     const initialSteps = buildInitialWorkflowSteps(finalPolicy);
 

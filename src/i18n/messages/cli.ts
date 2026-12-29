@@ -23,7 +23,7 @@ export const CLI_EN = {
   'cli.cmd.task': 'Manage session tasks (hierarchical checklist & DAG workers)',
   'cli.cmd.subtask': 'Inspect, bind heterogeneous agent+model, run, retry, or attach to session tasks',
   'cli.cmd.role':
-    'Manage the 7 specialist roles (orchestrator/explorer/oracle/reviewer/council/designer/fixer) & harness+model bindings',
+    'Manage the 8 specialist roles (orchestrator/explorer/oracle/reviewer/council/designer/fixer/helper) & harness+model bindings',
   'cli.cmd.decision': 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests',
   'cli.cmd.review': 'Run read-only code review (builtin way2cr engine or ACP native review)',
   'cli.cmd.update': 'Update orc to the latest version (or a specific branch, tag, or commit)',
@@ -115,7 +115,7 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.cmd.preset': '管理已保存的 Agent + Model + Effort 预设（Shift+Tab 快切）',
   'cli.cmd.task': '管理会话内任务（分层清单与 DAG 执行者）',
   'cli.cmd.subtask': '查看、绑定异构 Agent+Model、运行、重试或接管会话内任务',
-  'cli.cmd.role': '管理 7 位专家角色（orchestrator/explorer/oracle/reviewer/council/designer/fixer）与绑定',
+  'cli.cmd.role': '管理 8 位专家角色（orchestrator/explorer/oracle/reviewer/council/designer/fixer/helper）与绑定',
   'cli.cmd.decision': '配置 Decision 决策引擎（专用 Decision LLM / 继承默认代理、场景开关、审计与测试）',
   'cli.cmd.review': '运行只读代码审查（内置 way2cr 或 ACP 原生审查）',
   'cli.cmd.update': '更新 orc 到最新版本（或指定分支、标签、提交）',

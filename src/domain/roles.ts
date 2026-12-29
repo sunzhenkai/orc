@@ -9,11 +9,19 @@ export const ROLE_IDS = [
   'council',
   'designer',
   'fixer',
+  'helper',
 ] as const;
 
 export type RoleId = (typeof ROLE_IDS)[number];
 
-export const SPECIALIST_ROLE_IDS = ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'] as const;
+export const SPECIALIST_ROLE_IDS = [
+  'explorer',
+  'oracle',
+  'reviewer',
+  'designer',
+  'fixer',
+  'helper',
+] as const;
 export type SpecialistRoleId = (typeof SPECIALIST_ROLE_IDS)[number];
 
 export const SINGLE_BINDING_ROLE_IDS = [
@@ -23,6 +31,7 @@ export const SINGLE_BINDING_ROLE_IDS = [
   'reviewer',
   'designer',
   'fixer',
+  'helper',
 ] as const;
 export type SingleBindingRoleId = (typeof SINGLE_BINDING_ROLE_IDS)[number];
 
@@ -236,6 +245,22 @@ export const BUILT_IN_ROLE_SPECS: Readonly<Record<RoleId, RoleSpec>> = {
       '- Read adjacent code first and strictly follow existing conventions, types, and error handling.',
       '- Make minimal, root-cause changes strictly within the assigned scope—no unrelated refactoring or fake test fixes.',
       '- Run relevant checks/tests to verify your change, summarize what changed, and list modified files on a line starting with `ARTIFACTS: ...`.',
+    ].join('\n'),
+  },
+  helper: {
+    id: 'helper',
+    name: 'Helper',
+    titleZh: '打杂助手',
+    summary: '简单、短平快的轻活与日常杂务：快速查询、小改、脚本/命令执行与文案整理（工作区读写，低思考）',
+    permissionPolicy: 'workspace',
+    defaultReasoningEffort: 'low',
+    supportsMultipleSeats: false,
+    systemPrompt: [
+      '## Role: Helper (打杂助手)',
+      'You handle simple, short, low-overhead chores: quick lookups, small edits, script/command execution, and copy/text cleanup.',
+      '- Act directly and finish cleanly with minimal chatter—no speculative refactoring or scope creep.',
+      '- If the task turns out to require cross-module changes, deep debugging, or architectural tradeoffs, stop early and recommend upgrading to `$ship`, `$fix`, or `$shape`.',
+      '- When you modify files, summarize the result briefly and list modified files on a line starting with `ARTIFACTS: ...`.',
     ].join('\n'),
   },
 };

@@ -148,6 +148,12 @@ export function createSessionTasksPlugin(
       }
       const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
       const ws = activeWsId ? workSessions.getWorkSessionOptional(activeWsId) : undefined;
+      if (ws?.policy.preset === 'quick') {
+        return [
+          '## Session Tasks ($quick Lightweight Mode)',
+          '- `$quick` is a single-layer direct-execution session: no mandatory Layer 3 Task decomposition (`task_set_tree` / `task_run`). You may optionally use `task_list` / `task_upsert` to keep a lightweight checklist.',
+        ].join('\n');
+      }
       const effectiveComplexity = resolveEffectiveComplexity(ws?.policy);
       const directAnswerLine =
         '- **Direct Answer for Simple Q&A / Lightweight Read-Only Lookup**: If the user request is a pure question, concept explanation, config/status query, or single-point/lightweight read-only lookup (no workspace file changes, no build/test/write commands, and no cross-module deep research), complete it directly in this WorkSession main process using read-only tools (`read_file`, internal read-only `orc_*`/`orch_*`/`kb_*` tools, or simple read-only commands like `rg`/`ls`/`cat`/`git show` without `$()`, backticks, or redirection) and deliver via `session_complete` — do NOT call `task_set_tree` or `task_run` to dispatch Layer 3 Workers.';
@@ -216,7 +222,7 @@ export function createSessionTasksPlugin(
             tier: 'tracking',
             name: 'task_set_tree',
           description:
-            'Initialize or replace the hierarchical task tree (up to 8 levels deep) for the current or specified WorkSession. Assign a specialist roleId ("explorer"|"oracle"|"reviewer"|"designer"|"fixer") to each executable task. To dynamically adjust remaining tasks after some tasks are already done, prefer `task_replan` / `task_insert` / `task_split` / `task_upsert` / `task_skip`.',
+            'Initialize or replace the hierarchical task tree (up to 8 levels deep) for the current or specified WorkSession. Assign a specialist roleId ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper") to each executable task. To dynamically adjust remaining tasks after some tasks are already done, prefer `task_replan` / `task_insert` / `task_split` / `task_upsert` / `task_skip`.',
           parameters: {
             type: 'object',
             properties: {
@@ -229,7 +235,7 @@ export function createSessionTasksPlugin(
               tasks: {
                 type: 'array',
                 description:
-                  'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"), status?, note?, children? }',
+                  'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), status?, note?, children? }',
               },
             },
             required: ['tasks'],
@@ -454,7 +460,7 @@ export function createSessionTasksPlugin(
           tier: 'orchestrator_plan',
           name: 'task_assign_worker',
           description:
-            'Assign a specialist role (@explorer/@oracle/@reviewer/@designer/@fixer) to a WorkSession task so it executes strictly with that role’s user-configured model. Arbitrary provider/model binding specs are disallowed.',
+            'Assign a specialist role (@explorer/@oracle/@reviewer/@designer/@fixer/@helper) to a WorkSession task so it executes strictly with that role’s user-configured model. Arbitrary provider/model binding specs are disallowed.',
           parameters: {
             type: 'object',
             properties: {
@@ -463,7 +469,7 @@ export function createSessionTasksPlugin(
               spec: {
                 type: 'string',
                 description:
-                  'Specialist role reference ("@explorer", "@oracle", "@reviewer", "@designer", "@fixer", or "role:<id>") or "default" to clear explicit override. Raw provider/model specs (e.g. "native:...", "pi:...", "acp:...") are prohibited.',
+                  'Specialist role reference ("@explorer", "@oracle", "@reviewer", "@designer", "@fixer", "@helper", or "role:<id>") or "default" to clear explicit override. Raw provider/model specs (e.g. "native:...", "pi:...", "acp:...") are prohibited.',
               },
             },
             required: ['taskRef', 'spec'],
@@ -495,7 +501,7 @@ export function createSessionTasksPlugin(
                 });
               } else {
                 return {
-                  content: `Direct provider/model override ('${spec}') is prohibited for agent orchestration to prevent unauthorized billing. Assign a specialist role (@explorer, @oracle, @reviewer, @designer, @fixer) or 'default' so execution strictly follows the user-configured role model.`,
+                  content: `Direct provider/model override ('${spec}') is prohibited for agent orchestration to prevent unauthorized billing. Assign a specialist role (@explorer, @oracle, @reviewer, @designer, @fixer, @helper) or 'default' so execution strictly follows the user-configured role model.`,
                   isError: true,
                 };
               }
@@ -566,7 +572,7 @@ export function createSessionTasksPlugin(
               },
               roleId: {
                 type: 'string',
-                enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+                enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer', 'helper'],
               },
               priority: { type: 'number' },
             },
@@ -620,7 +626,7 @@ export function createSessionTasksPlugin(
                 tasks: {
                   type: 'array',
                   description:
-                    'Replacement list of remaining executable tasks: { key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"), priority?, stepId?, taskKind?, note? }. Dependencies may reference preserved completed task keys.',
+                    'Replacement list of remaining executable tasks: { key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), priority?, stepId?, taskKind?, note? }. Dependencies may reference preserved completed task keys.',
                 },
               },
               required: ['tasks'],
@@ -738,7 +744,7 @@ export function createSessionTasksPlugin(
                 priority: { type: 'number' },
                 roleId: {
                   type: 'string',
-                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer', 'helper'],
                 },
                 note: { type: 'string' },
               },
@@ -921,7 +927,7 @@ export function createSessionTasksPlugin(
                 beforeTaskKeys: { type: 'array', items: { type: 'string' } },
                 roleId: {
                   type: 'string',
-                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer', 'helper'],
                 },
                 priority: { type: 'number' },
                 note: { type: 'string' },
@@ -1208,7 +1214,7 @@ export function createSessionTasksPlugin(
                 taskRef: { type: 'string' },
                 roleId: {
                   type: 'string',
-                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer', 'helper'],
                   description: 'Optional specialist role for the retry (only change role if the task domain genuinely matches that role)',
                 },
                 spec: {

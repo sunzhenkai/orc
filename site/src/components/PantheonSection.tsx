@@ -5,7 +5,7 @@ export default function PantheonSection({ t, data }: SectionProps) {
     <section id="pantheon">
       <div className="wrap">
         <div className="kicker">04 / {t('专家角色', 'Specialists')}</div>
-        <h2>{t('七个角色，各有分工', 'Seven specialist roles')}</h2>
+        <h2>{t('八个角色，各有分工', 'Eight specialist roles')}</h2>
         <p>
           {t(
             '用 orc role set 为每个角色强绑定独立模型与推理强度；仅在行首输入 @role / @council 触发；执行失败最多自动重试 2 次并暂停，支持 $resume 断点续跑。',

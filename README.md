@@ -8,12 +8,12 @@ Open-source, CLI-first, chat-native **multi-domain AI orchestration workbench** 
 `orc` v0.2 organizes terminal AI collaboration into a clean **three-layer architecture (`Main → Session → Task`)** so your front-desk conversation never blocks on long background coding or research:
 
 - **Layer 1 — Single-Active `Main` (Direct Command Deck via `$orc`)**: every domain (`personal`, `work`, or custom) has one active `Main` session (`mainReasoningEffort: low`, optional dedicated `mainBinding` via `$main agent`). Plain messages entered in `Main` dispatch directly to non-blocking background `WorkSession`s with zero routing latency; use `$orc <prompt>` whenever you want to converse directly in `Main` (general chat, cross-session coordination, or live `orc` control via internal MCP, with automatic offloading disabled and `Ctrl+J` available to manually offload an active Main turn to a background `WorkSession`).
-- **Layer 2 — Concurrent `Session` (`WorkSession`, `S-n`)**: merges background tasks and concurrent sessions into one unified entity running on a **7-state machine** (`active | waiting | paused | blocked | done | failed | cancelled` + orthogonal soft archive `archivedAt`) governed by `style` (`sage | orchestrator`), launch `preset` (`$ship` / `$shape` / `$fix` / `$epic` / `$research`), `phaseGate` (`none | plan_approval | readonly_only`, plus workflow step gates such as `user_confirm`), and `verificationMode` (`quick | strict`). `Ctrl+K` (`$main style`) chooses the default style for new sessions (`SG` Sage vs `OR` Orchestrator).
+- **Layer 2 — Concurrent `Session` (`WorkSession`, `S-n`)**: merges background tasks and concurrent sessions into one unified entity running on a **7-state machine** (`active | waiting | paused | blocked | done | failed | cancelled` + orthogonal soft archive `archivedAt`) governed by `style` (`sage | orchestrator`), launch `preset` (`$ship` / `$shape` / `$fix` / `$epic` / `$research` / `$quick`), `phaseGate` (`none | plan_approval | readonly_only`, plus workflow step gates such as `user_confirm`), and `verificationMode` (`quick | strict`). `Ctrl+K` (`$main style`) chooses the default style for new sessions (`SG` Sage vs `OR` Orchestrator).
 - **Layer 3 — Unified `Task` (`SessionTask`)**: unifies checklists and DAG workers in one hierarchical `session_tasks` table (up to 8 levels). Start with lightweight step trees (`task_set_tree` / `task_upsert`), then progressively upgrade any step into an executable DAG worker (`key`, `dependsOn`, `roleId`, dedicated `harness + model` binding, `$attach <key>`) only when heterogeneous parallelism helps.
-- **On-Demand Git Worktree Isolation (`.worktrees/` pipeline)**: automatically creates dedicated `.worktrees/<code-lower>-<slug>` worktrees on `task/<code-lower>-<slug>` branches for mutating coding presets (`$ship` / `$fix` / `$shape` / `$epic`), Main pre-write auto-offloads, or explicit `--worktree`, while keeping `$research` and generic discussion sessions lightweight until needed (`$worktree create` / `session_prepare_worktree`). Dirty or unmerged worktrees are never silently deleted (forced removal is gated by `DangerGuard`).
+- **On-Demand Git Worktree Isolation (`.worktrees/` pipeline)**: automatically creates dedicated `.worktrees/<code-lower>-<slug>` worktrees on `task/<code-lower>-<slug>` branches for mutating coding presets (`$ship` / `$fix` / `$shape` / `$epic`), Main pre-write auto-offloads, or explicit `--worktree`, while keeping `$research`, `$quick`, and generic discussion sessions lightweight until needed (`$worktree create` / `session_prepare_worktree`). Dirty or unmerged worktrees are never silently deleted (forced removal is gated by `DangerGuard`).
 - **Human-in-the-loop safety, Dangerous-Action Guard & persistent Handoffs**: inline approval prompts (`[y/a/n]`) plus a runtime **Dangerous-Action Guard** (on by default, toggleable via `$permission guard [on|off]`) intercepting 6 high-risk categories (remote push/publish including `git push`, destructive Git resets, recursive/disk deletes, database `DROP`/`TRUNCATE`/unfiltered `DELETE`, infra/deploy mutations, and privilege/guard escalations), failing closed in non-interactive runs. Every background `WorkSession` produces a persistent human-readable `SessionHandoff` delivered globally via the Action Strip, `Ctrl+N` Session Inbox, `$do`, and `$digest`.
 - **Mission Deck terminal TUI** (powered by `@mariozechner/pi-tui` differential rendering with dirty-flag render caching & zero-SQLite 120ms spinner ticks): unified **Sessions** right sidebar (`Ctrl+T` / `Ctrl+R`, pinned `MAIN` row + live `S-n` sessions with `SG`/`OR` badges), 3-tab Mission Board (`Ctrl+B` / `$board`: **`1.Sessions`** / **`2.Tasks`** / **`3.Archive`**), unified **Agent Plugin** layer (live `orc` process control across `native`/`pi`/`acp` via loopback IPC + MCP bridge), framed composer dock with telemetry, `$` command completion, `/` skill completion, `@role` / `@path` mentions, `!`/`!!` local shell, `Ctrl+G` agent picker, `Ctrl+L` model picker, and `Ctrl+P` 4-section plan reviewer.
-- **Seven-Role Specialist Pantheon (`harness + model` per role) & `@council` multi-model consensus**: bind persistent `native` / `pi` / `acp` + `model` combinations to **Orchestrator**, **Explorer** (readonly reconnaissance), **Oracle** (readonly strategic advisor/debugger), **Reviewer** (readonly independent code/design/plan reviewer — also used automatically as `$review` default when configured), **Council** (parallel multi-seat inquiry + Master synthesis), **Designer** (UI/UX), and **Fixer** (bounded coding).
+- **Eight-Role Specialist Pantheon (`harness + model` per role) & `@council` multi-model consensus**: bind persistent `native` / `pi` / `acp` + `model` combinations to **Orchestrator**, **Explorer** (readonly reconnaissance), **Oracle** (readonly strategic advisor/debugger), **Reviewer** (readonly independent code/design/plan reviewer — also used automatically as `$review` default when configured), **Council** (parallel multi-seat inquiry + Master synthesis), **Designer** (UI/UX), **Fixer** (bounded coding), and **Helper** (low-overhead daily chores & quick single-layer tasks — paired automatically with `$quick`).
 - **Pluggable Knowledge Base Abstraction (`$kb` / `kb_*` MCP) & Optional Post-Completion Workflows (`$wrap`)**: register external or local knowledge bases (`llmwiki` HTTP API with optional custom CA PEM, `local-markdown` directory, or custom `KnowledgeAdapter` drivers) strictly in local `~/.orc/orc.db` with `SecretStore` credential isolation, `domains`/`domainSpaces` routing, secret-redaction preflight, and public-write guardrails. When a `WorkSession` reaches `done`, optional non-intrusive shortcuts (`w` wrap check, `s` distill memory, `b` retro & improve) appear in `Ctrl+N` Session Inbox and `$do`, and remain callable anytime via `$wrap [check|memory|better]`.
 - **No reinvented agent runtime**: `orc`'s agent capabilities and single-owner ACP process pooling run directly on `harnix`. Non-TTY environments or `--plain` / `ORC_PLAIN_REPL=1` fall back cleanly to the Plain REPL, and all `--json` scriptable subcommands remain 100% intact.
 
@@ -115,10 +115,10 @@ Please proceed through these 4 steps:
 </details>
 
 <details>
-<summary><strong>2. Full Multi-Agent Setup</strong> (~5 min) — Shift+Tab presets, all 7 specialist roles, @council, domains, worktrees, $kb &amp; $wrap</summary>
+<summary><strong>2. Full Multi-Agent Setup</strong> (~5 min) — Shift+Tab presets, all 8 specialist roles, @council, domains, worktrees, $kb &amp; $wrap</summary>
 
 ```text
-Please help me set up a full multi-agent orc workspace (presets, all 7 specialist roles, @council, workspace policies, and optional knowledge base). Follow these rules strictly:
+Please help me set up a full multi-agent orc workspace (presets, all 8 specialist roles, @council, workspace policies, and optional knowledge base). Follow these rules strictly:
 - Use official orc CLI commands only; never edit ~/.orc/orc.db directly.
 - Use --api-key-env <ENV_VAR> or senv (e.g. orc provider sync-senv) for all secrets; never ask for plaintext API keys in chat.
 - Ask for my confirmation before installing, overwriting, deleting, or resetting anything.
@@ -150,7 +150,7 @@ Please follow these 7 steps:
      orc preset add <id> <spec> --effort <off|minimal|low|medium|high|xhigh|max> --label "<label>"
    - Activate the default preset: orc preset use <id>
 
-4. Bind all 7 specialist roles and @council
+4. Bind all 8 specialist roles and @council
    - Recommend bindings per role, confirm with me, and apply:
      orc role set orchestrator <spec> --effort <level>
      orc role set explorer <spec> --effort <level>
@@ -158,6 +158,7 @@ Please follow these 7 steps:
      orc role set reviewer <spec> --effort <level>
      orc role set designer <spec> --effort <level>
      orc role set fixer <spec> --effort <level>
+     orc role set helper <spec> --effort <level>
    - Configure @council master and seats:
      orc role council master <spec>
      orc role council add-seat <name> <spec> --focus "<perspective>"
@@ -181,7 +182,7 @@ Please follow these 7 steps:
 
 7. Final verification and summary
    - Run: orc doctor, orc agent probe, orc role list, and orc preset list.
-   - Present a concise summary table of active presets, all 7 roles, council seats, policies, and health status.
+   - Present a concise summary table of active presets, all 8 roles, council seats, policies, and health status.
 ```
 
 </details>
@@ -217,7 +218,7 @@ Please follow these 4 steps:
    - Ask which adjustments I want (one or more) and suggest concrete actions based on the snapshot:
      • Switch default model, API provider, or local ACP agent
      • Update or reorder Shift+Tab presets
-     • Rebind or reset the 7 specialist roles and council (e.g. orc role reset <role|all>)
+     • Rebind or reset the 8 specialist roles and council (e.g. orc role reset <role|all>)
      • Tune timeouts or policies: orc agent timeout <acpAgentId> / orc worktree mode / orc review prefs set / orc kb
      • Upgrade orc (orc update) or diagnose recurring issues (orc issue list / orc doctor evolve --offline)
 
@@ -288,7 +289,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `Esc` | Close overlay, cancel active foreground turn (`AbortController`), or pause focused running `WorkSession` |
 | `$` | Built-in command autocomplete (merges workspace prompts & ACP commands) |
 | `/` | Universal `/skill` autocomplete (works at line start or inline) |
-| `@role` / `@path` | Specialist role (`@council`, `@explorer`, `@oracle`, `@reviewer`, `@designer`, `@fixer`, `@orchestrator`) & fuzzy workspace file autocomplete |
+| `@role` / `@path` | Specialist role (`@council`, `@explorer`, `@oracle`, `@reviewer`, `@designer`, `@fixer`, `@helper`, `@orchestrator`) & fuzzy workspace file autocomplete |
 | `!<cmd>` / `!!<cmd>` | Run local shell command in current `cwd` (`!!` also injects output into next turn) |
 
 ### Built-in Commands
@@ -298,7 +299,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | *(plain text)* | In `Main`, immediately dispatch a non-blocking background `WorkSession` (zero routing delay); inside a focused `WorkSession` or attached `Task` worker, continue that session/worker |
 | `$orc [<prompt>\|init [--no-gitignore]\|config [section]\|status]` | Chat directly in `Main` (general chat & live `orc` MCP control, no auto-offload; `Ctrl+J` offloads to background), initialize workspace (`.tmp/` & `.worktrees/`), or inspect `orc` config |
 | `$main [show\|think <off\|minimal\|low\|medium\|high\|xhigh\|max\|inherit>\|style <sage\|orchestrator>\|agent <spec\|inherit>]` | Inspect or configure single-active `Main` settings (reasoning effort, default session style, dedicated Main agent binding) |
-| `$ship` · `$shape` · `$fix` · `$epic` · `$research` | Launch presets dispatching non-blocking background `WorkSession`s: fast delivery (`$ship`), read-only intent alignment first (`$shape`, `user_confirm` gate), root-cause fix + strict regression (`$fix`), formal 4-section plan approval + DAG (`$epic`, `plan_approval` gate), and read-only research (`$research`, `readonly_only` gate) |
+| `$ship` · `$shape` · `$fix` · `$epic` · `$research` · `$quick` | Launch presets dispatching non-blocking background `WorkSession`s: fast delivery (`$ship`), read-only intent alignment first (`$shape`, `user_confirm` gate), root-cause fix + strict regression (`$fix`), formal 4-section plan approval + DAG (`$epic`, `plan_approval` gate), read-only research (`$research`, `readonly_only` gate), and single-layer quick chores via `@helper` (`$quick`, no worktree by default) |
 | `$switch [sage\|orchestrator]` | Switch default `WorkSession` style (`Ctrl+K`) |
 | `$board [sessions\|tasks\|archive]` | Open interactive 3-tab Mission Board (`Ctrl+B`) |
 | `$sidebar [show\|hide\|toggle\|focus]` | Show, hide, or focus the right Sessions Sidebar (`Ctrl+T` / `Ctrl+R`) |
@@ -310,7 +311,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$agent [<preset>\|native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent or preset, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `$model [all\|refresh\|<id>]` | Select model & reasoning effort for the active agent (`Ctrl+L`) |
 | `$preset [list\|use <id>\|save <id>\|add <id> <spec> [--effort <level>]\|remove <id>\|move <id> <pos>\|next]` | Manage and switch saved `agent + model + effort` presets (`Shift+Tab`; respected across TUI, Plain REPL, and CLI) |
-| `$role [list\|set <role> <preset\|spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 7 specialist roles and Council seats/master |
+| `$role [list\|set <role> <preset\|spec\|inherit>\|reset <role\|all>\|council ...]` | Interactive Role Studio & CLI management for the 8 specialist roles and Council seats/master |
 | `$council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
 | `$review [uncommitted\|branch\|commit <sha>\|range <a..b>\|inspect\|probe\|prefs] [--engine builtin\|acp] [--agent <spec>] [--save [--save-dir <dir>]]` | Run read-only code review (builtin `way2cr`-style 7-dimension P0–P3 review or ACP native review; `--save` defaults to `~/.orc/reviews/<repo>/`) |
 | `$provider [list\|use <id>\|catalog\|add <id>\|senv [alias]\|refresh]` | Manage providers (`models.dev` catalog, `senv` import & active provider) |
@@ -358,6 +359,7 @@ orc role set oracle acp:codex@o3
 orc role set reviewer native:anthropic@claude-sonnet-4
 orc role set designer acp:opencode@claude-sonnet-4
 orc role set fixer native:openai@gpt-4o
+orc role set helper native:openai@gpt-4o-mini
 orc role council master native:anthropic@claude-opus-4
 orc role council add-seat alpha native:openai@gpt-4o --focus "pragmatism"
 orc role council add-seat beta acp:opencode@claude-sonnet-4 --focus "architecture"

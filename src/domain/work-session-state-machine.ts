@@ -39,7 +39,7 @@ export interface WorkflowStep {
   readonly finishedAt?: string;
 }
 
-export const WORK_SESSION_PRESETS = ['ship', 'shape', 'fix', 'epic', 'research'] as const;
+export const WORK_SESSION_PRESETS = ['ship', 'shape', 'fix', 'epic', 'research', 'quick'] as const;
 export type WorkSessionPreset = (typeof WORK_SESSION_PRESETS)[number];
 
 export const WORK_SESSION_PHASE_GATES = ['none', 'plan_approval', 'readonly_only'] as const;
@@ -155,6 +155,7 @@ export function inferDefaultComplexityForPreset(
       return 'medium';
     case 'ship':
     case 'research':
+    case 'quick':
     default:
       return 'simple';
   }
@@ -338,7 +339,11 @@ export function resolveWorkSessionPolicy(
   const verificationMode: WorkSessionVerificationMode =
     patch?.verificationMode ?? base.verificationMode ?? 'quick';
   const noWorktree: boolean | undefined =
-    patch?.noWorktree !== undefined ? patch.noWorktree : base.noWorktree;
+    patch?.noWorktree === false
+      ? undefined
+      : patch?.noWorktree !== undefined
+        ? patch.noWorktree
+        : base.noWorktree;
 
   return {
     style,

@@ -128,6 +128,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       'fix',
       'epic',
       'research',
+      'quick',
     ]);
 
     const ship = resolvePresetLaunchConfig('ship');
@@ -613,7 +614,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       });
       const sug = await ac.getSuggestions(['$'], 0, 1, { signal });
       const names = (sug?.items ?? []).map((i) => i.value);
-      for (const cmd of ['ship', 'shape', 'fix', 'epic', 'research']) {
+      for (const cmd of ['ship', 'shape', 'fix', 'epic', 'research', 'quick']) {
         expect(names).toContain(cmd);
       }
 
@@ -631,7 +632,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
     });
 
     // 2. Busy submission classifies all 5 preset commands as immediate (non-blocking)
-    for (const cmd of ['ship', 'shape', 'fix', 'epic', 'research']) {
+    for (const cmd of ['ship', 'shape', 'fix', 'epic', 'research', 'quick']) {
       expect(classifyBusySubmission(`$${cmd} test session`)).toEqual({
         kind: 'immediate',
         affectsNextTurn: false,

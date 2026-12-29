@@ -13,6 +13,7 @@ import {
   normalizeOutputMode,
   type OutputMode,
 } from '../domain/output-mode.js';
+import { BUILT_IN_ROLE_SPECS } from '../domain/roles.js';
 import {
   classifyReadOnlyShellCommand,
   extractShellCommandFromRequest,
@@ -296,9 +297,12 @@ export class ChatService {
           ? 'work_session'
           : 'main');
 
-    const orchestratorRoleBinding =
+    const isQuickWorkSession =
+      effectiveAgentMode === 'work_session' && workSession?.policy.preset === 'quick';
+
+    const defaultRoleBinding =
       effectiveAgentMode !== 'task_worker' && !options.overrideBinding && !session.binding
-        ? this.roles?.getRoleBinding('orchestrator')
+        ? this.roles?.getRoleBinding(isQuickWorkSession ? 'helper' : 'orchestrator')
         : undefined;
 
     const inheritedPermissionMode =
@@ -311,8 +315,8 @@ export class ChatService {
       domain,
       ...(session.binding
         ? { sessionBinding: session.binding }
-        : orchestratorRoleBinding
-          ? { sessionBinding: orchestratorRoleBinding }
+        : defaultRoleBinding
+          ? { sessionBinding: defaultRoleBinding }
           : {}),
       ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
       permissionModeOverride: inheritedPermissionMode,
@@ -441,9 +445,12 @@ export class ChatService {
     const pluginsReachable =
       resolved.binding.harnessKind !== 'acp' ||
       Boolean(options.mcpServers && options.mcpServers.length > 0);
+    const helperRoleSystemPrompt =
+      isQuickWorkSession && this.roles ? this.roles.buildRoleSystemPrompt('helper') : undefined;
     const systemPromptParts = [
       domain.systemPrompt,
       workspaceSystemPrompt,
+      helperRoleSystemPrompt,
       pluginsReachable ? pluginBundle?.systemPrompt : undefined,
       options.systemPromptOverride,
       outputModeSystemPrompt,
@@ -489,14 +496,21 @@ export class ChatService {
           }
         : undefined;
 
-    if (effectiveAgentMode === 'work_session' && !pluginsReachable && !isWorkspaceReadOnly?.()) {
+    if (
+      effectiveAgentMode === 'work_session' &&
+      !isQuickWorkSession &&
+      !pluginsReachable &&
+      !isWorkspaceReadOnly?.()
+    ) {
       preWarnings.push(
         'WorkSession internal orc MCP tools are not mounted; skipping work_session_orchestration_only write gate to avoid deadlock (workspace read-only, permission mode, and dangerGuard remain enforced).',
       );
     }
 
     const isOrchestrationOnly =
-      effectiveAgentMode === 'work_session' && pluginsReachable ? () => true : undefined;
+      effectiveAgentMode === 'work_session' && pluginsReachable && !isQuickWorkSession
+        ? () => true
+        : undefined;
 
     const effectiveDangerGuard = options.dangerGuard ?? this.resolveDangerGuard();
     const currentPhaseGate = resolveLivePhaseGate();
@@ -537,6 +551,13 @@ export class ChatService {
       if (!cleanTitle) return name;
       return `${name}(${cleanTitle.length > 64 ? `${cleanTitle.slice(0, 63)}…` : cleanTitle})`;
     };
+
+    const effectiveReasoningEffort = isQuickWorkSession
+      ? options.overrideBinding?.reasoningEffort ??
+        resolved.binding.reasoningEffort ??
+        options.reasoningEffort ??
+        BUILT_IN_ROLE_SPECS.helper.defaultReasoningEffort
+      : options.reasoningEffort ?? resolved.binding.reasoningEffort;
 
     try {
       const response = await this.bridge.execute({
@@ -611,9 +632,7 @@ export class ChatService {
           : {}),
         ...(options.extraEnvOverrides ? { extraEnvOverrides: options.extraEnvOverrides } : {}),
         ...(readonlyAllowedRoots.length > 0 ? { readonlyAllowedRoots } : {}),
-        ...(options.reasoningEffort ?? resolved.binding.reasoningEffort
-          ? { reasoningEffort: options.reasoningEffort ?? resolved.binding.reasoningEffort }
-          : {}),
+        ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onEvent: async (event) => {

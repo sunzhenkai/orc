@@ -206,7 +206,7 @@ export class WorktreeService {
           ? 'opted_out'
           : ws.policy.phaseGate === 'readonly_only' || ws.policy.preset === 'research'
             ? 'readonly_session'
-            : ws.policy.noWorktree
+            : ws.policy.noWorktree || (ws.policy.preset === 'quick' && options.useWorktree !== true)
               ? 'opted_out'
               : this.isAutoWorktreeEnabled()
                 ? 'on_demand_deferred'

@@ -93,7 +93,7 @@ function seedProvidersAndAcp(app: ReturnType<typeof createOrcApp>) {
 describe('s60: Reviewer specialist role, SQLite v14 migration & ReviewService integration', () => {
   it('registers reviewer as a read-only specialist role and parses @reviewer mentions and assignments', async () => {
     expect(ROLE_IDS).toContain('reviewer');
-    expect(ROLE_IDS).toHaveLength(7);
+    expect(ROLE_IDS).toHaveLength(8);
     expect(SPECIALIST_ROLE_IDS).toContain('reviewer');
     expect(isReadOnlyRole('reviewer')).toBe(true);
     expect(parseRoleAssignReference('@reviewer')).toBe('reviewer');

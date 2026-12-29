@@ -309,7 +309,8 @@ const MainRouteSchema: z.ZodType<MainRouteDecision, z.ZodTypeDef, unknown> = z
       v.requireWorktree ??
       (v.action === 'dispatch_new' &&
         v.preset !== undefined &&
-        v.preset !== 'research'),
+        v.preset !== 'research' &&
+        v.preset !== 'quick'),
     ...(v.targetSessionCode ? { targetSessionCode: v.targetSessionCode } : {}),
     ...(v.suggestedTitle ? { suggestedTitle: v.suggestedTitle } : {}),
     confidence: v.confidence,
@@ -334,7 +335,8 @@ const DefaultWorkSessionLaunchSchema: z.ZodType<
     ...(v.preset ? { preset: v.preset } : {}),
     ...(v.complexity ? { complexity: v.complexity } : {}),
     requireWorktree:
-      v.requireWorktree ?? (v.preset !== undefined && v.preset !== 'research'),
+      v.requireWorktree ??
+      (v.preset !== undefined && v.preset !== 'research' && v.preset !== 'quick'),
     confidence: v.confidence,
     rationale: v.rationale,
     ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
@@ -1719,7 +1721,10 @@ export class DecisionService {
           };
         }
         const complexity = parsed.complexity ?? inferDefaultComplexityForPreset(parsed.preset);
-        const requireWorktree = parsed.preset === 'research' ? false : parsed.requireWorktree;
+        const requireWorktree =
+          parsed.preset === 'research' || parsed.preset === 'quick'
+            ? false
+            : parsed.requireWorktree;
         return {
           result: {
             preset: parsed.preset,
@@ -1859,7 +1864,7 @@ export class DecisionService {
           parsed.complexity ?? (preset ? inferDefaultComplexityForPreset(preset) : undefined);
         const requireWorktree = forceWt
           ? true
-          : preset === 'research'
+          : preset === 'research' || preset === 'quick'
             ? false
             : parsed.requireWorktree;
         return {

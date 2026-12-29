@@ -88,7 +88,7 @@ Please proceed through these 4 steps:
      3) Direct chat in Main without offloading: $orc <question>
      4) Launch presets & multi-model council: $research / $ship / orc council "<question>"`;
 
-const FULL_SETUP_ZH = `请帮我为司枢（orc）完成一套完整的多模型协作配置（含预设切换、7 大专家角色、@council 合议庭、工作区策略与可选知识库）。请严格遵守以下规范：
+const FULL_SETUP_ZH = `请帮我为司枢（orc）完成一套完整的多模型协作配置（含预设切换、8 大专家角色、@council 合议庭、工作区策略与可选知识库）。请严格遵守以下规范：
 - 所有配置通过 orc CLI 完成，严禁手改 ~/.orc/orc.db。
 - 所有密钥均使用 --api-key-env <ENV_VAR> 或 senv（如 orc provider sync-senv），严禁要求粘贴明文 API Key。
 - 涉及安装、覆盖、删除或重置的操作前先征得我确认。
@@ -120,15 +120,16 @@ const FULL_SETUP_ZH = `请帮我为司枢（orc）完成一套完整的多模型
      orc preset add <id> <spec> --effort <off|minimal|low|medium|high|xhigh|max> --label "<展示名>"
    - 激活默认预设：orc preset use <id>
 
-4. 绑定 7 大专家角色与 @council 多模型合议庭
-   - 结合各模型特长为 6 个单体角色给出推荐方案，确认后逐一绑定：
+4. 绑定 8 大专家角色与 @council 多模型合议庭
+   - 结合各模型特长为 7 个单体角色给出推荐方案，确认后逐一绑定：
      orc role set orchestrator <spec> --effort <level>
      orc role set explorer <spec> --effort <level>
      orc role set oracle <spec> --effort <level>
      orc role set reviewer <spec> --effort <level>
      orc role set designer <spec> --effort <level>
      orc role set fixer <spec> --effort <level>
-   - 配置第 7 角色 @council 合议庭主席与多席位：
+     orc role set helper <spec> --effort <level>
+   - 配置第 8 角色 @council 合议庭主席与多席位：
      orc role council master <spec>
      orc role council add-seat <name> <spec> --focus "<评审视角>"
 
@@ -151,9 +152,9 @@ const FULL_SETUP_ZH = `请帮我为司枢（orc）完成一套完整的多模型
 
 7. 终验与汇总
    - 依次执行：orc doctor、orc agent probe、orc role list、orc preset list。
-   - 输出清晰的配置总览表（预设、7 角色、合议庭席位、策略开关与健康状态）。`;
+   - 输出清晰的配置总览表（预设、8 角色、合议庭席位、策略开关与健康状态）。`;
 
-const FULL_SETUP_EN = `Please help me set up a full multi-agent orc workspace (presets, all 7 specialist roles, @council, workspace policies, and optional knowledge base). Follow these rules strictly:
+const FULL_SETUP_EN = `Please help me set up a full multi-agent orc workspace (presets, all 8 specialist roles, @council, workspace policies, and optional knowledge base). Follow these rules strictly:
 - Use official orc CLI commands only; never edit ~/.orc/orc.db directly.
 - Use --api-key-env <ENV_VAR> or senv (e.g. orc provider sync-senv) for all secrets; never ask for plaintext API keys in chat.
 - Ask for my confirmation before installing, overwriting, deleting, or resetting anything.
@@ -185,7 +186,7 @@ Please follow these 7 steps:
      orc preset add <id> <spec> --effort <off|minimal|low|medium|high|xhigh|max> --label "<label>"
    - Activate the default preset: orc preset use <id>
 
-4. Bind all 7 specialist roles and @council
+4. Bind all 8 specialist roles and @council
    - Recommend bindings per role, confirm with me, and apply:
      orc role set orchestrator <spec> --effort <level>
      orc role set explorer <spec> --effort <level>
@@ -193,6 +194,7 @@ Please follow these 7 steps:
      orc role set reviewer <spec> --effort <level>
      orc role set designer <spec> --effort <level>
      orc role set fixer <spec> --effort <level>
+     orc role set helper <spec> --effort <level>
    - Configure @council master and seats:
      orc role council master <spec>
      orc role council add-seat <name> <spec> --focus "<perspective>"
@@ -216,7 +218,7 @@ Please follow these 7 steps:
 
 7. Final verification and summary
    - Run: orc doctor, orc agent probe, orc role list, and orc preset list.
-   - Present a concise summary table of active presets, all 7 roles, council seats, policies, and health status.`;
+   - Present a concise summary table of active presets, all 8 roles, council seats, policies, and health status.`;
 
 const RECONFIGURE_ZH = `请帮我体检、调整或排障当前机器上的司枢（orc）配置。请严格遵守以下规范：
 - 仅通过 orc CLI 读取和修改配置，严禁直接手改 ~/.orc/orc.db。
@@ -245,7 +247,7 @@ const RECONFIGURE_ZH = `请帮我体检、调整或排障当前机器上的司�
    - 询问我想解决哪类需求（可多选），并结合快照给出具体建议：
      • 更换默认模型 / 供应商 / 本机 ACP 接入
      • 增删或重排 Shift+Tab 预设
-     • 重绑或重置 7 专家角色与合议庭（如 orc role reset <role|all>）
+     • 重绑或重置 8 专家角色与合议庭（如 orc role reset <role|all>）
      • 调整超时与策略：orc agent timeout <acpAgentId> / orc worktree mode / orc review prefs set / orc kb
      • 升级版本（orc update）或排查近期问题（orc issue list / orc doctor evolve --offline）
 
@@ -284,7 +286,7 @@ Please follow these 4 steps:
    - Ask which adjustments I want (one or more) and suggest concrete actions based on the snapshot:
      • Switch default model, API provider, or local ACP agent
      • Update or reorder Shift+Tab presets
-     • Rebind or reset the 7 specialist roles and council (e.g. orc role reset <role|all>)
+     • Rebind or reset the 8 specialist roles and council (e.g. orc role reset <role|all>)
      • Tune timeouts or policies: orc agent timeout <acpAgentId> / orc worktree mode / orc review prefs set / orc kb
      • Upgrade orc (orc update) or diagnose recurring issues (orc issue list / orc doctor evolve --offline)
 
@@ -313,12 +315,12 @@ export function getAgentPrompts(t: Translate): readonly AgentPromptItem[] {
     {
       id: 'full-setup',
       label: t('复杂配置', 'Full Setup'),
-      title: t('多模型编排 · 预设 + 7 角色 + 合议庭', 'Multi-agent · presets, 7 roles & council'),
+      title: t('多模型编排 · 预设 + 8 角色 + 合议庭', 'Multi-agent · presets, 8 roles & council'),
       badge: t('多模型编排', 'Multi-agent'),
       duration: '~5 min',
       summary: t(
-        '拉取现状快照，配置 2–4 个 Shift+Tab 预设、绑定 7 大专家角色与 @council 席位，并按需接入多域、Worktree、$kb 与 $wrap。',
-        'Snapshot state, configure 2–4 Shift+Tab presets, bind all 7 specialist roles and @council seats, and optionally wire domains, worktrees, $kb, and $wrap.',
+        '拉取现状快照，配置 2–4 个 Shift+Tab 预设、绑定 8 大专家角色与 @council 席位，并按需接入多域、Worktree、$kb 与 $wrap。',
+        'Snapshot state, configure 2–4 Shift+Tab presets, bind all 8 specialist roles and @council seats, and optionally wire domains, worktrees, $kb, and $wrap.',
       ),
       prompt: t(FULL_SETUP_ZH, FULL_SETUP_EN),
     },

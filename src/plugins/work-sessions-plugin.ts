@@ -175,6 +175,36 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   const ws = activeId ? app.store.getWorkSessionById(activeId) : undefined;
   const plan = ws ? app.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined) : undefined;
   const hasApprovedPlan = plan?.status === 'approved';
+
+  if (ws?.policy.preset === 'quick') {
+    const priorRuns = app.store.listRuns({ workSessionId: ws.id, limit: 2 });
+    const priorMessages = app.store.listMessages(ws.transcriptSessionId);
+    const hasAssistantReply = priorMessages.some(
+      (m) => m.role === 'assistant' && m.content.trim().length > 0,
+    );
+    const isFirstTurn = !hasAssistantReply && priorRuns.length <= 1;
+    const lines: string[] = [
+      `## WorkSession ${ws.code} — ${ws.title} (quick · @helper · ${ws.status})`,
+      '- **Direct Single-Layer Execution**: Handle this short, low-overhead task directly (read/edit/run commands as needed) and deliver via `session_complete` — do NOT decompose into Layer 3 Tasks (`task_set_tree` / `task_run`).',
+      '- **Scope Escalation**: If the task turns out to require cross-module changes, deep root-cause debugging, or architectural tradeoffs, stop early and explicitly recommend upgrading to `$ship`, `$fix`, or `$shape`.',
+      ...buildWorktreePolicyLines({
+        session: ws,
+        autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
+      }),
+      ...buildNonInteractiveCliDisciplineLines(),
+      ...buildDangerousActionGuardLines(),
+      ...(ws.policy.phaseGate !== 'readonly_only' ? buildDeliveryWrapupProtocolLines() : []),
+    ];
+    const presetDirective = buildWorkSessionPresetSystemDirective(ws, {
+      hasApprovedPlan,
+      isFirstTurn,
+    });
+    if (presetDirective) {
+      lines.push('', presetDirective);
+    }
+    return lines.join('\n');
+  }
+
   const effectiveGate = ws ? resolveEffectivePhaseGate(ws, { hasApprovedPlan }) : 'none';
   const effectiveComplexity = ws ? resolveEffectiveComplexity(ws.policy) : 'simple';
 
@@ -365,7 +395,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             properties: {
               title: { type: 'string' },
               goal: { type: 'string' },
-              preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research'] },
+              preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research', 'quick'] },
               complexity: { type: 'string', enum: ['simple', 'medium', 'complex'] },
               style: { type: 'string', enum: ['sage', 'orchestrator'] },
               useWorktree: { type: 'boolean' },
@@ -429,7 +459,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               },
               title: { type: 'string' },
               prompt: { type: 'string', description: 'Concrete prompt/goal for the WorkSession' },
-              preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research'] },
+              preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research', 'quick'] },
               complexity: { type: 'string', enum: ['simple', 'medium', 'complex'] },
               style: { type: 'string', enum: ['sage', 'orchestrator'] },
               useWorktree: { type: 'boolean' },
@@ -1846,13 +1876,13 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           tier: 'side_effect',
           name: 'orch_delegate_role',
           description:
-            'Delegate an implementation or analysis sub-request to a specialist role (e.g. fixer, explorer, oracle, reviewer, designer) inside this WorkSession.',
+            'Delegate an implementation or analysis sub-request to a specialist role (e.g. fixer, explorer, oracle, reviewer, designer, helper) inside this WorkSession.',
           parameters: {
             type: 'object',
             properties: {
               roleId: {
                 type: 'string',
-                enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+                enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer', 'helper'],
               },
               prompt: { type: 'string' },
               background: { type: 'boolean' },

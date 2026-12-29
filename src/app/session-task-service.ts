@@ -1826,7 +1826,7 @@ export class SessionTaskService {
       '- "objective": detailed executable instruction for the assigned worker agent',
       '- "acceptance": concrete checkable completion criteria',
       '- "dependsOn": array of upstream task keys (e.g. [] or ["T1"])',
-      '- "recommendedRole": specialist role ("explorer" | "oracle" | "reviewer" | "designer" | "fixer")',
+      '- "recommendedRole": specialist role ("explorer" | "oracle" | "reviewer" | "designer" | "fixer" | "helper")',
       '',
       plan ? `Plan v${plan.version}:` : 'Goal:',
       sourceDoc,

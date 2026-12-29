@@ -276,6 +276,7 @@ export class OrcApp {
         staleLeaseTtlMs: this.staleLeaseTtlMs,
         worktrees: this.worktrees,
         issueLog: this.issueLog,
+        roles: this.roles,
       },
     );
     this.mainRunner = new MainSessionRunner(

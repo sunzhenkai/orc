@@ -16,6 +16,8 @@ export const TASKS_EN = {
     'Heavy orchestration (complex/cross-module): read-only explore → 4-section plan approval → DAG workers',
   'task.preset.desc.research':
     'Read-only research (codebase/tech eval): workspace stays read-only, deliver structured findings report',
+  'task.preset.desc.quick':
+    'Quick chore (simple low-overhead task): direct single-layer execution by @helper with low reasoning, no worktree by default (supports --worktree)',
   'task.preset.route.ship':
     'Fast-ship preset ($ship): clear lightweight task, implement directly with minimal verification.',
   'task.preset.route.shape':
@@ -26,6 +28,8 @@ export const TASKS_EN = {
     'Heavy orchestration preset ($epic): read-only explore → 4-section plan approval → DAG workers + strict verify.',
   'task.preset.route.research':
     'Read-only research preset ($research): workspace stays read-only, gather firsthand evidence & findings report.',
+  'task.preset.route.quick':
+    'Quick chore preset ($quick): direct single-layer execution by @helper with low reasoning for short lightweight tasks.',
 
   // Handoff outcome labels
   'task.outcome.completed': 'Completed',
@@ -59,6 +63,7 @@ export const TASKS_ZH: Record<TasksMessageKey, string> = {
   'task.preset.desc.fix': '查因修复（Bug/故障）：先复现拿一手根因证据，再最小修复并强制回归验证',
   'task.preset.desc.epic': '重编排（复杂/跨模块任务）：先探查出 4 段方案审批，批准后拆 DAG 多专家并行',
   'task.preset.desc.research': '只读调研（源码摸底/技术评估）：全程禁写工作区，后台产出结构化结论简报',
+  'task.preset.desc.quick': '快办（简单短平快轻活）：由 @helper 角色低思考单层直执行，默认不建 worktree（支持 --worktree）',
   'task.preset.route.ship': '快交付预设（$ship）：明确轻量任务，直接实施并做最小验证。',
   'task.preset.route.shape':
     '先对齐预设（$shape）：首轮只读摸底与意图澄清（写门禁锁定），待用户拍板后再实施。',
@@ -66,6 +71,7 @@ export const TASKS_ZH: Record<TasksMessageKey, string> = {
   'task.preset.route.epic':
     '重编排预设（$epic）：审批前工作区只读探查 → 4 段正式方案审批 → DAG 多专家并行 + 严格验收。',
   'task.preset.route.research': '只读调研预设（$research）：全程工作区只读，收集一手证据并产出结构化结论。',
+  'task.preset.route.quick': '快办预设（$quick）：由 @helper 角色低思考单层直执行短平快轻活。',
 
   // Handoff outcome labels
   'task.outcome.completed': '已完成',

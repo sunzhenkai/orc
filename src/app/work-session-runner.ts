@@ -46,6 +46,7 @@ import type { CheckpointService, SessionResumeSnapshot } from './checkpoint-serv
 import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
+import type { RoleService } from './role-service.js';
 import type { SessionHandoffService } from './session-handoff-service.js';
 import type { SessionTaskService, TaskRunCallbacks } from './session-task-service.js';
 import {
@@ -139,6 +140,7 @@ export interface WorkSessionRunnerOptions {
   readonly staleLeaseTtlMs?: number;
   readonly worktrees?: WorktreeService;
   readonly issueLog?: IssueLogService;
+  readonly roles?: RoleService;
 }
 
 export interface WorkSessionLiveTool {
@@ -413,6 +415,7 @@ export class WorkSessionRunner {
   private readonly staleLeaseTtlMs: number;
   private readonly worktrees: WorktreeService | undefined;
   private readonly issueLog: IssueLogService | undefined;
+  private readonly roles: RoleService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -435,6 +438,7 @@ export class WorkSessionRunner {
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     this.worktrees = options.worktrees;
     this.issueLog = options.issueLog;
+    this.roles = options.roles;
     this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
       if (this.closed || ev.kind !== 'title_updated') return;
       const run = this.activeRuns.get(ev.session.id);
@@ -890,10 +894,15 @@ export class WorkSessionRunner {
     const lease = this.acquireLease(session);
     const controller = new AbortController();
     const now = Date.now();
+    const quickHelperBinding =
+      session.policy.preset === 'quick' && !options.overrideBinding
+        ? this.roles?.getRoleBinding('helper')
+        : undefined;
     const agentLabel =
       options.agentLabel ??
       this.agents.resolveBinding({
         domain: this.store.getDomainById(session.domainId)!,
+        ...(quickHelperBinding ? { sessionBinding: quickHelperBinding } : {}),
         ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
       }).agentRef;
 
@@ -1056,6 +1065,9 @@ export class WorkSessionRunner {
         let emptyBlockedBlockers: string[] = [];
         let deferredEmptyDenialWarnings: string[] = [];
 
+        const skipReasoningEffortForQuick =
+          currentSession.policy.preset === 'quick' && !currentOptions.overrideBinding;
+
         while (true) {
           const res = await this.chat.sendMessage({
             sessionId: currentSession.transcriptSessionId,
@@ -1074,7 +1086,7 @@ export class WorkSessionRunner {
               currentSession.id,
               currentOptions.permissionMode,
             ),
-            ...(currentOptions.reasoningEffort
+            ...(!skipReasoningEffortForQuick && currentOptions.reasoningEffort
               ? { reasoningEffort: currentOptions.reasoningEffort }
               : {}),
             ...(currentOptions.outputMode ? { outputMode: currentOptions.outputMode } : {}),
@@ -1824,6 +1836,9 @@ export class WorkSessionRunner {
     );
     const snapshot = this.checkpoints.buildResumeSnapshot(ws.id);
 
+    const skipReasoningEffortForQuick =
+      ws.policy.preset === 'quick' && !options.overrideBinding;
+
     if (executableRemaining.length > 0 && !options.userNote?.trim()) {
       const handle = this.dispatchRunTasks({
         sessionRef: ws.id,
@@ -1831,7 +1846,9 @@ export class WorkSessionRunner {
         ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
         ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
         ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(!skipReasoningEffortForQuick && options.reasoningEffort
+          ? { reasoningEffort: options.reasoningEffort }
+          : {}),
         ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
         ...(options.emitHandoff !== undefined ? { emitHandoff: options.emitHandoff } : {}),
       });
@@ -1855,7 +1872,9 @@ export class WorkSessionRunner {
       ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
       ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
       ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(!skipReasoningEffortForQuick && options.reasoningEffort
+        ? { reasoningEffort: options.reasoningEffort }
+        : {}),
       ...(options.outputMode ? { outputMode: options.outputMode } : {}),
       ...(options.processControl ? { processControl: options.processControl } : {}),
       ...(options.buildMcpBridge ? { buildMcpBridge: options.buildMcpBridge } : {}),
