@@ -591,6 +591,21 @@ export interface Session {
 
 export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';
 
+export type StoredUsage = HarnessUsage & {
+  readonly externalContext?: boolean;
+};
+
+export interface SessionUsageSummary {
+  readonly messageCount: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly turns: number;
+  readonly toolCalls: number;
+  readonly contextTokens: number;
+  readonly contextWindow?: number;
+}
+
 export interface StoredMessage {
   readonly id: string;
   readonly sessionId: string;
@@ -598,7 +613,7 @@ export interface StoredMessage {
   readonly content: string;
   readonly thinking?: string;
   readonly toolCalls?: readonly unknown[];
-  readonly usage?: HarnessUsage;
+  readonly usage?: StoredUsage;
   readonly createdAt: string;
 }
 
@@ -800,7 +815,7 @@ export interface RunRecord {
   readonly agentRef: string;
   readonly model?: string;
   readonly status: 'running' | 'completed' | 'failed' | 'cancelled';
-  readonly usage?: HarnessUsage;
+  readonly usage?: StoredUsage;
   readonly error?: string;
   readonly startedAt: string;
   readonly finishedAt?: string;

@@ -31,11 +31,12 @@ import type { ChatService } from './chat-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
-import type {
-  SessionMcpBridgePayload,
-  WorkSessionLiveStream,
-  WorkSessionLiveTool,
-  WorkSessionRunner,
+import {
+  applyUsageToLiveStream,
+  type SessionMcpBridgePayload,
+  type WorkSessionLiveStream,
+  type WorkSessionLiveTool,
+  type WorkSessionRunner,
 } from './work-session-runner.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
@@ -824,6 +825,7 @@ export class MainSessionRunner {
         } else {
           outcome = 'completed';
           reply = res.reply;
+          applyUsageToLiveStream(run.view.stream, res.usage ?? res.reply.usage);
         }
       }
     } catch (err) {
@@ -1006,6 +1008,8 @@ export class MainSessionRunner {
       } else {
         delete view.activeToolName;
       }
+    } else if (event.type === 'usage.updated') {
+      applyUsageToLiveStream(stream, event.usage);
     } else if (event.type === 'plan.updated') {
       stream.planEntries = event.entries;
     } else if (event.type === 'agent.commands_updated') {

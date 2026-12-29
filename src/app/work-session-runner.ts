@@ -1,6 +1,13 @@
 import { formatToolCompletedOutput } from '../domain/tool-error-summary.js';
 import crypto from 'node:crypto';
-import { inferToolKind, type HarnessEvent, type HarnessLivenessInfo, type HarnessPlanEntry, type HarnessSlashCommand } from 'harnix';
+import {
+  inferToolKind,
+  type HarnessEvent,
+  type HarnessLivenessInfo,
+  type HarnessPlanEntry,
+  type HarnessSlashCommand,
+  type HarnessUsage,
+} from 'harnix';
 import {
   extractTouchedPathsFromRunEvents,
   extractTouchedPathsFromTools,
@@ -194,9 +201,50 @@ export interface WorkSessionLiveStream {
   livenessNote?: string | undefined;
   suspectedStuck?: boolean | undefined;
   tokens?: number;
+  contextTokens?: number;
+  contextWindow?: number;
   durationMs?: number;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
   errorMessage?: string;
+}
+
+export function applyUsageToLiveStream(
+  stream: WorkSessionLiveStream,
+  usage: HarnessUsage | undefined,
+): void {
+  if (!usage) return;
+  const inTok = usage.inputTokens ?? 0;
+  const cacheRead = usage.cacheReadTokens ?? 0;
+  const cacheWrite = usage.cacheWriteTokens ?? 0;
+  const outTok = usage.outputTokens ?? 0;
+  const sumTok = inTok + cacheRead + cacheWrite + outTok;
+  const ctxTok =
+    usage.contextTokens ??
+    (usage.totalTokens && usage.totalTokens > 0
+      ? usage.totalTokens
+      : sumTok > 0
+        ? sumTok
+        : undefined);
+  if (
+    ctxTok !== undefined &&
+    (ctxTok > 0 || (usage.contextTokens === 0 && (stream.contextTokens ?? 0) <= 0))
+  ) {
+    stream.contextTokens = ctxTok;
+  }
+  if (usage.contextWindow && usage.contextWindow > 0) {
+    stream.contextWindow = usage.contextWindow;
+  }
+  const tot =
+    usage.totalTokens && usage.totalTokens > 0
+      ? usage.totalTokens
+      : sumTok > 0
+        ? sumTok
+        : usage.contextTokens && usage.contextTokens > 0
+          ? usage.contextTokens
+          : 0;
+  if (tot > 0) {
+    stream.tokens = tot;
+  }
 }
 
 export interface WorkSessionLiveView {
@@ -633,7 +681,11 @@ export class WorkSessionRunner {
     }
   }
 
-  private applyHarnessEvent(run: ActiveRun, event: HarnessEvent): Promise<void> | void {
+  private applyHarnessEvent(
+    run: ActiveRun,
+    event: HarnessEvent,
+    options?: { readonly isChildTask?: boolean },
+  ): Promise<void> | void {
     const view = run.view as {
       lastActivityAt: number;
       activeToolName?: string;
@@ -734,6 +786,11 @@ export class WorkSessionRunner {
       } else {
         delete view.activeToolName;
       }
+    } else if (event.type === 'usage.updated') {
+      if (options?.isChildTask) {
+        return;
+      }
+      applyUsageToLiveStream(stream, event.usage);
     } else if (event.type === 'plan.updated') {
       stream.planEntries = event.entries;
     } else if (event.type === 'agent.commands_updated') {
@@ -1156,9 +1213,7 @@ export class WorkSessionRunner {
             run.view.stream.warnings,
             res.warnings.filter((w) => !isEmptyReplyAfterDenialWarning(w)),
           );
-          if (res.usage.totalTokens) {
-            run.view.stream.tokens = (run.view.stream.tokens ?? 0) + res.usage.totalTokens;
-          }
+          applyUsageToLiveStream(run.view.stream, res.usage);
 
           const emptyAfterDenial =
             res.reply.content.trim().length === 0 &&
@@ -1514,7 +1569,7 @@ export class WorkSessionRunner {
               sessionCode: session.code,
             });
           },
-          onTaskEvent: (_t, ev) => this.applyHarnessEvent(run, ev),
+          onTaskEvent: (_t, ev) => this.applyHarnessEvent(run, ev, { isChildTask: true }),
           onTaskFinish: () => {
             this.emit({
               kind: 'tasks_updated',
@@ -1561,8 +1616,8 @@ export class WorkSessionRunner {
         if (!run.view.stream.thinking && res.directThinking) {
           run.view.stream.thinking = res.directThinking;
         }
-        if (res.directUsage?.totalTokens) {
-          run.view.stream.tokens = (run.view.stream.tokens ?? 0) + res.directUsage.totalTokens;
+        if (res.directUsage) {
+          applyUsageToLiveStream(run.view.stream, res.directUsage);
         }
         if (res.directWarnings && res.directWarnings.length > 0) {
           appendUniqueWarnings(run.view.stream.warnings, res.directWarnings);

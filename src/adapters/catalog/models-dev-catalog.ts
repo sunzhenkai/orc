@@ -333,7 +333,20 @@ export class ModelsDevCatalog {
     const parsed = new Map<string, CatalogProviderEntry>();
     const byModelId = new Map<string, CatalogModelEntry>();
 
-    for (const [id, raw] of Object.entries(envelope.providers)) {
+    const providerEntries = Object.entries(envelope.providers).map(([id, raw], idx) => ({
+      id,
+      raw,
+      idx,
+      rank: POPULAR_RANK.get(id.toLowerCase()),
+    }));
+    providerEntries.sort((a, b) => {
+      if (a.rank !== undefined && b.rank !== undefined) return a.rank - b.rank;
+      if (a.rank !== undefined) return -1;
+      if (b.rank !== undefined) return 1;
+      return a.idx - b.idx;
+    });
+
+    for (const { id, raw } of providerEntries) {
       const entry = normalizeProvider(id, raw);
       if (!entry) continue;
       parsed.set(entry.id, entry);
