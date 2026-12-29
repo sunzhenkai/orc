@@ -444,6 +444,7 @@ export interface ComposerStatus {
   readonly sessionTokens: number;
   readonly contextWindow?: number;
   readonly lastDurationMs?: number;
+  readonly sessionTotalDurationMs?: number;
   readonly contextInjected: boolean;
   readonly expandDetails: boolean;
   readonly busy: boolean;
@@ -877,8 +878,11 @@ export class ComposerDockComponent implements Component, Focusable {
       }
       return palette.muted(`${used} tok`);
     })();
-    const durPart =
-      this.status.lastDurationMs !== undefined
+    const durPart = this.status.hasActiveWorkSession
+      ? this.status.sessionTotalDurationMs !== undefined && this.status.sessionTotalDurationMs > 0
+        ? ` ${palette.subtle('·')} ${palette.muted(t('tui.composer.totalDuration', { dur: formatDurationMs(this.status.sessionTotalDurationMs) }))}`
+        : ''
+      : this.status.lastDurationMs !== undefined
         ? ` ${palette.subtle('·')} ${palette.muted(formatDurationMs(this.status.lastDurationMs))}`
         : '';
     const ctxTag = this.status.contextInjected ? palette.ok('ctx') : palette.subtle('ctx:off');

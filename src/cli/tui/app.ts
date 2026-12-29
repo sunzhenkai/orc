@@ -139,6 +139,10 @@ import {
   searchWorkSessionCandidates,
 } from '../../domain/work-session-search.js';
 import {
+  computeWorkSessionTotalDurationMs,
+  type DurationInterval,
+} from '../../domain/session-duration.js';
+import {
   DEFAULT_UI_PREFERENCES,
   formatPostCompletionActionsCommand,
   formatPostCompletionActionsLabelZh,
@@ -290,6 +294,7 @@ import {
 import { ScreenSelectionManager } from './selection.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
 import {
+  formatDurationMs,
   formatHumanToolAction,
   formatRelativeTime,
   formatTokenCount,
@@ -1003,6 +1008,9 @@ export class OrcTuiController {
   private cachedPendingHandoffs: SessionHandoffView[] = [];
   private cachedSessionTokens = 0;
   private cachedSessionTokensForId = '';
+  private cachedSessionFinishedIntervalsForId = '';
+  private cachedSessionFinishedIntervals: readonly DurationInterval[] = [];
+  private cachedSessionFallbackDurationMs = 0;
   private streamRedrawTimer: ReturnType<typeof setTimeout> | undefined;
 
   private workspaceSnapshot: WorkspaceSnapshot | undefined;
@@ -1630,6 +1638,90 @@ export class OrcTuiController {
     return this.cachedSessionTokens;
   }
 
+  private getCachedSessionDurationSummary(
+    workSessionId: string,
+    forceRefresh = false,
+  ): {
+    readonly finishedIntervals: readonly DurationInterval[];
+    readonly fallbackCompletedDurationMs: number;
+  } {
+    if (forceRefresh || this.cachedSessionFinishedIntervalsForId !== workSessionId) {
+      const summary = this.app.workSessions.getWorkSessionDurationSummary(workSessionId);
+      this.cachedSessionFinishedIntervals = summary.finishedIntervals;
+      this.cachedSessionFallbackDurationMs = summary.fallbackCompletedDurationMs;
+      this.cachedSessionFinishedIntervalsForId = workSessionId;
+    }
+    return {
+      finishedIntervals: this.cachedSessionFinishedIntervals,
+      fallbackCompletedDurationMs: this.cachedSessionFallbackDurationMs,
+    };
+  }
+
+  private collectWorkSessionActiveStartTimes(
+    workSessionId: string,
+    liveMeta?: SessionSidebarLiveMeta,
+  ): number[] {
+    const startTimes: number[] = [];
+    const pushIfValid = (value: number | undefined): void => {
+      if (value !== undefined && Number.isFinite(value) && value > 0) {
+        startTimes.push(value);
+      }
+    };
+    pushIfValid(this.app.workSessionRunner.getLiveView(workSessionId)?.startedAt);
+    if (
+      this.busy &&
+      this.activeWorkSession?.id === workSessionId &&
+      this.busyStartedAt !== undefined
+    ) {
+      pushIfValid(this.busyStartedAt);
+    }
+    if (liveMeta?.activeRoles) {
+      for (const role of liveMeta.activeRoles) {
+        if (role.source === 'task') continue;
+        pushIfValid(role.startedAt);
+      }
+    }
+    if (liveMeta?.runningTasksById) {
+      for (const taskId of liveMeta.runningTasksById.keys()) {
+        pushIfValid(
+          this.runningTaskMetaById.get(taskId)?.startedAt ??
+            this.runningSinceByTaskKey.get(taskId),
+        );
+      }
+    }
+    return startTimes;
+  }
+
+  private resolveWorkSessionTotalDuration(
+    workSessionId: string,
+    liveMeta?: SessionSidebarLiveMeta,
+    forceRefresh = false,
+  ): { readonly totalDurationMs?: number; readonly isLive: boolean } {
+    const { finishedIntervals, fallbackCompletedDurationMs } = this.getCachedSessionDurationSummary(
+      workSessionId,
+      forceRefresh,
+    );
+    const activeStartedAtMs = this.collectWorkSessionActiveStartTimes(workSessionId, liveMeta);
+    const total = computeWorkSessionTotalDurationMs({
+      finishedIntervals,
+      activeStartedAtMs,
+      fallbackCompletedDurationMs,
+    });
+    return {
+      ...(total > 0 ? { totalDurationMs: total } : {}),
+      isLive: activeStartedAtMs.length > 0,
+    };
+  }
+
+  private resolveWorkSessionTotalDurationMs(
+    workSessionId: string,
+    liveMeta?: SessionSidebarLiveMeta,
+    forceRefresh = false,
+  ): number | undefined {
+    return this.resolveWorkSessionTotalDuration(workSessionId, liveMeta, forceRefresh)
+      .totalDurationMs;
+  }
+
   private buildLaunchDeckData(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
     sessionRows: readonly BoardSessionRow[] = this.getSessionRows(),
@@ -1724,11 +1816,14 @@ export class OrcTuiController {
 
   private buildMissionStripState(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
-    options?: { readonly cachedOnly?: boolean },
+    options?: { readonly cachedOnly?: boolean; readonly cachedDurationOnly?: boolean },
   ) {
     if (options?.cachedOnly) {
       const liveMeta = this.activeWorkSession
         ? liveByWorkSessionId.get(this.activeWorkSession.id)
+        : undefined;
+      const duration = this.activeWorkSession
+        ? this.resolveWorkSessionTotalDuration(this.activeWorkSession.id, liveMeta, false)
         : undefined;
       return {
         ...(this.activeWorkSession ? { session: this.activeWorkSession } : {}),
@@ -1738,6 +1833,10 @@ export class OrcTuiController {
         activeToolByTaskKey: this.activeToolByTaskKey,
         expandDetails: this.expandDetails,
         ...(liveMeta ? { liveMeta } : {}),
+        ...(duration?.totalDurationMs !== undefined
+          ? { totalDurationMs: duration.totalDurationMs }
+          : {}),
+        ...(duration !== undefined ? { isTotalDurationLive: duration.isLive } : {}),
         spinnerTick: this.spinnerTick,
       };
     }
@@ -1762,6 +1861,11 @@ export class OrcTuiController {
     const liveMeta = liveByWorkSessionId.get(ov.session.id);
     const shapeFlags = this.computeShapeAlignmentFlags(ov.session);
     const { activeDelegations, roleSummary } = this.summarizeDelegations(ov.delegations);
+    const duration = this.resolveWorkSessionTotalDuration(
+      ov.session.id,
+      liveMeta,
+      !options?.cachedDurationOnly,
+    );
     return {
       session: ov.session,
       ...(ov.activePlan ? { plan: ov.activePlan } : {}),
@@ -1778,13 +1882,17 @@ export class OrcTuiController {
       taskScopeLabel: scope.label,
       expandDetails: this.expandDetails,
       ...(liveMeta ? { liveMeta } : {}),
+      ...(duration.totalDurationMs !== undefined
+        ? { totalDurationMs: duration.totalDurationMs }
+        : {}),
+      isTotalDurationLive: duration.isLive,
       spinnerTick: this.spinnerTick,
     };
   }
 
   private buildComposerStatus(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
-    options?: { readonly cachedOnly?: boolean },
+    options?: { readonly cachedOnly?: boolean; readonly cachedDurationOnly?: boolean },
   ) {
     const mode = this.currentTrackMode();
     const contextLabel =
@@ -1859,6 +1967,13 @@ export class OrcTuiController {
     const activePreset = this.resolveActivePreset();
     const effectiveEffort: ReasoningEffort =
       this.bindingOverride?.reasoningEffort ?? this.reasoningEffort;
+    const sessionTotalDurationMs = this.activeWorkSession
+      ? this.resolveWorkSessionTotalDurationMs(
+          this.activeWorkSession.id,
+          activeLiveMeta,
+          !(options?.cachedOnly || options?.cachedDurationOnly),
+        )
+      : undefined;
 
     return {
       mode,
@@ -1875,7 +1990,13 @@ export class OrcTuiController {
       ...(gitBadge ? { gitBadge } : {}),
       sessionTokens,
       ...(modelMeta?.contextWindow ? { contextWindow: modelMeta.contextWindow } : {}),
-      ...(this.lastDurationMs !== undefined ? { lastDurationMs: this.lastDurationMs } : {}),
+      ...(this.activeWorkSession
+        ? sessionTotalDurationMs !== undefined
+          ? { sessionTotalDurationMs }
+          : {}
+        : this.lastDurationMs !== undefined
+          ? { lastDurationMs: this.lastDurationMs }
+          : {}),
       contextInjected: this.injectWorkspaceContext,
       expandDetails: this.expandDetails,
       busy: this.busy,
@@ -2548,6 +2669,7 @@ export class OrcTuiController {
 
   private buildInboxData(): TaskInboxData {
     const handoffs = this.getPendingHandoffs(true);
+    const liveBySessionId = this.buildLiveSessionMetaMap();
     const fullReplyByWorkSessionId = new Map<string, string>();
     const contextMarkdownByWorkSessionId = new Map<string, string>();
     for (const h of handoffs) {
@@ -2565,6 +2687,10 @@ export class OrcTuiController {
 
       const checkpoint = this.app.store.getLatestSessionCheckpoint(ws.id);
       const tasks = this.app.store.listSessionTasks('work_session', ws.id);
+      const totalDurationMs = this.app.workSessions.getWorkSessionTotalDurationMs(
+        ws.id,
+        this.collectWorkSessionActiveStartTimes(ws.id, liveBySessionId.get(ws.id)),
+      );
       const ctxParts: string[] = [
         t('tui.app.ctxHeadingOverview'),
         t('tui.app.ctxCodeStatus', {
@@ -2573,6 +2699,9 @@ export class OrcTuiController {
           tier: ws.policy.style,
           policy: formatWorkSessionPolicyCompact(ws.policy),
         }),
+        ...(totalDurationMs > 0
+          ? [t('tui.app.ctxDuration', { dur: formatDurationMs(totalDurationMs) })]
+          : []),
         t('tui.app.ctxDir', { cwd: ws.cwd }),
         t('tui.app.ctxGoal', { goal: ws.goal.replace(/\s+/gu, ' ').trim().slice(0, 320) }),
       ];
@@ -2653,7 +2782,9 @@ export class OrcTuiController {
     const pendingHandoffs = this.cachedPendingHandoffs;
     const liveBySessionId = this.buildLiveSessionMetaMap(sessionRows);
     this.feed.invalidate();
-    this.missionStrip.update(this.buildMissionStripState(liveBySessionId));
+    this.missionStrip.update(
+      this.buildMissionStripState(liveBySessionId, { cachedDurationOnly: true }),
+    );
     this.composer.setStatus(this.buildComposerStatus(liveBySessionId, { cachedOnly: true }));
     this.taskSidebar.update(
       this.buildTaskSidebarState(sessionRows, liveBySessionId, pendingHandoffs),
@@ -2696,7 +2827,9 @@ export class OrcTuiController {
       this.launchDeck.update(this.buildLaunchDeckData(liveBySessionId, sessionRows));
     }
     this.missionStrip.update(this.buildMissionStripState(liveBySessionId));
-    this.composer.setStatus(this.buildComposerStatus(liveBySessionId));
+    this.composer.setStatus(
+      this.buildComposerStatus(liveBySessionId, { cachedDurationOnly: true }),
+    );
     this.composer.setSkillNames(skillNames);
     this.taskSidebar.update(
       this.buildTaskSidebarState(sessionRows, liveBySessionId, pendingHandoffs),
@@ -8041,6 +8174,11 @@ export class OrcTuiController {
     const wtLine = formatSessionWorktreeLine(ov.session.worktree);
     const allowedNext = this.app.workSessions.getAllowedNextStatuses(ov.session.id);
     const transitionCount = this.app.workSessions.listTransitions(ov.session.id).length;
+    const liveMeta = this.buildLiveSessionMetaMap().get(ov.session.id);
+    const totalDurationMs = this.app.workSessions.getWorkSessionTotalDurationMs(
+      ov.session.id,
+      this.collectWorkSessionActiveStartTimes(ov.session.id, liveMeta),
+    );
     const lines = [
       `Style: ${ov.session.policy.style}  |  Policy: ${formatWorkSessionPolicyCompact(ov.session.policy)}  |  Permission: ${ov.session.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.session.autoCreated ? '  |  Auto-offloaded' : ''}`,
       `Status: ${ov.session.status}${ov.session.archivedAt ? ` (archived ${ov.session.archivedAt})` : ''}  |  Next: ${allowedNext.join(', ') || '(none)'}`,
@@ -8052,7 +8190,7 @@ export class OrcTuiController {
       ov.activePlan
         ? `Plan: v${ov.activePlan.version} (${ov.activePlan.status}) — press Ctrl+P to inspect`
         : 'Plan: none',
-      `Tasks: ${ov.tasks.length}  |  Transitions: ${transitionCount}`,
+      `Tasks: ${ov.tasks.length}  |  Transitions: ${transitionCount}${totalDurationMs > 0 ? `  |  Total Duration: ${formatDurationMs(totalDurationMs)}` : ''}`,
       ...(chk ? [`Checkpoint: v${chk.version} (${chk.stage}) → ${chk.nextAction}`] : []),
       ...(wrapup
         ? [

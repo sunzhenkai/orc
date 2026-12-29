@@ -86,6 +86,10 @@ import {
   type WrapupFollowUpPriority,
   type WrapupFollowUpStatus,
 } from '../../domain/types.js';
+import {
+  extractFinishedRunIntervals,
+  type WorkSessionDurationSummary,
+} from '../../domain/session-duration.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
 
 function nowIso(): string {
@@ -3135,6 +3139,50 @@ export class SqliteStore {
         ...(finishedAt !== undefined ? { finishedAt } : {}),
       };
     });
+  }
+
+  getWorkSessionDurationSummary(workSessionId: string): WorkSessionDurationSummary {
+    const runRows = this.db
+      .prepare(
+        'SELECT started_at, finished_at FROM runs WHERE work_session_id = ? AND finished_at IS NOT NULL ORDER BY started_at ASC',
+      )
+      .all(workSessionId) as Array<Record<string, unknown>>;
+
+    const delegationRows = this.db
+      .prepare(
+        'SELECT started_at, finished_at FROM role_delegations WHERE work_session_id = ? AND started_at IS NOT NULL AND finished_at IS NOT NULL ORDER BY started_at ASC',
+      )
+      .all(workSessionId) as Array<Record<string, unknown>>;
+
+    const combined: Array<{ readonly startedAt?: string | undefined; readonly finishedAt?: string | undefined }> = [];
+    for (const row of runRows) {
+      combined.push({
+        startedAt: asOptString(row['started_at']),
+        finishedAt: asOptString(row['finished_at']),
+      });
+    }
+    for (const row of delegationRows) {
+      combined.push({
+        startedAt: asOptString(row['started_at']),
+        finishedAt: asOptString(row['finished_at']),
+      });
+    }
+
+    const finishedIntervals = extractFinishedRunIntervals(combined);
+    let fallbackCompletedDurationMs = 0;
+    if (finishedIntervals.length === 0) {
+      const handoffRow = this.db
+        .prepare(
+          'SELECT COALESCE(SUM(duration_ms), 0) AS total_ms FROM session_handoffs WHERE work_session_id = ? AND duration_ms > 0',
+        )
+        .get(workSessionId) as { total_ms?: number | null } | undefined;
+      fallbackCompletedDurationMs = Math.max(0, asNumber(handoffRow?.total_ms));
+    }
+
+    return {
+      finishedIntervals,
+      fallbackCompletedDurationMs,
+    };
   }
 
   listRunEvents(runId: string): RunEventRecord[] {
