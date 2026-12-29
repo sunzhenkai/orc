@@ -735,6 +735,8 @@ export interface SessionTask {
 export interface SessionTaskTreeNode extends SessionTask {
   readonly depth: number;
   readonly children: readonly SessionTaskTreeNode[];
+  readonly isContainer?: boolean;
+  readonly effectiveStatus?: SessionTaskStatus;
 }
 
 export interface SessionTaskTreeInput {

@@ -5,6 +5,7 @@ import {
   type Component,
   type Focusable,
 } from '@mariozechner/pi-tui';
+import { resolveTaskNodeDisplayStatus } from '../../../domain/session-task-tree.js';
 import {
   formatWorkSessionPresetBadge,
   scoreWorkSessionCandidate,
@@ -420,11 +421,12 @@ function renderSidebarTaskRow(
   runningMeta?: SidebarRunningTaskMeta,
 ): string {
   const { node, prefix, connector } = item;
+  const displayStatus = resolveTaskNodeDisplayStatus(node);
   const cursorPrefix = isSelected ? `▸${prefix.slice(1)}` : prefix;
   const treeLead = isSelected
     ? palette.task(`${cursorPrefix}${connector}`)
     : palette.faint(`${cursorPrefix}${connector}`);
-  const icon = formatSessionTaskStatusIcon(node.status, spinnerTick);
+  const icon = formatSessionTaskStatusIcon(displayStatus, spinnerTick);
   const keyPart = node.key
     ? isAttached
       ? `${palette.emeraldPill(` ${node.key} `)} `
@@ -435,9 +437,9 @@ function renderSidebarTaskRow(
   const dynBadge =
     node.taskKind !== 'proposal' && node.origin === 'dynamic' ? `${palette.subtle('+')} ` : '';
   const leftCore = `${treeLead}${icon} ${keyPart}${dynBadge}`;
-  const isActiveTask = node.status === 'in_progress' || node.status === 'waiting_approval';
+  const isActiveTask = displayStatus === 'in_progress' || displayStatus === 'waiting_approval';
   const isClosedTask =
-    node.status === 'done' || node.status === 'skipped' || node.status === 'cancelled';
+    displayStatus === 'done' || displayStatus === 'skipped' || displayStatus === 'cancelled';
 
   const rawRoleText =
     (isActiveTask && runningMeta?.roleLabel) ||
@@ -454,10 +456,10 @@ function renderSidebarTaskRow(
           : palette.info)(sanitizeInlineText(rawRoleText))}`
     : '';
   const durTail =
-    node.status === 'in_progress' && runningMeta?.startedAt !== undefined
+    displayStatus === 'in_progress' && runningMeta?.startedAt !== undefined
       ? ` ${palette.running(formatDurationMs(Math.max(0, Date.now() - runningMeta.startedAt)))}`
       : '';
-  const statusTail = ` ${formatCompactTaskStatusLabel(node.status)}`;
+  const statusTail = ` ${formatCompactTaskStatusLabel(displayStatus)}`;
 
   const leftWidth = visibleWidth(leftCore);
   const roleWidth = visibleWidth(roleTail);
@@ -472,15 +474,15 @@ function renderSidebarTaskRow(
     // because the left icon (○/⠋/▲/✓/✗/↷/⊘) already conveys status.
     includeRoleTail = innerWidth - leftWidth - roleWidth >= 5;
     const afterRole = innerWidth - leftWidth - (includeRoleTail ? roleWidth : 0);
-    if (node.status === 'in_progress' && durTail) {
+    if (displayStatus === 'in_progress' && durTail) {
       // Keep at least 14 columns for task title before appending elapsed duration alongside @role
       includeDurTail = afterRole - durWidth >= 14;
       // Spinner + @role already express running state; omit redundant 'run' text
       includeStatusTail = false;
     } else if (
-      node.status === 'waiting_approval' ||
-      node.status === 'failed' ||
-      node.status === 'blocked'
+      displayStatus === 'waiting_approval' ||
+      displayStatus === 'failed' ||
+      displayStatus === 'blocked'
     ) {
       includeStatusTail = afterRole - statusWidth >= 6;
     } else {
@@ -503,7 +505,7 @@ function renderSidebarTaskRow(
     visibleWidth(cleanTitle) > titleBudget
       ? truncateToWidth(cleanTitle, titleBudget, '…', false)
       : cleanTitle;
-  const styledTitle = styleSidebarTaskTitle(node.status, clippedTitle);
+  const styledTitle = styleSidebarTaskTitle(displayStatus, clippedTitle);
   return fitWidth(
     `${leftCore}${styledTitle}${includeRoleTail ? roleTail : ''}${includeDurTail ? durTail : ''}${includeStatusTail ? statusTail : ''}`,
     innerWidth,
@@ -1569,13 +1571,13 @@ export class TaskSidebarComponent implements Component, Focusable {
               ? { isShapeAlignmentPending: row.isShapeAlignmentPending }
               : {}),
           });
-          const taskProgressBadge =
-            row.totalTasks > 0
-              ? `${drow.isCollapsed ? '▸' : ''}${row.completedTasks}/${row.totalTasks}`
-              : '';
+          const hasTaskProgress = row.totalTasks > 0 || (row.skippedTasks ?? 0) > 0;
+          const taskProgressBadge = hasTaskProgress
+            ? `${drow.isCollapsed ? '▸' : ''}${row.completedTasks}/${row.totalTasks}`
+            : '';
           const metaTail = live
-            ? `${row.totalTasks > 0 ? ` ${palette.subtle(taskProgressBadge)}` : ''} ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}`
-            : row.totalTasks > 0
+            ? `${hasTaskProgress ? ` ${palette.subtle(taskProgressBadge)}` : ''} ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}`
+            : hasTaskProgress
               ? ` ${palette.subtle(taskProgressBadge)}`
               : presetLabel
                 ? ` ${palette.subtle(presetLabel)}`

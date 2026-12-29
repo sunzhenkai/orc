@@ -16,6 +16,12 @@ import {
   validateSessionTaskDag,
 } from '../domain/dag.js';
 import {
+  buildSessionTaskTree,
+  resolveTaskNodeDisplayStatus,
+  summarizeSessionTasks,
+  summarizeSessionTaskTree,
+} from '../domain/session-task-tree.js';
+import {
   canTransitionWorkSession,
   detectEmptyOrInterruptedTurn,
   evaluateWorkSessionTransition,
@@ -364,93 +370,6 @@ export interface SessionTaskServiceOptions {
   readonly worktrees?: WorktreeService;
 }
 
-function summarizeSessionTasks(items: readonly SessionTask[]): SessionTaskSummary {
-  let pending = 0;
-  let inProgress = 0;
-  let waitingApproval = 0;
-  let done = 0;
-  let blocked = 0;
-  let failed = 0;
-  let cancelled = 0;
-  let skipped = 0;
-  for (const item of items) {
-    switch (item.status) {
-      case 'pending':
-        pending += 1;
-        break;
-      case 'in_progress':
-        inProgress += 1;
-        break;
-      case 'waiting_approval':
-        waitingApproval += 1;
-        break;
-      case 'done':
-        done += 1;
-        break;
-      case 'blocked':
-        blocked += 1;
-        break;
-      case 'failed':
-        failed += 1;
-        break;
-      case 'cancelled':
-        cancelled += 1;
-        break;
-      case 'skipped':
-        skipped += 1;
-        break;
-    }
-  }
-  return {
-    total: items.length,
-    pending,
-    inProgress,
-    waitingApproval,
-    done,
-    blocked,
-    failed,
-    cancelled,
-    skipped,
-  };
-}
-
-function buildTreeFromFlat(items: readonly SessionTask[]): SessionTaskTreeNode[] {
-  const byId = new Map<string, SessionTask>();
-  const childrenMap = new Map<string | undefined, SessionTask[]>();
-  for (const item of items) {
-    byId.set(item.id, item);
-  }
-  for (const item of items) {
-    const parentKey = item.parentId && byId.has(item.parentId) ? item.parentId : undefined;
-    const list = childrenMap.get(parentKey) ?? [];
-    list.push(item);
-    childrenMap.set(parentKey, list);
-  }
-
-  const sortSiblings = (list: SessionTask[]): SessionTask[] =>
-    [...list].sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt));
-
-  const buildNode = (item: SessionTask, depth: number, visited: Set<string>): SessionTaskTreeNode => {
-    if (visited.has(item.id) || depth > MAX_TASK_DEPTH) {
-      return { ...item, depth, children: [] };
-    }
-    const nextVisited = new Set(visited);
-    nextVisited.add(item.id);
-    const kids = sortSiblings(childrenMap.get(item.id) ?? []).map((child) =>
-      buildNode(child, depth + 1, nextVisited),
-    );
-    return {
-      ...item,
-      depth,
-      children: kids,
-    };
-  };
-
-  return sortSiblings(childrenMap.get(undefined) ?? []).map((root) =>
-    buildNode(root, 0, new Set<string>()),
-  );
-}
-
 export function sessionTaskStatusIcon(status: SessionTaskStatus): string {
   switch (status) {
     case 'done':
@@ -499,7 +418,7 @@ export function formatSessionTaskTreeLines(
       const idTag = showIds ? ` (${node.id})` : '';
       const noteTag = node.note ? ` — ${node.note}` : '';
       out.push(
-        `${prefix}${connector}${sessionTaskStatusIcon(node.status)} ${foldMark}${keyTag}${node.title}${roleTag}${workerTag}${depsTag}${idTag}${noteTag}`,
+        `${prefix}${connector}${sessionTaskStatusIcon(resolveTaskNodeDisplayStatus(node))} ${foldMark}${keyTag}${node.title}${roleTag}${workerTag}${depsTag}${idTag}${noteTag}`,
       );
       if (node.children.length > 0 && !isCollapsed) {
         const nextPrefix = node.depth === 0 ? '  ' : `${prefix}${isLast ? '   ' : '│  '}`;
@@ -771,12 +690,13 @@ export class SessionTaskService {
 
   getTree(scopeType: SessionTaskScopeType, scopeId: string): SessionTaskTreeSnapshot {
     const flat = this.store.listSessionTasks(scopeType, scopeId);
+    const roots = buildSessionTaskTree(flat, MAX_TASK_DEPTH);
     return {
       scopeType,
       scopeId,
-      roots: buildTreeFromFlat(flat),
+      roots,
       flat,
-      summary: summarizeSessionTasks(flat),
+      summary: summarizeSessionTaskTree(roots),
     };
   }
 
@@ -2958,14 +2878,17 @@ export class SessionTaskService {
         return { session: currentSession, tasks: [], failedKeys };
       }
 
-      const finalTasks = this.store
+      const allFinalNonProposals = this.store
         .listSessionTasks('work_session', currentSession.id)
-        .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+        .filter((t) => t.taskKind !== 'proposal');
+      const finalTasks = allFinalNonProposals.filter((t) => Boolean(t.key));
       const allDone = finalTasks.every((t) => t.status === 'done' || t.status === 'skipped');
       const anyFailed = finalTasks.some((t) => t.status === 'failed');
-      const doneCount = finalTasks.filter(
-        (t) => t.status === 'done' || t.status === 'skipped',
-      ).length;
+      const dagSummary = summarizeSessionTasks(allFinalNonProposals);
+      const dagProgress =
+        dagSummary.skipped > 0
+          ? `${dagSummary.done}/${dagSummary.total} task(s) (${dagSummary.skipped} skipped)`
+          : `${dagSummary.done}/${dagSummary.total} task(s)`;
 
       let updatedSession: WorkSession;
       let pausedByRetryExhaustion = false;
@@ -2976,7 +2899,7 @@ export class SessionTaskService {
           actor: 'system',
         }).session;
       } else if (allDone) {
-        const verificationSummary = `All ${doneCount}/${finalTasks.length} task(s) completed cleanly.`;
+        const verificationSummary = `All ${dagProgress} completed cleanly.`;
         updatedSession = options.enterWaiting
           ? this.workSessions.transitionWorkSession(currentSession.id, 'waiting', {
               verificationSummary,
@@ -3015,7 +2938,7 @@ export class SessionTaskService {
         }).session;
       } else {
         updatedSession = this.workSessions.transitionWorkSession(currentSession.id, 'paused', {
-          reason: `Task DAG paused with ${doneCount}/${finalTasks.length} task(s) done`,
+          reason: `Task DAG paused with ${dagProgress} done`,
           actor: 'system',
         }).session;
       }
@@ -3040,7 +2963,7 @@ export class SessionTaskService {
             return `[${k}] ${t?.error ?? 'failed'}`;
           }),
           nextAction,
-          contextSummary: `Task DAG finished (${updatedSession.status}): ${doneCount}/${finalTasks.length} task(s) done.`,
+          contextSummary: `Task DAG finished (${updatedSession.status}): ${dagProgress} done.`,
         });
       }
 

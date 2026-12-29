@@ -1,3 +1,4 @@
+import { resolveTaskNodeDisplayStatus } from '../../../domain/session-task-tree.js';
 import { formatCompactTaskError } from '../../../domain/tool-error-summary.js';
 import { truncateToWidth, visibleWidth, type Component } from '@mariozechner/pi-tui';
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
@@ -554,10 +555,11 @@ function renderTaskTreeRows(
           ? `${palette.emeraldPill(` ${node.key} `)} `
           : `${palette.subtask(`[${node.key}]`)} `
         : '';
+      const displayStatus = resolveTaskNodeDisplayStatus(node);
       const title =
-        node.status === 'done'
+        displayStatus === 'done' || displayStatus === 'skipped' || displayStatus === 'cancelled'
           ? palette.muted(node.title)
-          : node.status === 'in_progress'
+          : displayStatus === 'in_progress'
             ? palette.bold(palette.ink(node.title))
             : palette.ink(node.title);
       const deps = node.dependsOn.length > 0 ? palette.subtle(` ←${node.dependsOn.join(',')}`) : '';
@@ -590,7 +592,7 @@ function renderTaskTreeRows(
 
       lines.push(
         fitWidth(
-          `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(node.status, spinnerTick)} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
+          `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(displayStatus, spinnerTick)} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
           safeWidth,
         ),
       );
@@ -722,7 +724,7 @@ export class MissionStripComponent implements Component {
       const controlsKey = expandDetails
         ? 'tui.mission.todosControlsExpanded'
         : 'tui.mission.todosControls';
-      const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.failed > 0 ? palette.err(t('tui.mission.todosFailed', { count: summary.failed })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''} ${palette.subtle(t(controlsKey))}`;
+      const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.failed > 0 ? palette.err(t('tui.mission.todosFailed', { count: summary.failed })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''}${summary.skipped > 0 ? palette.subtle(t('tui.mission.todosSkipped', { count: summary.skipped })) : ''} ${palette.subtle(t(controlsKey))}`;
       lines.push(fitWidth(taskHeader, safeWidth));
 
       const nonTodoChromeRows =

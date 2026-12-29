@@ -1677,10 +1677,17 @@ export class OrcTuiController {
     if (roleSummary.length > 0) {
       parts.push(`角色: ${roleSummary.map((r) => `@${r.roleId}×${r.count}`).join(' ')}`);
     }
-    if (ov.tree.summary.total > 0) {
-      parts.push(`Tasks: ${ov.tree.summary.done}/${ov.tree.summary.total}`);
+    if (ov.tree.summary.total > 0 || ov.tree.summary.skipped > 0) {
+      parts.push(
+        `Tasks: ${ov.tree.summary.done}/${ov.tree.summary.total}${ov.tree.summary.skipped > 0 ? ` (${ov.tree.summary.skipped} skipped)` : ''}`,
+      );
     }
-    if (roleSummary.length === 0 && ov.tree.summary.total === 0 && !ov.session.routeReason?.trim().startsWith('智能规划')) {
+    if (
+      roleSummary.length === 0 &&
+      ov.tree.summary.total === 0 &&
+      ov.tree.summary.skipped === 0 &&
+      !ov.session.routeReason?.trim().startsWith('智能规划')
+    ) {
       return undefined;
     }
     return parts.length > 0 ? parts.join(' · ') : undefined;
@@ -2022,11 +2029,7 @@ export class OrcTuiController {
   private mapWorkSessionsToBoardRows(sessions: readonly WorkSession[]): BoardSessionRow[] {
     return sessions.map((session) => {
       const taskTree = this.app.sessionTasks.getTree('work_session', session.id);
-      const tasks = taskTree.flat;
-      const completedTasks = tasks.filter(
-        (t) => t.status === 'done' || t.status === 'skipped',
-      ).length;
-      const hasWaitingApprovalTask = tasks.some((t) => t.status === 'waiting_approval');
+      const hasWaitingApprovalTask = taskTree.flat.some((t) => t.status === 'waiting_approval');
       const latestCheckpoint = this.app.checkpoints.getLatest(session.id);
       const plan =
         session.activePlanVersion !== null
@@ -2039,8 +2042,9 @@ export class OrcTuiController {
         shapeFlags.isShapeFirstTurn || shapeFlags.isShapeAwaitingConfirm;
       return {
         session,
-        completedTasks,
-        totalTasks: tasks.length,
+        completedTasks: taskTree.summary.done,
+        totalTasks: taskTree.summary.total,
+        ...(taskTree.summary.skipped > 0 ? { skippedTasks: taskTree.summary.skipped } : {}),
         ...(taskTree.roots.length > 0 ? { taskTree: taskTree.roots } : {}),
         ...(latestCheckpoint ? { latestCheckpoint } : {}),
         ...(hasWaitingApprovalTask ? { hasWaitingApprovalTask: true } : {}),
@@ -6756,9 +6760,12 @@ export class OrcTuiController {
       getState: (): LiveOrcStateSnapshot => {
         const taskScope = this.currentTaskScope();
         const taskSnap = this.app.sessionTasks.getTree(taskScope.scopeType, taskScope.scopeId);
-        const activeSessionTasks = this.activeWorkSession
-          ? this.app.sessionTasks.listTasks(this.activeWorkSession.id)
-          : [];
+        const activeSessionTaskSummary = this.activeWorkSession
+          ? taskScope.scopeType === 'work_session' &&
+            taskScope.scopeId === this.activeWorkSession.id
+            ? taskSnap.summary
+            : this.app.sessionTasks.getTree('work_session', this.activeWorkSession.id).summary
+          : undefined;
         const latestChk = this.activeWorkSession
           ? this.app.checkpoints.getLatest(this.activeWorkSession.id)
           : undefined;
@@ -6783,7 +6790,7 @@ export class OrcTuiController {
           })),
           sessionId: this.currentSessionId(),
           sessionTitle: this.currentSession().title,
-          ...(this.activeWorkSession
+          ...(this.activeWorkSession && activeSessionTaskSummary
             ? {
                 activeWorkSession: {
                   id: this.activeWorkSession.id,
@@ -6799,10 +6806,8 @@ export class OrcTuiController {
                     this.activeWorkSession.id,
                   ),
                   activePlanVersion: this.activeWorkSession.activePlanVersion,
-                  taskCount: activeSessionTasks.length,
-                  completedTaskCount: activeSessionTasks.filter(
-                    (t) => t.status === 'done' || t.status === 'skipped',
-                  ).length,
+                  taskCount: activeSessionTaskSummary.total,
+                  completedTaskCount: activeSessionTaskSummary.done,
                   ...(latestChk
                     ? {
                         latestCheckpointVersion: latestChk.version,
@@ -7258,9 +7263,9 @@ export class OrcTuiController {
         } else {
           detailsLines.push(`Status: ${ws.status}`);
         }
-        if (snap.tasks.length > 0) {
+        if (snap.tree.summary.total > 0 || snap.tree.summary.skipped > 0) {
           detailsLines.push(
-            `Tasks: ${snap.completedTasks.length}/${snap.tasks.length} done (${snap.remainingTasks.length} remaining)`,
+            `Tasks: ${snap.tree.summary.done}/${snap.tree.summary.total} done${snap.tree.summary.skipped > 0 ? ` · ${snap.tree.summary.skipped} skipped` : ''} (${snap.remainingTasks.length} remaining)`,
           );
         }
         detailsLines.push(

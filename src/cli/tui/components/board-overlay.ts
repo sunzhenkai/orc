@@ -1,5 +1,6 @@
 import { isKeyRepeat, matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
+import { resolveTaskNodeDisplayStatus } from '../../../domain/session-task-tree.js';
 import type {
   BoardTab,
   SessionCheckpoint,
@@ -30,6 +31,7 @@ export interface BoardSessionRow {
   readonly session: WorkSession;
   readonly completedTasks: number;
   readonly totalTasks: number;
+  readonly skippedTasks?: number;
   readonly taskTree?: readonly SessionTaskTreeNode[];
   readonly latestCheckpoint?: SessionCheckpoint;
   readonly hasWaitingApprovalTask?: boolean;
@@ -656,7 +658,11 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           const badge = formatWorkSessionStatusBadge(visual, spinnerTick);
           const styleTag = ws.policy.style === 'sage' ? palette.sage('[SG]') : palette.task('[OR]');
           const taskProgress =
-            row.totalTasks > 0 ? palette.subtle(` tasks:${row.completedTasks}/${row.totalTasks}`) : '';
+            row.totalTasks > 0 || (row.skippedTasks ?? 0) > 0
+              ? palette.subtle(
+                  ` tasks:${row.completedTasks}/${row.totalTasks}${row.skippedTasks ? ` · ${row.skippedTasks}↷` : ''}`,
+                )
+              : '';
           const wt = ws.worktree?.status === 'active' ? palette.subtle(` ⎇${ws.worktree.branch}`) : '';
           const time = palette.subtle(` ${formatRelativeTime(ws.updatedAt)}`);
           const marker = idx === sel ? palette.task('▸') : row.isActive ? palette.chat('●') : ' ';
@@ -674,9 +680,13 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           this.data.taskScopes.length > 1
             ? ` [${this.taskScopeIdx + 1}/${this.data.taskScopes.length} · [/] switch]`
             : '';
+        const skippedBadge =
+          scope.snapshot.summary.skipped > 0
+            ? palette.subtle(t('tui.mission.todosSkipped', { count: scope.snapshot.summary.skipped }))
+            : '';
         bodyLines.push(
           fitWidth(
-            `${palette.bold(palette.chat(scope.label))} ${palette.ok(`${scope.snapshot.summary.done}/${scope.snapshot.summary.total}`)}${palette.subtle(scopeHint)}`,
+            `${palette.bold(palette.chat(scope.label))} ${palette.ok(`${scope.snapshot.summary.done}/${scope.snapshot.summary.total}`)}${skippedBadge}${palette.subtle(scopeHint)}`,
             innerWidth,
           ),
         );
@@ -692,7 +702,10 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           const idx = start + i;
           const marker = idx === sel ? palette.task('▸') : ' ';
           if (row.kind === 'tree_task') {
-            const icon = formatSessionTaskStatusIcon(row.node.status, spinnerTick);
+            const icon = formatSessionTaskStatusIcon(
+              resolveTaskNodeDisplayStatus(row.node),
+              spinnerTick,
+            );
             const fold =
               row.node.children.length > 0
                 ? row.isCollapsed

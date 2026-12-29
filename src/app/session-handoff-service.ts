@@ -6,6 +6,11 @@ import {
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
+  buildSessionTaskTree,
+  flattenActionableSessionTasks,
+  summarizeSessionTasks,
+} from '../domain/session-task-tree.js';
+import {
   canTransitionWorkSession,
   formatWorkSessionPolicyCompact,
   normalizePostCompletionActions,
@@ -2352,8 +2357,13 @@ export class SessionHandoffService {
 
     const outputs: string[] = [];
     if (keyedTasks.length > 0) {
-      const doneCount = keyedTasks.filter((t) => t.status === 'done' || t.status === 'skipped').length;
-      for (const item of keyedTasks.slice(0, 10)) {
+      const taskTree = buildSessionTaskTree(tasks);
+      const taskSummary = summarizeSessionTasks(tasks);
+      const actionableKeyedTasks = flattenActionableSessionTasks(taskTree).filter((t) =>
+        Boolean(t.key),
+      );
+      const displayKeyedTasks = actionableKeyedTasks.length > 0 ? actionableKeyedTasks : keyedTasks;
+      for (const item of displayKeyedTasks.slice(0, 10)) {
         const desc = item.summary
           ? clipText(stripMarkdownNoise(item.summary), 240)
           : item.error
@@ -2374,7 +2384,7 @@ export class SessionHandoffService {
       const conclusionSource =
         rawReplySource ||
         session.verificationSummary?.trim() ||
-        `已完成 ${doneCount}/${keyedTasks.length} 个子任务（当前状态：${session.status}）。`;
+        `已完成 ${taskSummary.done}/${taskSummary.total} 个子任务${taskSummary.skipped > 0 ? `（跳过 ${taskSummary.skipped} 个）` : ''}（当前状态：${session.status}）。`;
       const extractedUsage =
         outcome === 'done'
           ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? conclusionSource)
