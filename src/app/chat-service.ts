@@ -342,6 +342,7 @@ export class ChatService {
     if (this.workspace) {
       const runtimeCtx = await this.workspace.buildRuntimeContext(effectiveCwd, {
         harnessKind: resolved.binding.harnessKind,
+        ...(resolved.binding.acpAgentId ? { acpAgentId: resolved.binding.acpAgentId } : {}),
         injectWorkspaceContext,
       });
       workspaceSystemPrompt = runtimeCtx.systemPrompt;

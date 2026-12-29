@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { inferToolKind, type PermissionRequest } from 'harnix';
 import { z } from 'zod';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
@@ -564,6 +565,8 @@ function clipInline(text: string, maxLen: number): string {
 const ACP_KEEP_ALIVE_MAX_TURNS = 20;
 const ACP_KEEP_ALIVE_IDLE_MS = 5 * 60_000;
 const ACP_KEEP_ALIVE_MAX_SLOTS = 2;
+const DANGER_GUARD_CACHE_MAX_ENTRIES = 256;
+const DANGER_GUARD_CACHE_TTL_MS = 10 * 60_000;
 
 interface WarmAcpDecisionSlot {
   readonly key: string;
@@ -573,10 +576,28 @@ interface WarmAcpDecisionSlot {
   idleTimer?: ReturnType<typeof setTimeout>;
 }
 
+interface DangerGuardCacheEntry {
+  readonly result: DangerGuardDecision;
+  readonly confidence: DecisionConfidence;
+  readonly rationale: string;
+  readonly signals?: readonly string[];
+  readonly expiresAt: number;
+}
+
+export function normalizeDangerGuardCacheKey(toolName: string, commandText: string): string {
+  const normalizedTool = toolName.trim().toLowerCase();
+  const normalizedCmd = commandText.trim().replace(/\s+/gu, ' ');
+  return crypto
+    .createHash('sha256')
+    .update(`${normalizedTool}\0${normalizedCmd}`, 'utf8')
+    .digest('hex');
+}
+
 export class DecisionService {
   private readonly defaultTimeoutMs: number | undefined;
   private issueLog: IssueLogService | undefined;
   private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot[]>();
+  private readonly dangerGuardCache = new Map<string, DangerGuardCacheEntry>();
   private warmAcpSeq = 0;
 
   constructor(
@@ -592,6 +613,38 @@ export class DecisionService {
 
   setIssueLog(issueLog: IssueLogService): void {
     this.issueLog = issueLog;
+  }
+
+  clearDangerGuardCache(): void {
+    this.dangerGuardCache.clear();
+  }
+
+  getDangerGuardCacheSize(): number {
+    return this.dangerGuardCache.size;
+  }
+
+  private getCachedDangerGuard(cacheKey: string): DangerGuardCacheEntry | undefined {
+    const entry = this.dangerGuardCache.get(cacheKey);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) {
+      this.dangerGuardCache.delete(cacheKey);
+      return undefined;
+    }
+    this.dangerGuardCache.delete(cacheKey);
+    this.dangerGuardCache.set(cacheKey, entry);
+    return entry;
+  }
+
+  private setCachedDangerGuard(cacheKey: string, entry: DangerGuardCacheEntry): void {
+    if (this.dangerGuardCache.has(cacheKey)) {
+      this.dangerGuardCache.delete(cacheKey);
+    } else if (this.dangerGuardCache.size >= DANGER_GUARD_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.dangerGuardCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.dangerGuardCache.delete(oldestKey);
+      }
+    }
+    this.dangerGuardCache.set(cacheKey, entry);
   }
 
   /**
@@ -1974,7 +2027,7 @@ export class DecisionService {
 
     const spec: DecisionSpec<DangerGuardDecisionInput, DangerGuardDecision> = {
       scenario: 'danger_guard',
-      fastPath(inp) {
+      fastPath: (inp) => {
         // 1. Deterministic danger rules are NEVER bypassed or downgraded by LLM
         const deterministic = assessDangerousAction(inp.request);
         if (deterministic) {
@@ -2066,6 +2119,19 @@ export class DecisionService {
           };
         }
 
+        // 4. Bounded LRU cache hit for previously audited grey-zone command (tighten-only:
+        //    dangerous=true hits still propagate to caller to trigger interactive user confirmation).
+        const cacheKey = normalizeDangerGuardCacheKey(inp.request.toolName, cmd);
+        const cached = this.getCachedDangerGuard(cacheKey);
+        if (cached) {
+          return {
+            result: cached.result,
+            confidence: cached.confidence,
+            rationale: `[cached] ${cached.rationale}`,
+            signals: [...(cached.signals ?? []), 'danger_guard_cache_hit'],
+          };
+        }
+
         return null;
       },
       systemPrompt() {
@@ -2145,7 +2211,25 @@ export class DecisionService {
       },
     };
 
-    return this.runDecision(spec, input, ctx);
+    const outcome = await this.runDecision(spec, input, ctx);
+    const cmd = resolveCmd(input);
+    if (
+      cmd &&
+      outcome.source !== 'fast_path' &&
+      outcome.source !== 'fallback' &&
+      outcome.confidence !== 'low' &&
+      isGreyZoneShellCommand(cmd)
+    ) {
+      const cacheKey = normalizeDangerGuardCacheKey(input.request.toolName, cmd);
+      this.setCachedDangerGuard(cacheKey, {
+        result: outcome.result,
+        confidence: outcome.confidence,
+        rationale: outcome.rationale,
+        ...(outcome.result.signals ? { signals: outcome.result.signals } : {}),
+        expiresAt: Date.now() + DANGER_GUARD_CACHE_TTL_MS,
+      });
+    }
+    return outcome;
   }
 
   // ---- Scenario 4 (P0): Background Task Health Verdict ----

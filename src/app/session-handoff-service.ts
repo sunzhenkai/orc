@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   buildGitDeliveryQuickActions,
   formatRepoDeliveryLine,
@@ -2142,12 +2143,19 @@ function parseLlmDistillationResponse(
  * (`session_handoffs`), non-blocking Main digest packet building, and in-place quick
  * disposition helpers shared across TUI, REPL, CLI, and MCP plugins.
  */
+const HANDOFF_DISTILL_DEDUP_TTL_MS = 15 * 60_000;
+const HANDOFF_DISTILL_DEDUP_MAX_ENTRIES = 128;
+
 export class SessionHandoffService {
   private readonly listeners = new Set<(event: SessionHandoffEvent) => void>();
   private readonly distillTimeoutMs: number;
   private readonly hasExplicitDistillTimeout: boolean;
   private readonly decisions: DecisionService | undefined;
   private showDonePostCompletionActionsProvider: (() => boolean) | undefined;
+  private readonly distillDedupCache = new Map<
+    string,
+    { readonly fingerprint: string; readonly result: StructuredSummaryResult; readonly expiresAt: number }
+  >();
 
   constructor(
     private readonly store: SqliteStore,
@@ -2531,6 +2539,48 @@ export class SessionHandoffService {
     priorAssistantContext?: string,
   ): Promise<StructuredSummaryResult | null> {
     const confirmCtx = this.inspectSessionConfirmationContext(session);
+    const rawReply = input.replyText?.trim() || input.directSummary?.trim();
+    const keyedTasks = tasks.filter((t) => Boolean(t.key));
+
+    // Skip expensive LLM distillation when there is no meaningful content beyond heuristic summary
+    if (
+      !rawReply &&
+      !input.error?.trim() &&
+      keyedTasks.length === 0 &&
+      !(input.gitDelivery && input.gitDelivery.repos.length > 0) &&
+      !priorAssistantContext
+    ) {
+      return null;
+    }
+
+    const dedupFingerprint = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          outcome,
+          status: session.status,
+          hasPendingDraftPlan: confirmCtx.hasPendingDraftPlan,
+          hasApprovedPlan: confirmCtx.hasApprovedPlan,
+          error: input.error?.trim() ?? '',
+          rawReply: rawReply ?? '',
+          priorAssistantContext: outcome === 'done' ? (priorAssistantContext ?? '') : '',
+          tasks: keyedTasks.slice(0, 8).map((s) => `${s.key}:${s.status}:${s.summary ?? ''}:${s.error ?? ''}`),
+          git: input.gitDelivery?.summaryLine ?? '',
+          blockers: checkpoint?.blockers ?? [],
+        }),
+        'utf8',
+      )
+      .digest('hex');
+
+    const cachedDistill = this.distillDedupCache.get(session.id);
+    if (
+      cachedDistill &&
+      cachedDistill.fingerprint === dedupFingerprint &&
+      Date.now() < cachedDistill.expiresAt
+    ) {
+      return cachedDistill.result;
+    }
+
     const sourceBlocks: string[] = [
       `工作会话：${session.code} — ${session.title}`,
       `原始目标：${clipText(session.goal, 400)}`,
@@ -2539,13 +2589,11 @@ export class SessionHandoffService {
     if (input.error?.trim()) {
       sourceBlocks.push(`报错信息：${clipText(input.error.trim(), 500)}`);
     }
-    const rawReply = input.replyText?.trim() || input.directSummary?.trim();
     if (rawReply) {
       sourceBlocks.push(
         `本轮最新回复原文节选（结论、处置方案与快捷项必须以本轮为准）：\n${rawReply.slice(0, 4500)}`,
       );
     }
-    const keyedTasks = tasks.filter((t) => Boolean(t.key));
     if (keyedTasks.length > 0) {
       sourceBlocks.push(
         '会话内任务列表（仅作背景参考，勿复用已过时的历史处置选项）：',
@@ -2764,7 +2812,7 @@ export class SessionHandoffService {
           })
         : heuristic.followUpHint;
 
-    return {
+    const distilledResult: StructuredSummaryResult = {
       headline: parsed.headline,
       summaryMarkdown: formatStructuredMarkdown({
         conclusion: parsed.conclusion,
@@ -2778,6 +2826,19 @@ export class SessionHandoffService {
       quickActions,
       summarySource: 'llm',
     };
+    if (
+      !this.distillDedupCache.has(session.id) &&
+      this.distillDedupCache.size >= HANDOFF_DISTILL_DEDUP_MAX_ENTRIES
+    ) {
+      const oldest = this.distillDedupCache.keys().next().value;
+      if (oldest !== undefined) this.distillDedupCache.delete(oldest);
+    }
+    this.distillDedupCache.set(session.id, {
+      fingerprint: dedupFingerprint,
+      result: distilledResult,
+      expiresAt: Date.now() + HANDOFF_DISTILL_DEDUP_TTL_MS,
+    });
+    return distilledResult;
   }
 
   async recordFromBackgroundFinish(
