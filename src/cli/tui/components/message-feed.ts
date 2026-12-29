@@ -343,10 +343,16 @@ interface CachedFeedItemRender {
   readonly status?: string;
   readonly thinking?: string;
   readonly toolsLength?: number;
+  readonly toolsRunningCount?: number;
+  readonly toolsErrorCount?: number;
+  readonly activeToolName?: string;
+  readonly activeToolTitle?: string;
+  readonly transitionNotesLength?: number;
   readonly planLength?: number;
   readonly warningsLength?: number;
   readonly errorMessage?: string;
   readonly tokens?: number;
+  readonly usageTotalTokens?: number;
   readonly durationMs?: number;
   readonly summary?: string;
   readonly summarizing?: boolean;
@@ -357,6 +363,33 @@ interface CachedFeedItemRender {
   readonly running?: boolean;
   readonly exitCode?: number;
   readonly lines: string[];
+}
+
+function summarizeAssistantToolsForCache(tools: readonly ToolCallItem[]): {
+  readonly length: number;
+  readonly runningCount: number;
+  readonly errorCount: number;
+  readonly activeToolName?: string;
+  readonly activeToolTitle?: string;
+} {
+  let runningCount = 0;
+  let errorCount = 0;
+  let activeTool: ToolCallItem | undefined;
+  for (const tool of tools) {
+    if (tool.status === 'running') {
+      runningCount += 1;
+      activeTool = tool;
+    } else if (tool.status === 'error') {
+      errorCount += 1;
+    }
+  }
+  return {
+    length: tools.length,
+    runningCount,
+    errorCount,
+    ...(activeTool ? { activeToolName: activeTool.name } : {}),
+    ...(activeTool?.title !== undefined ? { activeToolTitle: activeTool.title } : {}),
+  };
 }
 
 export class MessageFeedComponent implements Component {
@@ -423,7 +456,7 @@ export class MessageFeedComponent implements Component {
   hasActiveStreamingItem(): boolean {
     return this.items.some(
       (item) =>
-        (item.kind === 'assistant' && item.status === 'streaming') ||
+        (item.kind === 'assistant' && (item.liveSource ?? item).status === 'streaming') ||
         (item.kind === 'shell' && item.running),
     );
   }
@@ -431,7 +464,7 @@ export class MessageFeedComponent implements Component {
   invalidateStreamingOnly(): void {
     for (const item of this.items) {
       if (
-        (item.kind === 'assistant' && item.status === 'streaming') ||
+        (item.kind === 'assistant' && (item.liveSource ?? item).status === 'streaming') ||
         (item.kind === 'shell' && item.running)
       ) {
         this.itemRenderCache.delete(item.id);
@@ -973,7 +1006,7 @@ export class MessageFeedComponent implements Component {
 
   private renderItemCached(item: FeedItem, safeWidth: number): string[] {
     const isMutableLive =
-      (item.kind === 'assistant' && item.status === 'streaming') ||
+      (item.kind === 'assistant' && (item.liveSource ?? item).status === 'streaming') ||
       (item.kind === 'shell' && item.running);
     if (!isMutableLive) {
       const cached = this.itemRenderCache.get(item.id);
@@ -1026,18 +1059,27 @@ export class MessageFeedComponent implements Component {
         cached.durationMs === item.durationMs
       );
     }
+    const src = item.liveSource ?? item;
+    const toolSummary = summarizeAssistantToolsForCache(src.tools);
+    const usageTotalTokens = src.usage ? normalizeUsageRecord(src.usage).totalTokens : undefined;
     return (
-      cached.text === item.text &&
-      cached.status === item.status &&
-      cached.thinking === item.thinking &&
-      cached.toolsLength === item.tools.length &&
-      cached.planLength === item.planEntries.length &&
-      cached.warningsLength === item.warnings.length &&
-      cached.errorMessage === item.errorMessage &&
-      cached.tokens === item.tokens &&
-      cached.durationMs === item.durationMs &&
-      cached.livenessNote === item.livenessNote &&
-      cached.suspectedStuck === item.suspectedStuck
+      cached.text === src.text &&
+      cached.status === src.status &&
+      cached.thinking === src.thinking &&
+      cached.toolsLength === toolSummary.length &&
+      cached.toolsRunningCount === toolSummary.runningCount &&
+      cached.toolsErrorCount === toolSummary.errorCount &&
+      cached.activeToolName === toolSummary.activeToolName &&
+      cached.activeToolTitle === toolSummary.activeToolTitle &&
+      cached.transitionNotesLength === (src.transitionNotes?.length ?? 0) &&
+      cached.planLength === src.planEntries.length &&
+      cached.warningsLength === src.warnings.length &&
+      cached.errorMessage === src.errorMessage &&
+      cached.tokens === src.tokens &&
+      cached.usageTotalTokens === usageTotalTokens &&
+      cached.durationMs === src.durationMs &&
+      cached.livenessNote === src.livenessNote &&
+      cached.suspectedStuck === src.suspectedStuck
     );
   }
 
@@ -1078,19 +1120,32 @@ export class MessageFeedComponent implements Component {
         ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
       };
     }
+    const src = item.liveSource ?? item;
+    const toolSummary = summarizeAssistantToolsForCache(src.tools);
+    const usageTotalTokens = src.usage ? normalizeUsageRecord(src.usage).totalTokens : undefined;
     return {
       ...base,
-      text: item.text,
-      status: item.status,
-      thinking: item.thinking,
-      toolsLength: item.tools.length,
-      planLength: item.planEntries.length,
-      warningsLength: item.warnings.length,
-      ...(item.errorMessage !== undefined ? { errorMessage: item.errorMessage } : {}),
-      ...(item.tokens !== undefined ? { tokens: item.tokens } : {}),
-      ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
-      ...(item.livenessNote !== undefined ? { livenessNote: item.livenessNote } : {}),
-      ...(item.suspectedStuck !== undefined ? { suspectedStuck: item.suspectedStuck } : {}),
+      text: src.text,
+      status: src.status,
+      thinking: src.thinking,
+      toolsLength: toolSummary.length,
+      toolsRunningCount: toolSummary.runningCount,
+      toolsErrorCount: toolSummary.errorCount,
+      ...(toolSummary.activeToolName !== undefined
+        ? { activeToolName: toolSummary.activeToolName }
+        : {}),
+      ...(toolSummary.activeToolTitle !== undefined
+        ? { activeToolTitle: toolSummary.activeToolTitle }
+        : {}),
+      transitionNotesLength: src.transitionNotes?.length ?? 0,
+      planLength: src.planEntries.length,
+      warningsLength: src.warnings.length,
+      ...(src.errorMessage !== undefined ? { errorMessage: src.errorMessage } : {}),
+      ...(src.tokens !== undefined ? { tokens: src.tokens } : {}),
+      ...(usageTotalTokens !== undefined ? { usageTotalTokens } : {}),
+      ...(src.durationMs !== undefined ? { durationMs: src.durationMs } : {}),
+      ...(src.livenessNote !== undefined ? { livenessNote: src.livenessNote } : {}),
+      ...(src.suspectedStuck !== undefined ? { suspectedStuck: src.suspectedStuck } : {}),
     };
   }
 

@@ -1148,6 +1148,7 @@ export class WorkSessionRunner {
   ): Promise<WorkSessionFinishedEvent> {
     let currentSession = initialSession;
     let currentOptions = initialOptions;
+    let turnStartedAt = run.view.startedAt;
     let lastOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
     let lastReplyText = '';
     let lastError: string | undefined;
@@ -1438,12 +1439,65 @@ export class WorkSessionRunner {
           break;
         }
 
+        const turnDoneAt = Date.now();
+        // Finalize the completed turn's stream in-place so feed items bound to it stay intact
+        const prevStream = run.view.stream;
+        prevStream.durationMs = turnDoneAt - turnStartedAt;
+        prevStream.status = 'done';
+        prevStream.livenessNote = undefined;
+        prevStream.suspectedStuck = false;
+
         const nextItem = run.followUpQueue.shift()!;
         currentOptions = nextItem.options;
-        (run.view as { userInput: string }).userInput = nextItem.displayInput ?? nextItem.input;
-        run.view.stream.text = '';
-        run.view.stream.thinking = '';
-        delete run.view.stream.usage;
+        turnStartedAt = turnDoneAt;
+        lastDenied = undefined;
+        run.toolById.clear();
+        run.lastHealthInspectAt = 0;
+
+        const mutableView = run.view as {
+          userInput: string;
+          activatedSkills?: readonly string[];
+          attachedFiles?: readonly string[];
+          lastActivityAt: number;
+          activeToolName?: string;
+          suspectedStuck: boolean;
+          lastLiveness?: HarnessLivenessInfo;
+          healthAssessment?: TaskStuckAssessment;
+          stream: WorkSessionLiveStream;
+        };
+        mutableView.userInput = nextItem.displayInput ?? nextItem.input;
+        if (nextItem.options.activatedSkills) {
+          mutableView.activatedSkills = nextItem.options.activatedSkills;
+        } else {
+          delete mutableView.activatedSkills;
+        }
+        if (nextItem.options.attachedFiles) {
+          mutableView.attachedFiles = nextItem.options.attachedFiles;
+        } else {
+          delete mutableView.attachedFiles;
+        }
+        mutableView.lastActivityAt = turnDoneAt;
+        delete mutableView.activeToolName;
+        mutableView.suspectedStuck = false;
+        delete mutableView.lastLiveness;
+        delete mutableView.healthAssessment;
+
+        const nextAgentLabel = nextItem.options.agentLabel ?? prevStream.agentLabel;
+        mutableView.stream = {
+          agentLabel: nextAgentLabel,
+          thinking: '',
+          text: '',
+          tools: [],
+          planEntries: [],
+          warnings: [],
+          ...(prevStream.contextTokens !== undefined
+            ? { contextTokens: prevStream.contextTokens }
+            : {}),
+          ...(prevStream.contextWindow !== undefined
+            ? { contextWindow: prevStream.contextWindow }
+            : {}),
+          status: 'streaming',
+        };
         this.emit({
           kind: 'updated',
           workSessionId: run.workSessionId,
@@ -1460,17 +1514,21 @@ export class WorkSessionRunner {
       }
     }
 
-    const durationMs = Date.now() - run.view.startedAt;
+    const finishedAt = Date.now();
+    const durationMs = finishedAt - run.view.startedAt;
+    const turnDurationMs = finishedAt - turnStartedAt;
     const droppedFollowUps = run.followUpQueue.map((q) => q.displayInput ?? q.input);
     run.followUpQueue.length = 0;
 
-    run.view.stream.durationMs = durationMs;
+    run.view.stream.durationMs = turnDurationMs;
     run.view.stream.status =
       lastOutcome === 'completed'
         ? 'done'
         : lastOutcome === 'cancelled'
           ? 'cancelled'
           : 'error';
+    run.view.stream.livenessNote = undefined;
+    run.view.stream.suspectedStuck = false;
     if (lastError) run.view.stream.errorMessage = lastError;
     if (lastOutcome === 'failed') {
       this.issueLog?.recordRuntimeError({
