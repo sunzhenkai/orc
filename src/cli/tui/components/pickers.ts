@@ -23,6 +23,7 @@ export interface PickerMultiSelectConfig<T = string> {
     selected: readonly PickerItem<T>[],
   ) => string | undefined;
   readonly onSubmitMultiple: (items: readonly PickerItem<T>[]) => void;
+  readonly initialSelectedIds?: readonly string[];
 }
 
 /**
@@ -61,6 +62,18 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       const idx = this.filtered.findIndex((item) => item.id === initialSelectedId);
       if (idx >= 0) {
         this.selectedIndex = idx;
+      }
+    }
+    if (this.multiSelect?.initialSelectedIds && this.multiSelect.initialSelectedIds.length > 0) {
+      const selectedItems: PickerItem<T>[] = [];
+      for (const id of this.multiSelect.initialSelectedIds) {
+        if (this.selectedIds.has(id)) continue;
+        const item = this.items.find((it) => it.id === id);
+        if (!item) continue;
+        if (!this.multiSelect.canToggle(item)) continue;
+        if (this.multiSelect.getIncompatibleReason?.(item, selectedItems)) continue;
+        this.selectedIds.add(item.id);
+        selectedItems.push(item);
       }
     }
   }

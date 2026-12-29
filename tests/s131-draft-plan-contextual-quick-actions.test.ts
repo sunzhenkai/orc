@@ -168,7 +168,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
       '切入工作会话查看或修订方案（Ctrl+P / $revise）',
     );
 
-    // Inbox overlay renders [★ 1:...] [▸ 2:...] without p:批准方案并执行, and pressing p triggers nothing
+    // Inbox overlay pre-selects recommended [1] as [☑ 1:...] alongside [▸ 2:...] without p:批准方案并执行, and pressing p triggers nothing
     const handoff = makeDraftHandoff({ quickActions: built });
     const emitted: TaskInboxAction[] = [];
     const overlay = new TaskInboxOverlayComponent(
@@ -180,8 +180,10 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
       (action) => emitted.push(action),
       () => {},
     );
+    expect(overlay.getSelectedReplyIds()).toEqual(['1']);
     const rendered = stripAnsi(overlay.render(132).join('\n'));
-    expect(rendered).toContain('[★ 1:');
+    expect(rendered).toContain('$1 ★ 按方案一全量落地 V2.1');
+    expect(rendered).toContain('[☑ 1:');
     expect(rendered).toContain('[▸ 2:');
     expect(rendered).not.toContain('p:批准方案并执行');
 

@@ -1179,19 +1179,20 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(mainSummaryCalls[0]).toContain('[1] 批量清理已合入分支');
         expect(mainSummaryCalls[0]).toContain('[2] 联网 fetch 刷新远端');
 
-        // Open Ctrl+N Session Inbox -> quick action bar shows contextual options & Shift+Tab focuses option 1
+        // Open Ctrl+N Session Inbox -> quick action bar pre-selects recommended option 1 & Shift+Tab focuses it
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
         const inboxPlain = stripAnsi(overlay.render(124).join('\n'));
         expect(inboxPlain).toContain('1:批量清理已合入分支');
         expect(inboxPlain).toContain('2:联网 fetch 刷新');
+        expect(overlay.getSelectedReplyIds()).toEqual(['1']);
         term.sendInput('\x1b[Z'); // Shift+Tab -> Action Bar focus
         expect(overlay.getFocusArea()).toBe('actions');
         expect(overlay.getSelectedActionIndex()).toBe(0);
 
-        // Press `1` on Action Bar -> automatically reopens done S-1 (`done -> active`) and executes in original transcript session!
-        term.sendInput('1');
+        // Press Enter on Action Bar -> submits pre-selected recommended option 1, automatically reopening done S-1 (`done -> active`)!
+        term.sendInput('\r');
         await waitFor(() => followUpCalls.length === 1);
         await app.workSessionRunner.waitForSessions(['S-1']);
         expect(followUpCalls[0]!.sessionId).toBe(s1Session.transcriptSessionId);

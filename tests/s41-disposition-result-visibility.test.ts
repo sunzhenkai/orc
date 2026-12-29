@@ -180,15 +180,16 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         await app.workSessionRunner.waitForSessions(['S-1', 'S-2', 'S-3']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 3);
 
-        // 2. Open Ctrl+N Inbox and select quick action [1] on S-1 (action bar: Shift+Tab then '1')
+        // 2. Open Ctrl+N Inbox and submit pre-selected recommended quick action [1] on S-1 (Shift+Tab then Enter)
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-1') {
           term.sendInput('\x1b[1;5B');
         }
+        expect(overlay.getSelectedReplyIds()).toEqual(['1']);
         term.sendInput('\x1b[Z'); // focus Quick Action Bar
-        term.sendInput('1'); // choose [1] 推送到远端
+        term.sendInput('\r'); // submit pre-selected [1] 推送到远端
         await waitFor(() => task1TurnCount === 2);
         await app.workSessionRunner.waitForSessions(['S-1']);
 
