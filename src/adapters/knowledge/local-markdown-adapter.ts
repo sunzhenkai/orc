@@ -247,17 +247,30 @@ export class LocalMarkdownKnowledgeAdapter implements KnowledgeAdapter {
       const lowerContent = content.toLowerCase();
 
       let score = 0;
+      let matchedTerms = 0;
       let firstMatchIdx = -1;
       for (const term of terms) {
-        if (lowerTitle.includes(term)) score += 10;
-        if (lowerRel.includes(term)) score += 6;
+        let termMatched = false;
+        if (lowerTitle.includes(term)) {
+          score += 10;
+          termMatched = true;
+        }
+        if (lowerRel.includes(term)) {
+          score += 6;
+          termMatched = true;
+        }
         const idx = lowerContent.indexOf(term);
         if (idx >= 0) {
           score += 3;
+          termMatched = true;
           if (firstMatchIdx === -1 || idx < firstMatchIdx) firstMatchIdx = idx;
         }
+        if (termMatched) matchedTerms += 1;
       }
       if (terms.length > 0 && score === 0) continue;
+      if (terms.length > 1 && matchedTerms === terms.length) {
+        score += 20;
+      }
       if (terms.length === 0) score = 1;
 
       const snippetStart = firstMatchIdx >= 0 ? Math.max(0, firstMatchIdx - 60) : 0;

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { scoreWeightedFields } from '../../domain/fuzzy-search.js';
 import type { ProviderKind } from '../../domain/types.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
 
@@ -483,30 +484,36 @@ export class ModelsDevCatalog {
 
   listProviders(options?: { readonly query?: string; readonly requireBaseUrl?: boolean }): CatalogProviderEntry[] {
     const { parsed } = this.getActiveIndex();
-    const q = options?.query?.trim().toLowerCase() ?? '';
-    const list: CatalogProviderEntry[] = [];
+    const q = options?.query?.trim() ?? '';
+    const scored: Array<{ readonly entry: CatalogProviderEntry; readonly score: number }> = [];
 
     for (const entry of parsed.values()) {
       if (options?.requireBaseUrl && !entry.defaultBaseUrl) continue;
-      if (
-        q &&
-        !entry.id.toLowerCase().includes(q) &&
-        !entry.name.toLowerCase().includes(q)
-      ) {
-        continue;
+      if (q) {
+        const matchScore = scoreWeightedFields(
+          [
+            { text: entry.id, weight: 1.0, allowBoundaryAcronym: true },
+            { text: entry.name, weight: 0.85, allowBoundaryAcronym: true },
+          ],
+          q,
+        );
+        if (matchScore === null) continue;
+        scored.push({ entry, score: matchScore });
+      } else {
+        scored.push({ entry, score: 0 });
       }
-      list.push(entry);
     }
 
-    list.sort((a, b) => {
-      const ra = POPULAR_RANK.get(a.id);
-      const rb = POPULAR_RANK.get(b.id);
+    scored.sort((a, b) => {
+      if (q && b.score !== a.score) return b.score - a.score;
+      const ra = POPULAR_RANK.get(a.entry.id);
+      const rb = POPULAR_RANK.get(b.entry.id);
       if (ra !== undefined && rb !== undefined) return ra - rb;
       if (ra !== undefined) return -1;
       if (rb !== undefined) return 1;
-      return a.id.localeCompare(b.id);
+      return a.entry.id.localeCompare(b.entry.id);
     });
-    return list;
+    return scored.map((s) => s.entry);
   }
 
   getProvider(catalogId: string): CatalogProviderEntry | undefined {

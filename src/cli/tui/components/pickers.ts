@@ -1,4 +1,5 @@
-import { fuzzyFilter, matchesKey, type Component } from '@mariozechner/pi-tui';
+import { matchesKey, type Component } from '@mariozechner/pi-tui';
+import { filterByWeightedFields } from '../../../domain/fuzzy-search.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { t } from '../../../i18n/index.js';
 import { fitWidth, palette, renderPanel, sanitizeInlineText } from '../theme.js';
@@ -83,12 +84,13 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     } else if (this.customFilter) {
       this.filtered = this.customFilter(this.items, q);
     } else {
-      this.filtered = fuzzyFilter(
-        [...this.items],
-        q,
-        (item) =>
-          `${item.group} ${item.label} ${item.description ?? ''} ${item.badge ?? ''} ${item.searchText ?? ''}`,
-      );
+      this.filtered = filterByWeightedFields(this.items, q, (item) => [
+        { text: item.label, weight: 1.0, allowBoundaryAcronym: true },
+        { text: item.group, weight: 0.72, allowBoundaryAcronym: false },
+        { text: item.badge ?? '', weight: 0.65, allowBoundaryAcronym: false },
+        { text: item.description ?? '', weight: 0.55, allowBoundaryAcronym: false },
+        { text: item.searchText ?? '', weight: 0.5, allowBoundaryAcronym: false },
+      ]);
     }
     if (this.selectedIndex >= this.filtered.length) {
       this.selectedIndex = Math.max(0, this.filtered.length - 1);
@@ -177,7 +179,9 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     }
     if (matchesKey(data, 'backspace')) {
       if (this.query.length > 0) {
-        this.query = this.query.slice(0, -1);
+        const chars = [...this.query];
+        chars.pop();
+        this.query = chars.join('');
         this.selectedIndex = 0;
         this.multiSelectNotice = undefined;
         this.refilter();

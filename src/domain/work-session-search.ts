@@ -1,3 +1,4 @@
+import { scoreTextToken, type ScoredTextMatch } from './fuzzy-search.js';
 import type { WorkSession } from './types.js';
 
 export interface WorkSessionSearchCandidate {
@@ -39,25 +40,93 @@ function compactNormalized(text: string): string {
   return text.toLowerCase().replace(/[-\s_]+/gu, '');
 }
 
-function scoreSubsequence(haystack: string, needle: string): number {
-  if (!needle) return 0;
-  if (needle.length > haystack.length) return -1;
-  let qi = 0;
-  let consecutive = 0;
-  let score = 0;
-  for (let hi = 0; hi < haystack.length && qi < needle.length; hi += 1) {
-    if (haystack[hi] === needle[qi]) {
-      qi += 1;
-      consecutive += 1;
-      score += consecutive * 6;
-      if (hi === 0 || /[\s\-_./:()[\]（）]/u.test(haystack[hi - 1]!)) {
-        score += 8;
-      }
+function mapTitleMatchScore(match: ScoredTextMatch, openBonus: number): number {
+  switch (match.tier) {
+    case 'exact':
+      return 7800 + openBonus;
+    case 'leading_word':
+      return 7300 - Math.max(0, 9200 - match.score) + openBonus;
+    case 'prefix':
+      return 7000 - Math.max(0, 8600 - match.score) + openBonus;
+    case 'exact_word':
+      return 6600 - Math.max(0, 8200 - match.score) + openBonus;
+    case 'word_prefix':
+      return 6300 - Math.max(0, 7400 - match.score) + openBonus;
+    case 'substring':
+      return 6000 - Math.max(0, 6200 - match.score) + openBonus;
+    case 'compact_substring':
+      return 5500 + Math.min(300, Math.max(0, match.score - 5500)) + openBonus;
+    case 'boundary_acronym':
+      return 2000 + Math.round((Math.max(0, match.score - 3200) / 1200) * 500) + openBonus;
+  }
+}
+
+function scoreWorkSessionMultiToken(
+  candidate: WorkSessionSearchCandidate,
+  tokens: readonly string[],
+  codeLower: string,
+  codeCompact: string,
+  openBonus: number,
+): { readonly score: number; readonly exact: boolean } | null {
+  let allInPrimary = true;
+  let usedAcronym = false;
+  let scoreSum = 0;
+
+  for (const tok of tokens) {
+    const tokCompact = compactNormalized(tok);
+
+    let codeScore = -1;
+    if (codeLower === tok || (tokCompact && codeCompact === tokCompact)) {
+      codeScore = 9500;
+    } else if (codeLower.startsWith(tok) || (tokCompact && codeCompact.startsWith(tokCompact))) {
+      codeScore = 8200;
+    } else if (codeLower.includes(tok)) {
+      codeScore = 6500;
+    }
+
+    const titleMatch = scoreTextToken(candidate.title, tok, { allowBoundaryAcronym: true });
+    const titleScore = titleMatch ? titleMatch.score : -1;
+    const primaryBest = Math.max(codeScore, titleScore);
+    const primaryIsAcronymOnly = codeScore < 0 && titleMatch?.tier === 'boundary_acronym';
+
+    const goalMatch = candidate.goal
+      ? scoreTextToken(candidate.goal, tok, { allowBoundaryAcronym: false })
+      : null;
+    const statusMatch = candidate.status
+      ? scoreTextToken(candidate.status, tok, { allowBoundaryAcronym: false })
+      : null;
+    const styleMatch = candidate.style
+      ? scoreTextToken(candidate.style, tok, { allowBoundaryAcronym: false })
+      : null;
+
+    const secondaryBest = Math.max(
+      goalMatch ? goalMatch.score * 0.72 : -1,
+      statusMatch ? statusMatch.score * 0.55 : -1,
+      styleMatch ? styleMatch.score * 0.55 : -1,
+    );
+
+    if (primaryBest >= 0 && !primaryIsAcronymOnly) {
+      scoreSum += primaryBest;
+    } else if (secondaryBest >= 0) {
+      allInPrimary = false;
+      scoreSum += secondaryBest;
+    } else if (primaryBest >= 0) {
+      usedAcronym = true;
+      scoreSum += primaryBest;
     } else {
-      consecutive = 0;
+      return null;
     }
   }
-  return qi === needle.length ? score : -1;
+
+  const avg = scoreSum / tokens.length;
+  const avgNorm = Math.min(600, Math.round((avg / 10000) * 600));
+  if (allInPrimary && !usedAcronym) {
+    return { score: 5200 + avgNorm + openBonus, exact: false };
+  }
+  if (!usedAcronym) {
+    return { score: 4400 + avgNorm + openBonus, exact: false };
+  }
+  return { score: 3600 + avgNorm + openBonus, exact: false };
 }
 
 /**
@@ -130,8 +199,6 @@ export function scoreWorkSessionCandidate(
   const codeLower = candidate.code.toLowerCase();
   const codeCompact = compactNormalized(codeLower);
   const idLower = candidate.id?.toLowerCase() ?? '';
-  const titleLower = candidate.title.toLowerCase();
-  const goalLower = candidate.goal?.toLowerCase() ?? '';
   const statusLower = candidate.status?.toLowerCase() ?? '';
   const styleLower = candidate.style?.toLowerCase() ?? '';
 
@@ -153,62 +220,35 @@ export function scoreWorkSessionCandidate(
     return { score: 8000 - lengthPenalty + openBonus, exact: false };
   }
 
-  // 4. Title exact / prefix / substring
-  if (titleLower === q) {
-    return { score: 7500 + openBonus, exact: false };
-  }
-  if (titleLower.startsWith(q)) {
-    return { score: 7000 - Math.min(200, titleLower.length - q.length) + openBonus, exact: false };
-  }
-  const titleIdx = titleLower.indexOf(q);
-  if (titleIdx >= 0) {
-    return { score: 6000 - Math.min(400, titleIdx * 3) + openBonus, exact: false };
+  // 4. Title exact / word / prefix / substring / compact-substring match
+  const titleMatch = scoreTextToken(candidate.title, query, { allowBoundaryAcronym: true });
+  if (titleMatch && titleMatch.tier !== 'boundary_acronym') {
+    return { score: mapTitleMatchScore(titleMatch, openBonus), exact: false };
   }
 
-  // 5. Multi-token match
+  // 5. Multi-token match across discrete fields (no cross-field char stitching; no acronym on goal/status/style)
   const tokens = q.split(/\s+/u).filter(Boolean);
   if (tokens.length > 1) {
-    const primaryText = `${codeLower} ${codeCompact} ${titleLower}`;
-    const fullText = `${primaryText} ${goalLower} ${statusLower} ${styleLower}`;
-    const allInPrimary = tokens.every((tok) => {
-      const tokCompact = compactNormalized(tok);
-      return (
-        primaryText.includes(tok) ||
-        (tokCompact.length > 0 && codeCompact === tokCompact) ||
-        scoreSubsequence(primaryText, tok) >= 0
-      );
-    });
-    if (allInPrimary) {
-      const exactTokenHits = tokens.filter((tok) => primaryText.includes(tok)).length;
-      return { score: 5000 + exactTokenHits * 80 + openBonus, exact: false };
-    }
-    const allInFull = tokens.every((tok) => {
-      const tokCompact = compactNormalized(tok);
-      return (
-        fullText.includes(tok) ||
-        (tokCompact.length > 0 && codeCompact === tokCompact) ||
-        scoreSubsequence(fullText, tok) >= 0
-      );
-    });
-    if (allInFull) {
-      const exactTokenHits = tokens.filter((tok) => fullText.includes(tok)).length;
-      return { score: 4000 + exactTokenHits * 60 + openBonus, exact: false };
+    const multi = scoreWorkSessionMultiToken(candidate, tokens, codeLower, codeCompact, openBonus);
+    if (multi) {
+      return multi;
     }
   }
 
-  // 6. Goal substring match
-  const goalIdx = goalLower.indexOf(q);
-  if (goalIdx >= 0) {
-    return { score: 3500 - Math.min(400, goalIdx) + openBonus, exact: false };
+  // 6. Goal substring / compact-substring match (never scattered subsequence)
+  if (candidate.goal) {
+    const goalMatch = scoreTextToken(candidate.goal, query, { allowBoundaryAcronym: false });
+    if (goalMatch) {
+      return {
+        score: 3000 + Math.round((goalMatch.score / 10000) * 500) + openBonus,
+        exact: false,
+      };
+    }
   }
 
-  // 7. Subsequence fuzzy match on code + title
-  if (qCompact) {
-    const codeTitleCompact = compactNormalized(`${codeLower}${titleLower}`);
-    const subseq = scoreSubsequence(codeTitleCompact, qCompact);
-    if (subseq >= 0) {
-      return { score: 2000 + Math.min(500, subseq) + openBonus, exact: false };
-    }
+  // 7. Boundary-anchored acronym/chunk match on title only (e.g. `oa2` -> `OAuth2`; never merges code + title)
+  if (titleMatch && titleMatch.tier === 'boundary_acronym') {
+    return { score: mapTitleMatchScore(titleMatch, openBonus), exact: false };
   }
 
   // 8. Status or style match

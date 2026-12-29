@@ -21,6 +21,10 @@ import {
   type RoleId,
 } from '../../domain/roles.js';
 import {
+  filterByWeightedFields,
+  scoreWeightedFields,
+} from '../../domain/fuzzy-search.js';
+import {
   searchWorkSessionCandidates,
   type WorkSessionSearchCandidate,
 } from '../../domain/work-session-search.js';
@@ -815,41 +819,22 @@ export function filterNonSkillAcpCommands(
   });
 }
 
-function scoreSubsequence(text: string, query: string): number {
-  let qi = 0;
-  let consecutive = 0;
-  let score = 0;
-  for (let ti = 0; ti < text.length && qi < query.length; ti += 1) {
-    if (text[ti] === query[qi]) {
-      qi += 1;
-      consecutive += 1;
-      score += consecutive * 4;
-    } else {
-      consecutive = 0;
-    }
-  }
-  return qi === query.length ? score : -1;
-}
-
 function scoreSlashEntry(
   name: string,
   description: string,
   query: string,
   priorityBoost = 0,
 ): number {
-  if (!query) return 100 + priorityBoost;
-  const q = query.toLowerCase();
-  const n = name.toLowerCase();
-  const d = description.toLowerCase();
-
-  if (n === q) return 1000 + priorityBoost;
-  if (n.startsWith(q)) return 800 - (n.length - q.length) + priorityBoost;
-  const idx = n.indexOf(q);
-  if (idx >= 0) return 600 - idx * 2 + priorityBoost;
-  const subseq = scoreSubsequence(n, q);
-  if (subseq >= 0) return 400 + Math.min(150, subseq) + priorityBoost;
-  if (d.includes(q)) return 200 + priorityBoost;
-  return -1;
+  const trimmed = query.trim();
+  if (!trimmed) return 100 + priorityBoost;
+  const score = scoreWeightedFields(
+    [
+      { text: name, weight: 1.0, allowBoundaryAcronym: true },
+      { text: description, weight: 0.55, allowBoundaryAcronym: false },
+    ],
+    trimmed,
+  );
+  return score === null ? -1 : score + priorityBoost;
 }
 
 /**
@@ -1113,7 +1098,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     if (!query) return [...entries];
     const scored: Array<{ item: OrcAutocompleteItem; score: number; order: number }> = [];
     entries.forEach((item, idx) => {
-      const boost = item.kind === 'skill' && item.description?.startsWith('[Skill:project]') ? 5 : 0;
+      const boost = item.kind === 'skill' && item.description?.startsWith('[Skill:project]') ? 50 : 0;
       const score = scoreSlashEntry(item.value, item.description ?? '', query, boost);
       if (score >= 0) {
         scored.push({ item, score, order: idx });
@@ -1129,37 +1114,62 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     sources: DynamicCompletionSources,
   ): AutocompleteItem[] | null {
     const lower = argPrefix.toLowerCase();
-    const filterItems = (items: AutocompleteItem[]): AutocompleteItem[] | null => {
-      const matched = lower
-        ? items.filter(
-            (i) =>
-              i.value.toLowerCase().includes(lower) ||
-              i.label.toLowerCase().includes(lower),
-          )
+    const filterItems = <T extends AutocompleteItem>(
+      items: readonly T[],
+      options?: {
+        readonly searchDescription?: boolean;
+        readonly query?: string;
+        readonly singleToken?: boolean;
+      },
+    ): T[] | null => {
+      const rawQuery = options?.query ?? argPrefix;
+      const q = rawQuery.trim();
+      if (!q) return items.length > 0 ? [...items] : null;
+      const hasTrailingSpace = /\s$/u.test(rawQuery);
+      if (hasTrailingSpace && options?.singleToken) {
+        return null;
+      }
+      const qTokenCount = q.split(/\s+/u).filter(Boolean).length;
+      // When the user types a trailing space after completing a candidate token, only keep
+      // multi-segment items with remaining arguments (e.g. `think ` -> `think low`,
+      // `evolve ` -> `evolve --offline`, `s1 ` -> `S-1 1`) so completed args dismiss the popup.
+      const pool = hasTrailingSpace
+        ? items.filter((item) => item.value.trim().split(/\s+/u).filter(Boolean).length > qTokenCount)
         : items;
+      if (pool.length === 0) return null;
+      const matched = filterByWeightedFields(pool, q, (item) => [
+        { text: item.value, weight: 1.0, allowBoundaryAcronym: true },
+        { text: item.label, weight: 0.98, allowBoundaryAcronym: true },
+        ...(options?.searchDescription && item.description
+          ? [{ text: item.description, weight: 0.55, allowBoundaryAcronym: false }]
+          : []),
+      ]);
       return matched.length > 0 ? matched : null;
     };
 
     if (cmdName === 'main') {
-      return filterItems([
-        { value: 'show', label: 'show', description: 'Show single-active Main configuration', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
-        { value: 'think low', label: 'think low', description: 'Fast minimal reasoning for Main (default)' },
-        { value: 'think off', label: 'think off', description: 'Disable extended reasoning in Main' },
-        { value: 'think minimal', label: 'think minimal', description: 'Minimal reasoning overhead in Main' },
-        { value: 'think medium', label: 'think medium', description: 'Balanced reasoning in Main' },
-        { value: 'think high', label: 'think high', description: 'Deep reasoning in Main' },
-        { value: 'think xhigh', label: 'think xhigh', description: 'Extra-high reasoning in Main' },
-        { value: 'think max', label: 'think max', description: 'Maximum reasoning in Main' },
-        { value: 'think inherit', label: 'think inherit', description: 'Inherit domain reasoning effort in Main' },
-        { value: 'style sage', label: 'style sage', description: t('cmd.arg.switchSage') },
-        { value: 'style orchestrator', label: 'style orchestrator', description: t('cmd.arg.switchOrchestrator') },
-        { value: 'agent inherit', label: 'agent inherit', description: 'Use domain default agent for Main' },
-        ...(sources.agentPresets ?? []).map((p) => ({
-          value: `agent ${p.id}`,
-          label: `agent ${p.id}`,
-          description: `Dedicated Main preset: ${p.summary}`,
-        })),
-      ]);
+      return filterItems(
+        [
+          { value: 'show', label: 'show', description: 'Show single-active Main configuration', autoSubmitOnConfirm: true } as OrcAutocompleteItem,
+          { value: 'think low', label: 'think low', description: 'Fast minimal reasoning for Main (default)' },
+          { value: 'think off', label: 'think off', description: 'Disable extended reasoning in Main' },
+          { value: 'think minimal', label: 'think minimal', description: 'Minimal reasoning overhead in Main' },
+          { value: 'think medium', label: 'think medium', description: 'Balanced reasoning in Main' },
+          { value: 'think high', label: 'think high', description: 'Deep reasoning in Main' },
+          { value: 'think xhigh', label: 'think xhigh', description: 'Extra-high reasoning in Main' },
+          { value: 'think max', label: 'think max', description: 'Maximum reasoning in Main' },
+          { value: 'think inherit', label: 'think inherit', description: 'Inherit domain reasoning effort in Main' },
+          { value: 'style sage', label: 'style sage', description: t('cmd.arg.switchSage') },
+          { value: 'style orchestrator', label: 'style orchestrator', description: t('cmd.arg.switchOrchestrator') },
+          { value: 'agent inherit', label: 'agent inherit', description: 'Use domain default agent for Main' },
+          ...(sources.agentPresets ?? []).map((p) => ({
+            value: `agent ${p.id}`,
+            label: `agent ${p.id}`,
+            description: `Dedicated Main preset: ${p.summary}`,
+          })),
+        ],
+        { searchDescription: true },
+      );
     }
     if (cmdName === 'board') {
       return filterItems([
@@ -1253,25 +1263,28 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       ]);
     }
     if (cmdName === 'decision') {
-      return filterItems([
-        { value: 'show', label: 'show', description: 'Show Decision engine config, effective model & stats' },
-        { value: 'on', label: 'on', description: 'Enable Decision LLM/agent engine' },
-        { value: 'off', label: 'off', description: 'Disable Decision LLM calls (fast-path & heuristic only)' },
-        { value: 'agent inherit', label: 'agent inherit', description: 'Inherit domain/session default agent for decisions' },
-        { value: 'agent auto', label: 'agent auto', description: 'Auto-select active fast LLM provider or inherit default agent' },
-        { value: 'think low', label: 'think low', description: 'Set Decision reasoning effort (off|minimal|low|medium|high|xhigh|max)' },
-        { value: 'confidence medium', label: 'confidence medium', description: 'Set minimum confidence threshold (low|medium|high)' },
-        { value: 'scenario main_route', label: 'scenario main_route', description: 'Toggle Main pre-turn routing (on|off)' },
-        { value: 'scenario main_offload', label: 'scenario main_offload', description: 'Toggle Main offload classification (on|off)' },
-        { value: 'scenario handoff_distill', label: 'scenario handoff_distill', description: 'Toggle Handoff summary distillation (on|off)' },
-        { value: 'scenario task_health', label: 'scenario task_health', description: 'Toggle Task health observer (on|off)' },
-        { value: 'scenario danger_guard', label: 'scenario danger_guard', description: 'Toggle DangerGuard grey-zone audit (on|off)' },
-        { value: 'scenario session_title', label: 'scenario session_title', description: 'Toggle async WorkSession intent title generation (on|off)' },
-        { value: 'stats', label: 'stats', description: 'Show Decision audit & accuracy statistics' },
-        { value: 'history', label: 'history', description: 'Show recent Decision audit logs' },
-        { value: 'test main_route ', label: 'test main_route <input>', description: 'Dry-run Main routing decision' },
-        { value: 'test session_title ', label: 'test session_title <input>', description: 'Dry-run WorkSession title generation' },
-      ]);
+      return filterItems(
+        [
+          { value: 'show', label: 'show', description: 'Show Decision engine config, effective model & stats' },
+          { value: 'on', label: 'on', description: 'Enable Decision LLM/agent engine' },
+          { value: 'off', label: 'off', description: 'Disable Decision LLM calls (fast-path & heuristic only)' },
+          { value: 'agent inherit', label: 'agent inherit', description: 'Inherit domain/session default agent for decisions' },
+          { value: 'agent auto', label: 'agent auto', description: 'Auto-select active fast LLM provider or inherit default agent' },
+          { value: 'think low', label: 'think low', description: 'Set Decision reasoning effort (off|minimal|low|medium|high|xhigh|max)' },
+          { value: 'confidence medium', label: 'confidence medium', description: 'Set minimum confidence threshold (low|medium|high)' },
+          { value: 'scenario main_route', label: 'scenario main_route', description: 'Toggle Main pre-turn routing (on|off)' },
+          { value: 'scenario main_offload', label: 'scenario main_offload', description: 'Toggle Main offload classification (on|off)' },
+          { value: 'scenario handoff_distill', label: 'scenario handoff_distill', description: 'Toggle Handoff summary distillation (on|off)' },
+          { value: 'scenario task_health', label: 'scenario task_health', description: 'Toggle Task health observer (on|off)' },
+          { value: 'scenario danger_guard', label: 'scenario danger_guard', description: 'Toggle DangerGuard grey-zone audit (on|off)' },
+          { value: 'scenario session_title', label: 'scenario session_title', description: 'Toggle async WorkSession intent title generation (on|off)' },
+          { value: 'stats', label: 'stats', description: 'Show Decision audit & accuracy statistics' },
+          { value: 'history', label: 'history', description: 'Show recent Decision audit logs' },
+          { value: 'test main_route ', label: 'test main_route <input>', description: 'Dry-run Main routing decision' },
+          { value: 'test session_title ', label: 'test session_title <input>', description: 'Dry-run WorkSession title generation' },
+        ],
+        { searchDescription: true },
+      );
     }
     if (cmdName === 'context') {
       return filterItems([
@@ -1281,17 +1294,20 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       ]);
     }
     if (cmdName === 'provider') {
-      return filterItems([
-        { value: 'list', label: 'list', description: 'List configured providers & active selection' },
-        { value: 'catalog', label: 'catalog', description: 'Browse & add 3rd-party providers from models.dev' },
-        { value: 'senv', label: 'senv', description: 'Import provider(s) from senv ai provider' },
-        { value: 'refresh', label: 'refresh', description: 'Refresh local models.dev catalog cache' },
-        ...sources.providerIds.map((id) => ({
-          value: `use ${id}`,
-          label: `use ${id}`,
-          description: `Set '${id}' as active provider`,
-        })),
-      ]);
+      return filterItems(
+        [
+          { value: 'list', label: 'list', description: 'List configured providers & active selection' },
+          { value: 'catalog', label: 'catalog', description: 'Browse & add 3rd-party providers from models.dev' },
+          { value: 'senv', label: 'senv', description: 'Import provider(s) from senv ai provider' },
+          { value: 'refresh', label: 'refresh', description: 'Refresh local models.dev catalog cache' },
+          ...sources.providerIds.map((id) => ({
+            value: `use ${id}`,
+            label: `use ${id}`,
+            description: `Set '${id}' as active provider`,
+          })),
+        ],
+        { searchDescription: true },
+      );
     }
     if (cmdName === 'model') {
       return filterItems([
@@ -1301,71 +1317,84 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
     if (cmdName === 'preset') {
       const presets = sources.agentPresets ?? [];
-      return filterItems([
-        ...presets.map((p) => ({
-          value: `use ${p.id}`,
-          label: `use ${p.id}`,
-          description: `${p.active ? '★ ' : ''}${p.summary}`,
-        })),
-        { value: 'list', label: 'list', description: 'List saved agent+model+effort presets' },
-        { value: 'save ', label: 'save <name>', description: 'Save current agent+model+effort as a preset' },
-        { value: 'add ', label: 'add <name> <spec> --effort <level>', description: 'Add or update a preset explicitly' },
-        { value: 'next', label: 'next', description: 'Cycle to next preset (same as Shift+Tab)' },
-        ...presets.map((p) => ({
-          value: `remove ${p.id}`,
-          label: `remove ${p.id}`,
-          description: `Delete preset '${p.id}'`,
-        })),
-        ...presets.map((p) => ({
-          value: `move ${p.id} `,
-          label: `move ${p.id} <pos>`,
-          description: `Reorder preset '${p.id}' in Shift+Tab cycle`,
-        })),
-      ]);
+      return filterItems(
+        [
+          ...presets.map((p) => ({
+            value: `use ${p.id}`,
+            label: `use ${p.id}`,
+            description: `${p.active ? '★ ' : ''}${p.summary}`,
+          })),
+          { value: 'list', label: 'list', description: 'List saved agent+model+effort presets' },
+          { value: 'save ', label: 'save <name>', description: 'Save current agent+model+effort as a preset' },
+          { value: 'add ', label: 'add <name> <spec> --effort <level>', description: 'Add or update a preset explicitly' },
+          { value: 'next', label: 'next', description: 'Cycle to next preset (same as Shift+Tab)' },
+          ...presets.map((p) => ({
+            value: `remove ${p.id}`,
+            label: `remove ${p.id}`,
+            description: `Delete preset '${p.id}'`,
+          })),
+          ...presets.map((p) => ({
+            value: `move ${p.id} `,
+            label: `move ${p.id} <pos>`,
+            description: `Reorder preset '${p.id}' in Shift+Tab cycle`,
+          })),
+        ],
+        { searchDescription: true },
+      );
     }
     if (cmdName === 'role') {
       const presets = sources.agentPresets ?? [];
       const setRoleMatch = /^set\s+([a-z]+)\s+(.*)$/iu.exec(argPrefix);
       if (setRoleMatch?.[1]) {
         const targetRole = setRoleMatch[1].toLowerCase();
-        return filterItems([
-          ...presets.map((p) => ({
-            value: `set ${targetRole} ${p.id}`,
-            label: `set ${targetRole} ${p.id}`,
-            description: `Preset: ${p.summary}`,
-          })),
-          {
-            value: `set ${targetRole} inherit`,
-            label: `set ${targetRole} inherit`,
-            description: `Reset @${targetRole} to inherited default`,
-          },
-        ]);
+        const bindingQuery = setRoleMatch[2] ?? '';
+        return filterItems(
+          [
+            ...presets.map((p) => ({
+              value: `set ${targetRole} ${p.id}`,
+              label: `set ${targetRole} ${p.id}`,
+              description: `Preset: ${p.summary}`,
+            })),
+            {
+              value: `set ${targetRole} inherit`,
+              label: `set ${targetRole} inherit`,
+              description: `Reset @${targetRole} to inherited default`,
+            },
+          ],
+          { searchDescription: true, query: bindingQuery, singleToken: true },
+        );
       }
-      return filterItems([
-        { value: 'list', label: 'list', description: 'List all 7 specialist roles & harness+model bindings' },
-        { value: 'council', label: 'council', description: 'Manage Council master, seats & presets' },
-        ...ROLE_IDS.filter((r) => r !== 'council').map((r) => ({
-          value: `set ${r}`,
-          label: `set ${r}`,
-          description: `Bind ${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh}) to preset or harness:id@model`,
-        })),
-        { value: 'reset all', label: 'reset all', description: 'Reset all role bindings to inherited defaults' },
-      ]);
+      return filterItems(
+        [
+          { value: 'list', label: 'list', description: 'List all 7 specialist roles & harness+model bindings' },
+          { value: 'council', label: 'council', description: 'Manage Council master, seats & presets' },
+          ...ROLE_IDS.filter((r) => r !== 'council').map((r) => ({
+            value: `set ${r}`,
+            label: `set ${r}`,
+            description: `Bind ${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh}) to preset or harness:id@model`,
+          })),
+          { value: 'reset all', label: 'reset all', description: 'Reset all role bindings to inherited defaults' },
+        ],
+        { searchDescription: true },
+      );
     }
     if (cmdName === 'agent') {
       const presets = sources.agentPresets ?? [];
-      return filterItems([
-        ...presets.map((p) => ({
-          value: p.id,
-          label: p.id,
-          description: `${p.active ? '★ ' : ''}Preset: ${p.summary}`,
-        })),
-        { value: 'native', label: 'native', description: 'Switch to built-in native harness' },
-        { value: 'pi', label: 'pi', description: 'Switch to pi-agent-core harness' },
-        { value: 'list', label: 'list', description: 'Show configured harnesses, providers & ACP agents' },
-        { value: 'discover', label: 'discover', description: 'Scan and sync locally installed ACP coding agents' },
-        { value: 'probe', label: 'probe', description: 'Probe harness connectivity & health' },
-      ]);
+      return filterItems(
+        [
+          ...presets.map((p) => ({
+            value: p.id,
+            label: p.id,
+            description: `${p.active ? '★ ' : ''}Preset: ${p.summary}`,
+          })),
+          { value: 'native', label: 'native', description: 'Switch to built-in native harness' },
+          { value: 'pi', label: 'pi', description: 'Switch to pi-agent-core harness' },
+          { value: 'list', label: 'list', description: 'Show configured harnesses, providers & ACP agents' },
+          { value: 'discover', label: 'discover', description: 'Scan and sync locally installed ACP coding agents' },
+          { value: 'probe', label: 'probe', description: 'Probe harness connectivity & health' },
+        ],
+        { searchDescription: true },
+      );
     }
     if (cmdName === 'prompt') {
       return filterItems(
@@ -1374,6 +1403,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           label: t.name,
           description: `[${t.scope}] ${t.description}`,
         })),
+        { searchDescription: true },
       );
     }
     if (cmdName === 'domain') {
@@ -1504,11 +1534,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         return null;
       }
 
-      const matchedSubs = subCommands.filter(
-        (i) =>
-          i.label.toLowerCase().includes(trimmedLower) ||
-          i.value.toLowerCase().includes(trimmedLower),
-      );
+      const matchedSubs = filterItems(subCommands, { query: trimmedLower }) ?? [];
       if (
         trimmedLower === 'use' ||
         trimmedLower === 'run' ||
@@ -1702,13 +1728,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           });
         }
       }
-      const tokens = lower.split(/\s+/u).filter(Boolean);
-      if (tokens.length === 0) return items;
-      const matched = items.filter((item) => {
-        const haystack = `${item.value} ${item.label} ${item.description ?? ''}`.toLowerCase();
-        return tokens.every((tok) => haystack.includes(tok));
-      });
-      return matched.length > 0 ? matched : null;
+      return filterItems(items, { searchDescription: true });
     }
     if (cmdName === 'digest') {
       const entries: readonly WorkSessionCompletionMeta[] =
@@ -1883,10 +1903,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           description: `[Role] ${BUILT_IN_ROLE_SPECS[r].titleZh}`,
         }));
         const all = [...presetItems, ...roleItems];
-        const matched = all.filter(
-          (i) => !tokenQuery || i.label.toLowerCase().includes(tokenQuery),
-        );
-        return matched.length > 0 ? matched : null;
+        return filterItems(all, { searchDescription: true, query: tokenQuery, singleToken: true });
       }
 
       if (prevTokens[0]?.toLowerCase() === 'prefs') {
@@ -1930,18 +1947,21 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return matched.length > 0 ? matched : null;
     }
     if (cmdName === 'assign') {
-      return filterItems([
-        ...sources.taskKeys.map((k) => ({
-          value: k,
-          label: k,
-          description: `Session task ${k}`,
-        })),
-        ...SPECIALIST_ROLE_IDS.map((r) => ({
-          value: `role:${r}`,
-          label: `role:${r}`,
-          description: `Bind task to ${BUILT_IN_ROLE_SPECS[r].name} role`,
-        })),
-      ]);
+      return filterItems(
+        [
+          ...sources.taskKeys.map((k) => ({
+            value: k,
+            label: k,
+            description: `Session task ${k}`,
+          })),
+          ...SPECIALIST_ROLE_IDS.map((r) => ({
+            value: `role:${r}`,
+            label: `role:${r}`,
+            description: `Bind task to ${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh}) role`,
+          })),
+        ],
+        { searchDescription: true },
+      );
     }
     if (cmdName === 'doctor') {
       return filterItems([

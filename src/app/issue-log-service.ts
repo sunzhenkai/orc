@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveOrcHome } from '../adapters/secrets/secret-store.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { scoreWeightedFields } from '../domain/fuzzy-search.js';
 import { formatBinding, type AgentBinding, type DecisionLogRecord, type Domain, type RunEventRecord, type StoredMessage, type WorkSession } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
@@ -772,13 +773,18 @@ export class IssueLogService {
       entries = entries.filter((e) => e.domainSlug === options.domainSlug);
     }
     if (options?.query?.trim()) {
-      const q = options.query.trim().toLowerCase();
+      const q = options.query.trim();
       entries = entries.filter(
         (e) =>
-          e.id.toLowerCase().includes(q) ||
-          e.title.toLowerCase().includes(q) ||
-          e.description.toLowerCase().includes(q) ||
-          e.tags.some((t) => t.toLowerCase().includes(q)),
+          scoreWeightedFields(
+            [
+              { text: e.id, weight: 1.0, allowBoundaryAcronym: false },
+              { text: e.title, weight: 1.0, allowBoundaryAcronym: false },
+              { text: e.description, weight: 0.7, allowBoundaryAcronym: false },
+              ...e.tags.map((tag) => ({ text: tag, weight: 0.85, allowBoundaryAcronym: false })),
+            ],
+            q,
+          ) !== null,
       );
     }
     entries.reverse();

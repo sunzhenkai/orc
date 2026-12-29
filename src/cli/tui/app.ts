@@ -1937,7 +1937,7 @@ export class OrcTuiController {
         const activePreset = this.resolveActivePreset();
         return this.app.agents.listAgentPresets().map((p) => ({
           id: p.id,
-          summary: formatAgentPresetSpec(p),
+          summary: p.label ? `${p.label} · ${formatAgentPresetSpec(p)}` : formatAgentPresetSpec(p),
           ...(activePreset?.id === p.id ? { active: true } : {}),
         }));
       })(),
@@ -9192,7 +9192,7 @@ export class OrcTuiController {
     const providers = this.app.agents.listProviders().filter((p) => p.enabled);
     for (const p of providers) {
       const models = p.models.length > 0 ? p.models : [p.defaultModel];
-      for (const model of models.slice(0, 12)) {
+      for (const model of models) {
         for (const kind of ['native', 'pi'] as const) {
           const binding: AgentBinding = { harnessKind: kind, providerId: p.id, model };
           items.push({
