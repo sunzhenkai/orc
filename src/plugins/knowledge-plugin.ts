@@ -28,11 +28,18 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
     name: 'Knowledge Base Abstraction Layer',
     description:
       'Search, read, and write configured knowledge bases (LLMWiki, local Markdown, or custom adapters) with secret redaction & domain isolation',
-    modes: ['main', 'work_session'],
+    modes: ['main', 'work_session', 'task_worker'],
 
     buildSystemPrompt(ctx: AgentPluginContext): string | undefined {
       const sources = app.knowledge.listSources({ domainSlug: ctx.domainSlug });
       if (sources.length === 0) return undefined;
+
+      if (ctx.mode === 'task_worker') {
+        return [
+          `## Knowledge Base Tools (Domain \`${ctx.domainSlug}\`, Read-Only)`,
+          '- Read-only `kb_list_sources`, `kb_search`, and `kb_read` are available when you need full content of referenced documents; writing is disabled for task workers.',
+        ].join('\n');
+      }
 
       const summaryLines = sources.map((s) => {
         const space = resolveEffectiveKnowledgeSpace(s, ctx.domainSlug);
@@ -360,6 +367,12 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
           }
         },
       };
+
+      if (ctx.mode === 'task_worker') {
+        const available = app.knowledge.listSources({ domainSlug: ctx.domainSlug });
+        if (available.length === 0) return [];
+        return [listSourcesTool, searchTool, readTool];
+      }
 
       return [listSourcesTool, searchTool, readTool, writeTool];
     },

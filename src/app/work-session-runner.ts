@@ -28,6 +28,7 @@ import {
   canTransitionWorkSession,
   detectEmptyOrInterruptedTurn,
   extractSuggestedSessionTitle,
+  formatKnowledgeRetrievalTransitionNote,
   inferTurnDangerGrantsFromUserConfirmation,
   isAbortError,
   mergeLiveHarnessUsage,
@@ -57,6 +58,7 @@ import type { CheckpointService, SessionResumeSnapshot } from './checkpoint-serv
 import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
+import type { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import type { RoleService } from './role-service.js';
 import type { SessionHandoffService } from './session-handoff-service.js';
 import type { SessionTaskService, TaskRunCallbacks } from './session-task-service.js';
@@ -175,6 +177,7 @@ export interface WorkSessionRunnerOptions {
   readonly issueLog?: IssueLogService;
   readonly roles?: RoleService;
   readonly turnDangerGrants?: TurnDangerGrantStore;
+  readonly knowledgeRetrieval?: KnowledgeRetrievalService;
 }
 
 export interface ExplicitConfirmationMeta {
@@ -531,10 +534,11 @@ export class WorkSessionRunner {
   private readonly roles: RoleService | undefined;
   private readonly turnDangerGrants: TurnDangerGrantStore;
   private readonly pendingAutoWrapSessionIds = new Set<string>();
+  private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
-    _domains: DomainService,
+    private readonly domains: DomainService,
     private readonly agents: AgentService,
     private readonly bridge: AgentExecutionPort,
     private readonly chat: ChatService,
@@ -555,6 +559,7 @@ export class WorkSessionRunner {
     this.issueLog = options.issueLog;
     this.roles = options.roles;
     this.turnDangerGrants = options.turnDangerGrants ?? new TurnDangerGrantStore();
+    this.knowledgeRetrieval = options.knowledgeRetrieval;
     this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
       if (this.closed || ev.kind !== 'title_updated') return;
       const run = this.activeRuns.get(ev.session.id);
@@ -1197,6 +1202,7 @@ export class WorkSessionRunner {
   ): Promise<WorkSessionFinishedEvent> {
     let currentSession = initialSession;
     let currentOptions = initialOptions;
+    let turnStartedAt = run.view.startedAt;
     let lastOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
     let lastReplyText = '';
     let lastError: string | undefined;
@@ -1218,6 +1224,51 @@ export class WorkSessionRunner {
           })
           .catch(() => undefined);
         if (wtRes?.session) currentSession = wtRes.session;
+      }
+
+      // Turn 1 preflight knowledge & prior experience retrieval (once per session, non-blocking on KB failures)
+      if (
+        this.knowledgeRetrieval &&
+        !currentSession.knowledgeRetrieval &&
+        !run.controller.signal.aborted
+      ) {
+        const hasPriorAssistantReply = this.store
+          .listMessages(currentSession.transcriptSessionId)
+          .some((m) => m.role === 'assistant' && m.content.trim().length > 0);
+        if (!hasPriorAssistantReply) {
+          const domainSlug =
+            this.store.getDomainById(currentSession.domainId)?.slug ??
+            this.domains.getActive().slug;
+          const snapshot = await this.knowledgeRetrieval
+            .retrieveForWorkSession(currentSession, {
+              ...(domainSlug ? { domainSlug } : {}),
+              cwd: currentSession.cwd,
+              input: currentOptions.input,
+              signal: run.controller.signal,
+            })
+            .catch(() => undefined);
+          const refreshedAfterRetrieval = this.store.getWorkSessionById(currentSession.id);
+          if (refreshedAfterRetrieval) currentSession = refreshedAfterRetrieval;
+          if (
+            snapshot &&
+            (snapshot.wrapupHits.length > 0 ||
+              snapshot.kbHits.length > 0 ||
+              snapshot.warnings.length > 0)
+          ) {
+            const notes = run.view.stream.transitionNotes ?? [];
+            notes.push({
+              afterToolCount: run.view.stream.tools.length,
+              message: formatKnowledgeRetrievalTransitionNote(snapshot),
+            });
+            run.view.stream.transitionNotes = notes;
+            this.emit({
+              kind: 'updated',
+              workSessionId: run.workSessionId,
+              sessionCode: run.view.sessionCode,
+              view: this.snapshotView(run),
+            });
+          }
+        }
       }
 
       while (true) {
@@ -1476,12 +1527,65 @@ export class WorkSessionRunner {
           break;
         }
 
+        const turnDoneAt = Date.now();
+        // Finalize the completed turn's stream in-place so feed items bound to it stay intact
+        const prevStream = run.view.stream;
+        prevStream.durationMs = turnDoneAt - turnStartedAt;
+        prevStream.status = 'done';
+        prevStream.livenessNote = undefined;
+        prevStream.suspectedStuck = false;
+
         const nextItem = run.followUpQueue.shift()!;
         currentOptions = nextItem.options;
-        (run.view as { userInput: string }).userInput = nextItem.displayInput ?? nextItem.input;
-        run.view.stream.text = '';
-        run.view.stream.thinking = '';
-        delete run.view.stream.usage;
+        turnStartedAt = turnDoneAt;
+        lastDenied = undefined;
+        run.toolById.clear();
+        run.lastHealthInspectAt = 0;
+
+        const mutableView = run.view as {
+          userInput: string;
+          activatedSkills?: readonly string[];
+          attachedFiles?: readonly string[];
+          lastActivityAt: number;
+          activeToolName?: string;
+          suspectedStuck: boolean;
+          lastLiveness?: HarnessLivenessInfo;
+          healthAssessment?: TaskStuckAssessment;
+          stream: WorkSessionLiveStream;
+        };
+        mutableView.userInput = nextItem.displayInput ?? nextItem.input;
+        if (nextItem.options.activatedSkills) {
+          mutableView.activatedSkills = nextItem.options.activatedSkills;
+        } else {
+          delete mutableView.activatedSkills;
+        }
+        if (nextItem.options.attachedFiles) {
+          mutableView.attachedFiles = nextItem.options.attachedFiles;
+        } else {
+          delete mutableView.attachedFiles;
+        }
+        mutableView.lastActivityAt = turnDoneAt;
+        delete mutableView.activeToolName;
+        mutableView.suspectedStuck = false;
+        delete mutableView.lastLiveness;
+        delete mutableView.healthAssessment;
+
+        const nextAgentLabel = nextItem.options.agentLabel ?? prevStream.agentLabel;
+        mutableView.stream = {
+          agentLabel: nextAgentLabel,
+          thinking: '',
+          text: '',
+          tools: [],
+          planEntries: [],
+          warnings: [],
+          ...(prevStream.contextTokens !== undefined
+            ? { contextTokens: prevStream.contextTokens }
+            : {}),
+          ...(prevStream.contextWindow !== undefined
+            ? { contextWindow: prevStream.contextWindow }
+            : {}),
+          status: 'streaming',
+        };
         this.emit({
           kind: 'updated',
           workSessionId: run.workSessionId,
@@ -1500,17 +1604,21 @@ export class WorkSessionRunner {
       this.turnDangerGrants.clearWorkSessionGrants(run.workSessionId);
     }
 
-    const durationMs = Date.now() - run.view.startedAt;
+    const finishedAt = Date.now();
+    const durationMs = finishedAt - run.view.startedAt;
+    const turnDurationMs = finishedAt - turnStartedAt;
     const droppedFollowUps = run.followUpQueue.map((q) => q.displayInput ?? q.input);
     run.followUpQueue.length = 0;
 
-    run.view.stream.durationMs = durationMs;
+    run.view.stream.durationMs = turnDurationMs;
     run.view.stream.status =
       lastOutcome === 'completed'
         ? 'done'
         : lastOutcome === 'cancelled'
           ? 'cancelled'
           : 'error';
+    run.view.stream.livenessNote = undefined;
+    run.view.stream.suspectedStuck = false;
     if (lastError) run.view.stream.errorMessage = lastError;
     if (lastOutcome === 'failed') {
       this.issueLog?.recordRuntimeError({

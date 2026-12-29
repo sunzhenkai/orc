@@ -475,9 +475,14 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
     expect(inboxRendered).toContain(t('task.outcome.intentConfirm'));
     expect(inboxRendered).toContain('p:批准方案并执行');
 
-    // Switch focus to actions bar via Tab and press 'p' to approve draft plan directly
+    // Switch focus to actions bar via Tab; 'p' selects approve_plan without submitting until Enter
     overlay.handleInput('\t');
     overlay.handleInput('p');
+    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe(
+      'approve_plan',
+    );
+    expect(capturedInboxActions).toHaveLength(0);
+    overlay.handleInput('\r');
     expect(capturedInboxActions).toContainEqual({
       type: 'approve_plan',
       handoffId: epicHandoff.id,

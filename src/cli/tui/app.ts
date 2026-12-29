@@ -92,6 +92,7 @@ import {
   formatQuickActionsCompact,
   isPostCompletionQuickAction,
   parseQuickActionSelectionSpec,
+  resolveDefaultRecommendedSelection,
   resolveEffectiveQuickActions,
 } from '../../app/session-handoff-service.js';
 import {
@@ -151,6 +152,7 @@ import {
   DEFAULT_UI_PREFERENCES,
   EMPTY_TOKEN_USAGE_STATS,
   EMPTY_WORK_SESSION_TOKEN_USAGE_SUMMARY,
+  formatKnowledgeRetrievalTransitionNote,
   formatPostCompletionActionsCommand,
   formatPostCompletionActionsLabelZh,
   formatTokenUsageCompact,
@@ -1462,9 +1464,40 @@ export class OrcTuiController {
     return this.queuedInputs.pop();
   }
 
+  private syncQueuedFollowUpNotice(
+    sessionCode: string,
+    queuedFollowUps: readonly string[],
+  ): void {
+    if (queuedFollowUps.length === 0) {
+      this.feed.pruneNoticesByDedupKey('nav:queued-followup');
+      return;
+    }
+    const previews = queuedFollowUps.map((msg, idx) => {
+      const compact = sanitizeInlineText(msg).trim();
+      const clipped = compact.length > 96 ? `${compact.slice(0, 95)}…` : compact;
+      return queuedFollowUps.length > 1 ? `${idx + 1}. ${clipped}` : `↳ ${clipped}`;
+    });
+    const title =
+      queuedFollowUps.length === 1
+        ? `Queued follow-up for ${sessionCode}`
+        : `Queued ${queuedFollowUps.length} follow-ups for ${sessionCode}`;
+    const body = [
+      ...previews,
+      'Will run automatically once the current background turn finishes (↑ recalls to edit · Ctrl+R to switch sessions).',
+    ].join('\n');
+    this.feed.addNotice('info', title, body, {
+      dedupKey: 'nav:queued-followup',
+      transient: true,
+    });
+  }
+
   private recallLatestQueuedInput(): boolean {
     const recalled = this.popLatestVisibleQueuedInput();
     if (recalled === undefined) return false;
+    if (this.activeWorkSession && !this.attachedTask) {
+      const live = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
+      this.syncQueuedFollowUpNotice(this.activeWorkSession.code, live?.queuedFollowUps ?? []);
+    }
     const { mergedWithDraft } = this.composer.restoreRecalledQueuedMessage(recalled);
     const remaining = this.getVisibleQueuedMessages().length;
     const noticeText = mergedWithDraft
@@ -1505,7 +1538,7 @@ export class OrcTuiController {
   }
 
   private shouldHideFeedToolLogs(): boolean {
-    return !this.activeWorkSession && !this.attachedTask;
+    return !this.attachedTask;
   }
 
   private shouldCompactLongUserMessages(): boolean {
@@ -2449,9 +2482,11 @@ export class OrcTuiController {
               ? `${activeLive.sessionCode} waiting approval`
               : activeTaskSuspectedStuck
                 ? `⚠ ${activeLive.sessionCode} stuck?`
-                : activeLive.activeToolName
+                : activeLive.activeToolName && (!this.shouldHideFeedToolLogs() || this.expandDetails)
                   ? `${activeLive.sessionCode} · ${activeLive.activeToolName}`
-                  : `${activeLive.sessionCode} bg`,
+                  : activeLive.activeToolName
+                    ? `${activeLive.sessionCode} · ${formatHumanToolAction(activeLive.activeToolName)}`
+                    : `${activeLive.sessionCode} bg`,
           }
         : mainLive
           ? {
@@ -3731,6 +3766,9 @@ export class OrcTuiController {
         const liveView = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
         if (liveView) {
           this.feed.attachBackgroundLiveView(liveView, trackMode);
+          if (liveView.queuedFollowUps.length > 0) {
+            this.syncQueuedFollowUpNotice(this.activeWorkSession.code, liveView.queuedFollowUps);
+          }
         }
       } else if (!this.activeWorkSession && !this.attachedTask) {
         const mainLive = this.app.mainRunner.getLiveView(this.domain.id);
@@ -5428,6 +5466,23 @@ export class OrcTuiController {
       return;
     }
     if (ev.kind === 'started') {
+      if (
+        this.activeWorkSession?.id === ev.session.id &&
+        !this.attachedTask &&
+        !this.feed.hasAttachedLiveStream(ev.view.stream)
+      ) {
+        this.feed.pruneNoticesByDedupKey('nav:enter-session');
+        this.feed.pruneNoticesByDedupKey('nav:queued-followup');
+        this.feed.attachBackgroundLiveView(
+          ev.view,
+          this.currentTrackMode(),
+          ev.view.mode === 'turn' ? { forceUserMessage: true } : undefined,
+        );
+        if (ev.view.queuedFollowUps.length > 0) {
+          this.syncQueuedFollowUpNotice(ev.session.code, ev.view.queuedFollowUps);
+        }
+        this.workspaceLayout.scrollToBottom();
+      }
       this.sessionsDirty = true;
       this.completionsDirty = true;
       this.syncWorkingIndicators();
@@ -5473,6 +5528,9 @@ export class OrcTuiController {
       this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
       this.cancelPendingApprovalsForWorkSession(ev.workSessionId);
       this.clearPermissionApprovals(ev.workSessionId);
+      if (this.activeWorkSession?.id === ev.workSessionId) {
+        this.feed.pruneNoticesByDedupKey('nav:queued-followup');
+      }
       this.sessionsDirty = true;
       this.syncWorkingIndicators();
       this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
@@ -5522,9 +5580,16 @@ export class OrcTuiController {
       } else {
         this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
       }
-      if (this.activeWorkSession?.id === ev.workSessionId) {
-        if (!this.attachedTask && !this.feed.hasAttachedLiveStream(ev.view.stream)) {
+      if (this.activeWorkSession?.id === ev.workSessionId && !this.attachedTask) {
+        if (!this.feed.hasAttachedLiveStream(ev.view.stream)) {
+          this.feed.pruneNoticesByDedupKey('nav:queued-followup');
           this.feed.attachBackgroundLiveView(ev.view, this.currentTrackMode());
+          if (ev.view.queuedFollowUps.length > 0) {
+            this.syncQueuedFollowUpNotice(ev.sessionCode, ev.view.queuedFollowUps);
+          }
+          this.workspaceLayout.scrollToBottom();
+        } else {
+          this.syncQueuedFollowUpNotice(ev.sessionCode, ev.view.queuedFollowUps);
         }
       }
       this.renderLiveTick();
@@ -5540,6 +5605,7 @@ export class OrcTuiController {
     this.clearPermissionApprovals(finished.session.transcriptSessionId);
     if (this.activeWorkSession?.id === finished.session.id) {
       this.activeWorkSession = finished.session;
+      this.feed.pruneNoticesByDedupKey('nav:queued-followup');
     }
     if (finished.droppedFollowUps && finished.droppedFollowUps.length > 0) {
       const preview = finished.droppedFollowUps.map((q) => `• ${q}`).join('\n');
@@ -6809,10 +6875,23 @@ export class OrcTuiController {
       readonly action: SessionQuickAction;
     }>[] = [];
     const showPost = this.app.postCompletion.getConfig().showDoneQuickActions;
-    for (const h of handoffs) {
+    let initialSelectedId: string | undefined;
+    let initialSelectedIds: string[] | undefined;
+    for (let hIdx = 0; hIdx < handoffs.length; hIdx += 1) {
+      const h = handoffs[hIdx]!;
       const actions = resolveEffectiveQuickActions(h, {
         includeDonePostCompletionActions: showPost,
       });
+      if (hIdx === 0) {
+        const { focusIndex, checkedActionIds } = resolveDefaultRecommendedSelection(actions);
+        const focusedAction = actions[focusIndex];
+        if (focusedAction) {
+          initialSelectedId = `${h.id}:${focusedAction.id}`;
+        }
+        if (checkedActionIds.length > 0) {
+          initialSelectedIds = checkedActionIds.map((id) => `${h.id}:${id}`);
+        }
+      }
       for (const action of actions) {
         items.push({
           id: `${h.id}:${action.id}`,
@@ -6838,8 +6917,9 @@ export class OrcTuiController {
       `${handoffs.length} pending session(s) · Tab/Space 多选 · Enter 执行`,
       undefined,
       undefined,
-      undefined,
+      initialSelectedId,
       {
+        ...(initialSelectedIds ? { initialSelectedIds } : {}),
         canToggle: (item) =>
           item.value.action.kind === 'reply' || isPostCompletionQuickAction(item.value.action),
         getIncompatibleReason: (candidate, selected) => {
@@ -8106,6 +8186,9 @@ export class OrcTuiController {
           this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
           if (liveView) {
             this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+            if (liveView.queuedFollowUps.length > 0) {
+              this.syncQueuedFollowUpNotice(target.code, liveView.queuedFollowUps);
+            }
           }
         }
         this.syncWorkingIndicators();
@@ -8217,6 +8300,9 @@ export class OrcTuiController {
       }
       if (liveView) {
         this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+        if (liveView.queuedFollowUps.length > 0) {
+          this.syncQueuedFollowUpNotice(ws.code, liveView.queuedFollowUps);
+        }
       }
       this.syncWorkingIndicators();
       void this.refreshWorkspaceAndDiagnostics();
@@ -8919,6 +9005,9 @@ export class OrcTuiController {
       ...(tokenBreakdown ? [`Breakdown: ${tokenBreakdown}`] : []),
       `Goal: ${ov.session.goal}`,
       ...(ov.session.routeReason ? [`Route: ${ov.session.routeReason}`] : []),
+      ...(ov.session.knowledgeRetrieval
+        ? [`Knowledge Retrieval: ${formatKnowledgeRetrievalTransitionNote(ov.session.knowledgeRetrieval)}`]
+        : []),
       ...(ov.session.verificationSummary ? [`Verification: ${ov.session.verificationSummary}`] : []),
       ov.activePlan
         ? `Plan: v${ov.activePlan.version} (${ov.activePlan.status}) — press Ctrl+P to inspect`
@@ -8990,6 +9079,9 @@ export class OrcTuiController {
         this.loadActiveSessionHistory({ deferLiveAttach: Boolean(liveView) });
         if (liveView) {
           this.feed.attachBackgroundLiveView(liveView, this.currentTrackMode());
+          if (liveView.queuedFollowUps.length > 0) {
+            this.syncQueuedFollowUpNotice(nextSession.code, liveView.queuedFollowUps);
+          }
         }
         void this.refreshWorkspaceAndDiagnostics();
       } else if (target.kind === 'task' && this.activeWorkSession) {
@@ -11325,18 +11417,21 @@ export class OrcTuiController {
 
     const mainId = this.mainSessionId();
     const viewingTargetSession = Boolean(
-      this.activeWorkSession && this.activeWorkSession.id === handle.session.id,
+      this.activeWorkSession &&
+        !this.attachedTask &&
+        this.activeWorkSession.id === handle.session.id,
     );
     const cleanHandleTitle = sanitizeInlineText(handle.session.title);
     if (viewingTargetSession) {
       this.activeWorkSession = handle.session;
       this.feed.pruneNoticesByDedupKey('nav:enter-session');
       if (handle.queued) {
-        this.feed.addNotice(
-          'info',
-          `Queued follow-up for ${handle.session.code}`,
-          'Will run automatically once the current background turn finishes (↑ recalls to edit · Ctrl+R to switch sessions).',
-        );
+        const liveView = this.app.workSessionRunner.getLiveView(handle.session.id);
+        const queuedPreviews =
+          liveView && liveView.queuedFollowUps.length > 0
+            ? liveView.queuedFollowUps
+            : [opts.displayInput ?? userInput];
+        this.syncQueuedFollowUpNotice(handle.session.code, queuedPreviews);
       } else {
         const liveView = this.app.workSessionRunner.getLiveView(handle.session.id);
         if (liveView) {

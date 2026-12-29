@@ -25,9 +25,11 @@ import {
 } from '../domain/session-task-tree.js';
 import {
   canTransitionWorkSession,
+  DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG,
   detectEmptyOrInterruptedTurn,
   evaluateWorkSessionTransition,
   formatBinding,
+  formatKnowledgeRetrievalWorkerBriefBlock,
   getActiveWorkflowStep,
   inferDefaultSpecialistRole,
   isAbortError,
@@ -61,6 +63,7 @@ import type { AgentService } from './agent-service.js';
 import type { ChatService, SendMessageOptions } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
+import type { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import { runChatWithPermissionRecovery } from './permission-recovery.js';
 import type { RoleService } from './role-service.js';
 import {
@@ -396,6 +399,7 @@ export interface SessionTaskServiceOptions {
   readonly worktrees?: WorktreeService;
   readonly bridge?: AgentExecutionPort;
   readonly turnDangerGrants?: TurnDangerGrantStore;
+  readonly knowledgeRetrieval?: KnowledgeRetrievalService;
 }
 
 export function sessionTaskStatusIcon(
@@ -527,6 +531,7 @@ export class SessionTaskService {
   private readonly worktrees: WorktreeService | undefined;
   private readonly bridge: AgentExecutionPort | undefined;
   private readonly turnDangerGrants: TurnDangerGrantStore | undefined;
+  private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
   private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
@@ -552,6 +557,7 @@ export class SessionTaskService {
     this.worktrees = options.worktrees;
     this.bridge = options.bridge;
     this.turnDangerGrants = options.turnDangerGrants;
+    this.knowledgeRetrieval = options.knowledgeRetrieval;
   }
 
   subscribe(listener: (event: SessionTaskServiceEvent) => void): () => void {
@@ -2108,6 +2114,28 @@ export class SessionTaskService {
     }
     if (plan) {
       lines.push('', `## Session Plan (v${plan.version})`, plan.markdown.slice(0, 2000));
+    }
+    if (
+      session.knowledgeRetrieval &&
+      (session.knowledgeRetrieval.wrapupHits.length > 0 ||
+        session.knowledgeRetrieval.kbHits.length > 0)
+    ) {
+      const maxWorkerBriefChars =
+        this.knowledgeRetrieval?.getConfig().maxWorkerBriefChars ??
+        DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG.maxWorkerBriefChars;
+      if (maxWorkerBriefChars > 0) {
+        const knowledgeBlock = formatKnowledgeRetrievalWorkerBriefBlock(
+          session.knowledgeRetrieval,
+          maxWorkerBriefChars,
+        );
+        if (knowledgeBlock) {
+          lines.push(
+            '',
+            '## Relevant Knowledge & Prior Experience (Reference Only)',
+            knowledgeBlock,
+          );
+        }
+      }
     }
     lines.push(
       '',

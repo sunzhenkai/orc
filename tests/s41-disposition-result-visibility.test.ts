@@ -180,36 +180,41 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         await app.workSessionRunner.waitForSessions(['S-1', 'S-2', 'S-3']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 3);
 
-        // 2. Open Ctrl+N Inbox and select quick action [1] on S-1 (action bar: Shift+Tab then '1')
+        // 2. Open Ctrl+N Inbox and submit pre-selected recommended quick action [1] on S-1 (Shift+Tab then Enter)
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-1') {
           term.sendInput('\x1b[1;5B');
         }
+        expect(overlay.getSelectedReplyIds()).toEqual(['1']);
         term.sendInput('\x1b[Z'); // focus Quick Action Bar
-        term.sendInput('1'); // choose [1] 推送到远端
+        term.sendInput('\r'); // submit pre-selected [1] 推送到远端
         await waitFor(() => task1TurnCount === 2);
         await app.workSessionRunner.waitForSessions(['S-1']);
 
-        // 3. In the still-open Inbox, dismiss (已读) S-2 via 'm'
+        // 3. In the still-open Inbox, dismiss (已读) S-2 via 'm' + Enter
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-2') {
           term.sendInput('\x1b[1;5B');
         }
         if (overlay.getFocusArea() !== 'actions') {
           term.sendInput('\x1b[Z');
         }
-        term.sendInput('m'); // dismiss_one (ack)
+        term.sendInput('m'); // select dismiss_one (ack)
+        expect(app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-2')).toBe(true);
+        term.sendInput('\r');
         expect(app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-2')).toBe(false);
 
-        // 4. Complete S-3 via 'd'
+        // 4. Complete S-3 via 'd' + Enter
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-3') {
           term.sendInput('\x1b[1;5B');
         }
         if (overlay.getFocusArea() !== 'actions') {
           term.sendInput('\x1b[Z');
         }
-        term.sendInput('d'); // complete_session
+        term.sendInput('d'); // select complete_session
+        expect(app.workSessions.getWorkSession('S-3').status).toBe('waiting');
+        term.sendInput('\r');
         expect(app.workSessions.getWorkSession('S-3').status).toBe('done');
 
         // Close overlay if S-1's second turn handoff is still open

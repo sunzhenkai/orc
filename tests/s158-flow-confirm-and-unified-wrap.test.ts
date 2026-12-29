@@ -664,6 +664,8 @@ describe('S-158: Confirmation Reduction & Unified Wrap-up', () => {
       // Switch focus to actions bar via Tab on empty composer, then press 'w'
       overlay.handleInput('\t');
       overlay.handleInput('w');
+      expect(emitted).toHaveLength(0);
+      overlay.handleInput('\r');
       expect(emitted).toContainEqual(
         expect.objectContaining({
           type: 'post_completion',

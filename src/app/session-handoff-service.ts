@@ -1319,6 +1319,39 @@ export function isPostCompletionQuickAction(
   return action.kind === 'wrap' || action.kind === 'memory' || action.kind === 'better';
 }
 
+export function getQuickActionMultiSelectGroup(
+  action: SessionQuickAction,
+): 'reply' | 'post_completion' | undefined {
+  if (action.kind === 'reply') return 'reply';
+  if (isPostCompletionQuickAction(action)) return 'post_completion';
+  return undefined;
+}
+
+export interface DefaultRecommendedSelection {
+  readonly focusIndex: number;
+  readonly checkedActionIds: readonly string[];
+}
+
+export function resolveDefaultRecommendedSelection(
+  actions: readonly SessionQuickAction[],
+): DefaultRecommendedSelection {
+  if (actions.length === 0) {
+    return { focusIndex: 0, checkedActionIds: [] };
+  }
+  const firstRecIdx = actions.findIndex((a) => a.recommended);
+  if (firstRecIdx < 0) {
+    return { focusIndex: 0, checkedActionIds: [] };
+  }
+  const group = getQuickActionMultiSelectGroup(actions[firstRecIdx]!);
+  if (!group) {
+    return { focusIndex: firstRecIdx, checkedActionIds: [] };
+  }
+  const checkedActionIds = actions
+    .filter((a) => a.recommended && getQuickActionMultiSelectGroup(a) === group)
+    .map((a) => a.id);
+  return { focusIndex: firstRecIdx, checkedActionIds };
+}
+
 export type QuickActionSelectionParseResult =
   | { readonly kind: 'none' }
   | { readonly kind: 'single'; readonly action: SessionQuickAction; readonly rest: string }
@@ -2787,7 +2820,7 @@ export class SessionHandoffService {
       '   - usage：仅当当前状态为最终完成（done）且本次新增/修改了功能、命令、快捷键、配置、CLI 参数或接入方式时填写，简明说明怎么使用或生效；非 done 状态（waiting/paused/blocked/failed）或纯修 bug/重构/运维/调研无新用法时必须输出 []。',
       '   - outputs：仅保留有价值的补充细节；若 conclusion 已覆盖或仅为无意义占位，输出 []。',
       '   - nextStep：仅写明确待用户确认/拍板的事项；若会话已 done 且无待确认项，必须输出 ""（严禁把“重启生效/如何使用”或“可标已读/归档”写进 nextStep）。',
-      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true。',
+      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true；若明确推荐多项一并执行，可同时将多个对应选项标为 recommended: true。',
       ...(confirmCtx.hasPendingDraftPlan
         ? [
             '   - 当前会话已有待审方案草案：若方案已定稿且无互斥分支需用户拍板，请输出 quickActions: []（系统会自动提供「批准方案并执行」按钮）；若用户仍需在多个具体选项/方案间抉择（如方案一/方案二），则仅输出这些具体选项，切勿再额外添加通用的「批准方案并执行」按钮。',

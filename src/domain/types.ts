@@ -1,5 +1,6 @@
 import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
 import type { LanguagePreference } from './i18n.js';
+import type { WorkSessionKnowledgeRetrievalSnapshot } from './knowledge-retrieval.js';
 import type { OutputMode } from './output-mode.js';
 import type { RoleDelegationMode, RoleDelegationStatus, RoleId, SpecialistRoleId } from './roles.js';
 import type {
@@ -203,6 +204,7 @@ export {
   type HandoffDistillDecision,
   type HandoffDistillDisposition,
   type HandoffDistillQuickAction,
+  type KnowledgeQueryDecision,
   type MainOffloadDecision,
   type MainRouteAction,
   type MainRouteDecision,
@@ -345,6 +347,42 @@ export {
   type KnowledgeWriteResult,
   type UpdateKnowledgeSourceInput,
 } from './knowledge.js';
+export {
+  DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG,
+  DEFAULT_KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS,
+  DEFAULT_KNOWLEDGE_RETRIEVAL_MAX_KB_HITS,
+  DEFAULT_KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS,
+  DEFAULT_KNOWLEDGE_RETRIEVAL_MAX_WRAPUP_HITS,
+  DEFAULT_KNOWLEDGE_RETRIEVAL_TIMEOUT_MS,
+  extractHeuristicRetrievalQueries,
+  formatKnowledgeRetrievalContextBlock,
+  formatKnowledgeRetrievalTransitionNote,
+  formatKnowledgeRetrievalWorkerBriefBlock,
+  KNOWLEDGE_RETRIEVAL_HIT_CATEGORIES,
+  KNOWLEDGE_RETRIEVAL_HIT_KINDS,
+  KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS_MAX,
+  KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS_MIN,
+  KNOWLEDGE_RETRIEVAL_MAX_HITS_MAX,
+  KNOWLEDGE_RETRIEVAL_MAX_HITS_MIN,
+  KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS_MAX,
+  KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS_MIN,
+  KNOWLEDGE_RETRIEVAL_QUERY_SOURCES,
+  KNOWLEDGE_RETRIEVAL_TIMEOUT_MAX_MS,
+  KNOWLEDGE_RETRIEVAL_TIMEOUT_MIN_MS,
+  normalizeKnowledgeRetrievalConfig,
+  normalizeStoredKnowledgeRetrievalSnapshot,
+  scoreWrapupRelevance,
+  type HeuristicRetrievalQueryInput,
+  type HeuristicRetrievalQueryResult,
+  type KnowledgeRetrievalConfig,
+  type KnowledgeRetrievalConfigPatch,
+  type KnowledgeRetrievalHit,
+  type KnowledgeRetrievalHitCategory,
+  type KnowledgeRetrievalHitKind,
+  type KnowledgeRetrievalQuerySource,
+  type ScoreWrapupRelevanceOptions,
+  type WorkSessionKnowledgeRetrievalSnapshot,
+} from './knowledge-retrieval.js';
 export {
   buildPostCompletionPrompt,
   DEFAULT_POST_COMPLETION_CONFIG,
@@ -729,6 +767,7 @@ export interface WorkSession {
   readonly verificationSummary?: string;
   readonly cwd: string;
   readonly worktree?: WorktreeInfo;
+  readonly knowledgeRetrieval?: WorkSessionKnowledgeRetrievalSnapshot;
   readonly originSessionId?: string;
   readonly transcriptSessionId: string;
   readonly activePlanVersion: number | null;

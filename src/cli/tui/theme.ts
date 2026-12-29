@@ -453,10 +453,69 @@ export function formatDurationMs(ms: number): string {
   return `${mins}m${rem}s`;
 }
 
+const GENERIC_MCP_WRAPPER_NAMES = new Set(['call_mcp_tool', 'mcp_call', 'use_mcp_tool']);
+
+function normalizeToolActionId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^mcp__.+?__/u, '')
+    .replace(/^[a-z0-9_-]+[:./]/u, '');
+}
+
+function extractWrappedMcpToolName(detailRaw: string): string | undefined {
+  const clean = sanitizeInlineText(detailRaw).trim();
+  if (!clean) return undefined;
+
+  const kvMatch = clean.match(
+    /["']?(?:toolName|tool_name|ToolName)["']?\s*[:=]\s*["']?([a-zA-Z0-9_.:/-]+)["']?/u,
+  );
+  if (kvMatch?.[1]) return kvMatch[1];
+
+  const prefixMatch = clean.match(
+    /\b(?:mcp\s+(?:tool|call)|mcp|tool)\b\s*[:\-]?\s*([a-zA-Z0-9_.:/-]+)/iu,
+  );
+  if (prefixMatch?.[1] && !/^(?:call|tool|mcp)$/iu.test(prefixMatch[1])) {
+    return prefixMatch[1];
+  }
+
+  const bareMatch = clean.match(/^([a-zA-Z][a-zA-Z0-9_.:/-]*)(?:\s|\(|$)/u);
+  if (bareMatch?.[1] && !/^(?:call|tool|mcp)$/iu.test(bareMatch[1])) {
+    return bareMatch[1];
+  }
+
+  return undefined;
+}
+
+function splitLeadingToolInvocation(
+  rest: string,
+): { readonly toolExpr: string; readonly tail: string } | undefined {
+  const openIdx = rest.indexOf('(');
+  if (openIdx <= 0) return undefined;
+  const head = rest.slice(0, openIdx);
+  if (/\s/u.test(head)) return undefined;
+  let depth = 0;
+  for (let i = openIdx; i < rest.length; i += 1) {
+    const ch = rest[i];
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          toolExpr: rest.slice(0, i + 1),
+          tail: rest.slice(i + 1).trim(),
+        };
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
  * Converts a raw tool name (and optional title / inline argument preview) into a concise
- * human-readable Chinese action phrase for the Main session, without leaking raw tool
- * identifiers (`run_command`, `read_file`, etc.), file paths, or shell commands.
+ * human-readable Chinese action phrase for Main and WorkSession feeds, without leaking raw tool
+ * identifiers (`run_command`, `read_file`, `call_mcp_tool`, etc.), file paths, or shell commands.
  */
 export function formatHumanToolAction(rawToolName: string, title?: string): string {
   const trimmed = rawToolName.trim();
@@ -466,13 +525,17 @@ export function formatHumanToolAction(rawToolName: string, title?: string): stri
     parenIdx >= 0 && trimmed.endsWith(')')
       ? trimmed.slice(parenIdx + 1, -1).trim()
       : '';
-  const detail = `${title ?? ''} ${inlineDetail}`.trim().toLowerCase();
+  const detailRaw = `${title ?? ''} ${inlineDetail}`.trim();
+  const detail = detailRaw.toLowerCase();
 
   // Strip common MCP / namespace prefixes (e.g. default_api:run_command, mcp__orc__orc_get_state)
-  const normalized = baseRaw
-    .toLowerCase()
-    .replace(/^mcp__[^_]+__/u, '')
-    .replace(/^[a-z0-9_-]+[:./]/u, '');
+  let normalized = normalizeToolActionId(baseRaw);
+  if (GENERIC_MCP_WRAPPER_NAMES.has(normalized)) {
+    const unwrapped = extractWrappedMcpToolName(detailRaw);
+    if (unwrapped) {
+      normalized = normalizeToolActionId(unwrapped);
+    }
+  }
 
   if (normalized === 'orch_consult_role') {
     return '正在咨询专家角色';
@@ -485,6 +548,15 @@ export function formatHumanToolAction(rawToolName: string, title?: string): stri
   }
   if (normalized === 'orch_run_review') {
     return '正在执行独立评审';
+  }
+  if (normalized === 'task_dispatch') {
+    return '正在派发子任务波次';
+  }
+  if (normalized === 'task_wait') {
+    return '正在等待子任务完成';
+  }
+  if (normalized === 'update_steps') {
+    return '正在更新执行步骤';
   }
   if (normalized === 'task_run' || normalized === 'task_retry') {
     return '正在运行子任务波次';
@@ -577,15 +649,33 @@ export function formatHumanToolAction(rawToolName: string, title?: string): stri
 }
 
 /**
- * Replaces raw tool identifiers in liveness hints (e.g. `Waiting on run_command (silent 15s)`)
- * with human-readable wording when tool logs are hidden in Main session.
+ * Replaces raw tool identifiers in liveness hints (e.g. `Waiting on run_command (silent 15s)`
+ * or `Waiting on call_mcp_tool(MCP Tool task_wait) (silent 15s)`) with human-readable wording
+ * when tool logs are hidden.
  */
 export function humanizeLivenessNote(note: string): string {
-  const clean = sanitizeInlineText(note);
-  const waitMatch = clean.match(/^Waiting on\s+([^\s(]+)(.*)$/iu);
-  if (waitMatch) {
-    const action = formatHumanToolAction(waitMatch[1]!);
-    const tail = waitMatch[2]?.trim() ?? '';
+  const clean = sanitizeInlineText(note).trim();
+  const waitPrefix = clean.match(/^Waiting on\s+(.+)$/iu);
+  if (!waitPrefix) return clean;
+  const rest = waitPrefix[1]!.trim();
+
+  const withParen = splitLeadingToolInvocation(rest);
+  if (withParen) {
+    const action = formatHumanToolAction(withParen.toolExpr);
+    return withParen.tail ? `${action} ${withParen.tail}` : action;
+  }
+
+  const mcpTitleMatch = rest.match(/^(MCP\s+(?:Tool|Call)\s+[^\s(]+)(.*)$/iu);
+  if (mcpTitleMatch) {
+    const action = formatHumanToolAction('call_mcp_tool', mcpTitleMatch[1]!);
+    const tail = mcpTitleMatch[2]?.trim() ?? '';
+    return tail ? `${action} ${tail}` : action;
+  }
+
+  const simpleMatch = rest.match(/^([^\s(]+)(.*)$/u);
+  if (simpleMatch) {
+    const action = formatHumanToolAction(simpleMatch[1]!);
+    const tail = simpleMatch[2]?.trim() ?? '';
     return tail ? `${action} ${tail}` : action;
   }
   return clean;

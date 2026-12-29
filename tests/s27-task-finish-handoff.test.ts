@@ -531,9 +531,11 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         const deckPlain = stripAnsi(ctrl.tui.render(130).join('\n'));
         expect(deckPlain).toContain(t('tui.composer.pendingHint'));
 
-        // Shift+Tab -> Quick Action Bar -> press 'd' on first selected item (S-2, newest) -> completes S-2 in-place!
+        // Shift+Tab -> Quick Action Bar -> press 'd' selects complete without submitting until Enter!
         term.sendInput('\x1b[Z'); // Shift+Tab to Quick Action Bar
         term.sendInput('d');
+        expect(app.workSessions.getWorkSession('S-2').status).toBe('waiting');
+        term.sendInput('\r');
         expect(app.workSessions.getWorkSession('S-2').status).toBe('done');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
         expect(ctrl.getActiveWorkSession()).toBeUndefined();
@@ -554,10 +556,12 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         expect(ctrl.getPendingHandoffCount()).toBe(1);
         expect(app.handoffs.getLatestForSession('S-1')!.summaryMarkdown).toContain('释放 32GB');
 
-        // Press Ctrl+N then Shift+Tab + 'v' to inspect S-1 full transcript, then Ctrl+X to jump right back to Main
+        // Press Ctrl+N then Shift+Tab + 'v' + Enter to inspect S-1 full transcript, then Ctrl+X to jump right back to Main
         term.sendInput('\x0e');
         term.sendInput('\x1b[Z');
         term.sendInput('v');
+        expect(ctrl.getActiveWorkSession()).toBeUndefined();
+        term.sendInput('\r');
         expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
         expect(stripAnsi(ctrl.feed.render(100).join('\n'))).toContain('成功释放 32GB');
 

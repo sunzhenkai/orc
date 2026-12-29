@@ -99,6 +99,7 @@ import {
   formatWorkSessionUsageBreakdown,
   type TokenUsageStats,
   formatBinding,
+  formatKnowledgeRetrievalTransitionNote,
   formatPostCompletionActionsCommand,
   formatWorkSessionPolicyCompact,
   formatWorkSessionPresetBadge,
@@ -1790,6 +1791,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   process.stdout.write(
                     `${fmt.bold(`${ov.session.code}: ${ov.session.title}`)}  style=${fmt.cyan(ov.session.policy.style)}  status=${fmt.yellow(ov.session.status)}  policy=${formatWorkSessionPolicyCompact(ov.session.policy)}${ov.session.autoCreated ? ' [auto]' : ''}  cwd=${ov.session.cwd}\n` +
                       (wtLine ? `worktree: ${fmt.cyan(wtLine)}\n` : '') +
+                      (ov.session.knowledgeRetrieval
+                        ? `Knowledge Retrieval: ${formatKnowledgeRetrievalTransitionNote(ov.session.knowledgeRetrieval)}\n`
+                        : '') +
                       (tokenSummary.total.totalTokens > 0
                         ? `Tokens: ${formatTokenUsageDetailed(tokenSummary.total)}\n`
                         : '') +

@@ -288,17 +288,17 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     overlay.handleInput('k');
     expect(triggered).toHaveLength(0);
 
-    // `w`, `s`, `b` trigger unified wrap, memory, better respectively (done card keeps single unified wrap chip while preserving s/b shortcut compatibility)
+    // `w` only selects unified wrap chip until Enter is pressed (consistent with S-165 Enter-to-submit)
     overlay.handleInput('w');
-    overlay.handleInput('s');
-    overlay.handleInput('b');
+    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe('wrap');
+    expect(triggered).toHaveLength(0);
+    overlay.handleInput('\r');
+
     expect(triggered).toEqual([
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'unified' },
-      { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'memory' },
-      { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'better' },
     ]);
 
-    // Switch back to composer (Tab) and test `$wrap memory :: focus`, `$wrap mb`, `$wrap memory+better`, `$s,b`, and `$wrap config`
+    // Switch back to composer (Tab) and test `$wrap memory :: focus`, `$wrap mb`, `$wrap memory+better`, `$s`, `$b`, `$s,b`, and `$wrap config`
     triggered.length = 0;
     overlay.setFocusArea('composer');
     overlay.handleInput('$wrap memory :: focus on API');
@@ -306,6 +306,10 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     overlay.handleInput('$wrap mb :: focus both');
     overlay.handleInput('\r');
     overlay.handleInput('$wrap memory+better :: check hooks');
+    overlay.handleInput('\r');
+    overlay.handleInput('$s');
+    overlay.handleInput('\r');
+    overlay.handleInput('$b');
     overlay.handleInput('\r');
     overlay.handleInput('$s,b 聚焦接口契约');
     overlay.handleInput('\r');
@@ -334,6 +338,18 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
         action: 'memory',
         actions: ['memory', 'better'],
         userNote: 'check hooks',
+      },
+      {
+        type: 'post_completion',
+        handoffId: 'hof_done_1',
+        sessionCode: 'S-9',
+        action: 'memory',
+      },
+      {
+        type: 'post_completion',
+        handoffId: 'hof_done_1',
+        sessionCode: 'S-9',
+        action: 'better',
       },
       {
         type: 'post_completion',

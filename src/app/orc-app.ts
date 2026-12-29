@@ -44,6 +44,7 @@ import { DelegationService } from './delegation-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
 import { IssueLogService } from './issue-log-service.js';
+import { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import { KnowledgeService } from './knowledge-service.js';
 import { MainSessionRunner } from './main-session-runner.js';
 import { NotificationService } from './notification-service.js';
@@ -111,6 +112,7 @@ export class OrcApp {
   readonly workspace: WorkspaceService;
   readonly worktrees: WorktreeService;
   readonly knowledge: KnowledgeService;
+  readonly knowledgeRetrieval: KnowledgeRetrievalService;
   readonly postCompletion: PostCompletionService;
   readonly issueLog: IssueLogService;
   readonly diagnostics: DiagnosticsService;
@@ -159,6 +161,11 @@ export class OrcApp {
       ...(options.decisionTimeoutMs !== undefined
         ? [{ defaultTimeoutMs: options.decisionTimeoutMs }]
         : []),
+    );
+    this.knowledgeRetrieval = new KnowledgeRetrievalService(
+      this.store,
+      this.knowledge,
+      this.decisions,
     );
     this.issueLog = new IssueLogService(
       this.store,
@@ -229,6 +236,7 @@ export class OrcApp {
         worktrees: this.worktrees,
         bridge: this.bridge,
         turnDangerGrants: this.turnDangerGrants,
+        knowledgeRetrieval: this.knowledgeRetrieval,
       },
     );
     this.checkpoints = new CheckpointService(this.store, this.workSessions, this.sessionTasks);
@@ -291,6 +299,7 @@ export class OrcApp {
         issueLog: this.issueLog,
         roles: this.roles,
         turnDangerGrants: this.turnDangerGrants,
+        knowledgeRetrieval: this.knowledgeRetrieval,
       },
     );
     this.mainRunner = new MainSessionRunner(

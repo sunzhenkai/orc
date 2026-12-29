@@ -789,11 +789,14 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(overlay.getComposerEditor().getText()).toContain('@notes.md');
         term.sendInput('\x03');
 
-        // 9. Empty composer Tab jumps to Action Bar -> Enter/d executes quick disposition
+        // 9. Empty composer Tab jumps to Action Bar -> `d` selects complete without submitting until Enter
         term.sendInput('\t');
         expect(overlay.getFocusArea()).toBe('actions');
         const targetCodeBeforeDone = overlay.getSelectedHandoff()!.sessionCode;
         term.sendInput('d');
+        expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe('complete');
+        expect(app.workSessions.getWorkSession(targetCodeBeforeDone).status).toBe('waiting');
+        term.sendInput('\r');
         expect(app.workSessions.getWorkSession(targetCodeBeforeDone).status).toBe('done');
 
         // 10. Non-blocking multi-session: while Main Session is running, `$open` inside Inbox switches straight into the work session without interrupting the running session!
@@ -1150,19 +1153,20 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(mainSummaryCalls[0]).toContain('[1] 批量清理已合入分支');
         expect(mainSummaryCalls[0]).toContain('[2] 联网 fetch 刷新远端');
 
-        // Open Ctrl+N Session Inbox -> quick action bar shows contextual options & Shift+Tab focuses option 1
+        // Open Ctrl+N Session Inbox -> quick action bar pre-selects recommended option 1 & Shift+Tab focuses it
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
         const inboxPlain = stripAnsi(overlay.render(124).join('\n'));
         expect(inboxPlain).toContain('1:批量清理已合入分支');
         expect(inboxPlain).toContain('2:联网 fetch 刷新');
+        expect(overlay.getSelectedReplyIds()).toEqual(['1']);
         term.sendInput('\x1b[Z'); // Shift+Tab -> Action Bar focus
         expect(overlay.getFocusArea()).toBe('actions');
         expect(overlay.getSelectedActionIndex()).toBe(0);
 
-        // Press `1` on Action Bar -> automatically reopens done S-1 (`done -> active`) and executes in original transcript session!
-        term.sendInput('1');
+        // Press Enter on Action Bar -> submits pre-selected recommended option 1, automatically reopening done S-1 (`done -> active`)!
+        term.sendInput('\r');
         await waitFor(() => followUpCalls.length === 1);
         await app.workSessionRunner.waitForSessions(['S-1']);
         expect(followUpCalls[0]!.sessionId).toBe(s1Session.transcriptSessionId);
@@ -1344,11 +1348,14 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         term.sendInput('\x1b');
         term.sendInput('\x03');
 
-        // Shift+Tab -> Action Bar -> press `a` arms inline archive confirmation; press `y` to archive S-1, keep Inbox open & show ok feedback!
+        // Shift+Tab -> Action Bar -> press `a` selects archive without arming confirm until Enter; press `y` to archive S-1, keep Inbox open & show ok feedback!
         term.sendInput('\x1b[Z');
         expect(inbox.getFocusArea()).toBe('actions');
         expect(stripAnsi(inbox.render(120).join('\n'))).toContain('m/a/v');
         term.sendInput('a');
+        expect(inbox.getSelectedQuickActions()[inbox.getSelectedActionIndex()]?.kind).toBe('archive');
+        expect(inbox.getPendingArchiveConfirm()).toBeUndefined();
+        term.sendInput('\r');
         expect(inbox.getPendingArchiveConfirm()?.sessionCode).toBe(s1.code);
         expect(app.store.getWorkSessionById(s1.id)?.archivedAt).toBeUndefined();
         term.sendInput('y');
