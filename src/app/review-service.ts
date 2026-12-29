@@ -40,6 +40,7 @@ import {
   type ReviewScopeMode,
 } from '../domain/review.js';
 import { parseRoleAssignReference, type RoleId } from '../domain/roles.js';
+import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
 import {
   formatBinding,
   type AgentBinding,
@@ -697,7 +698,7 @@ export class ReviewService {
         }
 
         options.onProgress?.(`Running ACP native ${resolution.commandName} via ${acpAgentId}…`);
-        const response = await this.bridge.execute({
+        const response = await executeBridgeWithPermissionRecovery(this.bridge, {
           sessionId,
           cwd: preview.gitRoot,
           input: resolution.invocation,
@@ -737,7 +738,7 @@ export class ReviewService {
         }
 
         options.onProgress?.(`Running builtin review via ${resolved.agentRef}…`);
-        const response = await this.bridge.execute({
+        const response = await executeBridgeWithPermissionRecovery(this.bridge, {
           sessionId,
           cwd: preview.gitRoot,
           input: userPrompt,

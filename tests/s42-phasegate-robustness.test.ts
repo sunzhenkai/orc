@@ -215,8 +215,8 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       'awk "{print}" file.txt',
       './ls',
       '/tmp/ls',
-      // Segment count cap (>16) & length cap (>2048)
-      Array.from({ length: 17 }, () => 'pwd').join('; '),
+      // Segment count cap (>32) & length cap (>2048)
+      Array.from({ length: 33 }, () => 'pwd').join('; '),
       `ls ${'a'.repeat(2100)}`,
     ];
 
@@ -315,6 +315,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       'rg -n foo src | head -n 20', 'ls -la', 'cat README.md', 'grep -rn foo .',
       'git -C src --no-pager status', 'git log --oneline -5', 'git diff --stat', 'git show HEAD',
       'git branch -a', 'git tag -l', 'git remote -v', 'git worktree list', "sed -n '1,5p' f",
+      'ls 2>&1', 'ls 2>/dev/null', 'find src -type f', 'cd src && pwd',
     ]) {
       expect(await check({ script }), script).toMatchObject({ outcome: 'allow', optionId: 'single' });
     }
@@ -322,8 +323,9 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       'rg --pre=x foo', 'rg --hostname-bin=x foo', 'grep --unknown x', 'git -c x=y status',
       'git --config-env=x=y log', 'git --exec-path=x show', 'git diff --ext-diff', 'git log --output=x',
       'git branch -D x', 'git branch new', 'git tag new', 'sed -n -i 1p f', 'sed -n -f f',
-      "sed -n '1w x' f", "sed -n '1e' f", 'find . -delete', 'ls | tee x', 'ls 2>&1',
-      'ls 2>/dev/null', 'cat <x', 'ls >>x', 'ls >x', 'ls $(pwd)', 'cat <(pwd)', 'ls `pwd`',
+      "sed -n '1w x' f", "sed -n '1e' f", 'find . -delete', 'ls | tee x', 'ls 2>err.log',
+      'ls 1>/dev/null', 'cat <x', 'ls >>x', 'ls >x', 'ls $(pwd)', 'cat <(pwd)', 'ls `pwd`',
+      'wc -l *.py', 'sort --compress-program=sh f',
     ]) {
       expect((await check({ command })).outcome, command).toBe('deny');
     }

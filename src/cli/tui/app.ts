@@ -29,6 +29,10 @@ import {
 } from '../../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer, type IpcContextScope } from '../../adapters/ipc/orc-ipc-server.js';
 import {
+  isReadOnlyTaskRunInvocation,
+  resolveScopedWorkSessionPermissionMode,
+} from '../../adapters/ipc/ipc-scope-policy.js';
+import {
   SKILL_INVOKE_PREFIX,
   extractSkillMentionNames,
   type WorkspaceSnapshot,
@@ -6586,7 +6590,12 @@ export class OrcTuiController {
                   sessionCode: scopedWs.code,
                   ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
                   cwd: scopedWs.cwd,
-                  permissionMode: scopedWs.permissionMode ?? this.permissionMode,
+                  permissionMode: resolveScopedWorkSessionPermissionMode(
+                    this.app,
+                    scopedWs,
+                    scope,
+                    this.permissionMode,
+                  ),
                   outputMode: this.outputMode,
                   processControl: bgProcessControl,
                   onAskPermission: resolveScopedPrompt(scope),
@@ -6615,7 +6624,14 @@ export class OrcTuiController {
                   sessionId: scopedSession.id,
                   ...(linkedWs ? { workSessionId: linkedWs.id, sessionCode: linkedWs.code } : {}),
                   cwd: scopedSession.cwd,
-                  permissionMode: scopedSession.binding?.permissionMode ?? this.permissionMode,
+                  permissionMode: linkedWs
+                    ? resolveScopedWorkSessionPermissionMode(
+                        this.app,
+                        linkedWs,
+                        scope,
+                        scopedSession.binding?.permissionMode ?? this.permissionMode,
+                      )
+                    : scopedSession.binding?.permissionMode ?? this.permissionMode,
                   outputMode: this.outputMode,
                   processControl: this.buildProcessControlPort(),
                   onAskPermission: resolveScopedPrompt(scope),
@@ -6661,6 +6677,15 @@ export class OrcTuiController {
               return true;
             }
             return this.isWorkSessionWriteGatedById(this.activeWorkSession?.id);
+          },
+          isReadOnlyPluginInvocation: (toolName, args, scope) => {
+            const targetId =
+              scope?.workSessionId ??
+              (scope?.sessionCode
+                ? this.app.store.getWorkSessionByRef(scope.sessionCode)?.id
+                : undefined) ??
+              this.activeWorkSession?.id;
+            return isReadOnlyTaskRunInvocation(this.app, targetId, toolName, args);
           },
           getDangerGuard: () => this.app.getUiPreferences().dangerGuard,
         });

@@ -1,0 +1,220 @@
+import type { OrcApp } from '../../app/orc-app.js';
+import type { SqliteStore } from '../storage/sqlite-store.js';
+import { getRunnableSessionTasks, isSessionTaskBlockedByFailure } from '../../domain/dag.js';
+import {
+  inferDefaultSpecialistRole,
+  isReadOnlyRole,
+  resolveEffectiveRolePermission,
+} from '../../domain/roles.js';
+import {
+  isWorkSessionWorkspaceWriteGated,
+  type PermissionMode,
+  type SessionTask,
+  type WorkSession,
+} from '../../domain/types.js';
+import type { IpcContextScope } from './orc-ipc-server.js';
+
+export function isWorkSessionWriteGatedForStore(
+  store: SqliteStore,
+  workSessionId: string | undefined,
+): boolean {
+  if (!workSessionId) return false;
+  const liveSession = store.getWorkSessionById(workSessionId);
+  if (!liveSession) return false;
+  const plan = store.getSessionPlan(
+    liveSession.id,
+    liveSession.activePlanVersion ?? undefined,
+  );
+  const isShapeFirstTurn =
+    liveSession.policy.preset === 'shape' &&
+    liveSession.status !== 'done' &&
+    liveSession.status !== 'cancelled' &&
+    !store
+      .listMessages(liveSession.transcriptSessionId)
+      .some((m) => m.role === 'assistant' && m.content.trim().length > 0);
+
+  return isWorkSessionWorkspaceWriteGated(liveSession, {
+    hasApprovedPlan: plan?.status === 'approved',
+    isShapeFirstTurn,
+  });
+}
+
+/**
+ * Checks whether a WorkSession is currently under a workspace write gate
+ * (`plan_approval` before plan approval, `readonly_only`, or `$shape` Turn 1 alignment).
+ */
+export function isWorkSessionWriteGated(
+  app: OrcApp,
+  workSessionId: string | undefined,
+): boolean {
+  return isWorkSessionWriteGatedForStore(app.store, workSessionId);
+}
+
+function findScopedTask(
+  store: SqliteStore,
+  workSessionId: string,
+  scope?: IpcContextScope,
+): SessionTask | undefined {
+  if (scope?.taskKey) {
+    const byKey = store.getSessionTaskByKey('work_session', workSessionId, scope.taskKey);
+    if (byKey) return byKey;
+    const byId = store.getSessionTaskById(scope.taskKey);
+    if (byId && byId.scopeType === 'work_session' && byId.scopeId === workSessionId) {
+      return byId;
+    }
+  }
+  if (scope?.sessionId) {
+    const sess = store.getSession(scope.sessionId);
+    if (sess?.sessionTaskId) {
+      const bySessTask = store.getSessionTaskById(sess.sessionTaskId);
+      if (
+        bySessTask &&
+        bySessTask.scopeType === 'work_session' &&
+        bySessTask.scopeId === workSessionId
+      ) {
+        return bySessTask;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Computes the effective IPC permission mode for a scoped WorkSession or TaskWorker.
+ * Monotonically tightens read-only specialist role workers (`@explorer`/`@oracle`/`@reviewer`)
+ * to `'readonly'` even when the parent WorkSession runs in `'auto'` or `'ask'`.
+ */
+export function resolveScopedWorkSessionPermissionMode(
+  app: OrcApp,
+  scopedWs: WorkSession,
+  scope: IpcContextScope | undefined,
+  fallbackPermissionMode: PermissionMode,
+  explicitOverride?: PermissionMode,
+): PermissionMode {
+  const baseMode: PermissionMode =
+    explicitOverride ?? scopedWs.permissionMode ?? fallbackPermissionMode;
+  if (!scope?.taskKey) {
+    const sess = scope?.sessionId ? app.store.getSession(scope.sessionId) : undefined;
+    if (sess?.kind !== 'task_worker') {
+      return baseMode;
+    }
+  }
+  const task = findScopedTask(app.store, scopedWs.id, scope);
+  if (!task) return baseMode;
+  const effectiveRoleId =
+    task.roleId ??
+    (!task.binding
+      ? inferDefaultSpecialistRole({
+          title: task.title,
+          objective: task.objective,
+          ...(task.taskKind ? { taskKind: task.taskKind } : {}),
+          ...(task.stepId ? { stepId: task.stepId } : {}),
+        })
+      : undefined);
+  if (effectiveRoleId) {
+    return resolveEffectiveRolePermission(
+      effectiveRoleId,
+      baseMode,
+      task.binding?.permissionMode,
+    );
+  }
+  if (baseMode === 'readonly' || task.binding?.permissionMode === 'readonly') {
+    return 'readonly';
+  }
+  return task.binding?.permissionMode ?? baseMode;
+}
+
+export function isReadOnlySessionTask(task: SessionTask): boolean {
+  const effectiveRoleId =
+    task.roleId ??
+    (!task.binding
+      ? inferDefaultSpecialistRole({
+          title: task.title,
+          objective: task.objective,
+          ...(task.taskKind ? { taskKind: task.taskKind } : {}),
+          ...(task.stepId ? { stepId: task.stepId } : {}),
+        })
+      : undefined);
+  if (effectiveRoleId) {
+    return isReadOnlyRole(effectiveRoleId);
+  }
+  return task.binding?.permissionMode === 'readonly';
+}
+
+export function selectTaskRunTargets(
+  allExecutable: readonly SessionTask[],
+  args?: Record<string, unknown>,
+): SessionTask[] {
+  const taskRef =
+    typeof args?.['taskRef'] === 'string' && args['taskRef'].trim()
+      ? args['taskRef'].trim()
+      : undefined;
+  const taskKeys = Array.isArray(args?.['taskKeys'])
+    ? args['taskKeys'].filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+    : undefined;
+  const rawMode =
+    typeof args?.['mode'] === 'string' ? args['mode'].trim().toLowerCase() : undefined;
+
+  if (rawMode === 'all') {
+    return allExecutable.filter((t) => t.status !== 'done' && t.status !== 'skipped');
+  }
+  if (taskRef || rawMode === 'single') {
+    if (!taskRef) return [];
+    const found = allExecutable.find(
+      (t) => t.id === taskRef || t.key?.toLowerCase() === taskRef.toLowerCase(),
+    );
+    return found ? [found] : [];
+  }
+  if (rawMode === 'batch' || (taskKeys && taskKeys.length > 0)) {
+    const wanted = new Set((taskKeys ?? []).map((k) => k.trim().toLowerCase()));
+    return allExecutable.filter(
+      (t) => wanted.has(t.id.toLowerCase()) || (t.key && wanted.has(t.key.toLowerCase())),
+    );
+  }
+  return getRunnableSessionTasks(allExecutable).filter(
+    (t) => !isSessionTaskBlockedByFailure(t, allExecutable),
+  );
+}
+
+/**
+ * Resolves the tasks targeted by a `task_run` invocation and returns `true` ONLY when
+ * there is at least one target task and EVERY target task is strictly read-only
+ * (`explorer`/`oracle`/`reviewer`/`council` or explicit `readonly` binding).
+ */
+export function isReadOnlyTaskRunForStore(
+  store: SqliteStore,
+  workSessionId: string | undefined,
+  toolName: string,
+  args?: Record<string, unknown>,
+): boolean {
+  const lower = toolName.trim().toLowerCase();
+  if (!lower.endsWith('task_run')) return false;
+
+  const sessionRef =
+    typeof args?.['sessionRef'] === 'string' && args['sessionRef'].trim()
+      ? args['sessionRef'].trim()
+      : undefined;
+  const resolvedWs = sessionRef
+    ? store.getWorkSessionByRef(sessionRef)
+    : workSessionId
+      ? store.getWorkSessionById(workSessionId)
+      : undefined;
+  if (!resolvedWs) return false;
+
+  const allExecutable = store
+    .listSessionTasks('work_session', resolvedWs.id)
+    .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+  if (allExecutable.length === 0) return false;
+
+  const targets = selectTaskRunTargets(allExecutable, args);
+  return targets.length > 0 && targets.every((t) => isReadOnlySessionTask(t));
+}
+
+export function isReadOnlyTaskRunInvocation(
+  app: OrcApp,
+  workSessionId: string | undefined,
+  toolName: string,
+  args?: Record<string, unknown>,
+): boolean {
+  return isReadOnlyTaskRunForStore(app.store, workSessionId, toolName, args);
+}

@@ -37,6 +37,11 @@ export interface OrcIpcServerOptions {
   readonly getContext: (scope?: IpcContextScope) => AgentPluginContext;
   readonly onAskPermission?: (scope?: IpcContextScope) => InteractivePermissionPrompt | undefined;
   readonly isWorkspaceReadOnly?: (scope?: IpcContextScope) => boolean;
+  readonly isReadOnlyPluginInvocation?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    scope?: IpcContextScope,
+  ) => boolean;
   readonly getDangerGuard?: () => boolean;
 }
 
@@ -283,7 +288,8 @@ export class OrcIpcServer {
         typeof args['command'] === 'string' &&
         (ctx.processControl?.isReadOnlyCommand?.(args['command']) ??
           isReadOnlyOrcSlashCommand(args['command']))) ||
-      isReadOnlyOrcPluginInvocation(tool.name, args);
+      isReadOnlyOrcPluginInvocation(tool.name, args) ||
+      Boolean(this.options.isReadOnlyPluginInvocation?.(tool.name, args, scope));
 
     if (tool.tier === 'readonly' || tool.tier === 'tracking' || isReadonlyExec) {
       return { allowed: true };

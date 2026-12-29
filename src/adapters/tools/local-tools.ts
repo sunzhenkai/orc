@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { HarnessTool } from 'harnix';
+import { classifyReadOnlyShellCommand } from '../../domain/readonly-shell.js';
 import { stripHerdrEnv } from '../herdr/herdr-reporter.js';
 
 const MAX_READ_BYTES = 128 * 1024;
@@ -134,13 +135,48 @@ async function safeRealpath(targetPath: string): Promise<string> {
   }
 }
 
-function resolveWriteScopedPath(cwd: string, target: string): string {
+async function resolveRealpathForWrite(candidate: string, depth = 0): Promise<string> {
+  if (depth > 16) {
+    throw new Error(`Too many levels of symbolic links while resolving '${candidate}'`);
+  }
+  try {
+    return await fs.realpath(candidate);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') throw err;
+  }
+
+  // Distinguish a dangling symlink from a non-existent path
+  try {
+    const lstat = await fs.lstat(candidate);
+    if (lstat.isSymbolicLink()) {
+      const linkTarget = await fs.readlink(candidate);
+      const next = path.resolve(path.dirname(candidate), linkTarget);
+      return resolveRealpathForWrite(next, depth + 1);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') throw err;
+  }
+
+  const parent = path.dirname(candidate);
+  if (parent === candidate) return candidate;
+  const realParent = await resolveRealpathForWrite(parent, depth + 1);
+  return path.join(realParent, path.basename(candidate));
+}
+
+async function resolveWriteScopedPath(cwd: string, target: string): Promise<string> {
   const root = path.resolve(cwd);
   const resolved = path.resolve(root, target);
   if (!isWithinRoot(resolved, root)) {
     throw new Error(`Path '${target}' escapes workspace root '${root}'`);
   }
-  return resolved;
+  const realRoot = await safeRealpath(root);
+  const realTarget = await resolveRealpathForWrite(resolved);
+  if (!isWithinRoot(realTarget, realRoot)) {
+    throw new Error(`Path '${target}' escapes workspace root '${root}' via symlink`);
+  }
+  return realTarget;
 }
 
 async function resolveReadScopedPath(
@@ -177,6 +213,8 @@ async function resolveReadScopedPath(
 export interface LocalToolsOptions {
   readonly cwd: string;
   readonly allowWriteAndExec?: boolean;
+  readonly allowWrite?: boolean;
+  readonly shellMode?: 'full' | 'readonly' | 'none';
   readonly readonlyAllowedRoots?: readonly string[];
   readonly homeDir?: string;
 }
@@ -256,7 +294,11 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
 
   const tools: HarnessTool[] = [readFileTool, listDirTool];
 
-  if (options.allowWriteAndExec !== false) {
+  const allowWrite = options.allowWrite ?? options.allowWriteAndExec !== false;
+  const shellMode: 'full' | 'readonly' | 'none' =
+    options.shellMode ?? (options.allowWriteAndExec === false ? 'none' : 'full');
+
+  if (allowWrite) {
     const writeFileTool: HarnessTool = {
       name: 'write_file',
       description: 'Create or overwrite a UTF-8 text file inside the task workspace directory.',
@@ -275,7 +317,7 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
           return { content: 'Missing required arguments: path, content', isError: true };
         }
         try {
-          const full = resolveWriteScopedPath(root, rel);
+          const full = await resolveWriteScopedPath(root, rel);
           await fs.mkdir(path.dirname(full), { recursive: true });
           await fs.writeFile(full, content, 'utf8');
           return { content: `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${rel}`, isError: false };
@@ -284,10 +326,16 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
         }
       },
     };
+    tools.push(writeFileTool);
+  }
 
+  if (shellMode !== 'none') {
     const runCommandTool: HarnessTool = {
       name: 'run_command',
-      description: 'Run a shell command inside the task workspace directory with a timeout.',
+      description:
+        shellMode === 'readonly'
+          ? 'Run a strictly read-only shell inspection command (e.g. find, rg/grep, ls, git status/log/diff/show, wc, head, tail, sort) inside the workspace directory.'
+          : 'Run a shell command inside the task workspace directory with a timeout.',
       parameters: {
         type: 'object',
         properties: {
@@ -299,6 +347,15 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
       async execute(args, ctx) {
         const command = typeof args['command'] === 'string' ? args['command'].trim() : '';
         if (!command) return { content: 'Missing required argument: command', isError: true };
+        if (shellMode === 'readonly') {
+          const check = classifyReadOnlyShellCommand(command);
+          if (!check.allowed) {
+            return {
+              content: `Blocked non-readonly command in readonly mode: ${check.detail ?? check.reasonCode ?? 'readonly_shell_denied'}`,
+              isError: true,
+            };
+          }
+        }
         const timeoutMs =
           typeof args['timeoutMs'] === 'number' && args['timeoutMs'] > 0
             ? Math.min(args['timeoutMs'], 60_000)
@@ -339,7 +396,7 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
       },
     };
 
-    tools.push(writeFileTool, runCommandTool);
+    tools.push(runCommandTool);
   }
 
   return tools;

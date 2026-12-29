@@ -6,6 +6,11 @@ import {
   type HerdrAgentReporter,
 } from '../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
+import {
+  isReadOnlyTaskRunInvocation,
+  isWorkSessionWriteGated,
+  resolveScopedWorkSessionPermissionMode,
+} from '../adapters/ipc/ipc-scope-policy.js';
 import { executeDecisionSlashCommand } from '../app/decision-service.js';
 import {
   formatEvolutionHistory,
@@ -500,7 +505,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   sessionCode: scopedWs.code,
                   ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
                   cwd: scopedWs.cwd,
-                  permissionMode: scopedWs.permissionMode ?? permissionMode,
+                  permissionMode: resolveScopedWorkSessionPermissionMode(
+                    app,
+                    scopedWs,
+                    scope,
+                    permissionMode,
+                  ),
                   outputMode,
                   processControl: buildReplProcessControl(),
                   ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
@@ -532,6 +542,31 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             };
           },
           onAskPermission: () => onAskPermission,
+          isWorkspaceReadOnly: (scope) => {
+            if (scope?.sessionId) {
+              const s = app.store.getSession(scope.sessionId);
+              if (s?.kind === 'main') return true;
+            }
+            const targetId =
+              scope?.workSessionId ??
+              (scope?.sessionCode
+                ? app.store.getWorkSessionByRef(scope.sessionCode)?.id
+                : undefined) ??
+              activeWorkSession?.id;
+            if (targetId) {
+              return isWorkSessionWriteGated(app, targetId);
+            }
+            return !activeWorkSession && !attachedTask;
+          },
+          isReadOnlyPluginInvocation: (toolName, args, scope) => {
+            const targetId =
+              scope?.workSessionId ??
+              (scope?.sessionCode
+                ? app.store.getWorkSessionByRef(scope.sessionCode)?.id
+                : undefined) ??
+              activeWorkSession?.id;
+            return isReadOnlyTaskRunInvocation(app, targetId, toolName, args);
+          },
           getDangerGuard: () => app.getUiPreferences().dangerGuard,
         });
       }

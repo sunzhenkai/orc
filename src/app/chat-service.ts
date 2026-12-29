@@ -6,6 +6,7 @@ import type {
   MainReadonlyGuard,
 } from '../adapters/harnix/bridge.js';
 import { extractShellCommandFromRequest } from '../domain/readonly-shell.js';
+import { isReadOnlyTaskRunForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   applyAcpTurnOutputModeDirective,
@@ -531,6 +532,20 @@ export class ChatService {
               extraTools: pluginBundle.tools,
               toolTierResolver: (toolName: string) =>
                 resolveToolTierFromMap(toolName, pluginBundle.toolTierByName),
+              ...(effectiveAgentMode === 'work_session' && resolvedWorkSessionId
+                ? {
+                    isReadOnlyPluginInvocation: (
+                      toolName: string,
+                      inputArgs?: Record<string, unknown>,
+                    ) =>
+                      isReadOnlyTaskRunForStore(
+                        this.store,
+                        resolvedWorkSessionId,
+                        toolName,
+                        inputArgs,
+                      ),
+                  }
+                : {}),
             }
           : {}),
         ...(options.mainReadonlyGuard ? { mainReadonlyGuard: options.mainReadonlyGuard } : {}),
