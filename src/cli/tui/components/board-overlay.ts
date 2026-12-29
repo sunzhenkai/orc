@@ -1,6 +1,9 @@
 import { isKeyRepeat, matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
-import { resolveTaskNodeDisplayStatus } from '../../../domain/session-task-tree.js';
+import {
+  isTaskActivelyExecuting,
+  resolveTaskNodeDisplayStatus,
+} from '../../../domain/session-task-tree.js';
 import type {
   BoardTab,
   SessionCheckpoint,
@@ -295,7 +298,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     const hasRunningTask = (nodes: readonly SessionTaskTreeNode[] | undefined): boolean => {
       if (!nodes) return false;
       for (const n of nodes) {
-        if (n.status === 'in_progress' || n.status === 'waiting_approval') return true;
+        if (isTaskActivelyExecuting(n)) return true;
         if (n.children.length > 0 && hasRunningTask(n.children)) return true;
       }
       return false;
@@ -705,6 +708,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
             const icon = formatSessionTaskStatusIcon(
               resolveTaskNodeDisplayStatus(row.node),
               spinnerTick,
+              { taskKind: row.node.taskKind },
             );
             const fold =
               row.node.children.length > 0
@@ -712,7 +716,11 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
                   ? `[+${row.node.children.length}] `
                   : ''
                 : '';
-            const keyTag = row.node.key ? `${palette.subtask(`[${row.node.key}]`)} ` : '';
+            const keyTag = row.node.key
+              ? `${palette.subtask(`[${row.node.key}]`)} `
+              : row.node.taskKind === 'proposal'
+                ? `${palette.warn('?prop')} `
+                : '';
             const roleTag = row.node.roleId ? palette.info(` @${row.node.roleId}`) : '';
             const line = fitWidth(
               `${marker} ${palette.faint(`${row.prefix}${row.connector}`)}${icon} ${fold}${keyTag}${palette.ink(row.node.title)}${roleTag}`,

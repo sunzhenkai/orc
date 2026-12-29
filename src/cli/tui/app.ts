@@ -1,4 +1,8 @@
 import { isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
+import {
+  isTaskActivelyExecuting,
+  isTaskWaitingUserApproval,
+} from '../../domain/session-task-tree.js';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1054,6 +1058,7 @@ export class OrcTuiController {
   private handoffUnsubscribe: (() => void) | undefined;
   private notificationUnsubscribe: (() => void) | undefined;
   private activeOverlay: OverlayHandle | undefined;
+  private activeApprovalOverlay: OverlayHandle | undefined;
   private mouseTrackingEnabled = false;
   private altScreenEnabled = false;
   private copyNoticeText: string | undefined;
@@ -2179,7 +2184,7 @@ export class OrcTuiController {
   private mapWorkSessionsToBoardRows(sessions: readonly WorkSession[]): BoardSessionRow[] {
     return sessions.map((session) => {
       const taskTree = this.app.sessionTasks.getTree('work_session', session.id);
-      const hasWaitingApprovalTask = taskTree.flat.some((t) => t.status === 'waiting_approval');
+      const hasWaitingApprovalTask = taskTree.flat.some((t) => isTaskWaitingUserApproval(t));
       const latestCheckpoint = this.app.checkpoints.getLatest(session.id);
       const plan =
         session.activePlanVersion !== null
@@ -2353,7 +2358,7 @@ export class OrcTuiController {
       if (!row.taskTree || row.taskTree.length === 0) continue;
       const visitTasks = (nodes: readonly SessionTaskTreeNode[]): void => {
         for (const node of nodes) {
-          if (node.status === 'in_progress' || node.status === 'waiting_approval') {
+          if (isTaskActivelyExecuting(node)) {
             const liveTaskMeta = this.runningTaskMetaById.get(node.id);
             const trackedStart = liveTaskMeta?.startedAt ?? this.runningSinceByTaskKey.get(node.id);
             const parsedUpdated = Date.parse(node.updatedAt);
@@ -4276,7 +4281,7 @@ export class OrcTuiController {
   ): void {
     this.clearAutoSummaryTimer();
     this.clearSelection();
-    this.closeOverlay();
+    this.closeOverlay({ replacingOverlay: true });
     if (this.sidebarFocused) {
       this.sidebarFocused = false;
       this.taskSidebar.exitSearchMode();
@@ -4360,23 +4365,33 @@ export class OrcTuiController {
     return result;
   }
 
-  private closeOverlay(): void {
+  private closeOverlay(options?: { readonly replacingOverlay?: boolean }): void {
     this.clearSelection();
     this.activeBoardOverlay = undefined;
     this.activeInboxOverlay = undefined;
     this.activeArchiveConfirmDialog = undefined;
     if (this.activeOverlay) {
-      this.activeOverlay.hide();
+      const closingOverlay = this.activeOverlay;
+      closingOverlay.hide();
       this.activeOverlay = undefined;
+      if (this.activeApprovalOverlay === closingOverlay) {
+        this.activeApprovalOverlay = undefined;
+      }
       this.sidebarFocused = false;
       this.taskSidebar.exitSearchMode();
       this.tui.setFocus(this.composer);
       this.tui.requestRender();
-      if (!this.closed && !this.activeApprovalEntry && this.approvalQueue.length > 0) {
-        this.pumpApprovalQueue();
-        return;
+      if (!options?.replacingOverlay && !this.closed) {
+        if (this.activeApprovalEntry) {
+          this.restoreHiddenApprovalOverlayIfNeeded();
+          return;
+        }
+        if (this.approvalQueue.length > 0) {
+          this.pumpApprovalQueue();
+          return;
+        }
       }
-      if (!this.busy && !this.closed && !this.tui.hasOverlay()) {
+      if (!options?.replacingOverlay && !this.busy && !this.closed && !this.tui.hasOverlay()) {
         if (this.queuedInputs.length > 0) {
           this.scheduleQueueDrain();
         } else {
@@ -4460,11 +4475,14 @@ export class OrcTuiController {
       },
     );
     this.openOverlay(card, '76%');
+    this.activeApprovalOverlay = this.activeOverlay;
     this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }
 
   private restoreHiddenApprovalOverlayIfNeeded(): void {
-    if (!this.activeApprovalEntry || this.activeOverlay || this.closed) return;
+    if (!this.activeApprovalEntry || this.activeOverlay || this.closed || this.tui.hasOverlay()) {
+      return;
+    }
     const entry = this.activeApprovalEntry;
     this.activeApprovalEntry = undefined;
     const release = this.activeApprovalReleaseBlocked;
@@ -4481,13 +4499,16 @@ export class OrcTuiController {
         removed?.resolve('deny');
       }
     }
+    this.app.workSessionRunner.setWaitingApproval(workSessionId, false);
     if (this.activeApprovalEntry?.workSessionId === workSessionId) {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
       const release = this.activeApprovalReleaseBlocked;
       this.activeApprovalReleaseBlocked = undefined;
       release?.();
-      this.closeOverlay();
+      if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
+        this.closeOverlay();
+      }
       entry.resolve('deny');
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
@@ -4501,13 +4522,18 @@ export class OrcTuiController {
         removed?.resolve('deny');
       }
     }
+    if (sessionId === this.mainSession.id) {
+      this.app.mainRunner.setWaitingApproval(this.domain.id, false);
+    }
     if (this.activeApprovalEntry?.sessionId === sessionId) {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
       const release = this.activeApprovalReleaseBlocked;
       this.activeApprovalReleaseBlocked = undefined;
       release?.();
-      this.closeOverlay();
+      if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
+        this.closeOverlay();
+      }
       entry.resolve('deny');
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
@@ -8027,13 +8053,12 @@ export class OrcTuiController {
         ? t('tui.archiveConfirm.optCancelRunningDesc')
         : t('tui.archiveConfirm.optCancelDesc'),
       onConfirm: () => {
-        this.closeOverlay();
         this.archiveSessionInUi(target.code, options?.reason);
-        this.restoreHiddenApprovalOverlayIfNeeded();
+        this.closeOverlay();
       },
       onCancel: () => {
         this.closeOverlay();
-        if (options?.restoreSidebarFocusOnCancel && this.showTaskSidebar) {
+        if (options?.restoreSidebarFocusOnCancel && this.showTaskSidebar && !this.tui.hasOverlay()) {
           this.setSidebarFocused(true);
         }
         this.feed.addNotice('info', t('tui.app.archiveCancelled', { code: target.code }), undefined, {
@@ -8041,7 +8066,6 @@ export class OrcTuiController {
           transient: true,
         });
         this.refreshUi();
-        this.restoreHiddenApprovalOverlayIfNeeded();
       },
       onChange: () => {
         this.tui.requestRender();

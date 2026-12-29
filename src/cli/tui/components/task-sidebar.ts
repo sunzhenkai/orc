@@ -5,13 +5,18 @@ import {
   type Component,
   type Focusable,
 } from '@mariozechner/pi-tui';
-import { resolveTaskNodeDisplayStatus } from '../../../domain/session-task-tree.js';
+import {
+  isPendingWorkerProposal,
+  isTaskWaitingUserApproval,
+  resolveTaskNodeDisplayStatus,
+} from '../../../domain/session-task-tree.js';
 import {
   formatWorkSessionPresetBadge,
   scoreWorkSessionCandidate,
   searchWorkSessionCandidates,
   type PermissionMode,
   type SessionHandoffView,
+  type SessionTaskKind,
   type SessionTaskStatus,
   type SessionTaskTreeNode,
   type WorkSession,
@@ -178,7 +183,7 @@ function isTaskNodeActive(
 ): boolean {
   return (
     node.status === 'in_progress' ||
-    node.status === 'waiting_approval' ||
+    isTaskWaitingUserApproval(node) ||
     Boolean(runningTasksById?.has(node.id))
   );
 }
@@ -225,7 +230,9 @@ export function resolveCurrentTaskAnchorIndex(
   );
   if (attentionIdx >= 0) return attentionIdx;
 
-  const pendingIdx = items.findIndex((it) => it.node.status === 'pending');
+  const pendingIdx = items.findIndex(
+    (it) => it.node.status === 'pending' || isPendingWorkerProposal(it.node),
+  );
   if (pendingIdx >= 0) return pendingIdx;
 
   return items.length - 1;
@@ -365,7 +372,13 @@ function flattenSidebarTaskNodes(roots: readonly SessionTaskTreeNode[]): Sidebar
   return out;
 }
 
-function formatCompactTaskStatusLabel(status: SessionTaskStatus): string {
+function formatCompactTaskStatusLabel(
+  status: SessionTaskStatus,
+  options?: { readonly taskKind?: SessionTaskKind | undefined },
+): string {
+  if (isPendingWorkerProposal({ status, taskKind: options?.taskKind })) {
+    return palette.warn(t('tui.worker.proposed'));
+  }
   switch (status) {
     case 'in_progress':
       return palette.running(t('tui.worker.run'));
@@ -386,7 +399,14 @@ function formatCompactTaskStatusLabel(status: SessionTaskStatus): string {
   }
 }
 
-function styleSidebarTaskTitle(status: SessionTaskStatus, title: string): string {
+function styleSidebarTaskTitle(
+  status: SessionTaskStatus,
+  title: string,
+  options?: { readonly taskKind?: SessionTaskKind | undefined },
+): string {
+  if (isPendingWorkerProposal({ status, taskKind: options?.taskKind })) {
+    return palette.ink(title);
+  }
   switch (status) {
     case 'done':
     case 'skipped':
@@ -422,11 +442,17 @@ function renderSidebarTaskRow(
 ): string {
   const { node, prefix, connector } = item;
   const displayStatus = resolveTaskNodeDisplayStatus(node);
+  const isPendingProposal = isPendingWorkerProposal({
+    status: displayStatus,
+    taskKind: node.taskKind,
+  });
   const cursorPrefix = isSelected ? `▸${prefix.slice(1)}` : prefix;
   const treeLead = isSelected
     ? palette.task(`${cursorPrefix}${connector}`)
     : palette.faint(`${cursorPrefix}${connector}`);
-  const icon = formatSessionTaskStatusIcon(displayStatus, spinnerTick);
+  const icon = formatSessionTaskStatusIcon(displayStatus, spinnerTick, {
+    taskKind: node.taskKind,
+  });
   const keyPart = node.key
     ? isAttached
       ? `${palette.emeraldPill(` ${node.key} `)} `
@@ -437,7 +463,9 @@ function renderSidebarTaskRow(
   const dynBadge =
     node.taskKind !== 'proposal' && node.origin === 'dynamic' ? `${palette.subtle('+')} ` : '';
   const leftCore = `${treeLead}${icon} ${keyPart}${dynBadge}`;
-  const isActiveTask = displayStatus === 'in_progress' || displayStatus === 'waiting_approval';
+  const isActiveTask =
+    displayStatus === 'in_progress' ||
+    (!isPendingProposal && displayStatus === 'waiting_approval');
   const isClosedTask =
     displayStatus === 'done' || displayStatus === 'skipped' || displayStatus === 'cancelled';
 
@@ -459,7 +487,7 @@ function renderSidebarTaskRow(
     displayStatus === 'in_progress' && runningMeta?.startedAt !== undefined
       ? ` ${palette.running(formatDurationMs(Math.max(0, Date.now() - runningMeta.startedAt)))}`
       : '';
-  const statusTail = ` ${formatCompactTaskStatusLabel(displayStatus)}`;
+  const statusTail = ` ${formatCompactTaskStatusLabel(displayStatus, { taskKind: node.taskKind })}`;
 
   const leftWidth = visibleWidth(leftCore);
   const roleWidth = visibleWidth(roleTail);
@@ -480,7 +508,7 @@ function renderSidebarTaskRow(
       // Spinner + @role already express running state; omit redundant 'run' text
       includeStatusTail = false;
     } else if (
-      displayStatus === 'waiting_approval' ||
+      (!isPendingProposal && displayStatus === 'waiting_approval') ||
       displayStatus === 'failed' ||
       displayStatus === 'blocked'
     ) {
@@ -505,7 +533,9 @@ function renderSidebarTaskRow(
     visibleWidth(cleanTitle) > titleBudget
       ? truncateToWidth(cleanTitle, titleBudget, '…', false)
       : cleanTitle;
-  const styledTitle = styleSidebarTaskTitle(displayStatus, clippedTitle);
+  const styledTitle = styleSidebarTaskTitle(displayStatus, clippedTitle, {
+    taskKind: node.taskKind,
+  });
   return fitWidth(
     `${leftCore}${styledTitle}${includeRoleTail ? roleTail : ''}${includeDurTail ? durTail : ''}${includeStatusTail ? statusTail : ''}`,
     innerWidth,

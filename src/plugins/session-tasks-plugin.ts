@@ -1,3 +1,4 @@
+import { isPendingWorkerProposal } from '../domain/session-task-tree.js';
 import {
   normalizeSessionTaskKind,
   normalizeSessionTaskOrigin,
@@ -1118,7 +1119,7 @@ export function createSessionTasksPlugin(
                       ...(t.error ? { error: t.error } : {}),
                     }));
                   const pendingProposals = res.tasks
-                    .filter((t) => t.taskKind === 'proposal' && t.status === 'waiting_approval')
+                    .filter((t) => isPendingWorkerProposal(t))
                     .map((p) => ({
                       id: p.id,
                       title: p.title,

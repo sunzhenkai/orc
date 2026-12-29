@@ -1,4 +1,8 @@
-import { resolveTaskNodeDisplayStatus } from '../../../domain/session-task-tree.js';
+import {
+  isPendingWorkerProposal,
+  isTaskWaitingUserApproval,
+  resolveTaskNodeDisplayStatus,
+} from '../../../domain/session-task-tree.js';
 import { formatCompactTaskError } from '../../../domain/tool-error-summary.js';
 import { truncateToWidth, visibleWidth, type Component } from '@mariozechner/pi-tui';
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
@@ -12,6 +16,7 @@ import {
   type SessionCheckpoint,
   type SessionPlan,
   type SessionTask,
+  type SessionTaskKind,
   type SessionTaskStatus,
   type SessionTaskTreeNode,
   type WorkSession,
@@ -67,8 +72,12 @@ function compactBindingModel(bindingLabel?: string): string | undefined {
   return cleaned || undefined;
 }
 
-function styledTaskIcon(status: SessionTaskStatus, spinnerTick = 0): string {
-  return formatSessionTaskStatusIcon(status, spinnerTick);
+function styledTaskIcon(
+  status: SessionTaskStatus,
+  spinnerTick = 0,
+  options?: { readonly taskKind?: SessionTaskKind | undefined },
+): string {
+  return formatSessionTaskStatusIcon(status, spinnerTick, options);
 }
 
 function renderStageRail(
@@ -311,7 +320,7 @@ export function selectVisibleTaskRowIndices(
   for (const entry of flat) {
     if (
       entry.isAttached ||
-      entry.node.status === 'waiting_approval' ||
+      isTaskWaitingUserApproval(entry.node) ||
       isActive(entry) ||
       entry.node.status === 'failed' ||
       entry.node.status === 'blocked'
@@ -333,9 +342,9 @@ export function selectVisibleTaskRowIndices(
     if (entry.isAttached) selectAttention(entry.index);
   }
 
-  // (b) Waiting-approval tasks
+  // (b) Waiting-approval tasks (human approval only; worker proposals belong in pending tier)
   for (const entry of flat) {
-    if (entry.node.status === 'waiting_approval') selectAttention(entry.index);
+    if (isTaskWaitingUserApproval(entry.node)) selectAttention(entry.index);
   }
 
   // (c) Active (in_progress / live-running) tasks: leaves first, then containers
@@ -363,13 +372,15 @@ export function selectVisibleTaskRowIndices(
     }
   }
 
-  // (f) Reserve up to 2 upcoming pending tasks after earliest active/attention index (wrap if needed)
+  // (f) Reserve up to 2 upcoming pending tasks (or pending worker proposals) after earliest active/attention index (wrap if needed)
+  const isPendingOrProposal = (entry: FlattenedTaskTreeEntry): boolean =>
+    entry.node.status === 'pending' || isPendingWorkerProposal(entry.node);
   const earliestAttentionIndex =
     allAttentionIndices.length > 0 ? allAttentionIndices[0]! : -1;
   const pendingAfter: number[] = [];
   const pendingBefore: number[] = [];
   for (const entry of flat) {
-    if (entry.node.status !== 'pending' || entry.isAttached || isActive(entry)) continue;
+    if (!isPendingOrProposal(entry) || entry.isAttached || isActive(entry)) continue;
     if (earliestAttentionIndex < 0 || entry.index > earliestAttentionIndex) {
       pendingAfter.push(entry.index);
     } else {
@@ -429,7 +440,7 @@ export function selectVisibleTaskRowIndices(
   // (i) Remaining terminal tasks closest to the active/pending frontier
   if (selected.size < limit) {
     const earliestPendingIndex = flat.findIndex(
-      (entry) => entry.node.status === 'pending' && !entry.isAttached && !isActive(entry),
+      (entry) => isPendingOrProposal(entry) && !entry.isAttached && !isActive(entry),
     );
     let anchorIndex: number;
     if (earliestAttentionIndex >= 0 && earliestPendingIndex >= 0) {
@@ -579,8 +590,9 @@ function renderTaskTreeRows(
       const liveTool =
         activeToolByTaskKey.get(node.id) ??
         (node.key ? activeToolByTaskKey.get(node.key) : undefined);
-      const runtime =
-        node.status === 'waiting_approval'
+      const runtime = isPendingWorkerProposal(node)
+        ? palette.warn(t('tui.mission.proposalPending'))
+        : isTaskWaitingUserApproval(node)
           ? palette.bold(palette.stuck(t('tui.mission.waitingApproval')))
           : node.status === 'in_progress' && startedMs
             ? palette.running(
@@ -594,7 +606,7 @@ function renderTaskTreeRows(
 
       lines.push(
         fitWidth(
-          `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(displayStatus, spinnerTick)} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
+          `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(displayStatus, spinnerTick, { taskKind: node.taskKind })} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
           safeWidth,
         ),
       );
@@ -677,7 +689,7 @@ export class MissionStripComponent implements Component {
           ? 'task'
           : 'chat';
     const track = getTrackStyle(mode);
-    const hasWaitingTask = tasks.some((item) => item.status === 'waiting_approval');
+    const hasWaitingTask = tasks.some((item) => isTaskWaitingUserApproval(item));
     const visualState = session
       ? resolveWorkSessionVisualState(session.status, liveMeta, hasWaitingTask)
       : undefined;

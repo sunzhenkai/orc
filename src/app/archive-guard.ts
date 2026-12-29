@@ -1,3 +1,7 @@
+import {
+  isTaskActivelyExecuting,
+  isTaskWaitingUserApproval,
+} from '../domain/session-task-tree.js';
 import type { WorkSession } from '../domain/types.js';
 import { t } from '../i18n/index.js';
 import type { OrcApp } from './orc-app.js';
@@ -49,10 +53,8 @@ export function inspectWorkSessionRunningState(
   const isForegroundBusy = Boolean(options?.isForegroundBusy);
 
   const tasks = app.store.listSessionTasks('work_session', session.id);
-  const runningTaskCount = tasks.filter(
-    (task) => task.status === 'in_progress' || task.status === 'waiting_approval',
-  ).length;
-  const hasWaitingApprovalTask = tasks.some((task) => task.status === 'waiting_approval');
+  const runningTaskCount = tasks.filter((task) => isTaskActivelyExecuting(task)).length;
+  const hasWaitingApprovalTask = tasks.some((task) => isTaskWaitingUserApproval(task));
 
   const runningDelegationCount = app.delegations
     .listDelegations({ workSessionId: session.id, status: 'running', limit: 20 })

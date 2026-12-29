@@ -1,9 +1,38 @@
 import type {
   SessionTask,
+  SessionTaskKind,
   SessionTaskStatus,
   SessionTaskSummary,
   SessionTaskTreeNode,
 } from './types.js';
+
+export interface SessionTaskApprovalLike {
+  readonly status: SessionTaskStatus;
+  readonly taskKind?: SessionTaskKind | undefined;
+}
+
+/**
+ * Returns true when a task row is a Worker-to-Sage dynamic proposal waiting for
+ * orchestrator review (`task_adopt_proposal` / reject), NOT a human permission prompt.
+ */
+export function isPendingWorkerProposal(task: SessionTaskApprovalLike): boolean {
+  return task.taskKind === 'proposal' && task.status === 'waiting_approval';
+}
+
+/**
+ * Returns true when a task is waiting on a human approval / permission prompt.
+ * Worker-proposed tasks stay in `waiting_approval` for Sage review and are excluded.
+ */
+export function isTaskWaitingUserApproval(task: SessionTaskApprovalLike): boolean {
+  return task.taskKind !== 'proposal' && task.status === 'waiting_approval';
+}
+
+/**
+ * Returns true when a task is actively executing or paused on a human approval prompt.
+ */
+export function isTaskActivelyExecuting(task: SessionTaskApprovalLike): boolean {
+  return task.status === 'in_progress' || isTaskWaitingUserApproval(task);
+}
 
 const CONTAINER_STATUS_PRIORITY: readonly SessionTaskStatus[] = [
   'failed',

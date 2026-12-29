@@ -1,4 +1,6 @@
+import { isPendingWorkerProposal } from '../../domain/session-task-tree.js';
 import type {
+  SessionTaskKind,
   SessionTaskStatus,
   WorkerEntry,
   WorkSessionStatus,
@@ -127,7 +129,11 @@ export function formatWorkSessionStatusBadge(
 export function formatSessionTaskStatusIcon(
   status: SessionTaskStatus,
   spinnerTick = 0,
+  options?: { readonly taskKind?: SessionTaskKind | undefined },
 ): string {
+  if (isPendingWorkerProposal({ status, taskKind: options?.taskKind })) {
+    return palette.warn('◇');
+  }
   switch (status) {
     case 'in_progress':
       return palette.running(getSpinnerFrame(spinnerTick));
