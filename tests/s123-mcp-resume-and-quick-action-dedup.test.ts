@@ -16,6 +16,7 @@ import {
   resolveEffectiveQuickActions,
 } from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
+import { isInternalOrcMcpServerName } from '../src/domain/internal-mcp.js';
 import type { SessionHandoffView, SessionQuickAction, WorkSession } from '../src/domain/types.js';
 import type { AgentPluginContext } from '../src/plugins/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
@@ -127,7 +128,7 @@ function seedNativeAndAcp(
 function getMcpEnvMap(
   mcpServers: readonly AcpStdioMcpServerConfig[] | undefined,
 ): Record<string, string> | undefined {
-  const orcServer = mcpServers?.find((s) => s.name === 'orc');
+  const orcServer = mcpServers?.find((s) => isInternalOrcMcpServerName(s.name));
   if (!orcServer) return undefined;
   return Object.fromEntries(orcServer.env.map((e) => [e.name, e.value]));
 }
@@ -521,26 +522,22 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
     expect(directRes.directError).toBeUndefined();
     expect(capturedReqs).toHaveLength(1);
     const directEnv = getMcpEnvMap(capturedReqs[0]!.mcpServers);
-    expect(directEnv).toEqual({
+    const expectedIpcEnv = {
       ORC_IPC_CONFIG: ipc.configPath!,
       ORC_IPC_SESSION_ID: ws.transcriptSessionId,
       ORC_IPC_WORK_SESSION_ID: ws.id,
       ORC_IPC_SESSION_CODE: ws.code,
-    });
-    expect(capturedReqs[0]!.extraEnvOverrides).toEqual(directEnv);
+    };
+    expect(directEnv).toEqual({ ...expectedIpcEnv, ORC_MCP_SERVER_NAME: 'orc-session' });
+    expect(capturedReqs[0]!.extraEnvOverrides).toEqual(expectedIpcEnv);
 
     // 3b. splitSessionWithAgent
     const splitRes = await app.sessionTasks.splitSessionWithAgent(ws.id);
     expect(splitRes.tasks).toHaveLength(1);
     expect(capturedReqs).toHaveLength(2);
     const splitEnv = getMcpEnvMap(capturedReqs[1]!.mcpServers);
-    expect(splitEnv).toEqual({
-      ORC_IPC_CONFIG: ipc.configPath!,
-      ORC_IPC_SESSION_ID: ws.transcriptSessionId,
-      ORC_IPC_WORK_SESSION_ID: ws.id,
-      ORC_IPC_SESSION_CODE: ws.code,
-    });
-    expect(capturedReqs[1]!.extraEnvOverrides).toEqual(splitEnv);
+    expect(splitEnv).toEqual({ ...expectedIpcEnv, ORC_MCP_SERVER_NAME: 'orc-session' });
+    expect(capturedReqs[1]!.extraEnvOverrides).toEqual(expectedIpcEnv);
   });
 
   it('4. ChatService warns and skips work_session_orchestration_only when ACP work_session lacks mcpServers while keeping read-only/permission/dangerGuard active, and strictly enforces orchestration-only when MCP is mounted or harness is non-ACP', async () => {
