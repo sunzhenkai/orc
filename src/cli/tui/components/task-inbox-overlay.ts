@@ -1546,93 +1546,27 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         this.cycleViewMode();
         return;
       }
-      if (/^[1-9]$/u.test(data)) {
-        const matched = actions.find((a) => a.kind === 'reply' && a.id === data);
-        if (matched) {
+      if (data.length === 1) {
+        const lower = data.toLowerCase();
+        const matchedIdx = actions.findIndex(
+          (act) => actionKeyHint(act).toLowerCase() === lower,
+        );
+        if (matchedIdx >= 0) {
+          const matched = actions[matchedIdx]!;
+          this.selectedActionIdx = matchedIdx;
           if (this.selectedReplyIds.size > 0) {
-            this.toggleReplySelection(matched, actions);
+            if (getMultiSelectGroup(matched) !== undefined) {
+              this.toggleReplySelection(matched, actions);
+            } else {
+              this.selectedReplyIds.clear();
+              this.feedback = undefined;
+              this.onChange();
+            }
           } else {
-            this.executeQuickAction(selected, matched);
+            this.feedback = undefined;
+            this.onChange();
           }
         }
-        return;
-      }
-      if (data === 'p' || data === 'P') {
-        const approveAction = actions.find((act) => act.kind === 'approve_plan');
-        if (approveAction) {
-          this.executeQuickAction(selected, approveAction);
-        }
-        return;
-      }
-      if (data === 'd' || data === 'D') {
-        this.selectedReplyIds.clear();
-        this.onAction({ type: 'complete_session', handoffId: selected.id, sessionCode: selected.sessionCode });
-        return;
-      }
-      if (data === 'r' || data === 'R') {
-        this.selectedReplyIds.clear();
-        this.onAction({ type: 'resume_session', handoffId: selected.id, sessionCode: selected.sessionCode });
-        return;
-      }
-      if (data === 'v' || data === 'V') {
-        this.selectedReplyIds.clear();
-        this.onAction({ type: 'inspect_session', handoffId: selected.id, sessionCode: selected.sessionCode });
-        return;
-      }
-      if (data === 'm' || data === 'M') {
-        this.selectedReplyIds.clear();
-        this.onAction({ type: 'dismiss_one', handoffId: selected.id, sessionCode: selected.sessionCode });
-        return;
-      }
-      if (data === 'x' || data === 'X') {
-        this.selectedReplyIds.clear();
-        this.onAction({ type: 'cancel_session', handoffId: selected.id, sessionCode: selected.sessionCode });
-        return;
-      }
-      if (data === 'c' || data === 'C') {
-        this.selectedReplyIds.clear();
-        this.onAction({ type: 'digest_one', handoffId: selected.id, sessionCode: selected.sessionCode });
-        return;
-      }
-      if (data === 'a' || data === 'A') {
-        const archiveAction = actions.find((act) => act.kind === 'archive');
-        if (archiveAction) {
-          this.executeQuickAction(selected, archiveAction);
-        }
-        return;
-      }
-      if (data === 'w' || data === 'W') {
-        const wrapAction = actions.find((act) => act.kind === 'wrap');
-        if (wrapAction) {
-          if (this.selectedReplyIds.size > 0) {
-            this.toggleReplySelection(wrapAction, actions);
-          } else {
-            this.executeQuickAction(selected, wrapAction);
-          }
-        }
-        return;
-      }
-      if (data === 's' || data === 'S') {
-        const memoryAction = actions.find((act) => act.kind === 'memory');
-        if (memoryAction) {
-          if (this.selectedReplyIds.size > 0) {
-            this.toggleReplySelection(memoryAction, actions);
-          } else {
-            this.executeQuickAction(selected, memoryAction);
-          }
-        }
-        return;
-      }
-      if (data === 'b' || data === 'B') {
-        const betterAction = actions.find((act) => act.kind === 'better');
-        if (betterAction) {
-          if (this.selectedReplyIds.size > 0) {
-            this.toggleReplySelection(betterAction, actions);
-          } else {
-            this.executeQuickAction(selected, betterAction);
-          }
-        }
-        return;
       }
       return;
     }
@@ -1761,14 +1695,15 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const renderedChips: string[] = [];
     let used = 0;
     let startIdx = 0;
-    if (barFocused && this.selectedActionIdx > 0) {
-      // Ensure selected chip fits within chipBudget
-      let probe = 0;
-      for (let i = 0; i <= this.selectedActionIdx; i += 1) {
-        probe += visibleWidth(chips[i]!) + (i > 0 ? 1 : 0);
-      }
-      if (probe > chipBudget) {
-        startIdx = this.selectedActionIdx;
+    if (barFocused && this.selectedActionIdx > 0 && this.selectedActionIdx < chips.length) {
+      // Ensure selected chip fits within chipBudget while keeping as many preceding chips visible as possible
+      let windowWidth = visibleWidth(chips[this.selectedActionIdx]!);
+      startIdx = this.selectedActionIdx;
+      while (startIdx > 0) {
+        const prevW = visibleWidth(chips[startIdx - 1]!) + 1;
+        if (windowWidth + prevW > chipBudget) break;
+        startIdx -= 1;
+        windowWidth += prevW;
       }
     }
 

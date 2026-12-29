@@ -257,10 +257,14 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         expect(regularMainCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Work Session Reports');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-        // Explicit Shift+Tab -> `d` disposition inside Ctrl+N completes S-1 and clears pending count to 0
+        // Explicit Shift+Tab -> `d` selects complete without submitting until Enter, which completes S-1 and clears pending count to 0
         term.sendInput('\x0e');
         term.sendInput('\x1b[Z');
         term.sendInput('d');
+        expect(app.workSessions.getWorkSession('S-1').status).toBe('waiting');
+        expect(ctrl.getPendingHandoffCount()).toBe(1);
+        expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        term.sendInput('\r');
         expect(app.workSessions.getWorkSession('S-1').status).toBe('done');
         expect(ctrl.getPendingHandoffCount()).toBe(0);
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
@@ -524,11 +528,22 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(actions).toHaveLength(1);
       expect(actions[0]).toMatchObject({ type: 'reply_session', prompt: '确认推送' });
 
-      // Shift+Tab moves focus to Quick Action Bar where `c` still supports digest_one
+      // Shift+Tab moves focus to Quick Action Bar; legacy `c` does NOT directly trigger digest_one
       overlay.handleInput('\x1b[Z');
       expect(overlay.getFocusArea()).toBe('actions');
       overlay.handleInput('c');
+      expect(actions.map((a) => a.type)).toEqual(['reply_session']);
+
+      // Returning to composer and submitting `$digest` + Enter still emits `digest_one`
+      overlay.handleInput('\x1b[Z');
+      expect(overlay.getFocusArea()).toBe('composer');
+      for (const ch of '$digest') overlay.handleInput(ch);
+      overlay.handleInput('\r');
       expect(actions.map((a) => a.type)).toEqual(['reply_session', 'digest_one']);
+
+      // Return to actions focus for subsequent `k` scroll check below
+      overlay.handleInput('\x1b[Z');
+      expect(overlay.getFocusArea()).toBe('actions');
 
       // Empty state also matches backdrop background so rounded corners stay clean
       const emptyOverlay = new TaskInboxOverlayComponent(

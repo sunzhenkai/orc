@@ -409,7 +409,8 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         expect(overlay.getFocusArea()).toBe('actions');
         term.sendInput(' '); // checks 1
         expect(overlay.getSelectedReplyIds()).toEqual(['1']);
-        term.sendInput('3'); // in multi-select mode, digit toggles 3 instead of single-firing!
+        term.sendInput('3'); // in multi-select mode, digit moves focus to 3 and toggles 3 instead of single-firing!
+        expect(overlay.getSelectedActionIndex()).toBe(2);
         expect(overlay.getSelectedReplyIds()).toEqual(['1', '3']);
         expect(followUpPrompts).toHaveLength(0);
 
@@ -432,9 +433,7 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         }
 
         // Pressing Space on a system chip shows inline hint without corrupting selection
-        term.sendInput('\x1b[C'); // move right to 2
-        term.sendInput('\x1b[C'); // move right to 3
-        term.sendInput('\x1b[C'); // move right to done
+        term.sendInput('\x1b[C'); // move right from 3 to done
         term.sendInput(' ');
         expect(overlay.getFeedback()?.level).toBe('info');
         expect(overlay.getSelectedReplyIds()).toEqual(['1', '3']);

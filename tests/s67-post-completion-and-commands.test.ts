@@ -275,10 +275,22 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     overlay.handleInput('k');
     expect(triggered).toHaveLength(0);
 
-    // `w`, `s`, `b` trigger wrap, memory, better respectively
+    // `w`, `s`, `b` only select wrap, memory, better respectively until Enter is pressed
     overlay.handleInput('w');
+    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe('wrap');
+    expect(triggered).toHaveLength(0);
+    overlay.handleInput('\r');
+
     overlay.handleInput('s');
+    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe('memory');
+    expect(triggered).toHaveLength(1);
+    overlay.handleInput('\r');
+
     overlay.handleInput('b');
+    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe('better');
+    expect(triggered).toHaveLength(2);
+    overlay.handleInput('\r');
+
     expect(triggered).toEqual([
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'wrap' },
       { type: 'post_completion', handoffId: 'hof_done_1', sessionCode: 'S-9', action: 'memory' },
