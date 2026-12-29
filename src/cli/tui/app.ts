@@ -480,13 +480,6 @@ export function classifyBusySubmission(
   if (!trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
     const roleInvocation = parseRoleInvocation(trimmed);
     if (roleInvocation && !roleInvocation.prompt) {
-      if (roleInvocation.roleId === 'orchestrator') {
-        return {
-          kind: 'blocked',
-          command: '@orchestrator',
-          reason: 'Switching work mode is unavailable while a turn is running; include a prompt to queue it.',
-        };
-      }
       return {
         kind: 'blocked',
         command: `@${roleInvocation.roleId}`,
@@ -9987,12 +9980,18 @@ export class OrcTuiController {
     const roleInvocation = parseRoleInvocation(trimmed);
     if (roleInvocation) {
       if (roleInvocation.roleId === 'orchestrator') {
-        this.setDefaultSessionStyle('orchestrator');
-        if (roleInvocation.prompt) {
-          await this.dispatchWorkSessionInBackground(roleInvocation.prompt, {
-            style: 'orchestrator',
-          });
+        if (!roleInvocation.prompt) {
+          this.feed.addNotice(
+            'warn',
+            'Usage: @orchestrator <prompt>',
+            'Dispatches a single WorkSession in orchestrator style. To change the global default style, use $main style orchestrator or Ctrl+K.',
+          );
+          this.refreshUi();
+          return;
         }
+        await this.dispatchWorkSessionInBackground(roleInvocation.prompt, {
+          style: 'orchestrator',
+        });
         return;
       }
       if (roleInvocation.roleId === 'council') {

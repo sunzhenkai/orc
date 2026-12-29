@@ -460,4 +460,49 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       await app.close();
     }
   });
+
+  it('dispatches @orchestrator <prompt> as a single orchestrator WorkSession without mutating global defaultSessionStyle, and warns on bare @orchestrator', async () => {
+    const dir = await makeTempDir('orc-at-orchestrator-');
+    const bridge = new FakeBridge(async () => ({ text: 'orchestrator turn done' }));
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const term = new MemoryTerminal(124, 36);
+      const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
+      ctrl.tui.start();
+
+      expect(ctrl.getDefaultSessionStyle()).toBe('sage');
+      expect(app.getUiPreferences().defaultSessionStyle).toBe('sage');
+
+      // Bare @orchestrator emits a Usage warning and leaves defaultSessionStyle untouched
+      await ctrl.handleSubmit('@orchestrator');
+      expect(ctrl.getDefaultSessionStyle()).toBe('sage');
+      expect(app.getUiPreferences().defaultSessionStyle).toBe('sage');
+      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      const bareRender = stripAnsi(ctrl.tui.render(124).join('\n'));
+      expect(bareRender).toContain('Usage: @orchestrator <prompt>');
+
+      // @orchestrator <prompt> dispatches one orchestrator WorkSession without mutating defaultSessionStyle
+      await ctrl.handleSubmit('@orchestrator Split auth migration into DAG tasks');
+      const sessions = app.workSessions.listWorkSessions('personal');
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]?.policy.style).toBe('orchestrator');
+      expect(ctrl.getDefaultSessionStyle()).toBe('sage');
+      expect(app.getUiPreferences().defaultSessionStyle).toBe('sage');
+
+      await app.workSessionRunner.waitForSessions([sessions[0]!.id]);
+      ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -257,6 +257,13 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       expect(classifyBusySubmission(cmd, ctx).kind, cmd).toBe('blocked');
     }
 
+    // Bare @orchestrator uses the standard role-mention prompt notice (not legacy work-mode switching copy)
+    expect(classifyBusySubmission('@orchestrator', ctx)).toEqual({
+      kind: 'blocked',
+      command: '@orchestrator',
+      reason: 'Include a prompt after the role mention to queue a turn.',
+    });
+
     // Unknown commands (including removed $bg)
     expect(classifyBusySubmission('$premission auto', ctx)).toEqual({
       kind: 'unknown',

@@ -1117,7 +1117,6 @@ const MIGRATIONS: readonly {
           const raw = JSON.parse(prefRow.value_json) as Record<string, unknown>;
           const style =
             normalizeSessionStyle(raw['defaultSessionStyle']) ??
-            normalizeSessionStyle(raw['workMode']) ??
             DEFAULT_UI_PREFERENCES.defaultSessionStyle;
           const rawTab = typeof raw['lastBoardTab'] === 'string' ? raw['lastBoardTab'] : '';
           const lastBoardTab: BoardTab =

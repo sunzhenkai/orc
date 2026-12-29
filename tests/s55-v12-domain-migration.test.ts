@@ -354,7 +354,10 @@ describe('S55 Slice 1 — 3-Layer Domain Model, Main Guard & SQLite v11→v12 Mi
   });
 
   describe('SQLite v11 → v12 lossless migration & v12 CRUD', () => {
-    function seedSyntheticV11Database(dbPath: string): void {
+    function seedSyntheticV11Database(
+      dbPath: string,
+      uiPrefsJson = '{"workMode":"sage","reasoningEffort":"high","permissionMode":"auto","lastBoardTab":"todos","showTaskSidebar":false,"useWorktree":true}',
+    ): void {
       const db = new DatabaseSync(dbPath);
       db.exec('PRAGMA foreign_keys = ON;');
       db.exec(`
@@ -375,11 +378,11 @@ describe('S55 Slice 1 — 3-Layer Domain Model, Main Guard & SQLite v11→v12 Mi
         );
 
         CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
-        INSERT INTO settings VALUES (
-          'ui_preferences',
-          '{"workMode":"sage","reasoningEffort":"high","permissionMode":"auto","lastBoardTab":"todos","showTaskSidebar":false,"useWorktree":true}',
-          '2026-12-01T00:00:00.000Z'
-        );
+      `);
+      db.prepare("INSERT INTO settings VALUES ('ui_preferences', ?, '2026-12-01T00:00:00.000Z')").run(
+        uiPrefsJson,
+      );
+      db.exec(`
 
         CREATE TABLE sessions (
           id TEXT PRIMARY KEY, domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
@@ -605,6 +608,36 @@ describe('S55 Slice 1 — 3-Layer Domain Model, Main Guard & SQLite v11→v12 Mi
         expect(store.getSession('ses_sub1')).toBeUndefined();
       } finally {
         store.close();
+      }
+    });
+
+    it('defaults ui_preferences.defaultSessionStyle to sage when legacy v11 only sets workMode="orchestrator", while preserving explicit defaultSessionStyle', () => {
+      const legacyDir = makeTempDir();
+      const legacyDbPath = path.join(legacyDir, 'orc.db');
+      seedSyntheticV11Database(
+        legacyDbPath,
+        '{"workMode":"orchestrator","reasoningEffort":"medium"}',
+      );
+      const legacyStore = new SqliteStore({ dbPath: legacyDbPath });
+      try {
+        const prefs = legacyStore.getSetting<Record<string, unknown>>('ui_preferences');
+        expect(prefs?.['defaultSessionStyle']).toBe('sage');
+      } finally {
+        legacyStore.close();
+      }
+
+      const explicitDir = makeTempDir();
+      const explicitDbPath = path.join(explicitDir, 'orc.db');
+      seedSyntheticV11Database(
+        explicitDbPath,
+        '{"defaultSessionStyle":"orchestrator","workMode":"sage"}',
+      );
+      const explicitStore = new SqliteStore({ dbPath: explicitDbPath });
+      try {
+        const prefs = explicitStore.getSetting<Record<string, unknown>>('ui_preferences');
+        expect(prefs?.['defaultSessionStyle']).toBe('orchestrator');
+      } finally {
+        explicitStore.close();
       }
     });
 

@@ -385,8 +385,20 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
         expect(orchBundle.tools.some((t) => t.name === toolName)).toBe(true);
       }
 
-      // orc_update_config accepts defaultSessionStyle='sage'
+      // orc_update_config schema description matches supported preference keys (no deprecated workMode)
       const updateCfgTool = sageBundle.tools.find((t) => t.name === 'orc_update_config')!;
+      const prefProps = (
+        updateCfgTool.parameters['properties'] as Record<string, { description?: string }>
+      )['preferences'];
+      const prefDesc = prefProps?.description ?? '';
+      expect(prefDesc).toContain('defaultSessionStyle');
+      expect(prefDesc).toContain('mainReasoningEffort');
+      expect(prefDesc).toContain('showSessionSidebar');
+      expect(prefDesc).not.toContain('workMode');
+      expect(prefDesc).not.toContain('autoTrackOrchestratorTasks');
+      expect(prefDesc).not.toContain('showTaskSidebar');
+
+      // orc_update_config accepts defaultSessionStyle='sage'
       const cfgRes = await updateCfgTool.execute(
         { preferences: { defaultSessionStyle: 'sage' } },
         { runId: 'r_cfg', sessionId: priorWs.transcriptSessionId, signal: new AbortController().signal },

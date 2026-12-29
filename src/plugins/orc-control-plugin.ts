@@ -387,7 +387,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               preferences: {
                 type: 'object',
                 description:
-                  'UI & runtime preferences patch: { workMode, permissionMode, dangerGuard, useWorktree, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, autoTrackOrchestratorTasks, showTaskSidebar, llmHarnessKind }',
+                  'UI & runtime preferences patch: { defaultSessionStyle, mainReasoningEffort, mainBindingSpec, mainOffloadMaxReadonlySteps, mainOffloadMaxElapsedMs, permissionMode, dangerGuard, useWorktree, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, showSessionSidebar, llmHarnessKind }',
               },
               defaultHarness: {
                 type: 'string',
