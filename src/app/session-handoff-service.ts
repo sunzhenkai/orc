@@ -835,6 +835,49 @@ export function isHandoffShapeAwaitingConfirm(handoff: SessionHandoffView): bool
   return handoff.userTurnCount <= 1 && handoff.assistantTurnCount >= 1;
 }
 
+const PURE_PLAN_APPROVAL_ZH_RE =
+  /^(?:(?:请|直接)?批准(?:(?:当前|该|此|上述|这个)?(?:4\s*段)?(?:正式)?(?:实施)?(?:方案|计划|规划))?(?:并(?:直接|立即|自动)?(?:开始)?(?:执行|实施|推进|开工|继续|落地))?|(?:请|直接)?(?:同意|确认|通过)(?:当前|该|此|上述|这个)?(?:4\s*段)?(?:正式)?(?:实施)?(?:方案|计划|规划)(?:并(?:直接|立即|自动)?(?:开始)?(?:执行|实施|推进|开工|继续|落地))?|(?:请|直接)?按(?:当前|该|此|上述)?(?:正式)?(?:实施)?(?:方案|计划|规划)(?:直接|立即)?(?:开始)?(?:执行|实施|推进|开工|继续|落地))$/u;
+
+const PURE_PLAN_APPROVAL_EN_RE =
+  /^(?:\$?approve(?:\s+(?:the\s+|this\s+|current\s+)?plan)?(?:\s+(?:and|&)\s+(?:start\s+)?(?:execute|implement|proceed|run|continue))?|confirm\s+(?:the\s+|this\s+|current\s+)?plan(?:\s+(?:and|&)\s+(?:start\s+)?(?:execute|implement|proceed|run|continue))?)$/iu;
+
+function normalizePurePlanApprovalCandidate(raw?: string): string {
+  return stripMarkdownNoise(raw ?? '')
+    .replace(RECOMMENDED_MARKER_RE, '')
+    .replace(/^\s*(?:\[\d+\]|选\s*\d+\s*[:：]?)\s*/u, '')
+    .replace(/[。.!！?？\s]+$/u, '')
+    .trim();
+}
+
+function isPurePlanApprovalText(raw?: string): boolean {
+  const normalized = normalizePurePlanApprovalCandidate(raw);
+  if (!normalized) return false;
+  if (PURE_PLAN_APPROVAL_EN_RE.test(normalized) || PURE_PLAN_APPROVAL_ZH_RE.test(normalized)) {
+    return true;
+  }
+  const withoutApprovePrefix = normalized.replace(/^\$approve[\s,，:：-]+/iu, '').trim();
+  if (withoutApprovePrefix && withoutApprovePrefix !== normalized) {
+    return (
+      PURE_PLAN_APPROVAL_EN_RE.test(withoutApprovePrefix) ||
+      PURE_PLAN_APPROVAL_ZH_RE.test(withoutApprovePrefix)
+    );
+  }
+  return false;
+}
+
+/**
+ * Returns true ONLY when a contextual reply action is a pure echo of the native `approve_plan`
+ * button (both cleaned label and prompt strictly match pure plan approval such as `$approve`,
+ * `批准方案并执行`, `同意当前方案并实施`, or `approve plan and execute`).
+ * Never matches concrete multi-option choices like `按方案一全量落地 V2.1` or `批准执行 3 波次代码改造`.
+ */
+export function isPurePlanApprovalEchoReply(action: {
+  readonly label?: string;
+  readonly prompt?: string;
+}): boolean {
+  return isPurePlanApprovalText(action.label) && isPurePlanApprovalText(action.prompt);
+}
+
 /**
  * Builds the unified, state-adaptive quick disposition list shared by Main Session `$do`,
  * auto-summary digest packets, and `Ctrl+N` Task Inbox.
@@ -849,13 +892,13 @@ export function buildQuickActionsForHandoff(args: {
   readonly contextualReplies?: readonly SessionQuickAction[];
   readonly includeDonePostCompletionActions?: boolean;
 }): SessionQuickAction[] {
-  const contextual = sanitizeContextualReplyActions(
+  const rawContextual = sanitizeContextualReplyActions(
     args.contextualReplies ?? [],
     MAX_CONTEXTUAL_REPLY_ACTIONS,
   );
 
   if (args.outcome === 'done' || args.workSessionStatus === 'done') {
-    const hasRecReply = contextual.some((r) => r.recommended);
+    const hasRecReply = rawContextual.some((r) => r.recommended);
     const postActions: SessionQuickAction[] =
       args.includeDonePostCompletionActions !== false
         ? [
@@ -880,13 +923,13 @@ export function buildQuickActionsForHandoff(args: {
           ]
         : [];
     return [
-      ...contextual,
+      ...rawContextual,
       {
         id: 'ack',
         label: '标已读',
         kind: 'dismiss',
         description: '从待处置列表移除（会话已完成）',
-        ...(!hasRecReply && contextual.length === 0 ? { recommended: true } : {}),
+        ...(!hasRecReply && rawContextual.length === 0 ? { recommended: true } : {}),
       },
       {
         id: 'archive',
@@ -936,7 +979,7 @@ export function buildQuickActionsForHandoff(args: {
     args.workSessionStatus === 'blocked';
 
   if (isFailedOrPaused) {
-    const cappedReplies = contextual.slice(0, 2);
+    const cappedReplies = rawContextual.slice(0, 2);
     const hasRecReply = cappedReplies.some((r) => r.recommended);
     return [
       ...cappedReplies,
@@ -978,13 +1021,20 @@ export function buildQuickActionsForHandoff(args: {
     ];
   }
 
-  const hasRecReply = contextual.some((r) => r.recommended);
-  const canDirectApprovePlan =
+  const hasUnapprovedDraftPlan =
     args.workSessionStatus === 'waiting' &&
     Boolean(args.hasPendingDraftPlan) &&
     !args.hasApprovedPlan;
+  const contextual =
+    hasUnapprovedDraftPlan &&
+    rawContextual.length === 1 &&
+    isPurePlanApprovalEchoReply(rawContextual[0]!)
+      ? []
+      : rawContextual;
+  const hasRecReply = contextual.some((r) => r.recommended);
+  const canDirectApprovePlan = hasUnapprovedDraftPlan && contextual.length === 0;
   const isPlanApprovalPending =
-    canDirectApprovePlan ||
+    hasUnapprovedDraftPlan ||
     (args.workSessionStatus === 'waiting' &&
       args.phaseGate === 'plan_approval' &&
       !args.hasApprovedPlan);
@@ -1021,7 +1071,7 @@ export function buildQuickActionsForHandoff(args: {
       id: 'open',
       label: '进会话',
       kind: 'inspect',
-      description: canDirectApprovePlan
+      description: hasUnapprovedDraftPlan
         ? '切入工作会话查看或修订方案（Ctrl+P / $revise）'
         : isPlanApprovalPending
           ? '切入工作会话审批 4 段方案（Ctrl+P / $approve）'
@@ -1093,14 +1143,20 @@ export function resolveEffectiveQuickActions(
       existingReplies,
       MAX_CONTEXTUAL_REPLY_ACTIONS,
     );
+    const effectiveReplies =
+      hasPendingDraftPlan &&
+      filteredReplies.length === 1 &&
+      isPurePlanApprovalEchoReply(filteredReplies[0]!)
+        ? []
+        : filteredReplies;
     const repliesChanged =
-      filteredReplies.length !== existingReplies.length ||
-      filteredReplies.some(
+      effectiveReplies.length !== existingReplies.length ||
+      effectiveReplies.some(
         (a, idx) =>
           a.id !== existingReplies[idx]?.id || a.label !== existingReplies[idx]?.label,
       );
     const isDone = handoff.outcome === 'done' || handoff.currentSessionStatus === 'done';
-    if (filteredReplies.length === 0 && isDone) {
+    if (effectiveReplies.length === 0 && isDone) {
       const recoveredReplies = recoverFromSummary(true);
       if (recoveredReplies.length > 0) {
         return buildLiveActions(recoveredReplies);
@@ -1110,24 +1166,28 @@ export function resolveEffectiveQuickActions(
       (a) => a.kind === 'wrap' || a.kind === 'memory' || a.kind === 'better',
     );
     if (isDone && hasPostActions !== includeDonePost) {
-      return buildLiveActions(filteredReplies);
+      return buildLiveActions(effectiveReplies);
     }
     const hasArchiveAction = handoff.quickActions.some((a) => a.kind === 'archive');
     if (isEndedHandoffState(handoff) && !hasArchiveAction) {
-      return buildLiveActions(filteredReplies);
+      return buildLiveActions(effectiveReplies);
     }
     const hasApproveAction = handoff.quickActions.some((a) => a.kind === 'approve_plan');
-    if (hasPendingDraftPlan !== hasApproveAction) {
-      return buildLiveActions(filteredReplies);
+    const shouldOfferDirectApprovePlan =
+      hasPendingDraftPlan &&
+      handoff.outcome === 'awaiting_action' &&
+      effectiveReplies.length === 0;
+    if (shouldOfferDirectApprovePlan !== hasApproveAction) {
+      return buildLiveActions(effectiveReplies);
     }
     const disallowComplete =
       !canTransitionWorkSession(handoff.currentSessionStatus, 'done') ||
       isHandoffPlanApprovalPending(handoff);
     if (disallowComplete && handoff.quickActions.some((a) => a.kind === 'complete')) {
-      return buildLiveActions(filteredReplies);
+      return buildLiveActions(effectiveReplies);
     }
     if (repliesChanged) {
-      return buildLiveActions(filteredReplies);
+      return buildLiveActions(effectiveReplies);
     }
     return handoff.quickActions;
   }
@@ -1716,7 +1776,7 @@ function isArtifactAlreadyMentioned(text: string, artifact: string): boolean {
 }
 
 const GENERIC_FOLLOWUP_BOILERPLATE_RE =
-  /^(?:执行失败|会话受阻待拍板|任务受阻待拍板|会话已完成|任务已完成|方案已就绪|方案待审批|意图与方案待确认|本轮对话已结束)(?:（[^）]*）)?[:：][\s\S]*(?:\$do|Ctrl\+N)/u;
+  /^(?:执行失败|会话受阻待拍板|任务受阻待拍板|会话已完成|任务已完成|方案已就绪|方案待审批|方案待审|方案草案含待拍板选项|意图与方案待确认|本轮对话已结束)(?:（[^）]*）)?[:：][\s\S]*(?:\$do|Ctrl\+N)/u;
 
 export function isGenericFollowUpBoilerplate(text?: string): boolean {
   const trimmed = text?.trim();
@@ -1724,12 +1784,13 @@ export function isGenericFollowUpBoilerplate(text?: string): boolean {
   return GENERIC_FOLLOWUP_BOILERPLATE_RE.test(trimmed);
 }
 
-function defaultFollowUpHint(
+export function defaultFollowUpHint(
   session: WorkSession,
   outcome: SessionHandoffOutcome,
   ctx?: {
     readonly activePlanStatus?: SessionPlanStatus;
     readonly isShapeAwaitingConfirm?: boolean;
+    readonly hasContextualReplies?: boolean;
   },
 ): string {
   if (outcome === 'failed') {
@@ -1745,7 +1806,12 @@ function defaultFollowUpHint(
     return '会话已暂停：请先处理报错或阻塞原因（如模型配额、认证、网络或角色模型配置），处理完成后在主会话用 $do retry（或 $session resume）继续执行。';
   }
   if (session.status === 'waiting' && ctx?.activePlanStatus === 'draft') {
-    return '方案待审（审批前工作区已锁定）：可在主会话用 $do approve（或 Ctrl+N 按 p）一键批准并自动开始实施，也可切入会话 Ctrl+P 审阅/修订。';
+    if (ctx.hasContextualReplies) {
+      return '方案草案含待拍板选项：可在主会话用 $do 选编号选项（如 $do 1）或按 Ctrl+N 直接回复确认，也可进会话 Ctrl+P 审阅方案。';
+    }
+    const lockSuffix =
+      session.policy.phaseGate === 'plan_approval' ? '（审批前工作区已锁定）' : '';
+    return `方案待审${lockSuffix}：可在主会话用 $do approve（或 Ctrl+N 按 p）一键批准并自动开始实施，也可切入会话 Ctrl+P 审阅/修订。`;
   }
   if (
     session.status === 'waiting' &&
@@ -2166,7 +2232,6 @@ export class SessionHandoffService {
       }
     }
     const artifactList = [...artifacts].slice(0, 12);
-    const followUpHint = defaultFollowUpHint(session, outcome, confirmCtx);
     const extractedReplies = extractReplyQuickActionsFromText(
       input.replyText ?? input.directSummary,
     );
@@ -2180,6 +2245,10 @@ export class SessionHandoffService {
       isShapeAwaitingConfirm: confirmCtx.isShapeAwaitingConfirm,
       contextualReplies,
       includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(),
+    });
+    const followUpHint = defaultFollowUpHint(session, outcome, {
+      ...confirmCtx,
+      hasContextualReplies: quickActions.some((a) => a.kind === 'reply'),
     });
 
     if (outcome === 'failed') {
@@ -2492,7 +2561,12 @@ export class SessionHandoffService {
       '   - usage：仅当当前状态为最终完成（done）且本次新增/修改了功能、命令、快捷键、配置、CLI 参数或接入方式时填写，简明说明怎么使用或生效；非 done 状态（waiting/paused/blocked/failed）或纯修 bug/重构/运维/调研无新用法时必须输出 []。',
       '   - outputs：仅保留有价值的补充细节；若 conclusion 已覆盖或仅为无意义占位，输出 []。',
       '   - nextStep：仅写明确待用户确认/拍板的事项；若会话已 done 且无待确认项，必须输出 ""（严禁把“重启生效/如何使用”或“可标已读/归档”写进 nextStep）。',
-      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（验收完成/标已读/归档/取消）重复的项。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true。',
+      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true。',
+      ...(confirmCtx.hasPendingDraftPlan
+        ? [
+            '   - 当前会话已有待审方案草案：若方案已定稿且无互斥分支需用户拍板，请输出 quickActions: []（系统会自动提供「批准方案并执行」按钮）；若用户仍需在多个具体选项/方案间抉择（如方案一/方案二），则仅输出这些具体选项，切勿再额外添加通用的「批准方案并执行」按钮。',
+          ]
+        : []),
       '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，必须在 conclusion 或 nextStep 中写清仓库/分支与状态，并给出可执行 quickActions。',
       '5. 并发会话隔离约束：如检测到与本会话改动无关的未推送提交，提醒可能是其他并发会话合入的无关提交，建议核对后再决定是否推送，切勿擅自推走无关改动。',
     ].join('\n');
@@ -2651,6 +2725,14 @@ export class SessionHandoffService {
               ? heuristic.followUpHint
               : undefined);
 
+    const fallbackFollowUpHint =
+      session.status === 'waiting' && confirmCtx.hasPendingDraftPlan
+        ? defaultFollowUpHint(session, outcome, {
+            ...confirmCtx,
+            hasContextualReplies: quickActions.some((a) => a.kind === 'reply'),
+          })
+        : heuristic.followUpHint;
+
     return {
       headline: parsed.headline,
       summaryMarkdown: formatStructuredMarkdown({
@@ -2661,7 +2743,7 @@ export class SessionHandoffService {
         ...(nextStep ? { nextStep } : {}),
       }),
       artifacts: heuristic.artifacts,
-      followUpHint: nextStep ?? heuristic.followUpHint,
+      followUpHint: nextStep ?? fallbackFollowUpHint,
       quickActions,
       summarySource: 'llm',
     };

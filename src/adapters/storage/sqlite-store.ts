@@ -2510,6 +2510,15 @@ export class SqliteStore {
     return this.getSessionPlan(workSessionId, version)!;
   }
 
+  supersedeDraftSessionPlans(workSessionId: string): number {
+    const res = this.db
+      .prepare(
+        "UPDATE session_plans SET status = 'superseded' WHERE work_session_id = ? AND status = 'draft'",
+      )
+      .run(workSessionId);
+    return Number(res.changes);
+  }
+
   // ---- Session Tasks (Layer 3: Unified Checklist + On-Demand Executable DAG Workers) ----
 
   private mapSessionTask(row: Record<string, unknown>): SessionTask {

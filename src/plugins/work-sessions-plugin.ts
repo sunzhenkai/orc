@@ -239,7 +239,15 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       lines.push(
         '',
         '### Phase Gate ACTIVE: `plan_approval` (Workspace Read-Only)',
-        '- Workspace edits are locked until a 4-section plan is saved via `session_save_plan` and approved by the user.',
+        ...(plan?.status === 'draft'
+          ? [
+              `- Draft Plan v${plan.version} is already saved and awaiting approval; workspace edits remain locked until it is approved.`,
+              '- If the user’s reply confirms a concrete option or explicitly approves execution, call `session_approve_plan` (updating the plan via `session_save_plan` first if revised) to unlock workspace edits and proceed.',
+            ]
+          : [
+              '- Workspace edits are locked until a ready-to-approve 4-section plan is saved via `session_save_plan` and approved by the user.',
+              '- If blocking scope/design choices (`- [1]` / `- [2]`) still require user selection first, wait for user confirmation before calling `session_save_plan`.',
+            ]),
       );
     } else if (effectiveGate === 'readonly_only') {
       lines.push(
@@ -1172,7 +1180,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           tier: 'orchestrator_plan',
           name: 'session_save_plan',
           description:
-            'Save a structured 4-section Markdown implementation plan (## 问题分析 / ## 实施步骤 / ## 风险与应对 / ## 验收标准) and transition session to waiting for approval.',
+            'Save a ready-to-approve structured 4-section Markdown implementation plan (## 问题分析 / ## 实施步骤 / ## 风险与应对 / ## 验收标准) and transition session to waiting for approval. If blocking scope/design choices (- [1] / - [2]) are still undecided and require user selection first, wait for user confirmation before calling session_save_plan.',
           parameters: {
             type: 'object',
             properties: {

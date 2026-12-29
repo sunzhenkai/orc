@@ -453,6 +453,9 @@ export class WorkSessionService {
         verificationSummary && verificationSummary !== ws.verificationSummary
           ? this.store.updateWorkSession(ws.id, { verificationSummary })
           : ws;
+      if (toStatus === 'done' || toStatus === 'cancelled') {
+        this.store.supersedeDraftSessionPlans(ws.id);
+      }
       return { session: updated, transitions: [] };
     }
 
@@ -460,6 +463,9 @@ export class WorkSessionService {
       status: toStatus,
       ...(verificationSummary ? { verificationSummary } : {}),
     });
+    if (toStatus === 'done' || toStatus === 'cancelled') {
+      this.store.supersedeDraftSessionPlans(ws.id);
+    }
     const rec = this.store.recordWorkSessionTransition({
       workSessionId: ws.id,
       fromStatus: ws.status,

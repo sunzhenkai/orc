@@ -44,6 +44,7 @@ import {
   formatDomainWrapupsList,
   formatSessionWrapupDetail,
 } from '../app/sage-context.js';
+import { resolveEffectiveQuickActions } from '../app/session-handoff-service.js';
 import {
   formatDomainWorktreesReport,
   formatSessionWorktreeLine,
@@ -3072,8 +3073,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 } else {
                   for (const h of pending) {
                     const actions =
-                      (h.quickActions ?? []).map((a) => a.id).join(', ') ||
-                      'complete, ack, digest';
+                      resolveEffectiveQuickActions(h)
+                        .map((a) => a.id)
+                        .join(', ') || 'complete, ack, digest';
                     process.stdout.write(
                       `${fmt.bold(h.sessionCode)} [${h.currentSessionStatus}] ${h.sessionTitle}  actions: ${fmt.cyan(actions)}\n`,
                     );
