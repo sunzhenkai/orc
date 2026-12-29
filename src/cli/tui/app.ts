@@ -411,6 +411,8 @@ export function resolveOrcBinPath(): string {
   return candidates[0]!;
 }
 
+export const DEFAULT_AUTO_SUMMARY_DEBOUNCE_MS = 2000;
+
 export interface TuiOptions {
   readonly domainSlug?: string;
   readonly sessionId?: string;
@@ -428,7 +430,7 @@ export interface TuiOptions {
   readonly clipboardWriter?: (text: string) => ClipboardCopyResult;
   /** Automatically trigger a Main summary when background work sessions finish while Main is idle (default: false). */
   readonly autoSummaryOnFinish?: boolean;
-  /** Debounce window in milliseconds to coalesce concurrent background session completions into one Main summary (default: 150). */
+  /** Debounce window in milliseconds to coalesce concurrent background session completions into one Main summary (default: 2000). */
   readonly autoSummaryDebounceMs?: number;
 }
 
@@ -1087,6 +1089,10 @@ export class OrcTuiController {
   private queueDrainScheduled = false;
   private autoSummaryTimer: ReturnType<typeof setTimeout> | undefined;
   private autoSummaryRunning = false;
+  private autoSummaryActiveHandoffIds: readonly string[] = [];
+  private autoSummaryRunPromise: Promise<void> | undefined;
+  private autoSummaryYielded = false;
+  private autoSummaryYieldedCancelPending = false;
   private readonly autoSummaryAttemptedIds = new Set<string>();
   private readonly notifiedStuckAlertKeyBySessionId = new Map<string, string>();
 
@@ -1255,6 +1261,14 @@ export class OrcTuiController {
     this.app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(
       this.buildWorkSessionMcpBridgeLazy(),
     );
+
+    this.composer.editor.onChange = (text) => {
+      if (text.trim().length > 0) {
+        this.clearAutoSummaryTimer();
+      } else {
+        this.scheduleAutoSummary();
+      }
+    };
 
     this.composer.editor.onSubmit = (text) => {
       void this.handleSubmit(text);
@@ -5377,8 +5391,16 @@ export class OrcTuiController {
     if (finished.droppedInputs && finished.droppedInputs.length > 0) {
       this.queuedInputs.push(...finished.droppedInputs);
     }
+    const consumedAutoSummaryYieldCancel =
+      finished.domainId === this.domain.id &&
+      finished.outcome === 'cancelled' &&
+      this.autoSummaryYieldedCancelPending;
+    if (finished.domainId === this.domain.id && this.autoSummaryYieldedCancelPending) {
+      this.autoSummaryYieldedCancelPending = false;
+    }
     if (
       (finished.outcome === 'cancelled' || finished.outcome === 'failed') &&
+      !consumedAutoSummaryYieldCancel &&
       !this.closed &&
       this.queuedInputs.length > 0
     ) {
@@ -5388,7 +5410,9 @@ export class OrcTuiController {
     this.refreshUi();
 
     if (
-      (finished.outcome === 'completed' || finished.outcome === 'offloaded') &&
+      (finished.outcome === 'completed' ||
+        finished.outcome === 'offloaded' ||
+        consumedAutoSummaryYieldCancel) &&
       !this.closed &&
       !this.tui.hasOverlay()
     ) {
@@ -5645,6 +5669,7 @@ export class OrcTuiController {
     }
     if (this.tui.hasOverlay()) return false;
     if (this.queuedInputs.length > 0) return false;
+    if (this.composer.editor.getText().trim().length > 0) return false;
     return !this.activeWorkSession && !this.attachedTask;
   }
 
@@ -5656,7 +5681,10 @@ export class OrcTuiController {
     if (candidates.length === 0) return;
 
     this.clearAutoSummaryTimer();
-    const delayMs = Math.max(0, this.options.autoSummaryDebounceMs ?? 150);
+    const delayMs = Math.max(
+      0,
+      this.options.autoSummaryDebounceMs ?? DEFAULT_AUTO_SUMMARY_DEBOUNCE_MS,
+    );
     this.autoSummaryTimer = setTimeout(() => {
       this.autoSummaryTimer = undefined;
       if (this.closed) return;
@@ -5678,11 +5706,60 @@ export class OrcTuiController {
     }
 
     this.autoSummaryRunning = true;
-    try {
-      await this.digestHandoffsInMainSession(ids, { autoSummary: true });
-    } finally {
-      this.autoSummaryRunning = false;
+    this.autoSummaryYielded = false;
+    this.autoSummaryActiveHandoffIds = ids;
+    let runPromise: Promise<void> | undefined;
+    runPromise = (async () => {
+      try {
+        await this.digestHandoffsInMainSession(ids, { autoSummary: true });
+      } finally {
+        const wasYielded = this.autoSummaryYielded;
+        this.autoSummaryRunning = false;
+        this.autoSummaryActiveHandoffIds = [];
+        if (this.autoSummaryRunPromise === runPromise) {
+          this.autoSummaryRunPromise = undefined;
+        }
+        if (wasYielded && !this.closed) {
+          this.scheduleAutoSummary();
+        }
+      }
+    })();
+    this.autoSummaryRunPromise = runPromise;
+    await runPromise;
+  }
+
+  private async yieldAutoSummaryForUserInput(): Promise<boolean> {
+    if (!this.autoSummaryRunning) return false;
+    const mainLive = this.app.mainRunner.getLiveView(this.domain.id);
+    if (mainLive && mainLive.stream.text.trim().length > 0) {
+      return false;
     }
+    const activeIds = [...this.autoSummaryActiveHandoffIds];
+    this.autoSummaryYielded = true;
+    for (const id of activeIds) {
+      this.autoSummaryAttemptedIds.delete(id);
+    }
+    this.autoSummaryActiveHandoffIds = [];
+    this.clearAutoSummaryTimer();
+    if (mainLive || this.app.mainRunner.isRunning(this.domain.id)) {
+      this.autoSummaryYieldedCancelPending = true;
+      const cancelRes = this.app.mainRunner.cancelDomain(this.domain.id);
+      if (!cancelRes.cancelled) {
+        this.autoSummaryYieldedCancelPending = false;
+      }
+      this.cancelPendingApprovalsForSession(this.mainSession.id);
+    }
+    const pending = this.autoSummaryRunPromise;
+    if (pending) {
+      await Promise.race([
+        pending.catch(() => {}),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 150);
+          timer.unref?.();
+        }),
+      ]);
+    }
+    return true;
   }
 
   private returnToMainSession(options?: { readonly silent?: boolean }): void {
@@ -11097,6 +11174,23 @@ export class OrcTuiController {
   async handleSubmit(rawText: string, options?: { readonly fromQueue?: boolean }): Promise<void> {
     const trimmed = rawText.trim();
     if (!trimmed) return;
+    this.clearAutoSummaryTimer();
+    if (!options?.fromQueue) {
+      await this.yieldAutoSummaryForUserInput();
+    }
+    try {
+      await this.handleSubmitInner(trimmed, options);
+    } finally {
+      if (!this.closed) {
+        this.scheduleAutoSummary();
+      }
+    }
+  }
+
+  private async handleSubmitInner(
+    trimmed: string,
+    options?: { readonly fromQueue?: boolean },
+  ): Promise<void> {
     const routed = normalizeAutoRoutedSlashCommand(trimmed);
     this.workspaceLayout.scrollToBottom();
 
@@ -13168,6 +13262,10 @@ export class OrcTuiController {
     const effectiveMainEffort: ReasoningEffort =
       this.bindingOverride?.reasoningEffort ??
       (this.mainReasoningEffort === 'inherit' ? this.reasoningEffort : this.mainReasoningEffort);
+
+    if (turnOptions?.autoSummary && this.autoSummaryYielded) {
+      return;
+    }
 
     const handle = this.app.mainRunner.dispatchTurn({
       domainSlug: this.domain.slug,

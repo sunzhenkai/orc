@@ -16,6 +16,7 @@ import {
   formatWorkSessionPolicyCompact,
   normalizePostCompletionActions,
   parsePostCompletionActions,
+  type HandoffInterruptLevel,
   type PostCompletionActionKind,
   type SessionCheckpoint,
   type SessionHandoffDeliveryState,
@@ -854,8 +855,211 @@ function normalizeContextualReplyActions(
 
 const GIT_DELIVERY_MENTION_RE =
   /(?:未提交|尚未提交|未\s*commit|尚未\s*commit|未推送|尚未推送|未\s*push|尚未\s*push|未合入|尚未合入|未合并|uncommitted|unpushed|unmerged|dirty|worktree)/iu;
+const PENDING_GIT_DELIVERY_INTERRUPT_RE =
+  /(?:未提交|尚未提交|未\s*commit|尚未\s*commit|未推送|尚未推送|未\s*push|尚未\s*push|未合入|尚未合入|未合并|待提交|待推送|待合入|uncommitted|unpushed|unmerged|\bdirty\b|Git\s*交付状态（实测）)/iu;
 const GIT_DELIVERY_ACTION_RE =
   /(?:commit|push|merge|rebase|diff|提交|推送|合入|合并|发版|发布|部署|清理\s*worktree)/iu;
+
+export const DEFAULT_HANDOFF_LEAD_MAX_CHARS = 450;
+const HANDOFF_LEAD_DETAIL_HINT = '（完整详情见 Ctrl+N 或 session_get_result）';
+const STRUCTURED_SECTION_HEADER_RE =
+  /^\*\*(结论|处置方案|Usage|关键产出|需关注与下一步)\*\*\s*[：:]/iu;
+
+/**
+ * Classifies a persisted SessionHandoff into Outbox interrupt tiers:
+ * - `L0`: internal silent self-heal (never generates a handoff record)
+ * - `L1`: passive awareness — pure completed state (`done`) without contextual reply choices
+ *   or pending uncommitted/unpushed/unmerged Git delivery clues
+ * - `L2`: attention / decision required — failed, blocked, awaiting_action, draft plan,
+ *   contextual reply choices, or pending Git delivery clues
+ */
+export function classifyHandoffInterruptLevel(
+  handoff: SessionHandoffView,
+): HandoffInterruptLevel {
+  if (handoff.outcome === 'failed' || handoff.outcome === 'blocked') {
+    return 'L2';
+  }
+  if (isHandoffDraftPlanPending(handoff) || isHandoffPlanApprovalPending(handoff)) {
+    return 'L2';
+  }
+  const isDone = handoff.outcome === 'done' || handoff.currentSessionStatus === 'done';
+  if (!isDone) {
+    return 'L2';
+  }
+  const effectiveActions = resolveEffectiveQuickActions(handoff);
+  if (effectiveActions.some((a) => a.kind === 'reply')) {
+    return 'L2';
+  }
+  const deliveryCheckText = [
+    handoff.headline,
+    handoff.summaryMarkdown,
+    handoff.followUpHint ?? '',
+  ].join('\n');
+  if (PENDING_GIT_DELIVERY_INTERRUPT_RE.test(deliveryCheckText)) {
+    return 'L2';
+  }
+  return 'L1';
+}
+
+function trimLeadTextAtBoundary(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= 1) return trimmed.slice(0, Math.max(0, maxChars));
+
+  const slice = trimmed.slice(0, maxChars);
+  const minPos = Math.floor(maxChars * 0.45);
+  let bestCut = -1;
+  for (let i = slice.length - 1; i >= minPos; i -= 1) {
+    const ch = slice[i]!;
+    if ('。！？!?\n'.includes(ch)) {
+      bestCut = i + 1;
+      break;
+    }
+    if (ch === '.' && (i + 1 === slice.length || /\s/u.test(slice[i + 1]!))) {
+      bestCut = i + 1;
+      break;
+    }
+  }
+  if (bestCut >= minPos) {
+    return slice.slice(0, bestCut).trimEnd();
+  }
+  for (let i = slice.length - 1; i >= minPos; i -= 1) {
+    const ch = slice[i]!;
+    if ('；;，, '.includes(ch)) {
+      bestCut = i;
+      break;
+    }
+  }
+  if (bestCut >= minPos) {
+    return slice.slice(0, bestCut).trimEnd();
+  }
+  return slice.trimEnd();
+}
+
+function finalizeLeadWithDetailHint(
+  body: string,
+  maxChars: number,
+  truncatedOrOmitted: boolean,
+): string {
+  const cleanBody = body.trim();
+  if (!truncatedOrOmitted) {
+    return cleanBody.length <= maxChars ? cleanBody : trimLeadTextAtBoundary(cleanBody, maxChars);
+  }
+  const ellipsis = cleanBody.endsWith('…') || cleanBody.endsWith('...') ? '' : '…';
+  const compactSuffix = `${ellipsis}${HANDOFF_LEAD_DETAIL_HINT}`;
+  if (compactSuffix.length >= maxChars) {
+    return trimLeadTextAtBoundary(cleanBody, maxChars);
+  }
+  const cleanJoiner = /[。！？!?]$/u.test(cleanBody)
+    ? `\n${HANDOFF_LEAD_DETAIL_HINT}`
+    : compactSuffix;
+  if (cleanBody.length + cleanJoiner.length <= maxChars) {
+    return `${cleanBody}${cleanJoiner}`;
+  }
+  if (cleanBody.length + compactSuffix.length <= maxChars) {
+    return `${cleanBody}${compactSuffix}`;
+  }
+  const budget = maxChars - compactSuffix.length;
+  const clipped = trimLeadTextAtBoundary(cleanBody, budget).replace(/[，,；;、:：\s]+$/u, '');
+  const clippedEllipsis = clipped.endsWith('…') || clipped.endsWith('...') ? '' : '…';
+  const result = `${clipped}${clippedEllipsis}${HANDOFF_LEAD_DETAIL_HINT}`;
+  return result.length <= maxChars ? result : result.slice(0, maxChars);
+}
+
+/**
+ * Extracts a conclusion-first lead paragraph (default ≤450 chars) for injecting a handoff
+ * into Main without bloating tokens, while leaving full `summaryMarkdown` intact on the
+ * SessionHandoff record for Ctrl+N inspection and `session_get_result`.
+ */
+export function extractHandoffLeadParagraph(
+  handoff: Pick<SessionHandoffView, 'headline' | 'summaryMarkdown'> & {
+    readonly followUpHint?: string;
+  },
+  maxChars = DEFAULT_HANDOFF_LEAD_MAX_CHARS,
+): string {
+  const limit = Math.max(20, Math.floor(maxChars));
+  const summary = (handoff.summaryMarkdown ?? '').replace(/\r\n/gu, '\n').trim();
+  const headline = (handoff.headline ?? '').trim();
+
+  if (!summary) {
+    if (!headline) return '';
+    return headline.length <= limit
+      ? headline
+      : finalizeLeadWithDetailHint(headline, limit, true);
+  }
+
+  if (summary.length <= limit) {
+    return summary;
+  }
+
+  // Parse structured sections produced by formatStructuredMarkdown()
+  const lines = summary.split('\n');
+  const sections: Array<{ readonly key: string; readonly lines: string[] }> = [];
+  for (const line of lines) {
+    const match = STRUCTURED_SECTION_HEADER_RE.exec(line.trim());
+    if (match?.[1]) {
+      sections.push({ key: match[1].toLowerCase(), lines: [line] });
+    } else if (sections.length > 0) {
+      sections[sections.length - 1]!.lines.push(line);
+    }
+  }
+
+  if (sections.length > 0) {
+    const conclusion = sections.find((s) => s.key === '结论')?.lines.join('\n').trim();
+    const nextStep = sections.find((s) => s.key === '需关注与下一步')?.lines.join('\n').trim();
+    const hasOtherSections = sections.some(
+      (s) => s.key !== '结论' && s.key !== '需关注与下一步',
+    );
+
+    if (conclusion && nextStep) {
+      const combined = `${conclusion}\n\n${nextStep}`;
+      if (!hasOtherSections && combined.length <= limit) {
+        return combined;
+      }
+      if (combined.length <= limit) {
+        const hintLine = `\n${HANDOFF_LEAD_DETAIL_HINT}`;
+        if (combined.length + hintLine.length <= limit) {
+          return `${combined}${hintLine}`;
+        }
+      }
+      // Trim conclusion first while preserving nextStep and detail hint within budget
+      const hintReserve = HANDOFF_LEAD_DETAIL_HINT.length + 2;
+      const available = Math.max(20, limit - hintReserve);
+      const maxNextChars = Math.max(24, Math.floor(available * 0.45));
+      const trimmedNext =
+        nextStep.length <= maxNextChars
+          ? nextStep
+          : `${trimLeadTextAtBoundary(nextStep, maxNextChars - 1)}…`;
+      const conclusionBudget = Math.max(16, available - trimmedNext.length - 3);
+      const trimmedConclusion =
+        conclusion.length <= conclusionBudget
+          ? conclusion
+          : `${trimLeadTextAtBoundary(conclusion, conclusionBudget - 1).replace(/[，,；;、:：\s]+$/u, '')}…`;
+      const merged = `${trimmedConclusion}\n\n${trimmedNext}\n${HANDOFF_LEAD_DETAIL_HINT}`;
+      return merged.length <= limit ? merged : finalizeLeadWithDetailHint(`${trimmedConclusion}\n\n${trimmedNext}`, limit, true);
+    }
+
+    const single = conclusion ?? nextStep;
+    if (single) {
+      if (!hasOtherSections && single.length <= limit) {
+        return single;
+      }
+      return finalizeLeadWithDetailHint(single, limit, hasOtherSections || single.length > limit);
+    }
+  }
+
+  // Unstructured summary: take first paragraph (or headline fallback)
+  const paragraphs = summary
+    .split(/\n{2,}/u)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const firstPara = paragraphs[0] || headline;
+  const hasMoreParagraphs = paragraphs.length > 1;
+  if (!hasMoreParagraphs && firstPara.length <= limit) {
+    return firstPara;
+  }
+  return finalizeLeadWithDetailHint(firstPara, limit, hasMoreParagraphs || firstPara.length > limit);
+}
 
 function mentionsPendingGitDelivery(text?: string): boolean {
   return Boolean(text && GIT_DELIVERY_MENTION_RE.test(text));
@@ -2829,6 +3033,7 @@ export class SessionHandoffService {
       '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，必须在 conclusion 或 nextStep 中写清仓库/分支与状态，并给出可执行 quickActions。',
       '5. 并发会话隔离约束：如检测到与本会话改动无关的未推送提交，提醒可能是其他并发会话合入的无关提交，建议核对后再决定是否推送，切勿擅自推走无关改动。',
       '6. 多轮会话最新优先：当会话包含历史子任务时，headline、conclusion、dispositions、nextStep 与 quickActions 必须严格基于「本轮最新回复原文」生成，禁止照搬过往轮次的处置内容。',
+      '7. 金字塔结构与长度硬约束：严格采用结论前置的金字塔汇报结构（先给核心结论与关键量化结果，再给待拍板/下一步，最后才放补充产出）；conclusion、dispositions、usage、outputs 与 nextStep 合并后的总长度严格控制在 450 字以内，做到一眼扫完即可决策。',
     ].join('\n');
 
     let parsed: ReturnType<typeof parseLlmDistillationResponse> = null;
@@ -3313,12 +3518,14 @@ export class SessionHandoffService {
     const blocks = handoffs.map((h) => {
       const outcomeZh = formatHandoffOutcomeLabel(h);
       const actions = resolveEffectiveQuickActions(h);
+      const interruptLevel = classifyHandoffInterruptLevel(h);
+      const leadSummary = extractHandoffLeadParagraph(h, DEFAULT_HANDOFF_LEAD_MAX_CHARS);
       const lines = [
         `### ${h.sessionCode}: ${h.sessionTitle}`,
         options?.autoSummary
-          ? `- 当前状态：${h.currentSessionStatus}（${outcomeZh}）`
-          : `- 当前状态：${h.currentSessionStatus}（${outcomeZh}） | 摘要来源：${h.summarySource}`,
-        h.summaryMarkdown,
+          ? `- 当前状态：${h.currentSessionStatus}（${outcomeZh} · ${interruptLevel}）`
+          : `- 当前状态：${h.currentSessionStatus}（${outcomeZh} · ${interruptLevel}） | 摘要来源：${h.summarySource}`,
+        leadSummary,
       ];
       if (actions.length > 0) {
         lines.push(`- 可用快捷处置：${formatQuickActionsCompact(actions)}`);
