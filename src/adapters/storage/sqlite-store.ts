@@ -1355,16 +1355,32 @@ const MIGRATIONS: readonly {
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
 
+export const DEFAULT_RUN_EVENTS_RETENTION_DAYS = 14;
+export const DEFAULT_RUN_EVENTS_MAX_ROWS = 20_000;
+export const DEFAULT_MIGRATION_BACKUP_KEEP = 2;
+
 export interface SqliteStoreOptions {
   readonly dbPath?: string;
   readonly orcHome?: string;
+  readonly runEventsRetentionDays?: number;
+  readonly runEventsMaxRows?: number;
+  readonly maxMigrationBackups?: number;
+  readonly skipAutoMaintenance?: boolean;
 }
 
 export class SqliteStore {
   readonly db: DatabaseSync;
   readonly dbPath: string;
+  private readonly runEventsRetentionDays: number;
+  private readonly runEventsMaxRows: number;
+  private readonly maxMigrationBackups: number;
 
   constructor(options: SqliteStoreOptions = {}) {
+    this.runEventsRetentionDays =
+      options.runEventsRetentionDays ?? DEFAULT_RUN_EVENTS_RETENTION_DAYS;
+    this.runEventsMaxRows = options.runEventsMaxRows ?? DEFAULT_RUN_EVENTS_MAX_ROWS;
+    this.maxMigrationBackups = options.maxMigrationBackups ?? DEFAULT_MIGRATION_BACKUP_KEEP;
+
     if (options.dbPath === ':memory:') {
       this.dbPath = ':memory:';
       this.db = new DatabaseSync(':memory:');
@@ -1381,8 +1397,15 @@ export class SqliteStore {
       this.db.exec('PRAGMA busy_timeout = 5000;');
     }
 
-    this.migrate();
+    const didUpgradeExistingDb = this.migrate();
     this.seedDefaults();
+    if (!didUpgradeExistingDb && !options.skipAutoMaintenance && this.dbPath !== ':memory:') {
+      try {
+        this.pruneOldRunEvents();
+      } catch {
+        // Non-fatal startup maintenance
+      }
+    }
   }
 
   close(): void {
@@ -1394,7 +1417,7 @@ export class SqliteStore {
     return cols.some((c) => c.name === column);
   }
 
-  private migrate(): void {
+  private migrate(): boolean {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY,
@@ -1432,6 +1455,7 @@ export class SqliteStore {
           }
         }
       }
+      this.rotateMigrationBackups(this.maxMigrationBackups);
     }
 
     for (const migration of pendingMigrations) {
@@ -1494,6 +1518,7 @@ export class SqliteStore {
         }
       }
     }
+    return pendingMigrations.length > 0 && initialApplied.size > 0;
   }
 
   private seedDefaults(): void {
@@ -3320,6 +3345,102 @@ export class SqliteStore {
       payload: parseJson<Record<string, unknown>>(row['payload_json']) ?? {},
       createdAt: asString(row['created_at']),
     }));
+  }
+
+  /**
+   * Prunes expired or excess `run_events` belonging to finished runs (`status != 'running'`).
+   * Never deletes events from actively running runs.
+   */
+  pruneOldRunEvents(options?: {
+    readonly retentionDays?: number;
+    readonly maxRows?: number;
+    readonly nowMs?: number;
+  }): { readonly deletedByAge: number; readonly deletedByCap: number } {
+    const retentionDays = options?.retentionDays ?? this.runEventsRetentionDays;
+    const maxRows = options?.maxRows ?? this.runEventsMaxRows;
+    const nowMs = options?.nowMs ?? Date.now();
+    let deletedByAge = 0;
+    let deletedByCap = 0;
+
+    if (retentionDays > 0) {
+      const cutoffIso = new Date(nowMs - retentionDays * 86_400_000).toISOString();
+      const res = this.db
+        .prepare(
+          `DELETE FROM run_events
+           WHERE created_at < ?
+             AND run_id IN (SELECT id FROM runs WHERE status != 'running')`,
+        )
+        .run(cutoffIso);
+      deletedByAge = Number(res.changes ?? 0);
+    }
+
+    if (maxRows > 0) {
+      const countRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM run_events
+           WHERE run_id IN (SELECT id FROM runs WHERE status != 'running')`,
+        )
+        .get() as { n?: number } | undefined;
+      const totalFinished = asNumber(countRow?.n);
+      const excess = totalFinished - maxRows;
+      if (excess > 0) {
+        const res = this.db
+          .prepare(
+            `DELETE FROM run_events
+             WHERE id IN (
+               SELECT re.id FROM run_events re
+               JOIN runs r ON r.id = re.run_id
+               WHERE r.status != 'running'
+               ORDER BY re.id ASC
+               LIMIT ?
+             )`,
+          )
+          .run(excess);
+        deletedByCap = Number(res.changes ?? 0);
+      }
+    }
+
+    return { deletedByAge, deletedByCap };
+  }
+
+  /**
+   * Rotates `<dbPath>.bak-v*` migration backups, keeping only the most recent `keep` files.
+   */
+  rotateMigrationBackups(keep = this.maxMigrationBackups): number {
+    if (this.dbPath === ':memory:' || keep < 0) return 0;
+    const dir = path.dirname(this.dbPath);
+    const prefix = `${path.basename(this.dbPath)}.bak-v`;
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir).filter((name) => name.startsWith(prefix));
+    } catch {
+      return 0;
+    }
+    if (entries.length <= keep) return 0;
+
+    const withStat = entries
+      .map((name) => {
+        const fullPath = path.join(dir, name);
+        try {
+          const st = fs.statSync(fullPath);
+          return { name, fullPath, mtimeMs: st.mtimeMs };
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((x): x is { name: string; fullPath: string; mtimeMs: number } => Boolean(x))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+
+    let removed = 0;
+    for (const stale of withStat.slice(keep)) {
+      try {
+        fs.unlinkSync(stale.fullPath);
+        removed += 1;
+      } catch {
+        // Ignore deletion race or permission errors
+      }
+    }
+    return removed;
   }
 
   // ---- Session Checkpoints ----
