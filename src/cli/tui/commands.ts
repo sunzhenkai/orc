@@ -46,7 +46,10 @@ import {
   getLocalizedWorkSessionPresetDescription,
   isWorkSessionLaunchPresetCommand,
 } from '../../domain/work-session-presets.js';
-import { ORC_CONFIG_SECTIONS } from '../../domain/orc-command.js';
+import {
+  normalizeAutoRoutedSlashCommand,
+  ORC_CONFIG_SECTIONS,
+} from '../../domain/orc-command.js';
 import {
   SETTING_CONVERGED_COMMANDS,
   SETTING_SUBCOMMANDS,
@@ -2231,6 +2234,32 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     return null;
   }
 
+  private getAutoRoutedSlashCommandSuggestion(
+    cursorLine: number,
+    textBeforeCursor: string,
+    skillCtx: SkillTriggerContext,
+  ): OrcAutocompleteItem | null {
+    if (cursorLine !== 0 || this.sources.scope === 'inbox') return null;
+    const tokenStart = textBeforeCursor.length - skillCtx.prefix.length;
+    if (textBeforeCursor.slice(0, tokenStart).trim() !== '') return null;
+    const rewritten = normalizeAutoRoutedSlashCommand(skillCtx.prefix);
+    if (!rewritten.startsWith(COMMAND_INVOKE_PREFIX)) return null;
+    const cmdName = rewritten
+      .slice(COMMAND_INVOKE_PREFIX.length)
+      .split(/\s+/u)[0]
+      ?.toLowerCase();
+    if (!cmdName) return null;
+    const baseCmd = this.commandItems.find(
+      (item) => item.kind === 'command' && item.value.toLowerCase() === cmdName,
+    );
+    if (!baseCmd) return null;
+    return {
+      ...baseCmd,
+      label: `${skillCtx.prefix} -> ${COMMAND_INVOKE_PREFIX}${baseCmd.value}`,
+      autoSubmitOnConfirm: true,
+    };
+  }
+
   async getSuggestions(
     lines: string[],
     cursorLine: number,
@@ -2264,11 +2293,18 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
     const skillCtx = extractSkillTriggerContext(textBeforeCursor);
     if (skillCtx) {
-      if (this.skillItems.length > 0) {
-        const filtered = this.filterSlashEntries(this.skillItems, skillCtx.query);
-        if (filtered.length > 0) {
-          return { items: filtered, prefix: skillCtx.prefix };
-        }
+      const autoRoutedCmd = this.getAutoRoutedSlashCommandSuggestion(
+        cursorLine,
+        textBeforeCursor,
+        skillCtx,
+      );
+      const filteredSkills =
+        this.skillItems.length > 0
+          ? this.filterSlashEntries(this.skillItems, skillCtx.query)
+          : [];
+      const items = autoRoutedCmd ? [autoRoutedCmd, ...filteredSkills] : filteredSkills;
+      if (items.length > 0) {
+        return { items, prefix: skillCtx.prefix };
       }
       return null;
     }
@@ -2406,6 +2442,9 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     }
     const skillCtx = extractSkillTriggerContext(textBeforeCursor);
     if (skillCtx) {
+      if (this.getAutoRoutedSlashCommandSuggestion(cursorLine, textBeforeCursor, skillCtx)) {
+        return true;
+      }
       return (
         this.skillItems.length > 0 &&
         this.filterSlashEntries(this.skillItems, skillCtx.query).length > 0

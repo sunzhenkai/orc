@@ -1,8 +1,11 @@
+import { normalizeAutoRoutedSlashCommand } from '../domain/orc-command.js';
 import { WORK_SESSION_LAUNCH_PRESETS } from '../domain/types.js';
 import {
   ORC_SLASH_COMMANDS,
   SESSION_CONTEXT_SHORTHAND_COMMANDS,
 } from './tui/commands.js';
+
+export { normalizeAutoRoutedSlashCommand };
 
 export interface ParsedDollarCommand {
   readonly raw: string;
@@ -13,10 +16,11 @@ export interface ParsedDollarCommand {
 /**
  * Parses a `$command [args]` line strictly at a whitespace boundary so prefixes like
  * `$session-foo` or `$runnable` never collide with `$session` or `$run`, while currency literals
- * (`$100`, `$$`) remain ordinary chat text.
+ * (`$100`, `$$`) remain ordinary chat text. Also routes standalone `/exit` (`--force` / `-f`)
+ * through `normalizeAutoRoutedSlashCommand`.
  */
 export function parseDollarCommand(raw: string): ParsedDollarCommand | null {
-  const trimmed = raw.trim();
+  const trimmed = normalizeAutoRoutedSlashCommand(raw);
   if (!trimmed.startsWith('$') || trimmed.startsWith('$$')) {
     return null;
   }

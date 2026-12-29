@@ -207,6 +207,7 @@ import {
   formatWorkspaceInitGitignorePrompt,
   formatWorkspaceInitReport,
   isReadOnlyOrcSlashCommand,
+  normalizeAutoRoutedSlashCommand,
   normalizeOrcCommand,
   parseOrcCommandArgs,
   wrapOrcPromptForTurn,
@@ -485,15 +486,16 @@ export function classifyBusySubmission(
   trimmed: string,
   ctx: BusySubmissionContext = {},
 ): BusySubmissionDecision {
-  if (trimmed.startsWith('!')) {
-    const command = (trimmed.startsWith('!!') ? trimmed.slice(2) : trimmed.slice(1)).trim();
+  const routed = normalizeAutoRoutedSlashCommand(trimmed);
+  if (routed.startsWith('!')) {
+    const command = (routed.startsWith('!!') ? routed.slice(2) : routed.slice(1)).trim();
     return command.length > 0
       ? { kind: 'queue' }
       : { kind: 'immediate', affectsNextTurn: false };
   }
 
-  if (!trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
-    const roleInvocation = parseRoleInvocation(trimmed);
+  if (!routed.startsWith(COMMAND_INVOKE_PREFIX)) {
+    const roleInvocation = parseRoleInvocation(routed);
     if (roleInvocation && !roleInvocation.prompt) {
       return {
         kind: 'blocked',
@@ -507,9 +509,9 @@ export function classifyBusySubmission(
     return { kind: 'queue' };
   }
 
-  const spaceIdx = trimmed.indexOf(' ');
-  const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
-  const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
+  const spaceIdx = routed.indexOf(' ');
+  const cmdName = (spaceIdx >= 0 ? routed.slice(1, spaceIdx) : routed.slice(1)).toLowerCase();
+  const rest = spaceIdx >= 0 ? routed.slice(spaceIdx + 1).trim() : '';
 
   if (cmdName.startsWith('tpl:')) {
     return { kind: 'queue' };
@@ -10406,6 +10408,7 @@ export class OrcTuiController {
   async handleSubmit(rawText: string, options?: { readonly fromQueue?: boolean }): Promise<void> {
     const trimmed = rawText.trim();
     if (!trimmed) return;
+    const routed = normalizeAutoRoutedSlashCommand(trimmed);
     this.workspaceLayout.scrollToBottom();
 
     if (
@@ -10421,9 +10424,9 @@ export class OrcTuiController {
     }
 
     // Local shell passthrough: `!! <cmd>` (inject into next turn) or `! <cmd>`
-    if (trimmed.startsWith('!')) {
-      const inject = trimmed.startsWith('!!');
-      const command = (inject ? trimmed.slice(2) : trimmed.slice(1)).trim();
+    if (routed.startsWith('!')) {
+      const inject = routed.startsWith('!!');
+      const command = (inject ? routed.slice(2) : routed.slice(1)).trim();
       if (!command) {
         this.feed.addNotice('warn', 'Usage: !<command> (run locally) or !!<command> (run & attach output to next turn)');
         this.refreshUi();
@@ -10439,9 +10442,9 @@ export class OrcTuiController {
     }
 
     // Built-in commands (`$cmd ...`)
-    if (trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
+    if (routed.startsWith(COMMAND_INVOKE_PREFIX)) {
       const runningBefore = !this.activeWorkSession && !this.attachedTask && this.isCurrentSessionRunning();
-      const firstTok = trimmed.slice(1).split(/\s+/u)[0]?.toLowerCase() ?? '';
+      const firstTok = routed.slice(1).split(/\s+/u)[0]?.toLowerCase() ?? '';
       const affectsNextTurn = new Set([
         'permission',
         'perm',
@@ -10454,7 +10457,7 @@ export class OrcTuiController {
         'main',
       ]).has(firstTok);
       const beforeNoticeCount = this.feed.getItems().length;
-      await this.handleSlashCommand(trimmed);
+      await this.handleSlashCommand(routed);
       if (runningBefore && affectsNextTurn && !this.closed && this.isCurrentSessionRunning()) {
         this.feed.annotateOkNoticesFrom(beforeNoticeCount, ' (takes effect next turn)');
         this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
@@ -10855,6 +10858,7 @@ export class OrcTuiController {
     trimmed: string,
     options?: { readonly fromQueue?: boolean },
   ): Promise<void> {
+    const routed = normalizeAutoRoutedSlashCommand(trimmed);
     const acpCommandNames = new Set(
       this.getNonSkillAcpCommands().map((c) => c.name.replace(/^\/+/u, '').toLowerCase()),
     );
@@ -10865,7 +10869,7 @@ export class OrcTuiController {
       !this.activeWorkSession &&
       !this.attachedTask &&
       this.app.mainRunner.isRunning(this.domain.id);
-    const decision = classifyBusySubmission(trimmed, {
+    const decision = classifyBusySubmission(routed, {
       acpCommandNames,
       configuredAcpIds,
       presetIds,
@@ -10900,7 +10904,7 @@ export class OrcTuiController {
       return;
     }
 
-    if (!trimmed.startsWith('!') && !trimmed.startsWith(COMMAND_INVOKE_PREFIX)) {
+    if (!routed.startsWith('!') && !routed.startsWith(COMMAND_INVOKE_PREFIX)) {
       await this.dispatchWorkSessionInBackground(trimmed, {
         autoTitle: true,
         goal: trimmed,
@@ -10909,9 +10913,9 @@ export class OrcTuiController {
       return;
     }
 
-    if (trimmed.startsWith('!')) {
-      const inject = trimmed.startsWith('!!');
-      const command = (inject ? trimmed.slice(2) : trimmed.slice(1)).trim();
+    if (routed.startsWith('!')) {
+      const inject = routed.startsWith('!!');
+      const command = (inject ? routed.slice(2) : routed.slice(1)).trim();
       if (!command) {
         this.feed.addNotice(
           'warn',
@@ -10925,7 +10929,7 @@ export class OrcTuiController {
     }
 
     const beforeNoticeCount = this.feed.getItems().length;
-    await this.handleSlashCommand(trimmed);
+    await this.handleSlashCommand(routed);
     if (decision.affectsNextTurn && (this.busy || this.isMainRunning()) && !this.closed) {
       this.feed.annotateOkNoticesFrom(beforeNoticeCount, ' (takes effect next turn)');
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });

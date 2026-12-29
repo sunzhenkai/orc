@@ -218,6 +218,23 @@ const READONLY_ORC_COMMAND_PREFIXES: readonly string[] = [
   '$board',
 ];
 
+const AUTO_ROUTED_SLASH_EXIT_RE = /^\/exit(?:\s+(--force|-f))?$/iu;
+
+/**
+ * Automatically routes bare `/exit` (and `/exit --force` / `/exit -f`, case-insensitive)
+ * to orc's built-in `$exit` command, while leaving `/exit <prose>`, `/exit-*`, `/exit/*`,
+ * inline `/exit`, `/quit`, and all other `/` tokens untouched.
+ */
+export function normalizeAutoRoutedSlashCommand(raw: string): string {
+  const trimmed = raw.trim();
+  const match = AUTO_ROUTED_SLASH_EXIT_RE.exec(trimmed);
+  if (!match) {
+    return trimmed;
+  }
+  const flag = match[1]?.toLowerCase();
+  return flag ? `$exit ${flag}` : '$exit';
+}
+
 export function normalizeOrcCommand(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';

@@ -9,6 +9,7 @@ import {
   type TUI,
 } from '@mariozechner/pi-tui';
 import { SKILL_INVOKE_PREFIX } from '../../../adapters/workspace/workspace-inspector.js';
+import { normalizeAutoRoutedSlashCommand } from '../../../domain/orc-command.js';
 import { ROLE_MENTION_NAMES } from '../../../domain/role-mentions.js';
 import type {
   OutputMode,
@@ -47,6 +48,7 @@ const BORDER_SENTINEL = EDITOR_BORDER_SENTINEL;
 // eslint-disable-next-line no-control-regex
 const ESCAPE_OR_CURSOR_REGEX = /\x1b_[^\x07]*\x07|\x1b\[7m([\s\S]*?)\x1b\[0m|\x1b\[[0-9;?]*[A-Za-z]/gu;
 const COMMAND_TOKEN_MATCH_REGEX = /^(\s*)(\$[^\s$/()（）]+)(?=$|\s)/u;
+const SLASH_COMMAND_TOKEN_MATCH_REGEX = /^(\s*)(\/[^\s/()（）]+)(?=$|\s)/u;
 const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?!\/)/gu;
 const ROLE_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(@[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)/gu;
 
@@ -99,6 +101,7 @@ function findTokenHighlightRanges(
 ): HighlightRange[] {
   const ranges: HighlightRange[] = [];
 
+  let autoRoutedCommandRange: HighlightRange | undefined;
   const allowCommand = options?.allowCommandAtLineStart ?? true;
   const knownCommandNames = options?.commandNames ?? BUILT_IN_COMMAND_NAME_SET;
   if (allowCommand && knownCommandNames.size > 0 && plain.includes(COMMAND_INVOKE_PREFIX)) {
@@ -115,6 +118,29 @@ function findTokenHighlightRanges(
         });
       }
     }
+  } else if (
+    allowCommand &&
+    knownCommandNames.has('exit') &&
+    plain.includes(SKILL_INVOKE_PREFIX)
+  ) {
+    const rewritten = normalizeAutoRoutedSlashCommand(plain);
+    if (rewritten.startsWith(COMMAND_INVOKE_PREFIX)) {
+      const cmdName = rewritten
+        .slice(COMMAND_INVOKE_PREFIX.length)
+        .split(/\s+/u)[0]
+        ?.toLowerCase();
+      const match = SLASH_COMMAND_TOKEN_MATCH_REGEX.exec(plain);
+      const leading = match?.[1] ?? '';
+      const rawToken = match?.[2];
+      if (cmdName && rawToken && knownCommandNames.has(cmdName)) {
+        autoRoutedCommandRange = {
+          start: leading.length,
+          end: leading.length + rawToken.length,
+          kind: 'command',
+        };
+        ranges.push(autoRoutedCommandRange);
+      }
+    }
   }
 
   if (knownSkillNames.size > 0 && plain.includes(SKILL_INVOKE_PREFIX)) {
@@ -127,7 +153,15 @@ function findTokenHighlightRanges(
       const skillName = trimmed.slice(1);
       if (!skillName || !knownSkillNames.has(skillName)) continue;
       const tokenStart = match.index + match[0].indexOf(rawToken);
-      ranges.push({ start: tokenStart, end: tokenStart + trimmed.length, kind: 'skill' });
+      const tokenEnd = tokenStart + trimmed.length;
+      if (
+        autoRoutedCommandRange &&
+        tokenStart < autoRoutedCommandRange.end &&
+        tokenEnd > autoRoutedCommandRange.start
+      ) {
+        continue;
+      }
+      ranges.push({ start: tokenStart, end: tokenEnd, kind: 'skill' });
     }
   }
 
@@ -200,7 +234,8 @@ export function highlightSkillTokensInEditorLine(
   const hasCommand =
     allowCommand &&
     knownCommandNames.size > 0 &&
-    renderedLine.includes(COMMAND_INVOKE_PREFIX);
+    (renderedLine.includes(COMMAND_INVOKE_PREFIX) ||
+      (knownCommandNames.has('exit') && renderedLine.includes(SKILL_INVOKE_PREFIX)));
   const hasSkill = knownSkillNames.size > 0 && renderedLine.includes(SKILL_INVOKE_PREFIX);
   const hasRole = renderedLine.includes('@');
   if (!hasCommand && !hasSkill && !hasRole) {
@@ -410,11 +445,17 @@ export function handleOrcEditorInput(
     const cmdCtx = extractCommandTriggerContext(cursor.line, textBeforeCursor);
     const cmdArgCtx = extractCommandArgumentContext(cursor.line, textBeforeCursor);
     const skillCtx = extractSkillTriggerContext(textBeforeCursor);
+    const isAutoRoutedSlashAtLineStart = Boolean(
+      cursor.line === 0 &&
+        skillCtx &&
+        textBeforeCursor.slice(0, textBeforeCursor.length - skillCtx.prefix.length).trim() === '' &&
+        normalizeAutoRoutedSlashCommand(skillCtx.prefix).startsWith(COMMAND_INVOKE_PREFIX),
+    );
     const atFilePrefix = extractAtFileTriggerContext(textBeforeCursor);
     if (
       (cmdCtx && cmdCtx.atLineStart) ||
       cmdArgCtx !== null ||
-      (skillCtx && options.skillNames.size > 0) ||
+      (skillCtx && (options.skillNames.size > 0 || isAutoRoutedSlashAtLineStart)) ||
       atFilePrefix !== null
     ) {
       triggerAutocomplete();
