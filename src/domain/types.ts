@@ -448,6 +448,23 @@ export function clampMainOffloadElapsedMs(value: unknown, fallback = 25_000): nu
   return Math.max(MAIN_OFFLOAD_ELAPSED_MIN_MS, Math.min(MAIN_OFFLOAD_ELAPSED_MAX_MS, n));
 }
 
+export const MAX_SAFE_READONLY_SCRIPTS = 64;
+
+export function normalizeSafeReadonlyScripts(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_SAFE_READONLY_SCRIPTS) break;
+  }
+  return out;
+}
+
 export interface UiPreferences {
   readonly reasoningEffort: ReasoningEffort;
   readonly mainReasoningEffort: MainReasoningEffort;
@@ -456,6 +473,7 @@ export interface UiPreferences {
   readonly mainOffloadMaxElapsedMs: number;
   readonly permissionMode: PermissionMode;
   readonly dangerGuard: boolean;
+  readonly safeReadonlyScripts?: readonly string[];
   readonly useWorktree: boolean;
   readonly outputMode: OutputMode;
   readonly language: LanguagePreference;
@@ -475,6 +493,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   mainOffloadMaxElapsedMs: 25_000,
   permissionMode: 'ask',
   dangerGuard: true,
+  safeReadonlyScripts: [],
   useWorktree: true,
   outputMode: 'standard',
   language: 'auto',
@@ -719,6 +738,7 @@ export interface SessionTask {
   readonly dependsOn: readonly string[];
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
+  readonly reuseWorkerFromTaskKey?: string;
   readonly status: SessionTaskStatus;
   readonly workerSessionId?: string;
   readonly note?: string;
@@ -753,6 +773,7 @@ export interface SessionTaskTreeInput {
   readonly dependsOn?: readonly string[];
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
+  readonly reuseWorkerFromTaskKey?: string;
   readonly status?: SessionTaskStatus;
   readonly note?: string;
   readonly children?: readonly SessionTaskTreeInput[];

@@ -21,6 +21,7 @@ import {
   clampMainOffloadSteps,
   DEFAULT_UI_PREFERENCES,
   isMainReasoningEffort,
+  normalizeSafeReadonlyScripts,
   normalizeSessionStyle,
   SessionApprovalStore,
   type AgentBinding,
@@ -312,6 +313,16 @@ export class OrcApp {
     this.plugins.register(createKnowledgePlugin(this));
     this.plugins.register(createSessionTasksPlugin(this.sessionTasks, this.workSessions));
     this.plugins.register(createWorkSessionsPlugin(this));
+    this.workSessionRunnerUnsubscribe = this.workSessionRunner.subscribe((ev) => {
+      if (ev.kind === 'cancelled') {
+        this.sessionTasks.cancelActiveDispatches(ev.workSessionId);
+      } else if (
+        ev.kind === 'finished' &&
+        (ev.event.session.status === 'cancelled' || ev.event.session.status === 'paused')
+      ) {
+        this.sessionTasks.cancelActiveDispatches(ev.event.session.id);
+      }
+    });
     this.syncActiveLocale(options.language);
 
     if (options.recoverOnStart) {
@@ -406,6 +417,7 @@ export class OrcApp {
         typeof raw?.dangerGuard === 'boolean'
           ? raw.dangerGuard
           : DEFAULT_UI_PREFERENCES.dangerGuard,
+      safeReadonlyScripts: normalizeSafeReadonlyScripts(raw?.safeReadonlyScripts),
       useWorktree:
         typeof raw?.useWorktree === 'boolean'
           ? raw.useWorktree
@@ -462,6 +474,7 @@ export class OrcApp {
     }
     const next: UiPreferences = {
       ...(merged as unknown as UiPreferences),
+      safeReadonlyScripts: normalizeSafeReadonlyScripts(merged['safeReadonlyScripts']),
       defaultSessionStyle:
         normalizeSessionStyle(merged['defaultSessionStyle']) ??
         DEFAULT_UI_PREFERENCES.defaultSessionStyle,
@@ -487,6 +500,7 @@ export class OrcApp {
   }
 
   private closed = false;
+  private workSessionRunnerUnsubscribe: (() => void) | undefined;
 
   isClosed(): boolean {
     return this.closed;
@@ -494,12 +508,15 @@ export class OrcApp {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.workSessionRunnerUnsubscribe?.();
+    this.workSessionRunnerUnsubscribe = undefined;
     this.userMessageSummarizer.close();
     this.workSessions.close();
     this.notifications.close();
     this.turnHooks.clearAll();
     await this.mainRunner.cancelAll();
     await this.workSessionRunner.cancelAll();
+    this.sessionTasks.close();
     await this.delegations.cancelAll();
     await this.decisions.close();
     await this.bridge.closeAll();

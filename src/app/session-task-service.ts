@@ -60,8 +60,16 @@ import type { CheckpointService } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
 import { runChatWithPermissionRecovery } from './permission-recovery.js';
 import type { RoleService } from './role-service.js';
+import {
+  TaskDispatchManager,
+  type TaskDispatchResult,
+  type TaskWaitOptions,
+  type TaskWaitResult,
+} from './task-dispatch-manager.js';
 import type { WorkSessionService } from './work-session-service.js';
 import type { WorktreeService } from './worktree-service.js';
+
+export type { TaskDispatchResult, TaskWaitOptions, TaskWaitResult };
 
 const MAX_TASK_DEPTH = 8;
 const MAX_PENDING_PROPOSALS_PER_WORKER = 5;
@@ -69,6 +77,11 @@ const MAX_PENDING_PROPOSALS_PER_WORKER = 5;
 /** Maximum automatic or agent-driven retries after the initial attempt fails (1 initial + 2 retries = 3 attempts). */
 export const MAX_TASK_RETRIES = 2;
 export const MAX_TASK_ATTEMPTS = 1 + MAX_TASK_RETRIES;
+export const MAX_STICKY_WORKER_TASKS = 8;
+
+function bindingFingerprint(b: AgentBinding): string {
+  return `${b.harnessKind}:${b.acpAgentId ?? ''}:${b.providerId ?? ''}:${b.model ?? ''}`;
+}
 
 export class TaskRetryExhaustedError extends Error {
   readonly code = 'TASK_RETRY_EXHAUSTED';
@@ -157,6 +170,7 @@ export interface UpsertSessionTaskInput {
   readonly dependsOn?: readonly string[];
   readonly roleId?: SpecialistRoleId | null;
   readonly binding?: AgentBinding | null;
+  readonly reuseWorkerFromTaskKey?: string | null;
   readonly status?: SessionTaskStatus;
   readonly note?: string | null;
 }
@@ -173,6 +187,7 @@ export interface ExecutableSessionTaskInput {
   readonly dependsOn?: readonly string[];
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
+  readonly reuseWorkerFromTaskKey?: string;
   readonly parentId?: string;
   readonly note?: string;
 }
@@ -196,6 +211,7 @@ export interface InsertDynamicTaskInput {
   readonly priority?: number;
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
+  readonly reuseWorkerFromTaskKey?: string;
   readonly parentId?: string;
   readonly note?: string;
 }
@@ -256,6 +272,7 @@ export interface SplitDynamicSubTaskInput {
   readonly priority?: number;
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
+  readonly reuseWorkerFromTaskKey?: string;
   readonly note?: string;
 }
 
@@ -315,6 +332,8 @@ export interface TaskWaveResult {
   readonly allDone: boolean;
   readonly adaptationGuidance: string;
 }
+
+export type TaskWaveRunResult = TaskWaveResult;
 
 export interface TaskRunCallbacks {
   readonly onDirectStart?: (session: WorkSession) => void;
@@ -504,6 +523,10 @@ export class SessionTaskService {
   private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
   private readonly listeners = new Set<(event: SessionTaskServiceEvent) => void>();
   private readonly consecutiveFailuresBySession = new Map<string, number>();
+  private readonly dispatchManager = new TaskDispatchManager();
+  private readonly activeWorkerSessionIds = new Set<string>();
+  private readonly activeTaskByWorkerSession = new Map<string, string>();
+  private readonly stickyWorkerTaskHistory = new Map<string, string[]>();
 
   constructor(
     private readonly store: SqliteStore,
@@ -543,6 +566,10 @@ export class SessionTaskService {
 
   setCheckpoints(checkpoints: CheckpointService): void {
     this.checkpoints = checkpoints;
+  }
+
+  getActiveTaskIdForWorkerSession(workerSessionId: string): string | undefined {
+    return this.activeTaskByWorkerSession.get(workerSessionId);
   }
 
   setDefaultTaskMcpBridgeProvider(provider?: TaskMcpBridgeProvider): void {
@@ -647,6 +674,7 @@ export class SessionTaskService {
     }
 
     this.emitTasksChanged('work_session', current.id);
+    this.cancelActiveDispatches(session.id);
     return { session: current, pauseReason };
   }
 
@@ -729,6 +757,7 @@ export class SessionTaskService {
       readonly dependsOn?: readonly string[];
       readonly roleId?: SpecialistRoleId;
       readonly binding?: AgentBinding;
+      readonly reuseWorkerFromTaskKey?: string;
       readonly status: SessionTaskStatus;
       readonly note?: string;
     }> = [];
@@ -767,6 +796,9 @@ export class SessionTaskService {
             : {}),
           ...(node.roleId ? { roleId: node.roleId } : {}),
           ...(node.binding ? { binding: node.binding } : {}),
+          ...(node.reuseWorkerFromTaskKey?.trim()
+            ? { reuseWorkerFromTaskKey: node.reuseWorkerFromTaskKey.trim() }
+            : {}),
           status,
           ...(node.note?.trim() ? { note: node.note.trim() } : {}),
         });
@@ -881,6 +913,14 @@ export class SessionTaskService {
         ...(normalizedDependsOn !== undefined ? { dependsOn: normalizedDependsOn } : {}),
         ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
         ...(input.binding !== undefined ? { binding: input.binding } : {}),
+        ...(input.reuseWorkerFromTaskKey !== undefined
+          ? {
+              reuseWorkerFromTaskKey:
+                input.reuseWorkerFromTaskKey === null
+                  ? null
+                  : input.reuseWorkerFromTaskKey.trim() || null,
+            }
+          : {}),
         ...(status !== undefined ? { status } : {}),
         ...(status === 'pending' ? { error: null, finishedAt: null } : {}),
         ...(input.note !== undefined ? { note: input.note === null ? null : input.note.trim() } : {}),
@@ -916,6 +956,9 @@ export class SessionTaskService {
         : {}),
       ...(input.roleId ? { roleId: input.roleId } : {}),
       ...(input.binding ? { binding: input.binding } : {}),
+      ...(typeof input.reuseWorkerFromTaskKey === 'string' && input.reuseWorkerFromTaskKey.trim()
+        ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
+        : {}),
       status: status ?? 'pending',
       ...(input.note ? { note: input.note.trim() } : {}),
     });
@@ -1132,6 +1175,9 @@ export class SessionTaskService {
       dependsOn: dagPlan.dependsOn,
       ...(input.roleId ? { roleId: input.roleId } : {}),
       ...(input.binding ? { binding: input.binding } : {}),
+      ...(input.reuseWorkerFromTaskKey?.trim()
+        ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
+        : {}),
       ...(input.note ? { note: input.note.trim() } : {}),
       ...(inheritedAttempts > 0 ? { attempts: inheritedAttempts } : {}),
       status: 'pending',
@@ -1291,6 +1337,9 @@ export class SessionTaskService {
           dependsOn: item.dependsOn,
           ...(item.roleId ? { roleId: item.roleId } : {}),
           ...(item.binding ? { binding: item.binding } : {}),
+          ...(item.reuseWorkerFromTaskKey?.trim()
+            ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey.trim() }
+            : {}),
           ...(item.note ? { note: item.note.trim() } : {}),
           ...(isEntryReplanned ? { attempts: maxDiscardedAttempts } : {}),
           status: 'pending',
@@ -1409,8 +1458,10 @@ export class SessionTaskService {
           dependsOn: planEntry.dependsOn,
           ...(sub.roleId ?? target.roleId ? { roleId: (sub.roleId ?? target.roleId)! } : {}),
           ...(sub.binding ?? target.binding ? { binding: (sub.binding ?? target.binding)! } : {}),
+          ...(sub.reuseWorkerFromTaskKey?.trim()
+            ? { reuseWorkerFromTaskKey: sub.reuseWorkerFromTaskKey.trim() }
+            : {}),
           ...(sub.note ? { note: sub.note.trim() } : {}),
-          ...(target.attempts > 0 && idx === 0 ? { attempts: target.attempts } : {}),
           status: 'pending',
         }),
       );
@@ -1672,7 +1723,7 @@ export class SessionTaskService {
       ...(input.note ? { note: input.note.trim() } : {}),
       status: 'pending',
     });
-    const ensured = this.ensureWorkerSession(session, created);
+    const ensured = this.ensureWorkerSession(session, created).task;
     this.emitTasksChanged('work_session', session.id);
     return ensured;
   }
@@ -1861,21 +1912,134 @@ export class SessionTaskService {
     return updated;
   }
 
-  private ensureWorkerSession(session: WorkSession, task: SessionTask): SessionTask {
-    if (task.workerSessionId && this.store.getSession(task.workerSessionId)) {
-      return task;
+  private canReuseWorkerSession(
+    candidate: SessionTask,
+    session: WorkSession,
+    effectiveRoleId?: SpecialistRoleId,
+    binding?: AgentBinding,
+  ): boolean {
+    const sid = candidate.workerSessionId;
+    if (!sid) return false;
+    if (this.activeWorkerSessionIds.has(sid)) return false;
+    const sess = this.store.getSession(sid);
+    if (!sess || sess.cwd !== session.cwd) return false;
+    if (candidate.roleId !== effectiveRoleId) return false;
+    if (sess.binding && binding && bindingFingerprint(sess.binding) !== bindingFingerprint(binding)) {
+      return false;
     }
-    const label = task.key ? `[${session.code}:${task.key}] ${task.title}` : `[${session.code}] ${task.title}`;
+    const executedCount = this.stickyWorkerTaskHistory.get(sid)?.length ?? 1;
+    if (executedCount >= MAX_STICKY_WORKER_TASKS) return false;
+    return true;
+  }
+
+  private ensureWorkerSession(
+    session: WorkSession,
+    task: SessionTask,
+    stickyOpts?: {
+      readonly effectiveRoleId?: SpecialistRoleId;
+      readonly binding?: AgentBinding;
+      readonly allTasks?: readonly SessionTask[];
+      readonly stickyWorker?: boolean;
+    },
+  ): { readonly task: SessionTask; readonly reusedFromKeys: readonly string[] } {
+    const existingSessionValid =
+      Boolean(task.workerSessionId) && Boolean(this.store.getSession(task.workerSessionId!));
+
+    if (!stickyOpts) {
+      if (existingSessionValid) {
+        return { task, reusedFromKeys: [] };
+      }
+    } else if (
+      existingSessionValid &&
+      task.attempts > 0 &&
+      !this.activeWorkerSessionIds.has(task.workerSessionId!)
+    ) {
+      const history = this.stickyWorkerTaskHistory.get(task.workerSessionId!) ?? [];
+      const selfKey = task.key ?? task.id;
+      return { task, reusedFromKeys: history.filter((k) => k !== selfKey) };
+    }
+
+    if (stickyOpts) {
+      const candidatesPool =
+        stickyOpts.allTasks ?? this.store.listSessionTasks('work_session', session.id);
+      let reusedCandidate: SessionTask | undefined;
+
+      const explicitKey = task.reuseWorkerFromTaskKey?.trim();
+      if (explicitKey) {
+        const explicit = candidatesPool.find(
+          (t) => t.id !== task.id && (t.key === explicitKey || t.id === explicitKey),
+        );
+        if (
+          explicit &&
+          this.canReuseWorkerSession(
+            explicit,
+            session,
+            stickyOpts.effectiveRoleId,
+            stickyOpts.binding,
+          )
+        ) {
+          reusedCandidate = explicit;
+        }
+      }
+
+      const autoStickyEnabled =
+        stickyOpts.stickyWorker === true ||
+        (session.worktree?.status === 'active' && stickyOpts.stickyWorker !== false);
+      if (!reusedCandidate && autoStickyEnabled) {
+        const doneCandidates = candidatesPool
+          .filter(
+            (t) =>
+              t.status === 'done' &&
+              t.id !== task.id &&
+              this.canReuseWorkerSession(
+                t,
+                session,
+                stickyOpts.effectiveRoleId,
+                stickyOpts.binding,
+              ),
+          )
+          .sort((a, b) => {
+            const aTs = a.finishedAt ? Date.parse(a.finishedAt) || 0 : 0;
+            const bTs = b.finishedAt ? Date.parse(b.finishedAt) || 0 : 0;
+            return bTs !== aTs ? bTs - aTs : b.position - a.position;
+          });
+        reusedCandidate = doneCandidates[0];
+      }
+
+      if (reusedCandidate?.workerSessionId) {
+        const sid = reusedCandidate.workerSessionId;
+        const history = this.stickyWorkerTaskHistory.get(sid);
+        const reusedFromKeys =
+          history && history.length > 0
+            ? [...history]
+            : [reusedCandidate.key ?? reusedCandidate.id];
+        const updated =
+          task.workerSessionId === sid
+            ? task
+            : this.store.updateSessionTask(task.id, { workerSessionId: sid });
+        return { task: updated, reusedFromKeys };
+      }
+
+      if (existingSessionValid && !this.activeWorkerSessionIds.has(task.workerSessionId!)) {
+        return { task, reusedFromKeys: [] };
+      }
+    }
+
+    const resolvedBinding = stickyOpts?.binding ?? task.binding;
+    const label = task.key
+      ? `[${session.code}:${task.key}] ${task.title}`
+      : `[${session.code}] ${task.title}`;
     const workerSession = this.store.createSession({
       domainId: session.domainId,
       kind: 'task_worker',
       workSessionId: session.id,
       sessionTaskId: task.id,
       title: label,
-      ...(task.binding ? { binding: task.binding } : {}),
+      ...(resolvedBinding ? { binding: resolvedBinding } : {}),
       cwd: session.cwd,
     });
-    return this.store.updateSessionTask(task.id, { workerSessionId: workerSession.id });
+    const updated = this.store.updateSessionTask(task.id, { workerSessionId: workerSession.id });
+    return { task: updated, reusedFromKeys: [] };
   }
 
   private buildWorkerBrief(
@@ -1883,6 +2047,7 @@ export class SessionTaskService {
     plan: SessionPlan | undefined,
     task: SessionTask,
     allTasks: readonly SessionTask[],
+    reusedFromKeys: readonly string[] = [],
   ): string {
     const byKey = new Map(allTasks.filter((t) => t.key).map((t) => [t.key!, t]));
     const lines: string[] = [
@@ -1891,6 +2056,14 @@ export class SessionTaskService {
       ...(session.worktree?.status === 'active'
         ? [
             `Isolated Git Worktree: ${session.worktree.worktreePath} (branch: ${session.worktree.branch}, base: ${session.worktree.baseBranch})`,
+          ]
+        : []),
+      ...(reusedFromKeys.length > 0
+        ? [
+            '',
+            '## Sticky Worker Continuation',
+            `- Reusing warm worker context from prior task(s) in the same worktree: ${reusedFromKeys.join(', ')}.`,
+            '- Skip redundant repository rediscovery unless files changed; focus directly on this task Objective and Acceptance Criteria below.',
           ]
         : []),
       '',
@@ -1941,6 +2114,7 @@ export class SessionTaskService {
     options: {
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
+      readonly stickyWorker?: boolean;
       readonly signal?: AbortSignal;
       readonly callbacks?: TaskRunCallbacks;
       readonly enforceRetryLimit?: boolean;
@@ -1966,7 +2140,6 @@ export class SessionTaskService {
 
     const found = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!found) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
-    const task = this.ensureWorkerSession(session, found);
 
     const allTasks = this.store.listSessionTasks('work_session', session.id);
     const plan = this.store.getSessionPlan(session.id, session.activePlanVersion ?? undefined);
@@ -1976,13 +2149,13 @@ export class SessionTaskService {
     );
 
     const effectiveRoleId: SpecialistRoleId | undefined =
-      task.roleId ??
-      (!task.binding
+      found.roleId ??
+      (!found.binding
         ? inferDefaultSpecialistRole({
-            title: task.title,
-            objective: task.objective,
-            ...(task.taskKind ? { taskKind: task.taskKind } : {}),
-            ...(task.stepId ? { stepId: task.stepId } : {}),
+            title: found.title,
+            objective: found.objective,
+            ...(found.taskKind ? { taskKind: found.taskKind } : {}),
+            ...(found.stepId ? { stepId: found.stepId } : {}),
           })
         : undefined);
 
@@ -1992,7 +2165,7 @@ export class SessionTaskService {
             domain,
             callerPermissionMode: effectivePermissionMode,
             ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
-            ...(task.binding ? { overrideBinding: task.binding } : {}),
+            ...(found.binding ? { overrideBinding: found.binding } : {}),
           })
         : undefined;
 
@@ -2000,7 +2173,7 @@ export class SessionTaskService {
       roleResolution ??
       this.agents.resolveBinding({
         domain,
-        ...(task.binding ? { subtaskBinding: task.binding } : {}),
+        ...(found.binding ? { subtaskBinding: found.binding } : {}),
         permissionModeOverride: effectivePermissionMode,
       });
     const bindingLabel = formatBinding(resolved.binding);
@@ -2014,66 +2187,76 @@ export class SessionTaskService {
           `会话 ${session.code} 已暂停，请等待用户处理问题并执行 $resume 后再继续。`;
         throw new TaskRetryExhaustedError({
           sessionCode: session.code,
-          ...(task.key ? { taskKey: task.key } : {}),
+          ...(found.key ? { taskKey: found.key } : {}),
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
-          attempts: task.attempts,
+          attempts: found.attempts,
           maxAttempts,
           sessionPaused: true,
           pauseReason,
-          ...(task.error ? { lastError: task.error } : {}),
+          ...(found.error ? { lastError: found.error } : {}),
         });
       }
-      if (task.attempts >= maxAttempts) {
+      if (found.attempts >= maxAttempts) {
         const paused = this.pauseSessionOnRetryExhausted(session, {
-          ...(task.key ? { taskKey: task.key } : {}),
-          taskTitle: task.title,
+          ...(found.key ? { taskKey: found.key } : {}),
+          taskTitle: found.title,
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
-          attempts: task.attempts,
+          attempts: found.attempts,
           maxAttempts,
-          error: task.error || '已达最大重试次数',
+          error: found.error || '已达最大重试次数',
         });
         throw new TaskRetryExhaustedError({
           sessionCode: session.code,
-          ...(task.key ? { taskKey: task.key } : {}),
+          ...(found.key ? { taskKey: found.key } : {}),
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
-          attempts: task.attempts,
+          attempts: found.attempts,
           maxAttempts,
           sessionPaused: true,
           pauseReason: paused.pauseReason,
-          ...(task.error ? { lastError: task.error } : {}),
+          ...(found.error ? { lastError: found.error } : {}),
         });
       }
     }
 
+    const { task, reusedFromKeys } = this.ensureWorkerSession(session, found, {
+      ...(effectiveRoleId ? { effectiveRoleId } : {}),
+      binding: resolved.binding,
+      allTasks,
+      ...(options.stickyWorker !== undefined ? { stickyWorker: options.stickyWorker } : {}),
+    });
+
     const startedAtMs = Date.now();
+    const priorAttempts = task.attempts;
     const started = this.store.updateSessionTask(task.id, {
       status: 'in_progress',
-      attempts: task.attempts + 1,
+      attempts: priorAttempts + 1,
       error: null,
       startedAt: new Date(startedAtMs).toISOString(),
       finishedAt: null,
       ...(!task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
     });
-
-    this.emit({
-      kind: 'task_started',
-      workSessionId: session.id,
-      sessionCode: session.code,
-      task: started,
-      ...(effectiveRoleId ? { effectiveRoleId } : {}),
-      agentRef: resolved.agentRef,
-      ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
-      startedAt: startedAtMs,
-    });
-    this.emitTasksChanged('work_session', session.id);
-    options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
-    const brief = this.buildWorkerBrief(session, plan, started, allTasks);
-    const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, started);
+    const sid = started.workerSessionId!;
+    this.activeWorkerSessionIds.add(sid);
+    this.activeTaskByWorkerSession.set(sid, started.id);
 
     try {
+      this.emit({
+        kind: 'task_started',
+        workSessionId: session.id,
+        sessionCode: session.code,
+        task: started,
+        ...(effectiveRoleId ? { effectiveRoleId } : {}),
+        agentRef: resolved.agentRef,
+        ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+        startedAt: startedAtMs,
+      });
+      this.emitTasksChanged('work_session', session.id);
+      options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
+      const brief = this.buildWorkerBrief(session, plan, started, allTasks, reusedFromKeys);
+      const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, started);
       const workerOptions: SendMessageOptions = {
         sessionId: started.workerSessionId!,
         workSessionId: session.id,
@@ -2140,6 +2323,7 @@ export class SessionTaskService {
         if (cur) {
           this.store.updateSessionTask(started.id, {
             status: 'pending',
+            attempts: priorAttempts,
             error: null,
             finishedAt: null,
           });
@@ -2177,6 +2361,13 @@ export class SessionTaskService {
         artifacts,
         finishedAt: new Date().toISOString(),
       });
+      const completedKey = started.key ?? started.id;
+      const baseHistory = this.stickyWorkerTaskHistory.get(sid) ?? [...reusedFromKeys];
+      if (!baseHistory.includes(completedKey)) {
+        this.stickyWorkerTaskHistory.set(sid, [...baseHistory, completedKey]);
+      } else if (!this.stickyWorkerTaskHistory.has(sid)) {
+        this.stickyWorkerTaskHistory.set(sid, baseHistory);
+      }
       this.emit({
         kind: 'task_finished',
         workSessionId: session.id,
@@ -2200,6 +2391,7 @@ export class SessionTaskService {
         if (cur && (cur.status === 'in_progress' || cur.status === 'waiting_approval')) {
           this.store.updateSessionTask(started.id, {
             status: 'pending',
+            attempts: priorAttempts,
             error: null,
             finishedAt: null,
           });
@@ -2252,6 +2444,11 @@ export class SessionTaskService {
         });
       }
       throw err;
+    } finally {
+      this.activeWorkerSessionIds.delete(sid);
+      if (this.activeTaskByWorkerSession.get(sid) === started.id) {
+        this.activeTaskByWorkerSession.delete(sid);
+      }
     }
   }
 
@@ -2422,6 +2619,7 @@ export class SessionTaskService {
       readonly concurrency?: number;
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
+      readonly stickyWorker?: boolean;
       readonly signal?: AbortSignal;
       readonly callbacks?: TaskRunCallbacks;
     },
@@ -2518,6 +2716,7 @@ export class SessionTaskService {
 
     if (targets.length > 0) {
       // Execute in chunks of `concurrency`
+      const effectiveStickyWorker = options.stickyWorker ?? true;
       for (let i = 0; i < targets.length; i += concurrency) {
         if (sessionPaused) break;
         const chunk = targets.slice(i, i + concurrency);
@@ -2529,6 +2728,7 @@ export class SessionTaskService {
               enforceRetryLimit: true,
               maxRetries: MAX_TASK_RETRIES,
               ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+              stickyWorker: effectiveStickyWorker,
               ...(options.signal ? { signal: options.signal } : {}),
               ...(options.callbacks ? { callbacks: options.callbacks } : {}),
             }),
@@ -2687,6 +2887,290 @@ export class SessionTaskService {
       allDone,
       adaptationGuidance: guidanceParts.join(' '),
     };
+  }
+
+  async dispatchWave(
+    sessionRef: string,
+    options: {
+      readonly mode: 'next_wave' | 'single' | 'batch' | 'all';
+      readonly taskRef?: string;
+      readonly taskKeys?: readonly string[];
+      readonly concurrency?: number;
+      readonly permissionMode?: PermissionMode;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly stickyWorker?: boolean;
+      readonly callbacks?: TaskRunCallbacks;
+    },
+  ): Promise<TaskDispatchResult> {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const allTasks = this.store.listSessionTasks('work_session', session.id);
+    const nonProposalKeyed = allTasks.filter(
+      (t) => Boolean(t.key) && t.taskKind !== 'proposal',
+    );
+    const remainingCount = nonProposalKeyed.filter(
+      (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
+    ).length;
+
+    const alreadyRunningKeySet = new Set<string>();
+    for (const task of nonProposalKeyed) {
+      if (this.dispatchManager.isTaskRunning(task.id) && task.key) {
+        alreadyRunningKeySet.add(task.key);
+      }
+    }
+
+    if (session.status === 'paused') {
+      return this.dispatchManager.startDispatch({
+        workSessionId: session.id,
+        sessionCode: session.code,
+        mode: options.mode,
+        targetTaskIds: [],
+        targetKeys: [],
+        alreadyRunningKeys: Array.from(alreadyRunningKeySet),
+        remainingCount,
+        nextRunnableKeys: [],
+        execute: () => this.runTaskWave(session.id, { mode: 'next_wave' }),
+      });
+    }
+
+    if (nonProposalKeyed.length > 0) {
+      const check = validateSessionTaskDag(
+        nonProposalKeyed.map((t) => ({ key: t.key!, dependsOn: t.dependsOn })),
+      );
+      if (!check.valid) {
+        throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
+      }
+    }
+
+    const concurrency = Math.max(1, options.concurrency ?? 2);
+    const candidates: SessionTask[] = [];
+
+    if (options.mode === 'single') {
+      if (!options.taskRef) throw new Error('mode="single" requires taskRef.');
+      const found = this.resolveScopedTask('work_session', session.id, options.taskRef);
+      if (!found) {
+        throw new Error(`Task '${options.taskRef}' not found in session '${session.code}'.`);
+      }
+      if (found.taskKind === 'proposal' && found.status === 'waiting_approval') {
+        throw new Error(
+          `Task '${options.taskRef}' is an unapproved proposal. Call task_adopt_proposal first.`,
+        );
+      }
+      candidates.push(found);
+    } else if (options.mode === 'batch') {
+      const refs = (options.taskKeys ?? []).map((k) => k.trim()).filter(Boolean);
+      if (refs.length === 0) throw new Error('mode="batch" requires non-empty taskKeys.');
+      for (const ref of refs) {
+        const found = this.resolveScopedTask('work_session', session.id, ref);
+        if (!found) {
+          throw new Error(`Task '${ref}' not found in session '${session.code}'.`);
+        }
+        if (found.taskKind === 'proposal' && found.status === 'waiting_approval') {
+          throw new Error(`Task '${ref}' is an unapproved proposal. Adopt it first.`);
+        }
+        candidates.push(found);
+      }
+    } else {
+      const runnable = getRunnableSessionTasks(nonProposalKeyed).filter(
+        (t) =>
+          !isSessionTaskBlockedByFailure(t, nonProposalKeyed) &&
+          !this.dispatchManager.isTaskRunning(t.id),
+      );
+      if (options.mode === 'all') {
+        candidates.push(...runnable);
+      } else {
+        candidates.push(...runnable.slice(0, concurrency));
+      }
+    }
+
+    const targets: SessionTask[] = [];
+    const seenTargetIds = new Set<string>();
+    for (const task of candidates) {
+      if (seenTargetIds.has(task.id)) continue;
+      if (this.dispatchManager.isTaskRunning(task.id)) {
+        alreadyRunningKeySet.add(task.key ?? task.id);
+        continue;
+      }
+      seenTargetIds.add(task.id);
+      targets.push(task);
+    }
+
+    const targetTaskIds = targets.map((t) => t.id);
+    const targetKeys = targets.map((t) => t.key ?? t.id);
+    const nextRunnableKeys = getRunnableSessionTasks(nonProposalKeyed)
+      .filter(
+        (t) =>
+          !isSessionTaskBlockedByFailure(t, nonProposalKeyed) &&
+          !this.dispatchManager.isTaskRunning(t.id) &&
+          !seenTargetIds.has(t.id),
+      )
+      .map((t) => t.key!);
+
+    return this.dispatchManager.startDispatch({
+      workSessionId: session.id,
+      sessionCode: session.code,
+      mode: options.mode,
+      targetTaskIds,
+      targetKeys,
+      alreadyRunningKeys: Array.from(alreadyRunningKeySet),
+      remainingCount,
+      nextRunnableKeys,
+      execute: async (sessionSignal, onTaskSettled) => {
+        const wrappedCallbacks: TaskRunCallbacks = {
+          ...(options.callbacks ?? {}),
+          onTaskFinish: (task, warnings) => {
+            options.callbacks?.onTaskFinish?.(task, warnings);
+            onTaskSettled(task.id, task.key ?? task.id, 'done');
+          },
+          onTaskError: (task, error) => {
+            options.callbacks?.onTaskError?.(task, error);
+            onTaskSettled(task.id, task.key ?? task.id, 'failed');
+          },
+        };
+        return this.runTaskWave(session.id, {
+          mode: 'batch',
+          taskKeys: targetKeys,
+          ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+          ...(options.permissionMode !== undefined
+            ? { permissionMode: options.permissionMode }
+            : {}),
+          ...(options.reasoningEffort !== undefined
+            ? { reasoningEffort: options.reasoningEffort }
+            : {}),
+          stickyWorker: options.stickyWorker ?? true,
+          signal: sessionSignal,
+          callbacks: wrappedCallbacks,
+        });
+      },
+    });
+  }
+
+  async waitForDispatch(
+    sessionRef: string,
+    options: TaskWaitOptions = {},
+  ): Promise<TaskWaitResult> {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    return this.dispatchManager.waitForDispatch({
+      workSessionId: session.id,
+      sessionCode: session.code,
+      ...(options.runId !== undefined ? { runId: options.runId } : {}),
+      ...(options.maxWaitMs !== undefined ? { maxWaitMs: options.maxWaitMs } : {}),
+      ...(options.waitFor !== undefined ? { waitFor: options.waitFor } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      buildSnapshot: (ctx) => {
+        const latestAll = this.store.listSessionTasks('work_session', session.id);
+        const latestKeyed = latestAll.filter(
+          (t) => Boolean(t.key) && t.taskKind !== 'proposal',
+        );
+        const latestWs = this.store.getWorkSessionById(session.id);
+        const sessionPaused = latestWs?.status === 'paused';
+        const byId = new Map(latestAll.map((t) => [t.id, t]));
+
+        const completedKeys: string[] = [];
+        const runningKeys: string[] = [];
+        const failedKeys: string[] = [];
+        const seenCompleted = new Set<string>();
+        const seenRunning = new Set<string>();
+        const seenFailed = new Set<string>();
+
+        for (let i = 0; i < ctx.targetTaskIds.length; i += 1) {
+          const taskId = ctx.targetTaskIds[i]!;
+          const task = byId.get(taskId);
+          const key = task?.key ?? ctx.targetKeys[i] ?? taskId;
+          if (ctx.runningTaskIds.has(taskId) || task?.status === 'in_progress') {
+            if (!seenRunning.has(key)) {
+              seenRunning.add(key);
+              runningKeys.push(key);
+            }
+          } else if (task?.status === 'done') {
+            if (!seenCompleted.has(key)) {
+              seenCompleted.add(key);
+              completedKeys.push(key);
+            }
+          } else if (task?.status === 'failed') {
+            if (!seenFailed.has(key)) {
+              seenFailed.add(key);
+              failedKeys.push(key);
+            }
+          }
+        }
+
+        for (const key of ctx.settledCompletedKeys) {
+          if (!seenCompleted.has(key) && !seenRunning.has(key)) {
+            seenCompleted.add(key);
+            completedKeys.push(key);
+          }
+        }
+        for (const key of ctx.settledFailedKeys) {
+          if (!seenFailed.has(key) && !seenRunning.has(key)) {
+            seenFailed.add(key);
+            failedKeys.push(key);
+          }
+        }
+
+        if (ctx.targetTaskIds.length === 0) {
+          for (const task of latestKeyed) {
+            if (ctx.runningTaskIds.has(task.id) || task.status === 'in_progress') {
+              const key = task.key!;
+              if (!seenRunning.has(key)) {
+                seenRunning.add(key);
+                runningKeys.push(key);
+              }
+            }
+          }
+        }
+
+        const remainingTasks: TaskWaveRemainingTaskSummary[] = latestKeyed
+          .filter(
+            (t) =>
+              t.status !== 'done' &&
+              t.status !== 'skipped' &&
+              t.status !== 'cancelled',
+          )
+          .map((t) => ({
+            id: t.id,
+            key: t.key!,
+            title: t.title,
+            status: t.status,
+            ...(t.roleId ? { roleId: t.roleId } : {}),
+            dependsOn: t.dependsOn,
+            blockedByFailure:
+              t.status === 'pending' &&
+              isSessionTaskBlockedByFailure(t, latestKeyed),
+          }));
+
+        const nextRunnableKeys = sessionPaused
+          ? []
+          : getRunnableSessionTasks(latestKeyed)
+              .filter(
+                (t) =>
+                  !isSessionTaskBlockedByFailure(t, latestKeyed) &&
+                  !this.dispatchManager.isTaskRunning(t.id),
+              )
+              .map((t) => t.key!);
+
+        return {
+          completedKeys,
+          runningKeys,
+          failedKeys,
+          remainingTasks,
+          nextRunnableKeys,
+        };
+      },
+    });
+  }
+
+  cancelActiveDispatches(sessionRefOrId: string): void {
+    let workSessionId = sessionRefOrId;
+    try {
+      workSessionId = this.workSessions.getWorkSession(sessionRefOrId).id;
+    } catch {
+      // Allow direct workSessionId cancellation even after session removal
+    }
+    this.dispatchManager.cancelSession(workSessionId);
+  }
+
+  close(): void {
+    this.dispatchManager.close();
   }
 
   async runSessionTasks(
@@ -3137,7 +3621,7 @@ export class SessionTaskService {
     const session = this.workSessions.getWorkSession(sessionRef);
     const found = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!found) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
-    const task = this.ensureWorkerSession(session, found);
+    const task = this.ensureWorkerSession(session, found).task;
     const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, task);
     const res = await this.chat.sendMessage({
       sessionId: task.workerSessionId!,

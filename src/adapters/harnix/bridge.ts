@@ -134,6 +134,7 @@ export interface ExecuteAgentRequest {
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
+  readonly safeReadonlyScripts?: readonly string[] | (() => readonly string[] | undefined);
   readonly reasoningEffort?: ReasoningEffort;
   readonly extraEnvPassthrough?: readonly string[];
   readonly signal?: AbortSignal;
@@ -187,6 +188,63 @@ export function buildPermissionHandler(options: PermissionPolicyOptions): Permis
 const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = mergeLocalAgentPresets(
   HARNIX_LOCAL_AGENT_PRESETS,
 );
+
+const ACP_FINGERPRINT_VOLATILE_ENV_KEYS = new Set(['ORC_IPC_TASK_KEY']);
+
+function stripVolatileFingerprintEnvOverrides(
+  envOverrides: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (!ACP_FINGERPRINT_VOLATILE_ENV_KEYS.has(key)) {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+
+function stripVolatileFingerprintMcpServers(
+  mcpServers: readonly unknown[] | undefined,
+): readonly unknown[] | null {
+  if (!mcpServers) return null;
+  return mcpServers.map((server) => {
+    if (!server || typeof server !== 'object' || Array.isArray(server)) {
+      return server;
+    }
+    const record = server as Record<string, unknown>;
+    const rawEnv = record['env'];
+    if (Array.isArray(rawEnv)) {
+      const filteredEnv = rawEnv.filter(
+        (entry) =>
+          !(
+            entry &&
+            typeof entry === 'object' &&
+            typeof (entry as Record<string, unknown>)['name'] === 'string' &&
+            ACP_FINGERPRINT_VOLATILE_ENV_KEYS.has(
+              (entry as Record<string, unknown>)['name'] as string,
+            )
+          ),
+      );
+      return {
+        ...record,
+        env: filteredEnv,
+      };
+    }
+    if (rawEnv && typeof rawEnv === 'object') {
+      const filteredEnv: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(rawEnv as Record<string, unknown>)) {
+        if (!ACP_FINGERPRINT_VOLATILE_ENV_KEYS.has(key)) {
+          filteredEnv[key] = value;
+        }
+      }
+      return {
+        ...record,
+        env: filteredEnv,
+      };
+    }
+    return server;
+  });
+}
 
 interface PooledAcpEntry {
   readonly poolKey: string;
@@ -460,12 +518,12 @@ export class HarnixBridge implements AgentExecutionPort {
       command: entry.command,
       args: entry.args,
       envPassthrough: mergedPassthrough,
-      envOverrides: mergedEnvOverrides ?? null,
+      envOverrides: stripVolatileFingerprintEnvOverrides(mergedEnvOverrides),
       initTimeoutMs: entry.initTimeoutMs,
       promptTimeoutMs: entry.promptTimeoutMs,
       idleTimeoutMs: entry.idleTimeoutMs,
       idleTimeoutAction: entry.idleTimeoutAction ?? 'warn',
-      mcpServers: mcpServers ?? null,
+      mcpServers: stripVolatileFingerprintMcpServers(mcpServers),
       maxConcurrent: settings.acp.maxConcurrentSessions,
     });
     const lane = concurrencyLane === 'worker' ? 'worker' : 'default';
@@ -572,6 +630,10 @@ export class HarnixBridge implements AgentExecutionPort {
       const onPermission = buildPermissionHandler({
         mode: permissionMode,
         ...(request.agentMode ? { agentMode: request.agentMode } : {}),
+        cwd: request.cwd,
+        ...(request.safeReadonlyScripts !== undefined
+          ? { safeReadonlyScripts: request.safeReadonlyScripts }
+          : {}),
         ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
         ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
         ...(request.isOrchestrationOnly ? { isOrchestrationOnly: request.isOrchestrationOnly } : {}),
@@ -643,6 +705,10 @@ export class HarnixBridge implements AgentExecutionPort {
       const onPermission = buildPermissionHandler({
         mode: permissionMode,
         ...(request.agentMode ? { agentMode: request.agentMode } : {}),
+        cwd: request.cwd,
+        ...(request.safeReadonlyScripts !== undefined
+          ? { safeReadonlyScripts: request.safeReadonlyScripts }
+          : {}),
         acpEntry: entry,
         acpReadonlyOnly: permissionMode === 'readonly',
         ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),

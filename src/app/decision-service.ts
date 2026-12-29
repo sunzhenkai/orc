@@ -3,6 +3,14 @@ import { z } from 'zod';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
+  isSafeLocalBuildOrTestCommand,
+  isSafeReadOnlyHttpGetCommand,
+} from '../domain/danger-fastpath.js';
+import {
+  normalizeSafeHttpGetHosts,
+  normalizeScenarioTimeouts,
+} from '../domain/decision.js';
+import {
   assessDangerousAction,
   clampDecisionTimeoutMs,
   DANGEROUS_ACTION_CATEGORIES,
@@ -240,6 +248,8 @@ const NON_EXECUTE_TOOL_KINDS = new Set(['edit', 'read', 'search', 'fetch', 'thin
 
 const GREY_ZONE_SHELL_RE =
   /(?:\b(?:python3?|node|tsx|ts-node|ruby|perl|php)\b[^\n;&|]*(?:\s-[ce]\s|\s--eval\b)|\b(?:bash|sh|zsh|dash)\b[^\n;&|]*\s-c\s|\beval\s+|\bxargs\b|\b(?:curl|wget)\b[^\n;&|]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s|--upload-file|-T\s)|\b(?:psql|mysql|mariadb|mongosh|mongo|redis-cli|sqlite3)\b|\b(?:chmod|chown|chgrp|kill|pkill|killall|reboot|shutdown|poweroff|iptables|ufw|crontab|mount|umount)\b|\bmv\s+\/|(?:^|[\s/])(?:deploy|release|publish|migrate|purge|wipe|nuke|destroy|cleanup|reset-db|drop-db)[\w.-]*\.(?:sh|py|js|ts|rb)\b)/iu;
+
+export { isSafeLocalBuildOrTestCommand, isSafeReadOnlyHttpGetCommand };
 
 export function isGreyZoneShellCommand(rawCommand: string): boolean {
   const trimmed = rawCommand.trim();
@@ -553,6 +563,7 @@ function clipInline(text: string, maxLen: number): string {
  */
 const ACP_KEEP_ALIVE_MAX_TURNS = 20;
 const ACP_KEEP_ALIVE_IDLE_MS = 5 * 60_000;
+const ACP_KEEP_ALIVE_MAX_SLOTS = 2;
 
 interface WarmAcpDecisionSlot {
   readonly key: string;
@@ -565,7 +576,7 @@ interface WarmAcpDecisionSlot {
 export class DecisionService {
   private readonly defaultTimeoutMs: number | undefined;
   private issueLog: IssueLogService | undefined;
-  private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot>();
+  private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot[]>();
   private warmAcpSeq = 0;
 
   constructor(
@@ -587,7 +598,10 @@ export class DecisionService {
    * Releases all warm keep-alive ACP decision sessions cleanly (called on OrcApp.close()).
    */
   async close(): Promise<void> {
-    const slots = [...this.warmAcpSlots.values()];
+    const slots: WarmAcpDecisionSlot[] = [];
+    for (const bucket of this.warmAcpSlots.values()) {
+      slots.push(...bucket);
+    }
     this.warmAcpSlots.clear();
     for (const slot of slots) {
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
@@ -597,11 +611,22 @@ export class DecisionService {
     );
   }
 
+  private removeWarmAcpSlot(slot: WarmAcpDecisionSlot): boolean {
+    const bucket = this.warmAcpSlots.get(slot.key);
+    if (!bucket) return false;
+    const idx = bucket.indexOf(slot);
+    if (idx === -1) return false;
+    bucket.splice(idx, 1);
+    if (bucket.length === 0) {
+      this.warmAcpSlots.delete(slot.key);
+    }
+    return true;
+  }
+
   private scheduleWarmAcpIdleEvict(slot: WarmAcpDecisionSlot): void {
     if (slot.idleTimer) clearTimeout(slot.idleTimer);
     const timer = setTimeout(() => {
-      if (this.warmAcpSlots.get(slot.key) === slot && !slot.inFlight) {
-        this.warmAcpSlots.delete(slot.key);
+      if (!slot.inFlight && this.removeWarmAcpSlot(slot)) {
         void this.bridge.closeSession(slot.sessionId).catch(() => {});
       }
     }, ACP_KEEP_ALIVE_IDLE_MS);
@@ -620,32 +645,35 @@ export class DecisionService {
     readonly slot?: WarmAcpDecisionSlot;
   } {
     const key = `${acpAgentId}::${model ?? ''}::${cwd}`;
-    const existing = this.warmAcpSlots.get(key);
-    if (existing) {
-      if (existing.inFlight) {
-        // Concurrent decision on same ACP target -> use isolated ephemeral session
-        return {
-          sessionId: `dec_${scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          reused: false,
-        };
+    const bucket = this.warmAcpSlots.get(key) ?? [];
+    const idleSlot = bucket.find((s) => !s.inFlight);
+    if (idleSlot) {
+      if (idleSlot.idleTimer) {
+        clearTimeout(idleSlot.idleTimer);
+        delete idleSlot.idleTimer;
       }
-      if (existing.idleTimer) {
-        clearTimeout(existing.idleTimer);
-        delete existing.idleTimer;
-      }
-      existing.inFlight = true;
-      return { sessionId: existing.sessionId, reused: existing.turns > 0, slot: existing };
+      idleSlot.inFlight = true;
+      return { sessionId: idleSlot.sessionId, reused: idleSlot.turns > 0, slot: idleSlot };
     }
 
-    this.warmAcpSeq += 1;
-    const slot: WarmAcpDecisionSlot = {
-      key,
-      sessionId: `dec_acp_${acpAgentId}_${this.warmAcpSeq}_${Date.now().toString(36)}`,
-      turns: 0,
-      inFlight: true,
+    if (bucket.length < ACP_KEEP_ALIVE_MAX_SLOTS) {
+      this.warmAcpSeq += 1;
+      const slot: WarmAcpDecisionSlot = {
+        key,
+        sessionId: `dec_acp_${acpAgentId}_${this.warmAcpSeq}_${Date.now().toString(36)}`,
+        turns: 0,
+        inFlight: true,
+      };
+      bucket.push(slot);
+      this.warmAcpSlots.set(key, bucket);
+      return { sessionId: slot.sessionId, reused: false, slot };
+    }
+
+    // All warm slots for this ACP target are busy -> use isolated ephemeral session
+    return {
+      sessionId: `dec_${scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      reused: false,
     };
-    this.warmAcpSlots.set(key, slot);
-    return { sessionId: slot.sessionId, reused: false, slot };
   }
 
   private async releaseAcpSession(
@@ -661,9 +689,7 @@ export class DecisionService {
     slot.turns += 1;
     if (invalidate || slot.turns >= ACP_KEEP_ALIVE_MAX_TURNS) {
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
-      if (this.warmAcpSlots.get(slot.key) === slot) {
-        this.warmAcpSlots.delete(slot.key);
-      }
+      this.removeWarmAcpSlot(slot);
       await this.bridge.closeSession(slot.sessionId).catch(() => {});
       return;
     }
@@ -677,7 +703,12 @@ export class DecisionService {
     return normalizeDecisionConfig(raw);
   }
 
-  updateConfig(patch: DecisionConfigPatch): DecisionConfig {
+  updateConfig(
+    patch: Omit<DecisionConfigPatch, 'safeHttpGetHosts' | 'scenarioTimeouts'> & {
+      readonly safeHttpGetHosts?: readonly string[] | null;
+      readonly scenarioTimeouts?: Partial<Record<DecisionScenario, number | null>> | null;
+    },
+  ): DecisionConfig {
     const current = this.getConfig();
     const nextBinding =
       patch.binding === null
@@ -703,6 +734,34 @@ export class DecisionService {
       ...(patch.scenarios ?? {}),
     };
 
+    const nextSafeHttpGetHosts: readonly string[] =
+      patch.safeHttpGetHosts === undefined
+        ? (current.safeHttpGetHosts ?? [])
+        : patch.safeHttpGetHosts === null
+          ? []
+          : normalizeSafeHttpGetHosts(patch.safeHttpGetHosts);
+
+    let nextScenarioTimeouts: Partial<Record<DecisionScenario, number>>;
+    if (patch.scenarioTimeouts === undefined) {
+      nextScenarioTimeouts = normalizeScenarioTimeouts(current.scenarioTimeouts);
+    } else if (patch.scenarioTimeouts === null) {
+      nextScenarioTimeouts = {};
+    } else {
+      const merged: Partial<Record<DecisionScenario, number>> = {
+        ...normalizeScenarioTimeouts(current.scenarioTimeouts),
+      };
+      for (const key of DECISION_SCENARIOS) {
+        if (!Object.prototype.hasOwnProperty.call(patch.scenarioTimeouts, key)) continue;
+        const rawVal = patch.scenarioTimeouts[key];
+        if (rawVal === null || rawVal === undefined || !Number.isFinite(rawVal) || rawVal <= 0) {
+          delete merged[key];
+        } else {
+          merged[key] = clampDecisionTimeoutMs(rawVal);
+        }
+      }
+      nextScenarioTimeouts = normalizeScenarioTimeouts(merged);
+    }
+
     const next: DecisionConfig = normalizeDecisionConfig({
       ...current,
       ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
@@ -713,6 +772,8 @@ export class DecisionService {
       ...(patch.minConfidence !== undefined ? { minConfidence: patch.minConfidence } : {}),
       ...(patch.auditEnabled !== undefined ? { auditEnabled: patch.auditEnabled } : {}),
       scenarios: nextScenarios,
+      safeHttpGetHosts: nextSafeHttpGetHosts,
+      scenarioTimeouts: nextScenarioTimeouts,
     });
 
     this.store.setSetting(DECISION_CONFIG_KEY, next);
@@ -1082,12 +1143,19 @@ export class DecisionService {
 
     // 4. Execute isolated read-only LLM call with adaptive ACP timeout & warm session keep-alive
     const isAcpTarget = target.resolved.binding.harnessKind === 'acp';
+    const scenarioDefaultMs =
+      isAcpTarget &&
+      spec.scenario === 'handoff_distill' &&
+      config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
+        ? 35_000
+        : isAcpTarget && config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
+          ? DEFAULT_ACP_DECISION_TIMEOUT_MS
+          : config.timeoutMs;
     const baseTimeoutMs =
       ctx.timeoutMsOverride ??
+      config.scenarioTimeouts?.[spec.scenario] ??
       this.defaultTimeoutMs ??
-      (isAcpTarget && config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
-        ? DEFAULT_ACP_DECISION_TIMEOUT_MS
-        : config.timeoutMs);
+      scenarioDefaultMs;
     const timeoutMs = clampDecisionTimeoutMs(baseTimeoutMs, config.timeoutMs);
     const controller = new AbortController();
     let resolveTimeoutReject!: (err: Error) => void;
@@ -1894,6 +1962,7 @@ export class DecisionService {
     input: DangerGuardDecisionInput,
     ctx: DecisionExecutionContext = {},
   ): Promise<DecisionOutcome<DangerGuardDecision>> {
+    const safeHttpGetHosts = this.getConfig().safeHttpGetHosts;
     const resolveCmd = (inp: DangerGuardDecisionInput): string | undefined =>
       inp.commandText?.trim() ||
       extractShellCommandFromRequest(inp.request) ||
@@ -1951,6 +2020,34 @@ export class DecisionService {
             confidence: 'high',
             rationale: cmd ? '已证明为安全只读命令' : '无可执行命令文本',
             signals: [cmd ? 'safe_readonly_shell' : 'no_command_text'],
+          };
+        }
+
+        if (isSafeLocalBuildOrTestCommand(cmd)) {
+          return {
+            result: {
+              dangerous: false,
+              reason: '安全本机构建/测试/只读命令，0ms 快速放行',
+              confidence: 'high',
+              signals: ['safe_local_build_test'],
+            },
+            confidence: 'high',
+            rationale: '安全本机构建/测试/只读命令，0ms 快速放行',
+            signals: ['safe_local_build_test'],
+          };
+        }
+
+        if (isSafeReadOnlyHttpGetCommand(cmd, safeHttpGetHosts)) {
+          return {
+            result: {
+              dangerous: false,
+              reason: '安全只读 HTTP GET/HEAD 命令，0ms 快速放行',
+              confidence: 'high',
+              signals: ['safe_readonly_http_get'],
+            },
+            confidence: 'high',
+            rationale: '安全只读 HTTP GET/HEAD 命令，0ms 快速放行',
+            signals: ['safe_readonly_http_get'],
           };
         }
 
@@ -2282,11 +2379,22 @@ export function formatDecisionStatusReport(
     status.effectiveBinding?.harnessKind === 'acp' && cfg.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
       ? `${cfg.timeoutMs}ms (ACP adaptive: ${DEFAULT_ACP_DECISION_TIMEOUT_MS}ms)`
       : `${cfg.timeoutMs}ms`;
+  const safeHosts = cfg.safeHttpGetHosts ?? [];
+  const scenarioTimeoutEntries = Object.entries(cfg.scenarioTimeouts ?? {}).filter(
+    (entry): entry is [string, number] =>
+      typeof entry[1] === 'number' && Number.isFinite(entry[1]),
+  );
   const lines = [
     `Decision Engine: ${cfg.enabled ? 'on' : 'off'}  mode=${cfg.mode}  think=${cfg.reasoningEffort}  timeout=${timeoutLabel}  minConfidence=${cfg.minConfidence}  audit=${cfg.auditEnabled ? 'on' : 'off'}`,
     `Configured Binding: ${cfg.binding ? formatBinding(cfg.binding) : `(${cfg.mode})`}`,
     `Effective Model: ${status.effectiveLabel}`,
     `Scenarios: ${scenarioFlags}`,
+    ...(scenarioTimeoutEntries.length > 0
+      ? [
+          `Scenario Timeouts: ${scenarioTimeoutEntries.map(([k, v]) => `${k}=${v}ms`).join('  ')}`,
+        ]
+      : []),
+    ...(safeHosts.length > 0 ? [`Safe HTTP GET Hosts: ${safeHosts.join(', ')}`] : []),
     ...(status.performanceHint ? [`Hint: ${status.performanceHint}`] : []),
   ];
   if (stats && stats.total > 0) {
@@ -2323,7 +2431,7 @@ export interface DecisionSlashCommandResult {
 }
 
 export const DECISION_SLASH_USAGE =
-  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|minimal|low|medium|high|xhigh|max> | timeout <ms> | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard|session_title> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard|session_title> <input>]';
+  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|minimal|low|medium|high|xhigh|max> | timeout <ms> | scenario-timeout <scenario> <ms|clear> | safe-hosts [list|clear|<host1,host2>] | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard|session_title> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard|session_title> <input>]';
 
 /**
  * Unified `$decision` slash-command handler shared by TUI and Plain REPL.
@@ -2409,6 +2517,94 @@ export async function executeDecisionSlashCommand(
     }
     const updated = decisions.updateConfig({ timeoutMs: ms });
     return { ok: true, title: `Decision timeout → ${updated.timeoutMs}ms`, mutated: true };
+  }
+
+  if (sub === 'safe-hosts' || sub === 'safe_hosts') {
+    const modeRaw = (tokens[1] ?? '').trim().toLowerCase();
+    if (!arg || modeRaw === 'list' || modeRaw === 'show') {
+      const hosts = decisions.getConfig().safeHttpGetHosts ?? [];
+      return {
+        ok: true,
+        title:
+          hosts.length > 0
+            ? `Decision safe HTTP GET hosts (${hosts.length}): ${hosts.join(', ')}`
+            : 'Decision safe HTTP GET hosts: (none)',
+      };
+    }
+    if (modeRaw === 'clear' || modeRaw === 'reset' || modeRaw === 'none') {
+      decisions.updateConfig({ safeHttpGetHosts: null });
+      return {
+        ok: true,
+        title: 'Decision safe HTTP GET hosts → cleared',
+        mutated: true,
+      };
+    }
+    const rawHosts = arg
+      .split(/[\s,]+/u)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const normalized = normalizeSafeHttpGetHosts(rawHosts);
+    if (normalized.length === 0) {
+      return {
+        ok: false,
+        title:
+          'No valid hosts provided. Usage: $decision safe-hosts [list|clear|<host1,host2>]',
+      };
+    }
+    const updated = decisions.updateConfig({ safeHttpGetHosts: normalized });
+    const saved = updated.safeHttpGetHosts ?? [];
+    return {
+      ok: true,
+      title: `Decision safe HTTP GET hosts → ${saved.join(', ')}`,
+      mutated: true,
+    };
+  }
+
+  if (sub === 'scenario-timeout' || sub === 'scenario_timeout') {
+    const validScenarios: readonly DecisionScenario[] = DECISION_SCENARIOS;
+    const scRaw = (tokens[1] ?? '').trim().toLowerCase().replace(/-/gu, '_');
+    const valRaw = (tokens[2] ?? '').trim().toLowerCase();
+    if (scRaw === 'clear' && !valRaw) {
+      decisions.updateConfig({ scenarioTimeouts: null });
+      return {
+        ok: true,
+        title: 'Decision scenario timeouts → cleared',
+        mutated: true,
+      };
+    }
+    if (!validScenarios.includes(scRaw as DecisionScenario) || !valRaw) {
+      return {
+        ok: false,
+        title: `Usage: $decision scenario-timeout <${validScenarios.join('|')}> <ms|clear>`,
+      };
+    }
+    const scenario = scRaw as DecisionScenario;
+    if (valRaw === 'clear' || valRaw === 'reset' || valRaw === 'default' || valRaw === 'off') {
+      const timeoutPatch: Partial<Record<DecisionScenario, number | null>> = {};
+      timeoutPatch[scenario] = null;
+      decisions.updateConfig({ scenarioTimeouts: timeoutPatch });
+      return {
+        ok: true,
+        title: `Decision scenario timeout '${scenario}' → cleared`,
+        mutated: true,
+      };
+    }
+    const ms = Number.parseInt(valRaw, 10);
+    if (!/^\d+$/u.test(valRaw) || !Number.isFinite(ms) || ms <= 0) {
+      return {
+        ok: false,
+        title: `Usage: $decision scenario-timeout <${validScenarios.join('|')}> <ms|clear>`,
+      };
+    }
+    const timeoutPatch: Partial<Record<DecisionScenario, number | null>> = {};
+    timeoutPatch[scenario] = ms;
+    const updated = decisions.updateConfig({ scenarioTimeouts: timeoutPatch });
+    const effective = updated.scenarioTimeouts?.[scenario] ?? clampDecisionTimeoutMs(ms);
+    return {
+      ok: true,
+      title: `Decision scenario timeout '${scenario}' → ${effective}ms`,
+      mutated: true,
+    };
   }
 
   if (sub === 'confidence' || sub === 'min-confidence') {

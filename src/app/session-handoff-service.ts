@@ -2145,6 +2145,7 @@ function parseLlmDistillationResponse(
 export class SessionHandoffService {
   private readonly listeners = new Set<(event: SessionHandoffEvent) => void>();
   private readonly distillTimeoutMs: number;
+  private readonly hasExplicitDistillTimeout: boolean;
   private readonly decisions: DecisionService | undefined;
   private showDonePostCompletionActionsProvider: (() => boolean) | undefined;
 
@@ -2157,6 +2158,7 @@ export class SessionHandoffService {
     private readonly checkpoints: CheckpointService,
     options: SessionHandoffServiceOptions = {},
   ) {
+    this.hasExplicitDistillTimeout = options.distillTimeoutMs !== undefined;
     this.distillTimeoutMs = options.distillTimeoutMs ?? DEFAULT_DISTILL_TIMEOUT_MS;
     this.decisions = options.decisions;
   }
@@ -2618,7 +2620,9 @@ export class SessionHandoffService {
           sessionId: session.transcriptSessionId,
           ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
           cwd: session.cwd,
-          timeoutMsOverride: this.distillTimeoutMs,
+          ...(this.hasExplicitDistillTimeout
+            ? { timeoutMsOverride: this.distillTimeoutMs }
+            : {}),
         },
       );
       parsed = decisionOutcome.result;

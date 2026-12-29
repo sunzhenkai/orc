@@ -25,6 +25,8 @@ const COMMON_RUNTIME_ENV_PASSTHROUGH: readonly string[] = [
   'SHELL',
   'TERM',
   'TMPDIR',
+  'GOTMPDIR',
+  'GOCACHE',
   'XDG_CONFIG_HOME',
   'XDG_DATA_HOME',
   'XDG_CACHE_HOME',

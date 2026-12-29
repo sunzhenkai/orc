@@ -162,7 +162,7 @@ function makeHandoffFixture(overrides: Partial<SessionHandoffView> = {}): Sessio
 
 describe('S-146.1: SQLite v17 migration & handoff disposition metadata persistence', () => {
   it('migrates to v17 and persists disposition metadata across markDismissed, markDigested, dismissForSession, completeSessionFromMain, superseded auto-transition, and legacy NULL rows', async () => {
-    expect(LATEST_MIGRATION_VERSION).toBe(17);
+    expect(LATEST_MIGRATION_VERSION).toBeGreaterThanOrEqual(17);
 
     const dir = await makeTempDir('orc-s146-sqlite-');
     const dbPath = path.join(dir, 'orc.db');
@@ -206,7 +206,7 @@ describe('S-146.1: SQLite v17 migration & handoff disposition metadata persisten
         const verRow = rawInspect
           .prepare('SELECT MAX(version) AS v FROM schema_migrations')
           .get() as { v?: number } | undefined;
-        expect(verRow?.v).toBe(17);
+        expect(verRow?.v).toBeGreaterThanOrEqual(17);
 
         const cols = rawInspect
           .prepare('PRAGMA table_info(session_handoffs)')

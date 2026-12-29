@@ -24,6 +24,7 @@ import {
   extractShellCommandFromRequest,
   isSafeReadOnlyShellCommand,
   isStrictReadOnlyShellCommand,
+  type ReadOnlyShellOptions,
 } from './readonly-shell.js';
 import type { PermissionMode, PluginToolTier } from './types.js';
 
@@ -179,7 +180,11 @@ function matchOptionId(
   return undefined;
 }
 
-function isAllowedReadonlyShellTool(request: PermissionRequest, extractedCommand?: string): boolean {
+function isAllowedReadonlyShellTool(
+  request: PermissionRequest,
+  extractedCommand?: string,
+  readOnlyShellOptions?: ReadOnlyShellOptions,
+): boolean {
   const trimmed = request.toolName.trim();
   const lower = trimmed.toLowerCase();
   if (
@@ -197,7 +202,7 @@ function isAllowedReadonlyShellTool(request: PermissionRequest, extractedCommand
     request.toolKind === 'execute' &&
     typeof toolTitle === 'string' &&
     toolTitle.trim() === trimmed &&
-    (/\s/.test(trimmed) || isStrictReadOnlyShellCommand(trimmed)) &&
+    (/\s/.test(trimmed) || isStrictReadOnlyShellCommand(trimmed, readOnlyShellOptions)) &&
     Boolean(extractedCommand)
   );
 }
@@ -297,6 +302,10 @@ export function resolveEffectivePluginToolRequest(
 export interface PermissionPolicyOptions {
   readonly mode: PermissionMode;
   readonly agentMode?: 'main' | 'work_session' | 'task_worker';
+  readonly cwd?: string;
+  readonly safeReadonlyScripts?:
+    | readonly string[]
+    | (() => readonly string[] | undefined);
   readonly acpEntry?: AcpAgentEntry;
   readonly acpReadonlyOnly?: boolean;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
@@ -338,6 +347,20 @@ export function createPermissionPolicyHandler(
   const approvalStore = options.approvalStore ?? new SessionApprovalStore();
   const approvalScope = options.approvalScope;
   const checkReadOnlySlashCommand = options.isReadOnlySlashCommand ?? isReadOnlyOrcSlashCommand;
+
+  const resolveReadOnlyShellOptions = (): ReadOnlyShellOptions | undefined => {
+    const scripts =
+      typeof options.safeReadonlyScripts === 'function'
+        ? options.safeReadonlyScripts()
+        : options.safeReadonlyScripts;
+    if (!options.cwd && (!scripts || scripts.length === 0)) {
+      return undefined;
+    }
+    return {
+      ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(scripts && scripts.length > 0 ? { safeReadonlyScripts: scripts } : {}),
+    };
+  };
 
   const resolvePluginDecision = (
     request: PermissionRequest,
@@ -452,7 +475,7 @@ export function createPermissionPolicyHandler(
     }
     if (kind === 'execute') {
       const rawCmd = extractShellCommandFromRequest(request);
-      if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
+      if (rawCmd && isSafeReadOnlyShellCommand(rawCmd, resolveReadOnlyShellOptions())) {
         const allowOptionId = matchOptionId(request, 'allow_once');
         return {
           outcome: 'allow',
@@ -569,7 +592,7 @@ export function createPermissionPolicyHandler(
       const kind = inferToolKind(request.toolName, request.toolKind);
       if (kind === 'execute') {
         const rawCmd = extractShellCommandFromRequest(request);
-        if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
+        if (rawCmd && isSafeReadOnlyShellCommand(rawCmd, resolveReadOnlyShellOptions())) {
           const allowOptionId = matchOptionId(request, 'allow_once');
           return {
             outcome: 'allow',
@@ -657,11 +680,12 @@ export function createPermissionPolicyHandler(
         const command = extractShellCommandFromRequest(request, true);
         const optionId = findExactAllowOnceOptionId(request);
         const acp = options.acpEntry || options.acpReadonlyOnly || request.options !== undefined;
+        const readOnlyShellOptions = resolveReadOnlyShellOptions();
         if (
-          isAllowedReadonlyShellTool(request, command) &&
+          isAllowedReadonlyShellTool(request, command, readOnlyShellOptions) &&
           !pluginInfo &&
           command &&
-          isStrictReadOnlyShellCommand(command) &&
+          isStrictReadOnlyShellCommand(command, readOnlyShellOptions) &&
           (!acp || optionId)
         ) {
           return {

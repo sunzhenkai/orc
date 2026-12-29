@@ -138,7 +138,7 @@ export class RoleService {
     if (!domain) return '(inherited)';
     try {
       const r = this.agents.resolveBinding({ domain });
-      return `${formatBinding(r.binding)} (inherited)`;
+      return `${formatBindingWithoutPerm(r.binding)} (inherited)`;
     } catch {
       return '(unconfigured)';
     }
@@ -500,10 +500,14 @@ export class RoleService {
       permissionModeOverride: effectivePermissionMode,
     });
 
+    const explicitRoleEffort =
+      options.overrideBinding?.reasoningEffort ?? roleBinding?.reasoningEffort;
     const effectiveReasoningEffort: ReasoningEffort =
-      chosenBinding?.reasoningEffort ??
-      options.callerReasoningEffort ??
-      spec.defaultReasoningEffort;
+      roleId === 'helper'
+        ? (explicitRoleEffort ?? spec.defaultReasoningEffort)
+        : (chosenBinding?.reasoningEffort ??
+            options.callerReasoningEffort ??
+            spec.defaultReasoningEffort);
 
     return {
       ...resolved,

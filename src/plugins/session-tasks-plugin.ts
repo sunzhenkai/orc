@@ -83,6 +83,10 @@ function parseTreeNodes(raw: unknown): SessionTaskTreeInput[] {
           }
         : {}),
       ...(roleId ? { roleId } : {}),
+      ...(typeof rec['reuseWorkerFromTaskKey'] === 'string' &&
+      rec['reuseWorkerFromTaskKey'].trim()
+        ? { reuseWorkerFromTaskKey: rec['reuseWorkerFromTaskKey'].trim() }
+        : {}),
       ...(typeof rec['status'] === 'string' && rec['status'].trim()
         ? { status: normalizeSessionTaskStatus(rec['status']) }
         : {}),
@@ -159,14 +163,14 @@ export function createSessionTasksPlugin(
       const directAnswerLine =
         '- **Direct Answer for Simple Q&A / Lightweight Read-Only Lookup**: If the user request is a pure question, concept explanation, config/status query, or single-point/lightweight read-only or diagnostic lookup (no workspace file changes, no build/test/mutating commands, and no cross-module deep research), complete it directly in this WorkSession main process using read-only tools (`read_file`, internal read-only `orc_*`/`orch_*`/`kb_*` tools) or lightweight read-only/diagnostic shell scripts governed by `dangerGuard` & `permissionMode`, and deliver via `session_complete` — do NOT call `task_set_tree` or `task_run` to dispatch Layer 3 Workers.';
       const mediumComplexLine =
-        '- **Preset Workflow & Task Orchestration**: Follow the preset workflow steps strictly (`session_advance_step` as required) and decompose work into Layer 3 tasks (`task_set_tree` + `task_run({ mode: "next_wave" })`) as needed; do not skip required workflow steps to deliver via `session_complete`.';
+        '- **Preset Workflow & Task Orchestration**: Follow the preset workflow steps strictly (`session_advance_step` as required) and decompose work into Layer 3 tasks (`task_set_tree` + async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })`) as needed; do not skip required workflow steps to deliver via `session_complete`.';
       return [
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
-        '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only/diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, multi-step implementation, and cross-module deep research should be delegated to Layer 3 Role Workers). Decompose delegated work into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write UI/UX implementation, `fixer` read-write feature/bug/test/delivery implementation, `helper` read-write lightweight chores & script/command execution) via `task_set_tree` or `task_upsert`, and dispatch wave by wave via `task_run({ mode: "next_wave" })`. Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
+        '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only/diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, multi-step implementation, and cross-module deep research should be delegated to Layer 3 Role Workers). Decompose delegated work into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write UI/UX implementation, `fixer` read-write feature/bug/test/delivery implementation, `helper` read-write mechanical CLI/Git/API/test/build/incremental-scan/MR create-or-update chores & script/command execution) via `task_set_tree` or `task_upsert`, and dispatch wave by wave preferring async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (or `task_run({ mode: "next_wave" })`). When a follow-up task operates in the same worktree and benefits from prior context, set `reuseWorkerFromTaskKey` to reuse that earlier task’s warm worker session. Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
         '- **Strict Role Model Binding (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured model. NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
-        '- **Wave-by-wave execution & 2-Retry Pause Policy**: Call `task_run` (defaults to `mode: "next_wave"`) to dispatch ready role workers and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
-        '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`, within the 2-retry limit) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
+        '- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async `task_dispatch` (defaults to `mode: "next_wave"`) followed by `task_wait({ dispatchId, maxWaitMs: 120000 })` (repeating `task_wait` while tasks remain running) instead of blocking `task_run`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via `reuseWorkerFromTaskKey` where appropriate, and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
+        '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies/`reuseWorkerFromTaskKey`, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`, within the 2-retry limit) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
       ].join('\n');
     },
 
@@ -236,7 +240,7 @@ export function createSessionTasksPlugin(
               tasks: {
                 type: 'array',
                 description:
-                  'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), status?, note?, children? }',
+                  'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), reuseWorkerFromTaskKey?, status?, note?, children? }',
               },
             },
             required: ['tasks'],
@@ -302,7 +306,16 @@ export function createSessionTasksPlugin(
               objective: { type: 'string' },
               acceptance: { type: 'string' },
               dependsOn: { type: 'array', items: { type: 'string' } },
-              roleId: { type: ['string', 'null'] },
+              roleId: {
+                type: ['string', 'null'],
+                description:
+                  'Optional specialist roleId ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper") or null to clear',
+              },
+              reuseWorkerFromTaskKey: {
+                type: ['string', 'null'],
+                description:
+                  'Optional prior task key whose worker session/context should be reused in the same worktree (null to clear)',
+              },
               status: {
                 type: 'string',
                 enum: [
@@ -398,6 +411,15 @@ export function createSessionTasksPlugin(
                     }
                   : {}),
                 ...(roleId !== undefined ? { roleId } : {}),
+                ...(args['reuseWorkerFromTaskKey'] === null ||
+                typeof args['reuseWorkerFromTaskKey'] === 'string'
+                  ? {
+                      reuseWorkerFromTaskKey:
+                        typeof args['reuseWorkerFromTaskKey'] === 'string'
+                          ? args['reuseWorkerFromTaskKey'].trim() || null
+                          : null,
+                    }
+                  : {}),
                 ...(nextStatus !== undefined ? { status: nextStatus } : {}),
                 ...(args['note'] === null || typeof args['note'] === 'string'
                   ? { note: args['note'] as string | null }
@@ -627,7 +649,7 @@ export function createSessionTasksPlugin(
                 tasks: {
                   type: 'array',
                   description:
-                    'Replacement list of remaining executable tasks: { key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), priority?, stepId?, taskKind?, note? }. Dependencies may reference preserved completed task keys.',
+                    'Replacement list of remaining executable tasks: { key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), reuseWorkerFromTaskKey?, priority?, stepId?, taskKind?, note? }. Dependencies may reference preserved completed task keys.',
                 },
               },
               required: ['tasks'],
@@ -677,6 +699,10 @@ export function createSessionTasksPlugin(
                         }
                       : {}),
                     ...(roleId ? { roleId } : {}),
+                    ...(typeof rec['reuseWorkerFromTaskKey'] === 'string' &&
+                    rec['reuseWorkerFromTaskKey'].trim()
+                      ? { reuseWorkerFromTaskKey: rec['reuseWorkerFromTaskKey'].trim() }
+                      : {}),
                     ...(typeof rec['note'] === 'string' && rec['note'].trim()
                       ? { note: rec['note'].trim() }
                       : {}),
@@ -747,6 +773,11 @@ export function createSessionTasksPlugin(
                   type: 'string',
                   enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer', 'helper'],
                 },
+                reuseWorkerFromTaskKey: {
+                  type: 'string',
+                  description:
+                    'Optional prior task key whose worker session/context should be reused in the same worktree',
+                },
                 note: { type: 'string' },
               },
               required: ['title'],
@@ -797,6 +828,10 @@ export function createSessionTasksPlugin(
                     ? { priority: Math.floor(args['priority']) }
                     : {}),
                   ...(roleId ? { roleId } : {}),
+                  ...(typeof args['reuseWorkerFromTaskKey'] === 'string' &&
+                  args['reuseWorkerFromTaskKey'].trim()
+                    ? { reuseWorkerFromTaskKey: args['reuseWorkerFromTaskKey'].trim() }
+                    : {}),
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
@@ -824,7 +859,7 @@ export function createSessionTasksPlugin(
                 subTasks: {
                   type: 'array',
                   description:
-                    'Array of 2+ { key?, title, objective?, acceptance?, dependsOn?, roleId?, priority?, note? }',
+                    'Array of 2+ { key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), reuseWorkerFromTaskKey?, priority?, note? }',
                 },
               },
               required: ['taskRef', 'subTasks'],
@@ -858,6 +893,10 @@ export function createSessionTasksPlugin(
                         }
                       : {}),
                     ...(roleId ? { roleId } : {}),
+                    ...(typeof rec['reuseWorkerFromTaskKey'] === 'string' &&
+                    rec['reuseWorkerFromTaskKey'].trim()
+                      ? { reuseWorkerFromTaskKey: rec['reuseWorkerFromTaskKey'].trim() }
+                      : {}),
                     ...(typeof rec['priority'] === 'number' && Number.isFinite(rec['priority'])
                       ? { priority: Math.floor(rec['priority']) }
                       : {}),
@@ -1033,7 +1072,7 @@ export function createSessionTasksPlugin(
             tier: 'side_effect',
             name: 'task_run',
             description:
-              'Execute Layer 3 role task worker(s). Defaults to mode="next_wave" so the WorkSession orchestrator receives full wave results (summaries, output excerpts, artifacts, errors, blocked keys, remaining tasks, worker proposals) after every wave and can dynamically adjust remaining tasks before continuing.',
+              'Execute Layer 3 role task worker(s). Defaults to mode="next_wave" so the WorkSession orchestrator receives full wave results (summaries, output excerpts, artifacts, errors, blocked keys, remaining tasks, worker proposals) after every wave and can dynamically adjust remaining tasks before continuing. When maxWaitMs is set, runs via non-blocking dispatch + wait and detaches safely on timeout without killing background workers.',
             parameters: {
               type: 'object',
               properties: {
@@ -1051,6 +1090,16 @@ export function createSessionTasksPlugin(
                   description: 'Optional list of task keys/ids to run in parallel (mode="batch")',
                 },
                 concurrency: { type: 'number', description: 'Parallel worker concurrency (default 2)' },
+                maxWaitMs: {
+                  type: 'number',
+                  description:
+                    'Optional positive timeout in ms. When provided, dispatches in background and waits up to maxWaitMs before returning a safe detach snapshot without cancelling workers.',
+                },
+                stickyWorker: {
+                  type: 'boolean',
+                  description:
+                    'Optional flag to prefer reusing a warm worker session on the same worktree/role when eligible.',
+                },
               },
             },
             async execute(args, execCtx) {
@@ -1091,7 +1140,84 @@ export function createSessionTasksPlugin(
                   typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : undefined;
                 const concurrency =
                   typeof args['concurrency'] === 'number' ? args['concurrency'] : 2;
+                const maxWaitMs =
+                  typeof args['maxWaitMs'] === 'number' &&
+                  Number.isFinite(args['maxWaitMs']) &&
+                  args['maxWaitMs'] > 0
+                    ? args['maxWaitMs']
+                    : undefined;
+                const stickyWorker =
+                  typeof args['stickyWorker'] === 'boolean' ? args['stickyWorker'] : undefined;
                 const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
+
+                if (maxWaitMs !== undefined) {
+                  let dispatchMode: 'next_wave' | 'single' | 'batch' | 'all';
+                  if (rawMode === 'all') {
+                    dispatchMode = 'all';
+                  } else if (taskRef || rawMode === 'single') {
+                    if (!taskRef) {
+                      return { content: 'mode="single" requires taskRef.', isError: true };
+                    }
+                    dispatchMode = 'single';
+                  } else if (rawMode === 'batch' || (taskKeys && taskKeys.length > 0)) {
+                    dispatchMode = 'batch';
+                  } else {
+                    dispatchMode = 'next_wave';
+                    const existingKeyed = sessionTasks
+                      .listTasks(scope.scopeId)
+                      .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+                    if (existingKeyed.length === 0) {
+                      return {
+                        content:
+                          'No executable keyed tasks exist in this WorkSession yet. First decompose the goal into role-assigned tasks with task_set_tree / task_upsert / task_insert, then call task_run({ mode: "next_wave" }).',
+                        isError: true,
+                      };
+                    }
+                  }
+                  const dispatched = await sessionTasks.dispatchWave(scope.scopeId, {
+                    mode: dispatchMode,
+                    ...(taskRef ? { taskRef } : {}),
+                    ...(taskKeys ? { taskKeys } : {}),
+                    concurrency: dispatchMode === 'single' ? 1 : concurrency,
+                    permissionMode: ctx.permissionMode,
+                    ...(stickyWorker !== undefined ? { stickyWorker } : {}),
+                    callbacks,
+                  });
+                  if (dispatched.status !== 'running') {
+                    notify(scope.scopeType, scope.scopeId);
+                    return {
+                      content: JSON.stringify(
+                        {
+                          ...dispatched,
+                          timedOut: false,
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: false,
+                    };
+                  }
+                  const waited = await sessionTasks.waitForDispatch(scope.scopeId, {
+                    runId: dispatched.runId,
+                    maxWaitMs,
+                    waitFor: 'all',
+                    ...(execCtx?.signal ? { signal: execCtx.signal } : {}),
+                  });
+                  notify(scope.scopeType, scope.scopeId);
+                  return {
+                    content: JSON.stringify(
+                      {
+                        ...waited,
+                        dispatchedKeys: dispatched.dispatchedKeys,
+                        alreadyRunningKeys: dispatched.alreadyRunningKeys,
+                      },
+                      null,
+                      2,
+                    ),
+                    isError:
+                      !waited.timedOut && !waited.cancelledWait && waited.failedKeys.length > 0,
+                  };
+                }
 
                 if (rawMode === 'all') {
                   const res = await sessionTasks.runSessionTasks(scope.scopeId, {
@@ -1158,6 +1284,7 @@ export function createSessionTasksPlugin(
                     taskRef,
                     concurrency: 1,
                     permissionMode: ctx.permissionMode,
+                    ...(stickyWorker !== undefined ? { stickyWorker } : {}),
                     signal: execCtx.signal,
                     callbacks,
                   });
@@ -1189,6 +1316,7 @@ export function createSessionTasksPlugin(
                   ...(taskKeys ? { taskKeys } : {}),
                   concurrency,
                   permissionMode: ctx.permissionMode,
+                  ...(stickyWorker !== undefined ? { stickyWorker } : {}),
                   signal: execCtx.signal,
                   callbacks,
                 });
@@ -1196,6 +1324,180 @@ export function createSessionTasksPlugin(
                 return {
                   content: JSON.stringify(wave, null, 2),
                   isError: wave.failedKeys.length > 0,
+                };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+          {
+            pluginId: 'session-tasks',
+            tier: 'side_effect',
+            name: 'task_dispatch',
+            description:
+              'Asynchronously dispatch Layer 3 role task worker(s) in background and return immediately with runId and dispatchedKeys. Pair with task_wait to collect results without risking MCP call timeouts.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                mode: {
+                  type: 'string',
+                  enum: ['next_wave', 'single', 'batch', 'all'],
+                  description:
+                    'Default "next_wave": dispatches up to concurrency ready tasks; "single" dispatches taskRef; "batch" dispatches taskKeys; "all" dispatches all currently runnable tasks',
+                },
+                taskRef: { type: 'string', description: 'Optional single task key/id to dispatch' },
+                taskKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Optional list of task keys/ids to dispatch in parallel (mode="batch")',
+                },
+                concurrency: { type: 'number', description: 'Parallel worker concurrency (default 2)' },
+                stickyWorker: {
+                  type: 'boolean',
+                  description:
+                    'Optional flag to prefer reusing a warm worker session on the same worktree/role when eligible.',
+                },
+              },
+            },
+            async execute(args) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return { content: 'task_dispatch requires a WorkSession scope.', isError: true };
+                }
+                const currentWs = workSessions.getWorkSession(scope.scopeId);
+                if (currentWs.status === 'paused') {
+                  const pauseReason =
+                    sessionTasks.getLatestPauseReason(scope.scopeId) ||
+                    `会话 ${currentWs.code} 已暂停，等待用户处理问题并执行 $resume 后继续。`;
+                  return {
+                    content: JSON.stringify(
+                      {
+                        ok: false,
+                        sessionPaused: true,
+                        pauseReason,
+                        error: `WorkSession ${currentWs.code} is paused and cannot execute further tasks until the user resumes ($resume).`,
+                        guidance:
+                          'Stop dispatching tasks immediately. Report the pause reason clearly to the user and let them resolve the issue before resuming.',
+                      },
+                      null,
+                      2,
+                    ),
+                    isError: true,
+                  };
+                }
+                const taskRef =
+                  typeof args['taskRef'] === 'string' && args['taskRef'].trim()
+                    ? args['taskRef'].trim()
+                    : undefined;
+                const taskKeys = Array.isArray(args['taskKeys'])
+                  ? args['taskKeys'].filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+                  : undefined;
+                const rawMode =
+                  typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : undefined;
+                const concurrency =
+                  typeof args['concurrency'] === 'number' && Number.isFinite(args['concurrency'])
+                    ? args['concurrency']
+                    : 2;
+                const stickyWorker =
+                  typeof args['stickyWorker'] === 'boolean' ? args['stickyWorker'] : undefined;
+                const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
+
+                let effectiveMode: 'next_wave' | 'single' | 'batch' | 'all';
+                if (rawMode === 'all') {
+                  effectiveMode = 'all';
+                } else if (taskRef || rawMode === 'single') {
+                  if (!taskRef) {
+                    return { content: 'mode="single" requires taskRef.', isError: true };
+                  }
+                  effectiveMode = 'single';
+                } else if (rawMode === 'batch' || (taskKeys && taskKeys.length > 0)) {
+                  effectiveMode = 'batch';
+                } else {
+                  effectiveMode = 'next_wave';
+                }
+
+                const res = await sessionTasks.dispatchWave(scope.scopeId, {
+                  mode: effectiveMode,
+                  ...(taskRef ? { taskRef } : {}),
+                  ...(taskKeys ? { taskKeys } : {}),
+                  concurrency: effectiveMode === 'single' ? 1 : concurrency,
+                  permissionMode: ctx.permissionMode,
+                  ...(stickyWorker !== undefined ? { stickyWorker } : {}),
+                  callbacks,
+                });
+                notify(scope.scopeType, scope.scopeId);
+                return {
+                  content: JSON.stringify(res, null, 2),
+                  isError: false,
+                };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+          {
+            pluginId: 'session-tasks',
+            tier: 'readonly',
+            name: 'task_wait',
+            description:
+              'Wait for background task worker(s) started by task_dispatch to finish or settle. Returns a progress snapshot on maxWaitMs timeout or caller disconnect without cancelling running background workers.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                runId: {
+                  type: 'string',
+                  description:
+                    'Optional runId returned by task_dispatch; defaults to the latest dispatch in this WorkSession',
+                },
+                maxWaitMs: {
+                  type: 'number',
+                  description:
+                    'Maximum milliseconds to wait before returning a snapshot (default 120000; workers continue in background)',
+                },
+                waitFor: {
+                  type: 'string',
+                  enum: ['all', 'any'],
+                  description:
+                    'Default "all": wait until all targets finish; "any": return as soon as any target settles',
+                },
+              },
+            },
+            async execute(args, execCtx) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return { content: 'task_wait requires a WorkSession scope.', isError: true };
+                }
+                const runId =
+                  typeof args['runId'] === 'string' && args['runId'].trim()
+                    ? args['runId'].trim()
+                    : undefined;
+                const maxWaitMs =
+                  typeof args['maxWaitMs'] === 'number' &&
+                  Number.isFinite(args['maxWaitMs']) &&
+                  args['maxWaitMs'] > 0
+                    ? args['maxWaitMs']
+                    : undefined;
+                const rawWaitFor =
+                  typeof args['waitFor'] === 'string'
+                    ? args['waitFor'].trim().toLowerCase()
+                    : undefined;
+                const waitFor: 'all' | 'any' | undefined =
+                  rawWaitFor === 'any' ? 'any' : rawWaitFor === 'all' ? 'all' : undefined;
+
+                const res = await sessionTasks.waitForDispatch(scope.scopeId, {
+                  ...(runId ? { runId } : {}),
+                  ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
+                  ...(waitFor ? { waitFor } : {}),
+                  ...(execCtx?.signal ? { signal: execCtx.signal } : {}),
+                });
+                notify(scope.scopeType, scope.scopeId);
+                return {
+                  content: JSON.stringify(res, null, 2),
+                  isError: false,
                 };
               } catch (err) {
                 return { content: err instanceof Error ? err.message : String(err), isError: true };
