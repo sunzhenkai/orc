@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { HarnessEvent, HarnessMessage, HarnessUsage } from 'harnix';
+import type { HarnessEvent, HarnessMessage, HarnessUsage, PermissionRequest } from 'harnix';
 import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
@@ -13,6 +13,10 @@ import {
   normalizeOutputMode,
   type OutputMode,
 } from '../domain/output-mode.js';
+import {
+  classifyReadOnlyShellCommand,
+  extractShellCommandFromRequest,
+} from '../domain/readonly-shell.js';
 import {
   buildAcpShapeGuardrailUnlockedDirective,
   buildAcpTurnPhaseGateDirective,
@@ -87,6 +91,30 @@ export interface DeniedPermissionRecord {
   readonly toolTitle?: string;
   readonly commandSummary?: string;
   readonly reason?: string;
+  readonly denyDetail?: string;
+}
+
+const READONLY_GATE_DENIAL_REASONS = new Set([
+  'readonly_shell_denied',
+  'work_session_orchestration_only',
+  'workspace_readonly_phase_gate',
+  'main_session_offload_triggered',
+]);
+
+export function isReadOnlyGateDenialReason(reason?: string): boolean {
+  const trimmed = reason?.trim();
+  return !trimmed || READONLY_GATE_DENIAL_REASONS.has(trimmed);
+}
+
+export function computeRedactedReadOnlyDenyDetail(
+  request: Pick<PermissionRequest, 'input'>,
+): string | undefined {
+  const extractedCommand = extractShellCommandFromRequest(request);
+  if (!extractedCommand) return undefined;
+  const check = classifyReadOnlyShellCommand(extractedCommand);
+  if (check.allowed || !check.detail) return undefined;
+  const redacted = redactPermissionSummary(check.detail);
+  return redacted || undefined;
 }
 
 export interface SessionUsageSummary {
@@ -620,6 +648,7 @@ export class ChatService {
               ...(event.runId ? { runId: event.runId } : {}),
               ...(event.timestamp ? { timestamp: event.timestamp } : {}),
             });
+            const denyDetail = computeRedactedReadOnlyDenyDetail(request);
             toolMetaById.set(request.requestId, {
               requestId: request.requestId,
               toolName: request.toolName,
@@ -627,6 +656,7 @@ export class ChatService {
               ...(redactedPayload.commandSummary
                 ? { commandSummary: redactedPayload.commandSummary }
                 : {}),
+              ...(denyDetail ? { denyDetail } : {}),
             });
             if (this.store.getSession(session.id)) {
               this.store.appendRunEvent(
@@ -637,9 +667,12 @@ export class ChatService {
             }
           } else if (event.type === 'permission.resolved' && event.decision.outcome === 'deny') {
             const meta = toolMetaById.get(event.requestId);
+            const reason = event.decision.reason;
+            const { denyDetail, ...baseMeta } = meta ?? { requestId: event.requestId };
             deniedPermissions.push({
-              ...(meta ?? { requestId: event.requestId }),
-              ...(event.decision.reason ? { reason: event.decision.reason } : {}),
+              ...baseMeta,
+              ...(isReadOnlyGateDenialReason(reason) && denyDetail ? { denyDetail } : {}),
+              ...(reason ? { reason } : {}),
             });
           }
 

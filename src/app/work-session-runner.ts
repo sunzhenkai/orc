@@ -79,7 +79,8 @@ function formatDeniedSummary(denied: readonly DeniedPermissionRecord[]): string 
     const title = d.toolTitle?.replace(/\s+/gu, ' ').trim();
     const clipped = title && title.length > 56 ? `${title.slice(0, 55)}…` : title;
     const reason = d.reason?.trim();
-    const entry = `${tool}${clipped ? `(${clipped})` : ''}${reason ? ` [${reason}]` : ''}`;
+    const detail = d.denyDetail?.replace(/\s+/gu, ' ').trim();
+    const entry = `${tool}${clipped ? `(${clipped})` : ''}${reason ? ` [${reason}]` : ''}${detail ? `（${detail}）` : ''}`;
     if (seen.has(entry)) continue;
     seen.add(entry);
     items.push(entry);

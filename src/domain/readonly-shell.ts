@@ -850,19 +850,25 @@ const GIT_READ_QUERY_SUBCOMMANDS = new Set([
 ]);
 
 const GIT_READ_QUERY_FLAG_RE =
-  /^-(?:[0-9]+|n\d*|[sbprzvuwptlMeLr]+|U\d+|-(?:short|branch|porcelain(?:=v[12])?|oneline|graph|decorate(?:=.+)?|all|stat|shortstat|numstat|dirstat|name-only|name-status|cached|staged|summary|compact-summary|no-color|color(?:=.+)?|no-patch|no-ext-diff|no-merges|merges|first-parent|show-toplevel|git-dir|is-inside-work-tree|abbrev-ref|verify|tags|always|long|full-tree|max-count(?:=\d+)?|since(?:=.+)?|until(?:=.+)?|after(?:=.+)?|before(?:=.+)?|author(?:=.+)?|grep(?:=.+)?|format(?:=.+)?|pretty(?:=.+)?|date(?:=.+)?|follow|ignore-space-change|ignore-all-space|word-diff(?:=.+)?|unified(?:=\d+)?|reverse|count|left-right|cherry-pick|no-walk|no-abbrev|ignored|others|exclude-standard|untracked-files(?:=.+)?|no-renames|find-renames(?:=.+)?|no-index))$/u;
+  /^-(?:[0-9]+|n\d*|U\d*|[SG].*|M(?:\d*%?)?|C(?:\d*%?)?|[sbprzvuwtlMeLiEFqcmW]+|-(?:short|branch|porcelain(?:=v[12])?|oneline|graph|decorate(?:=.+)?|no-decorate|all|stat|shortstat|numstat|dirstat|name-only|name-status|cached|staged|summary|compact-summary|no-color|color(?:=.+)?|patch|no-patch|raw|root|no-commit-id|no-ext-diff|no-textconv|no-merges|merges|first-parent|show-toplevel|git-dir|is-inside-work-tree|abbrev-ref|verify|branches(?:=.+)?|remotes(?:=.+)?|tags(?:=.+)?|glob(?:=.+)?|exclude(?:=.+)?|always|long|full-tree|max-count(?:=\d+)?|skip(?:=\d+)?|sort(?:=.+)?|since(?:=.+)?|until(?:=.+)?|after(?:=.+)?|before(?:=.+)?|author(?:=.+)?|committer(?:=.+)?|grep(?:=.+)?|pickaxe-regex|pickaxe-all|regexp-ignore-case|extended-regexp|fixed-strings|basic-regexp|perl-regexp|all-match|invert-grep|format(?:=.+)?|pretty(?:=.+)?|date(?:=.+)?|follow|quiet|cc|function-context|ignore-space-change|ignore-all-space|ignore-blank-lines|ignore-space-at-eol|word-diff(?:=.+)?|unified(?:=\d+)?|reverse|count|left-right|left-only|right-only|boundary|cherry-pick|no-walk|no-abbrev|abbrev(?:=\d+)?|full-index|ignored|others|exclude-standard|untracked-files(?:=.+)?|no-renames|find-renames(?:=.+)?|find-copies(?:=.+)?|find-copies-harder|break-rewrites(?:=.+)?|diff-filter(?:=[A-Za-z*]+)?|no-index|full-history|ancestry-path|simplify-by-decoration|dense|sparse|topo-order|date-order|author-date-order|parents|children|source|check|exit-code|relative(?:=.+)?|is-ancestor|objects|show-name|show-number|line-porcelain))$/u;
 
 const GIT_READ_QUERY_VALUE_FLAGS = new Set([
   '-n',
   '-L',
   '-U',
+  '-S',
+  '-G',
   '--max-count',
+  '--skip',
+  '--sort',
   '--since',
   '--until',
   '--after',
   '--before',
   '--author',
+  '--committer',
   '--grep',
+  '--diff-filter',
   '--format',
   '--pretty',
   '--date',

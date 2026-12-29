@@ -8,11 +8,14 @@ import {
   classifyReadOnlyShellCommand,
   extractShellCommandFromRequest,
 } from '../domain/readonly-shell.js';
+import { redactPermissionSummary } from '../domain/types.js';
 import { detectEmptyOrInterruptedTurn } from '../domain/work-session-state-machine.js';
-import type {
-  DeniedPermissionRecord,
-  SendMessageOptions,
-  SendMessageResult,
+import {
+  computeRedactedReadOnlyDenyDetail,
+  isReadOnlyGateDenialReason,
+  type DeniedPermissionRecord,
+  type SendMessageOptions,
+  type SendMessageResult,
 } from './chat-service.js';
 import { redactSensitiveText } from './issue-log-service.js';
 
@@ -59,10 +62,21 @@ export function buildReadOnlyDenialRecoveryPrompt(
 
   const diagnosticHints: string[] = [];
   for (const d of denied.slice(0, 3)) {
-    if (d.commandSummary) {
+    if (d.denyDetail?.trim()) {
+      diagnosticHints.push(`拦截原因：${d.denyDetail.trim()}`);
+      continue;
+    }
+    if (
+      d.commandSummary &&
+      !d.commandSummary.endsWith('…') &&
+      isReadOnlyGateDenialReason(d.reason)
+    ) {
       const check = classifyReadOnlyShellCommand(d.commandSummary);
       if (!check.allowed && check.detail) {
-        diagnosticHints.push(`拦截原因：${check.detail}`);
+        const redacted = redactPermissionSummary(check.detail);
+        if (redacted) {
+          diagnosticHints.push(`拦截原因：${redacted}`);
+        }
       }
     }
   }
@@ -78,16 +92,32 @@ export function buildReadOnlyDenialRecoveryPrompt(
   return lines.join('\n');
 }
 
+function extractLatestDenyDetail(denied: readonly DeniedPermissionRecord[]): string | undefined {
+  for (let i = denied.length - 1; i >= 0; i -= 1) {
+    const detail = denied[i]?.denyDetail?.trim();
+    if (detail) return detail;
+  }
+  return undefined;
+}
+
 function formatFinalRecoveryFailure(
   latestReason: string,
   firstDenialSummary: string | undefined,
   denialTurns: number,
+  latestDenyDetail?: string,
 ): string {
-  if (denialTurns <= 1 || !firstDenialSummary) {
-    return latestReason;
+  const detail = latestDenyDetail?.trim();
+  const hasMultiTurnSuffix = denialTurns > 1 && Boolean(firstDenialSummary);
+  if (!hasMultiTurnSuffix) {
+    return detail ? `${latestReason}（拦截原因：${detail}）` : latestReason;
   }
   const clippedFirst =
-    firstDenialSummary.length > 80 ? `${firstDenialSummary.slice(0, 79)}…` : firstDenialSummary;
+    firstDenialSummary!.length > 80
+      ? `${firstDenialSummary!.slice(0, 79)}…`
+      : firstDenialSummary!;
+  if (detail) {
+    return `${latestReason}（拦截原因：${detail}；自动续跑失败，共 ${denialTurns} 次权限拦截；首次：${clippedFirst}）`;
+  }
   return `${latestReason}（自动续跑失败，共 ${denialTurns} 次权限拦截；首次：${clippedFirst}）`;
 }
 
@@ -143,9 +173,17 @@ export async function runChatWithPermissionRecovery(
       if (!emptyOrInterrupted) {
         return { result, emptyOrInterrupted: null, recoveries };
       }
+      const denied = result.deniedPermissions ?? [];
+      const latestDenyDetail = extractLatestDenyDetail(denied);
       const failureReason =
-        recoveries > 0 && emptyOrInterrupted.code !== 'interrupted'
-          ? formatFinalRecoveryFailure(emptyOrInterrupted.reason, firstDenialSummary, recoveries + 1)
+        (recoveries > 0 && emptyOrInterrupted.code !== 'interrupted') ||
+        emptyOrInterrupted.code === 'empty_output_after_permission_denial'
+          ? formatFinalRecoveryFailure(
+              emptyOrInterrupted.reason,
+              firstDenialSummary,
+              recoveries + 1,
+              latestDenyDetail,
+            )
           : emptyOrInterrupted.reason;
       return { result, emptyOrInterrupted, failureReason, recoveries };
     }
@@ -163,6 +201,7 @@ export async function runChatWithPermissionRecovery(
         emptyOrInterrupted.reason,
         firstDenialSummary,
         recoveries + 1,
+        extractLatestDenyDetail(denied),
       );
       return { result, emptyOrInterrupted, failureReason, recoveries };
     }
@@ -214,17 +253,22 @@ export async function executeBridgeWithPermissionRecovery(
       } else if (event.type === 'permission.requested') {
         const { request } = event;
         const command = extractShellCommandFromRequest(request);
+        const denyDetail = computeRedactedReadOnlyDenyDetail(request);
         toolMetaById.set(request.requestId, {
           requestId: request.requestId,
           toolName: request.toolName,
           ...(request.title ? { toolTitle: sanitizeSummary(request.title) } : {}),
           ...(command ? { commandSummary: sanitizeSummary(command) } : {}),
+          ...(denyDetail ? { denyDetail } : {}),
         });
       } else if (event.type === 'permission.resolved' && event.decision.outcome === 'deny') {
         const meta = toolMetaById.get(event.requestId);
+        const reason = event.decision.reason;
+        const { denyDetail, ...baseMeta } = meta ?? { requestId: event.requestId };
         deniedPermissions.push({
-          ...(meta ?? { requestId: event.requestId }),
-          ...(event.decision.reason ? { reason: event.decision.reason } : {}),
+          ...baseMeta,
+          ...(isReadOnlyGateDenialReason(reason) && denyDetail ? { denyDetail } : {}),
+          ...(reason ? { reason } : {}),
         });
       }
       if (baseRequest.onEvent) {
@@ -257,7 +301,12 @@ export async function executeBridgeWithPermissionRecovery(
       // Preserve non-denial empty-text behavior for existing mock/unit tests that return { text: '' } without denials
       if (emptyOrInterrupted && deniedPermissions.length > 0 && !baseRequest.signal?.aborted) {
         throw new Error(
-          formatFinalRecoveryFailure(emptyOrInterrupted.reason, firstDenialSummary, recoveries + 1),
+          formatFinalRecoveryFailure(
+            emptyOrInterrupted.reason,
+            firstDenialSummary,
+            recoveries + 1,
+            extractLatestDenyDetail(deniedPermissions),
+          ),
         );
       }
       return {
@@ -284,7 +333,12 @@ export async function executeBridgeWithPermissionRecovery(
     const isRepeat = fp.length > 0 && seenFingerprints.has(fp);
     if (recoveries >= maxRecoveries || isRepeat) {
       throw new Error(
-        formatFinalRecoveryFailure(emptyOrInterrupted.reason, firstDenialSummary, recoveries + 1),
+        formatFinalRecoveryFailure(
+          emptyOrInterrupted.reason,
+          firstDenialSummary,
+          recoveries + 1,
+          extractLatestDenyDetail(deniedPermissions),
+        ),
       );
     }
 
