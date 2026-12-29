@@ -49,6 +49,7 @@ import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
+import { sanitizeRunEventPayload } from './run-event-sanitizer.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
 
@@ -444,6 +445,7 @@ export class ChatService {
     if (this.workspace) {
       const runtimeCtx = await this.workspace.buildRuntimeContext(effectiveCwd, {
         harnessKind: resolved.binding.harnessKind,
+        ...(resolved.binding.acpAgentId ? { acpAgentId: resolved.binding.acpAgentId } : {}),
         injectWorkspaceContext,
       });
       workspaceSystemPrompt = runtimeCtx.systemPrompt;
@@ -809,7 +811,7 @@ export class ChatService {
               this.store.appendRunEvent(
                 run.id,
                 event.type,
-                event as unknown as Record<string, unknown>,
+                sanitizeRunEventPayload(event.type, event as unknown as Record<string, unknown>),
               );
             }
           }
@@ -955,7 +957,11 @@ export class ChatService {
           status: isAborted ? 'cancelled' : 'failed',
           error: message,
         });
-        this.store.appendRunEvent(run.id, 'run.error', { message });
+        this.store.appendRunEvent(
+          run.id,
+          'run.error',
+          sanitizeRunEventPayload('run.error', { message }),
+        );
       }
       if (!isAborted) {
         this.issueLog?.recordRuntimeError({

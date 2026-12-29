@@ -672,6 +672,23 @@ export class WorkSessionRunner {
     return { token, timer };
   }
 
+  private closeWorkSessionAcpConnections(session: WorkSession): void {
+    if (typeof this.bridge?.closeSession !== 'function') return;
+    const ids = new Set<string>([session.transcriptSessionId]);
+    for (const task of this.store.listSessionTasks('work_session', session.id)) {
+      if (task.workerSessionId) {
+        ids.add(task.workerSessionId);
+      }
+    }
+    for (const id of ids) {
+      try {
+        void Promise.resolve(this.bridge.closeSession(id)).catch(() => {});
+      } catch {
+        // Ignore bridge close errors during terminal cleanup
+      }
+    }
+  }
+
   private releaseLease(run: ActiveRun): void {
     clearInterval(run.heartbeatTimer);
     try {
@@ -1476,8 +1493,17 @@ export class WorkSessionRunner {
       this.activeRuns.delete(run.workSessionId);
     }
 
+    const settledSession = this.store.getWorkSessionById(run.workSessionId) ?? finalSession;
+    if (
+      settledSession.status === 'done' ||
+      settledSession.status === 'failed' ||
+      settledSession.status === 'cancelled'
+    ) {
+      this.closeWorkSessionAcpConnections(settledSession);
+    }
+
     const finished: WorkSessionFinishedEvent = {
-      session: this.store.getWorkSessionById(run.workSessionId) ?? finalSession,
+      session: settledSession,
       outcome: lastOutcome,
       ...(lastReplyText ? { summary: lastReplyText.slice(0, 300) } : {}),
       ...(handoff ? { handoff } : {}),
@@ -1712,8 +1738,23 @@ export class WorkSessionRunner {
         this.activeRuns.delete(session.id);
       }
 
+      const settledSession = this.store.getWorkSessionById(session.id) ?? fresh;
+      const hasFollowUpsToDispatch =
+        outcome === 'completed' &&
+        !pausedByRetryExhaustion &&
+        queuedAfterTasks.length > 0 &&
+        Boolean(this.store.getWorkSessionById(session.id));
+      if (
+        !hasFollowUpsToDispatch &&
+        (settledSession.status === 'done' ||
+          settledSession.status === 'failed' ||
+          settledSession.status === 'cancelled')
+      ) {
+        this.closeWorkSessionAcpConnections(settledSession);
+      }
+
       const finished: WorkSessionFinishedEvent = {
-        session: this.store.getWorkSessionById(session.id) ?? fresh,
+        session: settledSession,
         outcome,
         ...(directReply ? { summary: directReply.slice(0, 300) } : {}),
         ...(handoff ? { handoff } : {}),

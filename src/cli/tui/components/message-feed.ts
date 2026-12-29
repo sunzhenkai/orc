@@ -326,16 +326,45 @@ function formatSemanticToolCard(
   return undefined;
 }
 
+interface CachedFeedItemRender {
+  readonly width: number;
+  readonly expandDetails: boolean;
+  readonly hideToolLogs: boolean;
+  readonly compactLongUserMessages: boolean;
+  readonly text: string;
+  readonly status?: string;
+  readonly thinking?: string;
+  readonly toolsLength?: number;
+  readonly planLength?: number;
+  readonly warningsLength?: number;
+  readonly errorMessage?: string;
+  readonly tokens?: number;
+  readonly durationMs?: number;
+  readonly summary?: string;
+  readonly summarizing?: boolean;
+  readonly livenessNote?: string;
+  readonly suspectedStuck?: boolean;
+  readonly body?: string;
+  readonly output?: string;
+  readonly running?: boolean;
+  readonly exitCode?: number;
+  readonly lines: string[];
+}
+
 export class MessageFeedComponent implements Component {
   private items: FeedItem[] = [];
   private expandDetails = false;
   private hideToolLogs = false;
   private compactLongUserMessages = false;
   private mdCache = new Map<string, { text: string; component: Markdown }>();
+  private itemRenderCache = new Map<string, CachedFeedItemRender>();
   private seq = 0;
 
   setExpandDetails(expand: boolean): void {
-    this.expandDetails = expand;
+    if (this.expandDetails !== expand) {
+      this.expandDetails = expand;
+      this.itemRenderCache.clear();
+    }
   }
 
   getExpandDetails(): boolean {
@@ -343,7 +372,10 @@ export class MessageFeedComponent implements Component {
   }
 
   setHideToolLogs(hide: boolean): void {
-    this.hideToolLogs = hide;
+    if (this.hideToolLogs !== hide) {
+      this.hideToolLogs = hide;
+      this.itemRenderCache.clear();
+    }
   }
 
   getHideToolLogs(): boolean {
@@ -351,7 +383,10 @@ export class MessageFeedComponent implements Component {
   }
 
   setCompactLongUserMessages(compact: boolean): void {
-    this.compactLongUserMessages = compact;
+    if (this.compactLongUserMessages !== compact) {
+      this.compactLongUserMessages = compact;
+      this.itemRenderCache.clear();
+    }
   }
 
   getCompactLongUserMessages(): boolean {
@@ -361,6 +396,7 @@ export class MessageFeedComponent implements Component {
   clear(): void {
     this.items = [];
     this.mdCache.clear();
+    this.itemRenderCache.clear();
   }
 
   snapshot(options?: { readonly pruneTransient?: boolean }): FeedItem[] {
@@ -373,6 +409,26 @@ export class MessageFeedComponent implements Component {
   restore(items: readonly FeedItem[]): void {
     this.items = [...items];
     this.mdCache.clear();
+    this.itemRenderCache.clear();
+  }
+
+  hasActiveStreamingItem(): boolean {
+    return this.items.some(
+      (item) =>
+        (item.kind === 'assistant' && item.status === 'streaming') ||
+        (item.kind === 'shell' && item.running),
+    );
+  }
+
+  invalidateStreamingOnly(): void {
+    for (const item of this.items) {
+      if (
+        (item.kind === 'assistant' && item.status === 'streaming') ||
+        (item.kind === 'shell' && item.running)
+      ) {
+        this.itemRenderCache.delete(item.id);
+      }
+    }
   }
 
   getItems(): readonly FeedItem[] {
@@ -896,9 +952,133 @@ export class MessageFeedComponent implements Component {
   }
 
   invalidate(): void {
+    this.itemRenderCache.clear();
     for (const entry of this.mdCache.values()) {
       entry.component.invalidate();
     }
+  }
+
+  private renderItemCached(item: FeedItem, safeWidth: number): string[] {
+    const isMutableLive =
+      (item.kind === 'assistant' && item.status === 'streaming') ||
+      (item.kind === 'shell' && item.running);
+    if (!isMutableLive) {
+      const cached = this.itemRenderCache.get(item.id);
+      if (
+        cached &&
+        cached.width === safeWidth &&
+        cached.expandDetails === this.expandDetails &&
+        cached.hideToolLogs === this.hideToolLogs &&
+        cached.compactLongUserMessages === this.compactLongUserMessages &&
+        this.doesCacheMatchItem(cached, item)
+      ) {
+        return cached.lines;
+      }
+    }
+
+    let lines: string[];
+    if (item.kind === 'notice') {
+      lines = this.renderNotice(item, safeWidth);
+    } else if (item.kind === 'user') {
+      lines = this.renderUser(item, safeWidth);
+    } else if (item.kind === 'shell') {
+      lines = this.renderShell(item, safeWidth);
+    } else {
+      lines = this.renderAssistant(item, safeWidth);
+    }
+
+    if (!isMutableLive) {
+      this.itemRenderCache.set(item.id, this.buildCacheEntry(item, safeWidth, lines));
+    }
+    return lines;
+  }
+
+  private doesCacheMatchItem(cached: CachedFeedItemRender, item: FeedItem): boolean {
+    if (item.kind === 'notice') {
+      return cached.text === item.title && cached.body === item.body;
+    }
+    if (item.kind === 'user') {
+      return (
+        cached.text === item.text &&
+        cached.summary === item.summary &&
+        cached.summarizing === item.summarizing
+      );
+    }
+    if (item.kind === 'shell') {
+      return (
+        cached.text === item.command &&
+        cached.output === item.output &&
+        cached.running === item.running &&
+        cached.exitCode === item.exitCode &&
+        cached.durationMs === item.durationMs
+      );
+    }
+    return (
+      cached.text === item.text &&
+      cached.status === item.status &&
+      cached.thinking === item.thinking &&
+      cached.toolsLength === item.tools.length &&
+      cached.planLength === item.planEntries.length &&
+      cached.warningsLength === item.warnings.length &&
+      cached.errorMessage === item.errorMessage &&
+      cached.tokens === item.tokens &&
+      cached.durationMs === item.durationMs &&
+      cached.livenessNote === item.livenessNote &&
+      cached.suspectedStuck === item.suspectedStuck
+    );
+  }
+
+  private buildCacheEntry(
+    item: FeedItem,
+    width: number,
+    lines: string[],
+  ): CachedFeedItemRender {
+    const base = {
+      width,
+      expandDetails: this.expandDetails,
+      hideToolLogs: this.hideToolLogs,
+      compactLongUserMessages: this.compactLongUserMessages,
+      lines,
+    };
+    if (item.kind === 'notice') {
+      return {
+        ...base,
+        text: item.title,
+        ...(item.body !== undefined ? { body: item.body } : {}),
+      };
+    }
+    if (item.kind === 'user') {
+      return {
+        ...base,
+        text: item.text,
+        ...(item.summary !== undefined ? { summary: item.summary } : {}),
+        ...(item.summarizing !== undefined ? { summarizing: item.summarizing } : {}),
+      };
+    }
+    if (item.kind === 'shell') {
+      return {
+        ...base,
+        text: item.command,
+        output: item.output,
+        running: item.running,
+        ...(item.exitCode !== undefined ? { exitCode: item.exitCode } : {}),
+        ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
+      };
+    }
+    return {
+      ...base,
+      text: item.text,
+      status: item.status,
+      thinking: item.thinking,
+      toolsLength: item.tools.length,
+      planLength: item.planEntries.length,
+      warningsLength: item.warnings.length,
+      ...(item.errorMessage !== undefined ? { errorMessage: item.errorMessage } : {}),
+      ...(item.tokens !== undefined ? { tokens: item.tokens } : {}),
+      ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
+      ...(item.livenessNote !== undefined ? { livenessNote: item.livenessNote } : {}),
+      ...(item.suspectedStuck !== undefined ? { suspectedStuck: item.suspectedStuck } : {}),
+    };
   }
 
   render(width: number): string[] {
@@ -906,22 +1086,7 @@ export class MessageFeedComponent implements Component {
     const out: string[] = [];
 
     for (const item of this.items) {
-      if (item.kind === 'notice') {
-        out.push(...this.renderNotice(item, safeWidth));
-        out.push('');
-        continue;
-      }
-      if (item.kind === 'user') {
-        out.push(...this.renderUser(item, safeWidth));
-        out.push('');
-        continue;
-      }
-      if (item.kind === 'shell') {
-        out.push(...this.renderShell(item, safeWidth));
-        out.push('');
-        continue;
-      }
-      out.push(...this.renderAssistant(item, safeWidth));
+      out.push(...this.renderItemCached(item, safeWidth));
       out.push('');
     }
 

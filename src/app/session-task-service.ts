@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { HarnessEvent } from 'harnix';
 import { z } from 'zod';
-import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
+import type { AgentExecutionPort, InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import {
   LEASE_HEARTBEAT_INTERVAL_MS,
   LEASE_STALE_TTL_MS,
@@ -389,6 +389,7 @@ export interface SessionTaskServiceOptions {
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
   readonly worktrees?: WorktreeService;
+  readonly bridge?: AgentExecutionPort;
 }
 
 export function sessionTaskStatusIcon(
@@ -518,6 +519,7 @@ export class SessionTaskService {
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
   private readonly worktrees: WorktreeService | undefined;
+  private readonly bridge: AgentExecutionPort | undefined;
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
   private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
@@ -541,6 +543,7 @@ export class SessionTaskService {
       options.instanceToken ?? `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     this.worktrees = options.worktrees;
+    this.bridge = options.bridge;
   }
 
   subscribe(listener: (event: SessionTaskServiceEvent) => void): () => void {
@@ -2119,6 +2122,8 @@ export class SessionTaskService {
       readonly callbacks?: TaskRunCallbacks;
       readonly enforceRetryLimit?: boolean;
       readonly maxRetries?: number;
+      /** Keep worker ACP connection open for caller-managed sticky reuse (default false: close in finally). */
+      readonly retainWorkerSession?: boolean;
     } = {},
   ): Promise<{
     readonly task: SessionTask;
@@ -2448,6 +2453,32 @@ export class SessionTaskService {
       this.activeWorkerSessionIds.delete(sid);
       if (this.activeTaskByWorkerSession.get(sid) === started.id) {
         this.activeTaskByWorkerSession.delete(sid);
+      }
+      if (typeof this.bridge?.closeSession === 'function' && started.workerSessionId) {
+        const latestTask = this.store.getSessionTaskById(started.id);
+        const taskDone = latestTask?.status === 'done';
+        const executedCount = this.stickyWorkerTaskHistory.get(sid)?.length ?? 0;
+        const autoStickyActive =
+          options.stickyWorker === true ||
+          (session.worktree?.status === 'active' && options.stickyWorker !== false);
+        const hasExplicitReuseTarget =
+          Boolean(started.key) &&
+          this.store
+            .listSessionTasks('work_session', session.id)
+            .some(
+              (t) =>
+                (t.status === 'pending' || t.status === 'in_progress') &&
+                t.reuseWorkerFromTaskKey === started.key,
+            );
+        const keepWarmForSticky =
+          options.retainWorkerSession === true ||
+          (options.retainWorkerSession !== false &&
+            taskDone &&
+            executedCount < MAX_STICKY_WORKER_TASKS &&
+            (autoStickyActive || hasExplicitReuseTarget));
+        if (!keepWarmForSticky) {
+          await Promise.resolve(this.bridge.closeSession(started.workerSessionId)).catch(() => {});
+        }
       }
     }
   }

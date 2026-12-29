@@ -249,6 +249,7 @@ export class DelegationService {
     rawPrompt: string,
     harnessKind: 'native' | 'pi' | 'acp',
     injectWorkspaceContext: boolean,
+    acpAgentId?: string,
   ): Promise<{
     readonly modelInput: string;
     readonly workspaceSystemPrompt?: string;
@@ -265,6 +266,7 @@ export class DelegationService {
 
     const runtimeCtx = await this.workspace.buildRuntimeContext(cwd, {
       harnessKind,
+      ...(acpAgentId ? { acpAgentId } : {}),
       injectWorkspaceContext,
     });
     const skillRes = await this.workspace.resolveSkillReferences(
@@ -394,6 +396,7 @@ export class DelegationService {
         cleanPrompt,
         resolved.binding.harnessKind,
         options.injectWorkspaceContext ?? true,
+        resolved.binding.acpAgentId,
       );
       const effectiveOutputMode = options.outputMode ?? this.resolveDefaultOutputMode();
       const outputModePrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
@@ -597,6 +600,9 @@ export class DelegationService {
             const runtimeCtx = this.workspace
               ? await this.workspace.buildRuntimeContext(cwd, {
                   harnessKind: entry.resolved.binding.harnessKind,
+                  ...(entry.resolved.binding.acpAgentId
+                    ? { acpAgentId: entry.resolved.binding.acpAgentId }
+                    : {}),
                   injectWorkspaceContext: injectCtx,
                 })
               : undefined;
