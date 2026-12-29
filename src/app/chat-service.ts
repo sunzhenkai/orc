@@ -632,6 +632,7 @@ export class ChatService {
           : {}),
         ...(options.extraEnvOverrides ? { extraEnvOverrides: options.extraEnvOverrides } : {}),
         ...(readonlyAllowedRoots.length > 0 ? { readonlyAllowedRoots } : {}),
+        safeReadonlyScripts: () => this.store.getUiPreferences().safeReadonlyScripts ?? [],
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),

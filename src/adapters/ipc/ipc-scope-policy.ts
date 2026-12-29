@@ -50,11 +50,25 @@ export function isWorkSessionWriteGated(
   return isWorkSessionWriteGatedForStore(app.store, workSessionId);
 }
 
-function findScopedTask(
+export function findScopedTask(
   store: SqliteStore,
   workSessionId: string,
   scope?: IpcContextScope,
+  getActiveTaskIdForWorkerSession?: (workerSessionId: string) => string | undefined,
 ): SessionTask | undefined {
+  if (scope?.sessionId && getActiveTaskIdForWorkerSession) {
+    const activeTaskId = getActiveTaskIdForWorkerSession(scope.sessionId);
+    if (activeTaskId) {
+      const activeTask = store.getSessionTaskById(activeTaskId);
+      if (
+        activeTask &&
+        activeTask.scopeType === 'work_session' &&
+        activeTask.scopeId === workSessionId
+      ) {
+        return activeTask;
+      }
+    }
+  }
   if (scope?.taskKey) {
     const byKey = store.getSessionTaskByKey('work_session', workSessionId, scope.taskKey);
     if (byKey) return byKey;
@@ -93,13 +107,29 @@ export function resolveScopedWorkSessionPermissionMode(
 ): PermissionMode {
   const baseMode: PermissionMode =
     explicitOverride ?? scopedWs.permissionMode ?? fallbackPermissionMode;
-  if (!scope?.taskKey) {
+  const hasActiveTaskLookup =
+    typeof app.sessionTasks?.getActiveTaskIdForWorkerSession === 'function';
+  const activeTaskId =
+    scope?.sessionId && hasActiveTaskLookup
+      ? app.sessionTasks.getActiveTaskIdForWorkerSession(scope.sessionId)
+      : undefined;
+  if (!scope?.taskKey && !activeTaskId) {
     const sess = scope?.sessionId ? app.store.getSession(scope.sessionId) : undefined;
     if (sess?.kind !== 'task_worker') {
       return baseMode;
     }
   }
-  const task = findScopedTask(app.store, scopedWs.id, scope);
+  const task = findScopedTask(
+    app.store,
+    scopedWs.id,
+    scope,
+    hasActiveTaskLookup
+      ? (sid) =>
+          sid === scope?.sessionId
+            ? activeTaskId
+            : app.sessionTasks.getActiveTaskIdForWorkerSession(sid)
+      : undefined,
+  );
   if (!task) return baseMode;
   const effectiveRoleId =
     task.roleId ??
@@ -188,7 +218,7 @@ export function isReadOnlyTaskRunForStore(
   args?: Record<string, unknown>,
 ): boolean {
   const lower = toolName.trim().toLowerCase();
-  if (!lower.endsWith('task_run')) return false;
+  if (!lower.endsWith('task_run') && !lower.endsWith('task_dispatch')) return false;
 
   const sessionRef =
     typeof args?.['sessionRef'] === 'string' && args['sessionRef'].trim()

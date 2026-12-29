@@ -381,7 +381,7 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
       if (scenario === 'recover') await expect(run).resolves.toMatchObject({ rawOutput: 'Recovered' });
       else await expect(run).rejects.toThrow();
       const task = app.store.getSessionTaskByKey('work_session', ws.id, 'T1')!;
-      expect(task.attempts).toBe(1);
+      expect(task.attempts).toBe(scenario === 'abort' ? 0 : 1);
       expect(task.status).toBe(scenario === 'recover' ? 'done' : scenario === 'abort' ? 'pending' : 'failed');
       const retry = scenario === 'recover' || scenario === 'denied' || scenario === 'retry-empty';
       expect(bridge.calls).toHaveLength(retry ? 2 : 1);

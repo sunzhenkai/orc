@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { HarnessKind, HarnessUsage } from 'harnix';
+import { normalizeLanguagePreference } from '../../domain/i18n.js';
+import { normalizeOutputMode } from '../../domain/output-mode.js';
 import {
   DEFAULT_UI_PREFERENCES,
   DEFAULT_WORK_SESSION_POLICY,
@@ -15,6 +17,7 @@ import {
   isMainReasoningEffort,
   mapLegacyTaskStatusToWorkSessionStatus,
   normalizePermissionMode,
+  normalizeSafeReadonlyScripts,
   normalizeSessionStyle,
   normalizeSessionTaskKind,
   normalizeSessionTaskOrigin,
@@ -1324,6 +1327,13 @@ const MIGRATIONS: readonly {
       CREATE INDEX IF NOT EXISTS idx_session_tasks_step ON session_tasks(scope_type, scope_id, step_id);
     `,
   },
+  {
+    version: 17,
+    ensureColumns: [
+      { table: 'session_tasks', column: 'reuse_worker_from_task_key', definition: 'TEXT' },
+    ],
+    sql: '',
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
@@ -1799,6 +1809,80 @@ export class SqliteStore {
         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
       `)
       .run(key, JSON.stringify(value), now);
+  }
+
+  getUiPreferences(): UiPreferences {
+    const raw = this.getSetting<Partial<UiPreferences>>('ui_preferences');
+    return {
+      ...DEFAULT_UI_PREFERENCES,
+      ...(raw ?? {}),
+      dangerGuard:
+        typeof raw?.dangerGuard === 'boolean'
+          ? raw.dangerGuard
+          : DEFAULT_UI_PREFERENCES.dangerGuard,
+      safeReadonlyScripts: normalizeSafeReadonlyScripts(raw?.safeReadonlyScripts),
+      useWorktree:
+        typeof raw?.useWorktree === 'boolean'
+          ? raw.useWorktree
+          : DEFAULT_UI_PREFERENCES.useWorktree,
+      defaultSessionStyle:
+        normalizeSessionStyle(raw?.defaultSessionStyle) ??
+        DEFAULT_UI_PREFERENCES.defaultSessionStyle,
+      mainReasoningEffort: isMainReasoningEffort(raw?.mainReasoningEffort)
+        ? raw.mainReasoningEffort
+        : DEFAULT_UI_PREFERENCES.mainReasoningEffort,
+      mainOffloadMaxReadonlySteps: clampMainOffloadSteps(
+        raw?.mainOffloadMaxReadonlySteps,
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxReadonlySteps,
+      ),
+      mainOffloadMaxElapsedMs: clampMainOffloadElapsedMs(
+        raw?.mainOffloadMaxElapsedMs,
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxElapsedMs,
+      ),
+      showSessionSidebar:
+        typeof raw?.showSessionSidebar === 'boolean'
+          ? raw.showSessionSidebar
+          : DEFAULT_UI_PREFERENCES.showSessionSidebar,
+      outputMode: normalizeOutputMode(raw?.outputMode),
+      language: normalizeLanguagePreference(raw?.language),
+    };
+  }
+
+  updateUiPreferences(
+    patch: Partial<Omit<UiPreferences, 'mainBinding'>> & {
+      readonly mainBinding?: AgentBinding | undefined;
+    },
+  ): UiPreferences {
+    const current = this.getUiPreferences();
+    const merged: Record<string, unknown> = {
+      ...current,
+      ...patch,
+    };
+    if ('mainBinding' in patch && patch.mainBinding === undefined) {
+      delete merged['mainBinding'];
+    }
+    const next: UiPreferences = {
+      ...(merged as unknown as UiPreferences),
+      safeReadonlyScripts: normalizeSafeReadonlyScripts(merged['safeReadonlyScripts']),
+      defaultSessionStyle:
+        normalizeSessionStyle(merged['defaultSessionStyle']) ??
+        DEFAULT_UI_PREFERENCES.defaultSessionStyle,
+      mainReasoningEffort: isMainReasoningEffort(merged['mainReasoningEffort'])
+        ? merged['mainReasoningEffort']
+        : DEFAULT_UI_PREFERENCES.mainReasoningEffort,
+      mainOffloadMaxReadonlySteps: clampMainOffloadSteps(
+        merged['mainOffloadMaxReadonlySteps'],
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxReadonlySteps,
+      ),
+      mainOffloadMaxElapsedMs: clampMainOffloadElapsedMs(
+        merged['mainOffloadMaxElapsedMs'],
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxElapsedMs,
+      ),
+      outputMode: normalizeOutputMode(merged['outputMode'] as string | undefined),
+      language: normalizeLanguagePreference(merged['language'] as string | undefined),
+    };
+    this.setSetting('ui_preferences', next);
+    return next;
   }
 
   // ---- Transcript Sessions & Messages ----
@@ -2531,6 +2615,7 @@ export class SqliteStore {
     const proposedByTaskId = asOptString(row['proposed_by_task_id']);
     const roleId = asOptString(row['role_id']) as SpecialistRoleId | undefined;
     const binding = parseJson<AgentBinding>(row['binding_json']);
+    const reuseWorkerFromTaskKey = asOptString(row['reuse_worker_from_task_key']);
     const workerSessionId = asOptString(row['worker_session_id']);
     const note = asOptString(row['note']);
     const summary = asOptString(row['summary']);
@@ -2556,6 +2641,7 @@ export class SqliteStore {
       dependsOn: parseJson<string[]>(row['depends_on_json']) ?? [],
       ...(roleId !== undefined ? { roleId } : {}),
       ...(binding !== undefined ? { binding } : {}),
+      ...(reuseWorkerFromTaskKey !== undefined ? { reuseWorkerFromTaskKey } : {}),
       status: normalizeSessionTaskStatus(row['status']),
       ...(workerSessionId !== undefined ? { workerSessionId } : {}),
       ...(note !== undefined ? { note } : {}),
@@ -2617,6 +2703,7 @@ export class SqliteStore {
     readonly dependsOn?: readonly string[];
     readonly roleId?: SpecialistRoleId;
     readonly binding?: AgentBinding;
+    readonly reuseWorkerFromTaskKey?: string;
     readonly status?: SessionTaskStatus;
     readonly note?: string;
     readonly attempts?: number;
@@ -2671,9 +2758,9 @@ export class SqliteStore {
           id, scope_type, scope_id, key, parent_id, position,
           step_id, origin, task_kind, priority, proposed_by_task_id,
           title, objective, acceptance,
-          depends_on_json, role_id, binding_json, status, worker_session_id, note,
+          depends_on_json, role_id, binding_json, reuse_worker_from_task_key, status, worker_session_id, note,
           artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
       `)
       .run(
         id,
@@ -2693,6 +2780,7 @@ export class SqliteStore {
         JSON.stringify(input.dependsOn ?? []),
         input.roleId ?? null,
         input.binding ? JSON.stringify(input.binding) : null,
+        input.reuseWorkerFromTaskKey?.trim() || null,
         input.status ?? 'pending',
         workerSessionId,
         input.note ?? null,
@@ -2741,6 +2829,7 @@ export class SqliteStore {
       readonly dependsOn?: readonly string[];
       readonly roleId?: SpecialistRoleId | null;
       readonly binding?: AgentBinding | null;
+      readonly reuseWorkerFromTaskKey?: string | null;
       readonly status?: SessionTaskStatus;
       readonly workerSessionId?: string | null;
       readonly note?: string | null;
@@ -2788,6 +2877,12 @@ export class SqliteStore {
           : existing.binding
             ? JSON.stringify(existing.binding)
             : null;
+    const nextReuseWorkerFromTaskKey =
+      patch.reuseWorkerFromTaskKey === null
+        ? null
+        : patch.reuseWorkerFromTaskKey !== undefined
+          ? patch.reuseWorkerFromTaskKey.trim() || null
+          : (existing.reuseWorkerFromTaskKey ?? null);
     const nextWorkerSessionId =
       patch.workerSessionId === null
         ? null
@@ -2822,7 +2917,7 @@ export class SqliteStore {
         UPDATE session_tasks
         SET key = ?, parent_id = ?, position = ?, step_id = ?, origin = ?, task_kind = ?, priority = ?, proposed_by_task_id = ?,
             title = ?, objective = ?, acceptance = ?,
-            depends_on_json = ?, role_id = ?, binding_json = ?, status = ?, worker_session_id = ?,
+            depends_on_json = ?, role_id = ?, binding_json = ?, reuse_worker_from_task_key = ?, status = ?, worker_session_id = ?,
             note = ?, summary = ?, artifacts_json = ?, error = ?, attempts = ?,
             started_at = ?, finished_at = ?, updated_at = ?
         WHERE id = ?
@@ -2842,6 +2937,7 @@ export class SqliteStore {
         JSON.stringify(patch.dependsOn ?? existing.dependsOn),
         nextRoleId,
         nextBinding,
+        nextReuseWorkerFromTaskKey,
         patch.status ?? existing.status,
         nextWorkerSessionId,
         nextNote,
@@ -2861,6 +2957,15 @@ export class SqliteStore {
     return this.getSessionTaskById(id)!;
   }
 
+  private deleteSessionIfUnreferenced(sessionId: string): void {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM session_tasks WHERE worker_session_id = ?')
+      .get(sessionId) as { cnt?: number | bigint } | undefined;
+    if (asNumber(row?.cnt ?? 0) === 0) {
+      this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+    }
+  }
+
   deleteSessionTask(id: string): boolean {
     const existing = this.getSessionTaskById(id);
     if (!existing) return false;
@@ -2877,15 +2982,17 @@ export class SqliteStore {
         }
       }
     }
-    const workerSessionIds = allInScope
-      .filter((t) => toDeleteIds.has(t.id) && t.workerSessionId)
-      .map((t) => t.workerSessionId!);
+    const workerSessionIds = new Set(
+      allInScope
+        .filter((t) => toDeleteIds.has(t.id) && t.workerSessionId)
+        .map((t) => t.workerSessionId!),
+    );
 
     this.db.exec('BEGIN;');
     try {
       const res = this.db.prepare('DELETE FROM session_tasks WHERE id = ?').run(id);
       for (const sid of workerSessionIds) {
-        this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sid);
+        this.deleteSessionIfUnreferenced(sid);
       }
       this.db.exec('COMMIT;');
       return Number(res.changes) > 0;
@@ -2901,13 +3008,14 @@ export class SqliteStore {
         'SELECT worker_session_id FROM session_tasks WHERE scope_type = ? AND scope_id = ? AND worker_session_id IS NOT NULL',
       )
       .all(scopeType, scopeId) as Array<{ worker_session_id: string }>;
+    const workerSessionIds = new Set(rows.map((row) => row.worker_session_id));
     this.db.exec('BEGIN;');
     try {
       this.db
         .prepare('DELETE FROM session_tasks WHERE scope_type = ? AND scope_id = ?')
         .run(scopeType, scopeId);
-      for (const row of rows) {
-        this.db.prepare('DELETE FROM sessions WHERE id = ?').run(row.worker_session_id);
+      for (const sid of workerSessionIds) {
+        this.deleteSessionIfUnreferenced(sid);
       }
       this.db.exec('COMMIT;');
     } catch (err) {
@@ -2935,6 +3043,7 @@ export class SqliteStore {
       readonly dependsOn?: readonly string[];
       readonly roleId?: SpecialistRoleId;
       readonly binding?: AgentBinding;
+      readonly reuseWorkerFromTaskKey?: string;
       readonly status: SessionTaskStatus;
       readonly note?: string;
     }[],
@@ -2945,22 +3054,23 @@ export class SqliteStore {
         'SELECT worker_session_id FROM session_tasks WHERE scope_type = ? AND scope_id = ? AND worker_session_id IS NOT NULL',
       )
       .all(scopeType, scopeId) as Array<{ worker_session_id: string }>;
+    const oldWorkerIds = new Set(oldWorkers.map((row) => row.worker_session_id));
 
     this.db.exec('BEGIN;');
     try {
       this.db
         .prepare('DELETE FROM session_tasks WHERE scope_type = ? AND scope_id = ?')
         .run(scopeType, scopeId);
-      for (const row of oldWorkers) {
-        this.db.prepare('DELETE FROM sessions WHERE id = ?').run(row.worker_session_id);
+      for (const sid of oldWorkerIds) {
+        this.deleteSessionIfUnreferenced(sid);
       }
       const insert = this.db.prepare(`
         INSERT INTO session_tasks (
           id, scope_type, scope_id, key, parent_id, position,
           step_id, origin, task_kind, priority, proposed_by_task_id,
           title, objective, acceptance,
-          depends_on_json, role_id, binding_json, status, note, artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
+          depends_on_json, role_id, binding_json, reuse_worker_from_task_key, status, note, artifacts_json, attempts, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
       `);
       for (const item of items) {
         insert.run(
@@ -2981,6 +3091,7 @@ export class SqliteStore {
           JSON.stringify(item.dependsOn ?? []),
           item.roleId ?? null,
           item.binding ? JSON.stringify(item.binding) : null,
+          item.reuseWorkerFromTaskKey?.trim() || null,
           item.status,
           item.note ?? null,
           now,

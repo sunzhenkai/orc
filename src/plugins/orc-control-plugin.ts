@@ -27,6 +27,7 @@ import {
   formatAgentPresetSpec,
   formatBinding,
   isMainReasoningEffort,
+  normalizeSafeReadonlyScripts,
   parseBindingSpec,
   parseDecisionConfidenceStrict,
   parseDecisionModeStrict,
@@ -162,6 +163,10 @@ export async function buildOrcConfigSnapshot(
       minConfidence: status.config.minConfidence,
       auditEnabled: status.config.auditEnabled,
       scenarios: status.config.scenarios,
+      safeHttpGetHosts: status.config.safeHttpGetHosts ?? [],
+      ...(status.config.scenarioTimeouts
+        ? { scenarioTimeouts: status.config.scenarioTimeouts }
+        : {}),
       stats: app.decisions.getStats({ domainSlug: domain.slug }),
       recentLogs: app.decisions.listLogs({ domainSlug: domain.slug, limit: 10 }),
     };
@@ -387,7 +392,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               preferences: {
                 type: 'object',
                 description:
-                  'UI & runtime preferences patch: { defaultSessionStyle, mainReasoningEffort, mainBindingSpec, mainOffloadMaxReadonlySteps, mainOffloadMaxElapsedMs, permissionMode, dangerGuard, useWorktree, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, showSessionSidebar, llmHarnessKind }',
+                  'UI & runtime preferences patch: { defaultSessionStyle, mainReasoningEffort, mainBindingSpec, mainOffloadMaxReadonlySteps, mainOffloadMaxElapsedMs, permissionMode, dangerGuard, useWorktree, reasoningEffort, outputMode, injectWorkspaceContext, expandDetails, showSessionSidebar, llmHarnessKind, safeReadonlyScripts }',
               },
               defaultHarness: {
                 type: 'string',
@@ -438,7 +443,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               decision: {
                 type: 'object',
                 description:
-                  'Configure Decision engine: { enabled?, mode?: "auto"|"dedicated"|"inherit", agentSpec?: string|null ("inherit"|"auto"|<preset|harness:id[@model]>), reasoningEffort?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max", timeoutMs?: number, minConfidence?: "low"|"medium"|"high", auditEnabled?: boolean, scenarios?: { main_route?, main_offload?, handoff_distill?, task_health?, danger_guard?, session_title? } }',
+                  'Configure Decision engine: { enabled?, mode?: "auto"|"dedicated"|"inherit", agentSpec?: string|null ("inherit"|"auto"|<preset|harness:id[@model]>), reasoningEffort?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max", timeoutMs?: number, minConfidence?: "low"|"medium"|"high", auditEnabled?: boolean, scenarios?: { main_route?, main_offload?, handoff_distill?, task_health?, danger_guard?, session_title? }, safeHttpGetHosts?: string[]|null, scenarioTimeouts?: Record<string, number|null>|null }',
               },
               knowledge: {
                 type: 'object',
@@ -555,6 +560,16 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     throw new Error(`Invalid llmHarnessKind '${hk}'. Expected 'native' or 'pi'.`);
                   }
                   (patch as Record<string, unknown>)['llmHarnessKind'] = hk;
+                }
+                if (prefsArg['safeReadonlyScripts'] !== undefined) {
+                  const rawScripts = prefsArg['safeReadonlyScripts'];
+                  if (!Array.isArray(rawScripts) || rawScripts.some((item) => typeof item !== 'string')) {
+                    throw new Error(
+                      'Invalid preferences.safeReadonlyScripts. Expected string[].',
+                    );
+                  }
+                  (patch as Record<string, unknown>)['safeReadonlyScripts'] =
+                    normalizeSafeReadonlyScripts(rawScripts);
                 }
                 if (Object.keys(patch).length > 0) {
                   app.updateUiPreferences(patch);
@@ -899,7 +914,15 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     );
                   }
                 }
-                const dPatch: DecisionConfigPatch = {};
+                const dPatch: Omit<
+                  DecisionConfigPatch,
+                  'safeHttpGetHosts' | 'scenarioTimeouts'
+                > & {
+                  readonly safeHttpGetHosts?: readonly string[] | null;
+                  readonly scenarioTimeouts?: Partial<
+                    Record<DecisionScenario, number | null>
+                  > | null;
+                } = {};
                 if (typeof decisionArg['enabled'] === 'boolean') {
                   (dPatch as Record<string, unknown>)['enabled'] = decisionArg['enabled'];
                 }
@@ -944,6 +967,50 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   }
                   if (Object.keys(scPatch).length > 0) {
                     (dPatch as Record<string, unknown>)['scenarios'] = scPatch;
+                  }
+                }
+                if (decisionArg['safeHttpGetHosts'] !== undefined) {
+                  const rawHosts = decisionArg['safeHttpGetHosts'];
+                  if (rawHosts === null) {
+                    (dPatch as Record<string, unknown>)['safeHttpGetHosts'] = null;
+                  } else if (
+                    Array.isArray(rawHosts) &&
+                    rawHosts.every((item) => typeof item === 'string')
+                  ) {
+                    (dPatch as Record<string, unknown>)['safeHttpGetHosts'] = rawHosts;
+                  } else {
+                    throw new Error(
+                      'Invalid decision.safeHttpGetHosts. Expected string[] or null.',
+                    );
+                  }
+                }
+                if (decisionArg['scenarioTimeouts'] !== undefined) {
+                  const rawTimeouts = decisionArg['scenarioTimeouts'];
+                  if (rawTimeouts === null) {
+                    (dPatch as Record<string, unknown>)['scenarioTimeouts'] = null;
+                  } else {
+                    const stArg = asPlainObject(rawTimeouts);
+                    if (!stArg) {
+                      throw new Error(
+                        'Invalid decision.scenarioTimeouts. Expected Record<DecisionScenario, number | null> or null.',
+                      );
+                    }
+                    const stPatch: Partial<Record<DecisionScenario, number | null>> = {};
+                    for (const [k, v] of Object.entries(stArg)) {
+                      const sc = parseDecisionScenarioStrict(k);
+                      if (v === null) {
+                        stPatch[sc] = null;
+                      } else if (typeof v === 'number' && Number.isFinite(v)) {
+                        stPatch[sc] = clampDecisionTimeoutMs(v);
+                      } else {
+                        throw new Error(
+                          `Invalid timeout for decision.scenarioTimeouts.${sc}. Expected finite number or null.`,
+                        );
+                      }
+                    }
+                    if (Object.keys(stPatch).length > 0) {
+                      (dPatch as Record<string, unknown>)['scenarioTimeouts'] = stPatch;
+                    }
                   }
                 }
                 if (Object.keys(dPatch).length > 0) {

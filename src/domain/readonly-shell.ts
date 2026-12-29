@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { PermissionRequest } from 'harnix';
 
 const MAX_READONLY_COMMAND_LENGTH = 2048;
@@ -6,8 +8,15 @@ const MAX_READONLY_COMMAND_SEGMENTS = 32;
 const STDERR_DEVNULL_RE = /^2>\s*\/dev\/null(?=$|[\s;|&])/u;
 const STDERR_TO_STDOUT_RE = /^2>&1(?=$|[\s;|&])/u;
 const SAFE_COMMAND_NAME_RE = /^[a-z0-9._-]+$/iu;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
+const SAFE_SCRIPT_INTERPRETERS = new Set(['bash', 'sh', 'python3', 'python', 'node']);
 const SAFE_SED_PRINT_EXPR_RE =
   /^(?:\d+|\$)(?:,(?:\d+|\$|\+\d+))?p(?:\s*;\s*(?:\d+|\$)(?:,(?:\d+|\$|\+\d+))?p)*(?:\s*;\s*(?:\d+|\$)q)?$/u;
+
+export interface ReadOnlyShellOptions {
+  readonly cwd?: string;
+  readonly safeReadonlyScripts?: readonly string[];
+}
 
 export type ReadOnlyShellRejectCode =
   | 'empty_or_too_long'
@@ -850,7 +859,7 @@ const GIT_READ_QUERY_SUBCOMMANDS = new Set([
 ]);
 
 const GIT_READ_QUERY_FLAG_RE =
-  /^-(?:[0-9]+|n\d*|U\d*|[SG].*|M(?:\d*%?)?|C(?:\d*%?)?|[sbprzvuwtlMeLiEFqcmW]+|-(?:short|branch|porcelain(?:=v[12])?|oneline|graph|decorate(?:=.+)?|no-decorate|all|stat|shortstat|numstat|dirstat|name-only|name-status|cached|staged|summary|compact-summary|no-color|color(?:=.+)?|patch|no-patch|raw|root|no-commit-id|no-ext-diff|no-textconv|no-merges|merges|first-parent|show-toplevel|git-dir|is-inside-work-tree|abbrev-ref|verify|branches(?:=.+)?|remotes(?:=.+)?|tags(?:=.+)?|glob(?:=.+)?|exclude(?:=.+)?|always|long|full-tree|max-count(?:=\d+)?|skip(?:=\d+)?|sort(?:=.+)?|since(?:=.+)?|until(?:=.+)?|after(?:=.+)?|before(?:=.+)?|author(?:=.+)?|committer(?:=.+)?|grep(?:=.+)?|pickaxe-regex|pickaxe-all|regexp-ignore-case|extended-regexp|fixed-strings|basic-regexp|perl-regexp|all-match|invert-grep|format(?:=.+)?|pretty(?:=.+)?|date(?:=.+)?|follow|quiet|cc|function-context|ignore-space-change|ignore-all-space|ignore-blank-lines|ignore-space-at-eol|word-diff(?:=.+)?|unified(?:=\d+)?|reverse|count|left-right|left-only|right-only|boundary|cherry-pick|no-walk|no-abbrev|abbrev(?:=\d+)?|full-index|ignored|others|exclude-standard|untracked-files(?:=.+)?|no-renames|find-renames(?:=.+)?|find-copies(?:=.+)?|find-copies-harder|break-rewrites(?:=.+)?|diff-filter(?:=[A-Za-z*]+)?|no-index|full-history|ancestry-path|simplify-by-decoration|dense|sparse|topo-order|date-order|author-date-order|parents|children|source|check|exit-code|relative(?:=.+)?|is-ancestor|objects|show-name|show-number|line-porcelain))$/u;
+  /^-(?:[0-9]+|n\d*|U\d*|[SG].*|M(?:\d*%?)?|C(?:\d*%?)?|[sbprzvuwtlMeLiEFqcmW]+|-(?:short|branch|porcelain(?:=v?[12])?|oneline|graph|decorate(?:=.+)?|no-decorate|all|stat|shortstat|numstat|dirstat|name-only|name-status|cached|staged|summary|compact-summary|no-color|color(?:=.+)?|patch|no-patch|raw|root|no-commit-id|no-ext-diff|no-textconv|no-merges|merges|first-parent|show-toplevel|git-dir|is-inside-work-tree|abbrev-ref|verify|branches(?:=.+)?|remotes(?:=.+)?|tags(?:=.+)?|glob(?:=.+)?|exclude(?:=.+)?|always|long|full-tree|max-count(?:=\d+)?|skip(?:=\d+)?|sort(?:=.+)?|since(?:=.+)?|until(?:=.+)?|after(?:=.+)?|before(?:=.+)?|author(?:=.+)?|committer(?:=.+)?|grep(?:=.+)?|pickaxe-regex|pickaxe-all|regexp-ignore-case|extended-regexp|fixed-strings|basic-regexp|perl-regexp|all-match|invert-grep|format(?:=.+)?|pretty(?:=.+)?|date(?:=.+)?|follow|quiet|cc|function-context|ignore-space-change|ignore-all-space|ignore-blank-lines|ignore-space-at-eol|word-diff(?:=.+)?|unified(?:=\d+)?|reverse|count|left-right|left-only|right-only|boundary|cherry-pick|no-walk|no-abbrev|abbrev(?:=\d+)?|full-index|ignored|others|exclude-standard|untracked-files(?:=.+)?|no-renames|find-renames(?:=.+)?|find-copies(?:=.+)?|find-copies-harder|break-rewrites(?:=.+)?|diff-filter(?:=[A-Za-z*]+)?|no-index|full-history|ancestry-path|simplify-by-decoration|dense|sparse|topo-order|date-order|author-date-order|parents|children|source|check|exit-code|relative(?:=.+)?|is-ancestor|objects|show-name|show-number|line-porcelain))$/u;
 
 const GIT_READ_QUERY_VALUE_FLAGS = new Set([
   '-n',
@@ -933,7 +942,9 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
   if (sub === 'worktree') {
     if (
       args[0] === 'list' &&
-      args.slice(1).every((a) => a === '--porcelain' || a === '-v' || a === '--verbose')
+      args
+        .slice(1)
+        .every((a) => a === '--porcelain' || a === '-v' || a === '--verbose' || a === '-z')
     ) {
       return { allowed: true };
     }
@@ -1183,7 +1194,160 @@ function validateSpecCommandSegment(
   return { allowed: true };
 }
 
-function validateReadOnlySegment(tokens: readonly ShellToken[]): ReadOnlyShellCheckResult {
+function hasParentTraversalSegment(filePath: string): boolean {
+  return filePath.split(/[\\/]/u).includes('..');
+}
+
+function tryRealpathSync(filePath: string): string | undefined {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function isRegisteredSafeReadonlyScript(
+  scriptToken: ShellToken,
+  options: ReadOnlyShellOptions | undefined,
+  allowRelativePath: boolean,
+): boolean {
+  const registered = options?.safeReadonlyScripts;
+  if (!registered || registered.length === 0) return false;
+
+  const rawScript = scriptToken.value;
+  if (
+    !rawScript ||
+    scriptToken.hasUnquotedGlob ||
+    scriptToken.isEscapedParen ||
+    rawScript.startsWith('-') ||
+    rawScript.includes('=') ||
+    CONTROL_CHAR_RE.test(rawScript) ||
+    hasParentTraversalSegment(rawScript)
+  ) {
+    return false;
+  }
+
+  if (!allowRelativePath && !path.isAbsolute(rawScript)) {
+    return false;
+  }
+
+  const baseCwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
+  const resolvedCandidate = path.resolve(baseCwd, rawScript);
+
+  // If the target exists on disk, inspect lstat and realpath to block symlink escapes and directories.
+  let candidateExists = false;
+  let candidateRealpath: string | undefined;
+  try {
+    const stat = fs.lstatSync(resolvedCandidate);
+    candidateExists = true;
+    if (stat.isSymbolicLink() || stat.isDirectory()) {
+      return false;
+    }
+    candidateRealpath = tryRealpathSync(resolvedCandidate);
+    if (!candidateRealpath) {
+      return false;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      return false;
+    }
+  }
+
+  for (const rawEntry of registered) {
+    const entry = rawEntry.trim();
+    if (!entry || CONTROL_CHAR_RE.test(entry)) continue;
+    const resolvedEntry = path.resolve(baseCwd, entry);
+    if (resolvedCandidate !== resolvedEntry) continue;
+
+    if (candidateExists) {
+      const entryRealpath = tryRealpathSync(resolvedEntry);
+      if (!entryRealpath || entryRealpath !== candidateRealpath) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function validateSafeReadonlyScriptSegment(
+  tokens: readonly ShellToken[],
+  options: ReadOnlyShellOptions | undefined,
+  allowRelativePath: boolean,
+): ReadOnlyShellCheckResult | null {
+  if (!options?.safeReadonlyScripts || options.safeReadonlyScripts.length === 0) {
+    return null;
+  }
+  const cmdTok = tokens[0];
+  if (!cmdTok) return null;
+
+  let scriptTok: ShellToken | undefined;
+  let scriptArgTokens: readonly ShellToken[] = [];
+
+  if (
+    !cmdTok.hasUnquotedGlob &&
+    !cmdTok.isEscapedParen &&
+    !cmdTok.value.includes('/') &&
+    !cmdTok.value.includes('=') &&
+    SAFE_SCRIPT_INTERPRETERS.has(cmdTok.value)
+  ) {
+    // Interpreter form: `<interpreter> <registered-script-path> [args...]`
+    // Strictly reject any interpreter option before the script path (e.g. -c, -e, --eval, -i, -m).
+    const candidate = tokens[1];
+    if (!candidate || candidate.value.startsWith('-')) {
+      return null;
+    }
+    scriptTok = candidate;
+    scriptArgTokens = tokens.slice(2);
+  } else if (cmdTok.value.includes('/')) {
+    // Direct execution form: `./scripts/foo.sh [args...]` or `/abs/path/foo.sh [args...]`
+    scriptTok = cmdTok;
+    scriptArgTokens = tokens.slice(1);
+  } else {
+    return null;
+  }
+
+  if (!isRegisteredSafeReadonlyScript(scriptTok, options, allowRelativePath)) {
+    return null;
+  }
+
+  const globError = hasSafeGlobPlacement(tokens);
+  if (globError) return globError;
+
+  for (const arg of scriptArgTokens) {
+    if (arg.isEscapedParen) {
+      return {
+        allowed: false,
+        reasonCode: 'forbidden_metachar',
+        detail: '安全只读脚本不允许转义括号参数',
+      };
+    }
+    if (CONTROL_CHAR_RE.test(arg.value)) {
+      return {
+        allowed: false,
+        reasonCode: 'control_char',
+        detail: '安全只读脚本参数包含控制字符',
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
+function validateReadOnlySegment(
+  tokens: readonly ShellToken[],
+  options?: ReadOnlyShellOptions,
+  allowRelativeScriptPath = true,
+): ReadOnlyShellCheckResult {
+  const registeredScriptResult = validateSafeReadonlyScriptSegment(
+    tokens,
+    options,
+    allowRelativeScriptPath,
+  );
+  if (registeredScriptResult) return registeredScriptResult;
+
   const cmdTok = tokens[0];
   if (
     !cmdTok ||
@@ -1254,7 +1418,10 @@ function validateReadOnlySegment(tokens: readonly ShellToken[]): ReadOnlyShellCh
  * `readonly` roles, `phaseGate`, `MainReadonlyGuard`, `OrchestrationOnlyGuard`,
  * `assessDangerousAction`, and `DecisionService`.
  */
-export function classifyReadOnlyShellCommand(rawCommand: string): ReadOnlyShellCheckResult {
+export function classifyReadOnlyShellCommand(
+  rawCommand: string,
+  options?: ReadOnlyShellOptions,
+): ReadOnlyShellCheckResult {
   const tokenized = tokenizeReadOnlySegments(rawCommand);
   if (!tokenized.ok) {
     return {
@@ -1263,9 +1430,13 @@ export function classifyReadOnlyShellCommand(rawCommand: string): ReadOnlyShellC
       detail: tokenized.detail,
     };
   }
+  let sawCd = false;
   for (const seg of tokenized.segments) {
-    const res = validateReadOnlySegment(seg);
+    const res = validateReadOnlySegment(seg, options, !sawCd);
     if (!res.allowed) return res;
+    if (seg[0]?.value === 'cd') {
+      sawCd = true;
+    }
   }
   return { allowed: true };
 }
@@ -1275,14 +1446,20 @@ export function classifyReadOnlyShellCommand(rawCommand: string): ReadOnlyShellC
  * command (strict command + option allowlist; no writes, redirections except standalone
  * `2>/dev/null` / `2>&1`, command substitutions, variable expansion, subshells, or bare globs).
  */
-export function isSafeReadOnlyShellCommand(rawCommand: string): boolean {
-  return classifyReadOnlyShellCommand(rawCommand).allowed;
+export function isSafeReadOnlyShellCommand(
+  rawCommand: string,
+  options?: ReadOnlyShellOptions,
+): boolean {
+  return classifyReadOnlyShellCommand(rawCommand, options).allowed;
 }
 
 /**
  * Alias kept for backward compatibility; unified onto `classifyReadOnlyShellCommand`
  * so `readonly` roles and read-only gates enforce one consistent allowlist boundary.
  */
-export function isStrictReadOnlyShellCommand(command: string): boolean {
-  return classifyReadOnlyShellCommand(command).allowed;
+export function isStrictReadOnlyShellCommand(
+  command: string,
+  options?: ReadOnlyShellOptions,
+): boolean {
+  return classifyReadOnlyShellCommand(command, options).allowed;
 }

@@ -48,6 +48,8 @@ export interface DecisionConfig {
   readonly minConfidence: DecisionConfidence;
   readonly auditEnabled: boolean;
   readonly scenarios: DecisionScenarioToggles;
+  readonly safeHttpGetHosts?: readonly string[];
+  readonly scenarioTimeouts?: Partial<Record<DecisionScenario, number>>;
 }
 
 export interface DecisionConfigPatch {
@@ -59,6 +61,8 @@ export interface DecisionConfigPatch {
   readonly minConfidence?: DecisionConfidence;
   readonly auditEnabled?: boolean;
   readonly scenarios?: Partial<Record<DecisionScenario, boolean>>;
+  readonly safeHttpGetHosts?: readonly string[];
+  readonly scenarioTimeouts?: Partial<Record<DecisionScenario, number>>;
 }
 
 export const DECISION_TIMEOUT_MIN_MS = 500;
@@ -83,6 +87,7 @@ export const DEFAULT_DECISION_CONFIG: DecisionConfig = {
   minConfidence: 'medium',
   auditEnabled: true,
   scenarios: { ...DEFAULT_DECISION_SCENARIOS },
+  safeHttpGetHosts: [],
 };
 
 export const DECISION_SCENARIO_DESCRIPTIONS: Readonly<Record<DecisionScenario, string>> = {
@@ -176,6 +181,53 @@ export function clampDecisionTimeoutMs(
   return Math.max(DECISION_TIMEOUT_MIN_MS, Math.min(DECISION_TIMEOUT_MAX_MS, n));
 }
 
+export function normalizeSafeHttpGetHosts(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim().toLowerCase();
+    if (!cleaned) continue;
+    if (cleaned.includes('://') || /[\s/\\?#@]/u.test(cleaned)) {
+      continue;
+    }
+    const hostPart = cleaned.startsWith('*.') ? cleaned.slice(2) : cleaned;
+    if (
+      !hostPart ||
+      hostPart.includes('*') ||
+      hostPart.startsWith('.') ||
+      hostPart.endsWith('.') ||
+      hostPart.includes('..') ||
+      hostPart.includes(':')
+    ) {
+      continue;
+    }
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      normalized.push(cleaned);
+    }
+  }
+  return normalized;
+}
+
+export function normalizeScenarioTimeouts(
+  raw: unknown,
+): Partial<Record<DecisionScenario, number>> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const obj = raw as Record<string, unknown>;
+  const result: Partial<Record<DecisionScenario, number>> = {};
+  for (const key of DECISION_SCENARIOS) {
+    const value = obj[key];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      result[key] = clampDecisionTimeoutMs(value);
+    }
+  }
+  return result;
+}
+
 function normalizeBindingObject(raw: unknown): AgentBinding | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
@@ -216,6 +268,7 @@ export function normalizeDecisionConfig(raw: unknown): DecisionConfig {
     return {
       ...DEFAULT_DECISION_CONFIG,
       scenarios: { ...DEFAULT_DECISION_SCENARIOS },
+      safeHttpGetHosts: [],
     };
   }
   const obj = raw as Record<string, unknown>;
@@ -245,6 +298,9 @@ export function normalizeDecisionConfig(raw: unknown): DecisionConfig {
     }
   }
 
+  const safeHttpGetHosts = normalizeSafeHttpGetHosts(obj['safeHttpGetHosts']);
+  const scenarioTimeouts = normalizeScenarioTimeouts(obj['scenarioTimeouts']);
+
   return {
     enabled: typeof obj['enabled'] === 'boolean' ? obj['enabled'] : DEFAULT_DECISION_CONFIG.enabled,
     mode,
@@ -259,6 +315,8 @@ export function normalizeDecisionConfig(raw: unknown): DecisionConfig {
         ? obj['auditEnabled']
         : DEFAULT_DECISION_CONFIG.auditEnabled,
     scenarios,
+    safeHttpGetHosts,
+    ...(Object.keys(scenarioTimeouts).length > 0 ? { scenarioTimeouts } : {}),
   };
 }
 
