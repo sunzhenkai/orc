@@ -189,6 +189,7 @@ import {
   type ReasoningEffort,
   type Session,
   type SessionArchiveFilter,
+  type SessionHandoffDispositionInput,
   type SessionHandoffView,
   type SessionKind,
   type SessionPlan,
@@ -246,6 +247,10 @@ import {
   type BoardTaskScopeItem,
 } from './components/board-overlay.js';
 import { ComposerDockComponent, type ComposerInboxItem } from './components/composer-dock.js';
+import {
+  HandoffHistoryOverlayComponent,
+  type HandoffHistoryAction,
+} from './components/handoff-history-overlay.js';
 import { LaunchDeckComponent } from './components/launch-deck.js';
 import {
   MessageFeedComponent,
@@ -1000,6 +1005,9 @@ export class OrcTuiController {
   private ipcClosePromise: Promise<void> | undefined;
   private activeBoardOverlay: BoardOverlayComponent | undefined;
   private activeInboxOverlay: TaskInboxOverlayComponent | undefined;
+  private activeHistoryOverlay:
+    | { readonly overlay: HandoffHistoryOverlayComponent; readonly workSessionId: string }
+    | undefined;
   private activeArchiveConfirmDialog: ConfirmDialogComponent | undefined;
 
   // Dirty-flag snapshot caches: prevents SQLite storms on 120ms spinner ticks & streaming deltas
@@ -1307,6 +1315,10 @@ export class OrcTuiController {
 
   getInboxOverlay(): TaskInboxOverlayComponent | undefined {
     return this.activeInboxOverlay;
+  }
+
+  getHistoryOverlay(): HandoffHistoryOverlayComponent | undefined {
+    return this.activeHistoryOverlay?.overlay;
   }
 
   isArchiveConfirmOpen(): boolean {
@@ -2668,6 +2680,13 @@ export class OrcTuiController {
       pendingHandoffHasAlert: pendingHandoffs.some(
         (h) => h.outcome === 'failed' || h.outcome === 'blocked',
       ),
+      ...(this.activeWorkSession
+        ? {
+            activeSessionHandoffCount: this.app.handoffs.countForWorkSessionId(
+              this.activeWorkSession.id,
+            ),
+          }
+        : {}),
       ...(this.copyNoticeText ? { copyNotice: this.copyNoticeText } : {}),
     };
   }
@@ -2853,6 +2872,18 @@ export class OrcTuiController {
       this.inboxAutocomplete.update(
         this.buildInboxCompletionSources(this.activeInboxOverlay.getSelectedHandoff()),
       );
+    }
+    if (this.activeHistoryOverlay) {
+      const target = this.app.store.getWorkSessionById(this.activeHistoryOverlay.workSessionId);
+      if (target) {
+        this.activeHistoryOverlay.overlay.updateData({
+          sessionCode: target.code,
+          sessionTitle: target.title,
+          sessionStatus: target.status,
+          handoffs: this.app.handoffs.listForWorkSessionId(target.id, 100),
+          totalCount: this.app.handoffs.countForWorkSessionId(target.id),
+        });
+      }
     }
     this.syncHerdrSession();
     this.tui.requestRender();
@@ -3119,6 +3150,7 @@ export class OrcTuiController {
     this.app.handoffs.markDismissed(
       handoffs.map((h) => h.id),
       this.domain.slug,
+      { kind: 'dismiss', label: '标记已读' },
     );
     for (const h of handoffs) {
       const ws = this.app.store.getWorkSessionById(h.workSessionId);
@@ -3255,7 +3287,7 @@ export class OrcTuiController {
           this.clearSelection(true);
           if (overlayOpen) {
             this.taskSidebar.clearClickState();
-            if (this.activeInboxOverlay) {
+            if (this.activeInboxOverlay || this.activeHistoryOverlay) {
               return undefined;
             }
             return { consume: true };
@@ -3616,6 +3648,11 @@ export class OrcTuiController {
             this.openPlanViewer();
           }
         }
+        return { consume: true };
+      }
+
+      if (matchesKey(data, 'ctrl+y')) {
+        if (!repeated) this.openHandoffHistoryOverlay();
         return { consume: true };
       }
 
@@ -4369,6 +4406,7 @@ export class OrcTuiController {
     this.clearSelection();
     this.activeBoardOverlay = undefined;
     this.activeInboxOverlay = undefined;
+    this.activeHistoryOverlay = undefined;
     this.activeArchiveConfirmDialog = undefined;
     if (this.activeOverlay) {
       const closingOverlay = this.activeOverlay;
@@ -5056,10 +5094,12 @@ export class OrcTuiController {
     }
   }
 
-  private openTaskInboxOverlay(): void {
+  private openTaskInboxOverlay(options?: {
+    readonly initialHandoffId?: string;
+    readonly initialSessionCode?: string;
+  }): void {
     const initialData = this.buildInboxData();
     const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
-    this.inboxAutocomplete.update(this.buildInboxCompletionSources(initialData.handoffs[0]));
     const overlay = new TaskInboxOverlayComponent(
       initialData,
       (action) => this.handleInboxAction(action),
@@ -5069,10 +5109,15 @@ export class OrcTuiController {
         autocompleteProvider: this.inboxAutocomplete,
         skillNames,
         initialHistory: this.inboxReplyHistory,
+        ...(options?.initialHandoffId ? { initialHandoffId: options.initialHandoffId } : {}),
+        ...(options?.initialSessionCode ? { initialSessionCode: options.initialSessionCode } : {}),
         onSelectionChanged: (handoff) => {
           this.inboxAutocomplete.update(this.buildInboxCompletionSources(handoff));
         },
       },
+    );
+    this.inboxAutocomplete.update(
+      this.buildInboxCompletionSources(overlay.getSelectedHandoff() ?? initialData.handoffs[0]),
     );
     this.openOverlay(overlay, '92%', { maxHeightPct: 88, minWidth: 64 });
     this.activeInboxOverlay = overlay;
@@ -6090,7 +6135,10 @@ export class OrcTuiController {
         if (matched) {
           this.dismissHandoffsInUi([matched]);
         } else {
-          this.app.handoffs.markDismissed([action.handoffId], this.domain.slug);
+          this.app.handoffs.markDismissed([action.handoffId], this.domain.slug, {
+            kind: 'dismiss',
+            label: '标记已读',
+          });
           this.refreshUi();
         }
         this.refreshOrCloseInboxOverlay();
@@ -6412,7 +6460,12 @@ export class OrcTuiController {
     | { readonly ok: false; readonly error: string } {
     try {
       const approved = this.app.workSessions.approvePlan(sessionRef, options?.version);
-      this.app.handoffs.dismissForSession(approved.session.id);
+      const trimmedNote = options?.note?.trim();
+      this.app.handoffs.dismissForSession(approved.session.id, {
+        kind: 'approve_plan',
+        label: `批准方案 v${approved.plan.version}`,
+        ...(trimmedNote ? { detail: trimmedNote } : {}),
+      });
       if (this.activeWorkSession?.id === approved.session.id) {
         this.activeWorkSession = approved.session;
       }
@@ -6520,7 +6573,12 @@ export class OrcTuiController {
       if (built.effectiveCwd !== target.cwd) {
         this.app.store.updateWorkSession(target.id, { cwd: built.effectiveCwd });
       }
-      this.app.handoffs.dismissForSession(target.id);
+      const trimmedUserNote = options?.userNote?.trim();
+      this.app.handoffs.dismissForSession(target.id, {
+        kind: 'post_completion',
+        label: built.labelZh,
+        ...(trimmedUserNote ? { detail: trimmedUserNote } : {}),
+      });
       await this.dispatchWorkSessionInBackground(built.prompt, {
         sessionRef: target.id,
         cwd: built.effectiveCwd,
@@ -6657,7 +6715,23 @@ export class OrcTuiController {
     }
     try {
       const target = this.app.workSessions.getWorkSession(sessionRef);
-      this.app.handoffs.dismissForSession(target.id);
+      const actionId = disposition?.actionId?.trim();
+      const actionLabel = disposition?.actionLabel?.trim();
+      const dispositionLabel =
+        actionId && actionLabel
+          ? actionLabel.startsWith(`[${actionId}]`)
+            ? actionLabel
+            : `[${actionId}] ${actionLabel}`
+          : actionLabel
+            ? actionLabel
+            : actionId
+              ? `[${actionId}] 回复续跑`
+              : '回复续跑';
+      this.app.handoffs.dismissForSession(target.id, {
+        kind: 'reply',
+        label: dispositionLabel,
+        detail: cleanPrompt,
+      });
       await this.dispatchWorkSessionInBackground(cleanPrompt, {
         sessionRef: target.id,
         cwd: target.cwd,
@@ -6732,12 +6806,18 @@ export class OrcTuiController {
     }
 
     const packet = this.app.handoffs.buildMainSessionDigestPrompt(handoffs, options);
+    const trimmedUserNote = options?.userNote?.trim();
     await this.sendMainTurn(packet.input, {
       displayInput: packet.displayInput,
       digestHandoffIds: handoffs.map((h) => h.id),
+      digestDisposition: {
+        kind: 'digest',
+        label: '汇入主会话',
+        ...(trimmedUserNote ? { detail: trimmedUserNote } : {}),
+      },
       taskRefs: handoffs.map((h) => ({ code: h.sessionCode, title: h.sessionTitle })),
-      ...(options?.userNote?.trim()
-        ? { skillScanText: options.userNote.trim() }
+      ...(trimmedUserNote
+        ? { skillScanText: trimmedUserNote }
         : { skipSkillDetection: true }),
       ...(options?.autoSummary ? { autoSummary: true } : {}),
     });
@@ -7415,8 +7495,13 @@ export class OrcTuiController {
           }
         }
       }
-      this.app.handoffs.dismissForSession(target.id);
-      if (wasAlreadyRunning && !options?.prompt?.trim()) {
+      const trimmedPrompt = options?.prompt?.trim();
+      this.app.handoffs.dismissForSession(target.id, {
+        kind: 'resume',
+        label: '恢复执行',
+        ...(trimmedPrompt ? { detail: trimmedPrompt } : {}),
+      });
+      if (wasAlreadyRunning && !trimmedPrompt) {
         if (!options?.keepFocus) {
           this.activeWorkSession = target;
           this.attachedTask = undefined;
@@ -9990,6 +10075,61 @@ export class OrcTuiController {
     this.openOverlay(viewer, '90%');
   }
 
+  private openHandoffHistoryOverlay(sessionRef?: string): void {
+    let target: WorkSession | undefined;
+    if (sessionRef?.trim()) {
+      try {
+        target = this.app.workSessions.resolveWorkSessionOrThrow(sessionRef.trim(), {
+          domainSlug: this.domain.slug,
+          archived: 'all',
+        });
+      } catch (err) {
+        this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        this.refreshUi();
+        return;
+      }
+    } else if (this.activeWorkSession) {
+      target =
+        this.app.store.getWorkSessionById(this.activeWorkSession.id) ?? this.activeWorkSession;
+    } else {
+      this.feed.addNotice(
+        'warn',
+        '当前不在工作会话中，请先进入工作会话或运行 $session history <code>。',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    const handoffs = this.app.handoffs.listForWorkSessionId(target.id, 100);
+    const totalCount = this.app.handoffs.countForWorkSessionId(target.id);
+    const overlay = new HandoffHistoryOverlayComponent(
+      {
+        sessionCode: target.code,
+        sessionTitle: target.title,
+        sessionStatus: target.status,
+        handoffs,
+        totalCount,
+      },
+      (action: HandoffHistoryAction) => {
+        if (action.type === 'close') {
+          this.closeOverlay();
+          return;
+        }
+        if (action.type === 'open_inbox') {
+          this.closeOverlay();
+          this.openTaskInboxOverlay({
+            initialHandoffId: action.handoffId,
+            initialSessionCode: action.sessionCode,
+          });
+        }
+      },
+      () => this.tui.requestRender(),
+    );
+    this.openOverlay(overlay, '92%', { maxHeightPct: 86, minWidth: 56 });
+    this.activeHistoryOverlay = { overlay, workSessionId: target.id };
+    this.setMouseTrackingEnabled(true);
+  }
+
   private openSessionTaskPicker(
     title: string,
     onPick: (taskKey: string) => void,
@@ -11923,6 +12063,7 @@ export class OrcTuiController {
     turnOptions?: {
       readonly displayInput?: string;
       readonly digestHandoffIds?: readonly string[];
+      readonly digestDisposition?: SessionHandoffDispositionInput;
       readonly taskRefs?: readonly FeedTaskRef[];
       readonly skillScanText?: string;
       readonly skipSkillDetection?: boolean;
@@ -12192,6 +12333,10 @@ export class OrcTuiController {
               ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
             },
             this.domain.slug,
+            turnOptions?.digestDisposition ?? {
+              kind: 'digest',
+              label: '汇入主会话',
+            },
           );
         }
         this.inboxDirty = true;
@@ -12204,6 +12349,10 @@ export class OrcTuiController {
             ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
           },
           this.domain.slug,
+          {
+            kind: 'digest',
+            label: '汇入主会话',
+          },
         );
         this.inboxDirty = true;
         this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
@@ -12508,7 +12657,7 @@ export class OrcTuiController {
             grouped.set(groupLabel, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Ctrl+J offload Main to bg · Ctrl+N inbox · Ctrl+X return Main · Ctrl+T toggle sidebar · Ctrl+R focus sessions · Ctrl+K style · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
+            'Shortcuts: Ctrl+J offload Main to bg · Ctrl+N inbox · Ctrl+X return Main · Ctrl+T toggle sidebar · Ctrl+R focus sessions · Ctrl+K style · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+Y history · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -13851,6 +14000,20 @@ export class OrcTuiController {
             } else {
               this.showSessionOverviewInUi(this.activeWorkSession.id);
             }
+          } else if (rest === 'history' || rest.startsWith('history ')) {
+            const targetQuery = rest.slice(7).trim();
+            if (targetQuery) {
+              this.resolveWorkSessionForTuiAction(targetQuery, {
+                pickerTitle: `Session History (${this.domain.slug})`,
+                archived: 'all',
+                onResolved: (s) => {
+                  this.openHandoffHistoryOverlay(s.id);
+                },
+              });
+              return;
+            }
+            this.openHandoffHistoryOverlay();
+            return;
           } else if (rest.startsWith('policy ')) {
             if (!this.activeWorkSession) {
               this.feed.addNotice('warn', 'No active work session selected.');

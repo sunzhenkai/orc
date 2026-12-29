@@ -901,7 +901,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 ...(reason ? { reason } : {}),
                 actor: ctx.mode === 'main' ? 'user' : 'agent',
               });
-              app.handoffs.dismissForSession(completed.id);
+              app.handoffs.dismissForSession(completed.id, {
+                kind: 'complete',
+                label: '验收完成',
+                ...(completed.verificationSummary ? { detail: completed.verificationSummary } : {}),
+              });
               notifyState();
               return { content: JSON.stringify({ ok: true, ...completed }, null, 2), isError: false };
             } catch (err) {
