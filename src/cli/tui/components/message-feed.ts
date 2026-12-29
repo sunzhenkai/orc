@@ -1145,7 +1145,8 @@ export class MessageFeedComponent implements Component {
       const noteWidth = Math.max(20, width - 6);
       for (const note of transitionNotes) {
         if (!predicate(note)) continue;
-        const formatted = `${palette.info('↻')} ${palette.muted(sanitizeInlineText(note.message))}`;
+        const cleanedMessage = sanitizeInlineText(note.message).replace(/^(?:↻\s*)+/u, '');
+        const formatted = `${palette.info('↻')} ${palette.muted(cleanedMessage)}`;
         const wrapped = wrapTextWithAnsi(formatted, noteWidth);
         for (const nl of wrapped.slice(0, 2)) {
           lines.push(fitWidth(`    ${nl}`, width));
