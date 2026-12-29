@@ -103,7 +103,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 |---|---|
 | `Ctrl+J` | Offload the active `Main` turn immediately into a background `WorkSession` (non-blocking) |
 | `Ctrl+T` | Show or hide the right Sessions Sidebar (persisted; auto-folds below 96 columns) |
-| `Ctrl+R` | Focus/unfocus the right Sessions Sidebar (pinned `MAIN` row + `S-n` sessions: `↑↓` select, `Enter` open, `Space`/`z` fold/unfold tasks (`Z` all; done sessions folded by default), `r` resume, `p` pause, `a` archive, `d` complete, `v` plan, `u` return to Main) |
+| `Ctrl+R` | Focus/unfocus the right Sessions Sidebar (pinned `MAIN` row + `S-n` sessions: `↑↓` select, `Enter` open, `Space`/`z` cycle task list between compact ±2 around current task (default for open sessions), full expand & collapsed (`←`/`→` step fold/expand, `Z` all; done sessions folded by default), `r` resume, `p` pause, `a` archive, `d` complete, `v` plan, `u` return to Main) |
 | `Ctrl+N` | Open Session Inbox (`$inbox`) to review human-readable finished session handoffs & dispose without leaving Main |
 | `Ctrl+X` | Return from any `WorkSession` or attached `Task` worker back to `Main` |
 | `Ctrl+K` | Switch default `WorkSession` style (`Sage` vs `Orchestrator`) |

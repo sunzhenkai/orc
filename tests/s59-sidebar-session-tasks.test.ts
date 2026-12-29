@@ -12,7 +12,11 @@ import type {
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { computeSplitWidths } from '../src/cli/tui/components/split-workspace.js';
-import { TaskSidebarComponent } from '../src/cli/tui/components/task-sidebar.js';
+import {
+  computeCompactTaskWindow,
+  resolveCurrentTaskAnchorIndex,
+  TaskSidebarComponent,
+} from '../src/cli/tui/components/task-sidebar.js';
 import { getActiveLocale, setActiveLocale } from '../src/domain/i18n.js';
 
 const tempDirs: string[] = [];
@@ -258,6 +262,28 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     for (const locale of ['en-US', 'zh-CN'] as const) {
       setActiveLocale(locale);
       const sidebar = makeSidebar(0);
+      sidebar.focused = true;
+
+      // Default open session mode is compact (±2 around active task T1A: shows T1, T1A, T1B, T2 + below ellipsis)
+      expect(sidebar.getSessionFoldMode(s1.id)).toBe('compact');
+      const compactLines = sidebar.render(44, 24);
+      expect(compactLines.length).toBe(24);
+      for (const line of compactLines) {
+        expect(line).not.toMatch(/[\r\n\t]/u);
+        expect(visibleWidth(line)).toBeLessThanOrEqual(44);
+      }
+      const compactPlain = compactLines.map(stripAnsi).join('\n');
+      expect(compactPlain).toContain('  ├─ ✓ T1 ');
+      expect(compactPlain).toContain('  │  ├─ ⠋ T1A ');
+      expect(compactPlain).toContain('  │  └─ ▲ T1B ');
+      expect(compactPlain).toContain('  ├─ ! T2 ');
+      expect(compactPlain).not.toContain('T3 Failed');
+      expect(compactPlain).not.toContain('T6 ');
+      expect(compactPlain).toContain(locale === 'en-US' ? '… ↓4 more' : '… 下方 4 项');
+
+      // Press Space once on focused session -> expands all 8 tasks
+      sidebar.handleInput(' ');
+      expect(sidebar.getSessionFoldMode(s1.id)).toBe('expanded');
       const lines = sidebar.render(44, 24);
       expect(lines.length).toBe(24);
       for (const line of lines) {
@@ -314,6 +340,282 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     const narrowJoined = narrowLines.map(stripAnsi).join('\n');
     expect(narrowJoined).toContain('├─ ✓ T1');
     expect(narrowJoined).toContain('└─ ⠋ B1');
+  });
+
+  it('defaults long task lists to compact ±2 around the current task and cycles compact -> expanded -> collapsed with Space', () => {
+    const cwd = makeTempDir('orc-s59-compact-3state-');
+    const app = createTestApp(new FakeBridge(async () => makeOkResponse('ok')), cwd);
+
+    // Pure windowing & anchor priority checks
+    expect(computeCompactTaskWindow(10, 4)).toEqual({
+      anchorIndex: 4,
+      start: 2,
+      end: 6,
+      hiddenAbove: 2,
+      hiddenBelow: 3,
+    });
+    expect(computeCompactTaskWindow(10, 0)).toEqual({
+      anchorIndex: 0,
+      start: 0,
+      end: 2,
+      hiddenAbove: 0,
+      hiddenBelow: 7,
+    });
+    expect(computeCompactTaskWindow(10, 9)).toEqual({
+      anchorIndex: 9,
+      start: 7,
+      end: 9,
+      hiddenAbove: 7,
+      hiddenBelow: 0,
+    });
+    // Never replace a single hidden task with a 1-line ellipsis
+    expect(computeCompactTaskWindow(10, 3)).toEqual({
+      anchorIndex: 3,
+      start: 0,
+      end: 5,
+      hiddenAbove: 0,
+      hiddenBelow: 4,
+    });
+    expect(computeCompactTaskWindow(4, 0)).toEqual({
+      anchorIndex: 0,
+      start: 0,
+      end: 3,
+      hiddenAbove: 0,
+      hiddenBelow: 0,
+    });
+
+    const sOpen = app.workSessions.createWorkSession({
+      domainSlug: 'personal',
+      title: 'Long running session',
+      goal: '10-step rollout',
+      cwd,
+    });
+    const sDone = app.workSessions.transitionWorkSession(
+      app.workSessions.createWorkSession({
+        domainSlug: 'personal',
+        title: 'Long completed session',
+        goal: '10 completed steps',
+        cwd,
+      }).id,
+      'done',
+      { actor: 'user', reason: 'finished' },
+    ).session;
+
+    const makeTenSteps = (activeIdx: number, allDone = false) =>
+      Array.from({ length: 10 }, (_, idx) => ({
+        key: `T${idx + 1}`,
+        title: `Step ${idx + 1} work`,
+        status: allDone
+          ? ('done' as const)
+          : idx < activeIdx
+            ? ('done' as const)
+            : idx === activeIdx
+              ? ('in_progress' as const)
+              : ('pending' as const),
+      }));
+
+    app.sessionTasks.setTree('work_session', sOpen.id, makeTenSteps(4)); // T5 in_progress
+    app.sessionTasks.setTree('work_session', sDone.id, makeTenSteps(9, true));
+
+    // Anchor prefers active leaf over active parent, and falls back to attached > active > blocked/failed > pending > last
+    const parentChildTree = app.sessionTasks.setTree('work_session', sOpen.id, [
+      {
+        key: 'P1',
+        title: 'Parent phase',
+        status: 'in_progress',
+        children: [
+          { key: 'C1', title: 'Child 1', status: 'done' },
+          { key: 'C2', title: 'Child 2', status: 'in_progress' },
+        ],
+      },
+      { key: 'P2', title: 'Next phase', status: 'pending' },
+    ]);
+    const flatParentChild = [
+      { node: parentChildTree.roots[0]! },
+      { node: parentChildTree.roots[0]!.children[0]! },
+      { node: parentChildTree.roots[0]!.children[1]! },
+      { node: parentChildTree.roots[1]! },
+    ];
+    expect(resolveCurrentTaskAnchorIndex(flatParentChild)).toBe(2); // C2 leaf over P1 parent
+    expect(resolveCurrentTaskAnchorIndex(flatParentChild, { attachedTaskKey: 'P2' })).toBe(3);
+
+    // Restore 10-step linear list for sidebar interaction tests
+    app.sessionTasks.setTree('work_session', sOpen.id, makeTenSteps(4)); // T5 active
+    const buildState = () => {
+      const openTree = app.sessionTasks.getTree('work_session', sOpen.id);
+      const doneTree = app.sessionTasks.getTree('work_session', sDone.id);
+      return {
+        domainSlug: 'personal',
+        main: { running: false, isActive: false },
+        sessions: [
+          {
+            session: sOpen,
+            completedTasks: openTree.summary.done,
+            totalTasks: openTree.flat.length,
+            taskTree: openTree.roots,
+            isActive: true,
+          },
+          {
+            session: sDone,
+            completedTasks: doneTree.summary.done,
+            totalTasks: doneTree.flat.length,
+            taskTree: doneTree.roots,
+            isActive: false,
+          },
+        ],
+        activeWorkSessionId: sOpen.id,
+        currentPermissionMode: 'auto' as const,
+        busy: false,
+      };
+    };
+
+    const sidebar = new TaskSidebarComponent(buildState(), () => {}, () => {});
+    sidebar.focused = true;
+
+    // 1. Default state: open session is compact (T3..T7 + above 2 + below 3); done session is collapsed
+    expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('compact');
+    expect(sidebar.isSessionCollapsed(sOpen.id)).toBe(false);
+    expect(sidebar.getSessionFoldMode(sDone.id)).toBe('collapsed');
+    expect(sidebar.isSessionCollapsed(sDone.id)).toBe(true);
+
+    for (const locale of ['en-US', 'zh-CN'] as const) {
+      setActiveLocale(locale);
+      const rendered = sidebar.render(44, 24);
+      expect(rendered.length).toBe(24);
+      for (const line of rendered) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(44);
+      }
+      const plain = rendered.map(stripAnsi).join('\n');
+      expect(plain).toContain(locale === 'en-US' ? '… ↑2 earlier' : '… 上方 2 项');
+      expect(plain).toContain(locale === 'en-US' ? '… ↓3 more' : '… 下方 3 项');
+      expect(plain).not.toContain('T1 Step');
+      expect(plain).not.toContain('T2 Step');
+      expect(plain).toContain('T3 Step');
+      expect(plain).toContain('T4 Step');
+      expect(plain).toContain('T5 Step');
+      expect(plain).toContain('T6 Step');
+      expect(plain).toContain('T7 Step');
+      expect(plain).not.toContain('T8 Step');
+      expect(plain).not.toContain('T10 Step');
+      expect(plain).toContain(locale === 'en-US' ? 'space fold' : 'space 折展');
+    }
+    setActiveLocale('en-US');
+
+    // Keyboard navigation skips ellipsis rows and visits T3..T7 directly
+    sidebar.handleInput('j');
+    expect(sidebar.getSelectedTask()?.key).toBe('T3');
+    sidebar.handleInput('j');
+    expect(sidebar.getSelectedTask()?.key).toBe('T4');
+
+    // 2. Space cycle while task row inside sOpen is selected: compact -> expanded -> collapsed -> compact
+    sidebar.handleInput(' ');
+    expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('expanded');
+    expect(sidebar.getSelectedTask()?.key).toBe('T4'); // preserved because T4 stays visible
+    let plain = sidebar.render(44, 26).map(stripAnsi).join('\n');
+    expect(plain).toContain('T1 Step');
+    expect(plain).toContain('T10 Step');
+    expect(plain).not.toContain('… ↑');
+    expect(plain).not.toContain('… ↓');
+
+    sidebar.handleInput(' ');
+    expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('collapsed');
+    expect(sidebar.isSessionCollapsed(sOpen.id)).toBe(true);
+    expect(sidebar.getSelectedTask()).toBeUndefined(); // fell back cleanly to parent session
+    expect(sidebar.getSelectedSession()?.session.id).toBe(sOpen.id);
+    plain = sidebar.render(44, 24).map(stripAnsi).join('\n');
+    expect(plain).toContain('▸4/10');
+    expect(plain).not.toContain('T5 Step');
+
+    sidebar.handleInput(' ');
+    expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('compact');
+    plain = sidebar.render(44, 24).map(stripAnsi).join('\n');
+    expect(plain).toContain('… ↑2 earlier');
+    expect(plain).toContain('T5 Step');
+    expect(plain).toContain('… ↓3 more');
+
+    // 3. Right / Left step smoothly across collapsed <-> compact <-> expanded
+    sidebar.handleInput('\x1b[C'); // right: compact -> expanded
+    expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('expanded');
+    sidebar.handleInput('\x1b[D'); // left: expanded -> compact
+    expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('compact');
+    sidebar.handleInput('\x1b[D'); // left: compact -> collapsed
+    expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('collapsed');
+    sidebar.handleInput('\x1b[C'); // right: collapsed -> compact
+    expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('compact');
+
+    // 4. Compact window slides automatically when current task advances to T9 (index 8)
+    app.sessionTasks.setTree('work_session', sOpen.id, makeTenSteps(8));
+    sidebar.update(buildState());
+    plain = sidebar.render(44, 24).map(stripAnsi).join('\n');
+    expect(plain).toContain('… ↑6 earlier');
+    expect(plain).not.toContain('T6 Step');
+    expect(plain).toContain('T7 Step');
+    expect(plain).toContain('T8 Step');
+    expect(plain).toContain('T9 Step');
+    expect(plain).toContain('T10 Step');
+    expect(plain).not.toContain('… ↓');
+
+    // 5. Done long session cycles collapsed -> compact (last 3 tasks) -> expanded -> collapsed
+    sidebar.handleInput('\x1b[D'); // collapse sOpen first so next 'j' lands on sDone
+    sidebar.handleInput('j');
+    expect(sidebar.getSelectedSession()?.session.id).toBe(sDone.id);
+    sidebar.handleInput(' ');
+    expect(sidebar.getSessionFoldMode(sDone.id)).toBe('compact');
+    plain = sidebar.render(44, 24).map(stripAnsi).join('\n');
+    expect(plain).toContain('… ↑7 earlier');
+    expect(plain).toContain('T8 Step');
+    expect(plain).toContain('T10 Step');
+    expect(plain).not.toContain('T7 Step');
+
+    sidebar.handleInput(' ');
+    expect(sidebar.getSessionFoldMode(sDone.id)).toBe('expanded');
+    plain = sidebar.render(44, 26).map(stripAnsi).join('\n');
+    expect(plain).toContain('T1 Step');
+    expect(plain).toContain('T10 Step');
+
+    sidebar.handleInput(' ');
+    expect(sidebar.getSessionFoldMode(sDone.id)).toBe('collapsed');
+
+    // 6. Search matching a hidden task auto-expands the session and restores compact on Esc
+    const sSearch = app.workSessions.createWorkSession({
+      domainSlug: 'personal',
+      title: 'Searchable session',
+      goal: 'Search test',
+      cwd,
+    });
+    app.sessionTasks.setTree('work_session', sSearch.id, [
+      ...makeTenSteps(0).slice(0, 9),
+      { key: 'T10', title: 'Unique needle task', status: 'pending' },
+    ]);
+    const searchTree = app.sessionTasks.getTree('work_session', sSearch.id);
+    const searchSidebar = new TaskSidebarComponent(
+      {
+        domainSlug: 'personal',
+        main: { running: false, isActive: false },
+        sessions: [
+          {
+            session: sSearch,
+            completedTasks: 0,
+            totalTasks: searchTree.flat.length,
+            taskTree: searchTree.roots,
+            isActive: true,
+          },
+        ],
+        activeWorkSessionId: sSearch.id,
+        currentPermissionMode: 'auto',
+        busy: false,
+      },
+      () => {},
+      () => {},
+    );
+    searchSidebar.focused = true;
+    expect(searchSidebar.render(44, 24).map(stripAnsi).join('\n')).not.toContain('Unique needle');
+    searchSidebar.handleInput('/');
+    for (const ch of 'needle') searchSidebar.handleInput(ch);
+    expect(searchSidebar.getSessionFoldMode(sSearch.id)).toBe('expanded');
+    expect(searchSidebar.render(44, 24).map(stripAnsi).join('\n')).toContain('Unique needle');
+    searchSidebar.handleInput('\x1b');
+    expect(searchSidebar.getSessionFoldMode(sSearch.id)).toBe('compact');
   });
 
   it('supports collapsing/expanding session tasks via left/right/z/Z and scrolls smoothly across display rows', () => {

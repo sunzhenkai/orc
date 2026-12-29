@@ -159,6 +159,101 @@ function collectFlatTaskSearchText(roots: readonly SessionTaskTreeNode[] | undef
   return parts.join(' ');
 }
 
+export type SidebarTaskFoldMode = 'expanded' | 'compact' | 'collapsed';
+
+export const SIDEBAR_COMPACT_TASK_RADIUS = 2;
+
+export interface CompactTaskWindow {
+  readonly anchorIndex: number;
+  readonly start: number;
+  readonly end: number;
+  readonly hiddenAbove: number;
+  readonly hiddenBelow: number;
+}
+
+function isTaskNodeActive(
+  node: SessionTaskTreeNode,
+  runningTasksById?: ReadonlyMap<string, SidebarRunningTaskMeta>,
+): boolean {
+  return (
+    node.status === 'in_progress' ||
+    node.status === 'waiting_approval' ||
+    Boolean(runningTasksById?.has(node.id))
+  );
+}
+
+function hasActiveTaskDescendant(
+  node: SessionTaskTreeNode,
+  runningTasksById?: ReadonlyMap<string, SidebarRunningTaskMeta>,
+): boolean {
+  for (const child of node.children) {
+    if (isTaskNodeActive(child, runningTasksById) || hasActiveTaskDescendant(child, runningTasksById)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveCurrentTaskAnchorIndex(
+  items: readonly { readonly node: SessionTaskTreeNode }[],
+  options?: {
+    readonly attachedTaskKey?: string;
+    readonly runningTasksById?: ReadonlyMap<string, SidebarRunningTaskMeta>;
+  },
+): number {
+  if (items.length === 0) return -1;
+
+  if (options?.attachedTaskKey) {
+    const attachedIdx = items.findIndex((it) => it.node.key === options.attachedTaskKey);
+    if (attachedIdx >= 0) return attachedIdx;
+  }
+
+  // Prefer the deepest active task (no active descendants) so an active parent does not hide its active child
+  const leafActiveIdx = items.findIndex(
+    (it) =>
+      isTaskNodeActive(it.node, options?.runningTasksById) &&
+      !hasActiveTaskDescendant(it.node, options?.runningTasksById),
+  );
+  if (leafActiveIdx >= 0) return leafActiveIdx;
+
+  const activeIdx = items.findIndex((it) => isTaskNodeActive(it.node, options?.runningTasksById));
+  if (activeIdx >= 0) return activeIdx;
+
+  const attentionIdx = items.findIndex(
+    (it) => it.node.status === 'blocked' || it.node.status === 'failed',
+  );
+  if (attentionIdx >= 0) return attentionIdx;
+
+  const pendingIdx = items.findIndex((it) => it.node.status === 'pending');
+  if (pendingIdx >= 0) return pendingIdx;
+
+  return items.length - 1;
+}
+
+export function computeCompactTaskWindow(
+  total: number,
+  anchorIndex: number,
+  radius = SIDEBAR_COMPACT_TASK_RADIUS,
+): CompactTaskWindow {
+  if (total <= 0) {
+    return { anchorIndex: -1, start: 0, end: -1, hiddenAbove: 0, hiddenBelow: 0 };
+  }
+  const safeRadius = Math.max(0, Math.floor(radius));
+  const clampedAnchor = Math.max(0, Math.min(total - 1, anchorIndex));
+  let start = Math.max(0, clampedAnchor - safeRadius);
+  let end = Math.min(total - 1, clampedAnchor + safeRadius);
+  // Avoid spending a whole ellipsis row to hide a single task
+  if (start === 1) start = 0;
+  if (end === total - 2) end = total - 1;
+  return {
+    anchorIndex: clampedAnchor,
+    start,
+    end,
+    hiddenAbove: start,
+    hiddenBelow: total - 1 - end,
+  };
+}
+
 interface SidebarFlatTaskItem {
   readonly node: SessionTaskTreeNode;
   readonly prefix: string;
@@ -171,6 +266,7 @@ type SidebarDisplayRow =
       readonly sessionIndex: number;
       readonly row: BoardSessionRow;
       readonly hasTasks: boolean;
+      readonly foldMode: SidebarTaskFoldMode;
       readonly isCollapsed: boolean;
     }
   | {
@@ -178,6 +274,14 @@ type SidebarDisplayRow =
       readonly sessionIndex: number;
       readonly row: BoardSessionRow;
       readonly entry: SidebarActiveRoleEntry;
+      readonly connector: string;
+    }
+  | {
+      readonly kind: 'task_ellipsis';
+      readonly sessionIndex: number;
+      readonly row: BoardSessionRow;
+      readonly direction: 'above' | 'below';
+      readonly hiddenCount: number;
       readonly connector: string;
     }
   | {
@@ -427,7 +531,7 @@ export class TaskSidebarComponent implements Component, Focusable {
   private lastViewportCapacity = 0;
   private lastDisplayRowCount = 0;
   private localSpinnerTick = 0;
-  private readonly foldOverrides = new Map<string, boolean>();
+  private readonly foldOverrides = new Map<string, SidebarTaskFoldMode>();
   private renderedRowTargets = new Map<
     number,
     | { readonly kind: 'search' }
@@ -617,11 +721,49 @@ export class TaskSidebarComponent implements Component, Focusable {
     }
   }
 
-  private resolveCollapsed(row: BoardSessionRow): boolean {
+  private resolveFoldMode(row: BoardSessionRow): SidebarTaskFoldMode {
     const explicit = this.foldOverrides.get(row.session.id);
     if (explicit !== undefined) return explicit;
-    if (this.taskMatchedSessionIds.has(row.session.id)) return false;
-    return isClosedSession(row.session.status);
+    if (this.taskMatchedSessionIds.has(row.session.id)) return 'expanded';
+    return isClosedSession(row.session.status) ? 'collapsed' : 'compact';
+  }
+
+  private computeRowCompactWindow(
+    row: BoardSessionRow,
+    flatTasks: readonly SidebarFlatTaskItem[],
+  ): CompactTaskWindow {
+    const live = this.state.liveByWorkSessionId?.get(row.session.id);
+    const anchor = resolveCurrentTaskAnchorIndex(flatTasks, {
+      ...(row.isActive && this.state.attachedTaskKey
+        ? { attachedTaskKey: this.state.attachedTaskKey }
+        : {}),
+      ...(live?.runningTasksById ? { runningTasksById: live.runningTasksById } : {}),
+    });
+    return computeCompactTaskWindow(flatTasks.length, anchor);
+  }
+
+  private rowHasCompactTruncation(row: BoardSessionRow): boolean {
+    const taskRoots = row.taskTree ?? [];
+    if (taskRoots.length === 0) return false;
+    const flatTasks = flattenSidebarTaskNodes(taskRoots);
+    const win = this.computeRowCompactWindow(row, flatTasks);
+    return win.hiddenAbove > 0 || win.hiddenBelow > 0;
+  }
+
+  private cycleFoldMode(row: BoardSessionRow): SidebarTaskFoldMode {
+    const current = this.resolveFoldMode(row);
+    const canCompact = this.rowHasCompactTruncation(row);
+    if (!canCompact) {
+      return current === 'collapsed' ? 'expanded' : 'collapsed';
+    }
+    switch (current) {
+      case 'compact':
+        return 'expanded';
+      case 'expanded':
+        return 'collapsed';
+      case 'collapsed':
+        return 'compact';
+    }
   }
 
   private buildDisplayRows(): readonly SidebarDisplayRow[] {
@@ -630,11 +772,12 @@ export class TaskSidebarComponent implements Component, Focusable {
       const row = this.filteredSessions[idx]!;
       const taskRoots = row.taskTree ?? [];
       const hasTasks = taskRoots.length > 0;
-      const isCollapsed = hasTasks && this.resolveCollapsed(row);
-      const showExpandedTasks = hasTasks && !isCollapsed;
+      const foldMode: SidebarTaskFoldMode = hasTasks ? this.resolveFoldMode(row) : 'collapsed';
+      const isCollapsed = hasTasks && foldMode === 'collapsed';
+      const showExpandedTasks = hasTasks && foldMode !== 'collapsed';
       const live = this.state.liveByWorkSessionId?.get(row.session.id);
       const allActiveRoles = resolveSidebarActiveRoles(live);
-      // When tasks are expanded, running task workers already display @role on their task row;
+      // When tasks are visible, running task workers already display @role on their task row;
       // show non-task active roles (delegations/reviews/council/tools) always, and show task roles when collapsed.
       const visibleActiveRoles = showExpandedTasks
         ? allActiveRoles.filter((entry) => entry.source !== 'task')
@@ -644,6 +787,7 @@ export class TaskSidebarComponent implements Component, Focusable {
         sessionIndex: idx,
         row,
         hasTasks,
+        foldMode,
         isCollapsed,
       });
       for (let rIdx = 0; rIdx < visibleActiveRoles.length; rIdx += 1) {
@@ -659,26 +803,67 @@ export class TaskSidebarComponent implements Component, Focusable {
       }
       if (showExpandedTasks) {
         const flatTasks = flattenSidebarTaskNodes(taskRoots);
-        for (const item of flatTasks) {
-          out.push({
-            kind: 'task',
-            sessionIndex: idx,
-            row,
-            item,
-          });
+        if (foldMode === 'compact') {
+          const win = this.computeRowCompactWindow(row, flatTasks);
+          if (win.hiddenAbove > 0) {
+            out.push({
+              kind: 'task_ellipsis',
+              sessionIndex: idx,
+              row,
+              direction: 'above',
+              hiddenCount: win.hiddenAbove,
+              connector: '├─ ',
+            });
+          }
+          const visibleItems = flatTasks.slice(win.start, win.end + 1);
+          for (let vIdx = 0; vIdx < visibleItems.length; vIdx += 1) {
+            const rawItem = visibleItems[vIdx]!;
+            const item =
+              win.hiddenBelow > 0 &&
+              vIdx === visibleItems.length - 1 &&
+              rawItem.prefix === '  ' &&
+              rawItem.connector === '└─ '
+                ? { ...rawItem, connector: '├─ ' }
+                : rawItem;
+            out.push({
+              kind: 'task',
+              sessionIndex: idx,
+              row,
+              item,
+            });
+          }
+          if (win.hiddenBelow > 0) {
+            out.push({
+              kind: 'task_ellipsis',
+              sessionIndex: idx,
+              row,
+              direction: 'below',
+              hiddenCount: win.hiddenBelow,
+              connector: '└─ ',
+            });
+          }
+        } else {
+          for (const item of flatTasks) {
+            out.push({
+              kind: 'task',
+              sessionIndex: idx,
+              row,
+              item,
+            });
+          }
         }
       }
     }
     return out;
   }
 
-  private buildFocusableDisplayRows(): readonly Exclude<
+  private buildFocusableDisplayRows(): readonly Extract<
     SidebarDisplayRow,
-    { readonly kind: 'active_role' }
+    { readonly kind: 'session' | 'task' }
   >[] {
     return this.buildDisplayRows().filter(
-      (drow): drow is Exclude<SidebarDisplayRow, { readonly kind: 'active_role' }> =>
-        drow.kind !== 'active_role',
+      (drow): drow is Extract<SidebarDisplayRow, { readonly kind: 'session' | 'task' }> =>
+        drow.kind === 'session' || drow.kind === 'task',
     );
   }
 
@@ -733,10 +918,14 @@ export class TaskSidebarComponent implements Component, Focusable {
     return this.lastWindowStart;
   }
 
-  isSessionCollapsed(sessionId: string): boolean {
+  getSessionFoldMode(sessionId: string): SidebarTaskFoldMode {
     const row = this.orderedSessions.find((r) => r.session.id === sessionId);
-    if (row) return this.resolveCollapsed(row);
-    return this.foldOverrides.get(sessionId) ?? false;
+    if (row) return this.resolveFoldMode(row);
+    return this.foldOverrides.get(sessionId) ?? 'compact';
+  }
+
+  isSessionCollapsed(sessionId: string): boolean {
+    return this.getSessionFoldMode(sessionId) === 'collapsed';
   }
 
   clearClickState(): void {
@@ -1028,9 +1217,10 @@ export class TaskSidebarComponent implements Component, Focusable {
         (r) => (r.taskTree?.length ?? 0) > 0,
       );
       if (sessionsWithTasks.length > 0) {
-        const anyExpanded = sessionsWithTasks.some((r) => !this.resolveCollapsed(r));
+        const anyVisible = sessionsWithTasks.some((r) => this.resolveFoldMode(r) !== 'collapsed');
+        const nextMode: SidebarTaskFoldMode = anyVisible ? 'collapsed' : 'compact';
         for (const r of sessionsWithTasks) {
-          this.foldOverrides.set(r.session.id, anyExpanded);
+          this.foldOverrides.set(r.session.id, nextMode);
         }
         this.clampSelection();
         this.manualWindowStart = undefined;
@@ -1051,15 +1241,22 @@ export class TaskSidebarComponent implements Component, Focusable {
 
     const hasTasks = (row.taskTree?.length ?? 0) > 0;
     if (hasTasks && (data === ' ' || data === 'z')) {
-      this.foldOverrides.set(row.session.id, !this.resolveCollapsed(row));
+      this.foldOverrides.set(row.session.id, this.cycleFoldMode(row));
       this.clampSelection();
       this.manualWindowStart = undefined;
       this.onChange();
       return;
     }
     if (hasTasks && (matchesKey(data, 'left') || data === 'h')) {
-      if (!this.resolveCollapsed(row)) {
-        this.foldOverrides.set(row.session.id, true);
+      const current = this.resolveFoldMode(row);
+      const canCompact = this.rowHasCompactTruncation(row);
+      if (current === 'expanded') {
+        this.foldOverrides.set(row.session.id, canCompact ? 'compact' : 'collapsed');
+        this.clampSelection();
+        this.manualWindowStart = undefined;
+        this.onChange();
+      } else if (current === 'compact') {
+        this.foldOverrides.set(row.session.id, 'collapsed');
         this.clampSelection();
         this.manualWindowStart = undefined;
         this.onChange();
@@ -1067,8 +1264,14 @@ export class TaskSidebarComponent implements Component, Focusable {
       return;
     }
     if (hasTasks && (matchesKey(data, 'right') || data === 'l')) {
-      if (this.resolveCollapsed(row)) {
-        this.foldOverrides.set(row.session.id, false);
+      const current = this.resolveFoldMode(row);
+      const canCompact = this.rowHasCompactTruncation(row);
+      if (current === 'collapsed') {
+        this.foldOverrides.set(row.session.id, canCompact ? 'compact' : 'expanded');
+        this.manualWindowStart = undefined;
+        this.onChange();
+      } else if (current === 'compact' && canCompact) {
+        this.foldOverrides.set(row.session.id, 'expanded');
         this.manualWindowStart = undefined;
         this.onChange();
       }
@@ -1413,6 +1616,24 @@ export class TaskSidebarComponent implements Component, Focusable {
             id: drow.row.session.id,
           });
           lines.push(roleRowText);
+        } else if (drow.kind === 'task_ellipsis') {
+          const label = t(
+            drow.direction === 'above'
+              ? 'tui.sidebar.hiddenTasksAbove'
+              : 'tui.sidebar.hiddenTasksBelow',
+            { count: drow.hiddenCount },
+          );
+          const ellipsisText = fitWidth(
+            `  ${palette.faint(drow.connector)}${palette.subtle(label)}`,
+            innerWidth,
+          );
+          const panelRow = 2 + lines.length;
+          this.renderedRowTargets.set(panelRow, {
+            kind: 'session',
+            index: drow.sessionIndex,
+            id: drow.row.session.id,
+          });
+          lines.push(ellipsisText);
         } else {
           const live = this.state.liveByWorkSessionId?.get(drow.row.session.id);
           const runningMeta = live?.runningTasksById?.get(drow.item.node.id);
@@ -1481,14 +1702,18 @@ export class TaskSidebarComponent implements Component, Focusable {
             : safeWidth >= 28
               ? palette.subtle('Ctrl+R')
               : undefined;
+    const selectedRow = this.getSelectedSession();
+    const selectedHasTasks = Boolean(selectedRow && (selectedRow.taskTree?.length ?? 0) > 0);
     const leftFooter = this.focused
       ? this.searchActive
         ? `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))} ${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('Tab')} ${palette.subtle(t('tui.sidebar.filterShort'))} ${palette.muted('Esc')} ${palette.subtle(t('tui.sidebar.clearShort'))}`
         : this.searchQuery.length > 0
           ? `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.editShort'))} ${palette.muted('Esc')} ${palette.subtle(t('tui.sidebar.clearShort'))} ${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')}`
           : this.selectedTaskId
-            ? `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.searchShort'))} ${palette.muted('↵')} ${palette.subtle('view')} ${palette.muted('space')} ${palette.subtle('fold')} ${palette.muted('u')} ${palette.subtle('Main')}`
-            : `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.searchShort'))} ${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')} ${palette.muted('u')} ${palette.subtle('Main')}`
+            ? `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.searchShort'))} ${palette.muted('↵')} ${palette.subtle('view')} ${palette.muted('space')} ${palette.subtle(t('tui.sidebar.foldShort'))} ${palette.muted('u')} ${palette.subtle('Main')}`
+            : selectedHasTasks
+              ? `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.searchShort'))} ${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('space')} ${palette.subtle(t('tui.sidebar.foldShort'))} ${palette.muted('r/p/a/d')}`
+              : `${palette.muted('/')} ${palette.subtle(t('tui.sidebar.searchShort'))} ${palette.muted('↵')} ${palette.subtle('open')} ${palette.muted('r/p/a/d')} ${palette.muted('u')} ${palette.subtle('Main')}`
       : `${palette.muted('Ctrl+T')} ${palette.subtle(t('tui.status.hideCompact'))} · ${palette.muted('Ctrl+N')} ${palette.subtle('inbox')}`;
 
     const rendered = renderPanel({
