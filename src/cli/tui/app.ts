@@ -1806,10 +1806,7 @@ export class OrcTuiController {
 
     const activePreset = this.resolveActivePreset();
     const effectiveEffort: ReasoningEffort =
-      this.bindingOverride?.reasoningEffort ??
-      (!this.activeWorkSession && !this.attachedTask && this.mainReasoningEffort !== 'inherit'
-        ? this.mainReasoningEffort
-        : this.reasoningEffort);
+      this.bindingOverride?.reasoningEffort ?? this.reasoningEffort;
 
     return {
       mode,

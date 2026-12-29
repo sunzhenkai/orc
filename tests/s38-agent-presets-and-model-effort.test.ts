@@ -781,4 +781,212 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       await app.close();
     }
   });
+
+  it('preserves Composer think level across restarts in Main view while keeping LaunchDeck MAIN think:low (ACP $model, WorkSession $model, and Native $model/$think)', async () => {
+    const getComposerLine = (ctrl: OrcTuiController): string => {
+      const lines = stripAnsi(ctrl.tui.render(132).join('\n')).split('\n');
+      const line = [...lines].reverse().find((l) => l.includes('permission:') && l.includes('think:'));
+      expect(line, 'expected Composer status line').toBeDefined();
+      return line!;
+    };
+
+    const getLaunchDeckMainCol = (ctrl: OrcTuiController): string => {
+      const lines = stripAnsi(ctrl.tui.render(132).join('\n')).split('\n');
+      const line = lines.find((l) => l.includes('MAIN') && l.includes('think:'));
+      expect(line, 'expected LaunchDeck MAIN badge line').toBeDefined();
+      return line!.split('│')[1] ?? line!;
+    };
+
+    // Scenario A: ACP $model selects o3 + xhigh under default mainReasoningEffort ('low'), then restarts
+    {
+      const dir = await makeTempDir('orc-restart-acp-think-');
+      const dbPath = path.join(dir, 'orc.db');
+      const bridge = new FakeBridge(async (req) => ({
+        text: `ACK ${req.binding.model ?? 'default'} ${req.reasoningEffort ?? 'none'}`,
+      }));
+
+      const app1 = createOrcApp({ dbPath, homeDir: dir, bridge });
+      try {
+        seedProvidersAndAcp(app1);
+        app1.agents.updateHarnixSettings({ defaultKind: 'acp', acp: { defaultAgentId: 'codex' } });
+        app1.agents.recordLiveAcpModels('codex', {
+          currentModelId: 'gpt-5-codex',
+          availableModels: [
+            { id: 'gpt-5-codex', name: 'GPT-5 Codex' },
+            { id: 'o3', name: 'o3 Deep' },
+          ],
+          source: 'config_option',
+        });
+        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+
+        const term1 = new MemoryTerminal(132, 36);
+        const ctrl1 = new OrcTuiController(app1, { cwd: dir, terminal: term1 });
+        const runPromise1 = ctrl1.run();
+
+        await ctrl1.handleSubmit('$agent acp:codex');
+        await ctrl1.handleSubmit('$model');
+        expect(ctrl1.tui.hasOverlay()).toBe(true);
+        term1.sendInput('o3');
+        term1.sendInput('\r');
+        expect(ctrl1.tui.hasOverlay()).toBe(true);
+        term1.sendInput('xhigh');
+        term1.sendInput('\r');
+        expect(ctrl1.tui.hasOverlay()).toBe(false);
+
+        expect(app1.getUiPreferences().reasoningEffort).toBe('xhigh');
+        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(getComposerLine(ctrl1)).toContain('think:xhigh');
+
+        ctrl1.stop();
+        await runPromise1;
+      } finally {
+        await app1.close();
+      }
+
+      const app2 = createOrcApp({ dbPath, homeDir: dir, bridge });
+      try {
+        const term2 = new MemoryTerminal(132, 36);
+        const ctrl2 = new OrcTuiController(app2, { cwd: dir, terminal: term2 });
+        const runPromise2 = ctrl2.run();
+
+        const composerAfter = getComposerLine(ctrl2);
+        expect(composerAfter).toContain('think:xhigh');
+        expect(composerAfter).not.toContain('think:low');
+        expect(getLaunchDeckMainCol(ctrl2)).toContain('think:low');
+
+        await ctrl2.handleSubmit('$model');
+        expect(ctrl2.tui.hasOverlay()).toBe(true);
+        term2.sendInput('o3');
+        term2.sendInput('\r');
+        expect(ctrl2.tui.hasOverlay()).toBe(true);
+        const effortOverlay = await renderFrameWithOverlays(ctrl2);
+        expect(effortOverlay).toContain('Select Effort (acp:codex@o3)');
+        expect(effortOverlay).toContain('Esc keeps think:xhigh');
+        const xhighLine = effortOverlay.split('\n').find((l) => l.includes('xhigh') && l.includes('active'));
+        expect(xhighLine).toBeDefined();
+        term2.sendInput('\x1b');
+
+        ctrl2.stop();
+        await runPromise2;
+      } finally {
+        await app2.close();
+      }
+    }
+
+    // Scenario B: WorkSession $model selects xhigh under default mainReasoningEffort ('low'), then restarts into Main view
+    {
+      const dir = await makeTempDir('orc-restart-ws-think-');
+      const dbPath = path.join(dir, 'orc.db');
+      const bridge = new FakeBridge(async () => ({ text: 'ACK' }));
+
+      const app1 = createOrcApp({ dbPath, homeDir: dir, bridge });
+      try {
+        seedProvidersAndAcp(app1);
+        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        const ws = app1.workSessions.createWorkSession({
+          domainSlug: 'personal',
+          title: 'Think Restart Check',
+          goal: 'Verify WorkSession $model effort survives restart into Main view',
+          cwd: dir,
+        });
+
+        const term1 = new MemoryTerminal(132, 36);
+        const ctrl1 = new OrcTuiController(app1, { cwd: dir, terminal: term1 });
+        const runPromise1 = ctrl1.run();
+
+        await ctrl1.handleSubmit(`$session use ${ws.code}`);
+        await ctrl1.handleSubmit('$model');
+        expect(ctrl1.tui.hasOverlay()).toBe(true);
+        term1.sendInput('gpt-5-mini');
+        term1.sendInput('\r');
+        expect(ctrl1.tui.hasOverlay()).toBe(true);
+        term1.sendInput('xhigh');
+        term1.sendInput('\r');
+        expect(ctrl1.tui.hasOverlay()).toBe(false);
+
+        expect(app1.getUiPreferences().reasoningEffort).toBe('xhigh');
+        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(getComposerLine(ctrl1)).toContain('think:xhigh');
+
+        ctrl1.stop();
+        await runPromise1;
+      } finally {
+        await app1.close();
+      }
+
+      const app2 = createOrcApp({ dbPath, homeDir: dir, bridge });
+      try {
+        const term2 = new MemoryTerminal(132, 36);
+        const ctrl2 = new OrcTuiController(app2, { cwd: dir, terminal: term2 });
+        const runPromise2 = ctrl2.run();
+
+        expect(app2.getUiPreferences().reasoningEffort).toBe('xhigh');
+        expect(app2.getUiPreferences().mainReasoningEffort).toBe('low');
+        const composerAfter = getComposerLine(ctrl2);
+        expect(composerAfter).toContain('think:xhigh');
+        expect(composerAfter).not.toContain('think:low');
+        expect(getLaunchDeckMainCol(ctrl2)).toContain('think:low');
+
+        ctrl2.stop();
+        await runPromise2;
+      } finally {
+        await app2.close();
+      }
+    }
+
+    // Scenario C: Native/Pi $model + parameterless $think cycle under default mainReasoningEffort ('low'), then restarts
+    {
+      const dir = await makeTempDir('orc-restart-native-think-');
+      const dbPath = path.join(dir, 'orc.db');
+      const bridge = new FakeBridge(async () => ({ text: 'ACK' }));
+
+      const app1 = createOrcApp({ dbPath, homeDir: dir, bridge });
+      try {
+        seedProvidersAndAcp(app1);
+        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+
+        const term1 = new MemoryTerminal(132, 36);
+        const ctrl1 = new OrcTuiController(app1, { cwd: dir, terminal: term1 });
+        const runPromise1 = ctrl1.run();
+
+        // Pick native model + 'high' via $model, then cycle once via parameterless $think -> 'xhigh'
+        await ctrl1.handleSubmit('$model');
+        expect(ctrl1.tui.hasOverlay()).toBe(true);
+        term1.sendInput('gpt-5-mini');
+        term1.sendInput('\r');
+        expect(ctrl1.tui.hasOverlay()).toBe(true);
+        term1.sendInput('high');
+        term1.sendInput('\r');
+        expect(ctrl1.tui.hasOverlay()).toBe(false);
+        expect(app1.getUiPreferences().reasoningEffort).toBe('high');
+
+        await ctrl1.handleSubmit('$think');
+        expect(app1.getUiPreferences().reasoningEffort).toBe('xhigh');
+        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(getComposerLine(ctrl1)).toContain('think:xhigh');
+
+        ctrl1.stop();
+        await runPromise1;
+      } finally {
+        await app1.close();
+      }
+
+      const app2 = createOrcApp({ dbPath, homeDir: dir, bridge });
+      try {
+        const term2 = new MemoryTerminal(132, 36);
+        const ctrl2 = new OrcTuiController(app2, { cwd: dir, terminal: term2 });
+        const runPromise2 = ctrl2.run();
+
+        const composerAfter = getComposerLine(ctrl2);
+        expect(composerAfter).toContain('think:xhigh');
+        expect(composerAfter).not.toContain('think:low');
+        expect(getLaunchDeckMainCol(ctrl2)).toContain('think:low');
+
+        ctrl2.stop();
+        await runPromise2;
+      } finally {
+        await app2.close();
+      }
+    }
+  });
 });
