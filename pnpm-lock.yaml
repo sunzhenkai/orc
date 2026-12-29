@@ -302,19 +302,19 @@ packages:
         optional: true
 
   '@harnix/acp@file:vendor/harnix/harnix-acp.tgz':
-    resolution: {integrity: sha512-bvCjoIOsVuNWp9hJT27soTyeB/Yhk8FPJmAJpuf11XDnAq6PtFjlEaUL8gA05lTNgHqJ5Ur2yP0RWZ8DysqeVw==, tarball: file:vendor/harnix/harnix-acp.tgz}
+    resolution: {integrity: sha512-QvtQSzsJ8HKBY5NyWcj3ux2cHzp7Dfk9VdbJ80k2LV5QS9/eq4tK0UW60a4L+ZcufNT8xtTRnggJM4aHd420aA==, tarball: file:vendor/harnix/harnix-acp.tgz}
     version: 0.1.0
 
   '@harnix/core@file:vendor/harnix/harnix-core.tgz':
-    resolution: {integrity: sha512-uzBPcDp2akxHT6UrWMOpsuniiQ2kI2kILGnhh0H4YaTp75cf5KL2ATB9hchRdoWNhseI39xiFUNd8POIsJwOYw==, tarball: file:vendor/harnix/harnix-core.tgz}
+    resolution: {integrity: sha512-aVLI8Y3whE8AUcdOGekjvjGZDB/e5IbLc/utsRykJJOH+P0BkEyQzui7kTzwyiqL0VIkCwyXAw3oeW07tAtBAA==, tarball: file:vendor/harnix/harnix-core.tgz}
     version: 0.1.0
 
   '@harnix/native@file:vendor/harnix/harnix-native.tgz':
-    resolution: {integrity: sha512-2Iky1lbUJIYQmpQrd5rUo3wj6t9mNmtmG7UifPDZ5y4T1Md77dBH2D+N9oqw1IEwnWb5b28QnfZEaaKyo2iu/g==, tarball: file:vendor/harnix/harnix-native.tgz}
+    resolution: {integrity: sha512-xYJTyzARUObQM004LjHcStAUR6hVifPF/rT/eE+cXMrvNQXw9zyS4H8TiT6ikwyi6yZ47AN6SUyWCfudkCLSHQ==, tarball: file:vendor/harnix/harnix-native.tgz}
     version: 0.1.0
 
   '@harnix/pi@file:vendor/harnix/harnix-pi.tgz':
-    resolution: {integrity: sha512-zLFy3fxry2m4WJuZWYILd8lsP+/K0StmYX+G9Y4EIfw6RlDNmNa6aVqCFsl88H2+qVgoFKA/e+hRrj73NOARaw==, tarball: file:vendor/harnix/harnix-pi.tgz}
+    resolution: {integrity: sha512-OOXEV8JBqBPiOUi+1G+lVxtwyH924PMiZSHbr4B8OFTFFibJl/TofSAIPEqJ7QVG0BwDMth3k0Y0ouQ9VCgwgQ==, tarball: file:vendor/harnix/harnix-pi.tgz}
     version: 0.1.0
 
   '@harnix/tools-web@file:vendor/harnix/harnix-tools-web.tgz':
@@ -764,7 +764,7 @@ packages:
     engines: {node: '>=14'}
 
   harnix@file:vendor/harnix/harnix.tgz:
-    resolution: {integrity: sha512-9r7FUnRZx7Z/z/p7Jx6eq/p76i8pYukIwuG/yU8D+MSUv7ye6EbLz3y7urA/vUANHqavAsa2UY2E9jxNgtXtlA==, tarball: file:vendor/harnix/harnix.tgz}
+    resolution: {integrity: sha512-VamIboQVraW37/mxbZQ7fCLnB12Ydwt4zoB7Wg47lZj6yswGbWHUCvEkUuhQrrfTCRzu6IP3IPgCE2IU4tk7bA==, tarball: file:vendor/harnix/harnix.tgz}
     version: 0.1.0
 
   http-proxy-agent@7.0.2:

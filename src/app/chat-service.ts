@@ -31,8 +31,10 @@ import {
   type Domain,
   type PermissionMode,
   type ReasoningEffort,
+  type RunRecord,
   type Session,
   type SessionApprovalStore,
+  type SessionUsageSummary,
   type StoredMessage,
   type UiPreferences,
   type WorkSessionPhaseGate,
@@ -118,14 +120,7 @@ export function computeRedactedReadOnlyDenyDetail(
   return redacted || undefined;
 }
 
-export interface SessionUsageSummary {
-  readonly messageCount: number;
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly totalTokens: number;
-  readonly turns: number;
-  readonly toolCalls: number;
-}
+export type { SessionUsageSummary };
 
 export interface SendMessageResult {
   readonly session: Session;
@@ -243,6 +238,112 @@ export class ChatService {
       turns += msg.usage.turns ?? 0;
       toolCalls += msg.usage.toolCalls ?? 0;
     }
+
+    let contextTokens = 0;
+    let hasContextTokens = false;
+    let contextWindow: number | undefined;
+
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const usage = messages[i]?.usage;
+      if (!usage || usage.externalContext === true) continue;
+
+      if (!hasContextTokens) {
+        if (
+          typeof usage.contextTokens === 'number' &&
+          Number.isFinite(usage.contextTokens) &&
+          usage.contextTokens > 0
+        ) {
+          contextTokens = usage.contextTokens;
+          hasContextTokens = true;
+        } else if (usage.contextTokens === undefined) {
+          const singleTurnFallback =
+            typeof usage.totalTokens === 'number' &&
+            Number.isFinite(usage.totalTokens) &&
+            usage.totalTokens > 0
+              ? usage.totalTokens
+              : (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+          if (Number.isFinite(singleTurnFallback) && singleTurnFallback > 0) {
+            contextTokens = singleTurnFallback;
+            hasContextTokens = true;
+          }
+        }
+      }
+
+      if (
+        contextWindow === undefined &&
+        typeof usage.contextWindow === 'number' &&
+        Number.isFinite(usage.contextWindow) &&
+        usage.contextWindow > 0
+      ) {
+        contextWindow = usage.contextWindow;
+      }
+
+      if (hasContextTokens && contextWindow !== undefined) break;
+    }
+
+    if (contextTokens <= 0 || contextWindow === undefined) {
+      const runs = this.store.listRunsBySession(sessionId, 20);
+      if (runs.length > 0) {
+        const session = this.store.getSession(sessionId);
+        const delegations = this.store.listRoleDelegations({
+          parentSessionId: sessionId,
+          limit: 50,
+        });
+        const wsDelegations = session?.workSessionId
+          ? this.store.listRoleDelegations({
+              workSessionId: session.workSessionId,
+              limit: 50,
+            })
+          : [];
+        const allDelegations = [...delegations, ...wsDelegations];
+
+        const isExternalRun = (run: RunRecord): boolean => {
+          if (run.usage?.externalContext === true) return true;
+          if (run.agentRef.startsWith('council:')) return true;
+          const runStartMs = Date.parse(run.startedAt);
+          if (!Number.isFinite(runStartMs)) return false;
+          const runFinishMs = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
+          for (const dlg of allDelegations) {
+            if (dlg.parentSessionId && dlg.parentSessionId !== sessionId) continue;
+            const dlgStartMs = Date.parse(dlg.startedAt);
+            if (!Number.isFinite(dlgStartMs) || Math.abs(runStartMs - dlgStartMs) > 2_000) {
+              continue;
+            }
+            if (dlg.bindingLabel && !dlg.bindingLabel.startsWith(run.agentRef)) {
+              continue;
+            }
+            if (!Number.isFinite(runFinishMs) || !dlg.finishedAt) return true;
+            const dlgFinishMs = Date.parse(dlg.finishedAt);
+            if (!Number.isFinite(dlgFinishMs) || Math.abs(runFinishMs - dlgFinishMs) <= 2_000) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        for (const run of runs) {
+          if (!run.usage || isExternalRun(run)) continue;
+          if (
+            contextTokens <= 0 &&
+            typeof run.usage.contextTokens === 'number' &&
+            Number.isFinite(run.usage.contextTokens) &&
+            run.usage.contextTokens > 0
+          ) {
+            contextTokens = run.usage.contextTokens;
+          }
+          if (
+            contextWindow === undefined &&
+            typeof run.usage.contextWindow === 'number' &&
+            Number.isFinite(run.usage.contextWindow) &&
+            run.usage.contextWindow > 0
+          ) {
+            contextWindow = run.usage.contextWindow;
+          }
+          if (contextTokens > 0 && contextWindow !== undefined) break;
+        }
+      }
+    }
+
     return {
       messageCount: messages.length,
       inputTokens,
@@ -250,6 +351,8 @@ export class ChatService {
       totalTokens,
       turns,
       toolCalls,
+      contextTokens,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
     };
   }
 

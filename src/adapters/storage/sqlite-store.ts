@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { HarnessKind, HarnessUsage } from 'harnix';
+import type { HarnessKind } from 'harnix';
 import {
   DEFAULT_UI_PREFERENCES,
   DEFAULT_WORK_SESSION_POLICY,
@@ -71,6 +71,7 @@ import {
   type SessionWrapupRecord,
   type SpecialistRoleId,
   type StoredMessage,
+  type StoredUsage,
   type UiPreferences,
   type UpdateDomainInput,
   type UpsertSessionWrapupInput,
@@ -1935,7 +1936,7 @@ export class SqliteStore {
     readonly content: string;
     readonly thinking?: string;
     readonly toolCalls?: readonly unknown[];
-    readonly usage?: HarnessUsage;
+    readonly usage?: StoredUsage;
   }): StoredMessage {
     const id = newId('msg');
     const now = nowIso();
@@ -1974,7 +1975,7 @@ export class SqliteStore {
     return rows.map((row) => {
       const thinking = asOptString(row['thinking']);
       const toolCalls = parseJson<unknown[]>(row['tool_calls_json']);
-      const usage = parseJson<HarnessUsage>(row['usage_json']);
+      const usage = parseJson<StoredUsage>(row['usage_json']);
       return {
         id: asString(row['id']),
         sessionId: asString(row['session_id']),
@@ -3059,7 +3060,7 @@ export class SqliteStore {
     runId: string,
     patch: {
       readonly status: 'completed' | 'failed' | 'cancelled';
-      readonly usage?: HarnessUsage;
+      readonly usage?: StoredUsage;
       readonly error?: string;
     },
   ): void {
@@ -3099,6 +3100,29 @@ export class SqliteStore {
       .run(runId, type, JSON.stringify(payload), nowIso());
   }
 
+  private mapRun(row: Record<string, unknown>): RunRecord {
+    const workSessionId = asOptString(row['work_session_id']);
+    const sessionTaskId = asOptString(row['session_task_id']);
+    const model = asOptString(row['model']);
+    const usage = parseJson<StoredUsage>(row['usage_json']);
+    const error = asOptString(row['error']);
+    const finishedAt = asOptString(row['finished_at']);
+    return {
+      id: asString(row['id']),
+      sessionId: asString(row['session_id']),
+      ...(workSessionId !== undefined ? { workSessionId } : {}),
+      ...(sessionTaskId !== undefined ? { sessionTaskId } : {}),
+      harnessKind: asString(row['harness_kind']) as HarnessKind,
+      agentRef: asString(row['agent_ref']),
+      ...(model !== undefined ? { model } : {}),
+      status: asString(row['status']) as RunRecord['status'],
+      ...(usage !== undefined ? { usage } : {}),
+      ...(error !== undefined ? { error } : {}),
+      startedAt: asString(row['started_at']),
+      ...(finishedAt !== undefined ? { finishedAt } : {}),
+    };
+  }
+
   listRuns(filter: {
     readonly workSessionId?: string;
     readonly sessionTaskId?: string;
@@ -3117,28 +3141,14 @@ export class SqliteStore {
             .prepare('SELECT * FROM runs ORDER BY started_at DESC LIMIT ?')
             .all(limit) as Array<Record<string, unknown>>);
 
-    return rows.map((row) => {
-      const workSessionId = asOptString(row['work_session_id']);
-      const sessionTaskId = asOptString(row['session_task_id']);
-      const model = asOptString(row['model']);
-      const usage = parseJson<HarnessUsage>(row['usage_json']);
-      const error = asOptString(row['error']);
-      const finishedAt = asOptString(row['finished_at']);
-      return {
-        id: asString(row['id']),
-        sessionId: asString(row['session_id']),
-        ...(workSessionId !== undefined ? { workSessionId } : {}),
-        ...(sessionTaskId !== undefined ? { sessionTaskId } : {}),
-        harnessKind: asString(row['harness_kind']) as HarnessKind,
-        agentRef: asString(row['agent_ref']),
-        ...(model !== undefined ? { model } : {}),
-        status: asString(row['status']) as RunRecord['status'],
-        ...(usage !== undefined ? { usage } : {}),
-        ...(error !== undefined ? { error } : {}),
-        startedAt: asString(row['started_at']),
-        ...(finishedAt !== undefined ? { finishedAt } : {}),
-      };
-    });
+    return rows.map((row) => this.mapRun(row));
+  }
+
+  listRunsBySession(sessionId: string, limit = 50): RunRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM runs WHERE session_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?')
+      .all(sessionId, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapRun(row));
   }
 
   getWorkSessionDurationSummary(workSessionId: string): WorkSessionDurationSummary {
@@ -3554,6 +3564,7 @@ export class SqliteStore {
 
   listRoleDelegations(filter?: {
     readonly domainId?: string;
+    readonly parentSessionId?: string;
     readonly workSessionId?: string;
     readonly roleId?: RoleId;
     readonly status?: RoleDelegationStatus;
@@ -3564,6 +3575,10 @@ export class SqliteStore {
     if (filter?.domainId) {
       clauses.push('domain_id = ?');
       params.push(filter.domainId);
+    }
+    if (filter?.parentSessionId) {
+      clauses.push('parent_session_id = ?');
+      params.push(filter.parentSessionId);
     }
     if (filter?.workSessionId) {
       clauses.push('work_session_id = ?');

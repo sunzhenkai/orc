@@ -59,15 +59,53 @@ function readTextSafe(filePath: string): string | undefined {
   }
 }
 
+function normalizePositiveContextWindow(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function parseCursorContextValue(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.floor(raw);
+  }
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase().replace(/,/gu, '');
+  if (!cleaned) return undefined;
+  const m = /^(\d+(?:\.\d+)?)\s*(k|m)?$/u.exec(cleaned);
+  if (!m?.[1]) return undefined;
+  const base = Number(m[1]);
+  if (!Number.isFinite(base) || base <= 0) return undefined;
+  const unit = m[2];
+  if (unit === 'm') return Math.round(base * 1_000_000);
+  if (unit === 'k') return Math.round(base * 1_000);
+  return Math.round(base);
+}
+
+function extractCursorContextWindow(params: unknown): number | undefined {
+  if (!Array.isArray(params)) return undefined;
+  for (const entry of params) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as { id?: unknown; value?: unknown };
+    if (rec.id === 'context') {
+      const parsed = parseCursorContextValue(rec.value);
+      if (parsed !== undefined) return parsed;
+    }
+  }
+  return undefined;
+}
+
 function pushUnique(seen: Set<string>, out: AcpModelOption[], item: AcpModelOption): void {
   const id = item.id.trim();
   if (!id || seen.has(id)) return;
   seen.add(id);
+  const contextWindow = normalizePositiveContextWindow(item.contextWindow);
   out.push({
     id,
     name: item.name?.trim() || id,
     ...(item.description ? { description: item.description } : {}),
     ...(item.group ? { group: item.group } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
   });
 }
 
@@ -105,6 +143,8 @@ function readCodexLocalModels(homeDir: string): ResolvedAcpModelsState | undefin
             description?: string;
             visibility?: string;
             priority?: number;
+            context_window?: number;
+            effective_context_window_percent?: number;
           }>;
         }
       | undefined;
@@ -121,10 +161,19 @@ function readCodexLocalModels(homeDir: string): ResolvedAcpModelsState | undefin
     for (const m of sorted) {
       const id = (m.slug ?? m.id ?? '').trim();
       if (!id) continue;
+      const rawCtx = normalizePositiveContextWindow(m.context_window);
+      const pct = m.effective_context_window_percent;
+      const contextWindow =
+        rawCtx !== undefined
+          ? typeof pct === 'number' && Number.isFinite(pct) && pct >= 1 && pct <= 100
+            ? Math.floor((rawCtx * pct) / 100)
+            : rawCtx
+          : undefined;
       pushUnique(seen, availableModels, {
         id,
         name: (m.display_name ?? id).trim(),
         ...(m.description ? { description: m.description.trim() } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
       });
     }
   };
@@ -174,7 +223,7 @@ function readOpenCodeLocalModels(homeDir: string): ResolvedAcpModelsState | unde
           string,
           {
             name?: string;
-            models?: Record<string, { name?: string }>;
+            models?: Record<string, { name?: string; limit?: { context?: number; output?: number } }>;
           }
         >;
       }
@@ -190,11 +239,13 @@ function readOpenCodeLocalModels(homeDir: string): ResolvedAcpModelsState | unde
       if (!prov || typeof prov !== 'object' || !prov.models) continue;
       for (const [modelId, meta] of Object.entries(prov.models)) {
         const fullId = modelId.includes('/') ? modelId : `${provId}/${modelId}`;
+        const contextWindow = normalizePositiveContextWindow(meta?.limit?.context);
         pushUnique(seen, availableModels, {
           id: fullId,
           name: meta?.name?.trim() || modelId,
           description: prov.name?.trim() || provId,
           group: provId,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
         });
       }
     }
@@ -240,6 +291,7 @@ function readKimiLocalModels(homeDir: string): ResolvedAcpModelsState | undefine
   let currentKey: string | undefined;
   let currentProvider: string | undefined;
   let currentModelName: string | undefined;
+  let currentMaxContextSize: number | undefined;
 
   const flush = () => {
     if (!currentKey) return;
@@ -247,10 +299,12 @@ function readKimiLocalModels(homeDir: string): ResolvedAcpModelsState | undefine
       id: currentKey,
       name: currentModelName || currentKey,
       ...(currentProvider ? { description: currentProvider } : {}),
+      ...(currentMaxContextSize !== undefined ? { contextWindow: currentMaxContextSize } : {}),
     });
     currentKey = undefined;
     currentProvider = undefined;
     currentModelName = undefined;
+    currentMaxContextSize = undefined;
   };
 
   for (const rawLine of toml.split(/\r?\n/u)) {
@@ -271,6 +325,13 @@ function readKimiLocalModels(homeDir: string): ResolvedAcpModelsState | undefine
       if (provMatch?.[1]) currentProvider = provMatch[1];
       const modMatch = /^model\s*=\s*["']([^"']+)["']/u.exec(trimmed);
       if (modMatch?.[1]) currentModelName = modMatch[1];
+      const ctxMatch = /^max_context_size\s*=\s*(\d[\d_]*)/u.exec(trimmed);
+      if (ctxMatch?.[1]) {
+        const parsed = Number.parseInt(ctxMatch[1].replace(/_/gu, ''), 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          currentMaxContextSize = parsed;
+        }
+      }
     }
   }
   flush();
@@ -343,6 +404,7 @@ function readCursorLocalModels(homeDir: string): ResolvedAcpModelsState | undefi
   const data = readJsonSafe(cfgPath) as
     | {
         model?: { modelId?: string; displayName?: string };
+        selectedModel?: { modelId?: string; parameters?: unknown };
         modelParameters?: Record<string, unknown>;
       }
     | undefined;
@@ -350,19 +412,42 @@ function readCursorLocalModels(homeDir: string): ResolvedAcpModelsState | undefi
 
   const seen = new Set<string>();
   const availableModels: AcpModelOption[] = [];
-  const currentModelId = data.model?.modelId?.trim() || undefined;
+  const selectedModelId = data.selectedModel?.modelId?.trim() || undefined;
+  const currentModelId = data.model?.modelId?.trim() || selectedModelId || undefined;
 
   if (currentModelId) {
+    const selectedCtx =
+      !selectedModelId || selectedModelId === currentModelId
+        ? extractCursorContextWindow(data.selectedModel?.parameters)
+        : undefined;
+    const paramCtx = extractCursorContextWindow(data.modelParameters?.[currentModelId]);
+    const contextWindow = selectedCtx ?? paramCtx;
     pushUnique(seen, availableModels, {
       id: currentModelId,
       name: data.model?.displayName?.trim() || currentModelId,
       description: 'current cursor-agent model',
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    });
+  }
+  if (selectedModelId && !seen.has(selectedModelId)) {
+    const contextWindow =
+      extractCursorContextWindow(data.selectedModel?.parameters) ??
+      extractCursorContextWindow(data.modelParameters?.[selectedModelId]);
+    pushUnique(seen, availableModels, {
+      id: selectedModelId,
+      name: selectedModelId,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
     });
   }
   if (data.modelParameters && typeof data.modelParameters === 'object') {
-    for (const key of Object.keys(data.modelParameters)) {
+    for (const [key, rawParams] of Object.entries(data.modelParameters)) {
       if (key === 'default') continue;
-      pushUnique(seen, availableModels, { id: key, name: key });
+      const contextWindow = extractCursorContextWindow(rawParams);
+      pushUnique(seen, availableModels, {
+        id: key,
+        name: key,
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+      });
     }
   }
 
@@ -390,20 +475,30 @@ function readQoderLocalModels(homeDir: string, dirName: '.qoder' | '.qoder-cn'):
   const seen = new Set<string>();
   const availableModels: AcpModelOption[] = [];
   const currentModelId = typeof data.model.name === 'string' && data.model.name.trim() ? data.model.name.trim() : undefined;
+  const prefs =
+    data.model.preferences && typeof data.model.preferences === 'object'
+      ? data.model.preferences
+      : undefined;
 
   if (currentModelId) {
-    pushUnique(seen, availableModels, { id: currentModelId, name: currentModelId, description: 'configured default' });
+    const defaultCtx = normalizePositiveContextWindow(prefs?.[currentModelId]?.contextWindow);
+    pushUnique(seen, availableModels, {
+      id: currentModelId,
+      name: currentModelId,
+      description: 'configured default',
+      ...(defaultCtx !== undefined ? { contextWindow: defaultCtx } : {}),
+    });
   }
-  if (data.model.preferences && typeof data.model.preferences === 'object') {
-    for (const [mId, meta] of Object.entries(data.model.preferences)) {
+  if (prefs) {
+    for (const [mId, meta] of Object.entries(prefs)) {
+      const contextWindow = normalizePositiveContextWindow(meta?.contextWindow);
       const ctxNote =
-        typeof meta?.contextWindow === 'number' && meta.contextWindow > 0
-          ? `${Math.round(meta.contextWindow / 1000)}k ctx`
-          : undefined;
+        contextWindow !== undefined ? `${Math.round(contextWindow / 1000)}k ctx` : undefined;
       pushUnique(seen, availableModels, {
         id: mId,
         name: mId,
         ...(ctxNote ? { description: ctxNote } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
       });
     }
   }
@@ -512,9 +607,26 @@ export function mergeLocalAndLiveAcpModels(
     };
   }
 
+  const liveContextById = new Map<string, number>();
+  for (const m of live.availableModels) {
+    const id = m.id.trim();
+    const ctx = normalizePositiveContextWindow(m.contextWindow);
+    if (id && ctx !== undefined && !liveContextById.has(id)) {
+      liveContextById.set(id, ctx);
+    }
+  }
+
   const seen = new Set<string>();
   const merged: AcpModelOption[] = [];
-  for (const m of local.availableModels) pushUnique(seen, merged, m);
+  for (const m of local.availableModels) {
+    const id = m.id.trim();
+    const contextWindow =
+      liveContextById.get(id) ?? normalizePositiveContextWindow(m.contextWindow);
+    pushUnique(seen, merged, {
+      ...m,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    });
+  }
   for (const m of live.availableModels) pushUnique(seen, merged, m);
 
   const currentModelId = local.currentModelId ?? live.currentModelId;

@@ -30,6 +30,7 @@ import {
   type PermissionMode,
   type ReasoningEffort,
   type SessionApprovalStore,
+  type StoredUsage,
   type UiPreferences,
 } from '../domain/types.js';
 
@@ -62,6 +63,14 @@ function sumUsage(usages: readonly HarnessUsage[]): HarnessUsage {
     toolCalls += u.toolCalls ?? 0;
   }
   return { inputTokens, outputTokens, totalTokens, turns, toolCalls };
+}
+
+function toExternalContextUsage(usage: HarnessUsage): StoredUsage {
+  const { contextTokens: _ctxTokens, contextWindow: _ctxWindow, ...rest } = usage;
+  return {
+    ...rest,
+    externalContext: true,
+  };
 }
 
 function formatCouncilFallbackOutput(
@@ -435,7 +444,7 @@ export class DelegationService {
       if (trackedRun) {
         this.store.finishRun(trackedRun.id, {
           status: 'completed',
-          usage: response.result.usage,
+          usage: { ...response.result.usage, externalContext: true },
         });
       }
 
@@ -445,7 +454,7 @@ export class DelegationService {
           role: 'assistant',
           content: `[${resolved.spec.name} · ${bindingLabel}]\n\n${content}`,
           ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
-          usage: response.result.usage,
+          usage: toExternalContextUsage(response.result.usage),
         });
       }
 
@@ -921,7 +930,10 @@ export class DelegationService {
       };
 
       if (trackedRun) {
-        this.store.finishRun(trackedRun.id, { status: 'completed', usage: totalUsage });
+        this.store.finishRun(trackedRun.id, {
+          status: 'completed',
+          usage: { ...totalUsage, externalContext: true },
+        });
       }
 
       if (options.persistToSessionId && this.store.getSession(options.persistToSessionId)) {
@@ -930,7 +942,7 @@ export class DelegationService {
           role: 'assistant',
           content: `[Council:${plan.preset} · ${succeeded.length}/${seatResults.length} seats -> ${plan.master.bindingLabel}]\n\n${finalContent}`,
           ...(masterThinking ? { thinking: masterThinking } : {}),
-          usage: totalUsage,
+          usage: toExternalContextUsage(totalUsage),
         });
       }
 

@@ -360,13 +360,97 @@ export class AgentService {
     this.store.setSetting(PROVIDER_MODEL_META_KEY, all);
   }
 
-  getModelMetadata(providerId: string | undefined, modelId: string): ModelMetadataSummary | undefined {
+  private lookupAcpModelContextWindow(acpAgentId: string, modelId: string): number | undefined {
+    const trimmed = modelId.trim();
+    if (!trimmed) return undefined;
+    const slashIdx = trimmed.lastIndexOf('/');
+    const bare = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : undefined;
+
+    const findInModels = (
+      models: readonly { readonly id: string; readonly contextWindow?: number }[] | undefined,
+    ): number | undefined => {
+      if (!models || models.length === 0) return undefined;
+      for (const m of models) {
+        if (
+          m.id.trim() === trimmed &&
+          typeof m.contextWindow === 'number' &&
+          Number.isFinite(m.contextWindow) &&
+          m.contextWindow > 0
+        ) {
+          return m.contextWindow;
+        }
+      }
+      if (bare) {
+        for (const m of models) {
+          const mid = m.id.trim();
+          const mSlash = mid.lastIndexOf('/');
+          const mBare = mSlash >= 0 ? mid.slice(mSlash + 1) : mid;
+          if (
+            (mid === bare || mBare === bare) &&
+            typeof m.contextWindow === 'number' &&
+            Number.isFinite(m.contextWindow) &&
+            m.contextWindow > 0
+          ) {
+            return m.contextWindow;
+          }
+        }
+      } else {
+        for (const m of models) {
+          const mid = m.id.trim();
+          const mSlash = mid.lastIndexOf('/');
+          if (
+            mSlash >= 0 &&
+            mid.slice(mSlash + 1) === trimmed &&
+            typeof m.contextWindow === 'number' &&
+            Number.isFinite(m.contextWindow) &&
+            m.contextWindow > 0
+          ) {
+            return m.contextWindow;
+          }
+        }
+      }
+      return undefined;
+    };
+
+    const live = this.bridge.getCachedAcpModels?.(acpAgentId);
+    const liveCtx = findInModels(live?.availableModels);
+    if (liveCtx !== undefined) return liveCtx;
+
+    const disk = this.acpModelCache.get(acpAgentId, Number.POSITIVE_INFINITY);
+    const diskCtx = findInModels(disk?.availableModels);
+    if (diskCtx !== undefined) return diskCtx;
+
+    const local = readLocalAcpAgentModels(acpAgentId, this.homeDir);
+    return findInModels(local?.availableModels);
+  }
+
+  getModelMetadata(
+    providerId: string | undefined,
+    modelId: string,
+    acpAgentId?: string,
+  ): ModelMetadataSummary | undefined {
+    const acpContextWindow = acpAgentId
+      ? this.lookupAcpModelContextWindow(acpAgentId, modelId)
+      : undefined;
+
     if (providerId) {
       const stored = this.getStoredModelMetaMap()[providerId]?.[modelId];
-      if (stored) return stored;
+      if (stored) {
+        return acpContextWindow !== undefined
+          ? { ...stored, contextWindow: acpContextWindow }
+          : stored;
+      }
     }
     const catalogHint = providerId?.startsWith('senv-') ? providerId.slice(5) : providerId;
     const entry = this.catalog.lookupModelMetadata(modelId, catalogHint);
+    if (acpContextWindow !== undefined) {
+      return {
+        contextWindow: acpContextWindow,
+        ...(entry?.outputLimit !== undefined ? { outputLimit: entry.outputLimit } : {}),
+        ...(entry ? { reasoning: entry.reasoning } : {}),
+        ...(entry?.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
+      };
+    }
     if (!entry) return undefined;
     return {
       ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),

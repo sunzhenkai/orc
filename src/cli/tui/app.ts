@@ -1006,8 +1006,18 @@ export class OrcTuiController {
   private cachedArchivedSessionRows: BoardSessionRow[] = [];
   private cachedMainTaskTree: readonly SessionTaskTreeNode[] = [];
   private cachedPendingHandoffs: SessionHandoffView[] = [];
-  private cachedSessionTokens = 0;
-  private cachedSessionTokensForId = '';
+  private cachedSessionUsage: {
+    readonly contextTokens: number;
+    readonly contextWindow?: number;
+  } = { contextTokens: 0 };
+  private cachedSessionUsageForId = '';
+  private fgLiveUsage:
+    | {
+        readonly sessionId: string;
+        contextTokens?: number;
+        contextWindow?: number;
+      }
+    | undefined;
   private cachedSessionFinishedIntervalsForId = '';
   private cachedSessionFinishedIntervals: readonly DurationInterval[] = [];
   private cachedSessionFallbackDurationMs = 0;
@@ -1556,7 +1566,7 @@ export class OrcTuiController {
       const r = this.app.agents.resolveBinding({
         domain: this.domain,
         ...(this.attachedTask?.binding
-          ? { taskBinding: this.attachedTask.binding }
+          ? { subtaskBinding: this.attachedTask.binding }
           : mainBinding
             ? { sessionBinding: mainBinding }
             : activeSession.binding
@@ -1630,12 +1640,22 @@ export class OrcTuiController {
     return this.cachedPendingHandoffs;
   }
 
-  private getCachedSessionTokens(sessionId: string, forceRefresh = false): number {
-    if (forceRefresh || this.cachedSessionTokensForId !== sessionId) {
-      this.cachedSessionTokens = this.app.chat.getSessionUsageSummary(sessionId).totalTokens;
-      this.cachedSessionTokensForId = sessionId;
+  private getCachedSessionUsage(
+    sessionId: string,
+    forceRefresh = false,
+  ): {
+    readonly contextTokens: number;
+    readonly contextWindow?: number;
+  } {
+    if (forceRefresh || this.cachedSessionUsageForId !== sessionId) {
+      const summary = this.app.chat.getSessionUsageSummary(sessionId);
+      this.cachedSessionUsage = {
+        contextTokens: summary.contextTokens,
+        ...(summary.contextWindow ? { contextWindow: summary.contextWindow } : {}),
+      };
+      this.cachedSessionUsageForId = sessionId;
     }
-    return this.cachedSessionTokens;
+    return this.cachedSessionUsage;
   }
 
   private getCachedSessionDurationSummary(
@@ -1902,13 +1922,20 @@ export class OrcTuiController {
           ? `${this.activeWorkSession.code} · ${this.activeWorkSession.status}`
           : `Main (${this.defaultSessionStyle})`;
 
-    const sessionTokens = this.getCachedSessionTokens(
-      this.currentSessionId(),
-      !options?.cachedOnly,
-    );
+    const isUnboundAttachedTask = Boolean(this.attachedTask && !this.attachedTask.workerSessionId);
+    const currentSessionId = isUnboundAttachedTask ? undefined : this.currentSessionId();
+    const cachedUsage: { readonly contextTokens: number; readonly contextWindow?: number } =
+      currentSessionId
+        ? this.getCachedSessionUsage(currentSessionId, !options?.cachedOnly)
+        : { contextTokens: 0 };
     const activeInfo = this.resolveActiveBindingInfo();
-    const modelMeta = activeInfo.model
-      ? this.app.agents.getModelMetadata(activeInfo.providerId, activeInfo.model)
+    const effectiveModel = activeInfo.effectiveModel ?? activeInfo.model;
+    const modelMeta = effectiveModel
+      ? this.app.agents.getModelMetadata(
+          activeInfo.providerId,
+          effectiveModel,
+          activeInfo.acpAgentId,
+        )
       : undefined;
     const git = this.workspaceSnapshot?.git;
     const gitBadge = git
@@ -1925,6 +1952,26 @@ export class OrcTuiController {
       !this.activeWorkSession && !this.attachedTask
         ? this.app.mainRunner.getLiveView(this.domain.id)
         : undefined;
+    const liveContextTokens = activeLive
+      ? activeLive.stream.contextTokens
+      : mainLive
+        ? mainLive.stream.contextTokens
+        : currentSessionId && this.fgLiveUsage?.sessionId === currentSessionId
+          ? this.fgLiveUsage.contextTokens
+          : undefined;
+    const liveContextWindow = activeLive
+      ? activeLive.stream.contextWindow
+      : mainLive
+        ? mainLive.stream.contextWindow
+        : currentSessionId && this.fgLiveUsage?.sessionId === currentSessionId
+          ? this.fgLiveUsage.contextWindow
+          : undefined;
+    const sessionTokens =
+      liveContextTokens !== undefined && liveContextTokens > 0
+        ? liveContextTokens
+        : cachedUsage.contextTokens;
+    const contextWindow =
+      liveContextWindow ?? cachedUsage.contextWindow ?? modelMeta?.contextWindow;
     const activeLiveMeta = this.activeWorkSession
       ? liveByWorkSessionId.get(this.activeWorkSession.id)
       : undefined;
@@ -1989,7 +2036,7 @@ export class OrcTuiController {
       displayCwd: this.workspaceSnapshot?.displayCwd ?? this.currentCwd(),
       ...(gitBadge ? { gitBadge } : {}),
       sessionTokens,
-      ...(modelMeta?.contextWindow ? { contextWindow: modelMeta.contextWindow } : {}),
+      ...(contextWindow && contextWindow > 0 ? { contextWindow } : {}),
       ...(this.activeWorkSession
         ? sessionTotalDurationMs !== undefined
           ? { sessionTotalDurationMs }
@@ -3139,6 +3186,9 @@ export class OrcTuiController {
     if (switchedSession && !options?.skipSavePrevious) {
       this.saveCurrentFeedSnapshot(this.activeFeedSessionId);
     }
+    if (switchedSession) {
+      this.fgLiveUsage = undefined;
+    }
     this.activeFeedSessionId = targetSessionId;
 
     const messages = this.app.chat.listMessages(targetSessionId);
@@ -3670,6 +3720,7 @@ export class OrcTuiController {
     }
     this.busyStartedAt = undefined;
     this.activeAbort = undefined;
+    this.fgLiveUsage = undefined;
     this.syncWorkingIndicators();
 
     if (outcome !== 'completed' && !this.closed && this.queuedInputs.length > 0) {
@@ -7583,7 +7634,9 @@ export class OrcTuiController {
           directFeedItem = this.feed.startAssistantMessage(
             `${ws.code} · ${this.resolveActiveAgentLabel()}`,
           );
-          directStreamHandler = this.attachStreamToFeedItem(directFeedItem);
+          directStreamHandler = this.attachStreamToFeedItem(directFeedItem, undefined, {
+            contextSessionId: ws.transcriptSessionId,
+          });
           this.tui.requestRender();
         },
         onDirectEvent: (_ws, ev) => {
@@ -10011,6 +10064,7 @@ export class OrcTuiController {
   private attachStreamToFeedItem(
     feedItem: AssistantFeedItem,
     subtaskKey?: string,
+    options?: { readonly contextSessionId?: string },
   ): (event: HarnessEvent) => void {
     return (event: HarnessEvent) => {
       switch (event.type) {
@@ -10109,21 +10163,61 @@ export class OrcTuiController {
           break;
         }
         case 'usage.updated': {
+          const inTok = event.usage.inputTokens ?? 0;
+          const cacheRead = event.usage.cacheReadTokens ?? 0;
+          const cacheWrite = event.usage.cacheWriteTokens ?? 0;
+          const outTok = event.usage.outputTokens ?? 0;
+          const sumTok = inTok + cacheRead + cacheWrite + outTok;
           const tot =
-            event.usage.totalTokens ??
-            ((event.usage.inputTokens ?? 0) + (event.usage.outputTokens ?? 0));
+            event.usage.totalTokens && event.usage.totalTokens > 0
+              ? event.usage.totalTokens
+              : sumTok > 0
+                ? sumTok
+                : event.usage.contextTokens && event.usage.contextTokens > 0
+                  ? event.usage.contextTokens
+                  : 0;
           if (tot > 0) feedItem.tokens = tot;
+          if (options?.contextSessionId) {
+            const ctxSessionId = options.contextSessionId;
+            if (this.fgLiveUsage?.sessionId !== ctxSessionId) {
+              this.fgLiveUsage = { sessionId: ctxSessionId };
+            }
+            const ctxTok =
+              event.usage.contextTokens ??
+              (event.usage.totalTokens && event.usage.totalTokens > 0
+                ? event.usage.totalTokens
+                : sumTok > 0
+                  ? sumTok
+                  : undefined);
+            if (
+              ctxTok !== undefined &&
+              (ctxTok > 0 ||
+                (event.usage.contextTokens === 0 && (this.fgLiveUsage.contextTokens ?? 0) <= 0))
+            ) {
+              this.fgLiveUsage.contextTokens = ctxTok;
+            }
+            if (event.usage.contextWindow && event.usage.contextWindow > 0) {
+              this.fgLiveUsage.contextWindow = event.usage.contextWindow;
+            }
+            this.composer.setStatus(this.buildComposerStatus(undefined, { cachedOnly: true }));
+          }
           break;
         }
         case 'run.completed':
           feedItem.livenessNote = undefined;
           feedItem.suspectedStuck = undefined;
+          if (options?.contextSessionId && this.fgLiveUsage?.sessionId === options.contextSessionId) {
+            this.fgLiveUsage = undefined;
+          }
           break;
         case 'run.failed':
           feedItem.livenessNote = undefined;
           feedItem.suspectedStuck = undefined;
           feedItem.status = 'error';
           feedItem.errorMessage = event.error.message;
+          if (options?.contextSessionId && this.fgLiveUsage?.sessionId === options.contextSessionId) {
+            this.fgLiveUsage = undefined;
+          }
           break;
         default:
           break;
@@ -11955,8 +12049,18 @@ export class OrcTuiController {
           taskRefs,
         );
         feedItem = this.feed.startAssistantMessage(this.resolveActiveAgentLabel());
+        if (!this.attachedTask.workerSessionId) {
+          const latestTask = this.app.store.getSessionTaskById(this.attachedTask.id);
+          if (latestTask) this.attachedTask = latestTask;
+        }
         const taskKey = this.attachedTask.key ?? this.attachedTask.id;
-        const onEvent = this.attachStreamToFeedItem(feedItem, taskKey);
+        const onEvent = this.attachStreamToFeedItem(
+          feedItem,
+          taskKey,
+          this.attachedTask.workerSessionId
+            ? { contextSessionId: this.attachedTask.workerSessionId }
+            : undefined,
+        );
         const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
         const result = await this.app.sessionTasks.chatWithTaskWorker(
@@ -11971,6 +12075,10 @@ export class OrcTuiController {
             onAskPermission,
           },
         );
+        if (this.attachedTask?.id === result.task.id) {
+          this.attachedTask = result.task;
+        }
+        this.cachedSessionUsageForId = '';
         if (!feedItem.text && result.reply.content) feedItem.text = result.reply.content;
         if (!feedItem.thinking && result.reply.thinking) feedItem.thinking = result.reply.thinking;
         feedItem.durationMs = Date.now() - startedAt;
@@ -11996,6 +12104,11 @@ export class OrcTuiController {
           );
         }
       } finally {
+        if (this.attachedTask && !this.attachedTask.workerSessionId) {
+          const refreshed = this.app.store.getSessionTaskById(this.attachedTask.id);
+          if (refreshed) this.attachedTask = refreshed;
+        }
+        this.cachedSessionUsageForId = '';
         this.setBusy(false, '', busyOutcome);
       }
       return;
@@ -14449,7 +14562,9 @@ export class OrcTuiController {
               ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
-              onEvent: this.attachStreamToFeedItem(feedItem),
+              onEvent: this.attachStreamToFeedItem(feedItem, undefined, {
+                contextSessionId: this.activeWorkSession.transcriptSessionId,
+              }),
               onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
             });
             this.activeWorkSession = res.session;
@@ -14497,7 +14612,9 @@ export class OrcTuiController {
               ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
               reasoningEffort: this.reasoningEffort,
               signal: ac.signal,
-              onEvent: this.attachStreamToFeedItem(feedItem),
+              onEvent: this.attachStreamToFeedItem(feedItem, undefined, {
+                contextSessionId: this.activeWorkSession.transcriptSessionId,
+              }),
               onAskPermission: this.createPermissionPrompt(this.currentApprovalSourceMeta()),
             });
             this.activeWorkSession = res.session;
