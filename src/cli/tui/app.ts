@@ -202,6 +202,7 @@ import {
   parseOrcCommandArgs,
   wrapOrcPromptForTurn,
 } from '../../domain/orc-command.js';
+import { formatSettingUsage, resolveSettingCommand } from '../../domain/setting-command.js';
 import { formatOrcConfigSummary } from '../../plugins/orc-control-plugin.js';
 import { normalizePluginToolName } from '../../plugins/registry.js';
 import type {
@@ -519,6 +520,34 @@ export function classifyBusySubmission(
     case 'research':
     case 'quick':
       return { kind: 'immediate', affectsNextTurn: false };
+
+    case 'setting':
+    case 'settings': {
+      const resolved = resolveSettingCommand(rest);
+      if (resolved.kind === 'hub') {
+        return {
+          kind: 'blocked',
+          command: '$setting',
+          reason:
+            'Interactive Settings Hub is unavailable while busy; pass a subcommand (e.g. $setting show, $setting output minimal, $setting lang zh).',
+        };
+      }
+      if (
+        resolved.kind === 'help' ||
+        resolved.kind === 'snapshot' ||
+        resolved.kind === 'unknown' ||
+        resolved.kind === 'invalid'
+      ) {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      const inner = classifyBusySubmission(
+        '$' + resolved.targetCommand + (resolved.targetRest ? ' ' + resolved.targetRest : ''),
+        ctx,
+      );
+      return inner.kind === 'blocked'
+        ? { ...inner, command: '$setting ' + resolved.subcommand }
+        : inner;
+    }
 
     case 'main':
       return { kind: 'immediate', affectsNextTurn: Boolean(rest && rest.toLowerCase() !== 'show') };
@@ -5070,6 +5099,47 @@ export class OrcTuiController {
           level: 'warn',
           message: '用法：$board [sessions | tasks | archive]',
         });
+        return;
+      }
+
+      if (cmdName === 'setting' || cmdName === 'settings') {
+        const resolved = resolveSettingCommand(rest);
+        const opensModal =
+          resolved.kind === 'hub' ||
+          (resolved.kind === 'delegate' &&
+            (resolved.targetCommand === 'role' ||
+              resolved.targetCommand === 'preset' ||
+              resolved.targetCommand === 'provider') &&
+            !resolved.targetRest);
+        if (opensModal) {
+          if (this.busy) {
+            overlay?.setFeedback({
+              level: 'warn',
+              message: '主会话正忙，请直接传子命令参数（如 $setting show / $setting output minimal）',
+            });
+            return;
+          }
+          this.closeOverlay();
+          await this.handleSlashCommand(trimmed);
+          return;
+        }
+        const beforeCount = this.feed.getItems().length;
+        await this.handleSlashCommand(trimmed);
+        const added = this.feed.getItems().slice(beforeCount);
+        const lastNotice = [...added].reverse().find((it) => it.kind === 'notice');
+        if (this.activeInboxOverlay === overlay) {
+          const tone =
+            lastNotice && lastNotice.kind === 'notice' && lastNotice.tone !== 'divider'
+              ? lastNotice.tone
+              : 'ok';
+          overlay?.setFeedback({
+            level: tone,
+            message:
+              lastNotice && lastNotice.kind === 'notice'
+                ? lastNotice.title
+                : `已执行 ${trimmed}`,
+          });
+        }
         return;
       }
 
@@ -11146,6 +11216,375 @@ export class OrcTuiController {
     });
   }
 
+  private async handleSettingSlashCommand(rest: string): Promise<void> {
+    const resolved = resolveSettingCommand(rest);
+    if (resolved.kind === 'hub') {
+      this.openSettingsHubPicker();
+      return;
+    }
+    if (resolved.kind === 'help') {
+      this.feed.addNotice('info', 'Settings ($setting)', formatSettingUsage());
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+    if (resolved.kind === 'snapshot') {
+      const summary = await formatOrcConfigSummary(this.app, this.currentCwd(), resolved.section);
+      this.feed.addNotice(
+        'info',
+        resolved.section === 'all' ? 'orc Configuration Snapshot' : `orc Config · ${resolved.section}`,
+        summary,
+      );
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+    if (resolved.kind === 'unknown' || resolved.kind === 'invalid') {
+      this.feed.addNotice('warn', resolved.message);
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+    await this.handleSlashCommand(
+      `$${resolved.targetCommand}${resolved.targetRest ? ` ${resolved.targetRest}` : ''}`,
+    );
+  }
+
+  private openSettingsHubPicker(): void {
+    const prefs = this.app.getUiPreferences();
+    const localeInfo = this.app.getLocaleInfo(this.options.language);
+    const wtEnabled = this.app.worktrees.isAutoWorktreeEnabled();
+    const presetCount = this.app.agents.listAgentPresets().length;
+    const activeProvider = this.app.agents.getActiveProvider()?.id;
+    const providerCount = this.app.agents.listProviders().length;
+    const decisionCfg = this.app.decisions.getEffectiveStatus(this.domain.slug).config;
+    const kbCount = this.app.knowledge.getRegistryConfig().sources.length;
+    const reviewPrefs = this.app.review.getPreferences();
+    const wrapCfg = this.app.postCompletion.getConfig();
+
+    type SettingsHubAction =
+      | 'output'
+      | 'lang'
+      | 'permission'
+      | 'context'
+      | 'worktree'
+      | 'role'
+      | 'preset'
+      | 'provider'
+      | 'main'
+      | 'decision'
+      | 'kb'
+      | 'review'
+      | 'wrap'
+      | 'show';
+
+    const items: PickerItem<SettingsHubAction>[] = [
+      {
+        id: 'setting:output',
+        group: 'PREFERENCES',
+        label: 'output',
+        description: `Current: ${this.outputMode} · Toggle standard / minimal`,
+        value: 'output',
+      },
+      {
+        id: 'setting:lang',
+        group: 'PREFERENCES',
+        label: 'lang',
+        description: `Current: ${localeInfo.locale} (${localeInfo.preference})`,
+        value: 'lang',
+      },
+      {
+        id: 'setting:permission',
+        group: 'PREFERENCES',
+        label: 'permission',
+        description: `Current: ${this.permissionMode} · DangerGuard: ${prefs.dangerGuard ? 'on' : 'off'}`,
+        value: 'permission',
+      },
+      {
+        id: 'setting:context',
+        group: 'PREFERENCES',
+        label: 'context',
+        description: `Auto-inject: ${this.injectWorkspaceContext ? 'ON' : 'OFF'}`,
+        value: 'context',
+      },
+      {
+        id: 'setting:worktree',
+        group: 'PREFERENCES',
+        label: 'worktree',
+        description: `Default auto-worktree: ${wtEnabled ? 'on' : 'off'}`,
+        value: 'worktree',
+      },
+      {
+        id: 'setting:role',
+        group: 'AGENTS & ROLES',
+        label: 'role',
+        description: 'Configure 8 specialist roles & Council seats',
+        value: 'role',
+      },
+      {
+        id: 'setting:preset',
+        group: 'AGENTS & ROLES',
+        label: 'preset',
+        description: `${presetCount} saved · Shift+Tab cycle`,
+        value: 'preset',
+      },
+      {
+        id: 'setting:provider',
+        group: 'AGENTS & ROLES',
+        label: 'provider',
+        description: `Active: ${activeProvider ?? 'none'} · ${providerCount} configured`,
+        value: 'provider',
+      },
+      {
+        id: 'setting:main',
+        group: 'MAIN & ENGINE',
+        label: 'main',
+        description: `think=${prefs.mainReasoningEffort} · style=${prefs.defaultSessionStyle}`,
+        value: 'main',
+      },
+      {
+        id: 'setting:decision',
+        group: 'MAIN & ENGINE',
+        label: 'decision',
+        description: `${decisionCfg.enabled ? 'on' : 'off'} · mode=${decisionCfg.mode}`,
+        value: 'decision',
+      },
+      {
+        id: 'setting:kb',
+        group: 'WORKFLOWS & KB',
+        label: 'kb',
+        description: `${kbCount} source(s) configured`,
+        value: 'kb',
+      },
+      {
+        id: 'setting:review',
+        group: 'WORKFLOWS & KB',
+        label: 'review',
+        description: `engine=${reviewPrefs.defaultEngine ?? 'auto'} · save=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
+        value: 'review',
+      },
+      {
+        id: 'setting:wrap',
+        group: 'WORKFLOWS & KB',
+        label: 'wrap',
+        description: `quick=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}`,
+        value: 'wrap',
+      },
+      {
+        id: 'setting:show',
+        group: 'INSPECT',
+        label: 'show',
+        description: 'Print full sanitized configuration snapshot',
+        value: 'show',
+      },
+    ];
+
+    const modal = new FuzzyPickerModal<SettingsHubAction>(
+      'Settings Hub ($setting)',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        switch (picked.value) {
+          case 'output':
+            void this.handleSlashCommand('$output');
+            return;
+
+          case 'lang': {
+            const langItems: PickerItem<string>[] = [
+              {
+                id: 'lang:auto',
+                group: 'LANGUAGE',
+                label: 'auto',
+                description: 'Follow system / environment locale',
+                ...(localeInfo.preference === 'auto' ? { badge: 'current' } : {}),
+                value: 'auto',
+              },
+              {
+                id: 'lang:zh-CN',
+                group: 'LANGUAGE',
+                label: 'zh-CN',
+                description: '简体中文',
+                ...(localeInfo.preference === 'zh-CN' ? { badge: 'current' } : {}),
+                value: 'zh-CN',
+              },
+              {
+                id: 'lang:en-US',
+                group: 'LANGUAGE',
+                label: 'en-US',
+                description: 'English (US)',
+                ...(localeInfo.preference === 'en-US' ? { badge: 'current' } : {}),
+                value: 'en-US',
+              },
+            ];
+            const subModal = new FuzzyPickerModal<string>(
+              'Language ($setting lang)',
+              langItems,
+              (choice) => {
+                this.closeOverlay();
+                void this.handleSlashCommand(`$lang ${choice.value}`);
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+              `Current: ${localeInfo.locale} (${localeInfo.preference})`,
+            );
+            this.openOverlay(subModal, '68%');
+            return;
+          }
+
+          case 'permission': {
+            const permItems: PickerItem<string>[] = [
+              {
+                id: 'perm:readonly',
+                group: 'MODE',
+                label: 'readonly',
+                description: 'Read-only workspace tools',
+                ...(this.permissionMode === 'readonly' ? { badge: 'current' } : {}),
+                value: 'readonly',
+              },
+              {
+                id: 'perm:ask',
+                group: 'MODE',
+                label: 'ask',
+                description: 'Prompt before mutating actions',
+                ...(this.permissionMode === 'ask' ? { badge: 'current' } : {}),
+                value: 'ask',
+              },
+              {
+                id: 'perm:auto',
+                group: 'MODE',
+                label: 'auto',
+                description: 'Auto-approve standard tool calls',
+                ...(this.permissionMode === 'auto' ? { badge: 'current' } : {}),
+                value: 'auto',
+              },
+              {
+                id: 'perm:guard-on',
+                group: 'DANGER GUARD',
+                label: 'guard on',
+                description: 'Require confirmation for high-risk commands',
+                ...(prefs.dangerGuard ? { badge: 'current' } : {}),
+                value: 'guard on',
+              },
+              {
+                id: 'perm:guard-off',
+                group: 'DANGER GUARD',
+                label: 'guard off',
+                description: 'Disable extra high-risk command guard',
+                ...(!prefs.dangerGuard ? { badge: 'current' } : {}),
+                value: 'guard off',
+              },
+            ];
+            const subModal = new FuzzyPickerModal<string>(
+              'Permission & DangerGuard ($setting permission)',
+              permItems,
+              (choice) => {
+                this.closeOverlay();
+                void this.handleSlashCommand(`$permission ${choice.value}`);
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+              `Current: ${this.permissionMode} · DangerGuard: ${prefs.dangerGuard ? 'on' : 'off'}`,
+            );
+            this.openOverlay(subModal, '72%');
+            return;
+          }
+
+          case 'context': {
+            const ctxItems: PickerItem<string>[] = [
+              {
+                id: 'ctx:list',
+                group: 'WORKSPACE CONTEXT',
+                label: 'list',
+                description: 'Inspect discovered context files & skills',
+                value: 'list',
+              },
+              {
+                id: 'ctx:on',
+                group: 'WORKSPACE CONTEXT',
+                label: 'on',
+                description: 'Enable workspace context auto-injection',
+                ...(this.injectWorkspaceContext ? { badge: 'current' } : {}),
+                value: 'on',
+              },
+              {
+                id: 'ctx:off',
+                group: 'WORKSPACE CONTEXT',
+                label: 'off',
+                description: 'Disable workspace context auto-injection',
+                ...(!this.injectWorkspaceContext ? { badge: 'current' } : {}),
+                value: 'off',
+              },
+            ];
+            const subModal = new FuzzyPickerModal<string>(
+              'Workspace Context ($setting context)',
+              ctxItems,
+              (choice) => {
+                this.closeOverlay();
+                void this.handleSlashCommand(`$context ${choice.value}`);
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+              `Auto-inject: ${this.injectWorkspaceContext ? 'ON' : 'OFF'}`,
+            );
+            this.openOverlay(subModal, '68%');
+            return;
+          }
+
+          case 'worktree':
+            void this.handleSlashCommand(wtEnabled ? '$worktree off' : '$worktree on');
+            return;
+
+          case 'role':
+            this.openRoleStudioPicker();
+            return;
+
+          case 'preset':
+            this.openPresetPicker();
+            return;
+
+          case 'provider':
+            void this.openProviderHub();
+            return;
+
+          case 'main':
+            void this.handleSlashCommand('$main show');
+            this.composer.editor.setText('$setting main ');
+            this.tui.requestRender();
+            return;
+
+          case 'decision':
+            void this.handleSlashCommand('$decision show');
+            this.composer.editor.setText('$setting decision ');
+            this.tui.requestRender();
+            return;
+
+          case 'kb':
+            void this.handleSlashCommand('$kb list');
+            this.composer.editor.setText('$setting kb ');
+            this.tui.requestRender();
+            return;
+
+          case 'review':
+            void this.handleSlashCommand('$review prefs show');
+            this.composer.editor.setText('$setting review ');
+            this.tui.requestRender();
+            return;
+
+          case 'wrap':
+            void this.handleSlashCommand('$wrap config');
+            this.composer.editor.setText('$setting wrap ');
+            this.tui.requestRender();
+            return;
+
+          case 'show':
+            void this.handleSettingSlashCommand('show');
+            return;
+        }
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      'Enter select · / filter · Esc close · $setting <subcmd>',
+    );
+    this.openOverlay(modal, '84%');
+  }
+
   private async handleReviewSlashCommand(rest: string): Promise<void> {
     const parsed = parseReviewCommandArgs(rest);
 
@@ -11678,6 +12117,11 @@ export class OrcTuiController {
           this.refreshUi();
           return;
 
+        case 'setting':
+        case 'settings':
+          await this.handleSettingSlashCommand(rest);
+          return;
+
         case 'main': {
           const prefs = this.app.getUiPreferences();
           if (!rest || rest.toLowerCase() === 'show') {
@@ -11915,6 +12359,7 @@ export class OrcTuiController {
               `  ${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${localizeSessionShorthandDescription(c)}`,
             );
           }
+          bodyLines.push('', t('cmd.help.settingCompatNote'));
           this.feed.addNotice('info', t('tui.app.helpTitle'), bodyLines.join('\n'));
           this.refreshUi();
           return;

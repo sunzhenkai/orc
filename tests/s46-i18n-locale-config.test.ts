@@ -294,10 +294,19 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
           taskKeys: [],
           providerIds: ['openai'],
         });
-        const langSuggestions = await ac.getSuggestions(['$lang'], 0, 5, {
+        const settingSuggestions = await ac.getSuggestions(['$setting'], 0, 8, {
           signal: new AbortController().signal,
         });
-        expect(langSuggestions?.items[0]?.description).toContain('切换界面语言');
+        expect(
+          settingSuggestions?.items.find((i) => i.value === 'setting')?.description,
+        ).toContain('语言');
+
+        const settingLangSuggestions = await ac.getSuggestions(['$setting lang '], 0, 14, {
+          signal: new AbortController().signal,
+        });
+        expect(
+          settingLangSuggestions?.items.find((i) => i.value === 'lang zh-CN')?.description,
+        ).toContain('简体中文');
 
         // Toggle back to English
         await ctrl.handleSubmit('$lang toggle');

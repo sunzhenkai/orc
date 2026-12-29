@@ -516,7 +516,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       expect(noFullOverlay.getFeedback()?.level).toBe('info');
       expect(noFullOverlay.getFeedback()?.message).toContain(t('tui.inbox.noDistinctFullReply'));
 
-      // 6. Inbox `$` autocomplete surfaces view-switch commands alongside quick actions and preserves global `$context`
+      // 6. Inbox `$` autocomplete surfaces view-switch commands alongside quick actions and converged `$setting`
       const ac = new OrcAutocompleteProvider({
         cwd: process.cwd(),
         scope: 'inbox',
@@ -542,7 +542,8 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       expect(values).toContain('full');
       expect(values).toContain('summary');
       expect(values).toContain('ctx');
-      expect(values).toContain('context');
+      expect(values).toContain('setting');
+      expect(values).not.toContain('context');
       // Quick actions stay pinned above view commands
       expect(values.indexOf('ack')).toBeLessThan(values.indexOf('view'));
     } finally {

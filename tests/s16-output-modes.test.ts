@@ -409,7 +409,17 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
     const cmdSug = await provider.getSuggestions(['$out'], 0, 4, {
       signal: new AbortController().signal,
     });
-    expect(cmdSug?.items.some((i) => i.value === 'output')).toBe(true);
+    expect(cmdSug?.items.some((i) => i.value === 'output') ?? false).toBe(false);
+
+    const settingOutSug = await provider.getSuggestions(['$setting out'], 0, 12, {
+      signal: new AbortController().signal,
+    });
+    expect(settingOutSug?.items.some((i) => i.value === 'output ')).toBe(true);
+
+    const settingArgSug = await provider.getSuggestions(['$setting output '], 0, 16, {
+      signal: new AbortController().signal,
+    });
+    expect(settingArgSug?.items.map((i) => i.value)).toEqual(['output standard', 'output minimal']);
 
     const argSug = await provider.getSuggestions(['$output '], 0, 8, {
       signal: new AbortController().signal,

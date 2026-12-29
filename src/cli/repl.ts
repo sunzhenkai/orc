@@ -83,6 +83,7 @@ import {
 } from '../domain/review.js';
 import { parseRoleInvocation } from '../domain/role-mentions.js';
 import { parseRoleAssignReference } from '../domain/roles.js';
+import { formatSettingUsage, resolveSettingCommand } from '../domain/setting-command.js';
 import {
   assessDangerousAction,
   extractSuggestedSessionTitle,
@@ -799,7 +800,6 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     process.stdout.write(
       [
         fmt.bold(t('repl.help.secDomain')),
-        '  $main [show|think <lvl|inherit>|style <sage|orchestrator>|agent <spec|inherit>]  Return to or configure Main',
         '  $orc <prompt> | init [--no-gitignore] | config                                   Chat directly in Main, init workspace, or inspect config',
         '  $switch [sage|orchestrator]                                                      Switch default WorkSession style',
         '  $domain [list|use <slug>|new <slug> <name>]                                      Manage & switch domains',
@@ -825,27 +825,23 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $assign <key> <spec> | $run [c] | $attach <key> | $back | $done [summary] | $retry <key> [spec] | $logs [key]',
         '',
         fmt.bold(t('repl.help.secAgent')),
-        '  $preset [list|use <id>|save <id>|add <id> <spec> [--effort <lvl>]|remove <id>|move <id> <pos>|next]',
         '  $agent [list|discover|probe [kind]|<preset|kind:id[@model]>]  Switch/inspect harnesses (aliases: $agents, $discover, $probe)',
         '  $model [list|<modelId>]                       Inspect or switch active model',
-        '  $provider [list|use <id>|catalog [q]|senv [alias]|refresh|enable|disable|remove <id>]  Manage providers',
-        '  $role [list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]',
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  $review [uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]',
         '  @explorer / @oracle / @reviewer / @designer / @fixer <q>  Invoke a bound specialist role directly',
         '  $think [off|minimal|low|medium|high|xhigh|max] Set or cycle reasoning effort',
-        '  $permission [readonly|ask|auto|guard [on|off]] Switch tool permission mode or danger guard (default: on)',
-        t('repl.help.outputLine'),
-        t('repl.help.langLine'),
         '',
         fmt.bold('Workspace & System:'),
+        '  $setting [show|main|role|preset|provider|decision|kb|permission|output|lang|context|worktree|review|wrap]  Settings overview & configuration (alias: $settings)',
         '  $orc <prompt> | init [--no-gitignore] | config  Chat directly in Main, init workspace (.tmp/.worktrees), or inspect config',
         '  $worktree [status|list|create|clean|prune|on|off]  Manage WorkSession Git worktrees & default isolation',
-        '  $context [list|on|off]                        Inspect workspace context/skills or toggle auto-injection',
         '  $prompt [template] [args] | $tpl:<name>       List or expand custom prompt templates (.orc/prompts/)',
         '  $doctor [evolve [--offline] [--out <file>] [focus] | history | show [1|id]]  Diagnostics & context-based self-evolution',
         '  $issue [<desc> | list | show [1|id] | errors | path]  Record problem snapshot to ~/.orc/logs/ (alias: $bug)',
         '  $help | $exit                                 Help / Quit (Ctrl+C cancels active turn; double Ctrl+C exits)',
+        '',
+        fmt.dim(t('cmd.help.settingCompatNote')),
         '',
       ].join('\n'),
     );
@@ -1060,7 +1056,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       try {
         const dollar = parseDollarCommand(trimmed);
         if (dollar) {
-          const { name: cmdName, rest } = dollar;
+          let { name: cmdName, rest } = dollar;
 
           const tuiHint = getTuiOnlyCommandHint(cmdName);
           if (tuiHint) {
@@ -1293,6 +1289,51 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               }
               continue;
             }
+          }
+
+          if (cmdName === 'setting' || cmdName === 'settings') {
+            const resolved = resolveSettingCommand(rest);
+            if (resolved.kind === 'hub') {
+              const curPrefs = app.getUiPreferences();
+              const localeInfo = app.getLocaleInfo(options.language);
+              const wtEnabled = app.worktrees.isAutoWorktreeEnabled();
+              const decisionStatus = app.decisions.getEffectiveStatus(domain.slug);
+              const mainAgentLabel = curPrefs.mainBinding
+                ? formatBinding(curPrefs.mainBinding)
+                : 'inherit';
+              process.stdout.write(
+                `${[
+                  fmt.bold('Settings Overview ($setting)'),
+                  `  output:     ${outputMode}`,
+                  `  lang:       ${localeInfo.locale} (${localeInfo.preference})`,
+                  `  permission: ${permissionMode} (dangerGuard=${curPrefs.dangerGuard ? 'on' : 'off'})`,
+                  `  context:    ${injectWorkspaceContext ? 'on' : 'off'}`,
+                  `  main:       think=${curPrefs.mainReasoningEffort}, style=${curPrefs.defaultSessionStyle}, agent=${mainAgentLabel}`,
+                  `  worktree:   ${wtEnabled ? 'on' : 'off'}`,
+                  `  decision:   ${decisionStatus.config.enabled ? 'on' : 'off'} (mode=${decisionStatus.config.mode})`,
+                  '',
+                  formatSettingUsage(),
+                ].join('\n')}\n\n`,
+              );
+              continue;
+            }
+            if (resolved.kind === 'help') {
+              process.stdout.write(
+                `${fmt.bold('Settings ($setting)')}\n${formatSettingUsage()}\n\n`,
+              );
+              continue;
+            }
+            if (resolved.kind === 'snapshot') {
+              const summary = await formatOrcConfigSummary(app, currentCwd(), resolved.section);
+              process.stdout.write(`${summary}\n\n`);
+              continue;
+            }
+            if (resolved.kind === 'unknown' || resolved.kind === 'invalid') {
+              process.stdout.write(`${fmt.yellow(resolved.message)}\n\n`);
+              continue;
+            }
+            cmdName = resolved.targetCommand;
+            rest = resolved.targetRest;
           }
 
           switch (cmdName) {

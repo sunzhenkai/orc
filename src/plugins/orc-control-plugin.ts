@@ -291,7 +291,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
       }
       if (ctx.processControl) {
         lines.push(
-          '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$main think low`, `$main style sage`, `$board`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$output minimal`, `$lang zh`, `$session list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
+          '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$setting main think low`, `$setting main style sage`, `$setting output minimal`, `$setting lang zh`, `$setting show`, `$board`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$session list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
         );
       }
       return lines.join('\n');
@@ -1447,7 +1447,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
         tier: 'side_effect',
         name: 'orc_exec_command',
         description:
-          'Execute an orc built-in command directly in the current running orc process (updates live TUI state immediately). Examples: "$switch sage", "$switch orchestrator", "$board workers", "$domain use work", "$model gpt-4o", "$think high", "$output minimal", "$task list", "$doctor", "$orc config", "$orc init --gitignore".',
+          'Execute an orc built-in command directly in the current running orc process (updates live TUI state immediately). Examples: "$setting main think low", "$setting output minimal", "$setting lang zh", "$setting show", "$switch sage", "$board workers", "$domain use work", "$agent opencode", "$model gpt-4o", "$think high", "$session list", "$task list", "$doctor", "$orc init --gitignore".',
         parameters: {
           type: 'object',
           properties: {
