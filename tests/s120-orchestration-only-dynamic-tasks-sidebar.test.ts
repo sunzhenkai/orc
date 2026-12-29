@@ -345,6 +345,222 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
     expect(seenInputs[1]).toContain('task_run');
   });
 
+  it('routes simple Q&A and lightweight $research directly in WorkSession prompts while keeping write isolation for ship', async () => {
+    const dir = makeTempDir('orc-s126-prompts-');
+    const app = createOrcApp({
+      orcHome: dir,
+      bridge: new FakeBridge(async () => ({ text: '直接回答' })),
+      handoffDistillTimeoutMs: 50,
+    });
+    openApps.push(app);
+    seedProvider(app);
+
+    for (const preset of [undefined, 'research', 'ship', 'fix', 'epic'] as const) {
+      const res = await app.workSessionRunner.dispatchTurn({
+        ...(preset ? { preset } : {}),
+        title: `prompt-${preset ?? 'simple'}`,
+        goal: '测试 prompt',
+        input: preset === 'research' ? '$research 解释配置' : '解释一下这个概念',
+        cwd: dir,
+      }).promise;
+      const ws = app.workSessions.getWorkSession(res.session.id);
+      const bundle = app.plugins.resolve({
+        mode: 'work_session',
+        domainId: ws.domainId,
+        domainSlug: 'personal',
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        cwd: dir,
+        permissionMode: 'auto',
+      });
+      expect(bundle.systemPrompt).toContain('Orchestration-Only');
+      expect(bundle.systemPrompt).toContain('session_complete');
+      expect(bundle.systemPrompt).not.toContain('Decompose EVERY task');
+      expect(bundle.systemPrompt).not.toContain('Direct Completion Allowed');
+      if (preset === undefined || preset === 'research' || preset === 'ship') {
+        expect(bundle.systemPrompt).toContain('Direct Answer for Simple Q&A');
+        expect(bundle.systemPrompt).toContain('Direct Delivery for Simple Q&A');
+      } else {
+        expect(bundle.systemPrompt).not.toContain('Direct Answer for Simple Q&A');
+        expect(bundle.systemPrompt).not.toContain('Direct Delivery for Simple Q&A');
+        expect(bundle.systemPrompt).not.toContain(
+          'simple Q&A and lightweight read-only lookups are delivered directly without workers',
+        );
+      }
+      if (preset === 'research') {
+        expect(bundle.systemPrompt).toContain('lightweight/focused read-only questions');
+      }
+      if (preset === 'ship') {
+        expect(bundle.systemPrompt).toContain('$ship');
+        expect(bundle.systemPrompt).toContain('task_run');
+        expect(bundle.systemPrompt).toContain('pure question or lightweight read-only lookup');
+      }
+    }
+  });
+
+  it('guides read-only lookup directly without mandatory task_run when real non-whitelisted shell command hits orchestration denial', async () => {
+    const dir = makeTempDir('orc-s126-shell-recover-');
+    const shellCmd = 'which orc; readlink -f "$(which orc)"';
+    const permHandler = buildPermissionHandler({
+      mode: 'auto',
+      isOrchestrationOnly: () => true,
+    });
+    const realDec = await permHandler(
+      {
+        requestId: 'req_real',
+        toolName: 'run_command',
+        toolKind: 'execute',
+        input: { command: shellCmd },
+      },
+      new AbortController().signal,
+    );
+    expect(realDec.outcome).toBe('deny');
+    expect(realDec.reason).toBe('work_session_orchestration_only');
+
+    const seenInputs: string[] = [];
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      seenInputs.push(req.input);
+      if (seenInputs.length === 1) {
+        await req.onEvent?.({
+          type: 'permission.requested',
+          runId: 'r1',
+          timestamp: new Date().toISOString(),
+          request: { requestId: 'req_1', toolName: 'run_command', title: shellCmd },
+        });
+        await req.onEvent?.({
+          type: 'permission.resolved',
+          runId: 'r1',
+          timestamp: new Date().toISOString(),
+          requestId: 'req_1',
+          decision: { outcome: 'deny', reason: realDec.reason },
+        });
+        return { text: '' };
+      }
+      return { text: '已用只读方式直接回答。' };
+    });
+    const app = createOrcApp({ orcHome: dir, bridge, handoffDistillTimeoutMs: 50 });
+    openApps.push(app);
+    seedProvider(app);
+
+    const res = await app.workSessionRunner.dispatchTurn({
+      title: '只读提问',
+      goal: '查看配置',
+      input: shellCmd,
+      cwd: dir,
+    }).promise;
+    expect(res.outcome).toBe('completed');
+    expect(seenInputs).toHaveLength(2);
+    expect(seenInputs[1]).toContain('任务会话纯编排门禁拦截恢复');
+    expect(seenInputs[1]).toContain('未通过只读白名单校验');
+    expect(seenInputs[1]).toContain('read_file');
+    expect(seenInputs[1]).toContain('session_complete');
+    expect(seenInputs[1]).toContain('**不要**拆 Task 或调用 `task_run`');
+  });
+
+  it('fails safe to strong delegation prompt for mixed denials, empty toolName, and unlocked $research edit_file denial', async () => {
+    const strongMarker = '**不要**拆 Task 或调用 `task_run`';
+    const cases: Array<{
+      readonly name: string;
+      readonly preset?: 'research';
+      readonly denials: Array<{ toolName: string; title: string }>;
+    }> = [
+      {
+        name: 'mixed edit_file + run_command',
+        denials: [
+          { toolName: 'edit_file', title: 'src/a.ts' },
+          { toolName: 'run_command', title: 'pnpm build' },
+        ],
+      },
+      {
+        name: 'empty toolName',
+        denials: [{ toolName: '', title: 'unknown tool' }],
+      },
+      {
+        name: 'unlocked $research edit_file',
+        preset: 'research',
+        denials: [{ toolName: 'edit_file', title: 'src/b.ts' }],
+      },
+    ];
+
+    for (const c of cases) {
+      const dir = makeTempDir('orc-s126-failsafe-');
+      const seenInputs: string[] = [];
+      const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+        seenInputs.push(req.input);
+        if (seenInputs.length === 1) {
+          for (let i = 0; i < c.denials.length; i += 1) {
+            const d = c.denials[i]!;
+            const requestId = `req_${i}`;
+            await req.onEvent?.({
+              type: 'permission.requested',
+              runId: 'r1',
+              timestamp: new Date().toISOString(),
+              request: { requestId, toolName: d.toolName, title: d.title },
+            });
+            await req.onEvent?.({
+              type: 'permission.resolved',
+              runId: 'r1',
+              timestamp: new Date().toISOString(),
+              requestId,
+              decision: { outcome: 'deny', reason: 'work_session_orchestration_only' },
+            });
+          }
+          return { text: '' };
+        }
+        return { text: '已改为委派任务执行。' };
+      });
+      const app = createOrcApp({ orcHome: dir, bridge, handoffDistillTimeoutMs: 50 });
+      openApps.push(app);
+      seedProvider(app);
+
+      const res = await app.workSessionRunner.dispatchTurn({
+        ...(c.preset ? { preset: c.preset, policy: { phaseGate: 'none' } } : {}),
+        title: c.name,
+        goal: c.name,
+        input: c.name,
+        cwd: dir,
+      }).promise;
+      if (c.preset === 'research') {
+        const ws = app.workSessions.getWorkSession(res.session.id);
+        expect(ws.policy.phaseGate).toBe('none');
+      }
+      expect(res.outcome).toBe('completed');
+      expect(seenInputs).toHaveLength(2);
+      expect(seenInputs[1]).toContain('任务会话纯编排门禁拦截恢复');
+      expect(seenInputs[1]).toContain('task_run');
+      expect(seenInputs[1]).not.toContain(strongMarker);
+    }
+  });
+
+  it('delivers pure Q&A via session_complete directly with zero tasks and zero workers', async () => {
+    const dir = makeTempDir('orc-s126-direct-complete-');
+    let completeIsError: boolean | undefined;
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      const completeTool = (req.extraTools ?? []).find((t) => t.name === 'session_complete');
+      const completeRes = await completeTool!.execute(
+        { verificationSummary: '只读直答完成', reason: '纯提问直接交付' },
+        { runId: 'r_complete', sessionId: req.sessionId, signal: req.signal },
+      );
+      completeIsError = completeRes.isError;
+      return { text: '这是直接回答。' };
+    });
+    const app = createOrcApp({ orcHome: dir, bridge, handoffDistillTimeoutMs: 50 });
+    openApps.push(app);
+    seedProvider(app);
+
+    const res = await app.workSessionRunner.dispatchTurn({
+      title: '纯提问',
+      goal: '什么是 WorkSession',
+      input: '什么是 WorkSession？',
+      cwd: dir,
+    }).promise;
+    expect(completeIsError).toBe(false);
+    const ws = app.workSessions.getWorkSession(res.session.id);
+    expect(ws.status).toBe('done');
+    expect(app.store.listSessionTasks('work_session', ws.id)).toHaveLength(0);
+  });
+
   it('normalizes specialist role inputs and infers safe default roles without locking mutating tasks to readonly', () => {
     expect(normalizeSpecialistRoleId('@Fixer')).toBe('fixer');
     expect(normalizeSpecialistRoleId('role:designer')).toBe('designer');
