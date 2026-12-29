@@ -1,3 +1,4 @@
+import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from './internal-mcp.js';
 import { inferToolKind, type PermissionRequest } from 'harnix';
 import {
   extractShellCommandFromRequest,
@@ -106,7 +107,7 @@ function unwrapOrcControlInvocation(
       'server_name',
       'server',
     ]);
-    if (!serverName || serverName.toLowerCase() !== 'orc') {
+    if (!isInternalOrcMcpServerName(serverName)) {
       return undefined;
     }
     const innerToolName = firstNonEmptyStringField(inputObj, [
@@ -125,16 +126,13 @@ function unwrapOrcControlInvocation(
     };
   }
 
-  if (lower.startsWith('mcp__')) {
-    const rest = lower.slice(5);
-    const sep = rest.indexOf('__');
-    if (sep >= 0 && rest.slice(0, sep) !== 'orc') {
-      return undefined;
-    }
+  const toolName = extractInternalOrcMcpToolName(rawName);
+  if (!toolName && (lower.startsWith('mcp__') || /[:/]/.test(rawName))) {
+    return undefined;
   }
 
   return {
-    toolName: rawName,
+    toolName: toolName ?? rawName,
     ...(inputObj ? { args: inputObj } : {}),
   };
 }

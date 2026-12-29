@@ -1,3 +1,4 @@
+import { isInternalOrcMcpServerName, resolveInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
 import fs from 'node:fs/promises';
 import readline from 'node:readline';
 
@@ -109,6 +110,7 @@ export async function handleMcpJsonRpcMessage(
   ipcToken: string,
   scope?: IpcContextScope,
   signal?: AbortSignal,
+  serverName: string = resolveInternalOrcMcpServerName(scope),
 ): Promise<Record<string, unknown> | null> {
   const method = msg.method ?? '';
   const hasId = msg.id !== undefined;
@@ -128,7 +130,7 @@ export async function handleMcpJsonRpcMessage(
       result: {
         protocolVersion: clientVer,
         capabilities: { tools: {} },
-        serverInfo: { name: 'orc', version: '0.2.0' },
+        serverInfo: { name: serverName, version: '0.2.0' },
       },
     };
   }
@@ -213,6 +215,11 @@ export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Prom
   const { ipcUrl, ipcToken } = await resolveIpcCredentials(options);
   const scope = resolveIpcScopeFromEnv(options?.scope);
 
+  const configured = process.env['ORC_MCP_SERVER_NAME']?.trim().toLowerCase();
+  const serverName = configured && isInternalOrcMcpServerName(configured)
+    ? configured
+    : resolveInternalOrcMcpServerName(scope);
+
   const input = options?.input ?? process.stdin;
   const output = options?.output ?? process.stdout;
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
@@ -271,7 +278,7 @@ export async function runOrcMcpBridge(options?: Partial<McpBridgeOptions>): Prom
 
     const task = (async () => {
       try {
-        const response = await handleMcpJsonRpcMessage(parsed, ipcUrl, ipcToken, scope, ac.signal);
+        const response = await handleMcpJsonRpcMessage(parsed, ipcUrl, ipcToken, scope, ac.signal, serverName);
         if (response && !ac.signal.aborted) {
           writeJson(response);
         }

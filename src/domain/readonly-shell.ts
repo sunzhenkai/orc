@@ -152,13 +152,27 @@ const SAFE_SED_PRINT_EXPR_RE =
  */
 export function extractShellCommandFromRequest(
   request: Pick<PermissionRequest, 'input'>,
+  strict = false,
 ): string | undefined {
   const input = request.input;
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return undefined;
   }
   const rec = input as Record<string, unknown>;
-  for (const key of ['CommandLine', 'command', 'cmd', 'script'] as const) {
+  const fields = ['CommandLine', 'command', 'cmd', 'script'];
+  if (strict) {
+    if ('args' in rec || 'argv' in rec || 'arguments' in rec) return undefined;
+    let command: string | undefined;
+    for (const key of fields) {
+      if (!Object.hasOwn(rec, key)) continue;
+      const value = rec[key];
+      if (typeof value !== 'string' || !value.trim()) return undefined;
+      if (command !== undefined && command !== value) return undefined;
+      command = value;
+    }
+    return command;
+  }
+  for (const key of fields) {
     const val = rec[key];
     if (typeof val === 'string' && val.trim().length > 0) {
       return val.trim();
@@ -197,7 +211,7 @@ function hasShortFlagChar(token: string, flagChars: string): boolean {
  * any shell syntax capable of writes, substitution, variable smuggling, subshells,
  * background execution, or unclosed quotes. Only standalone `2>/dev/null` is tolerated.
  */
-function tokenizeSafeReadOnlySegments(raw: string): string[][] | null {
+function tokenizeSafeReadOnlySegments(raw: string, strict = false): string[][] | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_READONLY_COMMAND_LENGTH) return null;
   if (/[\r\n\0]/u.test(trimmed)) return null;
@@ -256,6 +270,10 @@ function tokenizeSafeReadOnlySegments(raw: string): string[][] | null {
       currentToken += ch;
       continue;
     }
+
+    // Globs and brace expansion can turn ordinary operands into options.
+    if (strict && /[\\*?\[\]#!~;&]/u.test(ch)) return null;
+    if (strict && ch === '|' && trimmed[i + 1] === '|') return null;
 
     // Outside quotes
     if (ch === "'") {
@@ -623,4 +641,56 @@ export function isSafeReadOnlyShellCommand(rawCommand: string): boolean {
   const segments = tokenizeSafeReadOnlySegments(rawCommand);
   if (!segments) return false;
   return segments.every((seg) => isSafeReadOnlySegment(seg));
+}
+
+const STRICT_OPTIONS = new Map<string, RegExp>([
+  ['rg', /^-(?:[niwslLHFUouSv]+|[ABCm]\d*|[get]|-(?:files|hidden|no-ignore|line-number|glob|type|fixed-strings|smart-case|no-heading|no-config|count|json))$/u],
+  ['grep', /^-(?:[rinREFlLHwsvocIh]+|[ABCm]\d*|e|-(?:recursive|line-number|fixed-strings|ignore-case|include|exclude|exclude-dir))$/u],
+  ['ls', /^-(?:[alhAdRtrSFip1]+|-all|-almost-all|-human-readable)$/u],
+  ['pwd', /^-[LP]$/u],
+  ['cat', /^-[nbsvET]+$/u],
+  ['head', /^-(?:[nc]?\d+|[nc]|-lines|-bytes)$/u],
+  ['tail', /^-(?:[nc]?\d+|[nc]|-lines|-bytes)$/u],
+  ['wc', /^-[clmwL]+$/u],
+  ['stat', /^-[Lftc]$/u],
+  ['file', /^-[biL]+$/u],
+  ['realpath', /^-[ems]+$/u],
+  ['dirname', /^-z$/u],
+  ['basename', /^-[asz]$/u],
+  ['which', /^-a$/u],
+]);
+
+function isStrictGitQuery(args: string[]): boolean {
+  while (args[0] === '-C' || args[0] === '--no-pager') {
+    if (args.shift() === '-C' && !args.shift()?.trim()) return false;
+  }
+  const sub = args.shift();
+  if (sub === 'remote') return args.length === 1 && args[0] === '-v';
+  if (sub === 'worktree') return args.shift() === 'list' && args.every(a => a === '--porcelain' || a === '-v');
+  if (sub === 'branch' || sub === 'tag') {
+    const list = args[0] === '-l' || args[0] === '--list';
+    if (sub === 'tag' && !list) return false;
+    const query = ['--contains', '--merged', '--no-merged', '--points-at'].includes(args[0] ?? '');
+    return args.every((a, i) => a.startsWith('-')
+      ? a === '-l' || a === '--list' || (sub === 'branch' &&
+        (/^-[arv]+$/u.test(a) || ['--all', '--remotes', '--show-current', '--verbose'].includes(a) || (query && i === 0)))
+      : list || (query && i === 1));
+  }
+  if (!sub || ![
+    'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'ls-tree',
+    'blame', 'shortlog', 'describe',
+  ].includes(sub)) return false;
+  return args.every(a => !a.startsWith('-') ||
+    /^-(?:[0-9]+|n\d*|[sbprzv]|U\d+|-(?:|short|branch|porcelain(?:=v[12])?|oneline|graph|decorate|all|stat|numstat|name-only|name-status|cached|staged|summary|no-color|no-patch|no-ext-diff|show-toplevel|git-dir|abbrev-ref|verify|tags|always|long|full-tree|max-count=\d+))$/u.test(a));
+}
+
+export function isStrictReadOnlyShellCommand(command: string): boolean {
+  if (/[<>\r\n\x60]|\$\(/u.test(command)) return false;
+  const segments = tokenizeSafeReadOnlySegments(command, true);
+  return !!segments && segments.every(([cmd, ...args]) => {
+    if (cmd === 'git') return isStrictGitQuery(args);
+    if (cmd === 'sed') return args[0] === '-n' && isSafeReadOnlySedSegment(args);
+    const options = STRICT_OPTIONS.get(cmd ?? '');
+    return !!options && args.every(a => !a.startsWith('-') || a === '-' || a === '--' || options.test(a));
+  });
 }

@@ -1,3 +1,4 @@
+import { extractInternalOrcMcpToolName } from '../domain/internal-mcp.js';
 import type {
   AgentMode,
   AgentPlugin,
@@ -19,22 +20,7 @@ export interface ResolvedPluginBundle {
  * across native, pi, and ACP harnesses.
  */
 export function normalizePluginToolName(rawName: string): string {
-  let name = rawName.trim();
-  if (!name) return '';
-  if (name.startsWith('mcp__')) {
-    const rest = name.slice(5);
-    const sep = rest.indexOf('__');
-    if (sep >= 0) {
-      name = rest.slice(sep + 2);
-    }
-  } else if (name.startsWith('orc__')) {
-    name = name.slice(5);
-  } else if (name.startsWith('orc:')) {
-    name = name.slice(4);
-  } else if (name.startsWith('orc/')) {
-    name = name.slice(4);
-  }
-  return name.trim().toLowerCase();
+  return (extractInternalOrcMcpToolName(rawName) ?? rawName).trim().toLowerCase();
 }
 
 export class AgentPluginRegistry {

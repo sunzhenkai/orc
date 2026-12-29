@@ -1,3 +1,4 @@
+import { formatToolCompletedOutput } from '../domain/tool-error-summary.js';
 import crypto from 'node:crypto';
 import type { HarnessEvent, HarnessLivenessInfo, HarnessPlanEntry, HarnessSlashCommand } from 'harnix';
 import {
@@ -677,7 +678,12 @@ export class WorkSessionRunner {
       if (tool) {
         tool.status = event.isError ? 'error' : 'ok';
         tool.durationMs = Date.now() - tool.startedAt;
-        if (event.content) tool.output = event.content.slice(-600);
+        if (event.content) {
+          tool.output = formatToolCompletedOutput(event.content, {
+            isError: event.isError,
+            toolName: tool.name,
+          });
+        }
       }
       const stillRunning = [...run.toolById.values()].filter((t) => t.status === 'running');
       const tail = stillRunning[stillRunning.length - 1];

@@ -1,3 +1,4 @@
+import { resolveInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -226,8 +227,10 @@ export class OrcIpcServer {
     if (!this.boundUrl || !this.configFilePath) {
       throw new Error('OrcIpcServer must be started before building MCP config.');
     }
+    const serverName = resolveInternalOrcMcpServerName(scope);
     const env: Array<{ readonly name: string; readonly value: string }> = [
       { name: 'ORC_IPC_CONFIG', value: this.configFilePath },
+      { name: 'ORC_MCP_SERVER_NAME', value: serverName },
     ];
     if (scope?.sessionId) env.push({ name: 'ORC_IPC_SESSION_ID', value: scope.sessionId });
     if (scope?.workSessionId) {
@@ -236,7 +239,7 @@ export class OrcIpcServer {
     if (scope?.sessionCode) env.push({ name: 'ORC_IPC_SESSION_CODE', value: scope.sessionCode });
     if (scope?.taskKey) env.push({ name: 'ORC_IPC_TASK_KEY', value: scope.taskKey });
     return {
-      name: 'orc',
+      name: serverName,
       command: process.execPath,
       args: [binPath, 'mcp-bridge'],
       env,

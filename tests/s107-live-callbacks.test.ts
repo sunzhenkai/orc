@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { HarnessEvent } from 'harnix';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import {
   parseBindingSpec,
@@ -186,6 +186,39 @@ describe('S-107 Wave 1B: live task_run and role delegation callback bus', () => 
       expect(tasksChangedCalls.length).toBeGreaterThanOrEqual(2);
       expect(timeline.indexOf('start:T1')).toBeGreaterThanOrEqual(0);
       expect(timeline.indexOf('finish:T1')).toBeGreaterThan(timeline.indexOf('start:T1'));
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([true, false])('emits one start and one terminal callback across recovery (success=%s)', async (success) => {
+    const dir = await makeTempDir('orc-s107-recovery-');
+    let turns = 0;
+    const bridge = new FakeBridge(async (req) => {
+      turns++;
+      await req.onEvent?.({
+        type: 'permission.resolved', requestId: 'p', runId: 'r', timestamp: new Date().toISOString(),
+        decision: { outcome: 'deny', reason: 'readonly' },
+      });
+      return { text: turns === 2 && success ? 'Done' : '' };
+    });
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const ws = app.workSessions.createWorkSession({ title: 'Recovery', goal: 'Read', cwd: dir });
+      app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T1', title: 'Inspect', objective: 'Read files', roleId: 'explorer',
+      });
+      const callbacks = {
+        onTaskStart: vi.fn(), onTaskEvent: vi.fn(), onTaskFinish: vi.fn(), onTaskError: vi.fn(),
+      };
+      const run = app.sessionTasks.runTask(ws.id, 'T1', { callbacks });
+      if (success) await run;
+      else await expect(run).rejects.toThrow(/permission denial/);
+      expect(callbacks.onTaskStart).toHaveBeenCalledTimes(1);
+      expect(callbacks.onTaskFinish).toHaveBeenCalledTimes(success ? 1 : 0);
+      expect(callbacks.onTaskError).toHaveBeenCalledTimes(success ? 0 : 1);
+      expect(callbacks.onTaskEvent.mock.calls.filter(([, e]) => e.type === 'permission.resolved')).toHaveLength(2);
     } finally {
       await app.close();
     }
