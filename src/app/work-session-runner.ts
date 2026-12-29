@@ -1,6 +1,6 @@
 import { formatToolCompletedOutput } from '../domain/tool-error-summary.js';
 import crypto from 'node:crypto';
-import type { HarnessEvent, HarnessLivenessInfo, HarnessPlanEntry, HarnessSlashCommand } from 'harnix';
+import { inferToolKind, type HarnessEvent, type HarnessLivenessInfo, type HarnessPlanEntry, type HarnessSlashCommand } from 'harnix';
 import {
   extractTouchedPathsFromRunEvents,
   extractTouchedPathsFromTools,
@@ -97,11 +97,25 @@ function buildPermissionDenialRecoveryPrompt(
     (d) => d.reason === 'work_session_orchestration_only',
   );
   if (orchestrationOnlyBlocked) {
+    const orchestrationDenied = denied.filter(
+      (d) => d.reason === 'work_session_orchestration_only',
+    );
+    const allExecute =
+      orchestrationDenied.length > 0 &&
+      orchestrationDenied.every((d) => inferToolKind(d.toolName ?? '') === 'execute');
+    if (allExecute) {
+      return [
+        '[自动续跑提示 · 任务会话纯编排门禁拦截恢复]',
+        `上一轮在任务会话中调用的 shell 命令未通过只读白名单校验，被纯编排门禁拦截，导致回合提前空回复结束：${deniedList}`,
+        '1) 若仅为纯提问、概念解释或轻量只读查证（例如使用了含 `$()`/反引号/重定向或不在白名单内的探测命令），**不要**拆 Task 或调用 `task_run`，请改用 `read_file`、内部只读 `orc_*`/`orch_*`/`kb_*` 工具，或不含 `$()`/反引号/重定向的简单只读命令（如 `rg`/`ls`/`cat`/`find`/`git status/log/diff/show`）在主进程完成并调用 `session_complete` 交付；',
+        '2) 若需修改工作区文件、跑构建/测试、执行写命令、运行需 shell 能力的非白名单命令或跨模块深度调研，请改用编排工具（`task_set_tree`/`task_insert`/`task_upsert`/`task_replan`）+ `task_run({ mode: "next_wave" })` 交给对应 Role Worker（如 `@fixer`/`@designer`/`@explorer`）执行。',
+      ].join('\n');
+    }
     return [
       '[自动续跑提示 · 任务会话纯编排门禁拦截恢复]',
       `上一轮在任务会话中直接调用了被拦截的工作区写操作或修改性命令，导致回合提前空回复结束：${deniedList}`,
       '任务会话（Layer 2）只负责编排与拆解，禁止直接修改工作区文件或执行写命令。',
-      '请立即改用编排工具：将需要执行的工作拆分为带有明确 `roleId`（`explorer` / `oracle` / `reviewer` / `designer` / `fixer`）的任务（`task_set_tree` / `task_insert` / `task_upsert` / `task_replan`），并通过 `task_run({ mode: "next_wave" })` 交给对应 Role Worker 执行，随后根据返回结果动态调整后续任务。',
+      '请立即改用编排工具：将需要执行的工作拆分为带有明确 `roleId`（`explorer` / `oracle` / `reviewer` / `designer` / `fixer`）的任务（`task_set_tree` / `task_insert` / `task_upsert` / `task_replan`），并通过 `task_run({ mode: "next_wave" })` 交给对应 Role Worker（`@fixer`/`@designer`）执行，随后根据返回结果动态调整后续任务。若实为纯只读提问则勿写文件直接回复交付。',
     ].join('\n');
   }
   const planHint =

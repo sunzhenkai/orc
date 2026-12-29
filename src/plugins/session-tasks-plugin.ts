@@ -5,6 +5,7 @@ import {
   normalizeSpecialistRoleId,
   parseBindingSpec,
   parseRoleAssignReference,
+  resolveEffectiveComplexity,
   type SessionTaskScopeType,
   type SessionTaskTreeInput,
   type SpecialistRoleId,
@@ -143,9 +144,17 @@ export function createSessionTasksPlugin(
           '- If you uncover out-of-scope defects, missing prerequisites, or extra work needed, call `task_propose` so the parent WorkSession Sage can review and decide whether to adopt it into the DAG.',
         ].join('\n');
       }
+      const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+      const ws = activeWsId ? workSessions.getWorkSessionOptional(activeWsId) : undefined;
+      const effectiveComplexity = resolveEffectiveComplexity(ws?.policy);
+      const directAnswerLine =
+        '- **Direct Answer for Simple Q&A / Lightweight Read-Only Lookup**: If the user request is a pure question, concept explanation, config/status query, or single-point/lightweight read-only lookup (no workspace file changes, no build/test/write commands, and no cross-module deep research), complete it directly in this WorkSession main process using read-only tools (`read_file`, internal read-only `orc_*`/`orch_*`/`kb_*` tools, or simple read-only commands like `rg`/`ls`/`cat`/`git show` without `$()`, backticks, or redirection) and deliver via `session_complete` — do NOT call `task_set_tree` or `task_run` to dispatch Layer 3 Workers.';
+      const mediumComplexLine =
+        '- **Preset Workflow & Task Orchestration**: Follow the preset workflow steps strictly (`session_advance_step` as required) and decompose work into Layer 3 tasks (`task_set_tree` + `task_run({ mode: "next_wave" })`) as needed; do not skip required workflow steps to deliver via `session_complete`.';
       return [
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
-        '- **Orchestration-only rule**: Decompose EVERY task into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` codebase scout/read-only, `oracle` architecture/root-cause/read-only, `reviewer` independent review/verification/read-only, `designer` UI/UX implementation, `fixer` feature/bug/test/delivery implementation) via `task_set_tree` or `task_upsert`.',
+        ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
+        '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: For any work involving modifying workspace files, running build/test/write commands, multi-step implementation, or cross-module deep research, strictly decompose into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` codebase scout/read-only, `oracle` architecture/root-cause/read-only, `reviewer` independent review/verification/read-only, `designer` UI/UX implementation, `fixer` feature/bug/test/delivery implementation) via `task_set_tree` or `task_upsert`, and dispatch wave by wave via `task_run({ mode: "next_wave" })`.',
         '- **Wave-by-wave execution**: Call `task_run` (defaults to `mode: "next_wave"`) to dispatch ready role workers and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `failedKeys`, `blockedKeys`, `pendingProposals`, `remainingTasks`).',
         '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
       ].join('\n');

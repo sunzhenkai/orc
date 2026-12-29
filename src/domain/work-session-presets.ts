@@ -620,7 +620,8 @@ export function buildWorkSessionPresetSystemDirective(
       return [
         `## Work Session Preset: $ship (快交付 · ${session.code})`,
         '- Explicitly launched as a **clear, scoped fast-ship work session**.',
-        '- Skip heavy 4-section plan ceremonies, but keep strict **orchestration-only** separation: decompose into 1–2 concise role-assigned tasks (e.g. `T1` assigned to `@fixer` or `@designer` for implementation + targeted verification) via `task_set_tree`, execute with `task_run({ mode: "next_wave" })`, and dynamically adjust if failures or new findings arise.',
+        '- For clearly scoped code changes or execution tasks, skip heavy 4-section plan ceremonies and keep lightweight **orchestration-only** delegation: decompose into 1–2 concise role-assigned tasks (e.g. `T1` assigned to `@fixer` or `@designer` for implementation + targeted verification) via `task_set_tree`, execute with `task_run({ mode: "next_wave" })`, and dynamically adjust if failures or new findings arise.',
+        '- If the request is actually a pure question or lightweight read-only lookup that needs no code changes, answer directly in the WorkSession main process (using read-only tools only) and call `session_complete` to deliver — no tasks or `task_run` required.',
         '- Follow the **Delivery Wrap-up Protocol** if workspace changes remain uncommitted/unmerged/unpushed (dispatch a `@fixer` delivery task after user approval); otherwise call `session_complete` once verified.',
       ].join('\n');
 
@@ -668,6 +669,7 @@ export function buildWorkSessionPresetSystemDirective(
         return [
           `## Work Session Preset: $research (只读调研 · ${session.code} · 全程工作区只读)`,
           '- **Workspace writes/edits and mutating shell commands are mechanically locked** (`phaseGate=readonly_only`).',
+          '- For lightweight/focused read-only questions and targeted checks, complete directly in the WorkSession main process with read-only tools and call `session_complete` — no need to create Tasks or dispatch Workers. Only delegate to `@explorer` / `@oracle` as needed for deep cross-module or whole-repo research.',
           '- Gather firsthand read-only evidence with exact file/symbol citations, tradeoffs, and concrete recommendations (`- [1] ...` / `- [2] ...`), then call `session_complete`.',
         ].join('\n');
       }
@@ -692,8 +694,9 @@ export function buildWorkflowStepsPromptLines(
   if (complexity === 'simple') {
     lines.push(
       `### Execution Complexity: \`simple\` (Lightweight Orchestration)`,
-      '- This is a **well-scoped task**: keep orchestration lean (1–2 concrete role-assigned tasks, e.g. `T1` with `roleId: "fixer"` or `"designer"`, or `"explorer"` for research) via `task_set_tree` + `task_run({ mode: "next_wave" })` without multi-step ceremony.',
-      '- Never edit repository files or run mutating shell commands directly inside the WorkSession — always delegate execution to specialist role Task Workers and dynamically adapt remaining tasks if the result reveals new findings or failures.',
+      '- For pure Q&A, concept consultation, or lightweight read-only lookup: complete directly in the WorkSession main process and deliver via `session_complete` — do NOT create `task_set_tree` tasks or call `task_run` for this.',
+      '- For clearly scoped code changes or execution tasks (such as `$ship`, or tasks needing file writes / build / test): keep orchestration lean (1–2 role-assigned tasks, e.g. `@fixer`/`@designer`, via `task_set_tree` + `task_run({ mode: "next_wave" })`) without multi-step ceremony.',
+      '- Never edit repository files or run mutating shell commands directly inside the WorkSession — delegate write/execution work to specialist role Task Workers and dynamically adapt remaining tasks if the result reveals new findings or failures.',
       '- If you discover hidden cross-module complexity mid-way, escalate via `session_update_policy(complexity="medium"|"complex")` to activate structured workflow steps.',
     );
   } else if (complexity === 'medium') {
