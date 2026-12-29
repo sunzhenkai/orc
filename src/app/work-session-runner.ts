@@ -854,6 +854,7 @@ export class WorkSessionRunner {
           actor: 'system',
         });
       }
+      this.handoffs.dismissForSession(session.id);
     } else {
       const explicitTitle = options.title?.trim();
       session = this.workSessions.createWorkSession({
@@ -1407,6 +1408,7 @@ export class WorkSessionRunner {
 
   dispatchRunTasks(options: DispatchWorkSessionRunTasksOptions): WorkSessionHandle {
     const session = this.workSessions.getWorkSession(options.sessionRef);
+    this.handoffs.dismissForSession(session.id);
     const existing = this.activeRuns.get(session.id);
     if (existing) {
       return { session, queued: false, promise: existing.promise };

@@ -775,9 +775,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     const nextSelected = this.getSelectedHandoff();
+    const handoffReplaced = Boolean(
+      prevSelectedId && nextSelected && nextSelected.id !== prevSelectedId,
+    );
     if (nextSelected && nextSelected.workSessionId !== prevWorkSessionId) {
       this.selectedReplyIds.clear();
       this.editor.setText(this.draftByWorkSessionId.get(nextSelected.workSessionId) ?? '');
+      this.resetSelectedActionToRecommended();
+      selectionChanged = true;
+    } else if (nextSelected && nextSelected.workSessionId === prevWorkSessionId && handoffReplaced) {
+      this.detailScrollOffset = 0;
+      this.viewMode = 'summary';
+      this.selectedReplyIds.clear();
+      this.feedback = undefined;
       this.resetSelectedActionToRecommended();
       selectionChanged = true;
     } else {

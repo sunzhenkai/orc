@@ -463,9 +463,15 @@ export class WorkSessionService {
       return { session: updated, transitions: [] };
     }
 
+    const shouldClearStaleVerification =
+      ws.status === 'done' && toStatus === 'active' && !verificationSummary;
     const updated = this.store.updateWorkSession(ws.id, {
       status: toStatus,
-      ...(verificationSummary ? { verificationSummary } : {}),
+      ...(verificationSummary
+        ? { verificationSummary }
+        : shouldClearStaleVerification
+          ? { verificationSummary: null }
+          : {}),
     });
     if (toStatus === 'done' || toStatus === 'cancelled') {
       this.store.supersedeDraftSessionPlans(ws.id);
