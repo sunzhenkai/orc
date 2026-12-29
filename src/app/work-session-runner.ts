@@ -39,6 +39,7 @@ import type { OrcProcessControlPort } from '../plugins/types.js';
 import type { AgentService } from './agent-service.js';
 import {
   EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX,
+  isReadOnlyGateDenialReason,
   type ChatService,
   type DeniedPermissionRecord,
 } from './chat-service.js';
@@ -90,6 +91,18 @@ function formatDeniedSummary(denied: readonly DeniedPermissionRecord[]): string 
   return items.join('；');
 }
 
+function buildPermissionDenialTransitionNote(
+  denied: readonly DeniedPermissionRecord[],
+): string {
+  if (denied.some((d) => d.reason === 'work_session_orchestration_only')) {
+    return '检测到任务会话纯编排门禁拦截导致空回复，正在自动续跑…';
+  }
+  if (denied.some((d) => Boolean(d.reason?.trim()) && isReadOnlyGateDenialReason(d.reason))) {
+    return '检测到只读门禁拦截导致空回复，正在自动续跑…';
+  }
+  return '检测到权限门禁拦截导致空回复，正在自动续跑…';
+}
+
 function buildPermissionDenialRecoveryPrompt(
   session: WorkSession,
   denied: readonly DeniedPermissionRecord[],
@@ -110,14 +123,24 @@ function buildPermissionDenialRecoveryPrompt(
         '[自动续跑提示 · 任务会话纯编排门禁拦截恢复]',
         `上一轮在任务会话中调用的 shell 命令未通过只读白名单校验，被纯编排门禁拦截，导致回合提前空回复结束：${deniedList}`,
         '1) 若仅为纯提问、概念解释或轻量只读查证（例如使用了含 `$()`/反引号/重定向或不在白名单内的探测命令），**不要**拆 Task 或调用 `task_run`，请改用 `read_file`、内部只读 `orc_*`/`orch_*`/`kb_*` 工具，或不含 `$()`/反引号/重定向的简单只读命令（如 `rg`/`ls`/`cat`/`find`/`git status/log/diff/show`）在主进程完成并调用 `session_complete` 交付；',
-        '2) 若需修改工作区文件、跑构建/测试、执行写命令、运行需 shell 能力的非白名单命令或跨模块深度调研，请改用编排工具（`task_set_tree`/`task_insert`/`task_upsert`/`task_replan`）+ `task_run({ mode: "next_wave" })` 交给对应 Role Worker（如 `@fixer`/`@designer`/`@explorer`）执行。',
+        '2) 若需修改工作区文件、跑构建/测试、执行写命令或运行非白名单脚本/命令，请改用编排工具（`task_set_tree`/`task_insert`/`task_upsert`/`task_replan`）+ `task_run({ mode: "next_wave" })` 交给具备读写与命令执行能力的 Role Worker（`@helper`/`@fixer`/`@designer`）执行（注意：`@explorer`/`@oracle`/`@reviewer` 为严格只读角色，同样受只读 shell 白名单约束，无法执行 `python3`/`sqlite3`/skill 脚本等非白名单命令）。',
       ].join('\n');
     }
     return [
       '[自动续跑提示 · 任务会话纯编排门禁拦截恢复]',
-      `上一轮在任务会话中直接调用了被拦截的工作区写操作或修改性命令，导致回合提前空回复结束：${deniedList}`,
-      '任务会话（Layer 2）只负责编排与拆解，禁止直接修改工作区文件或执行写命令。',
-      '请立即改用编排工具：将需要执行的工作拆分为带有明确 `roleId`（`explorer` / `oracle` / `reviewer` / `designer` / `fixer`）的任务（`task_set_tree` / `task_insert` / `task_upsert` / `task_replan`），并通过 `task_run({ mode: "next_wave" })` 交给对应 Role Worker（`@fixer`/`@designer`）执行，随后根据返回结果动态调整后续任务。若实为纯只读提问则勿写文件直接回复交付。',
+      `上一轮在任务会话中直接调用了被拦截的工作区写操作，导致回合提前空回复结束：${deniedList}`,
+      '任务会话（Layer 2）机械拦截直接编辑/写入/删除工作区文件，只负责编排拆解与轻量只读/诊断查证。',
+      '请立即改用编排工具：将需要修改工作区文件、跑构建/测试或执行变更类命令的工作拆分为带有明确读写 `roleId`（`fixer` / `designer` / `helper`）的任务（`task_set_tree` / `task_insert` / `task_upsert` / `task_replan`），并通过 `task_run({ mode: "next_wave" })` 交给对应 Role Worker（`@fixer`/`@designer`/`@helper`）执行，随后根据返回结果动态调整后续任务（注意：`@explorer`/`@oracle`/`@reviewer` 仅限严格只读调研/架构分析/评审，同样受只读 shell 白名单约束，不可用于写文件或运行非白名单脚本/命令）。若实为纯只读提问则勿写文件直接回复交付。',
+    ].join('\n');
+  }
+  const readOnlyGateBlocked = denied.some(
+    (d) => Boolean(d.reason?.trim()) && isReadOnlyGateDenialReason(d.reason),
+  );
+  if (!readOnlyGateBlocked) {
+    return [
+      '[自动续跑提示 · 权限门禁拦截恢复]',
+      `上一轮有工具调用被权限门禁拦截，导致回合提前空回复结束：${deniedList}`,
+      '严禁绕过权限门禁或重试被拒操作。请直接基于已有上下文向用户汇报拦截原因、受影响操作及可供确认的后续选项，给出完整回复。',
     ].join('\n');
   }
   const planHint =
@@ -1150,7 +1173,7 @@ export class WorkSessionRunner {
             const notes = run.view.stream.transitionNotes ?? [];
             notes.push({
               afterToolCount: run.view.stream.tools.length,
-              message: '↻ 检测到只读门禁拦截导致空回复，正在自动续跑…',
+              message: buildPermissionDenialTransitionNote(res.deniedPermissions!),
             });
             run.view.stream.transitionNotes = notes;
             this.emit({

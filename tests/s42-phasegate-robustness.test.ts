@@ -1023,6 +1023,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       expect(midRendered).not.toContain('Empty reply after permission denial');
       expect(midRendered).toContain('streaming…');
       expect(midRendered).toContain('↻ 检测到只读门禁拦截导致空回复，正在自动续跑…');
+      expect(midRendered).not.toContain('↻ ↻');
 
       const deniedIdx = midRendered.indexOf('denied: workspace_readonly_phase_gate');
       const recoveryIdx = midRendered.indexOf('↻ 检测到只读门禁拦截导致空回复，正在自动续跑…');
@@ -1039,6 +1040,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       const doneRendered = stripAnsi(feed.render(120).join('\n'));
       expect(doneRendered).not.toContain('Empty reply after permission denial');
       expect(doneRendered).toContain('↻ 检测到只读门禁拦截导致空回复，正在自动续跑…');
+      expect(doneRendered).not.toContain('↻ ↻');
       expect(doneRendered).toContain('已完成只读分析。');
       expect(doneRendered.split('Custom bridge warning').length - 1).toBe(1);
     } finally {
