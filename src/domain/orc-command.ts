@@ -280,6 +280,14 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   }
   if (normalized === '$lang' || normalized === '$lang show') return true;
   if (normalized.startsWith('$lang ')) return false;
+  if (
+    normalized === '$kb retrieval' ||
+    normalized === '$kb retrieval show' ||
+    normalized === '$kb retrieval status'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$kb retrieval ')) return false;
   if (normalized === '$main' || normalized === '$main show' || normalized === '$main status') {
     return true;
   }

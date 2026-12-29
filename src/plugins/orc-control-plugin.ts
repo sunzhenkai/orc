@@ -42,6 +42,7 @@ import {
   type AgentBinding,
   type DecisionConfigPatch,
   type DecisionScenario,
+  type KnowledgeRetrievalConfigPatch,
   type ReasoningEffort,
   type UiPreferences,
 } from '../domain/types.js';
@@ -190,7 +191,10 @@ export async function buildOrcConfigSnapshot(
 
   if (include('knowledge')) {
     const activeDomain = app.domains.getActive();
-    out['knowledge'] = app.knowledge.getSanitizedConfigSnapshot(activeDomain.slug);
+    out['knowledge'] = {
+      ...app.knowledge.getSanitizedConfigSnapshot(activeDomain.slug),
+      retrieval: app.knowledgeRetrieval.getSanitizedConfigSnapshot(),
+    };
   }
 
   if (include('wrap')) {
@@ -224,6 +228,7 @@ export async function formatOrcConfigSummary(
   const decisionStatus = app.decisions.getEffectiveStatus(activeDomain.slug);
   const reviewPrefs = app.review.getPreferences();
   const kbCfg = app.knowledge.getRegistryConfig();
+  const krCfg = app.knowledgeRetrieval.getConfig();
   const wrapCfg = app.postCompletion.getConfig();
   const ws = await app.workspace.inspectWorkspaceInit(cwd);
 
@@ -249,6 +254,7 @@ export async function formatOrcConfigSummary(
     `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd})`,
     `Review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
     `Knowledge (${kbCfg.sources.length}): default=${kbCfg.defaultSourceId ?? '-'}  [${kbCfg.sources.map((s) => `${s.id}:${s.kind}${s.enabled ? '' : '(off)'}`).join(', ') || 'none'}]`,
+    `Knowledge Retrieval: ${krCfg.enabled ? 'on' : 'off'}  timeout=${krCfg.timeoutMs}ms  hits=${krCfg.maxWrapupHits}w/${krCfg.maxKbHits}kb  budget=${krCfg.maxContextChars}/${krCfg.maxWorkerBriefChars}chars  decisionQuery=${krCfg.useDecisionQuery ? 'on' : 'off'}  quickExternalKb=${krCfg.includeQuickExternalKb ? 'on' : 'off'}`,
     `Post-Completion: doneQuickActions=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}  hooks=[${Object.keys(wrapCfg.hooks).join(', ') || 'none'}]`,
     `Workspace (${ws.cwd}): ${dirStatus}  ${gitSummary}`,
   ];
@@ -455,12 +461,17 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               decision: {
                 type: 'object',
                 description:
-                  'Configure Decision engine: { enabled?, mode?: "auto"|"dedicated"|"inherit", agentSpec?: string|null ("inherit"|"auto"|<preset|harness:id[@model]>), reasoningEffort?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max", timeoutMs?: number, minConfidence?: "low"|"medium"|"high", auditEnabled?: boolean, scenarios?: { main_route?, main_offload?, handoff_distill?, task_health?, danger_guard?, session_title? }, safeHttpGetHosts?: string[]|null, scenarioTimeouts?: Record<string, number|null>|null }',
+                  'Configure Decision engine: { enabled?, mode?: "auto"|"dedicated"|"inherit", agentSpec?: string|null ("inherit"|"auto"|<preset|harness:id[@model]>), reasoningEffort?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max", timeoutMs?: number, minConfidence?: "low"|"medium"|"high", auditEnabled?: boolean, scenarios?: { main_route?, main_offload?, handoff_distill?, task_health?, danger_guard?, session_title?, knowledge_query? }, safeHttpGetHosts?: string[]|null, scenarioTimeouts?: Record<string, number|null>|null }',
               },
               knowledge: {
                 type: 'object',
                 description:
                   'Manage knowledge base sources: { action: "add"|"update"|"remove"|"default", id, kind?: "llmwiki"|"local-markdown", name?, baseUrl?, rootDir?, apiKeyEnv?, secretRef?, caCertPath?, caCertEnv?, defaultSpace?, domainSpaces?, domains?, visibility?: "private"|"shared"|"public", readonly?, enabled?, defaultWriteMode? }',
+              },
+              knowledgeRetrieval: {
+                type: 'object',
+                description:
+                  'Configure Turn 1 automatic knowledge & experience retrieval: { enabled?: boolean, timeoutMs?: number (500..15000), maxWrapupHits?: number (0..12), maxKbHits?: number (0..12), maxContextChars?: number (300..4000), maxWorkerBriefChars?: number (0..1500), useDecisionQuery?: boolean, includeQuickExternalKb?: boolean }',
               },
               postCompletion: {
                 type: 'object',
@@ -1144,6 +1155,44 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 }
               }
 
+              const krArg = asPlainObject(args['knowledgeRetrieval']);
+              if (krArg) {
+                const krPatch: KnowledgeRetrievalConfigPatch = {
+                  ...(typeof krArg['enabled'] === 'boolean' ? { enabled: krArg['enabled'] } : {}),
+                  ...(typeof krArg['timeoutMs'] === 'number' && Number.isFinite(krArg['timeoutMs'])
+                    ? { timeoutMs: krArg['timeoutMs'] }
+                    : {}),
+                  ...(typeof krArg['maxWrapupHits'] === 'number' &&
+                  Number.isFinite(krArg['maxWrapupHits'])
+                    ? { maxWrapupHits: krArg['maxWrapupHits'] }
+                    : {}),
+                  ...(typeof krArg['maxKbHits'] === 'number' && Number.isFinite(krArg['maxKbHits'])
+                    ? { maxKbHits: krArg['maxKbHits'] }
+                    : {}),
+                  ...(typeof krArg['maxContextChars'] === 'number' &&
+                  Number.isFinite(krArg['maxContextChars'])
+                    ? { maxContextChars: krArg['maxContextChars'] }
+                    : {}),
+                  ...(typeof krArg['maxWorkerBriefChars'] === 'number' &&
+                  Number.isFinite(krArg['maxWorkerBriefChars'])
+                    ? { maxWorkerBriefChars: krArg['maxWorkerBriefChars'] }
+                    : {}),
+                  ...(typeof krArg['useDecisionQuery'] === 'boolean'
+                    ? { useDecisionQuery: krArg['useDecisionQuery'] }
+                    : {}),
+                  ...(typeof krArg['includeQuickExternalKb'] === 'boolean'
+                    ? { includeQuickExternalKb: krArg['includeQuickExternalKb'] }
+                    : {}),
+                };
+                if (Object.keys(krPatch).length === 0) {
+                  throw new Error(
+                    'Invalid knowledgeRetrieval patch. Expected at least one of: enabled, timeoutMs, maxWrapupHits, maxKbHits, maxContextChars, maxWorkerBriefChars, useDecisionQuery, includeQuickExternalKb.',
+                  );
+                }
+                app.knowledgeRetrieval.updateConfig(krPatch);
+                applied.push(`knowledgeRetrieval(${Object.keys(krPatch).join(',')})`);
+              }
+
               const postArg = asPlainObject(args['postCompletion']);
               if (postArg) {
                 const hookObj = asPlainObject(postArg['hook']);
@@ -1175,7 +1224,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               if (applied.length === 0) {
                 return {
                   content:
-                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role, decision, knowledge, postCompletion.',
+                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role, decision, knowledge, knowledgeRetrieval, postCompletion.',
                   isError: true,
                 };
               }

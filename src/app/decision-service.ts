@@ -19,6 +19,7 @@ import {
   DEFAULT_ACP_DECISION_TIMEOUT_MS,
   DEFAULT_DECISION_CONFIG,
   DEFAULT_DECISION_TIMEOUT_MS,
+  extractHeuristicRetrievalQueries,
   extractJsonObjectFromText,
   extractShellCommandFromRequest,
   extractSuggestedSessionTitle,
@@ -47,6 +48,7 @@ import {
   type DecisionStatsSummary,
   type Domain,
   type HandoffDistillDecision,
+  type KnowledgeQueryDecision,
   type MainOffloadDecision,
   type MainRouteDecision,
   type SessionTitleDecision,
@@ -169,6 +171,14 @@ export interface SessionTitleDecisionInput {
   readonly preset?: WorkSessionPreset;
   readonly cwd?: string;
   readonly fallbackTitle?: string;
+}
+
+export interface KnowledgeQueryDecisionInput {
+  readonly title?: string;
+  readonly goal?: string;
+  readonly input?: string;
+  readonly domainSlug?: string;
+  readonly availableSources?: readonly string[];
 }
 
 interface DecisionSpec<TInput, TOutput> {
@@ -428,6 +438,40 @@ const SessionTitleSchema: z.ZodType<SessionTitleDecision, z.ZodTypeDef, unknown>
     title: v.title,
     confidence: v.confidence,
     rationale: v.rationale || '基于任务目标提炼简洁标题',
+    ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
+  }));
+
+const KnowledgeQuerySchema: z.ZodType<KnowledgeQueryDecision, z.ZodTypeDef, unknown> = z
+  .object({
+    shouldRetrieve: z.boolean(),
+    queries: z.preprocess(
+      (val) => {
+        if (!Array.isArray(val)) return [];
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const item of val) {
+          if (typeof item !== 'string') continue;
+          const cleaned = item.replace(/\s+/gu, ' ').trim().slice(0, 80);
+          if (!cleaned || NULLISH_PLACEHOLDER_RE.test(cleaned)) continue;
+          const key = cleaned.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(cleaned);
+          if (out.length >= 3) break;
+        }
+        return out;
+      },
+      z.array(z.string()).max(3),
+    ),
+    confidence: ConfidenceSchema.default('medium'),
+    rationale: optionalNormalizedString(200),
+    signals: optionalSignalsSchema,
+  })
+  .transform((v): KnowledgeQueryDecision => ({
+    shouldRetrieve: v.shouldRetrieve && v.queries.length > 0,
+    queries: v.shouldRetrieve ? v.queries : [],
+    confidence: v.confidence,
+    rationale: v.rationale || (v.shouldRetrieve ? '提炼知识检索关键词' : '当前任务无需额外知识检索'),
     ...(v.signals && v.signals.length > 0 ? { signals: v.signals } : {}),
   }));
 
@@ -2639,6 +2683,130 @@ export class DecisionService {
 
     return this.runDecision(spec, input, ctx);
   }
+
+  // ---- Scenario 7: Knowledge Retrieval Query Extraction ----
+
+  async decideKnowledgeQuery(
+    input: KnowledgeQueryDecisionInput,
+    ctx: DecisionExecutionContext = {},
+  ): Promise<DecisionOutcome<KnowledgeQueryDecision>> {
+    const buildHeuristic = (inp: KnowledgeQueryDecisionInput) =>
+      extractHeuristicRetrievalQueries({
+        ...(inp.title !== undefined ? { title: inp.title } : {}),
+        ...(inp.goal !== undefined ? { goal: inp.goal } : {}),
+        ...(inp.input !== undefined ? { input: inp.input } : {}),
+      });
+
+    const spec: DecisionSpec<KnowledgeQueryDecisionInput, KnowledgeQueryDecision> = {
+      scenario: 'knowledge_query',
+      fastPath(inp) {
+        const heuristic = buildHeuristic(inp);
+        if (!heuristic.shouldRetrieve) {
+          const reason = heuristic.skipReason ?? 'trivial_input';
+          return {
+            result: {
+              shouldRetrieve: false,
+              queries: [],
+              confidence: 'high',
+              rationale: `跳过知识检索 (${reason})`,
+              signals: [reason],
+            },
+            confidence: 'high',
+            rationale: `跳过知识检索 (${reason})`,
+            signals: [reason],
+          };
+        }
+        return null;
+      },
+      systemPrompt() {
+        return [
+          ORC_DECISION_MARKER,
+          '[orc:decision:knowledge_query]',
+          '你是 orc 的知识检索查询提炼器。职责：基于后台任务的标题与目标，判断是否需要检索历史经验/知识库，并提炼 1–3 条高信噪比的短搜索词。',
+          '只输出一个 JSON 对象，不要包含任何多余文字或解释：',
+          '{"shouldRetrieve":true|false,"queries":["短搜索词1","短搜索词2"],"confidence":"high"|"medium"|"low","rationale":"不超过60字理由"}',
+          '规则：',
+          '1. 仅当输入是纯寒暄、元命令、或明显无需任何历史上下文的琐碎操作时，才返回 shouldRetrieve=false 且 queries=[]；',
+          '2. queries 最多 3 条，每条简短聚焦（中文短语或英文/代码标识符组合，<=60 字符），去掉寒暄、orc 斜杠命令与大段代码噪音；',
+          '3. 优先保留专有名词、模块名、表名、报错关键字与核心业务概念，避免重复近义词。',
+        ].join('\n');
+      },
+      userPrompt(inp) {
+        const parts: string[] = [];
+        if (inp.title?.trim()) parts.push(`任务标题：${inp.title.trim().slice(0, 200)}`);
+        if (inp.goal?.trim()) parts.push(`任务目标：\n${inp.goal.trim().slice(0, 1200)}`);
+        if (inp.input?.trim() && inp.input.trim() !== inp.goal?.trim()) {
+          parts.push(`首轮输入：\n${inp.input.trim().slice(0, 800)}`);
+        }
+        if (inp.domainSlug?.trim()) parts.push(`所属域：${inp.domainSlug.trim()}`);
+        if (inp.availableSources && inp.availableSources.length > 0) {
+          parts.push(`可用知识源：${inp.availableSources.join(', ')}`);
+        }
+        return parts.join('\n\n') || '(empty input)';
+      },
+      schema: KnowledgeQuerySchema,
+      fallback(inp, reason) {
+        const heuristic = buildHeuristic(inp);
+        return {
+          result: {
+            shouldRetrieve: heuristic.shouldRetrieve,
+            queries: heuristic.queries,
+            confidence: 'low',
+            rationale: `回退至启发式检索词 (${reason})`,
+            signals: ['heuristic_knowledge_query_fallback'],
+          },
+          confidence: 'low',
+          rationale: `回退至启发式检索词 (${reason})`,
+          signals: ['heuristic_knowledge_query_fallback'],
+        };
+      },
+      postProcess(parsed, inp, minConfidence) {
+        if (!meetsMinConfidence(parsed.confidence, minConfidence)) {
+          const heuristic = buildHeuristic(inp);
+          return {
+            result: {
+              shouldRetrieve: heuristic.shouldRetrieve,
+              queries: heuristic.queries,
+              confidence: parsed.confidence,
+              rationale: `检索词置信度(${parsed.confidence})低于门槛(${minConfidence})，回退至启发式检索词`,
+              signals: [...(parsed.signals ?? []), 'below_min_confidence'],
+            },
+            confidence: parsed.confidence,
+            rationale: `检索词置信度(${parsed.confidence})低于门槛(${minConfidence})，回退至启发式检索词`,
+            downgradedReason: `below_min_confidence:${parsed.confidence}<${minConfidence}`,
+          };
+        }
+        return {
+          result: parsed,
+          confidence: parsed.confidence,
+          rationale: parsed.rationale,
+          ...(parsed.signals ? { signals: parsed.signals } : {}),
+        };
+      },
+    };
+
+    try {
+      return await this.runDecision(spec, input, ctx);
+    } catch (err) {
+      const heuristic = buildHeuristic(input);
+      const reason = err instanceof Error ? err.message : String(err);
+      return {
+        scenario: 'knowledge_query',
+        result: {
+          shouldRetrieve: heuristic.shouldRetrieve,
+          queries: heuristic.queries,
+          confidence: 'low',
+          rationale: `回退至启发式检索词 (unexpected_error: ${clipInline(reason, 80)})`,
+          signals: ['heuristic_knowledge_query_fallback'],
+        },
+        source: 'fallback',
+        confidence: 'low',
+        rationale: `回退至启发式检索词 (unexpected_error: ${clipInline(reason, 80)})`,
+        latencyMs: 0,
+        fallbackReason: `unexpected_error:${clipInline(reason, 80)}`,
+      };
+    }
+  }
 }
 
 export function formatDecisionStatusReport(
@@ -2705,7 +2873,7 @@ export interface DecisionSlashCommandResult {
 }
 
 export const DECISION_SLASH_USAGE =
-  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|minimal|low|medium|high|xhigh|max> | timeout <ms> | scenario-timeout <scenario> <ms|clear> | safe-hosts [list|clear|<host1,host2>] | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard|session_title> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard|session_title> <input>]';
+  'Usage: $decision [show | on | off | agent <spec|preset|inherit|auto> | think <off|minimal|low|medium|high|xhigh|max> | timeout <ms> | scenario-timeout <scenario> <ms|clear> | safe-hosts [list|clear|<host1,host2>] | confidence <low|medium|high> | scenario <main_route|main_offload|handoff_distill|task_health|danger_guard|session_title|knowledge_query> <on|off> | audit <on|off> | stats [scenario] | history [limit] | test <main_route|main_offload|danger_guard|session_title|knowledge_query> <input>]';
 
 /**
  * Unified `$decision` slash-command handler shared by TUI and Plain REPL.
@@ -3041,9 +3209,20 @@ export async function executeDecisionSlashCommand(
         body: JSON.stringify(out, null, 2),
       };
     }
+    if (scRaw === 'knowledge_query') {
+      const out = await decisions.decideKnowledgeQuery(
+        { goal: sampleInput, input: sampleInput, domainSlug: ctx.domainSlug },
+        { domainId: ctx.domainId, cwd: ctx.cwd, skipAudit: true },
+      );
+      return {
+        ok: true,
+        title: `Decision Dry-Run [knowledge_query] → retrieve=${out.result.shouldRetrieve} (${out.result.queries.length} queries, ${out.source}, conf=${out.confidence}, ${out.latencyMs}ms)`,
+        body: JSON.stringify(out, null, 2),
+      };
+    }
     return {
       ok: false,
-      title: `Unsupported test scenario '${scRaw}'. Supported: main_route, main_offload, danger_guard, session_title.`,
+      title: `Unsupported test scenario '${scRaw}'. Supported: main_route, main_offload, danger_guard, session_title, knowledge_query.`,
     };
   }
 

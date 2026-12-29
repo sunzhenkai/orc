@@ -109,8 +109,8 @@ const SETTING_SUBCOMMAND_ENTRIES = [
   {
     id: 'kb',
     group: 'Workflows',
-    argumentHint: '[list|add|remove|enable|disable|default|probe|spaces|search]',
-    description: 'Manage external/local knowledge bases',
+    argumentHint: '[list|add|remove|enable|disable|default|probe|spaces|search|retrieval]',
+    description: 'Manage external/local knowledge bases & auto-retrieval',
   },
   {
     id: 'review',

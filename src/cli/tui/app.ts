@@ -151,6 +151,7 @@ import {
   DEFAULT_UI_PREFERENCES,
   EMPTY_TOKEN_USAGE_STATS,
   EMPTY_WORK_SESSION_TOKEN_USAGE_SUMMARY,
+  formatKnowledgeRetrievalTransitionNote,
   formatPostCompletionActionsCommand,
   formatPostCompletionActionsLabelZh,
   formatTokenUsageCompact,
@@ -8860,6 +8861,9 @@ export class OrcTuiController {
       ...(tokenBreakdown ? [`Breakdown: ${tokenBreakdown}`] : []),
       `Goal: ${ov.session.goal}`,
       ...(ov.session.routeReason ? [`Route: ${ov.session.routeReason}`] : []),
+      ...(ov.session.knowledgeRetrieval
+        ? [`Knowledge Retrieval: ${formatKnowledgeRetrievalTransitionNote(ov.session.knowledgeRetrieval)}`]
+        : []),
       ...(ov.session.verificationSummary ? [`Verification: ${ov.session.verificationSummary}`] : []),
       ov.activePlan
         ? `Plan: v${ov.activePlan.version} (${ov.activePlan.status}) — press Ctrl+P to inspect`

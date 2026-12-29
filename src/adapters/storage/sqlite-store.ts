@@ -23,6 +23,7 @@ import {
   normalizeSessionTaskKind,
   normalizeSessionTaskOrigin,
   normalizeSessionTaskStatus,
+  normalizeStoredKnowledgeRetrievalSnapshot,
   normalizeStoredWorkflowSteps,
   normalizeStoredWorkSessionPolicy,
   normalizeStoredWorktree,
@@ -83,6 +84,7 @@ import {
   type UpsertSessionWrapupInput,
   type WorkflowStep,
   type WorkSession,
+  type WorkSessionKnowledgeRetrievalSnapshot,
   type WorkSessionPolicy,
   type WorkSessionPolicyPatch,
   type WorkSessionStatus,
@@ -119,6 +121,15 @@ function newId(prefix: string): string {
 function parseJson<T>(raw: unknown): T | undefined {
   if (typeof raw !== 'string' || !raw.trim()) return undefined;
   return JSON.parse(raw) as T;
+}
+
+function parseJsonSafe<T>(raw: unknown): T | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return undefined;
+  }
 }
 
 function parseStoredUsage(raw: unknown): StoredUsage | undefined {
@@ -1371,6 +1382,49 @@ const MIGRATIONS: readonly {
     ],
     sql: '',
   },
+  {
+    version: 19,
+    disableForeignKeys: true,
+    ensureColumns: [
+      { table: 'work_sessions', column: 'knowledge_retrieval_json', definition: 'TEXT' },
+    ],
+    sql: `
+      CREATE TABLE decision_logs_v19 (
+        id TEXT PRIMARY KEY,
+        domain_id TEXT REFERENCES domains(id) ON DELETE CASCADE,
+        work_session_id TEXT REFERENCES work_sessions(id) ON DELETE SET NULL,
+        session_id TEXT,
+        scenario TEXT NOT NULL CHECK (scenario IN ('main_route', 'main_offload', 'handoff_distill', 'task_health', 'danger_guard', 'session_title', 'knowledge_query')),
+        source TEXT NOT NULL CHECK (source IN ('fast_path', 'decision_llm', 'inherited_agent', 'fallback')),
+        binding_label TEXT,
+        model TEXT,
+        confidence TEXT NOT NULL CHECK (confidence IN ('low', 'medium', 'high')),
+        decision_json TEXT NOT NULL,
+        rationale TEXT NOT NULL DEFAULT '',
+        signals_json TEXT NOT NULL DEFAULT '[]',
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        fallback_reason TEXT,
+        feedback TEXT CHECK (feedback IS NULL OR feedback IN ('confirmed', 'overridden', 'false_positive', 'false_negative')),
+        feedback_note TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO decision_logs_v19 (
+        id, domain_id, work_session_id, session_id, scenario, source, binding_label, model,
+        confidence, decision_json, rationale, signals_json, latency_ms, fallback_reason,
+        feedback, feedback_note, created_at
+      )
+      SELECT
+        id, domain_id, work_session_id, session_id, scenario, source, binding_label, model,
+        confidence, decision_json, rationale, signals_json, latency_ms, fallback_reason,
+        feedback, feedback_note, created_at
+      FROM decision_logs;
+      DROP TABLE decision_logs;
+      ALTER TABLE decision_logs_v19 RENAME TO decision_logs;
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_created ON decision_logs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_domain_scenario ON decision_logs(domain_id, scenario, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_session ON decision_logs(session_id, created_at DESC);
+    `,
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
@@ -2178,6 +2232,9 @@ export class SqliteStore {
     const policy = normalizeStoredWorkSessionPolicy(parseJson(row['policy_json']));
     const workflowSteps = normalizeStoredWorkflowSteps(parseJson(row['workflow_steps_json']));
     const worktree = normalizeStoredWorktree(parseJson(row['worktree_json']));
+    const knowledgeRetrieval = normalizeStoredKnowledgeRetrievalSnapshot(
+      parseJsonSafe(row['knowledge_retrieval_json']),
+    );
 
     return {
       id: asString(row['id']),
@@ -2194,6 +2251,7 @@ export class SqliteStore {
       ...(verificationSummary !== undefined ? { verificationSummary } : {}),
       cwd: asString(row['cwd']),
       ...(worktree !== undefined ? { worktree } : {}),
+      ...(knowledgeRetrieval !== undefined ? { knowledgeRetrieval } : {}),
       ...(originSessionId !== undefined ? { originSessionId } : {}),
       transcriptSessionId: asString(row['transcript_session_id']),
       activePlanVersion,
@@ -2353,6 +2411,7 @@ export class SqliteStore {
       readonly verificationSummary?: string | null;
       readonly cwd?: string;
       readonly worktree?: WorktreeInfo | null;
+      readonly knowledgeRetrieval?: WorkSessionKnowledgeRetrievalSnapshot | null;
       readonly activePlanVersion?: number | null;
       readonly archivedAt?: string | null;
     },
@@ -2405,13 +2464,21 @@ export class SqliteStore {
           : existing.worktree
             ? JSON.stringify(existing.worktree)
             : null;
+    const nextKnowledgeRetrievalJson =
+      patch.knowledgeRetrieval === null
+        ? null
+        : patch.knowledgeRetrieval !== undefined
+          ? JSON.stringify(patch.knowledgeRetrieval)
+          : existing.knowledgeRetrieval
+            ? JSON.stringify(existing.knowledgeRetrieval)
+            : null;
 
     this.db
       .prepare(`
         UPDATE work_sessions
         SET title = ?, goal = ?, status = ?, policy_json = ?, workflow_steps_json = ?, permission_mode = ?,
             route_reason = ?, verification_summary = ?, cwd = ?, worktree_json = ?,
-            active_plan_version = ?, archived_at = ?, updated_at = ?
+            knowledge_retrieval_json = ?, active_plan_version = ?, archived_at = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
@@ -2425,6 +2492,7 @@ export class SqliteStore {
         nextVerification,
         patch.cwd ?? existing.cwd,
         nextWorktreeJson,
+        nextKnowledgeRetrievalJson,
         nextPlanVer,
         nextArchivedAt,
         now,
@@ -5050,7 +5118,7 @@ export class SqliteStore {
     domainId: string,
     options?: { readonly limit?: number; readonly onlyWithOpenFollowUps?: boolean },
   ): SessionWrapupRecord[] {
-    const limit = Math.min(Math.max(options?.limit ?? 10, 1), 50);
+    const limit = Math.min(Math.max(options?.limit ?? 10, 1), 200);
     const rows = this.db
       .prepare(`
         SELECT w.*, ws.code AS session_code, ws.title AS session_title

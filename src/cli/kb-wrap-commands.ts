@@ -398,10 +398,134 @@ export async function executeKbSlashCommand(
     };
   }
 
+  if (sub === 'retrieval' || sub === 'preflight') {
+    const action = (tokens[1] ?? 'show').toLowerCase();
+    const val = (tokens[2] ?? '').trim().toLowerCase();
+    const formatCfg = () => {
+      const cfg = app.knowledgeRetrieval.getConfig();
+      return [
+        `enabled=${cfg.enabled ? 'on' : 'off'}  timeout=${cfg.timeoutMs}ms  decisionQuery=${cfg.useDecisionQuery ? 'on' : 'off'}  quickExternalKb=${cfg.includeQuickExternalKb ? 'on' : 'off'}`,
+        `maxWrapupHits=${cfg.maxWrapupHits}  maxKbHits=${cfg.maxKbHits}  maxContextChars=${cfg.maxContextChars}  maxWorkerBriefChars=${cfg.maxWorkerBriefChars}`,
+      ].join('\n');
+    };
+
+    if (action === 'show' || action === 'status') {
+      return {
+        ok: true,
+        title: 'Knowledge Retrieval Configuration',
+        body: formatCfg(),
+        data: app.knowledgeRetrieval.getSanitizedConfigSnapshot(),
+      };
+    }
+    if (action === 'on' || action === 'enable' || action === 'off' || action === 'disable') {
+      const enabled = action === 'on' || action === 'enable';
+      const updated = app.knowledgeRetrieval.updateConfig({ enabled });
+      return {
+        ok: true,
+        stateChanged: true,
+        title: `Knowledge retrieval → ${updated.enabled ? 'on' : 'off'}`,
+        body: formatCfg(),
+        data: updated,
+      };
+    }
+    if (action === 'timeout') {
+      const ms = Number.parseInt(val, 10);
+      if (!/^\d+$/u.test(val) || !Number.isFinite(ms) || ms <= 0) {
+        return {
+          ok: false,
+          title: 'Usage',
+          body: 'Usage: $kb retrieval timeout <ms> (clamped 500..15000)',
+        };
+      }
+      const updated = app.knowledgeRetrieval.updateConfig({ timeoutMs: ms });
+      return {
+        ok: true,
+        stateChanged: true,
+        title: `Knowledge retrieval timeout → ${updated.timeoutMs}ms`,
+        body: formatCfg(),
+        data: updated,
+      };
+    }
+    if (action === 'decision' || action === 'decision-query' || action === 'decision_query') {
+      if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+        return {
+          ok: false,
+          title: 'Usage',
+          body: 'Usage: $kb retrieval decision <on|off>',
+        };
+      }
+      const updated = app.knowledgeRetrieval.updateConfig({
+        useDecisionQuery: val === 'on' || val === 'true',
+      });
+      return {
+        ok: true,
+        stateChanged: true,
+        title: `Knowledge retrieval decision query → ${updated.useDecisionQuery ? 'on' : 'off'}`,
+        body: formatCfg(),
+        data: updated,
+      };
+    }
+    if (action === 'quick-kb' || action === 'quick_kb' || action === 'quick-external-kb') {
+      if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+        return {
+          ok: false,
+          title: 'Usage',
+          body: 'Usage: $kb retrieval quick-kb <on|off>',
+        };
+      }
+      const updated = app.knowledgeRetrieval.updateConfig({
+        includeQuickExternalKb: val === 'on' || val === 'true',
+      });
+      return {
+        ok: true,
+        stateChanged: true,
+        title: `Knowledge retrieval $quick external KB → ${updated.includeQuickExternalKb ? 'on' : 'off'}`,
+        body: formatCfg(),
+        data: updated,
+      };
+    }
+    if (
+      action === 'max-wrapups' ||
+      action === 'max-kb' ||
+      action === 'max-context' ||
+      action === 'max-worker'
+    ) {
+      const n = Number.parseInt(val, 10);
+      if (!/^\d+$/u.test(val) || !Number.isFinite(n)) {
+        return {
+          ok: false,
+          title: 'Usage',
+          body: `Usage: $kb retrieval ${action} <number>`,
+        };
+      }
+      const patch =
+        action === 'max-wrapups'
+          ? { maxWrapupHits: n }
+          : action === 'max-kb'
+            ? { maxKbHits: n }
+            : action === 'max-context'
+              ? { maxContextChars: n }
+              : { maxWorkerBriefChars: n };
+      const updated = app.knowledgeRetrieval.updateConfig(patch);
+      return {
+        ok: true,
+        stateChanged: true,
+        title: `Updated knowledge retrieval ${action}`,
+        body: formatCfg(),
+        data: updated,
+      };
+    }
+    return {
+      ok: false,
+      title: 'Usage: $kb retrieval',
+      body: 'Usage: $kb retrieval [show | on | off | timeout <ms> | decision <on|off> | quick-kb <on|off> | max-wrapups <n> | max-kb <n> | max-context <n> | max-worker <n>]',
+    };
+  }
+
   return {
     ok: false,
     title: 'Unknown $kb subcommand',
-    body: 'Usage: $kb [list | add <id> ... | remove <id> | enable <id> | disable <id> | default <id> | probe [id] | spaces [id] [--writable] | search <query>]',
+    body: 'Usage: $kb [list | add <id> ... | remove <id> | enable <id> | disable <id> | default <id> | probe [id] | spaces [id] [--writable] | search <query> | retrieval [show|on|off|timeout <ms>|decision <on|off>|quick-kb <on|off>]]',
   };
 }
 

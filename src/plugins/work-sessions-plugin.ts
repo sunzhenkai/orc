@@ -17,6 +17,7 @@ import {
   buildWorktreePolicyLines,
   EMPTY_TOKEN_USAGE_STATS,
   extractSuggestedSessionTitle,
+  formatKnowledgeRetrievalContextBlock,
   formatWorkSessionPolicyCompact,
   isSpecialistRoleId,
   isTaskComplexity,
@@ -252,6 +253,19 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
     if (presetDirective) {
       lines.push('', presetDirective);
     }
+    if (
+      ws.knowledgeRetrieval &&
+      (ws.knowledgeRetrieval.wrapupHits.length > 0 || ws.knowledgeRetrieval.kbHits.length > 0)
+    ) {
+      const quickBudget = Math.min(app.knowledgeRetrieval.getConfig().maxContextChars, 900);
+      const retrievalBlock = formatKnowledgeRetrievalContextBlock(
+        ws.knowledgeRetrieval,
+        quickBudget,
+      );
+      if (retrievalBlock) {
+        lines.push('', retrievalBlock);
+      }
+    }
     return lines.join('\n');
   }
 
@@ -315,6 +329,18 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
         `- Act as the wise supervisor over Layer 3 task waves when delegation is needed: evaluate every worker wave critically, adopt or reject worker proposals (\`task_adopt_proposal\`), dynamically adjust tasks when facts change, verify with real checks, consider \`orch_run_review\`, and persist wrap-up via \`session_record_wrapup\`${effectiveComplexity === 'simple' ? ' (simple Q&A and lightweight read-only lookups are delivered directly without workers)' : ''}.`,
       );
       lines.push('', buildSageContextBrief(app, ctx));
+    } else if (
+      ws.knowledgeRetrieval &&
+      (ws.knowledgeRetrieval.wrapupHits.length > 0 || ws.knowledgeRetrieval.kbHits.length > 0)
+    ) {
+      const maxContextChars = app.knowledgeRetrieval.getConfig().maxContextChars;
+      const retrievalBlock = formatKnowledgeRetrievalContextBlock(
+        ws.knowledgeRetrieval,
+        maxContextChars,
+      );
+      if (retrievalBlock) {
+        lines.push('', retrievalBlock);
+      }
     }
 
     if (effectiveGate === 'plan_approval') {

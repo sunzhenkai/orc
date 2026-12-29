@@ -28,6 +28,7 @@ import {
   canTransitionWorkSession,
   detectEmptyOrInterruptedTurn,
   extractSuggestedSessionTitle,
+  formatKnowledgeRetrievalTransitionNote,
   isAbortError,
   mergeLiveHarnessUsage,
   type AgentBinding,
@@ -55,6 +56,7 @@ import type { CheckpointService, SessionResumeSnapshot } from './checkpoint-serv
 import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
+import type { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import type { RoleService } from './role-service.js';
 import type { SessionHandoffService } from './session-handoff-service.js';
 import type { SessionTaskService, TaskRunCallbacks } from './session-task-service.js';
@@ -172,6 +174,7 @@ export interface WorkSessionRunnerOptions {
   readonly worktrees?: WorktreeService;
   readonly issueLog?: IssueLogService;
   readonly roles?: RoleService;
+  readonly knowledgeRetrieval?: KnowledgeRetrievalService;
 }
 
 export interface WorkSessionLiveTool {
@@ -498,10 +501,11 @@ export class WorkSessionRunner {
   private readonly worktrees: WorktreeService | undefined;
   private readonly issueLog: IssueLogService | undefined;
   private readonly roles: RoleService | undefined;
+  private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
-    _domains: DomainService,
+    private readonly domains: DomainService,
     private readonly agents: AgentService,
     private readonly bridge: AgentExecutionPort,
     private readonly chat: ChatService,
@@ -521,6 +525,7 @@ export class WorkSessionRunner {
     this.worktrees = options.worktrees;
     this.issueLog = options.issueLog;
     this.roles = options.roles;
+    this.knowledgeRetrieval = options.knowledgeRetrieval;
     this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
       if (this.closed || ev.kind !== 'title_updated') return;
       const run = this.activeRuns.get(ev.session.id);
@@ -1164,6 +1169,51 @@ export class WorkSessionRunner {
           })
           .catch(() => undefined);
         if (wtRes?.session) currentSession = wtRes.session;
+      }
+
+      // Turn 1 preflight knowledge & prior experience retrieval (once per session, non-blocking on KB failures)
+      if (
+        this.knowledgeRetrieval &&
+        !currentSession.knowledgeRetrieval &&
+        !run.controller.signal.aborted
+      ) {
+        const hasPriorAssistantReply = this.store
+          .listMessages(currentSession.transcriptSessionId)
+          .some((m) => m.role === 'assistant' && m.content.trim().length > 0);
+        if (!hasPriorAssistantReply) {
+          const domainSlug =
+            this.store.getDomainById(currentSession.domainId)?.slug ??
+            this.domains.getActive().slug;
+          const snapshot = await this.knowledgeRetrieval
+            .retrieveForWorkSession(currentSession, {
+              ...(domainSlug ? { domainSlug } : {}),
+              cwd: currentSession.cwd,
+              input: currentOptions.input,
+              signal: run.controller.signal,
+            })
+            .catch(() => undefined);
+          const refreshedAfterRetrieval = this.store.getWorkSessionById(currentSession.id);
+          if (refreshedAfterRetrieval) currentSession = refreshedAfterRetrieval;
+          if (
+            snapshot &&
+            (snapshot.wrapupHits.length > 0 ||
+              snapshot.kbHits.length > 0 ||
+              snapshot.warnings.length > 0)
+          ) {
+            const notes = run.view.stream.transitionNotes ?? [];
+            notes.push({
+              afterToolCount: run.view.stream.tools.length,
+              message: formatKnowledgeRetrievalTransitionNote(snapshot),
+            });
+            run.view.stream.transitionNotes = notes;
+            this.emit({
+              kind: 'updated',
+              workSessionId: run.workSessionId,
+              sessionCode: run.view.sessionCode,
+              view: this.snapshotView(run),
+            });
+          }
+        }
       }
 
       while (true) {
