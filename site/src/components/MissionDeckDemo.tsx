@@ -57,7 +57,7 @@ export default function MissionDeckDemo({ t }: { t: Translate }) {
             <div className={'step s' + i} key={step}>
               <b aria-hidden="true">{['✓', '◉', '○'][i]}</b>
               <div>
-                <code>@{['explorer', 'fixer', 'oracle'][i]}</code>
+                <code>@{['explorer', 'fixer', 'reviewer'][i]}</code>
                 {step}
               </div>
               <small>{statuses[i]}</small>

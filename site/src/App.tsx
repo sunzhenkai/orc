@@ -105,7 +105,7 @@ export default function App() {
               <p className="lead">{intro}</p>
               <div className="actions">
                 <a className="cta" href="#quickstart">
-                  {start} <span>↓</span>
+                  {t('快速安装与配置', 'Install & configure')} <span>↓</span>
                 </a>
                 <a href="#engine">{t('探索任务引擎', 'Explore the engine')} →</a>
               </div>

@@ -68,53 +68,53 @@ export function siteData(t: Translate) {
       tag: 'THREE-LAYER MODEL',
       title: t('Main → Session → Task 三层解耦', 'Main → Session → Task'),
       summary: t(
-        '单一只读主会话做前台指挥（长输入自动摘要、静默隐藏原始工具日志），并发工作会话独立实施，清单按需升级 DAG。',
-        'Single read-only Main deck (compact long prompts, clean feed), concurrent WorkSessions, and checklist-to-DAG Tasks.',
+        'Main 普通输入零延迟直派后台 WorkSession，$orc 保留主会话直聊；WorkSession 强制纯编排监督（简单 QA 直出），Layer 3 清单按需升级 DAG。',
+        'Plain Main input dispatches directly to a background WorkSession with zero delay; $orc stays in Main. WorkSessions enforce orchestration supervision (direct answers for simple QA) and upgrade checklists to DAGs on demand.',
       ),
     },
     {
       code: '02',
-      tag: 'DECISION ENGINE',
-      title: t('统一 Decision 引擎与主会话防阻塞', 'Unified Decision engine & Main guard'),
+      tag: '7-STATE WORKSESSION',
+      title: t('7 态工作会话、Worktree 与紧凑边栏', '7-state sessions, worktrees & sidebar'),
       summary: t(
-        '专职或继承决策模型驱动前台路由、写前/超时自动脱手、简报提炼与灰区复核，支持 ACP 保活、审计统计与模拟评测。',
-        'Dedicated or inherited Decision LLM for routing, pre-write/budget offload, handoff distillation, and grey-zone checks with audit stats.',
+        '7 态状态机加正交软归档、自动隔离 Git Worktree；右侧 Sessions 边栏默认紧凑 ±2 任务窗口（Space 三态折叠），支持行内搜索过滤与活跃角色徽章。',
+        '7-state lifecycle with orthogonal soft archive and auto Git worktrees. The Sessions sidebar defaults to a compact ±2 task window (3-state Space folding), inline search filtering, and active role badges.',
       ),
     },
     {
       code: '03',
-      tag: '7-STATE WORKSESSION',
-      title: t('7 态工作会话、Worktree 与任务树边栏', '7-state sessions, worktrees & sidebar tree'),
+      tag: 'SEVEN ROLES & COUNCIL',
+      title: t('七角色强绑定与多模型合议', 'Seven specialist roles & Council'),
       summary: t(
-        '7 态状态机加正交软归档，编码预设自动隔离分支；右侧 Sessions 边栏缩进展示子任务状态，支持折叠与直选详情。',
-        '7-state lifecycle with soft archive, auto Git worktrees, and an indented Sessions sidebar with foldable, inspectable tasks.',
+        '7 角色模型强绑定，仅行首 @role / @council 触发；失败最多自动重试 2 次后暂停并支持 $resume 续跑；内置多席位 @council 与 7 维度 $review。',
+        'Strict per-role model binding across 7 specialists, triggered only at line start. Failed runs retry up to 2 times before auto-pausing for $resume, alongside multi-seat @council and 7-dimension $review.',
       ),
     },
     {
       code: '04',
-      tag: 'HETEROGENEOUS DAG',
-      title: t('异构多 Agent 与合议庭编排', 'Mixed agents & Council'),
+      tag: 'PERMISSION & AUDIT',
+      title: t('统一权限策略、灰区守卫与收件箱', 'Unified permission policy & audit'),
       summary: t(
-        '为每个子任务和专家角色绑定不同 Agent 与模型，支持多席位并行 @council 共识与 7 维度只读代码审查。',
-        'Bind distinct harnesses and models per Task or specialist role, plus parallel @council verdicts and 7-dimension code review.',
+        '统一权限策略引擎加共享审批缓存，6 类高危命令逐次确认，IPC 灰区守卫与脱敏审计落盘；后台简报通过 Ctrl+N / $do 快捷处置。',
+        'Unified permission policy engine with shared approval cache, per-call confirmation for 6 high-risk classes, IPC grey-zone guards with redacted audit logs, and Ctrl+N / $do handoff inbox.',
       ),
     },
     {
       code: '05',
-      tag: 'SAFETY & HANDOFF',
-      title: t('高危拦截与结构化简报收件箱', 'DangerGuard & Session Inbox'),
+      tag: 'KB & POST-COMPLETION',
+      title: t('可插拔知识库与可选收尾流', 'Pluggable KB & post-completion flow'),
       summary: t(
-        '6 类高危命令加灰区审计逐次确认；后台会话产出结构化简报，通过 Ctrl+N / Tab 快捷处置或 $do 随时收口。',
-        'Per-call DangerGuard confirmation and persistent handoffs with Tab quick-dispositions via Ctrl+N and $do.',
+        '内置 $kb 可插拔知识库（LLMWiki / 本地 Markdown），支持按域路由与写前脱敏闸门；提供 $wrap 可选收尾流（check / memory / better）。',
+        'Pluggable $kb knowledge sources (LLMWiki / local Markdown) with per-domain routing and pre-write redaction gates, plus optional $wrap post-completion flows (check / memory / better).',
       ),
     },
     {
       code: '06',
-      tag: 'HARNIX ENGINE',
-      title: t('基于 harnix，不重造运行时', 'Built on harnix'),
+      tag: 'HARNIX & SELF-EVOLVE',
+      title: t('harnix 运行时、自更新与诊断进化', 'harnix runtime, self-update & evolve'),
       summary: t(
-        '复用本机 ACP 编码 Agent 与模型目录，单点进程池与信号量限流，零 SQLite 帧缓存渲染。',
-        'Reuse local ACP coding agents and provider catalogs with pooled processes and zero-SQLite cached rendering.',
+        '基于 harnix 复用本机 ACP 与 models.dev 目录，支持 7 级推理强度与零 SQLite 帧缓存渲染，内置 orc update 自更新与 $doctor 诊断进化。',
+        'Built on harnix to reuse local ACP agents and models.dev catalogs, with 7-level reasoning effort, zero-SQLite frame-cached rendering, orc update self-updates, and $doctor diagnostics.',
       ),
     },
   ];
@@ -185,13 +185,14 @@ export function siteData(t: Translate) {
       style: 'sage',
       phaseGate: 'none',
       verificationMode: 'strict',
-      gateLabel: t('首轮对齐意图 · 严格验收', 'Align intent first · strict verification'),
+      gateLabel: t('首轮只读对齐意图（user_confirm 门禁）· 严格验收', 'First-turn read-only alignment (user_confirm gate) · strict'),
       summary: t(
-        '方案与边界尚未敲定：首轮只读摸底、澄清理解并呈现 2–3 个清晰选项，等你拍板后再进入实施与严格回归。',
-        'Inspect read-only and align on 2–3 options on the first turn before implementing with strict verification.',
+        '方案与边界尚未敲定：首轮强制只读摸底、澄清意图并触发 user_confirm 门禁呈现 2–3 个清晰选项，等你确认后再进入实施与严格验收。',
+        'First turn stays strictly read-only to inspect context, clarify intent, and pause at a user_confirm gate with 2–3 options before implementing with strict verification.',
       ),
       example: t('$shape 设计多租户配额告警方案', '$shape Design multi-tenant quota alerts'),
       activeStates: ['active', 'waiting', 'done'],
+      gatedStates: ['waiting'],
     },
     {
       id: 'fix',
@@ -273,19 +274,19 @@ export function siteData(t: Translate) {
       handle: '@oracle',
       name: t('战略顾问', 'Oracle'),
       access: t('只读分析', 'Read only'),
-      summary: t('审查代码和架构决策，指出风险。', 'Assess architecture and code risks.'),
+      summary: t('评估架构决策与演进取舍，指出深层风险。', 'Assess architecture trade-offs and deep risks.'),
       sampleBinding: 'acp:codex@o3',
     },
     {
-      id: 'council',
-      handle: '@council',
-      name: t('多模型合议庭', 'Council'),
+      id: 'reviewer',
+      handle: '@reviewer',
+      name: t('评审专家', 'Reviewer'),
       access: t('只读分析', 'Read only'),
       summary: t(
-        '多个席位独立分析，由主席汇总分歧和结论。',
-        'Gather independent opinions and synthesize a verdict.',
+        '独立代码 Review、方案评审与质量门禁，默认联动 $review。',
+        'Independent code review, design audit, and quality gate; paired with $review by default.',
       ),
-      sampleBinding: 'master + multi-seat (alpha / beta / ...)',
+      sampleBinding: 'acp:codex@gpt-5',
     },
     {
       id: 'designer',
@@ -303,6 +304,17 @@ export function siteData(t: Translate) {
       summary: t('修复范围明确的问题并补齐测试。', 'Fix a specific issue and add tests.'),
       sampleBinding: 'native:openai@gpt-4o',
     },
+    {
+      id: 'council',
+      handle: '@council',
+      name: t('多模型合议庭', 'Council'),
+      access: t('只读分析', 'Read only'),
+      summary: t(
+        '多个席位独立分析，由主席汇总分歧和结论，适合关键方案拍板与交叉验证。',
+        'Multiple independent seats analyze in parallel while a master synthesizes trade-offs and verdicts.',
+      ),
+      sampleBinding: 'master + multi-seat (alpha / beta / ...)',
+    },
   ];
 
   const REFERENCE_TABS: readonly ReferenceTab[] = [
@@ -311,7 +323,7 @@ export function siteData(t: Translate) {
       label: t('键盘快捷键', 'Shortcuts'),
       subtitle: t(
         'Mission Deck TUI 高频按键（零 SQLite 帧缓存渲染，保留原生滚屏历史）',
-        'Mission Deck shortcuts',
+        'Mission Deck shortcuts (zero-SQLite frame-cached rendering)',
       ),
       items: [
         {
@@ -329,10 +341,24 @@ export function siteData(t: Translate) {
           ),
         },
         {
-          key: 'Ctrl+T / Ctrl+R',
+          key: 'Ctrl+T / Ctrl+R · Space/z',
           desc: t(
-            '显隐或聚焦右侧 Sessions 边栏（置顶 MAIN + 缩进展示子任务状态：↑↓ 选会话或任务、↵ 打开/看详情、Space/z 折叠，已完成默认折叠）',
-            'Toggle or focus Sessions sidebar (pinned MAIN + indented session tasks: ↑↓ select session/task, Enter open/inspect, Space/z fold)',
+            '显隐或聚焦右侧 Sessions 边栏；支持行内搜索过滤、活跃角色徽章，Space/z 在 ±2 紧凑窗口 / 全展开 / 全折叠三态间切换',
+            'Toggle/focus Sessions sidebar with inline search, active role badges, and Space/z 3-state folding (±2 compact / expanded / collapsed)',
+          ),
+        },
+        {
+          key: t('↑（排队消息）', '↑ (queued)'),
+          desc: t(
+            '在输入框按 ↑ 召回最近一条尚未发送的排队消息到编辑区修改或重发',
+            'Press ↑ in the composer to recall the latest queued message back for editing',
+          ),
+        },
+        {
+          key: 'Ctrl+C / Esc',
+          desc: t(
+            '职责分离：Esc 取消弹窗、中断当前生成或退出子模式；Ctrl+C 清空输入或双击安全退出',
+            'Separated controls: Esc dismisses overlays or cancels active generation; Ctrl+C clears input or exits cleanly on double press',
           ),
         },
         {
@@ -343,28 +369,17 @@ export function siteData(t: Translate) {
           ),
         },
         {
-          key: 'Ctrl+B',
+          key: 'Ctrl+B · Ctrl+G / Ctrl+L',
           desc: t(
-            '打开交互式 3 标签 Mission Board（1.Sessions / 2.Tasks / 3.Archive）',
-            'Open the 3-tab Mission Board (Sessions / Tasks / Archive)',
+            'Ctrl+B 打开 3 标签 Mission Board；Ctrl+G 切换 Agent 与预设；Ctrl+L 切换模型与 7 级推理强度',
+            'Mission Board (Ctrl+B), Agent/preset picker (Ctrl+G), or model & 7-level effort picker (Ctrl+L)',
           ),
         },
         {
-          key: 'Ctrl+G / Ctrl+L',
-          desc: t('切换活动 Agent（含预设与 ACP 一键同步）或模型与推理强度', 'Choose an agent or model'),
-        },
-        {
-          key: 'Ctrl+P / Ctrl+O',
+          key: 'Ctrl+P / Ctrl+O · Shift+Tab',
           desc: t(
-            'Ctrl+P 审阅 4 段方案（[A] 批准 / [R] 修订）；Ctrl+O 展开或折叠长输入摘要、思考/工具卡片与任务树',
-            'Review plans (Ctrl+P) or toggle compact prompt summaries, thinking/tool cards & task trees (Ctrl+O)',
-          ),
-        },
-        {
-          key: 'Shift+Tab · $ / @ !',
-          desc: t(
-            'Shift+Tab 轮换预设 · $ 命令补全 · / Skill 补全 · @角色/@文件 · !/!! 本地 Shell',
-            'Cycle presets, complete commands/skills/mentions, or run local shell',
+            'Ctrl+P 审阅 4 段方案；Ctrl+O 折叠/展开长输入摘要与工具卡片；Shift+Tab 轮换预设',
+            'Review 4-part plans (Ctrl+P), toggle compact cards (Ctrl+O), or cycle presets (Shift+Tab)',
           ),
         },
       ],
@@ -375,66 +390,59 @@ export function siteData(t: Translate) {
       subtitle: t('三层架构统一命令，在主会话与简报收件箱中直接调度', 'Interactive commands'),
       items: [
         {
-          key: '$main [show|think|style|agent]',
+          key: '$orc [<prompt>|init|config]',
           desc: t(
-            '查看或调整主会话推理强度（默认 low）、默认工作会话风格与专属主会话 Agent',
-            'Configure single-active Main effort, default session style, and Main agent',
+            '主会话直聊（不转后台；普通输入则零延迟直派后台 WorkSession），或初始化工作区与查看配置',
+            'Chat directly in Main (plain input dispatches straight to a background WorkSession), init workspace, or inspect config',
           ),
         },
         {
-          key: '$orc [<prompt>|init|config]',
+          key: '$main · $think <off|...|max>',
           desc: t(
-            '直接在主会话对话（禁用自动转后台，Ctrl+J 可手动转后台），或初始化工作区与查看配置',
-            'Chat directly in Main (no auto-offload; Ctrl+J offloads), init workspace, or view config',
+            '配置主会话默认风格与专属绑定；$think 支持 7 级推理强度（off / minimal / low / medium / high / xhigh / max）',
+            'Configure Main style/agent; $think switches across all 7 reasoning effort levels (off to max)',
           ),
         },
         {
           key: '$ship · $shape · $fix · $epic · $research',
           desc: t(
-            '五大启动预设：按需分配 Git worktree 与只读/方案门禁，全部非阻塞后台运行',
+            '五大启动预设：按需分配 Git worktree、user_confirm / 方案门禁或全程只读，非阻塞后台运行',
             'Launch preset background WorkSessions with right-sized gates and worktrees',
           ),
         },
         {
           key: '$session [list|use|new|run|pause|resume|archive]',
           desc: t(
-            '全生命周期管理工作会话：切换视图、断点续跑、归档与查看结构化收尾记录',
-            'Manage WorkSessions across all 7 states, checkpoints, wrap-ups, and archive',
+            '全生命周期管理 7 态工作会话：切换视图、失败暂停后 $resume 续跑、软归档与收尾记录',
+            'Manage 7-state WorkSessions, $resume paused runs, wrap-ups, and soft archive',
           ),
         },
         {
-          key: '$task [list|add|done|assign|run|retry|attach]',
+          key: '$task [list|add --run/--bg|start|assign|attach]',
           desc: t(
-            '管理 Layer 3 层级清单与可执行 DAG 任务，支持单步分配异构模型与 $attach 接管',
-            'Manage checklist and executable DAG tasks inside a WorkSession',
+            '管理 Layer 3 层级清单与手动子任务（支持 add --run/--bg、start 启动、分配异构角色与 $attach 接管）',
+            'Manage Layer 3 checklists and manual subtasks (add --run/--bg, start, assign roles, $attach)',
           ),
         },
         {
-          key: '$worktree [status|list|create|clean|on|off]',
+          key: '$kb · $wrap · $doctor',
           desc: t(
-            '查看、按需创建、安全清理工作会话的隔离 Git worktree 或开关自动隔离',
-            'Inspect, provision, safely clean, or toggle Git worktree isolation',
+            '$kb 检索与管理可插拔知识库；$wrap 触发可选收尾流（check / memory / better）；$doctor 跑体检与诊断进化',
+            'Search/manage pluggable $kb sources, run $wrap post-completion flows, or invoke $doctor diagnostics',
           ),
         },
         {
-          key: '$inbox · $do · $digest',
+          key: '$inbox · $do · $digest · $worktree',
           desc: t(
-            '查看后台简报、主会话一键快捷处置或按需将简报消化并入主会话上下文',
-            'Review handoffs, execute quick dispositions, or digest summaries into Main',
+            '处置后台简报或并入主会话上下文；管理工作会话的隔离 Git worktree',
+            'Handle Session Inbox handoffs, digest into Main, or manage isolated Git worktrees',
           ),
         },
         {
-          key: '$decision [show|on|off|agent|scenario|stats|test]',
+          key: '$role · $council · $review · $decision · $permission',
           desc: t(
-            '配置统一 Decision 引擎（专职/继承/自动选模）、5 大决策场景开关、审计统计与模拟干跑',
-            'Configure Decision engine (dedicated/inherit/auto), 5 scenario toggles, audit stats, and dry-run tests',
-          ),
-        },
-        {
-          key: '$role · $council · $review · $permission',
-          desc: t(
-            '配置 6 专家角色与多模型合议庭、运行 7 维度只读代码审查、切换权限与高危守护',
-            'Configure roles/council, run read-only code review, and manage DangerGuard',
+            '管理 7 专家角色（含 @reviewer）与 @council、运行 7 维度 $review、配置统一 Decision 引擎与权限策略',
+            'Configure 7 specialist roles (incl. @reviewer) & @council, run $review, Decision engine, and permission policy',
           ),
         },
       ],
@@ -442,49 +450,43 @@ export function siteData(t: Translate) {
     {
       id: 'cli',
       label: t('脚本化 CLI', 'CLI'),
-      subtitle: t('全量支持 --json 输出，便于自动化流水线与外部 Agent 编排', 'Shell commands'),
+      subtitle: t('全量支持 --json 输出，便于自动化流水线与外部 Agent 代配', 'Shell commands'),
       items: [
         {
-          key: 'orc main show / orc main think low',
-          desc: t('查看或调整主会话的推理强度、默认风格与专属绑定', 'Inspect or configure Main settings'),
+          key: 'orc update [--check]',
+          desc: t('检查或一键自更新 orc 到最新版本（支持指定 --ref）', 'Check or self-update orc to the latest version'),
         },
         {
           key: 'orc agent discover --sync',
-          desc: t('自动发现并接入本机已安装的 ACP 编码 Agent', 'Discover and sync local ACP agents'),
+          desc: t('自动发现并同步本机已安装的 ACP 编码 Agent', 'Discover and sync local ACP agents'),
         },
         {
-          key: 'orc session new "..." --preset epic',
-          desc: t('按预设创建 WorkSession（支持 --style 与 --worktree）', 'Create a WorkSession with preset/style'),
+          key: 'orc preset add <id> <spec> --effort <level> / use <id>',
+          desc: t('创建并切换 Shift+Tab 常用模型与 7 级推理强度预设', 'Create and activate Shift+Tab model & effort presets'),
+        },
+        {
+          key: 'orc role set <role> <spec> --effort <level>',
+          desc: t('为 7 大专家角色强绑定独立模型与推理强度（支持 role council）', 'Bind a model and effort level to any of the 7 roles'),
+        },
+        {
+          key: 'orc session new "..." --preset epic / resume S-1',
+          desc: t('按预设创建 WorkSession 或从持久化断点恢复续跑', 'Create a WorkSession by preset or resume from checkpoint'),
         },
         {
           key: 'orc task assign S-1 T2 role:fixer',
-          desc: t(
-            '将可执行 DAG 任务精准分配给专家角色或特定 harness:id@model',
-            'Assign an executable Task to a specialist role or binding',
-          ),
+          desc: t('将可执行 DAG 子任务精准分配给专家角色或具体模型', 'Assign an executable DAG task to a role or binding'),
         },
         {
-          key: 'orc session resume S-1',
-          desc: t('从持久化断点快照恢复上下文并自动续跑', 'Resume a saved WorkSession from checkpoint'),
-        },
-        {
-          key: 'orc worktree status S-1 / clean S-1',
-          desc: t('检查并安全清理隔离 Git worktree（受 DangerGuard 保护）', 'Inspect or safely clean a session worktree'),
+          key: 'orc kb add <id> --kind ... / probe / search "<q>"',
+          desc: t('接入 LLMWiki 或本地 Markdown 知识库、连通探测与跨源检索', 'Add, probe, and search LLMWiki or local Markdown KBs'),
         },
         {
           key: 'orc review uncommitted --engine builtin',
-          desc: t('对未提交改动执行只读 7 维度分级审查并可保存报告', 'Review uncommitted changes'),
+          desc: t('对未提交改动执行只读 7 维度分级审查并可保存报告', 'Run 7-dimension read-only review on uncommitted diffs'),
         },
         {
-          key: 'orc decision show / test main_route "..."',
-          desc: t(
-            '查看 Decision 引擎生效模型与审计统计，或干跑路由/脱手/高危灰区决策',
-            'Inspect effective Decision model & audit stats, or dry-run routing/offload/danger decisions',
-          ),
-        },
-        {
-          key: 'orc council "<question>" --json',
-          desc: t('以脚本模式并发征询多模型席位并输出 JSON 共识结论', 'Ask the council and return JSON'),
+          key: 'orc doctor [--evolve --offline] · orc council "<q>" --json',
+          desc: t('运行工作区与凭据体检/离线进化诊断，或脚本化并发合议', 'Run workspace diagnostics/evolve or scripted JSON council'),
         },
       ],
     },
@@ -495,24 +497,24 @@ export function siteData(t: Translate) {
       label: t('本地状态落盘', 'Local state'),
       value: '~/.orc/orc.db',
       desc: t(
-        '三层状态与简报落盘本机 SQLite（v11→v12 自动备份无损升级）。',
-        'Three-layer state lives in local SQLite with automatic backup on migration.',
+        '三层状态、简报与审计记录落盘本机 SQLite（升级迁移自动备份，禁止手改）。',
+        'Three-layer state, handoffs, and audit records stay in local SQLite with automatic backup on migration.',
       ),
     },
     {
       label: t('最小凭据暴露', 'Credentials'),
-      value: t('0600 隔离 · 零明文入参', '0600 file permissions'),
+      value: t('0600 隔离 · --api-key-env / senv', '0600 isolation · env / senv'),
       desc: t(
-        '可用环境变量或 senv 注入密钥，避免明文写入命令参数。',
-        'Inject secrets via env vars or senv without passing plaintext keys on CLI.',
+        '统一通过环境变量或 senv 注入密钥，不把明文凭据写入命令行参数或对话历史。',
+        'Inject secrets via --api-key-env or senv without exposing plaintext keys in CLI args or chat logs.',
       ),
     },
     {
-      label: t('主会话只读 + 高危守护', 'Readonly Main + DangerGuard'),
-      value: t('写前拦截 + 6 类高危逐次确认', 'Pre-write offload + 6 danger guards'),
+      label: t('统一权限策略与脱敏审计', 'Unified policy & redacted audit'),
+      value: t('共享审批缓存 + 6 类高危逐次确认', 'Shared cache + 6 danger guards'),
       desc: t(
-        '主会话零污染自动转入隔离 worktree，高危 Git/删库/发布命令强制逐次审批。',
-        'Main offloads writes to isolated worktrees; destructive ops require per-call approval.',
+        '统一权限策略引擎加共享审批缓存；6 类高危命令强制逐次确认，IPC 灰区守卫与写前脱敏审计全程落盘。',
+        'Unified permission policy engine with shared approval cache, per-call confirmation for 6 high-risk categories, IPC grey-zone guards, and redacted audit trails.',
       ),
     },
   ] as const;
