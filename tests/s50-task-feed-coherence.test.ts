@@ -658,9 +658,14 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
         const replyMatches = enteredPlain.match(/已核对并同步：259c5ac/gu) ?? [];
         expect(userMatches).toHaveLength(1);
         expect(replyMatches).toHaveLength(1);
-        // Upgraded in-place with richer live stream metadata (tool + real agent label, not plain assistant)
-        expect(enteredPlain).toContain('run_command');
+        // Upgraded in-place with richer live stream metadata (compact tool summary + real agent label, not plain assistant)
+        expect(enteredPlain).toContain('已完成 1 步操作 · Ctrl+O 展开明细');
+        expect(enteredPlain).not.toContain('run_command');
         expect(enteredPlain).toContain('native:openai@gpt-4o');
+        // Expanding via Ctrl+O reveals the raw tool card from the upgraded live stream
+        term.sendInput('\x0f');
+        expect(feedText(ctrl)).toContain('run_command');
+        term.sendInput('\x0f');
         // Feed must NOT claim an active streaming Esc-pausable stream below; MissionStrip shows distillation note
         expect(enteredPlain).not.toContain('Live background stream attached below (Esc pauses');
         expect(enteredPlain).not.toContain('Entered session S-1:');

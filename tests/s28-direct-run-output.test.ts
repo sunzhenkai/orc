@@ -314,8 +314,14 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
       expect(streamFeedText).toContain('P0 · 根分区零风险清理');
       expect(streamFeedText).toContain('/home/dev/.local/vcpkg/buildtrees');
       expect(streamFeedText).toContain('/var/lib/mongo');
-      expect(streamFeedText).toContain('ssh host-a df -h');
+      expect(streamFeedText).toContain('已完成 1 步操作 · Ctrl+O 展开明细');
+      expect(streamFeedText).not.toContain('ssh host-a df -h');
       expect(streamFeedText).toContain(`WorkSession ${sStream.code} tasks finished → done`);
+
+      // Expanding details via Ctrl+O reveals the underlying raw tool card
+      term.sendInput('\x0f');
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('ssh host-a df -h');
+      term.sendInput('\x0f');
 
       // Completion notice must not dump raw `ARTIFACTS: none`
       const finishNotice = ctrl.feed

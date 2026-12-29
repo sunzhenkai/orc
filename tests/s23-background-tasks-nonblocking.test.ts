@@ -378,9 +378,19 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
 
       expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
       const s1FeedPlain = stripAnsi(ctrl.feed.render(92).join('\n'));
-      expect(s1FeedPlain).toContain('run_command');
-      expect(s1FeedPlain).toContain('ssh host-a df -hT');
+      expect(s1FeedPlain).toContain('处理中 · 已完成 0/1 步（正在排查信息）');
+      expect(s1FeedPlain).toContain('Ctrl+O 展开明细');
+      expect(s1FeedPlain).not.toContain('run_command');
+      expect(s1FeedPlain).not.toContain('ssh host-a df -hT');
       expect(s1FeedPlain).toContain('正在分析 host-a 磁盘占用…');
+
+      // Ctrl+O expands raw tool cards in WorkSession; Ctrl+O again collapses back to compact summary
+      term.sendInput('\x0f');
+      const s1FeedExpanded = stripAnsi(ctrl.feed.render(92).join('\n'));
+      expect(s1FeedExpanded).toContain('run_command');
+      expect(s1FeedExpanded).toContain('ssh host-a df -hT');
+      term.sendInput('\x0f');
+      expect(stripAnsi(ctrl.feed.render(92).join('\n'))).not.toContain('run_command');
       // User bubble for the active turn must NOT be duplicated!
       const userOccurrences = s1FeedPlain.split('梳理 host-a 磁盘清理方案').length - 1;
       expect(userOccurrences).toBeLessThanOrEqual(2); // 1 in Entered notice title + 1 user bubble
@@ -840,49 +850,59 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       await ctrl.handleSubmit('$ship 梳理 host-a 磁盘清理方案');
       await waitFor(() => s1ToolStarted);
 
-      // Focus running S-1 -> composer top-right shows spinner + S-1 · run_command + Esc pause
+      // Focus running S-1 -> composer top-right shows spinner + humanized action + Esc pause by default
       await ctrl.handleSubmit('$session use S-1');
       const runningComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
       expect(runningComposer).toContain('S-1 · active');
-      expect(runningComposer).toContain('S-1 · run_command');
+      expect(runningComposer).toContain('S-1 · 正在排查信息');
+      expect(runningComposer).not.toContain('S-1 · run_command');
       expect(runningComposer).toContain('Esc pause');
       expect(runningComposer).toContain('Follow up on this session');
 
-      // Scenario 1: Focused background session S-1 finishes turn -> composer clears stuck S-1 · run_command!
+      // Ctrl+O expands details -> composer shows raw tool name until toggled back
+      term.sendInput('\x0f');
+      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-1 · run_command');
+      term.sendInput('\x0f');
+      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-1 · 正在排查信息');
+
+      // Scenario 1: Focused background session S-1 finishes turn -> composer clears active tool label!
       s1Gate.resolve('HOST-A 清理完成');
       await app.workSessionRunner.waitForSessions(['S-1']);
       expect(app.workSessions.getWorkSession('S-1').status).toBe('waiting');
 
       const completedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
       expect(completedComposer).toContain('S-1 · waiting');
+      expect(completedComposer).not.toContain('S-1 · 正在排查信息');
       expect(completedComposer).not.toContain('S-1 · run_command');
       expect(completedComposer).not.toContain('Esc pause');
       expect(completedComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
       expect(completedComposer).toContain('permission:ask');
       expect(completedComposer).toContain('Ctrl+X main');
 
-      // Scenario 2: Start S-2, focus it while running, then clear session focus -> composer clears S-2 · run_command
+      // Scenario 2: Start S-2, focus it while running, then clear session focus -> composer clears S-2 tool label
       await ctrl.handleSubmit('$session exit');
       await ctrl.handleSubmit('$ship 梳理 host-b 机器磁盘清理方案');
       await waitFor(() => s2ToolStarted);
       await ctrl.handleSubmit('$session use S-2');
-      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-2 · run_command');
+      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-2 · 正在排查信息');
 
       await ctrl.handleSubmit('$session exit');
       const unfocusedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
+      expect(unfocusedComposer).not.toContain('S-2 · 正在排查信息');
       expect(unfocusedComposer).not.toContain('S-2 · run_command');
       expect(unfocusedComposer).not.toContain('Esc pause');
       expect(unfocusedComposer).toContain('bg:1');
 
-      // Scenario 3: Refocus S-2 and pause via Esc -> composer clears S-2 · run_command and shows paused
+      // Scenario 3: Refocus S-2 and pause via Esc -> composer clears S-2 tool label and shows paused
       await ctrl.handleSubmit('$session use S-2');
-      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-2 · run_command');
+      expect(stripAnsi(ctrl.composer.render(110).join('\n'))).toContain('S-2 · 正在排查信息');
       term.sendInput('\x1b'); // Esc pauses active background WorkSession
       await app.workSessionRunner.waitForSessions(['S-2']);
       expect(app.workSessions.getWorkSession('S-2').status).toBe('paused');
 
       const pausedComposer = stripAnsi(ctrl.composer.render(110).join('\n'));
       expect(pausedComposer).toContain('S-2 · paused');
+      expect(pausedComposer).not.toContain('S-2 · 正在排查信息');
       expect(pausedComposer).not.toContain('S-2 · run_command');
       expect(pausedComposer).not.toContain('Esc pause');
       expect(pausedComposer).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);

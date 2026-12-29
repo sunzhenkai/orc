@@ -812,27 +812,35 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
       expect(app.getUiPreferences().expandDetails).toBe(false);
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('run_command');
 
-      // Dispatch an explicit Sage WorkSession (default style is sage), enter it -> shows tool logs cleanly
+      // Dispatch an explicit Sage WorkSession (default style is sage), enter it -> hides raw tool logs by default (expandable via $expand / Ctrl+O)
       await ctrl.handleSubmit('$ship 排查笔记宽度问题 :: 排查笔记宽度问题');
       const sageWs = app.workSessions.listWorkSessions('personal')[0]!;
       await app.workSessionRunner.waitForSessions([sageWs.id]);
 
       await ctrl.handleSubmit(`$session use ${sageWs.code}`);
-      expect(ctrl.feed.getHideToolLogs()).toBe(false);
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
       await ctrl.handleSubmit('继续分析宽度溢出原因');
       await app.workSessionRunner.waitForSessions([sageWs.id]);
       const sageWsFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
       expect(sageWsFeed).toContain('已定位布局问题。');
-      expect(sageWsFeed).toContain('run_command');
-      expect(sageWsFeed).toContain('ls -la src/');
+      expect(sageWsFeed).toContain('已完成 1 步操作 · Ctrl+O 展开明细');
+      expect(sageWsFeed).not.toContain('run_command');
+      expect(sageWsFeed).not.toContain('ls -la src/');
 
-      // Returning to Main via Ctrl+X re-enables Main-session tool hiding without printing a nav notice
+      await ctrl.handleSubmit('$expand');
+      const sageWsExpanded = stripAnsi(ctrl.feed.render(120).join('\n'));
+      expect(sageWsExpanded).toContain('run_command');
+      expect(sageWsExpanded).toContain('ls -la src/');
+      await ctrl.handleSubmit('$expand');
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('run_command');
+
+      // Returning to Main via Ctrl+X keeps Main-session tool hiding without printing a nav notice
       term.sendInput('\x18');
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
       expect(ctrl.feed.getHideToolLogs()).toBe(true);
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('Returned to Main session');
 
-      // Even under orchestrator default style, Main session still hides raw tool logs
+      // Under orchestrator default style, WorkSession still hides raw tool logs by default while $attach keeps raw tool cards visible
       await ctrl.handleSubmit('$main style orchestrator');
       expect(ctrl.feed.getHideToolLogs()).toBe(true);
       const orchWs = app.workSessions.createWorkSession({
@@ -843,7 +851,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
         style: 'orchestrator',
       });
       await ctrl.handleSubmit(`$session use ${orchWs.code}`);
-      expect(ctrl.feed.getHideToolLogs()).toBe(false);
+      expect(ctrl.feed.getHideToolLogs()).toBe(true);
       const orchWsAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
       orchWsAst.tools.push({
         id: 'tc_orch_ws',
@@ -853,6 +861,26 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
         startedAt: Date.now(),
       });
       orchWsAst.status = 'done';
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('已完成 1 步操作');
+      expect(stripAnsi(ctrl.feed.render(120).join('\n'))).not.toContain('run_command');
+
+      // Direct $attach onto a task worker shows raw tool cards by default
+      app.sessionTasks.upsertTask('work_session', orchWs.id, {
+        key: 'T1',
+        title: 'Inspect diff',
+        objective: 'Run git diff',
+      });
+      await ctrl.handleSubmit('$attach T1');
+      expect(ctrl.feed.getHideToolLogs()).toBe(false);
+      const attachedAst = ctrl.feed.startAssistantMessage('native:openai@gpt-4o');
+      attachedAst.tools.push({
+        id: 'tc_attach_ws',
+        name: 'run_command',
+        title: 'git diff',
+        status: 'ok',
+        startedAt: Date.now(),
+      });
+      attachedAst.status = 'done';
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('run_command');
     } finally {
       ctrl?.stop();
