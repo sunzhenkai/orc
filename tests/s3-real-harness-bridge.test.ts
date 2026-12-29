@@ -5,6 +5,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
+import { HarnixBridge } from '../src/adapters/harnix/bridge.js';
+import { defaultHarnixSettings } from 'harnix';
 
 function startMockOpenAiServer(): Promise<{
   readonly baseUrl: string;
@@ -182,7 +184,7 @@ rl.on('line', (line) => {
             toolCallId: 'call_run_cmd_1',
             title: 'hostname && uname -a',
             kind: 'execute',
-            rawInput: { CommandLine: 'hostname && uname -a' },
+            rawInput: { CommandLine: promptText.includes('SAFE_QUERY') ? 'git status' : 'hostname && uname -a' },
           },
           options: [
             { optionId: 'allow', kind: 'allow_once', name: 'Allow once' },
@@ -346,7 +348,47 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     expect(t2Session.acpSessionId).toBe('acp_ses_1');
   });
 
-  it('forwards ACP run_command permission requests to onAskPermission in ask mode even when harnix_settings.acp.defaults.readonlyOnly is true, and blocks in readonly mode', async () => {
+  it('runs a worker while the same ACP agent holds its only parent slot', async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orc-acp-lanes-'));
+    const script = path.join(tmpDir, 'mock-acp.mjs');
+    await fs.writeFile(script, MOCK_ACP_SCRIPT);
+    const instance = createOrcApp({ dbPath: ':memory:', secrets: new MemorySecretStore() });
+    app = instance;
+    instance.agents.updateHarnixSettings({ acp: { maxConcurrentSessions: 1 } });
+    const settings = instance.agents.upsertAcpAgent({
+      id: 'mock-acp', name: 'Mock ACP', enabled: true, command: process.execPath,
+      args: [script], envPassthrough: ['PATH'], cwdPolicy: 'workspace',
+      initTimeoutMs: 5000, promptTimeoutMs: 5000, idleTimeoutMs: 5000,
+      permission: {
+        mode: 'ask', allowRead: true, allowSearch: true, allowFetch: false,
+        allowWrite: false, allowExecute: false,
+      },
+    }, true);
+    expect(settings.acp.maxConcurrentSessions).toBe(1);
+    const create = () => instance.chat.createMainSession({
+      domainSlug: 'personal', cwd: tmpDir!,
+      binding: { harnessKind: 'acp', acpAgentId: 'mock-acp' },
+    });
+    const parent = create();
+    const worker = create();
+    let workerReply = '';
+    const result = await instance.chat.sendMessage({
+      sessionId: parent.id, input: 'TRIGGER_RUN_COMMAND', permissionMode: 'ask',
+      onAskPermission: async () => {
+        const reply = await instance.chat.sendMessage({
+          sessionId: worker.id, input: 'Inspect', taskKey: 'T1',
+          mcpServers: [{ name: 'orc-worker', command: process.execPath, args: [], env: [] }],
+          signal: AbortSignal.timeout(3000),
+        });
+        workerReply = reply.reply.content;
+        return 'allow_once';
+      },
+    });
+    expect(workerReply).toContain('ACP reply');
+    expect(result.reply.content).toContain('PERMISSION_OUTCOME=allow');
+  });
+
+  it('forwards ACP run_command permission requests to onAskPermission in ask mode even when harnix_settings.acp.defaults.readonlyOnly is true, and blocks unsafe commands in readonly mode', async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orc-real-acp-perm-'));
     const acpScriptPath = path.join(tmpDir, 'mock-acp.mjs');
     await fs.writeFile(acpScriptPath, MOCK_ACP_SCRIPT, 'utf8');
@@ -406,7 +448,7 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     expect(askRes.model).toBe('acp-default');
     expect(app.agents.getCachedAcpModelId('mock-acp', session.id)).toBe('acp-default');
 
-    // 2. In `readonly` mode (e.g. /perm readonly or Explorer/Oracle roles), ACP execute MUST be denied without prompting
+    // 2. In `readonly` mode (e.g. /perm readonly or Explorer/Oracle roles), unsafe ACP execute MUST be denied without prompting
     const roAsked: string[] = [];
     const roRes = await app.chat.sendMessage({
       sessionId: session.id,
@@ -419,5 +461,39 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     });
     expect(roAsked).toEqual([]);
     expect(roRes.reply.content).toContain('PERMISSION_OUTCOME=deny');
+    const safe = await app.chat.sendMessage({
+      sessionId: session.id,
+      input: 'TRIGGER_RUN_COMMAND SAFE_QUERY',
+      permissionMode: 'readonly',
+    });
+    expect(safe.reply.content).toContain('PERMISSION_OUTCOME=allow');
+  });
+
+
+  it('isolates ACP pool by concurrencyLane for default and worker with maxConcurrentSessions 1', async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orc-lane-pool-'));
+    const acpScriptPath = path.join(tmpDir, 'mock-acp.mjs');
+    await fs.writeFile(acpScriptPath, MOCK_ACP_SCRIPT, 'utf8');
+    const settings = defaultHarnixSettings();
+    settings.acp.maxConcurrentSessions = 1;
+    settings.acp.defaults.readonlyOnly = false;
+    settings.acp.agents['mock-lane'] = {
+      id: 'mock-lane', name: 'Mock Lane', enabled: true, command: process.execPath,
+      args: [acpScriptPath], envPassthrough: ['PATH'], cwdPolicy: 'workspace',
+      initTimeoutMs: 10_000, promptTimeoutMs: 15_000, idleTimeoutMs: 10_000,
+      permission: { mode: 'auto', allowRead: true, allowSearch: true, allowFetch: false, allowWrite: true, allowExecute: true },
+    };
+    const bridge = new HarnixBridge(new MemorySecretStore());
+    try {
+      const mcpServers = [{ name: 'shared', command: process.execPath, args: ['--version'], env: [] }];
+      const [parent, worker] = await Promise.all([
+        bridge.execute({ sessionId: 'parent-s', cwd: tmpDir!, input: 'hi', binding: { harnessKind: 'acp', acpAgentId: 'mock-lane' }, settings, mcpServers, concurrencyLane: 'default' }),
+        bridge.execute({ sessionId: 'worker-s', cwd: tmpDir!, input: 'hi', binding: { harnessKind: 'acp', acpAgentId: 'mock-lane' }, settings, mcpServers, concurrencyLane: 'worker' }),
+      ]);
+      expect(parent.result.text ?? JSON.stringify(parent.result)).toContain('ACP reply');
+      expect(worker.result.text ?? JSON.stringify(worker.result)).toContain('ACP reply');
+    } finally {
+      await bridge.closeAll();
+    }
   });
 });

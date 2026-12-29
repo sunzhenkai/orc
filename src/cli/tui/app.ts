@@ -1,3 +1,4 @@
+import { isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -329,7 +330,7 @@ export function extractSidebarRoleFromToolCall(
     if (
       typeof serverRaw === 'string' &&
       serverRaw.trim().length > 0 &&
-      serverRaw.trim().toLowerCase() !== 'orc'
+      !isInternalOrcMcpServerName(serverRaw)
     ) {
       return undefined;
     }

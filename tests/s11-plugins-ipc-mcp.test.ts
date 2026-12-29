@@ -420,6 +420,15 @@ describe('Slice 2: AgentPluginRegistry, orc-control & session-tasks plugins, per
 
     try {
       const url = await ipc.start();
+      for (const [scope, name] of [
+        [{}, 'orc'],
+        [{ workSessionId: 'ws' }, 'orc-session'],
+        [{ sessionCode: 'S-124', taskKey: 'T4' }, 'orc-worker'],
+      ] as const) {
+        const config = ipc.buildMcpServerConfig('/fake/orc/bin.js', scope);
+        expect(config.name).toBe(name);
+        expect(config.env).toContainEqual({ name: 'ORC_MCP_SERVER_NAME', value: name });
+      }
 
       // 1. Unauthorized call rejected with 401
       const unauth = await fetch(`${url}/health`);

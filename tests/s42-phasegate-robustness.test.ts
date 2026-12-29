@@ -232,7 +232,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     expect(extractShellCommandFromRequest({ input: {} })).toBeUndefined();
   });
 
-  it('allows verified read-only shell commands inside phaseGate while keeping mutating/complex/bare commands and mode=readonly locked', async () => {
+  it('allows verified read-only shell commands inside phaseGate while keeping mutating/complex/bare commands locked', async () => {
     const sig = new AbortController().signal;
 
     const gatedHandler = buildPermissionHandler({
@@ -288,7 +288,6 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     expect(bareRes.outcome).toBe('deny');
     expect(bareRes.reason).toBe('workspace_readonly_phase_gate');
 
-    // Explicit permissionMode='readonly' stays strictly locked even for read-only shell commands
     const strictReadonlyHandler = buildPermissionHandler({
       mode: 'readonly',
       isWorkspaceReadOnly: () => true,
@@ -302,7 +301,83 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       },
       sig,
     );
-    expect(readonlyShellRes.outcome).toBe('deny');
+    expect(readonlyShellRes.outcome).toBe('allow');
+  });
+
+  it('requires a strict structured query and exact ACP allow_once', async () => {
+    const handler = buildPermissionHandler({ mode: 'readonly' });
+    const sig = new AbortController().signal;
+    const always = { optionId: 'persist', label: 'Always', kind: 'allow_always' } as const;
+    const once = { optionId: 'single', label: 'Once', kind: 'allow_once' } as const;
+    const check = (input: Record<string, unknown>, options = [always, once]) =>
+      handler({ requestId: 'ro', toolName: 'run_command', toolKind: 'execute', title: 'ls', input, options }, sig);
+    for (const script of [
+      'rg -n foo src | head -n 20', 'ls -la', 'cat README.md', 'grep -rn foo .',
+      'git -C src --no-pager status', 'git log --oneline -5', 'git diff --stat', 'git show HEAD',
+      'git branch -a', 'git tag -l', 'git remote -v', 'git worktree list', "sed -n '1,5p' f",
+    ]) {
+      expect(await check({ script }), script).toMatchObject({ outcome: 'allow', optionId: 'single' });
+    }
+    for (const command of [
+      'rg --pre=x foo', 'rg --hostname-bin=x foo', 'grep --unknown x', 'git -c x=y status',
+      'git --config-env=x=y log', 'git --exec-path=x show', 'git diff --ext-diff', 'git log --output=x',
+      'git branch -D x', 'git branch new', 'git tag new', 'sed -n -i 1p f', 'sed -n -f f',
+      "sed -n '1w x' f", "sed -n '1e' f", 'find . -delete', 'ls | tee x', 'ls 2>&1',
+      'ls 2>/dev/null', 'cat <x', 'ls >>x', 'ls >x', 'ls $(pwd)', 'cat <(pwd)', 'ls `pwd`',
+    ]) {
+      expect((await check({ command })).outcome, command).toBe('deny');
+    }
+    for (const input of [{}, { cmd: 'ls', command: 'pwd' }, { command: ['ls', '-la'] }]) {
+      expect((await check(input)).outcome).toBe('deny');
+    }
+    expect((await check({ cmd: 'pwd' }, [always])).outcome).toBe('deny');
+  });
+
+  it('rejects external shell names and readonly plugins without exact allow_once', async () => {
+    const handler = buildPermissionHandler({ mode: 'readonly', toolTierResolver: () => 'readonly' });
+    const sig = new AbortController().signal;
+    const once = { optionId: 'once', label: 'Once', kind: 'allow_once' } as const;
+    const always = { optionId: 'always', label: 'Always', kind: 'allow_always' } as const;
+    const reject = { optionId: 'reject', label: 'Reject', kind: 'reject_once' } as const;
+    for (const toolName of ['orc-evil:run_command', 'orc-evil/run_command', 'call_mcp_tool']) {
+      const res = await handler({ requestId: toolName, toolName, toolKind: 'execute', title: 'pwd', input: { command: 'pwd' }, options: [once, reject] }, sig);
+      expect(res.outcome, toolName).toBe('deny');
+    }
+    const pluginRes = await handler({ requestId: 'plugin', toolName: 'orc_init_workspace', toolKind: 'other', title: 'init', input: { dryRun: true }, options: [always, reject] }, sig);
+    expect(pluginRes).toMatchObject({ outcome: 'deny', reason: 'plugin_readonly_missing_allow_once', optionId: 'reject' });
+  });
+
+  it('supports ACP execute fallback without toolCall.name while rejecting spoofed names and titles', async () => {
+    const handler = buildPermissionHandler({ mode: 'readonly' });
+    const sig = new AbortController().signal;
+    const once = { optionId: 'once', label: 'Allow once', kind: 'allow_once' } as const;
+    const reject = { optionId: 'reject', label: 'Deny', kind: 'reject_once' } as const;
+    const options = [once, reject];
+    for (const title of ['rg -n foo src', 'Search orc source', 'pwd']) {
+      const res = await handler(
+        { requestId: `fallback-${title}`, toolName: title, toolKind: 'execute', title, input: { CommandLine: 'pwd' }, options },
+        sig,
+      );
+      expect(res, title).toMatchObject({ outcome: 'allow', optionId: 'once', reason: 'readonly_shell_allowed' });
+    }
+    for (const toolName of [
+      'orc-evil:run_command',
+      'orc-evil/run_command',
+      'mcp__evil__run_command',
+      'call_mcp_tool',
+      'evil_custom_tool',
+    ]) {
+      const res = await handler(
+        { requestId: toolName, toolName, toolKind: 'execute', title: toolName, input: { CommandLine: 'pwd' }, options },
+        sig,
+      );
+      expect(res.outcome, toolName).toBe('deny');
+    }
+    const mismatch = await handler(
+      { requestId: 'mismatch', toolName: 'evil_tool', toolKind: 'execute', title: 'Run pwd', input: { CommandLine: 'pwd' }, options },
+      sig,
+    );
+    expect(mismatch.outcome).toBe('deny');
   });
 
   it('unwraps ACP call_mcp_tool strictly for ServerName=orc across phaseGate/readonly/ask while keeping external MCP servers fail-closed', async () => {

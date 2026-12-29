@@ -1,3 +1,4 @@
+import { extractCollapsedToolErrorLine } from '../../../domain/tool-error-summary.js';
 import {
   Markdown,
   truncateToWidth,
@@ -1182,11 +1183,9 @@ export class MessageFeedComponent implements Component {
       );
 
       if (!this.expandDetails && tool.status === 'error') {
-        const firstErrLine = sanitizeInlineText(
-          tool.deniedReason
-            ? t('tui.feed.toolDenied', { reason: tool.deniedReason })
-            : tool.output?.split('\n').map((l) => l.trim()).find(Boolean) ?? '',
-        ).slice(0, 120);
+        const firstErrLine = tool.deniedReason
+          ? sanitizeInlineText(t('tui.feed.toolDenied', { reason: tool.deniedReason })).slice(0, 120)
+          : extractCollapsedToolErrorLine(tool.output, 120);
         if (firstErrLine) {
           lines.push(
             fitWidth(`        ${palette.err('↳')} ${palette.err(firstErrLine)}`, width),

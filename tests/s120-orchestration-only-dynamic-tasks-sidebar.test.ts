@@ -345,6 +345,63 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
     expect(seenInputs[1]).toContain('task_run');
   });
 
+  it.each(['recover', 'denied', 'retry-empty', 'empty', 'cancelled', 'error', 'abort'] as const)(
+    'handles worker empty output with no more than one recovery (%s)',
+    async (scenario) => {
+      const dir = makeTempDir();
+      const controller = new AbortController();
+      const bridge = new FakeBridge(async (req) => {
+        if (scenario === 'empty') return { text: '' };
+        const first = bridge.calls.length === 1;
+        if (!first && scenario === 'retry-empty') return { text: '' };
+        if (!first && scenario === 'recover') return { text: 'Recovered' };
+        const command = first ? 'cat first --token private-value ' + 'x'.repeat(220) : 'cat second';
+        const base = { runId: 'r', timestamp: new Date().toISOString() };
+        await req.onEvent?.({
+          ...base, type: 'permission.requested',
+          request: { requestId: 'p', toolName: 'shell', title: 'Execute', input: { command } },
+        });
+        await req.onEvent?.({
+          ...base, type: 'permission.resolved', requestId: 'p',
+          decision: { outcome: 'deny', reason: 'readonly' },
+        });
+        if (scenario === 'abort') controller.abort();
+        return { text: '', stopReason: scenario === 'error' || scenario === 'cancelled' ? scenario : 'completed' };
+      });
+      const app = createOrcApp({ orcHome: dir, bridge });
+      openApps.push(app);
+      seedProvider(app);
+      const ws = app.workSessions.createWorkSession({ title: 'Worker', goal: 'Inspect', cwd: dir });
+      app.sessionTasks.insertDynamicTask(ws.id, {
+        key: 'T1', title: 'Inspect', objective: 'Read files', roleId: 'explorer',
+      });
+      const run = app.sessionTasks.runTask(ws.id, 'T1', {
+        permissionMode: 'readonly', signal: controller.signal,
+      });
+      if (scenario === 'recover') await expect(run).resolves.toMatchObject({ rawOutput: 'Recovered' });
+      else await expect(run).rejects.toThrow();
+      const task = app.store.getSessionTaskByKey('work_session', ws.id, 'T1')!;
+      expect(task.attempts).toBe(1);
+      expect(task.status).toBe(scenario === 'recover' ? 'done' : scenario === 'abort' ? 'pending' : 'failed');
+      const retry = scenario === 'recover' || scenario === 'denied' || scenario === 'retry-empty';
+      expect(bridge.calls).toHaveLength(retry ? 2 : 1);
+      if (!retry) return;
+      for (const call of bridge.calls) {
+        expect(call.sessionId).toBe(task.workerSessionId);
+        expect(call.concurrencyLane).toBe('worker');
+        expect(call.binding.permissionMode).toBe('readonly');
+        expect(call.signal).toBe(controller.signal);
+      }
+      const prompt = bridge.calls[1]!.input;
+      expect(prompt).toContain('cat first');
+      expect(prompt).toContain('read_file');
+      expect(prompt).not.toContain('private-value');
+      expect(prompt).not.toContain('x'.repeat(161));
+      expect(app.chat.listMessages(task.workerSessionId!).filter(m => m.role === 'user')).toHaveLength(1);
+      if (scenario !== 'recover') expect(task.error).toContain('cat first');
+    },
+  );
+
   it('normalizes specialist role inputs and infers safe default roles without locking mutating tasks to readonly', () => {
     expect(normalizeSpecialistRoleId('@Fixer')).toBe('fixer');
     expect(normalizeSpecialistRoleId('role:designer')).toBe('designer');

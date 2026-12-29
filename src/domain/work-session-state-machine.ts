@@ -656,6 +656,7 @@ export interface EmptyOrInterruptedTurnInput {
   readonly deniedPermissions?: readonly {
     readonly toolName?: string;
     readonly toolTitle?: string;
+    readonly commandSummary?: string;
     readonly reason?: string;
   }[];
   readonly hasProgress?: boolean;
@@ -663,26 +664,31 @@ export interface EmptyOrInterruptedTurnInput {
 
 export function detectEmptyOrInterruptedTurn(
   input: EmptyOrInterruptedTurnInput,
-): { readonly reason: string } | null {
+): {
+  readonly reason: string;
+  readonly code?: 'empty_output_after_permission_denial' | 'empty_output' | 'interrupted';
+} | null {
   const stop = input.stopReason?.trim().toLowerCase();
   if (stop === 'cancelled') {
-    return { reason: 'Execution turn stopped early (stopReason=cancelled).' };
+    return { code: 'interrupted', reason: 'Execution turn stopped early (stopReason=cancelled).' };
   }
   if (stop === 'error') {
-    return { reason: 'Execution turn ended with error (stopReason=error).' };
+    return { code: 'interrupted', reason: 'Execution turn ended with error (stopReason=error).' };
   }
   if (!input.replyContent.trim() && !input.hasProgress) {
     const denied = input.deniedPermissions ?? [];
     if (denied.length > 0) {
       const summary = denied
         .slice(0, 3)
-        .map((d) => d.toolTitle || d.toolName || d.reason || 'permission_denied')
+        .map((d) => d.commandSummary || d.toolTitle || d.toolName || d.reason || 'permission_denied')
         .join(', ');
       return {
+        code: 'empty_output_after_permission_denial',
         reason: `Execution turn returned empty output after permission denial (${summary}).`,
       };
     }
     return {
+      code: 'empty_output',
       reason: '本轮执行未产生正文输出（empty output with no recorded progress）。',
     };
   }

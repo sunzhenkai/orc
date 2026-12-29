@@ -253,6 +253,19 @@ describe('S20: 7-State WorkSession State Machine, Launch Presets, Phase Gates & 
     expect(doneRail.every((n) => n.state === 'done')).toBe(true);
   });
 
+  it('prioritizes interruptions over denied and ordinary empty turns', () => {
+    const empty = { replyContent: ' ' };
+    const denied = { ...empty, deniedPermissions: [{ toolName: 'shell', commandSummary: 'cat a' }] };
+    expect(detectEmptyOrInterruptedTurn(empty)?.code).toBe('empty_output');
+    expect(detectEmptyOrInterruptedTurn(denied)).toMatchObject({
+      code: 'empty_output_after_permission_denial',
+      reason: expect.stringContaining('cat a'),
+    });
+    for (const stopReason of ['cancelled', 'error']) {
+      expect(detectEmptyOrInterruptedTurn({ ...denied, stopReason })?.code).toBe('interrupted');
+    }
+  });
+
   it('parses preset launch arguments, builds ACP phase-gate directives, and detects empty or interrupted turns accurately', () => {
     expect(parsePresetLaunchArgs('')).toBeNull();
     expect(parsePresetLaunchArgs('--no-worktree')).toBeNull();

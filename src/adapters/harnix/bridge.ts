@@ -1,3 +1,5 @@
+import { isStrictReadOnlyShellCommand } from '../../domain/readonly-shell.js';
+import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
 import {
   AcpHarness,
   HarnixError,
@@ -82,6 +84,7 @@ export interface MainReadonlyGuard {
 }
 
 export interface ExecuteAgentRequest {
+  readonly concurrencyLane?: 'default' | 'worker';
   readonly sessionId: string;
   readonly acpSessionId?: string;
   readonly cwd: string;
@@ -180,6 +183,12 @@ export interface AgentExecutionPort {
   closeAll(): Promise<void>;
 }
 
+const READONLY_SHELL_TOOL_NAMES = new Set(['', 'run_command', 'bash', 'shell', 'exec', 'exec_command', 'execute', 'execute_command', 'terminal', 'run_shell', 'run_shell_command', 'command_execution', 'local_shell', 'sh', 'zsh']);
+
+function findExactAllowOnceOptionId(request: PermissionRequest): string | undefined {
+  return request.options?.find(option => option.kind === 'allow_once')?.optionId;
+}
+
 function matchOptionId(
   request: PermissionRequest,
   outcome: 'allow_once' | 'allow_always' | 'reject_once',
@@ -199,6 +208,30 @@ function matchOptionId(
 }
 
 const GENERIC_MCP_WRAPPER_TOOLS = new Set(['call_mcp_tool', 'mcp_call', 'use_mcp_tool']);
+
+function isAllowedReadonlyShellTool(request: PermissionRequest, extractedCommand?: string): boolean {
+  const trimmed = request.toolName.trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    GENERIC_MCP_WRAPPER_TOOLS.has(lower) ||
+    lower.startsWith('mcp__') ||
+    Boolean(extractInternalOrcMcpToolName(lower)) ||
+    /^[a-z0-9._-]+[:/][a-z0-9._-]+$/i.test(trimmed)
+  ) {
+    return false;
+  }
+  if (READONLY_SHELL_TOOL_NAMES.has(lower)) return true;
+  const extraTitle = (request as { toolTitle?: unknown }).toolTitle;
+  const toolTitle = typeof extraTitle === 'string' ? extraTitle : request.title;
+  return (
+    request.toolKind === 'execute' &&
+    typeof toolTitle === 'string' &&
+    toolTitle.trim() === trimmed &&
+    (/\s/.test(trimmed) || isStrictReadOnlyShellCommand(trimmed)) &&
+    Boolean(extractedCommand)
+  );
+}
+
 
 function asPlainObject(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -243,7 +276,7 @@ export interface EffectivePluginToolRequest {
 /**
  * Resolves the effective `orc` plugin tool name and argument object from a PermissionRequest.
  * Unwraps generic ACP MCP wrapper calls (e.g. Antigravity `call_mcp_tool`) ONLY when structured
- * input explicitly names `ServerName === 'orc'` (fail-closed for external MCP servers), and
+ * input explicitly names an internal Orc server (fail-closed for external MCP servers), and
  * refuses direct `mcp__<server>__<tool>` spoofing from non-`orc` servers.
  */
 export function resolveEffectivePluginToolRequest(
@@ -262,7 +295,7 @@ export function resolveEffectivePluginToolRequest(
       'server_name',
       'server',
     ]);
-    if (!serverName || serverName.toLowerCase() !== 'orc') {
+    if (!isInternalOrcMcpServerName(serverName)) {
       return undefined;
     }
     const innerToolName = firstNonEmptyStringField(inputObj, [
@@ -281,16 +314,13 @@ export function resolveEffectivePluginToolRequest(
     };
   }
 
-  if (lower.startsWith('mcp__')) {
-    const rest = lower.slice(5);
-    const sep = rest.indexOf('__');
-    if (sep >= 0 && rest.slice(0, sep) !== 'orc') {
-      return undefined;
-    }
+  const toolName = extractInternalOrcMcpToolName(rawName);
+  if (!toolName && (lower.startsWith('mcp__') || /[:/]/.test(rawName))) {
+    return undefined;
   }
 
   return {
-    toolName: rawName,
+    toolName: toolName ?? rawName,
     ...(inputObj ? { inputArgs: inputObj } : {}),
   };
 }
@@ -591,7 +621,12 @@ export function buildPermissionHandler(options: {
     return async (request, signal) => {
       const pluginInfo = resolvePluginDecision(request, true);
       if (pluginInfo?.decision === 'allow') {
-        const optionId = matchOptionId(request, 'allow_once');
+        const acp = options.acpEntry || options.acpReadonlyOnly || request.options !== undefined;
+        const optionId = findExactAllowOnceOptionId(request);
+        if (acp && !optionId) {
+          const reject = matchOptionId(request, 'reject_once');
+          return { outcome: 'deny', ...(reject ? { optionId: reject } : {}), reason: 'plugin_readonly_missing_allow_once' };
+        }
         return {
           outcome: 'allow',
           ...(optionId ? { optionId } : {}),
@@ -605,6 +640,17 @@ export function buildPermissionHandler(options: {
           ...(optionId ? { optionId } : {}),
           reason: 'plugin_denied_in_readonly',
         };
+      }
+      if (inferToolKind(request.toolName, request.toolKind) === 'execute') {
+        const command = extractShellCommandFromRequest(request, true);
+        const optionId = findExactAllowOnceOptionId(request);
+        const acp = options.acpEntry || options.acpReadonlyOnly || request.options !== undefined;
+        if (isAllowedReadonlyShellTool(request, command) && !pluginInfo && command && isStrictReadOnlyShellCommand(command) &&
+            (!acp || optionId)) {
+          return { outcome: 'allow', ...(optionId ? { optionId } : {}), reason: 'readonly_shell_allowed' };
+        }
+        const reject = matchOptionId(request, 'reject_once');
+        return { outcome: 'deny', ...(reject ? { optionId: reject } : {}), reason: 'readonly_shell_denied' };
       }
       return base(request, signal);
     };
@@ -786,14 +832,20 @@ export class HarnixBridge implements AgentExecutionPort {
 
   constructor(private readonly secrets: SecretStore) {}
 
-  private getAcpSemaphore(acpAgentId: string, maxConcurrentSessions: number): ConcurrencySemaphore {
+  private getAcpSemaphore(
+    acpAgentId: string,
+    maxConcurrentSessions: number,
+    lane: ExecuteAgentRequest['concurrencyLane'] = 'default',
+  ): ConcurrencySemaphore {
+    // A parent can hold its slot while awaiting task_run on the same agent.
+    const key = lane === 'worker' ? `${acpAgentId}:worker` : acpAgentId;
     const limit = Math.max(1, maxConcurrentSessions);
-    const existing = this.acpSemaphores.get(acpAgentId);
+    const existing = this.acpSemaphores.get(key);
     if (existing && existing.limit === limit) {
       return existing.sem;
     }
     const sem = new ConcurrencySemaphore(limit);
-    this.acpSemaphores.set(acpAgentId, { limit, sem });
+    this.acpSemaphores.set(key, { limit, sem });
     return sem;
   }
 
@@ -992,6 +1044,7 @@ export class HarnixBridge implements AgentExecutionPort {
     extraEnvPassthrough?: readonly string[],
     extraEnvOverrides?: Readonly<Record<string, string>>,
     mcpServers?: readonly unknown[],
+    concurrencyLane: ExecuteAgentRequest['concurrencyLane'] = 'default',
   ): { readonly poolEntry: PooledAcpEntry; readonly entry: AcpAgentEntry } {
     const rawEntry = settings.acp.agents[acpAgentId];
     if (!rawEntry) {
@@ -1036,7 +1089,8 @@ export class HarnixBridge implements AgentExecutionPort {
       mcpServers: mcpServers ?? null,
       maxConcurrent: settings.acp.maxConcurrentSessions,
     });
-    const poolKey = `${acpAgentId}::${fingerprint}`;
+    const lane = concurrencyLane === 'worker' ? 'worker' : 'default';
+    const poolKey = `${acpAgentId}::${lane}::${fingerprint}`;
 
     const cached = this.acpPool.get(poolKey);
     if (cached) {
@@ -1176,7 +1230,11 @@ export class HarnixBridge implements AgentExecutionPort {
       throw new Error("No ACP agent specified. Use '--agent acp:<id>' or configure defaultAgentId.");
     }
 
-    const sem = this.getAcpSemaphore(acpAgentId, normalized.acp.maxConcurrentSessions);
+    const sem = this.getAcpSemaphore(
+      acpAgentId,
+      normalized.acp.maxConcurrentSessions,
+      request.concurrencyLane,
+    );
     return sem.run(async () => {
       const { poolEntry, entry } = this.getOrCreateAcpHarness(
         normalized,
@@ -1185,6 +1243,7 @@ export class HarnixBridge implements AgentExecutionPort {
         request.extraEnvPassthrough,
         request.extraEnvOverrides,
         request.mcpServers,
+        request.concurrencyLane,
       );
       const { harness } = poolEntry;
 

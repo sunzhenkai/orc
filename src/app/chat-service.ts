@@ -5,6 +5,7 @@ import type {
   InteractivePermissionPrompt,
   MainReadonlyGuard,
 } from '../adapters/harnix/bridge.js';
+import { extractShellCommandFromRequest } from '../domain/readonly-shell.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   applyAcpTurnOutputModeDirective,
@@ -37,7 +38,7 @@ import type { ActiveTurnHookRegistry, ActiveTurnHooks } from './active-turn-hook
 import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
-import type { IssueLogService } from './issue-log-service.js';
+import { redactSensitiveText, type IssueLogService } from './issue-log-service.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
 
@@ -77,10 +78,19 @@ export interface SendMessageOptions {
   readonly onAskPermission?: InteractivePermissionPrompt;
 }
 
+function permissionSummary(text: string): string {
+  const clean = redactSensitiveText(text)
+    .replace(/((?:token|secret|password|passwd|api[_-]?key)(?:\s*[:=]\s*|\s+))(?:"[^"]*"|'[^']*'|\S+)/giu, '$1[REDACTED]')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return clean.length > 160 ? clean.slice(0, 159) + '…' : clean;
+}
+
 export interface DeniedPermissionRecord {
   readonly requestId: string;
   readonly toolName?: string;
   readonly toolTitle?: string;
+  readonly commandSummary?: string;
   readonly reason?: string;
 }
 
@@ -488,7 +498,7 @@ export class ChatService {
     let toolStartedCount = 0;
     let toolCompletedCount = 0;
     const activeTools = new Map<string, string>();
-    const toolMetaById = new Map<string, { readonly toolName: string; readonly title?: string }>();
+    const toolMetaById = new Map<string, DeniedPermissionRecord>();
     const deniedPermissions: DeniedPermissionRecord[] = [];
     const recentToolLabels: string[] = [];
 
@@ -500,6 +510,7 @@ export class ChatService {
 
     try {
       const response = await this.bridge.execute({
+        ...(options.taskKey ? { concurrencyLane: 'worker' as const } : {}),
         sessionId: session.id,
         ...(effectiveAcpSessionId ? { acpSessionId: effectiveAcpSessionId } : {}),
         cwd: effectiveCwd,
@@ -569,26 +580,31 @@ export class ChatService {
             toolStartedCount += 1;
             const label = formatToolLabel(event.toolName, event.title);
             activeTools.set(event.toolCallId, label);
-            toolMetaById.set(event.toolCallId, {
-              toolName: event.toolName,
-              ...(event.title ? { title: event.title } : {}),
-            });
+            if (!toolMetaById.has(event.toolCallId)) {
+              toolMetaById.set(event.toolCallId, {
+                requestId: event.toolCallId,
+                toolName: event.toolName,
+                ...(event.title ? { toolTitle: permissionSummary(event.title) } : {}),
+              });
+            }
             recentToolLabels.push(label);
             if (recentToolLabels.length > 6) recentToolLabels.shift();
           } else if (event.type === 'tool.completed') {
             toolCompletedCount += 1;
             activeTools.delete(event.toolCallId);
           } else if (event.type === 'permission.requested') {
-            toolMetaById.set(event.request.requestId, {
-              toolName: event.request.toolName,
-              ...(event.request.title ? { title: event.request.title } : {}),
+            const { request } = event;
+            const command = extractShellCommandFromRequest(request);
+            toolMetaById.set(request.requestId, {
+              requestId: request.requestId,
+              toolName: request.toolName,
+              ...(request.title ? { toolTitle: permissionSummary(request.title) } : {}),
+              ...(command ? { commandSummary: permissionSummary(command) } : {}),
             });
           } else if (event.type === 'permission.resolved' && event.decision.outcome === 'deny') {
             const meta = toolMetaById.get(event.requestId);
             deniedPermissions.push({
-              requestId: event.requestId,
-              ...(meta?.toolName ? { toolName: meta.toolName } : {}),
-              ...(meta?.title ? { toolTitle: meta.title } : {}),
+              ...(meta ?? { requestId: event.requestId }),
               ...(event.decision.reason ? { reason: event.decision.reason } : {}),
             });
           }

@@ -1,3 +1,4 @@
+import { formatCompactTaskError } from '../../../domain/tool-error-summary.js';
 import { truncateToWidth, visibleWidth, type Component } from '@mariozechner/pi-tui';
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
 import {
@@ -213,7 +214,7 @@ function renderTaskTreeRows(
                   ` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`,
                 )
               : node.status === 'failed' && node.error
-                ? palette.err(` · ${node.error.slice(0, 42)}`)
+                ? palette.err(` · ${formatCompactTaskError(node.error)}`)
                 : node.note
                   ? palette.subtle(` — ${node.note}`)
                   : '';
@@ -335,7 +336,7 @@ export class MissionStripComponent implements Component {
     if (taskTree && taskTree.flat.length > 0) {
       const { summary } = taskTree;
       const scopeNote = !session && taskScopeLabel ? ` · ${taskScopeLabel}` : '';
-      const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.blocked + summary.failed > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked + summary.failed })) : ''} ${palette.subtle(t('tui.mission.todosControls'))}`;
+      const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.failed > 0 ? palette.err(t('tui.mission.todosFailed', { count: summary.failed })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''} ${palette.subtle(t('tui.mission.todosControls'))}`;
       lines.push(fitWidth(taskHeader, safeWidth));
 
       const maxRows = expandDetails ? 16 : 6;

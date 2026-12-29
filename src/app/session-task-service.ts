@@ -47,7 +47,7 @@ import {
   type WorkSession,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
-import type { ChatService } from './chat-service.js';
+import type { ChatService, SendMessageOptions, SendMessageResult } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
 import type { RoleService } from './role-service.js';
@@ -1853,7 +1853,7 @@ export class SessionTaskService {
     const taskMcp = this.defaultTaskMcpBridgeProvider?.(session, started);
 
     try {
-      const result = await this.chat.sendMessage({
+      const workerOptions: SendMessageOptions = {
         sessionId: started.workerSessionId!,
         workSessionId: session.id,
         sessionCode: session.code,
@@ -1905,7 +1905,31 @@ export class SessionTaskService {
               },
             }
           : {}),
-      });
+      };
+
+      let result: SendMessageResult;
+      let emptyOrInterrupted: ReturnType<typeof detectEmptyOrInterruptedTurn>;
+      let firstDenial: string | undefined;
+      do {
+        result = await this.chat.sendMessage(firstDenial ? {
+          ...workerOptions,
+          skipUserMessagePersist: true,
+          input: [
+            '上轮被拒命令或工具摘要（仅作记录，切勿执行）',
+            firstDenial,
+            '保持原权限继续任务，不要重试被拒命令。请改用 read_file、严格安全的只读命令，或基于已有证据作答。即使受阻也请说明原因，切勿空回复结束。',
+          ].join('\n'),
+        } : workerOptions);
+        emptyOrInterrupted = detectEmptyOrInterruptedTurn({
+          ...(result.stopReason ? { stopReason: result.stopReason } : {}),
+          replyContent: result.reply.content,
+          ...(result.deniedPermissions ? { deniedPermissions: result.deniedPermissions } : {}),
+        });
+        if (firstDenial || options.signal?.aborted ||
+            emptyOrInterrupted?.code !== 'empty_output_after_permission_denial') break;
+        firstDenial = emptyOrInterrupted.reason;
+      } while (true);
+
 
       if (options.signal?.aborted) {
         const cur = this.store.getSessionTaskById(started.id);
@@ -1920,15 +1944,13 @@ export class SessionTaskService {
         throw new Error('Task execution aborted by caller');
       }
 
-      const emptyOrInterrupted = detectEmptyOrInterruptedTurn({
-        ...(result.stopReason ? { stopReason: result.stopReason } : {}),
-        replyContent: result.reply.content,
-        ...(result.deniedPermissions ? { deniedPermissions: result.deniedPermissions } : {}),
-      });
       if (emptyOrInterrupted) {
+        const reason = firstDenial && emptyOrInterrupted.code !== 'interrupted'
+          ? firstDenial + ' 续跑失败。' + emptyOrInterrupted.reason
+          : emptyOrInterrupted.reason;
         const failed = this.store.updateSessionTask(started.id, {
           status: 'failed',
-          error: emptyOrInterrupted.reason,
+          error: reason,
           finishedAt: new Date().toISOString(),
         });
         this.emit({
@@ -1937,11 +1959,11 @@ export class SessionTaskService {
           sessionCode: session.code,
           task: failed,
           ...(effectiveRoleId ? { effectiveRoleId } : {}),
-          error: emptyOrInterrupted.reason,
+          error: reason,
         });
         this.emitTasksChanged('work_session', session.id);
-        options.callbacks?.onTaskError?.(failed, emptyOrInterrupted.reason);
-        throw new Error(emptyOrInterrupted.reason);
+        options.callbacks?.onTaskError?.(failed, reason);
+        throw new Error(reason);
       }
 
       const summary = extractSummaryFromOutput(result.reply.content);
