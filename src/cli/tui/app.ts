@@ -1041,6 +1041,7 @@ export class OrcTuiController {
   private lastDurationMs: number | undefined;
   private spinnerTick = 0;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
+  private spinnerIntervalMs = 0;
   private lastCtrlCAt = 0;
   private pendingExitConfirmAt = 0;
   private readonly queuedInputs: string[] = [];
@@ -2797,15 +2798,18 @@ export class OrcTuiController {
   }
 
   /**
-   * Zero-SQLite fast UI redraw used by 50ms throttled streaming deltas and 120ms spinner ticks.
-   * Reads strictly from cached session/inbox snapshots and in-memory live runner views.
+   * Zero-SQLite fast UI redraw used by 50ms throttled streaming deltas and spinner ticks.
+   * Reads strictly from cached session/inbox snapshots and in-memory live runner views,
+   * preserving completed historical MessageFeed markdown & line render caches.
    */
   private renderLiveTick(): void {
     if (this.closed || this.app.isClosed()) return;
     const sessionRows = this.cachedSessionRows;
     const pendingHandoffs = this.cachedPendingHandoffs;
     const liveBySessionId = this.buildLiveSessionMetaMap(sessionRows);
-    this.feed.invalidate();
+    if (this.feed.hasActiveStreamingItem()) {
+      this.feed.invalidateStreamingOnly();
+    }
     this.missionStrip.update(
       this.buildMissionStripState(liveBySessionId, { cachedDurationOnly: true }),
     );
@@ -3669,12 +3673,18 @@ export class OrcTuiController {
         this.app.delegations.getRunningDelegationCount() > 0 ||
         this.app.review.getActiveReviewCount() > 0);
     if (shouldTick) {
-      if (!this.spinnerTimer) {
+      const targetIntervalMs =
+        this.busy || this.feed.hasActiveStreamingItem() ? 120 : 250;
+      if (!this.spinnerTimer || this.spinnerIntervalMs !== targetIntervalMs) {
+        if (this.spinnerTimer) {
+          clearInterval(this.spinnerTimer);
+        }
+        this.spinnerIntervalMs = targetIntervalMs;
         this.spinnerTimer = setInterval(() => {
           this.spinnerTick = (this.spinnerTick + 1) % TASK_SPINNER_FRAMES.length;
           this.composer.tickSpinner();
           this.renderLiveTick();
-        }, 120);
+        }, targetIntervalMs);
         this.spinnerTimer.unref();
       }
       return;
@@ -3682,6 +3692,7 @@ export class OrcTuiController {
     if (this.spinnerTimer) {
       clearInterval(this.spinnerTimer);
       this.spinnerTimer = undefined;
+      this.spinnerIntervalMs = 0;
     }
   }
 
@@ -15337,6 +15348,7 @@ export class OrcTuiController {
     if (this.spinnerTimer) {
       clearInterval(this.spinnerTimer);
       this.spinnerTimer = undefined;
+      this.spinnerIntervalMs = 0;
     }
     this.app.workSessionRunner.setDefaultRuntimeProviders({});
     this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(undefined);
