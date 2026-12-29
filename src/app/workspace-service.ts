@@ -27,6 +27,19 @@ import {
 const MAX_SHELL_OUTPUT_BYTES = 48 * 1024;
 const MAX_CONTEXT_PROMPT_BYTES = 32 * 1024;
 
+/**
+ * ACP agents that natively discover and inject global/project `.agents/skills` / `.claude/skills`
+ * into their own system prompt; duplicating the 12 KB `<available_skills>` index on every cold
+ * turn wastes ~3-4K uncached input tokens. Project-only `.orc/skills` and explicit `/skill-name`
+ * expansions remain unaffected.
+ */
+export const NATIVE_SKILLS_ACP_AGENTS = new Set([
+  'antigravity',
+  'claude-code',
+  'codex',
+  'opencode',
+]);
+
 export interface LocalShellResult {
   readonly command: string;
   readonly cwd: string;
@@ -138,12 +151,16 @@ export class WorkspaceService {
     cwd: string,
     options: {
       readonly harnessKind: HarnessKind;
+      readonly acpAgentId?: string;
       readonly injectWorkspaceContext?: boolean;
       readonly skills?: readonly DiscoveredSkill[];
     },
   ): Promise<RuntimeWorkspaceContext> {
     const inject = options.injectWorkspaceContext !== false;
     const isAcp = options.harnessKind === 'acp';
+    const normalizedAcpId = options.acpAgentId?.trim().toLowerCase() ?? '';
+    const acpHasNativeSkills =
+      isAcp && normalizedAcpId.length > 0 && NATIVE_SKILLS_ACP_AGENTS.has(normalizedAcpId);
 
     const [contextFiles, skills] = await Promise.all([
       inject && !isAcp
@@ -160,7 +177,12 @@ export class WorkspaceService {
         const ctxPrompt = await this.formatContextFilesSection(contextFiles);
         if (ctxPrompt) promptSections.push(ctxPrompt);
       }
-      const skillsPrompt = formatAvailableSkillsPrompt(skills, { forAcp: isAcp });
+      const promptSkills = acpHasNativeSkills
+        ? skills.filter(
+            (s) => s.scope === 'project' && s.source.toLowerCase().includes('.orc'),
+          )
+        : skills;
+      const skillsPrompt = formatAvailableSkillsPrompt(promptSkills, { forAcp: isAcp });
       if (skillsPrompt) promptSections.push(skillsPrompt);
     }
 
