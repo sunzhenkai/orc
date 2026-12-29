@@ -108,6 +108,14 @@ export interface ExecuteAgentRequest {
    */
   readonly isWorkspaceReadOnly?: () => boolean;
   /**
+   * WorkSession orchestration-only workspace guard. When true (and phase gate is not active),
+   * direct workspace write/edit/delete tools and non-readonly shell commands are mechanically
+   * denied with `work_session_orchestration_only`, while read-only inspection and ALL `orc`
+   * orchestration plugins (`task_*`, `session_*`, `orch_*`, etc.) remain allowed so the
+   * WorkSession orchestrates and delegates actual execution to specialist role Task Workers.
+   */
+  readonly isOrchestrationOnly?: () => boolean;
+  /**
    * When true (default), dangerous/irreversible actions require explicit per-call interactive
    * confirmation even in `auto` mode or after `allow_kind` in `ask` mode, and fail closed
    * when no interactive `onAskPermission` handler is available.
@@ -293,6 +301,7 @@ export function buildPermissionHandler(options: {
   readonly acpReadonlyOnly?: boolean;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly isWorkspaceReadOnly?: () => boolean;
+  readonly isOrchestrationOnly?: () => boolean;
   readonly dangerGuard?: boolean;
   readonly assessGreyZoneDanger?: (
     request: PermissionRequest,
@@ -528,6 +537,50 @@ export function buildPermissionHandler(options: {
     return baseDecision;
   };
 
+  const evaluateOrchestrationOnlyGuard = async (
+    request: PermissionRequest,
+    signal: AbortSignal,
+    pluginInfo: ResolvedPluginDecision | undefined,
+  ): Promise<PermissionDecision | undefined> => {
+    if (!options.isOrchestrationOnly?.()) return undefined;
+    // All internal orc orchestration plugins (task_*, session_*, orch_*, kb_*, orc_*) pass through
+    // to normal tier/permission/dangerGuard evaluation.
+    if (pluginInfo !== undefined) {
+      return undefined;
+    }
+    const kind = inferToolKind(request.toolName, request.toolKind);
+    if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
+      return undefined;
+    }
+    if (kind === 'execute') {
+      const rawCmd = extractShellCommandFromRequest(request);
+      if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
+        const allowOptionId = matchOptionId(request, 'allow_once');
+        return {
+          outcome: 'allow',
+          ...(allowOptionId ? { optionId: allowOptionId } : {}),
+          reason: 'orchestration_readonly_shell_allowed',
+        };
+      }
+      const optionId = matchOptionId(request, 'reject_once');
+      return {
+        outcome: 'deny',
+        ...(optionId ? { optionId } : {}),
+        reason: 'work_session_orchestration_only',
+      };
+    }
+    const roDecision = await getWorkspaceReadonlyBase()(request, signal);
+    if (roDecision.outcome === 'allow') {
+      return undefined;
+    }
+    const optionId = roDecision.optionId ?? matchOptionId(request, 'reject_once');
+    return {
+      outcome: 'deny',
+      ...(optionId ? { optionId } : {}),
+      reason: 'work_session_orchestration_only',
+    };
+  };
+
   if (options.mode === 'readonly') {
     const base = options.acpEntry
       ? createPolicyPermissionHandler({
@@ -575,6 +628,10 @@ export function buildPermissionHandler(options: {
       if (workspaceReadOnly) {
         return evaluateWorkspacePhaseGate(request, signal, pluginInfo);
       }
+      const orchestrationDecision = await evaluateOrchestrationOnlyGuard(request, signal, pluginInfo);
+      if (orchestrationDecision) {
+        return orchestrationDecision;
+      }
 
       if (pluginInfo === undefined && options.acpEntry && options.acpReadonlyOnly) {
         return base(request, signal);
@@ -612,6 +669,10 @@ export function buildPermissionHandler(options: {
     }
     if (workspaceReadOnly) {
       return evaluateWorkspacePhaseGate(request, signal, pluginInfo);
+    }
+    const orchestrationDecision = await evaluateOrchestrationOnlyGuard(request, signal, pluginInfo);
+    if (orchestrationDecision) {
+      return orchestrationDecision;
     }
     if (pluginInfo?.decision === 'allow') {
       const optionId = matchOptionId(request, 'allow_once');
@@ -1078,6 +1139,7 @@ export class HarnixBridge implements AgentExecutionPort {
         mode: permissionMode,
         ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
         ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
+        ...(request.isOrchestrationOnly ? { isOrchestrationOnly: request.isOrchestrationOnly } : {}),
         ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
         ...(request.assessGreyZoneDanger
           ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
@@ -1139,6 +1201,7 @@ export class HarnixBridge implements AgentExecutionPort {
         acpReadonlyOnly: permissionMode === 'readonly',
         ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
         ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
+        ...(request.isOrchestrationOnly ? { isOrchestrationOnly: request.isOrchestrationOnly } : {}),
         ...(request.dangerGuard !== undefined ? { dangerGuard: request.dangerGuard } : {}),
         ...(request.assessGreyZoneDanger
           ? { assessGreyZoneDanger: request.assessGreyZoneDanger }

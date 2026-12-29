@@ -263,6 +263,7 @@ import {
   type MainSidebarMeta,
   type SessionSidebarLiveMeta,
   type SidebarActiveRoleEntry,
+  type SidebarRunningTaskMeta,
   type TaskSidebarAction,
   type TaskSidebarState,
 } from './components/task-sidebar.js';
@@ -1002,6 +1003,7 @@ export class OrcTuiController {
 
   private readonly runningSinceByTaskKey = new Map<string, number>();
   private readonly activeToolByTaskKey = new Map<string, string>();
+  private readonly runningTaskMetaById = new Map<string, SidebarRunningTaskMeta>();
   private cachedBoardTaskScopes: BoardTaskScopeItem[] = [];
   private cachedBoardWorkers: ReturnType<OrcApp['sessionTasks']['listWorkers']> = [];
   private readonly approvalQueue: PendingApprovalEntry[] = [];
@@ -1011,6 +1013,7 @@ export class OrcTuiController {
   private mainRunnerUnsubscribe: (() => void) | undefined;
   private workSessionRunnerUnsubscribe: (() => void) | undefined;
   private workSessionServiceUnsubscribe: (() => void) | undefined;
+  private sessionTaskServiceUnsubscribe: (() => void) | undefined;
   private handoffUnsubscribe: (() => void) | undefined;
   private notificationUnsubscribe: (() => void) | undefined;
   private activeOverlay: OverlayHandle | undefined;
@@ -1158,6 +1161,50 @@ export class OrcTuiController {
     });
     this.workSessionServiceUnsubscribe = this.app.workSessions.subscribe((ev) => {
       this.handleWorkSessionServiceEvent(ev);
+    });
+    this.sessionTaskServiceUnsubscribe = this.app.sessionTasks.subscribe((ev) => {
+      if (this.closed) return;
+      if (ev.kind === 'task_started') {
+        this.runningSinceByTaskKey.set(ev.task.id, ev.startedAt);
+        this.activeToolByTaskKey.delete(ev.task.id);
+        const roleId = ev.effectiveRoleId ?? ev.task.roleId;
+        const cleanAgent = ev.agentRef.replace(/^(?:acp|native|pi):/u, '').trim();
+        this.runningTaskMetaById.set(ev.task.id, {
+          ...(roleId ? { roleId, roleLabel: `@${roleId}` } : {}),
+          ...(cleanAgent ? { agentLabel: cleanAgent } : {}),
+          startedAt: ev.startedAt,
+        });
+        this.syncWorkingIndicators();
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      } else if (ev.kind === 'task_event') {
+        const key = ev.task.id;
+        if (ev.event.type === 'tool.started') {
+          this.activeToolByTaskKey.set(key, ev.event.toolName);
+          const prev = this.runningTaskMetaById.get(key);
+          if (prev) {
+            this.runningTaskMetaById.set(key, { ...prev, activeTool: ev.event.toolName });
+          }
+          this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
+          this.renderLiveTick();
+        } else if (ev.event.type === 'tool.completed') {
+          this.activeToolByTaskKey.delete(key);
+          const prev = this.runningTaskMetaById.get(key);
+          if (prev) {
+            const { activeTool: _removed, ...rest } = prev;
+            this.runningTaskMetaById.set(key, rest);
+          }
+          this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
+          this.renderLiveTick();
+        }
+      } else if (ev.kind === 'task_finished' || ev.kind === 'task_failed') {
+        this.runningSinceByTaskKey.delete(ev.task.id);
+        this.activeToolByTaskKey.delete(ev.task.id);
+        this.runningTaskMetaById.delete(ev.task.id);
+        this.syncWorkingIndicators();
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      } else if (ev.kind === 'tasks_changed') {
+        this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      }
     });
     this.handoffUnsubscribe = this.app.handoffs.subscribe(() => {
       if (!this.closed) {
@@ -2134,24 +2181,42 @@ export class OrcTuiController {
     }
 
     const effectiveRows = sessionRows ?? this.cachedSessionRows;
+    const runningTasksByWs = new Map<string, Map<string, SidebarRunningTaskMeta>>();
     for (const row of effectiveRows) {
       if (!row.taskTree || row.taskTree.length === 0) continue;
       const visitTasks = (nodes: readonly SessionTaskTreeNode[]): void => {
         for (const node of nodes) {
-          if (
-            node.roleId &&
-            (node.status === 'in_progress' || node.status === 'waiting_approval')
-          ) {
-            const trackedStart = this.runningSinceByTaskKey.get(node.id);
+          if (node.status === 'in_progress' || node.status === 'waiting_approval') {
+            const liveTaskMeta = this.runningTaskMetaById.get(node.id);
+            const trackedStart = liveTaskMeta?.startedAt ?? this.runningSinceByTaskKey.get(node.id);
             const parsedUpdated = Date.parse(node.updatedAt);
-            appendRoleEntry(row.session.id, {
-              roleId: node.roleId,
-              label: `@${node.roleId}`,
-              ...(node.key ? { detail: node.key } : {}),
-              startedAt:
-                trackedStart ?? (Number.isFinite(parsedUpdated) ? parsedUpdated : Date.now()),
-              source: 'task',
+            const startedAt =
+              trackedStart ?? (Number.isFinite(parsedUpdated) ? parsedUpdated : Date.now());
+            const resolvedRoleId = liveTaskMeta?.roleId ?? node.roleId;
+            const resolvedRoleLabel =
+              liveTaskMeta?.roleLabel ?? (resolvedRoleId ? `@${resolvedRoleId}` : undefined);
+            const wsTaskMap = runningTasksByWs.get(row.session.id) ?? new Map();
+            wsTaskMap.set(node.id, {
+              ...(resolvedRoleId ? { roleId: resolvedRoleId } : {}),
+              ...(resolvedRoleLabel ? { roleLabel: resolvedRoleLabel } : {}),
+              ...(liveTaskMeta?.agentLabel ? { agentLabel: liveTaskMeta.agentLabel } : {}),
+              startedAt,
+              ...(liveTaskMeta?.activeTool ? { activeTool: liveTaskMeta.activeTool } : {}),
             });
+            runningTasksByWs.set(row.session.id, wsTaskMap);
+
+            if (resolvedRoleId || resolvedRoleLabel) {
+              const roleId = resolvedRoleId ?? resolvedRoleLabel!.replace(/^@/u, '');
+              const label = resolvedRoleLabel ?? `@${roleId}`;
+              const detail = node.key ? node.key : node.title.slice(0, 18);
+              appendRoleEntry(row.session.id, {
+                roleId,
+                label,
+                ...(detail ? { detail } : {}),
+                startedAt,
+                source: 'task',
+              });
+            }
           }
           if (node.children.length > 0) visitTasks(node.children);
         }
@@ -2253,18 +2318,39 @@ export class OrcTuiController {
       const primaryLabel = primary.label ?? `@${primary.roleId}`;
       const roleLabel =
         entries.length > 1 ? `${primaryLabel}+${entries.length - 1}` : primaryLabel;
+      const runningTasks = runningTasksByWs.get(wsId);
       const existing = liveBySessionId.get(wsId);
       if (existing) {
         liveBySessionId.set(wsId, {
           ...existing,
           activeRoleLabel: roleLabel,
           activeRoles: entries,
+          ...(runningTasks && runningTasks.size > 0 ? { runningTasksById: runningTasks } : {}),
         });
       } else {
         liveBySessionId.set(wsId, {
           startedAt: primary.startedAt ?? Date.now(),
           activeRoleLabel: roleLabel,
           activeRoles: entries,
+          ...(runningTasks && runningTasks.size > 0 ? { runningTasksById: runningTasks } : {}),
+          waitingApproval: pendingApprovalSessionIds.has(wsId) || taskApprovalSessionIds.has(wsId),
+          queuedCount: 0,
+        });
+      }
+    }
+
+    for (const [wsId, runningTasks] of runningTasksByWs.entries()) {
+      if (runningTasks.size === 0) continue;
+      const existing = liveBySessionId.get(wsId);
+      if (existing) {
+        if (!existing.runningTasksById) {
+          liveBySessionId.set(wsId, { ...existing, runningTasksById: runningTasks });
+        }
+      } else {
+        const firstTask = runningTasks.values().next().value;
+        liveBySessionId.set(wsId, {
+          startedAt: firstTask?.startedAt ?? Date.now(),
+          runningTasksById: runningTasks,
           waitingApproval: pendingApprovalSessionIds.has(wsId) || taskApprovalSessionIds.has(wsId),
           queuedCount: 0,
         });
@@ -6071,7 +6157,7 @@ export class OrcTuiController {
         : `批准方案 v${approved.plan.version} 并继续实施`;
       const promptLines: string[] = [
         `用户已批准方案 v${approved.plan.version}（plan_approval 写门禁已解锁）。`,
-        '请直接按已批准方案开始实施并验证（必要时可用 `task_set_tree` / `task_assign_worker` / `task_run` 组织推进），完成后按交付收尾流程汇报。',
+        '请按已批准方案拆解任务并分配对应 specialist role（`task_set_tree` / `task_insert` / `task_assign_worker`），通过 `task_run({ mode: "next_wave" })` 逐波次委派对应 role 执行并根据每波结果动态调整后续任务，完成后按交付收尾流程汇报。',
       ];
       if (note) {
         promptLines.push('', `补充约束/说明：${note}`);
@@ -14343,6 +14429,8 @@ export class OrcTuiController {
     this.workSessionRunnerUnsubscribe = undefined;
     this.workSessionServiceUnsubscribe?.();
     this.workSessionServiceUnsubscribe = undefined;
+    this.sessionTaskServiceUnsubscribe?.();
+    this.sessionTaskServiceUnsubscribe = undefined;
     this.handoffUnsubscribe?.();
     this.handoffUnsubscribe = undefined;
     this.notificationUnsubscribe?.();

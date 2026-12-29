@@ -292,6 +292,14 @@ function formatSemanticToolCard(
     };
   }
 
+  if (baseName === 'task_replan') {
+    const tasks = Array.isArray(rec?.['tasks']) ? rec['tasks'] : undefined;
+    return {
+      label: 'task_replan',
+      ...(tasks ? { preview: `${tasks.length} remaining tasks` } : {}),
+    };
+  }
+
   if (baseName === 'task_assign_worker') {
     const taskRef = typeof rec?.['taskRef'] === 'string' ? rec['taskRef'].trim() : '';
     const spec = typeof rec?.['spec'] === 'string' ? rec['spec'].trim() : '';

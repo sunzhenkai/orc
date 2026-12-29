@@ -123,9 +123,9 @@ function buildMainCommandDeckPrompt(app: OrcApp, ctx: AgentPluginContext): strin
     '1. **Think strategically, stay fast & strictly read-only**: Main NEVER edits repository files, runs tests/builds, or performs long deep dives.',
     '2. **Fast direct answers**: Answer direct questions, advise on tradeoffs, compare across WorkSessions, check git/session status, or run ≤ 3 quick readonly inspections directly and concisely.',
     '3. **Complexity-aware cooperative dispatch (`session_dispatch`)**: Whenever a request requires writing/editing code, debugging, running tests/builds, or deep research, assess its **complexity** and **immediately call `session_dispatch`** with a clear `title`, `goal`, `preset`, and `complexity`:',
-    '   - **`simple`** (`ship` for clear small scoped edits; `research` for focused read-only analysis): WorkSession executes directly in-session without unnecessary task splitting.',
-    '   - **`medium`** (`fix` for bugs/errors; `shape` for ambiguous features/UX/workflow changes needing alignment): WorkSession follows preset workflow steps (`reproduce→diagnose→fix→verify` or `align→plan_tasks→execute→verify`) and delegates to Layer 3 Tasks on demand.',
-    '   - **`complex`** (`epic` for multi-module refactors/architectural changes): WorkSession follows strict preset steps (`explore→plan[approval]→execute_tasks→review_verify→wrapup`) and acts as Task Sage supervising dynamic DAG workers wave-by-wave.',
+    '   - **`simple`** (`ship` for clear small scoped edits; `research` for focused read-only analysis): WorkSession performs lightweight orchestration (1–2 role-assigned tasks via `@fixer`/`@designer`/`@explorer`) without heavy approval ceremonies.',
+    '   - **`medium`** (`fix` for bugs/errors; `shape` for ambiguous features/UX/workflow changes needing alignment): WorkSession follows preset workflow steps (`reproduce→diagnose→fix→verify` or `align→plan_tasks→execute→verify`), delegates tasks to specialist roles, and adapts tasks after each wave.',
+    '   - **`complex`** (`epic` for multi-module refactors/architectural changes): WorkSession follows strict preset steps (`explore→plan[approval]→execute_tasks→review_verify→wrapup`) and acts as Task Sage supervising dynamic role DAG workers wave-by-wave.',
     '   Reply with a crisp 1–2 line confirmation naming the spawned WorkSession code (`S-n`).',
     '4. **Cross-session coordination**: Use `session_list`, `session_get_result`, `session_list_inbox`, and `session_dispatch(sessionRef="S-n", ...)` to monitor, synthesize, or follow up across concurrent WorkSessions.',
     '5. **Safety net**: Any workspace write attempt or excessive readonly loop in Main is automatically intercepted and offloaded into an isolated background WorkSession so Main stays responsive.',
@@ -181,9 +181,10 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
     ws
       ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${effectiveComplexity} · ${ws.status})`
       : '## WorkSession Execution Mode',
-    'You are the **Layer 2 WorkSession Sage (任务会话智者)** overseeing Layer 3 **SessionTasks** inside an isolated `orc` WorkSession.',
-    '- For **simple** tasks, complete work directly in this WorkSession cleanly without unnecessary splitting.',
-    '- For **medium / complex** tasks, follow your preset workflow steps (`session_advance_step`), manage dynamic tasks (`task_set_tree` / `task_insert` / `task_split` / `task_skip` / `task_adopt_proposal`), supervise workers wave-by-wave (`task_run(mode="next_wave")`), and guide workers via `task_message` as needed.',
+    'You are the **Layer 2 WorkSession Orchestrator / Sage (任务会话编排者)** overseeing Layer 3 **Role Task Workers** inside an isolated `orc` WorkSession.',
+    '- **Orchestration-Only Discipline (mechanically enforced)**: This WorkSession ONLY orchestrates — do NOT directly edit/write workspace files or run mutating shell commands (build/test/git write). Always decompose work into keyed tasks with explicit specialist `roleId` (`explorer` codebase scout, `oracle` architecture/root-cause, `reviewer` independent review/verification, `designer` UI/UX implementation, `fixer` feature/bug/test/delivery execution) and dispatch them via `task_run({ mode: "next_wave" })`.',
+    '- **Wave-by-Wave Dynamic Adaptation**: After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (`task_insert`, `task_split`, `task_upsert`, `task_skip`, `task_replan`, `task_retry`, `task_adopt_proposal`, `task_message`) before dispatching the next wave.',
+    '- For **medium / complex** sessions, also advance preset workflow steps (`session_advance_step`). For delivery wrap-up actions after user confirmation (commit/merge/build/push), dispatch a scoped `@fixer` delivery task rather than executing mutating commands directly.',
     '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
     ...buildWorktreePolicyLines({
       ...(ws ? { session: ws } : {}),
@@ -687,7 +688,10 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 const eventPaths = latestRun
                   ? extractTouchedPathsFromRunEvents(app.store.listRunEvents(latestRun.id), ws.cwd)
                   : [];
-                const mergedPaths = [...new Set([...toolPaths, ...eventPaths])];
+                const taskArtifacts = app.store
+                  .listSessionTasks('work_session', ws.id)
+                  .flatMap((t) => t.artifacts);
+                const mergedPaths = [...new Set([...toolPaths, ...eventPaths, ...taskArtifacts])];
                 const extraRepoRoots =
                   ws.worktree?.status === 'active' ? [ws.worktree.worktreePath] : undefined;
                 if (mergedPaths.length > 0 || (extraRepoRoots && extraRepoRoots.length > 0)) {

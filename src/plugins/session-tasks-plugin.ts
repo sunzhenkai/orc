@@ -1,8 +1,8 @@
 import {
-  isSpecialistRoleId,
   normalizeSessionTaskKind,
   normalizeSessionTaskOrigin,
   normalizeSessionTaskStatus,
+  normalizeSpecialistRoleId,
   parseBindingSpec,
   parseRoleAssignReference,
   type SessionTaskScopeType,
@@ -11,6 +11,7 @@ import {
 } from '../domain/types.js';
 import {
   formatSessionTaskTreeLines,
+  type ExecutableSessionTaskInput,
   type SessionTaskService,
   type SplitDynamicSubTaskInput,
   type TaskRunCallbacks,
@@ -49,8 +50,7 @@ function parseTreeNodes(raw: unknown): SessionTaskTreeInput[] {
     const rec = entry as Record<string, unknown>;
     const title = typeof rec['title'] === 'string' ? rec['title'].trim() : '';
     if (!title) throw new Error('Each task node requires a non-empty "title".');
-    const roleRaw = typeof rec['roleId'] === 'string' ? rec['roleId'].trim().toLowerCase() : '';
-    const roleId: SpecialistRoleId | undefined = isSpecialistRoleId(roleRaw) ? roleRaw : undefined;
+    const roleId: SpecialistRoleId | undefined = normalizeSpecialistRoleId(rec['roleId']);
     const origin = normalizeSessionTaskOrigin(rec['origin']);
     const taskKind = normalizeSessionTaskKind(rec['taskKind']);
     return {
@@ -144,10 +144,10 @@ export function createSessionTasksPlugin(
         ].join('\n');
       }
       return [
-        '## Session Tasks & Dynamic Supervision (Layer 2 Sage → Layer 3 Workers)',
-        '- **Simple tasks**: complete directly in-session without forced task splitting.',
-        '- **Medium/complex tasks**: organize progress with `task_set_tree` / `task_upsert` (supports `stepId`, `priority`, `dependsOn`), assign specialist roles via `task_assign_worker`, and supervise execution wave-by-wave via `task_run({ mode: "next_wave" })` so you receive structured summaries, artifacts, and worker proposals after each wave.',
-        '- **Dynamic DAG adaptation**: dynamically splice follow-up/remediation tasks via `task_insert(afterTaskKeys/beforeTaskKeys)`, break down complex pending tasks via `task_split` (preserving completed tasks), prune unneeded tasks via `task_skip`, guide specific workers via `task_message`, and review worker discoveries via `task_adopt_proposal`.',
+        '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
+        '- **Orchestration-only rule**: Decompose EVERY task into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` codebase scout/read-only, `oracle` architecture/root-cause/read-only, `reviewer` independent review/verification/read-only, `designer` UI/UX implementation, `fixer` feature/bug/test/delivery implementation) via `task_set_tree` or `task_upsert`.',
+        '- **Wave-by-wave execution**: Call `task_run` (defaults to `mode: "next_wave"`) to dispatch ready role workers and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `failedKeys`, `blockedKeys`, `pendingProposals`, `remainingTasks`).',
+        '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
       ].join('\n');
     },
 
@@ -200,15 +200,20 @@ export function createSessionTasksPlugin(
           tier: 'tracking',
           name: 'task_set_tree',
           description:
-            'Replace the hierarchical task tree (up to 8 levels deep) for the current or specified WorkSession.',
+            'Initialize or replace the hierarchical task tree (up to 8 levels deep) for the current or specified WorkSession. Assign a specialist roleId ("explorer"|"oracle"|"reviewer"|"designer"|"fixer") to each executable task. To dynamically adjust remaining tasks after some tasks are already done, prefer `task_replan` / `task_insert` / `task_split` / `task_upsert` / `task_skip`.',
           parameters: {
             type: 'object',
             properties: {
               sessionRef: { type: 'string', description: 'Optional WorkSession code/id' },
+              replaceCompleted: {
+                type: 'boolean',
+                description:
+                  'Set true only if you intentionally want to overwrite already-completed tasks (default false; use task_replan instead to preserve completed work)',
+              },
               tasks: {
                 type: 'array',
                 description:
-                  'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId?, status?, note?, children? }',
+                  'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"), status?, note?, children? }',
               },
             },
             required: ['tasks'],
@@ -216,6 +221,17 @@ export function createSessionTasksPlugin(
           execute(args) {
             try {
               const scope = resolveScope(ctx, workSessions, args);
+              if (scope.scopeType === 'work_session' && args['replaceCompleted'] !== true) {
+                const existing = sessionTasks.getTree(scope.scopeType, scope.scopeId).flat;
+                const doneTasks = existing.filter((t) => t.status === 'done');
+                if (doneTasks.length > 0) {
+                  const doneKeys = doneTasks.map((t) => t.key ?? t.id).join(', ');
+                  return {
+                    content: `Session already has ${doneTasks.length} completed task(s) (${doneKeys}). Use task_replan to rebuild remaining tasks while preserving completed work, or task_insert / task_split / task_upsert / task_skip for targeted adjustments (pass replaceCompleted: true only to overwrite the entire tree).`,
+                    isError: true,
+                  };
+                }
+              }
               const nodes = parseTreeNodes(args['tasks']);
               const tree = sessionTasks.setTree(scope.scopeType, scope.scopeId, nodes);
               notify(scope.scopeType, scope.scopeId);
@@ -283,18 +299,10 @@ export function createSessionTasksPlugin(
           execute(args) {
             try {
               const scope = resolveScope(ctx, workSessions, args);
-              const roleRaw =
+              const roleId =
                 args['roleId'] === null
                   ? null
-                  : typeof args['roleId'] === 'string' && args['roleId'].trim()
-                    ? args['roleId'].trim().toLowerCase()
-                    : undefined;
-              const roleId =
-                roleRaw === null
-                  ? null
-                  : roleRaw && isSpecialistRoleId(roleRaw)
-                    ? roleRaw
-                    : undefined;
+                  : normalizeSpecialistRoleId(args['roleId']);
               const origin = normalizeSessionTaskOrigin(args['origin']);
               const taskKind = normalizeSessionTaskKind(args['taskKind']);
               const item = sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
@@ -487,11 +495,7 @@ export function createSessionTasksPlugin(
               if (scope.scopeType !== 'work_session') {
                 return { content: 'task_propose requires a WorkSession scope.', isError: true };
               }
-              const roleRaw =
-                typeof args['roleId'] === 'string' ? args['roleId'].trim().toLowerCase() : '';
-              const roleId: SpecialistRoleId | undefined = isSpecialistRoleId(roleRaw)
-                ? roleRaw
-                : undefined;
+              const roleId: SpecialistRoleId | undefined = normalizeSpecialistRoleId(args['roleId']);
               const proposal = sessionTasks.proposeDynamicTask(scope.scopeId, {
                 title: String(args['title'] ?? ''),
                 ...(typeof args['objective'] === 'string' ? { objective: args['objective'] } : {}),
@@ -519,9 +523,106 @@ export function createSessionTasksPlugin(
           {
             pluginId: 'session-tasks',
             tier: 'tracking',
+            name: 'task_replan',
+            description:
+              'Dynamically replan the remaining unfinished tasks in this WorkSession based on completed/failed task results while preserving all completed (done), running (in_progress), and pending-approval tasks.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string' },
+                keepFailed: {
+                  type: 'boolean',
+                  description: 'Preserve failed tasks instead of replacing them (default false)',
+                },
+                tasks: {
+                  type: 'array',
+                  description:
+                    'Replacement list of remaining executable tasks: { key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"), priority?, stepId?, taskKind?, note? }. Dependencies may reference preserved completed task keys.',
+                },
+              },
+              required: ['tasks'],
+            },
+            execute(args) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return { content: 'task_replan requires a WorkSession scope.', isError: true };
+                }
+                if (!Array.isArray(args['tasks'])) {
+                  return { content: 'Argument "tasks" must be an array of tasks.', isError: true };
+                }
+                const nextTasks: ExecutableSessionTaskInput[] = args['tasks'].map((entry) => {
+                  if (!entry || typeof entry !== 'object') {
+                    throw new Error('Each replanned task must be an object.');
+                  }
+                  const rec = entry as Record<string, unknown>;
+                  const title = typeof rec['title'] === 'string' ? rec['title'].trim() : '';
+                  if (!title) throw new Error('Each replanned task requires a non-empty "title".');
+                  const roleId = normalizeSpecialistRoleId(rec['roleId']);
+                  const taskKind = normalizeSessionTaskKind(rec['taskKind']);
+                  return {
+                    ...(typeof rec['key'] === 'string' && rec['key'].trim()
+                      ? { key: rec['key'].trim() }
+                      : {}),
+                    ...(typeof rec['stepId'] === 'string' && rec['stepId'].trim()
+                      ? { stepId: rec['stepId'].trim() }
+                      : {}),
+                    origin: 'dynamic',
+                    ...(taskKind && taskKind !== 'proposal' ? { taskKind } : {}),
+                    ...(typeof rec['priority'] === 'number' && Number.isFinite(rec['priority'])
+                      ? { priority: Math.floor(rec['priority']) }
+                      : {}),
+                    title,
+                    ...(typeof rec['objective'] === 'string' && rec['objective'].trim()
+                      ? { objective: rec['objective'].trim() }
+                      : {}),
+                    ...(typeof rec['acceptance'] === 'string' && rec['acceptance'].trim()
+                      ? { acceptance: rec['acceptance'].trim() }
+                      : {}),
+                    ...(Array.isArray(rec['dependsOn'])
+                      ? {
+                          dependsOn: rec['dependsOn'].filter(
+                            (d): d is string => typeof d === 'string' && d.trim().length > 0,
+                          ),
+                        }
+                      : {}),
+                    ...(roleId ? { roleId } : {}),
+                    ...(typeof rec['note'] === 'string' && rec['note'].trim()
+                      ? { note: rec['note'].trim() }
+                      : {}),
+                  };
+                });
+                const res = sessionTasks.replanRemainingTasks(scope.scopeId, nextTasks, {
+                  ...(typeof args['keepFailed'] === 'boolean'
+                    ? { keepFailed: args['keepFailed'] }
+                    : {}),
+                });
+                notify(scope.scopeType, scope.scopeId);
+                return {
+                  content: JSON.stringify(
+                    {
+                      keptKeys: res.keptKeys,
+                      removedKeys: res.removedKeys,
+                      createdKeys: res.createdTasks.map((t) => t.key ?? t.id),
+                      summary: res.tree.summary,
+                      formatted: formatSessionTaskTreeLines(res.tree.roots, { showIds: true }),
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
+          {
+            pluginId: 'session-tasks',
+            tier: 'tracking',
             name: 'task_insert',
             description:
-              'Dynamically insert a new task into the WorkSession DAG, automatically rewiring dependencies between afterTaskKeys and beforeTaskKeys without disturbing completed tasks.',
+              'Dynamically insert a new task into the WorkSession DAG, automatically rewiring dependencies between afterTaskKeys and beforeTaskKeys (or superseding failed tasks via replacesFailedTaskKeys) without disturbing completed tasks.',
             parameters: {
               type: 'object',
               properties: {
@@ -539,6 +640,12 @@ export function createSessionTasksPlugin(
                   type: 'array',
                   items: { type: 'string' },
                   description: 'Downstream task keys that should now wait on this new task',
+                },
+                replacesFailedTaskKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Optional failed task keys to supersede (marked skipped; their upstream deps and downstream dependents rewire cleanly to this new task)',
                 },
                 stepId: { type: 'string' },
                 taskKind: {
@@ -560,11 +667,9 @@ export function createSessionTasksPlugin(
                 if (scope.scopeType !== 'work_session') {
                   return { content: 'task_insert requires a WorkSession scope.', isError: true };
                 }
-                const roleRaw =
-                  typeof args['roleId'] === 'string' ? args['roleId'].trim().toLowerCase() : '';
-                const roleId: SpecialistRoleId | undefined = isSpecialistRoleId(roleRaw)
-                  ? roleRaw
-                  : undefined;
+                const roleId: SpecialistRoleId | undefined = normalizeSpecialistRoleId(
+                  args['roleId'],
+                );
                 const taskKind = normalizeSessionTaskKind(args['taskKind']);
                 const res = sessionTasks.insertDynamicTask(scope.scopeId, {
                   ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
@@ -585,6 +690,13 @@ export function createSessionTasksPlugin(
                   ...(Array.isArray(args['beforeTaskKeys'])
                     ? {
                         beforeTaskKeys: args['beforeTaskKeys'].filter(
+                          (k): k is string => typeof k === 'string',
+                        ),
+                      }
+                    : {}),
+                  ...(Array.isArray(args['replacesFailedTaskKeys'])
+                    ? {
+                        replacesFailedTaskKeys: args['replacesFailedTaskKeys'].filter(
                           (k): k is string => typeof k === 'string',
                         ),
                       }
@@ -640,9 +752,7 @@ export function createSessionTasksPlugin(
                 }
                 const subTasks: SplitDynamicSubTaskInput[] = args['subTasks'].map((entry) => {
                   const rec = (entry ?? {}) as Record<string, unknown>;
-                  const roleRaw =
-                    typeof rec['roleId'] === 'string' ? rec['roleId'].trim().toLowerCase() : '';
-                  const roleId = isSpecialistRoleId(roleRaw) ? roleRaw : undefined;
+                  const roleId = normalizeSpecialistRoleId(rec['roleId']);
                   return {
                     ...(typeof rec['key'] === 'string' ? { key: rec['key'] } : {}),
                     title: String(rec['title'] ?? ''),
@@ -747,9 +857,7 @@ export function createSessionTasksPlugin(
                 const proposalRef = String(args['proposalRef'] ?? '').trim();
                 const action = args['action'] === 'reject' ? 'reject' : 'adopt';
                 if (!proposalRef) return { content: 'Missing proposalRef.', isError: true };
-                const roleRaw =
-                  typeof args['roleId'] === 'string' ? args['roleId'].trim().toLowerCase() : '';
-                const roleId = isSpecialistRoleId(roleRaw) ? roleRaw : undefined;
+                const roleId = normalizeSpecialistRoleId(args['roleId']);
                 const res = sessionTasks.adoptTaskProposal(scope.scopeId, proposalRef, {
                   action,
                   ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
@@ -835,16 +943,16 @@ export function createSessionTasksPlugin(
             tier: 'side_effect',
             name: 'task_run',
             description:
-              'Execute task worker(s). Prefer mode="next_wave" for WorkSession Sage wave-by-wave supervision (returns structured per-task summaries, artifacts, errors, and worker proposals without mutating session status), or pass taskRef / taskKeys / mode="all".',
+              'Execute Layer 3 role task worker(s). Defaults to mode="next_wave" so the WorkSession orchestrator receives full wave results (summaries, output excerpts, artifacts, errors, blocked keys, remaining tasks, worker proposals) after every wave and can dynamically adjust remaining tasks before continuing.',
             parameters: {
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
                 mode: {
                   type: 'string',
-                  enum: ['next_wave', 'all', 'single', 'batch'],
+                  enum: ['next_wave', 'single', 'batch', 'all'],
                   description:
-                    '"next_wave" runs one ready wave and returns full results to the WorkSession Sage; "single" runs taskRef; "batch" runs taskKeys; "all" runs full DAG to completion',
+                    'Default "next_wave": runs one ready wave and returns full results for dynamic task adaptation; "single" runs taskRef; "batch" runs taskKeys; "all" runs full DAG without pausing between waves',
                 },
                 taskRef: { type: 'string', description: 'Optional single task key/id to run' },
                 taskKeys: {
@@ -874,15 +982,64 @@ export function createSessionTasksPlugin(
                   typeof args['concurrency'] === 'number' ? args['concurrency'] : 2;
                 const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
 
-                if (rawMode === 'next_wave' || rawMode === 'batch' || (taskKeys && taskKeys.length > 0)) {
-                  const effectiveMode =
-                    rawMode === 'batch' || (taskKeys && taskKeys.length > 0)
-                      ? 'batch'
-                      : 'next_wave';
-                  const wave = await sessionTasks.runTaskWave(scope.scopeId, {
-                    mode: effectiveMode,
-                    ...(taskKeys ? { taskKeys } : {}),
+                if (rawMode === 'all') {
+                  const res = await sessionTasks.runSessionTasks(scope.scopeId, {
                     concurrency,
+                    permissionMode: ctx.permissionMode,
+                    enterWaiting: true,
+                    ...(ctx.leaseToken ? { leaseToken: ctx.leaseToken } : {}),
+                    signal: execCtx.signal,
+                    ...callbacks,
+                  });
+                  notify(scope.scopeType, scope.scopeId);
+                  const executed = res.tasks
+                    .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal')
+                    .map((t) => ({
+                      id: t.id,
+                      key: t.key,
+                      title: t.title,
+                      status: t.status,
+                      ...(t.roleId ? { roleId: t.roleId } : {}),
+                      ...(t.summary ? { summary: t.summary } : {}),
+                      artifacts: t.artifacts,
+                      ...(t.error ? { error: t.error } : {}),
+                    }));
+                  const pendingProposals = res.tasks
+                    .filter((t) => t.taskKind === 'proposal' && t.status === 'waiting_approval')
+                    .map((p) => ({
+                      id: p.id,
+                      title: p.title,
+                      objective: p.objective,
+                      ...(p.proposedByTaskId ? { proposedByTaskId: p.proposedByTaskId } : {}),
+                      ...(p.note ? { note: p.note } : {}),
+                    }));
+                  return {
+                    content: JSON.stringify(
+                      {
+                        sessionStatus: res.session.status,
+                        failedKeys: res.failedKeys,
+                        taskCount: res.tasks.length,
+                        ...(executed.length > 0 ? { executed } : {}),
+                        ...(pendingProposals.length > 0 ? { pendingProposals } : {}),
+                        ...(res.directReply ? { directReply: res.directReply } : {}),
+                        ...(res.directSummary ? { directSummary: res.directSummary } : {}),
+                        ...(res.directArtifacts ? { directArtifacts: res.directArtifacts } : {}),
+                      },
+                      null,
+                      2,
+                    ),
+                    isError: res.failedKeys.length > 0,
+                  };
+                }
+
+                if (taskRef || rawMode === 'single') {
+                  if (!taskRef) {
+                    return { content: 'mode="single" requires taskRef.', isError: true };
+                  }
+                  const wave = await sessionTasks.runTaskWave(scope.scopeId, {
+                    mode: 'single',
+                    taskRef,
+                    concurrency: 1,
                     permissionMode: ctx.permissionMode,
                     signal: execCtx.signal,
                     callbacks,
@@ -894,64 +1051,34 @@ export function createSessionTasksPlugin(
                   };
                 }
 
-                if (taskRef || rawMode === 'single') {
-                  if (!taskRef) {
-                    return { content: 'mode="single" requires taskRef.', isError: true };
+                const effectiveMode: 'next_wave' | 'batch' =
+                  rawMode === 'batch' || (taskKeys && taskKeys.length > 0)
+                    ? 'batch'
+                    : 'next_wave';
+                if (effectiveMode === 'next_wave') {
+                  const existingKeyed = sessionTasks
+                    .listTasks(scope.scopeId)
+                    .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+                  if (existingKeyed.length === 0) {
+                    return {
+                      content:
+                        'No executable keyed tasks exist in this WorkSession yet. First decompose the goal into role-assigned tasks with task_set_tree / task_upsert / task_insert, then call task_run({ mode: "next_wave" }).',
+                      isError: true,
+                    };
                   }
-                  const res = await sessionTasks.runTask(scope.scopeId, taskRef, {
-                    permissionMode: ctx.permissionMode,
-                    signal: execCtx.signal,
-                    callbacks,
-                  });
-                  notify(scope.scopeType, scope.scopeId);
-                  return { content: JSON.stringify(res.task, null, 2), isError: false };
                 }
-
-                const res = await sessionTasks.runSessionTasks(scope.scopeId, {
+                const wave = await sessionTasks.runTaskWave(scope.scopeId, {
+                  mode: effectiveMode,
+                  ...(taskKeys ? { taskKeys } : {}),
                   concurrency,
                   permissionMode: ctx.permissionMode,
-                  enterWaiting: true,
-                  ...(ctx.leaseToken ? { leaseToken: ctx.leaseToken } : {}),
                   signal: execCtx.signal,
-                  ...callbacks,
+                  callbacks,
                 });
                 notify(scope.scopeType, scope.scopeId);
-                const executed = res.tasks
-                  .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal')
-                  .map((t) => ({
-                    id: t.id,
-                    key: t.key,
-                    title: t.title,
-                    status: t.status,
-                    ...(t.summary ? { summary: t.summary } : {}),
-                    artifacts: t.artifacts,
-                    ...(t.error ? { error: t.error } : {}),
-                  }));
-                const pendingProposals = res.tasks
-                  .filter((t) => t.taskKind === 'proposal' && t.status === 'waiting_approval')
-                  .map((p) => ({
-                    id: p.id,
-                    title: p.title,
-                    objective: p.objective,
-                    ...(p.proposedByTaskId ? { proposedByTaskId: p.proposedByTaskId } : {}),
-                    ...(p.note ? { note: p.note } : {}),
-                  }));
                 return {
-                  content: JSON.stringify(
-                    {
-                      sessionStatus: res.session.status,
-                      failedKeys: res.failedKeys,
-                      taskCount: res.tasks.length,
-                      ...(executed.length > 0 ? { executed } : {}),
-                      ...(pendingProposals.length > 0 ? { pendingProposals } : {}),
-                      ...(res.directReply ? { directReply: res.directReply } : {}),
-                      ...(res.directSummary ? { directSummary: res.directSummary } : {}),
-                      ...(res.directArtifacts ? { directArtifacts: res.directArtifacts } : {}),
-                    },
-                    null,
-                    2,
-                  ),
-                  isError: res.failedKeys.length > 0,
+                  content: JSON.stringify(wave, null, 2),
+                  isError: wave.failedKeys.length > 0,
                 };
               } catch (err) {
                 return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -962,12 +1089,28 @@ export function createSessionTasksPlugin(
             pluginId: 'session-tasks',
             tier: 'side_effect',
             name: 'task_retry',
-            description: 'Reset and re-run a failed or pending task worker in this WorkSession.',
+            description:
+              'Reset and re-run a failed or pending task worker in this WorkSession, optionally revising its roleId/spec, objective, acceptance, or orchestrator guidance note based on the failure.',
             parameters: {
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
                 taskRef: { type: 'string' },
+                roleId: {
+                  type: 'string',
+                  enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
+                  description: 'Optional new specialist role for the retry',
+                },
+                spec: {
+                  type: 'string',
+                  description: 'Optional worker binding or @role spec (e.g. "@designer", "acp:codex")',
+                },
+                objective: { type: 'string', description: 'Optional revised task objective' },
+                acceptance: { type: 'string', description: 'Optional revised acceptance criteria' },
+                note: {
+                  type: 'string',
+                  description: 'Optional guidance note passed to the worker as Orchestrator Guidance',
+                },
               },
               required: ['taskRef'],
             },
@@ -980,7 +1123,24 @@ export function createSessionTasksPlugin(
                 const taskRef = String(args['taskRef'] ?? '').trim();
                 if (!taskRef) return { content: 'Missing taskRef.', isError: true };
                 const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
+                let roleId = normalizeSpecialistRoleId(args['roleId']);
+                let newBinding = undefined;
+                if (typeof args['spec'] === 'string' && args['spec'].trim()) {
+                  const specStr = args['spec'].trim();
+                  const parsedRole = parseRoleAssignReference(specStr);
+                  if (parsedRole) roleId = parsedRole;
+                  else newBinding = parseBindingSpec(specStr);
+                }
                 const res = await sessionTasks.retryTask(scope.scopeId, taskRef, {
+                  ...(roleId ? { roleId } : {}),
+                  ...(newBinding ? { newBinding } : {}),
+                  ...(typeof args['objective'] === 'string'
+                    ? { objective: args['objective'] }
+                    : {}),
+                  ...(typeof args['acceptance'] === 'string'
+                    ? { acceptance: args['acceptance'] }
+                    : {}),
+                  ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
                   permissionMode: ctx.permissionMode,
                   signal: execCtx.signal,
                   callbacks,

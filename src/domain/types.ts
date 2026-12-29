@@ -313,10 +313,12 @@ export {
   type PostCompletionHookConfig,
 } from './post-completion.js';
 export {
+  inferDefaultSpecialistRole,
   isRoleId,
   isSingleBindingRoleId,
   isSpecialistRoleId,
   normalizeRoleId,
+  normalizeSpecialistRoleId,
   parseRoleAssignReference,
   type CouncilConfig,
   type CouncilRunPayload,

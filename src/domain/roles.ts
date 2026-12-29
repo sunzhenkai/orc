@@ -285,6 +285,78 @@ export function normalizeRoleId(raw: string): RoleId | undefined {
   return isRoleId(cleaned) ? cleaned : undefined;
 }
 
+export function normalizeSpecialistRoleId(raw: unknown): SpecialistRoleId | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let cleaned = raw.trim().toLowerCase();
+  if (cleaned.startsWith('role:')) cleaned = cleaned.slice(5).trim();
+  if (cleaned.startsWith('@')) cleaned = cleaned.slice(1).trim();
+  return isSpecialistRoleId(cleaned) ? cleaned : undefined;
+}
+
+/**
+ * Deterministically infers a sensible default specialist role for a WorkSession task when
+ * neither `roleId` nor an explicit worker `binding` was specified.
+ * Conservatively prefers write-capable roles (`designer`/`fixer`) whenever implementation or
+ * mutation verbs are present, so mixed tasks are never locked into a read-only role.
+ */
+export function inferDefaultSpecialistRole(input: {
+  readonly title?: string;
+  readonly objective?: string;
+  readonly taskKind?: string;
+  readonly stepId?: string;
+}): SpecialistRoleId {
+  const step = (input.stepId ?? '').trim().toLowerCase();
+  const kind = (input.taskKind ?? '').trim().toLowerCase();
+  const text = `${input.title ?? ''} ${input.objective ?? ''}`.toLowerCase();
+
+  if (kind === 'remediation') {
+    return 'fixer';
+  }
+
+  const hasUiIntent =
+    /\b(ui|ux|tui|css|scss|tailwind|layout|sidebar|component|theme|visual|styling|frontend|responsive|animation|modal|overlay|panel)\b|界面|侧边栏|视觉|样式|交互|布局|前端组件|弹窗|面板|美化/u.test(
+      text,
+    );
+  const hasWriteIntent =
+    /\b(fix|implement|write|edit|update|add|create|refactor|build|migrate|patch|commit|push|modify|change|remove|delete|wire|integrate)\b|修复|实现|编写|修改|新增|改造|重构|迁移|补齐|提交|推送|优化|调整|开发|接入|升级/u.test(
+      text,
+    );
+
+  if (hasWriteIntent) {
+    return hasUiIntent ? 'designer' : 'fixer';
+  }
+  if (
+    step === 'review_verify' ||
+    /\b(review|audit|code\s*review|pr\s*review|mr\s*review)\b|评审|审查|走查/u.test(text)
+  ) {
+    return 'reviewer';
+  }
+  if (
+    step === 'explore' ||
+    step === 'reproduce' ||
+    /\b(explore|scout|search|locate|inspect|trace|recon|survey|investigate)\b|侦察|排查定位|源码摸底|梳理现状|搜索定位|调研/u.test(
+      text,
+    )
+  ) {
+    return 'explorer';
+  }
+  if (
+    step === 'plan' ||
+    step === 'diagnose' ||
+    step === 'align' ||
+    step === 'synthesize' ||
+    /\b(architect|architecture|design\s+doc|rfc|tradeoff|root\s*cause|diagnos|strategy|decision)\b|架构设计|方案权衡|根因分析|根因定位|技术选型|方案设计/u.test(
+      text,
+    )
+  ) {
+    return 'oracle';
+  }
+  if (hasUiIntent) {
+    return 'designer';
+  }
+  return 'fixer';
+}
+
 export function isReadOnlyRole(roleId: RoleId): boolean {
   return READONLY_ROLE_IDS.has(roleId);
 }

@@ -620,9 +620,8 @@ export function buildWorkSessionPresetSystemDirective(
       return [
         `## Work Session Preset: $ship (快交付 · ${session.code})`,
         '- Explicitly launched as a **clear, scoped fast-ship work session**.',
-        '- Skip unnecessary discovery ceremonies, formal 4-section plans, and task-worker splitting.',
-        '- Inspect only the minimal relevant files, implement the focused change directly, and run the smallest meaningful verification check.',
-        '- Follow the **Delivery Wrap-up Protocol** if workspace changes remain uncommitted/unmerged/unpushed; otherwise call `session_complete` once finished.',
+        '- Skip heavy 4-section plan ceremonies, but keep strict **orchestration-only** separation: decompose into 1–2 concise role-assigned tasks (e.g. `T1` assigned to `@fixer` or `@designer` for implementation + targeted verification) via `task_set_tree`, execute with `task_run({ mode: "next_wave" })`, and dynamically adjust if failures or new findings arise.',
+        '- Follow the **Delivery Wrap-up Protocol** if workspace changes remain uncommitted/unmerged/unpushed (dispatch a `@fixer` delivery task after user approval); otherwise call `session_complete` once verified.',
       ].join('\n');
 
     case 'shape':
@@ -631,7 +630,7 @@ export function buildWorkSessionPresetSystemDirective(
           `## Work Session Preset: $shape (先对齐 · ${session.code} · 首轮只读护栏)`,
           '- Launched because **intent, scope, or implementation approach needs alignment first**.',
           '- **First-turn workspace writes/edits and mutating shell commands are mechanically locked** (read-only reconnaissance only; unlocks automatically as soon as the user confirms on Turn 2 — no `$policy gate=none` or heavy `$epic` 4-section plan required).',
-          '- Step 1 (alignment turn): Inspect existing code/context read-only and deliver a concise **structured alignment brief** covering:',
+          '- Step 1 (alignment turn): Inspect existing code/context read-only (you may consult `@explorer` / `@oracle`) and deliver a concise **structured alignment brief** covering:',
           '  1. **意图理解**：1–2 句复述目标、范围与边界；',
           '  2. **方案要点**：关键改动点、涉及文件/模块及主要取舍或待确认项（保持轻量，无需套用 `$epic` 四段重模板）；',
           '  3. **确认选项**：2–3 个具体编号选项（`- [1] (推荐) ...` / `- [2] ...`），默认独立 worktree 实施。',
@@ -640,14 +639,14 @@ export function buildWorkSessionPresetSystemDirective(
       }
       return [
         `## Work Session Preset: $shape (${session.code} · 意图已对齐)`,
-        '- First-turn alignment guardrail is unlocked. Proceed with implementation and verification according to the confirmed option, then close via the single-round **Delivery Wrap-up Protocol**.',
+        '- First-turn alignment guardrail is unlocked. Orchestrate execution by decomposing confirmed work into role-assigned tasks (`task_set_tree` / `task_insert` + `task_run(mode="next_wave")`), dynamically adapting tasks based on wave outcomes, and closing via the single-round **Delivery Wrap-up Protocol**.',
       ].join('\n');
 
     case 'fix':
       return [
         `## Work Session Preset: $fix (查因修复 · ${session.code})`,
         '- Launched for **bug diagnosis and root-cause fixing**.',
-        '- Reproduce the failure or collect firsthand causal evidence BEFORE editing any files. Apply the minimal root-cause fix, check sibling call sites, and re-run regression checks without weakening assertions.',
+        '- Orchestrate via role-assigned tasks: e.g. `T1(@explorer)` / `T2(@oracle)` for reproduction & root-cause evidence → `T3(@fixer)` for minimal root-cause fix + regression tests → `T4(@reviewer)` for verification; inspect each wave result and dynamically insert/replan tasks if diagnosis shifts.',
         '- Follow the single-round **Delivery Wrap-up Protocol** before calling `session_complete` with concrete `verificationSummary`.',
       ].join('\n');
 
@@ -692,22 +691,23 @@ export function buildWorkflowStepsPromptLines(
 
   if (complexity === 'simple') {
     lines.push(
-      `### Execution Complexity: \`simple\` (Direct Completion Allowed)`,
-      '- This is a **simple, well-scoped task**: execute directly inside this WorkSession without forced task splitting or multi-step ceremony. Run targeted verification and close cleanly.',
+      `### Execution Complexity: \`simple\` (Lightweight Orchestration)`,
+      '- This is a **well-scoped task**: keep orchestration lean (1–2 concrete role-assigned tasks, e.g. `T1` with `roleId: "fixer"` or `"designer"`, or `"explorer"` for research) via `task_set_tree` + `task_run({ mode: "next_wave" })` without multi-step ceremony.',
+      '- Never edit repository files or run mutating shell commands directly inside the WorkSession — always delegate execution to specialist role Task Workers and dynamically adapt remaining tasks if the result reveals new findings or failures.',
       '- If you discover hidden cross-module complexity mid-way, escalate via `session_update_policy(complexity="medium"|"complex")` to activate structured workflow steps.',
     );
   } else if (complexity === 'medium') {
     lines.push(
-      `### Execution Complexity: \`medium\` (Preset Workflow Steps + On-Demand Task Delegation)`,
+      `### Execution Complexity: \`medium\` (Preset Workflow Steps + Role-Delegated Task Waves)`,
       '- Follow the **preset workflow steps** below in order and call `session_advance_step` after completing each step with concrete `summary`/`evidence` (`session_complete` will gate incomplete required steps).',
-      '- Within each step, act as the **Task Sage**: handle focused steps directly, or decompose into dynamic tasks (`task_set_tree` / `task_insert` / `task_split` + `task_run(mode="next_wave")`) when sub-modules or specialist roles (`@explorer`, `@fixer`, `@designer`, `@reviewer`) add leverage.',
+      '- Act strictly as the **Layer 2 Orchestrator / Task Sage**: decompose work into keyed tasks assigned to specialist roles (`@explorer`, `@oracle`, `@designer`, `@fixer`, `@reviewer`), run wave-by-wave via `task_run({ mode: "next_wave" })`, and dynamically adjust the remaining task list (`task_insert` / `task_split` / `task_upsert` / `task_skip` / `task_replan` / `task_retry`) based on every wave result.',
     );
   } else {
     lines.push(
       `### Execution Complexity: \`complex\` (Strict Preset Steps + Task Sage Supervision)`,
-      '- You are the **Task Sage / Supervisor (Layer 2)** orchestrating **Layer 3 Task Workers** across the preset workflow steps below.',
+      '- You are the **Task Sage / Orchestrator (Layer 2)** strictly orchestrating **Layer 3 Role Task Workers** across the preset workflow steps below.',
       '- Advance each preset step explicitly via `session_advance_step` (`session_complete` blocks skipped required steps or unfinished active tasks).',
-      '- In implementation steps (`execute_tasks`), prefer decomposing into a keyed Task DAG (`task_set_tree` / `task_insert` / `task_split`), dispatching wave-by-wave via `task_run(mode="next_wave")`, reviewing every wave’s summaries/artifacts and worker proposals (`task_adopt_proposal`), guiding workers via `task_message` when needed, and dynamically mutating the DAG as new facts emerge.',
+      '- Decompose work into a keyed, role-assigned Task DAG (`task_set_tree` / `task_insert` / `task_split` / `task_replan`), dispatch wave-by-wave via `task_run({ mode: "next_wave" })`, review every wave’s summaries/excerpts/artifacts and worker proposals (`task_adopt_proposal`), guide workers via `task_message` when needed, and dynamically mutate the remaining DAG as new facts emerge.',
     );
   }
 

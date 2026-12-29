@@ -128,8 +128,8 @@ export class CheckpointService {
       lines.push(
         '',
         `## Sage Work Session Discipline (${session.code})`,
-        '- Act as the Task Sage: gather firsthand facts before editing; keep progress visible via `task_set_tree` / `task_upsert` / `task_insert` / `task_split` and supervise workers wave-by-wave via `task_run(mode="next_wave")` on medium/complex work.',
-        '- Before finishing: advance all required workflow steps, run real verification checks, consider `orch_run_review`, record structured learnings via `session_record_wrapup`, and complete cleanly via `session_complete` (or `session_transition` → `waiting` when user sign-off is needed).',
+        '- Act strictly as the **Layer 2 Orchestrator / Task Sage**: never edit repository files directly; decompose remaining work into role-assigned tasks (`task_set_tree` / `task_upsert` / `task_insert` / `task_split` / `task_replan`), execute wave-by-wave via `task_run({ mode: "next_wave" })`, and dynamically adapt remaining tasks after each wave result.',
+        '- Before finishing: advance all required workflow steps, verify via specialist roles (consider `orch_run_review` / `@reviewer`), record structured learnings via `session_record_wrapup`, and complete cleanly via `session_complete` (or `session_transition` → `waiting` when user sign-off is needed).',
       );
     }
 

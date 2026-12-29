@@ -311,7 +311,12 @@ describe('Slice 3: 3-layer plugin modes, full WorkSession lifecycle & cross-rest
 
       // Run remaining DAG -> must skip T1 and run ONLY T2!
       const runRes = JSON.parse(
-        (await byName.get('task_run')!.execute({ sessionRef: createdSessionCode }, ctx)).content,
+        (
+          await byName.get('task_run')!.execute(
+            { sessionRef: createdSessionCode, mode: 'all' },
+            ctx,
+          )
+        ).content,
       ) as { sessionStatus: string; failedKeys: string[] };
       expect(runRes.failedKeys).toEqual([]);
       expect(runRes.sessionStatus).toBe('waiting');

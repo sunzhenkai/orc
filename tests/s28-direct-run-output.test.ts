@@ -508,7 +508,7 @@ describe('Slice 28: Direct WorkSession Execution Full Output Rendering & Reporti
       const runTool = bundle.tools.find((t) => t.name === 'task_run')!;
       expect(runTool).toBeDefined();
       const toolRes = await runTool.execute(
-        { sessionRef: sPlugin.code },
+        { sessionRef: sPlugin.code, mode: 'all' },
         {
           runId: 'r_plugin_direct',
           sessionId: sPlugin.transcriptSessionId,

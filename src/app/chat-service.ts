@@ -455,6 +455,9 @@ export class ChatService {
           }
         : undefined;
 
+    const isOrchestrationOnly =
+      effectiveAgentMode === 'work_session' ? () => true : undefined;
+
     const effectiveDangerGuard = options.dangerGuard ?? this.resolveDangerGuard();
     const currentPhaseGate = resolveLivePhaseGate();
     const previousAcpPhaseGate = this.lastAppliedPhaseGateBySession.get(session.id);
@@ -515,6 +518,7 @@ export class ChatService {
           : {}),
         ...(options.mainReadonlyGuard ? { mainReadonlyGuard: options.mainReadonlyGuard } : {}),
         ...(isWorkspaceReadOnly ? { isWorkspaceReadOnly } : {}),
+        ...(isOrchestrationOnly ? { isOrchestrationOnly } : {}),
         dangerGuard: effectiveDangerGuard,
         ...(effectiveDangerGuard && this.decisions
           ? {

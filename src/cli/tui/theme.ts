@@ -484,6 +484,9 @@ export function formatHumanToolAction(rawToolName: string, title?: string): stri
   if (normalized === 'task_run' || normalized === 'task_retry') {
     return '正在运行子任务波次';
   }
+  if (normalized === 'task_replan') {
+    return '正在动态调整任务列表';
+  }
   if (
     normalized === 'task_set_tree' ||
     normalized === 'task_upsert' ||

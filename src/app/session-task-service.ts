@@ -20,9 +20,11 @@ import {
   evaluateWorkSessionTransition,
   formatBinding,
   getActiveWorkflowStep,
+  inferDefaultSpecialistRole,
   isAbortError,
   isSpecialistRoleId,
   normalizeSessionTaskStatus,
+  normalizeSpecialistRoleId,
   parseBindingSpec,
   parseRoleAssignReference,
   type AgentBinding,
@@ -128,6 +130,12 @@ export interface InsertDynamicTaskInput {
   readonly acceptance?: string;
   readonly afterTaskKeys?: readonly string[];
   readonly beforeTaskKeys?: readonly string[];
+  /**
+   * Optional failed task keys superseded by this new remediation/replacement task.
+   * Superseded tasks are marked `skipped`, their upstream prerequisites transfer to the new task,
+   * and their downstream dependents are rewired to depend on the new task so execution unblocks cleanly.
+   */
+  readonly replacesFailedTaskKeys?: readonly string[];
   readonly stepId?: string;
   readonly origin?: SessionTaskOrigin;
   readonly taskKind?: SessionTaskKind;
@@ -137,6 +145,52 @@ export interface InsertDynamicTaskInput {
   readonly parentId?: string;
   readonly note?: string;
 }
+
+export interface ReplanRemainingTasksResult {
+  readonly keptKeys: readonly string[];
+  readonly removedKeys: readonly string[];
+  readonly createdTasks: readonly SessionTask[];
+  readonly tree: SessionTaskTreeSnapshot;
+}
+
+export type SessionTaskServiceEvent =
+  | {
+      readonly kind: 'tasks_changed';
+      readonly scopeType: SessionTaskScopeType;
+      readonly scopeId: string;
+    }
+  | {
+      readonly kind: 'task_started';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly task: SessionTask;
+      readonly effectiveRoleId?: SpecialistRoleId;
+      readonly agentRef: string;
+      readonly model?: string;
+      readonly startedAt: number;
+    }
+  | {
+      readonly kind: 'task_event';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly task: SessionTask;
+      readonly event: HarnessEvent;
+    }
+  | {
+      readonly kind: 'task_finished';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly task: SessionTask;
+      readonly effectiveRoleId?: SpecialistRoleId;
+    }
+  | {
+      readonly kind: 'task_failed';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly task: SessionTask;
+      readonly effectiveRoleId?: SpecialistRoleId;
+      readonly error: string;
+    };
 
 export interface SplitDynamicSubTaskInput {
   readonly key?: string;
@@ -159,10 +213,23 @@ export interface TaskWaveTaskReport {
   readonly stepId?: string;
   readonly origin?: SessionTaskOrigin;
   readonly roleId?: SpecialistRoleId;
+  readonly effectiveRoleId?: SpecialistRoleId;
+  readonly agentRef?: string;
   readonly summary?: string;
+  readonly outputExcerpt?: string;
   readonly artifacts: readonly string[];
   readonly error?: string;
   readonly durationMs?: number;
+}
+
+export interface TaskWaveRemainingTaskSummary {
+  readonly id: string;
+  readonly key: string;
+  readonly title: string;
+  readonly status: SessionTaskStatus;
+  readonly roleId?: SpecialistRoleId;
+  readonly dependsOn: readonly string[];
+  readonly blockedByFailure: boolean;
 }
 
 export interface TaskWaveProposalSummary {
@@ -178,10 +245,13 @@ export interface TaskWaveResult {
   readonly mode: 'next_wave' | 'single' | 'batch';
   readonly executed: readonly TaskWaveTaskReport[];
   readonly failedKeys: readonly string[];
+  readonly blockedKeys: readonly string[];
   readonly pendingProposals: readonly TaskWaveProposalSummary[];
   readonly nextRunnableKeys: readonly string[];
+  readonly remainingTasks: readonly TaskWaveRemainingTaskSummary[];
   readonly remainingCount: number;
   readonly allDone: boolean;
+  readonly adaptationGuidance: string;
 }
 
 export interface TaskRunCallbacks {
@@ -446,6 +516,7 @@ export class SessionTaskService {
   private readonly worktrees: WorktreeService | undefined;
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
+  private readonly listeners = new Set<(event: SessionTaskServiceEvent) => void>();
 
   constructor(
     private readonly store: SqliteStore,
@@ -460,6 +531,27 @@ export class SessionTaskService {
       options.instanceToken ?? `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     this.worktrees = options.worktrees;
+  }
+
+  subscribe(listener: (event: SessionTaskServiceEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: SessionTaskServiceEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors from task execution
+      }
+    }
+  }
+
+  private emitTasksChanged(scopeType: SessionTaskScopeType, scopeId: string): void {
+    this.emit({ kind: 'tasks_changed', scopeType, scopeId });
   }
 
   setCheckpoints(checkpoints: CheckpointService): void {
@@ -606,6 +698,7 @@ export class SessionTaskService {
       }
     }
     this.store.replaceSessionTasksForScope(scopeType, scopeId, flattened);
+    this.emitTasksChanged(scopeType, scopeId);
     return this.getTree(scopeType, scopeId);
   }
 
@@ -682,7 +775,7 @@ export class SessionTaskService {
     }
 
     if (existing) {
-      return this.store.updateSessionTask(existing.id, {
+      const updated = this.store.updateSessionTask(existing.id, {
         ...(input.key !== undefined ? { key: input.key.trim().toUpperCase() || null } : {}),
         ...(resolvedParentId !== undefined ? { parentId: resolvedParentId } : {}),
         ...(input.position !== undefined ? { position: input.position } : {}),
@@ -700,14 +793,17 @@ export class SessionTaskService {
         ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
         ...(input.binding !== undefined ? { binding: input.binding } : {}),
         ...(status !== undefined ? { status } : {}),
+        ...(status === 'pending' ? { error: null, finishedAt: null } : {}),
         ...(input.note !== undefined ? { note: input.note === null ? null : input.note.trim() } : {}),
       });
+      this.emitTasksChanged(scopeType, scopeId);
+      return updated;
     }
 
     const title = input.title?.trim();
     if (!title) throw new Error('Creating a new task requires a non-empty title.');
     const id = this.allocateTaskId(scopeType, scopeId, input.id, new Set<string>());
-    return this.store.createSessionTask({
+    const created = this.store.createSessionTask({
       id,
       scopeType,
       scopeId,
@@ -734,12 +830,33 @@ export class SessionTaskService {
       status: status ?? 'pending',
       ...(input.note ? { note: input.note.trim() } : {}),
     });
+    this.emitTasksChanged(scopeType, scopeId);
+    return created;
   }
 
   removeTask(scopeType: SessionTaskScopeType, scopeId: string, idOrKey: string): boolean {
     const existing = this.resolveScopedTask(scopeType, scopeId, idOrKey);
     if (!existing) return false;
-    return this.store.deleteSessionTask(existing.id);
+    // Safely bridge or clear upstream dependencies on sibling tasks so removing a node never leaves dangling DAG refs
+    if (existing.key) {
+      const removedUpper = existing.key.toUpperCase();
+      const upstreamDeps = existing.dependsOn
+        .map((d) => d.trim().toUpperCase())
+        .filter((d) => d && d !== removedUpper);
+      const all = this.store.listSessionTasks(scopeType, scopeId);
+      for (const item of all) {
+        if (item.id === existing.id || !item.key) continue;
+        const upperDeps = item.dependsOn.map((d) => d.trim().toUpperCase());
+        if (!upperDeps.includes(removedUpper)) continue;
+        const nextDeps = [
+          ...new Set(upperDeps.flatMap((d) => (d === removedUpper ? upstreamDeps : [d]))),
+        ].filter((d) => d && d !== item.key!.toUpperCase());
+        this.store.updateSessionTask(item.id, { dependsOn: nextDeps });
+      }
+    }
+    const deleted = this.store.deleteSessionTask(existing.id);
+    if (deleted) this.emitTasksChanged(scopeType, scopeId);
+    return deleted;
   }
 
   rebindScope(
@@ -823,12 +940,64 @@ export class SessionTaskService {
   ): { readonly task: SessionTask; readonly rewiredTasks: readonly SessionTask[] } {
     const session = this.workSessions.getWorkSession(sessionRef);
     const existing = this.store.listSessionTasks('work_session', session.id);
+    const nonProposals = existing.filter((t) => t.taskKind !== 'proposal');
+    const byUpperKey = new Map(
+      nonProposals
+        .filter((t): t is SessionTask & { readonly key: string } => Boolean(t.key))
+        .map((t) => [t.key.toUpperCase(), t]),
+    );
     const key = (input.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
+
+    const rawAfter = (input.afterTaskKeys ?? [])
+      .map((k) => k.trim().toUpperCase())
+      .filter(Boolean);
+    const rawBefore = (input.beforeTaskKeys ?? [])
+      .map((k) => k.trim().toUpperCase())
+      .filter(Boolean);
+    const supersededSet = new Set(
+      (input.replacesFailedTaskKeys ?? [])
+        .map((k) => k.trim().toUpperCase())
+        .filter(Boolean),
+    );
+    // When inserting a remediation task after a failed task, automatically supersede the failed node
+    // so the remediation task inherits its upstream prerequisites and unblocks downstream dependents.
+    if (input.taskKind === 'remediation') {
+      for (const afterKey of rawAfter) {
+        const node = byUpperKey.get(afterKey);
+        if (node && node.status === 'failed') {
+          supersededSet.add(afterKey);
+        }
+      }
+    }
+
+    const effectiveAfter = new Set<string>(rawAfter.filter((k) => !supersededSet.has(k)));
+    const effectiveBefore = new Set<string>(rawBefore);
+    const supersededTasks: SessionTask[] = [];
+    for (const supKey of supersededSet) {
+      const supTask = byUpperKey.get(supKey);
+      if (!supTask) {
+        throw new Error(`replacesFailedTaskKey '${supKey}' not found in session tasks.`);
+      }
+      supersededTasks.push(supTask);
+      for (const up of supTask.dependsOn) {
+        const upKey = up.trim().toUpperCase();
+        if (upKey && !supersededSet.has(upKey)) {
+          effectiveAfter.add(upKey);
+        }
+      }
+      for (const item of nonProposals) {
+        if (item.id === supTask.id || !item.key) continue;
+        if (item.dependsOn.some((d) => d.trim().toUpperCase() === supKey)) {
+          effectiveBefore.add(item.key.toUpperCase());
+        }
+      }
+    }
+
     const dagPlan = computeInsertTaskDependencyUpdates({
-      existing: existing.filter((t) => t.taskKind !== 'proposal'),
+      existing: nonProposals,
       newKey: key,
-      ...(input.afterTaskKeys ? { afterTaskKeys: input.afterTaskKeys } : {}),
-      ...(input.beforeTaskKeys ? { beforeTaskKeys: input.beforeTaskKeys } : {}),
+      ...(effectiveAfter.size > 0 ? { afterTaskKeys: [...effectiveAfter] } : {}),
+      ...(effectiveBefore.size > 0 ? { beforeTaskKeys: [...effectiveBefore] } : {}),
     });
     const activeStepId = input.stepId?.trim() || getActiveWorkflowStep(session.workflowSteps)?.id;
 
@@ -852,14 +1021,144 @@ export class SessionTaskService {
       status: 'pending',
     });
 
-    const rewiredTasks: SessionTask[] = [];
-    for (const upd of dagPlan.downstreamUpdates) {
-      rewiredTasks.push(
-        this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
-      );
+    const rewiredById = new Map<string, SessionTask>();
+    const nowIso = new Date().toISOString();
+    for (const supTask of supersededTasks) {
+      const updatedSup = this.store.updateSessionTask(supTask.id, {
+        status: 'skipped',
+        note: `Superseded by ${key}`,
+        finishedAt: nowIso,
+      });
+      rewiredById.set(updatedSup.id, updatedSup);
     }
 
-    return { task: created, rewiredTasks };
+    for (const upd of dagPlan.downstreamUpdates) {
+      const cleanedDeps = upd.nextDependsOn.filter((d) => !supersededSet.has(d.toUpperCase()));
+      const updatedDownstream = this.store.updateSessionTask(upd.taskId, {
+        dependsOn: [...new Set(cleanedDeps)],
+      });
+      rewiredById.set(updatedDownstream.id, updatedDownstream);
+    }
+
+    this.emitTasksChanged('work_session', session.id);
+    return { task: created, rewiredTasks: [...rewiredById.values()] };
+  }
+
+  /**
+   * Dynamically replans all remaining unfinished tasks in a WorkSession while preserving
+   * every completed (`done`), currently running (`in_progress`), or pending-approval task.
+   * New tasks may reference preserved task keys in `dependsOn`; full DAG validity is checked
+   * before mutating SQLite.
+   */
+  replanRemainingTasks(
+    sessionRef: string,
+    nextTasks: readonly ExecutableSessionTaskInput[],
+    options?: { readonly keepFailed?: boolean },
+  ): ReplanRemainingTasksResult {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const existing = this.store.listSessionTasks('work_session', session.id);
+
+    const isPreserved = (t: SessionTask): boolean => {
+      if (t.taskKind === 'proposal' && t.status === 'waiting_approval') return true;
+      if (t.status === 'done' || t.status === 'in_progress' || t.status === 'waiting_approval') {
+        return true;
+      }
+      if (options?.keepFailed && t.status === 'failed') return true;
+      return false;
+    };
+
+    const preserved = existing.filter(isPreserved);
+    const toRemove = existing.filter((t) => !isPreserved(t));
+    const preservedKeyed = preserved.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+    const usedKeys = new Set(preservedKeyed.map((t) => t.key!.toUpperCase()));
+
+    let autoNum = 1;
+    for (const item of preserved) {
+      const m = /^T(\d+)$/iu.exec(item.key ?? '');
+      if (m?.[1]) {
+        const n = Number.parseInt(m[1], 10);
+        if (!Number.isNaN(n) && n >= autoNum) autoNum = n + 1;
+      }
+    }
+
+    const activeStepId = getActiveWorkflowStep(session.workflowSteps)?.id;
+    const normalizedNew = nextTasks.map((item) => {
+      const title = item.title.trim();
+      if (!title) throw new Error('Every replanned task requires a non-empty title.');
+      let key = item.key?.trim().toUpperCase();
+      if (!key) {
+        while (usedKeys.has(`T${autoNum}`)) autoNum += 1;
+        key = `T${autoNum++}`;
+      } else if (usedKeys.has(key)) {
+        throw new Error(`Replanned task key '${key}' collides with a preserved or duplicate task key.`);
+      }
+      usedKeys.add(key);
+      const dependsOn = (item.dependsOn ?? [])
+        .map((d) => d.trim().toUpperCase())
+        .filter(Boolean);
+      return {
+        ...item,
+        key,
+        title,
+        objective: (item.objective ?? title).trim(),
+        acceptance: (item.acceptance ?? '').trim(),
+        dependsOn,
+      };
+    });
+
+    const combinedDag = [
+      ...preservedKeyed.map((t) => ({
+        key: t.key!.toUpperCase(),
+        dependsOn: t.dependsOn.map((d) => d.toUpperCase()),
+      })),
+      ...normalizedNew.map((n) => ({ key: n.key, dependsOn: n.dependsOn })),
+    ];
+    const check = validateSessionTaskDag(combinedDag);
+    if (!check.valid) {
+      throw new Error(`Invalid task DAG after replan: ${check.errors.join('; ')}`);
+    }
+
+    const removedKeys: string[] = [];
+    for (const item of toRemove) {
+      if (item.key) removedKeys.push(item.key);
+      this.store.deleteSessionTask(item.id);
+    }
+
+    const basePos =
+      preserved.reduce((max, t) => Math.max(max, t.position), -1) + 1;
+    const createdTasks: SessionTask[] = [];
+    normalizedNew.forEach((item, idx) => {
+      createdTasks.push(
+        this.store.createSessionTask({
+          scopeType: 'work_session',
+          scopeId: session.id,
+          key: item.key,
+          position: basePos + idx,
+          ...(item.stepId?.trim() || activeStepId
+            ? { stepId: item.stepId?.trim() || activeStepId! }
+            : {}),
+          origin: item.origin ?? 'dynamic',
+          taskKind: item.taskKind ?? 'task',
+          ...(item.priority !== undefined ? { priority: item.priority } : {}),
+          title: item.title,
+          objective: item.objective,
+          acceptance: item.acceptance,
+          dependsOn: item.dependsOn,
+          ...(item.roleId ? { roleId: item.roleId } : {}),
+          ...(item.binding ? { binding: item.binding } : {}),
+          ...(item.note ? { note: item.note.trim() } : {}),
+          status: 'pending',
+        }),
+      );
+    });
+
+    this.emitTasksChanged('work_session', session.id);
+    return {
+      keptKeys: preservedKeyed.map((t) => t.key!),
+      removedKeys,
+      createdTasks,
+      tree: this.getTree('work_session', session.id),
+    };
   }
 
   splitDynamicTask(
@@ -954,6 +1253,7 @@ export class SessionTaskService {
       );
     }
 
+    this.emitTasksChanged('work_session', session.id);
     return {
       originalTask: originalUpdated,
       subTasks: createdSubs,
@@ -1024,6 +1324,7 @@ export class SessionTaskService {
       }
     }
 
+    this.emitTasksChanged('work_session', session.id);
     return { task: skipped, cascadedKeys };
   }
 
@@ -1063,7 +1364,7 @@ export class SessionTaskService {
     }
 
     const stepId = proposer?.stepId ?? getActiveWorkflowStep(session.workflowSteps)?.id;
-    return this.store.createSessionTask({
+    const created = this.store.createSessionTask({
       scopeType: 'work_session',
       scopeId: session.id,
       ...(proposer ? { parentId: proposer.id } : {}),
@@ -1079,6 +1380,8 @@ export class SessionTaskService {
       status: 'waiting_approval',
       ...(input.rationale?.trim() ? { note: input.rationale.trim() } : {}),
     });
+    this.emitTasksChanged('work_session', session.id);
+    return created;
   }
 
   adoptTaskProposal(
@@ -1111,6 +1414,7 @@ export class SessionTaskService {
         note: decision.note?.trim() || 'Rejected by WorkSession Sage',
         finishedAt: new Date().toISOString(),
       });
+      this.emitTasksChanged('work_session', session.id);
       return { task: rejected, rewiredTasks: [] };
     }
 
@@ -1139,6 +1443,7 @@ export class SessionTaskService {
         this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
       );
     }
+    this.emitTasksChanged('work_session', session.id);
     return { task: adopted, rewiredTasks };
   }
 
@@ -1200,7 +1505,9 @@ export class SessionTaskService {
       ...(input.note ? { note: input.note.trim() } : {}),
       status: 'pending',
     });
-    return this.ensureWorkerSession(session, created);
+    const ensured = this.ensureWorkerSession(session, created);
+    this.emitTasksChanged('work_session', session.id);
+    return ensured;
   }
 
   replaceExecutableTasks(
@@ -1252,6 +1559,7 @@ export class SessionTaskService {
         }),
       );
     });
+    this.emitTasksChanged('work_session', session.id);
     return created;
   }
 
@@ -1276,6 +1584,7 @@ export class SessionTaskService {
       '- "objective": detailed executable instruction for the assigned worker agent',
       '- "acceptance": concrete checkable completion criteria',
       '- "dependsOn": array of upstream task keys (e.g. [] or ["T1"])',
+      '- "recommendedRole": specialist role ("explorer" | "oracle" | "reviewer" | "designer" | "fixer")',
       '',
       plan ? `Plan v${plan.version}:` : 'Goal:',
       sourceDoc,
@@ -1298,11 +1607,7 @@ export class SessionTaskService {
     const parsed = SplitPayloadSchema.parse(rawJson);
 
     const inputs: ExecutableSessionTaskInput[] = parsed.map((item) => {
-      let roleId: SpecialistRoleId | undefined;
-      if (item.recommendedRole) {
-        const cleanRole = item.recommendedRole.trim().toLowerCase().replace(/^@/u, '');
-        if (isSpecialistRoleId(cleanRole)) roleId = cleanRole;
-      }
+      let roleId: SpecialistRoleId | undefined = normalizeSpecialistRoleId(item.recommendedRole);
       let binding: AgentBinding | undefined;
       if (item.recommendedAgent) {
         const parsedRole = parseRoleAssignReference(item.recommendedAgent);
@@ -1315,6 +1620,12 @@ export class SessionTaskService {
             binding = undefined;
           }
         }
+      }
+      if (!roleId && !binding) {
+        roleId = inferDefaultSpecialistRole({
+          title: item.title,
+          objective: item.objective,
+        });
       }
       return {
         key: item.key,
@@ -1346,10 +1657,12 @@ export class SessionTaskService {
     if (binding) {
       this.agents.resolveBinding({ domain, subtaskBinding: binding });
     }
-    return this.store.updateSessionTask(task.id, {
+    const updated = this.store.updateSessionTask(task.id, {
       binding,
       ...(options?.roleId !== undefined ? { roleId: options.roleId } : {}),
     });
+    this.emitTasksChanged('work_session', session.id);
+    return updated;
   }
 
   assignTaskRole(
@@ -1369,7 +1682,9 @@ export class SessionTaskService {
         callerPermissionMode: session.permissionMode ?? 'ask',
       });
     }
-    return this.store.updateSessionTask(task.id, { roleId });
+    const updated = this.store.updateSessionTask(task.id, { roleId });
+    this.emitTasksChanged('work_session', session.id);
+    return updated;
   }
 
   private ensureWorkerSession(session: WorkSession, task: SessionTask): SessionTask {
@@ -1410,6 +1725,9 @@ export class SessionTaskService {
     ];
     if (task.acceptance) {
       lines.push('', '## Acceptance Criteria', task.acceptance);
+    }
+    if (task.note?.trim()) {
+      lines.push('', '## Orchestrator Guidance', task.note.trim());
     }
     if (task.dependsOn.length > 0) {
       const upstreamLines: string[] = [];
@@ -1452,7 +1770,13 @@ export class SessionTaskService {
       readonly signal?: AbortSignal;
       readonly callbacks?: TaskRunCallbacks;
     } = {},
-  ): Promise<{ readonly task: SessionTask; readonly warnings: readonly string[] }> {
+  ): Promise<{
+    readonly task: SessionTask;
+    readonly warnings: readonly string[];
+    readonly rawOutput?: string;
+    readonly effectiveRoleId?: SpecialistRoleId;
+    readonly agentRef: string;
+  }> {
     let session = this.workSessions.getWorkSession(sessionRef);
     if (this.worktrees && !session.worktree) {
       const wtRes = await this.worktrees
@@ -1474,9 +1798,20 @@ export class SessionTaskService {
       options.permissionMode,
     );
 
+    const effectiveRoleId: SpecialistRoleId | undefined =
+      task.roleId ??
+      (!task.binding
+        ? inferDefaultSpecialistRole({
+            title: task.title,
+            objective: task.objective,
+            ...(task.taskKind ? { taskKind: task.taskKind } : {}),
+            ...(task.stepId ? { stepId: task.stepId } : {}),
+          })
+        : undefined);
+
     const roleResolution =
-      task.roleId && this.roles
-        ? this.roles.resolveRoleExecution(task.roleId, {
+      effectiveRoleId && this.roles
+        ? this.roles.resolveRoleExecution(effectiveRoleId, {
             domain,
             callerPermissionMode: effectivePermissionMode,
             ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
@@ -1492,14 +1827,27 @@ export class SessionTaskService {
         permissionModeOverride: effectivePermissionMode,
       });
 
+    const startedAtMs = Date.now();
     const started = this.store.updateSessionTask(task.id, {
       status: 'in_progress',
       attempts: task.attempts + 1,
       error: null,
-      startedAt: new Date().toISOString(),
+      startedAt: new Date(startedAtMs).toISOString(),
       finishedAt: null,
+      ...(!task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
     });
 
+    this.emit({
+      kind: 'task_started',
+      workSessionId: session.id,
+      sessionCode: session.code,
+      task: started,
+      ...(effectiveRoleId ? { effectiveRoleId } : {}),
+      agentRef: resolved.agentRef,
+      ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+      startedAt: startedAtMs,
+    });
+    this.emitTasksChanged('work_session', session.id);
     options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
     const brief = this.buildWorkerBrief(session, plan, started, allTasks);
     const taskMcp = this.defaultTaskMcpBridgeProvider?.(session, started);
@@ -1530,23 +1878,28 @@ export class SessionTaskService {
               ? { reasoningEffort: options.reasoningEffort }
               : {}),
         ...(options.signal ? { signal: options.signal } : {}),
-        ...(options.callbacks?.onTaskEvent
-          ? {
-              onEvent: async (ev) => {
-                await options.callbacks?.onTaskEvent?.(started, ev);
-              },
-            }
-          : {}),
+        onEvent: async (ev) => {
+          this.emit({
+            kind: 'task_event',
+            workSessionId: session.id,
+            sessionCode: session.code,
+            task: started,
+            event: ev,
+          });
+          await options.callbacks?.onTaskEvent?.(started, ev);
+        },
         ...(options.callbacks?.onAskPermission
           ? {
               onAskPermission: async (req, kind) => {
                 this.store.updateSessionTask(started.id, { status: 'waiting_approval' });
+                this.emitTasksChanged('work_session', session.id);
                 try {
                   return await options.callbacks!.onAskPermission!(req, kind);
                 } finally {
                   const cur = this.store.getSessionTaskById(started.id);
                   if (cur && cur.status === 'waiting_approval') {
                     this.store.updateSessionTask(started.id, { status: 'in_progress' });
+                    this.emitTasksChanged('work_session', session.id);
                   }
                 }
               },
@@ -1562,6 +1915,7 @@ export class SessionTaskService {
             error: null,
             finishedAt: null,
           });
+          this.emitTasksChanged('work_session', session.id);
         }
         throw new Error('Task execution aborted by caller');
       }
@@ -1577,6 +1931,15 @@ export class SessionTaskService {
           error: emptyOrInterrupted.reason,
           finishedAt: new Date().toISOString(),
         });
+        this.emit({
+          kind: 'task_failed',
+          workSessionId: session.id,
+          sessionCode: session.code,
+          task: failed,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          error: emptyOrInterrupted.reason,
+        });
+        this.emitTasksChanged('work_session', session.id);
         options.callbacks?.onTaskError?.(failed, emptyOrInterrupted.reason);
         throw new Error(emptyOrInterrupted.reason);
       }
@@ -1589,8 +1952,22 @@ export class SessionTaskService {
         artifacts,
         finishedAt: new Date().toISOString(),
       });
+      this.emit({
+        kind: 'task_finished',
+        workSessionId: session.id,
+        sessionCode: session.code,
+        task: completed,
+        ...(effectiveRoleId ? { effectiveRoleId } : {}),
+      });
+      this.emitTasksChanged('work_session', session.id);
       options.callbacks?.onTaskFinish?.(completed, result.warnings);
-      return { task: completed, warnings: result.warnings };
+      return {
+        task: completed,
+        warnings: result.warnings,
+        rawOutput: result.reply.content,
+        ...(effectiveRoleId ? { effectiveRoleId } : {}),
+        agentRef: resolved.agentRef,
+      };
     } catch (err) {
       if (isAbortError(err, options.signal)) {
         const cur = this.store.getSessionTaskById(started.id);
@@ -1600,6 +1977,7 @@ export class SessionTaskService {
             error: null,
             finishedAt: null,
           });
+          this.emitTasksChanged('work_session', session.id);
         }
         throw err;
       }
@@ -1611,6 +1989,15 @@ export class SessionTaskService {
           error: message,
           finishedAt: new Date().toISOString(),
         });
+        this.emit({
+          kind: 'task_failed',
+          workSessionId: session.id,
+          sessionCode: session.code,
+          task: failed,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          error: message,
+        });
+        this.emitTasksChanged('work_session', session.id);
         options.callbacks?.onTaskError?.(failed, message);
       }
       throw err;
@@ -1859,9 +2246,22 @@ export class SessionTaskService {
             fresh.startedAt && fresh.finishedAt
               ? Math.max(0, Date.parse(fresh.finishedAt) - Date.parse(fresh.startedAt))
               : Date.now() - chunkStartedAt;
-          if (res.status === 'rejected' && !isAbortError(res.reason, options.signal)) {
+          let rawOutput: string | undefined;
+          let effectiveRoleId: SpecialistRoleId | undefined = fresh.roleId;
+          let agentRef: string | undefined;
+          if (res.status === 'fulfilled') {
+            rawOutput = res.value.rawOutput?.trim();
+            effectiveRoleId = res.value.effectiveRoleId ?? fresh.roleId;
+            agentRef = res.value.agentRef;
+          } else if (!isAbortError(res.reason, options.signal)) {
             failedKeys.push(fresh.key ?? fresh.id);
           }
+          const outputExcerpt =
+            rawOutput && rawOutput.length > 0
+              ? rawOutput.length <= 2400
+                ? rawOutput
+                : `${rawOutput.slice(0, 2397).trimEnd()}...`
+              : undefined;
           executed.push({
             id: fresh.id,
             ...(fresh.key ? { key: fresh.key } : {}),
@@ -1870,7 +2270,10 @@ export class SessionTaskService {
             ...(fresh.stepId ? { stepId: fresh.stepId } : {}),
             ...(fresh.origin ? { origin: fresh.origin } : {}),
             ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
+            ...(effectiveRoleId ? { effectiveRoleId } : {}),
+            ...(agentRef ? { agentRef } : {}),
             ...(fresh.summary ? { summary: fresh.summary } : {}),
+            ...(outputExcerpt ? { outputExcerpt } : {}),
             artifacts: fresh.artifacts,
             ...(fresh.error ? { error: fresh.error } : {}),
             durationMs,
@@ -1884,6 +2287,23 @@ export class SessionTaskService {
     const nextRunnableKeys = getRunnableSessionTasks(latestKeyed)
       .filter((t) => !isSessionTaskBlockedByFailure(t, latestKeyed))
       .map((t) => t.key!);
+    const blockedKeys = latestKeyed
+      .filter(
+        (t) =>
+          t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
+      )
+      .map((t) => t.key!);
+    const remainingTasks: TaskWaveRemainingTaskSummary[] = latestKeyed
+      .filter((t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled')
+      .map((t) => ({
+        id: t.id,
+        key: t.key!,
+        title: t.title,
+        status: t.status,
+        ...(t.roleId ? { roleId: t.roleId } : {}),
+        dependsOn: t.dependsOn,
+        blockedByFailure: t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
+      }));
     const pendingProposals: TaskWaveProposalSummary[] = latestAll
       .filter((t) => t.taskKind === 'proposal' && t.status === 'waiting_approval')
       .map((p) => ({
@@ -1894,18 +2314,42 @@ export class SessionTaskService {
         ...(p.proposedByTaskId ? { proposedByTaskId: p.proposedByTaskId } : {}),
         ...(p.note ? { note: p.note } : {}),
       }));
-    const remainingCount = latestKeyed.filter(
-      (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
-    ).length;
+    const remainingCount = remainingTasks.length;
+    const allDone =
+      latestKeyed.length > 0 && remainingCount === 0 && pendingProposals.length === 0;
+
+    const guidanceParts: string[] = [];
+    if (failedKeys.length > 0) {
+      guidanceParts.push(
+        `Failed task(s): ${failedKeys.join(', ')}.${blockedKeys.length > 0 ? ` Blocked downstream: ${blockedKeys.join(', ')}.` : ''} Diagnose the failure and adapt the task list: use task_retry (with revised roleId/objective/note), task_insert(taskKind="remediation", replacesFailedTaskKeys=[...]) to replace failed node(s), task_replan to rebuild remaining tasks while preserving done work, or task_skip.`,
+      );
+    }
+    if (pendingProposals.length > 0) {
+      guidanceParts.push(
+        `${pendingProposals.length} worker proposal(s) await review: call task_adopt_proposal (adopt/reject) before running the next wave.`,
+      );
+    }
+    if (!allDone && failedKeys.length === 0 && nextRunnableKeys.length > 0) {
+      guidanceParts.push(
+        `Review wave outputs above; if findings change scope or design, dynamically adapt remaining tasks (task_upsert / task_insert / task_split / task_skip / task_replan) before calling task_run({ mode: "next_wave" }). Next runnable: ${nextRunnableKeys.join(', ')}.`,
+      );
+    } else if (allDone) {
+      guidanceParts.push(
+        'All scheduled tasks are complete. Verify acceptance criteria (or add a @reviewer verification task if needed) and proceed to wrap-up.',
+      );
+    }
 
     return {
       mode: options.mode,
       executed,
       failedKeys,
+      blockedKeys,
       pendingProposals,
       nextRunnableKeys,
+      remainingTasks,
       remainingCount,
-      allDone: latestKeyed.length > 0 && remainingCount === 0 && pendingProposals.length === 0,
+      allDone,
+      adaptationGuidance: guidanceParts.join(' '),
     };
   }
 
@@ -2114,6 +2558,10 @@ export class SessionTaskService {
     taskRef: string,
     options?: {
       readonly newBinding?: AgentBinding;
+      readonly roleId?: SpecialistRoleId | null;
+      readonly objective?: string;
+      readonly acceptance?: string;
+      readonly note?: string | null;
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
       readonly signal?: AbortSignal;
@@ -2128,7 +2576,16 @@ export class SessionTaskService {
       error: null,
       finishedAt: null,
       ...(options?.newBinding ? { binding: options.newBinding } : {}),
+      ...(options?.roleId !== undefined ? { roleId: options.roleId } : {}),
+      ...(options?.objective !== undefined && options.objective.trim()
+        ? { objective: options.objective.trim() }
+        : {}),
+      ...(options?.acceptance !== undefined ? { acceptance: options.acceptance.trim() } : {}),
+      ...(options?.note !== undefined
+        ? { note: options.note === null ? null : options.note.trim() }
+        : {}),
     });
+    this.emitTasksChanged('work_session', session.id);
     const res = await this.runTask(session.id, task.id, options);
     const freshSession = this.store.getWorkSessionById(session.id);
     if (freshSession && freshSession.status === 'failed' && res.task.status === 'done') {
@@ -2214,12 +2671,14 @@ export class SessionTaskService {
     const session = this.workSessions.getWorkSession(sessionRef);
     const task = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
-    return this.store.updateSessionTask(task.id, {
+    const updated = this.store.updateSessionTask(task.id, {
       status: 'done',
       ...(summary?.trim() ? { summary: summary.trim() } : {}),
       error: null,
       finishedAt: new Date().toISOString(),
     });
+    this.emitTasksChanged('work_session', session.id);
+    return updated;
   }
 
   pauseSession(sessionRef: string, reason?: string): WorkSession {
