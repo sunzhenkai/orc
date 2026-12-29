@@ -1,4 +1,5 @@
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { flattenActionableSessionTasks } from '../domain/session-task-tree.js';
 import {
   buildWorkflowStepsPromptLines,
   buildWorkSessionPresetSystemDirective,
@@ -93,8 +94,11 @@ export class CheckpointService {
     const checkpoint = this.store.getLatestSessionCheckpoint(session.id);
     const tree = this.sessionTasks.getTree('work_session', session.id);
     const tasks = tree.flat;
-    const completedTasks = tasks.filter((t) => t.status === 'done' || t.status === 'skipped');
-    const remainingTasks = tasks.filter((t) => t.status !== 'done' && t.status !== 'skipped');
+    const actionableTasks = flattenActionableSessionTasks(tree.roots);
+    const completedTasks = actionableTasks.filter((t) => t.status === 'done');
+    const remainingTasks = actionableTasks.filter(
+      (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
+    );
 
     const allowedNext = this.workSessions.getAllowedNextStatuses(session.id);
     const hasApprovedPlan = plan?.status === 'approved';
@@ -170,12 +174,12 @@ export class CheckpointService {
       lines.push('', `## Active Plan: v${plan.version} (${plan.status})`);
     }
 
-    const keyedTasks = tasks.filter((t) => Boolean(t.key));
+    const progressSummary = `${tree.summary.done}/${tree.summary.total} done${tree.summary.skipped > 0 ? ` · ${tree.summary.skipped} skipped` : ''}`;
+    const keyedTasks = actionableTasks.filter((t) => Boolean(t.key));
     if (keyedTasks.length > 0) {
-      const doneKeyed = keyedTasks.filter((t) => t.status === 'done' || t.status === 'skipped');
       lines.push(
         '',
-        `## Executable Tasks (${doneKeyed.length}/${keyedTasks.length} done — DO NOT re-run completed tasks)`,
+        `## Executable Tasks (${progressSummary} — DO NOT re-run completed tasks)`,
       );
       for (const t of keyedTasks) {
         const deps = t.dependsOn.length > 0 ? ` ←${t.dependsOn.join(',')}` : '';
@@ -191,7 +195,7 @@ export class CheckpointService {
     if (tree.flat.length > 0) {
       lines.push(
         '',
-        `## Session Task Tree (${tree.summary.done}/${tree.summary.total} done)`,
+        `## Session Task Tree (${progressSummary})`,
         ...formatSessionTaskTreeLines(tree.roots, { showIds: true }),
       );
     }

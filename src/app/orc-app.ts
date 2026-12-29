@@ -14,6 +14,7 @@ import {
   type ResolvedLocaleInfo,
 } from '../domain/i18n.js';
 import { normalizeOutputMode } from '../domain/output-mode.js';
+import { isTaskActivelyExecuting } from '../domain/session-task-tree.js';
 import {
   canTransitionWorkSession,
   clampMainOffloadElapsedMs,
@@ -356,7 +357,7 @@ export class OrcApp {
       const tasks = this.store.listSessionTasks('work_session', ws.id);
       const resetKeys: string[] = [];
       for (const task of tasks) {
-        if (task.status === 'in_progress' || task.status === 'waiting_approval') {
+        if (isTaskActivelyExecuting(task)) {
           this.store.updateSessionTask(task.id, { status: 'pending', error: null });
           resetKeys.push(task.key ?? task.id);
           recoveredTaskCount += 1;

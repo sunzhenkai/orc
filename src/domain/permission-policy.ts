@@ -621,25 +621,14 @@ export function createPermissionPolicyHandler(
       return undefined;
     }
     const kind = inferToolKind(request.toolName, request.toolKind);
-    if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
+    if (
+      kind === 'read' ||
+      kind === 'search' ||
+      kind === 'fetch' ||
+      kind === 'think' ||
+      kind === 'execute'
+    ) {
       return undefined;
-    }
-    if (kind === 'execute') {
-      const rawCmd = extractShellCommandFromRequest(request);
-      if (rawCmd && isSafeReadOnlyShellCommand(rawCmd, resolveReadOnlyShellOptions())) {
-        const allowOptionId = matchOptionId(request, 'allow_once');
-        return {
-          outcome: 'allow',
-          ...(allowOptionId ? { optionId: allowOptionId } : {}),
-          reason: 'orchestration_readonly_shell_allowed',
-        };
-      }
-      const optionId = matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'work_session_orchestration_only',
-      };
     }
     const roDecision = await getWorkspaceReadonlyBase()(request, signal);
     if (roDecision.outcome === 'allow') {

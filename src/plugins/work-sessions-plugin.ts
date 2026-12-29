@@ -213,10 +213,10 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${effectiveComplexity} · ${ws.status})`
       : '## WorkSession Execution Mode',
     'You are the **Layer 2 WorkSession Orchestrator / Sage (任务会话编排者)** overseeing Layer 3 **Role Task Workers** inside an isolated `orc` WorkSession.',
-    '- **Orchestration-Only Discipline (mechanically enforced)**: Do NOT directly edit/write workspace files or run mutating shell commands (build/test/git write) in this WorkSession. For workspace changes, build/test execution, multi-step implementation, or cross-module deep research, decompose work into keyed tasks with explicit specialist `roleId` (`explorer` codebase scout, `oracle` architecture/root-cause, `reviewer` independent review/verification, `designer` non-trivial UI/UX implementation, `fixer` non-trivial coding/debugging, `helper` low-thinking high-throughput mechanical CLI/Git/API/test/build/incremental secret-scan/MR creation & update routing) and dispatch them via `task_set_tree` + async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (preferred over synchronous `task_run` to avoid 180s MCP timeouts).',
+    '- **Orchestration-Only Discipline (file writes mechanically enforced)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only or diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, and multi-step implementation should still be delegated to Layer 3 Role Workers). Decompose delegated work into keyed tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write non-trivial UI/UX implementation, `fixer` read-write non-trivial coding/debugging/delivery execution, `helper` read-write low-thinking high-throughput mechanical CLI/Git/API/test/build/incremental secret-scan/MR creation & update chores and script/command execution) and dispatch them via `task_set_tree` + async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (preferred over synchronous `task_run({ mode: "next_wave" })` to avoid 180s MCP timeouts). Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
     ...(effectiveComplexity === 'simple'
       ? [
-          '- **Direct Delivery for Simple Q&A / Lightweight Read-Only Inspection**: For pure questions, concept explanations, config queries, or lightweight read-only inspection, complete directly in the WorkSession main process with read-only tools and deliver via `session_complete` — do NOT create Tasks or dispatch `task_dispatch` / `task_run`.',
+          '- **Direct Delivery for Simple Q&A / Lightweight Read-Only Inspection**: For pure questions, concept explanations, config queries, or lightweight read-only/diagnostic inspection, complete directly in the WorkSession main process with read-only tools or lightweight diagnostic scripts and deliver via `session_complete` — do NOT create Tasks or dispatch `task_dispatch` / `task_run`.',
         ]
       : []),
     '- **Strict Role Model & 2-Retry Auto-Pause Discipline**: Execute every role strictly with its user-configured model. NEVER probe or override tasks with unconfigured providers/models, NEVER mutate global orc role/provider/model settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model. Each failed task has at most **2 retries** (3 total attempts); if still failing, `orc` automatically pauses the WorkSession — stop immediately, report the exact failure reason (task, role, configured model, error) to the user, and wait for `$resume` after they resolve it.',
@@ -901,7 +901,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 ...(reason ? { reason } : {}),
                 actor: ctx.mode === 'main' ? 'user' : 'agent',
               });
-              app.handoffs.dismissForSession(completed.id);
+              app.handoffs.dismissForSession(completed.id, {
+                kind: 'complete',
+                label: '验收完成',
+                ...(completed.verificationSummary ? { detail: completed.verificationSummary } : {}),
+              });
               notifyState();
               return { content: JSON.stringify({ ok: true, ...completed }, null, 2), isError: false };
             } catch (err) {

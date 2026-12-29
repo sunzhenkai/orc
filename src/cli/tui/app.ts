@@ -1,4 +1,8 @@
 import { isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
+import {
+  isTaskActivelyExecuting,
+  isTaskWaitingUserApproval,
+} from '../../domain/session-task-tree.js';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -139,6 +143,10 @@ import {
   searchWorkSessionCandidates,
 } from '../../domain/work-session-search.js';
 import {
+  computeWorkSessionTotalDurationMs,
+  type DurationInterval,
+} from '../../domain/session-duration.js';
+import {
   DEFAULT_UI_PREFERENCES,
   formatPostCompletionActionsCommand,
   formatPostCompletionActionsLabelZh,
@@ -181,6 +189,7 @@ import {
   type ReasoningEffort,
   type Session,
   type SessionArchiveFilter,
+  type SessionHandoffDispositionInput,
   type SessionHandoffView,
   type SessionKind,
   type SessionPlan,
@@ -202,6 +211,7 @@ import {
   parseOrcCommandArgs,
   wrapOrcPromptForTurn,
 } from '../../domain/orc-command.js';
+import { formatSettingUsage, resolveSettingCommand } from '../../domain/setting-command.js';
 import { formatOrcConfigSummary } from '../../plugins/orc-control-plugin.js';
 import { normalizePluginToolName } from '../../plugins/registry.js';
 import type {
@@ -237,6 +247,10 @@ import {
   type BoardTaskScopeItem,
 } from './components/board-overlay.js';
 import { ComposerDockComponent, type ComposerInboxItem } from './components/composer-dock.js';
+import {
+  HandoffHistoryOverlayComponent,
+  type HandoffHistoryAction,
+} from './components/handoff-history-overlay.js';
 import { LaunchDeckComponent } from './components/launch-deck.js';
 import {
   MessageFeedComponent,
@@ -289,6 +303,7 @@ import {
 import { ScreenSelectionManager } from './selection.js';
 import { TASK_SPINNER_FRAMES } from './task-status-icons.js';
 import {
+  formatDurationMs,
   formatHumanToolAction,
   formatRelativeTime,
   formatTokenCount,
@@ -519,6 +534,34 @@ export function classifyBusySubmission(
     case 'research':
     case 'quick':
       return { kind: 'immediate', affectsNextTurn: false };
+
+    case 'setting':
+    case 'settings': {
+      const resolved = resolveSettingCommand(rest);
+      if (resolved.kind === 'hub') {
+        return {
+          kind: 'blocked',
+          command: '$setting',
+          reason:
+            'Interactive Settings Hub is unavailable while busy; pass a subcommand (e.g. $setting show, $setting output minimal, $setting lang zh).',
+        };
+      }
+      if (
+        resolved.kind === 'help' ||
+        resolved.kind === 'snapshot' ||
+        resolved.kind === 'unknown' ||
+        resolved.kind === 'invalid'
+      ) {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
+      const inner = classifyBusySubmission(
+        '$' + resolved.targetCommand + (resolved.targetRest ? ' ' + resolved.targetRest : ''),
+        ctx,
+      );
+      return inner.kind === 'blocked'
+        ? { ...inner, command: '$setting ' + resolved.subcommand }
+        : inner;
+    }
 
     case 'main':
       return { kind: 'immediate', affectsNextTurn: Boolean(rest && rest.toLowerCase() !== 'show') };
@@ -962,6 +1005,9 @@ export class OrcTuiController {
   private ipcClosePromise: Promise<void> | undefined;
   private activeBoardOverlay: BoardOverlayComponent | undefined;
   private activeInboxOverlay: TaskInboxOverlayComponent | undefined;
+  private activeHistoryOverlay:
+    | { readonly overlay: HandoffHistoryOverlayComponent; readonly workSessionId: string }
+    | undefined;
   private activeArchiveConfirmDialog: ConfirmDialogComponent | undefined;
 
   // Dirty-flag snapshot caches: prevents SQLite storms on 120ms spinner ticks & streaming deltas
@@ -974,6 +1020,9 @@ export class OrcTuiController {
   private cachedPendingHandoffs: SessionHandoffView[] = [];
   private cachedSessionTokens = 0;
   private cachedSessionTokensForId = '';
+  private cachedSessionFinishedIntervalsForId = '';
+  private cachedSessionFinishedIntervals: readonly DurationInterval[] = [];
+  private cachedSessionFallbackDurationMs = 0;
   private streamRedrawTimer: ReturnType<typeof setTimeout> | undefined;
 
   private workspaceSnapshot: WorkspaceSnapshot | undefined;
@@ -1017,6 +1066,7 @@ export class OrcTuiController {
   private handoffUnsubscribe: (() => void) | undefined;
   private notificationUnsubscribe: (() => void) | undefined;
   private activeOverlay: OverlayHandle | undefined;
+  private activeApprovalOverlay: OverlayHandle | undefined;
   private mouseTrackingEnabled = false;
   private altScreenEnabled = false;
   private copyNoticeText: string | undefined;
@@ -1265,6 +1315,10 @@ export class OrcTuiController {
 
   getInboxOverlay(): TaskInboxOverlayComponent | undefined {
     return this.activeInboxOverlay;
+  }
+
+  getHistoryOverlay(): HandoffHistoryOverlayComponent | undefined {
+    return this.activeHistoryOverlay?.overlay;
   }
 
   isArchiveConfirmOpen(): boolean {
@@ -1601,6 +1655,90 @@ export class OrcTuiController {
     return this.cachedSessionTokens;
   }
 
+  private getCachedSessionDurationSummary(
+    workSessionId: string,
+    forceRefresh = false,
+  ): {
+    readonly finishedIntervals: readonly DurationInterval[];
+    readonly fallbackCompletedDurationMs: number;
+  } {
+    if (forceRefresh || this.cachedSessionFinishedIntervalsForId !== workSessionId) {
+      const summary = this.app.workSessions.getWorkSessionDurationSummary(workSessionId);
+      this.cachedSessionFinishedIntervals = summary.finishedIntervals;
+      this.cachedSessionFallbackDurationMs = summary.fallbackCompletedDurationMs;
+      this.cachedSessionFinishedIntervalsForId = workSessionId;
+    }
+    return {
+      finishedIntervals: this.cachedSessionFinishedIntervals,
+      fallbackCompletedDurationMs: this.cachedSessionFallbackDurationMs,
+    };
+  }
+
+  private collectWorkSessionActiveStartTimes(
+    workSessionId: string,
+    liveMeta?: SessionSidebarLiveMeta,
+  ): number[] {
+    const startTimes: number[] = [];
+    const pushIfValid = (value: number | undefined): void => {
+      if (value !== undefined && Number.isFinite(value) && value > 0) {
+        startTimes.push(value);
+      }
+    };
+    pushIfValid(this.app.workSessionRunner.getLiveView(workSessionId)?.startedAt);
+    if (
+      this.busy &&
+      this.activeWorkSession?.id === workSessionId &&
+      this.busyStartedAt !== undefined
+    ) {
+      pushIfValid(this.busyStartedAt);
+    }
+    if (liveMeta?.activeRoles) {
+      for (const role of liveMeta.activeRoles) {
+        if (role.source === 'task') continue;
+        pushIfValid(role.startedAt);
+      }
+    }
+    if (liveMeta?.runningTasksById) {
+      for (const taskId of liveMeta.runningTasksById.keys()) {
+        pushIfValid(
+          this.runningTaskMetaById.get(taskId)?.startedAt ??
+            this.runningSinceByTaskKey.get(taskId),
+        );
+      }
+    }
+    return startTimes;
+  }
+
+  private resolveWorkSessionTotalDuration(
+    workSessionId: string,
+    liveMeta?: SessionSidebarLiveMeta,
+    forceRefresh = false,
+  ): { readonly totalDurationMs?: number; readonly isLive: boolean } {
+    const { finishedIntervals, fallbackCompletedDurationMs } = this.getCachedSessionDurationSummary(
+      workSessionId,
+      forceRefresh,
+    );
+    const activeStartedAtMs = this.collectWorkSessionActiveStartTimes(workSessionId, liveMeta);
+    const total = computeWorkSessionTotalDurationMs({
+      finishedIntervals,
+      activeStartedAtMs,
+      fallbackCompletedDurationMs,
+    });
+    return {
+      ...(total > 0 ? { totalDurationMs: total } : {}),
+      isLive: activeStartedAtMs.length > 0,
+    };
+  }
+
+  private resolveWorkSessionTotalDurationMs(
+    workSessionId: string,
+    liveMeta?: SessionSidebarLiveMeta,
+    forceRefresh = false,
+  ): number | undefined {
+    return this.resolveWorkSessionTotalDuration(workSessionId, liveMeta, forceRefresh)
+      .totalDurationMs;
+  }
+
   private buildLaunchDeckData(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
     sessionRows: readonly BoardSessionRow[] = this.getSessionRows(),
@@ -1677,10 +1815,17 @@ export class OrcTuiController {
     if (roleSummary.length > 0) {
       parts.push(`角色: ${roleSummary.map((r) => `@${r.roleId}×${r.count}`).join(' ')}`);
     }
-    if (ov.tree.summary.total > 0) {
-      parts.push(`Tasks: ${ov.tree.summary.done}/${ov.tree.summary.total}`);
+    if (ov.tree.summary.total > 0 || ov.tree.summary.skipped > 0) {
+      parts.push(
+        `Tasks: ${ov.tree.summary.done}/${ov.tree.summary.total}${ov.tree.summary.skipped > 0 ? ` (${ov.tree.summary.skipped} skipped)` : ''}`,
+      );
     }
-    if (roleSummary.length === 0 && ov.tree.summary.total === 0 && !ov.session.routeReason?.trim().startsWith('智能规划')) {
+    if (
+      roleSummary.length === 0 &&
+      ov.tree.summary.total === 0 &&
+      ov.tree.summary.skipped === 0 &&
+      !ov.session.routeReason?.trim().startsWith('智能规划')
+    ) {
       return undefined;
     }
     return parts.length > 0 ? parts.join(' · ') : undefined;
@@ -1688,11 +1833,14 @@ export class OrcTuiController {
 
   private buildMissionStripState(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
-    options?: { readonly cachedOnly?: boolean },
+    options?: { readonly cachedOnly?: boolean; readonly cachedDurationOnly?: boolean },
   ) {
     if (options?.cachedOnly) {
       const liveMeta = this.activeWorkSession
         ? liveByWorkSessionId.get(this.activeWorkSession.id)
+        : undefined;
+      const duration = this.activeWorkSession
+        ? this.resolveWorkSessionTotalDuration(this.activeWorkSession.id, liveMeta, false)
         : undefined;
       return {
         ...(this.activeWorkSession ? { session: this.activeWorkSession } : {}),
@@ -1702,6 +1850,10 @@ export class OrcTuiController {
         activeToolByTaskKey: this.activeToolByTaskKey,
         expandDetails: this.expandDetails,
         ...(liveMeta ? { liveMeta } : {}),
+        ...(duration?.totalDurationMs !== undefined
+          ? { totalDurationMs: duration.totalDurationMs }
+          : {}),
+        ...(duration !== undefined ? { isTotalDurationLive: duration.isLive } : {}),
         spinnerTick: this.spinnerTick,
       };
     }
@@ -1726,6 +1878,11 @@ export class OrcTuiController {
     const liveMeta = liveByWorkSessionId.get(ov.session.id);
     const shapeFlags = this.computeShapeAlignmentFlags(ov.session);
     const { activeDelegations, roleSummary } = this.summarizeDelegations(ov.delegations);
+    const duration = this.resolveWorkSessionTotalDuration(
+      ov.session.id,
+      liveMeta,
+      !options?.cachedDurationOnly,
+    );
     return {
       session: ov.session,
       ...(ov.activePlan ? { plan: ov.activePlan } : {}),
@@ -1742,13 +1899,17 @@ export class OrcTuiController {
       taskScopeLabel: scope.label,
       expandDetails: this.expandDetails,
       ...(liveMeta ? { liveMeta } : {}),
+      ...(duration.totalDurationMs !== undefined
+        ? { totalDurationMs: duration.totalDurationMs }
+        : {}),
+      isTotalDurationLive: duration.isLive,
       spinnerTick: this.spinnerTick,
     };
   }
 
   private buildComposerStatus(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
-    options?: { readonly cachedOnly?: boolean },
+    options?: { readonly cachedOnly?: boolean; readonly cachedDurationOnly?: boolean },
   ) {
     const mode = this.currentTrackMode();
     const contextLabel =
@@ -1823,6 +1984,13 @@ export class OrcTuiController {
     const activePreset = this.resolveActivePreset();
     const effectiveEffort: ReasoningEffort =
       this.bindingOverride?.reasoningEffort ?? this.reasoningEffort;
+    const sessionTotalDurationMs = this.activeWorkSession
+      ? this.resolveWorkSessionTotalDurationMs(
+          this.activeWorkSession.id,
+          activeLiveMeta,
+          !(options?.cachedOnly || options?.cachedDurationOnly),
+        )
+      : undefined;
 
     return {
       mode,
@@ -1839,7 +2007,13 @@ export class OrcTuiController {
       ...(gitBadge ? { gitBadge } : {}),
       sessionTokens,
       ...(modelMeta?.contextWindow ? { contextWindow: modelMeta.contextWindow } : {}),
-      ...(this.lastDurationMs !== undefined ? { lastDurationMs: this.lastDurationMs } : {}),
+      ...(this.activeWorkSession
+        ? sessionTotalDurationMs !== undefined
+          ? { sessionTotalDurationMs }
+          : {}
+        : this.lastDurationMs !== undefined
+          ? { lastDurationMs: this.lastDurationMs }
+          : {}),
       contextInjected: this.injectWorkspaceContext,
       expandDetails: this.expandDetails,
       busy: this.busy,
@@ -2022,11 +2196,7 @@ export class OrcTuiController {
   private mapWorkSessionsToBoardRows(sessions: readonly WorkSession[]): BoardSessionRow[] {
     return sessions.map((session) => {
       const taskTree = this.app.sessionTasks.getTree('work_session', session.id);
-      const tasks = taskTree.flat;
-      const completedTasks = tasks.filter(
-        (t) => t.status === 'done' || t.status === 'skipped',
-      ).length;
-      const hasWaitingApprovalTask = tasks.some((t) => t.status === 'waiting_approval');
+      const hasWaitingApprovalTask = taskTree.flat.some((t) => isTaskWaitingUserApproval(t));
       const latestCheckpoint = this.app.checkpoints.getLatest(session.id);
       const plan =
         session.activePlanVersion !== null
@@ -2039,8 +2209,9 @@ export class OrcTuiController {
         shapeFlags.isShapeFirstTurn || shapeFlags.isShapeAwaitingConfirm;
       return {
         session,
-        completedTasks,
-        totalTasks: tasks.length,
+        completedTasks: taskTree.summary.done,
+        totalTasks: taskTree.summary.total,
+        ...(taskTree.summary.skipped > 0 ? { skippedTasks: taskTree.summary.skipped } : {}),
         ...(taskTree.roots.length > 0 ? { taskTree: taskTree.roots } : {}),
         ...(latestCheckpoint ? { latestCheckpoint } : {}),
         ...(hasWaitingApprovalTask ? { hasWaitingApprovalTask: true } : {}),
@@ -2199,7 +2370,7 @@ export class OrcTuiController {
       if (!row.taskTree || row.taskTree.length === 0) continue;
       const visitTasks = (nodes: readonly SessionTaskTreeNode[]): void => {
         for (const node of nodes) {
-          if (node.status === 'in_progress' || node.status === 'waiting_approval') {
+          if (isTaskActivelyExecuting(node)) {
             const liveTaskMeta = this.runningTaskMetaById.get(node.id);
             const trackedStart = liveTaskMeta?.startedAt ?? this.runningSinceByTaskKey.get(node.id);
             const parsedUpdated = Date.parse(node.updatedAt);
@@ -2509,12 +2680,20 @@ export class OrcTuiController {
       pendingHandoffHasAlert: pendingHandoffs.some(
         (h) => h.outcome === 'failed' || h.outcome === 'blocked',
       ),
+      ...(this.activeWorkSession
+        ? {
+            activeSessionHandoffCount: this.app.handoffs.countForWorkSessionId(
+              this.activeWorkSession.id,
+            ),
+          }
+        : {}),
       ...(this.copyNoticeText ? { copyNotice: this.copyNoticeText } : {}),
     };
   }
 
   private buildInboxData(): TaskInboxData {
     const handoffs = this.getPendingHandoffs(true);
+    const liveBySessionId = this.buildLiveSessionMetaMap();
     const fullReplyByWorkSessionId = new Map<string, string>();
     const contextMarkdownByWorkSessionId = new Map<string, string>();
     for (const h of handoffs) {
@@ -2532,6 +2711,10 @@ export class OrcTuiController {
 
       const checkpoint = this.app.store.getLatestSessionCheckpoint(ws.id);
       const tasks = this.app.store.listSessionTasks('work_session', ws.id);
+      const totalDurationMs = this.app.workSessions.getWorkSessionTotalDurationMs(
+        ws.id,
+        this.collectWorkSessionActiveStartTimes(ws.id, liveBySessionId.get(ws.id)),
+      );
       const ctxParts: string[] = [
         t('tui.app.ctxHeadingOverview'),
         t('tui.app.ctxCodeStatus', {
@@ -2540,6 +2723,9 @@ export class OrcTuiController {
           tier: ws.policy.style,
           policy: formatWorkSessionPolicyCompact(ws.policy),
         }),
+        ...(totalDurationMs > 0
+          ? [t('tui.app.ctxDuration', { dur: formatDurationMs(totalDurationMs) })]
+          : []),
         t('tui.app.ctxDir', { cwd: ws.cwd }),
         t('tui.app.ctxGoal', { goal: ws.goal.replace(/\s+/gu, ' ').trim().slice(0, 320) }),
       ];
@@ -2620,7 +2806,9 @@ export class OrcTuiController {
     const pendingHandoffs = this.cachedPendingHandoffs;
     const liveBySessionId = this.buildLiveSessionMetaMap(sessionRows);
     this.feed.invalidate();
-    this.missionStrip.update(this.buildMissionStripState(liveBySessionId));
+    this.missionStrip.update(
+      this.buildMissionStripState(liveBySessionId, { cachedDurationOnly: true }),
+    );
     this.composer.setStatus(this.buildComposerStatus(liveBySessionId, { cachedOnly: true }));
     this.taskSidebar.update(
       this.buildTaskSidebarState(sessionRows, liveBySessionId, pendingHandoffs),
@@ -2663,7 +2851,9 @@ export class OrcTuiController {
       this.launchDeck.update(this.buildLaunchDeckData(liveBySessionId, sessionRows));
     }
     this.missionStrip.update(this.buildMissionStripState(liveBySessionId));
-    this.composer.setStatus(this.buildComposerStatus(liveBySessionId));
+    this.composer.setStatus(
+      this.buildComposerStatus(liveBySessionId, { cachedDurationOnly: true }),
+    );
     this.composer.setSkillNames(skillNames);
     this.taskSidebar.update(
       this.buildTaskSidebarState(sessionRows, liveBySessionId, pendingHandoffs),
@@ -2682,6 +2872,18 @@ export class OrcTuiController {
       this.inboxAutocomplete.update(
         this.buildInboxCompletionSources(this.activeInboxOverlay.getSelectedHandoff()),
       );
+    }
+    if (this.activeHistoryOverlay) {
+      const target = this.app.store.getWorkSessionById(this.activeHistoryOverlay.workSessionId);
+      if (target) {
+        this.activeHistoryOverlay.overlay.updateData({
+          sessionCode: target.code,
+          sessionTitle: target.title,
+          sessionStatus: target.status,
+          handoffs: this.app.handoffs.listForWorkSessionId(target.id, 100),
+          totalCount: this.app.handoffs.countForWorkSessionId(target.id),
+        });
+      }
     }
     this.syncHerdrSession();
     this.tui.requestRender();
@@ -2948,6 +3150,7 @@ export class OrcTuiController {
     this.app.handoffs.markDismissed(
       handoffs.map((h) => h.id),
       this.domain.slug,
+      { kind: 'dismiss', label: '标记已读' },
     );
     for (const h of handoffs) {
       const ws = this.app.store.getWorkSessionById(h.workSessionId);
@@ -3084,7 +3287,7 @@ export class OrcTuiController {
           this.clearSelection(true);
           if (overlayOpen) {
             this.taskSidebar.clearClickState();
-            if (this.activeInboxOverlay) {
+            if (this.activeInboxOverlay || this.activeHistoryOverlay) {
               return undefined;
             }
             return { consume: true };
@@ -3445,6 +3648,11 @@ export class OrcTuiController {
             this.openPlanViewer();
           }
         }
+        return { consume: true };
+      }
+
+      if (matchesKey(data, 'ctrl+y')) {
+        if (!repeated) this.openHandoffHistoryOverlay();
         return { consume: true };
       }
 
@@ -4110,7 +4318,7 @@ export class OrcTuiController {
   ): void {
     this.clearAutoSummaryTimer();
     this.clearSelection();
-    this.closeOverlay();
+    this.closeOverlay({ replacingOverlay: true });
     if (this.sidebarFocused) {
       this.sidebarFocused = false;
       this.taskSidebar.exitSearchMode();
@@ -4194,23 +4402,34 @@ export class OrcTuiController {
     return result;
   }
 
-  private closeOverlay(): void {
+  private closeOverlay(options?: { readonly replacingOverlay?: boolean }): void {
     this.clearSelection();
     this.activeBoardOverlay = undefined;
     this.activeInboxOverlay = undefined;
+    this.activeHistoryOverlay = undefined;
     this.activeArchiveConfirmDialog = undefined;
     if (this.activeOverlay) {
-      this.activeOverlay.hide();
+      const closingOverlay = this.activeOverlay;
+      closingOverlay.hide();
       this.activeOverlay = undefined;
+      if (this.activeApprovalOverlay === closingOverlay) {
+        this.activeApprovalOverlay = undefined;
+      }
       this.sidebarFocused = false;
       this.taskSidebar.exitSearchMode();
       this.tui.setFocus(this.composer);
       this.tui.requestRender();
-      if (!this.closed && !this.activeApprovalEntry && this.approvalQueue.length > 0) {
-        this.pumpApprovalQueue();
-        return;
+      if (!options?.replacingOverlay && !this.closed) {
+        if (this.activeApprovalEntry) {
+          this.restoreHiddenApprovalOverlayIfNeeded();
+          return;
+        }
+        if (this.approvalQueue.length > 0) {
+          this.pumpApprovalQueue();
+          return;
+        }
       }
-      if (!this.busy && !this.closed && !this.tui.hasOverlay()) {
+      if (!options?.replacingOverlay && !this.busy && !this.closed && !this.tui.hasOverlay()) {
         if (this.queuedInputs.length > 0) {
           this.scheduleQueueDrain();
         } else {
@@ -4294,11 +4513,14 @@ export class OrcTuiController {
       },
     );
     this.openOverlay(card, '76%');
+    this.activeApprovalOverlay = this.activeOverlay;
     this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }
 
   private restoreHiddenApprovalOverlayIfNeeded(): void {
-    if (!this.activeApprovalEntry || this.activeOverlay || this.closed) return;
+    if (!this.activeApprovalEntry || this.activeOverlay || this.closed || this.tui.hasOverlay()) {
+      return;
+    }
     const entry = this.activeApprovalEntry;
     this.activeApprovalEntry = undefined;
     const release = this.activeApprovalReleaseBlocked;
@@ -4315,13 +4537,16 @@ export class OrcTuiController {
         removed?.resolve('deny');
       }
     }
+    this.app.workSessionRunner.setWaitingApproval(workSessionId, false);
     if (this.activeApprovalEntry?.workSessionId === workSessionId) {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
       const release = this.activeApprovalReleaseBlocked;
       this.activeApprovalReleaseBlocked = undefined;
       release?.();
-      this.closeOverlay();
+      if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
+        this.closeOverlay();
+      }
       entry.resolve('deny');
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
@@ -4335,13 +4560,18 @@ export class OrcTuiController {
         removed?.resolve('deny');
       }
     }
+    if (sessionId === this.mainSession.id) {
+      this.app.mainRunner.setWaitingApproval(this.domain.id, false);
+    }
     if (this.activeApprovalEntry?.sessionId === sessionId) {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
       const release = this.activeApprovalReleaseBlocked;
       this.activeApprovalReleaseBlocked = undefined;
       release?.();
-      this.closeOverlay();
+      if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
+        this.closeOverlay();
+      }
       entry.resolve('deny');
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
@@ -4864,10 +5094,12 @@ export class OrcTuiController {
     }
   }
 
-  private openTaskInboxOverlay(): void {
+  private openTaskInboxOverlay(options?: {
+    readonly initialHandoffId?: string;
+    readonly initialSessionCode?: string;
+  }): void {
     const initialData = this.buildInboxData();
     const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
-    this.inboxAutocomplete.update(this.buildInboxCompletionSources(initialData.handoffs[0]));
     const overlay = new TaskInboxOverlayComponent(
       initialData,
       (action) => this.handleInboxAction(action),
@@ -4877,10 +5109,15 @@ export class OrcTuiController {
         autocompleteProvider: this.inboxAutocomplete,
         skillNames,
         initialHistory: this.inboxReplyHistory,
+        ...(options?.initialHandoffId ? { initialHandoffId: options.initialHandoffId } : {}),
+        ...(options?.initialSessionCode ? { initialSessionCode: options.initialSessionCode } : {}),
         onSelectionChanged: (handoff) => {
           this.inboxAutocomplete.update(this.buildInboxCompletionSources(handoff));
         },
       },
+    );
+    this.inboxAutocomplete.update(
+      this.buildInboxCompletionSources(overlay.getSelectedHandoff() ?? initialData.handoffs[0]),
     );
     this.openOverlay(overlay, '92%', { maxHeightPct: 88, minWidth: 64 });
     this.activeInboxOverlay = overlay;
@@ -5066,6 +5303,47 @@ export class OrcTuiController {
           level: 'warn',
           message: '用法：$board [sessions | tasks | archive]',
         });
+        return;
+      }
+
+      if (cmdName === 'setting' || cmdName === 'settings') {
+        const resolved = resolveSettingCommand(rest);
+        const opensModal =
+          resolved.kind === 'hub' ||
+          (resolved.kind === 'delegate' &&
+            (resolved.targetCommand === 'role' ||
+              resolved.targetCommand === 'preset' ||
+              resolved.targetCommand === 'provider') &&
+            !resolved.targetRest);
+        if (opensModal) {
+          if (this.busy) {
+            overlay?.setFeedback({
+              level: 'warn',
+              message: '主会话正忙，请直接传子命令参数（如 $setting show / $setting output minimal）',
+            });
+            return;
+          }
+          this.closeOverlay();
+          await this.handleSlashCommand(trimmed);
+          return;
+        }
+        const beforeCount = this.feed.getItems().length;
+        await this.handleSlashCommand(trimmed);
+        const added = this.feed.getItems().slice(beforeCount);
+        const lastNotice = [...added].reverse().find((it) => it.kind === 'notice');
+        if (this.activeInboxOverlay === overlay) {
+          const tone =
+            lastNotice && lastNotice.kind === 'notice' && lastNotice.tone !== 'divider'
+              ? lastNotice.tone
+              : 'ok';
+          overlay?.setFeedback({
+            level: tone,
+            message:
+              lastNotice && lastNotice.kind === 'notice'
+                ? lastNotice.title
+                : `已执行 ${trimmed}`,
+          });
+        }
         return;
       }
 
@@ -5857,7 +6135,10 @@ export class OrcTuiController {
         if (matched) {
           this.dismissHandoffsInUi([matched]);
         } else {
-          this.app.handoffs.markDismissed([action.handoffId], this.domain.slug);
+          this.app.handoffs.markDismissed([action.handoffId], this.domain.slug, {
+            kind: 'dismiss',
+            label: '标记已读',
+          });
           this.refreshUi();
         }
         this.refreshOrCloseInboxOverlay();
@@ -6179,7 +6460,12 @@ export class OrcTuiController {
     | { readonly ok: false; readonly error: string } {
     try {
       const approved = this.app.workSessions.approvePlan(sessionRef, options?.version);
-      this.app.handoffs.dismissForSession(approved.session.id);
+      const trimmedNote = options?.note?.trim();
+      this.app.handoffs.dismissForSession(approved.session.id, {
+        kind: 'approve_plan',
+        label: `批准方案 v${approved.plan.version}`,
+        ...(trimmedNote ? { detail: trimmedNote } : {}),
+      });
       if (this.activeWorkSession?.id === approved.session.id) {
         this.activeWorkSession = approved.session;
       }
@@ -6287,7 +6573,12 @@ export class OrcTuiController {
       if (built.effectiveCwd !== target.cwd) {
         this.app.store.updateWorkSession(target.id, { cwd: built.effectiveCwd });
       }
-      this.app.handoffs.dismissForSession(target.id);
+      const trimmedUserNote = options?.userNote?.trim();
+      this.app.handoffs.dismissForSession(target.id, {
+        kind: 'post_completion',
+        label: built.labelZh,
+        ...(trimmedUserNote ? { detail: trimmedUserNote } : {}),
+      });
       await this.dispatchWorkSessionInBackground(built.prompt, {
         sessionRef: target.id,
         cwd: built.effectiveCwd,
@@ -6424,7 +6715,23 @@ export class OrcTuiController {
     }
     try {
       const target = this.app.workSessions.getWorkSession(sessionRef);
-      this.app.handoffs.dismissForSession(target.id);
+      const actionId = disposition?.actionId?.trim();
+      const actionLabel = disposition?.actionLabel?.trim();
+      const dispositionLabel =
+        actionId && actionLabel
+          ? actionLabel.startsWith(`[${actionId}]`)
+            ? actionLabel
+            : `[${actionId}] ${actionLabel}`
+          : actionLabel
+            ? actionLabel
+            : actionId
+              ? `[${actionId}] 回复续跑`
+              : '回复续跑';
+      this.app.handoffs.dismissForSession(target.id, {
+        kind: 'reply',
+        label: dispositionLabel,
+        detail: cleanPrompt,
+      });
       await this.dispatchWorkSessionInBackground(cleanPrompt, {
         sessionRef: target.id,
         cwd: target.cwd,
@@ -6499,12 +6806,18 @@ export class OrcTuiController {
     }
 
     const packet = this.app.handoffs.buildMainSessionDigestPrompt(handoffs, options);
+    const trimmedUserNote = options?.userNote?.trim();
     await this.sendMainTurn(packet.input, {
       displayInput: packet.displayInput,
       digestHandoffIds: handoffs.map((h) => h.id),
+      digestDisposition: {
+        kind: 'digest',
+        label: '汇入主会话',
+        ...(trimmedUserNote ? { detail: trimmedUserNote } : {}),
+      },
       taskRefs: handoffs.map((h) => ({ code: h.sessionCode, title: h.sessionTitle })),
-      ...(options?.userNote?.trim()
-        ? { skillScanText: options.userNote.trim() }
+      ...(trimmedUserNote
+        ? { skillScanText: trimmedUserNote }
         : { skipSkillDetection: true }),
       ...(options?.autoSummary ? { autoSummary: true } : {}),
     });
@@ -6756,9 +7069,12 @@ export class OrcTuiController {
       getState: (): LiveOrcStateSnapshot => {
         const taskScope = this.currentTaskScope();
         const taskSnap = this.app.sessionTasks.getTree(taskScope.scopeType, taskScope.scopeId);
-        const activeSessionTasks = this.activeWorkSession
-          ? this.app.sessionTasks.listTasks(this.activeWorkSession.id)
-          : [];
+        const activeSessionTaskSummary = this.activeWorkSession
+          ? taskScope.scopeType === 'work_session' &&
+            taskScope.scopeId === this.activeWorkSession.id
+            ? taskSnap.summary
+            : this.app.sessionTasks.getTree('work_session', this.activeWorkSession.id).summary
+          : undefined;
         const latestChk = this.activeWorkSession
           ? this.app.checkpoints.getLatest(this.activeWorkSession.id)
           : undefined;
@@ -6783,7 +7099,7 @@ export class OrcTuiController {
           })),
           sessionId: this.currentSessionId(),
           sessionTitle: this.currentSession().title,
-          ...(this.activeWorkSession
+          ...(this.activeWorkSession && activeSessionTaskSummary
             ? {
                 activeWorkSession: {
                   id: this.activeWorkSession.id,
@@ -6799,10 +7115,8 @@ export class OrcTuiController {
                     this.activeWorkSession.id,
                   ),
                   activePlanVersion: this.activeWorkSession.activePlanVersion,
-                  taskCount: activeSessionTasks.length,
-                  completedTaskCount: activeSessionTasks.filter(
-                    (t) => t.status === 'done' || t.status === 'skipped',
-                  ).length,
+                  taskCount: activeSessionTaskSummary.total,
+                  completedTaskCount: activeSessionTaskSummary.done,
                   ...(latestChk
                     ? {
                         latestCheckpointVersion: latestChk.version,
@@ -7181,8 +7495,13 @@ export class OrcTuiController {
           }
         }
       }
-      this.app.handoffs.dismissForSession(target.id);
-      if (wasAlreadyRunning && !options?.prompt?.trim()) {
+      const trimmedPrompt = options?.prompt?.trim();
+      this.app.handoffs.dismissForSession(target.id, {
+        kind: 'resume',
+        label: '恢复执行',
+        ...(trimmedPrompt ? { detail: trimmedPrompt } : {}),
+      });
+      if (wasAlreadyRunning && !trimmedPrompt) {
         if (!options?.keepFocus) {
           this.activeWorkSession = target;
           this.attachedTask = undefined;
@@ -7258,9 +7577,9 @@ export class OrcTuiController {
         } else {
           detailsLines.push(`Status: ${ws.status}`);
         }
-        if (snap.tasks.length > 0) {
+        if (snap.tree.summary.total > 0 || snap.tree.summary.skipped > 0) {
           detailsLines.push(
-            `Tasks: ${snap.completedTasks.length}/${snap.tasks.length} done (${snap.remainingTasks.length} remaining)`,
+            `Tasks: ${snap.tree.summary.done}/${snap.tree.summary.total} done${snap.tree.summary.skipped > 0 ? ` · ${snap.tree.summary.skipped} skipped` : ''} (${snap.remainingTasks.length} remaining)`,
           );
         }
         detailsLines.push(
@@ -7819,13 +8138,12 @@ export class OrcTuiController {
         ? t('tui.archiveConfirm.optCancelRunningDesc')
         : t('tui.archiveConfirm.optCancelDesc'),
       onConfirm: () => {
-        this.closeOverlay();
         this.archiveSessionInUi(target.code, options?.reason);
-        this.restoreHiddenApprovalOverlayIfNeeded();
+        this.closeOverlay();
       },
       onCancel: () => {
         this.closeOverlay();
-        if (options?.restoreSidebarFocusOnCancel && this.showTaskSidebar) {
+        if (options?.restoreSidebarFocusOnCancel && this.showTaskSidebar && !this.tui.hasOverlay()) {
           this.setSidebarFocused(true);
         }
         this.feed.addNotice('info', t('tui.app.archiveCancelled', { code: target.code }), undefined, {
@@ -7833,7 +8151,6 @@ export class OrcTuiController {
           transient: true,
         });
         this.refreshUi();
-        this.restoreHiddenApprovalOverlayIfNeeded();
       },
       onChange: () => {
         this.tui.requestRender();
@@ -7966,6 +8283,11 @@ export class OrcTuiController {
     const wtLine = formatSessionWorktreeLine(ov.session.worktree);
     const allowedNext = this.app.workSessions.getAllowedNextStatuses(ov.session.id);
     const transitionCount = this.app.workSessions.listTransitions(ov.session.id).length;
+    const liveMeta = this.buildLiveSessionMetaMap().get(ov.session.id);
+    const totalDurationMs = this.app.workSessions.getWorkSessionTotalDurationMs(
+      ov.session.id,
+      this.collectWorkSessionActiveStartTimes(ov.session.id, liveMeta),
+    );
     const lines = [
       `Style: ${ov.session.policy.style}  |  Policy: ${formatWorkSessionPolicyCompact(ov.session.policy)}  |  Permission: ${ov.session.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.session.autoCreated ? '  |  Auto-offloaded' : ''}`,
       `Status: ${ov.session.status}${ov.session.archivedAt ? ` (archived ${ov.session.archivedAt})` : ''}  |  Next: ${allowedNext.join(', ') || '(none)'}`,
@@ -7977,7 +8299,7 @@ export class OrcTuiController {
       ov.activePlan
         ? `Plan: v${ov.activePlan.version} (${ov.activePlan.status}) — press Ctrl+P to inspect`
         : 'Plan: none',
-      `Tasks: ${ov.tasks.length}  |  Transitions: ${transitionCount}`,
+      `Tasks: ${ov.tasks.length}  |  Transitions: ${transitionCount}${totalDurationMs > 0 ? `  |  Total Duration: ${formatDurationMs(totalDurationMs)}` : ''}`,
       ...(chk ? [`Checkpoint: v${chk.version} (${chk.stage}) → ${chk.nextAction}`] : []),
       ...(wrapup
         ? [
@@ -9753,6 +10075,61 @@ export class OrcTuiController {
     this.openOverlay(viewer, '90%');
   }
 
+  private openHandoffHistoryOverlay(sessionRef?: string): void {
+    let target: WorkSession | undefined;
+    if (sessionRef?.trim()) {
+      try {
+        target = this.app.workSessions.resolveWorkSessionOrThrow(sessionRef.trim(), {
+          domainSlug: this.domain.slug,
+          archived: 'all',
+        });
+      } catch (err) {
+        this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        this.refreshUi();
+        return;
+      }
+    } else if (this.activeWorkSession) {
+      target =
+        this.app.store.getWorkSessionById(this.activeWorkSession.id) ?? this.activeWorkSession;
+    } else {
+      this.feed.addNotice(
+        'warn',
+        '当前不在工作会话中，请先进入工作会话或运行 $session history <code>。',
+      );
+      this.refreshUi();
+      return;
+    }
+
+    const handoffs = this.app.handoffs.listForWorkSessionId(target.id, 100);
+    const totalCount = this.app.handoffs.countForWorkSessionId(target.id);
+    const overlay = new HandoffHistoryOverlayComponent(
+      {
+        sessionCode: target.code,
+        sessionTitle: target.title,
+        sessionStatus: target.status,
+        handoffs,
+        totalCount,
+      },
+      (action: HandoffHistoryAction) => {
+        if (action.type === 'close') {
+          this.closeOverlay();
+          return;
+        }
+        if (action.type === 'open_inbox') {
+          this.closeOverlay();
+          this.openTaskInboxOverlay({
+            initialHandoffId: action.handoffId,
+            initialSessionCode: action.sessionCode,
+          });
+        }
+      },
+      () => this.tui.requestRender(),
+    );
+    this.openOverlay(overlay, '92%', { maxHeightPct: 86, minWidth: 56 });
+    this.activeHistoryOverlay = { overlay, workSessionId: target.id };
+    this.setMouseTrackingEnabled(true);
+  }
+
   private openSessionTaskPicker(
     title: string,
     onPick: (taskKey: string) => void,
@@ -11141,6 +11518,375 @@ export class OrcTuiController {
     });
   }
 
+  private async handleSettingSlashCommand(rest: string): Promise<void> {
+    const resolved = resolveSettingCommand(rest);
+    if (resolved.kind === 'hub') {
+      this.openSettingsHubPicker();
+      return;
+    }
+    if (resolved.kind === 'help') {
+      this.feed.addNotice('info', 'Settings ($setting)', formatSettingUsage());
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+    if (resolved.kind === 'snapshot') {
+      const summary = await formatOrcConfigSummary(this.app, this.currentCwd(), resolved.section);
+      this.feed.addNotice(
+        'info',
+        resolved.section === 'all' ? 'orc Configuration Snapshot' : `orc Config · ${resolved.section}`,
+        summary,
+      );
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+    if (resolved.kind === 'unknown' || resolved.kind === 'invalid') {
+      this.feed.addNotice('warn', resolved.message);
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+    await this.handleSlashCommand(
+      `$${resolved.targetCommand}${resolved.targetRest ? ` ${resolved.targetRest}` : ''}`,
+    );
+  }
+
+  private openSettingsHubPicker(): void {
+    const prefs = this.app.getUiPreferences();
+    const localeInfo = this.app.getLocaleInfo(this.options.language);
+    const wtEnabled = this.app.worktrees.isAutoWorktreeEnabled();
+    const presetCount = this.app.agents.listAgentPresets().length;
+    const activeProvider = this.app.agents.getActiveProvider()?.id;
+    const providerCount = this.app.agents.listProviders().length;
+    const decisionCfg = this.app.decisions.getEffectiveStatus(this.domain.slug).config;
+    const kbCount = this.app.knowledge.getRegistryConfig().sources.length;
+    const reviewPrefs = this.app.review.getPreferences();
+    const wrapCfg = this.app.postCompletion.getConfig();
+
+    type SettingsHubAction =
+      | 'output'
+      | 'lang'
+      | 'permission'
+      | 'context'
+      | 'worktree'
+      | 'role'
+      | 'preset'
+      | 'provider'
+      | 'main'
+      | 'decision'
+      | 'kb'
+      | 'review'
+      | 'wrap'
+      | 'show';
+
+    const items: PickerItem<SettingsHubAction>[] = [
+      {
+        id: 'setting:output',
+        group: 'PREFERENCES',
+        label: 'output',
+        description: `Current: ${this.outputMode} · Toggle standard / minimal`,
+        value: 'output',
+      },
+      {
+        id: 'setting:lang',
+        group: 'PREFERENCES',
+        label: 'lang',
+        description: `Current: ${localeInfo.locale} (${localeInfo.preference})`,
+        value: 'lang',
+      },
+      {
+        id: 'setting:permission',
+        group: 'PREFERENCES',
+        label: 'permission',
+        description: `Current: ${this.permissionMode} · DangerGuard: ${prefs.dangerGuard ? 'on' : 'off'}`,
+        value: 'permission',
+      },
+      {
+        id: 'setting:context',
+        group: 'PREFERENCES',
+        label: 'context',
+        description: `Auto-inject: ${this.injectWorkspaceContext ? 'ON' : 'OFF'}`,
+        value: 'context',
+      },
+      {
+        id: 'setting:worktree',
+        group: 'PREFERENCES',
+        label: 'worktree',
+        description: `Default auto-worktree: ${wtEnabled ? 'on' : 'off'}`,
+        value: 'worktree',
+      },
+      {
+        id: 'setting:role',
+        group: 'AGENTS & ROLES',
+        label: 'role',
+        description: 'Configure 8 specialist roles & Council seats',
+        value: 'role',
+      },
+      {
+        id: 'setting:preset',
+        group: 'AGENTS & ROLES',
+        label: 'preset',
+        description: `${presetCount} saved · Shift+Tab cycle`,
+        value: 'preset',
+      },
+      {
+        id: 'setting:provider',
+        group: 'AGENTS & ROLES',
+        label: 'provider',
+        description: `Active: ${activeProvider ?? 'none'} · ${providerCount} configured`,
+        value: 'provider',
+      },
+      {
+        id: 'setting:main',
+        group: 'MAIN & ENGINE',
+        label: 'main',
+        description: `think=${prefs.mainReasoningEffort} · style=${prefs.defaultSessionStyle}`,
+        value: 'main',
+      },
+      {
+        id: 'setting:decision',
+        group: 'MAIN & ENGINE',
+        label: 'decision',
+        description: `${decisionCfg.enabled ? 'on' : 'off'} · mode=${decisionCfg.mode}`,
+        value: 'decision',
+      },
+      {
+        id: 'setting:kb',
+        group: 'WORKFLOWS & KB',
+        label: 'kb',
+        description: `${kbCount} source(s) configured`,
+        value: 'kb',
+      },
+      {
+        id: 'setting:review',
+        group: 'WORKFLOWS & KB',
+        label: 'review',
+        description: `engine=${reviewPrefs.defaultEngine ?? 'auto'} · save=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
+        value: 'review',
+      },
+      {
+        id: 'setting:wrap',
+        group: 'WORKFLOWS & KB',
+        label: 'wrap',
+        description: `quick=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}`,
+        value: 'wrap',
+      },
+      {
+        id: 'setting:show',
+        group: 'INSPECT',
+        label: 'show',
+        description: 'Print full sanitized configuration snapshot',
+        value: 'show',
+      },
+    ];
+
+    const modal = new FuzzyPickerModal<SettingsHubAction>(
+      'Settings Hub ($setting)',
+      items,
+      (picked) => {
+        this.closeOverlay();
+        switch (picked.value) {
+          case 'output':
+            void this.handleSlashCommand('$output');
+            return;
+
+          case 'lang': {
+            const langItems: PickerItem<string>[] = [
+              {
+                id: 'lang:auto',
+                group: 'LANGUAGE',
+                label: 'auto',
+                description: 'Follow system / environment locale',
+                ...(localeInfo.preference === 'auto' ? { badge: 'current' } : {}),
+                value: 'auto',
+              },
+              {
+                id: 'lang:zh-CN',
+                group: 'LANGUAGE',
+                label: 'zh-CN',
+                description: '简体中文',
+                ...(localeInfo.preference === 'zh-CN' ? { badge: 'current' } : {}),
+                value: 'zh-CN',
+              },
+              {
+                id: 'lang:en-US',
+                group: 'LANGUAGE',
+                label: 'en-US',
+                description: 'English (US)',
+                ...(localeInfo.preference === 'en-US' ? { badge: 'current' } : {}),
+                value: 'en-US',
+              },
+            ];
+            const subModal = new FuzzyPickerModal<string>(
+              'Language ($setting lang)',
+              langItems,
+              (choice) => {
+                this.closeOverlay();
+                void this.handleSlashCommand(`$lang ${choice.value}`);
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+              `Current: ${localeInfo.locale} (${localeInfo.preference})`,
+            );
+            this.openOverlay(subModal, '68%');
+            return;
+          }
+
+          case 'permission': {
+            const permItems: PickerItem<string>[] = [
+              {
+                id: 'perm:readonly',
+                group: 'MODE',
+                label: 'readonly',
+                description: 'Read-only workspace tools',
+                ...(this.permissionMode === 'readonly' ? { badge: 'current' } : {}),
+                value: 'readonly',
+              },
+              {
+                id: 'perm:ask',
+                group: 'MODE',
+                label: 'ask',
+                description: 'Prompt before mutating actions',
+                ...(this.permissionMode === 'ask' ? { badge: 'current' } : {}),
+                value: 'ask',
+              },
+              {
+                id: 'perm:auto',
+                group: 'MODE',
+                label: 'auto',
+                description: 'Auto-approve standard tool calls',
+                ...(this.permissionMode === 'auto' ? { badge: 'current' } : {}),
+                value: 'auto',
+              },
+              {
+                id: 'perm:guard-on',
+                group: 'DANGER GUARD',
+                label: 'guard on',
+                description: 'Require confirmation for high-risk commands',
+                ...(prefs.dangerGuard ? { badge: 'current' } : {}),
+                value: 'guard on',
+              },
+              {
+                id: 'perm:guard-off',
+                group: 'DANGER GUARD',
+                label: 'guard off',
+                description: 'Disable extra high-risk command guard',
+                ...(!prefs.dangerGuard ? { badge: 'current' } : {}),
+                value: 'guard off',
+              },
+            ];
+            const subModal = new FuzzyPickerModal<string>(
+              'Permission & DangerGuard ($setting permission)',
+              permItems,
+              (choice) => {
+                this.closeOverlay();
+                void this.handleSlashCommand(`$permission ${choice.value}`);
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+              `Current: ${this.permissionMode} · DangerGuard: ${prefs.dangerGuard ? 'on' : 'off'}`,
+            );
+            this.openOverlay(subModal, '72%');
+            return;
+          }
+
+          case 'context': {
+            const ctxItems: PickerItem<string>[] = [
+              {
+                id: 'ctx:list',
+                group: 'WORKSPACE CONTEXT',
+                label: 'list',
+                description: 'Inspect discovered context files & skills',
+                value: 'list',
+              },
+              {
+                id: 'ctx:on',
+                group: 'WORKSPACE CONTEXT',
+                label: 'on',
+                description: 'Enable workspace context auto-injection',
+                ...(this.injectWorkspaceContext ? { badge: 'current' } : {}),
+                value: 'on',
+              },
+              {
+                id: 'ctx:off',
+                group: 'WORKSPACE CONTEXT',
+                label: 'off',
+                description: 'Disable workspace context auto-injection',
+                ...(!this.injectWorkspaceContext ? { badge: 'current' } : {}),
+                value: 'off',
+              },
+            ];
+            const subModal = new FuzzyPickerModal<string>(
+              'Workspace Context ($setting context)',
+              ctxItems,
+              (choice) => {
+                this.closeOverlay();
+                void this.handleSlashCommand(`$context ${choice.value}`);
+              },
+              () => this.closeOverlay(),
+              () => this.tui.requestRender(),
+              `Auto-inject: ${this.injectWorkspaceContext ? 'ON' : 'OFF'}`,
+            );
+            this.openOverlay(subModal, '68%');
+            return;
+          }
+
+          case 'worktree':
+            void this.handleSlashCommand(wtEnabled ? '$worktree off' : '$worktree on');
+            return;
+
+          case 'role':
+            this.openRoleStudioPicker();
+            return;
+
+          case 'preset':
+            this.openPresetPicker();
+            return;
+
+          case 'provider':
+            void this.openProviderHub();
+            return;
+
+          case 'main':
+            void this.handleSlashCommand('$main show');
+            this.composer.editor.setText('$setting main ');
+            this.tui.requestRender();
+            return;
+
+          case 'decision':
+            void this.handleSlashCommand('$decision show');
+            this.composer.editor.setText('$setting decision ');
+            this.tui.requestRender();
+            return;
+
+          case 'kb':
+            void this.handleSlashCommand('$kb list');
+            this.composer.editor.setText('$setting kb ');
+            this.tui.requestRender();
+            return;
+
+          case 'review':
+            void this.handleSlashCommand('$review prefs show');
+            this.composer.editor.setText('$setting review ');
+            this.tui.requestRender();
+            return;
+
+          case 'wrap':
+            void this.handleSlashCommand('$wrap config');
+            this.composer.editor.setText('$setting wrap ');
+            this.tui.requestRender();
+            return;
+
+          case 'show':
+            void this.handleSettingSlashCommand('show');
+            return;
+        }
+      },
+      () => this.closeOverlay(),
+      () => this.tui.requestRender(),
+      'Enter select · / filter · Esc close · $setting <subcmd>',
+    );
+    this.openOverlay(modal, '84%');
+  }
+
   private async handleReviewSlashCommand(rest: string): Promise<void> {
     const parsed = parseReviewCommandArgs(rest);
 
@@ -11317,6 +12063,7 @@ export class OrcTuiController {
     turnOptions?: {
       readonly displayInput?: string;
       readonly digestHandoffIds?: readonly string[];
+      readonly digestDisposition?: SessionHandoffDispositionInput;
       readonly taskRefs?: readonly FeedTaskRef[];
       readonly skillScanText?: string;
       readonly skipSkillDetection?: boolean;
@@ -11586,6 +12333,10 @@ export class OrcTuiController {
               ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
             },
             this.domain.slug,
+            turnOptions?.digestDisposition ?? {
+              kind: 'digest',
+              label: '汇入主会话',
+            },
           );
         }
         this.inboxDirty = true;
@@ -11598,6 +12349,10 @@ export class OrcTuiController {
             ...(finished.reply?.id ? { messageId: finished.reply.id } : {}),
           },
           this.domain.slug,
+          {
+            kind: 'digest',
+            label: '汇入主会话',
+          },
         );
         this.inboxDirty = true;
         this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
@@ -11671,6 +12426,11 @@ export class OrcTuiController {
             `Detail view: ${this.expandDetails ? 'expanded (thinking/tools/shell)' : 'compact'}`,
           );
           this.refreshUi();
+          return;
+
+        case 'setting':
+        case 'settings':
+          await this.handleSettingSlashCommand(rest);
           return;
 
         case 'main': {
@@ -11897,7 +12657,7 @@ export class OrcTuiController {
             grouped.set(groupLabel, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Ctrl+J offload Main to bg · Ctrl+N inbox · Ctrl+X return Main · Ctrl+T toggle sidebar · Ctrl+R focus sessions · Ctrl+K style · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
+            'Shortcuts: Ctrl+J offload Main to bg · Ctrl+N inbox · Ctrl+X return Main · Ctrl+T toggle sidebar · Ctrl+R focus sessions · Ctrl+K style · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+Y history · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -11910,6 +12670,7 @@ export class OrcTuiController {
               `  ${COMMAND_INVOKE_PREFIX}${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ''}  —  ${localizeSessionShorthandDescription(c)}`,
             );
           }
+          bodyLines.push('', t('cmd.help.settingCompatNote'));
           this.feed.addNotice('info', t('tui.app.helpTitle'), bodyLines.join('\n'));
           this.refreshUi();
           return;
@@ -13239,6 +14000,20 @@ export class OrcTuiController {
             } else {
               this.showSessionOverviewInUi(this.activeWorkSession.id);
             }
+          } else if (rest === 'history' || rest.startsWith('history ')) {
+            const targetQuery = rest.slice(7).trim();
+            if (targetQuery) {
+              this.resolveWorkSessionForTuiAction(targetQuery, {
+                pickerTitle: `Session History (${this.domain.slug})`,
+                archived: 'all',
+                onResolved: (s) => {
+                  this.openHandoffHistoryOverlay(s.id);
+                },
+              });
+              return;
+            }
+            this.openHandoffHistoryOverlay();
+            return;
           } else if (rest.startsWith('policy ')) {
             if (!this.activeWorkSession) {
               this.feed.addNotice('warn', 'No active work session selected.');

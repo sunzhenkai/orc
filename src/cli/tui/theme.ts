@@ -440,11 +440,16 @@ export function formatTokenCount(tokens: number): string {
 }
 
 export function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0ms';
   if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
-  const secs = ms / 1000;
-  if (secs < 60) return `${secs.toFixed(1)}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = Math.round(secs % 60);
+  if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSecs = Math.round(ms / 1000);
+  const hours = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const rem = totalSecs % 60;
+  if (hours > 0) {
+    return rem > 0 ? `${hours}h${mins}m${rem}s` : `${hours}h${mins}m`;
+  }
   return `${mins}m${rem}s`;
 }
 

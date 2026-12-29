@@ -6,6 +6,10 @@ import type {
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
+  computeWorkSessionTotalDurationMs,
+  type WorkSessionDurationSummary,
+} from '../domain/session-duration.js';
+import {
   buildInitialWorkflowSteps,
   canTransitionWorkSession,
   DEFAULT_UI_PREFERENCES,
@@ -463,9 +467,15 @@ export class WorkSessionService {
       return { session: updated, transitions: [] };
     }
 
+    const shouldClearStaleVerification =
+      ws.status === 'done' && toStatus === 'active' && !verificationSummary;
     const updated = this.store.updateWorkSession(ws.id, {
       status: toStatus,
-      ...(verificationSummary ? { verificationSummary } : {}),
+      ...(verificationSummary
+        ? { verificationSummary }
+        : shouldClearStaleVerification
+          ? { verificationSummary: null }
+          : {}),
     });
     if (toStatus === 'done' || toStatus === 'cancelled') {
       this.store.supersedeDraftSessionPlans(ws.id);
@@ -1108,5 +1118,23 @@ export class WorkSessionService {
       actor: 'user',
     });
     return { session: updated, plan };
+  }
+
+  getWorkSessionDurationSummary(workSessionId: string): WorkSessionDurationSummary {
+    return this.store.getWorkSessionDurationSummary(workSessionId);
+  }
+
+  getWorkSessionTotalDurationMs(
+    workSessionId: string,
+    activeStartedAtMs?: readonly number[],
+    nowMs?: number,
+  ): number {
+    const summary = this.store.getWorkSessionDurationSummary(workSessionId);
+    return computeWorkSessionTotalDurationMs({
+      finishedIntervals: summary.finishedIntervals,
+      fallbackCompletedDurationMs: summary.fallbackCompletedDurationMs,
+      ...(activeStartedAtMs !== undefined ? { activeStartedAtMs } : {}),
+      ...(nowMs !== undefined ? { nowMs } : {}),
+    });
   }
 }

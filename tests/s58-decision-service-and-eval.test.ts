@@ -11,7 +11,11 @@ import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
 import { ORC_HEALTH_OBSERVER_MARKER } from '../src/app/task-health-observer.js';
 import { buildCli } from '../src/cli/bin.js';
-import { COMMAND_PARITY_TABLE } from '../src/cli/command-parity.js';
+import {
+  COMMAND_ALIASES,
+  COMMAND_PARITY_TABLE,
+  isKnownDollarCommand,
+} from '../src/cli/command-parity.js';
 import { isReadOnlyOrcSlashCommand } from '../src/domain/orc-command.js';
 import { extractJsonObjectFromText, ORC_DECISION_MARKER } from '../src/domain/types.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
@@ -600,8 +604,17 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
     const app = createSeededApp(new FakeBridge(), cwd);
     const domain = app.domains.getActive();
 
-    // Parity & readonly classification
-    expect(COMMAND_PARITY_TABLE.some((c) => c.name === 'decision' && c.surface === 'tui_and_repl')).toBe(true);
+    // Parity & readonly classification ($decision converged under $setting with hidden compat alias)
+    expect(
+      COMMAND_PARITY_TABLE.some(
+        (c) =>
+          c.name === 'setting' &&
+          c.surface === 'tui_and_repl' &&
+          c.aliases?.includes('decision'),
+      ),
+    ).toBe(true);
+    expect(COMMAND_ALIASES['decision']).toBe('setting');
+    expect(isKnownDollarCommand('decision')).toBe(true);
     expect(isReadOnlyOrcSlashCommand('$decision')).toBe(true);
     expect(isReadOnlyOrcSlashCommand('$decision stats')).toBe(true);
     expect(isReadOnlyOrcSlashCommand('$decision test main_route hi')).toBe(true);

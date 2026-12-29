@@ -16,6 +16,14 @@ import {
   validateSessionTaskDag,
 } from '../domain/dag.js';
 import {
+  buildSessionTaskTree,
+  isPendingWorkerProposal,
+  isTaskActivelyExecuting,
+  resolveTaskNodeDisplayStatus,
+  summarizeSessionTasks,
+  summarizeSessionTaskTree,
+} from '../domain/session-task-tree.js';
+import {
   canTransitionWorkSession,
   detectEmptyOrInterruptedTurn,
   evaluateWorkSessionTransition,
@@ -383,94 +391,13 @@ export interface SessionTaskServiceOptions {
   readonly worktrees?: WorktreeService;
 }
 
-function summarizeSessionTasks(items: readonly SessionTask[]): SessionTaskSummary {
-  let pending = 0;
-  let inProgress = 0;
-  let waitingApproval = 0;
-  let done = 0;
-  let blocked = 0;
-  let failed = 0;
-  let cancelled = 0;
-  let skipped = 0;
-  for (const item of items) {
-    switch (item.status) {
-      case 'pending':
-        pending += 1;
-        break;
-      case 'in_progress':
-        inProgress += 1;
-        break;
-      case 'waiting_approval':
-        waitingApproval += 1;
-        break;
-      case 'done':
-        done += 1;
-        break;
-      case 'blocked':
-        blocked += 1;
-        break;
-      case 'failed':
-        failed += 1;
-        break;
-      case 'cancelled':
-        cancelled += 1;
-        break;
-      case 'skipped':
-        skipped += 1;
-        break;
-    }
+export function sessionTaskStatusIcon(
+  status: SessionTaskStatus,
+  taskKind?: SessionTaskKind,
+): string {
+  if (isPendingWorkerProposal({ status, taskKind })) {
+    return '◇';
   }
-  return {
-    total: items.length,
-    pending,
-    inProgress,
-    waitingApproval,
-    done,
-    blocked,
-    failed,
-    cancelled,
-    skipped,
-  };
-}
-
-function buildTreeFromFlat(items: readonly SessionTask[]): SessionTaskTreeNode[] {
-  const byId = new Map<string, SessionTask>();
-  const childrenMap = new Map<string | undefined, SessionTask[]>();
-  for (const item of items) {
-    byId.set(item.id, item);
-  }
-  for (const item of items) {
-    const parentKey = item.parentId && byId.has(item.parentId) ? item.parentId : undefined;
-    const list = childrenMap.get(parentKey) ?? [];
-    list.push(item);
-    childrenMap.set(parentKey, list);
-  }
-
-  const sortSiblings = (list: SessionTask[]): SessionTask[] =>
-    [...list].sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt));
-
-  const buildNode = (item: SessionTask, depth: number, visited: Set<string>): SessionTaskTreeNode => {
-    if (visited.has(item.id) || depth > MAX_TASK_DEPTH) {
-      return { ...item, depth, children: [] };
-    }
-    const nextVisited = new Set(visited);
-    nextVisited.add(item.id);
-    const kids = sortSiblings(childrenMap.get(item.id) ?? []).map((child) =>
-      buildNode(child, depth + 1, nextVisited),
-    );
-    return {
-      ...item,
-      depth,
-      children: kids,
-    };
-  };
-
-  return sortSiblings(childrenMap.get(undefined) ?? []).map((root) =>
-    buildNode(root, 0, new Set<string>()),
-  );
-}
-
-export function sessionTaskStatusIcon(status: SessionTaskStatus): string {
   switch (status) {
     case 'done':
       return '✓';
@@ -518,7 +445,7 @@ export function formatSessionTaskTreeLines(
       const idTag = showIds ? ` (${node.id})` : '';
       const noteTag = node.note ? ` — ${node.note}` : '';
       out.push(
-        `${prefix}${connector}${sessionTaskStatusIcon(node.status)} ${foldMark}${keyTag}${node.title}${roleTag}${workerTag}${depsTag}${idTag}${noteTag}`,
+        `${prefix}${connector}${sessionTaskStatusIcon(resolveTaskNodeDisplayStatus(node), node.taskKind)} ${foldMark}${keyTag}${node.title}${roleTag}${workerTag}${depsTag}${idTag}${noteTag}`,
       );
       if (node.children.length > 0 && !isCollapsed) {
         const nextPrefix = node.depth === 0 ? '  ' : `${prefix}${isLast ? '   ' : '│  '}`;
@@ -671,7 +598,7 @@ export class SessionTaskService {
     const resetFailed = options?.resetFailed !== false;
     let changed = 0;
     for (const task of allTasks) {
-      if (task.status === 'in_progress' || task.status === 'waiting_approval') {
+      if (isTaskActivelyExecuting(task)) {
         this.store.updateSessionTask(task.id, {
           status: 'pending',
           error: null,
@@ -799,12 +726,13 @@ export class SessionTaskService {
 
   getTree(scopeType: SessionTaskScopeType, scopeId: string): SessionTaskTreeSnapshot {
     const flat = this.store.listSessionTasks(scopeType, scopeId);
+    const roots = buildSessionTaskTree(flat, MAX_TASK_DEPTH);
     return {
       scopeType,
       scopeId,
-      roots: buildTreeFromFlat(flat),
+      roots,
       flat,
-      summary: summarizeSessionTasks(flat),
+      summary: summarizeSessionTaskTree(roots),
     };
   }
 
@@ -1293,7 +1221,7 @@ export class SessionTaskService {
     const existing = this.store.listSessionTasks('work_session', session.id);
 
     const isPreserved = (t: SessionTask): boolean => {
-      if (t.taskKind === 'proposal' && t.status === 'waiting_approval') return true;
+      if (isPendingWorkerProposal(t)) return true;
       if (t.status === 'done' || t.status === 'in_progress' || t.status === 'waiting_approval') {
         return true;
       }
@@ -1644,10 +1572,7 @@ export class SessionTaskService {
 
     if (proposerKey) {
       const pendingByWorker = existing.filter(
-        (t) =>
-          t.taskKind === 'proposal' &&
-          t.status === 'waiting_approval' &&
-          t.proposedByTaskId === proposerKey,
+        (t) => isPendingWorkerProposal(t) && t.proposedByTaskId === proposerKey,
       );
       if (pendingByWorker.length >= MAX_PENDING_PROPOSALS_PER_WORKER) {
         throw new Error(
@@ -2759,7 +2684,7 @@ export class SessionTaskService {
       if (!options.taskRef) throw new Error('mode="single" requires taskRef.');
       const found = this.resolveScopedTask('work_session', session.id, options.taskRef);
       if (!found) throw new Error(`Task '${options.taskRef}' not found in session '${session.code}'.`);
-      if (found.taskKind === 'proposal' && found.status === 'waiting_approval') {
+      if (isPendingWorkerProposal(found)) {
         throw new Error(
           `Task '${options.taskRef}' is an unapproved proposal. Call task_adopt_proposal first.`,
         );
@@ -2771,7 +2696,7 @@ export class SessionTaskService {
       for (const ref of refs) {
         const found = this.resolveScopedTask('work_session', session.id, ref);
         if (!found) throw new Error(`Task '${ref}' not found in session '${session.code}'.`);
-        if (found.taskKind === 'proposal' && found.status === 'waiting_approval') {
+        if (isPendingWorkerProposal(found)) {
           throw new Error(`Task '${ref}' is an unapproved proposal. Adopt it first.`);
         }
         targets.push(found);
@@ -2905,7 +2830,7 @@ export class SessionTaskService {
         blockedByFailure: t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
       }));
     const pendingProposals: TaskWaveProposalSummary[] = latestAll
-      .filter((t) => t.taskKind === 'proposal' && t.status === 'waiting_approval')
+      .filter((t) => isPendingWorkerProposal(t))
       .map((p) => ({
         id: p.id,
         title: p.title,
@@ -3442,14 +3367,17 @@ export class SessionTaskService {
         return { session: currentSession, tasks: [], failedKeys };
       }
 
-      const finalTasks = this.store
+      const allFinalNonProposals = this.store
         .listSessionTasks('work_session', currentSession.id)
-        .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+        .filter((t) => t.taskKind !== 'proposal');
+      const finalTasks = allFinalNonProposals.filter((t) => Boolean(t.key));
       const allDone = finalTasks.every((t) => t.status === 'done' || t.status === 'skipped');
       const anyFailed = finalTasks.some((t) => t.status === 'failed');
-      const doneCount = finalTasks.filter(
-        (t) => t.status === 'done' || t.status === 'skipped',
-      ).length;
+      const dagSummary = summarizeSessionTasks(allFinalNonProposals);
+      const dagProgress =
+        dagSummary.skipped > 0
+          ? `${dagSummary.done}/${dagSummary.total} task(s) (${dagSummary.skipped} skipped)`
+          : `${dagSummary.done}/${dagSummary.total} task(s)`;
 
       let updatedSession: WorkSession;
       let pausedByRetryExhaustion = false;
@@ -3460,7 +3388,7 @@ export class SessionTaskService {
           actor: 'system',
         }).session;
       } else if (allDone) {
-        const verificationSummary = `All ${doneCount}/${finalTasks.length} task(s) completed cleanly.`;
+        const verificationSummary = `All ${dagProgress} completed cleanly.`;
         updatedSession = options.enterWaiting
           ? this.workSessions.transitionWorkSession(currentSession.id, 'waiting', {
               verificationSummary,
@@ -3499,7 +3427,7 @@ export class SessionTaskService {
         }).session;
       } else {
         updatedSession = this.workSessions.transitionWorkSession(currentSession.id, 'paused', {
-          reason: `Task DAG paused with ${doneCount}/${finalTasks.length} task(s) done`,
+          reason: `Task DAG paused with ${dagProgress} done`,
           actor: 'system',
         }).session;
       }
@@ -3524,7 +3452,7 @@ export class SessionTaskService {
             return `[${k}] ${t?.error ?? 'failed'}`;
           }),
           nextAction,
-          contextSummary: `Task DAG finished (${updatedSession.status}): ${doneCount}/${finalTasks.length} task(s) done.`,
+          contextSummary: `Task DAG finished (${updatedSession.status}): ${dagProgress} done.`,
         });
       }
 
@@ -3761,6 +3689,7 @@ export class SessionTaskService {
     for (const session of sessions) {
       const tasks = this.store.listSessionTasks('work_session', session.id);
       for (const task of tasks) {
+        if (task.taskKind === 'proposal') continue;
         if (!task.workerSessionId && !task.roleId && !task.binding && !task.key) continue;
         entries.push({
           id: task.id,

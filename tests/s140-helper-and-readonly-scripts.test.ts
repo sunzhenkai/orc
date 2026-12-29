@@ -240,7 +240,7 @@ describe('S-140: @helper orchestration, safeReadonlyScripts, and Go env passthro
 
     const perm = createPermissionPolicyHandler({
       mode: 'auto',
-      isOrchestrationOnly: () => true,
+      isWorkspaceReadOnly: () => true,
       cwd: dir,
       safeReadonlyScripts,
     });
@@ -270,8 +270,46 @@ describe('S-140: @helper orchestration, safeReadonlyScripts, and Go env passthro
         signal,
       );
       expect(dec.outcome, cmd).toBe('deny');
-      expect(dec.reason, cmd).toBe('work_session_orchestration_only');
+      expect(dec.reason, cmd).toBe('workspace_readonly_phase_gate');
     }
+
+    // Also verify Layer 1 mainReadonlyGuard enforces safeReadonlyScripts
+    const offloadTriggers: string[] = [];
+    const mainPerm = createPermissionPolicyHandler({
+      mode: 'auto',
+      agentMode: 'main',
+      cwd: dir,
+      safeReadonlyScripts,
+      mainReadonlyGuard: {
+        onWriteAttempt: (_req, reason) => {
+          offloadTriggers.push(reason);
+        },
+      },
+    });
+    const mainAllow = await mainPerm(
+      {
+        requestId: 'main_allow_0',
+        toolName: 'run_command',
+        toolKind: 'execute',
+        input: { command: './scripts/probe.sh --status' },
+      },
+      signal,
+    );
+    expect(mainAllow.outcome).toBe('allow');
+    expect(mainAllow.reason).toBe('main_readonly_shell_allowed');
+
+    const mainDeny = await mainPerm(
+      {
+        requestId: 'main_deny_0',
+        toolName: 'run_command',
+        toolKind: 'execute',
+        input: { command: './scripts/other.sh' },
+      },
+      signal,
+    );
+    expect(mainDeny.outcome).toBe('deny');
+    expect(mainDeny.reason).toBe('main_session_offload_triggered');
+    expect(offloadTriggers).toHaveLength(1);
 
     // Verify orc_update_config / orc_get_config persistence for preferences.safeReadonlyScripts
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });

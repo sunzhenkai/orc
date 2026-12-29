@@ -105,10 +105,11 @@ export interface ExecuteAgentRequest {
   readonly isWorkspaceReadOnly?: () => boolean;
   /**
    * WorkSession orchestration-only workspace guard. When true (and phase gate is not active),
-   * direct workspace write/edit/delete tools and non-readonly shell commands are mechanically
-   * denied with `work_session_orchestration_only`, while read-only inspection and ALL `orc`
-   * orchestration plugins (`task_*`, `session_*`, `orch_*`, etc.) remain allowed so the
-   * WorkSession orchestrates and delegates actual execution to specialist role Task Workers.
+   * direct workspace write/edit/delete tools are mechanically denied with
+   * `work_session_orchestration_only`, while read-only inspection and ALL `orc` orchestration
+   * plugins (`task_*`, `session_*`, `orch_*`, etc.) remain allowed, and shell `execute` calls
+   * pass through to downstream `acpReadonlyOnly`, `dangerGuard`, and `permissionMode` (`auto`/`ask`)
+   * checks so lightweight diagnostic scripts can run while file edits stay delegated to Task Workers.
    */
   readonly isOrchestrationOnly?: () => boolean;
   /**

@@ -159,6 +159,8 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
       readonly editReason?: string;
       readonly readShellOutcome?: string;
       readonly writeShellOutcome?: string;
+      readonly dangerousShellOutcome?: string;
+      readonly dangerousShellReason?: string;
       readonly taskRunPluginOutcome?: string;
     }> = [];
 
@@ -194,6 +196,15 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
         },
         signal,
       );
+      const dangerousShellDec = await permHandler(
+        {
+          requestId: 's3',
+          toolName: 'run_command',
+          toolKind: 'execute',
+          input: { command: 'rm -rf /tmp/x' },
+        },
+        signal,
+      );
       const taskRunDec = await permHandler(
         {
           requestId: 'p1',
@@ -211,6 +222,8 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
         ...(editDec.reason ? { editReason: editDec.reason } : {}),
         readShellOutcome: roShellDec.outcome,
         writeShellOutcome: writeShellDec.outcome,
+        dangerousShellOutcome: dangerousShellDec.outcome,
+        ...(dangerousShellDec.reason ? { dangerousShellReason: dangerousShellDec.reason } : {}),
         taskRunPluginOutcome: taskRunDec.outcome,
       });
 
@@ -270,13 +283,16 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
     const wsGuard = observedGuards.find((g) => g.mode === 'work_session');
     const workerGuard = observedGuards.find((g) => g.mode === 'task_worker');
 
-    // WorkSession is strictly orchestration-only: edits & mutating shell denied, readonly & orc plugins allowed
+    // WorkSession orchestration-only guard mechanically blocks direct workspace file edits while
+    // passing shell execute to dangerGuard + auto/ask and allowing orc orchestration plugins.
     expect(wsGuard).toMatchObject({
       hasOrchestrationGuard: true,
       editOutcome: 'deny',
       editReason: 'work_session_orchestration_only',
       readShellOutcome: 'allow',
-      writeShellOutcome: 'deny',
+      writeShellOutcome: 'allow',
+      dangerousShellOutcome: 'deny',
+      dangerousShellReason: 'dangerous_action_requires_confirmation',
       taskRunPluginOutcome: 'allow',
     });
 
@@ -285,6 +301,8 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
       hasOrchestrationGuard: false,
       editOutcome: 'allow',
       writeShellOutcome: 'allow',
+      dangerousShellOutcome: 'deny',
+      dangerousShellReason: 'dangerous_action_requires_confirmation',
     });
 
     // WorkSession system prompts for simple/ship must instruct orchestration-only, never direct editing
@@ -455,14 +473,14 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
     }
   });
 
-  it('guides read-only lookup directly without mandatory task_run when real non-whitelisted shell command hits orchestration denial', async () => {
+  it('decouples non-dangerous shell from orchestration-only while keeping phaseGate strict and guiding recovery without misrouting to readonly @explorer', async () => {
     const dir = makeTempDir('orc-s126-shell-recover-');
     const shellCmd = 'which orc; readlink -f "$(which orc)"';
     const permHandler = buildPermissionHandler({
       mode: 'auto',
       isOrchestrationOnly: () => true,
     });
-    const realDec = await permHandler(
+    const orchestrationShellDec = await permHandler(
       {
         requestId: 'req_real',
         toolName: 'run_command',
@@ -471,8 +489,24 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
       },
       new AbortController().signal,
     );
-    expect(realDec.outcome).toBe('deny');
-    expect(realDec.reason).toBe('work_session_orchestration_only');
+    expect(orchestrationShellDec.outcome).toBe('allow');
+
+    const phaseGateHandler = buildPermissionHandler({
+      mode: 'auto',
+      isWorkspaceReadOnly: () => true,
+      isOrchestrationOnly: () => true,
+    });
+    const phaseGateDec = await phaseGateHandler(
+      {
+        requestId: 'req_phase_gate',
+        toolName: 'run_command',
+        toolKind: 'execute',
+        input: { command: shellCmd },
+      },
+      new AbortController().signal,
+    );
+    expect(phaseGateDec.outcome).toBe('deny');
+    expect(phaseGateDec.reason).toBe('workspace_readonly_phase_gate');
 
     const seenInputs: string[] = [];
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
@@ -489,7 +523,7 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
           runId: 'r1',
           timestamp: new Date().toISOString(),
           requestId: 'req_1',
-          decision: { outcome: 'deny', reason: realDec.reason },
+          decision: { outcome: 'deny', reason: 'work_session_orchestration_only' },
         });
         return { text: '' };
       }
@@ -512,6 +546,8 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
     expect(seenInputs[1]).toContain('read_file');
     expect(seenInputs[1]).toContain('session_complete');
     expect(seenInputs[1]).toContain('**不要**拆 Task 或调用 `task_run`');
+    expect(seenInputs[1]).toContain('@helper');
+    expect(seenInputs[1]).not.toContain('如 `@fixer`/`@designer`/`@explorer`');
   });
 
   it('fails safe to strong delegation prompt for mixed denials, empty toolName, and unlocked $research edit_file denial', async () => {

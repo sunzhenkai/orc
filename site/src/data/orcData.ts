@@ -426,10 +426,17 @@ export function siteData(t: Translate) {
           ),
         },
         {
-          key: '$main · $think <off|...|max>',
+          key: '$setting [main|role|preset|provider|decision|kb|permission|output|lang|context]',
           desc: t(
-            '配置主会话默认风格与专属绑定；$think 支持 7 级推理强度（off / minimal / low / medium / high / xhigh / max）',
-            'Configure Main style/agent; $think switches across all 7 reasoning effort levels (off to max)',
+            '统一设置中心（Settings Hub）与收口配置子命令；原顶级命令仍作为兼容别名可用',
+            'Unified Settings Hub & converged config subcommands (legacy top-level forms remain as compatibility aliases)',
+          ),
+        },
+        {
+          key: '$think <off|minimal|low|medium|high|xhigh|max>',
+          desc: t(
+            '实时切换 7 级推理强度（off / minimal / low / medium / high / xhigh / max）',
+            'Switch live across all 7 reasoning effort levels (off to max)',
           ),
         },
         {
@@ -454,10 +461,10 @@ export function siteData(t: Translate) {
           ),
         },
         {
-          key: '$kb · $wrap · $doctor',
+          key: '$wrap · $doctor',
           desc: t(
-            '$kb 检索与管理可插拔知识库；$wrap 触发可选收尾流（check / memory / better）；$doctor 跑体检与诊断进化',
-            'Search/manage pluggable $kb sources, run $wrap post-completion flows, or invoke $doctor diagnostics',
+            '$wrap 触发可选收尾流（check / memory / better）；$doctor 跑体检与诊断进化',
+            'Run $wrap post-completion flows (check / memory / better) or invoke $doctor diagnostics',
           ),
         },
         {
@@ -468,10 +475,10 @@ export function siteData(t: Translate) {
           ),
         },
         {
-          key: '$role · $council · $review · $decision · $permission',
+          key: '$council · $review',
           desc: t(
-            '管理 8 专家角色（含 @reviewer / @helper）与 @council、运行 7 维度 $review、配置统一 Decision 引擎与权限策略',
-            'Configure 8 specialist roles (incl. @reviewer & @helper) & @council, run $review, Decision engine, and permission policy',
+            '并发征询多模型 @council 形成共识结论；运行 7 维度 $review 只读代码审查',
+            'Query multi-model @council in parallel for a consensus verdict, or run 7-dimension read-only $review',
           ),
         },
       ],

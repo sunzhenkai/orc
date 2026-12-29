@@ -755,6 +755,8 @@ export interface SessionTask {
 export interface SessionTaskTreeNode extends SessionTask {
   readonly depth: number;
   readonly children: readonly SessionTaskTreeNode[];
+  readonly isContainer?: boolean;
+  readonly effectiveStatus?: SessionTaskStatus;
 }
 
 export interface SessionTaskTreeInput {
@@ -841,6 +843,36 @@ export const SESSION_HANDOFF_DELIVERY_STATES = [
 ] as const;
 export type SessionHandoffDeliveryState = (typeof SESSION_HANDOFF_DELIVERY_STATES)[number];
 
+export const SESSION_HANDOFF_DISPOSITION_KINDS = [
+  'reply',
+  'approve_plan',
+  'complete',
+  'archive',
+  'resume',
+  'dismiss',
+  'digest',
+  'cancel',
+  'post_completion',
+  'superseded',
+] as const;
+export type SessionHandoffDispositionKind = (typeof SESSION_HANDOFF_DISPOSITION_KINDS)[number];
+
+export function isSessionHandoffDispositionKind(
+  value: unknown,
+): value is SessionHandoffDispositionKind {
+  return (
+    typeof value === 'string' &&
+    (SESSION_HANDOFF_DISPOSITION_KINDS as readonly string[]).includes(value)
+  );
+}
+
+export interface SessionHandoffDispositionInput {
+  readonly kind?: SessionHandoffDispositionKind;
+  readonly label?: string;
+  readonly detail?: string;
+  readonly disposedAt?: string;
+}
+
 export const SESSION_QUICK_ACTION_KINDS = [
   'reply',
   'approve_plan',
@@ -881,6 +913,10 @@ export interface SessionHandoff {
   readonly deliveryState: SessionHandoffDeliveryState;
   readonly digestedSessionId?: string;
   readonly digestedMessageId?: string;
+  readonly dispositionKind?: SessionHandoffDispositionKind;
+  readonly dispositionLabel?: string;
+  readonly dispositionDetail?: string;
+  readonly disposedAt?: string;
   readonly durationMs: number;
   readonly createdAt: string;
   readonly updatedAt: string;

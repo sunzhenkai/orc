@@ -2,6 +2,7 @@ import type {
   WorkspaceInitInspection,
   WorkspaceInitResult,
 } from '../adapters/workspace/workspace-inspector.js';
+import { resolveSettingCommand } from './setting-command.js';
 
 export const ORC_CONFIG_SECTIONS = [
   'all',
@@ -157,7 +158,7 @@ export function buildOrcAssistantDirective(options: {
     '  2. `orc_get_config` — read sanitized orc configuration (`preferences`, `agents`, `providers`, `presets`, `roles`, `domains`, `review`, `workspace`, or `all`).',
     '  3. `orc_update_config` — update orc configuration cleanly (preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role).',
     '  4. `orc_init_workspace` — initialize a workspace by creating `.tmp/` (temporary files) and `.worktrees/` (git worktrees); inside a git repo, `addToGitignore` defaults to `true` (pass `dryRun: true` first only if the user explicitly asked to preview or be prompted before touching `.gitignore`).',
-    '  5. `orc_exec_command` — execute any orc `$` built-in command in the live process (e.g. `$main`, `$domain`, `$agent`, `$model`, `$preset`, `$role`, `$provider`, `$think`, `$permission`, `$output`, `$doctor`).',
+    '  5. `orc_exec_command` — execute any orc `$` built-in command in the live process (e.g. `$setting`, `$main`, `$domain`, `$agent`, `$model`, `$preset`, `$role`, `$provider`, `$think`, `$permission`, `$output`, `$doctor`).',
     '- Never expose plaintext API keys or secrets.',
     '- Keep your reply concise and report concrete results when tools are called.',
   ].join('\n');
@@ -198,6 +199,8 @@ const READONLY_ORC_COMMAND_PREFIXES: readonly string[] = [
   '$logs',
   '$agent list',
   '$agents',
+  '$preset list',
+  '$preset ls',
   '$role list',
   '$role show',
   '$role council list',
@@ -206,7 +209,6 @@ const READONLY_ORC_COMMAND_PREFIXES: readonly string[] = [
   '$provider list',
   '$review inspect',
   '$review probe',
-  '$review prefs',
   '$kb list',
   '$kb probe',
   '$kb spaces',
@@ -227,6 +229,38 @@ export function normalizeOrcCommand(raw: string): string {
 export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   const normalized = normalizeOrcCommand(raw).replace(/\s+/gu, ' ').toLowerCase();
   if (!normalized.startsWith('$')) return false;
+  if (
+    normalized === '$setting' ||
+    normalized === '$settings' ||
+    normalized.startsWith('$setting ') ||
+    normalized.startsWith('$settings ')
+  ) {
+    const spaceIdx = normalized.indexOf(' ');
+    const rest = spaceIdx >= 0 ? normalized.slice(spaceIdx + 1) : '';
+    const resolved = resolveSettingCommand(rest);
+    if (resolved.kind === 'hub' || resolved.kind === 'help' || resolved.kind === 'snapshot') {
+      return true;
+    }
+    if (resolved.kind === 'delegate') {
+      const delegated = resolved.targetRest
+        ? `$${resolved.targetCommand} ${resolved.targetRest}`
+        : `$${resolved.targetCommand}`;
+      return isReadOnlyOrcSlashCommand(delegated);
+    }
+    return false;
+  }
+  if (normalized === '$context') return true;
+  if (
+    normalized === '$review prefs' ||
+    normalized === '$review prefs show' ||
+    normalized === '$review pref' ||
+    normalized === '$review pref show'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$review prefs ') || normalized.startsWith('$review pref ')) {
+    return false;
+  }
   if (normalized === '$lang' || normalized === '$lang show') return true;
   if (normalized.startsWith('$lang ')) return false;
   if (normalized === '$main' || normalized === '$main show' || normalized === '$main status') {

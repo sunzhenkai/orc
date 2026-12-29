@@ -24,6 +24,7 @@ export interface StatusLineState {
   readonly suspectedStuckCount?: number;
   readonly pendingHandoffCount?: number;
   readonly pendingHandoffHasAlert?: boolean;
+  readonly activeSessionHandoffCount?: number;
   readonly copyNotice?: string;
 }
 
@@ -142,6 +143,7 @@ export class StatusLineComponent implements Component {
       suspectedStuckCount = 0,
       pendingHandoffCount = 0,
       pendingHandoffHasAlert = false,
+      activeSessionHandoffCount = 0,
       copyNotice,
     } = this.state;
     const narrowFolded = Boolean(hints.narrowFolded);
@@ -272,6 +274,22 @@ export class StatusLineComponent implements Component {
               priority: 7,
               full: keyHint('Ctrl+P', t('tui.status.plan')),
               compact: keyHint('^P', t('tui.status.plan')),
+            },
+            {
+              id: 'history',
+              priority: activeSessionHandoffCount > 0 ? 6 : 7,
+              full: keyHint(
+                'Ctrl+Y',
+                activeSessionHandoffCount > 0
+                  ? t('tui.status.historyCount', { count: activeSessionHandoffCount })
+                  : t('tui.status.history'),
+              ),
+              compact: keyHint(
+                '^Y',
+                activeSessionHandoffCount > 0
+                  ? t('tui.status.historyCompact', { count: activeSessionHandoffCount })
+                  : t('tui.status.history'),
+              ),
             },
           ]
         : []),

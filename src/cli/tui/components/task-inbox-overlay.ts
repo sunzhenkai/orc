@@ -98,6 +98,8 @@ export interface TaskInboxOverlayOptions {
   readonly autocompleteProvider?: AutocompleteProvider;
   readonly skillNames?: Iterable<string>;
   readonly initialHistory?: readonly string[];
+  readonly initialHandoffId?: string;
+  readonly initialSessionCode?: string;
   readonly onSelectionChanged?: (handoff: SessionHandoffView | undefined) => void;
 }
 
@@ -484,6 +486,24 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.dispatchComposerSubmission(selected, trimmed);
     };
 
+    if (initial.handoffs.length > 0 && (options?.initialHandoffId || options?.initialSessionCode)) {
+      let matchedIdx = -1;
+      if (options.initialHandoffId) {
+        matchedIdx = initial.handoffs.findIndex((h) => h.id === options.initialHandoffId);
+      }
+      if (matchedIdx < 0 && options.initialSessionCode) {
+        const targetCode = options.initialSessionCode.trim().toLowerCase();
+        if (targetCode) {
+          matchedIdx = initial.handoffs.findIndex(
+            (h) => h.sessionCode.toLowerCase() === targetCode,
+          );
+        }
+      }
+      if (matchedIdx >= 0) {
+        this.selectedIdx = matchedIdx;
+      }
+    }
+
     this.resetSelectedActionToRecommended();
   }
 
@@ -775,9 +795,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     const nextSelected = this.getSelectedHandoff();
+    const handoffReplaced = Boolean(
+      prevSelectedId && nextSelected && nextSelected.id !== prevSelectedId,
+    );
     if (nextSelected && nextSelected.workSessionId !== prevWorkSessionId) {
       this.selectedReplyIds.clear();
       this.editor.setText(this.draftByWorkSessionId.get(nextSelected.workSessionId) ?? '');
+      this.resetSelectedActionToRecommended();
+      selectionChanged = true;
+    } else if (nextSelected && nextSelected.workSessionId === prevWorkSessionId && handoffReplaced) {
+      this.detailScrollOffset = 0;
+      this.viewMode = 'summary';
+      this.selectedReplyIds.clear();
+      this.feedback = undefined;
       this.resetSelectedActionToRecommended();
       selectionChanged = true;
     } else {

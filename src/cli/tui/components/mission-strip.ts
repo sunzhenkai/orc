@@ -1,3 +1,8 @@
+import {
+  isPendingWorkerProposal,
+  isTaskWaitingUserApproval,
+  resolveTaskNodeDisplayStatus,
+} from '../../../domain/session-task-tree.js';
 import { formatCompactTaskError } from '../../../domain/tool-error-summary.js';
 import { truncateToWidth, visibleWidth, type Component } from '@mariozechner/pi-tui';
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
@@ -11,6 +16,7 @@ import {
   type SessionCheckpoint,
   type SessionPlan,
   type SessionTask,
+  type SessionTaskKind,
   type SessionTaskStatus,
   type SessionTaskTreeNode,
   type WorkSession,
@@ -51,6 +57,8 @@ export interface MissionStripState {
   readonly taskScopeLabel?: string;
   readonly expandDetails?: boolean;
   readonly liveMeta?: SessionSidebarLiveMeta;
+  readonly totalDurationMs?: number;
+  readonly isTotalDurationLive?: boolean;
   readonly spinnerTick?: number;
 }
 
@@ -64,8 +72,12 @@ function compactBindingModel(bindingLabel?: string): string | undefined {
   return cleaned || undefined;
 }
 
-function styledTaskIcon(status: SessionTaskStatus, spinnerTick = 0): string {
-  return formatSessionTaskStatusIcon(status, spinnerTick);
+function styledTaskIcon(
+  status: SessionTaskStatus,
+  spinnerTick = 0,
+  options?: { readonly taskKind?: SessionTaskKind | undefined },
+): string {
+  return formatSessionTaskStatusIcon(status, spinnerTick, options);
 }
 
 function renderStageRail(
@@ -308,7 +320,7 @@ export function selectVisibleTaskRowIndices(
   for (const entry of flat) {
     if (
       entry.isAttached ||
-      entry.node.status === 'waiting_approval' ||
+      isTaskWaitingUserApproval(entry.node) ||
       isActive(entry) ||
       entry.node.status === 'failed' ||
       entry.node.status === 'blocked'
@@ -330,9 +342,9 @@ export function selectVisibleTaskRowIndices(
     if (entry.isAttached) selectAttention(entry.index);
   }
 
-  // (b) Waiting-approval tasks
+  // (b) Waiting-approval tasks (human approval only; worker proposals belong in pending tier)
   for (const entry of flat) {
-    if (entry.node.status === 'waiting_approval') selectAttention(entry.index);
+    if (isTaskWaitingUserApproval(entry.node)) selectAttention(entry.index);
   }
 
   // (c) Active (in_progress / live-running) tasks: leaves first, then containers
@@ -360,13 +372,15 @@ export function selectVisibleTaskRowIndices(
     }
   }
 
-  // (f) Reserve up to 2 upcoming pending tasks after earliest active/attention index (wrap if needed)
+  // (f) Reserve up to 2 upcoming pending tasks (or pending worker proposals) after earliest active/attention index (wrap if needed)
+  const isPendingOrProposal = (entry: FlattenedTaskTreeEntry): boolean =>
+    entry.node.status === 'pending' || isPendingWorkerProposal(entry.node);
   const earliestAttentionIndex =
     allAttentionIndices.length > 0 ? allAttentionIndices[0]! : -1;
   const pendingAfter: number[] = [];
   const pendingBefore: number[] = [];
   for (const entry of flat) {
-    if (entry.node.status !== 'pending' || entry.isAttached || isActive(entry)) continue;
+    if (!isPendingOrProposal(entry) || entry.isAttached || isActive(entry)) continue;
     if (earliestAttentionIndex < 0 || entry.index > earliestAttentionIndex) {
       pendingAfter.push(entry.index);
     } else {
@@ -426,7 +440,7 @@ export function selectVisibleTaskRowIndices(
   // (i) Remaining terminal tasks closest to the active/pending frontier
   if (selected.size < limit) {
     const earliestPendingIndex = flat.findIndex(
-      (entry) => entry.node.status === 'pending' && !entry.isAttached && !isActive(entry),
+      (entry) => isPendingOrProposal(entry) && !entry.isAttached && !isActive(entry),
     );
     let anchorIndex: number;
     if (earliestAttentionIndex >= 0 && earliestPendingIndex >= 0) {
@@ -554,10 +568,11 @@ function renderTaskTreeRows(
           ? `${palette.emeraldPill(` ${node.key} `)} `
           : `${palette.subtask(`[${node.key}]`)} `
         : '';
+      const displayStatus = resolveTaskNodeDisplayStatus(node);
       const title =
-        node.status === 'done'
+        displayStatus === 'done' || displayStatus === 'skipped' || displayStatus === 'cancelled'
           ? palette.muted(node.title)
-          : node.status === 'in_progress'
+          : displayStatus === 'in_progress'
             ? palette.bold(palette.ink(node.title))
             : palette.ink(node.title);
       const deps = node.dependsOn.length > 0 ? palette.subtle(` ←${node.dependsOn.join(',')}`) : '';
@@ -575,8 +590,9 @@ function renderTaskTreeRows(
       const liveTool =
         activeToolByTaskKey.get(node.id) ??
         (node.key ? activeToolByTaskKey.get(node.key) : undefined);
-      const runtime =
-        node.status === 'waiting_approval'
+      const runtime = isPendingWorkerProposal(node)
+        ? palette.warn(t('tui.mission.proposalPending'))
+        : isTaskWaitingUserApproval(node)
           ? palette.bold(palette.stuck(t('tui.mission.waitingApproval')))
           : node.status === 'in_progress' && startedMs
             ? palette.running(
@@ -590,7 +606,7 @@ function renderTaskTreeRows(
 
       lines.push(
         fitWidth(
-          `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(node.status, spinnerTick)} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
+          `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(displayStatus, spinnerTick, { taskKind: node.taskKind })} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
           safeWidth,
         ),
       );
@@ -656,6 +672,8 @@ export class MissionStripComponent implements Component {
       taskScopeLabel,
       expandDetails,
       liveMeta,
+      totalDurationMs,
+      isTotalDurationLive,
       spinnerTick = 0,
     } = this.state;
 
@@ -671,7 +689,7 @@ export class MissionStripComponent implements Component {
           ? 'task'
           : 'chat';
     const track = getTrackStyle(mode);
-    const hasWaitingTask = tasks.some((item) => item.status === 'waiting_approval');
+    const hasWaitingTask = tasks.some((item) => isTaskWaitingUserApproval(item));
     const visualState = session
       ? resolveWorkSessionVisualState(session.status, liveMeta, hasWaitingTask)
       : undefined;
@@ -705,15 +723,47 @@ export class MissionStripComponent implements Component {
         : track.accent(session.code);
       const prefix = `${bar} ${icon} ${codeStyled} ${styleBadge}${presetTag}${wtTag}${stuckTag}${autoTag} `;
       const cleanTitle = sanitizeInlineText(session.title);
-      const availForTitleWithRail = safeWidth - visibleWidth(prefix) - visibleWidth(rail) - 2;
-      const shownTitle =
-        availForTitleWithRail >= 12 && visibleWidth(cleanTitle) > availForTitleWithRail
-          ? truncateToWidth(cleanTitle, availForTitleWithRail, '…', false)
-          : cleanTitle;
-      const titleStyled = isSuspectedStuck
-        ? palette.bold(palette.stuck(shownTitle))
-        : palette.bold(palette.ink(shownTitle));
-      lines.push(fitWidth(`${prefix}${titleStyled}  ${rail}`, safeWidth));
+      const styleTitle = (title: string): string =>
+        isSuspectedStuck ? palette.bold(palette.stuck(title)) : palette.bold(palette.ink(title));
+      const totalDurSuffix =
+        totalDurationMs !== undefined && totalDurationMs > 0
+          ? (() => {
+              const totalDurLabel = t('tui.mission.totalDuration', {
+                dur: formatDurationMs(totalDurationMs),
+              });
+              const isActivelyRunning =
+                isTotalDurationLive ??
+                (Boolean(liveMeta) || Boolean(activeDelegations && activeDelegations.length > 0));
+              const totalDurStyled = isSuspectedStuck
+                ? palette.stuck(totalDurLabel)
+                : isActivelyRunning
+                  ? palette.running(totalDurLabel)
+                  : palette.muted(totalDurLabel);
+              return ` ${palette.subtle('·')} ${totalDurStyled}`;
+            })()
+          : '';
+      const rightWithRail = totalDurSuffix ? `${rail}${totalDurSuffix}` : rail;
+      const availWithRail = safeWidth - visibleWidth(prefix) - visibleWidth(rightWithRail) - 2;
+      if (availWithRail >= 12) {
+        const shownTitle =
+          visibleWidth(cleanTitle) > availWithRail
+            ? truncateToWidth(cleanTitle, availWithRail, '…', false)
+            : cleanTitle;
+        lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}  ${rightWithRail}`, safeWidth));
+      } else if (totalDurSuffix) {
+        const availWithDur = safeWidth - visibleWidth(prefix) - visibleWidth(totalDurSuffix) - 1;
+        if (availWithDur >= 8) {
+          const shownTitle =
+            visibleWidth(cleanTitle) > availWithDur
+              ? truncateToWidth(cleanTitle, availWithDur, '…', false)
+              : cleanTitle;
+          lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}${totalDurSuffix}`, safeWidth));
+        } else {
+          lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rightWithRail}`, safeWidth));
+        }
+      } else {
+        lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rail}`, safeWidth));
+      }
     }
 
     if (taskTree && taskTree.flat.length > 0) {
@@ -722,7 +772,7 @@ export class MissionStripComponent implements Component {
       const controlsKey = expandDetails
         ? 'tui.mission.todosControlsExpanded'
         : 'tui.mission.todosControls';
-      const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.failed > 0 ? palette.err(t('tui.mission.todosFailed', { count: summary.failed })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''} ${palette.subtle(t(controlsKey))}`;
+      const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.failed > 0 ? palette.err(t('tui.mission.todosFailed', { count: summary.failed })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''}${summary.skipped > 0 ? palette.subtle(t('tui.mission.todosSkipped', { count: summary.skipped })) : ''} ${palette.subtle(t(controlsKey))}`;
       lines.push(fitWidth(taskHeader, safeWidth));
 
       const nonTodoChromeRows =

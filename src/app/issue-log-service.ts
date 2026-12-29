@@ -4,6 +4,7 @@ import path from 'node:path';
 import { resolveOrcHome } from '../adapters/secrets/secret-store.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { scoreWeightedFields } from '../domain/fuzzy-search.js';
+import { summarizeSessionTasks } from '../domain/session-task-tree.js';
 import { formatBinding, type AgentBinding, type DecisionLogRecord, type Domain, type RunEventRecord, type StoredMessage, type WorkSession } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
@@ -704,6 +705,7 @@ export class IssueLogService {
     let workSessionSnap: IssueContextSnapshot['workSession'];
     if (workSession) {
       const tasks = this.store.listSessionTasks('work_session', workSession.id);
+      const taskSummary = summarizeSessionTasks(tasks);
       workSessionSnap = {
         id: workSession.id,
         code: workSession.code,
@@ -713,11 +715,11 @@ export class IssueLogService {
         ...(workSession.policy.preset ? { preset: workSession.policy.preset } : {}),
         ...(workSession.worktree?.branch ? { branch: workSession.worktree.branch } : {}),
         taskCounts: {
-          total: tasks.length,
-          done: tasks.filter((t) => t.status === 'done').length,
-          inProgress: tasks.filter((t) => t.status === 'in_progress').length,
-          failed: tasks.filter((t) => t.status === 'failed').length,
-          pending: tasks.filter((t) => t.status === 'pending').length,
+          total: taskSummary.total,
+          done: taskSummary.done,
+          inProgress: taskSummary.inProgress,
+          failed: taskSummary.failed,
+          pending: taskSummary.pending,
         },
       };
     }

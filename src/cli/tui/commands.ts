@@ -46,6 +46,11 @@ import {
   getLocalizedWorkSessionPresetDescription,
   isWorkSessionLaunchPresetCommand,
 } from '../../domain/work-session-presets.js';
+import { ORC_CONFIG_SECTIONS } from '../../domain/orc-command.js';
+import {
+  SETTING_CONVERGED_COMMANDS,
+  SETTING_SUBCOMMANDS,
+} from '../../domain/setting-command.js';
 import { hasMessageKey, t } from '../../i18n/index.js';
 
 export function localizeCommandGroup(group: OrcCommandMeta['group']): string {
@@ -524,7 +529,6 @@ export function extractCommandArgumentContext(
  */
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Layer 1 Main & Boards
-  { name: 'main', group: 'Mode', argumentHint: '[show|think <off|minimal|low|medium|high|xhigh|max|inherit>|style <sage|orchestrator>|agent <spec|inherit>]', description: 'Inspect or configure single-active Main session (think / default session style / dedicated agent)' },
   { name: 'board', group: 'Mode', argumentHint: '[sessions|tasks|archive]', description: 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)' },
   { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus|search|clear]', description: 'Show, hide, focus, or search the right Sessions Sidebar (Ctrl+T / Ctrl+R / /)' },
 
@@ -542,18 +546,10 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Agent & Runtime
   { name: 'agent', group: 'Agent', argumentHint: '[<preset>|native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)' },
   { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent (Ctrl+L)' },
-  { name: 'preset', group: 'Agent', argumentHint: '[list|use <id>|save <id>|add <id> <spec> [--effort <level>]|remove <id>|move <id> <pos>|next]', description: 'Manage or cycle agent+model+effort presets (Shift+Tab)' },
-  { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 8 specialist roles & Council seats (presets or harness+model)' },
-  { name: 'decision', group: 'Agent', argumentHint: '[show|on|off|agent <spec|preset|inherit|auto>|think <level>|timeout <ms>|confidence <level>|scenario <name> <on|off>|stats|history|test <sc> <input>]', description: 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
   { name: 'wrap', group: 'Task', argumentHint: '[check|memory|better|mb|memory+better|config|quick <on|off>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run optional 2-round post-completion workflows (check / memory / better / mb) or configure done shortcuts' },
-  { name: 'kb', group: 'Workspace', argumentHint: '[list|add <id> --kind llmwiki|local-markdown ...|remove|enable|disable|default|probe|spaces|search <q>]', description: 'Manage external/local knowledge bases (LLMWiki, local Markdown, etc.) with domain isolation' },
-  { name: 'provider', group: 'Agent', argumentHint: '[list|use <id>|catalog [q]|add <id>|senv [alias]|refresh|enable|disable|remove <id>]', description: 'Manage LLM providers (models.dev catalog & senv import)' },
   { name: 'think', group: 'Agent', argumentHint: '[off|minimal|low|medium|high|xhigh|max]', description: 'Set or cycle reasoning effort' },
-  { name: 'permission', group: 'Agent', argumentHint: '[readonly|ask|auto|guard [on|off]]', description: 'Switch tool execution permission mode or dangerous-action guard' },
-  { name: 'output', group: 'Agent', argumentHint: '[standard|minimal]', description: 'Switch reply output mode: standard (default) or minimal (key facts, decisions, questions & choices)' },
-  { name: 'lang', group: 'System', argumentHint: '[auto|zh|en|toggle]', description: 'Switch UI language: auto, zh-CN (zh), or en-US (en)' },
 
   // Quick WorkSession Launch Presets (all modes — non-blocking background dispatch)
   ...WORK_SESSION_LAUNCH_PRESETS.map(
@@ -579,8 +575,8 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['work_session', 'task_worker'] },
 
   // Workspace & System
+  { name: 'setting', group: 'System', argumentHint: '[show|main|role|preset|provider|decision|kb|permission|output|lang|context|worktree|review|wrap]', description: 'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, permissions, output, language & context' },
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Chat directly in Main session, init workspace (.tmp/.worktrees), or inspect/manage orc config' },
-  { name: 'context', group: 'System', argumentHint: '[list|on|off]', description: 'Inspect or toggle auto-loaded workspace context files & skills' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', argumentHint: '[evolve [--offline] [--out <file>] [focus] | history | show [1|id]]', description: 'Run static health diagnostics or context-based self-evolution exploration saved to file' },
   { name: 'issue', group: 'System', argumentHint: '<description> | list | show [1|id] | errors | path', description: 'Record a problem or unexpected behavior snapshot to ~/.orc/logs/ or inspect issue & runtime error logs' },
@@ -592,6 +588,8 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
 
 export const BUILT_IN_COMMAND_ALIASES: readonly string[] = [
   'quit',
+  'settings',
+  ...SETTING_CONVERGED_COMMANDS,
   'roles',
   'presets',
   'perm',
@@ -781,19 +779,15 @@ export interface DynamicCompletionSources {
 
 const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
   'orc',
+  'setting',
   'session',
   'board',
   'sidebar',
   'digest',
   'wrap',
-  'kb',
-  'permission',
   'think',
-  'output',
   'model',
   'agent',
-  'preset',
-  'context',
   'prompt',
   'help',
 ]);
@@ -1147,6 +1141,155 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return matched.length > 0 ? matched : null;
     };
 
+    if (cmdName === 'setting' || cmdName === 'settings') {
+      const subMatch = /^([a-z-]+)\s+(.*)$/iu.exec(argPrefix);
+      if (subMatch?.[1]) {
+        const typedSub = subMatch[1].toLowerCase();
+        const tail = subMatch[2] ?? '';
+
+        if (typedSub === 'show' || typedSub === 'status' || typedSub === 'config') {
+          return filterItems(
+            ORC_CONFIG_SECTIONS.map(
+              (sec) =>
+                ({
+                  value: `${typedSub} ${sec}`,
+                  label: `${typedSub} ${sec}`,
+                  description: `Inspect orc ${sec} configuration`,
+                  autoSubmitOnConfirm: true,
+                }) as OrcAutocompleteItem,
+            ),
+            { query: tail, singleToken: true },
+          );
+        }
+
+        if (typedSub === 'worktree') {
+          return filterItems(
+            [
+              { value: `${typedSub} status`, label: `${typedSub} status`, description: t('cmd.arg.wtStatus') },
+              { value: `${typedSub} on`, label: `${typedSub} on`, description: t('cmd.arg.wtOn') },
+              { value: `${typedSub} off`, label: `${typedSub} off`, description: t('cmd.arg.wtOff') },
+            ],
+            { query: tail, singleToken: true },
+          );
+        }
+
+        if (typedSub === 'review') {
+          return filterItems(
+            [
+              { value: `${typedSub} show`, label: `${typedSub} show`, description: 'Show default code review preferences' },
+              { value: `${typedSub} engine builtin`, label: `${typedSub} engine builtin`, description: 'Use built-in way2cr review engine by default' },
+              { value: `${typedSub} engine acp`, label: `${typedSub} engine acp`, description: 'Use ACP native review engine by default' },
+              { value: `${typedSub} engine clear`, label: `${typedSub} engine clear`, description: 'Reset default review engine to automatic selection' },
+              { value: `${typedSub} save on`, label: `${typedSub} save on`, description: 'Auto-save code review reports by default' },
+              { value: `${typedSub} save off`, label: `${typedSub} save off`, description: 'Do not auto-save code review reports by default' },
+              { value: `${typedSub} reset`, label: `${typedSub} reset`, description: 'Reset all code review preferences to defaults' },
+            ],
+            { query: tail, searchDescription: true },
+          );
+        }
+
+        if (typedSub === 'wrap') {
+          const quickMatch = /^quick\s+(.*)$/iu.exec(tail);
+          if (quickMatch) {
+            return filterItems(
+              [
+                { value: `${typedSub} quick on`, label: `${typedSub} quick on`, description: 'Show post-completion wrap shortcuts in Done quick actions' },
+                { value: `${typedSub} quick off`, label: `${typedSub} quick off`, description: 'Hide post-completion wrap shortcuts from Done quick actions' },
+              ],
+              { query: quickMatch[1] ?? '', singleToken: true },
+            );
+          }
+
+          const hookTargetMatch = /^hook\s+(wrap|memory|better)\s+(.*)$/iu.exec(tail);
+          if (hookTargetMatch?.[1]) {
+            const target = hookTargetMatch[1].toLowerCase();
+            return filterItems(
+              [
+                { value: `${typedSub} hook ${target} --skill `, label: `${typedSub} hook ${target} --skill <name>`, description: `Bind local skill for wrap ${target} hook` },
+                { value: `${typedSub} hook ${target} --extra `, label: `${typedSub} hook ${target} --extra "<text>"`, description: `Append extra instructions for wrap ${target} hook` },
+              ],
+              { query: hookTargetMatch[2] ?? '', searchDescription: true },
+            );
+          }
+
+          const hookMatch = /^hook\s+(.*)$/iu.exec(tail);
+          if (hookMatch) {
+            return filterItems(
+              [
+                { value: `${typedSub} hook wrap `, label: `${typedSub} hook wrap`, description: 'Configure local hook for session-wrap workflow' },
+                { value: `${typedSub} hook memory `, label: `${typedSub} hook memory`, description: 'Configure local hook for memory-wrap workflow' },
+                { value: `${typedSub} hook better `, label: `${typedSub} hook better`, description: 'Configure local hook for way2better workflow' },
+              ],
+              { query: hookMatch[1] ?? '', searchDescription: true },
+            );
+          }
+
+          return filterItems(
+            [
+              { value: `${typedSub} config`, label: `${typedSub} config`, description: 'Inspect post-completion wrap shortcuts & local hooks' },
+              { value: `${typedSub} quick on`, label: `${typedSub} quick on`, description: 'Show post-completion wrap shortcuts in Done quick actions' },
+              { value: `${typedSub} quick off`, label: `${typedSub} quick off`, description: 'Hide post-completion wrap shortcuts from Done quick actions' },
+              { value: `${typedSub} hook `, label: `${typedSub} hook <wrap|memory|better>`, description: 'Configure local post-completion hooks' },
+            ],
+            { query: tail, searchDescription: true },
+          );
+        }
+
+        const canonicalMap: Record<string, string> = {
+          main: 'main',
+          role: 'role',
+          roles: 'role',
+          preset: 'preset',
+          presets: 'preset',
+          provider: 'provider',
+          decision: 'decision',
+          kb: 'kb',
+          permission: 'permission',
+          perm: 'permission',
+          output: 'output',
+          lang: 'lang',
+          context: 'context',
+        };
+        const canonical = canonicalMap[typedSub];
+        if (canonical) {
+          const inner = this.getArgumentCompletions(canonical, tail, sources);
+          return inner ? inner.map((it) => ({ ...it, value: `${typedSub} ${it.value}` })) : null;
+        }
+
+        return null;
+      }
+
+      return filterItems(
+        SETTING_SUBCOMMANDS.map(
+          (s) =>
+            ({
+              value: s.id === 'show' ? 'show' : `${s.id} `,
+              label: s.id,
+              description: `[${s.group}] ${s.argumentHint ? s.argumentHint + ' — ' : ''}${s.description}`,
+              ...(s.id === 'show' ? { autoSubmitOnConfirm: true } : {}),
+            }) as OrcAutocompleteItem,
+        ),
+        { searchDescription: true },
+      );
+    }
+
+    if (cmdName === 'kb') {
+      return filterItems(
+        [
+          { value: 'list', label: 'list', description: 'List configured knowledge bases' },
+          { value: 'probe', label: 'probe', description: 'Probe knowledge base connectivity & health' },
+          { value: 'spaces', label: 'spaces', description: 'List available knowledge base spaces' },
+          { value: 'search ', label: 'search <query>', description: 'Search configured knowledge base(s)' },
+          { value: 'add ', label: 'add <id> --kind llmwiki|local-markdown ...', description: 'Add a knowledge base' },
+          { value: 'default ', label: 'default <id>', description: 'Set default knowledge base' },
+          { value: 'enable ', label: 'enable <id>', description: 'Enable a knowledge base' },
+          { value: 'disable ', label: 'disable <id>', description: 'Disable a knowledge base' },
+          { value: 'remove ', label: 'remove <id>', description: 'Remove a knowledge base' },
+        ],
+        { searchDescription: true },
+      );
+    }
+
     if (cmdName === 'main') {
       return filterItems(
         [
@@ -1464,11 +1607,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
       const poolForSub = (sub: string): readonly WorkSessionCompletionMeta[] => {
         if (sub === 'unarchive') return archivedEntries;
-        if (sub === 'resume' || sub === 'show' || sub === 'wrapup') return allEntries;
+        if (sub === 'resume' || sub === 'show' || sub === 'history' || sub === 'wrapup') return allEntries;
         return activeEntries;
       };
 
-      const targetSubMatch = /^(use|run|archive|unarchive|cancel|pause|resume|show|wrapup|rename|reply|complete|ack|digest)\s+(.*)$/iu.exec(
+      const targetSubMatch = /^(use|run|archive|unarchive|cancel|pause|resume|show|history|wrapup|rename|reply|complete|ack|digest)\s+(.*)$/iu.exec(
         argPrefix,
       );
       if (targetSubMatch?.[1]) {
@@ -1477,6 +1620,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         const autoSubmit =
           sub === 'use' ||
           sub === 'show' ||
+          sub === 'history' ||
           sub === 'wrapup' ||
           sub === 'resume' ||
           sub === 'pause' ||
@@ -1519,6 +1663,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'rename ', label: 'rename', description: 'Rename active or specified work session' },
         { value: 'list', label: 'list', description: 'List work sessions (--archived / --all)', autoSubmitOnConfirm: true },
         { value: 'show', label: 'show', description: 'Show active or specified work session overview & history', autoSubmitOnConfirm: true },
+        { value: 'history', label: 'history', description: 'Open disposition history overlay for active or specified work session', autoSubmitOnConfirm: true },
         { value: 'wrapup', label: 'wrapup', description: 'Inspect or clear wrap-up knowledge & follow-up notes (<query> [clear])', autoSubmitOnConfirm: true },
         { value: 'policy ', label: 'policy', description: 'Adjust style/preset/gate/verify policy mid-flight' },
         { value: 'status ', label: 'status', description: 'Transition active work session through 7-state machine' },
@@ -1544,6 +1689,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         trimmedLower === 'pause' ||
         trimmedLower === 'resume' ||
         trimmedLower === 'show' ||
+        trimmedLower === 'history' ||
         trimmedLower === 'wrapup' ||
         trimmedLower === 'complete' ||
         trimmedLower === 'reply' ||
@@ -1554,6 +1700,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           autoSubmit:
             trimmedLower === 'use' ||
             trimmedLower === 'show' ||
+            trimmedLower === 'history' ||
             trimmedLower === 'wrapup' ||
             trimmedLower === 'resume' ||
             trimmedLower === 'pause' ||

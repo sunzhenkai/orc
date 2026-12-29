@@ -6,6 +6,11 @@ import {
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
+  buildSessionTaskTree,
+  flattenActionableSessionTasks,
+  summarizeSessionTasks,
+} from '../domain/session-task-tree.js';
+import {
   canTransitionWorkSession,
   formatWorkSessionPolicyCompact,
   normalizePostCompletionActions,
@@ -14,6 +19,7 @@ import {
   type PostCompletionActionKind,
   type SessionCheckpoint,
   type SessionHandoffDeliveryState,
+  type SessionHandoffDispositionInput,
   type SessionHandoffOutcome,
   type SessionHandoffSummarySource,
   type SessionHandoffView,
@@ -2354,8 +2360,13 @@ export class SessionHandoffService {
 
     const outputs: string[] = [];
     if (keyedTasks.length > 0) {
-      const doneCount = keyedTasks.filter((t) => t.status === 'done' || t.status === 'skipped').length;
-      for (const item of keyedTasks.slice(0, 10)) {
+      const taskTree = buildSessionTaskTree(tasks);
+      const taskSummary = summarizeSessionTasks(tasks);
+      const actionableKeyedTasks = flattenActionableSessionTasks(taskTree).filter((t) =>
+        Boolean(t.key),
+      );
+      const displayKeyedTasks = actionableKeyedTasks.length > 0 ? actionableKeyedTasks : keyedTasks;
+      for (const item of displayKeyedTasks.slice(0, 10)) {
         const desc = item.summary
           ? clipText(stripMarkdownNoise(item.summary), 240)
           : item.error
@@ -2369,22 +2380,35 @@ export class SessionHandoffService {
       if (artifactList.length > 0) {
         outputs.push(`涉及文件：${artifactList.slice(0, 10).join(', ')}`);
       }
-      const conclusion =
+      const rawReplySource =
+        extractSummarySection(input.replyText) ||
         input.directSummary?.trim() ||
+        input.replyText?.trim();
+      const conclusionSource =
+        rawReplySource ||
         session.verificationSummary?.trim() ||
-        `已完成 ${doneCount}/${keyedTasks.length} 个子任务（当前状态：${session.status}）。`;
+        `已完成 ${taskSummary.done}/${taskSummary.total} 个子任务${taskSummary.skipped > 0 ? `（跳过 ${taskSummary.skipped} 个）` : ''}（当前状态：${session.status}）。`;
       const extractedUsage =
         outcome === 'done'
-          ? extractUsageSectionFromText(input.replyText ?? input.directSummary).items
+          ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? conclusionSource)
+              .items
           : [];
-      const cleanConclusion = prepareStructuredMarkdownBody(conclusion, 1200);
+      const conclusionWithoutUsage =
+        outcome === 'done' && extractedUsage.length > 0
+          ? extractUsageSectionFromText(conclusionSource).textWithoutUsage.trim()
+          : '';
+      const conclusionForBody = conclusionWithoutUsage || conclusionSource;
+      const cleanConclusion = prepareStructuredMarkdownBody(
+        conclusionForBody,
+        rawReplySource ? HEURISTIC_MARKDOWN_MAX_CHARS : 1200,
+      );
       const nextStep = input.gitDelivery?.hasPendingDelivery
         ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
         : checkpoint?.nextAction && outcome !== 'done' && outcome !== 'awaiting_action'
           ? clipText(checkpoint.nextAction, 320)
           : undefined;
       return {
-        headline: clipText(stripMarkdownNoise(conclusion), 110),
+        headline: clipText(stripMarkdownNoise(conclusionForBody) || stripMarkdownNoise(conclusionSource), 110),
         summaryMarkdown: formatStructuredMarkdown({
           conclusion: cleanConclusion,
           ...(extractedUsage.length > 0 ? { usage: extractedUsage } : {}),
@@ -2515,10 +2539,16 @@ export class SessionHandoffService {
     if (input.error?.trim()) {
       sourceBlocks.push(`报错信息：${clipText(input.error.trim(), 500)}`);
     }
+    const rawReply = input.replyText?.trim() || input.directSummary?.trim();
+    if (rawReply) {
+      sourceBlocks.push(
+        `本轮最新回复原文节选（结论、处置方案与快捷项必须以本轮为准）：\n${rawReply.slice(0, 4500)}`,
+      );
+    }
     const keyedTasks = tasks.filter((t) => Boolean(t.key));
     if (keyedTasks.length > 0) {
       sourceBlocks.push(
-        '会话内任务结果：',
+        '会话内任务列表（仅作背景参考，勿复用已过时的历史处置选项）：',
         ...keyedTasks.slice(0, 8).map((s) => {
           const detail = s.summary
             ? clipText(s.summary, 240)
@@ -2528,10 +2558,6 @@ export class SessionHandoffService {
           return `- [${s.key}] (${s.status}) ${s.title}: ${detail}`;
         }),
       );
-    }
-    const rawReply = input.replyText?.trim() || input.directSummary?.trim();
-    if (rawReply) {
-      sourceBlocks.push(`原始输出节选：\n${rawReply.slice(0, 4500)}`);
     }
     if (outcome === 'done' && priorAssistantContext) {
       sourceBlocks.push(
@@ -2571,6 +2597,7 @@ export class SessionHandoffService {
         : []),
       '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，必须在 conclusion 或 nextStep 中写清仓库/分支与状态，并给出可执行 quickActions。',
       '5. 并发会话隔离约束：如检测到与本会话改动无关的未推送提交，提醒可能是其他并发会话合入的无关提交，建议核对后再决定是否推送，切勿擅自推走无关改动。',
+      '6. 多轮会话最新优先：当会话包含历史子任务时，headline、conclusion、dispositions、nextStep 与 quickActions 必须严格基于「本轮最新回复原文」生成，禁止照搬过往轮次的处置内容。',
     ].join('\n');
 
     let parsed: ReturnType<typeof parseLlmDistillationResponse> = null;
@@ -2841,6 +2868,25 @@ export class SessionHandoffService {
     return this.store.getLatestSessionHandoff(ws.id);
   }
 
+  listForSession(sessionRef: string, limit = 50): SessionHandoffView[] {
+    const ws = this.workSessions.getWorkSession(sessionRef);
+    return this.store.listSessionHandoffs({
+      workSessionId: ws.id,
+      limit,
+    });
+  }
+
+  listForWorkSessionId(workSessionId: string, limit = 50): SessionHandoffView[] {
+    return this.store.listSessionHandoffs({
+      workSessionId,
+      limit,
+    });
+  }
+
+  countForWorkSessionId(workSessionId: string): number {
+    return this.store.countSessionHandoffs(workSessionId);
+  }
+
   resolveHandoffsForAction(
     domainSlug?: string,
     refs?: readonly string[],
@@ -2888,10 +2934,16 @@ export class SessionHandoffService {
     ids: readonly string[],
     meta: { readonly sessionId: string; readonly messageId?: string },
     domainSlug?: string,
+    disposition?: SessionHandoffDispositionInput,
   ): number {
+    const effectiveDisposition: SessionHandoffDispositionInput = {
+      ...disposition,
+      kind: disposition?.kind ?? 'digest',
+    };
     const updated = this.store.updateSessionHandoffState(ids, 'digested', {
       digestedSessionId: meta.sessionId,
       ...(meta.messageId ? { digestedMessageId: meta.messageId } : {}),
+      disposition: effectiveDisposition,
     });
     if (updated > 0) {
       const domain = this.domains.resolve(domainSlug);
@@ -2916,8 +2968,18 @@ export class SessionHandoffService {
     return updated;
   }
 
-  markDismissed(ids: readonly string[], domainSlug?: string): number {
-    const updated = this.store.updateSessionHandoffState(ids, 'dismissed');
+  markDismissed(
+    ids: readonly string[],
+    domainSlug?: string,
+    disposition?: SessionHandoffDispositionInput,
+  ): number {
+    const effectiveDisposition: SessionHandoffDispositionInput = {
+      ...disposition,
+      kind: disposition?.kind ?? 'dismiss',
+    };
+    const updated = this.store.updateSessionHandoffState(ids, 'dismissed', {
+      disposition: effectiveDisposition,
+    });
     if (updated > 0) {
       const domain = this.domains.resolve(domainSlug);
       this.emit({ kind: 'updated', domainId: domain.id, ids });
@@ -2925,9 +2987,12 @@ export class SessionHandoffService {
     return updated;
   }
 
-  dismissForSession(workSessionId: string): number {
+  dismissForSession(
+    workSessionId: string,
+    disposition?: SessionHandoffDispositionInput,
+  ): number {
     const ws = this.store.getWorkSessionById(workSessionId);
-    const updated = this.store.dismissPendingHandoffsForWorkSession(workSessionId);
+    const updated = this.store.dismissPendingHandoffsForWorkSession(workSessionId, disposition);
     if (updated > 0 && ws) {
       this.emit({ kind: 'updated', domainId: ws.domainId, ids: [] });
     }
@@ -2973,7 +3038,11 @@ export class SessionHandoffService {
       contextSummary: effectiveSummary,
     });
 
-    this.dismissForSession(completed.id);
+    this.dismissForSession(completed.id, {
+      kind: 'complete',
+      label: '验收完成',
+      ...(effectiveSummary ? { detail: effectiveSummary } : {}),
+    });
     return completed;
   }
 
