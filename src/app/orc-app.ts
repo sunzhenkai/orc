@@ -218,6 +218,7 @@ export class OrcApp {
         instanceToken: this.instanceToken,
         staleLeaseTtlMs: this.staleLeaseTtlMs,
         worktrees: this.worktrees,
+        bridge: this.bridge,
       },
     );
     this.checkpoints = new CheckpointService(this.store, this.workSessions, this.sessionTasks);

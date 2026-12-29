@@ -179,7 +179,31 @@ export interface AgentExecutionPort {
   execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse>;
   closeSession(sessionId: string): Promise<void>;
   closeAll(): Promise<void>;
+  getPoolStats?(acpAgentId?: string): AcpPoolStats;
 }
+
+export interface AcpPoolStats {
+  readonly totalPoolEntries: number;
+  readonly totalLiveConnections: number;
+  readonly inFlightConnections: number;
+  readonly evictedByCapacity: number;
+  readonly evictedByIdleTtl: number;
+  readonly closedSessions: number;
+}
+
+export interface HarnixBridgeOptions {
+  /** Idle TTL for non-worker ACP sessions (main / work_session). Set <= 0 to disable. */
+  readonly defaultIdleTtlMs?: number;
+  /** Idle TTL for worker-lane ACP sessions. Set <= 0 to disable. */
+  readonly workerIdleTtlMs?: number;
+  /** Global max live ACP connections per acpAgentId across all poolKeys. */
+  readonly maxLiveConnectionsPerAgent?: number;
+  /** Optional harness factory for deterministic unit tests. */
+  readonly createAcpHarness?: (params: Parameters<typeof createHarness>[0]) => AcpHarness;
+}
+
+export const DEFAULT_ACP_IDLE_TTL_MS = 5 * 60 * 1000;
+export const DEFAULT_ACP_WORKER_IDLE_TTL_MS = 60 * 1000;
 
 export function buildPermissionHandler(options: PermissionPolicyOptions): PermissionHandler {
   return createPermissionPolicyHandler(options);
@@ -254,6 +278,15 @@ interface PooledAcpEntry {
   inFlightCount: number;
 }
 
+interface AcpSessionLifecycleMeta {
+  readonly sessionId: string;
+  readonly acpAgentId: string;
+  readonly poolKey: string;
+  readonly lane: 'default' | 'worker';
+  lastUsedAt: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
 const ACP_COMMANDS_CACHE_TTL_MS = 5 * 60 * 1000;
 
 interface CachedAcpCommandsEntry {
@@ -265,9 +298,141 @@ export class HarnixBridge implements AgentExecutionPort {
   private readonly acpPool = new Map<string, PooledAcpEntry>();
   private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
   private readonly activeAcpSessionIds = new Set<string>();
+  private readonly acpSessionMeta = new Map<string, AcpSessionLifecycleMeta>();
   private readonly acpCommandsCache = new Map<string, CachedAcpCommandsEntry>();
+  private readonly defaultIdleTtlMs: number;
+  private readonly workerIdleTtlMs: number;
+  private readonly maxLiveConnectionsPerAgent: number | undefined;
+  private readonly createAcpHarnessFn: (
+    params: Parameters<typeof createHarness>[0],
+  ) => AcpHarness;
+  private evictedByCapacity = 0;
+  private evictedByIdleTtl = 0;
+  private closedSessions = 0;
 
-  constructor(private readonly secrets: SecretStore) {}
+  constructor(
+    private readonly secrets: SecretStore,
+    options?: HarnixBridgeOptions,
+  ) {
+    this.defaultIdleTtlMs = options?.defaultIdleTtlMs ?? DEFAULT_ACP_IDLE_TTL_MS;
+    this.workerIdleTtlMs = options?.workerIdleTtlMs ?? DEFAULT_ACP_WORKER_IDLE_TTL_MS;
+    this.maxLiveConnectionsPerAgent = options?.maxLiveConnectionsPerAgent;
+    this.createAcpHarnessFn =
+      options?.createAcpHarness ?? ((params) => createHarness(params) as AcpHarness);
+  }
+
+  getPoolStats(acpAgentId?: string): AcpPoolStats {
+    let totalPoolEntries = 0;
+    let totalLiveConnections = 0;
+    let inFlightConnections = 0;
+    for (const entry of this.acpPool.values()) {
+      if (acpAgentId && entry.acpAgentId !== acpAgentId) continue;
+      totalPoolEntries += 1;
+      totalLiveConnections += entry.harness.listSessionIds().length;
+      inFlightConnections += entry.inFlightCount;
+    }
+    return {
+      totalPoolEntries,
+      totalLiveConnections,
+      inFlightConnections,
+      evictedByCapacity: this.evictedByCapacity,
+      evictedByIdleTtl: this.evictedByIdleTtl,
+      closedSessions: this.closedSessions,
+    };
+  }
+
+  private clearSessionIdleTimer(sessionId: string): void {
+    const meta = this.acpSessionMeta.get(sessionId);
+    if (meta?.idleTimer) {
+      clearTimeout(meta.idleTimer);
+      delete meta.idleTimer;
+    }
+  }
+
+  private scheduleSessionIdleEviction(
+    sessionId: string,
+    acpAgentId: string,
+    poolKey: string,
+    lane: 'default' | 'worker',
+  ): void {
+    this.clearSessionIdleTimer(sessionId);
+    const meta: AcpSessionLifecycleMeta = {
+      sessionId,
+      acpAgentId,
+      poolKey,
+      lane,
+      lastUsedAt: Date.now(),
+    };
+    const ttlMs = lane === 'worker' ? this.workerIdleTtlMs : this.defaultIdleTtlMs;
+    if (ttlMs > 0) {
+      const timer = setTimeout(() => {
+        if (this.activeAcpSessionIds.has(sessionId)) return;
+        const current = this.acpSessionMeta.get(sessionId);
+        if (!current || current.idleTimer !== timer) return;
+        this.acpSessionMeta.delete(sessionId);
+        const target = this.acpPool.get(current.poolKey);
+        if (target && target.harness.listSessionIds().includes(sessionId)) {
+          this.evictedByIdleTtl += 1;
+          void target.harness
+            .closeSession(sessionId)
+            .catch(() => {})
+            .finally(() => {
+              void this.pruneEmptyAcpPoolEntries().catch(() => {});
+            });
+        } else {
+          void this.pruneEmptyAcpPoolEntries().catch(() => {});
+        }
+      }, ttlMs);
+      timer.unref?.();
+      meta.idleTimer = timer;
+    }
+    this.acpSessionMeta.set(sessionId, meta);
+  }
+
+  private async ensureGlobalAcpCapacity(
+    acpAgentId: string,
+    incomingSessionId: string,
+    maxConcurrentSessions: number,
+  ): Promise<void> {
+    await this.pruneEmptyAcpPoolEntries();
+    const globalLimit = Math.max(
+      1,
+      this.maxLiveConnectionsPerAgent ?? Math.max(maxConcurrentSessions * 2, 6),
+    );
+    const liveEntries: Array<{ readonly poolEntry: PooledAcpEntry; readonly sessionId: string }> = [];
+    for (const poolEntry of this.acpPool.values()) {
+      if (poolEntry.acpAgentId !== acpAgentId) continue;
+      for (const sid of poolEntry.harness.listSessionIds()) {
+        if (sid === incomingSessionId) return;
+        liveEntries.push({ poolEntry, sessionId: sid });
+      }
+    }
+    if (liveEntries.length < globalLimit) return;
+
+    const evictable = liveEntries
+      .filter((item) => !this.activeAcpSessionIds.has(item.sessionId))
+      .sort((a, b) => {
+        const ma = this.acpSessionMeta.get(a.sessionId);
+        const mb = this.acpSessionMeta.get(b.sessionId);
+        const ta = ma?.lastUsedAt ?? 0;
+        const tb = mb?.lastUsedAt ?? 0;
+        if (ta !== tb) return ta - tb;
+        const la = ma?.lane === 'worker' ? 0 : 1;
+        const lb = mb?.lane === 'worker' ? 0 : 1;
+        return la - lb;
+      });
+
+    let remaining = liveEntries.length;
+    for (const cand of evictable) {
+      if (remaining < globalLimit) break;
+      this.clearSessionIdleTimer(cand.sessionId);
+      this.acpSessionMeta.delete(cand.sessionId);
+      await cand.poolEntry.harness.closeSession(cand.sessionId).catch(() => {});
+      this.evictedByCapacity += 1;
+      remaining -= 1;
+    }
+    await this.pruneEmptyAcpPoolEntries();
+  }
 
   private getAcpSemaphore(
     acpAgentId: string,
@@ -534,14 +699,14 @@ export class HarnixBridge implements AgentExecutionPort {
       return { poolEntry: cached, entry };
     }
 
-    const harness = createHarness({
+    const harness = this.createAcpHarnessFn({
       kind: 'acp',
       settings: effectiveSettings,
       acpAgentId,
       cwd,
       ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
       clientInfo: { name: 'orc', version: '0.1.0' },
-    }) as AcpHarness;
+    });
 
     const poolEntry: PooledAcpEntry = {
       poolKey,
@@ -559,7 +724,10 @@ export class HarnixBridge implements AgentExecutionPort {
     // Evict an idle (non-active) session connection on this harness before rejecting
     for (const existingSessionId of poolEntry.harness.listSessionIds()) {
       if (existingSessionId !== sessionId && !this.activeAcpSessionIds.has(existingSessionId)) {
+        this.clearSessionIdleTimer(existingSessionId);
+        this.acpSessionMeta.delete(existingSessionId);
         await poolEntry.harness.closeSession(existingSessionId).catch(() => {});
+        this.evictedByCapacity += 1;
         if (poolEntry.harness.hasSessionCapacity(sessionId)) return;
       }
     }
@@ -683,7 +851,14 @@ export class HarnixBridge implements AgentExecutionPort {
       normalized.acp.maxConcurrentSessions,
       request.concurrencyLane,
     );
+    const lane = request.concurrencyLane === 'worker' ? 'worker' : 'default';
     return sem.run(async () => {
+      this.clearSessionIdleTimer(request.sessionId);
+      await this.ensureGlobalAcpCapacity(
+        acpAgentId,
+        request.sessionId,
+        normalized.acp.maxConcurrentSessions,
+      );
       const { poolEntry, entry } = this.getOrCreateAcpHarness(
         normalized,
         acpAgentId,
@@ -748,6 +923,13 @@ export class HarnixBridge implements AgentExecutionPort {
 
       poolEntry.inFlightCount += 1;
       this.activeAcpSessionIds.add(request.sessionId);
+      this.acpSessionMeta.set(request.sessionId, {
+        sessionId: request.sessionId,
+        acpAgentId,
+        poolKey: poolEntry.poolKey,
+        lane,
+        lastUsedAt: Date.now(),
+      });
       let result: HarnessRunResult;
       try {
         try {
@@ -820,6 +1002,13 @@ export class HarnixBridge implements AgentExecutionPort {
       } finally {
         poolEntry.inFlightCount = Math.max(0, poolEntry.inFlightCount - 1);
         this.activeAcpSessionIds.delete(request.sessionId);
+        if (harness.listSessionIds().includes(request.sessionId)) {
+          this.scheduleSessionIdleEviction(request.sessionId, acpAgentId, poolEntry.poolKey, lane);
+        } else {
+          this.clearSessionIdleTimer(request.sessionId);
+          this.acpSessionMeta.delete(request.sessionId);
+          void this.pruneEmptyAcpPoolEntries().catch(() => {});
+        }
       }
 
       const remoteAcpSessionId = harness.getRemoteSessionId(request.sessionId);
@@ -838,15 +1027,29 @@ export class HarnixBridge implements AgentExecutionPort {
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.clearSessionIdleTimer(sessionId);
+    const hadMeta = this.acpSessionMeta.delete(sessionId);
+    let closedAny = false;
     await Promise.all(
       [...this.acpPool.values()].map(async ({ harness }) => {
+        if (harness.listSessionIds().includes(sessionId)) {
+          closedAny = true;
+        }
         await harness.closeSession(sessionId);
       }),
     );
+    if (closedAny || hadMeta) {
+      this.closedSessions += 1;
+    }
     await this.pruneEmptyAcpPoolEntries();
   }
 
   async closeAll(): Promise<void> {
+    for (const sid of [...this.acpSessionMeta.keys()]) {
+      this.clearSessionIdleTimer(sid);
+    }
+    this.acpSessionMeta.clear();
+    this.activeAcpSessionIds.clear();
     const entries = [...this.acpPool.values()];
     this.acpPool.clear();
     await Promise.all(entries.map(({ harness }) => harness.close()));
