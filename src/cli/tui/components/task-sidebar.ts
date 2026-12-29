@@ -34,7 +34,7 @@ export interface SidebarActiveRoleEntry {
   readonly label?: string;
   readonly detail?: string;
   readonly startedAt?: number;
-  readonly source?: 'delegation' | 'review' | 'task' | 'tool';
+  readonly source?: 'delegation' | 'review' | 'task' | 'tool' | 'session';
 }
 
 export interface SessionSidebarLiveMeta {
