@@ -1741,6 +1741,9 @@ function defaultFollowUpHint(
   if (outcome === 'done') {
     return '会话已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。';
   }
+  if (session.status === 'paused') {
+    return '会话已暂停：请先处理报错或阻塞原因（如模型配额、认证、网络或角色模型配置），处理完成后在主会话用 $do retry（或 $session resume）继续执行。';
+  }
   if (session.status === 'waiting' && ctx?.activePlanStatus === 'draft') {
     return '方案待审（审批前工作区已锁定）：可在主会话用 $do approve（或 Ctrl+N 按 p）一键批准并自动开始实施，也可切入会话 Ctrl+P 审阅/修订。';
   }
@@ -2236,6 +2239,43 @@ export class SessionHandoffService {
         }),
         artifacts: artifactList,
         followUpHint: checkpoint?.nextAction ? clipText(checkpoint.nextAction, 200) : followUpHint,
+        quickActions,
+        summarySource: 'heuristic',
+      };
+    }
+
+    if (session.status === 'paused') {
+      const pauseReason =
+        input.interruptedReason?.trim() ||
+        checkpoint?.blockers[0] ||
+        input.error?.trim() ||
+        stripMarkdownNoise(input.replyText ?? '') ||
+        '任务执行受阻已暂停，待处理问题后继续';
+      const pausedOutputs: string[] = [];
+      for (const item of keyedTasks.slice(0, 10)) {
+        if (item.status === 'failed') {
+          pausedOutputs.push(
+            `[${item.key}] ${item.title} (失败 · 已尝试 ${item.attempts} 次)：${clipText(item.error ?? '失败', 160)}`,
+          );
+        } else if (item.status === 'done') {
+          pausedOutputs.push(
+            `[${item.key}] ${item.title} (done)：${clipText(stripMarkdownNoise(item.summary ?? '已完成'), 120)}`,
+          );
+        }
+      }
+      if (artifactList.length > 0) {
+        pausedOutputs.push(`涉及文件：${artifactList.slice(0, 10).join(', ')}`);
+      }
+      const nextStep = checkpoint?.nextAction ? clipText(checkpoint.nextAction, 240) : followUpHint;
+      return {
+        headline: clipText(`任务已暂停：${pauseReason}`, 110),
+        summaryMarkdown: formatStructuredMarkdown({
+          conclusion: `${session.code}（${session.title}）已暂停：${clipText(pauseReason, 320)}`,
+          ...(pausedOutputs.length > 0 ? { outputs: pausedOutputs } : {}),
+          nextStep,
+        }),
+        artifacts: artifactList,
+        followUpHint: nextStep,
         quickActions,
         summarySource: 'heuristic',
       };

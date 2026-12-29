@@ -22,6 +22,7 @@ import {
   isWorkflowStepStatus,
   isWorkSessionPreset,
   listIncompleteRequiredWorkflowSteps,
+  normalizeRoleId,
   parseSessionStyleStrict,
   parseTaskComplexityStrict,
   parseWorkSessionPhaseGateStrict,
@@ -188,6 +189,7 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
           '- **Direct Delivery for Simple Q&A / Lightweight Read-Only Inspection**: For pure questions, concept explanations, config queries, or lightweight read-only inspection, complete directly in the WorkSession main process with read-only tools and deliver via `session_complete` — do NOT create Tasks or dispatch `task_run`.',
         ]
       : []),
+    '- **Strict Role Model & 2-Retry Auto-Pause Discipline**: Execute every role strictly with its user-configured model. NEVER probe or override tasks with unconfigured providers/models, NEVER mutate global orc role/provider/model settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model. Each failed task has at most **2 retries** (3 total attempts); if still failing, `orc` automatically pauses the WorkSession — stop immediately, report the exact failure reason (task, role, configured model, error) to the user, and wait for `$resume` after they resolve it.',
     '- **Wave-by-Wave Dynamic Adaptation**: After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (`task_insert`, `task_split`, `task_upsert`, `task_skip`, `task_replan`, `task_retry`, `task_adopt_proposal`, `task_message`) before dispatching the next wave.',
     '- For **medium / complex** sessions, also advance preset workflow steps (`session_advance_step`). For delivery wrap-up actions after user confirmation (commit/merge/build/push), dispatch a scoped `@fixer` delivery task rather than executing mutating commands directly.',
     '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
@@ -1670,7 +1672,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               agentSpec: {
                 type: 'string',
                 description:
-                  'Optional agent, preset, or role spec (e.g. "@reviewer", "@oracle", "acp:codex"); defaults to configured @reviewer role when omitted',
+                  'Optional specialist role ref (e.g. "@reviewer", "@oracle"); defaults to configured @reviewer role when omitted. Arbitrary provider/model binding specs are disallowed.',
               },
               save: { type: 'boolean' },
             },
@@ -1697,6 +1699,25 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   : typeof args['focus'] === 'string' && args['focus'].trim()
                     ? args['focus'].trim()
                     : undefined;
+              let validatedAgentSpec: string | undefined;
+              if (typeof args['agentSpec'] === 'string' && args['agentSpec'].trim()) {
+                const rawAgentSpec = args['agentSpec'].trim();
+                const normalizedRole =
+                  rawAgentSpec.startsWith('@') || rawAgentSpec.toLowerCase().startsWith('role:')
+                    ? normalizeRoleId(
+                        rawAgentSpec.toLowerCase().startsWith('role:')
+                          ? rawAgentSpec.slice(5)
+                          : rawAgentSpec,
+                      )
+                    : undefined;
+                if (!normalizedRole) {
+                  return {
+                    content: `Direct provider/model override ('${rawAgentSpec}') is prohibited in orch_run_review to prevent unauthorized billing. Omit agentSpec to use @reviewer, or pass a configured role reference (e.g. "@reviewer", "@oracle").`,
+                    isError: true,
+                  };
+                }
+                validatedAgentSpec = `@${normalizedRole}`;
+              }
               const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
               const res = await app.review.runReview({
                 domainSlug: ctx.domainSlug,
@@ -1716,9 +1737,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 ...(args['engine'] === 'builtin' || args['engine'] === 'acp'
                   ? { engine: args['engine'] }
                   : {}),
-                ...(typeof args['agentSpec'] === 'string' && args['agentSpec'].trim()
-                  ? { agentSpec: args['agentSpec'].trim() }
-                  : {}),
+                ...(validatedAgentSpec ? { agentSpec: validatedAgentSpec } : {}),
                 ...(typeof args['save'] === 'boolean' ? { save: args['save'] } : {}),
                 signal: execCtx.signal,
                 onStateChanged: notifyDelegation,

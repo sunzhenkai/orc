@@ -2611,6 +2611,7 @@ export class SqliteStore {
     readonly binding?: AgentBinding;
     readonly status?: SessionTaskStatus;
     readonly note?: string;
+    readonly attempts?: number;
     readonly createWorkerSession?: {
       readonly domainId: string;
       readonly workSessionId?: string;
@@ -2651,6 +2652,11 @@ export class SqliteStore {
       workerSessionId = worker.id;
     }
 
+    const initialAttempts =
+      typeof input.attempts === 'number' && Number.isFinite(input.attempts) && input.attempts > 0
+        ? Math.floor(input.attempts)
+        : 0;
+
     this.db
       .prepare(`
         INSERT INTO session_tasks (
@@ -2659,7 +2665,7 @@ export class SqliteStore {
           title, objective, acceptance,
           depends_on_json, role_id, binding_json, status, worker_session_id, note,
           artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
       `)
       .run(
         id,
@@ -2682,6 +2688,7 @@ export class SqliteStore {
         input.status ?? 'pending',
         workerSessionId,
         input.note ?? null,
+        initialAttempts,
         now,
         now,
       );

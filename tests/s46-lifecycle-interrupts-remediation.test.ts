@@ -317,7 +317,7 @@ describe('Slice 46 (#295-s2): WorkSession lifecycle interrupts, follow-up preser
       expect(directRes.session.status).toBe('failed');
       expect(directRes.session.verificationSummary).toBeUndefined();
 
-      // DAG task returning empty reply -> failed, parent -> failed (downstream S2 stays pending)
+      // DAG task returning empty reply -> retries 2 times (3 attempts), then auto-pauses (never done; S2 stays pending)
       const dagSession = app.workSessions.createWorkSession({
         title: 'Empty task reply',
         goal: 'Run DAG',
@@ -329,11 +329,13 @@ describe('Slice 46 (#295-s2): WorkSession lifecycle interrupts, follow-up preser
         { key: 'S2', title: 'Downstream step', objective: 'Depends on S1', dependsOn: ['S1'] },
       ]);
       const dagRes = await app.sessionTasks.runSessionTasks(dagSession.id);
-      expect(dagRes.session.status).toBe('failed');
+      expect(dagRes.session.status).toBe('paused');
+      expect(dagRes.pausedByRetryExhaustion).toBe(true);
       expect(dagRes.failedKeys).toEqual(['S1']);
       expect(app.store.getSessionTaskByKey('work_session', dagSession.id, 'S1')!.status).toBe(
         'failed',
       );
+      expect(app.store.getSessionTaskByKey('work_session', dagSession.id, 'S1')!.attempts).toBe(3);
       expect(app.store.getSessionTaskByKey('work_session', dagSession.id, 'S2')!.status).toBe(
         'pending',
       );
@@ -425,7 +427,9 @@ describe('Slice 46 (#295-s2): WorkSession lifecycle interrupts, follow-up preser
       app.sessionTasks.replaceExecutableTasks(retrySession.id, [
         { key: 'S1', title: 'Flaky step', objective: 'Run once fails then passes' },
       ]);
-      const firstRun = await app.sessionTasks.runSessionTasks(retrySession.id);
+      const firstRun = await app.sessionTasks.runSessionTasks(retrySession.id, {
+        maxTaskRetries: 0,
+      });
       expect(firstRun.session.status).toBe('failed');
 
       const retried = await app.sessionTasks.retryTask(retrySession.id, 'S1');

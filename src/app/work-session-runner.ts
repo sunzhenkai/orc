@@ -1016,6 +1016,14 @@ export class WorkSessionRunner {
           }
         }
 
+        if (
+          currentSession.status === 'paused' ||
+          currentSession.status === 'failed' ||
+          currentSession.status === 'blocked'
+        ) {
+          this.sessionTasks.resetTasksForUserResume(currentSession.id, { resetFailed: true });
+        }
+
         if (currentSession.status !== 'active' && canTransitionWorkSession(currentSession.status, 'active')) {
           currentSession = this.workSessions.transitionWorkSession(currentSession.id, 'active', {
             reason: 'Work session turn started',
@@ -1322,11 +1330,15 @@ export class WorkSessionRunner {
         lastRunId,
         run.view.stream.tools,
       );
+      const pauseReasonForHandoff =
+        finalSession.status === 'paused'
+          ? this.sessionTasks.getLatestPauseReason(finalSession.id)
+          : undefined;
       handoff = await this.handoffs
         .recordFromBackgroundFinish({
           workSessionId: finalSession.id,
           turnOutcome:
-            finalSession.status === 'blocked'
+            finalSession.status === 'blocked' || finalSession.status === 'paused'
               ? 'completed'
               : lastOutcome === 'failed'
                 ? 'failed'
@@ -1343,7 +1355,9 @@ export class WorkSessionRunner {
           ...(lastError ? { error: lastError } : {}),
           ...(finalSession.status === 'blocked' && lastError
             ? { interruptedReason: lastError }
-            : {}),
+            : finalSession.status === 'paused' && pauseReasonForHandoff
+              ? { interruptedReason: pauseReasonForHandoff }
+              : {}),
           ...(lastDenied && lastDenied.length > 0 ? { deniedPermissions: lastDenied } : {}),
           durationMs,
           onDistillingStart: () => {
@@ -1440,6 +1454,8 @@ export class WorkSessionRunner {
       let outcome: 'completed' | 'cancelled' | 'failed' = 'completed';
       let error: string | undefined;
       let directReply: string | undefined;
+      let pausedByRetryExhaustion = false;
+      let pauseReason: string | undefined;
       try {
         const onAskBase =
           options.onAskPermission?.(session) ?? this.defaultAskPermissionProvider?.(session);
@@ -1505,7 +1521,11 @@ export class WorkSessionRunner {
         if (res.directWarnings && res.directWarnings.length > 0) {
           appendUniqueWarnings(run.view.stream.warnings, res.directWarnings);
         }
-        if (res.directError || res.failedKeys.length > 0) {
+        if (res.pausedByRetryExhaustion) {
+          pausedByRetryExhaustion = true;
+          pauseReason = res.pauseReason;
+          error = res.pauseReason ?? `Paused after retrying failed task(s): ${res.failedKeys.join(', ')}`;
+        } else if (res.directError || res.failedKeys.length > 0) {
           outcome = 'failed';
           error = res.directError ?? `Failed task(s): ${res.failedKeys.join(', ')}`;
         }
@@ -1521,13 +1541,13 @@ export class WorkSessionRunner {
       const durationMs = Date.now() - run.view.startedAt;
       const queuedAfterTasks = run.followUpQueue.splice(0);
       const droppedFollowUps =
-        outcome === 'completed'
+        outcome === 'completed' && !pausedByRetryExhaustion
           ? []
           : queuedAfterTasks.map((q) => q.displayInput ?? q.input);
       run.view.stream.durationMs = durationMs;
       run.view.stream.status =
         outcome === 'completed' ? 'done' : outcome === 'cancelled' ? 'cancelled' : 'error';
-      if (outcome === 'failed') {
+      if (outcome === 'failed' || pausedByRetryExhaustion) {
         this.issueLog?.recordRuntimeError({
           source: 'session_task',
           message: error || 'Work session task execution failed',
@@ -1535,7 +1555,7 @@ export class WorkSessionRunner {
           workSessionCode: session.code,
           sessionId: session.transcriptSessionId,
           ...(run.view.stream.agentLabel ? { agentRef: run.view.stream.agentLabel } : {}),
-          metadata: { durationMs },
+          metadata: { durationMs, ...(pausedByRetryExhaustion ? { pausedByRetryExhaustion: true } : {}) },
         });
       }
 
@@ -1567,13 +1587,19 @@ export class WorkSessionRunner {
         handoff = await this.handoffs
           .recordFromBackgroundFinish({
             workSessionId: fresh.id,
-            turnOutcome: outcome === 'failed' ? 'failed' : 'completed',
+            turnOutcome:
+              pausedByRetryExhaustion || fresh.status === 'paused'
+                ? 'completed'
+                : outcome === 'failed'
+                  ? 'failed'
+                  : 'completed',
             ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
             ...(directReply ? { replyText: directReply, directSummary: directReply } : {}),
             ...(deliveryInfo.touchedPaths.length > 0
               ? { directArtifacts: deliveryInfo.touchedPaths }
               : {}),
             ...(deliveryInfo.gitDelivery ? { gitDelivery: deliveryInfo.gitDelivery } : {}),
+            ...(pauseReason ? { interruptedReason: pauseReason } : {}),
             ...(error ? { error } : {}),
             durationMs,
           })
@@ -1599,6 +1625,7 @@ export class WorkSessionRunner {
 
       if (
         outcome === 'completed' &&
+        !pausedByRetryExhaustion &&
         queuedAfterTasks.length > 0 &&
         this.store.getWorkSessionById(session.id)
       ) {
@@ -1782,17 +1809,10 @@ export class WorkSessionRunner {
       };
     }
 
-    const allTasks = this.store.listSessionTasks('work_session', ws.id);
-    const shouldResetFailed = options.resetFailed ?? ws.status === 'failed';
-    for (const task of allTasks) {
-      if (
-        task.status === 'in_progress' ||
-        task.status === 'waiting_approval' ||
-        (shouldResetFailed && (task.status === 'failed' || task.status === 'blocked'))
-      ) {
-        this.store.updateSessionTask(task.id, { status: 'pending', error: null });
-      }
-    }
+    const shouldResetFailed =
+      options.resetFailed ??
+      (ws.status === 'failed' || ws.status === 'paused' || ws.status === 'blocked');
+    this.sessionTasks.resetTasksForUserResume(ws.id, { resetFailed: shouldResetFailed });
 
     const refreshedTasks = this.store.listSessionTasks('work_session', ws.id);
     const executableRemaining = refreshedTasks.filter(

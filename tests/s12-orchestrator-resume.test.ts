@@ -196,15 +196,21 @@ describe('Slice 3: 3-layer plugin modes, full WorkSession lifecycle & cross-rest
       );
       expect(splitRes.isError).toBe(false);
 
-      // Assign distinct heterogeneous workers to T1 & T2
-      const assignedT1 = await byName.get('task_assign_worker')!.execute(
+      // Assign distinct specialist roles to T1 & T2 (configured on app1.roles); raw provider specs are rejected
+      const blockedOverride = await byName.get('task_assign_worker')!.execute(
         { sessionRef: createdSessionCode, taskRef: 'T1', spec: 'native:openai@gpt-4o' },
+        ctx,
+      );
+      expect(blockedOverride.isError).toBe(true);
+
+      const assignedT1 = await byName.get('task_assign_worker')!.execute(
+        { sessionRef: createdSessionCode, taskRef: 'T1', spec: '@fixer' },
         ctx,
       );
       expect(assignedT1.isError).toBe(false);
 
       const assignedT2 = await byName.get('task_assign_worker')!.execute(
-        { sessionRef: createdSessionCode, taskRef: 'T2', spec: 'pi:openai@gpt-4o-mini' },
+        { sessionRef: createdSessionCode, taskRef: 'T2', spec: '@designer' },
         ctx,
       );
       expect(assignedT2.isError).toBe(false);
@@ -258,6 +264,16 @@ describe('Slice 3: 3-layer plugin modes, full WorkSession lifecycle & cross-rest
         apiKey: 'unit-key',
       });
       app1.agents.setDefaultHarnessKind('native');
+      app1.roles.setRoleBinding('fixer', {
+        harnessKind: 'native',
+        providerId: 'openai',
+        model: 'gpt-4o',
+      });
+      app1.roles.setRoleBinding('designer', {
+        harnessKind: 'pi',
+        providerId: 'openai',
+        model: 'gpt-4o-mini',
+      });
       const domain = app1.domains.resolve('personal');
       const mainSession = app1.chat.getOrCreateMainSession(domain, dir);
 

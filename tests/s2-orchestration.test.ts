@@ -255,7 +255,7 @@ describe('S2: work session planning, heterogeneous multi-task DAG, handoff, retr
     const bridge = new FakeBridge(async (req) => {
       if (req.input.includes('· T1 —')) {
         t1Attempts += 1;
-        if (t1Attempts === 1) throw new Error('Simulated timeout on weak model');
+        if (req.binding.model === 'gpt-4o-mini') throw new Error('Simulated timeout on weak model');
         return { text: '## Summary\nFixed T1 on stronger model.\n\n## Artifacts\n- fix.ts' };
       }
       if (req.input.includes('Please add edge-case guard')) {
@@ -285,13 +285,15 @@ describe('S2: work session planning, heterogeneous multi-task DAG, handoff, retr
       binding: { harnessKind: 'acp', acpAgentId: 'opencode', model: 'claude-sonnet-4' },
     });
 
-    // First run fails at T1 and does NOT execute T2
+    // First run retries T1 up to 2 times on gpt-4o-mini (3 attempts total), then pauses and does NOT execute T2
     const firstRun = await app.sessionTasks.runSessionTasks(ws.code);
-    expect(firstRun.session.status).toBe('failed');
+    expect(firstRun.session.status).toBe('paused');
+    expect(firstRun.pausedByRetryExhaustion).toBe(true);
     expect(firstRun.failedKeys).toEqual(['T1']);
+    expect(t1Attempts).toBe(3);
     expect(firstRun.tasks.find((t) => t.key === 'T2')?.status).toBe('pending');
 
-    // Retry T1 switching to pi:anthropic@claude-sonnet-4
+    // User switches T1 to pi:anthropic@claude-sonnet-4 and manually retries
     app.sessionTasks.assignTaskWorker(ws.code, 'T1', {
       harnessKind: 'pi',
       providerId: 'anthropic',
@@ -299,10 +301,10 @@ describe('S2: work session planning, heterogeneous multi-task DAG, handoff, retr
     });
     const retried = await app.sessionTasks.retryTask(ws.code, 'T1');
     expect(retried.task.status).toBe('done');
-    expect(retried.task.attempts).toBe(2);
-    expect(bridge.calls[1]?.binding.harnessKind).toBe('pi');
-    expect(bridge.calls[1]?.binding.providerId).toBe('anthropic');
-    expect(bridge.calls[1]?.binding.model).toBe('claude-sonnet-4');
+    expect(retried.task.attempts).toBe(1);
+    expect(bridge.calls[3]?.binding.harnessKind).toBe('pi');
+    expect(bridge.calls[3]?.binding.providerId).toBe('anthropic');
+    expect(bridge.calls[3]?.binding.model).toBe('claude-sonnet-4');
 
     // Interactive $attach conversation on T1 retains history
     const attachReply = await app.sessionTasks.chatWithTaskWorker(

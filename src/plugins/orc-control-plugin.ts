@@ -459,6 +459,32 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 isError: true,
               };
             }
+            if (ctx.mode === 'work_session') {
+              const prefsCheck = asPlainObject(args['preferences']);
+              const domainCheck = asPlainObject(args['domain']);
+              const blockedKeys: string[] = [];
+              if (args['defaultHarness'] !== undefined) blockedKeys.push('defaultHarness');
+              if (args['activeProviderId'] !== undefined) blockedKeys.push('activeProviderId');
+              if (args['providerEnabled'] !== undefined) blockedKeys.push('providerEnabled');
+              if (args['acpDefaultAgentId'] !== undefined) blockedKeys.push('acpDefaultAgentId');
+              if (args['preset'] !== undefined) blockedKeys.push('preset');
+              if (args['role'] !== undefined) blockedKeys.push('role');
+              if (domainCheck?.['defaultBindingSpec'] !== undefined) {
+                blockedKeys.push('domain.defaultBindingSpec');
+              }
+              if (prefsCheck?.['mainBindingSpec'] !== undefined) {
+                blockedKeys.push('preferences.mainBindingSpec');
+              }
+              if (prefsCheck?.['llmHarnessKind'] !== undefined) {
+                blockedKeys.push('preferences.llmHarnessKind');
+              }
+              if (blockedKeys.length > 0) {
+                return {
+                  content: `WorkSession agents cannot modify global model/provider/role bindings (${blockedKeys.join(', ')}) to prevent unauthorized provider billing. Keep each role's configured model and pause/report to the user if a model or quota issue occurs.`,
+                  isError: true,
+                };
+              }
+            }
             try {
               const applied: string[] = [];
 
@@ -1463,6 +1489,21 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
           const isReadOnly =
             ctx.processControl.isReadOnlyCommand?.(normalized) ??
             isReadOnlyOrcSlashCommand(normalized);
+          if (ctx.mode === 'work_session' && !isReadOnly) {
+            const isModelConfigMutation =
+              head === 'role' ||
+              head === 'agent' ||
+              head === 'model' ||
+              head === 'provider' ||
+              head === 'preset' ||
+              (head === 'main' && /^agent(?:\s|$)/iu.test(rest));
+            if (isModelConfigMutation) {
+              return {
+                content: `Command '${normalized}' is blocked inside a WorkSession to prevent unauthorized model/provider/role switching. Configure roles/models from Main ($orc) or CLI/TUI instead.`,
+                isError: true,
+              };
+            }
+          }
           if (ctx.permissionMode === 'readonly' && !isReadOnly) {
             return {
               content: `Blocked mutating command '${normalized}' in readonly permission mode.`,

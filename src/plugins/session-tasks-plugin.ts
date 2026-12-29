@@ -3,7 +3,6 @@ import {
   normalizeSessionTaskOrigin,
   normalizeSessionTaskStatus,
   normalizeSpecialistRoleId,
-  parseBindingSpec,
   parseRoleAssignReference,
   resolveEffectiveComplexity,
   type SessionTaskScopeType,
@@ -12,6 +11,9 @@ import {
 } from '../domain/types.js';
 import {
   formatSessionTaskTreeLines,
+  MAX_TASK_ATTEMPTS,
+  MAX_TASK_RETRIES,
+  TaskRetryExhaustedError,
   type ExecutableSessionTaskInput,
   type SessionTaskService,
   type SplitDynamicSubTaskInput,
@@ -155,8 +157,9 @@ export function createSessionTasksPlugin(
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
         '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: For any work involving modifying workspace files, running build/test/write commands, multi-step implementation, or cross-module deep research, strictly decompose into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` codebase scout/read-only, `oracle` architecture/root-cause/read-only, `reviewer` independent review/verification/read-only, `designer` UI/UX implementation, `fixer` feature/bug/test/delivery implementation) via `task_set_tree` or `task_upsert`, and dispatch wave by wave via `task_run({ mode: "next_wave" })`.',
-        '- **Wave-by-wave execution**: Call `task_run` (defaults to `mode: "next_wave"`) to dispatch ready role workers and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `failedKeys`, `blockedKeys`, `pendingProposals`, `remainingTasks`).',
-        '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
+        '- **Strict Role Model Binding (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured model. NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
+        '- **Wave-by-wave execution & 2-Retry Pause Policy**: Call `task_run` (defaults to `mode: "next_wave"`) to dispatch ready role workers and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
+        '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`, within the 2-retry limit) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
       ].join('\n');
     },
 
@@ -308,6 +311,48 @@ export function createSessionTasksPlugin(
           execute(args) {
             try {
               const scope = resolveScope(ctx, workSessions, args);
+              const nextStatus =
+                typeof args['status'] === 'string'
+                  ? normalizeSessionTaskStatus(args['status'])
+                  : undefined;
+              if (scope.scopeType === 'work_session' && nextStatus === 'pending') {
+                const ws = workSessions.getWorkSession(scope.scopeId);
+                const lookupRef =
+                  (typeof args['id'] === 'string' && args['id'].trim()) ||
+                  (typeof args['key'] === 'string' && args['key'].trim()) ||
+                  undefined;
+                if (lookupRef) {
+                  const existing = sessionTasks
+                    .listTasks(scope.scopeId)
+                    .find(
+                      (t) =>
+                        t.id === lookupRef ||
+                        t.key?.toLowerCase() === lookupRef.toLowerCase(),
+                    );
+                  if (
+                    existing &&
+                    (existing.attempts >= MAX_TASK_ATTEMPTS ||
+                      (existing.status === 'failed' && ws.status === 'paused'))
+                  ) {
+                    return {
+                      content: JSON.stringify(
+                        {
+                          ok: false,
+                          retryBudgetExhausted: true,
+                          sessionPaused: ws.status === 'paused',
+                          taskKey: existing.key ?? existing.id,
+                          attempts: existing.attempts,
+                          maxAttempts: MAX_TASK_ATTEMPTS,
+                          error: `Task '${existing.key ?? existing.id}' already exhausted its ${MAX_TASK_RETRIES} retries (attempts=${existing.attempts}/${MAX_TASK_ATTEMPTS}). Do not reset it to pending; report the failure reason to the user and wait for $resume.`,
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: true,
+                    };
+                  }
+                }
+              }
               const roleId =
                 args['roleId'] === null
                   ? null
@@ -342,9 +387,7 @@ export function createSessionTasksPlugin(
                     }
                   : {}),
                 ...(roleId !== undefined ? { roleId } : {}),
-                ...(typeof args['status'] === 'string'
-                  ? { status: normalizeSessionTaskStatus(args['status']) }
-                  : {}),
+                ...(nextStatus !== undefined ? { status: nextStatus } : {}),
                 ...(args['note'] === null || typeof args['note'] === 'string'
                   ? { note: args['note'] as string | null }
                   : {}),
@@ -374,6 +417,26 @@ export function createSessionTasksPlugin(
               const scope = resolveScope(ctx, workSessions, args);
               const taskRef = String(args['taskRef'] ?? '').trim();
               if (!taskRef) return { content: 'Missing taskRef.', isError: true };
+              if (scope.scopeType === 'work_session') {
+                const ws = workSessions.getWorkSession(scope.scopeId);
+                const existing = sessionTasks
+                  .listTasks(scope.scopeId)
+                  .find(
+                    (t) =>
+                      t.id === taskRef ||
+                      t.key?.toLowerCase() === taskRef.toLowerCase(),
+                  );
+                if (
+                  existing &&
+                  existing.status === 'failed' &&
+                  (existing.attempts >= MAX_TASK_ATTEMPTS || ws.status === 'paused')
+                ) {
+                  return {
+                    content: `Cannot remove failed task '${existing.key ?? existing.id}' after retry budget exhaustion (${existing.attempts}/${MAX_TASK_ATTEMPTS} attempts). Leave the paused task intact so the user can inspect the failure and resume with $resume.`,
+                    isError: true,
+                  };
+                }
+              }
               const removed = sessionTasks.removeTask(scope.scopeType, scope.scopeId, taskRef);
               if (removed) notify(scope.scopeType, scope.scopeId);
               return { content: JSON.stringify({ removed, taskRef }), isError: false };
@@ -387,7 +450,7 @@ export function createSessionTasksPlugin(
           tier: 'orchestrator_plan',
           name: 'task_assign_worker',
           description:
-            'Assign a specialist role (@explorer/@oracle/@reviewer/@designer/@fixer) or model/agent spec to a WorkSession task so it can execute as an isolated worker.',
+            'Assign a specialist role (@explorer/@oracle/@reviewer/@designer/@fixer) to a WorkSession task so it executes strictly with that role’s user-configured model. Arbitrary provider/model binding specs are disallowed.',
           parameters: {
             type: 'object',
             properties: {
@@ -396,7 +459,7 @@ export function createSessionTasksPlugin(
               spec: {
                 type: 'string',
                 description:
-                  'Role reference (e.g. "@fixer") or binding spec (e.g. "acp:codex", "native:openai:gpt-5", "default")',
+                  'Specialist role reference ("@explorer", "@oracle", "@reviewer", "@designer", "@fixer", or "role:<id>") or "default" to clear explicit override. Raw provider/model specs (e.g. "native:...", "pi:...", "acp:...") are prohibited.',
               },
             },
             required: ['taskRef', 'spec'],
@@ -416,16 +479,22 @@ export function createSessionTasksPlugin(
                 return { content: 'taskRef and spec are required.', isError: true };
               }
               const roleRef = parseRoleAssignReference(spec);
-              const updated =
-                roleRef !== undefined
-                  ? sessionTasks.assignTaskRole(scope.scopeId, taskRef, roleRef)
-                  : spec.toLowerCase() === 'default' || spec.toLowerCase() === 'none'
-                    ? sessionTasks.assignTaskWorker(scope.scopeId, taskRef, null, { roleId: null })
-                    : sessionTasks.assignTaskWorker(
-                        scope.scopeId,
-                        taskRef,
-                        parseBindingSpec(spec),
-                      );
+              const lowerSpec = spec.toLowerCase();
+              let updated;
+              if (roleRef !== undefined) {
+                updated = sessionTasks.assignTaskRole(scope.scopeId, taskRef, roleRef, {
+                  clearBinding: true,
+                });
+              } else if (lowerSpec === 'default' || lowerSpec === 'none') {
+                updated = sessionTasks.assignTaskWorker(scope.scopeId, taskRef, null, {
+                  roleId: null,
+                });
+              } else {
+                return {
+                  content: `Direct provider/model override ('${spec}') is prohibited for agent orchestration to prevent unauthorized billing. Assign a specialist role (@explorer, @oracle, @reviewer, @designer, @fixer) or 'default' so execution strictly follows the user-configured role model.`,
+                  isError: true,
+                };
+              }
               notify(scope.scopeType, scope.scopeId);
               return { content: JSON.stringify(updated, null, 2), isError: false };
             } catch (err) {
@@ -978,6 +1047,27 @@ export function createSessionTasksPlugin(
                 if (scope.scopeType !== 'work_session') {
                   return { content: 'task_run requires a WorkSession scope.', isError: true };
                 }
+                const currentWs = workSessions.getWorkSession(scope.scopeId);
+                if (currentWs.status === 'paused') {
+                  const pauseReason =
+                    sessionTasks.getLatestPauseReason(scope.scopeId) ||
+                    `会话 ${currentWs.code} 已暂停，等待用户处理问题并执行 $resume 后继续。`;
+                  return {
+                    content: JSON.stringify(
+                      {
+                        ok: false,
+                        sessionPaused: true,
+                        pauseReason,
+                        error: `WorkSession ${currentWs.code} is paused and cannot execute further tasks until the user resumes ($resume).`,
+                        guidance:
+                          'Stop dispatching tasks immediately. Report the pause reason clearly to the user and let them resolve the issue before resuming.',
+                      },
+                      null,
+                      2,
+                    ),
+                    isError: true,
+                  };
+                }
                 const taskRef =
                   typeof args['taskRef'] === 'string' && args['taskRef'].trim()
                     ? args['taskRef'].trim()
@@ -994,6 +1084,7 @@ export function createSessionTasksPlugin(
                 if (rawMode === 'all') {
                   const res = await sessionTasks.runSessionTasks(scope.scopeId, {
                     concurrency,
+                    maxTaskRetries: MAX_TASK_RETRIES,
                     permissionMode: ctx.permissionMode,
                     enterWaiting: true,
                     ...(ctx.leaseToken ? { leaseToken: ctx.leaseToken } : {}),
@@ -1008,6 +1099,8 @@ export function createSessionTasksPlugin(
                       key: t.key,
                       title: t.title,
                       status: t.status,
+                      attempts: t.attempts,
+                      maxAttempts: MAX_TASK_ATTEMPTS,
                       ...(t.roleId ? { roleId: t.roleId } : {}),
                       ...(t.summary ? { summary: t.summary } : {}),
                       artifacts: t.artifacts,
@@ -1027,6 +1120,9 @@ export function createSessionTasksPlugin(
                       {
                         sessionStatus: res.session.status,
                         failedKeys: res.failedKeys,
+                        ...(res.pausedByRetryExhaustion
+                          ? { sessionPaused: true, pauseReason: res.pauseReason }
+                          : {}),
                         taskCount: res.tasks.length,
                         ...(executed.length > 0 ? { executed } : {}),
                         ...(pendingProposals.length > 0 ? { pendingProposals } : {}),
@@ -1099,7 +1195,7 @@ export function createSessionTasksPlugin(
             tier: 'side_effect',
             name: 'task_retry',
             description:
-              'Reset and re-run a failed or pending task worker in this WorkSession, optionally revising its roleId/spec, objective, acceptance, or orchestrator guidance note based on the failure.',
+              'Retry a failed or pending task worker using its role’s user-configured model (at most 2 retries / 3 total attempts; exhausting retries automatically pauses the WorkSession). Arbitrary provider/model overrides are disallowed.',
             parameters: {
               type: 'object',
               properties: {
@@ -1108,11 +1204,11 @@ export function createSessionTasksPlugin(
                 roleId: {
                   type: 'string',
                   enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer'],
-                  description: 'Optional new specialist role for the retry',
+                  description: 'Optional specialist role for the retry (only change role if the task domain genuinely matches that role)',
                 },
                 spec: {
                   type: 'string',
-                  description: 'Optional worker binding or @role spec (e.g. "@designer", "acp:codex")',
+                  description: 'Optional @role reference (e.g. "@designer"). Raw provider/model binding specs are prohibited.',
                 },
                 objective: { type: 'string', description: 'Optional revised task objective' },
                 acceptance: { type: 'string', description: 'Optional revised acceptance criteria' },
@@ -1124,25 +1220,28 @@ export function createSessionTasksPlugin(
               required: ['taskRef'],
             },
             async execute(args, execCtx) {
+              const scope = resolveScope(ctx, workSessions, args);
+              const taskRef = String(args['taskRef'] ?? '').trim();
               try {
-                const scope = resolveScope(ctx, workSessions, args);
                 if (scope.scopeType !== 'work_session') {
                   return { content: 'task_retry requires a WorkSession scope.', isError: true };
                 }
-                const taskRef = String(args['taskRef'] ?? '').trim();
                 if (!taskRef) return { content: 'Missing taskRef.', isError: true };
                 const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
                 let roleId = normalizeSpecialistRoleId(args['roleId']);
-                let newBinding = undefined;
                 if (typeof args['spec'] === 'string' && args['spec'].trim()) {
                   const specStr = args['spec'].trim();
                   const parsedRole = parseRoleAssignReference(specStr);
-                  if (parsedRole) roleId = parsedRole;
-                  else newBinding = parseBindingSpec(specStr);
+                  if (!parsedRole) {
+                    return {
+                      content: `Direct provider/model override ('${specStr}') is prohibited for task_retry to prevent unauthorized billing. Strictly execute with the role's configured model (or pass a specialist role like "@fixer").`,
+                      isError: true,
+                    };
+                  }
+                  roleId = parsedRole;
                 }
                 const res = await sessionTasks.retryTask(scope.scopeId, taskRef, {
-                  ...(roleId ? { roleId } : {}),
-                  ...(newBinding ? { newBinding } : {}),
+                  ...(roleId ? { roleId, newBinding: null } : {}),
                   ...(typeof args['objective'] === 'string'
                     ? { objective: args['objective'] }
                     : {}),
@@ -1151,12 +1250,69 @@ export function createSessionTasksPlugin(
                     : {}),
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
                   permissionMode: ctx.permissionMode,
+                  enforceRetryLimit: true,
                   signal: execCtx.signal,
                   callbacks,
                 });
                 notify(scope.scopeType, scope.scopeId);
                 return { content: JSON.stringify(res.task, null, 2), isError: false };
               } catch (err) {
+                if (err instanceof TaskRetryExhaustedError) {
+                  notify(scope.scopeType, scope.scopeId);
+                  return {
+                    content: JSON.stringify(
+                      {
+                        ok: false,
+                        taskKey: err.taskKey ?? taskRef,
+                        ...(err.roleId ? { roleId: err.roleId } : {}),
+                        ...(err.bindingLabel ? { bindingLabel: err.bindingLabel } : {}),
+                        attempts: err.attempts,
+                        maxAttempts: err.maxAttempts,
+                        remainingRetries: 0,
+                        retryBudgetExhausted: true,
+                        sessionPaused: err.sessionPaused,
+                        pauseReason: err.pauseReason,
+                        error: err.lastError ?? err.message,
+                        guidance:
+                          'Retry budget (2 retries) exhausted and the WorkSession has been automatically PAUSED. Stop retrying immediately, do NOT probe other models/providers, and report the exact failure reason to the user so they can resolve it and resume ($resume).',
+                      },
+                      null,
+                      2,
+                    ),
+                    isError: true,
+                  };
+                }
+                if (scope.scopeType === 'work_session' && taskRef) {
+                  const fresh = sessionTasks
+                    .listTasks(scope.scopeId)
+                    .find(
+                      (t) =>
+                        t.id === taskRef ||
+                        t.key?.toLowerCase() === taskRef.toLowerCase(),
+                    );
+                  if (fresh) {
+                    const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts);
+                    return {
+                      content: JSON.stringify(
+                        {
+                          ok: false,
+                          taskKey: fresh.key ?? fresh.id,
+                          ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
+                          attempts: fresh.attempts,
+                          maxAttempts: MAX_TASK_ATTEMPTS,
+                          remainingRetries,
+                          retryBudgetExhausted: remainingRetries === 0,
+                          sessionPaused: false,
+                          error: err instanceof Error ? err.message : String(err),
+                          guidance: `Task failed (${remainingRetries}/${MAX_TASK_RETRIES} retries left). Strictly keep the role's configured model — do NOT override with other providers/models.`,
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: true,
+                    };
+                  }
+                }
                 return { content: err instanceof Error ? err.message : String(err), isError: true };
               }
             },
