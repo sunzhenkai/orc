@@ -21,6 +21,7 @@ import {
   DEFAULT_UI_PREFERENCES,
   isMainReasoningEffort,
   normalizeSessionStyle,
+  SessionApprovalStore,
   type AgentBinding,
   type UiPreferences,
 } from '../domain/types.js';
@@ -80,6 +81,7 @@ export class OrcApp {
   readonly store: SqliteStore;
   readonly secrets: SecretStore;
   readonly bridge: AgentExecutionPort;
+  readonly permissionApprovals: SessionApprovalStore;
   readonly turnHooks: ActiveTurnHookRegistry;
   readonly domains: DomainService;
   readonly agents: AgentService;
@@ -125,6 +127,7 @@ export class OrcApp {
         senvResolver: (ref) => senvLoader.resolveCredentialSync(ref),
       });
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
+    this.permissionApprovals = new SessionApprovalStore();
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
     this.knowledge = new KnowledgeService(this.store, this.secrets);
@@ -161,7 +164,11 @@ export class OrcApp {
       this.roles,
       this.bridge,
       this.workspace,
-      { instanceToken: this.instanceToken, staleLeaseTtlMs: this.staleLeaseTtlMs },
+      {
+        instanceToken: this.instanceToken,
+        staleLeaseTtlMs: this.staleLeaseTtlMs,
+        approvalStore: this.permissionApprovals,
+      },
     );
     this.plugins = new AgentPluginRegistry();
     this.chat = new ChatService(
@@ -175,6 +182,7 @@ export class OrcApp {
       this.turnHooks,
       this.decisions,
       this.issueLog,
+      this.permissionApprovals,
     );
     this.workSessions = new WorkSessionService(
       this.store,

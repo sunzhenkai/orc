@@ -7,6 +7,7 @@ import {
 } from '../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
 import {
+  createIpcGreyZoneDangerAssessor,
   isReadOnlyTaskRunInvocation,
   isWorkSessionWriteGated,
   resolveScopedWorkSessionPermissionMode,
@@ -399,6 +400,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
   const syncReplPrefsFromApp = () => {
     const latest = app.getUiPreferences();
+    if (latest.permissionMode !== permissionMode) {
+      app.permissionApprovals.clear();
+    }
     permissionMode = latest.permissionMode;
     reasoningEffort = latest.reasoningEffort;
     mainReasoningEffort = latest.mainReasoningEffort;
@@ -568,6 +572,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             return isReadOnlyTaskRunInvocation(app, targetId, toolName, args);
           },
           getDangerGuard: () => app.getUiPreferences().dangerGuard,
+          assessGreyZoneDanger: createIpcGreyZoneDangerAssessor(app, () => ({
+            domainId: domain.id,
+            cwd: currentCwd(),
+          })),
+          approvalStore: app.permissionApprovals,
         });
       }
       const server = replIpcServer;
@@ -2637,6 +2646,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               } else {
                 permissionMode = parsePermissionModeStrict(rest);
               }
+              app.permissionApprovals.clear();
               app.updateUiPreferences({ permissionMode });
               if (bindingOverride) {
                 bindingOverride = { ...bindingOverride, permissionMode };

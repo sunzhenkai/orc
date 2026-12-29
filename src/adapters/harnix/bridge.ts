@@ -1,15 +1,10 @@
-import { isStrictReadOnlyShellCommand } from '../../domain/readonly-shell.js';
-import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
 import {
   AcpHarness,
   HarnixError,
   LOCAL_AGENT_PRESETS as HARNIX_LOCAL_AGENT_PRESETS,
   createHarness,
-  createPermissionHandlerForMode,
-  createPolicyPermissionHandler,
   defaultHarnixSettings,
   discoverLocalAgents,
-  inferToolKind,
   listAcpAgentModels,
   listHarnessDescriptors,
   normalizeHarnixSettings,
@@ -32,30 +27,27 @@ import {
   type HarnessSlashCommand,
   type HarnessTool,
   type LocalAgentPreset,
-  type PermissionDecision,
   type PermissionHandler,
-  type PermissionRequest,
 } from 'harnix';
 import type {
   AgentBinding,
+  ApprovalScope,
+  GreyZoneDangerAssessor,
+  InteractivePermissionPrompt,
+  MainReadonlyGuard,
   PermissionMode,
+  PermissionPolicyOptions,
   PluginToolTier,
   ProviderConfig,
   ReasoningEffort,
+  SessionApprovalStore,
 } from '../../domain/types.js';
 import {
   ConcurrencySemaphore,
-  assessDangerousAction,
-  extractShellCommandFromRequest,
-  formatDangerousInferredKind,
-  isSafeReadOnlyShellCommand,
-  type DangerousActionAssessment,
+  createPermissionPolicyHandler,
+  resolveEffectivePluginToolRequest,
+  type EffectivePluginToolRequest,
 } from '../../domain/types.js';
-import {
-  MAIN_ALLOWED_CONTROL_PLUGINS,
-  isReadOnlyOrcPluginInvocation,
-  isReadOnlyOrcSlashCommand,
-} from '../../domain/orc-command.js';
 import {
   ORC_NON_INTERACTIVE_ENV_DEFAULTS,
   formatAgentErrorMessage,
@@ -69,24 +61,21 @@ import { probeAcpAgentCommands, type ProbeAcpCommandsResult } from '../acp/acp-r
 import type { SecretStore } from '../secrets/secret-store.js';
 import { createLocalWorkspaceTools } from '../tools/local-tools.js';
 
-export type InteractivePermissionPrompt = (
-  request: PermissionRequest,
-  inferredKind: string,
-) => Promise<'allow_once' | 'allow_kind' | 'deny'>;
-
-export interface MainReadonlyGuard {
-  /**
-   * Invoked synchronously BEFORE any workspace-mutating tool executes on the single-active
-   * Main session so MainSessionRunner can atomically offload the turn into a worktree-backed
-   * background WorkSession and abort Main.
-   */
-  readonly onWriteAttempt: (request: PermissionRequest, reason: string) => void;
-}
+export {
+  resolveEffectivePluginToolRequest,
+  type ApprovalScope,
+  type EffectivePluginToolRequest,
+  type GreyZoneDangerAssessor,
+  type InteractivePermissionPrompt,
+  type MainReadonlyGuard,
+  type PermissionPolicyOptions,
+};
 
 export interface ExecuteAgentRequest {
   readonly concurrencyLane?: 'default' | 'worker';
   readonly sessionId: string;
   readonly acpSessionId?: string;
+  readonly agentMode?: 'main' | 'work_session' | 'task_worker';
   readonly cwd: string;
   readonly input: string;
   readonly systemPrompt?: string;
@@ -134,10 +123,13 @@ export interface ExecuteAgentRequest {
    * proven safe read-only; can upgrade an ambiguous command to require confirmation,
    * never downgrade a deterministically dangerous command.
    */
-  readonly assessGreyZoneDanger?: (
-    request: PermissionRequest,
-    signal: AbortSignal,
-  ) => Promise<DangerousActionAssessment | undefined>;
+  readonly assessGreyZoneDanger?: GreyZoneDangerAssessor;
+  /**
+   * Optional shared session-scoped approval cache for `ask`-mode `allow_kind` grants.
+   * When omitted, `buildPermissionHandler()` uses a fresh per-execution store.
+   */
+  readonly approvalStore?: SessionApprovalStore;
+  readonly approvalScope?: ApprovalScope;
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
@@ -187,631 +179,8 @@ export interface AgentExecutionPort {
   closeAll(): Promise<void>;
 }
 
-const READONLY_SHELL_TOOL_NAMES = new Set(['', 'run_command', 'bash', 'shell', 'exec', 'exec_command', 'execute', 'execute_command', 'terminal', 'run_shell', 'run_shell_command', 'command_execution', 'local_shell', 'sh', 'zsh']);
-
-function findExactAllowOnceOptionId(request: PermissionRequest): string | undefined {
-  return request.options?.find(option => option.kind === 'allow_once')?.optionId;
-}
-
-function matchOptionId(
-  request: PermissionRequest,
-  outcome: 'allow_once' | 'allow_always' | 'reject_once',
-): string | undefined {
-  const options = request.options ?? [];
-  const preferred =
-    outcome === 'allow_always'
-      ? ['allow_always', 'allow_once']
-      : outcome === 'allow_once'
-        ? ['allow_once', 'allow_always']
-        : ['reject_once', 'reject_always'];
-  for (const kind of preferred) {
-    const matched = options.find((opt) => opt.kind === kind);
-    if (matched) return matched.optionId;
-  }
-  return undefined;
-}
-
-const GENERIC_MCP_WRAPPER_TOOLS = new Set(['call_mcp_tool', 'mcp_call', 'use_mcp_tool']);
-
-function isAllowedReadonlyShellTool(request: PermissionRequest, extractedCommand?: string): boolean {
-  const trimmed = request.toolName.trim();
-  const lower = trimmed.toLowerCase();
-  if (
-    GENERIC_MCP_WRAPPER_TOOLS.has(lower) ||
-    lower.startsWith('mcp__') ||
-    Boolean(extractInternalOrcMcpToolName(lower)) ||
-    /^[a-z0-9._-]+[:/][a-z0-9._-]+$/i.test(trimmed)
-  ) {
-    return false;
-  }
-  if (READONLY_SHELL_TOOL_NAMES.has(lower)) return true;
-  const extraTitle = (request as { toolTitle?: unknown }).toolTitle;
-  const toolTitle = typeof extraTitle === 'string' ? extraTitle : request.title;
-  return (
-    request.toolKind === 'execute' &&
-    typeof toolTitle === 'string' &&
-    toolTitle.trim() === trimmed &&
-    (/\s/.test(trimmed) || isStrictReadOnlyShellCommand(trimmed)) &&
-    Boolean(extractedCommand)
-  );
-}
-
-
-function asPlainObject(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function asPlainObjectOrJson(value: unknown): Record<string, unknown> | undefined {
-  const direct = asPlainObject(value);
-  if (direct) return direct;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        return asPlainObject(JSON.parse(trimmed));
-      } catch {
-        return undefined;
-      }
-    }
-  }
-  return undefined;
-}
-
-function firstNonEmptyStringField(
-  obj: Record<string, unknown>,
-  keys: readonly string[],
-): string | undefined {
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return undefined;
-}
-
-export interface EffectivePluginToolRequest {
-  readonly toolName: string;
-  readonly inputArgs?: Record<string, unknown>;
-}
-
-/**
- * Resolves the effective `orc` plugin tool name and argument object from a PermissionRequest.
- * Unwraps generic ACP MCP wrapper calls (e.g. Antigravity `call_mcp_tool`) ONLY when structured
- * input explicitly names an internal Orc server (fail-closed for external MCP servers), and
- * refuses direct `mcp__<server>__<tool>` spoofing from non-`orc` servers.
- */
-export function resolveEffectivePluginToolRequest(
-  request: Pick<PermissionRequest, 'toolName' | 'input'>,
-): EffectivePluginToolRequest | undefined {
-  const rawName = request.toolName.trim();
-  if (!rawName) return undefined;
-  const lower = rawName.toLowerCase();
-  const inputObj = asPlainObject(request.input);
-
-  if (GENERIC_MCP_WRAPPER_TOOLS.has(lower)) {
-    if (!inputObj) return undefined;
-    const serverName = firstNonEmptyStringField(inputObj, [
-      'ServerName',
-      'serverName',
-      'server_name',
-      'server',
-    ]);
-    if (!isInternalOrcMcpServerName(serverName)) {
-      return undefined;
-    }
-    const innerToolName = firstNonEmptyStringField(inputObj, [
-      'ToolName',
-      'toolName',
-      'tool_name',
-    ]);
-    if (!innerToolName) return undefined;
-    const nestedArgs =
-      asPlainObjectOrJson(inputObj['Arguments']) ??
-      asPlainObjectOrJson(inputObj['arguments']) ??
-      asPlainObjectOrJson(inputObj['args']);
-    return {
-      toolName: innerToolName,
-      ...(nestedArgs ? { inputArgs: nestedArgs } : {}),
-    };
-  }
-
-  const toolName = extractInternalOrcMcpToolName(rawName);
-  if (!toolName && (lower.startsWith('mcp__') || /[:/]/.test(rawName))) {
-    return undefined;
-  }
-
-  return {
-    toolName: toolName ?? rawName,
-    ...(inputObj ? { inputArgs: inputObj } : {}),
-  };
-}
-
-export function buildPermissionHandler(options: {
-  readonly mode: PermissionMode;
-  readonly acpEntry?: AcpAgentEntry;
-  readonly acpReadonlyOnly?: boolean;
-  readonly mainReadonlyGuard?: MainReadonlyGuard;
-  readonly isWorkspaceReadOnly?: () => boolean;
-  readonly isOrchestrationOnly?: () => boolean;
-  readonly dangerGuard?: boolean;
-  readonly assessGreyZoneDanger?: (
-    request: PermissionRequest,
-    signal: AbortSignal,
-  ) => Promise<DangerousActionAssessment | undefined>;
-  readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
-  readonly isReadOnlyPluginInvocation?: (
-    toolName: string,
-    inputArgs?: Record<string, unknown>,
-  ) => boolean;
-  readonly onAsk?: InteractivePermissionPrompt;
-}): PermissionHandler {
-  const dangerGuardEnabled = options.dangerGuard !== false;
-
-  type ResolvedPluginDecision = {
-    readonly decision: 'allow' | 'deny' | 'prompt';
-    readonly tier: PluginToolTier;
-    readonly toolName: string;
-    readonly isReadOnlyOrcCmd: boolean;
-  };
-
-  const resolvePluginDecision = (
-    request: PermissionRequest,
-    workspaceReadOnly: boolean,
-  ): ResolvedPluginDecision | undefined => {
-    const resolved = resolveEffectivePluginToolRequest(request);
-    if (!resolved) return undefined;
-    const tier = options.toolTierResolver?.(resolved.toolName);
-    if (!tier) return undefined;
-
-    const lowerTool = resolved.toolName.toLowerCase();
-    const isReadOnlyOrcCmd =
-      (lowerTool.endsWith('orc_exec_command') &&
-        typeof resolved.inputArgs?.['command'] === 'string' &&
-        isReadOnlyOrcSlashCommand(resolved.inputArgs['command'])) ||
-      isReadOnlyOrcPluginInvocation(resolved.toolName, resolved.inputArgs) ||
-      Boolean(options.isReadOnlyPluginInvocation?.(resolved.toolName, resolved.inputArgs));
-
-    if (tier === 'readonly' || tier === 'tracking' || isReadOnlyOrcCmd) {
-      return { decision: 'allow', tier, toolName: lowerTool, isReadOnlyOrcCmd };
-    }
-    if (options.mode === 'readonly') {
-      return { decision: 'deny', tier, toolName: lowerTool, isReadOnlyOrcCmd };
-    }
-    if (tier === 'orchestrator_plan') {
-      return { decision: 'allow', tier, toolName: lowerTool, isReadOnlyOrcCmd };
-    }
-    // tier === 'side_effect'
-    if (workspaceReadOnly) {
-      return { decision: 'deny', tier, toolName: lowerTool, isReadOnlyOrcCmd };
-    }
-    return {
-      decision: options.mode === 'auto' ? 'allow' : 'prompt',
-      tier,
-      toolName: lowerTool,
-      isReadOnlyOrcCmd,
-    };
-  };
-
-  const evaluateMainReadonlyGuard = async (
-    request: PermissionRequest,
-    signal: AbortSignal,
-    pluginInfo: ResolvedPluginDecision | undefined,
-  ): Promise<PermissionDecision | undefined> => {
-    const guard = options.mainReadonlyGuard;
-    if (!guard) return undefined;
-
-    if (pluginInfo) {
-      const baseName = pluginInfo.toolName.replace(/^.*__/u, '');
-      if (
-        pluginInfo.tier === 'readonly' ||
-        pluginInfo.tier === 'tracking' ||
-        pluginInfo.tier === 'orchestrator_plan' ||
-        pluginInfo.isReadOnlyOrcCmd ||
-        MAIN_ALLOWED_CONTROL_PLUGINS.has(baseName)
-      ) {
-        return undefined;
-      }
-      guard.onWriteAttempt(request, `plugin:${baseName}`);
-      const optionId = matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'main_session_offload_triggered',
-      };
-    }
-
-    const kind = inferToolKind(request.toolName, request.toolKind);
-    if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
-      return undefined;
-    }
-    if (kind === 'execute') {
-      const rawCmd = extractShellCommandFromRequest(request);
-      if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
-        const allowOptionId = matchOptionId(request, 'allow_once');
-        return {
-          outcome: 'allow',
-          ...(allowOptionId ? { optionId: allowOptionId } : {}),
-          reason: 'main_readonly_shell_allowed',
-        };
-      }
-      guard.onWriteAttempt(request, rawCmd ? `shell:${rawCmd.slice(0, 120)}` : `shell:${request.toolName}`);
-      const optionId = matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'main_session_offload_triggered',
-      };
-    }
-
-    // Double-check against readonly policy for any remaining unknown/write tool
-    const roDecision = await getWorkspaceReadonlyBase()(request, signal);
-    if (roDecision.outcome === 'allow') {
-      return undefined;
-    }
-    guard.onWriteAttempt(request, `write:${request.toolName}`);
-    const optionId = roDecision.optionId ?? matchOptionId(request, 'reject_once');
-    return {
-      outcome: 'deny',
-      ...(optionId ? { optionId } : {}),
-      reason: 'main_session_offload_triggered',
-    };
-  };
-
-  const promptDangerousAction = async (
-    request: PermissionRequest,
-    assessment: DangerousActionAssessment,
-  ): Promise<PermissionDecision> => {
-    if (!options.onAsk) {
-      const optionId = matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'dangerous_action_requires_confirmation',
-      };
-    }
-    const dangerKind = formatDangerousInferredKind(assessment.category);
-    const answer = await options.onAsk(request, dangerKind);
-    if (answer === 'allow_once' || answer === 'allow_kind') {
-      // Dangerous actions are never cached into allowedKinds; downgrade allow_kind -> allow_once.
-      const optionId = matchOptionId(request, 'allow_once');
-      return {
-        outcome: 'allow',
-        ...(optionId ? { optionId } : {}),
-        reason: `user_allowed_dangerous_once:${assessment.category}`,
-      };
-    }
-    const optionId = matchOptionId(request, 'reject_once');
-    return {
-      outcome: 'deny',
-      ...(optionId ? { optionId } : {}),
-      reason: `user_denied_dangerous:${assessment.category}`,
-    };
-  };
-
-  const detectDangerousAction = async (
-    request: PermissionRequest,
-    signal: AbortSignal,
-    pluginInfo: ResolvedPluginDecision | undefined,
-  ): Promise<DangerousActionAssessment | undefined> => {
-    if (!dangerGuardEnabled) return undefined;
-    if (
-      pluginInfo &&
-      (pluginInfo.tier === 'readonly' ||
-        pluginInfo.tier === 'tracking' ||
-        pluginInfo.tier === 'orchestrator_plan' ||
-        pluginInfo.isReadOnlyOrcCmd)
-    ) {
-      return undefined;
-    }
-    const deterministic = assessDangerousAction(request);
-    if (deterministic) return deterministic;
-    if (options.assessGreyZoneDanger) {
-      try {
-        return await options.assessGreyZoneDanger(request, signal);
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
-  };
-
-  let cachedWorkspaceReadonlyBase: PermissionHandler | undefined;
-  const getWorkspaceReadonlyBase = (): PermissionHandler => {
-    if (!cachedWorkspaceReadonlyBase) {
-      cachedWorkspaceReadonlyBase = options.acpEntry
-        ? createPolicyPermissionHandler({
-            ...options.acpEntry.permission,
-            readonlyOnly: true,
-          })
-        : createPermissionHandlerForMode('readonly');
-    }
-    return cachedWorkspaceReadonlyBase;
-  };
-
-  const evaluateWorkspacePhaseGate = async (
-    request: PermissionRequest,
-    signal: AbortSignal,
-    pluginInfo: ResolvedPluginDecision | undefined,
-  ): Promise<PermissionDecision> => {
-    if (pluginInfo?.decision === 'allow') {
-      const optionId = matchOptionId(request, 'allow_once');
-      return {
-        outcome: 'allow',
-        ...(optionId ? { optionId } : {}),
-        reason: 'plugin_allowed_in_phase_gate',
-      };
-    }
-    if (pluginInfo?.decision === 'deny') {
-      const optionId = matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'plugin_denied_in_phase_gate',
-      };
-    }
-    const baseDecision = await getWorkspaceReadonlyBase()(request, signal);
-    if (baseDecision.outcome === 'deny') {
-      const kind = inferToolKind(request.toolName, request.toolKind);
-      if (kind === 'execute') {
-        const rawCmd = extractShellCommandFromRequest(request);
-        if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
-          const allowOptionId = matchOptionId(request, 'allow_once');
-          return {
-            outcome: 'allow',
-            ...(allowOptionId ? { optionId: allowOptionId } : {}),
-            reason: 'phase_gate_readonly_shell_allowed',
-          };
-        }
-      }
-      const optionId = baseDecision.optionId ?? matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'workspace_readonly_phase_gate',
-      };
-    }
-    return baseDecision;
-  };
-
-  const evaluateOrchestrationOnlyGuard = async (
-    request: PermissionRequest,
-    signal: AbortSignal,
-    pluginInfo: ResolvedPluginDecision | undefined,
-  ): Promise<PermissionDecision | undefined> => {
-    if (!options.isOrchestrationOnly?.()) return undefined;
-    // All internal orc orchestration plugins (task_*, session_*, orch_*, kb_*, orc_*) pass through
-    // to normal tier/permission/dangerGuard evaluation.
-    if (pluginInfo !== undefined) {
-      return undefined;
-    }
-    const kind = inferToolKind(request.toolName, request.toolKind);
-    if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
-      return undefined;
-    }
-    if (kind === 'execute') {
-      const rawCmd = extractShellCommandFromRequest(request);
-      if (rawCmd && isSafeReadOnlyShellCommand(rawCmd)) {
-        const allowOptionId = matchOptionId(request, 'allow_once');
-        return {
-          outcome: 'allow',
-          ...(allowOptionId ? { optionId: allowOptionId } : {}),
-          reason: 'orchestration_readonly_shell_allowed',
-        };
-      }
-      const optionId = matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'work_session_orchestration_only',
-      };
-    }
-    const roDecision = await getWorkspaceReadonlyBase()(request, signal);
-    if (roDecision.outcome === 'allow') {
-      return undefined;
-    }
-    const optionId = roDecision.optionId ?? matchOptionId(request, 'reject_once');
-    return {
-      outcome: 'deny',
-      ...(optionId ? { optionId } : {}),
-      reason: 'work_session_orchestration_only',
-    };
-  };
-
-  if (options.mode === 'readonly') {
-    const base = options.acpEntry
-      ? createPolicyPermissionHandler({
-          ...options.acpEntry.permission,
-          readonlyOnly: true,
-        })
-      : createPermissionHandlerForMode('readonly');
-    return async (request, signal) => {
-      const pluginInfo = resolvePluginDecision(request, true);
-      if (pluginInfo?.decision === 'allow') {
-        const acp = options.acpEntry || options.acpReadonlyOnly || request.options !== undefined;
-        const optionId = findExactAllowOnceOptionId(request);
-        if (acp && !optionId) {
-          const reject = matchOptionId(request, 'reject_once');
-          return { outcome: 'deny', ...(reject ? { optionId: reject } : {}), reason: 'plugin_readonly_missing_allow_once' };
-        }
-        return {
-          outcome: 'allow',
-          ...(optionId ? { optionId } : {}),
-          reason: 'plugin_readonly_or_tracking_allowed',
-        };
-      }
-      if (pluginInfo?.decision === 'deny') {
-        const optionId = matchOptionId(request, 'reject_once');
-        return {
-          outcome: 'deny',
-          ...(optionId ? { optionId } : {}),
-          reason: 'plugin_denied_in_readonly',
-        };
-      }
-      if (inferToolKind(request.toolName, request.toolKind) === 'execute') {
-        const command = extractShellCommandFromRequest(request, true);
-        const optionId = findExactAllowOnceOptionId(request);
-        const acp = options.acpEntry || options.acpReadonlyOnly || request.options !== undefined;
-        if (isAllowedReadonlyShellTool(request, command) && !pluginInfo && command && isStrictReadOnlyShellCommand(command) &&
-            (!acp || optionId)) {
-          return { outcome: 'allow', ...(optionId ? { optionId } : {}), reason: 'readonly_shell_allowed' };
-        }
-        const reject = matchOptionId(request, 'reject_once');
-        return { outcome: 'deny', ...(reject ? { optionId: reject } : {}), reason: 'readonly_shell_denied' };
-      }
-      return base(request, signal);
-    };
-  }
-
-  if (options.mode === 'auto') {
-    const base =
-      options.acpEntry && options.acpReadonlyOnly
-        ? createPolicyPermissionHandler({
-            ...options.acpEntry.permission,
-            readonlyOnly: true,
-          })
-        : createPermissionHandlerForMode('allow_all');
-    return async (request, signal) => {
-      const workspaceReadOnly = Boolean(options.isWorkspaceReadOnly?.());
-      const pluginInfo = resolvePluginDecision(request, workspaceReadOnly);
-      const mainGuardDecision = await evaluateMainReadonlyGuard(request, signal, pluginInfo);
-      if (mainGuardDecision) {
-        return mainGuardDecision;
-      }
-      if (workspaceReadOnly) {
-        return evaluateWorkspacePhaseGate(request, signal, pluginInfo);
-      }
-      const orchestrationDecision = await evaluateOrchestrationOnlyGuard(request, signal, pluginInfo);
-      if (orchestrationDecision) {
-        return orchestrationDecision;
-      }
-
-      if (pluginInfo === undefined && options.acpEntry && options.acpReadonlyOnly) {
-        return base(request, signal);
-      }
-
-      const danger = await detectDangerousAction(request, signal, pluginInfo);
-      if (danger) {
-        return promptDangerousAction(request, danger);
-      }
-
-      if (pluginInfo?.decision === 'allow') {
-        const optionId = matchOptionId(request, 'allow_once');
-        return {
-          outcome: 'allow',
-          ...(optionId ? { optionId } : {}),
-          reason: 'plugin_auto_allowed',
-        };
-      }
-      return base(request, signal);
-    };
-  }
-
-  // 'ask' mode: auto-allow read/search/fetch/think + readonly/tracking/orchestrator_plan plugins;
-  // prompt for edit/write/delete/execute/side_effect plugins (or enforce workspace phase gate)
-  const allowedKinds = new Set<string>();
-  return async (
-    request: PermissionRequest,
-    signal: AbortSignal,
-  ): Promise<PermissionDecision> => {
-    const workspaceReadOnly = Boolean(options.isWorkspaceReadOnly?.());
-    const pluginInfo = resolvePluginDecision(request, workspaceReadOnly);
-    const mainGuardDecision = await evaluateMainReadonlyGuard(request, signal, pluginInfo);
-    if (mainGuardDecision) {
-      return mainGuardDecision;
-    }
-    if (workspaceReadOnly) {
-      return evaluateWorkspacePhaseGate(request, signal, pluginInfo);
-    }
-    const orchestrationDecision = await evaluateOrchestrationOnlyGuard(request, signal, pluginInfo);
-    if (orchestrationDecision) {
-      return orchestrationDecision;
-    }
-    if (pluginInfo?.decision === 'allow') {
-      const optionId = matchOptionId(request, 'allow_once');
-      return {
-        outcome: 'allow',
-        ...(optionId ? { optionId } : {}),
-        reason: 'plugin_tier_auto_allowed',
-      };
-    }
-
-    const kind =
-      pluginInfo?.decision === 'prompt'
-        ? 'orc_control'
-        : inferToolKind(request.toolName, request.toolKind);
-    if (
-      pluginInfo === undefined &&
-      (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think')
-    ) {
-      const optionId = matchOptionId(request, 'allow_once');
-      return {
-        outcome: 'allow',
-        ...(optionId ? { optionId } : {}),
-        reason: 'auto_allowed_readonly_kind',
-      };
-    }
-
-    if (pluginInfo === undefined && options.acpEntry && options.acpReadonlyOnly) {
-      const optionId = matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'acp_readonly_only_enforced',
-      };
-    }
-
-    const danger = await detectDangerousAction(request, signal, pluginInfo);
-    if (danger) {
-      return promptDangerousAction(request, danger);
-    }
-
-    if (allowedKinds.has(kind)) {
-      const optionId = matchOptionId(request, 'allow_always');
-      return {
-        outcome: 'allow',
-        ...(optionId ? { optionId } : {}),
-        reason: `session_allowed_kind:${kind}`,
-      };
-    }
-
-    if (!options.onAsk) {
-      const optionId = matchOptionId(request, 'reject_once');
-      return {
-        outcome: 'deny',
-        ...(optionId ? { optionId } : {}),
-        reason: 'non_interactive_ask_denied',
-      };
-    }
-
-    const answer = await options.onAsk(request, kind);
-    if (answer === 'allow_kind') {
-      allowedKinds.add(kind);
-      const optionId = matchOptionId(request, 'allow_always');
-      return {
-        outcome: 'allow',
-        ...(optionId ? { optionId } : {}),
-        reason: `user_allowed_kind:${kind}`,
-      };
-    }
-    if (answer === 'allow_once') {
-      const optionId = matchOptionId(request, 'allow_once');
-      return {
-        outcome: 'allow',
-        ...(optionId ? { optionId } : {}),
-        reason: 'user_allowed_once',
-      };
-    }
-
-    const optionId = matchOptionId(request, 'reject_once');
-    return {
-      outcome: 'deny',
-      ...(optionId ? { optionId } : {}),
-      reason: 'user_denied',
-    };
-  };
+export function buildPermissionHandler(options: PermissionPolicyOptions): PermissionHandler {
+  return createPermissionPolicyHandler(options);
 }
 
 const LOCAL_AGENT_PRESETS: readonly LocalAgentPreset[] = mergeLocalAgentPresets(
@@ -1201,6 +570,7 @@ export class HarnixBridge implements AgentExecutionPort {
 
       const onPermission = buildPermissionHandler({
         mode: permissionMode,
+        ...(request.agentMode ? { agentMode: request.agentMode } : {}),
         ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
         ...(request.isWorkspaceReadOnly ? { isWorkspaceReadOnly: request.isWorkspaceReadOnly } : {}),
         ...(request.isOrchestrationOnly ? { isOrchestrationOnly: request.isOrchestrationOnly } : {}),
@@ -1212,6 +582,8 @@ export class HarnixBridge implements AgentExecutionPort {
         ...(request.isReadOnlyPluginInvocation
           ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
           : {}),
+        ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
+        ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
 
@@ -1269,6 +641,7 @@ export class HarnixBridge implements AgentExecutionPort {
 
       const onPermission = buildPermissionHandler({
         mode: permissionMode,
+        ...(request.agentMode ? { agentMode: request.agentMode } : {}),
         acpEntry: entry,
         acpReadonlyOnly: permissionMode === 'readonly',
         ...(request.mainReadonlyGuard ? { mainReadonlyGuard: request.mainReadonlyGuard } : {}),
@@ -1282,6 +655,8 @@ export class HarnixBridge implements AgentExecutionPort {
         ...(request.isReadOnlyPluginInvocation
           ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
           : {}),
+        ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
+        ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
         ...(request.onAskPermission ? { onAsk: request.onAskPermission } : {}),
       });
 
