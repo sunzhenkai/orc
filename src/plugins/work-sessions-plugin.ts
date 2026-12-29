@@ -46,6 +46,55 @@ import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './ty
 
 const execFileAsync = promisify(execFile);
 
+export const DEFAULT_ORCH_SYNC_MAX_WAIT_MS = 120_000;
+const MIN_ORCH_SYNC_MAX_WAIT_MS = 50;
+const MAX_ORCH_SYNC_MAX_WAIT_MS = 150_000;
+
+function resolveOrchSyncMaxWaitMs(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return DEFAULT_ORCH_SYNC_MAX_WAIT_MS;
+  }
+  return Math.min(
+    MAX_ORCH_SYNC_MAX_WAIT_MS,
+    Math.max(MIN_ORCH_SYNC_MAX_WAIT_MS, Math.trunc(raw)),
+  );
+}
+
+async function raceWithSoftTimeout<T>(
+  promise: Promise<T>,
+  maxWaitMs: number,
+  onLateSettle?: () => void,
+): Promise<{ readonly timedOut: false; readonly value: T } | { readonly timedOut: true }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const raced = await Promise.race([
+    promise.then(
+      (value) => ({ kind: 'done' as const, value }),
+      (error: unknown) => ({ kind: 'error' as const, error }),
+    ),
+    new Promise<{ readonly kind: 'timeout' }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), maxWaitMs);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (raced.kind === 'timeout') {
+    void promise
+      .then(() => {
+        try {
+          onLateSettle?.();
+        } catch {
+          // Ignore late notification errors after detach
+        }
+      })
+      .catch(() => {});
+    return { timedOut: true };
+  }
+  if (raced.kind === 'error') {
+    throw raced.error;
+  }
+  return { timedOut: false, value: raced.value };
+}
+
 async function resolveGitCommonDir(dir: string): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync('git', ['rev-parse', '--git-common-dir'], {
@@ -222,8 +271,10 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       : []),
     '- **Strict Role Model & 2-Retry Auto-Pause Discipline**: Execute every role strictly with its user-configured model. NEVER probe or override tasks with unconfigured providers/models, NEVER mutate global orc role/provider/model settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model. Each failed task has at most **2 retries** (3 total attempts); if still failing, `orc` automatically pauses the WorkSession — stop immediately, report the exact failure reason (task, role, configured model, error) to the user, and wait for `$resume` after they resolve it.',
     '- **Wave-by-Wave Async Dispatch & Dynamic Adaptation**: Prefer async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (re-calling `task_wait` if still running, instead of blocking on synchronous `task_run` which risks 180s MCP timeouts). After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (`task_insert`, `task_split`, `task_upsert`, `task_skip`, `task_replan`, `task_retry`, `task_adopt_proposal`, `task_message`) before dispatching the next wave.',
+    '- **Light Reconnaissance Budget (No Double-Reading)**: In Layer 2, restrict direct reads to directory listings, grep/symbol anchors, or minimal targeted slices needed to split tasks — NEVER read full large source files in Layer 2 only to hand those same files to Layer 3 Workers to re-read. Prefer dispatching `@explorer` to produce compact `file:line` anchors, and set `reuseWorkerFromTaskKey` for follow-up tasks in the same worktree to reuse warm worker context.',
     '- For **medium / complex** sessions, also advance preset workflow steps (`session_advance_step`). For delivery wrap-up actions after user confirmation, route by complexity rather than executing mutating commands directly: prioritize `@helper` for mechanical delivery chores (commit, incremental secret scan, push, MR/PR creation/update, external tracker status/comment updates) and reserve `@fixer` for non-trivial conflict resolution, build/test fixes, or complex delivery scripting.',
     '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
+    '- **High-Frequency Session Tool Signatures**: `session_advance_step({ stepId?, status?: "done"|"skipped"|"in_progress"|"waiting", summary?, evidence? })` · `session_complete({ verificationSummary, reason?, force? })` (strict policy requires `verificationSummary`) · `session_transition({ toStatus, reason? })` (`toStatus` required: `active|waiting|paused|blocked|done|failed|cancelled`) · `session_record_wrapup({ deliverySummary, knowledgeAdded?, knowledgeCorrected?, lessonsLearned?, followUps? })`.',
     ...buildWorktreePolicyLines({
       ...(ws ? { session: ws } : {}),
       autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
@@ -449,95 +500,108 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             }
           },
         },
-        {
-          pluginId: 'work-sessions',
-          tier: 'orchestrator_plan',
-          name: 'session_dispatch',
-          description:
-            'Non-blockingly dispatch work to a new or existing background WorkSession (returns immediately so Main stays free).',
-          parameters: {
-            type: 'object',
-            properties: {
-              sessionRef: {
-                type: 'string',
-                description: 'Optional existing WorkSession code/id to send a follow-up to',
-              },
-              title: { type: 'string' },
-              prompt: { type: 'string', description: 'Concrete prompt/goal for the WorkSession' },
-              preset: { type: 'string', enum: ['ship', 'fix', 'shape', 'epic', 'research', 'quick'] },
-              complexity: { type: 'string', enum: ['simple', 'medium', 'complex'] },
-              style: { type: 'string', enum: ['sage', 'orchestrator'] },
-              useWorktree: { type: 'boolean' },
-              requireWorktree: { type: 'boolean' },
-            },
-            required: ['prompt'],
-          },
-          execute(args) {
-            try {
-              const prompt = String(args['prompt'] ?? '').trim();
-              if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
-              const sessionRef =
-                typeof args['sessionRef'] === 'string' && args['sessionRef'].trim()
-                  ? args['sessionRef'].trim()
-                  : undefined;
-              const presetRaw = typeof args['preset'] === 'string' ? args['preset'] : undefined;
-              const preset: WorkSessionPreset | undefined = isWorkSessionPreset(presetRaw)
-                ? presetRaw
-                : undefined;
-              const complexityRaw =
-                typeof args['complexity'] === 'string' ? args['complexity'] : undefined;
-              const complexity: TaskComplexity | undefined = isTaskComplexity(complexityRaw)
-                ? complexityRaw
-                : undefined;
-              const style: SessionStyle | undefined =
-                typeof args['style'] === 'string'
-                  ? parseSessionStyleStrict(args['style'])
-                  : undefined;
-              const prefs = app.getUiPreferences();
-              const handle = app.workSessionRunner.dispatchTurn({
-                ...(sessionRef ? { sessionRef } : { domainSlug: ctx.domainSlug, cwd: ctx.cwd }),
-                ...(typeof args['title'] === 'string' && args['title'].trim()
-                  ? { title: args['title'].trim() }
-                  : {}),
-                goal: prompt,
-                input: prompt,
-                originSessionId: ctx.sessionId,
-                ...(preset ? { preset } : {}),
-                ...(complexity ? { complexity } : {}),
-                ...(style ? { style } : {}),
-                ...(typeof args['useWorktree'] === 'boolean'
-                  ? { useWorktree: args['useWorktree'] }
-                  : {}),
-                ...(typeof args['requireWorktree'] === 'boolean'
-                  ? { requireWorktree: args['requireWorktree'] }
-                  : {}),
-                reasoningEffort: prefs.reasoningEffort,
-                ...(ctx.processControl ? { processControl: ctx.processControl } : {}),
-              });
-              ctx.onWorkSessionCreated?.(handle.session);
-              ctx.onWorkSessionDispatched?.(handle.session.id);
-              notifyState();
-              return {
-                content: JSON.stringify(
-                  {
-                    dispatched: true,
-                    queued: handle.queued,
-                    id: handle.session.id,
-                    code: handle.session.code,
-                    title: handle.session.title,
-                    status: handle.session.status,
-                    policy: formatWorkSessionPolicyCompact(handle.session.policy),
+        ...(ctx.mode === 'main'
+          ? [
+              {
+                pluginId: 'work-sessions',
+                tier: 'orchestrator_plan' as const,
+                name: 'session_dispatch',
+                description:
+                  'Non-blockingly dispatch work to a new or existing background WorkSession (returns immediately so Main stays free).',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    sessionRef: {
+                      type: 'string',
+                      description: 'Optional existing WorkSession code/id to send a follow-up to',
+                    },
+                    title: { type: 'string' },
+                    prompt: { type: 'string', description: 'Concrete prompt/goal for the WorkSession' },
+                    preset: {
+                      type: 'string',
+                      enum: ['ship', 'fix', 'shape', 'epic', 'research', 'quick'],
+                    },
+                    complexity: { type: 'string', enum: ['simple', 'medium', 'complex'] },
+                    style: { type: 'string', enum: ['sage', 'orchestrator'] },
+                    useWorktree: { type: 'boolean' },
+                    requireWorktree: { type: 'boolean' },
                   },
-                  null,
-                  2,
-                ),
-                isError: false,
-              };
-            } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
-            }
-          },
-        },
+                  required: ['prompt'],
+                },
+                execute(args: Record<string, unknown>) {
+                  try {
+                    const prompt = String(args['prompt'] ?? '').trim();
+                    if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
+                    const sessionRef =
+                      typeof args['sessionRef'] === 'string' && args['sessionRef'].trim()
+                        ? args['sessionRef'].trim()
+                        : undefined;
+                    const presetRaw =
+                      typeof args['preset'] === 'string' ? args['preset'] : undefined;
+                    const preset: WorkSessionPreset | undefined = isWorkSessionPreset(presetRaw)
+                      ? presetRaw
+                      : undefined;
+                    const complexityRaw =
+                      typeof args['complexity'] === 'string' ? args['complexity'] : undefined;
+                    const complexity: TaskComplexity | undefined = isTaskComplexity(complexityRaw)
+                      ? complexityRaw
+                      : undefined;
+                    const style: SessionStyle | undefined =
+                      typeof args['style'] === 'string'
+                        ? parseSessionStyleStrict(args['style'])
+                        : undefined;
+                    const prefs = app.getUiPreferences();
+                    const handle = app.workSessionRunner.dispatchTurn({
+                      ...(sessionRef
+                        ? { sessionRef }
+                        : { domainSlug: ctx.domainSlug, cwd: ctx.cwd }),
+                      ...(typeof args['title'] === 'string' && args['title'].trim()
+                        ? { title: args['title'].trim() }
+                        : {}),
+                      goal: prompt,
+                      input: prompt,
+                      originSessionId: ctx.sessionId,
+                      ...(preset ? { preset } : {}),
+                      ...(complexity ? { complexity } : {}),
+                      ...(style ? { style } : {}),
+                      ...(typeof args['useWorktree'] === 'boolean'
+                        ? { useWorktree: args['useWorktree'] }
+                        : {}),
+                      ...(typeof args['requireWorktree'] === 'boolean'
+                        ? { requireWorktree: args['requireWorktree'] }
+                        : {}),
+                      reasoningEffort: prefs.reasoningEffort,
+                      ...(ctx.processControl ? { processControl: ctx.processControl } : {}),
+                    });
+                    ctx.onWorkSessionCreated?.(handle.session);
+                    ctx.onWorkSessionDispatched?.(handle.session.id);
+                    notifyState();
+                    return {
+                      content: JSON.stringify(
+                        {
+                          dispatched: true,
+                          queued: handle.queued,
+                          id: handle.session.id,
+                          code: handle.session.code,
+                          title: handle.session.title,
+                          status: handle.session.status,
+                          policy: formatWorkSessionPolicyCompact(handle.session.policy),
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: false,
+                    };
+                  } catch (err) {
+                    return {
+                      content: err instanceof Error ? err.message : String(err),
+                      isError: true,
+                    };
+                  }
+                },
+              },
+            ]
+          : []),
         {
           pluginId: 'work-sessions',
           tier: 'orchestrator_plan',
@@ -918,30 +982,40 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             }
           },
         },
-        {
-          pluginId: 'work-sessions',
-          tier: 'orchestrator_plan',
-          name: 'session_rename',
-          description: 'Rename a WorkSession title.',
-          parameters: {
-            type: 'object',
-            properties: {
-              sessionRef: { type: 'string' },
-              title: { type: 'string' },
-            },
-            required: ['title'],
-          },
-          execute(args) {
-            try {
-              const ws = resolveWorkSessionRef(app, ctx, args);
-              const updated = app.workSessions.renameWorkSession(ws.id, String(args['title'] ?? ''));
-              notifyState();
-              return { content: JSON.stringify(updated, null, 2), isError: false };
-            } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
-            }
-          },
-        },
+        ...(ctx.mode === 'main'
+          ? [
+              {
+                pluginId: 'work-sessions',
+                tier: 'orchestrator_plan' as const,
+                name: 'session_rename',
+                description: 'Rename a WorkSession title.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    sessionRef: { type: 'string' },
+                    title: { type: 'string' },
+                  },
+                  required: ['title'],
+                },
+                execute(args: Record<string, unknown>) {
+                  try {
+                    const ws = resolveWorkSessionRef(app, ctx, args);
+                    const updated = app.workSessions.renameWorkSession(
+                      ws.id,
+                      String(args['title'] ?? ''),
+                    );
+                    notifyState();
+                    return { content: JSON.stringify(updated, null, 2), isError: false };
+                  } catch (err) {
+                    return {
+                      content: err instanceof Error ? err.message : String(err),
+                      isError: true,
+                    };
+                  }
+                },
+              },
+            ]
+          : []),
         {
           pluginId: 'work-sessions',
           tier: 'orchestrator_plan',
@@ -1033,58 +1107,69 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             }
           },
         },
-        {
-          pluginId: 'work-sessions',
-          tier: 'orchestrator_plan',
-          name: 'session_archive',
-          description: 'Archive a WorkSession (pausing if running and clearing pending handoffs).',
-          parameters: {
-            type: 'object',
-            properties: {
-              sessionRef: { type: 'string' },
-              reason: { type: 'string' },
-            },
-          },
-          execute(args) {
-            try {
-              const ws = resolveWorkSessionRef(app, ctx, args);
-              const archived = app.workSessionRunner.archiveSession(ws.id, {
-                ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
-              });
-              notifyState();
-              return { content: JSON.stringify(archived, null, 2), isError: false };
-            } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
-            }
-          },
-        },
-        {
-          pluginId: 'work-sessions',
-          tier: 'orchestrator_plan',
-          name: 'session_unarchive',
-          description: 'Restore an archived WorkSession back to the active sidebar.',
-          parameters: {
-            type: 'object',
-            properties: {
-              sessionRef: { type: 'string' },
-              reason: { type: 'string' },
-            },
-            required: ['sessionRef'],
-          },
-          execute(args) {
-            try {
-              const ws = resolveWorkSessionRef(app, ctx, args);
-              const restored = app.workSessionRunner.unarchiveSession(
-                ws.id,
-                typeof args['reason'] === 'string' ? args['reason'] : undefined,
-              );
-              notifyState();
-              return { content: JSON.stringify(restored, null, 2), isError: false };
-            } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
-            }
-          },
-        },
+        ...(ctx.mode === 'main'
+          ? [
+              {
+                pluginId: 'work-sessions',
+                tier: 'orchestrator_plan' as const,
+                name: 'session_archive',
+                description:
+                  'Archive a WorkSession (pausing if running and clearing pending handoffs).',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    sessionRef: { type: 'string' },
+                    reason: { type: 'string' },
+                  },
+                },
+                execute(args: Record<string, unknown>) {
+                  try {
+                    const ws = resolveWorkSessionRef(app, ctx, args);
+                    const archived = app.workSessionRunner.archiveSession(ws.id, {
+                      ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+                    });
+                    notifyState();
+                    return { content: JSON.stringify(archived, null, 2), isError: false };
+                  } catch (err) {
+                    return {
+                      content: err instanceof Error ? err.message : String(err),
+                      isError: true,
+                    };
+                  }
+                },
+              },
+              {
+                pluginId: 'work-sessions',
+                tier: 'orchestrator_plan' as const,
+                name: 'session_unarchive',
+                description: 'Restore an archived WorkSession back to the active sidebar.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    sessionRef: { type: 'string' },
+                    reason: { type: 'string' },
+                  },
+                  required: ['sessionRef'],
+                },
+                execute(args: Record<string, unknown>) {
+                  try {
+                    const ws = resolveWorkSessionRef(app, ctx, args);
+                    const restored = app.workSessionRunner.unarchiveSession(
+                      ws.id,
+                      typeof args['reason'] === 'string' ? args['reason'] : undefined,
+                    );
+                    notifyState();
+                    return { content: JSON.stringify(restored, null, 2), isError: false };
+                  } catch (err) {
+                    return {
+                      content: err instanceof Error ? err.message : String(err),
+                      isError: true,
+                    };
+                  }
+                },
+              },
+            ]
+          : []),
         {
           pluginId: 'work-sessions',
           tier: 'readonly',
@@ -1116,53 +1201,63 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             }
           },
         },
-        {
-          pluginId: 'work-sessions',
-          tier: 'readonly',
-          name: 'session_list_inbox',
-          description: 'List pending WorkSession handoff reports awaiting disposition.',
-          parameters: {
-            type: 'object',
-            properties: { limit: { type: 'number' } },
-          },
-          execute(args) {
-            try {
-              const limit = typeof args['limit'] === 'number' ? args['limit'] : 20;
-              const items = app.handoffs.listPending(ctx.domainSlug, limit);
-              return { content: JSON.stringify(items, null, 2), isError: false };
-            } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
-            }
-          },
-        },
-        {
-          pluginId: 'work-sessions',
-          tier: 'tracking',
-          name: 'session_ack_handoff',
-          description: 'Dismiss / acknowledge pending handoff reports by sessionRef or "all".',
-          parameters: {
-            type: 'object',
-            properties: {
-              refs: { type: 'array', items: { type: 'string' } },
-            },
-          },
-          execute(args) {
-            try {
-              const refs = Array.isArray(args['refs'])
-                ? args['refs'].filter((r): r is string => typeof r === 'string')
-                : undefined;
-              const targets = app.handoffs.resolveHandoffsForAction(ctx.domainSlug, refs);
-              const dismissed = app.handoffs.markDismissed(
-                targets.map((h) => h.id),
-                ctx.domainSlug,
-              );
-              notifyState();
-              return { content: JSON.stringify({ dismissed }), isError: false };
-            } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
-            }
-          },
-        },
+        ...(ctx.mode === 'main'
+          ? [
+              {
+                pluginId: 'work-sessions',
+                tier: 'readonly' as const,
+                name: 'session_list_inbox',
+                description: 'List pending WorkSession handoff reports awaiting disposition.',
+                parameters: {
+                  type: 'object',
+                  properties: { limit: { type: 'number' } },
+                },
+                execute(args: Record<string, unknown>) {
+                  try {
+                    const limit = typeof args['limit'] === 'number' ? args['limit'] : 20;
+                    const items = app.handoffs.listPending(ctx.domainSlug, limit);
+                    return { content: JSON.stringify(items, null, 2), isError: false };
+                  } catch (err) {
+                    return {
+                      content: err instanceof Error ? err.message : String(err),
+                      isError: true,
+                    };
+                  }
+                },
+              },
+              {
+                pluginId: 'work-sessions',
+                tier: 'tracking' as const,
+                name: 'session_ack_handoff',
+                description: 'Dismiss / acknowledge pending handoff reports by sessionRef or "all".',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    refs: { type: 'array', items: { type: 'string' } },
+                  },
+                },
+                execute(args: Record<string, unknown>) {
+                  try {
+                    const refs = Array.isArray(args['refs'])
+                      ? args['refs'].filter((r): r is string => typeof r === 'string')
+                      : undefined;
+                    const targets = app.handoffs.resolveHandoffsForAction(ctx.domainSlug, refs);
+                    const dismissed = app.handoffs.markDismissed(
+                      targets.map((h) => h.id),
+                      ctx.domainSlug,
+                    );
+                    notifyState();
+                    return { content: JSON.stringify({ dismissed }), isError: false };
+                  } catch (err) {
+                    return {
+                      content: err instanceof Error ? err.message : String(err),
+                      isError: true,
+                    };
+                  }
+                },
+              },
+            ]
+          : []),
         {
           pluginId: 'work-sessions',
           tier: 'tracking',
@@ -1533,12 +1628,17 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           tier: 'readonly',
           name: 'orch_consult_role',
           description:
-            'Synchronously consult a read-only specialist role (explorer, oracle, reviewer, designer) for analysis or review.',
+            'Synchronously consult a read-only specialist role (explorer, oracle, reviewer, designer) for analysis or review. Protected by a default 120s soft timeout to prevent 180s MCP hard kills.',
           parameters: {
             type: 'object',
             properties: {
               roleId: { type: 'string', enum: ['explorer', 'oracle', 'reviewer', 'designer'] },
               prompt: { type: 'string' },
+              maxWaitMs: {
+                type: 'number',
+                description:
+                  'Optional soft timeout in ms (default 120000, max 150000) before detaching safely without hitting 180s MCP timeout',
+              },
             },
             required: ['roleId', 'prompt'],
           },
@@ -1559,18 +1659,52 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               const prompt = String(args['prompt'] ?? '').trim();
               if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
               const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
-              const res = await app.delegations.runSpecialist(roleRaw, prompt, {
-                domainSlug: ctx.domainSlug,
-                cwd: ctx.cwd,
-                parentSessionId: ctx.sessionId,
-                ...(activeWsId ? { workSessionId: activeWsId } : {}),
-                permissionMode: 'readonly',
-                ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
-                signal: execCtx.signal,
-                onStateChanged: notifyDelegation,
-              });
+              const maxWaitMs = resolveOrchSyncMaxWaitMs(args['maxWaitMs']);
+              const raced = await raceWithSoftTimeout(
+                app.delegations.runSpecialist(roleRaw, prompt, {
+                  domainSlug: ctx.domainSlug,
+                  cwd: ctx.cwd,
+                  parentSessionId: ctx.sessionId,
+                  ...(activeWsId ? { workSessionId: activeWsId } : {}),
+                  permissionMode: 'readonly',
+                  ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
+                  signal: execCtx.signal,
+                  onStateChanged: notifyDelegation,
+                }),
+                maxWaitMs,
+                notifyDelegation,
+              );
+              if (raced.timedOut) {
+                const latestRunning = app.delegations
+                  .listDelegations({
+                    domainSlug: ctx.domainSlug,
+                    ...(activeWsId ? { workSessionId: activeWsId } : {}),
+                    limit: 10,
+                  })
+                  .find((d) => d.status === 'running' && d.roleId === roleRaw);
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: false,
+                      status: 'running',
+                      timedOut: true,
+                      tool: 'orch_consult_role',
+                      roleId: roleRaw,
+                      ...(latestRunning ? { delegationId: latestRunning.id } : {}),
+                      maxWaitMs,
+                      message: `orch_consult_role (@${roleRaw}) exceeded maxWaitMs (${maxWaitMs}ms) and detached safely to avoid the 180s MCP timeout.`,
+                      guidance: latestRunning
+                        ? `The consultation continues in background (delegationId=${latestRunning.id}); call orch_list_delegations to inspect status and retrieve the completed result, or use task_dispatch + task_wait for long-running specialist work.`
+                        : 'The consultation continues in background; call orch_list_delegations to inspect status and retrieve the completed result, or use task_dispatch + task_wait for long-running specialist work.',
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
               notifyDelegation();
-              return { content: res.content, isError: false };
+              return { content: raced.value.content, isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }
@@ -1581,12 +1715,17 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           tier: 'readonly',
           name: 'orch_run_council',
           description:
-            'Convene the configured multi-seat specialist Council for read-only architectural or risk review.',
+            'Convene the configured multi-seat specialist Council for read-only architectural or risk review. Protected by a default 120s soft timeout to prevent 180s MCP hard kills.',
           parameters: {
             type: 'object',
             properties: {
               prompt: { type: 'string' },
               preset: { type: 'string' },
+              maxWaitMs: {
+                type: 'number',
+                description:
+                  'Optional soft timeout in ms (default 120000, max 150000) before detaching safely without hitting 180s MCP timeout',
+              },
             },
             required: ['prompt'],
           },
@@ -1595,21 +1734,54 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               const prompt = String(args['prompt'] ?? '').trim();
               if (!prompt) return { content: 'Missing required argument: prompt', isError: true };
               const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
-              const res = await app.delegations.runCouncil(prompt, {
-                domainSlug: ctx.domainSlug,
-                cwd: ctx.cwd,
-                parentSessionId: ctx.sessionId,
-                ...(activeWsId ? { workSessionId: activeWsId } : {}),
-                ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
-                ...(typeof args['preset'] === 'string' ? { preset: args['preset'] } : {}),
-                signal: execCtx.signal,
-                onStateChanged: notifyDelegation,
-                onSeatStart: () => notifyDelegation(),
-                onSeatFinish: () => notifyDelegation(),
-                onMasterStart: () => notifyDelegation(),
-              });
+              const maxWaitMs = resolveOrchSyncMaxWaitMs(args['maxWaitMs']);
+              const raced = await raceWithSoftTimeout(
+                app.delegations.runCouncil(prompt, {
+                  domainSlug: ctx.domainSlug,
+                  cwd: ctx.cwd,
+                  parentSessionId: ctx.sessionId,
+                  ...(activeWsId ? { workSessionId: activeWsId } : {}),
+                  ...(ctx.outputMode ? { outputMode: ctx.outputMode } : {}),
+                  ...(typeof args['preset'] === 'string' ? { preset: args['preset'] } : {}),
+                  signal: execCtx.signal,
+                  onStateChanged: notifyDelegation,
+                  onSeatStart: () => notifyDelegation(),
+                  onSeatFinish: () => notifyDelegation(),
+                  onMasterStart: () => notifyDelegation(),
+                }),
+                maxWaitMs,
+                notifyDelegation,
+              );
+              if (raced.timedOut) {
+                const latestRunning = app.delegations
+                  .listDelegations({
+                    domainSlug: ctx.domainSlug,
+                    ...(activeWsId ? { workSessionId: activeWsId } : {}),
+                    limit: 10,
+                  })
+                  .find((d) => d.status === 'running' && d.roleId === 'council');
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: false,
+                      status: 'running',
+                      timedOut: true,
+                      tool: 'orch_run_council',
+                      ...(latestRunning ? { delegationId: latestRunning.id } : {}),
+                      maxWaitMs,
+                      message: `orch_run_council exceeded maxWaitMs (${maxWaitMs}ms) and detached safely to avoid the 180s MCP timeout.`,
+                      guidance: latestRunning
+                        ? `The council run continues in background (delegationId=${latestRunning.id}); call orch_list_delegations to inspect progress and retrieve the completed verdict.`
+                        : 'The council run continues in background; call orch_list_delegations to inspect progress and retrieve the completed verdict.',
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
               notifyDelegation();
-              return { content: res.content, isError: false };
+              return { content: raced.value.content, isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }
@@ -1704,7 +1876,8 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           pluginId: 'work-sessions',
           tier: 'readonly',
           name: 'orch_run_review',
-          description: 'Execute a structured read-only Code Review over the current git changes.',
+          description:
+            'Execute a structured read-only Code Review over the current git changes. Protected by a default 120s soft timeout to prevent 180s MCP hard kills.',
           parameters: {
             type: 'object',
             properties: {
@@ -1722,6 +1895,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   'Optional specialist role ref (e.g. "@reviewer", "@oracle"); defaults to configured @reviewer role when omitted. Arbitrary provider/model binding specs are disallowed.',
               },
               save: { type: 'boolean' },
+              maxWaitMs: {
+                type: 'number',
+                description:
+                  'Optional soft timeout in ms (default 120000, max 150000) before detaching safely without hitting 180s MCP timeout',
+              },
             },
           },
           async execute(args, execCtx) {
@@ -1766,29 +1944,98 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 validatedAgentSpec = `@${normalizedRole}`;
               }
               const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
-              const res = await app.review.runReview({
-                domainSlug: ctx.domainSlug,
-                cwd: targetCwd,
-                ...(activeWsId ? { workSessionId: activeWsId } : {}),
-                parentSessionId: ctx.sessionId,
-                ...(args['mode'] === 'uncommitted' ||
-                args['mode'] === 'default-branch' ||
-                args['mode'] === 'commit' ||
-                args['mode'] === 'range'
-                  ? { mode: args['mode'] }
-                  : {}),
-                ...(typeof args['commit'] === 'string' ? { commit: args['commit'] } : {}),
-                ...(typeof args['fromRef'] === 'string' ? { fromRef: args['fromRef'] } : {}),
-                ...(typeof args['toRef'] === 'string' ? { toRef: args['toRef'] } : {}),
-                ...(contextNote ? { contextNote } : {}),
-                ...(args['engine'] === 'builtin' || args['engine'] === 'acp'
-                  ? { engine: args['engine'] }
-                  : {}),
-                ...(validatedAgentSpec ? { agentSpec: validatedAgentSpec } : {}),
-                ...(typeof args['save'] === 'boolean' ? { save: args['save'] } : {}),
-                signal: execCtx.signal,
-                onStateChanged: notifyDelegation,
-              });
+              const maxWaitMs = resolveOrchSyncMaxWaitMs(args['maxWaitMs']);
+              const willSave =
+                typeof args['save'] === 'boolean'
+                  ? args['save']
+                  : app.review.getPreferences().saveByDefault ?? false;
+              const reviewAc = new AbortController();
+              const onCallerAbort = (): void => {
+                reviewAc.abort(execCtx.signal?.reason ?? new Error('Caller aborted'));
+              };
+              if (execCtx.signal?.aborted) {
+                onCallerAbort();
+              } else {
+                execCtx.signal?.addEventListener('abort', onCallerAbort, { once: true });
+              }
+              let raced;
+              try {
+                raced = await raceWithSoftTimeout(
+                  app.review.runReview({
+                    domainSlug: ctx.domainSlug,
+                    cwd: targetCwd,
+                    ...(activeWsId ? { workSessionId: activeWsId } : {}),
+                    parentSessionId: ctx.sessionId,
+                    ...(args['mode'] === 'uncommitted' ||
+                    args['mode'] === 'default-branch' ||
+                    args['mode'] === 'commit' ||
+                    args['mode'] === 'range'
+                      ? { mode: args['mode'] }
+                      : {}),
+                    ...(typeof args['commit'] === 'string' ? { commit: args['commit'] } : {}),
+                    ...(typeof args['fromRef'] === 'string' ? { fromRef: args['fromRef'] } : {}),
+                    ...(typeof args['toRef'] === 'string' ? { toRef: args['toRef'] } : {}),
+                    ...(contextNote ? { contextNote } : {}),
+                    ...(args['engine'] === 'builtin' || args['engine'] === 'acp'
+                      ? { engine: args['engine'] }
+                      : {}),
+                    ...(validatedAgentSpec ? { agentSpec: validatedAgentSpec } : {}),
+                    ...(typeof args['save'] === 'boolean' ? { save: args['save'] } : {}),
+                    signal: reviewAc.signal,
+                    onStateChanged: notifyDelegation,
+                  }),
+                  maxWaitMs,
+                  notifyDelegation,
+                );
+              } finally {
+                execCtx.signal?.removeEventListener('abort', onCallerAbort);
+              }
+              if (raced.timedOut) {
+                if (!willSave) {
+                  reviewAc.abort(
+                    new Error(`orch_run_review exceeded maxWaitMs (${maxWaitMs}ms)`),
+                  );
+                  return {
+                    content: JSON.stringify(
+                      {
+                        ok: false,
+                        status: 'cancelled_on_timeout',
+                        timedOut: true,
+                        cancelled: true,
+                        savedOnComplete: false,
+                        tool: 'orch_run_review',
+                        maxWaitMs,
+                        message: `orch_run_review exceeded maxWaitMs (${maxWaitMs}ms) and was aborted cleanly to avoid the 180s MCP timeout and prevent silently discarding an unsaved review report.`,
+                        guidance:
+                          'For large diffs, dispatch a Layer 3 @reviewer task via task_dispatch + task_wait, or re-run orch_run_review with save: true (or a narrower commit/range scope).',
+                      },
+                      null,
+                      2,
+                    ),
+                    isError: false,
+                  };
+                }
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: false,
+                      status: 'running',
+                      timedOut: true,
+                      cancelled: false,
+                      savedOnComplete: true,
+                      tool: 'orch_run_review',
+                      maxWaitMs,
+                      message: `orch_run_review exceeded maxWaitMs (${maxWaitMs}ms) and detached safely to avoid the 180s MCP timeout; because save is enabled, the completed report will be written to disk instead of discarded.`,
+                      guidance:
+                        'Wait briefly and check the saved review output under ~/.orc/reviews/, or dispatch a Layer 3 @reviewer task via task_dispatch + task_wait for interactive progress tracking.',
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+              const res = raced.value;
               return {
                 content: JSON.stringify(
                   {

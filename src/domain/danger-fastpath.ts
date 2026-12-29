@@ -1,5 +1,12 @@
 import { normalizeSafeHttpGetHosts } from './decision.js';
-import { isSafeReadOnlyShellCommand } from './readonly-shell.js';
+import {
+  extractKubectlExecInnerTokens,
+  isSafeReadOnlyCommandTokens,
+  isSafeReadOnlyShellCommand,
+  isSafeSenvEnvExportArgs,
+  matchSafeTmpStdoutRedirectInfo,
+  validateReadOnlySenvArgs,
+} from './readonly-shell.js';
 
 const MAX_COMMAND_LENGTH = 8192;
 const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u;
@@ -89,16 +96,21 @@ const FORBIDDEN_NODE_RE =
 interface ParsedToken {
   readonly value: string;
   readonly commandSubs: readonly string[];
+  readonly hasUnquotedGlob: boolean;
+  readonly doubleQuotedOnly: boolean;
 }
 
 interface ParsedStatement {
   readonly raw: string;
   readonly stages: readonly ParsedToken[][];
+  readonly hasRedirect: boolean;
+  readonly hasRelativeTmpRedirect: boolean;
 }
 
 function parseShellStatements(
   rawCmd: string,
   allowCommandSub: boolean,
+  allowTmpRedirect = true,
 ): readonly ParsedStatement[] | null {
   const normalized = rawCmd.replace(/\r\n/gu, '\n').trim();
   if (!normalized || normalized.length > MAX_COMMAND_LENGTH || CONTROL_CHAR_RE.test(normalized)) {
@@ -111,9 +123,14 @@ function parseShellStatements(
   let buf = '';
   let hasToken = false;
   let tokenSubs: string[] = [];
+  let tokenHasUnquotedGlob = false;
+  let tokenDoubleQuotedSegments = 0;
+  let tokenHasNonDoubleQuotedPart = false;
   let stmtStart = 0;
   let pendingAnd = false;
   let pendingPipe = false;
+  let stmtHasRedirect = false;
+  let stmtHasRelativeTmpRedirect = false;
 
   const beginToken = (): void => {
     hasToken = true;
@@ -122,10 +139,18 @@ function parseShellStatements(
 
   const flushToken = (): void => {
     if (!hasToken) return;
-    tokens.push({ value: buf, commandSubs: tokenSubs });
+    tokens.push({
+      value: buf,
+      commandSubs: tokenSubs,
+      hasUnquotedGlob: tokenHasUnquotedGlob,
+      doubleQuotedOnly: tokenDoubleQuotedSegments === 1 && !tokenHasNonDoubleQuotedPart,
+    });
     buf = '';
     hasToken = false;
     tokenSubs = [];
+    tokenHasUnquotedGlob = false;
+    tokenDoubleQuotedSegments = 0;
+    tokenHasNonDoubleQuotedPart = false;
   };
 
   const flushStage = (): boolean => {
@@ -144,11 +169,18 @@ function parseShellStatements(
     } else if (pendingPipe) {
       return false;
     }
-    if (stages.length === 0) return !pendingAnd;
-    statements.push({ raw: normalized.slice(stmtStart, endIdx).trim(), stages });
+    if (stages.length === 0) return !pendingAnd && !stmtHasRedirect;
+    statements.push({
+      raw: normalized.slice(stmtStart, endIdx).trim(),
+      stages,
+      hasRedirect: stmtHasRedirect,
+      hasRelativeTmpRedirect: stmtHasRelativeTmpRedirect,
+    });
     stages = [];
     pendingAnd = false;
     pendingPipe = false;
+    stmtHasRedirect = false;
+    stmtHasRelativeTmpRedirect = false;
     return true;
   };
 
@@ -239,6 +271,17 @@ function parseShellStatements(
         i += stderrRedir[0].length;
         continue;
       }
+      if (ch === '>' || (ch === '1' && normalized[i + 1] === '>')) {
+        if (!allowTmpRedirect) return null;
+        const redir = matchSafeTmpStdoutRedirectInfo(normalized, i);
+        if (redir === null) return null;
+        stmtHasRedirect = true;
+        if (redir.isRelative) {
+          stmtHasRelativeTmpRedirect = true;
+        }
+        i = redir.endIdx;
+        continue;
+      }
       if (ch === '#') return null;
     }
 
@@ -251,6 +294,7 @@ function parseShellStatements(
       const sub = readCommandSub(i + 2);
       if (!sub || !sub.inner) return null;
       beginToken();
+      tokenHasNonDoubleQuotedPart = true;
       buf += `$(${sub.inner})`;
       tokenSubs.push(sub.inner);
       i = sub.endIdx;
@@ -261,6 +305,7 @@ function parseShellStatements(
       const end = normalized.indexOf("'", i + 1);
       if (end < 0) return null;
       beginToken();
+      tokenHasNonDoubleQuotedPart = true;
       buf += normalized.slice(i + 1, end);
       i = end + 1;
       continue;
@@ -268,6 +313,7 @@ function parseShellStatements(
 
     if (ch === '"') {
       beginToken();
+      tokenDoubleQuotedSegments += 1;
       i += 1;
       let closed = false;
       while (i < normalized.length) {
@@ -308,12 +354,17 @@ function parseShellStatements(
     if (ch === '\\') {
       if (i + 1 >= normalized.length) return null;
       beginToken();
+      tokenHasNonDoubleQuotedPart = true;
       buf += normalized[i + 1]!;
       i += 2;
       continue;
     }
 
     beginToken();
+    tokenHasNonDoubleQuotedPart = true;
+    if (ch === '*' || ch === '?' || ch === '[') {
+      tokenHasUnquotedGlob = true;
+    }
     buf += ch;
     i += 1;
   }
@@ -329,13 +380,20 @@ function parseShellStatements(
 }
 
 function isSafeCommandSubInner(inner: string): boolean {
-  const parsed = parseShellStatements(inner, false);
-  if (!parsed || parsed.length !== 1 || parsed[0]!.stages.length !== 1) return false;
-  const tokens = parsed[0]!.stages[0]!.map((t) => t.value);
-  if (tokens.length >= 3 && tokens[0] === 'senv' && tokens[1] === 'env' && tokens[2] === 'get') {
-    return true;
+  const parsed = parseShellStatements(inner, false, false);
+  if (!parsed || parsed.length !== 1 || parsed[0]!.stages.length !== 1 || parsed[0]!.hasRedirect) {
+    return false;
   }
   return isSafeReadOnlyShellCommand(inner);
+}
+
+function isSafeSenvEnvExportSub(inner: string): boolean {
+  const parsed = parseShellStatements(inner, false, false);
+  if (!parsed || parsed.length !== 1 || parsed[0]!.stages.length !== 1 || parsed[0]!.hasRedirect) {
+    return false;
+  }
+  const tokens = parsed[0]!.stages[0]!.map((t) => t.value);
+  return tokens.length >= 3 && tokens[0] === 'senv' && isSafeSenvEnvExportArgs(tokens.slice(1));
 }
 
 function isHarmlessAssignmentToken(tok: ParsedToken, allowSafeSub: boolean): boolean {
@@ -346,12 +404,37 @@ function isHarmlessAssignmentToken(tok: ParsedToken, allowSafeSub: boolean): boo
 }
 
 function isHarmlessAssignmentStatement(stmt: ParsedStatement): boolean {
-  if (stmt.stages.length !== 1) return false;
+  if (stmt.hasRedirect || stmt.stages.length !== 1) return false;
   const stage = stmt.stages[0]!;
   if (stage.length === 0) return false;
   const startIdx = stage[0]!.value === 'export' && stage[0]!.commandSubs.length === 0 ? 1 : 0;
   if (startIdx >= stage.length) return false;
   return stage.slice(startIdx).every((t) => isHarmlessAssignmentToken(t, true));
+}
+
+function isSafeSenvPrefixStatement(stmt: ParsedStatement): boolean {
+  if (stmt.hasRedirect || stmt.stages.length !== 1) return false;
+  const stage = stmt.stages[0]!;
+  if (stage.length === 0) return false;
+
+  // Direct read-only `senv env get | text get | env export` prefix statement
+  if (stage[0]!.value === 'senv' && stage.every((t) => t.commandSubs.length === 0)) {
+    return validateReadOnlySenvArgs(stage.slice(1).map((t) => t.value)).allowed;
+  }
+
+  // Exact double-quoted `eval "$(senv env export ...)"` idiom only (reject unquoted word-splitting form)
+  if (
+    stage.length === 2 &&
+    stage[0]!.value === 'eval' &&
+    stage[0]!.commandSubs.length === 0 &&
+    stage[1]!.doubleQuotedOnly &&
+    stage[1]!.commandSubs.length === 1 &&
+    stage[1]!.value === `$(${stage[1]!.commandSubs[0]!})`
+  ) {
+    return isSafeSenvEnvExportSub(stage[1]!.commandSubs[0]!);
+  }
+
+  return false;
 }
 
 function isSafeSedReadOnly(args: readonly string[]): boolean {
@@ -669,11 +752,14 @@ export function isSafeReadOnlyHttpGetCommand(
   rawCmd: string,
   safeHttpGetHosts?: readonly string[],
 ): boolean {
-  const statements = parseShellStatements(rawCmd, true);
+  const statements = parseShellStatements(rawCmd, true, true);
   if (!statements || statements.length === 0) return false;
 
   for (let i = 0; i < statements.length - 1; i += 1) {
-    if (!isHarmlessAssignmentStatement(statements[i]!)) return false;
+    const prefixStmt = statements[i]!;
+    if (!isHarmlessAssignmentStatement(prefixStmt) && !isSafeSenvPrefixStatement(prefixStmt)) {
+      return false;
+    }
   }
 
   const httpStmt = statements[statements.length - 1]!;
@@ -685,8 +771,15 @@ export function isSafeReadOnlyHttpGetCommand(
   ) {
     cmdIdx += 1;
   }
-  const cmdTokens = primaryStage.slice(cmdIdx);
+  let cmdTokens = primaryStage.slice(cmdIdx);
   if (cmdTokens.length < 2 || cmdTokens.some((t) => t.commandSubs.length > 0)) return false;
+
+  if (cmdTokens[0]!.value === 'kubectl') {
+    const extracted = extractKubectlExecInnerTokens(cmdTokens.slice(1));
+    if (!extracted.ok) return false;
+    cmdTokens = [...extracted.innerTokens];
+    if (cmdTokens.length < 2) return false;
+  }
 
   const cmd = cmdTokens[0]!.value;
   const args = cmdTokens.slice(1).map((t) => t.value);
@@ -749,14 +842,26 @@ function isSafeCoreBuildOrTestCommand(tokens: readonly string[]): boolean {
 }
 
 export function isSafeLocalBuildOrTestCommand(rawCmd: string): boolean {
-  if (!rawCmd || rawCmd.includes('$(') || rawCmd.includes('`')) return false;
-  const statements = parseShellStatements(rawCmd, false);
+  if (!rawCmd || rawCmd.includes('`')) return false;
+  const statements = parseShellStatements(rawCmd, true, true);
   if (!statements || statements.length === 0) return false;
 
   let hasCoreCommand = false;
+  let sawCd = false;
   for (const stmt of statements) {
+    if (sawCd && stmt.hasRelativeTmpRedirect) {
+      return false;
+    }
+
     if (isSafeReadOnlyShellCommand(stmt.raw)) {
+      if (stmt.stages.some((st) => st[0]?.value === 'cd')) {
+        sawCd = true;
+      }
       hasCoreCommand = true;
+      continue;
+    }
+
+    if (isHarmlessAssignmentStatement(stmt) || isSafeSenvPrefixStatement(stmt)) {
       continue;
     }
 
@@ -768,23 +873,30 @@ export function isSafeLocalBuildOrTestCommand(rawCmd: string): boolean {
     ) {
       cmdIdx += 1;
     }
-    const cmdTokens = primaryStage.slice(cmdIdx).map((t) => t.value);
-    if (cmdTokens.length === 0) return false;
+    const primaryCmdTokens = primaryStage.slice(cmdIdx);
+    if (primaryCmdTokens.length === 0 || primaryCmdTokens.some((t) => t.commandSubs.length > 0)) {
+      return false;
+    }
+    const cmdTokens = primaryCmdTokens.map((t) => t.value);
 
     if (cmdTokens[0] === 'cd') {
-      if (cmdTokens.length !== 2 || stmt.stages.length !== 1) return false;
+      if (cmdTokens.length !== 2 || stmt.stages.length !== 1 || stmt.hasRedirect) return false;
+      sawCd = true;
       continue;
     }
 
     if (
       !isSafeCoreBuildOrTestCommand(cmdTokens) &&
-      !isSafeReadOnlyShellCommand(cmdTokens.join(' '))
+      !isSafeReadOnlyCommandTokens(primaryCmdTokens)
     ) {
       return false;
     }
 
     for (const postStage of stmt.stages.slice(1)) {
-      if (!isSafeReadOnlyFilterStage(postStage.map((t) => t.value), SAFE_LOCAL_BUILD_PIPE_CMDS)) {
+      if (
+        postStage.some((t) => t.commandSubs.length > 0) ||
+        !isSafeReadOnlyFilterStage(postStage.map((t) => t.value), SAFE_LOCAL_BUILD_PIPE_CMDS)
+      ) {
         return false;
       }
     }

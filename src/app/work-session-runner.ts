@@ -353,6 +353,8 @@ export interface DispatchWorkSessionTurnOptions {
   readonly agentLabel?: string;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
+  /** Marks reasoningEffort as an explicit focused-session override (e.g. `$think` inside a WorkSession). */
+  readonly explicitReasoningEffort?: boolean;
   readonly outputMode?: OutputMode;
   readonly injectWorkspaceContext?: boolean;
   readonly systemPromptOverride?: string;
@@ -371,6 +373,7 @@ export interface DispatchWorkSessionRunTasksOptions {
   readonly continueOnError?: boolean;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly explicitReasoningEffort?: boolean;
   readonly enterWaiting?: boolean;
   readonly agentLabel?: string;
   readonly originSessionId?: string;
@@ -404,6 +407,7 @@ export interface DispatchWorkSessionResumeOptions {
   readonly agentLabel?: string;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly explicitReasoningEffort?: boolean;
   readonly outputMode?: OutputMode;
   readonly processControl?: OrcProcessControlPort;
   readonly buildMcpBridge?: (
@@ -422,6 +426,7 @@ export interface ApprovePlanAndContinueOptions {
   readonly agentLabel?: string;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly explicitReasoningEffort?: boolean;
   readonly outputMode?: OutputMode;
   readonly processControl?: OrcProcessControlPort;
   readonly buildMcpBridge?: (
@@ -1080,6 +1085,57 @@ export class WorkSessionRunner {
     });
   }
 
+  private resolveWorkSessionCallerReasoningEffort(
+    session: WorkSession,
+    options: {
+      readonly overrideBinding?: AgentBinding;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly explicitReasoningEffort?: boolean;
+    },
+  ): {
+    readonly reasoningEffort?: ReasoningEffort;
+    readonly explicitReasoningEffort?: boolean;
+  } {
+    if (options.overrideBinding?.reasoningEffort) {
+      return {
+        reasoningEffort: options.overrideBinding.reasoningEffort,
+        explicitReasoningEffort: true,
+      };
+    }
+    if (options.explicitReasoningEffort && options.reasoningEffort) {
+      return {
+        reasoningEffort: options.reasoningEffort,
+        explicitReasoningEffort: true,
+      };
+    }
+    if (session.policy.preset === 'quick' && !options.overrideBinding) {
+      return {};
+    }
+    const transcriptBindingEffort = this.store.getSession(
+      session.transcriptSessionId,
+    )?.binding?.reasoningEffort;
+    if (transcriptBindingEffort) {
+      return {};
+    }
+    const roleId = session.policy.preset === 'quick' ? 'helper' : 'orchestrator';
+    if (this.roles?.getRoleBinding(roleId)?.reasoningEffort) {
+      return {};
+    }
+    return options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {};
+  }
+
+  private resolveTaskCallerReasoningEffort(
+    task: SessionTask,
+    reasoningEffort?: ReasoningEffort,
+  ): ReasoningEffort | undefined {
+    if (!reasoningEffort) return undefined;
+    if (task.binding?.reasoningEffort) return undefined;
+    if (task.roleId && this.roles?.getRoleBinding(task.roleId)?.reasoningEffort) {
+      return undefined;
+    }
+    return reasoningEffort;
+  }
+
   private async executeTurnLoop(
     run: ActiveRun,
     initialSession: WorkSession,
@@ -1174,8 +1230,10 @@ export class WorkSessionRunner {
         let emptyBlockedBlockers: string[] = [];
         let deferredEmptyDenialWarnings: string[] = [];
 
-        const skipReasoningEffortForQuick =
-          currentSession.policy.preset === 'quick' && !currentOptions.overrideBinding;
+        const effectiveTurnEffort = this.resolveWorkSessionCallerReasoningEffort(
+          currentSession,
+          currentOptions,
+        );
 
         while (true) {
           const res = await this.chat.sendMessage({
@@ -1195,8 +1253,11 @@ export class WorkSessionRunner {
               currentSession.id,
               currentOptions.permissionMode,
             ),
-            ...(!skipReasoningEffortForQuick && currentOptions.reasoningEffort
-              ? { reasoningEffort: currentOptions.reasoningEffort }
+            ...(effectiveTurnEffort.reasoningEffort
+              ? { reasoningEffort: effectiveTurnEffort.reasoningEffort }
+              : {}),
+            ...(effectiveTurnEffort.explicitReasoningEffort
+              ? { explicitReasoningEffort: true }
               : {}),
             ...(currentOptions.outputMode ? { outputMode: currentOptions.outputMode } : {}),
             ...(currentOptions.injectWorkspaceContext !== undefined
@@ -1631,6 +1692,21 @@ export class WorkSessionRunner {
               }
             : {}),
         };
+        const hasExecutableTasks = this.store
+          .listSessionTasks('work_session', session.id)
+          .some(
+            (t) =>
+              t.taskKind !== 'proposal' &&
+              Boolean(t.key || t.objective.trim() || t.roleId || t.binding),
+          );
+        const effectiveRunTasksEffort = hasExecutableTasks
+          ? {
+              ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+            }
+          : this.resolveWorkSessionCallerReasoningEffort(session, {
+              ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+              ...(options.explicitReasoningEffort ? { explicitReasoningEffort: true } : {}),
+            });
         const res = await this.sessionTasks.runSessionTasks(session.id, {
           ...callbacks,
           ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
@@ -1638,7 +1714,9 @@ export class WorkSessionRunner {
             ? { continueOnError: options.continueOnError }
             : {}),
           ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          ...(effectiveRunTasksEffort.reasoningEffort
+            ? { reasoningEffort: effectiveRunTasksEffort.reasoningEffort }
+            : {}),
           ...(options.enterWaiting !== undefined ? { enterWaiting: options.enterWaiting } : {}),
           leaseToken: lease.token,
           signal: controller.signal,
@@ -1836,9 +1914,13 @@ export class WorkSessionRunner {
       try {
         const onAskPermission =
           options.onAskPermission?.(session) ?? this.defaultAskPermissionProvider?.(session);
+        const effectiveSingleTaskEffort = this.resolveTaskCallerReasoningEffort(
+          task,
+          options.reasoningEffort,
+        );
         const res = await this.sessionTasks.runTask(session.id, task.id, {
           ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-          ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          ...(effectiveSingleTaskEffort ? { reasoningEffort: effectiveSingleTaskEffort } : {}),
           signal: controller.signal,
           callbacks: {
             onTaskStart: (startedTask, agentRef, model) => {
@@ -1990,15 +2072,18 @@ export class WorkSessionRunner {
         ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
         ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
         ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-        ...(!skipReasoningEffortForQuick && options.reasoningEffort
+        ...((!skipReasoningEffortForQuick || options.explicitReasoningEffort) &&
+        options.reasoningEffort
           ? { reasoningEffort: options.reasoningEffort }
           : {}),
+        ...(options.explicitReasoningEffort ? { explicitReasoningEffort: true } : {}),
         ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
         ...(options.emitHandoff !== undefined ? { emitHandoff: options.emitHandoff } : {}),
       });
       return { snapshot, handle };
     }
 
+    const effectiveResumeEffort = this.resolveWorkSessionCallerReasoningEffort(ws, options);
     const nextActionText = snapshot.checkpoint?.nextAction?.trim();
     const input = options.userNote?.trim()
       ? `Resume ${snapshot.session.code} from breakpoint: ${options.userNote.trim()}`
@@ -2016,8 +2101,11 @@ export class WorkSessionRunner {
       ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
       ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
       ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-      ...(!skipReasoningEffortForQuick && options.reasoningEffort
-        ? { reasoningEffort: options.reasoningEffort }
+      ...(effectiveResumeEffort.reasoningEffort
+        ? { reasoningEffort: effectiveResumeEffort.reasoningEffort }
+        : {}),
+      ...(effectiveResumeEffort.explicitReasoningEffort
+        ? { explicitReasoningEffort: true }
         : {}),
       ...(options.outputMode ? { outputMode: options.outputMode } : {}),
       ...(options.processControl ? { processControl: options.processControl } : {}),
@@ -2136,12 +2224,16 @@ export class WorkSessionRunner {
       : `批准方案 v${approved.plan.version} 并继续实施`;
     const promptLines: string[] = [
       `用户已批准方案 v${approved.plan.version}（plan_approval 写门禁已解锁）。`,
-      '请按已批准方案拆解任务并分配对应 specialist role（`task_set_tree` / `task_insert` / `task_assign_worker`），通过 `task_run({ mode: "next_wave" })` 逐波次委派对应 role 执行并根据每波结果动态调整后续任务，完成后按交付收尾流程汇报。',
+      '请按已批准方案拆解任务并分配对应 specialist role（`task_set_tree` / `task_insert` / `task_assign_worker`），通过异步 `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` 逐波次委派对应 role 执行并根据每波结果动态调整后续任务，完成后按交付收尾流程汇报。',
     ];
     if (note) {
       promptLines.push('', `补充约束/说明：${note}`);
     }
 
+    const effectiveApproveEffort = this.resolveWorkSessionCallerReasoningEffort(
+      approved.session,
+      options,
+    );
     const handle = this.dispatchTurn({
       sessionRef: approved.session.id,
       input: promptLines.join('\n'),
@@ -2150,7 +2242,12 @@ export class WorkSessionRunner {
       ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
       ...(options.agentLabel ? { agentLabel: options.agentLabel } : {}),
       ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
-      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(effectiveApproveEffort.reasoningEffort
+        ? { reasoningEffort: effectiveApproveEffort.reasoningEffort }
+        : {}),
+      ...(effectiveApproveEffort.explicitReasoningEffort
+        ? { explicitReasoningEffort: true }
+        : {}),
       ...(options.outputMode ? { outputMode: options.outputMode } : {}),
       ...(options.processControl ? { processControl: options.processControl } : {}),
       ...(options.buildMcpBridge ? { buildMcpBridge: options.buildMcpBridge } : {}),

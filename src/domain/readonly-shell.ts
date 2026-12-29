@@ -8,10 +8,117 @@ const MAX_READONLY_COMMAND_SEGMENTS = 32;
 const STDERR_DEVNULL_RE = /^2>\s*\/dev\/null(?=$|[\s;|&])/u;
 const STDERR_TO_STDOUT_RE = /^2>&1(?=$|[\s;|&])/u;
 const SAFE_COMMAND_NAME_RE = /^[a-z0-9._-]+$/iu;
+const SAFE_TMP_REDIRECT_SEGMENT_RE = /^[A-Za-z0-9._:@+-]+$/u;
+const SAFE_KUBECTL_TARGET_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?$/u;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
 const SAFE_SCRIPT_INTERPRETERS = new Set(['bash', 'sh', 'python3', 'python', 'node']);
 const SAFE_SED_PRINT_EXPR_RE =
   /^(?:\d+|\$)(?:,(?:\d+|\$|\+\d+))?p(?:\s*;\s*(?:\d+|\$)(?:,(?:\d+|\$|\+\d+))?p)*(?:\s*;\s*(?:\d+|\$)q)?$/u;
+
+/**
+ * Validates that a stdout redirection target is strictly contained inside `.tmp/` or `/tmp/`
+ * with no parent traversal (`..`), no current-dir dot segments, no leading/double/trailing slashes,
+ * and no variable/command expansion or shell metacharacters.
+ */
+export function isSafeTmpRedirectPath(rawPath: string): boolean {
+  if (!rawPath || CONTROL_CHAR_RE.test(rawPath)) return false;
+  let rel: string;
+  if (rawPath.startsWith('/tmp/')) {
+    rel = rawPath.slice('/tmp/'.length);
+  } else if (rawPath.startsWith('.tmp/')) {
+    rel = rawPath.slice('.tmp/'.length);
+  } else if (rawPath.startsWith('./.tmp/')) {
+    rel = rawPath.slice('./.tmp/'.length);
+  } else {
+    return false;
+  }
+  if (!rel || rel.startsWith('/') || rel.endsWith('/')) return false;
+  const segments = rel.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') return false;
+    if (!SAFE_TMP_REDIRECT_SEGMENT_RE.test(seg)) return false;
+  }
+  return true;
+}
+
+export interface SafeTmpRedirectMatch {
+  readonly endIdx: number;
+  readonly isRelative: boolean;
+}
+
+/**
+ * Matches a standalone stdout redirection to a safe `.tmp/<rel>` or `/tmp/<rel>` target
+ * starting at `startIdx` (`>`, `>>`, `1>`, `1>>`). Returns `{ endIdx, isRelative }` on match,
+ * or `null` if the syntax or target path is unsafe.
+ */
+export function matchSafeTmpStdoutRedirectInfo(
+  input: string,
+  startIdx: number,
+): SafeTmpRedirectMatch | null {
+  let j = startIdx;
+  if (input[j] === '1' && input[j + 1] === '>') {
+    j += 1;
+  }
+  if (input[j] !== '>') return null;
+  j += 1;
+  if (input[j] === '>') {
+    j += 1;
+  }
+  const afterOp = input[j];
+  if (afterOp === '&' || afterOp === '|' || afterOp === '<' || afterOp === '>') {
+    return null;
+  }
+  while (j < input.length && (input[j] === ' ' || input[j] === '\t')) {
+    j += 1;
+  }
+  if (j >= input.length) return null;
+
+  let target = '';
+  const quote = input[j]!;
+  if (quote === "'" || quote === '"') {
+    const closeIdx = input.indexOf(quote, j + 1);
+    if (closeIdx < 0) return null;
+    target = input.slice(j + 1, closeIdx);
+    j = closeIdx + 1;
+  } else {
+    const start = j;
+    while (j < input.length) {
+      const c = input[j]!;
+      if (c === ' ' || c === '\t' || c === ';' || c === '|' || c === '&' || c === '\n' || c === '\r') {
+        break;
+      }
+      j += 1;
+    }
+    target = input.slice(start, j);
+  }
+
+  if (j < input.length) {
+    const boundary = input[j]!;
+    if (
+      boundary !== ' ' &&
+      boundary !== '\t' &&
+      boundary !== ';' &&
+      boundary !== '|' &&
+      boundary !== '&' &&
+      boundary !== '\n' &&
+      boundary !== '\r'
+    ) {
+      return null;
+    }
+  }
+
+  if (!isSafeTmpRedirectPath(target)) return null;
+  return { endIdx: j, isRelative: !target.startsWith('/tmp/') };
+}
+
+/**
+ * Matches a standalone stdout redirection to a safe `.tmp/<rel>` or `/tmp/<rel>` target
+ * starting at `startIdx` (`>`, `>>`, `1>`, `1>>`). Returns the exclusive end index on match,
+ * or `null` if the syntax or target path is unsafe.
+ */
+export function matchSafeTmpStdoutRedirect(input: string, startIdx: number): number | null {
+  return matchSafeTmpStdoutRedirectInfo(input, startIdx)?.endIdx ?? null;
+}
 
 export interface ReadOnlyShellOptions {
   readonly cwd?: string;
@@ -92,8 +199,13 @@ export function extractShellCommandFromRequest(
   return undefined;
 }
 
+interface ParsedReadOnlySegment {
+  readonly tokens: ShellToken[];
+  readonly hasRelativeTmpRedirect: boolean;
+}
+
 type TokenizeResult =
-  | { readonly ok: true; readonly segments: ShellToken[][] }
+  | { readonly ok: true; readonly segments: ParsedReadOnlySegment[] }
   | { readonly ok: false; readonly reasonCode: ReadOnlyShellRejectCode; readonly detail: string };
 
 /**
@@ -119,8 +231,9 @@ function tokenizeReadOnlySegments(raw: string): TokenizeResult {
     };
   }
 
-  const segments: ShellToken[][] = [];
+  const segments: ParsedReadOnlySegment[] = [];
   let currentSegment: ShellToken[] = [];
+  let segmentHasRelativeTmpRedirect = false;
   let currentToken = '';
   let hasToken = false;
   let hasUnquotedGlob = false;
@@ -151,7 +264,10 @@ function tokenizeReadOnlySegments(raw: string): TokenizeResult {
         detail: '存在空的命令片段',
       };
     }
-    segments.push(currentSegment);
+    segments.push({
+      tokens: currentSegment,
+      hasRelativeTmpRedirect: segmentHasRelativeTmpRedirect,
+    });
     if (segments.length > MAX_READONLY_COMMAND_SEGMENTS) {
       return {
         ok: false,
@@ -160,6 +276,7 @@ function tokenizeReadOnlySegments(raw: string): TokenizeResult {
       };
     }
     currentSegment = [];
+    segmentHasRelativeTmpRedirect = false;
     return null;
   };
 
@@ -245,6 +362,23 @@ function tokenizeReadOnlySegments(raw: string): TokenizeResult {
         ok: false,
         reasonCode: 'forbidden_metachar',
         detail: '仅允许独立的 2>/dev/null 或 2>&1 重定向',
+      };
+    }
+
+    // Allow standalone stdout redirection strictly targeting `.tmp/<rel>` or `/tmp/<rel>`
+    if (!hasToken && (ch === '>' || (ch === '1' && trimmed[i + 1] === '>'))) {
+      const redir = matchSafeTmpStdoutRedirectInfo(trimmed, i);
+      if (redir !== null) {
+        if (redir.isRelative) {
+          segmentHasRelativeTmpRedirect = true;
+        }
+        i = redir.endIdx - 1;
+        continue;
+      }
+      return {
+        ok: false,
+        reasonCode: 'forbidden_metachar',
+        detail: '仅允许将 stdout 重定向到安全临时路径 (.tmp/<rel> 或 /tmp/<rel>)',
       };
     }
 
@@ -1336,10 +1470,883 @@ function validateSafeReadonlyScriptSegment(
   return { allowed: true };
 }
 
+const SQLITE_SAFE_BOOL_FLAGS = new Set([
+  '-readonly', '--readonly',
+  '-safe', '--safe',
+  '-header', '--header',
+  '-noheader', '--noheader',
+  '-column', '--column',
+  '-csv', '--csv',
+  '-json', '--json',
+  '-line', '--line',
+  '-list', '--list',
+  '-markdown', '--markdown',
+  '-table', '--table',
+  '-box', '--box',
+  '-tabs', '--tabs',
+  '-ascii', '--ascii',
+  '-quote', '--quote',
+  '-html', '--html',
+  '-batch', '--batch',
+  '-bail', '--bail',
+  '-echo', '--echo',
+  '-stats', '--stats',
+  '-nofollow', '--nofollow',
+]);
+
+const SQLITE_SAFE_VALUE_FLAGS = new Set([
+  '-separator', '--separator',
+  '-newline', '--newline',
+  '-nullvalue', '--nullvalue',
+]);
+
+const SQLITE_SAFE_URI_PARAMS = new Set(['mode', 'immutable', 'cache', 'nolock', 'psow']);
+
+const SQLITE_FORBIDDEN_KEYWORDS = new Set([
+  'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'DROP', 'ALTER', 'CREATE',
+  'ATTACH', 'DETACH', 'VACUUM', 'REINDEX', 'ANALYZE',
+  'BEGIN', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE',
+  'UPSERT', 'TRUNCATE', 'GRANT', 'REVOKE', 'MERGE',
+]);
+
+const SQLITE_FORBIDDEN_FUNCTIONS = new Set([
+  'LOAD_EXTENSION', 'WRITEFILE', 'EDIT', 'FTS3_TOKENIZER',
+]);
+
+const SQLITE_READONLY_QUERY_PRAGMAS = new Set([
+  'table_list', 'database_list', 'compile_options', 'encoding',
+  'foreign_keys', 'journal_mode', 'synchronous', 'user_version',
+  'schema_version', 'application_id', 'page_size', 'page_count',
+  'freelist_count', 'cache_size', 'busy_timeout', 'temp_store',
+  'auto_vacuum', 'locking_mode', 'read_uncommitted', 'recursive_triggers',
+  'secure_delete', 'wal_autocheckpoint', 'integrity_check', 'quick_check',
+  'foreign_key_check', 'collation_list', 'function_list', 'module_list',
+  'pragma_list', 'data_version', 'max_page_count', 'mmap_size', 'query_only',
+]);
+
+const SQLITE_READONLY_INTROSPECTION_PRAGMAS = new Set([
+  'table_info', 'table_xinfo', 'index_list', 'index_info', 'index_xinfo',
+  'foreign_key_list', 'foreign_key_check', 'integrity_check', 'quick_check',
+  'table_list',
+]);
+
+const SQLITE_ALLOWED_MODES = new Set([
+  'ascii', 'box', 'column', 'csv', 'html', 'json', 'line', 'list',
+  'markdown', 'qbox', 'quote', 'table', 'tabs',
+]);
+
+const SQLITE_SAFE_DOT_ARG_RE = /^[A-Za-z0-9._%*?-]+$/u;
+
+type SqlToken =
+  | { readonly kind: 'word'; readonly value: string; readonly upper: string }
+  | { readonly kind: 'quoted_ident'; readonly value: string; readonly upper: string }
+  | { readonly kind: 'string'; readonly value: string }
+  | { readonly kind: 'number'; readonly value: string }
+  | { readonly kind: 'punct'; readonly value: string };
+
+function isReadOnlySqliteUri(dbArg: string): boolean {
+  if (!dbArg.startsWith('file:')) return false;
+  const hashIdx = dbArg.indexOf('#');
+  const withoutFrag = hashIdx >= 0 ? dbArg.slice(0, hashIdx) : dbArg;
+  const qIdx = withoutFrag.indexOf('?');
+  if (qIdx < 0) return false;
+  const query = withoutFrag.slice(qIdx + 1);
+  if (!query) return false;
+  let sawModeRo = false;
+  for (const pair of query.split('&')) {
+    if (!pair) continue;
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx <= 0) return false;
+    const key = pair.slice(0, eqIdx).toLowerCase();
+    const val = pair.slice(eqIdx + 1).toLowerCase();
+    if (!SQLITE_SAFE_URI_PARAMS.has(key)) return false;
+    if (key === 'mode') {
+      if (val !== 'ro') return false;
+      sawModeRo = true;
+    }
+  }
+  return sawModeRo;
+}
+
+function validateSqliteDotCommand(rawStmt: string): boolean {
+  if (/[\r\n;]/u.test(rawStmt)) return false;
+  const parts = rawStmt.trim().split(/\s+/u).filter((p) => p.length > 0);
+  if (parts.length === 0) return false;
+  const dotCmd = parts[0]!.toLowerCase();
+  const args = parts.slice(1);
+
+  if (dotCmd === '.tables') {
+    if (args.length > 1) return false;
+    return args.length === 0 || SQLITE_SAFE_DOT_ARG_RE.test(args[0]!);
+  }
+  if (dotCmd === '.schema') {
+    let patternCount = 0;
+    for (const a of args) {
+      if (a === '--indent' || a === '--nosys') continue;
+      if (a.startsWith('-')) return false;
+      if (!SQLITE_SAFE_DOT_ARG_RE.test(a)) return false;
+      patternCount += 1;
+    }
+    return patternCount <= 1;
+  }
+  if (dotCmd === '.headers' || dotCmd === '.header') {
+    return args.length === 1 && (args[0]!.toLowerCase() === 'on' || args[0]!.toLowerCase() === 'off');
+  }
+  if (dotCmd === '.mode') {
+    return args.length === 1 && SQLITE_ALLOWED_MODES.has(args[0]!.toLowerCase());
+  }
+  return false;
+}
+
+function tokenizeSqlStatements(rawSql: string): SqlToken[][] | null {
+  const statements: SqlToken[][] = [];
+  let current: SqlToken[] = [];
+  let i = 0;
+
+  while (i < rawSql.length) {
+    const ch = rawSql[i]!;
+
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+
+    // Line comment `-- ... \n`
+    if (ch === '-' && rawSql[i + 1] === '-') {
+      i += 2;
+      while (i < rawSql.length && rawSql[i] !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment `/* ... */` (unclosed fails closed)
+    if (ch === '/' && rawSql[i + 1] === '*') {
+      const end = rawSql.indexOf('*/', i + 2);
+      if (end < 0) return null;
+      i = end + 2;
+      continue;
+    }
+
+    // Statement separator `;`
+    if (ch === ';') {
+      if (current.length > 0) {
+        statements.push(current);
+        current = [];
+      }
+      i += 1;
+      continue;
+    }
+
+    // Single-quoted string literal `'...'` (escaped `''`)
+    if (ch === "'") {
+      let j = i + 1;
+      let val = '';
+      let closed = false;
+      while (j < rawSql.length) {
+        if (rawSql[j] === "'") {
+          if (rawSql[j + 1] === "'") {
+            val += "'";
+            j += 2;
+            continue;
+          }
+          closed = true;
+          j += 1;
+          break;
+        }
+        val += rawSql[j]!;
+        j += 1;
+      }
+      if (!closed) return null;
+      current.push({ kind: 'string', value: val });
+      i = j;
+      continue;
+    }
+
+    // Double-quoted or backtick-quoted identifier
+    if (ch === '"' || ch === '`') {
+      const q = ch;
+      let j = i + 1;
+      let val = '';
+      let closed = false;
+      while (j < rawSql.length) {
+        if (rawSql[j] === q) {
+          if (rawSql[j + 1] === q) {
+            val += q;
+            j += 2;
+            continue;
+          }
+          closed = true;
+          j += 1;
+          break;
+        }
+        val += rawSql[j]!;
+        j += 1;
+      }
+      if (!closed) return null;
+      current.push({ kind: 'quoted_ident', value: val, upper: val.toUpperCase() });
+      i = j;
+      continue;
+    }
+
+    // Bracket-quoted identifier `[...]`
+    if (ch === '[') {
+      const end = rawSql.indexOf(']', i + 1);
+      if (end < 0) return null;
+      const val = rawSql.slice(i + 1, end);
+      current.push({ kind: 'quoted_ident', value: val, upper: val.toUpperCase() });
+      i = end + 1;
+      continue;
+    }
+
+    // Numeric literal
+    if (ch >= '0' && ch <= '9') {
+      let j = i + 1;
+      while (j < rawSql.length && /[0-9._xXa-fA-F]/u.test(rawSql[j]!)) {
+        j += 1;
+      }
+      current.push({ kind: 'number', value: rawSql.slice(i, j) });
+      i = j;
+      continue;
+    }
+
+    // Word / identifier / keyword
+    if (/[A-Za-z_]/u.test(ch)) {
+      let j = i + 1;
+      while (j < rawSql.length && /[A-Za-z0-9_]/u.test(rawSql[j]!)) {
+        j += 1;
+      }
+      const val = rawSql.slice(i, j);
+      current.push({ kind: 'word', value: val, upper: val.toUpperCase() });
+      i = j;
+      continue;
+    }
+
+    // Dot-command token at start of a statement (e.g. `SELECT 1; .shell id`)
+    if (ch === '.' && current.length === 0) {
+      return null;
+    }
+
+    current.push({ kind: 'punct', value: ch });
+    i += 1;
+  }
+
+  if (current.length > 0) {
+    statements.push(current);
+  }
+  return statements;
+}
+
+function validateReadOnlyPragmaTokens(tokens: readonly SqlToken[]): boolean {
+  // Expected: PRAGMA [main|temp .] <name> [ ( <simple-arg> ) ]
+  if (tokens.length < 2) return false;
+  if (tokens.some((t) => t.kind === 'punct' && t.value === '=')) return false;
+
+  let idx = 1;
+  // Optional `main.` or `temp.` schema prefix
+  if (
+    idx + 2 < tokens.length &&
+    (tokens[idx]!.kind === 'word' || tokens[idx]!.kind === 'quoted_ident') &&
+    tokens[idx + 1]!.kind === 'punct' &&
+    tokens[idx + 1]!.value === '.'
+  ) {
+    const schema = tokens[idx]!.value.toLowerCase();
+    if (schema !== 'main' && schema !== 'temp') return false;
+    idx += 2;
+  }
+
+  const nameTok = tokens[idx];
+  if (!nameTok || (nameTok.kind !== 'word' && nameTok.kind !== 'quoted_ident')) return false;
+  const pragmaName = nameTok.value.toLowerCase();
+  idx += 1;
+
+  if (idx === tokens.length) {
+    return SQLITE_READONLY_QUERY_PRAGMAS.has(pragmaName);
+  }
+
+  // Parenthesized single simple argument for read-only introspection pragmas only
+  if (
+    idx + 2 === tokens.length - 1 &&
+    tokens[idx]!.kind === 'punct' &&
+    tokens[idx]!.value === '(' &&
+    tokens[idx + 2]!.kind === 'punct' &&
+    tokens[idx + 2]!.value === ')'
+  ) {
+    if (!SQLITE_READONLY_INTROSPECTION_PRAGMAS.has(pragmaName)) return false;
+    const argTok = tokens[idx + 1]!;
+    return (
+      argTok.kind === 'word' ||
+      argTok.kind === 'quoted_ident' ||
+      argTok.kind === 'string' ||
+      argTok.kind === 'number'
+    );
+  }
+
+  return false;
+}
+
+function validateReadOnlySqlStatementTokens(tokens: readonly SqlToken[], allowExplain: boolean): boolean {
+  if (tokens.length === 0) return false;
+
+  // Reject any forbidden DML/DDL/transaction keyword or dangerous function anywhere in statement
+  for (const tok of tokens) {
+    if (tok.kind === 'word') {
+      if (SQLITE_FORBIDDEN_KEYWORDS.has(tok.upper) || SQLITE_FORBIDDEN_FUNCTIONS.has(tok.upper)) {
+        return false;
+      }
+    } else if (tok.kind === 'quoted_ident') {
+      if (SQLITE_FORBIDDEN_FUNCTIONS.has(tok.upper)) {
+        return false;
+      }
+    }
+  }
+
+  const first = tokens[0]!;
+  if (first.kind !== 'word') return false;
+
+  if (first.upper === 'SELECT') {
+    return true;
+  }
+
+  if (first.upper === 'WITH') {
+    let depth = 0;
+    let sawCteBody = false;
+    let sawMainSelect = false;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const t = tokens[i]!;
+      if (t.kind === 'punct' && t.value === '(') {
+        depth += 1;
+      } else if (t.kind === 'punct' && t.value === ')') {
+        depth -= 1;
+        if (depth < 0) return false;
+        if (depth === 0) sawCteBody = true;
+      } else if (depth === 0 && sawCteBody && t.kind === 'word' && t.upper === 'SELECT') {
+        sawMainSelect = true;
+      }
+    }
+    return depth === 0 && sawMainSelect;
+  }
+
+  if (first.upper === 'PRAGMA') {
+    return validateReadOnlyPragmaTokens(tokens);
+  }
+
+  if (allowExplain && first.upper === 'EXPLAIN') {
+    let restIdx = 1;
+    if (
+      tokens[1]?.kind === 'word' &&
+      tokens[1].upper === 'QUERY' &&
+      tokens[2]?.kind === 'word' &&
+      tokens[2].upper === 'PLAN'
+    ) {
+      restIdx = 3;
+    }
+    const rest = tokens.slice(restIdx);
+    if (rest.length === 0) return false;
+    const next = rest[0]!;
+    if (next.kind !== 'word' || (next.upper !== 'SELECT' && next.upper !== 'WITH')) {
+      return false;
+    }
+    return validateReadOnlySqlStatementTokens(rest, false);
+  }
+
+  return false;
+}
+
+/**
+ * Validates that a sqlite3 SQL or dot-command input string contains ONLY read-only
+ * SQL queries or safe display dot-commands. Fails closed on unclosed quotes/comments,
+ * multi-statement write smuggling, mutating PRAGMAs, or dangerous dot-commands/functions.
+ */
+export function isSafeReadOnlySqliteSql(rawSql: string): boolean {
+  const trimmed = rawSql.trim();
+  if (!trimmed) return false;
+
+  // Dot-commands start with `.` at line start
+  if (trimmed.startsWith('.')) {
+    return validateSqliteDotCommand(trimmed);
+  }
+
+  // Reject any embedded dot-command line (e.g. multi-line `.shell`)
+  if (/\r|\n/u.test(trimmed)) {
+    for (const line of trimmed.split(/\r?\n/u)) {
+      if (line.trimStart().startsWith('.')) return false;
+    }
+  }
+
+  const statements = tokenizeSqlStatements(trimmed);
+  if (!statements || statements.length === 0) return false;
+  return statements.every((stmt) => validateReadOnlySqlStatementTokens(stmt, true));
+}
+
+function validateReadOnlySqliteSegment(args: readonly string[]): ReadOnlyShellCheckResult {
+  let hasReadonlyFlag = false;
+  const cmdSqlInputs: string[] = [];
+  let idx = 0;
+
+  while (idx < args.length) {
+    const a = args[idx]!;
+    if (a === '--') {
+      idx += 1;
+      break;
+    }
+    if (!a.startsWith('-')) {
+      break;
+    }
+    if (SQLITE_SAFE_BOOL_FLAGS.has(a)) {
+      if (a === '-readonly' || a === '--readonly') {
+        hasReadonlyFlag = true;
+      }
+      idx += 1;
+      continue;
+    }
+    if (SQLITE_SAFE_VALUE_FLAGS.has(a)) {
+      if (idx + 1 >= args.length) {
+        return {
+          allowed: false,
+          reasonCode: 'unsafe_arguments',
+          detail: `sqlite3 选项 '${a}' 缺少参数`,
+        };
+      }
+      idx += 2;
+      continue;
+    }
+    if (a === '-cmd' || a === '--cmd') {
+      if (idx + 1 >= args.length) {
+        return {
+          allowed: false,
+          reasonCode: 'unsafe_arguments',
+          detail: `sqlite3 选项 '${a}' 缺少命令参数`,
+        };
+      }
+      cmdSqlInputs.push(args[idx + 1]!);
+      idx += 2;
+      continue;
+    }
+    return {
+      allowed: false,
+      reasonCode: 'option_not_allowed',
+      detail: `sqlite3 不允许选项 '${a}'`,
+    };
+  }
+
+  const positionals = args.slice(idx);
+  if (positionals.length < 2) {
+    return {
+      allowed: false,
+      reasonCode: 'unsafe_arguments',
+      detail: 'sqlite3 只读模式必须同时指定数据库路径与显式只读 SQL 参数（禁止交互式 stdin）',
+    };
+  }
+
+  const dbArg = positionals[0]!;
+  if (!dbArg.trim()) {
+    return {
+      allowed: false,
+      reasonCode: 'unsafe_arguments',
+      detail: 'sqlite3 数据库参数为空',
+    };
+  }
+
+  if (!hasReadonlyFlag && !isReadOnlySqliteUri(dbArg)) {
+    return {
+      allowed: false,
+      reasonCode: 'unsafe_arguments',
+      detail: 'sqlite3 必须显式指定 -readonly 或 file:...?mode=ro 只读 URI',
+    };
+  }
+
+  const sqlArgs = [...cmdSqlInputs, ...positionals.slice(1)];
+  for (const sql of sqlArgs) {
+    if (!isSafeReadOnlySqliteSql(sql)) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_arguments',
+        detail: 'sqlite3 包含非只读 SQL、写 PRAGMA 或危险点命令',
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
+const SENV_SHARED_BOOL_FLAGS = new Set(['-h', '--help', '--refresh', '--strict-sync']);
+const SENV_GET_BOOL_FLAGS = new Set(['-d', '--decode', '--loose']);
+const SENV_EXPORT_BOOL_FLAGS = new Set(['--if-session']);
+const SENV_SHARED_VALUE_FLAGS = new Set(['-g', '--group']);
+
+/**
+ * Validates read-only `senv` subcommands: `senv env get`, `senv text get`, and `senv env export`.
+ * Rejects mutating subcommands (`set`, `del`, `delete`, `rm`, `append`, etc.) and file/clipboard
+ * output flags (`-o`, `--output`, `--mode`, `--copy`).
+ */
+export function validateReadOnlySenvArgs(args: readonly string[]): ReadOnlyShellCheckResult {
+  const positionals: string[] = [];
+  let afterDoubleDash = false;
+  let sawHelp = false;
+  let sawGetOnlyFlag = false;
+  let sawExportOnlyFlag = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (afterDoubleDash) {
+      positionals.push(a);
+      continue;
+    }
+    if (a === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (a.startsWith('-')) {
+      if (SENV_SHARED_BOOL_FLAGS.has(a)) {
+        if (a === '-h' || a === '--help') sawHelp = true;
+        continue;
+      }
+      if (SENV_GET_BOOL_FLAGS.has(a)) {
+        sawGetOnlyFlag = true;
+        continue;
+      }
+      if (SENV_EXPORT_BOOL_FLAGS.has(a)) {
+        sawExportOnlyFlag = true;
+        continue;
+      }
+      if (SENV_SHARED_VALUE_FLAGS.has(a)) {
+        if (i + 1 >= args.length || !args[i + 1]!.trim() || args[i + 1]!.startsWith('-')) {
+          return {
+            allowed: false,
+            reasonCode: 'unsafe_arguments',
+            detail: `senv 选项 '${a}' 缺少参数`,
+          };
+        }
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('--group=')) {
+        const val = a.slice(a.indexOf('=') + 1);
+        if (!val.trim()) {
+          return {
+            allowed: false,
+            reasonCode: 'unsafe_arguments',
+            detail: `senv 选项 '${a}' 参数为空`,
+          };
+        }
+        continue;
+      }
+      return {
+        allowed: false,
+        reasonCode: 'option_not_allowed',
+        detail: `senv 不允许选项 '${a}'`,
+      };
+    }
+    positionals.push(a);
+  }
+
+  const groupCmd = positionals[0];
+  const actionCmd = positionals[1];
+
+  if ((groupCmd === 'env' || groupCmd === 'text') && actionCmd === 'get') {
+    if (sawExportOnlyFlag) {
+      return {
+        allowed: false,
+        reasonCode: 'option_not_allowed',
+        detail: `senv ${groupCmd} get 不允许 --if-session`,
+      };
+    }
+    if (!sawHelp && (positionals.length !== 3 || !positionals[2]!.trim())) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_arguments',
+        detail: `senv ${groupCmd} get 需要单个键名参数`,
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (groupCmd === 'env' && actionCmd === 'export') {
+    if (sawGetOnlyFlag) {
+      return {
+        allowed: false,
+        reasonCode: 'option_not_allowed',
+        detail: 'senv env export 不允许 -d/--decode/--loose',
+      };
+    }
+    if (positionals.length > 3) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_arguments',
+        detail: 'senv env export 参数过多',
+      };
+    }
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    reasonCode: 'command_not_allowed',
+    detail: `senv 仅允许 env get / text get / env export 只读子命令`,
+  };
+}
+
+/**
+ * Returns `true` only when `args` (after `senv`) represent a valid read-only `senv env export` call.
+ */
+export function isSafeSenvEnvExportArgs(args: readonly string[]): boolean {
+  const res = validateReadOnlySenvArgs(args);
+  if (!res.allowed) return false;
+  let sawEnv = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === '--') break;
+    if (SENV_SHARED_VALUE_FLAGS.has(a)) {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    if (!sawEnv) {
+      if (a !== 'env') return false;
+      sawEnv = true;
+    } else {
+      return a === 'export';
+    }
+  }
+  return false;
+}
+
+const KUBECTL_GLOBAL_VALUE_FLAGS = new Set([
+  '-n', '--namespace', '--context', '--request-timeout',
+]);
+
+const KUBECTL_EXEC_VALUE_FLAGS = new Set([
+  ...KUBECTL_GLOBAL_VALUE_FLAGS,
+  '-c', '--container', '--pod-running-timeout',
+]);
+
+const KUBECTL_EXEC_BOOL_FLAGS = new Set(['-q', '--quiet']);
+
+function isForbiddenKubectlInteractiveFlag(flag: string): boolean {
+  if (
+    flag === '-i' ||
+    flag === '-t' ||
+    flag === '--stdin' ||
+    flag.startsWith('--stdin=') ||
+    flag === '--tty' ||
+    flag.startsWith('--tty=')
+  ) {
+    return true;
+  }
+  if (flag.startsWith('-') && !flag.startsWith('--') && flag.length > 1) {
+    return flag.slice(1).includes('i') || flag.slice(1).includes('t');
+  }
+  return false;
+}
+
+function consumeKubectlValueFlag(
+  arg: string,
+  allowedFlags: ReadonlySet<string>,
+): 'separate' | 'inline' | 'invalid_inline' | null {
+  if (allowedFlags.has(arg)) return 'separate';
+  if (arg.startsWith('--') && arg.includes('=')) {
+    const eqIdx = arg.indexOf('=');
+    const name = arg.slice(0, eqIdx);
+    const val = arg.slice(eqIdx + 1);
+    if (allowedFlags.has(name)) {
+      return val.trim().length > 0 ? 'inline' : 'invalid_inline';
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts the inner command tokens from a non-interactive `kubectl [...] exec [...] <pod> [--] <inner...>`
+ * invocation. Rejects `-i`/`--stdin`/`-t`/`--tty`, unknown flags, missing pod, empty inner command,
+ * and flag-bearing inner commands without an explicit `--` delimiter.
+ */
+export function extractKubectlExecInnerTokens<
+  T extends {
+    readonly value: string;
+    readonly hasUnquotedGlob?: boolean;
+    readonly isEscapedParen?: boolean;
+  },
+>(
+  argTokens: readonly T[],
+):
+  | { readonly ok: true; readonly innerTokens: readonly T[] }
+  | { readonly ok: false; readonly reasonCode: ReadOnlyShellRejectCode; readonly detail: string } {
+  let i = 0;
+
+  // 1. Prefix global flags before `exec`
+  while (i < argTokens.length) {
+    const tok = argTokens[i]!;
+    const a = tok.value;
+    if (tok.hasUnquotedGlob || tok.isEscapedParen) {
+      return {
+        ok: false,
+        reasonCode: 'unsafe_arguments',
+        detail: 'kubectl 参数不允许裸通配符或转义括号',
+      };
+    }
+    if (!a.startsWith('-')) break;
+    if (isForbiddenKubectlInteractiveFlag(a)) {
+      return {
+        ok: false,
+        reasonCode: 'option_not_allowed',
+        detail: `kubectl exec 禁止交互流选项 '${a}'`,
+      };
+    }
+    const vf = consumeKubectlValueFlag(a, KUBECTL_GLOBAL_VALUE_FLAGS);
+    if (vf === 'inline') {
+      i += 1;
+      continue;
+    }
+    if (vf === 'separate') {
+      const valTok = argTokens[i + 1];
+      if (
+        !valTok ||
+        !valTok.value.trim() ||
+        valTok.value.startsWith('-') ||
+        valTok.hasUnquotedGlob ||
+        valTok.isEscapedParen
+      ) {
+        return {
+          ok: false,
+          reasonCode: 'unsafe_arguments',
+          detail: `kubectl 选项 '${a}' 缺少有效参数`,
+        };
+      }
+      i += 2;
+      continue;
+    }
+    return {
+      ok: false,
+      reasonCode: 'option_not_allowed',
+      detail: `kubectl 不允许前缀选项 '${a}'`,
+    };
+  }
+
+  // 2. Require `exec` subcommand
+  if (argTokens[i]?.value !== 'exec') {
+    return {
+      ok: false,
+      reasonCode: 'command_not_allowed',
+      detail: `kubectl 仅允许非交互 exec 只读子命令`,
+    };
+  }
+  i += 1;
+
+  // 3. Parse `exec` options and `<pod>` up to `--` or inner command
+  let pod: string | undefined;
+  let innerTokens: readonly T[] = [];
+  let sawDoubleDash = false;
+
+  while (i < argTokens.length) {
+    const tok = argTokens[i]!;
+    const a = tok.value;
+
+    if (a === '--') {
+      sawDoubleDash = true;
+      innerTokens = argTokens.slice(i + 1);
+      break;
+    }
+
+    if (tok.hasUnquotedGlob || tok.isEscapedParen) {
+      return {
+        ok: false,
+        reasonCode: 'unsafe_arguments',
+        detail: 'kubectl exec 参数不允许裸通配符或转义括号',
+      };
+    }
+
+    if (a.startsWith('-')) {
+      if (isForbiddenKubectlInteractiveFlag(a)) {
+        return {
+          ok: false,
+          reasonCode: 'option_not_allowed',
+          detail: `kubectl exec 禁止交互流选项 '${a}'`,
+        };
+      }
+      if (KUBECTL_EXEC_BOOL_FLAGS.has(a)) {
+        i += 1;
+        continue;
+      }
+      const vf = consumeKubectlValueFlag(a, KUBECTL_EXEC_VALUE_FLAGS);
+      if (vf === 'inline') {
+        i += 1;
+        continue;
+      }
+      if (vf === 'separate') {
+        const valTok = argTokens[i + 1];
+        if (
+          !valTok ||
+          !valTok.value.trim() ||
+          valTok.value.startsWith('-') ||
+          valTok.hasUnquotedGlob ||
+          valTok.isEscapedParen
+        ) {
+          return {
+            ok: false,
+            reasonCode: 'unsafe_arguments',
+            detail: `kubectl exec 选项 '${a}' 缺少有效参数`,
+          };
+        }
+        i += 2;
+        continue;
+      }
+      return {
+        ok: false,
+        reasonCode: 'option_not_allowed',
+        detail: `kubectl exec 不允许选项 '${a}'`,
+      };
+    }
+
+    if (!pod) {
+      if (!SAFE_KUBECTL_TARGET_RE.test(a) || a.includes('..')) {
+        return {
+          ok: false,
+          reasonCode: 'unsafe_arguments',
+          detail: `kubectl exec 目标 Pod 名非法 '${a}'`,
+        };
+      }
+      pod = a;
+      i += 1;
+      continue;
+    }
+
+    // Without `--`, treat remaining tokens as inner command only if none start with `-`
+    // (prevents Cobra from interpreting inner flags like `-it` as kubectl exec flags).
+    innerTokens = argTokens.slice(i);
+    break;
+  }
+
+  if (!pod) {
+    return {
+      ok: false,
+      reasonCode: 'unsafe_arguments',
+      detail: 'kubectl exec 缺少目标 Pod 参数',
+    };
+  }
+  if (innerTokens.length === 0) {
+    return {
+      ok: false,
+      reasonCode: 'unsafe_arguments',
+      detail: 'kubectl exec 缺少内部执行命令',
+    };
+  }
+  if (!sawDoubleDash && innerTokens.some((t) => t.value.startsWith('-'))) {
+    return {
+      ok: false,
+      reasonCode: 'unsafe_arguments',
+      detail: 'kubectl exec 内部命令含选项时必须使用 -- 分隔',
+    };
+  }
+
+  return { ok: true, innerTokens };
+}
+
 function validateReadOnlySegment(
   tokens: readonly ShellToken[],
   options?: ReadOnlyShellOptions,
   allowRelativeScriptPath = true,
+  kubectlDepth = 0,
 ): ReadOnlyShellCheckResult {
   const registeredScriptResult = validateSafeReadonlyScriptSegment(
     tokens,
@@ -1365,10 +2372,30 @@ function validateReadOnlySegment(
   }
 
   const cmd = cmdTok.value;
+  const argTokens = tokens.slice(1);
+
+  if (cmd === 'kubectl') {
+    if (kubectlDepth >= 1) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_arguments',
+        detail: '禁止嵌套 kubectl exec 调用',
+      };
+    }
+    const extracted = extractKubectlExecInnerTokens(argTokens);
+    if (!extracted.ok) {
+      return {
+        allowed: false,
+        reasonCode: extracted.reasonCode,
+        detail: extracted.detail,
+      };
+    }
+    return validateReadOnlySegment(extracted.innerTokens, undefined, false, kubectlDepth + 1);
+  }
+
   const globError = hasSafeGlobPlacement(tokens);
   if (globError) return globError;
 
-  const argTokens = tokens.slice(1);
   if (cmd === 'find') {
     return validateFindSegment(argTokens);
   }
@@ -1401,6 +2428,14 @@ function validateReadOnlySegment(
     return validateGitSegment(args);
   }
 
+  if (cmd === 'sqlite3') {
+    return validateReadOnlySqliteSegment(args);
+  }
+
+  if (cmd === 'senv') {
+    return validateReadOnlySenvArgs(args);
+  }
+
   const spec = COMMAND_SPECS.get(cmd);
   if (!spec) {
     return {
@@ -1411,6 +2446,33 @@ function validateReadOnlySegment(
   }
 
   return validateSpecCommandSegment(cmd, args, spec);
+}
+
+/**
+ * Validates an already-tokenized single command segment directly without re-tokenizing
+ * (prevents shell quote-smuggling via `tokens.join(' ')`).
+ */
+export function isSafeReadOnlyCommandTokens(
+  tokens: readonly {
+    readonly value: string;
+    readonly hasUnquotedGlob?: boolean;
+    readonly isEscapedParen?: boolean;
+  }[],
+  options?: ReadOnlyShellOptions,
+): boolean {
+  if (tokens.length === 0) return false;
+  const shellTokens: ShellToken[] = [];
+  for (const tok of tokens) {
+    if (/[\r\n\0]/u.test(tok.value) || CONTROL_CHAR_RE.test(tok.value)) {
+      return false;
+    }
+    shellTokens.push({
+      value: tok.value,
+      hasUnquotedGlob: Boolean(tok.hasUnquotedGlob),
+      isEscapedParen: Boolean(tok.isEscapedParen),
+    });
+  }
+  return validateReadOnlySegment(shellTokens, options, false).allowed;
 }
 
 /**
@@ -1432,9 +2494,16 @@ export function classifyReadOnlyShellCommand(
   }
   let sawCd = false;
   for (const seg of tokenized.segments) {
-    const res = validateReadOnlySegment(seg, options, !sawCd);
+    if ((sawCd || seg.tokens[0]?.value === 'cd') && seg.hasRelativeTmpRedirect) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_arguments',
+        detail: 'cd 之后禁止重定向到相对路径 .tmp/（请改用绝对路径 /tmp/<rel>）',
+      };
+    }
+    const res = validateReadOnlySegment(seg.tokens, options, !sawCd);
     if (!res.allowed) return res;
-    if (seg[0]?.value === 'cd') {
+    if (seg.tokens[0]?.value === 'cd') {
       sawCd = true;
     }
   }

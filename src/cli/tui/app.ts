@@ -1006,6 +1006,8 @@ export class OrcTuiController {
     }
   >();
   private bindingOverride: AgentBinding | undefined;
+  private bindingOverrideFromPreset = false;
+  private readonly sessionReasoningEffortOverrides = new Map<string, ReasoningEffort>();
   private activePresetId: string | undefined;
   private permissionMode: PermissionMode;
   private reasoningEffort: ReasoningEffort;
@@ -1165,6 +1167,7 @@ export class OrcTuiController {
         : undefined;
 
     this.bindingOverride = options.binding;
+    this.bindingOverrideFromPreset = false;
     if (!options.binding) {
       const savedPreset = app.agents.getEffectiveActivePreset(harnixSettings);
       if (savedPreset && savedPreset.reasoningEffort === this.reasoningEffort) {
@@ -1173,6 +1176,7 @@ export class OrcTuiController {
           this.bindingOverride = toAgentPresetBinding(savedPreset, {
             permissionMode: this.permissionMode,
           });
+          this.bindingOverrideFromPreset = true;
           this.activePresetId = savedPreset.id;
         } catch {
           app.agents.setActiveAgentPresetId(null);
@@ -2363,8 +2367,12 @@ export class OrcTuiController {
     const visibleQueued = this.getVisibleQueuedMessages();
 
     const activePreset = this.resolveActivePreset();
+    const focusedSessionEffort =
+      this.activeWorkSession && !this.attachedTask
+        ? this.sessionReasoningEffortOverrides.get(this.activeWorkSession.id)
+        : undefined;
     const effectiveEffort: ReasoningEffort =
-      this.bindingOverride?.reasoningEffort ?? this.reasoningEffort;
+      focusedSessionEffort ?? this.bindingOverride?.reasoningEffort ?? this.reasoningEffort;
     const sessionTotalDurationMs = this.activeWorkSession
       ? this.resolveWorkSessionTotalDurationMs(
           this.activeWorkSession.id,
@@ -4304,6 +4312,7 @@ export class OrcTuiController {
       permissionMode: this.permissionMode,
     });
     this.bindingOverride = binding;
+    this.bindingOverrideFromPreset = true;
     this.reasoningEffort = preset.reasoningEffort;
     this.activePresetId = preset.id;
     if (preset.binding.harnessKind === 'native' || preset.binding.harnessKind === 'pi') {
@@ -4397,6 +4406,9 @@ export class OrcTuiController {
   private cycleReasoningEffort(): void {
     const idx = EFFORT_CYCLE.indexOf(this.reasoningEffort);
     this.reasoningEffort = EFFORT_CYCLE[(idx + 1) % EFFORT_CYCLE.length]!;
+    if (this.activeWorkSession && !this.attachedTask) {
+      this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, this.reasoningEffort);
+    }
     if (this.bindingOverride) {
       this.bindingOverride = {
         ...this.bindingOverride,
@@ -4406,6 +4418,37 @@ export class OrcTuiController {
     this.app.updateUiPreferences({ reasoningEffort: this.reasoningEffort });
     this.syncActivePresetState();
     this.refreshUi();
+  }
+
+  private buildWorkSessionOverrideBinding(isQuickTarget: boolean): AgentBinding | undefined {
+    if (isQuickTarget || !this.bindingOverride) return undefined;
+    if (this.bindingOverrideFromPreset) {
+      const { reasoningEffort: _presetEffort, ...withoutPresetEffort } = this.bindingOverride;
+      return withoutPresetEffort;
+    }
+    return this.bindingOverride;
+  }
+
+  private resolveWorkSessionDispatchEffort(
+    targetSessionId: string | undefined,
+    isQuickTarget: boolean,
+  ): {
+    readonly reasoningEffort?: ReasoningEffort;
+    readonly explicitReasoningEffort?: boolean;
+  } {
+    const explicitSessionEffort = targetSessionId
+      ? this.sessionReasoningEffortOverrides.get(targetSessionId)
+      : undefined;
+    if (explicitSessionEffort) {
+      return {
+        reasoningEffort: explicitSessionEffort,
+        explicitReasoningEffort: true,
+      };
+    }
+    if (isQuickTarget) {
+      return {};
+    }
+    return { reasoningEffort: this.reasoningEffort };
   }
 
   private toggleExpandDetails(): void {
@@ -6976,7 +7019,7 @@ export class OrcTuiController {
         : `批准方案 v${approved.plan.version} 并继续实施`;
       const promptLines: string[] = [
         `用户已批准方案 v${approved.plan.version}（plan_approval 写门禁已解锁）。`,
-        '请按已批准方案拆解任务并分配对应 specialist role（`task_set_tree` / `task_insert` / `task_assign_worker`），通过 `task_run({ mode: "next_wave" })` 逐波次委派对应 role 执行并根据每波结果动态调整后续任务，完成后按交付收尾流程汇报。',
+        '请按已批准方案拆解任务并分配对应 specialist role（`task_set_tree` / `task_insert` / `task_assign_worker`），通过异步 `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` 逐波次委派对应 role 执行并根据每波结果动态调整后续任务，完成后按交付收尾流程汇报。',
       ];
       if (note) {
         promptLines.push('', `补充约束/说明：${note}`);
@@ -8011,17 +8054,22 @@ export class OrcTuiController {
         return;
       }
       const isQuickTarget = target.policy.preset === 'quick';
+      const wsOverrideBinding = this.buildWorkSessionOverrideBinding(isQuickTarget);
+      const wsDispatchEffort = this.resolveWorkSessionDispatchEffort(target.id, isQuickTarget);
       const res = this.app.workSessionRunner.dispatchResume({
         sessionRef: target.id,
         ...(options?.prompt ? { userNote: options.prompt } : {}),
         ...(options?.resetFailed ? { resetFailed: true } : {}),
         originSessionId: this.mainSession.id,
-        ...(!isQuickTarget && this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+        ...(wsOverrideBinding ? { overrideBinding: wsOverrideBinding } : {}),
         agentLabel: isQuickTarget
           ? this.app.roles.getRoleView('helper', this.domain).effectiveLabel
           : this.resolveActiveAgentLabel(),
         permissionMode: this.permissionMode,
-        ...(!isQuickTarget ? { reasoningEffort: this.reasoningEffort } : {}),
+        ...(wsDispatchEffort.reasoningEffort
+          ? { reasoningEffort: wsDispatchEffort.reasoningEffort }
+          : {}),
+        ...(wsDispatchEffort.explicitReasoningEffort ? { explicitReasoningEffort: true } : {}),
         outputMode: this.outputMode,
         processControl: this.buildProcessControlPort(),
         buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
@@ -8135,11 +8183,18 @@ export class OrcTuiController {
 
     if (options.bg) {
       try {
+        const wsDispatchEffort = this.resolveWorkSessionDispatchEffort(
+          target.id,
+          target.policy.preset === 'quick',
+        );
         const handle = this.app.workSessionRunner.dispatchRunTasks({
           sessionRef: target.id,
           concurrency: options.concurrency,
           permissionMode: this.permissionMode,
-          reasoningEffort: this.reasoningEffort,
+          ...(wsDispatchEffort.reasoningEffort
+            ? { reasoningEffort: wsDispatchEffort.reasoningEffort }
+            : {}),
+          ...(wsDispatchEffort.explicitReasoningEffort ? { explicitReasoningEffort: true } : {}),
           agentLabel: this.resolveActiveAgentLabel(),
           originSessionId: this.mainSession.id,
           onAskPermission: (ws) =>
@@ -9180,6 +9235,7 @@ export class OrcTuiController {
             model: activeProv.defaultModel,
             permissionMode: this.permissionMode,
           };
+          this.bindingOverrideFromPreset = false;
           this.feed.addNotice(
             'ok',
             `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
@@ -9188,6 +9244,7 @@ export class OrcTuiController {
           );
         } else {
           this.bindingOverride = undefined;
+          this.bindingOverrideFromPreset = false;
           this.feed.addNotice(
             'warn',
             `Switched default engine → ${kind}, but no LLM provider is configured yet.`,
@@ -9206,6 +9263,7 @@ export class OrcTuiController {
           acpAgentId: id,
           permissionMode: this.permissionMode,
         };
+        this.bindingOverrideFromPreset = false;
         this.feed.addNotice(
           'ok',
           `Synced & connected ACP agent → acp:${id} (${disc.name})`,
@@ -9220,6 +9278,7 @@ export class OrcTuiController {
           acpAgentId: id,
           permissionMode: this.permissionMode,
         };
+        this.bindingOverrideFromPreset = false;
         this.feed.addNotice(
           'ok',
           `Connected ACP agent → acp:${id}`,
@@ -9435,6 +9494,7 @@ export class OrcTuiController {
         activate: true,
       });
       this.bindingOverride = toAgentPresetBinding(saved, { permissionMode: this.permissionMode });
+      this.bindingOverrideFromPreset = true;
       this.activePresetId = saved.id;
       this.feed.addNotice(
         'ok',
@@ -9653,6 +9713,10 @@ export class OrcTuiController {
                 ...nextBinding,
                 reasoningEffort: effort,
               };
+              this.bindingOverrideFromPreset = false;
+              if (this.activeWorkSession && !this.attachedTask) {
+                this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, effort);
+              }
               this.syncActivePresetState();
               this.feed.addNotice(
                 'ok',
@@ -9669,6 +9733,7 @@ export class OrcTuiController {
                 ...nextBinding,
                 reasoningEffort: keptEffort,
               };
+              this.bindingOverrideFromPreset = false;
               this.syncActivePresetState();
               this.feed.addNotice(
                 'ok',
@@ -9812,6 +9877,10 @@ export class OrcTuiController {
                   ...parsed,
                   reasoningEffort: finalEffort,
                 };
+                this.bindingOverrideFromPreset = false;
+                if (chosenEffort && this.activeWorkSession && !this.attachedTask) {
+                  this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, chosenEffort);
+                }
                 this.syncActivePresetState();
                 this.feed.addNotice(
                   'ok',
@@ -9938,6 +10007,7 @@ export class OrcTuiController {
         model: prov.defaultModel,
         permissionMode: this.permissionMode,
       };
+      this.bindingOverrideFromPreset = false;
       this.syncActivePresetState();
       this.feed.addNotice(
         'ok',
@@ -10001,6 +10071,7 @@ export class OrcTuiController {
             model: added.defaultModel,
             permissionMode: this.permissionMode,
           };
+          this.bindingOverrideFromPreset = false;
           const envNote = added.apiKeyEnv
             ? process.env[added.apiKeyEnv]?.trim()
               ? `Using env ${added.apiKeyEnv} (detected).`
@@ -11111,6 +11182,11 @@ export class OrcTuiController {
     }
 
     const isQuickTarget = opts.preset === 'quick' || existingTarget?.policy.preset === 'quick';
+    const wsOverrideBinding = this.buildWorkSessionOverrideBinding(isQuickTarget);
+    const wsDispatchEffort = this.resolveWorkSessionDispatchEffort(
+      existingTarget?.id,
+      isQuickTarget,
+    );
     const handle = this.app.workSessionRunner.dispatchTurn({
       ...(opts.sessionRef ? { sessionRef: opts.sessionRef } : {}),
       domainSlug: opts.domainSlug ?? this.domain.slug,
@@ -11131,12 +11207,15 @@ export class OrcTuiController {
       displayInput: opts.displayInput ?? userInput,
       attachedFiles,
       activatedSkills: mentionedSkills,
-      ...(!isQuickTarget && this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+      ...(wsOverrideBinding ? { overrideBinding: wsOverrideBinding } : {}),
       agentLabel: isQuickTarget
         ? this.app.roles.getRoleView('helper', this.domain).effectiveLabel
         : activeInfo.label,
       permissionMode: this.permissionMode,
-      ...(!isQuickTarget ? { reasoningEffort: this.reasoningEffort } : {}),
+      ...(wsDispatchEffort.reasoningEffort
+        ? { reasoningEffort: wsDispatchEffort.reasoningEffort }
+        : {}),
+      ...(wsDispatchEffort.explicitReasoningEffort ? { explicitReasoningEffort: true } : {}),
       outputMode: this.outputMode,
       injectWorkspaceContext: this.injectWorkspaceContext,
       processControl,
@@ -13486,6 +13565,11 @@ export class OrcTuiController {
           this.reasoningEffort = rest as ReasoningEffort;
           if (!this.activeWorkSession && !this.attachedTask) {
             this.mainReasoningEffort = this.reasoningEffort;
+          } else if (this.activeWorkSession && !this.attachedTask) {
+            this.sessionReasoningEffortOverrides.set(
+              this.activeWorkSession.id,
+              this.reasoningEffort,
+            );
           }
           if (this.bindingOverride) {
             this.bindingOverride = {
@@ -14016,6 +14100,7 @@ export class OrcTuiController {
                 model: added.defaultModel,
                 permissionMode: this.permissionMode,
               };
+              this.bindingOverrideFromPreset = false;
               this.syncActivePresetState();
               this.feed.addNotice(
                 'ok',
@@ -14056,6 +14141,7 @@ export class OrcTuiController {
                   model: active.defaultModel,
                   permissionMode: this.permissionMode,
                 };
+                this.bindingOverrideFromPreset = false;
                 this.syncActivePresetState();
               }
               const body = res.synced
@@ -14120,6 +14206,7 @@ export class OrcTuiController {
           if (rest === 'acp') {
             this.app.agents.setDefaultHarnessKind('acp');
             this.bindingOverride = undefined;
+            this.bindingOverrideFromPreset = false;
             this.syncActivePresetState();
             this.feed.addNotice('ok', 'Default harness → acp', undefined, {
               dedupKey: 'pref:engine',
@@ -14147,6 +14234,7 @@ export class OrcTuiController {
           }
           if (rest.includes(':')) {
             this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
+            this.bindingOverrideFromPreset = false;
             if (this.bindingOverride.providerId) {
               this.app.agents.useProvider(this.bindingOverride.providerId);
             }
@@ -14160,6 +14248,7 @@ export class OrcTuiController {
                 model: rest,
                 permissionMode: this.permissionMode,
               };
+              this.bindingOverrideFromPreset = false;
             } else {
               const provId = active.providerId ?? this.app.agents.getActiveProviderId();
               if (!provId) {
@@ -14171,6 +14260,7 @@ export class OrcTuiController {
                 model: rest,
                 permissionMode: this.permissionMode,
               };
+              this.bindingOverrideFromPreset = false;
             }
           }
           this.syncActivePresetState();
@@ -14253,6 +14343,7 @@ export class OrcTuiController {
           }
           if (rest.includes(':')) {
             this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
+            this.bindingOverrideFromPreset = false;
             if (this.bindingOverride.providerId) {
               this.app.agents.useProvider(this.bindingOverride.providerId);
             }

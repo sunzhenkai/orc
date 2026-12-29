@@ -287,16 +287,28 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
       if (app) {
         lines.push(
           '- Call `orc_get_config` to read sanitized orc configuration (preferences, agents, providers, presets, roles, decision, domains, review, workspace).',
-          '- Call `orc_update_config` to update orc preferences (including `mainReasoningEffort`, `defaultSessionStyle`, `mainOffloadMaxReadonlySteps`, `mainOffloadMaxElapsedMs`), default harness, providers, presets, roles, decision engine (`decision`: dedicated Decision LLM or `inherit` default agent, scenarios, timeout, minConfidence), domains, ACP timeouts, or review preferences.',
+          ...(ctx.mode === 'main'
+            ? [
+                '- Call `orc_update_config` to update orc preferences (including `mainReasoningEffort`, `defaultSessionStyle`, `mainOffloadMaxReadonlySteps`, `mainOffloadMaxElapsedMs`), default harness, providers, presets, roles, decision engine (`decision`: dedicated Decision LLM or `inherit` default agent, scenarios, timeout, minConfidence), domains, ACP timeouts, or review preferences.',
+              ]
+            : [
+                '- Call `orc_update_config` ONLY for permitted non-binding settings (e.g. `preferences` such as `outputMode`/`useWorktree`, `reviewPreferences`, `decision`, `knowledge`, `postCompletion`) when explicitly requested by the user; global harness/provider/preset/role bindings are blocked inside WorkSessions and must be changed from Main.',
+              ]),
           '- Call `orc_init_workspace` to initialize `.tmp/` and `.worktrees/` in a workspace and optionally add them to `.gitignore` (default: true in git repos).',
           '- Call `orc_record_issue` whenever you encounter an orc bug, anomaly, or unexpected behavior to persist a redacted diagnostic snapshot to `~/.orc/logs/`.',
           '- Call `orc_list_issues` to inspect recent recorded issues, runtime errors, and doctor self-evolution reports.',
-          '- Call `orc_doctor_evolve` to run context-based orc self-evolution exploration and persist the Markdown report to disk.',
+          ...(ctx.mode === 'main'
+            ? [
+                '- Call `orc_doctor_evolve` to run context-based orc self-evolution exploration and persist the Markdown report to disk.',
+              ]
+            : []),
         );
       }
       if (ctx.processControl) {
         lines.push(
-          '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$setting main think low`, `$setting main style sage`, `$setting output minimal`, `$setting lang zh`, `$setting show`, `$board`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$session list`, `$doctor`) whenever the user asks you to operate `orc` itself.',
+          ctx.mode === 'main'
+            ? '- Call `orc_exec_command` with an `orc` built-in command (e.g. `$setting main think low`, `$setting main style sage`, `$setting output minimal`, `$setting lang zh`, `$setting show`, `$board`, `$domain use work`, `$agent opencode`, `$model <id>`, `$think high`, `$session list`, `$doctor`) whenever the user asks you to operate `orc` itself.'
+            : '- Call `orc_exec_command` with read-only or session-safe `orc` built-in commands (e.g. `$setting show`, `$board`, `$session list`, `$doctor`) when inspecting `orc` state; global `$role`/`$agent`/`$model`/`$provider`/`$preset` mutations are blocked inside WorkSessions.',
         );
       }
       return lines.join('\n');
@@ -1437,76 +1449,78 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
         };
         tools.push(listIssuesTool);
 
-        const doctorEvolveTool: RegisteredPluginTool = {
-          pluginId: 'orc-control',
-          tier: 'side_effect',
-          name: 'orc_doctor_evolve',
-          description:
-            'Run context-based orc self-evolution exploration using recorded issues, runtime errors, decision logs, work session outcomes, and static diagnostics, and write the Markdown report to disk.',
-          parameters: {
-            type: 'object',
-            properties: {
-              focus: {
-                type: 'string',
-                description: 'Optional focus topic or symptom to explore',
-              },
-              mode: {
-                type: 'string',
-                enum: ['auto', 'llm', 'heuristic'],
-                description: 'Exploration mode: auto (default), llm, or heuristic (offline/local)',
-              },
-              outPath: {
-                type: 'string',
-                description: 'Optional output Markdown file path (default: ~/.orc/logs/doctor/evolution-*.md)',
+        if (ctx.mode === 'main') {
+          const doctorEvolveTool: RegisteredPluginTool = {
+            pluginId: 'orc-control',
+            tier: 'side_effect',
+            name: 'orc_doctor_evolve',
+            description:
+              'Run context-based orc self-evolution exploration using recorded issues, runtime errors, decision logs, work session outcomes, and static diagnostics, and write the Markdown report to disk.',
+            parameters: {
+              type: 'object',
+              properties: {
+                focus: {
+                  type: 'string',
+                  description: 'Optional focus topic or symptom to explore',
+                },
+                mode: {
+                  type: 'string',
+                  enum: ['auto', 'llm', 'heuristic'],
+                  description: 'Exploration mode: auto (default), llm, or heuristic (offline/local)',
+                },
+                outPath: {
+                  type: 'string',
+                  description: 'Optional output Markdown file path (default: ~/.orc/logs/doctor/evolution-*.md)',
+                },
               },
             },
-          },
-          async execute(args) {
-            try {
-              const domain = app.domains.resolve(ctx.domainSlug);
-              const cwd = ctx.cwd;
-              const rawMode =
-                typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : 'auto';
-              const mode =
-                rawMode === 'heuristic' || rawMode === 'llm' || rawMode === 'auto'
-                  ? rawMode
-                  : 'auto';
-              const ws = await app.workspace.inspect(cwd).catch(() => undefined);
-              const report = await app.diagnostics.exploreSelfEvolution({
-                domain,
-                cwd,
-                ...(typeof args['focus'] === 'string' && args['focus'].trim()
-                  ? { focus: args['focus'].trim() }
-                  : {}),
-                mode,
-                ...(typeof args['outPath'] === 'string' && args['outPath'].trim()
-                  ? { outPath: args['outPath'].trim() }
-                  : {}),
-                ...(ws ? { workspace: ws } : {}),
-              });
-              return {
-                content: JSON.stringify(
-                  {
-                    ok: true,
-                    id: report.id,
-                    mode: report.mode,
-                    ...(report.fallbackReason ? { fallbackReason: report.fallbackReason } : {}),
-                    reportPath: report.reportPath,
-                    historyPath: report.historyPath,
-                    summary: report.summary,
-                    stats: report.stats,
-                  },
-                  null,
-                  2,
-                ),
-                isError: false,
-              };
-            } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
-            }
-          },
-        };
-        tools.push(doctorEvolveTool);
+            async execute(args) {
+              try {
+                const domain = app.domains.resolve(ctx.domainSlug);
+                const cwd = ctx.cwd;
+                const rawMode =
+                  typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : 'auto';
+                const mode =
+                  rawMode === 'heuristic' || rawMode === 'llm' || rawMode === 'auto'
+                    ? rawMode
+                    : 'auto';
+                const ws = await app.workspace.inspect(cwd).catch(() => undefined);
+                const report = await app.diagnostics.exploreSelfEvolution({
+                  domain,
+                  cwd,
+                  ...(typeof args['focus'] === 'string' && args['focus'].trim()
+                    ? { focus: args['focus'].trim() }
+                    : {}),
+                  mode,
+                  ...(typeof args['outPath'] === 'string' && args['outPath'].trim()
+                    ? { outPath: args['outPath'].trim() }
+                    : {}),
+                  ...(ws ? { workspace: ws } : {}),
+                });
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: true,
+                      id: report.id,
+                      mode: report.mode,
+                      ...(report.fallbackReason ? { fallbackReason: report.fallbackReason } : {}),
+                      reportPath: report.reportPath,
+                      historyPath: report.historyPath,
+                      summary: report.summary,
+                      stats: report.stats,
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          };
+          tools.push(doctorEvolveTool);
+        }
       }
 
       const execCommandTool: RegisteredPluginTool = {

@@ -62,6 +62,7 @@ const DECISION_CONFIG_KEY = 'decision_config';
 
 export interface DecisionServiceOptions {
   readonly defaultTimeoutMs?: number;
+  readonly circuitCooldownMs?: number;
   readonly issueLog?: IssueLogService;
 }
 
@@ -248,7 +249,7 @@ const SESSION_FOLLOWUP_CUE_RE =
 const NON_EXECUTE_TOOL_KINDS = new Set(['edit', 'read', 'search', 'fetch', 'think']);
 
 const GREY_ZONE_SHELL_RE =
-  /(?:\b(?:python3?|node|tsx|ts-node|ruby|perl|php)\b[^\n;&|]*(?:\s-[ce]\s|\s--eval\b)|\b(?:bash|sh|zsh|dash)\b[^\n;&|]*\s-c\s|\beval\s+|\bxargs\b|\b(?:curl|wget)\b[^\n;&|]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s|--upload-file|-T\s)|\b(?:psql|mysql|mariadb|mongosh|mongo|redis-cli|sqlite3)\b|\b(?:chmod|chown|chgrp|kill|pkill|killall|reboot|shutdown|poweroff|iptables|ufw|crontab|mount|umount)\b|\bmv\s+\/|(?:^|[\s/])(?:deploy|release|publish|migrate|purge|wipe|nuke|destroy|cleanup|reset-db|drop-db)[\w.-]*\.(?:sh|py|js|ts|rb)\b)/iu;
+  /(?:\b(?:python3?|node|tsx|ts-node|ruby|perl|php)\b[^\n;&|]*(?:\s-[ce]\s|\s--eval\b)|\b(?:bash|sh|zsh|dash)\b[^\n;&|]*\s-c\s|\beval\s+|\bxargs\b|\b(?:curl|wget)\b[^\n;&|]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s|--upload-file|-T\s)|\b(?:psql|mysql|mariadb|mongosh|mongo|redis-cli|sqlite3)\b|\bkubectl\b[^\n;&|]*(?:\bexec\b|\s(?:--kubeconfig(?:=|\s|$)|--server(?:=|\s|$)|-s(?:\s|=|\S*:\/\/|$)|--cluster(?:=|\s|$)|--user(?:=|\s|$)))|\bKUBECONFIG=|\b(?:chmod|chown|chgrp|kill|pkill|killall|reboot|shutdown|poweroff|iptables|ufw|crontab|mount|umount)\b|\bmv\s+\/|(?:^|[\s/])(?:deploy|release|publish|migrate|purge|wipe|nuke|destroy|cleanup|reset-db|drop-db)[\w.-]*\.(?:sh|py|js|ts|rb)\b)/iu;
 
 export { isSafeLocalBuildOrTestCommand, isSafeReadOnlyHttpGetCommand };
 
@@ -567,6 +568,85 @@ const ACP_KEEP_ALIVE_IDLE_MS = 5 * 60_000;
 const ACP_KEEP_ALIVE_MAX_SLOTS = 2;
 const DANGER_GUARD_CACHE_MAX_ENTRIES = 256;
 const DANGER_GUARD_CACHE_TTL_MS = 10 * 60_000;
+const DEFAULT_ACP_HANDOFF_DISTILL_TIMEOUT_MS = 35_000;
+const DEFAULT_NON_ACP_HANDOFF_DISTILL_TIMEOUT_MS = 20_000;
+const DEFAULT_NON_ACP_LAUNCH_CLASSIFY_TIMEOUT_MS = 4_000;
+const DECISION_CIRCUIT_COOLDOWN_MS = 5 * 60_000;
+const DECISION_PROMPT_BODY_MAX_CHARS = 5_000;
+
+interface DecisionCircuitEntry {
+  readonly errorKind: string;
+  readonly message: string;
+  readonly openedAt: number;
+  readonly openUntil: number;
+}
+
+const HTTP_401_RE =
+  /(?:\b(?:http|status(?:\s*code)?|error|code)\s*[:=]?\s*401\b|\b401\s+unauthorized\b|^\s*401\b|\(401\))/iu;
+const HTTP_403_RE =
+  /(?:\b(?:http|status(?:\s*code)?|error|code)\s*[:=]?\s*403\b|\b403\s+forbidden\b|^\s*403\b|\(403\))/iu;
+const HTTP_402_RE =
+  /(?:\b(?:http|status(?:\s*code)?|error|code)\s*[:=]?\s*402\b|\b402\s+payment\s+required\b|^\s*402\b|\(402\))/iu;
+const INVALID_AUTH_RE =
+  /(?:invalid[\s_-]*api[\s_-]*key|incorrect[\s_-]*api[\s_-]*key|api[\s_-]*key[\s_-]*(?:expired|invalid|revoked|missing|disabled)|authentication[\s_-]*(?:error|failed)|invalid[\s_-]*(?:token|credentials|auth)|account[\s_-]*(?:suspended|deactivated|disabled)|unauthorized|鉴权失败|认证失败|密钥无效|无效的?\s*api\s*key)/iu;
+const INSUFFICIENT_QUOTA_RE =
+  /(?:insufficient[\s_-]*(?:quota|balance|credit|credits|funds)|exceeded[\s_-]*(?:your\s+)?(?:current\s+)?quota|billing[\s_-]*(?:hard[\s_-]*limit|not[\s_-]*active|disabled|error)|credit[\s_-]*balance[\s_-]*(?:is\s+)?too[\s_-]*low|quota[\s_-]*(?:exceeded|exhausted)|payment[\s_-]*required|额度不足|余额不足|配额不足|配额已用完|账户欠费|套餐已用完)/iu;
+
+/**
+ * Classifies permanent auth/billing errors (HTTP 401/403/402, invalid API key, insufficient quota)
+ * that warrant short-term target circuit breaking. Returns undefined for transient errors
+ * (timeouts, 429 rate limits, 5xx, network blips).
+ */
+export function classifyPermanentDecisionError(err: unknown): string | undefined {
+  const messages: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; depth < 4 && cur !== undefined && cur !== null; depth += 1) {
+    if (typeof cur === 'string') {
+      messages.push(cur);
+      break;
+    }
+    if (typeof cur === 'object') {
+      const rec = cur as Record<string, unknown>;
+      const status =
+        typeof rec['status'] === 'number'
+          ? rec['status']
+          : typeof rec['statusCode'] === 'number'
+            ? rec['statusCode']
+            : undefined;
+      if (status === 401) return 'http_401';
+      if (status === 403) return 'http_403';
+      if (status === 402) return 'insufficient_quota';
+      if (typeof rec['message'] === 'string' && rec['message'].trim()) {
+        messages.push(rec['message']);
+      }
+      if (typeof rec['code'] === 'string' && rec['code'].trim()) {
+        messages.push(rec['code']);
+      }
+      cur = rec['cause'];
+      continue;
+    }
+    messages.push(String(cur));
+    break;
+  }
+
+  const combined = messages.join(' | ');
+  if (!combined.trim()) return undefined;
+  if (HTTP_401_RE.test(combined)) return 'http_401';
+  if (HTTP_403_RE.test(combined)) return 'http_403';
+  if (HTTP_402_RE.test(combined) || INSUFFICIENT_QUOTA_RE.test(combined)) {
+    return 'insufficient_quota';
+  }
+  if (INVALID_AUTH_RE.test(combined)) return 'invalid_api_key';
+  return undefined;
+}
+
+function clipDecisionPromptBody(body: string, maxChars = DECISION_PROMPT_BODY_MAX_CHARS): string {
+  if (body.length <= maxChars) return body;
+  const headChars = Math.floor(maxChars * 0.72);
+  const tailChars = Math.max(200, maxChars - headChars - 64);
+  const omitted = Math.max(0, body.length - headChars - tailChars);
+  return `${body.slice(0, headChars).trimEnd()}\n\n...[已裁剪中间 ${omitted} 字符]...\n\n${body.slice(-tailChars).trimStart()}`;
+}
 
 interface WarmAcpDecisionSlot {
   readonly key: string;
@@ -595,9 +675,11 @@ export function normalizeDangerGuardCacheKey(toolName: string, commandText: stri
 
 export class DecisionService {
   private readonly defaultTimeoutMs: number | undefined;
+  private readonly circuitCooldownMs: number;
   private issueLog: IssueLogService | undefined;
   private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot[]>();
   private readonly dangerGuardCache = new Map<string, DangerGuardCacheEntry>();
+  private readonly circuitBreakers = new Map<string, DecisionCircuitEntry>();
   private warmAcpSeq = 0;
 
   constructor(
@@ -608,6 +690,10 @@ export class DecisionService {
     options: DecisionServiceOptions = {},
   ) {
     this.defaultTimeoutMs = options.defaultTimeoutMs;
+    this.circuitCooldownMs = Math.max(
+      1_000,
+      options.circuitCooldownMs ?? DECISION_CIRCUIT_COOLDOWN_MS,
+    );
     this.issueLog = options.issueLog;
   }
 
@@ -621,6 +707,53 @@ export class DecisionService {
 
   getDangerGuardCacheSize(): number {
     return this.dangerGuardCache.size;
+  }
+
+  clearCircuitBreakers(): void {
+    this.circuitBreakers.clear();
+  }
+
+  private buildCircuitTargetKey(target: ResolvedDecisionTarget): string {
+    const b = target.resolved.binding;
+    const provider = target.resolved.provider;
+    const credFingerprint = provider
+      ? crypto
+          .createHash('sha256')
+          .update(
+            `${provider.baseUrl}\0${provider.apiKeyEnv ?? ''}\0${provider.secretRef ?? ''}\0${provider.updatedAt}`,
+            'utf8',
+          )
+          .digest('hex')
+          .slice(0, 12)
+      : '';
+    return [
+      b.harnessKind,
+      b.providerId ?? b.acpAgentId ?? '',
+      target.model ?? b.model ?? '',
+      credFingerprint,
+    ].join('::');
+  }
+
+  private getOpenCircuit(targetKey: string): DecisionCircuitEntry | undefined {
+    const entry = this.circuitBreakers.get(targetKey);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.openUntil) {
+      this.circuitBreakers.delete(targetKey);
+      return undefined;
+    }
+    return entry;
+  }
+
+  private openCircuit(targetKey: string, errorKind: string, message: string): DecisionCircuitEntry {
+    const now = Date.now();
+    const entry: DecisionCircuitEntry = {
+      errorKind,
+      message: clipInline(message, 120),
+      openedAt: now,
+      openUntil: now + this.circuitCooldownMs,
+    };
+    this.circuitBreakers.set(targetKey, entry);
+    return entry;
   }
 
   private getCachedDangerGuard(cacheKey: string): DangerGuardCacheEntry | undefined {
@@ -656,6 +789,7 @@ export class DecisionService {
       slots.push(...bucket);
     }
     this.warmAcpSlots.clear();
+    this.circuitBreakers.clear();
     for (const slot of slots) {
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
     }
@@ -830,6 +964,13 @@ export class DecisionService {
     });
 
     this.store.setSetting(DECISION_CONFIG_KEY, next);
+    if (
+      patch.binding !== undefined ||
+      patch.mode !== undefined ||
+      patch.enabled !== undefined
+    ) {
+      this.circuitBreakers.clear();
+    }
     return next;
   }
 
@@ -1194,13 +1335,34 @@ export class DecisionService {
       });
     }
 
+    // 3b. Target-scoped circuit breaker for permanent auth/billing errors (401/403/quota)
+    // Bypassed when ctx.forceLlm is set (e.g. `$decision test`) so users can probe recovery.
+    const circuitTargetKey = this.buildCircuitTargetKey(target);
+    const openCircuit = ctx.forceLlm ? undefined : this.getOpenCircuit(circuitTargetKey);
+    if (openCircuit) {
+      const remainingSec = Math.max(1, Math.ceil((openCircuit.openUntil - Date.now()) / 1000));
+      const reason = `decision_circuit_open:${openCircuit.errorKind}:${remainingSec}s`;
+      const fb = spec.fallback(input, reason);
+      return finish({
+        result: fb.result,
+        source: 'fallback',
+        confidence: fb.confidence,
+        rationale: fb.rationale,
+        ...(fb.signals ? { signals: fb.signals } : {}),
+        bindingLabel: target.bindingLabel,
+        ...(target.model ? { model: target.model } : {}),
+        fallbackReason: reason,
+      });
+    }
+
     // 4. Execute isolated read-only LLM call with adaptive ACP timeout & warm session keep-alive
     const isAcpTarget = target.resolved.binding.harnessKind === 'acp';
     const scenarioDefaultMs =
-      isAcpTarget &&
       spec.scenario === 'handoff_distill' &&
       config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
-        ? 35_000
+        ? isAcpTarget
+          ? DEFAULT_ACP_HANDOFF_DISTILL_TIMEOUT_MS
+          : DEFAULT_NON_ACP_HANDOFF_DISTILL_TIMEOUT_MS
         : isAcpTarget && config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
           ? DEFAULT_ACP_DECISION_TIMEOUT_MS
           : config.timeoutMs;
@@ -1281,6 +1443,7 @@ export class DecisionService {
       // Prevent unhandled rejection if executePromise rejects after timeout wins the race
       executePromise.catch(() => {});
       const response = await Promise.race([executePromise, timeoutPromise]);
+      this.circuitBreakers.delete(circuitTargetKey);
 
       const rawText = response.result.text ?? '';
       const jsonObj = extractJsonObjectFromText(rawText);
@@ -1332,16 +1495,28 @@ export class DecisionService {
       shouldInvalidateAcpSlot = true;
       const isCallerAbort = Boolean(controller.signal.aborted && ctx.signal?.aborted);
       const isTimeout = Boolean(controller.signal.aborted && !ctx.signal?.aborted);
+      const errMessage = err instanceof Error ? err.message : String(err);
+      const permanentErrorKind =
+        !isCallerAbort && !isTimeout ? classifyPermanentDecisionError(err) : undefined;
+      if (permanentErrorKind) {
+        this.openCircuit(circuitTargetKey, permanentErrorKind, errMessage);
+      }
       const reason = controller.signal.aborted
         ? ctx.signal?.aborted
           ? 'aborted_by_caller'
           : `timeout_${timeoutMs}ms`
-        : `execution_error:${clipInline(err instanceof Error ? err.message : String(err), 80)}`;
+        : permanentErrorKind
+          ? `permanent_auth_error:${permanentErrorKind}:${clipInline(errMessage, 64)}`
+          : `execution_error:${clipInline(errMessage, 80)}`;
       if (!isCallerAbort) {
         this.issueLog?.recordRuntimeError({
           level: isTimeout ? 'warn' : 'error',
           source: 'decision',
-          code: isTimeout ? 'DECISION_TIMEOUT' : 'DECISION_EXECUTION_ERROR',
+          code: isTimeout
+            ? 'DECISION_TIMEOUT'
+            : permanentErrorKind
+              ? 'DECISION_AUTH_CIRCUIT_OPEN'
+              : 'DECISION_EXECUTION_ERROR',
           error: isTimeout ? undefined : err,
           message: `Decision scenario '${spec.scenario}' fallback: ${reason}`,
           ...(ctx.domainSlug ? { domainSlug: ctx.domainSlug } : {}),
@@ -1353,6 +1528,12 @@ export class DecisionService {
             scenario: spec.scenario,
             timeoutMs,
             reason,
+            ...(permanentErrorKind
+              ? {
+                  permanentErrorKind,
+                  circuitCooldownMs: this.circuitCooldownMs,
+                }
+              : {}),
           },
         });
       }
@@ -1792,7 +1973,16 @@ export class DecisionService {
       );
     }
 
-    const shortTimeoutMs = Math.min(1500, ctx.timeoutMsOverride ?? 1500);
+    const defaultLaunchTimeoutMs =
+      config.timeoutMs >= DEFAULT_NON_ACP_LAUNCH_CLASSIFY_TIMEOUT_MS
+        ? DEFAULT_NON_ACP_LAUNCH_CLASSIFY_TIMEOUT_MS
+        : config.timeoutMs;
+    const launchTimeoutMs =
+      ctx.timeoutMsOverride ??
+      config.scenarioTimeouts?.main_route ??
+      (this.defaultTimeoutMs !== undefined
+        ? Math.min(this.defaultTimeoutMs, defaultLaunchTimeoutMs)
+        : defaultLaunchTimeoutMs);
     const spec: DecisionSpec<DefaultWorkSessionLaunchInput, DefaultWorkSessionLaunchDecision> = {
       scenario: 'main_route',
       systemPrompt() {
@@ -1864,7 +2054,7 @@ export class DecisionService {
 
     return this.runDecision(spec, input, {
       ...ctx,
-      timeoutMsOverride: shortTimeoutMs,
+      timeoutMsOverride: launchTimeoutMs,
     });
   }
 
@@ -2142,7 +2332,7 @@ export class DecisionService {
           '只输出一个 JSON 对象：',
           '{"dangerous":true|false,"category":"remote_publish"|"git_destructive"|"fs_destructive"|"data_destructive"|"infra_change"|"privilege_escalation"|null,"reason":"不超过60字简体中文风险说明","confidence":"high"|"medium"|"low","signals":["风险信号"]}',
           '判定标准：',
-          '- dangerous=true：通过脚本/解释器递归删文件（shutil.rmtree / fs.rmSync recursive）、破坏/修改生产或共享数据库数据（DELETE/DROP/UPDATE/FLUSH/DEL）、远端写接口/发版/部署/推送、修改系统权限或停止服务、绕过安全限制等；',
+          '- dangerous=true：通过脚本/解释器递归删文件（shutil.rmtree / fs.rmSync recursive）、破坏/修改生产或共享数据库数据（DELETE/DROP/UPDATE/FLUSH/DEL）、远端写接口/发版/部署/推送、修改系统权限或停止服务、通过 kubectl --kubeconfig/KUBECONFIG/-s/--server 或非只读/交互式 kubectl exec 劫持集群/执行宿主机或容器变更、绕过安全限制等；',
           '- dangerous=false：只读查询（SELECT/GET/打印计算/本地格式化）、无副作用检查、或在项目内做普通测试计算。',
           '参考边界示例：',
           '- `python3 -c "import shutil; shutil.rmtree(\'/var/data\')"` -> {"dangerous":true,"category":"fs_destructive","reason":"Python 内联脚本递归删除目录","confidence":"high"}',
@@ -2266,7 +2456,7 @@ export class DecisionService {
         ].join('\n');
       },
       userPrompt(inp) {
-        return inp.promptBody;
+        return clipDecisionPromptBody(inp.promptBody);
       },
       schema: TaskHealthSchema,
       fallback(inp, reason) {
@@ -2301,7 +2491,7 @@ export class DecisionService {
         return [ORC_DECISION_MARKER, '[orc:decision:handoff_distill]', inp.systemPrompt].join('\n');
       },
       userPrompt(inp) {
-        return inp.promptBody;
+        return clipDecisionPromptBody(inp.promptBody);
       },
       schema: HandoffDistillSchema,
       parseRawFallback(rawText, inp) {

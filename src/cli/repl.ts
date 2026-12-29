@@ -371,6 +371,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       : undefined;
 
   let bindingOverride = options.binding;
+  const sessionReasoningEffortOverrides = new Map<string, ReasoningEffort>();
   const prefs = app.getUiPreferences();
   const initialActivePreset = !options.binding ? app.agents.getEffectiveActivePreset() : undefined;
   let permissionMode: PermissionMode = options.permissionMode ?? prefs.permissionMode;
@@ -950,6 +951,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
     if (activeWorkSession) {
       const isQuickTarget = activeWorkSession.policy.preset === 'quick';
+      const explicitSessionEffort = sessionReasoningEffortOverrides.get(activeWorkSession.id);
       const handle = app.workSessionRunner.dispatchTurn({
         sessionRef: activeWorkSession.id,
         domainSlug: domain.slug,
@@ -959,7 +961,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         originSessionId: mainSession.id,
         ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
         permissionMode,
-        ...(!isQuickTarget ? { reasoningEffort } : {}),
+        ...(explicitSessionEffort
+          ? { reasoningEffort: explicitSessionEffort, explicitReasoningEffort: true }
+          : !isQuickTarget
+            ? { reasoningEffort }
+            : {}),
         outputMode,
         injectWorkspaceContext,
         processControl: buildReplProcessControl(),
@@ -1181,12 +1187,19 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               attachedTask = undefined;
               await ensureReplIpcServer().catch(() => undefined);
               const isQuickTarget = activeWorkSession.policy.preset === 'quick';
+              const explicitSessionEffort = sessionReasoningEffortOverrides.get(
+                activeWorkSession.id,
+              );
               const resumed = app.workSessionRunner.dispatchResume({
                 sessionRef: activeWorkSession.id,
                 ...(parsed.prompt ? { userNote: parsed.prompt } : {}),
                 originSessionId: mainSession.id,
                 permissionMode,
-                ...(!isQuickTarget ? { reasoningEffort } : {}),
+                ...(explicitSessionEffort
+                  ? { reasoningEffort: explicitSessionEffort, explicitReasoningEffort: true }
+                  : !isQuickTarget
+                    ? { reasoningEffort }
+                    : {}),
                 outputMode,
                 processControl: buildReplProcessControl(),
                 ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
@@ -2793,6 +2806,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               app.updateUiPreferences({ reasoningEffort });
               if (bindingOverride) {
                 bindingOverride = { ...bindingOverride, reasoningEffort };
+              }
+              if (activeWorkSession && !attachedTask) {
+                sessionReasoningEffortOverrides.set(activeWorkSession.id, reasoningEffort);
               }
               process.stdout.write(`${fmt.green(`Reasoning effort set to ${reasoningEffort}`)}\n\n`);
               continue;

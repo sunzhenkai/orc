@@ -148,6 +148,12 @@ describe('S-116: Main session orc-control IPC exemption & orc_update_config role
       expect(issueRes.result.isError).toBe(false);
 
       // 4. Non-control side_effect tools (e.g. kb_write) are STILL blocked by Main's workspace read-only gate
+      app.knowledge.addSource({
+        id: 'default',
+        kind: 'local-markdown',
+        rootDir: dir,
+        domains: ['personal'],
+      });
       const kbRes = await callIpcTool(
         ipc,
         'kb_write',

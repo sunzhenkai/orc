@@ -50,6 +50,11 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
     },
 
     createTools(ctx: AgentPluginContext): readonly RegisteredPluginTool[] {
+      const enabledSources = app.knowledge.listSources({ domainSlug: ctx.domainSlug });
+      if (enabledSources.length === 0) {
+        return [];
+      }
+
       const listSourcesTool: RegisteredPluginTool = {
         pluginId: 'knowledge',
         tier: 'readonly',

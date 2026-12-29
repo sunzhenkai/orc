@@ -62,7 +62,92 @@ export function isAutoSummaryDisplayInput(text: string): boolean {
 
 const DEFAULT_DISTILL_TIMEOUT_MS = 25_000;
 const SHORT_PLAIN_REPLY_LIMIT = 260;
+const WAITING_SIMPLE_PLAIN_REPLY_LIMIT = 400;
+const HANDOFF_DISTILL_REPLY_MAX_CHARS = 2500;
 const HEURISTIC_MARKDOWN_MAX_CHARS = 2400;
+
+const HANDOFF_ERROR_CUE_RE =
+  /(?:\berror\b|\bexception\b|\bfailed\b|\bfailure\b|\bstack\s*trace\b|\btraceback\b|\bpanic\b|报错|失败|异常|堆栈)/iu;
+const LOG_LINE_RE =
+  /^(?:\[?\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2}[.,]\d+|\[?(?:INFO|DEBUG|TRACE|WARN|WARNING|LOG|VERBOSE)\]?[\s:\]]|\s*at\s+\S+\s*\([^)]+:\d+:\d+\)|\s*(?:PASS|RUN|STDOUT|STDERR)\s+)/iu;
+const LOG_FENCE_LANG_RE = /^(?:log|logs|txt|text|stdout|stderr|console|shell|bash|sh|output|)$/iu;
+
+/**
+ * Compresses verbose log blocks and enforces a tight character budget on raw replies
+ * passed to handoff_distill so distillation stays fast and low-token while preserving
+ * both the opening conclusion and closing options/artifacts.
+ */
+export function trimReplyForHandoffDistill(
+  rawReply: string,
+  maxChars = HANDOFF_DISTILL_REPLY_MAX_CHARS,
+): string {
+  const normalized = rawReply.replace(/\r\n/gu, '\n').trim();
+  if (!normalized) return '';
+
+  // 1. Compress verbose fenced log/output blocks
+  let pruned = normalized.replace(/```([A-Za-z0-9_-]*)\n([\s\S]*?)```/gu, (full, lang: string, body: string) => {
+    const lines = body.split('\n');
+    const isLogLikeLang = LOG_FENCE_LANG_RE.test(lang.trim());
+    if ((isLogLikeLang && lines.length >= 10) || body.length > 500) {
+      const headCount = 3;
+      const tailCount = 2;
+      if (lines.length > headCount + tailCount + 2) {
+        const omitted = lines.length - headCount - tailCount;
+        return [
+          `\`\`\`${lang}`,
+          ...lines.slice(0, headCount),
+          `... [已省略 ${omitted} 行冗余日志] ...`,
+          ...lines.slice(-tailCount),
+          '```',
+        ].join('\n');
+      }
+    }
+    return full;
+  });
+
+  // 2. Collapse contiguous runs of >= 6 timestamped/level-prefixed log or stack-trace lines
+  const lines = pruned.split('\n');
+  const outLines: string[] = [];
+  let idx = 0;
+  while (idx < lines.length) {
+    if (LOG_LINE_RE.test(lines[idx]!)) {
+      let end = idx + 1;
+      while (end < lines.length && LOG_LINE_RE.test(lines[end]!)) {
+        end += 1;
+      }
+      const runLen = end - idx;
+      if (runLen >= 6) {
+        const omitted = runLen - 4;
+        outLines.push(
+          lines[idx]!,
+          lines[idx + 1]!,
+          `... [已省略 ${omitted} 行冗余日志] ...`,
+          lines[end - 2]!,
+          lines[end - 1]!,
+        );
+      } else {
+        for (let k = idx; k < end; k += 1) outLines.push(lines[k]!);
+      }
+      idx = end;
+      continue;
+    }
+    outLines.push(lines[idx]!);
+    idx += 1;
+  }
+
+  pruned = outLines.join('\n').replace(/\n{3,}/gu, '\n\n').trim();
+  if (pruned.length <= maxChars) return pruned;
+
+  // 3. Enforce hard budget while preserving both opening conclusion and closing options/artifacts
+  const markerReserve = 48;
+  const usable = Math.max(200, maxChars - markerReserve);
+  const headChars = Math.floor(usable * 0.72);
+  const tailChars = Math.max(120, usable - headChars);
+  const omittedChars = Math.max(0, pruned.length - headChars - tailChars);
+  const marker = `\n...[已裁剪中间 ${omittedChars} 字符]...\n`;
+  const combined = `${pruned.slice(0, headChars).trimEnd()}${marker}${pruned.slice(-tailChars).trimStart()}`;
+  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+}
 
 export interface SessionHandoffServiceOptions {
   readonly distillTimeoutMs?: number;
@@ -1966,29 +2051,68 @@ function shouldUseLlmDistillation(
   rawText: string,
   tasks: readonly SessionTask[],
   hasPriorAssistantTurn = false,
+  options?: {
+    readonly sessionStatus?: WorkSessionStatus;
+    readonly errorText?: string;
+  },
 ): boolean {
   if (tasks.filter((t) => Boolean(t.key)).length >= 2) return true;
   const trimmed = rawText.trim();
   if (!trimmed) return false;
   if (outcome === 'done' && hasPriorAssistantTurn) return true;
   if (outcome === 'failed' && trimmed.length <= SHORT_PLAIN_REPLY_LIMIT) return false;
-  if (trimmed.length > SHORT_PLAIN_REPLY_LIMIT) return true;
-  if (/```/u.test(trimmed)) return true;
-  if (/\n\|[^\n]+\|/u.test(trimmed)) return true;
+
+  const hasCodeBlock = /```/u.test(trimmed);
+  const hasTable = /\n\|[^\n]+\|/u.test(trimmed);
   const headings = trimmed.match(/^#{1,4}\s+/gmu);
-  if (headings && headings.length >= 2) return true;
+  const headingCount = headings?.length ?? 0;
+  const listItemCount = trimmed.match(/^\s*(?:[-*•]|\d+[.)、])\s+/gmu)?.length ?? 0;
+  const hasErrorSignal =
+    Boolean(options?.errorText?.trim()) || HANDOFF_ERROR_CUE_RE.test(trimmed);
+
+  const extractedChoiceCount = extractReplyQuickActionsFromText(trimmed).length;
+  const nonEmptyLineCount = trimmed
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean).length;
+  const hasExplicitActionPrompt =
+    /[?？]|请选择|请决定|请拍板|请确认|请告知|请指定/u.test(trimmed);
+
   // Short replies containing explicit multi-alternative user choices where regex found 0 options
   const multiAltChoiceRe =
     /(?:二选一|三选一|选哪个|选哪种|哪一个|which\s+one|还是|或者|\bor\b)/iu;
-  if (
+  const hasUnparsedMultiAltChoice =
     outcome === 'awaiting_action' &&
     trimmed.length >= 24 &&
-    /[?？]|请选择|请决定|请拍板/u.test(trimmed) &&
+    hasExplicitActionPrompt &&
     multiAltChoiceRe.test(trimmed) &&
-    extractReplyQuickActionsFromText(trimmed).length === 0
+    extractedChoiceCount === 0;
+
+  // Simple waiting intermediate turn (<400 chars, <=2 lines of plain prose without
+  // headings/code/tables/lists/choices/action prompts/errors):
+  // skip LLM distillation and use fast heuristic summary directly.
+  if (
+    outcome === 'awaiting_action' &&
+    options?.sessionStatus === 'waiting' &&
+    trimmed.length < WAITING_SIMPLE_PLAIN_REPLY_LIMIT &&
+    nonEmptyLineCount <= 2 &&
+    !hasCodeBlock &&
+    !hasTable &&
+    headingCount === 0 &&
+    listItemCount < 2 &&
+    extractedChoiceCount === 0 &&
+    !hasErrorSignal &&
+    !hasExplicitActionPrompt &&
+    !hasUnparsedMultiAltChoice
   ) {
-    return true;
+    return false;
   }
+
+  if (trimmed.length > SHORT_PLAIN_REPLY_LIMIT) return true;
+  if (hasCodeBlock) return true;
+  if (hasTable) return true;
+  if (headingCount >= 2) return true;
+  if (hasUnparsedMultiAltChoice) return true;
   return false;
 }
 
@@ -2590,8 +2714,9 @@ export class SessionHandoffService {
       sourceBlocks.push(`报错信息：${clipText(input.error.trim(), 500)}`);
     }
     if (rawReply) {
+      const trimmedReply = trimReplyForHandoffDistill(rawReply, HANDOFF_DISTILL_REPLY_MAX_CHARS);
       sourceBlocks.push(
-        `本轮最新回复原文节选（结论、处置方案与快捷项必须以本轮为准）：\n${rawReply.slice(0, 4500)}`,
+        `本轮最新回复原文节选（结论、处置方案与快捷项必须以本轮为准）：\n${trimmedReply}`,
       );
     }
     if (keyedTasks.length > 0) {
@@ -2856,7 +2981,12 @@ export class SessionHandoffService {
     const priorAssistantContext =
       outcome === 'done' ? this.getPriorAssistantContextForDone(session, rawText) : undefined;
     let chosen = heuristic;
-    if (shouldUseLlmDistillation(outcome, rawText, tasks, Boolean(priorAssistantContext))) {
+    if (
+      shouldUseLlmDistillation(outcome, rawText, tasks, Boolean(priorAssistantContext), {
+        sessionStatus: session.status,
+        ...(input.error ? { errorText: input.error } : {}),
+      })
+    ) {
       input.onDistillingStart?.();
       const distilled = await this.tryDistillWithLlm(
         session,

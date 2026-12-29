@@ -68,6 +68,8 @@ export interface SendMessageOptions {
   readonly permissionMode?: PermissionMode;
   readonly dangerGuard?: boolean;
   readonly reasoningEffort?: ReasoningEffort;
+  /** Marks reasoningEffort as an explicit per-session/per-turn user override (e.g. focused `$think`). */
+  readonly explicitReasoningEffort?: boolean;
   readonly outputMode?: OutputMode;
   readonly disableOutputMode?: boolean;
   readonly injectWorkspaceContext?: boolean;
@@ -655,12 +657,36 @@ export class ChatService {
       return `${name}(${cleanTitle.length > 64 ? `${cleanTitle.slice(0, 63)}…` : cleanTitle})`;
     };
 
-    const effectiveReasoningEffort = isQuickWorkSession
-      ? options.overrideBinding?.reasoningEffort ??
-        resolved.binding.reasoningEffort ??
-        options.reasoningEffort ??
-        BUILT_IN_ROLE_SPECS.helper.defaultReasoningEffort
-      : options.reasoningEffort ?? resolved.binding.reasoningEffort;
+    const overrideEffort = options.overrideBinding?.reasoningEffort;
+    const explicitOptionEffort = options.explicitReasoningEffort
+      ? options.reasoningEffort
+      : undefined;
+    const sessionBindingEffort = session.binding?.reasoningEffort;
+    const roleBindingEffort =
+      effectiveAgentMode === 'work_session'
+        ? this.roles?.getRoleBinding(isQuickWorkSession ? 'helper' : 'orchestrator')
+            ?.reasoningEffort
+        : undefined;
+    // Note: resolved.binding.reasoningEffort may come from fallbackPreset/domain default,
+    // so only use it after explicit override, session/role bindings, and caller options.reasoningEffort.
+    const fallbackBindingEffort = resolved.binding.reasoningEffort;
+
+    const effectiveReasoningEffort =
+      effectiveAgentMode === 'main'
+        ? overrideEffort ?? options.reasoningEffort ?? fallbackBindingEffort
+        : isQuickWorkSession
+          ? overrideEffort ??
+            explicitOptionEffort ??
+            sessionBindingEffort ??
+            roleBindingEffort ??
+            options.reasoningEffort ??
+            BUILT_IN_ROLE_SPECS.helper.defaultReasoningEffort
+          : overrideEffort ??
+            explicitOptionEffort ??
+            sessionBindingEffort ??
+            roleBindingEffort ??
+            options.reasoningEffort ??
+            fallbackBindingEffort;
 
     try {
       const response = await this.bridge.execute({

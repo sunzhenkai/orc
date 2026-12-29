@@ -1378,6 +1378,17 @@ export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.versi
 export const DEFAULT_RUN_EVENTS_RETENTION_DAYS = 14;
 export const DEFAULT_RUN_EVENTS_MAX_ROWS = 20_000;
 export const DEFAULT_MIGRATION_BACKUP_KEEP = 2;
+export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+export const STARTUP_VACUUM_BUSY_TIMEOUT_MS = 250;
+export const DEFAULT_VACUUM_MIN_FREELIST_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_VACUUM_MIN_FREELIST_RATIO = 0.3;
+
+export interface CompactDatabaseResult {
+  readonly beforeBytes: number;
+  readonly afterBytes: number;
+  readonly freelistPages: number;
+  readonly vacuumed: boolean;
+}
 
 export interface SqliteStoreOptions {
   readonly dbPath?: string;
@@ -1385,6 +1396,8 @@ export interface SqliteStoreOptions {
   readonly runEventsRetentionDays?: number;
   readonly runEventsMaxRows?: number;
   readonly maxMigrationBackups?: number;
+  readonly vacuumMinFreelistBytes?: number;
+  readonly vacuumMinFreelistRatio?: number;
   readonly skipAutoMaintenance?: boolean;
 }
 
@@ -1394,12 +1407,18 @@ export class SqliteStore {
   private readonly runEventsRetentionDays: number;
   private readonly runEventsMaxRows: number;
   private readonly maxMigrationBackups: number;
+  private readonly vacuumMinFreelistBytes: number;
+  private readonly vacuumMinFreelistRatio: number;
 
   constructor(options: SqliteStoreOptions = {}) {
     this.runEventsRetentionDays =
       options.runEventsRetentionDays ?? DEFAULT_RUN_EVENTS_RETENTION_DAYS;
     this.runEventsMaxRows = options.runEventsMaxRows ?? DEFAULT_RUN_EVENTS_MAX_ROWS;
     this.maxMigrationBackups = options.maxMigrationBackups ?? DEFAULT_MIGRATION_BACKUP_KEEP;
+    this.vacuumMinFreelistBytes =
+      options.vacuumMinFreelistBytes ?? DEFAULT_VACUUM_MIN_FREELIST_BYTES;
+    this.vacuumMinFreelistRatio =
+      options.vacuumMinFreelistRatio ?? DEFAULT_VACUUM_MIN_FREELIST_RATIO;
 
     if (options.dbPath === ':memory:') {
       this.dbPath = ':memory:';
@@ -1414,7 +1433,7 @@ export class SqliteStore {
     this.db.exec('PRAGMA foreign_keys = ON;');
     if (this.dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
-      this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
     }
 
     const didUpgradeExistingDb = this.migrate();
@@ -1422,6 +1441,16 @@ export class SqliteStore {
     if (!didUpgradeExistingDb && !options.skipAutoMaintenance && this.dbPath !== ':memory:') {
       try {
         this.pruneOldRunEvents();
+      } catch {
+        // Non-fatal startup maintenance
+      }
+      try {
+        this.rotateMigrationBackups(this.maxMigrationBackups);
+      } catch {
+        // Non-fatal startup maintenance
+      }
+      try {
+        this.reclaimFreelistIfNeeded({ busyTimeoutMs: STARTUP_VACUUM_BUSY_TIMEOUT_MS });
       } catch {
         // Non-fatal startup maintenance
       }
@@ -3753,6 +3782,125 @@ export class SqliteStore {
       }
     }
     return removed;
+  }
+
+  private getDatabasePageStats(): {
+    readonly pageCount: number;
+    readonly freelistCount: number;
+    readonly pageSize: number;
+    readonly totalBytes: number;
+    readonly freelistBytes: number;
+    readonly freelistRatio: number;
+  } {
+    const pageCountRow = this.db.prepare('PRAGMA page_count;').get() as
+      | { page_count?: number }
+      | undefined;
+    const freelistRow = this.db.prepare('PRAGMA freelist_count;').get() as
+      | { freelist_count?: number }
+      | undefined;
+    const pageSizeRow = this.db.prepare('PRAGMA page_size;').get() as
+      | { page_size?: number }
+      | undefined;
+    const pageCount = asNumber(pageCountRow?.page_count);
+    const freelistCount = asNumber(freelistRow?.freelist_count);
+    const pageSize = asNumber(pageSizeRow?.page_size);
+    const totalBytes = pageCount * pageSize;
+    const freelistBytes = freelistCount * pageSize;
+    const freelistRatio = pageCount > 0 ? freelistCount / pageCount : 0;
+    return { pageCount, freelistCount, pageSize, totalBytes, freelistBytes, freelistRatio };
+  }
+
+  private runVacuum(
+    before: ReturnType<SqliteStore['getDatabasePageStats']>,
+    busyTimeoutMs?: number,
+  ): CompactDatabaseResult {
+    const useTemporaryBusyTimeout =
+      busyTimeoutMs !== undefined && busyTimeoutMs !== DEFAULT_BUSY_TIMEOUT_MS;
+    try {
+      if (useTemporaryBusyTimeout) {
+        this.db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyTimeoutMs))};`);
+      }
+      this.db.exec('VACUUM;');
+      const after = this.getDatabasePageStats();
+      return {
+        beforeBytes: before.totalBytes,
+        afterBytes: after.totalBytes,
+        freelistPages: before.freelistCount,
+        vacuumed: true,
+      };
+    } catch {
+      return {
+        beforeBytes: before.totalBytes,
+        afterBytes: before.totalBytes,
+        freelistPages: before.freelistCount,
+        vacuumed: false,
+      };
+    } finally {
+      if (useTemporaryBusyTimeout) {
+        try {
+          this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
+        } catch {
+          // Ignore restore error if database is closing
+        }
+      }
+    }
+  }
+
+  /**
+   * Manually compacts the SQLite database file with `VACUUM;` (non-fatal).
+   */
+  compactDatabase(options?: { readonly busyTimeoutMs?: number }): CompactDatabaseResult {
+    let before: ReturnType<SqliteStore['getDatabasePageStats']>;
+    try {
+      before = this.getDatabasePageStats();
+    } catch {
+      return { beforeBytes: 0, afterBytes: 0, freelistPages: 0, vacuumed: false };
+    }
+    if (this.dbPath === ':memory:') {
+      return {
+        beforeBytes: before.totalBytes,
+        afterBytes: before.totalBytes,
+        freelistPages: before.freelistCount,
+        vacuumed: false,
+      };
+    }
+    return this.runVacuum(before, options?.busyTimeoutMs);
+  }
+
+  /**
+   * Checks SQLite freelist pages and runs `VACUUM;` when both freelistBytes >= threshold (default 20MB)
+   * and freelistRatio >= threshold (default 0.30). Non-fatal on error.
+   */
+  reclaimFreelistIfNeeded(options?: {
+    readonly minFreelistBytes?: number;
+    readonly minFreelistRatio?: number;
+    readonly busyTimeoutMs?: number;
+  }): CompactDatabaseResult {
+    let before: ReturnType<SqliteStore['getDatabasePageStats']>;
+    try {
+      before = this.getDatabasePageStats();
+    } catch {
+      return { beforeBytes: 0, afterBytes: 0, freelistPages: 0, vacuumed: false };
+    }
+    if (this.dbPath === ':memory:') {
+      return {
+        beforeBytes: before.totalBytes,
+        afterBytes: before.totalBytes,
+        freelistPages: before.freelistCount,
+        vacuumed: false,
+      };
+    }
+    const minFreelistBytes = options?.minFreelistBytes ?? this.vacuumMinFreelistBytes;
+    const minFreelistRatio = options?.minFreelistRatio ?? this.vacuumMinFreelistRatio;
+    if (before.freelistBytes < minFreelistBytes || before.freelistRatio < minFreelistRatio) {
+      return {
+        beforeBytes: before.totalBytes,
+        afterBytes: before.totalBytes,
+        freelistPages: before.freelistCount,
+        vacuumed: false,
+      };
+    }
+    return this.runVacuum(before, options?.busyTimeoutMs);
   }
 
   // ---- Session Checkpoints ----

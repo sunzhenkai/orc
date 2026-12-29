@@ -1,3 +1,4 @@
+import { isSessionTaskBlockedByFailure } from '../domain/dag.js';
 import { isPendingWorkerProposal } from '../domain/session-task-tree.js';
 import {
   normalizeSessionTaskKind,
@@ -22,6 +23,8 @@ import {
 } from '../app/session-task-service.js';
 import type { WorkSessionService } from '../app/work-session-service.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
+
+export const DEFAULT_TASK_RUN_MAX_WAIT_MS = 120_000;
 
 function resolveScope(
   ctx: AgentPluginContext,
@@ -167,9 +170,10 @@ export function createSessionTasksPlugin(
       return [
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
-        '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only/diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, multi-step implementation, and cross-module deep research should be delegated to Layer 3 Role Workers). Decompose delegated work into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write UI/UX implementation, `fixer` read-write feature/bug/test/delivery implementation, `helper` read-write mechanical CLI/Git/API/test/build/incremental-scan/MR create-or-update chores & script/command execution) via `task_set_tree` or `task_upsert`, and dispatch wave by wave preferring async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (or `task_run({ mode: "next_wave" })`). When a follow-up task operates in the same worktree and benefits from prior context, set `reuseWorkerFromTaskKey` to reuse that earlier task’s warm worker session. Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
+        '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only/diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, multi-step implementation, and cross-module deep research should be delegated to Layer 3 Role Workers). Decompose delegated work into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write UI/UX implementation, `fixer` read-write feature/bug/test/delivery implementation, `helper` read-write mechanical CLI/Git/API/test/build/incremental-scan/MR create-or-update chores & script/command execution) via `task_set_tree` or `task_upsert`, and dispatch wave by wave using async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })`. When a follow-up task operates in the same worktree and benefits from prior context, set `reuseWorkerFromTaskKey` to reuse that earlier task’s warm worker session. Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
+        '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any" })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
         '- **Strict Role Model Binding (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured model. NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
-        '- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async `task_dispatch` (defaults to `mode: "next_wave"`) followed by `task_wait({ dispatchId, maxWaitMs: 120000 })` (repeating `task_wait` while tasks remain running) instead of blocking `task_run`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via `reuseWorkerFromTaskKey` where appropriate, and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
+        '- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async `task_dispatch` (defaults to `mode: "next_wave"`) followed by `task_wait({ runId, maxWaitMs: 120000 })` (repeating `task_wait` while tasks remain running) instead of blocking `task_run`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via `reuseWorkerFromTaskKey` where appropriate, and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
         '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies/`reuseWorkerFromTaskKey`, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`, within the 2-retry limit) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
       ].join('\n');
     },
@@ -1085,7 +1089,7 @@ export function createSessionTasksPlugin(
             tier: 'side_effect',
             name: 'task_run',
             description:
-              'Execute Layer 3 role task worker(s). Defaults to mode="next_wave" so the WorkSession orchestrator receives full wave results (summaries, output excerpts, artifacts, errors, blocked keys, remaining tasks, worker proposals) after every wave and can dynamically adjust remaining tasks before continuing. When maxWaitMs is set, runs via non-blocking dispatch + wait and detaches safely on timeout without killing background workers.',
+              'Execute Layer 3 role task worker(s). Defaults to mode="next_wave" and maxWaitMs=120000 (soft-detach via async dispatch + wait so long runs never hit the 180s MCP tool-call timeout; on timeout returns a running snapshot + runId so you can continue with task_wait without cancelling background workers).',
             parameters: {
               type: 'object',
               properties: {
@@ -1106,7 +1110,7 @@ export function createSessionTasksPlugin(
                 maxWaitMs: {
                   type: 'number',
                   description:
-                    'Optional positive timeout in ms. When provided, dispatches in background and waits up to maxWaitMs before returning a safe detach snapshot without cancelling workers.',
+                    'Optional positive timeout in ms (default 120000). Dispatches in background and waits up to maxWaitMs before returning a safe detach snapshot + runId without cancelling workers.',
                 },
                 stickyWorker: {
                   type: 'boolean',
@@ -1153,190 +1157,325 @@ export function createSessionTasksPlugin(
                   typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : undefined;
                 const concurrency =
                   typeof args['concurrency'] === 'number' ? args['concurrency'] : 2;
-                const maxWaitMs =
+                const effectiveMaxWaitMs =
                   typeof args['maxWaitMs'] === 'number' &&
                   Number.isFinite(args['maxWaitMs']) &&
                   args['maxWaitMs'] > 0
                     ? args['maxWaitMs']
-                    : undefined;
+                    : DEFAULT_TASK_RUN_MAX_WAIT_MS;
                 const stickyWorker =
                   typeof args['stickyWorker'] === 'boolean' ? args['stickyWorker'] : undefined;
                 const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
 
-                if (maxWaitMs !== undefined) {
-                  let dispatchMode: 'next_wave' | 'single' | 'batch' | 'all';
-                  if (rawMode === 'all') {
-                    dispatchMode = 'all';
-                  } else if (taskRef || rawMode === 'single') {
-                    if (!taskRef) {
-                      return { content: 'mode="single" requires taskRef.', isError: true };
-                    }
-                    dispatchMode = 'single';
-                  } else if (rawMode === 'batch' || (taskKeys && taskKeys.length > 0)) {
-                    dispatchMode = 'batch';
-                  } else {
-                    dispatchMode = 'next_wave';
-                    const existingKeyed = sessionTasks
-                      .listTasks(scope.scopeId)
-                      .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
-                    if (existingKeyed.length === 0) {
-                      return {
-                        content:
-                          'No executable keyed tasks exist in this WorkSession yet. First decompose the goal into role-assigned tasks with task_set_tree / task_upsert / task_insert, then call task_run({ mode: "next_wave" }).',
-                        isError: true,
-                      };
-                    }
-                  }
-                  const dispatched = await sessionTasks.dispatchWave(scope.scopeId, {
-                    mode: dispatchMode,
-                    ...(taskRef ? { taskRef } : {}),
-                    ...(taskKeys ? { taskKeys } : {}),
-                    concurrency: dispatchMode === 'single' ? 1 : concurrency,
-                    permissionMode: ctx.permissionMode,
-                    ...(stickyWorker !== undefined ? { stickyWorker } : {}),
-                    callbacks,
-                  });
-                  if (dispatched.status !== 'running') {
-                    notify(scope.scopeType, scope.scopeId);
-                    return {
-                      content: JSON.stringify(
-                        {
-                          ...dispatched,
-                          timedOut: false,
-                        },
-                        null,
-                        2,
-                      ),
-                      isError: false,
-                    };
-                  }
-                  const waited = await sessionTasks.waitForDispatch(scope.scopeId, {
-                    runId: dispatched.runId,
-                    maxWaitMs,
-                    waitFor: 'all',
-                    ...(execCtx?.signal ? { signal: execCtx.signal } : {}),
-                  });
-                  notify(scope.scopeType, scope.scopeId);
-                  return {
-                    content: JSON.stringify(
-                      {
-                        ...waited,
-                        dispatchedKeys: dispatched.dispatchedKeys,
-                        alreadyRunningKeys: dispatched.alreadyRunningKeys,
-                      },
-                      null,
-                      2,
-                    ),
-                    isError:
-                      !waited.timedOut && !waited.cancelledWait && waited.failedKeys.length > 0,
-                  };
-                }
-
-                if (rawMode === 'all') {
-                  const res = await sessionTasks.runSessionTasks(scope.scopeId, {
-                    concurrency,
-                    maxTaskRetries: MAX_TASK_RETRIES,
-                    permissionMode: ctx.permissionMode,
-                    enterWaiting: true,
-                    ...(ctx.leaseToken ? { leaseToken: ctx.leaseToken } : {}),
-                    signal: execCtx.signal,
-                    ...callbacks,
-                  });
-                  notify(scope.scopeType, scope.scopeId);
-                  const executed = res.tasks
-                    .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal')
+                const buildIdleDiagnostics = (
+                  dispatchMode: 'next_wave' | 'single' | 'batch' | 'all',
+                  dispatched: Awaited<ReturnType<typeof sessionTasks.dispatchWave>>,
+                ): Record<string, unknown> => {
+                  const latestAll = sessionTasks.listTasks(scope.scopeId);
+                  const latestKeyed = latestAll.filter(
+                    (t) => Boolean(t.key) && t.taskKind !== 'proposal',
+                  );
+                  const failedKeys = latestKeyed
+                    .filter((t) => t.status === 'failed')
+                    .map((t) => t.key!);
+                  const blockedKeys = latestKeyed
+                    .filter(
+                      (t) => t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
+                    )
+                    .map((t) => t.key!);
+                  const remainingTasks = latestKeyed
+                    .filter(
+                      (t) =>
+                        t.status !== 'done' &&
+                        t.status !== 'skipped' &&
+                        t.status !== 'cancelled',
+                    )
                     .map((t) => ({
                       id: t.id,
-                      key: t.key,
+                      key: t.key!,
                       title: t.title,
                       status: t.status,
-                      attempts: t.attempts,
-                      maxAttempts: MAX_TASK_ATTEMPTS,
                       ...(t.roleId ? { roleId: t.roleId } : {}),
-                      ...(t.summary ? { summary: t.summary } : {}),
-                      artifacts: t.artifacts,
-                      ...(t.error ? { error: t.error } : {}),
+                      dependsOn: t.dependsOn,
+                      blockedByFailure:
+                        t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
                     }));
-                  const pendingProposals = res.tasks
+                  const pendingProposals = latestAll
                     .filter((t) => isPendingWorkerProposal(t))
                     .map((p) => ({
                       id: p.id,
                       title: p.title,
                       objective: p.objective,
+                      ...(p.stepId ? { stepId: p.stepId } : {}),
                       ...(p.proposedByTaskId ? { proposedByTaskId: p.proposedByTaskId } : {}),
                       ...(p.note ? { note: p.note } : {}),
                     }));
+                  const allDone =
+                    latestKeyed.length > 0 &&
+                    remainingTasks.length === 0 &&
+                    pendingProposals.length === 0;
+                  const guidanceParts: string[] = [];
+                  if (failedKeys.length > 0) {
+                    guidanceParts.push(
+                      `Failed task(s): ${failedKeys.join(', ')}.${blockedKeys.length > 0 ? ` Blocked downstream: ${blockedKeys.join(', ')}.` : ''} Diagnose the failure and use task_retry (within the ${MAX_TASK_RETRIES}-retry limit), task_insert(taskKind="remediation"), task_replan, or task_skip before dispatching the next wave.`,
+                    );
+                  } else if (blockedKeys.length > 0) {
+                    guidanceParts.push(
+                      `No runnable tasks right now; blocked task(s): ${blockedKeys.join(', ')}. Inspect dependencies with task_list and adjust via task_replan / task_upsert / task_skip.`,
+                    );
+                  }
+                  if (pendingProposals.length > 0) {
+                    guidanceParts.push(
+                      `${pendingProposals.length} worker proposal(s) await review: call task_adopt_proposal (adopt/reject) before continuing.`,
+                    );
+                  }
+                  if (allDone) {
+                    guidanceParts.push(
+                      'All scheduled tasks are complete. Verify acceptance criteria and proceed to wrap-up.',
+                    );
+                  } else if (guidanceParts.length === 0 && dispatched.alreadyRunningKeys.length > 0) {
+                    guidanceParts.push(
+                      `Task(s) already running in background (${dispatched.alreadyRunningKeys.join(', ')}); call task_wait({ runId: "${dispatched.runId}" }) to collect results.`,
+                    );
+                  } else if (guidanceParts.length === 0 && remainingTasks.length > 0) {
+                    guidanceParts.push(
+                      'No runnable tasks are currently ready; inspect task statuses with task_list.',
+                    );
+                  }
                   return {
-                    content: JSON.stringify(
-                      {
-                        sessionStatus: res.session.status,
-                        failedKeys: res.failedKeys,
-                        ...(res.pausedByRetryExhaustion
-                          ? { sessionPaused: true, pauseReason: res.pauseReason }
-                          : {}),
-                        taskCount: res.tasks.length,
-                        ...(executed.length > 0 ? { executed } : {}),
-                        ...(pendingProposals.length > 0 ? { pendingProposals } : {}),
-                        ...(res.directReply ? { directReply: res.directReply } : {}),
-                        ...(res.directSummary ? { directSummary: res.directSummary } : {}),
-                        ...(res.directArtifacts ? { directArtifacts: res.directArtifacts } : {}),
-                      },
-                      null,
-                      2,
-                    ),
-                    isError: res.failedKeys.length > 0,
+                    ...dispatched,
+                    mode: dispatchMode,
+                    timedOut: false,
+                    executed: [],
+                    failedKeys,
+                    blockedKeys,
+                    pendingProposals,
+                    remainingTasks,
+                    remainingCount: remainingTasks.length,
+                    allDone,
+                    adaptationGuidance: guidanceParts.join(' '),
+                    ...(dispatchMode === 'all'
+                      ? { sessionStatus: workSessions.getWorkSession(scope.scopeId).status }
+                      : {}),
                   };
+                };
+
+                const existingKeyed = sessionTasks
+                  .listTasks(scope.scopeId)
+                  .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+
+                // Direct single-shot execution only when mode="all" on a WorkSession with zero keyed DAG tasks.
+                if (rawMode === 'all' && existingKeyed.length === 0) {
+                  const timeoutAc = new AbortController();
+                  const onCallerAbort = (): void => {
+                    timeoutAc.abort(execCtx.signal?.reason ?? new Error('Caller aborted'));
+                  };
+                  if (execCtx.signal?.aborted) {
+                    onCallerAbort();
+                  } else {
+                    execCtx.signal?.addEventListener('abort', onCallerAbort, { once: true });
+                  }
+                  let timedOut = false;
+                  const timer = setTimeout(() => {
+                    timedOut = true;
+                    timeoutAc.abort(new Error(`task_run(mode="all") direct run timed out after ${effectiveMaxWaitMs}ms`));
+                  }, effectiveMaxWaitMs);
+                  timer.unref?.();
+                  try {
+                    const res = await sessionTasks.runSessionTasks(scope.scopeId, {
+                      concurrency,
+                      maxTaskRetries: MAX_TASK_RETRIES,
+                      permissionMode: ctx.permissionMode,
+                      enterWaiting: true,
+                      signal: timeoutAc.signal,
+                      ...callbacks,
+                    });
+                    notify(scope.scopeType, scope.scopeId);
+                    return {
+                      content: JSON.stringify(
+                        {
+                          sessionStatus: res.session.status,
+                          failedKeys: res.failedKeys,
+                          ...(res.pausedByRetryExhaustion
+                            ? { sessionPaused: true, pauseReason: res.pauseReason }
+                            : {}),
+                          taskCount: res.tasks.length,
+                          ...(res.directReply ? { directReply: res.directReply } : {}),
+                          ...(res.directSummary ? { directSummary: res.directSummary } : {}),
+                          ...(res.directArtifacts ? { directArtifacts: res.directArtifacts } : {}),
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: res.failedKeys.length > 0,
+                    };
+                  } catch (err) {
+                    if (timedOut) {
+                      return {
+                        content: JSON.stringify(
+                          {
+                            mode: 'all',
+                            status: 'cancelled_on_timeout',
+                            timedOut: true,
+                            maxWaitMs: effectiveMaxWaitMs,
+                            hint: 'Direct session run exceeded maxWaitMs and was aborted cleanly to avoid the 180s MCP timeout. Decompose work into keyed tasks with task_set_tree + task_dispatch + task_wait for long-running execution.',
+                          },
+                          null,
+                          2,
+                        ),
+                        isError: false,
+                      };
+                    }
+                    throw err;
+                  } finally {
+                    clearTimeout(timer);
+                    execCtx.signal?.removeEventListener('abort', onCallerAbort);
+                  }
                 }
 
-                if (taskRef || rawMode === 'single') {
+                let dispatchMode: 'next_wave' | 'single' | 'batch' | 'all';
+                if (rawMode === 'all') {
+                  dispatchMode = 'all';
+                } else if (taskRef || rawMode === 'single') {
                   if (!taskRef) {
                     return { content: 'mode="single" requires taskRef.', isError: true };
                   }
-                  const wave = await sessionTasks.runTaskWave(scope.scopeId, {
-                    mode: 'single',
-                    taskRef,
-                    concurrency: 1,
-                    permissionMode: ctx.permissionMode,
-                    ...(stickyWorker !== undefined ? { stickyWorker } : {}),
-                    signal: execCtx.signal,
-                    callbacks,
-                  });
-                  notify(scope.scopeType, scope.scopeId);
-                  return {
-                    content: JSON.stringify(wave, null, 2),
-                    isError: wave.failedKeys.length > 0,
-                  };
-                }
-
-                const effectiveMode: 'next_wave' | 'batch' =
-                  rawMode === 'batch' || (taskKeys && taskKeys.length > 0)
-                    ? 'batch'
-                    : 'next_wave';
-                if (effectiveMode === 'next_wave') {
-                  const existingKeyed = sessionTasks
-                    .listTasks(scope.scopeId)
-                    .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+                  dispatchMode = 'single';
+                } else if (rawMode === 'batch' || (taskKeys && taskKeys.length > 0)) {
+                  dispatchMode = 'batch';
+                } else {
+                  dispatchMode = 'next_wave';
                   if (existingKeyed.length === 0) {
                     return {
                       content:
-                        'No executable keyed tasks exist in this WorkSession yet. First decompose the goal into role-assigned tasks with task_set_tree / task_upsert / task_insert, then call task_run({ mode: "next_wave" }).',
+                        'No executable keyed tasks exist in this WorkSession yet. First decompose the goal into role-assigned tasks with task_set_tree / task_upsert / task_insert, then call task_dispatch({ mode: "next_wave" }).',
                       isError: true,
                     };
                   }
                 }
-                const wave = await sessionTasks.runTaskWave(scope.scopeId, {
-                  mode: effectiveMode,
+
+                const deadlineMs = Date.now() + effectiveMaxWaitMs;
+                const accumulatedExecuted: NonNullable<
+                  NonNullable<
+                    Awaited<ReturnType<typeof sessionTasks.waitForDispatch>>['waveResult']
+                  >['executed']
+                >[number][] = [];
+                const accumulatedDispatchedKeys: string[] = [];
+
+                let lastDispatched = await sessionTasks.dispatchWave(scope.scopeId, {
+                  mode: dispatchMode,
+                  ...(taskRef ? { taskRef } : {}),
                   ...(taskKeys ? { taskKeys } : {}),
-                  concurrency,
+                  concurrency: dispatchMode === 'single' ? 1 : concurrency,
                   permissionMode: ctx.permissionMode,
                   ...(stickyWorker !== undefined ? { stickyWorker } : {}),
-                  signal: execCtx.signal,
                   callbacks,
                 });
+                if (lastDispatched.status !== 'running') {
+                  notify(scope.scopeType, scope.scopeId);
+                  return {
+                    content: JSON.stringify(buildIdleDiagnostics(dispatchMode, lastDispatched), null, 2),
+                    isError: false,
+                  };
+                }
+
+                accumulatedDispatchedKeys.push(...lastDispatched.dispatchedKeys);
+                let waited = await sessionTasks.waitForDispatch(scope.scopeId, {
+                  runId: lastDispatched.runId,
+                  maxWaitMs: effectiveMaxWaitMs,
+                  waitFor: 'all',
+                  ...(execCtx?.signal ? { signal: execCtx.signal } : {}),
+                });
+                if (waited.waveResult?.executed) {
+                  accumulatedExecuted.push(...waited.waveResult.executed);
+                }
+
+                // For mode="all", keep draining subsequent ready waves while within the maxWaitMs budget.
+                while (
+                  dispatchMode === 'all' &&
+                  !waited.timedOut &&
+                  !waited.cancelledWait &&
+                  waited.failedKeys.length === 0 &&
+                  waited.nextRunnableKeys.length > 0
+                ) {
+                  const remainingWaitMs = deadlineMs - Date.now();
+                  if (remainingWaitMs < 50) break;
+                  const nextDispatched = await sessionTasks.dispatchWave(scope.scopeId, {
+                    mode: 'all',
+                    concurrency,
+                    permissionMode: ctx.permissionMode,
+                    ...(stickyWorker !== undefined ? { stickyWorker } : {}),
+                    callbacks,
+                  });
+                  if (nextDispatched.status !== 'running') {
+                    break;
+                  }
+                  lastDispatched = nextDispatched;
+                  accumulatedDispatchedKeys.push(...nextDispatched.dispatchedKeys);
+                  waited = await sessionTasks.waitForDispatch(scope.scopeId, {
+                    runId: nextDispatched.runId,
+                    maxWaitMs: remainingWaitMs,
+                    waitFor: 'all',
+                    ...(execCtx?.signal ? { signal: execCtx.signal } : {}),
+                  });
+                  if (waited.waveResult?.executed) {
+                    accumulatedExecuted.push(...waited.waveResult.executed);
+                  }
+                }
+
+                if (
+                  dispatchMode === 'all' &&
+                  !waited.timedOut &&
+                  !waited.cancelledWait &&
+                  waited.failedKeys.length === 0 &&
+                  waited.waveResult?.allDone
+                ) {
+                  const wsAfter = workSessions.getWorkSession(scope.scopeId);
+                  if (wsAfter.status === 'active') {
+                    workSessions.transitionWorkSession(scope.scopeId, 'waiting', {
+                      reason: 'All scheduled tasks completed',
+                      actor: 'system',
+                    });
+                  }
+                }
+
                 notify(scope.scopeType, scope.scopeId);
+                const latestSessionStatus =
+                  dispatchMode === 'all'
+                    ? workSessions.getWorkSession(scope.scopeId).status
+                    : undefined;
+                const payload = waited.waveResult
+                  ? {
+                      ...waited.waveResult,
+                      mode: dispatchMode,
+                      ...waited,
+                      ...(accumulatedExecuted.length > 0 ? { executed: accumulatedExecuted } : {}),
+                      dispatchedKeys:
+                        accumulatedDispatchedKeys.length > 0
+                          ? accumulatedDispatchedKeys
+                          : lastDispatched.dispatchedKeys,
+                      alreadyRunningKeys: lastDispatched.alreadyRunningKeys,
+                      ...(latestSessionStatus
+                        ? {
+                            sessionStatus: latestSessionStatus,
+                            taskCount: sessionTasks.listTasks(scope.scopeId).length,
+                          }
+                        : {}),
+                    }
+                  : {
+                      ...waited,
+                      mode: dispatchMode,
+                      dispatchedKeys:
+                        accumulatedDispatchedKeys.length > 0
+                          ? accumulatedDispatchedKeys
+                          : lastDispatched.dispatchedKeys,
+                      alreadyRunningKeys: lastDispatched.alreadyRunningKeys,
+                      ...(latestSessionStatus ? { sessionStatus: latestSessionStatus } : {}),
+                    };
                 return {
-                  content: JSON.stringify(wave, null, 2),
-                  isError: wave.failedKeys.length > 0,
+                  content: JSON.stringify(payload, null, 2),
+                  isError:
+                    !waited.timedOut && !waited.cancelledWait && waited.failedKeys.length > 0,
                 };
               } catch (err) {
                 return { content: err instanceof Error ? err.message : String(err), isError: true };
